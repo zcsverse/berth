@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "smart-search",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "engines": {
     "berth": ">=0.38.5"
   },

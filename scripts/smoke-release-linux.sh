@@ -15,10 +15,12 @@ deb="${1:-}"
   echo "smoke: usage: $0 <path-to-berth.deb>" >&2
   exit 1
 }
+# apt-get 安装本地 .deb 需要绝对路径或 ./ 前缀，否则会当成软件源包名查找。
+deb=$(realpath "$deb")
 
 echo "smoke: installing $deb"
 sudo apt-get update -qq
-sudo apt-get install -y "$deb"
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb"
 
 echo "smoke: verifying installed binaries"
 test -x /usr/bin/berth-gui

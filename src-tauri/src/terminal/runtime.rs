@@ -519,7 +519,7 @@ mod tests {
 
     use super::resolve_companion_binary_from;
     #[cfg(unix)]
-    use super::daemon_exe_is_stale;
+    use super::{daemon_exe_is_stale, is_terminal_daemon_command};
 
     fn write_executable(path: &Path) {
         if let Some(parent) = path.parent() {
