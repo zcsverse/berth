@@ -6,10 +6,10 @@ import {
   getConversationContext,
   getConversationParts,
   getConversationRawTurns,
-  getConversationSourceRevision,
   getConversationToc,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { watchSourceRevision } from "@/sessions/transcript-view-store"
 import type {
   ContextSource,
   ConversationToc,
@@ -281,46 +281,13 @@ export async function loadRawTurns(
 // 正在写的会话
 // ---------------------------------------------------------------------------
 
-// ponytail: 定时 stat 轮询；需要亚秒级延迟时改为后端文件 watcher 推事件
-export const LIVE_POLL_MS = 2_000
-
-const livePollers = new Map<number, { count: number; stop: () => void }>()
-
-function startLivePoller(id: number): () => void {
-  let stopped = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const tick = async () => {
-    const current = useTocStore.getState().tocs[id]
-    if (document.visibilityState === "visible" && current?.source_revision) {
-      const revision = await getConversationSourceRevision(id).catch(() => null)
-      if (!stopped && revision && revision !== current.source_revision) {
-        await loadToc(id, true)
-      }
-    }
-    if (!stopped) timer = setTimeout(tick, LIVE_POLL_MS)
-  }
-  timer = setTimeout(tick, LIVE_POLL_MS)
-  return () => {
-    stopped = true
-    clearTimeout(timer)
-  }
-}
-
-/** 会话源文件有新写入时续取目录；多个视图订阅同一会话只轮询一次。 */
+/** 会话源文件有新写入时续取目录；与正文视图共用同一个版本轮询。 */
 export function useTocLiveSync(id: number, enabled = true) {
   useEffect(() => {
     if (!enabled) return
-    const existing = livePollers.get(id)
-    if (existing) existing.count += 1
-    else livePollers.set(id, { count: 1, stop: startLivePoller(id) })
-    return () => {
-      const poller = livePollers.get(id)
-      if (!poller) return
-      poller.count -= 1
-      if (poller.count === 0) {
-        poller.stop()
-        livePollers.delete(id)
-      }
-    }
+    return watchSourceRevision(id, {
+      current: () => useTocStore.getState().tocs[id]?.source_revision,
+      reload: () => loadToc(id, true),
+    })
   }, [id, enabled])
 }

@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 
+use berth_term_proto::TerminalGeometry;
 use rustix::process::{Pid, Signal};
 use rustix::runtime::{kernel_sigprocmask, kernel_sigwait, tkill, How, KernelSigSet};
 use rustix::thread::gettid;
-use berth_term_proto::TerminalGeometry;
 
 use super::terminal_geometry_from_fd;
 use crate::attach_client::ClientError;

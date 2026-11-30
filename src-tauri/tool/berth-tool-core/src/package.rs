@@ -55,6 +55,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     crate::file_tools::INSTALL,
     crate::views::VIEW,
     crate::editors::EDITOR,
+    crate::settings::SETTINGS,
 ];
 
 /// 文件工具接入点：与宿主同一个判定（`file_tools::parse`：非空 `argv` + `install.bin`）。
@@ -97,6 +98,9 @@ pub fn contributions(dir: &Path, raw: &Value) -> Vec<String> {
     }
     if !crate::editors::parse(raw).0.is_empty() {
         points.push("editor".to_string());
+    }
+    if crate::settings::parse(raw).0.is_some() {
+        points.push("settings".to_string());
     }
     points
 }
@@ -156,6 +160,7 @@ fn declared_package_paths(raw: &Value) -> Vec<&str> {
         )
         .chain(crate::views::package_paths(raw))
         .chain(crate::editors::package_paths(raw))
+        .chain(crate::settings::package_paths(raw))
         .collect()
 }
 
@@ -219,6 +224,7 @@ pub fn check_package(dir: &Path, raw: &Value) -> Vec<AssetDiagnostic> {
     findings.extend(unknown_contributions(raw));
     findings.extend(crate::views::parse(raw).1);
     findings.extend(crate::editors::parse(raw).1);
+    findings.extend(crate::settings::parse(raw).1);
     findings.extend(
         FILE_TOOL_POINTS
             .iter()

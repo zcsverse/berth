@@ -336,7 +336,7 @@
     },
     "programTitle": "Git 程序",
     "accountsTitle": "账号",
-    "accountsNote": "Berth 自己使用这些账号：git push/pull 的凭据，以及发现页的星标与趋势。gh 命令行有自己的登录（在终端运行 `gh auth login`），两边互不影响。"
+    "accountsNote": "Berth 自己使用这些账号：git push/pull 的凭据。gh 命令行与 GitHub 侧栏插件使用 gh 自己的登录（在终端运行 `gh auth login`），两边互不影响。"
   },
   "ShortcutControlPanel": {
     "sectionTitle": "快捷键",
@@ -1317,6 +1317,14 @@
         "fileCount": "{count} 个文件"
       },
       "copyAbsolutePathHint": "{path}（点击复制绝对路径）",
+      "location": {
+        "preview": "预览",
+        "file": "文件",
+        "terminal": "终端",
+        "session": "会话",
+        "chat": "对话",
+        "settings": "设置"
+      },
       "stats": {
         "conversations": "{count} 个会话",
         "summary": "{conversations} 个会话 / {messages} 条消息"
@@ -1358,7 +1366,6 @@
           "agents": "终端内进程",
           "background": "后台常驻"
         },
-        "none": "无",
         "more": "还有 {count} 个"
       }
     },
@@ -1374,7 +1381,7 @@
         "commits": "提交记录",
         "changes": "变更",
         "group": "群组",
-        "tasks": "任务",
+        "tasks": "待办",
         "memory": "记忆",
         "collaboration": "协同",
         "terminal": "终端"
@@ -1425,10 +1432,12 @@
       "zoomOut": "缩小",
       "zoomIn": "放大",
       "resetZoom": "恢复默认缩放",
-      "wordWrap": "切换自动换行",
+      "wordWrap": "自动换行",
       "startEditing": "编辑（Ctrl+E）",
       "stopEditing": "完成编辑，回到阅读（Ctrl+E）",
       "openExternal": "使用外部应用打开",
+      "moreActions": "更多操作",
+      "textZoom": "文字大小",
       "maximize": "最大化",
       "restore": "还原",
       "emptyDirectory": "空目录"
@@ -2104,7 +2113,9 @@
         "newDirectory": "新建目录",
         "description": "输入新{kind}的名称。",
         "placeholderFile": "文件名.ext",
-        "placeholderDirectory": "文件夹名"
+        "placeholderDirectory": "文件夹名",
+        "todo": "待办（记成想法）",
+        "todoPlaceholder": "写一句想法，回车记成待办"
       },
       "renameDialog": {
         "renameDirectory": "重命名目录",
@@ -2328,10 +2339,6 @@
           "connectionFailed": "连接失败"
         }
       },
-      "shared": {
-        "attachedResources": "附加资源",
-        "toolCallFailed": "工具调用失败"
-      },
       "messageThread": {
         "emptyTitle": "暂无消息",
         "emptyDescription": "开始一个会话后，消息会显示在这里"
@@ -2475,205 +2482,23 @@
         "errorUnsupportedLinkProtocol": "不支持该链接协议。"
       },
       "messageList": {
-        "attachedResources": "附加资源",
-        "loading": "加载中...",
-        "error": "错误：{message}",
-        "errorTitle": "会话加载失败",
         "errorActionReload": "重新加载",
-        "errorActionNewSession": "新建会话",
         "emptyConversation": "当前会话暂无消息。",
-        "systemMessage": "系统消息",
-        "copyMessage": "复制",
-        "copied": "已复制",
         "downloadImage": "下载图片",
         "downloadFailed": "下载失败：{message}",
-        "imageGeneration": "图片生成",
-        "imageGenerationPending": "正在生成图片…",
-        "imageGenerationFailed": "图片生成失败",
-        "model": "模型",
-        "tokenStats": "Token 使用情况",
-        "tokenInput": "输入",
-        "tokenOutput": "输出",
-        "tokenCacheRead": "缓存读取",
-        "tokenCacheWrite": "缓存写入",
-        "duration": "耗时",
-        "completedAt": "完成时间",
-        "jumpToPreviousUserMessage": "跳转到上一条用户消息",
         "showMore": "展开",
         "showLess": "收起"
       },
-      "liveTurnStats": {
-        "thinking": "思考中...",
-        "streaming": "生成中",
-        "elapsedHours": "{value} 小时",
-        "elapsedMinutes": "{value} 分钟",
-        "elapsedSeconds": "{value} 秒",
-        "toolUseCount": "{count} 次工具调用"
-      },
       "tool": {
-        "parameters": "参数",
         "error": "错误",
-        "result": "结果",
-        "status": {
-          "inputAvailable": "运行中",
-          "inputStreaming": "等待中",
-          "outputAvailable": "已完成",
-          "outputError": "错误"
-        }
+        "result": "结果"
       },
       "toolCallBlock": {
         "tool": "工具",
         "error": "错误",
         "result": "结果"
       },
-      "delegation": {
-        "subAgentRunning": "子智能体运行中…",
-        "noDetail": "暂无详情。",
-        "unknownAgent": "子智能体",
-        "openDetail": "查看会话",
-        "detailTitle": "子智能体会话",
-        "detailDescription": "只读查看委托给子智能体的会话内容。",
-        "waitForResult": "等待 {task} 任务执行结果",
-        "waitForResultNoTask": "等待任务执行结果",
-        "cancelTask": "取消 {task} 任务",
-        "cancelTaskNoTask": "取消任务",
-        "resultPageOf": "{current} / {total}",
-        "prevResult": "上一个结果",
-        "nextResult": "下一个结果",
-        "noResultText": "本次检查暂无结果",
-        "status": {
-          "starting": "启动中",
-          "running": "运行中",
-          "checked": "已查询",
-          "waiting": "待批准",
-          "ok": "完成",
-          "err": {
-            "default": "失败",
-            "delegation_disabled": "已禁用",
-            "depth_limit": "深度超限",
-            "invalid_agent_type": "代理类型无效",
-            "spawn_failed": "启动失败",
-            "send_failed": "发送失败",
-            "timeout": "超时",
-            "canceled": "已取消",
-            "child_refusal": "子代理拒绝",
-            "child_max_tokens": "子代理超出 token 上限",
-            "child_max_turn_requests": "子代理超出请求上限",
-            "child_empty": "子代理无响应",
-            "child_unknown": "子代理未知错误",
-            "unknown": "未知任务"
-          }
-        }
-      },
       "contentParts": {
-        "showingTailOutput": "为保证性能，流式输出时仅显示尾部内容。",
-        "result": "结果",
-        "unknown": "未知",
-        "inputTruncated": "输入已截断，diff 可能不完整。",
-        "replaceAll": "全部替换",
-        "filesCount": "文件：{count}",
-        "update": "更新",
-        "moreFiles": "+{count} 个更多文件",
-        "timeoutMs": "超时：{timeout}ms",
-        "backgroundTrue": "后台：true",
-        "offset": "偏移：{offset}",
-        "limit": "限制：{limit}",
-        "pages": "页码：{pages}",
-        "mode": "模式：{mode}",
-        "cell": "单元：{cell}",
-        "pathLabel": "路径：",
-        "globLabel": "Glob：",
-        "typeLabel": "类型：",
-        "outputLabel": "输出：",
-        "caseInsensitive": "忽略大小写",
-        "multiline": "多行",
-        "promptLabel": "提示词",
-        "subjectLabel": "主题",
-        "taskLabel": "任务",
-        "nameLabel": "名称：",
-        "agentPromptLabel": "提示词",
-        "agentModelLabel": "模型",
-        "agentRunning": "运行中...",
-        "agentFallbackTitle": "子智能体启动中…",
-        "agentStatsBash": "命令",
-        "agentStatsRead": "读取文件",
-        "agentStatsSearch": "搜索",
-        "agentStatsEdit": "编辑",
-        "agentStatsOther": "其他",
-        "goal": {
-          "title": "目标：",
-          "titleWithStatus": "目标{status}",
-          "objective": "目标",
-          "statusLabel": "状态",
-          "tokensUsed": "已用 tokens",
-          "budget": "预算",
-          "remaining": "剩余",
-          "elapsed": "耗时",
-          "tokens": "tokens",
-          "status": {
-            "active": "进行中",
-            "paused": "已暂停",
-            "blocked": "受阻",
-            "usageLimited": "用量受限",
-            "budgetLimited": "预算受限",
-            "complete": "已完成"
-          }
-        },
-        "field": {
-          "file": "文件",
-          "notebook": "笔记本",
-          "command": "命令",
-          "old": "旧内容",
-          "new": "新内容",
-          "pattern": "模式",
-          "path": "路径",
-          "query": "查询",
-          "url": "URL地址",
-          "description": "描述",
-          "content": "内容",
-          "source": "源内容",
-          "prompt": "提示词",
-          "subject": "主题",
-          "taskId": "任务 ID",
-          "status": "状态",
-          "skill": "Skill",
-          "args": "参数",
-          "offset": "偏移",
-          "limit": "限制",
-          "glob": "Glob",
-          "type": "类型",
-          "output": "输出",
-          "replaceAll": "全部替换",
-          "language": "语言",
-          "timeout": "超时",
-          "background": "后台",
-          "agentType": "Agent 类型",
-          "library": "库",
-          "libraryId": "库 ID"
-        },
-        "title": {
-          "edit": "编辑",
-          "command": "命令",
-          "todoWrite": "待办",
-          "read": "读取",
-          "write": "写入",
-          "notebookEdit": "Notebook 编辑",
-          "editFiles": "编辑（{count} 个文件）",
-          "editWithTarget": "编辑 {target}",
-          "readWithTarget": "读取 {target}",
-          "writeWithTarget": "写入 {target}",
-          "notebookEditWithTarget": "Notebook 编辑 {target}",
-          "globWithPattern": "Glob {pattern}",
-          "grepWithPattern": "Grep {pattern}",
-          "taskCreateWithSubject": "创建任务：{subject}",
-          "taskUpdateWithStatus": "更新任务 #{id} -> {status}",
-          "taskUpdate": "更新任务 #{id}",
-          "webFetchWithUrl": "抓取网页 {url}",
-          "webSearchWithQuery": "网页搜索：{query}",
-          "todosProgress": "待办（{done}/{total}）",
-          "skillWithName": "Skill：{name}",
-          "genericWithContext": "{tool}：{context}"
-        },
         "toolGroup": {
           "search": "搜索 {count} 次",
           "command": "运行 {count} 个命令",
@@ -2687,24 +2512,6 @@
           "other": "调用 {count} 个工具",
           "errorSuffix": "{count} 个失败",
           "joiner": " · "
-        },
-        "planMode": {
-          "entered": "进入计划模式",
-          "planLabel": "计划",
-          "submitted": "计划已提交",
-          "switched": "切换模式"
-        },
-        "backgroundTask": {
-          "title": "后台任务",
-          "titleWithId": "后台任务 · {id}",
-          "running": "运行中",
-          "completed": "已完成",
-          "failed": "失败",
-          "stopped": "已停止",
-          "exitCode": "退出码 {code}",
-          "polledTimes": "轮询 {count} 次",
-          "runningInBackground": "后台运行",
-          "launchNote": "已在后台运行 · {id}"
         }
       },
       "messageNav": {
@@ -2717,42 +2524,6 @@
         "remove": "移除",
         "noDiffDataAvailable": "未找到 {filePath} 的差异数据"
       },
-      "replyArtifacts": {
-        "title": "改动文件",
-        "fileCount": "{count} 个文件",
-        "newFilesTitle": "新增文件",
-        "revealInFolder": "在访达/资源管理器中显示",
-        "openFile": "打开 {filePath}",
-        "openInEditor": "在编辑器中打开",
-        "remove": "移除",
-        "noDiffDataAvailable": "未找到 {filePath} 的差异数据"
-      },
-      "askQuestion": {
-        "title": "智能体需要你的选择",
-        "subtitle": "回答后点击提交，可随时跳过",
-        "recommended": "推荐",
-        "other": "其他",
-        "otherPlaceholder": "输入你的回答…",
-        "singleSelect": "单选",
-        "multiSelect": "多选",
-        "skip": "跳过",
-        "next": "下一题",
-        "submit": "提交",
-        "submitError": "提交失败，请重试。"
-      },
-      "feedbackCheckResult": {
-        "count": "{count} 条反馈",
-        "expand": "展开全部反馈",
-        "collapse": "收起",
-        "errorTitle": "反馈检查失败"
-      },
-      "askQuestionResult": {
-        "title": "提问",
-        "answeredLabel": "提问回答：",
-        "awaiting": "等待你的回答…",
-        "declined": "你已忽略此问题 — 代理已自行判断。",
-        "noSelection": "未选择"
-      },
       "configStale": {
         "agentConfigTitle": "智能体配置已更新",
         "modelProviderTitle": "模型供应商已更新",
@@ -2763,32 +2534,6 @@
         "dismiss": "忽略",
         "reconnectFailed": "重连会话失败",
         "applied": "新配置已应用"
-      },
-      "collabAgent": {
-        "title": "子智能体",
-        "errorTitle": "子智能体任务失败",
-        "statesLabel": "子智能体",
-        "statusRunning": "运行中",
-        "statusCompleted": "已完成",
-        "statusFailed": "失败",
-        "statusPending": "初始化中",
-        "statusInterrupted": "已中断",
-        "statusClosed": "已关闭",
-        "statusNotFound": "未找到",
-        "opSpawn": "启动子智能体",
-        "opWait": "获取子智能体结果",
-        "opClose": "结束子智能体",
-        "opResume": "恢复子智能体"
-      },
-      "backgroundTasks": {
-        "running": "{count} 个后台任务运行中",
-        "settling": "正在同步后台结果…",
-        "settledFallback": "后台任务已结束（{status}）",
-        "cardRunning": "后台运行中",
-        "cardLaunchedPending": "已启动后台任务",
-        "cardCompleted": "后台任务已完成",
-        "cardFinishedWithStatus": "后台任务已结束（{status}）",
-        "cardResultPending": "结果尚未返回"
       }
     },
     "diffPreview": {
@@ -3421,8 +3166,25 @@
       "agentCapabilityStores": "可在 Berth 中管理它的 MCP 和 Skills",
       "agentPromptInput": "可从 Berth 向它发送提示词",
       "agentInterruptKey": "可从 Berth 中断它正在执行的任务",
+      "agentAcp": "支持以 ACP 协议加入群组协作",
       "preview": "在 Berth 中预览 {exts} 文件",
-      "extract": "让 Agent 读取 {exts} 文件里的文本"
+      "extract": "让 Agent 读取 {exts} 文件里的文本",
+      "view": "在 Berth 界面中提供 {count} 个自定义视图",
+      "editor": "接管 {exts} 文件的编辑与渲染",
+      "settings": "提供可视化插件配置表单或设置页",
+      "guide": "向 Agent 提供工具使用说明"
+    },
+    "permissions": {
+      "title": "申请的权限",
+      "none": "未声明特殊权限（仅使用基础能力与插件自有存储）。",
+      "process": "运行本机命令与外部程序",
+      "fs": "读写本机文件系统路径",
+      "projectFiles": "读写当前工作区项目文件",
+      "tasks": "读取与管理项目任务",
+      "knowledge": "检索与写入知识库内容",
+      "agent": "向当前 Agent 会话发送内容或附件",
+      "network": "发起网络 HTTP 请求或加载外部图片",
+      "devices": "查看与管理远程设备及 SSH 终端"
     },
     "programTitle": "所需程序",
     "programChecking": "正在检测…",
@@ -3479,11 +3241,99 @@
     "tabDevelop": "开发",
     "capabilitiesTitle": "在 Berth 中提供",
     "goModelProviders": "模型服务商",
-    "defaultsNote": "每次打开启动栏时预先选好的值，和启动栏记住的是同一份；在启动栏里改了，这里也会跟着变。",
     "agentGuideAgent": "启动这个 Agent 时，下面的说明会交给它。",
     "openPackageDir": "打开目录",
     "openManifest": "打开 tool.json",
-    "dangerTitle": "移除插件"
+    "dangerTitle": "移除插件",
+    "customDirBadge": "自定义目录",
+    "changeDir": "调整目录",
+    "dirDialogTitle": "调整已安装插件目录",
+    "dirDialogDescription": "默认目录为 {defaultDir}。支持切换为自定义目录（不会影响专家的 Agent 原生插件目录 ~/.berth/plugins），GUI 与 CLI 共用此配置。",
+    "dirPathLabel": "插件安装目录",
+    "dirPathPlaceholder": "输入绝对路径或选择文件夹…",
+    "dirBrowse": "浏览…",
+    "dirMigrateLabel": "将当前目录中已安装的插件迁移到新目录",
+    "dirMigrateHint": "新目录中若已存在同名插件会自动跳过，不会覆盖；开发软链目录仅复制不删除原目录。",
+    "dirResetDefault": "恢复默认目录",
+    "dirSave": "应用目录",
+    "dirSaving": "正在应用…",
+    "dirUpdated": "插件目录已更新",
+    "dirUpdatedSummary": "已迁移 {migrated} 个插件，跳过 {skipped} 个同名插件。",
+    "groupExtensions": "视图与编辑器",
+    "searchPlaceholder": "搜索已安装插件…",
+    "filterAll": "全部",
+    "filterAgents": "Agent",
+    "filterExtensions": "视图/编辑器",
+    "filterTools": "工具",
+    "filterDisabled": "已停用",
+    "noMatch": "没有匹配的插件。",
+    "sourceOfficial": "官方仓库",
+    "sourceCustom": "自定义源",
+    "sourceLocal": "本地安装",
+    "repoCount": "{count} 个源",
+    "manageRepos": "管理仓库源",
+    "repoAddTitle": "添加自定义插件仓库",
+    "repoNamePlaceholder": "仓库名称（可选）",
+    "repoUrlPlaceholder": "Git 仓库链接（支持 https://、git@、#子目录或本地路径）",
+    "repoAdd": "添加仓库",
+    "repoAdding": "添加中…",
+    "repoAdded": "已添加仓库 {name}",
+    "repoRemoved": "已移除仓库 {name}",
+    "repoBuiltinBadge": "官方",
+    "repoDelete": "删除仓库",
+    "repoAll": "全部仓库",
+    "repoSearchPlaceholder": "搜索仓库中的插件…",
+    "repoEmpty": "当前筛选下没有可显示的插件。",
+    "repoDirectInstallTitle": "通过 Git 链接直接安装插件",
+    "repoDirectInstallPlaceholder": "输入插件 Git URL（多插件仓可带 #子目录）",
+    "repoDirectInstallAction": "直接安装",
+    "repoSourceDiffHint": "已从其他来源安装",
+    "tabConfig": "配置",
+    "updatePackage": "更新插件",
+    "updatingPackage": "更新中…",
+    "packageUpdated": "已更新插件 {name}",
+    "enginesLabel": "兼容 Berth {range}",
+    "homepage": "主页",
+    "viewsTitle": "提供的视图",
+    "viewSidebar": "侧栏",
+    "viewTab": "标签页",
+    "editorsTitle": "接管的文件编辑器",
+    "editorEmbedBadge": "支持 Markdown 嵌入",
+    "skillsTitle": "自带 Agent 技能（Skills）",
+    "configTitle": "插件配置",
+    "configLoading": "正在读取插件配置…",
+    "configEmpty": "该插件未声明结构化配置项。你仍可在下方查看或编辑它的持久化存储数据。",
+    "configSaved": "已保存配置 {key}",
+    "configCleared": "已清除配置 {key}",
+    "configSave": "保存",
+    "configClear": "清除",
+    "configSecretSet": "已设置（{masked}）",
+    "configSecretPlaceholder": "输入新密钥以更新…",
+    "configDefaultValue": "默认：{value}",
+    "configActionsTitle": "快捷操作",
+    "configActionRunning": "执行中…",
+    "configActionResult": "执行结果",
+    "configCustomPageTitle": "插件设置页面",
+    "storageTitle": "持久化数据与存储（storage.json）",
+    "storageDirLabel": "数据目录",
+    "openStateDir": "打开数据目录",
+    "storageFilesLabel": "目录内文件",
+    "storageModeTable": "键值视图",
+    "storageModeJson": "JSON 编辑",
+    "storageAddKey": "新增配置键",
+    "storageKeyPlaceholder": "键名（如 apiUrl）",
+    "storageValuePlaceholder": "值（支持字符串、数字、布尔或 JSON）",
+    "storageAdd": "添加",
+    "storageSave": "保存存储",
+    "storageReset": "清空存储",
+    "storageResetConfirm": "确定清空该插件的 storage.json 吗？此操作不可撤销。",
+    "storageSaved": "已保存插件存储数据",
+    "storageResetDone": "已清空插件存储数据",
+    "storageEmpty": "storage.json 当前为空，可点击下方添加键值或切换为 JSON 编辑。",
+    "storageInvalidJson": "JSON 格式无效，请必须是合法的 JSON 对象。",
+    "sourceInfoTitle": "安装来源与版本",
+    "sourceLabel": "来源地址",
+    "revLabel": "修订版本"
   },
   "ExpertsPlaceholder": {
     "title": "专家",
@@ -3685,10 +3535,13 @@
   },
   "BerthTasks": {
     "lifecycle": {
-      "begin": "开始执行",
+      "begin": "确认计划，开工",
       "complete": "完成并归档",
       "reopen": "恢复执行",
-      "cancel": "放弃任务"
+      "cancel": "放弃任务",
+      "plan": "让 Agent 写计划",
+      "planPrompt": "请读任务 {task} 的「我的想法」，按空间模板写目标、不做、约定和步骤（每步短标题、阶段、出自哪一版想法）。有疑问先问我，不要改「我的想法」。",
+      "beginPrompt": "请按任务 {task} 的计划开始执行：先通读一遍任务文件，从第一个没做的步骤做起，每做完一步记下提交和验证结果，等我确认。"
     },
     "workspace": {
       "members": "成员",
@@ -3696,17 +3549,11 @@
       "changes": "查看改动",
       "noMemberSession": "{member} 暂无运行终端或已关联的 Agent 会话。"
     },
-    "title": "Berth 任务",
-    "subtitle": "查看当前空间由 Agent 管理的任务",
-    "embeddedSubtitle": "由 Agent 管理项目工作流，此处仅查看进度",
     "loading": "正在加载任务…",
     "refresh": "刷新",
     "duration": "耗时",
     "errorTitle": "任务不可用",
-    "agentBootstrapHint": "此页面只展示状态；任务由 Agent 通过 berth project . task 维护。",
-    "initializeAgent": "初始化 Agent 文件",
-    "developerNamePrompt": "开发者名称",
-    "devTasks": "空间任务",
+    "agentBootstrapHint": "任务读取失败。可以让 Agent 用 berth project . task 检查任务文件。",
     "automations": {
       "new": "定时执行",
       "edit": "编辑定时",
@@ -3737,7 +3584,7 @@
       "markUnreviewed": "标为待检查",
       "openResult": "打开结果",
       "prompt": "补充说明（可空，任务正文就是指令）",
-      "agent": "Agent",
+      "agent": "执行者",
       "preset": "时间表预设",
       "daily": "每天",
       "weekdays": "工作日",
@@ -3747,36 +3594,37 @@
       "enabled": "启用",
       "save": "保存",
       "time": "时刻",
-      "hint": "到点在任务所在目录无人值守地启动 Agent 执行这个任务，结果记在下方；任务归档后不再触发。"
-    },
-    "overview": {
-      "title": "空间任务存储",
-      "mode": "模式",
-      "developer": "开发者",
-      "storage": "存储位置",
-      "shared": "共享存储",
-      "yes": "是",
-      "no": "否"
+      "hint": "到点无人值守地执行这个任务：交给专家就在后台跑，进度和审批在项目群里；选终端 Agent 会在任务目录开一个终端。结果记在下方；任务归档后不再触发。",
+      "experts": "专家（后台运行，回复即结果）",
+      "terminalAgents": "终端 Agent",
+      "viewInGroup": "在群里查看"
     },
     "tasks": {
-      "empty": "暂无 Agent 创建的任务",
-      "archivedTitle": "已归档",
       "runningTitle": "进行中",
       "planningTitle": "规划中",
       "truncated": "仅显示前 200 个任务。",
       "runState": {
+        "idea": "想法",
         "planning": "规划中",
         "running": "进行中",
         "merged": "已合并",
         "completed": "已完成"
       },
       "unreadable": "{count} 个任务读取失败",
-      "assignGroup": "分配到群组",
+      "assignGroup": "在哪个工作区做",
       "needsYou": "需要你",
       "members": "{count} 个成员",
       "loading": "正在读取…",
       "abandoned": "已放弃",
-      "more": "更多操作"
+      "more": "更多操作",
+      "runningCount": "{count} 个任务进行中",
+      "ideasTitle": "想法",
+      "awaitingPlan": "等你确认",
+      "writingPlan": "写计划中",
+      "newIdea": "记一条想法",
+      "ideaPlaceholder": "想到什么，先记下来…",
+      "ideasEmpty": "还没有想法。点这里记一条，之后和 Agent 对齐。",
+      "archiveEmpty": "还没有归档的事项"
     },
     "panes": {
       "attentionCount": "{count} 个 Agent 需要关注"
@@ -3793,8 +3641,6 @@
         "with": "与 {name} 单聊",
         "back": "回到群聊"
       },
-      "fromIdea": "来源想法 {id}",
-      "ideaMissing": "找不到想法 {id}",
       "openCommit": "查看这次提交的改动",
       "expand": "展开全文（约 {count} 字）",
       "collapse": "收起",
@@ -3889,25 +3735,45 @@
         "noAgent": "未选 Agent",
         "editExpert": "编辑专家",
         "emptyExperts": "还没有专家。点顶栏「+」新建。",
-        "sectionExperts": "专家"
+        "sectionExperts": "专家",
+        "inTerminal": "在终端"
       },
       "sessions": {
         "title": "关联会话",
         "untitled": "未命名会话"
       },
       "steps": {
-        "title": "步骤",
-        "todo": "未开始",
-        "committed": "已提交",
-        "merged": "已合并",
-        "edit": "编辑步骤",
+        "edit": "编辑计划",
         "add": "添加步骤",
         "remove": "删除",
         "save": "保存",
         "cancel": "取消",
         "do": "做什么",
         "change": "改哪里",
-        "verify": "怎么验证"
+        "verify": "怎么验证",
+        "title": "短标题",
+        "phase": "阶段",
+        "confirm": "确认完成",
+        "reject": "退回",
+        "rejectPrompt": "任务 {task} 的 {step} 我没有通过，原因：",
+        "reopen": "重新打开",
+        "restore": "恢复",
+        "skip": "跳过",
+        "editOne": "编辑",
+        "skipReason": "跳过的理由（可空），回车确认",
+        "reasonLabel": "理由",
+        "result": "结果",
+        "notes": "记录",
+        "unfinished": "未完成",
+        "all": "全部",
+        "noPhase": "未分阶段",
+        "shown": {
+          "confirmed": "已确认",
+          "skipped": "已跳过",
+          "awaiting": "待你确认",
+          "current": "执行中",
+          "todo": "待做"
+        }
       },
       "output": {
         "title": "产出（{count} 个提交）",
@@ -4008,9 +3874,7 @@
         "inTerminal": "会话在终端中，群消息交回后再送达",
         "jump": "打开终端",
         "return": "交回群里",
-        "returnHint": "关掉那个终端，会话回到群里（含在终端里聊的）",
-        "private": "在终端里聊",
-        "privateHint": "在群目录开一个带这个专家的终端，对话不进群。"
+        "returnHint": "关掉那个终端，会话回到群里（含在终端里聊的）"
       },
       "older": "加载更早的消息",
       "routine": {
@@ -4045,6 +3909,76 @@
         "newSession": "换 Agent 会开新会话，群里的消息保留。",
         "apply": "应用"
       }
+    },
+    "todo": {
+      "today": "今天",
+      "items": "事项",
+      "archive": "已归档",
+      "template": "事项模板",
+      "loading": "正在读取…",
+      "pluginMissing": "打卡与提醒存在 To-dos 插件里，它还没装或已停用。",
+      "daily": "打卡",
+      "reminders": "提醒",
+      "newDaily": "加一项每天打卡",
+      "newReminder": "加一条提醒",
+      "dailyPlaceholder": "每天要做的事…",
+      "reminderPlaceholder": "提醒什么…",
+      "dailyEmpty": "还没有每天打卡的事",
+      "remindersEmpty": "没有到期的提醒",
+      "streak": "🔥 {count}",
+      "dueToday": "今天",
+      "handToAgent": "交给 Agent",
+      "handToAgentPrompt": "帮我处理这条提醒：{title}。做完用 todos 插件勾掉它（见 berth tools 的 todos 用法）。",
+      "remove": "删除",
+      "left": "还剩 {count} 件",
+      "allDone": "今天的都做完了",
+      "enableTodos": "安装并启用 To-dos",
+      "expandToIdea": "展开成想法"
+    },
+    "idea": {
+      "title": "我的想法",
+      "version": "v{v} · {date}",
+      "ownerHint": "只有你改",
+      "changed": "已修改",
+      "revert": "还原",
+      "done": "完成",
+      "saveAs": "保存为 v{v}",
+      "clickToEdit": "点一下就能改",
+      "added": "v{v} 新增",
+      "empty": "还没写。点这里写下你想要什么、为什么。",
+      "noChange": "（没有新增段落）"
+    },
+    "page": {
+      "now": "现在",
+      "plan": "计划",
+      "noPlan": "还没有",
+      "editBody": "编辑全文",
+      "closeBody": "收起全文",
+      "notes": "执行记录 {count} 条",
+      "summary": "完成总结",
+      "ideaCreated": "已变成新想法",
+      "toIdea": "变成新想法",
+      "toInbox": "归档时进知识库待入库",
+      "ideaHint": "想法写清楚后，让 Agent 按当前版本写目标、约定和步骤；你确认了才开工。",
+      "writePlan": "让 Agent 按 v{v} 写计划",
+      "doNow": "一次能做完，直接做",
+      "doNowPrompt": "请读任务 {task} 的「我的想法」直接做完（一次提交），做完在「完成总结」写结果；有疑问先问我。",
+      "drop": "放下",
+      "stages": {
+        "idea": "想法",
+        "plan": "计划",
+        "run": "执行",
+        "verify": "验证",
+        "done": "完成",
+        "awaiting": "等你确认",
+        "writing": "写计划中",
+        "confirmed": "你已确认",
+        "verified": "{count}/{total} 已确认",
+        "abandoned": "已放弃"
+      },
+      "where": "在哪做",
+      "whereMain": "主目录",
+      "whereHint": "要换到某个 worktree 群组，在顶栏「…」里选"
     }
   },
   "WorkspaceCommands": {
@@ -4105,8 +4039,8 @@
       "description": "在工作区中打开设置"
     },
     "open_berth_tasks": {
-      "title": "打开 Berth 任务",
-      "description": "打开空间任务"
+      "title": "打开待办",
+      "description": "打开侧栏「待办」：今天、事项与已归档"
     },
     "open_git": {
       "title": "打开 Git",
@@ -4229,6 +4163,21 @@
     "unavailable": "Agent 终端暂不可用",
     "copiedInstead": "{reason}，已复制到剪贴板"
   },
+  "AgentRun": {
+    "noProject": "没有打开项目，不能交给 Agent",
+    "noExpert": "还没有配好 Agent 的专家：先在侧栏「群组」里给一位专家选 Agent",
+    "state": {
+      "queued": "{name} 排队中",
+      "working": "{name} 正在处理",
+      "done": "{name} 已完成",
+      "stopped": "{name} 已停止"
+    },
+    "view": "查看过程",
+    "stop": "停止",
+    "target": "之后交给谁",
+    "sendTo": "交给 {name}",
+    "dismiss": "关闭"
+  },
   "PluginViews": {
     "refresh": "刷新",
     "retry": "重试",
@@ -4301,5 +4250,13 @@
     "search": "搜索文件",
     "maximize": "最大化",
     "restore": "还原"
+  },
+  "PanelError": {
+    "title": "当前面板出现异常",
+    "hint": "其他区域仍可正常使用，可以重试或切换到其他视图。",
+    "retry": "重试",
+    "remoteDeviceFallback": "远程设备",
+    "versionMismatch": "「{device}」当前版本为 {remote}（本机为 {local}），部分功能可能异常，建议将远程设备升级到同一版本。",
+    "versionUnknown": "「{device}」运行着较旧版本的 Berth（本机为 {local}），部分功能可能异常，建议将远程设备升级到最新版本。"
   }
 }

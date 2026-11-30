@@ -1,9 +1,10 @@
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
 import zh from "@/i18n/messages/zh-CN.json"
 import { cronOf, parseCron } from "@/lib/automation-cron"
+import { saveAutomation } from "@/lib/automations"
 import { TaskSchedule } from "./task-schedule"
 
 vi.mock("@/hooks/use-agent-profiles", () => ({
@@ -18,6 +19,14 @@ vi.mock("@/stores/tab-store", () => ({
 vi.mock("@/lib/api", () => ({ getTerminalSession: vi.fn() }))
 vi.mock("@/lib/terminal/create-and-open-primary-terminal", () => ({
   tabFromDescriptor: vi.fn(),
+}))
+vi.mock("../group/group-experts", () => ({
+  useExpertConfigList: () => ({ reviewer: { agent: "claude" }, idle: null }),
+}))
+vi.mock("../group/expert-editor", () => ({
+  useExperts: () => ({
+    catalog: { experts: [{ id: "reviewer", expert: { name: "Reviewer" } }] },
+  }),
 }))
 vi.mock("@/lib/automations", () => ({
   listAutomations: async () => [
@@ -94,4 +103,30 @@ describe("task schedule", () => {
       expect(screen.getByText(/0 8 \* \* \*/)).toBeTruthy()
     }
   )
+
+  it("hands a new schedule to a configured expert by default", async () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <TaskSchedule folderId={1} task="new-task" />
+      </NextIntlClientProvider>
+    )
+    fireEvent.click(await screen.findByText(en.BerthTasks.automations.new))
+    const runner = screen.getByLabelText(
+      en.BerthTasks.automations.agent
+    ) as HTMLSelectElement
+    expect(runner.value).toBe("expert:reviewer")
+    // 没配 Agent 的专家不能选。
+    expect(screen.queryByRole("option", { name: "idle" })).toBeNull()
+    fireEvent.click(screen.getByText(en.BerthTasks.automations.save))
+    await waitFor(() =>
+      expect(saveAutomation).toHaveBeenCalledWith(
+        null,
+        expect.objectContaining({
+          task: "new-task",
+          member: "reviewer",
+          agentId: "",
+        })
+      )
+    )
+  })
 })

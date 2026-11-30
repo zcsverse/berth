@@ -1,11 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import type { ImageResourceFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
-import type { FileViewerToolbarState } from "@/lib/files/file-viewer-definition"
 import { useSplitLayoutTransaction } from "@/lib/workspace/split-layout-transaction-context"
-import { useFileViewerController } from "@/components/files/file-viewer-runtime"
+import {
+  FileViewerToolbar,
+  ZoomControls,
+} from "@/components/files/file-viewer-runtime"
 
 const ZOOM_STEP = 0.25
 const ZOOM_MIN = 0.1
@@ -221,47 +223,38 @@ export function ImagePreview({
   const displayWidth = ready ? base.width * zoom : undefined
   const displayHeight = ready ? base.height * zoom : undefined
   const zoomPercent = Math.round(zoom * 100)
-  const toolbarController = useMemo<FileViewerToolbarState | null>(() => {
-    if (!blob) return null
-    return {
-      kind: "image",
-      zoom: {
-        value: zoomPercent,
-        min: ZOOM_MIN * 100,
-        max: ZOOM_MAX * 100,
-        in: handleZoomIn,
-        out: handleZoomOut,
-        reset: handleZoomReset,
-      },
-      metadata: [
-        ...(naturalWidth > 0 && naturalHeight > 0
-          ? [
-              {
-                label: t("imageDimensions"),
-                value: `${naturalWidth} x ${naturalHeight}`,
-              },
-            ]
-          : []),
-        ...(fileSize > 0
-          ? [{ label: t("imageFileSize"), value: formatFileSize(fileSize) }]
-          : []),
-      ],
-    }
-  }, [
-    blob,
-    fileSize,
-    handleZoomIn,
-    handleZoomOut,
-    handleZoomReset,
-    naturalHeight,
-    naturalWidth,
-    t,
-    zoomPercent,
-  ])
-  useFileViewerController(toolbarController)
 
   return (
     <div className="h-full flex flex-col">
+      {blob && (
+        <FileViewerToolbar>
+          <div className="flex h-full min-w-0 items-center gap-1 px-3">
+            <ZoomControls
+              value={zoomPercent}
+              min={ZOOM_MIN * 100}
+              max={ZOOM_MAX * 100}
+              onZoomIn={handleZoomIn}
+              onZoomOut={handleZoomOut}
+              onReset={handleZoomReset}
+              zoomInLabel={t("imageZoomIn")}
+              zoomOutLabel={t("imageZoomOut")}
+              resetLabel={t("imageZoomReset")}
+            />
+            <div className="ml-auto flex shrink-0 items-center gap-3 px-2 text-[11px] text-muted-foreground">
+              {naturalWidth > 0 && naturalHeight > 0 && (
+                <span>
+                  {t("imageDimensions")}: {naturalWidth} x {naturalHeight}
+                </span>
+              )}
+              {fileSize > 0 && (
+                <span>
+                  {t("imageFileSize")}: {formatFileSize(fileSize)}
+                </span>
+              )}
+            </div>
+          </div>
+        </FileViewerToolbar>
+      )}
       {tab.loading && (
         <div className="absolute top-2 right-3 z-10 rounded-md bg-background/70 px-2 py-1 text-[11px] text-muted-foreground backdrop-blur-sm">
           {t("loading")}

@@ -670,6 +670,27 @@ export interface TocSegment {
 }
 
 /** 宿主按 `sessions.json` 讲清楚的一段内容（Rust `tool_parts::Part`）。 */
+/** 一处编辑（Rust `EditDetail`）。 */
+export interface ToolEditDetail {
+  path?: string | null
+  old: string
+  new: string
+}
+
+/**
+ * 工具调用点开后的内容（Rust `ToolDetail`）：宿主按插件 `sessions.json` 的 `tools` 声明从完整参数取出，
+ * 放在原文 `tool_use.meta["berth.detail"]`。界面只按这些字段显示。
+ */
+export interface ToolDetail {
+  kind: string
+  paths?: string[]
+  commands?: string[]
+  edits?: ToolEditDetail[]
+  patches?: string[]
+  texts?: string[]
+  plan?: { text: string; status?: string | null }[]
+}
+
 export interface SessionPart {
   role: string
   /** text / thinking / image / result / error / tool，或工具声明的种类（command、edit…）。 */

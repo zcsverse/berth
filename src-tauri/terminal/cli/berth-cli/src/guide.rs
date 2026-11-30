@@ -17,7 +17,10 @@ const BUILTIN: &[(&str, &str)] = &[
     ("knowledge", include_str!("knowledge.md")),
     ("plugins", include_str!("plugins.md")),
     // 接口签名只有这一份：与插件仓库、官方插件引用的是同一个文件
-    ("plugin-api", include_str!("../../../../../plugins/berth-plugin.d.ts")),
+    (
+        "plugin-api",
+        include_str!("../../../../../plugins/berth-plugin.d.ts"),
+    ),
 ];
 /// 补充默认输出、不作为主题列出的文件名。
 const DEFAULT_PARTS: [&str; 2] = ["brief", "guide"];
@@ -77,7 +80,9 @@ fn topics() -> Vec<(String, &'static str)> {
 
 /// `berth guide --brief` 的 `{berth}` 行：按当前目录是否属于空间提示 Agent 怎么读写数据。
 pub(crate) fn space_brief_line() -> &'static str {
-    if std::env::current_dir().is_ok_and(|cwd| berth_project_core::tasks::main_project(&cwd).is_ok()) {
+    if std::env::current_dir()
+        .is_ok_and(|cwd| berth_project_core::tasks::main_project(&cwd).is_ok())
+    {
         "- 本项目属于一个空间：任务、群组、知识库在空间目录，只用 `berth project . task` / `group` / `knowledge` 读写；代码仓库里旧的 `.berth/` 不再使用\n"
     } else {
         "- 本项目不属于任何空间：需要任务或知识库时请用户在 Berth 里把它加进空间，不要自己创建\n"
@@ -98,13 +103,20 @@ pub(crate) fn topic_index() -> String {
 
 /// `berth guide <主题>`
 pub(crate) fn topic(name: &str) -> Result<String, String> {
-    let builtin = BUILTIN.iter().find(|(topic, _)| *topic == name).map(|(_, text)| *text);
+    let builtin = BUILTIN
+        .iter()
+        .find(|(topic, _)| *topic == name)
+        .map(|(_, text)| *text);
     match (builtin, supplement(name)) {
         (Some(text), _) => Ok(with_supplement(name, text)),
         (None, Some((_, text))) => Ok(format!("{text}\n")),
         (None, None) => Err(format!(
             "没有主题「{name}」；可用：{}",
-            topics().into_iter().map(|(name, _)| name).collect::<Vec<_>>().join("、")
+            topics()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+                .join("、")
         )),
     }
 }
@@ -119,7 +131,9 @@ pub(crate) fn check() -> Vec<String> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"));
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         for command in documented_commands(&text) {
             if let Err(error) = parse_documented(&command) {
                 let reason = error.lines().next().unwrap_or_default().to_owned();
@@ -163,7 +177,9 @@ fn documented_argv(command: &str) -> Vec<String> {
     let mut text = String::new();
     let mut rest = command;
     while let Some(start) = rest.find('<') {
-        let Some(end) = rest[start..].find('>') else { break };
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
         text.push_str(&rest[..start]);
         text.push('x');
         rest = &rest[start + end + 1..];
@@ -199,7 +215,10 @@ fn documented_argv(command: &str) -> Vec<String> {
 pub(crate) fn parse_documented(command: &str) -> Result<(), String> {
     use clap::error::ErrorKind;
     let argv = crate::split_project_scope(
-        documented_argv(command).into_iter().map(Into::into).collect(),
+        documented_argv(command)
+            .into_iter()
+            .map(Into::into)
+            .collect(),
     )
     .1
     .into_iter()
@@ -246,7 +265,11 @@ mod tests {
         let guides = home.path().join("guides");
         std::fs::create_dir_all(&guides).unwrap();
         std::fs::write(guides.join("knowledge.md"), "讨论想法时先给三个方案\n").unwrap();
-        std::fs::write(guides.join("review.md"), "用 `berth project . knowledge nope`\n").unwrap();
+        std::fs::write(
+            guides.join("review.md"),
+            "用 `berth project . knowledge nope`\n",
+        )
+        .unwrap();
         std::fs::write(guides.join("brief.md"), "").unwrap();
 
         let knowledge = topic("knowledge").unwrap();
@@ -264,7 +287,9 @@ mod tests {
                 ("review".to_owned(), "用户")
             ]
         );
-        assert!(topic("plugin-api").unwrap().contains("declare module \"berth\""));
+        assert!(topic("plugin-api")
+            .unwrap()
+            .contains("declare module \"berth\""));
         // 空补充当作没有。
         assert_eq!(with_supplement("brief", "x"), "x");
         let problems = check();

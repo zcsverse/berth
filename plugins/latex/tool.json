@@ -1,0 +1,58 @@
+{
+  "$schema": "urn:berth:tool-asset:1",
+  "protocol": "berth.tool/1",
+  "id": "latex",
+  "version": "0.1.0",
+  "engines": {
+    "berth": ">=0.39.1"
+  },
+  "requires": {
+    "env": 1,
+    "fs": 1,
+    "process": 1,
+    "storage": 1
+  },
+  "permissions": ["project.files", "fs", "process", "agent"],
+  "knowledge": {
+    "latex": {
+      "kind": "guide",
+      "title": {
+        "en": "Writing LaTeX papers",
+        "zh-CN": "写 LaTeX 论文"
+      },
+      "path": "usage.md"
+    }
+  },
+  "contributes": {
+    "identity": {
+      "name": "LaTeX",
+      "roles": [],
+      "tags": ["latex", "paper", "writing"],
+      "description": "Edit .tex / .bib in a Berth tab with highlighting and completion, compile with your local latexmk, and keep a version history of every change that you can compare and restore.",
+      "homepage": "https://www.latex-project.org"
+    },
+    "editor": [
+      {
+        "id": "tex",
+        "title": {
+          "en": "LaTeX",
+          "zh-CN": "LaTeX 编辑器"
+        },
+        "suffixes": [".tex", ".bib"],
+        "page": "page/index.html"
+      }
+    ],
+    "view": [
+      {
+        "id": "history",
+        "title": {
+          "en": "Papers",
+          "zh-CN": "论文"
+        },
+        "icon": "icon.svg",
+        "location": "sidebar",
+        "page": "page/sidebar.html"
+      }
+    ]
+  }
+}

@@ -35,3 +35,34 @@ it("可见高度比满高矮一截才算软键盘弹出，转屏后重新量满�
   resize(800, 380) // 横屏：新宽度下 380 就是满高
   expect(open()).toBe(false)
 })
+
+it("焦点离开输入框就按键盘已收起排版，不等 resize；在输入框间切换不算", () => {
+  const viewport = Object.assign(new EventTarget(), {
+    width: 400,
+    height: 800,
+    offsetTop: 0,
+  })
+  Object.defineProperty(window, "visualViewport", {
+    configurable: true,
+    value: viewport,
+  })
+  const open = () => useAppUiStore.getState().softKeyboardOpen
+  const gap = () => document.documentElement.style.getPropertyValue("--vv-gap")
+  const first = document.body.appendChild(document.createElement("input"))
+  const second = document.body.appendChild(document.createElement("textarea"))
+  const button = document.body.appendChild(document.createElement("button"))
+
+  const hook = renderHook(() => useVisualViewportInsets(true))
+  first.focus()
+  act(() => {
+    Object.assign(viewport, { height: 480 })
+    viewport.dispatchEvent(new Event("resize"))
+  })
+  expect(open()).toBe(true)
+  act(() => second.focus())
+  expect(open()).toBe(true)
+  act(() => button.focus())
+  expect(open()).toBe(false)
+  expect(gap()).toBe("0px")
+  hook.unmount()
+})

@@ -1,8 +1,9 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useContext, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { useActiveFolder } from "@/contexts/active-folder-context"
+import { AppearanceContext } from "@/components/appearance-provider"
 import { cn } from "@/lib/utils"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { FilePathLink } from "@/components/ai-elements/link-safety"
@@ -471,7 +472,14 @@ function HunkSeparator({ hunk }: { hunk: ParsedDiffHunk }) {
   )
 }
 
-function HunkLines({ rows }: { rows: ParsedDiffRow[] }) {
+// 跟随编辑器「自动换行」，与文件阅读、DiffViewer 一致
+const lineTextClass = (wrap: boolean) =>
+  cn(
+    "flex-1 pr-3",
+    wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"
+  )
+
+function HunkLines({ rows, wrap }: { rows: ParsedDiffRow[]; wrap: boolean }) {
   return (
     <div className="font-mono text-[12px] leading-[20px]">
       {rows.map((row, i) => {
@@ -492,7 +500,7 @@ function HunkLines({ rows }: { rows: ParsedDiffRow[] }) {
             >
               {row.sign === " " ? "" : row.sign}
             </span>
-            <span className="flex-1 whitespace-pre pr-3">{row.text}</span>
+            <span className={lineTextClass(wrap)}>{row.text}</span>
           </div>
         )
       })}
@@ -501,7 +509,13 @@ function HunkLines({ rows }: { rows: ParsedDiffRow[] }) {
 }
 
 /** Clean file content view for new files (no diff signs, green highlight as added) */
-function NewFileLines({ rows }: { rows: ParsedDiffRow[] }) {
+function NewFileLines({
+  rows,
+  wrap,
+}: {
+  rows: ParsedDiffRow[]
+  wrap: boolean
+}) {
   return (
     <div className="font-mono text-[12px] leading-[20px]">
       {rows.map((row, i) => (
@@ -509,7 +523,7 @@ function NewFileLines({ rows }: { rows: ParsedDiffRow[] }) {
           <span className="w-[3.5rem] shrink-0 select-none pr-1 text-right text-muted-foreground/40">
             {row.newLine ?? i + 1}
           </span>
-          <span className="flex-1 whitespace-pre pr-3">{row.text}</span>
+          <span className={lineTextClass(wrap)}>{row.text}</span>
         </div>
       ))}
     </div>
@@ -561,6 +575,8 @@ function DiffFileSection({
 }) {
   const t = useTranslations("Folder.diffPreview")
   const [expanded, setExpanded] = useState(false)
+  // 不经 useAppearance：聊天里的工具卡片等处也渲染它，测试里没有 Provider 时按默认换行
+  const wrap = useContext(AppearanceContext)?.editorWordWrap ?? true
 
   // Reset the reveal when a new diff reparses to a fresh `file` object at this
   // position: sections are keyed positionally (`file-1`, …), so React reuses
@@ -638,12 +654,12 @@ function DiffFileSection({
         <div className="inline-block min-w-full">
           {newFile
             ? hunks.map((hunk) => (
-                <NewFileLines key={hunk.key} rows={hunk.rows} />
+                <NewFileLines key={hunk.key} rows={hunk.rows} wrap={wrap} />
               ))
             : hunks.map((hunk, hunkIdx) => (
                 <div key={hunk.key}>
                   {hunkIdx > 0 && <HunkSeparator hunk={hunk} />}
-                  <HunkLines rows={hunk.rows} />
+                  <HunkLines rows={hunk.rows} wrap={wrap} />
                 </div>
               ))}
         </div>
@@ -680,7 +696,7 @@ export function UnifiedDiffPreview({
   /**
    * When true, render each file's diff WITHOUT its own bordered card + header
    * chrome — just the line grid. For hosts that already frame the diff and
-   * label the file (e.g. the reply-artifacts accordion), this avoids a
+   * label the file (e.g. an accordion that already shows the path), this avoids a
    * double border and a redundant path/mode header.
    */
   embedded?: boolean

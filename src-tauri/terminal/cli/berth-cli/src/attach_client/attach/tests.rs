@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::attach_client::terminal_sequences::alternate_screen_exit_sequence;
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::termios::{tcsetwinsize, Winsize};
 use berth_term_proto::{
     encode_attach_message, AttachFrameDecoder, AttachMessage, TerminalGeometry, TerminalPixels,
 };
 use berth_term_pty::PtyPair;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::termios::{tcsetwinsize, Winsize};
 
 use super::{
     attach_with_terminal, drain_resize_events, fallback_attach_stop_sequence, input_loop,

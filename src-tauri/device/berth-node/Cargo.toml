@@ -14,6 +14,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "io-util", "process", "sync", "time", "macros"] }
 # 只用 stream 编解码；默认特性里的 legacy / zdict_builder 用不到。
 zstd = { version = "0.13", default-features = false }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "io-util", "process", "sync", "time", "macros", "test-util"] }

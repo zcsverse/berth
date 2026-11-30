@@ -9,7 +9,7 @@ import {
   useState,
 } from "react"
 import { useTranslations } from "next-intl"
-import { Code } from "lucide-react"
+import { Code, Crosshair, ShieldCheck, ShieldOff } from "lucide-react"
 import { readWorkspaceFileBase64 } from "@/lib/api"
 import {
   annotateSourceLines,
@@ -17,10 +17,9 @@ import {
   SOURCE_LINE_ATTR,
   withSandboxCsp,
 } from "@/lib/files/html-preview-inline"
-import type { FileViewerToolbarState } from "@/lib/files/file-viewer-definition"
 import type { TextFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import { SandboxedHtmlDocument } from "@/components/files/sandboxed-html-document"
-import { useFileViewerController } from "@/components/files/file-viewer-runtime"
+import { FileTabButton } from "@/components/files/file-viewer-runtime"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useOptionalPointer, type PointerSelectionAction } from "@/pointer"
 
@@ -57,15 +56,6 @@ export function HtmlPreview({
 
   const toggleTrusted = useCallback(() => setTrusted((v) => !v), [])
   const togglePicking = useCallback(() => setPicking((v) => !v), [])
-  const toolbarController = useMemo<FileViewerToolbarState>(
-    () => ({
-      kind: "html",
-      scriptsTrust: { active: trusted, toggle: toggleTrusted },
-      elementGrab: { active: picking, toggle: togglePicking },
-    }),
-    [picking, togglePicking, trusted, toggleTrusted]
-  )
-  useFileViewerController(toolbarController)
 
   // Reveal only on the first load: later reloads (file edits) keep the view.
   const pendingRevealRef = useRef(revealLine)
@@ -174,6 +164,20 @@ export function HtmlPreview({
 
   return (
     <div className="h-full flex flex-col min-h-0">
+      <FileTabButton
+        icon={Crosshair}
+        label={t("previewElementGrab")}
+        onClick={togglePicking}
+        pressed={picking}
+      />
+      <FileTabButton
+        icon={trusted ? ShieldOff : ShieldCheck}
+        label={t("htmlPreviewTrust")}
+        title={t("htmlPreviewTrustHint")}
+        onClick={toggleTrusted}
+        pressed={trusted}
+        className={trusted ? "text-amber-600 dark:text-amber-500" : undefined}
+      />
       <div className="relative flex-1 min-h-0">
         {loading && (
           <div className="absolute top-2 right-3 z-10 rounded-md bg-background/70 px-2 py-1 text-[11px] text-muted-foreground backdrop-blur-sm">

@@ -6,17 +6,16 @@ import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { TranscriptView } from "@/sessions/components/transcript-view"
 import { useConversationToc, useTocLiveSync } from "@/sessions/transcript-toc"
-import type { TranscriptWorkspaceTab } from "@/lib/files/file-workspace-tab"
 
-/** 持久化会话文件标签：取目录后交给正文视图，正文按段取内容。 */
+/** 持久化会话的阅读区（会话文件标签与旧版保存下来的会话主标签共用）：取目录后交给正文视图，正文按段取内容。 */
 export const TranscriptReader = memo(function TranscriptReader({
-  tab,
+  conversationId,
 }: {
-  tab: TranscriptWorkspaceTab
+  conversationId: number
 }) {
   const t = useTranslations("Folder.chat.messageList")
-  const { toc, error, reload } = useConversationToc(tab.conversationId)
-  useTocLiveSync(tab.conversationId)
+  const { toc, error, reload } = useConversationToc(conversationId)
+  useTocLiveSync(conversationId)
 
   if (error) {
     return (
@@ -40,7 +39,7 @@ export const TranscriptReader = memo(function TranscriptReader({
 
   return (
     <div className="h-full min-h-0 bg-background ws-transparent-bg">
-      <TranscriptView conversationId={tab.conversationId} toc={toc} />
+      <TranscriptView conversationId={conversationId} toc={toc} />
     </div>
   )
 })

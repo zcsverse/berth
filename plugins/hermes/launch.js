@@ -71,4 +71,27 @@ export default {
       }
     )
   },
+
+  async acp(ctx) {
+    // hermes acp 只是常驻 gateway 的查看端：会话、模型与密钥都按 gateway 自己的配置，session/new 不转发
+    // 客户端环境，Berth 服务商的密钥传不进去；另起 gateway 会重复跑用户配置的消息平台。
+    if (ctx.provider)
+      throw new Error(
+        "Hermes 群成员只能用 Hermes 自己配置的服务商：请在群里把这位成员的服务商留空"
+      )
+    reportAssets(ctx)
+    const hermes = await berth.process.which("hermes")
+    if (!hermes)
+      throw new Error("找不到 hermes，先在设置 → 工具里安装 Hermes Agent")
+    return {
+      // --yolo 是全局参数（写在子命令前），随 session.create 冻结进会话的审批策略。
+      argv: [
+        hermes,
+        ...(ctx.inputs.approval === "yolo" ? ["--yolo"] : []),
+        "acp",
+      ],
+      // hermes 0.22.7 在 session/new 时连上客户端给的 MCP 并读取 tools/list（实测）。
+      delegation: true,
+    }
+  },
 }

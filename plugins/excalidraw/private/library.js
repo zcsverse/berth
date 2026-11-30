@@ -1,7 +1,7 @@
 // 素材库（插件数据目录 library/）。两层合在一起：
 // - 包里自带的起手模板（private/templates.js）；
-// - 用户层 user.json：自己加的素材（文件在 library/user/）与移除名单。
-// 图库页面经 berth.scripts.run 调；Agent 也可以：
+// - 用户层 user.json：自己加的素材（模板、参考图、配色、提示词、风格）与移除名单。
+// 图库 / 素材库页面经 berth.scripts.run 调；Agent 也可以：
 //   berth tools call excalidraw private/library.js --input '{"action":"list"}'
 //   berth tools call excalidraw private/library.js --input '{"action":"add","path":"/abs/fig.png","title":"…"}'
 
@@ -44,6 +44,8 @@ const USER_DIRS = {
   reference: "references",
   template: "templates",
   prompt: "prompts",
+  style: "styles",
+  palette: "palettes",
 }
 
 const libraryDir = () => `${berth.storage.dir}/library`
@@ -120,18 +122,27 @@ const templateItem = ({ id, title, tags }) => ({
   thumbAsset: `templates/${id}.png`,
 })
 
-/** 列表条目：去掉提示词全文，补 `hasPrompt` 与文字预览 `excerpt`。 */
+/** 列表条目：优先使用条目内已有 excerpt，避免每次 list 全量读盘；去掉提示词全文。 */
 async function listItem(item) {
   if (item.source === "berth") return { ...item, hasPrompt: false }
   const { prompt, ...rest } = item
-  if (item.kind === "template" && item.path)
+  if (typeof item.excerpt === "string" && item.excerpt.length > 0) {
+    return {
+      ...rest,
+      hasPrompt:
+        Boolean(prompt) || item.kind === "style" || item.kind === "prompt",
+    }
+  }
+  if (item.kind === "template" && item.path) {
+    const text = await berth.fs
+      .readText(`${libraryDir()}/${item.path}`)
+      .catch(() => "")
     return {
       ...rest,
       hasPrompt: false,
-      excerpt: drawingLabels(
-        await berth.fs.readText(`${libraryDir()}/${item.path}`)
-      ),
+      excerpt: drawingLabels(text),
     }
+  }
   if (item.kind !== "style" && item.kind !== "prompt")
     return { ...rest, hasPrompt: Boolean(prompt) }
   const text = await fullText(item).catch(() => "")
@@ -194,19 +205,22 @@ async function addUserItem(entry) {
   return item
 }
 
-/** 文件入库：图片 → 参考，`.excalidraw` → 模板，`.md` / `.txt` → 提示词。路径可相对当前项目。 */
+/** 文件入库：图片 → 参考，`.excalidraw` → 模板，`.md` / `.txt` → 提示词或风格。路径可相对当前项目。 */
 async function addFile(input) {
   const from = input.path.startsWith("/")
     ? input.path
     : `${await projectRoot()}/${input.path}`
   const ext = extOf(from)
-  const kind = IMAGE_MIME[ext]
-    ? "reference"
-    : ext === "excalidraw"
-      ? "template"
-      : TEXT_EXT.includes(ext)
-        ? "prompt"
-        : null
+  const kind =
+    TEXT_EXT.includes(ext) && input.kind === "style"
+      ? "style"
+      : IMAGE_MIME[ext]
+        ? "reference"
+        : ext === "excalidraw"
+          ? "template"
+          : TEXT_EXT.includes(ext)
+            ? "prompt"
+            : null
   if (!kind)
     throw new Error(
       `cannot add ${baseName(from)}: use an image, .excalidraw, .md or .txt file`
@@ -214,18 +228,55 @@ async function addFile(input) {
   const stem = baseName(from).slice(0, -(ext.length + 1))
   const to = await freePath(
     `${libraryDir()}/user/${USER_DIRS[kind]}`,
-    slug(stem),
+    slug(input.title || stem),
     ext
   )
   await berth.fs.mkdir(to.slice(0, to.lastIndexOf("/")))
   await berth.fs.copy(from, to)
   const path = to.slice(libraryDir().length + 1)
+  let previewExcerpt
+  if (kind === "template") {
+    previewExcerpt = drawingLabels(await berth.fs.readText(to).catch(() => ""))
+  } else if (kind === "prompt" || kind === "style") {
+    previewExcerpt = excerpt(await berth.fs.readText(to).catch(() => ""))
+  }
   return addUserItem({
     kind,
-    title: input.title || stem,
+    title: String(input.title || stem).trim(),
     tags: input.tags,
     path,
     thumb: kind === "reference" ? path : null,
+    ...(previewExcerpt ? { excerpt: previewExcerpt } : {}),
+  })
+}
+
+/** 保存粘贴/上传的图片 data URL 为 SVG 包装参考图（纯文本写入，兼容 berth.fs.writeText）。 */
+async function addImageData(input) {
+  const title = String(input?.title ?? "").trim() || `reference-${Date.now()}`
+  const dataUrl = String(input?.dataUrl ?? "").trim()
+  const width = Math.max(1, Math.min(4096, Number(input?.width) || 800))
+  const height = Math.max(1, Math.min(4096, Number(input?.height) || 600))
+  if (!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/i.test(dataUrl)) {
+    throw new Error("expected a valid image data URL")
+  }
+  if (dataUrl.length > 6 * 1024 * 1024) {
+    throw new Error("image is too large (max 4MB)")
+  }
+  const to = await freePath(
+    `${libraryDir()}/user/${USER_DIRS.reference}`,
+    slug(title),
+    "svg"
+  )
+  await berth.fs.mkdir(to.slice(0, to.lastIndexOf("/")))
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"><image href="${dataUrl}" width="${width}" height="${height}" preserveAspectRatio="xMidYMid meet"/></svg>\n`
+  await berth.fs.writeText(to, svg)
+  const path = to.slice(libraryDir().length + 1)
+  return addUserItem({
+    kind: "reference",
+    title,
+    tags: input.tags,
+    path,
+    thumb: path,
   })
 }
 
@@ -234,9 +285,11 @@ async function addFile(input) {
  * - `get {id}`：完整条目，加绝对路径 `file`、缩略图 `thumbUrl`、文字素材的全文 `prompt`。
  * - `create {id}`：用模板在当前项目 `figures/` 下新建画板，返回绝对路径 `path`。
  * - `publicCatalog` / `publicLibrary {source}`：只读官方公开目录和素材文件，需 network 权限。
- * - `exportShapes {content}`：将原生图形素材库导出到项目 figures/，不覆盖同名文件。
- * - `add {path, title?, tags?}`：把文件加进素材库（复制进 library/user/），按后缀归类。
- * - `addText {title, text, tags?}`：新建一条提示词。
+ * - `exportShapes {content, name?}`：将原生图形素材库导出到项目 figures/，不覆盖同名文件。
+ * - `add {path, title?, kind?, tags?}`：把文件加进素材库（复制进 library/user/），按后缀归类。
+ * - `addImageData {title, dataUrl, width?, height?, tags?}`：保存粘贴/上传的图片为参考图。
+ * - `addText {title, text, kind?, tags?}`：新建提示词或风格说明。
+ * - `addPalette {title, colors, tags?}`：添加一组十六进制颜色。
  * - `remove {id}` / `restore {id}`：移出图库 / 放回（文件不删）。
  */
 export default async function library(input) {
@@ -297,6 +350,7 @@ export default async function library(input) {
     if (item.kind !== "template")
       throw new Error(`${item.id} is not a template`)
     const root = await projectRoot()
+    await berth.fs.mkdir(`${root}/figures`)
     const path = await freePath(
       `${root}/figures`,
       slug(item.title),
@@ -317,7 +371,8 @@ export default async function library(input) {
       throw new Error("expected an Excalidraw library")
     const root = await projectRoot()
     await berth.fs.mkdir(`${root}/figures`)
-    const path = await freePath(`${root}/figures`, "library", "excalidrawlib")
+    const stem = input?.name ? slug(input.name) : "library"
+    const path = await freePath(`${root}/figures`, stem, "excalidrawlib")
     await berth.fs.writeText(path, content)
     return { path }
   }
@@ -325,15 +380,61 @@ export default async function library(input) {
     if (!input?.path) throw new Error("add needs path")
     return addFile(input)
   }
+  if (action === "addImageData") {
+    return addImageData(input)
+  }
   if (action === "addText") {
     const title = String(input?.title ?? "").trim()
     const text = String(input?.text ?? "").trim()
     if (!title || !text) throw new Error("addText needs title and text")
-    const to = await freePath(`${dir}/user/prompts`, slug(title), "md")
+    const kind = input.kind === "style" ? "style" : "prompt"
+    const to = await freePath(
+      `${dir}/user/${USER_DIRS[kind]}`,
+      slug(title),
+      "md"
+    )
+    await berth.fs.mkdir(to.slice(0, to.lastIndexOf("/")))
     await berth.fs.writeText(to, text + "\n")
     return addUserItem({
-      kind: "prompt",
+      kind,
       title,
+      tags: input.tags,
+      path: to.slice(dir.length + 1),
+      excerpt: excerpt(text),
+    })
+  }
+  if (action === "addPalette") {
+    const title = String(input?.title ?? "").trim()
+    const raw = Array.isArray(input?.colors)
+      ? input.colors
+      : String(input?.colors ?? "")
+          .split(/[\s,，;；]+/)
+          .filter(Boolean)
+    if (
+      !title ||
+      !raw.length ||
+      raw.length > 24 ||
+      raw.some((color) => !/^#?(?:[\da-f]{3}|[\da-f]{6})$/i.test(String(color)))
+    ) {
+      throw new Error(
+        "请填写配色名称和 1–24 个十六进制色值，如 #1864AB / Enter a title and 1–24 hex colors"
+      )
+    }
+    const colors = [
+      ...new Set(
+        raw.map((color) => {
+          const hex = String(color).replace(/^#/, "").toUpperCase()
+          return `#${hex.length === 3 ? Array.from(hex, (digit) => digit.repeat(2)).join("") : hex}`
+        })
+      ),
+    ]
+    const to = await freePath(`${dir}/user/palettes`, slug(title), "md")
+    await berth.fs.mkdir(to.slice(0, to.lastIndexOf("/")))
+    await berth.fs.writeText(to, `${colors.join(", ")}\n`)
+    return addUserItem({
+      kind: "palette",
+      title,
+      colors,
       tags: input.tags,
       path: to.slice(dir.length + 1),
     })
@@ -349,6 +450,6 @@ export default async function library(input) {
     return { id: input.id, removed: action === "remove" }
   }
   throw new Error(
-    `unknown action ${action}; use list, get, create, add, addText, remove or restore`
+    `unknown action ${action}; use list, get, create, add, addImageData, addText, addPalette, remove or restore`
   )
 }

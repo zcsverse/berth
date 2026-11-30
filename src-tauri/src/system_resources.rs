@@ -212,13 +212,21 @@ fn subtree(children: &HashMap<u32, Vec<&Proc>>, root: u32) -> Vec<Proc> {
     out
 }
 
-/// 只读挂载（snap 的 squashfs 等）总是满的，不算；同一设备挂多处（btrfs 子卷）只留最短的挂载点。
+/// 小于这个的分区（`/boot/efi` 等）不列：满不满都与日常使用无关
+const MIN_DISK_BYTES: u64 = 1 << 30;
+
+/// 只读挂载（snap 的 squashfs 等）总是满的，不算；U 盘等可移动盘与小分区不列；
+/// 同一设备挂多处（btrfs 子卷）只留最短的挂载点。
 fn disks() -> Result<Vec<Disk>, String> {
     let disks = Disks::new_with_refreshed_list().map_err(|error| error.to_string())?;
     Ok(dedupe_disks(
         disks
             .iter()
-            .filter(|disk| !disk.is_read_only() && disk.total_space() > 0)
+            .filter(|disk| {
+                !disk.is_read_only()
+                    && !disk.is_removable()
+                    && disk.total_space() >= MIN_DISK_BYTES
+            })
             .map(|disk| {
                 (
                     disk.name().to_string_lossy().into_owned(),

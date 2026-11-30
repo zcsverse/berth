@@ -1,7 +1,8 @@
-// 图库与改图共享一个侧栏入口；画板状态始终向当前编辑器取，不另存副本。
+// 图库、素材库与改图共享一个侧栏入口；画板状态始终向当前编辑器取，不另存副本。
 import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { LibraryPanel } from "./library-panel.jsx"
+import { GalleryPanel } from "./gallery-panel.jsx"
+import { MaterialsPanel } from "./materials-panel.jsx"
 import { HistoryPanel } from "./history-panel.jsx"
 import "./gallery/style.css"
 import "./history-panel.css"
@@ -10,7 +11,7 @@ await berth.ready
 const zh = berth.ui.locale.startsWith("zh")
 const tabs = [
   { id: "gallery", label: zh ? "图库" : "Gallery" },
-  { id: "library", label: zh ? "素材库" : "Library" },
+  { id: "library", label: zh ? "素材库" : "Materials" },
   { id: "revise", label: zh ? "改图" : "Revise" },
 ]
 
@@ -52,47 +53,28 @@ function Sidebar() {
   }, [])
 
   useEffect(() => {
-    const off = berth.ui.onHeaderTab(setTab)
+    const off = berth.ui.onHeaderTab((next) => {
+      if (tabs.some((item) => item.id === next)) setTab(next)
+    })
     void berth.ui
       .setHeaderTabs(tabs, "gallery")
       .catch((e) => setError(e.message))
-    // 图库仍用原来的实现；隐藏而不是卸载，保留搜索和勾选。
-    void import("./gallery/app.js").catch((e) => setError(e.message))
     return off
   }, [])
 
-  useEffect(() => {
-    document.getElementById("root").scrollTop = 0
-  }, [tab, target?.path, target?.editorPath])
-
-  useEffect(
-    () =>
-      berth.ui.context.onDrop?.((drop) => {
-        if (
-          (tab === "revise" || tab === "library") &&
-          drop.kind === "file" &&
-          /\.excalidraw(?:\.md)?$/i.test(drop.path)
-        ) {
-          void berth.files.open(drop.path).catch((e) => setError(e.message))
-        }
-      }),
-    [tab]
-  )
+  const switchTab = (next) => {
+    setTab(next)
+    void berth.ui.setHeaderTabs(tabs, next).catch(() => {})
+  }
 
   return (
     <>
-      <div id="app" hidden={tab !== "gallery"} />
-      {tab === "library" ? (
-        target ? (
-          <LibraryPanel key={target.path ?? target.editorPath} {...target} />
-        ) : (
-          <p className="berth-muted">
-            {zh
-              ? "打开一张可编辑的 Excalidraw 画板，即可使用素材库。"
-              : "Open an editable Excalidraw drawing to use the shape library."}
-          </p>
-        )
-      ) : null}
+      <div hidden={tab !== "gallery"}>
+        <GalleryPanel editor={target} onGoRevise={() => switchTab("revise")} />
+      </div>
+      <div hidden={tab !== "library"}>
+        <MaterialsPanel editor={target} />
+      </div>
       <div hidden={tab !== "revise"}>
         {target ? (
           <HistoryPanel
@@ -101,10 +83,10 @@ function Sidebar() {
             isCurrent={() => current.current === target.editorPath}
           />
         ) : (
-          <p className="berth-muted">
+          <p className="berth-muted center">
             {zh
-              ? "打开一张可编辑的 Excalidraw 画板，即可在这里改图。"
-              : "Open an editable Excalidraw drawing to revise it here."}
+              ? "打开一张可编辑的 Excalidraw 画板，即可在这里改图与查看历史。"
+              : "Open an editable Excalidraw drawing to revise and view history here."}
           </p>
         )}
       </div>

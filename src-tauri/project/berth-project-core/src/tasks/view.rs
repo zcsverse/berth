@@ -39,6 +39,9 @@ pub struct Step {
     pub change: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<String>,
+    /// 单文件任务：短标题。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -64,9 +67,9 @@ pub struct TaskSession {
 pub struct TaskView {
     pub task_dir_name: String,
     pub title: String,
-    /// 来源想法 id（单文件任务 frontmatter 的 `idea`）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idea: Option<String>,
+    /// 类型：猜想 / 任务（旧文件没写的算任务）。
+    pub kind: String,
+    /// `idea`（想法）/ `running` / `completed`；旧目录任务没开工时是 `planning`。
     pub state: &'static str,
     pub archived: bool,
     /// 未合并就放弃收尾的已完成任务。
@@ -132,6 +135,7 @@ pub(crate) fn checklists(text: &str) -> (Vec<Step>, Vec<ChecklistItem>) {
                 commit: None,
                 change: None,
                 verify: None,
+                title: String::new(),
             }),
             Section::Accept => accept.push(ChecklistItem { text, checked }),
             Section::Other => {}
@@ -243,6 +247,7 @@ pub(crate) fn build(
             .into_iter()
             .map(|step| Step {
                 checked: step.commit.is_some(),
+                title: step.title,
                 commit: step.commit.map(|hash| Commit {
                     hash,
                     subject: String::new(),
@@ -334,6 +339,8 @@ pub(crate) fn build(
         "completed"
     } else if live.status.as_deref() == Some("in_progress") {
         "running"
+    } else if live.status.as_deref() == Some("idea") {
+        "idea"
     } else {
         "planning"
     };
@@ -361,7 +368,12 @@ pub(crate) fn build(
         .collect();
     Ok(TaskView {
         title: record_title(record, &dir_name),
-        idea: record.get("idea").and_then(Value::as_str).map(str::to_owned),
+        kind: record
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|kind| file::KINDS.contains(kind))
+            .unwrap_or("任务")
+            .to_owned(),
         task_dir_name: dir_name,
         state,
         archived,

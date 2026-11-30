@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "cline",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "engines": {
     "berth": ">=0.37"
   },
@@ -40,7 +40,8 @@
           "store": "skills-store"
         }
       },
-      "sessions": "session-spec"
+      "sessions": "session-spec",
+      "acp": true
     },
     "install": {
       "bin": "cline",

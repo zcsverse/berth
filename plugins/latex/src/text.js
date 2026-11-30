@@ -1,0 +1,248 @@
+// 页面文案（宿主语言 zh-CN / en），编辑器与侧栏共用
+
+/** 版本时间：月/日 时:分。 */
+export const timeOf = (locale, time) =>
+  new Date(time).toLocaleString(locale, {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+export const TEXT = {
+  "zh-CN": {
+    compile: "编译",
+    compiling: "编译中…",
+    compiled: (s) => `已编译 · ${s} 秒`,
+    failed: "编译失败",
+    timedOut: "编译超时（3 分钟）",
+    notSaved: "文件还没保存，稍后再试",
+    openPdf: "打开 PDF",
+    errorCount: (n) => `${n} 个错误`,
+    askAgent: "交给 Agent 修复",
+    agentLabel: "LaTeX 编译错误",
+    agentAsk: (path, text) =>
+      `编译 \`${path}\` 出错，请修复（改完可运行 \`berth tools run latex private/compile.js ${path}\` 重新编译确认）：\n\n${text}`,
+    close: "收起",
+    reasons: {
+      "no-main":
+        "找不到主文件：在本文件开头加一行 % !TEX root = main.tex，或在同目录放含 \\documentclass 的主文件",
+      "no-latexmk": "没找到 latexmk：请安装 TeX Live 或 TinyTeX",
+      "no-latexdiff": "没找到 latexdiff：在终端运行 tlmgr install latexdiff",
+    },
+    empty: "还没有记录。编辑、编译、Agent 改写时会自动记一版。",
+    noProject: "文件不在已打开的项目里，没法记录版本和编译。",
+    addPaper: "添加论文",
+    noPapers:
+      "这个项目里还没有论文。点下面「添加论文」找到主文件，或把主文件从文件树拖到这里。",
+    noProjectOpen: "先打开一个项目。",
+    cancel: "取消",
+    versionCount: (n) => `${n} 版`,
+    mainIs: (main) => `主文件 ${main}`,
+    changeMain: "改主文件",
+    removePaper: "移除",
+    removeHint: "从列表移除，版本记录保留；再添加这个文件夹历史还在",
+    paperAdded: (name, main) => `已添加论文 ${name}（主文件 ${main}）`,
+    paperRemoved: (name) => `已移除 ${name}，版本记录保留`,
+    notInPaper:
+      "这个文件不在已添加的论文里：在侧栏「论文」把论文文件夹添加进来后才记录历史。",
+    fileCount: (n) => `${n} 个文件`,
+    binary: "二进制",
+    openFile: "打开文件",
+    by: {
+      open: () => "打开时",
+      edit: () => "编辑",
+      compile: () => "编译时",
+      external: () => "外部改写",
+      scan: () => "文件变动",
+      agent: () => "Agent 说明",
+      before: () => "回退前",
+      restore: (from) => `回到 #${from}`,
+      manual: () => "手动存档",
+    },
+    namePlaceholder: "起个名字，回车保存；清空去掉",
+    compareTitle: "看这个文件的差异",
+    diffTitle: (n, time) => `#${n} · ${time}`,
+    diffLegend: "左：这一版　右：当前",
+    diffRange: (from, to) => `#${from ?? 0} → #${to}`,
+    diffLegendRange: "左：前一版　右：后一版（只看不改）",
+    restore: "这个文件回到这一版",
+    restoreAll: (n) => `整篇回到 #${n}`,
+    noMilestones:
+      "还没有里程碑。在「历史」里点某一段右边的 ☆ 给它起个名字（如投稿版）。",
+    tabHistory: "历史",
+    tabMilestones: "里程碑",
+    nameHint: "给这一段起名，作为里程碑（如投稿版、导师改前）",
+    renameHint: "改名；清空即去掉",
+    pickMain: "添加论文：找到论文的主文件，点一下",
+    pickNewMain: "选新的主文件",
+    pickMainHint: "主文件所在的文件夹就是这篇论文，里面的改动都会记版本",
+    up: "上一级",
+    setAsMain: "设为主文件",
+    nothingHere: "这里没有文件夹或 .tex 文件",
+    mainChanged: (name, main) => `${name} 的主文件改为 ${main}`,
+    dropHint: "请拖论文的主文件（.tex）或文件夹进来",
+    sessionCount: (n) => `${n} 次记录`,
+    compareFrom: "从",
+    compareTo: "到",
+    beginning: "开始前",
+    latest: "最新",
+    loading: "读取中…",
+    noChanges: "这两版之间没有改动",
+    exportZip: (n) => `下载 #${n} 论文包`,
+    diffPdf: "生成对比 PDF",
+    diffPdfHint:
+      "用 latexdiff 把「从」到「到」的改动排进 PDF：新增标蓝、删除标红，可发给导师 / 合作者",
+    diffPdfRunning: "生成中…",
+    diffPdfFailed: "生成对比 PDF 失败",
+    missingFile: (file) =>
+      `缺少 ${file}，在终端运行 tlmgr search --global --file ${file} 查到所属的包后 tlmgr install <包名>`,
+    exported: (path) => `论文包已导出到 ${path}`,
+    closeDiff: "关闭对比",
+    restored: (n) => `这个文件已回到 #${n}，回退前的内容也存了一版`,
+    restoredAll: (n) => `整篇论文已回到 #${n}，回退前的内容也存了一版`,
+    passage: "这段的历史",
+    passageHint:
+      "看选中的几行（没选就是光标所在行）在哪些版本被改过，避免改回以前否掉的写法",
+    passageTitle: (a, b) =>
+      a === b ? `第 ${a} 行的历史` : `第 ${a}–${b} 行的历史`,
+    passageEmpty: "这几行还没有历史记录。",
+    revertedNotice: (text, file, n, label) =>
+      `「${text}」（${file}）在 #${n}${label ? `「${label}」` : ""}被改掉过，现在又改回来了。可用「这段的历史」查看。`,
+    passageReverted: (n, label) =>
+      `注意：现在的写法在 ${label ? `#${n}「${label}」` : `#${n} `}被改掉过，又改回来了。`,
+    note: "记注意点",
+    noteTitle: "记一条写作注意点（存进论文目录的 AGENTS.md，Agent 每次都会读）",
+    notePlaceholder: "这里有什么要注意的？如：不用 novel 这类自夸词",
+    noteExcerpt: (where, text) => `反例 ${where}：${text}`,
+    noteTell: "同时告诉当前 Agent",
+    noteSave: "记下",
+    noteCancel: "取消",
+    noted: (file) => `已记到 ${file}`,
+    noteAgentLabel: "论文注意点",
+    noteAgentAsk: (file, note) =>
+      `新增论文注意点（已记在 \`${file}\`）：${note}\n请按这条检查你已经改过的部分。`,
+  },
+  en: {
+    compile: "Compile",
+    compiling: "Compiling…",
+    compiled: (s) => `Compiled · ${s}s`,
+    failed: "Compile failed",
+    timedOut: "Compile timed out (3 min)",
+    notSaved: "File not saved yet; try again",
+    openPdf: "Open PDF",
+    errorCount: (n) => `${n} error${n === 1 ? "" : "s"}`,
+    askAgent: "Ask agent to fix",
+    agentLabel: "LaTeX compile errors",
+    agentAsk: (path, text) =>
+      `Compiling \`${path}\` failed; please fix it (re-check with \`berth tools run latex private/compile.js ${path}\`):\n\n${text}`,
+    close: "Close",
+    reasons: {
+      "no-main":
+        "No main file: add % !TEX root = main.tex at the top of this file, or keep a file with \\documentclass in the same folder",
+      "no-latexmk": "latexmk not found: install TeX Live or TinyTeX",
+      "no-latexdiff":
+        "latexdiff not found: run tlmgr install latexdiff in a terminal",
+    },
+    empty:
+      "No versions yet. Editing, compiling and agent edits record versions automatically.",
+    noProject:
+      "This file is not in an open project, so versions and compiling are unavailable.",
+    addPaper: "Add paper",
+    noPapers:
+      "No papers in this project yet. Click Add paper below and pick the main file, or drag the main file here from the file tree.",
+    noProjectOpen: "Open a project first.",
+    cancel: "Cancel",
+    versionCount: (n) => `${n} version${n === 1 ? "" : "s"}`,
+    mainIs: (main) => `main ${main}`,
+    changeMain: "Change main file",
+    removePaper: "Remove",
+    removeHint:
+      "Remove from the list; history is kept and comes back if you add the folder again",
+    paperAdded: (name, main) => `Added paper ${name} (main ${main})`,
+    paperRemoved: (name) => `Removed ${name}; its history is kept`,
+    notInPaper:
+      "This file is not in an added paper: add the paper folder in the Papers sidebar to record its history.",
+    fileCount: (n) => `${n} file${n === 1 ? "" : "s"}`,
+    binary: "binary",
+    openFile: "Open file",
+    by: {
+      open: () => "Opened",
+      edit: () => "Edit",
+      compile: () => "Compiled",
+      external: () => "External edit",
+      scan: () => "Files changed",
+      agent: () => "Agent note",
+      before: () => "Before restore",
+      restore: (from) => `Back to #${from}`,
+      manual: () => "Saved",
+    },
+    namePlaceholder: "Name it, Enter to save; empty removes",
+    compareTitle: "Show this file's changes",
+    diffTitle: (n, time) => `#${n} · ${time}`,
+    diffLegend: "Left: this version   Right: current",
+    diffRange: (from, to) => `#${from ?? 0} → #${to}`,
+    diffLegendRange: "Left: earlier   Right: later (read-only)",
+    restore: "Restore this file",
+    restoreAll: (n) => `Restore whole paper to #${n}`,
+    noMilestones:
+      "No milestones yet. In History, click ☆ next to a session to name it (e.g. Submitted).",
+    tabHistory: "History",
+    tabMilestones: "Milestones",
+    nameHint:
+      "Name this session as a milestone (e.g. Submitted, Before advisor review)",
+    renameHint: "Rename; clear to remove",
+    pickMain: "Add paper: find the paper's main file and click it",
+    pickNewMain: "Choose the new main file",
+    pickMainHint:
+      "The main file's folder is the paper; every change in it is versioned",
+    up: "Up",
+    setAsMain: "Set as main",
+    nothingHere: "No folders or .tex files here",
+    mainChanged: (name, main) => `${name} now uses ${main} as main file`,
+    dropHint: "Drag the paper's main .tex file or a folder here",
+    sessionCount: (n) => `${n} record${n === 1 ? "" : "s"}`,
+    compareFrom: "From",
+    compareTo: "to",
+    beginning: "Beginning",
+    latest: "Latest",
+    loading: "Loading…",
+    noChanges: "No changes between these versions",
+    exportZip: (n) => `Download #${n} as zip`,
+    diffPdf: "Diff PDF",
+    diffPdfHint:
+      'Typeset the changes from "From" to "to" with latexdiff: additions in blue, deletions in red, ready to send to co-authors',
+    diffPdfRunning: "Generating…",
+    diffPdfFailed: "Diff PDF failed",
+    missingFile: (file) =>
+      `${file} is missing: run tlmgr search --global --file ${file} to find its package, then tlmgr install <package>`,
+    exported: (path) => `Paper exported to ${path}`,
+    closeDiff: "Close",
+    restored: (n) =>
+      `This file is back to #${n}; the previous text was saved as a version too`,
+    restoredAll: (n) =>
+      `The whole paper is back to #${n}; the previous state was saved as a version too`,
+    passage: "Line history",
+    passageHint:
+      "See which versions changed the selected lines (or the cursor line), so you don't bring back wording you already dropped",
+    passageTitle: (a, b) =>
+      a === b ? `History of line ${a}` : `History of lines ${a}–${b}`,
+    passageEmpty: "No history for these lines yet.",
+    revertedNotice: (text, file, n, label) =>
+      `"${text}" (${file}) was changed away in #${n}${label ? ` "${label}"` : ""} and has come back. See Line history.`,
+    passageReverted: (n, label) =>
+      `Heads-up: the current wording was changed away in #${n}${label ? ` "${label}"` : ""} and has come back.`,
+    note: "Add note",
+    noteTitle:
+      "Add a writing note (saved to AGENTS.md in the paper folder; agents read it every time)",
+    notePlaceholder:
+      "What should be avoided here? e.g. no hype words like “novel”",
+    noteExcerpt: (where, text) => `Example ${where}: ${text}`,
+    noteTell: "Also tell the current agent",
+    noteSave: "Save note",
+    noteCancel: "Cancel",
+    noted: (file) => `Noted in ${file}`,
+    noteAgentLabel: "Paper note",
+    noteAgentAsk: (file, note) =>
+      `New paper note (saved in \`${file}\`): ${note}\nPlease check what you have already changed against it.`,
+  },
+}

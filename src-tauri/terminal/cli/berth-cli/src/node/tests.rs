@@ -48,27 +48,46 @@ async fn replaced_executable_stops_active_server_and_allows_restart() {
     });
     let mut stream = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(stream) = UnixStream::connect(&path).await { break stream; }
+            if let Ok(stream) = UnixStream::connect(&path).await {
+                break stream;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
-    let hello = Frame::Hello { version: PROTOCOL_VERSION, session: SessionId([11; 16]), recv_seq: 0 };
+    })
+    .await
+    .unwrap();
+    let hello = Frame::Hello {
+        version: PROTOCOL_VERSION,
+        session: SessionId([11; 16]),
+        recv_seq: 0,
+    };
     stream.write_all(&hello.encode()).await.unwrap();
     let mut buf = [0; 4096];
     assert!(stream.read(&mut buf).await.unwrap() > 0);
 
     std::fs::write(&replacement, b"new").unwrap();
     std::fs::rename(replacement, exe).unwrap();
-    tokio::time::timeout(Duration::from_secs(7), server).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(7), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(!path.exists());
     let server_path = path.clone();
-    let restarted = tokio::spawn(async move { serve_at(&server_path, Ctx, Duration::from_secs(60), None).await });
+    let restarted =
+        tokio::spawn(
+            async move { serve_at(&server_path, Ctx, Duration::from_secs(60), None).await },
+        );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if UnixStream::connect(&path).await.is_ok() { break; }
+            if UnixStream::connect(&path).await.is_ok() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     restarted.abort();
 }
 
@@ -114,16 +133,45 @@ async fn exchange(conn: &mut Conn, session: &mut Session, want: usize) -> Vec<Ev
 }
 
 fn dirs_request(id: u64) -> Outgoing {
-    Outgoing::request(id, Priority::Normal, api::encode(&Request::Dirs { path: None }, &[]))
+    Outgoing::request(
+        id,
+        Priority::Normal,
+        api::encode(&Request::Dirs { path: None }, &[]),
+    )
+}
+
+fn stats_request(id: u64) -> Outgoing {
+    Outgoing::request(id, Priority::Normal, api::encode(&Request::Stats, &[]))
 }
 
 fn reply_of(event: &Event) -> Option<(u64, Reply)> {
     match event {
-        Event::Message(message) if message.reply => {
-            Some((message.id, api::decode::<Reply>(&message.payload).unwrap().0))
-        }
+        Event::Message(message) if message.reply => Some((
+            message.id,
+            api::decode::<Reply>(&message.payload).unwrap().0,
+        )),
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn node_answers_stats() {
+    let (_dir, path) = start().await;
+    let mut session = Session::client(SessionId([9; 16]));
+    let mut conn = open(&path).await;
+    session.connect();
+    session.send(stats_request(1));
+    let events = exchange(&mut conn, &mut session, 2).await;
+    assert_eq!(events[0], Event::Connected { resumed: false });
+    let (id, reply) = reply_of(&events[1]).unwrap();
+    assert_eq!(id, 1);
+    let Reply::Ok(value) = reply else {
+        panic!("stats failed: {reply:?}")
+    };
+    assert!(value["cpu"]["cores"].as_u64().unwrap() > 0);
+    assert!(value["memory"]["total"].as_u64().unwrap() > 0);
+    assert!(value["at"].is_number());
+    assert!(value["net"]["rx"].is_number());
 }
 
 #[tokio::test]
@@ -171,7 +219,10 @@ async fn node_keeps_receiving_bytes_but_closes_silent_connections() {
     let mut session = Session::client(SessionId([10; 16]));
     let mut conn = open(&path).await;
     session.connect();
-    assert_eq!(exchange(&mut conn, &mut session, 1).await[0], Event::Connected { resumed: false });
+    assert_eq!(
+        exchange(&mut conn, &mut session, 1).await[0],
+        Event::Connected { resumed: false }
+    );
 
     // 不完整的帧也代表连接仍有数据，不能按整帧耗时误判断线。
     let ping = Frame::Ping { token: 42 }.encode();
@@ -181,14 +232,21 @@ async fn node_keeps_receiving_bytes_but_closes_silent_connections() {
     conn.stream.write_all(&ping[1..]).await.unwrap();
     let mut buf = [0; 4096];
     let n = tokio::time::timeout(Duration::from_secs(5), conn.stream.read(&mut buf))
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert!(n > 0, "connection closed while receiving a frame");
     conn.decoder.push(&buf[..n]);
-    assert!(matches!(conn.decoder.next_frame().unwrap(), Some(Frame::Pong { token: 42 })));
+    assert!(matches!(
+        conn.decoder.next_frame().unwrap(),
+        Some(Frame::Pong { token: 42 })
+    ));
 
     // 完全静默后，服务端关闭连接，而不是永久保留中继进程。
     let n = tokio::time::timeout(Duration::from_secs(35), conn.stream.read(&mut buf))
-        .await.expect("silent connection was not closed").unwrap();
+        .await
+        .expect("silent connection was not closed")
+        .unwrap();
     assert_eq!(n, 0);
 }
 
@@ -204,7 +262,11 @@ async fn node_reports_errors_and_rejects_other_protocol_versions() {
         size: 1,
         sha256: "0".repeat(64),
     };
-    session.send(Outgoing::request(1, Priority::Normal, api::encode(&read, &[])));
+    session.send(Outgoing::request(
+        1,
+        Priority::Normal,
+        api::encode(&read, &[]),
+    ));
     let events = exchange(&mut conn, &mut session, 2).await;
     let (_, reply) = reply_of(&events[1]).unwrap();
     assert!(
@@ -214,7 +276,11 @@ async fn node_reports_errors_and_rejects_other_protocol_versions() {
     let get = Request::GetBegin {
         path: "/etc/passwd".into(),
     };
-    session.send(Outgoing::request(2, Priority::Normal, api::encode(&get, &[])));
+    session.send(Outgoing::request(
+        2,
+        Priority::Normal,
+        api::encode(&get, &[]),
+    ));
     let events = exchange(&mut conn, &mut session, 1).await;
     let (_, reply) = reply_of(&events[0]).unwrap();
     assert!(

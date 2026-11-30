@@ -1,12 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
-import { deriveToolTitle } from "@/components/message/thread/tool-call-parsing"
 import { agentTypeForTool, useAgentProfiles } from "@/hooks/use-agent-profiles"
-import {
-  classifyToolKind,
-  type ToolKindLabel,
-} from "@/lib/adapters/tool-kind-classifier"
-import { normalizeToolName } from "@/lib/agent/tool-call-normalization"
 import {
   listProjectSessionOverview,
   resolveProjectAgentSession,
@@ -32,9 +26,13 @@ const TURN_LIMIT = 24
 const LIVE_MS = 5 * 60_000
 
 export interface TrajectoryCall {
-  kind: ToolKindLabel
+  /** 插件 `sessions.json` 声明的种类（command、edit…），没声明的为 `tool`。 */
+  kind: string
   title: string
 }
+
+/** Rust 按声明写在工具调用上的种类与标题。 */
+const TOOL_META_KEY = "berth.tool"
 
 export interface TrajectoryTurn {
   key: string
@@ -91,11 +89,12 @@ function summarize(detail: DbConversationDetail): TrajectoryTurn[] {
       for (const turn of exchange.process)
         for (const block of turn.blocks) {
           if (block.type !== "tool_use") continue
-          const name = normalizeToolName(block.tool_name)
+          const tool = block.meta?.[TOOL_META_KEY] as
+            | { kind?: string; title?: string | null }
+            | undefined
           calls.push({
-            kind: classifyToolKind(name),
-            title:
-              deriveToolTitle(name, block.input_preview) ?? block.tool_name,
+            kind: tool?.kind ?? "tool",
+            title: tool?.title ?? block.tool_name,
           })
         }
       const answer = text(exchange.answer)

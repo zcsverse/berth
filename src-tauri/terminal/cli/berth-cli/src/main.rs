@@ -3,14 +3,15 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use berth_term_ipc::{resolve_endpoint, LocalEndpoint};
 use berth_project_core::runtime::{classify_session, SessionOwnership};
 use berth_project_core::service::catalog::CatalogEntry;
+use berth_term_ipc::{resolve_endpoint, LocalEndpoint};
 use berth_term_sdk::{DiscoveredPane, SessionName, Terminal, TerminalClientBuilder};
+use clap::{Parser, Subcommand};
 
 mod attach_client;
 mod daemon;
+mod group;
 mod gui_client;
 mod gui_launch;
 mod guide;
@@ -23,7 +24,6 @@ mod provider_launch;
 mod provider_proxy;
 mod provider_run;
 mod session;
-mod group;
 mod shim;
 mod task;
 mod tools;
@@ -320,7 +320,7 @@ enum KnowledgeCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 待入库清单（`待入库/`）：任务、想法归档时进来，用户说要维护知识库时逐条处理。
+    /// 待入库清单（`待入库/`）：任务归档时进来，用户说要维护知识库时逐条处理。
     Inbox {
         #[command(subcommand)]
         command: InboxCommand,
@@ -335,26 +335,8 @@ enum InboxCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 生成一条；同一来源再次归档时覆盖。任务归档时自动生成，这个命令给想法插件用。
-    Add {
-        /// 来源任务名或想法 id，也是文件名。
-        source: String,
-        /// 任务 | 想法。
-        #[arg(long)]
-        kind: String,
-        #[arg(long)]
-        title: String,
-        /// 已完成 | 已放弃 | 已放下。
-        #[arg(long)]
-        result: String,
-        /// 正文（Markdown）。
-        #[arg(long, default_value = "")]
-        body: String,
-    },
     /// 移除一条未处理的（重开时）；已处理的记录不动。
-    Remove {
-        source: String,
-    },
+    Remove { source: String },
     /// 标记处理完：写明结果并移到 `待入库/已处理/`。写笔记要先经用户确认。
     Done {
         source: String,
@@ -371,6 +353,8 @@ enum NodeCommand {
     /// 常驻节点服务（由 stdio 拉起）。
     #[command(hide = true)]
     Serve,
+    /// 本机资源快照，一行 JSON。Windows / macOS / Linux 都可用。
+    Stats,
 }
 
 #[derive(Debug, Subcommand)]
@@ -849,17 +833,34 @@ fn terminal_runtime_error(error: std::io::Error, json: bool) -> CliError {
     }
 }
 
+/// `berth node stats`：一行 JSON，与节点 `Request::Stats` 同一份结构。
+fn print_node_stats() -> Result<(), CliError> {
+    let stats = berth_node::stats::collect().map_err(CliError::user)?;
+    println!(
+        "{}",
+        serde_json::to_string(&stats).map_err(|error| CliError::user(error.to_string()))?
+    );
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Node { command } = &cli.command {
+        // stats 不经 unix 的 node 模块：Windows 设备靠这一次性命令当探针。
+        if let NodeCommand::Stats = command {
+            return print_node_stats();
+        }
         #[cfg(unix)]
         return match command {
             NodeCommand::Stdio => node::stdio(),
             NodeCommand::Serve => node::serve(),
+            NodeCommand::Stats => unreachable!("stats handled above"),
         };
         #[cfg(not(unix))]
         {
             let _ = command;
-            return Err(CliError::user("berth node is not supported on this platform"));
+            return Err(CliError::user(
+                "berth node is not supported on this platform",
+            ));
         }
     }
     // tools 子命令只读写插件文件，不连接 daemon。
@@ -1061,7 +1062,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Group { .. } | Command::Expert { .. } => {
             // `berth project . expert …` 由 group 子命令的 expert 实现（同一套群账本与终端探测）。
             let args: Vec<OsString> = match &cli.command {
-                Command::Expert { args } => std::iter::once(OsString::from("expert")).chain(args.iter().cloned()).collect(),
+                Command::Expert { args } => std::iter::once(OsString::from("expert"))
+                    .chain(args.iter().cloned())
+                    .collect(),
                 Command::Group { args } => args.clone(),
                 _ => unreachable!(),
             };
@@ -1109,8 +1112,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Knowledge {
             command: KnowledgeCommand::Show { name, links, json },
         } => {
-            return knowledge::show(&name.join(" "), *links, *json)
-                .map_err(CliError::from_runtime);
+            return knowledge::show(&name.join(" "), *links, *json).map_err(CliError::from_runtime);
         }
         Command::Knowledge {
             command: KnowledgeCommand::Lint { json },
@@ -1129,11 +1131,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
             let root = knowledge::root_project().map_err(CliError::from_runtime)?;
             return match command {
                 InboxCommand::Ls { json } => knowledge::inbox_ls(&root, *json),
-                InboxCommand::Add { source, kind, title, result, body } => {
-                    knowledge::inbox_add(&root, kind, source, title, result, body)
-                }
                 InboxCommand::Remove { source } => knowledge::inbox_remove(&root, source),
-                InboxCommand::Done { source, outcome } => knowledge::inbox_done(&root, source, outcome),
+                InboxCommand::Done { source, outcome } => {
+                    knowledge::inbox_done(&root, source, outcome)
+                }
             }
             .map_err(CliError::from_runtime);
         }
@@ -1162,11 +1163,16 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .and_then(group::brief_lines)
                 .unwrap_or_default();
             let expert = expert_brief().unwrap_or_default();
-            let text = include_str!("brief.md")
-                .replace("{berth}", &format!("{}{task}{expert}", guide::space_brief_line()));
+            let text = include_str!("brief.md").replace(
+                "{berth}",
+                &format!("{}{task}{expert}", guide::space_brief_line()),
+            );
             print!("{}", guide::with_supplement("brief", &tools::brief(&text)));
             if !brief {
-                print!("\n{}", guide::with_supplement("guide", include_str!("guide.md")));
+                print!(
+                    "\n{}",
+                    guide::with_supplement("guide", include_str!("guide.md"))
+                );
                 print!("{}", guide::topic_index());
             }
             return Ok(());
@@ -1311,7 +1317,12 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
     let terminal = connect_sdk(&socket).await?;
     match command {
         Command::Ls => list_sessions(&terminal).await,
-        Command::Attach { .. } | Command::Lock { .. } | Command::Group { .. } | Command::Expert { .. } | Command::Member { .. } | Command::Task(..) => {
+        Command::Attach { .. }
+        | Command::Lock { .. }
+        | Command::Group { .. }
+        | Command::Expert { .. }
+        | Command::Member { .. }
+        | Command::Task(..) => {
             unreachable!("attach and lock are handled before creating the async runtime")
         }
         Command::InstallShim
@@ -1631,8 +1642,10 @@ fn parse_session(value: &str) -> Result<SessionName, CliError> {
 
 /// 启动栏选了专家时（pane 环境里的 `BERTH_LAUNCH_INPUTS`）：专家名。规矩放专家提示词或项目 AGENTS.md。
 fn expert_brief() -> Option<String> {
-    let inputs: serde_json::Value = serde_json::from_str(&std::env::var("BERTH_LAUNCH_INPUTS").ok()?).ok()?;
-    let expert = berth_tool_core::paths::launch_expert_any(&berth_tool_core::paths::tools_root(), &inputs)?;
+    let inputs: serde_json::Value =
+        serde_json::from_str(&std::env::var("BERTH_LAUNCH_INPUTS").ok()?).ok()?;
+    let expert =
+        berth_tool_core::paths::launch_expert_any(&berth_tool_core::paths::tools_root(), &inputs)?;
     Some(format!("- 你是专家 `{expert}`\n"))
 }
 
@@ -1647,17 +1660,30 @@ mod tests {
         let split = |line: &str| {
             let (project, args) =
                 super::split_project_scope(line.split(' ').map(Into::into).collect());
-            let args = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+            let args = args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
             (project, args.join(" "))
         };
         assert_eq!(
             split("berth -L s project codeg knowledge search x"),
             (Some("codeg".into()), "berth -L s knowledge search x".into())
         );
-        assert_eq!(split("berth project . task list"), (Some(".".into()), "berth task list".into()));
-        assert_eq!(split("berth project . member ls"), (Some(".".into()), "berth member ls".into()));
+        assert_eq!(
+            split("berth project . task list"),
+            (Some(".".into()), "berth task list".into())
+        );
+        assert_eq!(
+            split("berth project . member ls"),
+            (Some(".".into()), "berth member ls".into())
+        );
         // 项目自己的子命令、非项目级命令、出现在参数里的 project 都不改写。
-        for line in ["berth project ls", "berth project codeg terminal ls", "berth knowledge search project x task"] {
+        for line in [
+            "berth project ls",
+            "berth project codeg terminal ls",
+            "berth knowledge search project x task",
+        ] {
             assert_eq!(split(line), (None, line.into()));
         }
     }
@@ -1673,7 +1699,10 @@ mod tests {
             ("main.rs", include_str!("main.rs")),
             ("task.rs", include_str!("task.rs")),
             ("group/mod.rs", include_str!("group/mod.rs")),
-            ("berth-group/watch.rs", include_str!("../../../../project/berth-group/src/watch.rs")),
+            (
+                "berth-group/watch.rs",
+                include_str!("../../../../project/berth-group/src/watch.rs"),
+            ),
             ("tools/describe.rs", include_str!("tools/describe.rs")),
         ];
         let mut checked = 0;
@@ -1836,7 +1865,13 @@ mod tests {
         }
         // shell 也可带 --cwd（项目内校验在 create 执行时做，不在解析层）。
         assert!(Cli::try_parse_from([
-            "berth", "terminal", "create", "--project", "2", "--cwd", "/tmp",
+            "berth",
+            "terminal",
+            "create",
+            "--project",
+            "2",
+            "--cwd",
+            "/tmp",
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["berth", "terminal", "create", "--project", "codeg"]).is_ok());

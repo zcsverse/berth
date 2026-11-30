@@ -42,6 +42,134 @@
         "location": "sidebar",
         "page": "ui/index.html"
       }
-    ]
+    ],
+    "settings": {
+      "script": "private/config.js",
+      "actions": [
+        {
+          "id": "test",
+          "label": { "en": "Test connections", "zh-CN": "测试连通性" },
+          "description": {
+            "en": "Check reachability of configured search providers",
+            "zh-CN": "逐一检测已配置服务商的连通状态"
+          },
+          "input": { "action": "test" }
+        },
+        {
+          "id": "import",
+          "label": { "en": "Import legacy config", "zh-CN": "导入旧配置" },
+          "description": {
+            "en": "Import keys from ~/.hermes/smart-search/config.json",
+            "zh-CN": "从旧 CLI 配置文件导入服务商密钥与参数"
+          },
+          "input": { "action": "import" }
+        }
+      ],
+      "fields": [
+        {
+          "key": "XAI_API_KEY",
+          "label": { "en": "xAI API Key", "zh-CN": "xAI API 密钥" },
+          "group": { "en": "AI Search (xAI / Grok)", "zh-CN": "AI 搜索（xAI / Grok）" },
+          "type": "secret",
+          "placeholder": "xai-..."
+        },
+        {
+          "key": "XAI_API_URL",
+          "label": { "en": "xAI API URL", "zh-CN": "xAI 接口地址" },
+          "group": { "en": "AI Search (xAI / Grok)", "zh-CN": "AI 搜索（xAI / Grok）" },
+          "type": "url",
+          "default": "https://api.x.ai/v1"
+        },
+        {
+          "key": "XAI_MODEL",
+          "label": { "en": "xAI Model", "zh-CN": "xAI 模型" },
+          "group": { "en": "AI Search (xAI / Grok)", "zh-CN": "AI 搜索（xAI / Grok）" },
+          "type": "string",
+          "default": "grok-4-fast"
+        },
+        {
+          "key": "OPENAI_COMPATIBLE_API_URL",
+          "label": { "en": "OpenAI-Compatible URL", "zh-CN": "OpenAI 兼容接口地址" },
+          "group": { "en": "OpenAI-Compatible", "zh-CN": "OpenAI 兼容接口" },
+          "type": "url",
+          "placeholder": "https://openrouter.ai/api/v1"
+        },
+        {
+          "key": "OPENAI_COMPATIBLE_API_KEY",
+          "label": { "en": "OpenAI-Compatible API Key", "zh-CN": "OpenAI 兼容密钥" },
+          "group": { "en": "OpenAI-Compatible", "zh-CN": "OpenAI 兼容接口" },
+          "type": "secret"
+        },
+        {
+          "key": "OPENAI_COMPATIBLE_MODEL",
+          "label": { "en": "OpenAI-Compatible Model", "zh-CN": "OpenAI 兼容模型" },
+          "group": { "en": "OpenAI-Compatible", "zh-CN": "OpenAI 兼容接口" },
+          "type": "string",
+          "default": "grok-4-fast"
+        },
+        {
+          "key": "EXA_API_KEY",
+          "label": { "en": "Exa API Key", "zh-CN": "Exa API 密钥" },
+          "group": { "en": "Search Providers", "zh-CN": "搜索引擎服务商" },
+          "type": "secret"
+        },
+        {
+          "key": "TAVILY_API_KEY",
+          "label": { "en": "Tavily API Key", "zh-CN": "Tavily API 密钥" },
+          "group": { "en": "Search Providers", "zh-CN": "搜索引擎服务商" },
+          "type": "secret"
+        },
+        {
+          "key": "ZHIPU_API_KEY",
+          "label": { "en": "Zhipu API Key", "zh-CN": "智谱 API 密钥" },
+          "group": { "en": "Search Providers", "zh-CN": "搜索引擎服务商" },
+          "type": "secret"
+        },
+        {
+          "key": "FIRECRAWL_API_KEY",
+          "label": { "en": "Firecrawl API Key", "zh-CN": "Firecrawl API 密钥" },
+          "group": { "en": "Search Providers", "zh-CN": "搜索引擎服务商" },
+          "type": "secret"
+        },
+        {
+          "key": "CONTEXT7_API_KEY",
+          "label": { "en": "Context7 API Key", "zh-CN": "Context7 API 密钥" },
+          "description": { "en": "Optional; Context7 works without a key for public docs", "zh-CN": "可选；未填也可查询公开文档" },
+          "group": { "en": "Search Providers", "zh-CN": "搜索引擎服务商" },
+          "type": "secret"
+        },
+        {
+          "key": "SMART_SEARCH_VALIDATION_LEVEL",
+          "label": { "en": "Validation Level", "zh-CN": "结果校验强度" },
+          "group": { "en": "Strategy & Retention", "zh-CN": "策略与保留" },
+          "type": "select",
+          "default": "balanced",
+          "options": [
+            { "value": "fast", "label": { "en": "Fast", "zh-CN": "快速" } },
+            { "value": "balanced", "label": { "en": "Balanced", "zh-CN": "均衡" } },
+            { "value": "strict", "label": { "en": "Strict", "zh-CN": "严格" } }
+          ]
+        },
+        {
+          "key": "SMART_SEARCH_FALLBACK_MODE",
+          "label": { "en": "Fallback Mode", "zh-CN": "失败回退" },
+          "group": { "en": "Strategy & Retention", "zh-CN": "策略与保留" },
+          "type": "select",
+          "default": "auto",
+          "options": [
+            { "value": "auto", "label": { "en": "Auto", "zh-CN": "自动" } },
+            { "value": "off", "label": { "en": "Off", "zh-CN": "关闭" } }
+          ]
+        },
+        {
+          "key": "RECORDS_RETENTION_DAYS",
+          "label": { "en": "Records Retention (days)", "zh-CN": "记录保留天数" },
+          "group": { "en": "Strategy & Retention", "zh-CN": "策略与保留" },
+          "type": "number",
+          "default": "90",
+          "min": 1
+        }
+      ]
+    }
   }
 }

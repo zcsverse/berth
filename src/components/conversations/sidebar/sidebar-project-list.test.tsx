@@ -52,7 +52,6 @@ const stableWorkspaceFns = vi.hoisted(() => ({
 }))
 
 const stableTabFns = vi.hoisted(() => ({
-  openTab: () => {},
   openTerminalTab: vi.fn(),
   switchTab: vi.fn(),
   closeTab: vi.fn(),
@@ -60,7 +59,6 @@ const stableTabFns = vi.hoisted(() => ({
   closeTabsByFolder: () => {},
   activateFolderWorkspace: vi.fn(),
   leaveFolderWorkspace: vi.fn(),
-  openNewConversationTab: () => {},
 }))
 
 const bridge = vi.hoisted(() => ({

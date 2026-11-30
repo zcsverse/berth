@@ -9,3 +9,5 @@ docs/
 pnpm-lock.yaml
 REMOVE/
 plugins/pi/private/acp/
+plugins/codex/private/acp/
+plugins/claude/private/acp/

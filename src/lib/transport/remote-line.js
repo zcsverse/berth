@@ -42,6 +42,9 @@ const PROBE_MS = 3000
 const RETRY_MAX_MS = 4000
 // 断线超过这么久才记日志（看重连到底花了多久）。
 const LOG_OUTAGE_MS = 3000
+// 主线程卡顿的采样间隔，以及晚到多少才记一次。
+const LAG_TICK_MS = 250
+const LAG_RECORD_MS = 200
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -125,7 +128,7 @@ function channelOfOutput(output) {
  * - `url(path)`：WebSocket 地址（不含查询串），可返回 Promise；失败按断线退避重试；
  * - `deliver(channel, packet)` / `alive(channel)`：终端输出交给 Tauri `Channel` 回调（`{index, message}`）；
  * - `onEvent(name, payload)`：命令线上的事件；
- * - `onReset()`：宿主丢了这一页的状态（重启、掉线太久、断线超过半分钟期间有事件、事件溢出），
+ * - `onReset()`：宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出），
  *   页面要重拉状态；终端已各自重新同步；
  * - `onState(open, error)`：命令线通断；
  * - `notice(text)`：给用户的一句提示。
@@ -136,6 +139,25 @@ export function createRemoteSession(options) {
   // 最近一次转入后台的时刻：期间挂起的调用不算慢（手机锁屏动辄几分钟）。
   let hiddenAt = 0
   const foreground = () => document.visibilityState === "visible"
+  // 主线程卡顿：每 LAG_TICK_MS 一跳，晚到的部分记成一次卡顿（结束时刻、时长）。断线日志带上
+  // 自上次收到数据以来最长的一次，区分是页面卡住没处理数据，还是线路上真的没数据。
+  const stalls = []
+  let tickAt = performance.now()
+  setInterval(() => {
+    const now = performance.now()
+    const late = now - tickAt - LAG_TICK_MS
+    tickAt = now
+    if (late < LAG_RECORD_MS) return
+    stalls.push([now, late])
+    if (stalls.length > 32) stalls.shift()
+  }, LAG_TICK_MS)
+  // `since` 之后最长的卡顿（含此刻仍在卡的部分）。
+  function worstLag(since) {
+    let worst = Math.max(0, performance.now() - tickAt - LAG_TICK_MS)
+    for (const [at, late] of stalls)
+      if (at > since) worst = Math.max(worst, late)
+    return Math.round(worst)
+  }
 
   // 连接断开时：没有 id 的日志先攒着；带 id 的命令留在 calls 里，连上后重发。
   const outbox = []
@@ -576,7 +598,7 @@ export function createRemoteSession(options) {
         const silent = Math.round(performance.now() - lastReceivedAt)
         control(
           "__log",
-          `${path} drop ${reason} silent=${silent}ms pending=${calls.size}`
+          `${path} drop ${reason} silent=${silent}ms pending=${calls.size} lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
         )
       }
       handlers.state?.(false, reason)

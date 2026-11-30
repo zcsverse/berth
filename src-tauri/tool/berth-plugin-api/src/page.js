@@ -256,6 +256,7 @@
     },
     agent: {
       attach: (item) => call("agent.attach", item),
+      run: (input) => call("agent.run", input),
     },
     sessions: {
       open: (session) => call("sessions.open", session),
@@ -271,6 +272,7 @@
       dirs: (id, path) => call("devices.dirs", { id, path: path ?? null }),
       addProject: (id, path) => call("devices.addProject", { id, path }),
       openTerminal: (id) => call("devices.openTerminal", { id }),
+      stats: (id) => call("devices.stats", { id }),
       setupKey: (device) =>
         call(
           "devices.setupKey",
@@ -286,6 +288,13 @@
       onHeaderTab: (listener) => on("headerTab", ({ id }) => listener(id)),
       notify: (message, kind = "info") => call("ui.notify", { message, kind }),
       openUrl: (url) => call("ui.openUrl", { url }),
+      openView: (view, params = {}, tabTitle) =>
+        call("ui.openView", { view, params, tabTitle }),
+      cloneRepo: (url, options = {}) =>
+        call("ui.cloneRepo", {
+          url,
+          pickDirectory: options?.pickDirectory === true,
+        }),
       get locale() {
         return init?.locale ?? "en"
       },

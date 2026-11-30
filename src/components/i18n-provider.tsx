@@ -105,6 +105,8 @@ export function AppI18nProvider({
       language: initialAppLocale,
     })
   const [languageSettingsLoaded, setLanguageSettingsLoaded] = useState(false)
+  // 上次从后端读到的设置（localStorage 缓存）已用上：先按它渲染，不等后端（远程浏览器上一个往返）
+  const [cachedSettingsUsed, setCachedSettingsUsed] = useState(false)
   const [messages, setMessages] = useState<AbstractIntlMessages>(
     initialMessages ?? getFallbackMessages()
   )
@@ -177,6 +179,20 @@ export function AppI18nProvider({
     }
   }, [setLanguageSettings])
 
+  // 缓存只在挂载后读：首帧与静态导出的 HTML 一致，不引起 hydration 不匹配。后端结果随后覆盖它。
+  useEffect(() => {
+    try {
+      const cached = window.localStorage.getItem(LANGUAGE_SETTINGS_STORAGE_KEY)
+      if (!cached) return
+      setLanguageSettingsState(
+        normalizeLanguageSettings(JSON.parse(cached) as SystemLanguageSettings)
+      )
+      setCachedSettingsUsed(true)
+    } catch {
+      // 缓存损坏或存储不可用：照常等后端。
+    }
+  }, [])
+
   useEffect(() => {
     let cancelled = false
 
@@ -247,7 +263,7 @@ export function AppI18nProvider({
   }, [appLocale, messagesLocale])
 
   const localeReady = appLocale === messagesLocale
-  const appReady = languageSettingsLoaded && localeReady
+  const appReady = (languageSettingsLoaded || cachedSettingsUsed) && localeReady
   const activeIntlLocale = toIntlLocale(messagesLocale)
 
   useEffect(() => {

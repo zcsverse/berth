@@ -62,7 +62,9 @@ async fn all_profiles(
     let mut profiles = Vec::new();
     for provider in list_with_secrets(instance).await? {
         let id = provider.launch.provider.id;
-        if let Ok(Some(mut profile)) = launch_profile(instance, project_type, agent_apis, id, None, true).await {
+        if let Ok(Some(mut profile)) =
+            launch_profile(instance, project_type, agent_apis, id, None, true).await
+        {
             profile.id = Some(id.into());
             profiles.push(profile);
         }

@@ -84,8 +84,8 @@ const GZIP_MIN_BYTES: usize = 1024;
 /// 每个页面的待发事件上限：满了就标记溢出，重连后让页面整页重载。
 const EVENT_QUEUE: usize = 4096;
 /// 页面断线超过这么久就不再给它排队事件，只记下错过了（重连后整页重拉，不补发攒下的事件洪水）。
-/// 短暂断线（日志里成串的 `drop silent`，几秒内重连）照常排队补发，不必重载。
-const EVENT_GRACE: Duration = Duration::from_secs(30);
+/// 手机切到别的 App 几分钟再回来照常排队补发，不必重载（总量由 `EVENT_QUEUE` 封顶）。
+const EVENT_GRACE: Duration = Duration::from_secs(5 * 60);
 /// 终端输出单独排队，满了推流等待（宿主侧按既有机制改发重同步），不挤占事件。
 const TERMINAL_QUEUE: usize = 256;
 /// 命令响应块（每块至多 `CHUNK_BYTES`）的排队上限，约 64 MB：满了说明页面收不动，断开让它重拉。
@@ -537,6 +537,18 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
     if path == "/__berth/login" {
         return login(remote, request).await;
     }
+    // 插件页是不透明源，取自己的资源不带 cookie：靠地址里的令牌鉴权（见 `plugin_token`）。
+    if let Some(rest) = path.strip_prefix("/__berth/plugin/") {
+        let (token, rest) = rest.split_once('/').unwrap_or((rest, ""));
+        if !trusted && plugin_token(remote).as_deref() != Some(token) {
+            return plain(StatusCode::UNAUTHORIZED, "sign in required");
+        }
+        if request.method() != Method::GET {
+            return plain(StatusCode::METHOD_NOT_ALLOWED, "GET only");
+        }
+        let headers = request.headers().clone();
+        return plugin_page(&format!("/{rest}"), &headers).await;
+    }
     // 清单与图标由浏览器不带 cookie 地取（添加到主屏幕），放行；其余都要登录。
     let public = path == "/manifest.webmanifest" || path.starts_with("/icon");
     if !public && !trusted && !signed_in(remote, request.headers()) {
@@ -544,6 +556,9 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
             return html(StatusCode::UNAUTHORIZED, LOGIN_PAGE);
         }
         return plain(StatusCode::UNAUTHORIZED, "sign in required");
+    }
+    if let Some(rest) = path.strip_prefix("/__berth/device/") {
+        return device_line(request, rest);
     }
     if path == "/__berth/ws" || path == "/__berth/term" {
         let query: HashMap<String, String> = request
@@ -583,9 +598,6 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
         return plain(StatusCode::METHOD_NOT_ALLOWED, "GET only");
     }
     let headers = request.headers().clone();
-    if let Some(rest) = path.strip_prefix("/__berth/plugin") {
-        return plugin_page(rest, &headers).await;
-    }
     // 静态导出的路由跳转先取 `<页面>.txt`（RSC 载荷），失败时 Next 整页导航到这个 URL，
     // 浏览器就把 `workspace.txt` 当文件下载。Next 的 RSC 请求（导航与预取）一律带 `RSC: 1`，
     // 不带的就是整页导航，送回页面本身；不靠 `Sec-Fetch-Dest`（老 iOS / App 内置浏览器不发）。
@@ -605,7 +617,7 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
     match asset(&remote.app, &path, &query, &headers).await {
         Ok((mime, mut bytes)) => {
             if mime.starts_with("text/html") {
-                bytes = inject_shim(bytes);
+                bytes = inject_shim(bytes, plugin_token(remote).as_deref().unwrap_or("-"));
             }
             // 正式版的 chunk 名带内容哈希；dev 的不一定，永久缓存会拿到旧代码。
             let immutable = !tauri::is_dev() && path.starts_with("/_next/static/");
@@ -619,6 +631,76 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
         }
         Err(error) => plain(StatusCode::NOT_FOUND, &error),
     }
+}
+
+/// 远程浏览器到另一台设备的线路（`/__berth/device/<设备 id>/__berth/ws|term?…`）。桌面页面直接连
+/// 宿主为这台设备开的回环端口（`devices::proxy_port`），浏览器在别的机器上连不到，由这里转过去：
+/// 先回浏览器的升级，再向回环端口发一条同样的升级请求，两边字节原样对拷。只转已开端口的设备，
+/// 不带浏览器的 cookie。
+fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
+    let Some((device, path)) = rest.split_once('/') else {
+        return plain(StatusCode::NOT_FOUND, "device line not found");
+    };
+    let Some(port) = device.parse().ok().and_then(crate::devices::proxy_port) else {
+        return plain(StatusCode::NOT_FOUND, "device is not connected");
+    };
+    let path = format!("/{path}");
+    if path != "/__berth/ws" && path != "/__berth/term" {
+        return plain(StatusCode::NOT_FOUND, "device line not found");
+    }
+    let Some(key) = request
+        .headers()
+        .get(header::SEC_WEBSOCKET_KEY)
+        .and_then(|key| key.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
+    };
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let accept = derive_accept_key(key.as_bytes());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let Ok(mut line) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            return;
+        };
+        let _ = line.set_nodelay(true);
+        let head = format!(
+            "GET {path}{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+        );
+        if line.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        // 对方的响应头不转（浏览器这边已回过 101），读到空行为止；不是 101 就断开，页面按断线重连
+        let mut line = tokio::io::BufReader::new(line);
+        let mut header_line = String::new();
+        let mut first = true;
+        loop {
+            header_line.clear();
+            match line.read_line(&mut header_line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) if first && !header_line.contains(" 101 ") => return,
+                Ok(_) if header_line == "\r\n" => break,
+                Ok(_) => first = false,
+            }
+        }
+        let mut browser = TokioIo::new(upgraded);
+        let _ = tokio::io::copy_bidirectional(&mut browser, &mut line).await;
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+        .body(empty())
+        .unwrap_or_default()
 }
 
 fn upgrade<R: tauri::Runtime>(
@@ -691,6 +773,8 @@ async fn serve<R: tauri::Runtime>(
         }
         alive = socket.send(message).await.is_ok();
     }
+    // 最近一次收到页面的帧 / 发出成功：连接结束时记下，与页面的断线日志对照（线路停了还是页面卡了）
+    let (mut last_in, mut last_out) = (Instant::now(), Instant::now());
     if alive {
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -701,36 +785,43 @@ async fn serve<R: tauri::Runtime>(
                     ended = "takeover".into();
                     break;
                 }
-                incoming = socket.next() => match incoming {
-                    Some(Ok(Message::Binary(frame))) => {
-                        if frame.first() == Some(&FRAME_INPUT) {
-                            input(&client, &frame);
-                        } else {
-                            request(remote, &client, frame);
-                        }
+                incoming = socket.next() => {
+                    // 只算收到的帧，读错 / EOF 不算（断线时它们总在最后一刻到）
+                    if matches!(incoming, Some(Ok(_))) {
+                        last_in = Instant::now();
                     }
-                    // 页面的探测：立刻回 pong（证明上行也通），不进补发计数。
-                    Some(Ok(Message::Text(text))) if text.as_str() == "ping" => {
-                        if socket.send(Message::Text("{\"pong\":true}".into())).await.is_err() {
-                            ended = "pong send failed".into();
+                    match incoming {
+                        Some(Ok(Message::Binary(frame))) => {
+                            if frame.first() == Some(&FRAME_INPUT) {
+                                input(&client, &frame);
+                            } else {
+                                request(remote, &client, frame);
+                            }
+                        }
+                        // 页面的探测：立刻回 pong（证明上行也通），不进补发计数。
+                        Some(Ok(Message::Text(text))) if text.as_str() == "ping" => {
+                            if socket.send(Message::Text("{\"pong\":true}".into())).await.is_err() {
+                                ended = "pong send failed".into();
+                                break;
+                            }
+                            last_out = Instant::now();
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            ended = format!("close frame {frame:?}");
+                            bye = frame.is_some_and(|frame| u16::from(frame.code) == CLOSE_BYE);
                             break;
                         }
+                        Some(Err(error)) => {
+                            ended = format!("read error: {error}");
+                            break;
+                        }
+                        None => {
+                            ended = "read eof".into();
+                            break;
+                        }
+                        Some(Ok(_)) => {}
                     }
-                    Some(Ok(Message::Close(frame))) => {
-                        ended = format!("close frame {frame:?}");
-                        bye = frame.is_some_and(|frame| u16::from(frame.code) == CLOSE_BYE);
-                        break;
-                    }
-                    Some(Err(error)) => {
-                        ended = format!("read error: {error}");
-                        break;
-                    }
-                    None => {
-                        ended = "read eof".into();
-                        break;
-                    }
-                    Some(Ok(_)) => {}
-                },
+                }
                 message = next_outgoing(&client) => {
                     client.sent.lock().expect("client sent").record(&message);
                     let (bytes, started) = (message.len(), Instant::now());
@@ -738,6 +829,7 @@ async fn serve<R: tauri::Runtime>(
                         ended = format!("send error: {error}");
                         break;
                     }
+                    last_out = Instant::now();
                     // 一次发送卡住期间读循环不转、pong 也回不去：页面 10 秒没数据就断线重连
                     if started.elapsed() > SLOW_SEND {
                         tracing::warn!(
@@ -752,11 +844,21 @@ async fn serve<R: tauri::Runtime>(
                         ended = "heartbeat send failed".into();
                         break;
                     }
+                    last_out = Instant::now();
                 }
             }
         }
     }
-    tracing::info!("[remote] {client_id}: connection {generation} ended: {ended}");
+    // 页面正常关掉（bye）不必看；其余是断线，带上两个方向各自停了多久
+    if bye {
+        tracing::info!("[remote] {client_id}: connection {generation} ended: {ended}");
+    } else {
+        tracing::warn!(
+            "[remote] {client_id}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
+            last_in.elapsed().as_millis(),
+            last_out.elapsed().as_millis()
+        );
+    }
     if client.generation.load(Ordering::SeqCst) != generation {
         return;
     }
@@ -1377,8 +1479,8 @@ fn response_frames(
         .collect()
 }
 
-/// 把 shim 插在 `<head>` 最前：先于页面所有脚本执行。
-fn inject_shim(html: Vec<u8>) -> Vec<u8> {
+/// 把 shim 插在 `<head>` 最前：先于页面所有脚本执行。插件资源令牌一并交给前端。
+fn inject_shim(html: Vec<u8>, plugin_token: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(&html);
     let Some(head) = text.find("<head") else {
         return html;
@@ -1389,11 +1491,22 @@ fn inject_shim(html: Vec<u8>) -> Vec<u8> {
     let at = head + close + 1;
     let mut injected = String::with_capacity(text.len() + SHIM.len() + 20);
     injected.push_str(&text[..at]);
-    injected.push_str("<script>");
+    injected.push_str("<script>window.__BERTH_PLUGIN_TOKEN__=");
+    injected.push_str(&serde_json::to_string(plugin_token).unwrap_or_default());
+    injected.push(';');
     injected.push_str(&SHIM);
     injected.push_str("</script>");
     injected.push_str(&text[at..]);
     injected.into_bytes()
+}
+
+/// 插件资源地址里的令牌（`/__berth/plugin/<令牌>/<插件>/…`），由 session 派生：随密码一起变，
+/// 只能读插件资源，经 Referer 泄露也拿不到 cookie。没设密码时为 `None`，只有设备 socket 能取。
+fn plugin_token<R: tauri::Runtime>(remote: &Remote<R>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let session = remote.session.read().expect("remote session").clone()?;
+    let digest = format!("{:x}", Sha256::digest(format!("plugin\n{session}")));
+    Some(digest[..32].to_owned())
 }
 
 /// 插件页面资源（docs/plugin-architecture.md §2.4）。与本页同源，所以页面 iframe 不带
@@ -1419,6 +1532,8 @@ async fn plugin_page(path: &str, headers: &HeaderMap) -> Response<Body> {
                 header::ACCESS_CONTROL_ALLOW_ORIGIN,
                 HeaderValue::from_static("*"),
             );
+            // 地址里带令牌：不随外部图片等请求的 Referer 发出去
+            target.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
             if let Some(csp) = asset.csp.and_then(|csp| HeaderValue::from_str(&csp).ok()) {
                 target.insert(header::CONTENT_SECURITY_POLICY, csp);
             }

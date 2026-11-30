@@ -18,7 +18,7 @@ import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 import { createAndOpenPrimaryTerminalDetailed } from "@/lib/terminal/create-and-open-primary-terminal"
 import { handleTerminalExit } from "@/lib/terminal/terminal-exit-cleanup"
 import { removeTerminalRecordIdempotent } from "@/lib/terminal/terminal-record-cleanup"
-import { SessionTabView } from "@/sessions/components/session-tab-view"
+import { TranscriptReader } from "@/sessions/components/transcript-reader"
 import { workspaceTabRefEqual } from "@/lib/workspace/workspace-pane-model"
 import type {
   WorkspacePane,
@@ -166,14 +166,9 @@ export const ConversationDetailPanel = memo(function ConversationDetailPanel({
           }}
         />
       ) : null
-    ) : paneVisible ? (
-      <SessionTabView
-        tabId={tab.id}
-        conversationId={tab.conversationId}
-        agentType={tab.agentType}
-        workingDir={tab.workingDir ?? folderPath}
-        isActive={active}
-      />
+    ) : paneVisible && tab.conversationId != null ? (
+      // 会话主标签已没有新建入口，只剩旧版保存下来的；与会话文件标签用同一个阅读器
+      <TranscriptReader conversationId={tab.conversationId} />
     ) : null
 
     return (

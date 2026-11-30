@@ -829,6 +829,7 @@ pub(crate) fn raw_turns(
         .map(|(entry, message)| {
             let mut turns = group_turns(vec![message]);
             annotate_skills(&mut turns, &parser.spec.skills);
+            annotate_tool_details(&mut turns, &parser.spec.tools);
             RawTurn {
                 entry,
                 turn: turns.remove(0),

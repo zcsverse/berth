@@ -1,6 +1,6 @@
 //! 空间：Berth 的容器（库表 `project`），一个空间有多个项目——主项目与各 worktree。
 //!
-//! 任务、群组、想法、知识库与运行态是空间的私有数据，存在空间目录 `<数据目录>/spaces/<id>/`，
+//! 任务、群组、知识库与运行态是空间的私有数据，存在空间目录 `<数据目录>/spaces/<id>/`，
 //! 不进代码仓库；目录里的布局与旧的 `<主项目>/.berth/` 相同（`tasks/`、`knowledge/`、`local/`…）。
 //! 「目录属于哪个空间」只以库为准（folder.project_id）。
 //!
@@ -15,6 +15,7 @@ use crate::instance::DataInstance;
 
 /// 空间目录的父目录名（相对数据目录）。
 pub const SPACES_DIR: &str = "spaces";
+pub const PERSONAL_DIR: &str = "personal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Space {
@@ -78,6 +79,11 @@ fn open(db_path: &Path) -> rusqlite::Result<rusqlite::Connection> {
 
 pub fn configured() -> bool {
     CONFIG.get().is_some()
+}
+
+/// 个人数据目录（打卡与提醒，见 `tasks::personal`）：和 `spaces/` 同级的 `personal/`。未配置时为 `None`。
+pub fn personal_dir() -> Option<PathBuf> {
+    CONFIG.get().and_then(|config| config.spaces_root.parent().map(|data| data.join(PERSONAL_DIR)))
 }
 
 /// 空间 `id` 的目录（不检查是否存在）。未配置时为 `None`。

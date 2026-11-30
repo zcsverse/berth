@@ -65,14 +65,18 @@ pub async fn runtime_bridge_operation<#[cfg(feature = "tauri-runtime")] R: tauri
                         },
                     )
             };
-            return match crate::berth_tasks::collaboration::call(
+            let outcome = crate::berth_tasks::collaboration::call(
                 &method,
                 &project_root,
                 &params,
                 launch,
             )
-            .await
-            {
+            .await;
+            // 任务、群组的数据都在空间目录里：读过就监视，CLI / Agent 改了界面跟着重读
+            if let Ok(dir) = berth_project_core::tasks::berth_dir(&project_root) {
+                crate::data_watch::watch(&dir, &format!("space:{folder_id}"));
+            }
+            return match outcome {
                 Ok(result) => Ok(json!({
                     "ok": true,
                     "result": result,

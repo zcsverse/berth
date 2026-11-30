@@ -44,6 +44,7 @@ pub mod frame;
 mod sched;
 pub mod session;
 pub mod sim;
+pub mod stats;
 pub mod transfer;
 
 pub use frame::{

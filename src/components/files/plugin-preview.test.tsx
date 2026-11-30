@@ -7,7 +7,8 @@ import {
 } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { FileWorkspaceHeader } from "./file-workspace-header"
+import { FileTabActionBar, FileWorkspaceHeader } from "./file-workspace-header"
+import { TabStripActionsSlot } from "@/components/tabs/workspace-tab-strip"
 import { FileViewerRuntimeProvider } from "./file-viewer-runtime"
 import type { ResourceFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -29,6 +30,7 @@ const subscriptions = vi.hoisted(
 )
 vi.mock("@/lib/transport", () => ({
   isDesktop: vi.fn(),
+  isRemoteBrowser: () => false,
   getTransport: () => ({
     subscribe: (event: string, handler: (payload: unknown) => void) => {
       subscriptions.set(event, handler)
@@ -326,7 +328,9 @@ describe("PluginPreview", () => {
     useWorkspaceFileStore.getState().insertFileTab(tab)
     render(
       <FileViewerRuntimeProvider tabId={tab.id}>
-        <FileWorkspaceHeader tabId={tab.id} />
+        <TabStripActionsSlot pane="files" />
+        <FileTabActionBar pane="files" />
+        <FileWorkspaceHeader />
         <PluginPreview
           rootPath="/root/reports"
           relPath="report.docx"

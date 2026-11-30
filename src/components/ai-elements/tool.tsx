@@ -1,125 +1,13 @@
 "use client"
 
-import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
 import type { ComponentProps, ReactNode } from "react"
-
-import { Badge } from "@/components/ui/badge"
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/instant-collapsible"
-import { cn } from "@/lib/utils"
-import {
-  CheckCircleIcon,
-  ChevronDownIcon,
-  CircleIcon,
-  ClockIcon,
-  WrenchIcon,
-  XCircleIcon,
-} from "lucide-react"
 import { useTranslations } from "next-intl"
 import { isValidElement } from "react"
 
+import { cn } from "@/lib/utils"
 import { CodeBlock } from "./lazy-code-block"
 import { UnifiedDiffPreview } from "@/components/diff/unified-diff-preview"
 import { MessageResponse } from "./message"
-
-export type ToolProps = ComponentProps<typeof Collapsible>
-
-export const Tool = ({ className, ...props }: ToolProps) => (
-  <Collapsible
-    className={cn("group w-full rounded-md border border-border/60", className)}
-    {...props}
-  />
-)
-
-export type ToolHeaderProps = {
-  title?: ReactNode
-  titleSuffix?: ReactNode
-  icon?: ReactNode
-  className?: string
-} & (
-  | { type: `tool-${string}`; state: ToolCallState; toolName?: never }
-  | { type: "dynamic-tool"; state: ToolCallState; toolName: string }
-)
-
-const statusIcons: Record<ToolCallState, ReactNode> = {
-  "input-available": <ClockIcon className="size-4" />,
-  "input-streaming": <CircleIcon className="size-4" />,
-  "output-available": <CheckCircleIcon className="size-4 text-green-600" />,
-  "output-error": <XCircleIcon className="size-4 text-red-600" />,
-}
-
-export const getStatusBadge = (status: ToolCallState, label: string) => (
-  <Badge className="gap-1.5 rounded-full text-xs" variant="secondary">
-    {statusIcons[status]}
-    {label}
-  </Badge>
-)
-
-export const ToolHeader = ({
-  className,
-  title,
-  titleSuffix,
-  icon,
-  type,
-  state,
-  toolName,
-  ...props
-}: ToolHeaderProps) => {
-  const t = useTranslations("Folder.chat.tool")
-  const derivedName =
-    type === "dynamic-tool" ? toolName : type.split("-").slice(1).join("-")
-  const statusLabel =
-    state === "input-available"
-      ? t("status.inputAvailable")
-      : state === "input-streaming"
-        ? t("status.inputStreaming")
-        : state === "output-available"
-          ? t("status.outputAvailable")
-          : t("status.outputError")
-
-  return (
-    <CollapsibleTrigger
-      className={cn(
-        "flex w-full min-w-0 items-center justify-between gap-4 px-3 py-2",
-        className
-      )}
-      {...props}
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="shrink-0">
-          {icon ?? <WrenchIcon className="size-4 text-muted-foreground" />}
-        </span>
-        <span className="min-w-0 flex-1 truncate whitespace-nowrap font-medium text-sm">
-          {title ?? derivedName}
-        </span>
-        {titleSuffix ? <span className="shrink-0">{titleSuffix}</span> : null}
-        <span className="shrink-0">{getStatusBadge(state, statusLabel)}</span>
-      </div>
-      <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
-    </CollapsibleTrigger>
-  )
-}
-
-export type ToolContentProps = ComponentProps<typeof CollapsibleContent>
-
-export const ToolContent = ({
-  className,
-  children,
-  ...props
-}: ToolContentProps) => (
-  <CollapsibleContent
-    className={cn(
-      "tool-collapsible-content overflow-hidden text-popover-foreground outline-none",
-      className
-    )}
-    {...props}
-  >
-    <div className="space-y-4 p-4">{children}</div>
-  </CollapsibleContent>
-)
 
 function detectOutputLanguage(text: string) {
   const trimmed = text.trimStart()

@@ -29,9 +29,7 @@ fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 /// 任务摘要列表（含归档；读不了的进 `diagnostics`），与 `berth task list --archived` 同一实现。
-/// 步骤已全部合并的任务先自动归档。
 pub fn task_list(root: &Path) -> Result<Value, String> {
-    tasks::settle_merged(root).map_err(|error| error.message)?;
     tasks::list(root, true, 500).map_err(|error| error.message)
 }
 
@@ -46,7 +44,8 @@ pub fn start(root: &Path, params: &Value) -> Result<Value, String> {
     tasks::begin(root, required(params, "task")?).map_err(|error| error.message)
 }
 
-/// 任务页保存：`steps` 改步骤；`body` + `baseBody` 改正文（磁盘正文与 baseBody 不同则冲突）。
+/// 任务页保存：`steps` 改步骤；`body` + `baseBody` 改正文、`idea` + `baseIdea` 改「我的想法」
+/// （磁盘上的内容与 base 不同则冲突）；`type` 改类型。
 pub fn save(root: &Path, params: &Value) -> Result<Value, String> {
     let steps = params
         .get("steps")
@@ -55,13 +54,37 @@ pub fn save(root: &Path, params: &Value) -> Result<Value, String> {
         .transpose()
         .map_err(|error| format!("Invalid steps: {error}"))?;
     let raw = |key: &str| params.get(key).and_then(Value::as_str);
-    let body = raw("body").map(|body| {
-        (
-            raw("baseBody").unwrap_or_default().to_owned(),
-            body.to_owned(),
-        )
-    });
-    tasks::save(root, required(params, "task")?, steps, body).map_err(|error| error.message)
+    let edit = |key: &str, base: &str| {
+        raw(key).map(|next| (raw(base).unwrap_or_default().to_owned(), next.to_owned()))
+    };
+    tasks::save(
+        root,
+        required(params, "task")?,
+        tasks::SaveOptions {
+            steps,
+            body: edit("body", "baseBody"),
+            idea: edit("idea", "baseIdea"),
+            kind: raw("type").map(str::to_owned),
+        },
+    )
+    .map_err(|error| error.message)
+}
+
+/// 新建事项：标题必填，`idea` 是用户原话，`type` 是猜想 / 任务。
+pub fn create(root: &Path, params: &Value) -> Result<Value, String> {
+    tasks::create(
+        root,
+        tasks::CreateOptions {
+            title: required(params, "title")?.to_owned(),
+            slug: None,
+            description: String::new(),
+            branch: None,
+            base: None,
+            idea: text(params, "idea").map(str::to_owned),
+            kind: text(params, "type").map(str::to_owned),
+        },
+    )
+    .map_err(|error| error.message)
 }
 
 fn flag(params: &Value, key: &str) -> bool {

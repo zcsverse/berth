@@ -70,6 +70,7 @@ fn sorted_tasks(root: &Path) -> Vec<PathBuf> {
         .map(|entries| {
             entries
                 .filter_map(Result::ok)
+                .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
                 .map(|entry| entry.path())
                 .filter(|path| path.is_dir() || file::is_file_task(path))
                 .collect()
@@ -290,6 +291,8 @@ fn untouched_for(directory: &Path) -> std::time::Duration {
 /// 任务摘要列表；读不了的任务进 `diagnostics`。与 [`views`] 同一退回规则（空间里没有任务时读旧 `.trellis`）。
 pub fn list(workspace: &Path, include_archived: bool, limit: usize) -> TaskResult<Value> {
     let ctx = context(workspace)?;
+    // 旧「想法」插件的数据并进任务；失败不挡列表，下次再试。
+    let migrated = super::ideas::migrate(&tasks_root(&ctx.main), &data_dir(&ctx.main));
     let (dirs, legacy) = match legacy_task_dirs(&ctx) {
         Some(dirs) => (dirs, true),
         None => (task_dirs(&ctx.main, include_archived), false),
@@ -334,7 +337,10 @@ pub fn list(workspace: &Path, include_archived: bool, limit: usize) -> TaskResul
             live_with(&record, live.tasks.get(&name))
         };
         let status = entry.status.unwrap_or_else(|| "planning".to_owned());
-        let stale = !archived && status == "planning" && untouched_for(&directory) >= STALE_PLANNING;
+        // 放了一个月没动的想法：列表里标出来，提醒用户删掉或推进。
+        let stale = !archived
+            && matches!(status.as_str(), "planning" | "idea")
+            && untouched_for(&directory)  >= STALE_PLANNING;
         let mut task = json!({
             "id": name,
             "title": view::record_title(&record, &name),
@@ -351,7 +357,17 @@ pub fn list(workspace: &Path, include_archived: bool, limit: usize) -> TaskResul
     let limit = limit.clamp(1, 500);
     let truncated = tasks.len() > limit;
     tasks.truncate(limit);
-    Ok(json!({"tasks": tasks, "diagnostics": diagnostics, "truncated": truncated}))
+    let mut result = json!({
+        "tasks": tasks,
+        "diagnostics": diagnostics,
+        "truncated": truncated,
+    });
+    match migrated {
+        Ok(0) => {}
+        Ok(count) => result["migratedIdeas"] = json!(count),
+        Err(error) => result["migrateError"] = json!(error.message),
+    }
+    Ok(result)
 }
 
 /// 空间里没有任务、但当前 checkout 有旧 `.trellis/tasks` 时，返回旧的活跃任务目录。
@@ -461,14 +477,18 @@ fn legacy_live(record: &Value) -> Live {
 pub struct CreateOptions {
     pub title: String,
     pub slug: Option<String>,
+    /// Agent 自己的补充，写进「Agent」一节。
     pub description: String,
     pub branch: Option<String>,
     pub base: Option<String>,
-    /// 来源想法 id。
+    /// 用户的想法原话，放进「我的想法」；Agent 建的可以不给，留空等用户写。
     pub idea: Option<String>,
+    /// 类型：猜想 / 任务（见 [`file::KINDS`]），默认任务。
+    pub kind: Option<String>,
 }
 
-/// 新建单文件任务 `<MM-DD-slug>.md`：frontmatter（含占位步骤）+ 固定骨架（见 [`file::skeleton`]）。
+/// 新建单文件事项 `<MM-DD-slug>.md`：状态「想法」，正文是「我的想法」+「Agent」两节。
+/// `description` 是 Agent 建事项时自己的补充，写进「Agent」一节。
 pub fn create(workspace: &Path, options: CreateOptions) -> TaskResult<Value> {
     let ctx = context(workspace)?;
     let (group, _) = group::checkout_group(&ctx.checkout)?;
@@ -488,12 +508,18 @@ pub fn create(workspace: &Path, options: CreateOptions) -> TaskResult<Value> {
         candidate = format!("{stamp}-{slug}-{index}");
         index += 1;
     }
+    let kind = options.kind.as_deref().unwrap_or("任务");
+    if !file::KINDS.contains(&kind) {
+        return Err(TaskError::new(
+            "invalid_input",
+            format!("Type must be one of: {}", file::KINDS.join(", ")),
+        ));
+    }
     let directory = root.join(format!("{candidate}.md"));
     fs::create_dir_all(&root)?;
     // 文件名就是任务引用；分支、worktree、群是本机实时状态，在主项目 local/tasks.json。
-    let description = options.description.trim();
-    let body = if description.is_empty() { file::skeleton() } else { description.to_owned() };
-    let text = file::render(title, options.idea.as_deref(), &body)?;
+    let idea = options.idea.as_deref().unwrap_or_default();
+    let text = file::render(title, kind, idea, &options.description)?;
     let result = (|| -> TaskResult<Value> {
         fsutil::atomic_write(&directory, text.as_bytes())?;
         let record = file::record(&directory)?;
@@ -629,8 +655,8 @@ pub fn begin(workspace: &Path, reference: &str) -> TaskResult<Value> {
     Ok(result)
 }
 
-/// 勾掉一步：要求已有带 `Task: <任务> S<n>` 尾注的提交，在主项目那份任务文件里记下提交；
-/// 返回下一步、全部步骤一览与记录末几行；最后一步记下后全部已合并就归档（`settled`）。
+/// 勾掉一步：要求已有带 `Task: <任务> S<n>` 尾注的提交，在主项目那份任务文件里记下提交。
+/// 返回下一步与全部步骤一览；做完最后一步不自动完成，由用户在任务页点「完成」。
 pub fn step(workspace: &Path, reference: &str, step: &str) -> TaskResult<Value> {
     let ctx = context(workspace)?;
     let (path, archived) = resolve(&ctx, Some(reference))?;
@@ -661,21 +687,14 @@ pub fn step(workspace: &Path, reference: &str, step: &str) -> TaskResult<Value> 
         };
         steps[index].commit = Some(commit.hash);
         file::save(&path, Some(&steps), None)?;
-        // 重开后又做了新步骤：恢复自动收尾。
-        state::update(&ctx.main, |live| {
-            if let Some(entry) = live.tasks.get_mut(&name) {
-                entry.reopened = false;
-            }
-            Ok(())
-        })?;
     }
-    let body = file::body(&file::read(&path)?).to_owned();
     let next = steps.iter().find(|item| item.commit.is_none());
     let overview: Vec<String> = steps
         .iter()
         .map(|item| {
             let mark = if item.commit.is_some() { "x" } else { " " };
-            format!("[{mark}] {} {}", item.id, item.action)
+            let title = if item.title.is_empty() { &item.action } else { &item.title };
+            format!("[{mark}] {} {title}", item.id)
         })
         .collect();
     let mut result = json!({
@@ -684,36 +703,56 @@ pub fn step(workspace: &Path, reference: &str, step: &str) -> TaskResult<Value> 
         "commit": steps[index].commit,
         "next": next,
         "steps": overview,
-        "notes": file::section_tail(&body, "记录", 5),
     });
     if next.is_none() {
-        if all_merged(&ctx, &path)? {
-            result["settled"] = settle(&ctx, &path, None)?;
-            result["then"] = json!("All steps are merged, so the task was completed and archived: tell the user what was archived");
-        } else {
-            result["then"] = json!("All steps are committed: the task archives itself once they are merged into its target branch (a reopened task with no new step needs `berth task finish`)");
-        }
+        result["then"] = json!("All steps are committed: write the outcome in the task's 「## Agent」 section and tell the user; the user marks it done on the task page");
     }
     Ok(result)
 }
 
-/// 任务页保存：改步骤和 / 或正文（`body` 带加载时的正文做冲突检查）。
-pub fn save(
-    workspace: &Path,
-    reference: &str,
-    steps: Option<Vec<FileStep>>,
-    body: Option<(String, String)>,
-) -> TaskResult<Value> {
+/// 任务页保存的改动；没给的不动。
+#[derive(Debug, Default)]
+pub struct SaveOptions {
+    pub steps: Option<Vec<FileStep>>,
+    /// （加载时的正文，新正文）：磁盘上已被改过就拒绝。
+    pub body: Option<(String, String)>,
+    /// （加载时的「我的想法」，新的）：同样做冲突检查，只换这一节。
+    pub idea: Option<(String, String)>,
+    /// 类型：猜想 / 任务。
+    pub kind: Option<String>,
+}
+
+/// 任务页保存：步骤、正文、「我的想法」、类型。
+pub fn save(workspace: &Path, reference: &str, edit: SaveOptions) -> TaskResult<Value> {
     let ctx = context(workspace)?;
     let (path, _) = resolve(&ctx, Some(reference))?;
     if !file::is_file_task(&path) {
         return Err(TaskError::new("invalid_state", "Legacy task is edited in its prd.md"));
     }
+    if let Some(kind) = edit.kind.as_deref() {
+        if !file::KINDS.contains(&kind) {
+            return Err(TaskError::new(
+                "invalid_input",
+                format!("Type must be one of: {}", file::KINDS.join(", ")),
+            ));
+        }
+        file::set_field(&path, "type", kind)?;
+    }
     file::save(
         &path,
-        steps.as_deref(),
-        body.as_ref().map(|(base, next)| (base.as_str(), next.as_str())),
+        edit.steps.as_deref(),
+        edit.body.as_ref().map(|(base, next)| (base.as_str(), next.as_str())),
     )?;
+    if let Some((base, next)) = edit.idea {
+        let text = file::read(&path)?;
+        let current_body = file::body(&text);
+        let current = file::section(current_body, file::IDEA_SECTION).unwrap_or_default();
+        if current.trim() != base.trim() {
+            return Err(TaskError::new("conflict", "The idea changed on disk; reload before saving"));
+        }
+        let next_body = file::replace_section(current_body, file::IDEA_SECTION, &next);
+        file::save(&path, None, Some((current_body, &next_body)))?;
+    }
     Ok(json!({"taskDirName": dir_name(&path), "etag": task_etag(&path)?}))
 }
 
@@ -865,30 +904,34 @@ fn add_to_inbox(
     let record = record(destination)?;
     let source = destination.strip_prefix(main).unwrap_or(destination);
     let mut body = format!("任务文件：`{}`\n", source.display());
-    if let Some(idea) = record.get("idea").and_then(Value::as_str) {
-        body.push_str(&format!("\n来源想法：{idea}\n"));
-    }
     if let Some(reason) = cancel_reason.map(str::trim).filter(|reason| !reason.is_empty()) {
         body.push_str(&format!("\n放弃原因：{reason}\n"));
     }
     if file::is_file_task(destination) {
+        let text = file::read(destination)?;
         let mut section = |heading: &str, lines: Vec<String>| {
             if !lines.is_empty() {
                 body.push_str(&format!("\n## {heading}\n\n{}\n", lines.join("\n")));
             }
         };
+        // 两节原样保留分段。
+        for heading in [file::IDEA_SECTION, file::AGENT_SECTION] {
+            let content = file::section(file::body(&text), heading).unwrap_or_default();
+            section(heading, Some(content.trim()).filter(|text| !text.is_empty()).map(str::to_owned).into_iter().collect());
+        }
         section(
             "提交",
             file::steps(&record)?
                 .iter()
                 .filter_map(|step| {
                     let commit = step.commit.as_ref()?;
-                    Some(format!("- {} {commit} {}", step.id, step.action))
+                    let title = if step.title.is_empty() { &step.action } else { &step.title };
+                    Some(format!("- {} {commit} {title}", step.id))
                 })
                 .collect(),
         );
         // ponytail: 记录一节按 1000 行封顶，真有更长的再说。
-        section("偏离记录", file::section_tail(file::body(&file::read(destination)?), "记录", 1000));
+        section("偏离记录", file::section_tail(file::body(&text), "记录", 1000));
         section(
             "关联会话",
             file::sessions(&record)
@@ -900,38 +943,6 @@ fn add_to_inbox(
     let result = if cancel_reason.is_some() { file::ABANDONED } else { file::DONE };
     inbox::add(main, "任务", name, &view::record_title(&record, name), result, &body)?;
     Ok(())
-}
-
-/// 自动收尾的条件：单文件任务的每一步都记下了提交（`step`）且已进入目标分支。
-/// 只有提交没记下的不算，免得列表轮询抢在 `step` 之前归档；刚重开的不算，否则重开马上又被归档。
-fn all_merged(ctx: &Ctx, directory: &Path) -> TaskResult<bool> {
-    if !file::is_file_task(directory) {
-        return Ok(false);
-    }
-    let record = record(directory)?;
-    let steps = file::steps(&record)?;
-    if steps.is_empty() || steps.iter().any(|step| step.commit.is_none()) {
-        return Ok(false);
-    }
-    let name = dir_name(directory);
-    let entry = live_with(&record, state::load(&ctx.main)?.tasks.get(&name));
-    if entry.reopened {
-        return Ok(false);
-    }
-    let (effective, _) = grouped(&ctx.main, &name, &entry);
-    let view = view::build(&ctx.main, directory, &record, &effective, false)?;
-    Ok(view.steps.iter().all(|step| step.state == "merged"))
-}
-
-/// 归档步骤已全部合并的任务（worktree 合并后的任务靠它补上），返回归档结果。
-/// 任务列表前调用；单个任务读不了或归档失败不影响列表，下次再试。
-pub fn settle_merged(workspace: &Path) -> TaskResult<Vec<Value>> {
-    let ctx = context(workspace)?;
-    Ok(task_dirs(&ctx.main, false)
-        .into_iter()
-        .filter(|(directory, _)| all_merged(&ctx, directory).unwrap_or(false))
-        .filter_map(|(directory, _)| settle(&ctx, &directory, None).ok())
-        .collect())
 }
 
 /// 完成即归档（一次操作）。

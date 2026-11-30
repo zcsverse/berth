@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useMemo, useState, type ReactNode } from "react"
+import { memo, useMemo, useRef, useState, type ReactNode } from "react"
 import { Plus } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useActiveFolder } from "@/contexts/active-folder-context"
@@ -33,9 +33,16 @@ import {
   type PluginView,
 } from "@/lib/plugins/plugin-views"
 import { workspaceTabKey } from "@/lib/workspace/workspace-tab-placement"
+import { createTask } from "@/lib/agent/berth-tasks"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { showProjectHome } from "@/lib/workspace/project-home"
 import { cn } from "@/lib/utils"
+import {
+  AuxPanelToggleButton,
+  SidebarToggleButton,
+  TAB_BAR_TOGGLE,
+  useInlineMobileChrome,
+} from "@/components/layout/chrome/folder-title-bar"
 
 // Desktop main-workspace tab strip. Settings is a mode entered from the
 // activity bar, not a tab here.
@@ -44,6 +51,7 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
     activeTabByPane.files ? workspaceTabKey(activeTabByPane.files) : ""
   )
   const { isActive: settingsActive, closeSettings } = useSettingsWorkspace()
+  const inlineChrome = useInlineMobileChrome()
   const tHome = useTranslations("ProjectHome")
   const homeOver = useAppUiStore((state) => state.projectHomeOver)
   const homeShown =
@@ -53,9 +61,14 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
     if (settingsActive) closeSettings()
     showProjectHome()
   }
-  // 与 Agent tab 同一外壳的图标 tab，固定在条首；尾部带全部标签菜单与新建文件。
+  // 与 Agent tab 同一外壳的图标 tab，固定在条首；尾部带全部标签菜单。新建文件跟在最后一个 tab 后面。
   const homeTab = (tabListMenu: ReactNode) => (
     <div role="tablist" className="flex shrink-0 items-stretch pl-2 pt-1.5">
+      {inlineChrome && (
+        <div className="flex shrink-0 items-center pb-1.5 pr-1">
+          <SidebarToggleButton className={TAB_BAR_TOGGLE} />
+        </div>
+      )}
       <WorkspaceTabShell
         dataAttributes={{ "data-home-tab": "" }}
         fit
@@ -76,18 +89,23 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
           />
         }
         label={null}
-        actions={
-          <>
-            {tabListMenu}
-            <NewFileButton />
-          </>
-        }
+        actions={tabListMenu}
       />
     </div>
   )
 
   return (
-    <WorkspaceTabStrip pane="files" className="w-full" leadingTabs={homeTab} />
+    <WorkspaceTabStrip
+      pane="files"
+      className="w-full"
+      leadingTabs={homeTab}
+      afterTabs={<NewFileButton />}
+      trailing={
+        inlineChrome ? (
+          <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
+        ) : null
+      }
+    />
   )
 })
 
@@ -155,10 +173,13 @@ function NewFileMenuRow({
 function NewFileButton() {
   const t = useTranslations("Folder.fileTreeTab")
   const { activeFolder } = useActiveFolder()
-  const { openFilePreview } = useWorkspaceRuntimeActions()
+  const { openFilePreview, openTaskTab } = useWorkspaceRuntimeActions()
   const [open, setOpen] = useState(false)
   const [name, setName] = useState("")
   const [creating, setCreating] = useState(false)
+  // 点了「待办」但还没写：输入框改成写想法，回车记成待办
+  const [todoMode, setTodoMode] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
   const { trackTrigger, content: paneContent } = usePaneBoundary()
   const locale = useLocale()
   const editors = usePluginViewsStore((state) => state.editors)
@@ -213,6 +234,32 @@ function NewFileButton() {
     )
   }
 
+  // 待办：写的那句话就是想法原话（也作标题），建成「想法」后在任务页打开；不写不建
+  const createTodo = async () => {
+    const idea = name.trim()
+    if (!idea) return
+    const title = idea.split("\n")[0].slice(0, 60)
+    setCreating(true)
+    try {
+      const response = await createTask(activeFolder.id, { title, idea })
+      if (!response.ok) throw new Error(response.error.message)
+      setOpen(false)
+      setName("")
+      setTodoMode(false)
+      openTaskTab({
+        folderId: activeFolder.id,
+        taskDirName: response.result.taskDirName,
+        title,
+      })
+    } catch (error) {
+      toast.error(t("toasts.createFailed"), {
+        description: toErrorMessage(error),
+      })
+    } finally {
+      setCreating(false)
+    }
+  }
+
   // 插件视图的 `new`：文件由插件脚本建（位置、内容它定），可能不在当前项目里
   const createFromPlugin = (
     plugin: string,
@@ -240,7 +287,13 @@ function NewFileButton() {
     )
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next)
+        if (!next) setTodoMode(false)
+      }}
+    >
       <PopoverTrigger asChild>
         <button
           ref={trackTrigger}
@@ -259,15 +312,20 @@ function NewFileButton() {
         <form
           onSubmit={(event) => {
             event.preventDefault()
-            void create()
+            void (todoMode ? createTodo() : create())
           }}
         >
           <Input
+            ref={input}
             autoFocus
             value={name}
             onChange={(event) => setName(event.target.value)}
             disabled={creating}
-            placeholder={t("createDialog.placeholderFile")}
+            placeholder={t(
+              todoMode
+                ? "createDialog.todoPlaceholder"
+                : "createDialog.placeholderFile"
+            )}
             aria-label={t("createDialog.newFile")}
           />
         </form>
@@ -282,6 +340,15 @@ function NewFileButton() {
               onClick={() => void create(preset)}
             />
           ))}
+          <NewFileMenuRow
+            label={t("createDialog.todo")}
+            disabled={creating}
+            onClick={() => {
+              if (name.trim()) return void createTodo()
+              setTodoMode(true)
+              input.current?.focus()
+            }}
+          />
           {views.flatMap((view) =>
             (view.new ?? []).map((item) => (
               <NewFileMenuRow

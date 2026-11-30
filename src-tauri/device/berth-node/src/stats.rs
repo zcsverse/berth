@@ -1,0 +1,319 @@
+//! 本机资源快照。探针与监控面板共用这一份；速率由调用方用相邻样本自己算。
+
+use std::sync::{LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sysinfo::{Disks, Networks, System};
+
+/// 一次采集。字节为单位；`at` 是毫秒；`uptime` 是秒；没有负载均值时 `load` 为 `null`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    /// 采集时刻（Unix 毫秒）。
+    pub at: u64,
+    /// 主机名。
+    pub host: String,
+    /// 系统名，如 `Ubuntu 24.04`。
+    pub os: String,
+    /// 架构。
+    pub arch: String,
+    /// 开机至今的秒数。
+    pub uptime: u64,
+    /// CPU。
+    pub cpu: Cpu,
+    /// 1 / 5 / 15 分钟负载；Windows 没有则为 `null`。
+    pub load: Option<[f64; 3]>,
+    /// 内存。已用 = 总量 − 可用。
+    pub memory: Bytes,
+    /// 交换区。
+    pub swap: Bytes,
+    /// 磁盘（已过滤、按设备去重）。
+    pub disks: Vec<DiskStat>,
+    /// 网卡累计字节（已过滤回环与虚拟网卡）。
+    pub net: Net,
+}
+
+/// CPU 占用与逻辑核数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cpu {
+    /// 整机占用，0–100。
+    pub percent: f32,
+    /// 逻辑核数。
+    pub cores: usize,
+}
+
+/// 已用与总量（字节）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bytes {
+    /// 已用。
+    pub used: u64,
+    /// 总量。
+    pub total: u64,
+}
+
+/// 一块盘。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskStat {
+    /// 挂载点。
+    pub mount: String,
+    /// 已用字节。
+    pub used: u64,
+    /// 总字节。
+    pub total: u64,
+}
+
+/// 累计收发字节。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Net {
+    /// 接收。
+    pub rx: u64,
+    /// 发送。
+    pub tx: u64,
+}
+
+struct Sampler {
+    system: System,
+    networks: Networks,
+    disks: Disks,
+    primed: bool,
+}
+
+// ponytail: 全局一把锁，首次补采会挡住并发 collect 约 200ms；监控 3 秒一轮，不必按调用方拆锁。
+static SAMPLER: LazyLock<Mutex<Option<Sampler>>> = LazyLock::new(|| Mutex::new(None));
+
+/// 采一次。`System` / `Networks` / `Disks` 常驻；第一次补采一次才有 CPU%。
+pub fn collect() -> Result<Stats, String> {
+    let mut guard = SAMPLER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(Sampler::open()?);
+    }
+    guard.as_mut().expect("sampler").sample()
+}
+
+impl Sampler {
+    fn open() -> Result<Self, String> {
+        Ok(Self {
+            system: System::new().map_err(|error| error.to_string())?,
+            networks: Networks::new().map_err(|error| error.to_string())?,
+            disks: Disks::new().map_err(|error| error.to_string())?,
+            primed: false,
+        })
+    }
+
+    fn sample(&mut self) -> Result<Stats, String> {
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        if !self.primed {
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+            self.system.refresh_cpu_usage();
+            self.primed = true;
+        }
+        self.networks.refresh(true);
+        self.disks.refresh(true);
+
+        let total = self.system.total_memory();
+        let swap_total = self.system.total_swap();
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        for (name, data) in self.networks.iter() {
+            if !keep_nic(&name.to_string_lossy()) {
+                continue;
+            }
+            rx = rx.saturating_add(data.total_received());
+            tx = tx.saturating_add(data.total_transmitted());
+        }
+        let disks = self
+            .disks
+            .iter()
+            .filter_map(|disk| {
+                let fs = disk.file_system().to_string_lossy();
+                let mount = disk.mount_point().to_string_lossy().into_owned();
+                let total = disk.total_space();
+                if skip_disk(&fs, &mount, total) {
+                    return None;
+                }
+                Some((
+                    disk.name().to_string_lossy().into_owned(),
+                    DiskStat {
+                        mount,
+                        used: total.saturating_sub(disk.available_space()),
+                        total,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        Ok(Stats {
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+            host: System::host_name().unwrap_or_else(|_| "localhost".into()),
+            os: System::long_os_version()
+                .or_else(|_| System::name())
+                .unwrap_or_else(|_| std::env::consts::OS.into()),
+            arch: std::env::consts::ARCH.into(),
+            uptime: System::uptime().unwrap_or(0),
+            cpu: Cpu {
+                percent: round1(self.system.global_cpu_usage()),
+                cores: self.system.cpus().len(),
+            },
+            load: System::load_average()
+                .ok()
+                .map(|avg| [avg.one, avg.five, avg.fifteen]),
+            memory: Bytes {
+                used: total.saturating_sub(self.system.available_memory()),
+                total,
+            },
+            swap: Bytes {
+                used: swap_total.saturating_sub(self.system.free_swap()),
+                total: swap_total,
+            },
+            disks: dedupe_disks(disks),
+            net: Net { rx, tx },
+        })
+    }
+}
+
+fn round1(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
+}
+
+/// 回环与虚拟网卡不计入，避免网速被算两次。
+fn keep_nic(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name == "lo" || (name.starts_with("lo") && name[2..].chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "utun",
+        "awdl",
+        "llw",
+        "bridge",
+        "vethernet",
+        "loopback",
+    ];
+    !PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// tmpfs / overlay / snap / APFS 系统卷 / 空盘不进列表。
+fn skip_disk(fs: &str, mount: &str, total: u64) -> bool {
+    if total == 0 {
+        return true;
+    }
+    if matches!(
+        fs.to_ascii_lowercase().as_str(),
+        "tmpfs" | "devtmpfs" | "overlay" | "squashfs"
+    ) {
+        return true;
+    }
+    let mount = mount.replace('\\', "/");
+    if mount.starts_with("/snap/") || mount.starts_with("/var/lib/snapd") {
+        return true;
+    }
+    if let Some(rest) = mount.strip_prefix("/System/Volumes/") {
+        let volume = rest.split('/').next().unwrap_or("");
+        if volume != "Data" {
+            return true;
+        }
+    }
+    false
+}
+
+/// 同一设备只留最短挂载点。设备名为空时按挂载点各自保留。
+fn dedupe_disks(disks: impl IntoIterator<Item = (String, DiskStat)>) -> Vec<DiskStat> {
+    let mut by_device: Vec<(String, DiskStat)> = Vec::new();
+    for (device, disk) in disks {
+        let key = if device.is_empty() {
+            disk.mount.clone()
+        } else {
+            device
+        };
+        match by_device.iter_mut().find(|(name, _)| *name == key) {
+            Some((_, kept)) if disk.mount.len() < kept.mount.len() => *kept = disk,
+            Some(_) => {}
+            None => by_device.push((key, disk)),
+        }
+    }
+    by_device.into_iter().map(|(_, disk)| disk).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Request;
+    use crate::frame::Priority;
+
+    #[test]
+    fn stats_nic_filter_drops_loopback_and_virtual() {
+        assert!(!keep_nic("lo"));
+        assert!(!keep_nic("lo0"));
+        assert!(!keep_nic("docker0"));
+        assert!(!keep_nic("veth123"));
+        assert!(!keep_nic("br-abc"));
+        assert!(!keep_nic("virbr0"));
+        assert!(!keep_nic("utun0"));
+        assert!(!keep_nic("awdl0"));
+        assert!(!keep_nic("llw0"));
+        assert!(!keep_nic("bridge0"));
+        assert!(!keep_nic("vEthernet (WSL)"));
+        assert!(!keep_nic("Loopback Pseudo-Interface 1"));
+        assert!(keep_nic("eth0"));
+        assert!(keep_nic("en0"));
+        assert!(keep_nic("wlan0"));
+    }
+
+    #[test]
+    fn stats_disk_filter_and_dedupe() {
+        assert!(skip_disk("tmpfs", "/run", 10));
+        assert!(skip_disk("devtmpfs", "/dev", 10));
+        assert!(skip_disk("overlay", "/merged", 10));
+        assert!(skip_disk("squashfs", "/snap/core/1", 10));
+        assert!(skip_disk("ext4", "/", 0));
+        assert!(skip_disk("ext4", "/snap/core/1", 10));
+        assert!(skip_disk("apfs", "/System/Volumes/VM", 10));
+        assert!(skip_disk("apfs", "/System/Volumes/Preboot", 10));
+        assert!(!skip_disk("apfs", "/System/Volumes/Data", 10));
+        assert!(!skip_disk("ext4", "/", 10));
+        assert!(!skip_disk("NTFS", "C:\\", 10));
+
+        let disk = |mount: &str| DiskStat {
+            mount: mount.into(),
+            used: 1,
+            total: 2,
+        };
+        assert_eq!(
+            dedupe_disks([
+                ("/dev/a".into(), disk("/home")),
+                ("/dev/a".into(), disk("/")),
+                ("/dev/b".into(), disk("/data")),
+            ]),
+            vec![disk("/"), disk("/data")]
+        );
+    }
+
+    #[test]
+    fn stats_request_encodes_as_op_stats() {
+        let request = Request::Stats;
+        assert!(!request.tunnel());
+        assert_eq!(request.priority(), Priority::Normal);
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json, serde_json::json!({"op": "stats"}));
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+    }
+
+    #[test]
+    fn stats_collect_smoke() {
+        let first = collect().unwrap();
+        assert!(first.cpu.cores > 0);
+        assert!(first.memory.total > 0);
+        let second = collect().unwrap();
+        assert!(second.at >= first.at);
+    }
+}

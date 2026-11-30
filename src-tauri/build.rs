@@ -14,7 +14,7 @@ fn main() {
 /// Tauri's bundler validates that every `bundle.externalBin` path resolves
 /// to an existing file at build.rs time. The real companion binaries are
 /// produced by `pnpm tauri:prepare-sidecars` (invoked from
-/// `beforeBuildCommand` / `beforeDevCommand` and the CI release matrix) —
+/// `beforeBuildCommand`, the `pnpm tauri dev` wrapper and the CI release matrix) —
 /// but plain `cargo check --features tauri-runtime` doesn't go through that
 /// path, so without a backstop every contributor would hit
 /// `resource path ... doesn't exist` on first compile.
@@ -24,7 +24,7 @@ fn main() {
 /// overwrite the placeholder with the real binary before Tauri bundles it:
 ///   * `pnpm tauri build`  → `beforeBuildCommand` → `prepare-sidecars.mjs`
 ///   * release.yml         → explicit companion-sidecar staging steps
-///   * `pnpm tauri dev`    → `beforeDevCommand` → `prepare-sidecars.mjs`
+///   * `pnpm tauri dev`    → `scripts/tauri-with-display.mjs` → `prepare-sidecars.mjs`
 ///
 /// If you ever bypass those wrappers (e.g. invoking the Tauri CLI directly
 /// without beforeBuildCommand) you'd ship the placeholder, so emit a

@@ -25,9 +25,27 @@ export interface BerthTaskList {
   tasks: BerthTaskSummary[]
   diagnostics: BerthTaskDiagnostic[]
   truncated: boolean
+  /** 空间的事项模板 `tasks/.template.md`（绝对路径）。 */
+  template?: string
 }
 
-export type BerthTaskRunState = "planning" | "running" | "merged" | "completed"
+/** `idea`：只有用户的想法，还没有计划。 */
+export type BerthTaskRunState =
+  | "idea"
+  | "planning"
+  | "running"
+  | "merged"
+  | "completed"
+
+/** 用户对一步的判定（步骤的 `status`）。 */
+export type BerthStepVerdict = "已确认" | "已跳过"
+
+/** 想法的一版（`tasks/.history/<名>.jsonl`）。 */
+export interface BerthIdeaVersion {
+  v: number
+  at: string
+  text: string
+}
 
 export interface BerthTaskChecklistItem {
   text: string
@@ -41,24 +59,36 @@ export interface BerthTaskStepView extends BerthTaskChecklistItem {
   /** 单文件任务：改哪里、怎么验证。 */
   change?: string
   verify?: string
+  /** 单文件任务：短标题、阶段、出自第几版想法、验证结果、用户判定与跳过理由。 */
+  title?: string
+  phase?: string
+  from?: number
+  result?: string
+  status?: BerthStepVerdict
+  reason?: string
 }
 
 /** 单文件任务 frontmatter 里的一步（`task.save` 写回）。 */
 export interface BerthTaskPlanStep {
   id: string
+  title?: string
+  phase?: string
   do: string
   change: string
   verify: string
+  from?: number
   commit?: string
+  result?: string
+  status?: BerthStepVerdict
+  reason?: string
 }
 
 /** `berth task views` 的派生视图：状态、步骤、提交都从 git 和 prd 算出。 */
 export interface BerthTaskView {
   taskDirName: string
   title: string
-  /** 来源想法 id（单文件任务 frontmatter 的 `idea`）。 */
-  idea?: string
   state: BerthTaskRunState
+  archived?: boolean
   /** 未合并就放弃收尾的已完成任务。 */
   abandoned?: boolean
   prd: string
@@ -85,6 +115,8 @@ export interface BerthTaskView {
     cwd: string
     snapshot: string
   }[]
+  /** 想法的全部版本（旧的在前）；只有单个任务的视图带。 */
+  ideaHistory?: BerthIdeaVersion[]
 }
 
 function call<T>(
@@ -158,14 +190,36 @@ export function changeTaskState(
   )
 }
 
-/** 任务页保存：步骤和 / 或正文；正文带加载时的内容，磁盘上已被改过时返回 conflict。 */
+/**
+ * 任务页保存：步骤、正文和 / 或「我的想法」；正文与想法带加载时的内容，磁盘上已被改过时返回 conflict。
+ * 想法变了后端记一版，返回 `version`。
+ */
 export function saveTask(
   folderId: number,
   task: string,
-  edit: { steps?: BerthTaskPlanStep[]; body?: string; baseBody?: string }
+  edit: {
+    steps?: BerthTaskPlanStep[]
+    body?: string
+    baseBody?: string
+    idea?: string
+    baseIdea?: string
+  }
 ) {
-  return call<{ taskDirName: string; etag: string }>(folderId, "task.save", {
-    task,
-    ...edit,
-  })
+  return call<{ taskDirName: string; etag: string; version?: number }>(
+    folderId,
+    "task.save",
+    { task, ...edit }
+  )
+}
+
+/** 新建任务；带 `idea` 时建成「想法」（没有步骤，等计划）。 */
+export function createTask(
+  folderId: number,
+  input: { title: string; idea?: string }
+) {
+  return call<{ taskDirName: string; prd: string }>(
+    folderId,
+    "task.create",
+    input
+  )
 }

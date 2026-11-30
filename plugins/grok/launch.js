@@ -373,6 +373,45 @@ async function sweepStaleSessions(
   }
 }
 
+/** launch 与 acp 共用的装配：会话 GROK_HOME、专家资产与服务商，返回进程环境与要注入的提示词。 */
+async function assemble(
+  /** @type {import("berth").LaunchContext} */ ctx,
+  /** @type {string} */ sessionHome,
+  /** @type {boolean} */ trust
+) {
+  const expert = ctx.expert
+  // ctx.expert.plugins 宿主已按 isNativePlugin 筛过（route_plugins 的 native 那半）
+  const plugins = expert?.plugins ?? []
+  const skills = expert?.skills ?? []
+  const servers = expert?.mcp ?? {}
+  await prepareSessionHome(ctx, sessionHome, skills, trust)
+  await writeSessionConfig(
+    ctx,
+    sessionHome,
+    servers,
+    plugins.map((plugin) => plugin.name)
+  )
+  const env = {
+    ...providerEnv(ctx.provider),
+    ...COMPAT_OFF,
+    GROK_HOME: sessionHome,
+  }
+  await installGrokPlugins(plugins, env)
+  const memory = await memoryIndex(ctx)
+  ctx.plan({
+    expert: expert?.id ?? null,
+    skills: skills.map((skill) => skill.name),
+    mcp: Object.keys(servers).sort(),
+    compatOff: Object.keys(COMPAT_OFF).sort(),
+  })
+  await reportAssets(ctx, memory)
+  return {
+    env,
+    prompt: expert ? expert.prompt : null,
+    rules: [memory?.text, ctx.brief].filter(Boolean).join("\n\n"),
+  }
+}
+
 /** @type {import("berth").AgentHooks} */
 export default {
   args(inputs) {
@@ -396,46 +435,49 @@ export default {
   },
 
   async launch(ctx) {
-    const expert = ctx.expert
-    const prompt = expert ? expert.prompt : null
-    // ctx.expert.plugins 宿主已按 isNativePlugin 筛过（route_plugins 的 native 那半）
-    const plugins = expert?.plugins ?? []
-    const skills = expert?.skills ?? []
-    const servers = expert?.mcp ?? {}
     await sweepStaleSessions(ctx.paths.home, ".berth-grok-expert-")
     const sessionHome = `${ctx.paths.home}/.berth-grok-expert-${process.pid}-${Date.now()}`
     await fs.mkdir(sessionHome, { mode: 0o700 })
     try {
       const trust = ctx.args.includes("--") // 只有派发的 worker 带 prompt
-      await prepareSessionHome(ctx, sessionHome, skills, trust)
-      await writeSessionConfig(
-        ctx,
-        sessionHome,
-        servers,
-        plugins.map((plugin) => plugin.name)
-      )
-      const env = {
-        ...providerEnv(ctx.provider),
-        ...COMPAT_OFF,
-        GROK_HOME: sessionHome,
-      }
-      await installGrokPlugins(plugins, env)
-      const memory = await memoryIndex(ctx)
+      const { env, prompt, rules } = await assemble(ctx, sessionHome, trust)
       const args = [...(trust ? ["--trust"] : [])]
       if (prompt !== null)
         args.push("--system-prompt-override", buildInstructions(prompt))
-      const rules = [memory?.text, ctx.brief].filter(Boolean).join("\n\n")
       if (rules) args.push("--rules", rules)
-      ctx.plan({
-        expert: expert?.id ?? null,
-        skills: skills.map((skill) => skill.name),
-        mcp: Object.keys(servers).sort(),
-        compatOff: Object.keys(COMPAT_OFF).sort(),
-      })
-      await reportAssets(ctx, memory)
       return await process.run("grok", [...args, ...ctx.args], { env })
     } finally {
       await fs.remove(sessionHome)
+    }
+  },
+
+  async acp(ctx) {
+    const grok = await process.which("grok")
+    if (!grok) throw new Error("找不到 grok，先在设置 → 工具里安装 Grok")
+    // 会话 GROK_HOME 放在 ctx.paths.tmp：活到适配器退出。
+    const sessionHome = `${ctx.paths.tmp}/grok-home`
+    await fs.mkdir(sessionHome, { mode: 0o700 })
+    const { env, prompt, rules } = await assemble(ctx, sessionHome, false)
+    // --no-leader：不连共享 leader，否则会话跑在 leader 自己的 GROK_HOME 里，绕过上面的隔离。
+    const args = ["agent", "--no-leader"]
+    const model = textInput(ctx.inputs, "model") ?? ctx.provider?.models[0]?.id
+    if (model) args.push("-m", model)
+    const mode = ctx.inputs["permission-mode"]
+    /** @type {Record<string, unknown>} */
+    const meta = {}
+    // grok agent 不认 --system-prompt-override / --rules / --permission-mode：经 session/new 的 _meta 给。
+    if (prompt !== null) meta.systemPromptOverride = buildInstructions(prompt)
+    if (rules) meta.rules = rules
+    if (mode === "bypassPermissions" || mode === "dontAsk") meta.yoloMode = true
+    else if (mode === "auto") meta.autoMode = true
+    return {
+      argv: [grok, ...args, "stdio"],
+      env,
+      sessionMeta: Object.keys(meta).length ? meta : undefined,
+      // grok 1.0.77 在 session/new 时连上客户端给的 MCP，工具可调用（实测）。
+      delegation: true,
+      // grok 的 model 配置项的值就是模型 id。
+      modelOption: ctx.provider && model ? model : undefined,
     }
   },
 }

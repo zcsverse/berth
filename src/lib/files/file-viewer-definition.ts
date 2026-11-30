@@ -16,12 +16,19 @@ export type FileViewerReloadPolicy =
   | "workspace-resource"
   | "self-managed"
 
+/**
+ * 外壳放在 tab 栏右侧的通用操作，按声明出现；阅读器自己的控件不在这里声明，
+ * 由阅读器用 FileViewerToolbar / FileTabButton 自己放（见 file-viewer-runtime.tsx）。
+ */
 export interface FileViewerCapabilities {
+  /** 文本缩放（「⋯」菜单），只对文本 buffer 生效 */
   readonly zoom?: boolean
+  /** 自动换行（「⋯」菜单） */
   readonly wordWrap?: boolean
+  /** 源码 / 渲染预览切换 */
   readonly sourcePreview?: boolean
+  /** 用系统默认应用打开（「⋯」菜单，仅本机桌面端） */
   readonly openExternal?: boolean
-  readonly elementGrab?: boolean
 }
 
 /** 单个本地文件阅读器的静态事实，不包含序列化或运行时状态。 */
@@ -30,46 +37,6 @@ export interface FileViewerDefinition {
   readonly dataMode: FileViewerDataMode
   readonly reloadPolicy: FileViewerReloadPolicy
   readonly capabilities: FileViewerCapabilities
-}
-
-export interface FileViewerToolbarMetadata {
-  label: string
-  value: string
-}
-
-export interface FileViewerZoomController {
-  value: number
-  min: number
-  max: number
-  in: () => void
-  out: () => void
-  reset?: () => void
-}
-
-export interface FileViewerPdfController {
-  page: number
-  total: number
-  setPage: (page: number) => void
-  fitWidth: () => void
-}
-
-/** 已挂载 Viewer 向顶部 Header 桥接的动态操作与状态。 */
-export interface FileViewerToolbarState {
-  kind: FileViewerKind
-  zoom?: FileViewerZoomController
-  pdf?: FileViewerPdfController
-  metadata?: readonly FileViewerToolbarMetadata[]
-  refresh?: () => void
-  openExternal?: () => void
-  elementGrab?: {
-    active: boolean
-    toggle: () => void
-  }
-  /** HTML 预览：允许脚本与联网（放宽沙箱）。 */
-  scriptsTrust?: {
-    active: boolean
-    toggle: () => void
-  }
 }
 
 const IMAGE_EXTENSIONS = new Set([
@@ -122,7 +89,6 @@ export const FILE_VIEWER_DEFINITIONS: Readonly<
       wordWrap: true,
       sourcePreview: true,
       openExternal: true,
-      elementGrab: true,
     },
   },
   // 插件编辑器（§4.2）：内容仍是文本 buffer，保存链路同文本；工具栏由插件页面自己画
@@ -136,21 +102,19 @@ export const FILE_VIEWER_DEFINITIONS: Readonly<
     kind: "image",
     dataMode: "resource",
     reloadPolicy: "workspace-resource",
-    capabilities: { zoom: true },
+    capabilities: {},
   },
   office: {
     kind: "office",
     dataMode: "resource",
     reloadPolicy: "self-managed",
-    // 元素抓取依赖可见 native WebView 的页内命中；Office 预览改为沙箱文档
-    // 后该能力下线（design §4），按钮在 Header 消失而非灰置。
     capabilities: { openExternal: true },
   },
   pdf: {
     kind: "pdf",
     dataMode: "resource",
     reloadPolicy: "workspace-resource",
-    capabilities: { zoom: true, openExternal: true },
+    capabilities: { openExternal: true },
   },
 }
 

@@ -29,11 +29,16 @@ vi.mock("@/lib/transport", () => ({
 }))
 
 const saveFileDialog = vi.fn()
+const openFileDialog = vi.fn()
+const confirmDialog = vi.fn()
 
 vi.mock("@/lib/platform", () => ({
   openPath: vi.fn(),
+  openUrl: vi.fn(),
   revealItemInDir: vi.fn(),
   saveFileDialog: (...args: unknown[]) => saveFileDialog(...args),
+  openFileDialog: (...args: unknown[]) => openFileDialog(...args),
+  confirmDialog: (...args: unknown[]) => confirmDialog(...args),
 }))
 
 vi.mock("@/components/ai-elements/message", () => ({
@@ -229,6 +234,7 @@ describe("ToolsSettingsPage", () => {
     expect(
       await screen.findByText("Previews .docx / .pptx files in Berth")
     ).toBeInTheDocument()
+    await user.click(screen.getByRole("tab", { name: "Configure" }))
     expect(await screen.findByText("Not installed")).toBeInTheDocument()
     await user.click(await screen.findByRole("button", { name: "Install" }))
     expect(installPreviewTool).toHaveBeenCalledWith(
@@ -281,6 +287,7 @@ describe("ToolsSettingsPage", () => {
       </NextIntlClientProvider>
     )
 
+    await user.click(await screen.findByRole("tab", { name: "Configure" }))
     expect(await screen.findByText("2.1.288 available")).toBeInTheDocument()
     expect(screen.getByText("Update to 2.1.288")).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "Update" }))
@@ -403,5 +410,377 @@ describe("ToolsSettingsPage", () => {
       })
     )
     expect(toolAssets).toHaveBeenCalledWith({ type: "remove", id: "codex" })
+  })
+
+  it("adds a custom plugin repository and displays aggregated entries", async () => {
+    let repos = [
+      {
+        id: "official",
+        name: "Berth Official",
+        url: "https://github.com/zqverse0/berth-plugins",
+        enabled: true,
+        builtin: true,
+        pluginCount: 1,
+      },
+    ]
+    toolAssets.mockImplementation(
+      (request: { type: string; name?: string; url?: string }) => {
+        if (request.type === "list") {
+          return Promise.resolve({
+            type: "list",
+            directory: "/t",
+            defaultDirectory: "/t",
+            isCustomDirectory: false,
+            repositories: repos,
+            tools: [],
+          })
+        }
+        if (request.type === "add_repository") {
+          repos = [
+            ...repos,
+            {
+              id: "my-repo",
+              name: request.name || "my-repo",
+              url: request.url ?? "",
+              enabled: true,
+              builtin: false,
+              pluginCount: 1,
+            },
+          ]
+          return Promise.resolve({ type: "repositories", repositories: repos })
+        }
+        if (request.type === "catalog") {
+          const plugins = [
+            {
+              source: "https://github.com/zqverse0/berth-plugins#pi",
+              repositoryId: "official",
+              repositoryName: "Berth Official",
+              id: "pi",
+              name: "Pi",
+              version: "1.0.0",
+              installed: false,
+            },
+            ...(repos.length > 1
+              ? [
+                  {
+                    source: "https://github.com/acme/custom-plugins#acme-tool",
+                    repositoryId: "my-repo",
+                    repositoryName: "Acme Plugins",
+                    id: "acme-tool",
+                    name: "Acme Tool",
+                    version: "0.2.0",
+                    installed: false,
+                  },
+                ]
+              : []),
+          ]
+          return Promise.resolve({
+            type: "catalog",
+            repository: repos[0].url,
+            repositories: repos,
+            plugins,
+          })
+        }
+        return Promise.resolve({ type: "list", directory: "/t", tools: [] })
+      }
+    )
+
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ToolsSettingsPage />
+      </NextIntlClientProvider>
+    )
+
+    await user.click(
+      await screen.findByRole("button", { name: "Manage repositories" })
+    )
+    await user.type(
+      screen.getByPlaceholderText("Repository name (optional)"),
+      "Acme Plugins"
+    )
+    await user.type(
+      screen.getByPlaceholderText(
+        "Git repo URL (https://, git@, #subdir, or local path)"
+      ),
+      "https://github.com/acme/custom-plugins"
+    )
+    await user.click(screen.getByRole("button", { name: "Add repository" }))
+
+    expect(toolAssets).toHaveBeenCalledWith({
+      type: "add_repository",
+      name: "Acme Plugins",
+      url: "https://github.com/acme/custom-plugins",
+    })
+    expect(await screen.findByText("Acme Tool")).toBeInTheDocument()
+  })
+
+  it("changes the installed plugins directory with migration", async () => {
+    toolAssets.mockImplementation((request: { type: string }) => {
+      if (request.type === "set_directory") {
+        return Promise.resolve({
+          type: "directory_updated",
+          directory: "/data/my-plugins",
+          defaultDirectory: "/home/user/.berth/tools",
+          isCustomDirectory: true,
+          migrated: ["codex"],
+          skipped: [],
+          tools: [
+            {
+              id: "codex",
+              name: "Codex CLI",
+              contributes: ["agent"],
+              enabled: true,
+              diagnostics: [],
+            },
+          ],
+        })
+      }
+      if (request.type === "list") {
+        return Promise.resolve({
+          type: "list",
+          directory: "/home/user/.berth/tools",
+          defaultDirectory: "/home/user/.berth/tools",
+          isCustomDirectory: false,
+          tools: [
+            {
+              id: "codex",
+              name: "Codex CLI",
+              contributes: ["agent"],
+              enabled: true,
+              diagnostics: [],
+            },
+          ],
+        })
+      }
+      return Promise.resolve({
+        type: "detail",
+        detail: {
+          summary: {
+            id: "codex",
+            name: "Codex CLI",
+            contributes: ["agent"],
+            enabled: true,
+            diagnostics: [],
+          },
+          directory: "/data/my-plugins/codex",
+          raw: {},
+        },
+      })
+    })
+
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ToolsSettingsPage />
+      </NextIntlClientProvider>
+    )
+
+    await user.click(
+      await screen.findByRole("button", { name: "Change folder" })
+    )
+    const input = screen.getByLabelText("Plugin install directory")
+    await user.clear(input)
+    await user.type(input, "/data/my-plugins")
+    await user.click(screen.getByRole("button", { name: "Apply folder" }))
+
+    expect(toolAssets).toHaveBeenCalledWith({
+      type: "set_directory",
+      directory: "/data/my-plugins",
+      migrate: true,
+    })
+    expect(await screen.findByText("/data/my-plugins")).toBeInTheDocument()
+    expect(screen.getByText("Custom folder")).toBeInTheDocument()
+  })
+
+  it("renders rich capabilities and lets users edit declarative settings and storage", async () => {
+    const searchSummary = {
+      id: "smart-search",
+      name: "Smart Search",
+      version: "0.1.2",
+      enginesBerth: ">=0.38.5",
+      permissions: ["network", "project.files"],
+      source: "https://github.com/zqverse0/berth-plugins#smart-search",
+      rev: "abcdef1234567890",
+      contributes: ["view", "settings"],
+      enabled: true,
+      diagnostics: [],
+    }
+    let settingValues: Record<
+      string,
+      { value: unknown; default?: unknown; saved: boolean; secret?: boolean }
+    > = {
+      XAI_API_KEY: { value: null, default: null, saved: false, secret: true },
+      MODE: { value: null, default: "balanced", saved: false, secret: false },
+    }
+    let storageData: Record<string, unknown> = {}
+
+    toolAssets.mockImplementation(
+      (request: {
+        type: string
+        key?: string
+        value?: unknown
+        data?: Record<string, unknown>
+      }) => {
+        if (request.type === "list") {
+          return Promise.resolve({
+            type: "list",
+            directory: "/t",
+            tools: [searchSummary],
+          })
+        }
+        if (request.type === "load") {
+          return Promise.resolve({
+            type: "detail",
+            detail: {
+              summary: searchSummary,
+              directory: "/t/smart-search",
+              stateDirectory: "/state/smart-search",
+              stateFiles: ["config.json"],
+              raw: {},
+              views: [
+                {
+                  id: "search",
+                  title: { en: "Search", "zh-CN": "搜索" },
+                  location: "sidebar",
+                  kind: "page",
+                },
+              ],
+              editors: [],
+              skills: [{ name: "web-search", description: "Search the web" }],
+              settings: {
+                script: "private/config.js",
+                fields: [
+                  {
+                    key: "XAI_API_KEY",
+                    label: "xAI API Key",
+                    type: "secret",
+                    group: "AI Search",
+                    required: false,
+                    options: [],
+                  },
+                  {
+                    key: "MODE",
+                    label: "Mode",
+                    type: "select",
+                    group: "AI Search",
+                    default: "balanced",
+                    required: false,
+                    options: [
+                      { value: "fast", label: "Fast" },
+                      { value: "balanced", label: "Balanced" },
+                    ],
+                  },
+                ],
+                actions: [
+                  {
+                    id: "test",
+                    label: "Test connections",
+                    input: { action: "test" },
+                  },
+                ],
+              },
+            },
+          })
+        }
+        if (request.type === "settings_load") {
+          return Promise.resolve({
+            type: "settings_state",
+            values: settingValues,
+          })
+        }
+        if (request.type === "settings_set" && request.key) {
+          settingValues = {
+            ...settingValues,
+            [request.key]: {
+              value: request.key === "XAI_API_KEY" ? "…9999" : request.value,
+              saved: true,
+              secret: request.key === "XAI_API_KEY",
+            },
+          }
+          return Promise.resolve({
+            type: "settings_state",
+            values: settingValues,
+          })
+        }
+        if (request.type === "settings_action") {
+          return Promise.resolve({
+            type: "settings_action_result",
+            result: { ok: true, reachable: true },
+          })
+        }
+        if (request.type === "load_storage") {
+          return Promise.resolve({
+            type: "storage",
+            directory: "/state/smart-search",
+            files: ["config.json"],
+            data: storageData,
+          })
+        }
+        if (request.type === "save_storage") {
+          storageData = request.data ?? {}
+          return Promise.resolve({
+            type: "storage",
+            directory: "/state/smart-search",
+            files: ["config.json", "storage.json"],
+            data: storageData,
+          })
+        }
+        return Promise.resolve({
+          type: "list",
+          directory: "/t",
+          tools: [searchSummary],
+        })
+      }
+    )
+
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ToolsSettingsPage />
+      </NextIntlClientProvider>
+    )
+
+    // 概览页展示视图、技能、权限
+    expect(await screen.findByText("Contributed views")).toBeInTheDocument()
+    expect(screen.getByText("web-search")).toBeInTheDocument()
+    expect(screen.getByText("project.files")).toBeInTheDocument()
+
+    // 切换到配置标签页，保存 secret 字段并运行快捷动作
+    await user.click(screen.getByRole("tab", { name: "Configure" }))
+    const keyInput = await screen.findByLabelText("xAI API Key")
+    await user.type(keyInput, "xai-secret-9999")
+    await user.click(screen.getByRole("button", { name: "Save" }))
+    expect(toolAssets).toHaveBeenCalledWith({
+      type: "settings_set",
+      id: "smart-search",
+      key: "XAI_API_KEY",
+      value: "xai-secret-9999",
+    })
+    expect(await screen.findByText("Configured (…9999)")).toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "Test connections" }))
+    expect(toolAssets).toHaveBeenCalledWith({
+      type: "settings_action",
+      id: "smart-search",
+      actionId: "test",
+    })
+    expect(await screen.findByText(/"reachable": true/)).toBeInTheDocument()
+
+    // 通用 storage.json 键值写入
+    await user.type(
+      screen.getByPlaceholderText("Key name (e.g. apiUrl)"),
+      "customFlag"
+    )
+    await user.type(
+      screen.getByPlaceholderText("Value (string, number, boolean, or JSON)"),
+      "true"
+    )
+    await user.click(screen.getByRole("button", { name: "Add" }))
+    expect(toolAssets).toHaveBeenCalledWith({
+      type: "save_storage",
+      id: "smart-search",
+      data: { customFlag: true },
+    })
   })
 })

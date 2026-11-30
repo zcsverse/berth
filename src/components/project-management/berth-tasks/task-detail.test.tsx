@@ -28,14 +28,18 @@ const readFileForEdit = vi.fn()
 const openFilePreview = vi.fn()
 const openCommitDiff = vi.fn()
 const openSession = vi.fn()
+const sendToAgent = vi.fn()
+const createTask = vi.fn()
 
 const folders = [
-  // 想法在空间目录（`project.dir`），不在仓库里。
   { id: 7, path: "/repo", project: { main_folder_id: 7, dir: "/spaces/1" } },
   { id: 8, path: "/repo-demo" },
 ]
 
 vi.mock("./task-schedule", () => ({ TaskSchedule: () => null }))
+vi.mock("@/hooks/use-send-to-agent", () => ({
+  useSendToAgent: () => ({ send: sendToAgent }),
+}))
 vi.mock("@/sessions/project/open-project-session", () => ({
   useOpenProjectSession: () => openSession,
 }))
@@ -44,6 +48,7 @@ vi.mock("@/lib/agent/berth-tasks", async (importOriginal) => ({
   getTaskView: (...args: unknown[]) => getTaskView(...args),
   changeTaskState: (...args: unknown[]) => changeTaskState(...args),
   saveTask: (...args: unknown[]) => saveTask(...args),
+  createTask: (...args: unknown[]) => createTask(...args),
 }))
 // 正文编辑器（CodeMirror）在 jsdom 里换成只显示正文的桩。
 vi.mock("./task-body-editor", () => ({
@@ -124,10 +129,12 @@ vi.mock("@/components/agents/profile/agent-profile-icon", () => ({
   AgentProfileIcon: () => <span />,
 }))
 vi.mock("@/components/agent-icon", () => ({ AgentIcon: () => <span /> }))
+// 工具栏行的槽位由阅读区外壳提供；这里直接就地渲染，验证任务页放了哪些操作
+vi.mock("@/components/files/file-viewer-runtime", () => ({
+  FileViewerToolbar: ({ children }: { children: React.ReactNode }) => children,
+}))
 
 import { TaskDetail } from "./task-detail"
-import { TaskToolbar } from "./task-toolbar"
-import { useTaskViewStore } from "./task-view-store"
 
 const tab = {
   id: "task:7:10-01-demo",
@@ -245,15 +252,12 @@ function group(extra: Record<string, unknown> = {}) {
 function renderDetail(shown: TaskWorkspaceTab = tab) {
   return render(
     <NextIntlClientProvider locale="en" messages={en}>
-      {/* 工具栏在统一文件 Header 里，与任务页共用 task-view-store */}
-      <TaskToolbar folderId={shown.folderId} task={shown.taskDirName} />
       <TaskDetail tab={shown} />
     </NextIntlClientProvider>
   )
 }
 
 beforeEach(() => {
-  useTaskViewStore.setState({ views: {}, errors: {} })
   for (const mock of [
     getTaskView,
     readTaskGroup,
@@ -276,6 +280,9 @@ beforeEach(() => {
     readFileForEdit,
     openFilePreview,
     openCommitDiff,
+    sendToAgent,
+    createTask,
+    saveTask,
   ]) {
     mock.mockReset()
   }
@@ -349,9 +356,16 @@ describe("TaskDetail", () => {
       result: { state: "running" },
     })
     renderDetail()
-    fireEvent.click(await screen.findByRole("button", { name: "Begin task" }))
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Approve plan and start" })
+    )
     await waitFor(() =>
       expect(changeTaskState).toHaveBeenCalledWith(7, "10-01-demo", "begin")
+    )
+    await waitFor(() =>
+      expect(sendToAgent).toHaveBeenCalledWith(
+        expect.stringContaining("10-01-demo")
+      )
     )
     expect(screen.getByText("# PRD body")).toBeVisible()
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument()
@@ -361,11 +375,10 @@ describe("TaskDetail", () => {
     expect(ensureGroupWatch).not.toHaveBeenCalled()
   })
 
-  it("shows only the task: step progress and source idea, no group or git details", async () => {
+  it("shows the task and where it runs, no git details", async () => {
     getTaskView.mockResolvedValue(
       view({
         group: "design-team",
-        idea: "2026-10-17-101500",
         prd: "/repo/.berth/tasks/10-01-demo.md",
         branch: "hidden-feature-branch",
         baseBranch: "hidden-base",
@@ -373,15 +386,10 @@ describe("TaskDetail", () => {
         commits: [{ hash: "abc1234", subject: "private commit", step: null }],
       })
     )
-    // 想法已归档：只有归档里那份读得到。
-    readFileForEdit.mockImplementation(async (_root: string, path: string) => {
-      if (!path.includes("归档")) throw new Error("not found")
-      return { content: "" }
-    })
     renderDetail()
     expect(await screen.findByText("Steps 1/1")).toBeVisible()
+    expect(screen.getByText("repo-demo")).toBeVisible()
     for (const text of [
-      "repo-demo",
       "design-team",
       "hidden-feature-branch",
       "hidden-base",
@@ -390,12 +398,6 @@ describe("TaskDetail", () => {
     ]) {
       expect(screen.queryByText(text)).not.toBeInTheDocument()
     }
-    fireEvent.click(screen.getByText("From idea 2026-10-17-101500"))
-    await waitFor(() =>
-      expect(openFilePreview).toHaveBeenCalledWith(
-        "/spaces/1/ideas/归档/2026-10-17-101500.idea.md"
-      )
-    )
     expect(readTaskGroup).not.toHaveBeenCalled()
   })
 
@@ -404,9 +406,10 @@ describe("TaskDetail", () => {
       view({ prd: "/repo/.berth/tasks/10-01-demo.md", prdText: "## 目标" })
     )
     renderDetail()
-    expect(await screen.findByTestId("task-body-editor")).toHaveTextContent(
-      "## 目标"
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Edit full text" })
     )
+    expect(screen.getByTestId("task-body-editor")).toHaveTextContent("## 目标")
     expect(screen.queryByText("Open task file")).not.toBeInTheDocument()
   })
 
@@ -431,8 +434,9 @@ describe("TaskDetail", () => {
     },
   ]
 
-  it("lays out the goal, then steps with the current one open, then the full body", async () => {
-    const prdText = "## 目标\n\n任务做完就归档\n\n## 记录\n\n- 一行"
+  it("lays out stages, now, my idea, plan sections and steps in order", async () => {
+    const prdText =
+      "## 我的想法\n\n先记下来\n\n## 目标\n\n任务做完就归档\n\n## 现状\n\n- 现在：在做 S2\n- 需要你：确认 S1\n\n## 记录\n\n- S1 换了文件"
     getTaskView.mockResolvedValue(
       view({
         prd: "/repo/.berth/tasks/10-01-demo.md",
@@ -442,28 +446,34 @@ describe("TaskDetail", () => {
       })
     )
     renderDetail()
-    const goal = await screen.findByText("任务做完就归档", { selector: "p" })
+    const now = await screen.findByText("在做 S2")
+    const idea = screen.getByText("先记下来")
+    const goal = screen.getByText("任务做完就归档")
     const step = screen.getByText("ticked in the file")
-    const editor = screen.getByTestId("task-body-editor")
-    expect(editor.textContent).toBe(prdText)
-    expect(
-      goal.compareDocumentPosition(step) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy()
-    expect(
-      step.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy()
-    expect(step.closest("li")!.dataset.stepState).toBe("committed")
-    expect(screen.getByText("next").closest("li")!.dataset.current).toBe("true")
-    // 当前步默认展开改哪里、怎么验证；其他步点开才看。
-    expect(screen.getByText("cargo test b")).toBeVisible()
+    for (const [before, after] of [
+      [now, idea],
+      [idea, goal],
+      [goal, step],
+    ]) {
+      expect(
+        before.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy()
+    }
+    expect(screen.getByText("确认 S1")).toBeVisible()
+    expect(step.closest("li")!.dataset.stepState).toBe("awaiting")
+    expect(screen.getByText("next").closest("li")!.dataset.stepState).toBe(
+      "current"
+    )
+    // 做什么、改哪里、怎么验证点开才看；这一步的记录跟着它。
     expect(screen.queryByText("cargo test a")).not.toBeInTheDocument()
     await userEvent.click(step)
     expect(screen.getByText("cargo test a")).toBeVisible()
+    expect(screen.getAllByText("S1 换了文件").length).toBeGreaterThan(0)
     await userEvent.click(screen.getByRole("button", { name: "0d99670" }))
     expect(openCommitDiff).toHaveBeenCalledWith("0d99670abc", undefined, "")
   })
 
-  it("edits steps on the task page and saves them to the task file", async () => {
+  it("edits the plan on the task page and saves it to the task file", async () => {
     getTaskView.mockResolvedValue(
       view({
         prd: "/repo/.berth/tasks/10-01-demo.md",
@@ -474,9 +484,10 @@ describe("TaskDetail", () => {
     saveTask.mockResolvedValue({ ok: true, result: {} })
     renderDetail()
     await userEvent.click(
-      await screen.findByRole("button", { name: "Edit steps" })
+      await screen.findByRole("button", { name: "Edit plan" })
     )
     await userEvent.click(screen.getByRole("button", { name: "Add step" }))
+    await userEvent.type(screen.getByLabelText("S3 Short title"), "New")
     await userEvent.type(screen.getByLabelText("S3 What to do"), "new")
     await userEvent.click(screen.getByRole("button", { name: "Save" }))
     await waitFor(() =>
@@ -490,10 +501,139 @@ describe("TaskDetail", () => {
             commit: "0d99670abc",
           },
           { id: "S2", do: "next", change: "b.rs", verify: "cargo test b" },
-          { id: "S3", do: "new", change: "", verify: "" },
+          { id: "S3", title: "New", do: "new", change: "", verify: "" },
         ],
       })
     )
+  })
+
+  it("lets the user approve a finished step and skip another with a reason", async () => {
+    getTaskView.mockResolvedValue(
+      view({
+        prd: "/repo/.berth/tasks/10-01-demo.md",
+        prdText: "正文",
+        steps: FILE_STEPS,
+        currentStep: "S2",
+      })
+    )
+    saveTask.mockResolvedValue({ ok: true, result: {} })
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Approve" })
+    )
+    await waitFor(() => expect(saveTask).toHaveBeenCalledTimes(1))
+    expect(saveTask.mock.calls[0][2].steps[0]).toMatchObject({
+      id: "S1",
+      status: "已确认",
+    })
+    expect(saveTask.mock.calls[0][2].steps[1].status).toBeUndefined()
+
+    await userEvent.click(screen.getByRole("button", { name: "Skip" }))
+    await userEvent.type(
+      screen.getByLabelText("Why skip it (optional), Enter to confirm"),
+      "not needed{Enter}"
+    )
+    await waitFor(() => expect(saveTask).toHaveBeenCalledTimes(2))
+    expect(saveTask.mock.calls[1][2].steps[1]).toMatchObject({
+      id: "S2",
+      status: "已跳过",
+      reason: "not needed",
+    })
+
+    // 退回：交给当前 Agent，让用户写原因。
+    await userEvent.click(screen.getByRole("button", { name: "Send back" }))
+    expect(sendToAgent).toHaveBeenCalledWith(
+      expect.stringContaining("S1 of task 10-01-demo")
+    )
+  })
+
+  it("saves my idea as a new version and marks what the latest version added", async () => {
+    getTaskView.mockResolvedValue(
+      view({
+        state: "idea",
+        prd: "/repo/.berth/tasks/10-01-demo.md",
+        prdText: "## 我的想法\n\n第一段\n\n第二段",
+        steps: [],
+        ideaHistory: [
+          { v: 1, at: "2026-11-25T10:00:00Z", text: "第一段" },
+          { v: 2, at: "2026-11-26T10:00:00Z", text: "第一段\n\n第二段" },
+        ],
+      })
+    )
+    saveTask.mockResolvedValue({ ok: true, result: { version: 3 } })
+    renderDetail()
+    expect(await screen.findByText("new in v2")).toBeVisible()
+    await userEvent.click(screen.getByText("第一段"))
+    const area = screen.getByRole("textbox", { name: "My idea" })
+    await userEvent.type(area, "\n\n第三段")
+    await userEvent.click(screen.getByRole("button", { name: "Save as v3" }))
+    await waitFor(() =>
+      expect(saveTask).toHaveBeenCalledWith(7, "10-01-demo", {
+        idea: "第一段\n\n第二段\n\n第三段",
+        baseIdea: "第一段\n\n第二段",
+      })
+    )
+  })
+
+  it("offers the idea's ways out: plan with an Agent, just do it, or drop it", async () => {
+    getTaskView.mockResolvedValue(
+      view({
+        state: "idea",
+        prd: "/repo/.berth/tasks/10-01-demo.md",
+        prdText: "## 我的想法\n\n记一下",
+        steps: [],
+      })
+    )
+    changeTaskState.mockResolvedValue({ ok: true, result: {} })
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Ask Agent to plan" })
+    )
+    await userEvent.click(
+      screen.getByRole("button", { name: "Ask Agent to plan from v1" })
+    )
+    expect(sendToAgent).toHaveBeenCalledTimes(2)
+    expect(sendToAgent.mock.calls[0][0]).toContain("10-01-demo")
+    await userEvent.click(screen.getByRole("button", { name: "Drop" }))
+    await waitFor(() =>
+      expect(changeTaskState).toHaveBeenCalledWith(7, "10-01-demo", "cancel")
+    )
+  })
+
+  it("turns a leftover in the wrap-up into a new idea", async () => {
+    getTaskView.mockResolvedValue(
+      view({
+        state: "completed",
+        archived: true,
+        prd: "/repo/.berth/tasks/10-01-demo.md",
+        prdText:
+          "## 完成总结\n\n- 结果：做完了\n- 学到：先测量\n- 遗留：失败时通知我",
+      })
+    )
+    createTask.mockResolvedValue({
+      ok: true,
+      result: { taskDirName: "11-26-idea", prd: "/x.md" },
+    })
+    renderDetail()
+    expect(await screen.findByText("做完了")).toBeVisible()
+    expect(
+      screen.getByText("Goes to the knowledge inbox on archive")
+    ).toBeVisible()
+    await userEvent.click(
+      screen.getByRole("button", { name: "Turn into an idea" })
+    )
+    await waitFor(() =>
+      expect(createTask).toHaveBeenCalledWith(7, {
+        title: "失败时通知我",
+        idea: "失败时通知我",
+      })
+    )
+    expect(openTaskTab).toHaveBeenCalledWith({
+      folderId: 7,
+      taskDirName: "11-26-idea",
+      title: "失败时通知我",
+    })
+    expect(screen.getByText("Turned into an idea")).toBeVisible()
   })
 
   it("opens a linked session, falling back to its snapshot when the source is gone", async () => {
@@ -522,11 +662,11 @@ describe("TaskDetail", () => {
     expect(openFilePreview).toHaveBeenCalledWith(session.snapshot)
   })
 
-  it("omits the goal summary for a legacy task without one, and steps without any", async () => {
+  it("shows a legacy task's body read-only, once", async () => {
     getTaskView.mockResolvedValue(view({ prdText: "# 旧任务", steps: [] }))
     renderDetail()
     await screen.findByText("# 旧任务")
-    expect(screen.queryByText("Edit steps")).not.toBeInTheDocument()
+    expect(screen.queryByText("Edit plan")).not.toBeInTheDocument()
     expect(screen.getAllByText("# 旧任务")).toHaveLength(1)
   })
 

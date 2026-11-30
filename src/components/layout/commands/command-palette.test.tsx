@@ -35,10 +35,10 @@ describe("WorkspaceCommandPalette", () => {
       { id: "open_settings", run: openSettings },
     ])
 
-    await user.type(input, "?tasks")
-    expect(screen.getByText("Open Berth Tasks")).toBeTruthy()
+    await user.type(input, "?to-dos")
+    expect(screen.getByText("Open To-dos")).toBeTruthy()
     expect(screen.queryByText("Open settings")).toBeNull()
-    await user.click(screen.getByText("Open Berth Tasks"))
+    await user.click(screen.getByText("Open To-dos"))
     expect(openTasks).toHaveBeenCalledTimes(1)
     expect(openSettings).not.toHaveBeenCalled()
   })

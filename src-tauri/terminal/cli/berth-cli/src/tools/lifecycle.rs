@@ -95,6 +95,101 @@ pub(crate) fn remove(args: TargetArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+pub(crate) fn repo_list(json_mode: bool) -> Result<(), CliError> {
+    let repos = berth_tool_core::plugins::list_repositories();
+    let text = repos
+        .iter()
+        .map(|repo| {
+            let status = if repo.enabled { "enabled" } else { "disabled" };
+            let tag = if repo.builtin { " [official]" } else { "" };
+            format!(
+                "{}{} ({status}): {} -> {}",
+                repo.id, tag, repo.name, repo.url
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    report(
+        "tools.repo.list",
+        json_mode,
+        json!({ "repositories": repos }),
+        text,
+    );
+    Ok(())
+}
+
+pub(crate) fn repo_add(name: &str, url: &str, json_mode: bool) -> Result<(), CliError> {
+    let repo = berth_tool_core::plugins::add_repository(name, url)
+        .map_err(fail("tools.repo.add", json_mode))?;
+    report(
+        "tools.repo.add",
+        json_mode,
+        json!({ "repository": repo }),
+        format!("added repository {} ({}): {}", repo.id, repo.name, repo.url),
+    );
+    Ok(())
+}
+
+pub(crate) fn repo_remove(id: &str, json_mode: bool) -> Result<(), CliError> {
+    berth_tool_core::plugins::remove_repository(id)
+        .map_err(fail("tools.repo.remove", json_mode))?;
+    report(
+        "tools.repo.remove",
+        json_mode,
+        json!({ "id": id }),
+        format!("removed repository {id}"),
+    );
+    Ok(())
+}
+
+pub(crate) fn directory(
+    path: Option<&str>,
+    reset: bool,
+    migrate: bool,
+    json_mode: bool,
+) -> Result<(), CliError> {
+    if !reset && path.is_none() {
+        let current = berth_tool_core::paths::tools_root();
+        let default = berth_tool_core::paths::default_tools_root();
+        report(
+            "tools.dir",
+            json_mode,
+            json!({
+                "directory": current.display().to_string(),
+                "defaultDirectory": default.display().to_string(),
+                "isCustom": current != default,
+            }),
+            current.display().to_string(),
+        );
+        return Ok(());
+    }
+    let target = if reset { None } else { path };
+    let outcome = berth_tool_core::plugins::set_tools_directory(target, migrate)
+        .map_err(fail("tools.dir", json_mode))?;
+    let summary = if outcome.migrated.is_empty() && outcome.skipped.is_empty() {
+        format!("plugin directory set to {}", outcome.directory.display())
+    } else {
+        format!(
+            "plugin directory set to {} (migrated: {}, skipped: {})",
+            outcome.directory.display(),
+            outcome.migrated.len(),
+            outcome.skipped.len()
+        )
+    };
+    report(
+        "tools.dir",
+        json_mode,
+        json!({
+            "directory": outcome.directory.display().to_string(),
+            "isCustom": outcome.is_custom,
+            "migrated": outcome.migrated,
+            "skipped": outcome.skipped,
+        }),
+        summary,
+    );
+    Ok(())
+}
+
 /// `berth tools edit`：$EDITOR 编辑 tool.json，保存后重载并做包检查；有问题非零退出，
 /// 如实报告「文件已保存」，不自动修正。
 pub(crate) fn edit(tool: &str) -> Result<(), CliError> {

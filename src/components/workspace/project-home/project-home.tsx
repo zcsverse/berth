@@ -63,6 +63,7 @@ import {
   memberLabel,
   projectName,
 } from "@/lib/workspace/projects"
+import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary"
 
 // 群消息用 Markdown 渲染（streamdown + mermaid + shiki，约 120KB gz），首页挂上时再加载。
 const LazyGroupPanel = lazy(() =>
@@ -81,17 +82,23 @@ const LazyExpertEditor = lazy(() =>
 function HomeGroup({ folderId }: { folderId: number }) {
   const expert = useGroupWorkspaceStore((state) => state.expert)
   return (
-    <Suspense fallback={null}>
-      {expert ? (
-        <LazyExpertEditor
-          key={expert}
-          id={expert}
-          onDeleted={() => useGroupWorkspaceStore.getState().showExpert(null)}
-        />
-      ) : (
-        <LazyGroupPanel key={folderId} folderId={folderId} />
-      )}
-    </Suspense>
+    <PanelErrorBoundary
+      label="project-home-group"
+      resetKey={`${folderId}:${expert ?? ""}`}
+      folderId={folderId}
+    >
+      <Suspense fallback={null}>
+        {expert ? (
+          <LazyExpertEditor
+            key={expert}
+            id={expert}
+            onDeleted={() => useGroupWorkspaceStore.getState().showExpert(null)}
+          />
+        ) : (
+          <LazyGroupPanel key={folderId} folderId={folderId} />
+        )}
+      </Suspense>
+    </PanelErrorBoundary>
   )
 }
 

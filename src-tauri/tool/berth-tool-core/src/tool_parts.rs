@@ -116,6 +116,101 @@ pub fn text_part(role: &str, kind: &str, call: Option<String>, text: &str) -> Op
     })
 }
 
+/// 一处编辑：路径与改动前后的完整文字（声明了 `old` / `new` 的工具）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct EditDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub old: String,
+    pub new: String,
+}
+
+/// 工具调用点开后显示的内容：按 `tools` 声明从完整参数取出，不截断。界面只按 `kind` 与这些字段显示，
+/// 不读各家参数格式。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ToolDetail {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<EditDetail>,
+    /// 补丁文本（`*** Begin Patch` 格式或统一 diff），原样交给界面的 diff 视图。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanItem>,
+}
+
+/// 按声明逐项取出的字段；[`tool_part`] 与 [`tool_detail`] 共用。
+#[derive(Default)]
+struct Collected {
+    paths: Vec<String>,
+    edits: Vec<EditDetail>,
+    patches: Vec<String>,
+    commands: Vec<String>,
+    texts: Vec<String>,
+    plan: Vec<PlanItem>,
+}
+
+/// 参数是 JSON 字符串时先解开；解不开（如裸补丁文本）就用原值。
+fn input_root(input: Option<&Value>) -> Value {
+    input
+        .and_then(|value| {
+            value
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(|value| value.is_object() || value.is_array())
+        })
+        .or_else(|| input.cloned())
+        .unwrap_or(Value::Null)
+}
+
+fn collect(spec: &ToolSpec, root: &Value) -> Collected {
+    let mut out = Collected::default();
+    for item in items_of(root, spec.items.as_ref()) {
+        let field = |selector: Option<&Selector>| select_relative(Some(item), root, selector);
+        let item_paths: Vec<String> = field(spec.path.as_ref()).iter().flat_map(strings).collect();
+        let old = field(spec.old.as_ref()).and_then(|value| value_text(&value));
+        let new = field(spec.new.as_ref()).and_then(|value| value_text(&value));
+        if old.is_some() || new.is_some() {
+            out.edits.push(EditDetail {
+                path: item_paths.first().map(|path| path.trim().to_owned()),
+                old: old.unwrap_or_default(),
+                new: new.unwrap_or_default(),
+            });
+        }
+        for path in item_paths {
+            push_unique(&mut out.paths, path);
+        }
+        if let Some(patch) = field(spec.patch.as_ref()).and_then(|value| value_text(&value)) {
+            for path in parse_patch(&patch).paths {
+                push_unique(&mut out.paths, path);
+            }
+            out.patches.push(patch);
+        }
+        if let Some(command) = field(spec.command.as_ref()).map(|value| strings(&value).join(" ")) {
+            if !command.trim().is_empty() {
+                out.commands.push(command);
+            }
+        }
+        if let Some(text) = field(spec.text.as_ref()).and_then(|value| value_text(&value)) {
+            if spec.kind == "plan" {
+                out.plan.push(PlanItem {
+                    text,
+                    status: field(spec.status.as_ref()).and_then(|value| value_text(&value)),
+                });
+            } else if !text.trim().is_empty() {
+                out.texts.push(text);
+            }
+        }
+    }
+    out
+}
+
 /// 一次工具调用。`input` 是完整参数；是 JSON 字符串时先解开。没有声明的工具给工具名和截断后的参数原文。
 pub fn tool_part(
     tools: &BTreeMap<String, ToolSpec>,
@@ -124,13 +219,6 @@ pub fn tool_part(
     call: Option<String>,
     input: Option<&Value>,
 ) -> Part {
-    let parsed = input.and_then(|value| {
-        value
-            .as_str()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .filter(|value| value.is_object() || value.is_array())
-    });
-    let root = parsed.as_ref().or(input).unwrap_or(&Value::Null);
     let mut part = Part {
         role: role.to_owned(),
         tool: Some(name.to_owned()),
@@ -145,59 +233,33 @@ pub fn tool_part(
         }
         return part;
     };
+    let root = input_root(input);
+    let collected = collect(spec, &root);
     part.kind = spec.kind.clone();
-    let items = items_of(root, spec.items.as_ref());
-    let mut commands = Vec::new();
-    let mut texts = Vec::new();
-    let mut patches = Vec::new();
+    part.paths = collected.paths;
+    part.plan = collected.plan;
     let mut changes: Option<(u32, u32)> = None;
-    for item in items {
-        let field = |selector: Option<&Selector>| select_relative(Some(item), root, selector);
-        for path in field(spec.path.as_ref()).iter().flat_map(strings) {
-            push_unique(&mut part.paths, path);
-        }
-        let old = field(spec.old.as_ref()).and_then(|value| value_text(&value));
-        let new = field(spec.new.as_ref()).and_then(|value| value_text(&value));
-        if old.is_some() || new.is_some() {
-            let (added, removed) =
-                line_changes(old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""));
-            let total = changes.get_or_insert((0, 0));
-            total.0 += added;
-            total.1 += removed;
-        }
-        if let Some(patch) = field(spec.patch.as_ref()).and_then(|value| value_text(&value)) {
-            let parsed = parse_patch(&patch);
-            for path in parsed.paths {
-                push_unique(&mut part.paths, path);
-            }
-            let total = changes.get_or_insert((0, 0));
-            total.0 += parsed.added;
-            total.1 += parsed.removed;
-            patches.push(patch);
-        }
-        if let Some(command) = field(spec.command.as_ref()).map(|value| strings(&value).join(" ")) {
-            if !command.trim().is_empty() {
-                commands.push(command);
-            }
-        }
-        if let Some(text) = field(spec.text.as_ref()).and_then(|value| value_text(&value)) {
-            if spec.kind == "plan" {
-                part.plan.push(PlanItem {
-                    text,
-                    status: field(spec.status.as_ref()).and_then(|value| value_text(&value)),
-                });
-            } else if !text.trim().is_empty() {
-                texts.push(text);
-            }
-        }
+    for edit in &collected.edits {
+        let (added, removed) = line_changes(&edit.old, &edit.new);
+        let total = changes.get_or_insert((0, 0));
+        total.0 += added;
+        total.1 += removed;
+    }
+    for patch in &collected.patches {
+        let parsed = parse_patch(patch);
+        let total = changes.get_or_insert((0, 0));
+        total.0 += parsed.added;
+        total.1 += parsed.removed;
     }
     if let Some((added, removed)) = changes {
         part.added = Some(added);
         part.removed = Some(removed);
     }
-    part.background = select_relative(None, root, spec.background.as_ref())
+    part.background = select_relative(None, &root, spec.background.as_ref())
         .is_some_and(|value| value_bool(&value));
-    part.title = select_relative(None, root, spec.title.as_ref())
+    let commands = &collected.commands;
+    let texts = &collected.texts;
+    part.title = select_relative(None, &root, spec.title.as_ref())
         .and_then(|value| value_text(&value))
         .as_deref()
         .and_then(first_line)
@@ -209,12 +271,32 @@ pub fn tool_part(
     } else if !texts.is_empty() {
         texts.join("\n")
     } else {
-        patches.join("\n")
+        collected.patches.join("\n")
     };
     if !body.is_empty() {
         (part.text, part.cut) = shown(&body);
     }
     part
+}
+
+/// 工具调用点开后的完整内容；没有声明的工具返回 `None`（界面显示参数原文）。
+pub fn tool_detail(
+    tools: &BTreeMap<String, ToolSpec>,
+    name: &str,
+    input: Option<&Value>,
+) -> Option<ToolDetail> {
+    let spec = tools.get(name)?;
+    let root = input_root(input);
+    let collected = collect(spec, &root);
+    Some(ToolDetail {
+        kind: spec.kind.clone(),
+        paths: collected.paths,
+        commands: collected.commands,
+        edits: collected.edits,
+        patches: collected.patches,
+        texts: collected.texts,
+        plan: collected.plan,
+    })
 }
 
 /// `items` 指向的数组逐项借用；没声明或不是数组时整份参数就是唯一一项。
@@ -365,6 +447,37 @@ mod tests {
     }
 
     #[test]
+    fn detail_keeps_full_edits_patches_and_commands_by_declaration() {
+        let tools = tools(json!({
+            "editor": {"kind": "edit", "items": "/edits", "path": "/file", "old": "/from", "new": "/to"},
+            "apply_patch": {"kind": "edit", "patch": ""},
+            "run": {"kind": "command", "command": "/cmd"}
+        }));
+        let input = json!({"file": "a.rs", "edits": [{"from": "x\n", "to": "y\n"}, {"file": "b.rs", "from": "", "to": "z"}]});
+        let detail = tool_detail(&tools, "editor", Some(&input)).unwrap();
+        assert_eq!(detail.kind, "edit");
+        assert_eq!(
+            detail.edits,
+            vec![
+                EditDetail { path: Some("a.rs".into()), old: "x\n".into(), new: "y\n".into() },
+                EditDetail { path: Some("b.rs".into()), old: String::new(), new: "z".into() },
+            ]
+        );
+        assert_eq!(detail.paths, vec!["a.rs".to_owned(), "b.rs".to_owned()]);
+
+        let patch = "*** Begin Patch\n*** Add File: c.rs\n+hi\n*** End Patch";
+        let detail = tool_detail(&tools, "apply_patch", Some(&Value::String(patch.into()))).unwrap();
+        assert_eq!(detail.patches, vec![patch.to_owned()]);
+        assert_eq!(detail.paths, vec!["c.rs".to_owned()]);
+
+        let long = "x".repeat(PART_TEXT_CHARS + 10);
+        let detail = tool_detail(&tools, "run", Some(&json!({"cmd": long.clone()}))).unwrap();
+        assert_eq!(detail.commands, vec![long]);
+
+        assert!(tool_detail(&tools, "unknown", Some(&input)).is_none());
+    }
+
+    #[test]
     fn command_title_prefers_declared_description_and_keeps_full_command() {
         let tools = tools(json!({
             "Bash": {"kind": "command", "command": "/command", "title": "/description", "background": "/run_in_background"}
@@ -497,71 +610,5 @@ mod tests {
         assert_eq!(line_changes("a\nb\n", ""), (0, 2));
         assert_eq!(line_changes("a\nb\nc", "a\nx\nc"), (1, 1));
         assert_eq!(line_changes("a\nb\nc\nd", "b\na\nd\nc"), (2, 2));
-    }
-
-    /// 会话读取任务 S2 的对照数据：本机真实会话里每个工具调用的原始参数、整份 detail 会给前端的
-    /// 4000 字预览，以及按声明算出的 Part。`PARTS_DUMP_IN` 是 `[{agent, spec, files}]`，
-    /// 结果逐行写进 `PARTS_DUMP_OUT`，由前端 `parts-compare.test.ts` 比对。S5 删前端推断时一起删。
-    #[test]
-    #[ignore]
-    fn dump_parts_for_comparison() {
-        use std::io::Write;
-        let (Ok(input), Ok(output)) = (
-            std::env::var("PARTS_DUMP_IN"),
-            std::env::var("PARTS_DUMP_OUT"),
-        ) else {
-            return;
-        };
-        let preview = |text: &str| match text.char_indices().nth(4000) {
-            Some((end, _)) => format!("{}...", &text[..end]),
-            None => text.to_owned(),
-        };
-        let jobs: Vec<Value> =
-            serde_json::from_str(&std::fs::read_to_string(input).unwrap()).unwrap();
-        let mut out = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
-        for job in jobs {
-            let spec: crate::sessions::SessionSpec = serde_json::from_str(
-                &std::fs::read_to_string(job["spec"].as_str().unwrap()).unwrap(),
-            )
-            .unwrap();
-            for file in job["files"].as_array().unwrap() {
-                let path = std::path::Path::new(file.as_str().unwrap());
-                let messages = crate::session_files::messages(&spec, path);
-                let outputs: HashMap<String, String> = messages
-                    .iter()
-                    .filter(|message| message["role"] == "tool")
-                    .filter_map(|message| {
-                        Some((
-                            message["tool_call_id"].as_str()?.to_owned(),
-                            message["content"].as_str().unwrap_or("").to_owned(),
-                        ))
-                    })
-                    .collect();
-                for call in messages
-                    .iter()
-                    .filter_map(|message| message["tool_calls"].as_array())
-                    .flatten()
-                {
-                    let name = call["function"]["name"].as_str().unwrap_or("");
-                    let arguments = call["function"]["arguments"].as_str().unwrap_or("");
-                    let id = call["id"].as_str().map(str::to_owned);
-                    let result = id.as_ref().and_then(|id| outputs.get(id));
-                    let part = tool_part(
-                        &spec.tools,
-                        "assistant",
-                        name,
-                        id,
-                        Some(&Value::String(arguments.to_owned())),
-                    );
-                    let row = serde_json::json!({
-                        "agent": job["agent"], "file": file, "name": name,
-                        "input": preview(arguments),
-                        "output": result.map(|text| preview(text)),
-                        "part": part,
-                    });
-                    writeln!(out, "{row}").unwrap();
-                }
-            }
-        }
     }
 }

@@ -163,3 +163,171 @@ dd {
   flex-wrap: wrap;
   gap: 6px;
 }
+.device-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 3px 4px;
+}
+.device-row[data-selected] {
+  background: var(--hover);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+th,
+td {
+  text-align: left;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+tr.clickable {
+  cursor: pointer;
+}
+tr.clickable:hover {
+  background: var(--hover);
+}
+.tone-warn {
+  color: var(--berth-primary);
+}
+.tone-danger {
+  color: var(--berth-destructive);
+}
+.monitor td,
+.monitor th {
+  padding: 5px 8px;
+}
+.monitor th {
+  font-weight: 500;
+  color: var(--muted);
+}
+.monitor .status {
+  width: 10px;
+  padding-right: 0;
+}
+.monitor .dot {
+  display: inline-block;
+}
+.monitor .name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.monitor .caret {
+  display: inline-block;
+  width: 12px;
+  color: var(--muted);
+}
+.monitor tr[data-open] {
+  background: var(--hover);
+}
+.monitor tr.expand > td {
+  padding: 4px 8px 12px 26px;
+  white-space: normal;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+.meter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 120px;
+}
+.meter .bar {
+  flex: 1;
+  max-width: 80px;
+  margin: 0;
+}
+.meter .num {
+  min-width: 34px;
+}
+.meter .net {
+  min-width: 140px;
+  font-size: 11px;
+}
+.wave.spark {
+  flex: none;
+  width: 80px;
+  background: none;
+}
+.wave.spark .grid {
+  display: none;
+}
+.wave.spark polyline {
+  stroke-width: 1.5;
+}
+.detail .charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px 16px;
+  margin-bottom: 8px;
+}
+.detail h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.wave {
+  display: block;
+  width: 100%;
+  background: color-mix(in srgb, var(--berth-foreground) 5%, transparent);
+  border-radius: var(--radius);
+}
+.wave.empty {
+  height: 64px;
+}
+.wave polygon {
+  fill: var(--berth-foreground);
+  opacity: 0.22;
+}
+.wave polyline {
+  fill: none;
+  stroke: var(--berth-foreground);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.wave polyline.alt {
+  stroke-dasharray: 4 3;
+  opacity: 0.75;
+}
+.wave .grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.wave.tone-warn polygon {
+  fill: var(--berth-primary);
+}
+.wave.tone-warn polyline {
+  stroke: var(--berth-primary);
+}
+.wave.tone-danger polygon {
+  fill: var(--berth-destructive);
+}
+.wave.tone-danger polyline {
+  stroke: var(--berth-destructive);
+}
+.bar {
+  height: 6px;
+  margin: 2px 0 8px;
+  background: var(--berth-muted, rgba(127, 127, 127, 0.2));
+  border-radius: 3px;
+  overflow: hidden;
+}
+.bar > span {
+  display: block;
+  height: 100%;
+  background: var(--berth-foreground);
+}
+.bar.tone-warn > span {
+  background: var(--berth-primary);
+}
+.bar.tone-danger > span {
+  background: var(--berth-destructive);
+}

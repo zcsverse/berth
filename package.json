@@ -1,7 +1,7 @@
 {
   "name": "berth",
   "private": true,
-  "version": "0.39.1",
+  "version": "0.40.0",
   "packageManager": "pnpm@11.9.0",
   "scripts": {
     "dev": "next dev --turbopack",
@@ -18,7 +18,7 @@
     "test:coverage": "vitest run --coverage",
     "perf:budget": "node scripts/perf-budget.mjs",
     "tauri:prepare-sidecars": "node src-tauri/scripts/prepare-sidecars.mjs",
-    "tauri:before-dev": "pnpm tauri:prepare-sidecars --dev && pnpm dev",
+    "tauri:before-dev": "pnpm dev",
     "tauri:before-build": "pnpm build && pnpm tauri:prepare-sidecars",
     "postinstall": "node scripts/sync-pdfjs-assets.mjs"
   },

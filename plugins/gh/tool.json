@@ -2,11 +2,12 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "gh",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "engines": {
     "berth": ">=0.39"
   },
   "requires": {
+    "env": 1,
     "process": 1,
     "http": 1,
     "storage": 1
@@ -17,7 +18,7 @@
       "name": "Git & GitHub",
       "roles": [],
       "tags": ["cli", "github", "git"],
-      "description": "Git plus GitHub's official CLI (gh). Settings here hold Berth's Git program and the accounts used for git push/pull and Discover; agents use gh to open PRs, watch CI checks and address review feedback without leaving Berth.",
+      "description": "GitHub workspace sidebar (current repo PRs/Issues/CI, My Repos, Stars, Search & Trending) plus visual repository details and gh CLI integration.",
       "homepage": "https://cli.github.com"
     },
     "install": {
@@ -33,14 +34,14 @@
     },
     "view": [
       {
-        "id": "discover",
+        "id": "github",
         "title": {
-          "en": "Discover",
-          "zh-CN": "发现"
+          "en": "GitHub",
+          "zh-CN": "GitHub"
         },
-        "icon": "views/discover.svg",
+        "icon": "views/github.svg",
         "location": "sidebar",
-        "script": "views/discover.js"
+        "page": "ui/sidebar.html"
       },
       {
         "id": "repo",
@@ -48,7 +49,7 @@
           "en": "Repository",
           "zh-CN": "仓库详情"
         },
-        "icon": "views/discover.svg",
+        "icon": "views/github.svg",
         "location": "tab",
         "page": "ui/repo.html"
       },

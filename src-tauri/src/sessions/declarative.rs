@@ -18,8 +18,8 @@ use walkdir::WalkDir;
 
 use crate::models::agent::parse_known_agent_type;
 use crate::models::{
-    AgentType, ContentBlock, ContextSource, ConversationDetail, ConversationSummary, MessageRole,
-    MessageTurn,
+    AgentType, ContentBlock, ContextSource, ConversationDetail, ConversationSummary, ImageData,
+    MessageRole, MessageTurn,
     TurnRole, TurnUsage, UnifiedMessage,
 };
 use crate::sessions::{
@@ -45,6 +45,10 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 工具调用 meta 中的技能名列表键，前端据此统计与筛选。
 const SKILL_META_KEY: &str = "berth.skills";
+/// 工具调用点开后的内容（按 `tools` 声明取出，见 [`berth_tool_core::tool_parts::ToolDetail`]）。
+const DETAIL_META_KEY: &str = "berth.detail";
+/// 工具调用按声明算出的种类与一行标题（`{kind, title}`），整份会话带上，供轨迹等摘要用。
+const TOOL_META_KEY: &str = "berth.tool";
 
 fn skill_names(tool_name: &str, input: &str, spec: &SkillSpec) -> Vec<String> {
     let mut names = Vec::new();
@@ -92,6 +96,64 @@ fn annotate_skills(turns: &mut [MessageTurn], spec: &SkillSpec) {
         let meta = meta.get_or_insert_with(|| Value::Object(Map::new()));
         if let Some(object) = meta.as_object_mut() {
             object.insert(SKILL_META_KEY.to_owned(), Value::from(names));
+        }
+    }
+}
+
+/// 给每个工具调用写入 `meta["berth.tool"]`；没声明的工具种类为 `tool`、标题为工具名。
+fn annotate_tool_kinds(
+    turns: &mut [MessageTurn],
+    tools: &BTreeMap<String, berth_tool_core::tool_parts::ToolSpec>,
+) {
+    for block in turns.iter_mut().flat_map(|turn| turn.blocks.iter_mut()) {
+        let ContentBlock::ToolUse {
+            tool_name,
+            input_preview,
+            meta,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let input = input_preview.clone().map(Value::String);
+        let part =
+            berth_tool_core::tool_parts::tool_part(tools, "assistant", tool_name, None, input.as_ref());
+        let meta = meta.get_or_insert_with(|| Value::Object(Map::new()));
+        if let Some(object) = meta.as_object_mut() {
+            object.insert(
+                TOOL_META_KEY.to_owned(),
+                serde_json::json!({ "kind": part.kind, "title": part.title }),
+            );
+        }
+    }
+}
+
+/// 给声明过的工具调用写入 `meta["berth.detail"]`；只在取原文（卡片点开）时调用，整份会话不带。
+fn annotate_tool_details(
+    turns: &mut [MessageTurn],
+    tools: &BTreeMap<String, berth_tool_core::tool_parts::ToolSpec>,
+) {
+    for block in turns.iter_mut().flat_map(|turn| turn.blocks.iter_mut()) {
+        let ContentBlock::ToolUse {
+            tool_name,
+            input_preview,
+            meta,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let input = input_preview.clone().map(Value::String);
+        let Some(detail) = berth_tool_core::tool_parts::tool_detail(tools, tool_name, input.as_ref())
+        else {
+            continue;
+        };
+        let Ok(detail) = serde_json::to_value(detail) else {
+            continue;
+        };
+        let meta = meta.get_or_insert_with(|| Value::Object(Map::new()));
+        if let Some(object) = meta.as_object_mut() {
+            object.insert(DETAIL_META_KEY.to_owned(), detail);
         }
     }
 }
@@ -528,6 +590,7 @@ impl DeclarativeSessionParser {
         };
         let mut turns = group_turns(parsed.messages);
         annotate_skills(&mut turns, &self.spec.skills);
+        annotate_tool_kinds(&mut turns, &self.spec.tools);
         Ok(ConversationDetail {
             summary,
             context: parsed
@@ -1942,10 +2005,9 @@ fn message_blocks(
                     .iter()
                     .filter_map(|item| content_block(item, preview))
                     .collect();
-                if blocks
-                    .iter()
-                    .any(|block| !matches!(block, ContentBlock::Text { .. }))
-                {
+                if blocks.iter().any(|block| {
+                    !matches!(block, ContentBlock::Text { .. } | ContentBlock::Image { .. })
+                }) {
                     return blocks;
                 }
             }
@@ -1957,7 +2019,7 @@ fn message_blocks(
                 output_tokens,
                 is_error,
                 agent_stats: None,
-                images: Vec::new(),
+                images: content_images(content),
             }]
         }
         "user" | "system" | "developer" => {
@@ -2028,6 +2090,47 @@ fn tool_call_block(value: &Value, preview: usize) -> Option<ContentBlock> {
     })
 }
 
+/// 图片块的 base64 与类型：`data` + `mimeType`，`source: {data, media_type}`，或 `image_url` 里的 data URL。
+fn image_data(value: &Value) -> Option<ImageData> {
+    let source = value.get("source").unwrap_or(value);
+    let mime = source
+        .get("mimeType")
+        .or_else(|| source.get("mime_type"))
+        .or_else(|| source.get("media_type"))
+        .and_then(Value::as_str);
+    if let (Some(data), Some(mime)) = (source.get("data").and_then(Value::as_str), mime) {
+        return Some(ImageData {
+            data: data.to_owned(),
+            mime_type: mime.to_owned(),
+            uri: None,
+        });
+    }
+    let url = value.get("image_url")?;
+    let url = url.as_str().or_else(|| url.get("url").and_then(Value::as_str))?;
+    let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    Some(ImageData {
+        data: data.to_owned(),
+        mime_type: mime.to_owned(),
+        uri: None,
+    })
+}
+
+/// 工具结果内容数组里的图片（读图片文件、截图等）。
+fn content_images(content: Option<&Value>) -> Vec<ImageData> {
+    content
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("image" | "input_image")
+            )
+        })
+        .filter_map(image_data)
+        .collect()
+}
+
 fn content_block(value: &Value, preview: usize) -> Option<ContentBlock> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
@@ -2091,9 +2194,14 @@ fn content_block(value: &Value, preview: usize) -> Option<ContentBlock> {
                     .or_else(|| value.get("is_error"))
                     .is_some_and(value_bool),
                 agent_stats: None,
-                images: Vec::new(),
+                images: content_images(value.get("content")),
             })
         }
+        "image" | "input_image" => image_data(value).map(|image| ContentBlock::Image {
+            data: image.data,
+            mime_type: image.mime_type,
+            uri: None,
+        }),
         _ => None,
     }
 }
@@ -2331,6 +2439,47 @@ impl BindValue {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn images_in_prompts_and_tool_results_keep_their_bytes() {
+        let images = |block: Option<ContentBlock>| match block {
+            Some(ContentBlock::ToolResult { images, .. }) => images
+                .into_iter()
+                .map(|image| (image.mime_type, image.data))
+                .collect::<Vec<_>>(),
+            Some(ContentBlock::Image {
+                mime_type, data, ..
+            }) => vec![(mime_type, data)],
+            _ => Vec::new(),
+        };
+        let pair = |mime: &str, data: &str| vec![(mime.to_owned(), data.to_owned())];
+        // 工具结果里的 `source` 形状
+        let result = json!({"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+        ]});
+        assert_eq!(images(content_block(&result, 100)), pair("image/png", "AAAA"));
+        // 提问里的 `data` + `mimeType` 与 data URL
+        let pasted = json!({"type": "image", "data": "BBBB", "mimeType": "image/jpeg"});
+        assert_eq!(images(content_block(&pasted, 100)), pair("image/jpeg", "BBBB"));
+        let url = json!({"type": "input_image", "image_url": "data:image/gif;base64,CCCC"});
+        assert_eq!(images(content_block(&url, 100)), pair("image/gif", "CCCC"));
+        // 角色为工具的消息：文字与图片仍收成一条可配对的结果
+        let content = json!([{"type": "text", "text": "ok"}, {"type": "image", "data": "DDDD", "mimeType": "image/png"}]);
+        let blocks = message_blocks(
+            "tool",
+            None,
+            Some(&content),
+            Some("t".into()),
+            false,
+            None,
+            None,
+            None,
+            None,
+            100,
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(images(blocks.into_iter().next()), pair("image/png", "DDDD"));
+    }
 
     fn jsonl_spec(path: &Path) -> SessionSpec {
         serde_json::from_value(json!({

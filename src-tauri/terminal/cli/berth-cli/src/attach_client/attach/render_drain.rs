@@ -1,8 +1,8 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use berth_term_proto::AttachFrameDecoder;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 use crate::attach_client::ClientError;
 

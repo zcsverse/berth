@@ -127,6 +127,14 @@ pub async fn plugin_views(
         .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
 }
 
+/// 插件存储（`berth.storage`）也会被 Agent 经 `berth tools call` 改：监视它的 state 目录，界面跟着重读。
+fn watch_storage(plugin: &str) {
+    if let Ok(dir) = berth_tool_core::paths::plugin_state_dir(plugin) {
+        let _ = std::fs::create_dir_all(&dir);
+        crate::data_watch::watch(&dir, &format!("plugin:{plugin}"));
+    }
+}
+
 fn handle(request: PluginViewsRequest) -> Result<PluginViewsResponse, AppCommandError> {
     // 脚本里的 `berth.knowledge`：与 berth-cli 注入同一组服务函数（只生效第一次）。
     berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
@@ -184,6 +192,7 @@ fn handle(request: PluginViewsRequest) -> Result<PluginViewsResponse, AppCommand
             run_id,
         } => {
             manifest(&plugin)?;
+            watch_storage(&plugin);
             let cancel = berth_plugin_api::Cancel::default();
             if let Some(id) = &run_id {
                 runs().insert(id.clone(), cancel.clone());
@@ -207,6 +216,7 @@ fn handle(request: PluginViewsRequest) -> Result<PluginViewsResponse, AppCommand
             project,
         } => {
             manifest(&plugin)?;
+            watch_storage(&plugin);
             let package = crate::tool::asset_repository::tool_package_dir(&plugin)?;
             let project = project.unwrap_or(Value::Null);
             let result = berth_plugin_api::page::call(
@@ -244,6 +254,7 @@ pub fn page_asset(path: &str, origin: &str) -> Result<berth_plugin_api::page::As
             berth_tool_core::views::Source::Script(_) => None,
         })
         .chain(berth_tool_core::editors::parse(&raw).0.into_iter().map(|editor| editor.page))
+        .chain(berth_tool_core::settings::parse(&raw).0.and_then(|spec| spec.page))
         .collect();
     let allow_external_images = raw["permissions"]
         .as_array()

@@ -58,19 +58,6 @@ pub(crate) fn inbox_ls(root: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `berth knowledge inbox add`
-pub(crate) fn inbox_add(
-    root: &Path,
-    kind: &str,
-    source: &str,
-    title: &str,
-    result: &str,
-    body: &str,
-) -> Result<(), String> {
-    let item = inbox::add(root, kind, source, title, result, body).map_err(|error| error.to_string())?;
-    print_json(&item)
-}
-
 /// `berth knowledge inbox remove`
 pub(crate) fn inbox_remove(root: &Path, source: &str) -> Result<(), String> {
     let removed = inbox::remove(root, source).map_err(|error| error.to_string())?;

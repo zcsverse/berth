@@ -21,7 +21,7 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.39.1"
+version = "0.40.0"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -197,16 +197,17 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# 上游 v3 分支（含 alpha.6 之后的修复，如 Linux 打包 #16338）；升级时只改 rev。
+# 上游 v3 分支的 fork（含 alpha.6 之后的修复，如 Linux 打包 #16338），分支 berth/cef-close-commands 在
+# 上游 17a5273 之上补了：屏蔽 Ctrl+W 等关闭命令（关掉宿主 browser 后窗口空死）、Chrome 保留快捷键先交给页面（终端要 Ctrl+W/T/N）；升级时在 fork 上 rebase 后改 rev。
 [patch.crates-io]
-tauri = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-runtime = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-runtime-cef = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-macros = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-codegen = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-utils = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
-tauri-plugin = { git = "https://github.com/tauri-apps/tauri", rev = "17a527316d3aee46f7185c178d3b3122d8ebfd7b" }
+tauri = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-build = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-runtime = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-runtime-cef = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-macros = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-codegen = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-utils = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri-plugin = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
 
 [dev-dependencies]
 tempfile = "3"

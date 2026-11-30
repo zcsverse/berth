@@ -43,11 +43,36 @@ export interface ResourceSnapshot {
 // 资源变化没有事件可订阅，只能轮询；窗口不可见时不读。
 const IDLE_MS = 10_000
 const OPEN_MS = 2_000
-// 每组最多列几个进程，其余只计入合计
+// 每组最多列几种进程（同名合并后），其余只计入合计
 const TOP_PROCESSES = 5
 
 const percent = (used: number, total: number) =>
   total > 0 ? Math.round((used / total) * 100) : 0
+
+type ProcessRow = {
+  name: string
+  count: number
+  cpuPercent: number
+  memory: number
+}
+
+/** 同名进程（WebKit 的一串子进程等）合成一行，按内存降序。 */
+function mergeByName(
+  processes: ResourceSnapshot["berth"][number]["processes"]
+): ProcessRow[] {
+  const rows = new Map<string, ProcessRow>()
+  for (const { name, cpuPercent, memory } of processes) {
+    const row = rows.get(name)
+    if (row) {
+      row.count += 1
+      row.cpuPercent += cpuPercent
+      row.memory += memory
+    } else {
+      rows.set(name, { name, count: 1, cpuPercent, memory })
+    }
+  }
+  return [...rows.values()].sort((a, b) => b.memory - a.memory)
+}
 
 function formatBytes(bytes: number): string {
   const gb = bytes / 1024 ** 3
@@ -105,7 +130,9 @@ export function StatusBarResources({ className }: { className?: string }) {
           data-berth-status-resources-trigger
         >
           <Cpu className="size-3.5 shrink-0" />
-          <span className={usageTextColorClass(cpu)}>{cpu}%</span>
+          <span className={usageTextColorClass(cpu)}>
+            {t("cpu")} {cpu}%
+          </span>
           <span className="text-muted-foreground/60">·</span>
           <span className={usageTextColorClass(memory)}>
             {t("memoryShort")} {memory}%
@@ -151,42 +178,43 @@ export function StatusBarResources({ className }: { className?: string }) {
           </span>
         </div>
         <div className="max-h-72 space-y-2.5 overflow-y-auto text-[11px]">
-          {berth.map((group) => (
-            <div key={group.kind}>
-              <div className="flex items-baseline gap-2 font-medium">
-                {t(`groups.${group.kind}`)}
-                <span className="ml-auto tabular-nums text-muted-foreground">
-                  {group.cpuPercent.toFixed(1)}% · {formatBytes(group.memory)}
-                </span>
-              </div>
-              {group.processes.length === 0 ? (
-                <div className="pl-3 text-muted-foreground">{t("none")}</div>
-              ) : (
-                group.processes.slice(0, TOP_PROCESSES).map((process) => (
-                  <div
-                    key={process.pid}
-                    className="flex items-baseline gap-2 pl-3 text-muted-foreground"
-                  >
-                    <span className="min-w-0 truncate">{process.name}</span>
-                    <span className="shrink-0 text-[10px] text-muted-foreground/60">
-                      {process.pid}
-                    </span>
-                    <span className="ml-auto shrink-0 tabular-nums">
-                      {process.cpuPercent.toFixed(1)}% ·{" "}
-                      {formatBytes(process.memory)}
+          {berth
+            .filter((group) => group.processes.length > 0)
+            .map((group) => {
+              const rows = mergeByName(group.processes)
+              return (
+                <div key={group.kind}>
+                  <div className="flex items-baseline gap-2 font-medium">
+                    {t(`groups.${group.kind}`)}
+                    <span className="ml-auto tabular-nums text-muted-foreground">
+                      {group.cpuPercent.toFixed(1)}% ·{" "}
+                      {formatBytes(group.memory)}
                     </span>
                   </div>
-                ))
-              )}
-              {group.processes.length > TOP_PROCESSES && (
-                <div className="pl-3 text-muted-foreground/60">
-                  {t("more", {
-                    count: group.processes.length - TOP_PROCESSES,
-                  })}
+                  {rows.slice(0, TOP_PROCESSES).map((row) => (
+                    <div
+                      key={row.name}
+                      className="flex items-baseline gap-2 pl-3 text-muted-foreground"
+                    >
+                      <span className="min-w-0 truncate">{row.name}</span>
+                      {row.count > 1 && (
+                        <span className="shrink-0 text-[10px] text-muted-foreground/60">
+                          ×{row.count}
+                        </span>
+                      )}
+                      <span className="ml-auto shrink-0 tabular-nums">
+                        {row.cpuPercent.toFixed(1)}% · {formatBytes(row.memory)}
+                      </span>
+                    </div>
+                  ))}
+                  {rows.length > TOP_PROCESSES && (
+                    <div className="pl-3 text-muted-foreground/60">
+                      {t("more", { count: rows.length - TOP_PROCESSES })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          ))}
+              )
+            })}
         </div>
       </PopoverContent>
     </Popover>

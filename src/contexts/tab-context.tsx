@@ -5,18 +5,12 @@ import { useTranslations } from "next-intl"
 import { useShallow } from "zustand/react/shallow"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
-import { useSortedAvailableAgents } from "@/hooks/use-sorted-available-agents"
 import { subscribe } from "@/lib/platform"
 import {
   refreshTerminalInventory,
   useTerminalInventoryQueryState,
 } from "@/lib/terminal/terminal-inventory-query"
-import {
-  runCorrectionOnce,
-  runRecoveryOnce,
-  useTabStore,
-  type TabItem,
-} from "@/stores/tab-store"
+import { runRecoveryOnce, useTabStore, type TabItem } from "@/stores/tab-store"
 import {
   CONVERSATION_CHANGED_EVENT,
   PRIMARY_TABS_CHANGED_EVENT,
@@ -36,21 +30,17 @@ interface TabProviderProps {
 
 /**
  * Thin lifecycle glue for `useTabStore`: injects the React-land dependencies
- * (i18n labels, `activateConversationPane`, agent availability)
- * and drives the effects that need a React lifecycle — the persisted-tab
- * hydration, the debounced CAS save, the cross-client
- * `primary-tabs://changed` and
- * sub-session `conversation://changed` subscriptions, the provisional-agent
- * correction gate, and post-hydration recovery. All state and logic live in the
+ * (i18n labels, `activateConversationPane`) and drives the effects that need a
+ * React lifecycle — the persisted-tab hydration, the debounced CAS save, the
+ * cross-client `primary-tabs://changed` and sub-session `conversation://changed`
+ * subscriptions, and post-hydration recovery. All state and logic live in the
  * store; this component renders nothing but `children`.
  */
 export function TabProvider({ children }: TabProviderProps) {
   const t = useTranslations("Folder.tabContext")
   const { activateConversationPane } = useWorkspaceActions()
-  const { sortedTypes: sortedAvailableAgents, fresh: agentsFresh } =
-    useSortedAvailableAgents()
 
-  // App-workspace gates for the correction / recovery / child-reconcile effects.
+  // App-workspace gates for the recovery / child-reconcile effects.
   const foldersHydrated = useAppWorkspaceStore((s) => s.foldersHydrated)
   const conversations = useAppWorkspaceStore((s) => s.conversations)
   const activeFolderId = useAppWorkspaceStore((s) => s.activeFolderId)
@@ -62,7 +52,6 @@ export function TabProvider({ children }: TabProviderProps) {
   // nothing, so subscribing here doesn't cascade to any consumer).
   const rawTabs = useTabStore((s) => s.rawTabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
-  const draftRetargetRequests = useTabStore((s) => s.draftRetargetRequests)
   const tabsHydrated = useTabStore((s) => s.tabsHydrated)
   const terminalInventoryResolved = useTabStore(
     (s) => s.terminalInventoryResolved
@@ -87,17 +76,6 @@ export function TabProvider({ children }: TabProviderProps) {
   useEffect(() => {
     useTabStore.getState().setSideEffects({ activateConversationPane })
   }, [activateConversationPane])
-
-  useEffect(() => {
-    useTabStore
-      .getState()
-      .setAgentAvailability(sortedAvailableAgents, agentsFresh)
-  }, [sortedAvailableAgents, agentsFresh])
-
-  // Disconnect + retarget each queued draft-retarget request.
-  useEffect(() => {
-    useTabStore.getState().consumeDraftRetargets()
-  }, [draftRetargetRequests])
 
   // Hydrate persisted presentation preferences and independently subscribe to
   // the app-level terminal inventory. Runtime TerminalTabs are projected only
@@ -233,15 +211,6 @@ export function TabProvider({ children }: TabProviderProps) {
     }
   }, [])
 
-  // Correction must wait for the fresh agent list, hydrated tabs, and hydrated
-  // folders (so folder defaults resolve). One-shot per session via the store.
-  useEffect(() => {
-    if (!agentsFresh) return
-    if (!tabsHydrated) return
-    if (!foldersHydrated) return
-    runCorrectionOnce()
-  }, [agentsFresh, tabsHydrated, foldersHydrated])
-
   // A project home is derived from the active folder, not persisted in the
   // primary-tabs wire format. Re-establish that invariant after both folder and
   // terminal hydration even when persisted terminal tabs already exist.
@@ -262,16 +231,8 @@ export interface TabContextValue {
   tabs: TabItem[]
   activeTabId: string | null
   tabsHydrated: boolean
-  openTab: (
-    folderId: number,
-    conversationId: number,
-    agentType: AgentType,
-    pin?: boolean,
-    title?: string
-  ) => void
   openTerminalTab: (tab: TerminalTab, activate?: boolean) => void
   activateFolderWorkspace: (folderId: number) => void
-  ensureFolderConversationTabs: (folderId: number) => void
   updateTerminalLastKnownCwd: (terminalId: string, cwd: string) => void
   closeTab: (tabId: string) => void
   closeConversationTab: (
@@ -285,32 +246,6 @@ export interface TabContextValue {
   switchTab: (tabId: string) => void
   pinTab: (tabId: string) => void
   consumeRemoteActivation: () => boolean
-  openNewConversationTab: (
-    folderId: number,
-    workingDir: string,
-    options?: {
-      inheritFromActive?: boolean
-      folderDefaultAgent?: AgentType | null
-      activate?: boolean
-    }
-  ) => void
-  openChatModeTab: () => void
-  setChatDraftWorkingDir: (tabId: string, workingDir: string) => void
-  confirmDraftAgent: (tabId: string, agentType: AgentType) => void
-  setDraftAgentFromFallback: (tabId: string, agentType: AgentType) => void
-  bindConversationTab: (
-    tabId: string,
-    conversationId: number,
-    agentType: AgentType,
-    title: string,
-    runtimeConversationId?: number,
-    folderId?: number,
-    workingDir?: string
-  ) => void
-  setTabRuntimeConversationId: (
-    tabId: string,
-    runtimeConversationId: number
-  ) => void
   reorderTabs: (reorderedTabs: TabItem[]) => void
 }
 
@@ -328,10 +263,8 @@ export function useTabContext(): TabContextValue {
       tabs: s.tabs,
       activeTabId: s.activeTabId,
       tabsHydrated: s.tabsHydrated,
-      openTab: s.openTab,
       openTerminalTab: s.openTerminalTab,
       activateFolderWorkspace: s.activateFolderWorkspace,
-      ensureFolderConversationTabs: s.ensureFolderConversationTabs,
       updateTerminalLastKnownCwd: s.updateTerminalLastKnownCwd,
       closeTab: s.closeTab,
       closeConversationTab: s.closeConversationTab,
@@ -341,13 +274,6 @@ export function useTabContext(): TabContextValue {
       switchTab: s.switchTab,
       pinTab: s.pinTab,
       consumeRemoteActivation: s.consumeRemoteActivation,
-      openNewConversationTab: s.openNewConversationTab,
-      openChatModeTab: s.openChatModeTab,
-      setChatDraftWorkingDir: s.setChatDraftWorkingDir,
-      confirmDraftAgent: s.confirmDraftAgent,
-      setDraftAgentFromFallback: s.setDraftAgentFromFallback,
-      bindConversationTab: s.bindConversationTab,
-      setTabRuntimeConversationId: s.setTabRuntimeConversationId,
       reorderTabs: s.reorderTabs,
     }))
   )

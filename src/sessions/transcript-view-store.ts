@@ -201,17 +201,34 @@ export function useTranscriptDetail(conversationId: number) {
 // ponytail: 定时 stat 轮询；需要亚秒级延迟时改为后端文件 watcher 推事件
 export const LIVE_POLL_MS = 2_000
 
-const livePollers = new Map<number, { count: number; stop: () => void }>()
+/** 一路会话数据：手上的源文件版本（还没读到为空）与版本变了时的重读。 */
+interface RevisionListener {
+  current: () => string | null | undefined
+  reload: () => Promise<unknown>
+}
 
-function startLivePoller(id: number): () => void {
+/** 会话 id → 监听者；每个会话只有一个计时器，正文与目录共用同一次版本查询。 */
+const revisionWatchers = new Map<
+  number,
+  { listeners: Set<RevisionListener>; stop: () => void }
+>()
+
+function startRevisionPoller(
+  id: number,
+  listeners: Set<RevisionListener>
+): () => void {
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const tick = async () => {
-    const current = transcriptDetailOf(id)
-    if (document.visibilityState === "visible" && current?.source_revision) {
+    const loaded = [...listeners].filter((listener) => listener.current())
+    if (document.visibilityState === "visible" && loaded.length > 0) {
       const revision = await getConversationSourceRevision(id).catch(() => null)
-      if (!stopped && revision && revision !== current.source_revision) {
-        await loadTranscript(id, true)
+      if (!stopped && revision) {
+        await Promise.all(
+          loaded
+            .filter((listener) => listener.current() !== revision)
+            .map((listener) => listener.reload())
+        )
       }
     }
     if (!stopped) timer = setTimeout(tick, LIVE_POLL_MS)
@@ -223,24 +240,35 @@ function startLivePoller(id: number): () => void {
   }
 }
 
-/** 订阅会话源文件的新写入（自动重读），返回退订；多处订阅同一会话只轮询一次。 */
-export function retainLiveTranscript(conversationId: number): () => void {
-  const existing = livePollers.get(conversationId)
-  if (existing) existing.count += 1
-  else
-    livePollers.set(conversationId, {
-      count: 1,
-      stop: startLivePoller(conversationId),
-    })
+/** 订阅会话源文件版本变化，返回退订；同一会话的所有订阅共用一个轮询。 */
+export function watchSourceRevision(
+  id: number,
+  listener: RevisionListener
+): () => void {
+  let watcher = revisionWatchers.get(id)
+  if (!watcher) {
+    const listeners = new Set<RevisionListener>()
+    watcher = { listeners, stop: startRevisionPoller(id, listeners) }
+    revisionWatchers.set(id, watcher)
+  }
+  watcher.listeners.add(listener)
   return () => {
-    const poller = livePollers.get(conversationId)
-    if (!poller) return
-    poller.count -= 1
-    if (poller.count === 0) {
-      poller.stop()
-      livePollers.delete(conversationId)
+    const current = revisionWatchers.get(id)
+    if (!current) return
+    current.listeners.delete(listener)
+    if (current.listeners.size === 0) {
+      current.stop()
+      revisionWatchers.delete(id)
     }
   }
+}
+
+/** 订阅会话源文件的新写入（自动重读），返回退订；多处订阅同一会话只轮询一次。 */
+export function retainLiveTranscript(conversationId: number): () => void {
+  return watchSourceRevision(conversationId, {
+    current: () => transcriptDetailOf(conversationId)?.source_revision,
+    reload: () => loadTranscript(conversationId, true),
+  })
 }
 
 /** 会话源文件有新写入时自动重读；多个视图订阅同一会话只轮询一次。 */

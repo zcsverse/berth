@@ -22,6 +22,7 @@ mod control;
 mod control_pending;
 pub mod db;
 pub mod devices;
+pub mod data_watch;
 pub mod event_bridge;
 #[cfg(all(target_os = "linux", feature = "tauri-runtime"))]
 mod cef_focus;
@@ -84,8 +85,35 @@ mod tauri_app {
         workspace_state::current_document,
     };
     use tauri::Manager;
+    use tauri_runtime_cef::{ConsoleMessageLevel, WebviewWindowBuilderCefExt};
 
     static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+
+    /// 将 CEF 渲染进程中的错误级控制台消息（含 CSP 拦截、未捕获异常、资源加载失败）写入
+    /// `berth.*.log`。正式版 CEF 默认 `log_severity = WARNING`，Chromium 不会把 JS 报错落进
+    /// `cef.log`，缺少这层转发时白屏/卡启动页完全不可见。
+    fn log_webview_console_message(msg: tauri_runtime_cef::ConsoleMessage) {
+        let is_error = matches!(
+            msg.level,
+            ConsoleMessageLevel::Error | ConsoleMessageLevel::Fatal
+        );
+        let is_csp_warning = matches!(msg.level, ConsoleMessageLevel::Warning)
+            && msg.message.contains("Content Security Policy");
+        if !is_error && !is_csp_warning {
+            return;
+        }
+        const MAX_LEN: usize = 2048;
+        let text = if msg.message.len() > MAX_LEN {
+            let mut end = MAX_LEN;
+            while !msg.message.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &msg.message[..end])
+        } else {
+            msg.message
+        };
+        tracing::error!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
+    }
 
     /// CEF 运行时参数。
     /// - 关闭 Chromium 自带的组件更新、Safe Browsing、安全 DNS、网络时间等后台外联，避免国内网络超时或意外请求；
@@ -328,6 +356,9 @@ mod tauri_app {
                     )
                     .map_err(|error| error.to_string())?;
                 app.manage(database);
+                crate::data_watch::init(crate::event_bridge::EventEmitter::tauri(
+                    app.handle().clone(),
+                ));
                 // control socket 是尽力启动的本机控制面；复用 folder 核心
                 // 实现响应 CLI 的 project/open 请求。
                 crate::control::spawn(
@@ -492,7 +523,8 @@ mod tauri_app {
                     let builder = tauri::WebviewWindowBuilder::new(app, "main", url)
                         .title("Berth")
                         .inner_size(1260.0, 860.0)
-                        .min_inner_size(400.0, 600.0);
+                        .min_inner_size(400.0, 600.0)
+                        .on_console_message(log_webview_console_message);
                     let builder = windows::apply_platform_window_style(builder);
                     // The workspace title bar is taller than the shared default
                     // (it hosts the tab strips), so nudge the native macOS

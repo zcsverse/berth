@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Circle,
   FileText,
+  MessagesSquare,
   Pencil,
   Play,
   SquareTerminal,
@@ -44,6 +45,9 @@ import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-termin
 import { useTabActions } from "@/stores/tab-store"
 import { cn } from "@/lib/utils"
 import { cronOf, parseCron, type Frequency } from "@/lib/automation-cron"
+import { showExpert } from "@/components/plugins/agent-run"
+import { useExperts } from "../group/expert-editor"
+import { useExpertConfigList } from "../group/group-experts"
 
 /** 运行记录只看最近几次；更早的结果在 `.berth/runs/<任务>/` 里。 */
 const RECENT_RUNS = 10
@@ -78,9 +82,13 @@ function IconAction({
   )
 }
 
+/** 执行者下拉的值：专家 `expert:<id>`（后台成员）或终端 Agent `agent:<id>`。 */
+const EXPERT = "expert:"
+const AGENT = "agent:"
+
 /**
  * 任务的定时执行：到点无人值守地跑这个任务，结果累积在下面；任务归档后不再触发（后端判断）。
- * 一个任务一条定时。
+ * 执行者可以是专家（发进项目群，后台跑，回复存为结果）或终端 Agent（开终端跑）。一个任务一条定时。
  */
 export function TaskSchedule({
   folderId,
@@ -93,13 +101,18 @@ export function TaskSchedule({
 }) {
   const t = useTranslations("BerthTasks.automations")
   const { agents } = useAgentProfiles()
+  const { catalog } = useExperts()
+  const configs = useExpertConfigList(folderId)
+  const experts = Object.keys(configs).filter((id) => configs[id])
+  const expertName = (id: string) =>
+    catalog?.experts.find((entry) => entry.id === id)?.expert.name || id
   const { openTerminalTab } = useTabActions()
   const workspace = useWorkspaceRuntimeActions()
   const [schedule, setSchedule] = useState<Automation | null>(null)
   const [runs, setRuns] = useState<AutomationRun[]>([])
   const [editing, setEditing] = useState(false)
   const [form, setForm] = useState({
-    agentId: "",
+    runner: "",
     frequency: "daily" as Frequency,
     time: "08:00",
     cron: "",
@@ -139,8 +152,16 @@ export function TaskSchedule({
 
   const openEditor = () => {
     const parsed = parseCron(schedule?.cron ?? "0 8 * * *")
+    // 新建默认交给专家（后台跑），没有配好的专家才用终端 Agent。
+    const runner = schedule
+      ? schedule.member
+        ? EXPERT + schedule.member
+        : AGENT + schedule.agentId
+      : experts[0]
+        ? EXPERT + experts[0]
+        : AGENT + (defaultAgent ?? agents[0]?.id ?? "")
     setForm({
-      agentId: schedule?.agentId ?? defaultAgent ?? agents[0]?.id ?? "",
+      runner,
       frequency: parsed.frequency,
       time: parsed.time,
       cron: schedule?.cron ?? "",
@@ -150,6 +171,9 @@ export function TaskSchedule({
   }
 
   const save = async (patch?: Partial<AutomationDraft>) => {
+    const member = form.runner.startsWith(EXPERT)
+      ? form.runner.slice(EXPERT.length)
+      : null
     const draft: AutomationDraft = {
       name: task,
       enabled: schedule?.enabled ?? true,
@@ -157,7 +181,8 @@ export function TaskSchedule({
       timezone:
         schedule?.timezone ??
         (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"),
-      agentId: form.agentId,
+      agentId: member ? "" : form.runner.slice(AGENT.length),
+      member,
       folderId,
       prompt: form.prompt,
       task,
@@ -181,6 +206,7 @@ export function TaskSchedule({
       cron: schedule.cron,
       timezone: schedule.timezone,
       agentId: schedule.agentId,
+      member: schedule.member ?? null,
       folderId,
       prompt: schedule.prompt,
       task,
@@ -223,7 +249,10 @@ export function TaskSchedule({
             className="size-3.5 shrink-0 text-muted-foreground"
           />
           <span className="min-w-0 truncate">
-            {agentName(schedule.agentId)} · {schedule.cron} ·{" "}
+            {schedule.member
+              ? expertName(schedule.member)
+              : agentName(schedule.agentId)}{" "}
+            · {schedule.cron} ·{" "}
             <span className="text-muted-foreground">
               {t("nextRun")}{" "}
               {schedule.nextRunAt
@@ -288,12 +317,20 @@ export function TaskSchedule({
                     void workspace.openFilePreview(run.resultPath)
                   }
                 />
-                <IconAction
-                  icon={SquareTerminal}
-                  label={t("open")}
-                  disabled={!run.terminalId}
-                  onClick={() => openRun(run)}
-                />
+                {schedule?.member && !run.terminalId ? (
+                  <IconAction
+                    icon={MessagesSquare}
+                    label={t("viewInGroup")}
+                    onClick={() => showExpert(folderId, schedule.member!)}
+                  />
+                ) : (
+                  <IconAction
+                    icon={SquareTerminal}
+                    label={t("open")}
+                    disabled={!run.terminalId}
+                    onClick={() => openRun(run)}
+                  />
+                )}
                 <IconAction
                   icon={reviewed ? CheckCircle2 : Circle}
                   label={reviewed ? t("markUnreviewed") : t("markReviewed")}
@@ -318,17 +355,34 @@ export function TaskSchedule({
             <select
               aria-label={t("agent")}
               className="h-9 rounded-md border bg-background px-3"
-              value={form.agentId}
-              onChange={(e) => setForm({ ...form, agentId: e.target.value })}
+              value={form.runner}
+              onChange={(e) => setForm({ ...form, runner: e.target.value })}
             >
-              {!agents.some((agent) => agent.id === form.agentId) && (
-                <option value={form.agentId}>{form.agentId}</option>
-              )}
-              {agents.map((agent) => (
-                <option key={agent.id} value={agent.id}>
-                  {agent.name}
+              {/* 已保存的执行者不在列表里（专家删了配置、Agent 卸了）也照样显示。 */}
+              {![
+                ...experts.map((id) => EXPERT + id),
+                ...agents.map((agent) => AGENT + agent.id),
+              ].includes(form.runner) && (
+                <option value={form.runner}>
+                  {form.runner.replace(/^(expert|agent):/, "")}
                 </option>
-              ))}
+              )}
+              {experts.length > 0 ? (
+                <optgroup label={t("experts")}>
+                  {experts.map((id) => (
+                    <option key={id} value={EXPERT + id}>
+                      {expertName(id)}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              <optgroup label={t("terminalAgents")}>
+                {agents.map((agent) => (
+                  <option key={agent.id} value={AGENT + agent.id}>
+                    {agent.name}
+                  </option>
+                ))}
+              </optgroup>
             </select>
             <div className="grid grid-cols-2 gap-3">
               <select
@@ -371,7 +425,8 @@ export function TaskSchedule({
             <Button
               onClick={() => void save()}
               disabled={
-                !form.agentId || !cronOf(form.frequency, form.time, form.cron)
+                !form.runner.replace(/^(expert|agent):/, "") ||
+                !cronOf(form.frequency, form.time, form.cron)
               }
             >
               {t("save")}

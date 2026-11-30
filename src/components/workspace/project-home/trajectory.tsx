@@ -7,7 +7,6 @@
 
 import { useEffect, useRef, useState } from "react"
 import { useFormatter, useTranslations } from "next-intl"
-import type { ToolKindLabel } from "@/lib/adapters/tool-kind-classifier"
 import type { ProjectSessionOverviewItem } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { useOpenProjectSession } from "@/sessions/project/open-project-session"
@@ -20,17 +19,17 @@ import {
 
 const TICK_LIMIT = 40
 
-/** 图例里列出的类型；其余（思考、待办、子任务……）归「其他」 */
+/** 图例里列出的种类；其余（计划、提问、子 Agent、未声明……）归「其他」 */
 const LEGEND = ["read", "edit", "command", "search", "fetch"] as const
-const KIND_CLASS: Partial<Record<ToolKindLabel, string>> = {
+/** 按插件声明的种类上色。 */
+const KIND_CLASS: Record<string, string> = {
   read: "bg-chart-5",
   edit: "bg-primary",
   command: "bg-chart-2",
   search: "bg-chart-3",
   fetch: "bg-chart-4",
 }
-const kindClass = (kind: ToolKindLabel) =>
-  KIND_CLASS[kind] ?? "bg-muted-foreground/50"
+const kindClass = (kind: string) => KIND_CLASS[kind] ?? "bg-muted-foreground/50"
 
 export function TrajectoryLegend() {
   const t = useTranslations("ProjectHome.trajectory.kinds")

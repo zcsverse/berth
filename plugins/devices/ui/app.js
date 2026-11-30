@@ -8,6 +8,7 @@ const TEXT = {
   "zh-CN": {
     empty: "还没有设备。点右上角「＋」添加一台 SSH 能连上的机器。",
     add: "添加设备",
+    monitor: "监控总览",
     addHint:
       "填一个 SSH 能连上的目标。Berth 只记名称和目标；端口、密钥、跳板机写在 ~/.ssh/config。",
     target: "SSH 目标",
@@ -70,6 +71,7 @@ const TEXT = {
   en: {
     empty: "No devices yet. Use “+” at the top to add a machine SSH can reach.",
     add: "Add device",
+    monitor: "Monitor",
     addHint:
       "Enter an SSH target Berth can reach. Berth only stores the name and target; ports, keys and jump hosts belong in ~/.ssh/config.",
     target: "SSH target",
@@ -198,6 +200,12 @@ async function loadDevices(force = false) {
     select(selected, false)
   else if (!current()) select(devices[0]?.id ?? null, false)
   render()
+}
+
+/** 打开唯一的监控 tab。tab id 含参数，带 device 会每台新开一个，所以参数留空，设备经 storage 传。 */
+async function openMonitor(deviceId) {
+  await berth.storage.set("monitor", { device: deviceId }).catch(() => {})
+  await berth.ui.openView("monitor", {}, t.monitor)
 }
 
 /** @param {number | null} id @param {boolean} [draw] */
@@ -642,26 +650,41 @@ function renderBrowse(device) {
   ])
 }
 
+/** @param {import("berth").DeviceInfo} item */
+function deviceRow(item) {
+  return h(
+    "button",
+    {
+      class: "device-row",
+      "data-selected": item.id === model.selected,
+      onclick: () => {
+        select(item.id)
+        void openMonitor(item.id)
+      },
+    },
+    [
+      h("span", { class: "dot", "data-state": item.status }),
+      h("span", { class: "truncate" }, [item.name]),
+      item.target
+        ? h("span", { class: "small muted truncate" }, [item.target])
+        : null,
+    ]
+  )
+}
+
 function render() {
   const app = /** @type {HTMLElement} */ (document.getElementById("app"))
   const device = current()
   const head = h("div", { class: "row" }, [
-    model.devices.length
-      ? h(
-          "select",
-          {
-            class: "grow",
-            onchange: (/** @type {any} */ e) => select(Number(e.target.value)),
-          },
-          model.devices.map((item) =>
-            h(
-              "option",
-              { value: String(item.id), selected: item.id === model.selected },
-              [`${item.status === "online" ? "● " : "○ "}${item.name}`]
-            )
-          )
-        )
-      : h("span", { class: "grow" }),
+    h("span", { class: "grow" }),
+    h(
+      "button",
+      {
+        title: t.monitor,
+        onclick: () => void openMonitor(null),
+      },
+      [t.monitor]
+    ),
     h(
       "button",
       { title: t.add, "aria-label": t.add, onclick: () => void openAdd() },
@@ -670,6 +693,7 @@ function render() {
   ])
   app.replaceChildren(
     head,
+    ...model.devices.map(deviceRow),
     ...[renderAdd()].filter((node) => node != null),
     ...(device
       ? renderDevice(device).filter((node) => node instanceof Node)

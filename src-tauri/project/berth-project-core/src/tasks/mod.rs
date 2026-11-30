@@ -10,7 +10,9 @@ pub(crate) mod fsutil;
 mod file;
 mod git;
 mod hub;
+mod ideas;
 mod ops;
+pub mod personal;
 pub mod session_links;
 mod session_snapshot;
 mod state;
@@ -26,7 +28,7 @@ pub use ops::{
     parse_task_run, run_result_path, run_stamp, run_stamp_now, write_run_result, INCOMPLETE_MARK,
     RUNS_DIR, TASK_RUN_ENV,
     archive, assign, begin, bind, complete, create, done, ended_group_worktrees, group_worktrees, finish, finish_group, list, migrate,
-    open_tasks_in_group, reopen, save, settle_merged, show, step, unbind, views, CreateOptions,
+    open_tasks_in_group, reopen, save, show, step, unbind, views, CreateOptions, SaveOptions,
     FinishOptions,
 };
 pub use file::{FileSession, FileStep};

@@ -25,6 +25,7 @@ vi.mock("@/components/workspace/project-home/project-home", () => ({
 }))
 vi.mock("@/components/files/file-workspace-header", () => ({
   FileWorkspaceHeader: () => null,
+  FileTabActionBar: () => null,
 }))
 vi.mock("@/components/files/file-viewer-runtime", () => ({
   FileViewerRuntimeProvider: ({ children }: { children: React.ReactNode }) =>

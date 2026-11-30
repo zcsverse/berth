@@ -4,13 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use berth_project_core::tasks::session_links::{session_links, SessionLinks};
 pub(crate) use berth_tool_core::session_files::readable_spec as spec_for;
 use berth_tool_core::session_files::{
     check_spec, entries, find_session, last_text, recent_sessions, render, sessions_in,
     startup_context, title, turns, Turn,
 };
 use berth_tool_core::sessions::{estimate_tokens, load_session_spec, SessionSpec};
-use berth_project_core::tasks::session_links::{session_links, SessionLinks};
 use serde_json::json;
 
 use crate::{CliError, EXIT_REJECTED, EXIT_TARGET_NOT_FOUND, EXIT_USER_ERROR};
@@ -172,7 +172,10 @@ fn select(turns: &[Turn], options: &ShowOptions) -> Selection {
 }
 
 /// 要查的 Agent：指定的那个，或全部声明了可读会话的已安装工具。
-fn readable_agents(agent: Option<&str>, json_mode: bool) -> Result<Vec<(String, SessionSpec)>, CliError> {
+fn readable_agents(
+    agent: Option<&str>,
+    json_mode: bool,
+) -> Result<Vec<(String, SessionSpec)>, CliError> {
     match agent {
         Some(agent) => spec_for(agent)
             .map(|spec| vec![(agent.to_owned(), spec)])
@@ -188,7 +191,8 @@ fn readable_agents(agent: Option<&str>, json_mode: bool) -> Result<Vec<(String, 
 fn project_links(json_mode: bool) -> Result<SessionLinks, CliError> {
     let invalid = |message: String| failure(EXIT_USER_ERROR, "invalid_params", message, json_mode);
     let cwd = std::env::current_dir().map_err(|error| invalid(error.to_string()))?;
-    let main = berth_project_core::tasks::main_project(&cwd).map_err(|error| invalid(error.to_string()))?;
+    let main = berth_project_core::tasks::main_project(&cwd)
+        .map_err(|error| invalid(error.to_string()))?;
     session_links(&main).map_err(|error| invalid(error.to_string()))
 }
 
@@ -225,7 +229,11 @@ pub(crate) fn list(options: &ListOptions, json_mode: bool) -> Result<(), CliErro
             row["session_id"].as_str().unwrap_or("-"),
             text("group_name"),
             origin,
-            if row["live"].as_bool() == Some(true) { " · 在跑" } else { "" },
+            if row["live"].as_bool() == Some(true) {
+                " · 在跑"
+            } else {
+                ""
+            },
             text("title")
         );
     }
@@ -249,22 +257,30 @@ pub(crate) fn list_rows(
     });
     if groups.as_ref().is_some_and(Vec::is_empty) {
         let wanted = options.group.as_deref().unwrap_or_default();
-        return Err(failure(EXIT_USER_ERROR, "invalid_params", format!("no group {wanted}"), json_mode));
+        return Err(failure(
+            EXIT_USER_ERROR,
+            "invalid_params",
+            format!("no group {wanted}"),
+            json_mode,
+        ));
     }
     let mut rows = Vec::new();
     for (agent, spec) in readable_agents(options.agent.as_deref(), json_mode)? {
         // 筛选在前、取够 limit 条就停：多深都能找到，不再只看最新的一批文件。
-        let matching = recent_sessions(&spec, 0, |cwd| links.group_of(cwd).is_some()).filter_map(|session| {
-            let in_group = links.group_of(&session.cwd).unwrap_or_default().to_owned();
-            let live = links.live(session.session_id.as_deref());
-            if groups.as_ref().is_some_and(|groups| !groups.contains(&in_group.as_str()))
-                || (options.live && !live)
-            {
-                return None;
-            }
-            let origin = links.origin(session.session_id.as_deref(), session.updated_at);
-            Some((agent.clone(), session, in_group, origin, live))
-        });
+        let matching =
+            recent_sessions(&spec, 0, |cwd| links.group_of(cwd).is_some()).filter_map(|session| {
+                let in_group = links.group_of(&session.cwd).unwrap_or_default().to_owned();
+                let live = links.live(session.session_id.as_deref());
+                if groups
+                    .as_ref()
+                    .is_some_and(|groups| !groups.contains(&in_group.as_str()))
+                    || (options.live && !live)
+                {
+                    return None;
+                }
+                let origin = links.origin(session.session_id.as_deref(), session.updated_at);
+                Some((agent.clone(), session, in_group, origin, live))
+            });
         rows.extend(matching.take(options.limit));
     }
     rows.sort_by_key(|row| std::cmp::Reverse(row.1.updated_at));
@@ -272,7 +288,8 @@ pub(crate) fn list_rows(
     rows.truncate(options.limit);
     let mut sessions = Vec::new();
     for (agent, session, group, origin, live) in rows {
-        let spec = spec_for(&agent).map_err(|message| failure(EXIT_REJECTED, "unsupported", message, json_mode))?;
+        let spec = spec_for(&agent)
+            .map_err(|message| failure(EXIT_REJECTED, "unsupported", message, json_mode))?;
         let title = title(&spec, &session.path).unwrap_or_default();
         let group_name = links.group_label(&group).unwrap_or_else(|| group.clone());
         sessions.push(json!({
@@ -320,8 +337,14 @@ pub(crate) fn show(
         println!("{view}");
         return Ok(());
     }
-    let cwd = project.as_deref().map(|cwd| cwd.display().to_string()).unwrap_or_default();
-    let (total, omitted) = (view["turns"].as_u64().unwrap_or(0), view["omitted"].as_u64().unwrap_or(0));
+    let cwd = project
+        .as_deref()
+        .map(|cwd| cwd.display().to_string())
+        .unwrap_or_default();
+    let (total, omitted) = (
+        view["turns"].as_u64().unwrap_or(0),
+        view["omitted"].as_u64().unwrap_or(0),
+    );
     println!("# {agent} {id} · {cwd} · 共 {total} 轮");
     if omitted > 0 {
         println!(
@@ -414,7 +437,9 @@ fn print_context(
         );
         return;
     }
-    let cwd = project.map(|cwd| cwd.display().to_string()).unwrap_or_default();
+    let cwd = project
+        .map(|cwd| cwd.display().to_string())
+        .unwrap_or_default();
     println!("# {agent} {id} · {cwd} · 启动输入 {} 项", items.len());
     match first_request {
         Some(total) => println!("首次请求 {total} token（API 报回，精确）；各项为估算"),
@@ -431,8 +456,8 @@ fn print_context(
 
 #[cfg(test)]
 mod tests {
-    use berth_tool_core::session_files::Entry;
     use super::*;
+    use berth_tool_core::session_files::Entry;
     use berth_tool_core::session_files::{message_entries, turn_reply};
     use berth_tool_core::sessions::MessageRecord;
     use serde_json::Value;
@@ -467,7 +492,12 @@ mod tests {
         fs::write(path, body.join("\n") + "\n").unwrap();
     }
 
-    fn options(tail: Option<usize>, user_only: bool, grep: Option<&str>, max_bytes: usize) -> ShowOptions {
+    fn options(
+        tail: Option<usize>,
+        user_only: bool,
+        grep: Option<&str>,
+        max_bytes: usize,
+    ) -> ShowOptions {
         ShowOptions {
             tail,
             user_only,
@@ -487,23 +517,37 @@ mod tests {
                 "injected": {"flag": "/isMeta"}}
         }))
         .unwrap();
-        let line = |kind: &str, role: &str, content: Value| {
-            json!({"type": kind, "sessionId": "c-1", "cwd": work, "message": {"role": role, "content": content}})
-        };
+        let line = |kind: &str, role: &str, content: Value| json!({"type": kind, "sessionId": "c-1", "cwd": work, "message": {"role": role, "content": content}});
         let path = root.join("proj/c-1.jsonl");
         write(
             &path,
             &[
                 line("user", "user", json!("修 worktree 路径")),
-                line("assistant", "assistant", json!([
-                    {"type": "thinking", "thinking": "想想"},
-                    {"type": "text", "text": "先看代码"},
-                    {"type": "tool_use", "name": "Bash", "input": {"description": "列目录", "command": "ls src\nmore"}}
-                ])),
-                line("user", "user", json!([{"type": "tool_result", "content": "a.rs"}])),
-                line("assistant", "assistant", json!([{"type": "text", "text": "改好了"}])),
+                line(
+                    "assistant",
+                    "assistant",
+                    json!([
+                        {"type": "thinking", "thinking": "想想"},
+                        {"type": "text", "text": "先看代码"},
+                        {"type": "tool_use", "name": "Bash", "input": {"description": "列目录", "command": "ls src\nmore"}}
+                    ]),
+                ),
+                line(
+                    "user",
+                    "user",
+                    json!([{"type": "tool_result", "content": "a.rs"}]),
+                ),
+                line(
+                    "assistant",
+                    "assistant",
+                    json!([{"type": "text", "text": "改好了"}]),
+                ),
                 line("user", "user", json!("再跑测试")),
-                line("assistant", "assistant", json!([{"type": "tool_use", "name": "Edit", "input": {"content": "x", "file_path": "/w/a.rs"}}])),
+                line(
+                    "assistant",
+                    "assistant",
+                    json!([{"type": "tool_use", "name": "Edit", "input": {"content": "x", "file_path": "/w/a.rs"}}]),
+                ),
                 line("assistant", "assistant", json!("测试通过")),
             ],
         );
@@ -569,13 +613,18 @@ mod tests {
         ];
         let all = select(&turns, &options(None, false, None, 16 * 1024));
         assert_eq!((all.omitted, all.truncated), (0, false));
-        assert!(all.text.starts_with("## #1 用户\nworktree 一\n## #1 助手\na\n\n## #2"));
+        assert!(all
+            .text
+            .starts_with("## #1 用户\nworktree 一\n## #1 助手\na\n\n## #2"));
 
         let tail = select(&turns, &options(Some(2), false, None, 16 * 1024));
         assert!(tail.text.starts_with("## #3 用户") && tail.text.contains("## #4 助手"));
 
         // grep 不区分大小写，命中用户或助手都算；tail 在 grep 之后取。
-        let grep = select(&turns, &options(Some(2), false, Some("WORKTREE"), 16 * 1024));
+        let grep = select(
+            &turns,
+            &options(Some(2), false, Some("WORKTREE"), 16 * 1024),
+        );
         assert!(grep.text.starts_with("## #2 用户") && grep.text.contains("## #4"));
         assert!(!grep.text.contains("## #1") && !grep.text.contains("## #3"));
 

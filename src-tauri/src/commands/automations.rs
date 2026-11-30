@@ -131,10 +131,15 @@ async fn dispatch(
                     "Berth terminal is unavailable",
                 )
             })?;
+            // 任务定时发给专家：正文由任务生成，补充说明附在后面。
+            let text = match config.task.as_deref() {
+                Some(task) => expert_task_prompt(task, &config.prompt),
+                None => config.prompt.clone(),
+            };
             let seq = crate::berth_tasks::collaboration::routine(
                 PathBuf::from(&folder.path),
                 member,
-                config.prompt.clone(),
+                text,
                 format!("routine:{}", run.id),
                 crate::berth_tasks::collaboration::CliLaunch { socket, env },
             )
@@ -394,6 +399,21 @@ fn task_prompt(task: &str, note: &str) -> String {
     prompt
 }
 
+/// 发给后台专家的任务定时：不交结果文件，直接回复，回复存为本次运行结果。
+fn expert_task_prompt(task: &str, note: &str) -> String {
+    let mut prompt = format!(
+        "定时执行任务 {task}。这是无人值守运行，没有人会回答你的问题。\
+         先运行 `berth project . task show {task}` 读任务（有 worktree 就在那里改），按任务正文完成本次工作；\
+         遇到不确定的地方自己做合理决定，并在结果里说明，不要提问，也不要等待确认。\
+         完成后直接回复本次结果，写清做了什么、发现了什么、需要人处理的事项；这条回复会存为本次运行结果。"
+    );
+    if !note.trim().is_empty() {
+        prompt.push_str("\n补充说明：");
+        prompt.push_str(note.trim());
+    }
+    prompt
+}
+
 /// 续跑指令带上完整任务说明：首条消息可能没进去（如启动时被确认框打断）。
 fn continue_prompt(task: &str, note: &str) -> String {
     format!(
@@ -463,11 +483,11 @@ async fn task_run_of(
     Some((path, continue_prompt(&task, &config.prompt)))
 }
 
-/// 例行发群的运行：（主项目目录，自动化名，收件成员，发出的 seq）；不是例行发群为 `None`。
+/// 例行发群的运行：（主项目目录，自动化名，收件成员，发出的 seq，挂的任务）；不是例行发群为 `None`。
 async fn routine_of(
     db: &AppDatabase,
     run: &berth_project_core::entities::automation_run::Model,
-) -> Option<(PathBuf, String, String, u64)> {
+) -> Option<(PathBuf, String, String, u64, Option<String>)> {
     let seq = run
         .connection_id
         .as_deref()?
@@ -477,9 +497,10 @@ async fn routine_of(
     let model = automation_service::get_model(&db.conn, run.automation_id)
         .await
         .ok()?;
-    let member = automation_service::config(&model)?.member?;
+    let config = automation_service::config(&model)?;
+    let member = config.member?;
     let main = task_root(db, &model).await?;
-    Some((main, model.name, member, seq))
+    Some((main, model.name, member, seq, config.task))
 }
 
 /// 例行发群失败后结算：头一次失败自动重试一次；重试的结局才计入连续失败，失败就在群里告诉用户。
@@ -488,7 +509,7 @@ async fn after_routine(
     manager: &TerminalSessionManager,
     emitter: &EventEmitter,
     run: &berth_project_core::entities::automation_run::Model,
-    (main, name, member, _): (PathBuf, String, String, u64),
+    (main, name, member, _, _): (PathBuf, String, String, u64, Option<String>),
     error: Option<String>,
 ) {
     if error.is_some() && run.trigger != "retry" {
@@ -675,9 +696,21 @@ pub async fn scheduler_tick(
                 Some(_) => None,
                 None => routine_of(db, &run).await,
             };
-            let outcome = if let Some((main, _, member, seq)) = &routine {
+            let outcome = if let Some((main, _, member, seq, task)) = &routine {
                 match berth_group::routine_outcome(main, member, *seq) {
-                    Ok(Some(Ok(answer))) => RunOutcome::Answered(answer),
+                    // 任务定时：专家的回复存为本次运行结果，任务页能打开。
+                    Ok(Some(Ok(answer))) => match task {
+                        Some(task) => {
+                            let stamp = tasks::run_stamp(run.created_at);
+                            match tasks::write_run_result(main, task, &stamp, &answer)
+                                .and_then(|_| tasks::run_result_path(main, task, &stamp))
+                            {
+                                Ok(path) => RunOutcome::Submitted(path.to_string_lossy().into_owned()),
+                                Err(_) => RunOutcome::Answered(answer),
+                            }
+                        }
+                        None => RunOutcome::Answered(answer),
+                    },
                     Ok(Some(Err(reason))) => RunOutcome::Failed(reason),
                     _ if (Utc::now() - run.created_at).to_std().unwrap_or_default()
                         >= TASK_RUN_LIMIT =>
@@ -774,7 +807,7 @@ pub async fn scheduler_tick(
             let automation_id = run.automation_id;
             let run_id = run.id;
             let failure = match &outcome {
-                RunOutcome::Answered(_) => None,
+                RunOutcome::Answered(_) | RunOutcome::Submitted(_) => None,
                 RunOutcome::TimedOut => Some("超时没有回答".to_owned()),
                 RunOutcome::Failed(error) => Some(error.clone()),
                 other => Some(format!("{other:?}")),

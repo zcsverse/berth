@@ -110,7 +110,17 @@ pub(crate) fn emit_primary_tabs_changed(
 pub async fn list_primary_tabs(
     db: tauri::State<'_, AppDatabase>,
 ) -> Result<PrimaryTabsSnapshot, AppCommandError> {
-    list_primary_tabs_core(&db.conn).await
+    let result = list_primary_tabs_core(&db.conn).await;
+    if result.is_ok() {
+        // TabProvider 挂在 AppI18nProvider 的 `appReady` 之后：首次成功返回即证明前端已完成
+        // HTML 加载、Next.js 水合、语言初始化、退出启动加载页并走通 Tauri IPC。
+        static WORKSPACE_READY_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !WORKSPACE_READY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!("[Startup] workspace frontend ready");
+        }
+    }
+    result
 }
 
 #[cfg(feature = "tauri-runtime")]

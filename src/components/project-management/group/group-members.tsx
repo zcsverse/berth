@@ -210,6 +210,8 @@ function MemberCard({
                     STATUS_TEXT[status]
                   )}
                 >
+                  {/* 会话交给了终端：标出来，免得以为它还在群里 */}
+                  {pane ? `${t("inTerminal")} · ` : ""}
                   {row.unread ? t("needsYou") : t(`status.${status}`)}
                   {row.lastActivity ? (
                     <span className="text-muted-foreground/80">

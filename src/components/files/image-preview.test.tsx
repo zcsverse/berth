@@ -57,7 +57,7 @@ describe("ImagePreview shared toolbar controller", () => {
     useWorkspaceFileStore.getState().insertFileTab(tab)
     render(
       <FileViewerRuntimeProvider tabId={tab.id}>
-        <FileWorkspaceHeader tabId={tab.id} />
+        <FileWorkspaceHeader />
         <ImagePreview tab={tab} />
       </FileViewerRuntimeProvider>
     )

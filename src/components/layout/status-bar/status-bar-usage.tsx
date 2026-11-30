@@ -69,12 +69,17 @@ export function usageTextColorClass(percent: number): string {
   return "text-foreground"
 }
 
-/** 紧凑倒计时:"47m" / "3h 54m" / "6d 7h"。 */
-export function maxPercent(state: UsageState): number | null {
-  const values = state.windows
-    .map((window) => window.usedPercent)
-    .filter((value): value is number => typeof value === "number")
-  return values.length > 0 ? Math.max(...values) : null
+/** 用得最多的那个窗口：状态栏只显示它。 */
+export function topWindow(
+  state: UsageState
+): { label: string; percent: number } | null {
+  let top: { label: string; percent: number } | null = null
+  for (const window of state.windows) {
+    if (typeof window.usedPercent !== "number") continue
+    if (!top || window.usedPercent > top.percent)
+      top = { label: window.label, percent: window.usedPercent }
+  }
+  return top
 }
 
 /** agent 目录名 → 显示名(查 tool.json 身份,查不到退目录名)。 */
@@ -238,6 +243,9 @@ export function StatusBarUsage({
   )
 
   if (visible.length === 0) return null
+  // 栏上不放 0% 的（没什么可提醒），全是 0% 时照常列出；弹层里始终列全。
+  const used = visible.filter((state) => topWindow(state)?.percent !== 0)
+  const barStates = used.length > 0 ? used : visible
 
   return (
     <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
@@ -251,9 +259,9 @@ export function StatusBarUsage({
           aria-label={t("title")}
           data-berth-status-usage-trigger
         >
-          {visible.map((state) => {
-            const percent = maxPercent(state)
-            if (state.status === "error" || percent === null) {
+          {barStates.map((state) => {
+            const top = topWindow(state)
+            if (state.status === "error" || top === null) {
               return (
                 <span key={state.subject} className="flex items-center gap-1.5">
                   <AgentIcon
@@ -268,18 +276,21 @@ export function StatusBarUsage({
               <span
                 key={state.subject}
                 className="flex items-center gap-1.5"
-                title={agentName(subjects, state.subject)}
+                title={`${agentName(subjects, state.subject)} · ${top.label} ${top.percent}%`}
               >
                 <AgentIcon
                   agentType={state.subject}
                   className="size-3.5 shrink-0"
                 />
                 {/* 手机屏窄：只留图标和百分比 */}
-                <MiniBar percent={percent} className="max-md:hidden" />
+                <MiniBar percent={top.percent} className="max-md:hidden" />
                 <span
-                  className={`tabular-nums text-[11px] ${usageTextColorClass(percent)}`}
+                  className={`tabular-nums text-[11px] ${usageTextColorClass(top.percent)}`}
                 >
-                  {percent}%
+                  {top.percent}%
+                </span>
+                <span className="text-[10px] text-muted-foreground max-md:hidden">
+                  {top.label}
                 </span>
               </span>
             )

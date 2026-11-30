@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "excalidraw",
-  "version": "1.6.2",
+  "version": "2.1.0",
   "engines": {
     "berth": ">=0.38.5"
   },
@@ -11,9 +11,10 @@
     "env": 1,
     "fs": 1,
     "http": 1,
+    "process": 1,
     "storage": 1
   },
-  "permissions": ["project.files", "fs", "agent", "network"],
+  "permissions": ["project.files", "fs", "agent", "network", "process"],
   "knowledge": {
     "drawing": {
       "kind": "guide",

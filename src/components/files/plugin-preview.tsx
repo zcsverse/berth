@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import { FileWarning, Loader2 } from "lucide-react"
+import { FileWarning, Loader2, RefreshCw } from "lucide-react"
 
 import {
   installPreviewTool,
@@ -13,14 +13,11 @@ import {
 } from "@/lib/api"
 import type { PreviewInstallEvent } from "@/lib/types"
 import { getTransport, isDesktop } from "@/lib/transport"
-import { openPath } from "@/lib/platform"
 import { withSandboxCsp } from "@/lib/files/html-preview-inline"
-import { toast } from "@/lib/notify"
 import { extractAppCommandError } from "@/lib/app-error"
 import { useWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
 import { SandboxedHtmlDocument } from "@/components/files/sandboxed-html-document"
-import type { FileViewerToolbarState } from "@/lib/files/file-viewer-definition"
-import { useFileViewerController } from "@/components/files/file-viewer-runtime"
+import { FileTabButton } from "@/components/files/file-viewer-runtime"
 
 // Machine codes the backend stamps into `i18n_params.watchCode` (mirrors
 // `WatchError::code()` in preview_watch/mod.rs): the providing plugin's program
@@ -124,10 +121,6 @@ export function PluginPreview({
   visible?: boolean
 }) {
   const t = useTranslations("Folder.fileWorkspacePanel")
-  const translateRef = useRef(t)
-  useEffect(() => {
-    translateRef.current = t
-  }, [t])
   const cacheKey = `${rootPath ?? ""}\u0000${relPath ?? ""}`
   const [port, setPort] = useState<number | null>(null)
   // Agent 的标注（watch/1 mark-update）：随 watch 推送更新，经 postMessage 交给预览帧绘制。
@@ -319,25 +312,15 @@ export function PluginPreview({
     [html, script]
   )
 
-  const handleOpenExternal = useCallback(async () => {
-    if (!absolutePath) return
-    try {
-      await openPath(absolutePath)
-    } catch (caught) {
-      toast.error(translateRef.current("previewOpenExternalFailed"), {
-        description: caught instanceof Error ? caught.message : String(caught),
-      })
-    }
-  }, [absolutePath])
-  const toolbarController = useMemo<FileViewerToolbarState | null>(() => {
-    if (!desktop) return null
-    return {
-      kind: "office",
-      ...(rootPath && path ? { refresh: retry } : {}),
-      ...(absolutePath ? { openExternal: handleOpenExternal } : {}),
-    }
-  }, [absolutePath, desktop, handleOpenExternal, path, retry, rootPath])
-  useFileViewerController(toolbarController)
+  // 重新转换（watch 失败或想手动刷新）：各状态都可点，放在 tab 栏右侧
+  const refreshButton =
+    rootPath && path ? (
+      <FileTabButton
+        icon={RefreshCw}
+        label={t("previewWatchRetry")}
+        onClick={retry}
+      />
+    ) : null
 
   // 标题透传给沙箱 iframe（无障碍）；正文无文件名 Header——Tab 栏已显示。
   const frameTitle = title ?? absolutePath ?? t("previewTitle")
@@ -358,64 +341,76 @@ export function PluginPreview({
 
   if (errorCode === NOT_INSTALLED) {
     return (
-      <PreviewInstallPrompt
-        path={path}
-        tool={errorTool ?? t("previewTool")}
-        onInstalled={retry}
-      />
+      <>
+        {refreshButton}
+        <PreviewInstallPrompt
+          path={path}
+          tool={errorTool ?? t("previewTool")}
+          onInstalled={retry}
+        />
+      </>
     )
   }
 
   if (errorCode === NO_PROVIDER) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-        <FileWarning className="h-8 w-8 text-muted-foreground" />
-        <div className="text-sm font-medium text-foreground">
-          {t("previewNoProvider")}
+      <>
+        {refreshButton}
+        <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+          <FileWarning className="h-8 w-8 text-muted-foreground" />
+          <div className="text-sm font-medium text-foreground">
+            {t("previewNoProvider")}
+          </div>
+          <div className="max-w-sm text-xs text-muted-foreground">
+            {t("previewNoProviderHint")}
+          </div>
         </div>
-        <div className="max-w-sm text-xs text-muted-foreground">
-          {t("previewNoProviderHint")}
-        </div>
-      </div>
+      </>
     )
   }
 
   if (errorCode) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-        <FileWarning className="h-8 w-8 text-muted-foreground" />
-        <div className="text-sm font-medium text-foreground">
-          {t("previewWatchFailed")}
-        </div>
-        {errorMessage && (
-          <div className="max-w-sm break-words text-xs text-muted-foreground">
-            {errorMessage}
+      <>
+        {refreshButton}
+        <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+          <FileWarning className="h-8 w-8 text-muted-foreground" />
+          <div className="text-sm font-medium text-foreground">
+            {t("previewWatchFailed")}
           </div>
-        )}
-      </div>
+          {errorMessage && (
+            <div className="max-w-sm break-words text-xs text-muted-foreground">
+              {errorMessage}
+            </div>
+          )}
+        </div>
+      </>
     )
   }
 
   // 快照为空 = watch 已就绪但首帧未取到：loading（visible=false 的后台 Tab
   // 不预取首帧，切回时由 retryKey/refreshSeq 效果补拉）。
   return (
-    <div className="relative h-full min-h-0">
-      {html == null ? (
-        <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          {t("loading")}
-        </div>
-      ) : (
-        visible && (
-          <SandboxedHtmlDocument
-            srcDoc={srcDoc}
-            title={frameTitle}
-            trusted={false}
-            onFrame={setFrame}
-          />
-        )
-      )}
-    </div>
+    <>
+      {refreshButton}
+      <div className="relative h-full min-h-0">
+        {html == null ? (
+          <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            {t("loading")}
+          </div>
+        ) : (
+          visible && (
+            <SandboxedHtmlDocument
+              srcDoc={srcDoc}
+              title={frameTitle}
+              trusted={false}
+              onFrame={setFrame}
+            />
+          )
+        )}
+      </div>
+    </>
   )
 }
 

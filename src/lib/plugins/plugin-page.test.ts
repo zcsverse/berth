@@ -116,6 +116,20 @@ describe("handlePageCall", () => {
     )
     expect(sendToAgent).toHaveBeenCalledWith("hi")
   })
+  it("hands agent.run to the host's background expert and returns its message seq", async () => {
+    const runAgent = vi.fn().mockResolvedValue({ seq: 42 })
+    await expect(
+      handlePageCall(host({ runAgent }), "agent.run", { prompt: "draw" })
+    ).rejects.toMatchObject({ reason: "denied" })
+    const agentHost = host({ permissions: ["agent"], runAgent })
+    await expect(
+      handlePageCall(agentHost, "agent.run", { prompt: "  " })
+    ).rejects.toMatchObject({ reason: "invalid-params" })
+    await expect(
+      handlePageCall(agentHost, "agent.run", { prompt: "draw", label: "flow" })
+    ).resolves.toEqual({ seq: 42 })
+    expect(runAgent).toHaveBeenCalledWith({ prompt: "draw", label: "flow" })
+  })
   it("serves devices only with the devices permission, with host status and selection", async () => {
     const { useDeviceSnapshotStore, useDevicesPanelStore } =
       await import("@/lib/devices")
@@ -156,6 +170,38 @@ describe("handlePageCall", () => {
       ],
       selected: 3,
     })
+  })
+
+  it("validates and forwards ui.openView and ui.cloneRepo", async () => {
+    const openView = vi.fn()
+    const cloneRepo = vi.fn()
+    await expect(
+      handlePageCall(host({ openView }), "ui.openView", { view: "" })
+    ).rejects.toMatchObject({ reason: "invalid-params" })
+    await handlePageCall(host({ openView }), "ui.openView", {
+      view: "repo",
+      params: { repo: "owner/name", ignored: 123 },
+      tabTitle: "owner/name",
+    })
+    expect(openView).toHaveBeenCalledWith({
+      view: "repo",
+      params: { repo: "owner/name" },
+      tabTitle: "owner/name",
+    })
+
+    await expect(
+      handlePageCall(host({ cloneRepo }), "ui.cloneRepo", {
+        url: "javascript:alert(1)",
+      })
+    ).rejects.toMatchObject({ reason: "invalid-params" })
+    await handlePageCall(host({ cloneRepo }), "ui.cloneRepo", {
+      url: "https://github.com/owner/name.git",
+      pickDirectory: true,
+    })
+    expect(cloneRepo).toHaveBeenCalledWith(
+      "https://github.com/owner/name.git",
+      { pickDirectory: true }
+    )
   })
 })
 

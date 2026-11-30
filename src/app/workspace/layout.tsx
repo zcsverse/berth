@@ -11,7 +11,10 @@ import {
   useRef,
   useState,
 } from "react"
-import { FolderTitleBar } from "@/components/layout/chrome/folder-title-bar"
+import {
+  FolderTitleBar,
+  useInlineMobileChrome,
+} from "@/components/layout/chrome/folder-title-bar"
 import { Sidebar } from "@/components/layout/sidebar/sidebar"
 import { StatusBar } from "@/components/layout/status-bar/status-bar"
 import { AppWorkspaceProvider } from "@/contexts/app-workspace-context"
@@ -74,6 +77,7 @@ import { usePlatform } from "@/hooks/use-platform"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
+import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary"
 
 const LazySettingsWorkspaceView = lazy(() =>
   import("@/components/settings/settings-workspace-view").then((m) => ({
@@ -222,7 +226,11 @@ function MainGroupColumn({
 
 // 中间左栏的内容：激活 tab 的内容；设置激活时盖在上面（设置是模式，不占 tab 条）。桌面与手机共用。
 function FilesPaneContent() {
+  const { activeFolder } = useActiveFolder()
   const { isOpen: settingsOpen, selectSettings } = useSettingsWorkspace()
+  const activeFilesTab = useWorkspaceLayoutProjection(
+    ({ activeTabByPane }) => activeTabByPane.files ?? null
+  )
   const settingsInFiles = useWorkspaceLayoutProjection(
     ({ activeTabByPane, globalTabs }) =>
       globalTabs.some((tab) => tab.id === SETTINGS_GLOBAL_TAB_ID) &&
@@ -230,9 +238,16 @@ function FilesPaneContent() {
       activeTabByPane.files.id === SETTINGS_GLOBAL_TAB_ID
   )
   const isSettingsActive = settingsOpen && settingsInFiles
+  const paneResetKey = `${activeFolder?.id ?? ""}:${activeFilesTab ? `${activeFilesTab.kind}:${activeFilesTab.id}` : "home"}`
   return (
     <>
-      <WorkspacePaneContent pane="files" hidden={isSettingsActive} />
+      <PanelErrorBoundary
+        label="workspace:files"
+        resetKey={paneResetKey}
+        folderId={activeFolder?.id ?? null}
+      >
+        <WorkspacePaneContent pane="files" hidden={isSettingsActive} />
+      </PanelErrorBoundary>
       {isSettingsActive && (
         <div
           data-workspace-primary-pane="files"
@@ -241,16 +256,18 @@ function FilesPaneContent() {
           onPointerDownCapture={selectSettings}
           onFocusCapture={selectSettings}
         >
-          <Suspense
-            fallback={
-              <div
-                className="h-full w-full animate-pulse bg-card/40"
-                aria-hidden="true"
-              />
-            }
-          >
-            <LazySettingsWorkspaceView />
-          </Suspense>
+          <PanelErrorBoundary label="workspace:settings">
+            <Suspense
+              fallback={
+                <div
+                  className="h-full w-full animate-pulse bg-card/40"
+                  aria-hidden="true"
+                />
+              }
+            >
+              <LazySettingsWorkspaceView />
+            </Suspense>
+          </PanelErrorBoundary>
         </div>
       )}
     </>
@@ -335,7 +352,9 @@ const WorkspaceContent = memo(function WorkspaceContent() {
                   pane="files-split"
                   className="min-h-0 flex-1 overflow-hidden"
                 >
-                  <WorkspacePaneContent pane="files-split" />
+                  <PanelErrorBoundary label="workspace:files-split">
+                    <WorkspacePaneContent pane="files-split" />
+                  </PanelErrorBoundary>
                 </WorkspacePaneDropArea>
               </MainGroupColumn>
             )}
@@ -362,7 +381,7 @@ function MobileWorkspaceContent() {
   )
 }
 
-// 手机抽屉停在底部状态栏（h-8）之上；键盘弹起时 --vv-gap 是键盘高度。
+// 手机抽屉停在底部状态栏（h-8）之上；键盘弹起时状态栏隐藏，抽屉贴着键盘（--vv-gap 是键盘高度）。
 // 高度用 --spacing 算（h-8 = 8 × --spacing），紧凑密度下不是 2rem，写死会漏出底下的阅读区。
 // 抽屉基础样式用 data-[side=…]:inset-y-0，须用同样的变体才盖得过。
 const ABOVE_STATUS_BAR =
@@ -372,8 +391,14 @@ const LEFT_ABOVE_STATUS_BAR =
 const RIGHT_ABOVE_STATUS_BAR =
   "data-[side=right]:bottom-[calc(var(--vv-gap,0px)+env(safe-area-inset-bottom)+var(--spacing)*8)]"
 
+// 手机浏览器不挂标题栏（开关已在 tab 栏两端），Tauri 窄窗口保留（拖动与窗口按钮）
+function MobileFolderTitleBar() {
+  return useInlineMobileChrome() ? null : <FolderTitleBar />
+}
+
 function MobileFolderWorkspaceShell() {
   useSettingsViewSync()
+  const inlineChrome = useInlineMobileChrome()
   const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
   const sidebarRestored = useAppUiStore((state) => state.sidebarRestored)
   const toggleSidebar = useAppUiStore((state) => state.toggleSidebar)
@@ -390,9 +415,13 @@ function MobileFolderWorkspaceShell() {
           showCloseButton={false}
           className={cn(
             "w-[85%] max-w-[360px] p-0 data-[side=left]:h-auto",
-            LEFT_ABOVE_STATUS_BAR
+            keyboardOpen
+              ? "data-[side=left]:bottom-[var(--vv-gap,0px)]"
+              : LEFT_ABOVE_STATUS_BAR
           )}
-          overlayClassName={ABOVE_STATUS_BAR}
+          overlayClassName={
+            keyboardOpen ? "bottom-[var(--vv-gap,0px)]" : ABOVE_STATUS_BAR
+          }
           // 状态栏露在抽屉下面且可点（项目段兼作侧栏下方面板的开关），点它不收起侧栏。
           onInteractOutside={(event) => {
             if (
@@ -412,8 +441,8 @@ function MobileFolderWorkspaceShell() {
         <MobileWorkspaceContent />
       </main>
 
-      {/* 辅助面板（群组、终端）在手机上是主要工作区：铺满标题栏以下。非模态、点外面不关，
-          标题栏的「切换辅助面板」同一个按钮开和关。 */}
+      {/* 辅助面板（群组、终端）在手机上是主要工作区：铺满标题栏以下（手机浏览器铺满顶部）。
+          非模态、点外面不关，「切换辅助面板」同一个按钮开和关。 */}
       <Sheet
         open={auxRestored && auxOpen}
         onOpenChange={toggleAux}
@@ -424,7 +453,11 @@ function MobileFolderWorkspaceShell() {
           showCloseButton={false}
           onInteractOutside={(event) => event.preventDefault()}
           className={cn(
-            "p-0 data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top)+var(--spacing)*10)] data-[side=right]:h-auto data-[side=right]:w-full data-[side=right]:sm:max-w-none",
+            "p-0 data-[side=right]:h-auto data-[side=right]:w-full data-[side=right]:sm:max-w-none",
+            // 有标题栏时让出它的高度，开关留在外面；没有时开关在面板自己的 tab 栏里
+            inlineChrome
+              ? "data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top))]"
+              : "data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top)+var(--spacing)*10)]",
             keyboardOpen
               ? "pb-[env(safe-area-inset-bottom)] data-[side=right]:bottom-[var(--vv-gap,0px)]"
               : RIGHT_ABOVE_STATUS_BAR
@@ -800,7 +833,7 @@ function FolderLayoutShell() {
         <>
           {/* Mobile keeps the visible full-width bar; desktop moved its buttons
               into the ActivityBar and the fixed RightEdgeChrome overlay. */}
-          <FolderTitleBar />
+          <MobileFolderTitleBar />
           <MobileFolderWorkspaceShell />
           {/* 模态侧栏打开时 body 不接指针，状态栏单独放开。 */}
           <StatusBar className="pointer-events-auto" />

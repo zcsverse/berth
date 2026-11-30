@@ -9,18 +9,82 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::error::ToolCoreError;
 use crate::package::missing_package_resources;
-use crate::paths::{berth_home_dir, is_valid_manifest_id, tools_root};
+use crate::paths::{
+    berth_home_dir, default_tools_root, is_valid_manifest_id, plugin_state_dir,
+    resolve_tools_directory, tools_root,
+};
 use crate::repository::{tool_asset_file_path, MAX_TOOL_JSON_BYTES};
 
 const STATE_FILE: &str = "plugins.json";
 const STAGING_DIR: &str = ".plugin-staging";
+const STORAGE_FILE: &str = "storage.json";
 
 /// 官方插件仓库：根下每个子目录一个插件（由 `scripts/publish-plugins` 从 `plugins/` 同步）。
 pub const OFFICIAL_REPO: &str = "https://github.com/zqverse0/berth-plugins";
+/// 内置官方仓库的固定 id。
+pub const OFFICIAL_REPO_ID: &str = "official";
+
+/// 禁止被设为自定义插件目录的 `$BERTH_HOME` 保留子目录（例如 `plugins` 是专家的 Agent 原生插件目录）。
+const RESERVED_HOME_SUBDIRS: &[&str] = &[
+    "agents",
+    "backgrounds",
+    "backups",
+    "bin",
+    "commands",
+    "credentials",
+    "decisions",
+    "devices",
+    "experts",
+    "guides",
+    "hooks",
+    "knowledge",
+    "logs",
+    "mcp",
+    "memory",
+    "pets",
+    "plugins",
+    "prompts",
+    "remote",
+    "run",
+    "runtime",
+    "skills",
+    "state",
+    "uploads",
+];
+
+/// 插件仓库配置项（内置官方仓库 + 用户自定义仓库）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRepository {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub builtin: bool,
+}
+
+/// 单个插件在 `plugins.json` 中记录的生命周期元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRecord {
+    pub enabled: bool,
+    pub source: Option<String>,
+    pub rev: Option<String>,
+}
+
+/// 切换插件安装目录的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetDirectoryOutcome {
+    pub directory: PathBuf,
+    pub is_custom: bool,
+    pub migrated: Vec<String>,
+    pub skipped: Vec<String>,
+}
 
 fn state_path() -> PathBuf {
     berth_home_dir().join(STATE_FILE)
@@ -78,6 +142,575 @@ fn update_entry(
         plugins.remove(id);
     }
     write_state(&state)
+}
+
+/// 用户在 `plugins.json` 中显式配置的插件目录；未配置或损坏时返回 None。
+pub fn configured_tools_directory() -> Option<String> {
+    let Ok(state) = read_state() else {
+        return None;
+    };
+    state
+        .get("directory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// 切换已安装插件目录；`directory` 为 None 或空串表示恢复默认 `$BERTH_HOME/tools`。
+/// `migrate` 为真时会把旧目录下已安装的插件包安全复制到新目录（同名跳过，不覆盖）。
+pub fn set_tools_directory(
+    directory: Option<&str>,
+    migrate: bool,
+) -> Result<SetDirectoryOutcome, ToolCoreError> {
+    let old_root = tools_root();
+    let default_root = default_tools_root();
+    let trimmed = directory.map(str::trim).filter(|value| !value.is_empty());
+
+    let (new_root, persisted_value) = match trimmed {
+        None => (default_root.clone(), None),
+        Some(raw) => {
+            let resolved = resolve_tools_directory(raw);
+            let home = berth_home_dir();
+            for reserved in RESERVED_HOME_SUBDIRS {
+                if resolved == home.join(reserved) {
+                    return Err(ToolCoreError::invalid_input(format!(
+                        "directory cannot use Berth reserved folder '{reserved}' (note: ~/.berth/plugins is reserved for expert agent-native plugins)"
+                    )));
+                }
+            }
+            if resolved == home {
+                return Err(ToolCoreError::invalid_input(
+                    "directory cannot be BERTH_HOME itself; choose a dedicated subfolder",
+                ));
+            }
+            if resolved == default_root {
+                (default_root.clone(), None)
+            } else {
+                (resolved.clone(), Some(resolved.to_string_lossy().into_owned()))
+            }
+        }
+    };
+
+    std::fs::create_dir_all(&new_root)?;
+
+    let mut migrated = Vec::new();
+    let mut skipped = Vec::new();
+    let same_dir = same_path(&old_root, &new_root);
+
+    if migrate && !same_dir && old_root.is_dir() {
+        let old_canon = std::fs::canonicalize(&old_root).unwrap_or_else(|_| old_root.clone());
+        let new_canon = std::fs::canonicalize(&new_root).unwrap_or_else(|_| new_root.clone());
+        if new_canon.starts_with(&old_canon) || old_canon.starts_with(&new_canon) {
+            return Err(ToolCoreError::invalid_input(
+                "cannot migrate plugins between overlapping directories",
+            ));
+        }
+        // 开发实例可能将 tools 软链到仓库 plugins/：软链根只拷贝不删源，避免误删源码。
+        let old_is_symlink = std::fs::symlink_metadata(&old_root)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+
+        let mut entries: Vec<_> = std::fs::read_dir(&old_root)?.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_valid_manifest_id(&name) || !entry.path().join("tool.json").is_file() {
+                continue;
+            }
+            let target = new_root.join(&name);
+            if target.exists() {
+                skipped.push(name);
+                continue;
+            }
+            let temp = new_root.join(format!(".migrate-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&temp);
+            if let Err(error) = copy_dir_recursive(&entry.path(), &temp)
+                .and_then(|()| std::fs::rename(&temp, &target))
+            {
+                let _ = std::fs::remove_dir_all(&temp);
+                return Err(error.into());
+            }
+            if !old_is_symlink {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+            migrated.push(name);
+        }
+    }
+
+    let mut state = read_state()?;
+    let root = state.as_object_mut().ok_or_else(|| {
+        ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
+    })?;
+    match &persisted_value {
+        Some(path) => {
+            root.insert("directory".into(), Value::String(path.clone()));
+        }
+        None => {
+            root.remove("directory");
+        }
+    }
+    write_state(&state)?;
+
+    Ok(SetDirectoryOutcome {
+        directory: new_root,
+        is_custom: persisted_value.is_some(),
+        migrated,
+        skipped,
+    })
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)?;
+            #[cfg(unix)]
+            {
+                let perms = std::fs::metadata(&from)?.permissions();
+                let _ = std::fs::set_permissions(&to, perms);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 移动目录：优先同盘 rename，遇到跨设备错误回退到复制后删除。
+fn move_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // 仅在跨文件系统等非目标已存在错误时回退复制
+            if to.exists() {
+                return Err(rename_err);
+            }
+            if let Err(copy_err) = copy_dir_recursive(from, to) {
+                let _ = std::fs::remove_dir_all(to);
+                return Err(copy_err);
+            }
+            let _ = std::fs::remove_dir_all(from);
+            Ok(())
+        }
+    }
+}
+
+/// 单个插件的记录元数据（启用状态、安装来源与 commit rev）。
+pub fn plugin_record(id: &str) -> PluginRecord {
+    let Ok(state) = read_state() else {
+        return PluginRecord {
+            enabled: true,
+            source: None,
+            rev: None,
+        };
+    };
+    let entry = state.pointer(&format!("/plugins/{id}"));
+    PluginRecord {
+        enabled: entry
+            .and_then(|v| v.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        source: entry
+            .and_then(|v| v.get("source"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        rev: entry
+            .and_then(|v| v.get("rev"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
+/// 列出全部插件仓库：内置官方仓库排第一，随后是用户自定义仓库。
+pub fn list_repositories() -> Vec<PluginRepository> {
+    let state = read_state().unwrap_or_else(|_| json!({}));
+    let official_enabled = state
+        .get("officialEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut repos = vec![PluginRepository {
+        id: OFFICIAL_REPO_ID.to_owned(),
+        name: "Berth Official".to_owned(),
+        url: OFFICIAL_REPO.to_owned(),
+        enabled: official_enabled,
+        builtin: true,
+    }];
+    if let Some(items) = state.get("repositories").and_then(Value::as_array) {
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != OFFICIAL_REPO_ID) else {
+                continue;
+            };
+            let Some(url) = item.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| infer_repo_name(url));
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            repos.push(PluginRepository {
+                id: id.to_owned(),
+                name,
+                url: url.to_owned(),
+                enabled,
+                builtin: false,
+            });
+        }
+    }
+    repos
+}
+
+fn validate_repository_url(raw: &str) -> Result<String, ToolCoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ToolCoreError::invalid_input("repository URL cannot be empty"));
+    }
+    let (repo_part, subdir) = split_source(trimmed);
+    let repo_trimmed = repo_part.trim().trim_end_matches('/');
+    if repo_trimmed.is_empty() {
+        return Err(ToolCoreError::invalid_input("repository URL cannot be empty"));
+    }
+    if let Some(sub) = subdir {
+        let relative = Path::new(sub);
+        if !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(ToolCoreError::invalid_input(format!(
+                "repository subdirectory '{sub}' must be a plain relative path"
+            )));
+        }
+    }
+    let is_remote = repo_trimmed.starts_with("https://")
+        || repo_trimmed.starts_with("http://")
+        || repo_trimmed.starts_with("ssh://")
+        || repo_trimmed.starts_with("git@")
+        || repo_trimmed.starts_with("file://");
+    let normalized_repo = if is_remote {
+        repo_trimmed.to_owned()
+    } else {
+        let expanded = crate::paths::expand_tilde(repo_trimmed);
+        if !expanded.is_dir() {
+            return Err(ToolCoreError::invalid_input(
+                "repository must be an http(s)/ssh/git URL or an existing local git directory",
+            ));
+        }
+        std::fs::canonicalize(&expanded)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| expanded.to_string_lossy().into_owned())
+    };
+    Ok(match subdir {
+        Some(sub) => format!("{normalized_repo}#{sub}"),
+        None => normalized_repo,
+    })
+}
+
+fn canonical_repo_key(url: &str) -> String {
+    let (repo, subdir) = split_source(url.trim());
+    let base = repo
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_lowercase();
+    match subdir {
+        Some(sub) => format!("{base}#{}", sub.trim_matches('/')),
+        None => base,
+    }
+}
+
+fn infer_repo_name(url: &str) -> String {
+    let (repo, subdir) = split_source(url.trim());
+    let last = repo
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit(['/', ':'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom-repo");
+    match subdir {
+        Some(sub) => format!("{last}/{sub}"),
+        None => last.to_owned(),
+    }
+}
+
+fn slugify_repo_id(name: &str, existing: &[String]) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let base = slug.trim_matches('-');
+    let base = if base.is_empty() || base == OFFICIAL_REPO_ID || !is_valid_manifest_id(base) {
+        "repo"
+    } else {
+        base
+    };
+    if !existing.iter().any(|id| id == base) {
+        return base.to_owned();
+    }
+    for index in 2..10000 {
+        let candidate = format!("{base}-{index}");
+        if !existing.iter().any(|id| id == &candidate) {
+            return candidate;
+        }
+    }
+    format!("repo-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// 添加一个自定义插件仓库（支持远程 Git URL、带 `#subdir` 的子目录或本地 Git 仓库路径）。
+pub fn add_repository(name: &str, url: &str) -> Result<PluginRepository, ToolCoreError> {
+    let normalized_url = validate_repository_url(url)?;
+    let key = canonical_repo_key(&normalized_url);
+    let existing = list_repositories();
+    if existing.iter().any(|repo| canonical_repo_key(&repo.url) == key) {
+        return Err(ToolCoreError::invalid_input(
+            "this repository URL is already configured",
+        ));
+    }
+    let display_name = {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            infer_repo_name(&normalized_url)
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let existing_ids: Vec<String> = existing.iter().map(|r| r.id.clone()).collect();
+    let id = slugify_repo_id(&display_name, &existing_ids);
+
+    let mut state = read_state()?;
+    let root = state.as_object_mut().ok_or_else(|| {
+        ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
+    })?;
+    let repos = root
+        .entry("repositories")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| {
+            ToolCoreError::invalid_input(format!("{STATE_FILE} `repositories` must be an array"))
+        })?;
+    repos.push(json!({
+        "id": id,
+        "name": display_name,
+        "url": normalized_url,
+        "enabled": true,
+    }));
+    write_state(&state)?;
+
+    Ok(PluginRepository {
+        id,
+        name: display_name,
+        url: normalized_url,
+        enabled: true,
+        builtin: false,
+    })
+}
+
+/// 更新插件仓库配置：内置官方仓库仅允许切换 `enabled`；自定义仓库可修改名称、URL 与启用状态。
+pub fn update_repository(
+    id: &str,
+    name: Option<&str>,
+    url: Option<&str>,
+    enabled: Option<bool>,
+) -> Result<PluginRepository, ToolCoreError> {
+    let mut state = read_state()?;
+    let root = state.as_object_mut().ok_or_else(|| {
+        ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
+    })?;
+    if id == OFFICIAL_REPO_ID {
+        if url.is_some() {
+            return Err(ToolCoreError::invalid_input(
+                "cannot change URL of the built-in official repository",
+            ));
+        }
+        let official_enabled = if let Some(flag) = enabled {
+            root.insert("officialEnabled".into(), Value::Bool(flag));
+            write_state(&state)?;
+            flag
+        } else {
+            root.get("officialEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        };
+        return Ok(PluginRepository {
+            id: OFFICIAL_REPO_ID.to_owned(),
+            name: "Berth Official".to_owned(),
+            url: OFFICIAL_REPO.to_owned(),
+            enabled: official_enabled,
+            builtin: true,
+        });
+    }
+
+    let validated_url = match url {
+        Some(raw) => {
+            let normalized = validate_repository_url(raw)?;
+            let key = canonical_repo_key(&normalized);
+            let existing = list_repositories();
+            if existing
+                .iter()
+                .any(|repo| repo.id != id && canonical_repo_key(&repo.url) == key)
+            {
+                return Err(ToolCoreError::invalid_input(
+                    "another repository already uses this URL",
+                ));
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+
+    let repos = root
+        .get_mut("repositories")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| ToolCoreError::invalid_input(format!("repository '{id}' not found")))?;
+    let entry = repos
+        .iter_mut()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| ToolCoreError::invalid_input(format!("repository '{id}' not found")))?;
+
+    if let Some(new_url) = validated_url {
+        entry.insert("url".into(), Value::String(new_url));
+    }
+    if let Some(new_name) = name {
+        let trimmed = new_name.trim();
+        let resolved_name = if trimmed.is_empty() {
+            infer_repo_name(entry.get("url").and_then(Value::as_str).unwrap_or_default())
+        } else {
+            trimmed.to_owned()
+        };
+        entry.insert("name".into(), Value::String(resolved_name));
+    }
+    if let Some(flag) = enabled {
+        entry.insert("enabled".into(), Value::Bool(flag));
+    }
+
+    let updated = PluginRepository {
+        id: id.to_owned(),
+        name: entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned(),
+        url: entry
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        enabled: entry.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        builtin: false,
+    };
+    write_state(&state)?;
+    Ok(updated)
+}
+
+/// 删除自定义插件仓库（内置官方仓库不可删除）。
+pub fn remove_repository(id: &str) -> Result<(), ToolCoreError> {
+    if id == OFFICIAL_REPO_ID {
+        return Err(ToolCoreError::invalid_input(
+            "cannot remove the built-in official repository; disable it instead",
+        ));
+    }
+    let mut state = read_state()?;
+    let root = state.as_object_mut().ok_or_else(|| {
+        ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
+    })?;
+    let repos = root
+        .get_mut("repositories")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| ToolCoreError::invalid_input(format!("repository '{id}' not found")))?;
+    let before = repos.len();
+    repos.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
+    if repos.len() == before {
+        return Err(ToolCoreError::invalid_input(format!(
+            "repository '{id}' not found"
+        )));
+    }
+    write_state(&state)
+}
+
+/// 读取插件 `$BERTH_HOME/state/<id>/storage.json` 键值对象；文件不存在时返回空 Map。
+pub fn read_plugin_storage(id: &str) -> Result<Map<String, Value>, ToolCoreError> {
+    let path = plugin_state_dir(id)?.join(STORAGE_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                ToolCoreError::invalid_input(format!("storage.json is not valid JSON: {error}"))
+            })?;
+            value.as_object().cloned().ok_or_else(|| {
+                ToolCoreError::invalid_input("storage.json must be a JSON object")
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 原子写入插件 `$BERTH_HOME/state/<id>/storage.json`（Unix 0600 权限）。
+pub fn write_plugin_storage(id: &str, data: &Map<String, Value>) -> Result<(), ToolCoreError> {
+    let dir = plugin_state_dir(id)?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(STORAGE_FILE);
+    let temp = dir.join(format!("{STORAGE_FILE}.tmp"));
+    let text = serde_json::to_string_pretty(&Value::Object(data.clone()))
+        .map_err(|error| ToolCoreError::Io(error.to_string()))?;
+    std::fs::write(&temp, text + "\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&temp, &path)?;
+    Ok(())
+}
+
+/// 列出插件数据目录 `$BERTH_HOME/state/<id>/` 中的顶层文件名。
+pub fn list_plugin_state_files(id: &str) -> Result<Vec<String>, ToolCoreError> {
+    let dir = plugin_state_dir(id)?;
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            (!name.starts_with('.')).then_some(name)
+        })
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 /// 被停用的插件 id。状态文件损坏时按「全部启用」处理：枚举路径（会话、
@@ -278,17 +911,58 @@ fn record_source(installed: &Installed) -> Result<(), ToolCoreError> {
     })
 }
 
-/// 仓库里可安装的插件：对每个带 tool.json 的子目录调用 `inspect(子目录名, 目录, 归一后的
-/// tool.json)`，按子目录名排序返回；克隆用完即删。只读清单，包内资源留给 [`install`] 校验。
-pub fn catalog<T>(
+/// 仓库里可安装的插件：同时支持多插件仓库（一级子目录含 tool.json）、单插件仓库（根目录含
+/// tool.json）与带 `#<子目录>` 的仓库链接；回调接收 `(名称, 包目录, 可安装的 source, 归一后的 tool.json)`。
+pub fn catalog_entries<T>(
     repo: &str,
-    mut inspect: impl FnMut(&str, &Path, Value) -> T,
+    mut inspect: impl FnMut(&str, &Path, &str, Value) -> T,
 ) -> Result<Vec<T>, ToolCoreError> {
+    let normalized = normalize_source(repo);
+    let (git_repo, subdir) = split_source(&normalized);
     let checkout = staging_path("catalog")?;
     let checkout_text = checkout.to_string_lossy().into_owned();
     let result = (|| {
-        git(&["clone", "--depth", "1", "--quiet", "--", repo, &checkout_text])?;
-        let mut dirs: Vec<_> = std::fs::read_dir(&checkout)?.flatten().collect();
+        git(&["clone", "--depth", "1", "--quiet", "--", git_repo, &checkout_text])?;
+        let base = match subdir {
+            Some(sub) => {
+                let relative = Path::new(sub);
+                if !relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err(ToolCoreError::invalid_input(format!(
+                        "subdirectory '{sub}' must be a plain relative path"
+                    )));
+                }
+                checkout.join(relative)
+            }
+            None => checkout.clone(),
+        };
+        if !base.is_dir() {
+            return Err(ToolCoreError::invalid_input(format!(
+                "'{}' is not a directory in {git_repo}",
+                subdir.unwrap_or(".")
+            )));
+        }
+        // 单插件仓库：根目录（或指定子目录）本身就带 tool.json。
+        if let Ok(bytes) = std::fs::read(base.join("tool.json")) {
+            if let Ok(mut raw) = serde_json::from_slice::<Value>(&bytes) {
+                crate::manifest::normalize(&mut raw);
+                let name = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        subdir
+                            .and_then(|s| s.rsplit('/').next())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| infer_repo_name(&normalized));
+                return Ok(vec![inspect(&name, &base, &normalized, raw)]);
+            }
+        }
+        // 多插件仓库：扫描一级子目录中的 tool.json。
+        let mut dirs: Vec<_> = std::fs::read_dir(&base)?.flatten().collect();
         dirs.sort_by_key(|entry| entry.file_name());
         let mut entries = Vec::new();
         for entry in dirs {
@@ -300,12 +974,24 @@ pub fn catalog<T>(
                 continue;
             };
             crate::manifest::normalize(&mut raw);
-            entries.push(inspect(&name, &entry.path(), raw));
+            let source = match subdir {
+                Some(sub) => format!("{git_repo}#{sub}/{name}"),
+                None => format!("{git_repo}#{name}"),
+            };
+            entries.push(inspect(&name, &entry.path(), &source, raw));
         }
         Ok(entries)
     })();
     let _ = std::fs::remove_dir_all(&checkout);
     result
+}
+
+/// 仓库里可安装的插件（简化版，保留兼容签名）。
+pub fn catalog<T>(
+    repo: &str,
+    mut inspect: impl FnMut(&str, &Path, Value) -> T,
+) -> Result<Vec<T>, ToolCoreError> {
+    catalog_entries(repo, |name, dir, _source, raw| inspect(name, dir, raw))
 }
 
 /// 从 git 仓库（URL 或本地仓库路径，可带 `#<子目录>`）安装一个新插件；
@@ -324,7 +1010,7 @@ pub fn install(source: &str) -> Result<Installed, ToolCoreError> {
         )))
     } else {
         std::fs::create_dir_all(tools_root())
-            .and_then(|()| std::fs::rename(&dir, &target))
+            .and_then(|()| move_dir(&dir, &target))
             .map_err(ToolCoreError::from)
     };
     if let Err(error) = placed {
@@ -351,11 +1037,11 @@ pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
         )));
     }
     let backup = dir.with_extension("previous");
-    std::fs::rename(&target, &backup).inspect_err(|_| {
+    move_dir(&target, &backup).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&dir);
     })?;
-    if let Err(error) = std::fs::rename(&dir, &target) {
-        let _ = std::fs::rename(&backup, &target);
+    if let Err(error) = move_dir(&dir, &target) {
+        let _ = move_dir(&backup, &target);
         let _ = std::fs::remove_dir_all(&dir);
         return Err(error.into());
     }
@@ -589,6 +1275,105 @@ mod tests {
             remove("demo").unwrap();
             assert!(!home.join("tools/demo").exists());
             assert!(read_state().unwrap()["plugins"].get("demo").is_none());
+        });
+    }
+
+    #[test]
+    fn custom_repositories_crud_and_single_plugin_catalog() {
+        with_home(|home| {
+            // 默认只有内置官方仓库
+            let repos = list_repositories();
+            assert_eq!(repos.len(), 1);
+            assert!(repos[0].builtin);
+            assert_eq!(repos[0].id, OFFICIAL_REPO_ID);
+            assert!(remove_repository(OFFICIAL_REPO_ID).is_err());
+
+            // 建一个单插件本地 git 仓库
+            let single = repo(
+                home,
+                "single-plugin",
+                &[("tool.json", r#"{"id":"solo","contributes":{"identity":{"name":"Solo"}}}"#)],
+            );
+            let added = add_repository("Solo Repo", &single).unwrap();
+            assert_eq!(added.id, "solo-repo");
+            assert!(!added.builtin);
+            assert!(added.enabled);
+            // 重复 URL 被拒
+            assert!(add_repository("Dup", &single).is_err());
+
+            // 单插件仓库 catalog_entries 识别根级 tool.json
+            let entries = catalog_entries(&added.url, |name, _dir, source, raw| {
+                (name.to_owned(), source.to_owned(), raw["id"].as_str().unwrap().to_owned())
+            })
+            .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].2, "solo");
+            assert_eq!(entries[0].1, added.url);
+
+            // 更新名称、停用并验证持久化
+            let updated = update_repository(&added.id, Some("Renamed"), None, Some(false)).unwrap();
+            assert_eq!(updated.name, "Renamed");
+            assert!(!updated.enabled);
+            let official = update_repository(OFFICIAL_REPO_ID, None, None, Some(false)).unwrap();
+            assert!(!official.enabled);
+
+            // 删除自定义仓库
+            remove_repository(&added.id).unwrap();
+            assert_eq!(list_repositories().len(), 1);
+        });
+    }
+
+    #[test]
+    fn custom_tools_directory_switches_and_migrates_safely() {
+        with_home(|home| {
+            let demo = home.join("tools/demo");
+            std::fs::create_dir_all(&demo).unwrap();
+            std::fs::write(demo.join("tool.json"), r#"{"id":"demo"}"#).unwrap();
+            std::fs::write(demo.join("usage.md"), "hello").unwrap();
+
+            // 禁止指向保留目录 ~/.berth/plugins
+            assert!(set_tools_directory(Some(&home.join("plugins").to_string_lossy()), true).is_err());
+
+            // 切换到自定义目录并迁移
+            let custom = home.join("my-berth-plugins");
+            let outcome = set_tools_directory(Some(&custom.to_string_lossy()), true).unwrap();
+            assert!(outcome.is_custom);
+            assert_eq!(outcome.migrated, ["demo"]);
+            assert!(outcome.skipped.is_empty());
+            assert_eq!(tools_root(), custom);
+            assert!(custom.join("demo/tool.json").is_file());
+            assert!(!demo.exists());
+
+            // launch_tool_id 在自定义目录下依然认得 Agent pane
+            let cmd = vec![
+                "berth-cli".into(),
+                "tools".into(),
+                "launch".into(),
+                custom.join("demo/launch.js").to_string_lossy().into_owned(),
+            ];
+            assert_eq!(crate::paths::launch_tool_id(&cmd).as_deref(), Some("demo"));
+
+            // 恢复默认目录并迁回
+            let restored = set_tools_directory(None, true).unwrap();
+            assert!(!restored.is_custom);
+            assert_eq!(restored.migrated, ["demo"]);
+            assert_eq!(tools_root(), home.join("tools"));
+            assert!(home.join("tools/demo/tool.json").is_file());
+        });
+    }
+
+    #[test]
+    fn plugin_storage_round_trips() {
+        with_home(|_home| {
+            assert!(read_plugin_storage("demo").unwrap().is_empty());
+            let mut map = Map::new();
+            map.insert("token".into(), json!("abc"));
+            map.insert("limit".into(), json!(10));
+            write_plugin_storage("demo", &map).unwrap();
+            let loaded = read_plugin_storage("demo").unwrap();
+            assert_eq!(loaded.get("token"), Some(&json!("abc")));
+            assert_eq!(loaded.get("limit"), Some(&json!(10)));
+            assert_eq!(list_plugin_state_files("demo").unwrap(), ["storage.json"]);
         });
     }
 }

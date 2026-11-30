@@ -128,4 +128,22 @@ describe("GroupList", () => {
     )
     expect(useGroupWorkspaceStore.getState().group).toBe("review")
   })
+
+  it("tolerates legacy 0.38.x string[] group.list payloads from older remote devices without crashing", async () => {
+    mocks.list.mockResolvedValueOnce({
+      ok: true,
+      result: {
+        groups: ["main", "legacy-feature"],
+        worktrees: { main: "/repo", "legacy-feature": "/repo-wt" },
+      },
+    })
+    view()
+    const mainRow = await screen.findByText("main")
+    expect(mainRow).toBeTruthy()
+    expect(screen.getByText("legacy-feature")).toBeTruthy()
+    expect(
+      document.querySelector('[data-group-option="legacy-feature"]')!
+        .textContent
+    ).toContain("wt")
+  })
 })

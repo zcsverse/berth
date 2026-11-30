@@ -857,13 +857,13 @@ export async function openWorktreeFolder(
 }
 
 /**
- * 现读项目的代码成员：后端按主成员的 `git worktree list` 登记新 worktree，
+ * 现读一批项目的代码成员（项目 id → 成员，读失败的项目缺席）：后端登记群组 worktree，
  * 不删成员，只标失效 / 临时。主成员在前。
  */
 export async function listProjectMembers(
-  projectId: number
-): Promise<ProjectMember[]> {
-  return getTransport().call("list_project_members", { projectId })
+  projectIds: number[]
+): Promise<Record<string, ProjectMember[]>> {
+  return getTransport().call("list_project_members", { projectIds })
 }
 
 /**

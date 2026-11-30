@@ -1,0 +1,18 @@
+{
+  "$schema": "urn:berth:tool-asset:1",
+  "protocol": "berth.tool/1",
+  "id": "todos",
+  "version": "0.3.0",
+  "engines": {
+    "berth": ">=0.39.1"
+  },
+  "contributes": {
+    "identity": {
+      "name": "To-dos",
+      "roles": [],
+      "tags": ["todos", "habits"],
+      "description": "Personal to-dos and daily check-ins, shown under Today in Berth's To-dos sidebar; this plugin keeps the data and the script agents call."
+    }
+  },
+  "resources": {}
+}

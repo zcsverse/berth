@@ -9,7 +9,7 @@
 //   pnpm tauri build
 //
 
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
 import { chmodSync, mkdirSync } from "node:fs"
@@ -84,6 +84,25 @@ if (isDev) {
   console.log(
     `[tauri-with-display] dev terminal daemon isolated under ${process.env.BERTH_TMPDIR}`
   )
+
+  // sidecar 在启动 tauri CLI 前编好：CLI 从 beforeDevCommand 起算、最多等 devUrl 180s，
+  // 放进 beforeDevCommand 串行编译时 next dev 会来不及起来。
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        join(
+          import.meta.dirname,
+          "..",
+          "src-tauri/scripts/prepare-sidecars.mjs"
+        ),
+        "--dev",
+      ],
+      { stdio: "inherit", env: process.env }
+    )
+  } catch {
+    process.exit(1)
+  }
 }
 
 const child = spawn(process.execPath, [tauriJs, ...args], {

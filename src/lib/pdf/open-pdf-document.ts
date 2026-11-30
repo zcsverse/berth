@@ -146,7 +146,7 @@ async function openPdfDocumentAttempt(
       range: new SourceRangeTransport(rangeSource.length, null),
       length: rangeSource.length,
       disableStream: true,
-      disableAutoFetch: true,
+      // 首屏之后后台把剩余分块读完：按需读的话快速滚动时新页面要等数据，先空白再出现
       rangeChunkSize: 256 * 1024,
       ...pdfDocumentAssetOptions,
     }

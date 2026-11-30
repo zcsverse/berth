@@ -14,6 +14,7 @@ import {
   useTranscriptDetail,
   useTranscriptLiveSync,
   useTranscriptViewStore,
+  watchSourceRevision,
 } from "./transcript-view-store"
 
 const detail = (revision: string) =>
@@ -52,6 +53,29 @@ describe("transcript live sync", () => {
     unmount()
     await act(() => vi.advanceTimersByTimeAsync(LIVE_POLL_MS * 3))
     expect(api.getConversationSourceRevision).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("shared source revision watch", () => {
+  it("queries the revision once per tick for all listeners and reloads only stale ones", async () => {
+    vi.useFakeTimers()
+    api.getConversationSourceRevision.mockResolvedValue("r2")
+    const stale = { current: () => "r1", reload: vi.fn(async () => {}) }
+    const fresh = { current: () => "r2", reload: vi.fn(async () => {}) }
+    const unloaded = { current: () => null, reload: vi.fn(async () => {}) }
+    const stops = [stale, fresh, unloaded].map((listener) =>
+      watchSourceRevision(7, listener)
+    )
+
+    await vi.advanceTimersByTimeAsync(LIVE_POLL_MS)
+    expect(api.getConversationSourceRevision).toHaveBeenCalledTimes(1)
+    expect(stale.reload).toHaveBeenCalledTimes(1)
+    expect(fresh.reload).not.toHaveBeenCalled()
+    expect(unloaded.reload).not.toHaveBeenCalled()
+
+    stops.forEach((stop) => stop())
+    await vi.advanceTimersByTimeAsync(LIVE_POLL_MS * 3)
+    expect(api.getConversationSourceRevision).toHaveBeenCalledTimes(1)
   })
 })
 

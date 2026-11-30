@@ -893,6 +893,20 @@ export function TerminalView({
       })
       const resizeObserver = new ResizeObserver(onObservedResize)
       resizeObserver.observe(containerRef.current)
+      // 分栏展开时终端先半露着画完、再整块移进来：WebGL 画布没有下一帧，移进来后一直空白
+      // （实测，手动 refresh 即恢复）。完全露出时整屏重画一次；xterm 自己只在 0 阈值上暂停 / 恢复。
+      const fullyVisibleObserver =
+        typeof IntersectionObserver === "undefined"
+          ? null
+          : new IntersectionObserver(
+              (entries) => {
+                const last = entries[entries.length - 1]
+                if ((last?.intersectionRatio ?? 0) >= 0.99)
+                  term.refresh(0, term.rows - 1)
+              },
+              { threshold: 0.99 }
+            )
+      fullyVisibleObserver?.observe(containerRef.current)
 
       // ── Attach mode: reuse xterm surface, IO via TerminalStream runtime ──
       const actions = getTerminalRuntimeActions()
@@ -1140,6 +1154,7 @@ export function TerminalView({
         themeObserver.disconnect()
         onDataDisposable.dispose()
         resizeObserver.disconnect()
+        fullyVisibleObserver?.disconnect()
         cancelFrame(previewFrame)
         cancelFrame(cancelRestoreFrame)
         cancelFrame(cancelRestoreReleaseFrame)
@@ -1173,6 +1188,7 @@ export function TerminalView({
         themeObserver.disconnect()
         onDataDisposable.dispose()
         resizeObserver.disconnect()
+        fullyVisibleObserver?.disconnect()
         cancelFrame(previewFrame)
         cancelFrame(cancelRestoreFrame)
         cancelFrame(cancelRestoreReleaseFrame)

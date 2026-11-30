@@ -22,19 +22,20 @@ pub(crate) struct TaskArgs {
 
 #[derive(Debug, Subcommand)]
 enum TaskCommand {
-    /// 新建任务文件 `.berth/tasks/<MM-DD-slug>.md`（frontmatter 步骤 + 目标 / 不做 / 试用建议 / 记录），归入当前所在的群。
+    /// 新建任务文件 `tasks/<MM-DD-slug>.md`（正文按空间模板 `tasks/.template.md`），归入当前所在的群。
+    /// 带 `--idea` 时建成「想法」：只有用户的原话，没有步骤，等写计划。
     Create {
         title: String,
         #[arg(long)]
         slug: Option<String>,
-        /// 任务正文（Markdown，按同一骨架写，不含步骤）；缺省生成待补充的骨架。
+        /// 任务正文（Markdown，按模板写，不含步骤）；缺省用模板。
         #[arg(long, default_value = "")]
         description: String,
-        /// 来源想法 id（「想法」插件 `.berth/ideas/` 下的文件名，不含 `.md`）。
+        /// 用户的想法原话，写进「我的想法」作第 1 版。
         #[arg(long)]
         idea: Option<String>,
     },
-    /// 任务摘要列表（任务页列表）；在 worktree 里只列分到它的群的任务。步骤已全部合并的任务先自动归档，结果在 `settled`。
+    /// 任务摘要列表（任务页列表）；在 worktree 里只列分到它的群的任务。
     List {
         /// 包含已归档的任务。
         #[arg(long)]
@@ -46,14 +47,11 @@ enum TaskCommand {
     #[command(hide = true)]
     Views,
     /// 单个任务的派生视图；不给任务时按当前分支找。也是重开会话的接续包。
-    Show {
-        reference: Option<String>,
-    },
+    Show { reference: Option<String> },
     /// 开工：检查步骤都填全后标为进行中（与 GUI 一致），返回任务文件与第一步；不建分支或目录。
-    Start {
-        reference: String,
-    },
-    /// 完成一步：先提交（正文末尾写 `Task: <任务> S<n>`），再执行它；记下提交，返回下一步、步骤一览与记录末几行。
+    Start { reference: String },
+    /// 完成一步：先提交（正文末尾写 `Task: <任务> S<n>`），再执行它；记下提交。
+    /// 返回下一步与步骤一览。用户跳过的步骤不做。
     Step {
         reference: String,
         /// 步骤编号，如 S1。
@@ -95,9 +93,7 @@ enum TaskCommand {
         file: Option<PathBuf>,
     },
     /// 重开归档任务，恢复为进行中并保留原群。
-    Reopen {
-        reference: String,
-    },
+    Reopen { reference: String },
     /// 把旧 task.json 里的状态导入本机 `local/tasks.json`（不改写 task.json）。幂等。
     #[command(hide = true)]
     Migrate,
@@ -126,16 +122,10 @@ fn execute(args: &TaskArgs, workspace: &Path) -> Result<Value, TaskError> {
                 branch: None,
                 base: None,
                 idea: idea.clone(),
+                kind: None,
             },
         ),
-        TaskCommand::List { archived, limit } => {
-            let settled = tasks::settle_merged(workspace)?;
-            let mut listed = tasks::list(workspace, *archived, *limit)?;
-            if !settled.is_empty() {
-                listed["settled"] = json!(settled);
-            }
-            Ok(listed)
-        }
+        TaskCommand::List { archived, limit } => tasks::list(workspace, *archived, *limit),
         TaskCommand::Views => encode(json!({ "tasks": tasks::views(workspace)? })),
         TaskCommand::Show { reference } => encode(tasks::show(workspace, reference.as_deref())?),
         TaskCommand::Start { reference } => tasks::begin(workspace, reference),

@@ -35,6 +35,11 @@
 //! - `device.pull { deviceId, source }` → `{ id, dest }`：把对方文件 `source` 拉到本机缓存 `dest`（拖到系统
 //!   文件管理器前用，见 `berth_node::transfer::download`）；进度同上，事件带 `pull: true`
 //! - `device.cancelTransfer { id }` → 取消（已收到的部分保留，下次续传）
+//! - `device.stats { deviceId }` → 资源快照（`berth_node::stats::Stats`）。id 为 0 时在进程内采集，
+//!   不起 berth 子进程；`NODES` 里该设备在线则发 `Request::Stats`；否则一次性
+//!   `ssh … <berth> node stats`（`<berth>` 用记下的路径，没有就用 `berth`）。按有没有在线节点连接选路，
+//!   不按操作系统。对方不认识 `stats` 报 `device.berthOutdated`，找不到 berth 报 `device.noBerth`，
+//!   超时 `device.timeout`
 //! - 连接状态变化发 `device://node-status { deviceId, status }`
 
 use std::collections::HashMap;
@@ -44,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use berth_node::api::{Push, Request};
+use berth_node::api::{ApiError, Push, Request};
 use berth_node::cache::Cache;
 use berth_node::client::{self, Client};
 use berth_node::transfer;
@@ -59,6 +64,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 #[cfg(feature = "tauri-runtime")]
 mod workspace;
+#[cfg(feature = "tauri-runtime")]
+pub use workspace::proxy_port;
 
 use crate::db::AppDatabase;
 use crate::event_bridge::{emit_event, EventEmitter};
@@ -337,6 +344,7 @@ pub async fn dispatch(
             }
             Ok(Value::Null)
         }
+        "device.stats" => device_stats(db, mount_root, params).await,
         _ => Err(format!("unsupported device operation: {method}")),
     }
 }
@@ -429,6 +437,112 @@ fn start_transfer(
         }
     });
     id
+}
+
+/// 资源快照。本机进程内采集；在线节点走常驻连接；其余一次性 ssh。
+async fn device_stats(
+    db: &AppDatabase,
+    mount_root: &Path,
+    params: &Value,
+) -> Result<Value, String> {
+    let id = params["deviceId"].as_i64().ok_or("deviceId is required")? as i32;
+    if id == 0 {
+        let stats = tokio::task::spawn_blocking(berth_node::stats::collect)
+            .await
+            .map_err(|error| error.to_string())??;
+        return serde_json::to_value(stats).map_err(|error| error.to_string());
+    }
+    let online = {
+        let nodes = NODES.lock().expect("nodes lock");
+        nodes.get(&id).cloned().filter(|node| {
+            matches!(&*node.data.status().borrow(), client::Status::Online)
+        })
+    };
+    if let Some(node) = online {
+        return match node
+            .data
+            .request(&Request::Stats, &[], CHECK_DEADLINE)
+            .await
+        {
+            Ok((value, _)) => Ok(value),
+            Err(error) => Err(stats_node_error(&error)),
+        };
+    }
+    let row = device::Entity::find_by_id(id)
+        .one(&db.conn)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("device not found")?;
+    let berth = stored_berth(mount_root, id).unwrap_or_else(|| "berth".into());
+    let timeout = format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}");
+    let mut command = tokio::process::Command::new("ssh");
+    command.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &timeout,
+        "--",
+        &row.ssh_target,
+        &stats_remote(&berth),
+    ]);
+    match output(command, CHECK_DEADLINE).await {
+        Ok(stdout) => parse_stats_stdout(&stdout),
+        Err(error) => Err(stats_ssh_error(error)),
+    }
+}
+
+/// 远端命令不经 `sh -c`：路径有空格才加双引号，cmd 与 shell 都认。
+fn stats_remote(berth: &str) -> String {
+    let quoted = if berth.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
+        format!("\"{}\"", berth.replace('"', "\\\""))
+    } else {
+        berth.to_owned()
+    };
+    format!("{quoted} node stats")
+}
+
+fn stats_node_error(error: &ApiError) -> String {
+    if error.kind == "timeout" {
+        return "device.timeout".into();
+    }
+    if error.kind == "invalid" && is_unknown_op(&error.message) {
+        return "device.berthOutdated".into();
+    }
+    error.message.clone()
+}
+
+fn is_unknown_op(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unknown variant") || lower.contains("unknown op")
+}
+
+fn stats_ssh_error(error: String) -> String {
+    if error == "device.timeout" {
+        return error;
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("command not found")
+        || lower.contains("not recognized")
+        || lower.contains("no such file")
+        || lower.contains("cannot find the file")
+        || lower.contains("cannot find the path")
+    {
+        return "device.noBerth".into();
+    }
+    if lower.contains("unrecognized subcommand") || lower.contains("unknown command") {
+        return "device.berthOutdated".into();
+    }
+    error
+}
+
+fn parse_stats_stdout(stdout: &str) -> Result<Value, String> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| line.starts_with('{'))
+        .ok_or("empty stats output")?;
+    serde_json::from_str(line).map_err(|error| error.to_string())
 }
 
 /// 已建立连接的节点设备（`params.deviceId`）。

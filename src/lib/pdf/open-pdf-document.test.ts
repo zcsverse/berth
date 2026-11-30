@@ -155,9 +155,11 @@ describe("openPdfDocument", () => {
         range: expect.anything(),
         length: 10,
         disableStream: true,
-        disableAutoFetch: true,
         rangeChunkSize: 256 * 1024,
       })
+    )
+    expect(getDocument.mock.calls[0]?.[0]).not.toHaveProperty(
+      "disableAutoFetch"
     )
     await session.close()
   })

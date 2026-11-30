@@ -13,8 +13,6 @@ import {
   MessagesSquare,
   Settings,
   GitCommit,
-  GitMerge,
-  Archive,
   Check,
   type LucideIcon,
 } from "lucide-react"
@@ -32,6 +30,7 @@ import type { WorkspaceLayoutProjection } from "@/lib/workspace/workspace-layout
 import { isTextFileTab } from "@/lib/files/file-workspace-tab"
 import { useDiffOverviewStatusStore } from "@/lib/files/diff-overview-status"
 import { FileStatusInfo } from "@/components/layout/status-bar/file-status-info"
+import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
 
 interface LocationPresentation {
   icon: LucideIcon
@@ -150,7 +149,7 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
       const filePath = activeFile.path ?? ""
       // 内存预览（README、专家产出）的虚拟路径对用户无意义：显示来源，复制来源
       if (isVirtualPreviewPath(filePath)) {
-        const label = activeFile.title ?? "Preview"
+        const label = activeFile.title ?? t("location.preview")
         return {
           icon: FileCode,
           projectName: null,
@@ -168,7 +167,7 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
       const displaySub =
         relativePath ||
         activeFile.title ||
-        (filePath ? (filePath.split("/").pop() ?? "") : "File")
+        (filePath ? (filePath.split("/").pop() ?? "") : t("location.file"))
       return {
         icon: FileCode,
         projectName,
@@ -205,7 +204,7 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
               ? `${relativePath} · ${termTitle}`
               : relativePath
         } else {
-          subInfo = termTitle || "Terminal"
+          subInfo = termTitle || t("location.terminal")
         }
 
         return {
@@ -227,8 +226,9 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
           ? nameOfProject(folder)
           : activePrimary.isChat
             ? null
-            : "Chat"
-        const sessionTitle = activePrimary.title?.trim() || "Session"
+            : t("location.chat")
+        const sessionTitle =
+          activePrimary.title?.trim() || t("location.session")
 
         return {
           icon: MessagesSquare,
@@ -242,60 +242,19 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
       }
     }
 
-    // 3. 全局页面
+    // 3. 全局页面（目前只有设置）
     if (activeWorkspaceTab?.kind === "global") {
-      const globalId = activeWorkspaceTab.id
-      if (globalId === "settings") {
-        return {
-          icon: Settings,
-          projectName: null,
-          subInfo: "Settings",
-          rawPath: null,
-          relativePath: null,
-          tooltip: "Settings",
-          kind: "global",
-        }
-      }
-      if (globalId === "commit") {
-        return {
-          icon: GitCommit,
-          projectName: null,
-          subInfo: "Git Commit",
-          rawPath: null,
-          relativePath: null,
-          tooltip: "Git Commit",
-          kind: "global",
-        }
-      }
-      if (globalId === "merge") {
-        return {
-          icon: GitMerge,
-          projectName: null,
-          subInfo: "Git Merge",
-          rawPath: null,
-          relativePath: null,
-          tooltip: "Git Merge",
-          kind: "global",
-        }
-      }
-      if (globalId === "stash") {
-        return {
-          icon: Archive,
-          projectName: null,
-          subInfo: "Git Stash",
-          rawPath: null,
-          relativePath: null,
-          tooltip: "Git Stash",
-          kind: "global",
-        }
-      }
+      const label =
+        activeWorkspaceTab.id === SETTINGS_GLOBAL_TAB_ID
+          ? t("location.settings")
+          : activeWorkspaceTab.id
       return {
         icon: Settings,
         projectName: null,
-        subInfo: globalId,
+        subInfo: label,
         rawPath: null,
         relativePath: null,
-        tooltip: globalId,
+        tooltip: label,
         kind: "global",
       }
     }
@@ -325,6 +284,7 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
     allFolders,
     diffOverviewStatus,
     runtimeCwd,
+    t,
   ])
 
   if (!presentation) return null

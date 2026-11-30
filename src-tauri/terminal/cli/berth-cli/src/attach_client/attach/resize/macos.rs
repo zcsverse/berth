@@ -4,9 +4,9 @@ use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 use std::thread;
 
+use berth_term_proto::TerminalGeometry;
 use signal_hook::consts::signal::SIGWINCH;
 use signal_hook::iterator::{Handle, Signals};
-use berth_term_proto::TerminalGeometry;
 
 use super::terminal_geometry_from_fd;
 use crate::attach_client::ClientError;

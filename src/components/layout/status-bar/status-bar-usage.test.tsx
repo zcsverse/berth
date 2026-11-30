@@ -53,13 +53,22 @@ describe("StatusBarUsage", () => {
         ],
         diagnostics: [],
       },
+      {
+        subject: "grok",
+        status: "ready",
+        planType: null,
+        windows: [{ id: "weekly", label: "7d", usedPercent: 0 }],
+        diagnostics: [],
+      },
     ])
     renderUsage()
     await vi.waitFor(() => {
       const trigger = screen.getByLabelText("Account usage")
-      // 徽章形态:图标 + 迷你进度条 + 最紧窗口的百分比;agent 名只在悬停提示里。
-      expect(trigger.querySelector('[title="codex"]')).not.toBeNull()
-      expect(trigger.textContent).toContain("71%")
+      // 徽章形态:图标 + 迷你进度条 + 最紧窗口的百分比与窗口名;agent 名只在悬停提示里。
+      expect(trigger.querySelector('[title="codex · 7d 71%"]')).not.toBeNull()
+      expect(trigger.textContent).toContain("71%7d")
+      // 0% 的不上栏
+      expect(trigger.textContent).not.toContain("0%7d")
       const bar = trigger.querySelector("[data-usage-bar], .h-\\[6px\\]")
       expect(bar).not.toBeNull()
     })

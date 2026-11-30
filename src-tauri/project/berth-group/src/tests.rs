@@ -477,6 +477,21 @@ fn routine_posts_once_and_settles_by_the_members_turn() {
     assert_eq!(crate::routine_outcome(&project.main, "a", lost).unwrap(), Some(Err("上下文丢失了".into())));
 }
 
+#[test]
+fn routine_to_an_expert_not_in_the_group_joins_it_first() {
+    fake_home();
+    let project = Project::new();
+    let ctx = project.ctx();
+    crate::groups(&ctx).unwrap();
+    // 没配 Agent 的专家：和发消息一样报错。
+    assert_eq!(crate::routine(&ctx, "dev-expert", "跑任务", "routine:1").unwrap_err().code, "invalid_input");
+    crate::set_expert(&ctx, "dev-expert", "fake", Default::default(), None).unwrap();
+    let seq = crate::routine(&ctx, "dev-expert", "跑任务", "routine:1").unwrap().unwrap();
+    let events = group::events(&project.main, group::MAIN_GROUP).unwrap();
+    assert!(group::members(&events).iter().any(|member| member.name == "dev-expert"));
+    assert_eq!(events.iter().find(|event| group::seq(event) == seq).unwrap()["to"], "dev-expert");
+}
+
 // ---------------------------------------------------------------- 收件人与多群
 
 #[test]

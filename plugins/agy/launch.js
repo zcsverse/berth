@@ -177,10 +177,17 @@ function buildAgentMd(
   return lines.join("\n")
 }
 
-/** 进程被强杀或终端关闭时 finally 不执行；按名字尾部 pid 清掉宿主已不在的会话 agent。 */
+/**
+ * 进程被强杀或终端关闭时 finally 不执行；按名字尾部 pid 清掉宿主已不在的会话 agent。
+ * 群组 ACP 成员的 agent（`…-acp<pid>`，不走 pid 判断）是指向 ctx.paths.tmp 的软链：运行时删掉 tmp 后悬空，按悬空清。
+ */
 async function sweepStaleAgents() {
   for (const name of await listOrEmpty(AGY_AGENTS_HOME)) {
     if (!/^berth-.*-/.test(name)) continue
+    if (!(await fs.stat(`${AGY_AGENTS_HOME}/${name}`))) {
+      await fs.remove(`${AGY_AGENTS_HOME}/${name}`).catch(() => {})
+      continue
+    }
     const pid = name.slice(name.lastIndexOf("-") + 1)
     if (!/^\d+$/.test(pid)) continue
     if (!(await process.alive(Number(pid))))
@@ -272,6 +279,45 @@ function reportAssets(
   ctx.report?.(items)
 }
 
+/** launch 与 acp 共用的装配：会话插件（专家 skills / MCP）、项目定制、写 agent.md 并记录计划。 */
+async function writeAgent(
+  /** @type {import("berth").LaunchContext} */ ctx,
+  /** @type {string} */ agentName,
+  /** @type {string} */ agentDir
+) {
+  const expert = ctx.expert
+  const { rules, skills, skipped } = await projectCustomizations(ctx.paths.cwd)
+  const expertSkills = expert?.skills ?? []
+  /** @type {string[]} */
+  const plugins = []
+  if (expert && (expertSkills.length || Object.keys(expert.mcp).length)) {
+    plugins.push(`${ctx.paths.tmp}/berth`)
+    await writeSessionPlugin(plugins[0], expert)
+  }
+  const memory = await memoryIndex(ctx)
+  await fs.writeText(
+    `${agentDir}/agent.md`,
+    buildAgentMd(
+      agentName,
+      expert ? expert.name : "Berth",
+      expert ? expert.prompt : null,
+      memory?.text ?? null,
+      ctx.brief,
+      { plugins, rules, skills }
+    )
+  )
+  ctx.plan({
+    expert: expert?.id ?? null,
+    agent: agentName,
+    skills: expertSkills.map((skill) => skill.name),
+    mcp: expert ? Object.keys(expert.mcp).sort() : [],
+    projectRules: rules,
+    projectSkills: skills.map((path) => path.slice(path.lastIndexOf("/") + 1)),
+    projectNotForwarded: skipped,
+  })
+  reportAssets(ctx, skipped, memory)
+}
+
 /** @type {import("berth").AgentHooks} */
 export default {
   args(inputs) {
@@ -292,50 +338,39 @@ export default {
         `agy statusLine skipped: ${error instanceof Error ? error.message : error}`
       )
     }
-    const expert = ctx.expert
     await sweepStaleAgents()
-    const { rules, skills, skipped } = await projectCustomizations(
-      ctx.paths.cwd
-    )
     // 每个会话独占一个 agent 名，并发启动同一专家时互不删除对方的 agent.md
-    const agentName = `berth-${expert?.id ?? "default"}-${process.pid}`
+    const agentName = `berth-${ctx.expert?.id ?? "default"}-${process.pid}`
     const agentDir = `${AGY_AGENTS_HOME}/${agentName}`
-    const expertSkills = expert?.skills ?? []
-    /** @type {string[]} */
-    const plugins = []
-    if (expert && (expertSkills.length || Object.keys(expert.mcp).length)) {
-      plugins.push(`${ctx.paths.tmp}/berth`)
-      await writeSessionPlugin(plugins[0], expert)
-    }
-    const memory = await memoryIndex(ctx)
     await fs.mkdir(agentDir)
     try {
-      await fs.writeText(
-        `${agentDir}/agent.md`,
-        buildAgentMd(
-          agentName,
-          expert ? expert.name : "Berth",
-          expert ? expert.prompt : null,
-          memory?.text ?? null,
-          ctx.brief,
-          { plugins, rules, skills }
-        )
-      )
-      ctx.plan({
-        expert: expert?.id ?? null,
-        agent: agentName,
-        skills: expertSkills.map((skill) => skill.name),
-        mcp: expert ? Object.keys(expert.mcp).sort() : [],
-        projectRules: rules,
-        projectSkills: skills.map((path) =>
-          path.slice(path.lastIndexOf("/") + 1)
-        ),
-        projectNotForwarded: skipped,
-      })
-      reportAssets(ctx, skipped, memory)
+      await writeAgent(ctx, agentName, agentDir)
       return await process.run("agy", ["--agent", agentName, ...ctx.args])
     } finally {
       await fs.remove(agentDir).catch(() => {})
+    }
+  },
+
+  async acp(ctx) {
+    const agy = await process.which("agy")
+    if (!agy)
+      throw new Error("找不到 agy，先在设置 → 工具里安装 Antigravity CLI")
+    await sweepStaleAgents()
+    // agent.md 放在 ctx.paths.tmp（活到适配器退出），agents 目录里只放指向它的软链。
+    const agentName = `berth-${ctx.expert?.id ?? "default"}-acp${process.pid}`
+    const agentDir = `${ctx.paths.tmp}/agent`
+    await fs.mkdir(agentDir)
+    await writeAgent(ctx, agentName, agentDir)
+    await fs.symlink(agentDir, `${AGY_AGENTS_HOME}/${agentName}`)
+    const inputs = ctx.inputs
+    const args = ["acp", "--agent", agentName]
+    // agy acp 没有 --mode / --effort：只有跳过审批与沙箱能在启动时给，其余模式在会话里切。
+    if (inputs.mode === "bypass") args.push("--dangerously-skip-permissions")
+    else if (inputs.sandbox === "on") args.push("--sandbox")
+    return {
+      argv: [agy, ...args],
+      // agy 1.5.17 在 session/new 时连上客户端给的 MCP 并读取 tools/list（实测）。
+      delegation: true,
     }
   },
 }

@@ -12,6 +12,7 @@ import {
 } from "react"
 import { ChevronDown } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { create } from "zustand"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -48,6 +49,32 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 
+/**
+ * tab 栏右侧的操作槽位，按 pane 一个：当前可见文件 tab 的 FileTabActionBar 经 portal 渲染进来。
+ * 槽位为空（非文件 tab、首页）时 `empty:hidden` 不占位。
+ */
+const useTabStripActionSlots = create<
+  Partial<Record<WorkspacePane, HTMLElement | null>>
+>(() => ({}))
+
+export function useTabStripActionsEl(pane: WorkspacePane) {
+  return useTabStripActionSlots((slots) => slots[pane] ?? null)
+}
+
+export function TabStripActionsSlot({ pane }: { pane: WorkspacePane }) {
+  const setEl = useCallback(
+    (el: HTMLDivElement | null) =>
+      useTabStripActionSlots.setState({ [pane]: el }),
+    [pane]
+  )
+  return (
+    <div
+      ref={setEl}
+      className="flex shrink-0 items-center gap-0.5 px-1.5 py-1.5 ws-strip-line empty:hidden"
+    />
+  )
+}
+
 interface WorkspaceTabStripProps {
   pane: WorkspacePane
   /** Global tabs that remain ahead of regular tabs in this pane；参数是全部标签菜单，由前置 tab 放进自己的 actions。 */
@@ -56,6 +83,10 @@ interface WorkspaceTabStripProps {
   leadingActive?: boolean
   /** 选中本组任一 tab 后调用（含点已选中的那个）。 */
   onTabSelected?: () => void
+  /** 紧跟最后一个 tab 的控件（新建）；tab 溢出时列表自己滚动，它留在可见处。 */
+  afterTabs?: ReactNode
+  /** 条尾固定控件（手机浏览器里的辅助面板开关等），排在文件操作之后。 */
+  trailing?: ReactNode
   className?: string
 }
 
@@ -76,6 +107,8 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
   leadingTabs,
   leadingActive = false,
   onTabSelected,
+  afterTabs,
+  trailing,
   className,
 }: WorkspaceTabStripProps) {
   const primaryTabs = useTabStore((state) => state.tabs)
@@ -318,7 +351,9 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
   if (
     dragging === null &&
     displayedEntries.length === 0 &&
-    leadingTabs == null
+    leadingTabs == null &&
+    afterTabs == null &&
+    trailing == null
   ) {
     return null
   }
@@ -352,7 +387,7 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
       <div
         ref={scrollRef}
         data-workspace-tab-scroll
-        className="flex h-full min-w-0 flex-1 items-stretch overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex h-full min-w-0 items-stretch overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {leadingTabs?.(tabListMenu)}
         <div
@@ -432,21 +467,39 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
           })}
           {gapIndex !== null && gapIndex >= displayedEntries.length && gap}
         </div>
-        <div
-          data-tauri-drag-region
-          className="h-full min-w-10 flex-1 ws-strip-line"
-        />
       </div>
+      {afterTabs ? (
+        <div className="flex shrink-0 items-center py-1.5 pr-1 ws-strip-line">
+          {afterTabs}
+        </div>
+      ) : null}
+      {/* 窗口拖动区；手机没有窗口可拖，不额外占宽 */}
+      <div
+        data-tauri-drag-region
+        className={cn(
+          "h-full flex-1 ws-strip-line",
+          isMobile ? "min-w-0" : "min-w-10"
+        )}
+      />
       {leadingTabs == null && tabListMenu ? (
         <div className="flex shrink-0 items-center px-1 py-1.5 ws-strip-line">
           {tabListMenu}
+        </div>
+      ) : null}
+      <TabStripActionsSlot pane={pane} />
+      {trailing ? (
+        <div className="flex shrink-0 items-center gap-0.5 py-1.5 pr-1.5 ws-strip-line">
+          {trailing}
         </div>
       ) : null}
     </div>
   )
 })
 
-/** tab 条上与 tab 并排的小按钮（全部标签、新建）：同高、同圆角、同悬停色。 */
+/**
+ * tab 条上与 tab 并排的小按钮（全部标签、新建）：同高、同圆角、同悬停色。
+ * 放按钮的容器用 `py-1.5`（与 tab 的 `pt-1.5` + `pb-1.5` 对称），按钮才落在 tab 内容的中线上。
+ */
 export const TAB_TOOLBAR_BUTTON =
   "flex h-6 min-w-6 shrink-0 items-center justify-center gap-0.5 rounded-md px-1 text-xs text-muted-foreground tabular-nums transition-colors hover:bg-foreground/10 hover:text-foreground"
 

@@ -4,7 +4,6 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Virtualizer, type VirtualizerHandle } from "virtua"
 import { ChevronRight } from "lucide-react"
 import { useTranslations } from "next-intl"
-import type { AdapterMessageText } from "@/lib/adapters/ai-elements-adapter"
 import { formatTokenCount } from "@/lib/agent/token-format"
 import type { ConversationToc, PartTurn, TocSegment } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -64,7 +63,6 @@ interface SegmentRowProps {
   open: boolean
   onToggle: (id: string) => void
   onLoaded: (segment: TocSegment) => void
-  text: AdapterMessageText
 }
 
 /** 一段：提问、过程开关、过程、回答。显示出来时才按轮取 Part。 */
@@ -76,7 +74,6 @@ const SegmentRow = memo(function SegmentRow({
   open,
   onToggle,
   onLoaded,
-  text,
 }: SegmentRowProps) {
   const t = useTranslations("Folder.sessionViewer")
   const narrowed = isNarrowed(filter)
@@ -214,7 +211,7 @@ const SegmentRow = memo(function SegmentRow({
           )}
           {showProcess && process.length > 0 && (
             <div className="px-3 py-2 opacity-90">
-              <ProcessParts source={source} parts={process} text={text} />
+              <ProcessParts source={source} parts={process} />
             </div>
           )}
           {answer && !narrowed && (
@@ -254,15 +251,7 @@ export function TranscriptView({
   toc: ConversationToc
 }) {
   const t = useTranslations("Folder.sessionViewer")
-  const sharedT = useTranslations("Folder.chat.shared")
   const emptyT = useTranslations("Folder.chat.messageList")
-  const text = useMemo<AdapterMessageText>(
-    () => ({
-      attachedResources: sharedT("attachedResources"),
-      toolCallFailed: sharedT("toolCallFailed"),
-    }),
-    [sharedT]
-  )
   const source = useMemo<PartSource>(
     () => ({ conversationId, generation: toc.generation }),
     [conversationId, toc.generation]
@@ -369,7 +358,6 @@ export function TranscriptView({
                   open={opened.has(row.segment.id)}
                   onToggle={toggleOpen}
                   onLoaded={handleLoaded}
-                  text={text}
                 />
               )
             )}

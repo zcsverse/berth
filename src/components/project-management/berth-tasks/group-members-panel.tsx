@@ -5,7 +5,6 @@ import { useTranslations } from "next-intl"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { useAgentPaneStore, useAllAgentPanes } from "@/lib/terminal/agent-panes"
-import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import {
   controlAcpMember,
   memberAgent,
@@ -13,7 +12,6 @@ import {
 } from "@/lib/agent/berth-group"
 import { toast } from "@/lib/notify"
 import { showProjectHome } from "@/lib/workspace/project-home"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { useTaskGroup } from "../group/use-task-group"
@@ -29,15 +27,12 @@ import {
   openExpertEditor,
   useExpertConfigList,
 } from "../group/group-experts"
-import {
-  GroupList,
-  useChatGroupList,
-  useChatGroups,
-} from "../group/group-switcher"
+import { GroupList, useChatGroups } from "../group/group-switcher"
 import { useExperts } from "../group/expert-editor"
 import { usePaneActions } from "../group/pane-actions"
 import { handoffAcpMember } from "../group/acp-handoff"
 import { MemberRoutineDialog } from "../group/member-routine"
+import { RemoteDeviceVersionNotice } from "@/components/devices/remote-device-version-notice"
 
 /** 还没进这个群的专家：一行空闲、没有终端的成员行（给它发消息时后端按它的配置入群）。 */
 const idleRow = (id: string, name: string): MemberRow => ({
@@ -57,7 +52,7 @@ const idleRow = (id: string, name: string): MemberRow => ({
 
 /**
  * 「专家」分组：本空间的全部专家（不分进没进群），每行是它用的 Agent · 模型（没配显示「未选 Agent」），在做事 / 等你时显示状态；
- * 点名字 = 首页与它私聊（私聊顶栏里选 Agent / 模型、看会话），行菜单在终端里聊、编辑专家、停止、新会话等。
+ * 点名字 = 首页与它私聊（私聊顶栏里选 Agent / 模型、看会话），行菜单编辑专家、定时、停止、新会话、在终端打开等。
  * 不是专家的成员（spawn 的 worker、旧成员）排在后面。
  */
 function Experts({ folderId, live }: { folderId: number; live: boolean }) {
@@ -73,12 +68,10 @@ function Experts({ folderId, live }: { folderId: number; live: boolean }) {
   )
   const panes = useAllAgentPanes()
   const seen = useAgentPaneStore((state) => state.seen)
-  const folders = useAppWorkspaceStore((state) => state.allFolders)
   const actions = usePaneActions()
   const { agents } = useAgentProfiles()
   const { catalog } = useExperts()
   const configs = useExpertConfigList(folderId)
-  const groups = useChatGroupList(folderId)
   const memberList = useMemo(
     () => memberRows(group.members, group.events, panes, seen),
     [group.members, group.events, panes, seen]
@@ -87,10 +80,6 @@ function Experts({ folderId, live }: { folderId: number; live: boolean }) {
     () => delegationProgress(group.events, group.delivery),
     [group.events, group.delivery]
   )
-  const root = folders.find((folder) => folder.id === folderId)
-  const current = groups.find((item) => item.name === group.name)
-  // 群目录（群列表里取；还没读到时用主项目）。
-  const groupCwd = current?.cwd ?? root?.path
   const experts = catalog?.experts ?? []
   const isExpert = (name: string) => experts.some((entry) => entry.id === name)
   const present = new Set(memberList.map((row) => row.member.name))
@@ -157,24 +146,8 @@ function Experts({ folderId, live }: { folderId: number; live: boolean }) {
     const name = row.member.name
     const handed = row.member.handedTo != null
     const member = present.has(name)
-    const agent = memberAgent(row.member) ?? configs[name]?.agent ?? null
     return (
       <>
-        <DropdownMenuItem
-          data-member-action="private"
-          disabled={!agent}
-          title={tGroup("acp.privateHint")}
-          onSelect={() =>
-            // 私聊 = 带这个专家的普通终端（在群目录），不进群记录。
-            useStatusBarLaunchStore.getState().openLaunchShelf(agent, {
-              expert: isExpert(name) ? name : null,
-              folderId,
-              workingDirectory: groupCwd,
-            })
-          }
-        >
-          {tGroup("acp.private")}
-        </DropdownMenuItem>
         {isExpert(name) ? (
           <DropdownMenuItem
             data-member-action="edit"
@@ -319,6 +292,7 @@ export function GroupMembersPanel({
 }) {
   return (
     <div className="h-full min-h-0 space-y-3 overflow-auto px-2 py-2">
+      <RemoteDeviceVersionNotice folderId={folderId} />
       <GroupList key={`groups-${folderId}`} folderId={folderId} />
       <Experts key={folderId} folderId={folderId} live={active} />
     </div>

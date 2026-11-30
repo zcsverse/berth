@@ -95,9 +95,11 @@ fn socket_path() -> io::Result<PathBuf> {
 
 /// 本实例的数据目录（与 GUI 同一解析）。
 pub(crate) fn data_dir() -> PathBuf {
-    std::env::var_os("BERTH_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        berth_project_core::instance::default_data_dir(crate::project::build_instance())
-    })
+    std::env::var_os("BERTH_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            berth_project_core::instance::default_data_dir(crate::project::build_instance())
+        })
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
@@ -113,7 +115,9 @@ fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
 pub(crate) fn stdio() -> Result<(), CliError> {
     let path = socket_path().map_err(CliError::from_runtime)?;
     runtime()?.block_on(async {
-        let stream = connect_or_spawn(&path).await.map_err(CliError::from_runtime)?;
+        let stream = connect_or_spawn(&path)
+            .await
+            .map_err(CliError::from_runtime)?;
         let (mut from_node, mut to_node) = stream.into_split();
         let up = async {
             let _ = pipe(&mut tokio::io::stdin(), &mut to_node).await;
@@ -175,7 +179,9 @@ async fn connect_or_spawn(path: &Path) -> io::Result<UnixStream> {
 /// `berth node serve`
 pub(crate) fn serve() -> Result<(), CliError> {
     let path = socket_path().map_err(CliError::from_runtime)?;
-    let executable = std::env::current_exe().ok().and_then(|path| Executable::new(path).ok());
+    let executable = std::env::current_exe()
+        .ok()
+        .and_then(|path| Executable::new(path).ok());
     runtime()?
         .block_on(serve_at(&path, Ctx, LINGER, executable))
         .map_err(CliError::from_runtime)
@@ -190,7 +196,11 @@ struct Executable {
 impl Executable {
     fn new(path: PathBuf) -> io::Result<Self> {
         let metadata = std::fs::metadata(&path)?;
-        Ok(Self { path, device: metadata.dev(), inode: metadata.ino() })
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
     }
 
     fn replaced(&self) -> bool {
@@ -214,7 +224,12 @@ fn bind(path: &Path) -> io::Result<Option<UnixListener>> {
     }
 }
 
-async fn serve_at(path: &Path, ctx: Ctx, linger: Duration, executable: Option<Executable>) -> io::Result<()> {
+async fn serve_at(
+    path: &Path,
+    ctx: Ctx,
+    linger: Duration,
+    executable: Option<Executable>,
+) -> io::Result<()> {
     let Some(listener) = bind(path)? else {
         return Ok(());
     };
@@ -255,9 +270,9 @@ async fn serve_at(path: &Path, ctx: Ctx, linger: Duration, executable: Option<Ex
 }
 
 fn remove_socket(path: &Path, original: &std::fs::Metadata) {
-    if std::fs::metadata(path).is_ok_and(|current| {
-        (current.dev(), current.ino()) == (original.dev(), original.ino())
-    }) {
+    if std::fs::metadata(path)
+        .is_ok_and(|current| (current.dev(), current.ino()) == (original.dev(), original.ino()))
+    {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -313,7 +328,11 @@ async fn connection(hub: Arc<Hub>, stream: UnixStream) {
     let (mut reader, writer) = stream.into_split();
     let mut decoder = Decoder::synced();
     let mut buf = vec![0; 64 * 1024];
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader, &mut decoder, &mut buf)).await;
+    let hello = tokio::time::timeout(
+        HELLO_TIMEOUT,
+        read_frame(&mut reader, &mut decoder, &mut buf),
+    )
+    .await;
     let Ok(Ok(hello @ Frame::Hello { .. })) = hello else {
         return;
     };
@@ -322,7 +341,14 @@ async fn connection(hub: Arc<Hub>, stream: UnixStream) {
     };
     let epoch = hub.epoch.fetch_add(1, Ordering::Relaxed);
     let tx = hub.route(*session);
-    if tx.send(Cmd::Transport { epoch, writer, hello }).is_err() {
+    if tx
+        .send(Cmd::Transport {
+            epoch,
+            writer,
+            hello,
+        })
+        .is_err()
+    {
         return;
     }
     loop {
@@ -350,7 +376,11 @@ pub(crate) enum Cmd {
     /// 字节流断了。
     Lost { epoch: u64 },
     /// 请求处理完。
-    Reply { id: u64, priority: Priority, payload: Vec<u8> },
+    Reply {
+        id: u64,
+        priority: Priority,
+        payload: Vec<u8>,
+    },
     /// 推送给客户端。
     Push(Push, Vec<u8>),
 }
@@ -370,7 +400,12 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(ctx: Arc<Ctx>, tx: UnboundedSender<Cmd>, rx: UnboundedReceiver<Cmd>, linger: Duration) -> Self {
+    fn new(
+        ctx: Arc<Ctx>,
+        tx: UnboundedSender<Cmd>,
+        rx: UnboundedReceiver<Cmd>,
+        linger: Duration,
+    ) -> Self {
         Self {
             ctx,
             session: Session::server(),
@@ -389,7 +424,8 @@ impl Actor {
         loop {
             self.flush().await;
             let session = &self.session;
-            self.tunnels.backlog(|priority| session.queued_bytes(priority));
+            self.tunnels
+                .backlog(|priority| session.queued_bytes(priority));
             if self.drain_events() {
                 continue;
             }
@@ -426,7 +462,8 @@ impl Actor {
                 self.lost();
                 return;
             }
-        }    }
+        }
+    }
 
     /// 处理会话事件；返回是否有事件（可能产生了要写出的帧）。
     fn drain_events(&mut self) -> bool {
@@ -434,7 +471,9 @@ impl Actor {
         while let Some(event) = self.session.poll_event() {
             any = true;
             match event {
-                Event::Message(message) if !message.reply => self.dispatch(message.id, &message.payload),
+                Event::Message(message) if !message.reply => {
+                    self.dispatch(message.id, &message.payload)
+                }
                 Event::Cancelled { id, reply: false } => {
                     if let Some(task) = self.tasks.remove(&id) {
                         task.abort();
@@ -463,7 +502,9 @@ impl Actor {
         if request.tunnel() {
             let priority = request.priority();
             match request {
-                Request::Connect { stream, lane } => self.tunnels.connect(stream, lane, self.tx.clone()),
+                Request::Connect { stream, lane } => {
+                    self.tunnels.connect(stream, lane, self.tx.clone())
+                }
                 Request::Send { stream, offset, .. } => self.tunnels.send(stream, offset, body),
                 Request::Shut { stream } => self.tunnels.shut(stream),
                 _ => {}
@@ -477,7 +518,11 @@ impl Actor {
                 Ok((value, body)) => api::encode(&Reply::Ok(value), &body),
                 Err(error) => api::encode(&Reply::Err(error), &[]),
             };
-            let _ = tx.send(Cmd::Reply { id, priority, payload });
+            let _ = tx.send(Cmd::Reply {
+                id,
+                priority,
+                payload,
+            });
         });
         self.tasks.insert(id, task.abort_handle());
     }
@@ -488,7 +533,11 @@ impl Actor {
             writer.as_ref().is_some_and(|(e, _)| *e == epoch)
         };
         match cmd {
-            Cmd::Transport { epoch, writer, hello } => {
+            Cmd::Transport {
+                epoch,
+                writer,
+                hello,
+            } => {
                 // 旧字节流（若还在）随之关闭。
                 self.writer = Some((epoch, writer));
                 self.idle_since = None;
@@ -508,7 +557,11 @@ impl Actor {
             }
             Cmd::Lost { epoch } if current(epoch, &self.writer) => self.lost(),
             Cmd::Frame { .. } | Cmd::Lost { .. } => {}
-            Cmd::Reply { id, priority, payload } => {
+            Cmd::Reply {
+                id,
+                priority,
+                payload,
+            } => {
                 self.tasks.remove(&id);
                 self.session.send(Outgoing::reply(id, priority, payload));
             }
@@ -518,7 +571,9 @@ impl Actor {
 
     fn push(&mut self, event: Push, body: Vec<u8>) {
         let priority = match &event {
-            Push::Data { stream, .. } | Push::Closed { stream, .. } => self.tunnels.lane(*stream).into(),
+            Push::Data { stream, .. } | Push::Closed { stream, .. } => {
+                self.tunnels.lane(*stream).into()
+            }
         };
         let id = self.next_push;
         self.next_push += 1;
@@ -550,6 +605,12 @@ async fn handle(ctx: &Ctx, request: Request, body: Vec<u8>) -> Result<(Value, Ve
         Request::Device => value(views::device().await),
         Request::ProjectAdd { path } => value(blocking(move || views::project_add(&path)).await),
         Request::Dirs { path } => value(blocking(move || views::dirs(path.as_deref())).await),
+        Request::Stats => value(
+            blocking(|| {
+                berth_node::stats::collect().map_err(|message| ApiError::new("internal", message))
+            })
+            .await,
+        ),
         request => {
             let scope = ctx.scope().await?;
             blocking(move || file_request(&scope, request, &body)).await
@@ -557,11 +618,15 @@ async fn handle(ctx: &Ctx, request: Request, body: Vec<u8>) -> Result<(Value, Ve
     }
 }
 
-fn file_request(scope: &files::Scope, request: Request, body: &[u8]) -> Result<(Value, Vec<u8>), ApiError> {
+fn file_request(
+    scope: &files::Scope,
+    request: Request,
+    body: &[u8],
+) -> Result<(Value, Vec<u8>), ApiError> {
     match request {
-        Request::PutBegin { path, size, sha256 } => {
-            value(files::put_begin(scope, &path, size, &sha256).map(|offset| json!({ "offset": offset })))
-        }
+        Request::PutBegin { path, size, sha256 } => value(
+            files::put_begin(scope, &path, size, &sha256).map(|offset| json!({ "offset": offset })),
+        ),
         Request::PutChunk {
             path,
             sha256,
@@ -570,7 +635,10 @@ fn file_request(scope: &files::Scope, request: Request, body: &[u8]) -> Result<(
             if body.len() > api::MAX_PUT_CHUNK {
                 return Err(ApiError::new("invalid", "chunk too large"));
             }
-            value(files::put_chunk(scope, &path, &sha256, offset, body).map(|offset| json!({ "offset": offset })))
+            value(
+                files::put_chunk(scope, &path, &sha256, offset, body)
+                    .map(|offset| json!({ "offset": offset })),
+            )
         }
         Request::PutFinish { path, sha256 } => value(files::put_finish(scope, &path, &sha256)),
         Request::GetBegin { path } => value(files::get_begin(scope, &path)),
@@ -578,7 +646,10 @@ fn file_request(scope: &files::Scope, request: Request, body: &[u8]) -> Result<(
             let len = len.min(api::MAX_PUT_CHUNK as u64);
             Ok((Value::Null, files::get_chunk(scope, &path, offset, len)?))
         }
-        other => Err(ApiError::new("invalid", format!("unexpected request {other:?}"))),
+        other => Err(ApiError::new(
+            "invalid",
+            format!("unexpected request {other:?}"),
+        )),
     }
 }
 

@@ -50,6 +50,21 @@ export interface PageHost {
   notify?: (message: string, kind: "info" | "error") => void
   /** `agent.attach`：放进当前 Agent 的输入框（不提交）。 */
   sendToAgent?: (text: string) => void
+  /** `agent.run`：交给后台专家去做（私聊账本），进度在插件页底部。 */
+  runAgent?: (input: { prompt: string; label?: string }) => Promise<{
+    seq: number
+  }>
+  /** `ui.openView`：打开同插件声明的 tab 视图（页面或只读 detail）。 */
+  openView?: (options: {
+    view: string
+    params: Record<string, string>
+    tabTitle?: string
+  }) => Promise<void> | void
+  /** `ui.cloneRepo`：走宿主 Git 克隆流程并作为项目打开。 */
+  cloneRepo?: (
+    url: string,
+    options?: { pickDirectory?: boolean }
+  ) => Promise<void> | void
   /** `sessions.open`：在工作区打开项目里的 Agent 会话（打不开时宿主自己提示）。 */
   openSession?: (session: {
     agent: string
@@ -101,11 +116,19 @@ function notifyEditorViews(source: PageHost) {
   }
 }
 
-/** 包内资源的地址：桌面走 `berth-plugin` 协议，远程浏览器走同源的 `/__berth/plugin/`。 */
+/**
+ * 包内资源的地址：桌面走 `berth-plugin` 协议，远程浏览器走同源的 `/__berth/plugin/<令牌>/`
+ * （插件页是不透明源、取资源不带 cookie，靠令牌鉴权；令牌由宿主随 shim 注入）。
+ */
 export function pluginAssetUrl(plugin: string, path: string): string {
   const rel = [plugin, ...path.split("/")].map(encodeURIComponent).join("/")
   if (isRemoteBrowser() || typeof window === "undefined") {
-    return `/__berth/plugin/${rel}`
+    const token =
+      typeof window === "undefined"
+        ? "-"
+        : ((window as { __BERTH_PLUGIN_TOKEN__?: string })
+            .__BERTH_PLUGIN_TOKEN__ ?? "-")
+    return `/__berth/plugin/${token}/${rel}`
   }
   const internals = (
     window as {
@@ -273,6 +296,46 @@ export async function handlePageCall(
       await openUrl(url)
       return null
     }
+    case "ui.openView": {
+      const view = typeof params.view === "string" ? params.view.trim() : ""
+      if (!view) {
+        throw new PageError("invalid-params", "openView needs a view id")
+      }
+      if (!host.openView) {
+        throw new PageError("unsupported", "openView is not available here")
+      }
+      const rawParams =
+        params.params && typeof params.params === "object"
+          ? Object.fromEntries(
+              Object.entries(params.params as Record<string, unknown>).filter(
+                (entry): entry is [string, string] =>
+                  typeof entry[1] === "string"
+              )
+            )
+          : {}
+      const tabTitle =
+        typeof params.tabTitle === "string" && params.tabTitle.trim()
+          ? params.tabTitle.trim()
+          : undefined
+      await host.openView({ view, params: rawParams, tabTitle })
+      return null
+    }
+    case "ui.cloneRepo": {
+      const url = String(params.url ?? "").trim()
+      if (!/^(https?:\/\/|git@)/i.test(url)) {
+        throw new PageError(
+          "invalid-params",
+          "cloneRepo takes an https:// or git@ repository URL"
+        )
+      }
+      if (!host.cloneRepo) {
+        throw new PageError("unsupported", "cloneRepo is not available here")
+      }
+      await host.cloneRepo(url, {
+        pickDirectory: params.pickDirectory === true,
+      })
+      return null
+    }
     case "ui.notify":
       host.notify?.(
         String(params.message ?? ""),
@@ -291,6 +354,24 @@ export async function handlePageCall(
       }
       host.sendToAgent(String(params.text ?? ""))
       return null
+    }
+    case "agent.run": {
+      if (!host.permissions.includes("agent")) {
+        throw new PageError(
+          "denied",
+          'agent needs permission "agent" in tool.json'
+        )
+      }
+      if (!host.runAgent) {
+        throw new PageError("unsupported", "agent is not available here")
+      }
+      if (typeof params.prompt !== "string" || !params.prompt.trim()) {
+        throw new PageError("invalid-params", "prompt is required")
+      }
+      return await host.runAgent({
+        prompt: params.prompt,
+        label: typeof params.label === "string" ? params.label : undefined,
+      })
     }
     case "sessions.open": {
       // 只把会话开给用户看，内容不回页面，所以不要权限。

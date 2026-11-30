@@ -13,9 +13,11 @@ const openTaskTab = vi.fn()
 const openCommitDiff = vi.fn()
 const listBerthTaskViews = vi.fn()
 const saveTask = vi.fn()
+const createTask = vi.fn()
 vi.mock("@/lib/agent/berth-tasks", () => ({
   listBerthTaskViews: (...args: unknown[]) => listBerthTaskViews(...args),
   saveTask: (...args: unknown[]) => saveTask(...args),
+  createTask: (...args: unknown[]) => createTask(...args),
 }))
 
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
@@ -78,12 +80,16 @@ function view(
   }
 }
 
-function renderPanel(data: Partial<BerthTaskList>) {
+function renderPanel(
+  data: Partial<BerthTaskList>,
+  props: { archive?: boolean; onChanged?: () => unknown } = {}
+) {
   return render(
     <NextIntlClientProvider locale="en" messages={en}>
       <BerthTasksPanel
         folderId={7}
         data={{ tasks: [], diagnostics: [], truncated: false, ...data }}
+        {...props}
       />
     </NextIntlClientProvider>
   )
@@ -106,6 +112,7 @@ beforeEach(() => {
   openTaskTab.mockReset()
   openCommitDiff.mockReset()
   saveTask.mockReset()
+  createTask.mockReset()
   useWorkspaceFileStore.setState({ fileTabs: [], activeFileTabId: null })
   listBerthTaskViews.mockReset()
   listBerthTaskViews.mockResolvedValue({ ok: true, result: { tasks: [] } })
@@ -147,7 +154,7 @@ describe("BerthTasksPanel", () => {
     })
   })
 
-  it("shows step progress and folds completed tasks into archived", async () => {
+  it("shows step progress and keeps completed tasks for the archive tab", async () => {
     const step = (
       checked: boolean,
       state: "todo" | "committed" | "merged"
@@ -165,12 +172,79 @@ describe("BerthTasksPanel", () => {
         ],
       },
     })
-    renderPanel({ tasks: [summary("a", "planning"), summary("b", "planning")] })
-    expect((await screen.findByText("Archived")).textContent).toBe("Archived1")
-    expect(row("Task a").dataset.taskState).toBe("running")
+    const tasks = [summary("a", "planning"), summary("b", "planning")]
+    const { unmount } = renderPanel({ tasks })
+    await waitFor(() => expect(row("Task a").dataset.taskState).toBe("running"))
     expect(row("Task a").textContent).toContain("2/3")
-    expect(row("Task a").title).toBe("a\nRunning · 2/3")
-    expect(row("Task b").dataset.taskState).toBe("completed")
+    expect(screen.queryByText("Task b")).toBeNull()
+    unmount()
+    renderPanel({ tasks }, { archive: true })
+    await waitFor(() =>
+      expect(row("Task b").dataset.taskState).toBe("completed")
+    )
+    expect(screen.queryByText("Task a")).toBeNull()
+  })
+
+  it("groups ideas apart and marks a finished plan as waiting for the user", async () => {
+    const ready = {
+      text: "do it",
+      checked: false,
+      state: "todo" as const,
+      commit: null,
+      id: "S1",
+      title: "Short",
+      change: "a.rs",
+      verify: "cargo test",
+    }
+    listBerthTaskViews.mockResolvedValue({
+      ok: true,
+      result: {
+        tasks: [view("p", "planning", [ready]), view("q", "planning")],
+      },
+    })
+    renderPanel({
+      tasks: [
+        summary("i", "idea"),
+        summary("p", "planning"),
+        summary("q", "planning"),
+      ],
+    })
+    expect(
+      (await screen.findByText("Ideas")).closest("section")!.textContent
+    ).toContain("Task i")
+    expect(row("Task i").dataset.taskState).toBe("idea")
+    await waitFor(() =>
+      expect(row("Task p").textContent).toContain("Needs your OK")
+    )
+    expect(row("Task q").textContent).toContain("Plan in progress")
+  })
+
+  it("jots an idea in place and opens it", async () => {
+    const user = userEvent.setup()
+    const onChanged = vi.fn()
+    createTask.mockResolvedValue({
+      ok: true,
+      result: { taskDirName: "11-26-idea", prd: "/x.md" },
+    })
+    renderPanel({ tasks: [] }, { onChanged })
+    await user.click(screen.getByText(/No ideas yet/))
+    await user.type(
+      screen.getByLabelText("Write it down first…"),
+      "Fold group messages{Enter}"
+    )
+    await waitFor(() =>
+      expect(openTaskTab).toHaveBeenCalledWith({
+        folderId: 7,
+        taskDirName: "11-26-idea",
+        title: "Fold group messages",
+      })
+    )
+    expect(createTask).toHaveBeenCalledTimes(1)
+    expect(createTask).toHaveBeenCalledWith(7, {
+      title: "Fold group messages",
+      idea: "Fold group messages",
+    })
+    expect(onChanged).toHaveBeenCalled()
   })
 
   it("lists tasks from the records while views are unavailable", async () => {
@@ -180,15 +254,19 @@ describe("BerthTasksPanel", () => {
   })
 
   it("folds unreadable tasks into one line and lists archived tasks apart", async () => {
-    renderPanel({
-      tasks: [
-        summary("a", "planning"),
-        summary("z", "planning", { archived: true }),
-      ],
-      diagnostics: [{ entry: "08-28-x", message: "bad" }],
-    })
+    renderPanel(
+      {
+        tasks: [
+          summary("a", "planning"),
+          summary("z", "planning", { archived: true }),
+        ],
+        diagnostics: [{ entry: "08-28-x", message: "bad" }],
+      },
+      { archive: true }
+    )
     expect(screen.getByText("1 task(s) could not be read")).toBeInTheDocument()
-    expect((await screen.findByText("Archived")).textContent).toBe("Archived1")
+    expect(await screen.findByText("Task z")).toBeVisible()
+    expect(screen.queryByText("Task a")).toBeNull()
   })
 
   const FILE_STEPS: BerthTaskView["steps"] = [

@@ -1,20 +1,19 @@
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { FileWorkspaceHeader } from "./file-workspace-header"
+import { FileTabActionBar, FileWorkspaceHeader } from "./file-workspace-header"
 import {
+  FileTabButton,
   FileViewerRuntimeProvider,
-  useFileViewerController,
+  FileViewerToolbar,
 } from "./file-viewer-runtime"
-import type { FileViewerToolbarState } from "@/lib/files/file-viewer-definition"
+import { TabStripActionsSlot } from "@/components/tabs/workspace-tab-strip"
 import type { FileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
+import { Crosshair } from "lucide-react"
+import { openPath } from "@/lib/platform"
+import type { ReactNode } from "react"
 
+const env = vi.hoisted(() => ({ remote: false }))
 vi.mock("next-intl", () => ({ useTranslations: () => (key: string) => key }))
 vi.mock("@/hooks/use-appearance", () => ({
   useEditorFont: () => ({
@@ -22,50 +21,92 @@ vi.mock("@/hooks/use-appearance", () => ({
     setEditorWordWrap: vi.fn(),
   }),
 }))
+vi.mock("@/hooks/use-send-to-agent", () => ({
+  useSendToAgent: () => ({ label: "sendToAgent", sendFile: vi.fn() }),
+}))
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
   openPath: vi.fn().mockResolvedValue(undefined),
 }))
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  isDesktop: () => true,
+  isRemoteBrowser: () => env.remote,
+}))
 
-function makeResourceTab(kind: "image" | "office" | "pdf"): FileWorkspaceTab {
+function makeTextTab(path: string, readonly = false): FileWorkspaceTab {
   return {
     kind: "file",
-    dataMode: "resource",
-    id: `file:${kind}`,
+    dataMode: "text",
+    previewKind: path.endsWith(".html") ? "html" : "markdown",
+    id: `file:${path}`,
     folderId: null,
-    title: `${kind}.bin`,
+    title: path.split("/").pop() ?? path,
     description: null,
-    path: `/repo/${kind}.bin`,
+    path,
+    language: "markdown",
+    content: "",
+    savedContent: "",
+    isDirty: false,
+    etag: null,
+    mtimeMs: null,
     loading: false,
     saveState: "idle",
     saveError: null,
-    preview:
-      kind === "image"
-        ? { kind, revision: 0, blob: null }
-        : { kind, revision: 0 },
+    readonly,
+    lineEnding: "lf",
+  }
+}
+
+function makePdfTab(): FileWorkspaceTab {
+  return {
+    kind: "file",
+    dataMode: "resource",
+    id: "file:/repo/a.pdf",
+    folderId: null,
+    title: "a.pdf",
+    description: null,
+    path: "/repo/a.pdf",
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    preview: { kind: "pdf", revision: 0 },
     readonly: true,
   }
 }
 
-function ControllerMount({ state }: { state: FileViewerToolbarState }) {
-  useFileViewerController(state)
-  return null
-}
-
+/** 与 WorkspacePaneContent 相同的拼装：tab 栏槽位 + 可见宿主的操作条 + 工具栏行 + 页面。 */
 function Surface({
   tab,
-  state,
+  children,
 }: {
   tab: FileWorkspaceTab
-  state: FileViewerToolbarState
+  children?: ReactNode
 }) {
+  useWorkspaceFileStore.getState().insertFileTab(tab)
   return (
-    <FileViewerRuntimeProvider tabId={tab.id}>
-      <FileWorkspaceHeader tabId={tab.id} />
-      <ControllerMount state={state} />
-    </FileViewerRuntimeProvider>
+    <>
+      <div data-testid="tab-strip">
+        <TabStripActionsSlot pane="files" />
+      </div>
+      <FileViewerRuntimeProvider tabId={tab.id}>
+        <FileTabActionBar pane="files" />
+        <FileWorkspaceHeader />
+        {children}
+      </FileViewerRuntimeProvider>
+    </>
   )
 }
+
+// Radix 菜单在 pointerdown 时打开
+const openMenu = () =>
+  fireEvent.pointerDown(screen.getByLabelText("moreActions"), {
+    button: 0,
+    ctrlKey: false,
+  })
+
+const toolbarRow = (container: HTMLElement) =>
+  container.querySelector<HTMLElement>("[data-file-viewer-toolbar]")!
 
 beforeEach(() => useWorkspaceFileStore.getState().reset())
 afterEach(() => {
@@ -73,116 +114,102 @@ afterEach(() => {
   useWorkspaceFileStore.getState().reset()
 })
 
-describe("FileWorkspaceHeader viewer controls", () => {
-  it("preserves header height for non-file document surfaces", () => {
-    const tab: FileWorkspaceTab = {
-      kind: "diff",
-      id: "diff:working-tree",
-      folderId: null,
-      title: "Working tree",
-      description: null,
-      path: "/repo",
-      loading: false,
-      saveState: "idle",
-      saveError: null,
-      language: "diff",
-      content: "",
-      readonly: true,
-    }
-    useWorkspaceFileStore.getState().insertFileTab(tab)
+describe("阅读区工具栏约定", () => {
+  it("页面不放工具栏内容时，工具栏行为空（empty:hidden 不占位）", () => {
+    const { container } = render(<Surface tab={makeTextTab("/repo/a.md")} />)
+    const row = toolbarRow(container)
+    expect(row.className).toContain("empty:hidden")
+    expect(row.childNodes).toHaveLength(0)
+  })
 
+  it("FileViewerToolbar 的内容进入工具栏行", () => {
     const { container } = render(
-      <FileViewerRuntimeProvider tabId={tab.id}>
-        <FileWorkspaceHeader tabId={tab.id} />
-      </FileViewerRuntimeProvider>
+      <Surface tab={makeTextTab("/repo/a.md")}>
+        <FileViewerToolbar>
+          <span>page controls</span>
+        </FileViewerToolbar>
+      </Surface>
     )
-
-    expect(container.firstElementChild?.className).toContain("h-10")
+    expect(toolbarRow(container).textContent).toBe("page controls")
   })
 
-  it("renders image actions and metadata from the local controller", async () => {
-    const zoomIn = vi.fn()
-    const tab = makeResourceTab("image")
+  it("FileTabButton 出现在 tab 栏右侧，页面自己处理点击", () => {
+    const onClick = vi.fn()
+    render(
+      <Surface tab={makeTextTab("/repo/a.md")}>
+        <FileTabButton
+          icon={Crosshair}
+          label="grab"
+          onClick={onClick}
+          pressed
+        />
+      </Surface>
+    )
+    const button = screen.getByLabelText("grab")
+    expect(screen.getByTestId("tab-strip").contains(button)).toBe(true)
+    expect(button.getAttribute("aria-pressed")).toBe("true")
+    fireEvent.click(button)
+    expect(onClick).toHaveBeenCalledTimes(1)
+  })
+
+  it("不可见的宿主（没有 FileTabActionBar）不往 tab 栏放按钮", () => {
+    const tab = makeTextTab("/repo/a.md")
     useWorkspaceFileStore.getState().insertFileTab(tab)
-
     render(
-      <Surface
-        tab={tab}
-        state={{
-          kind: "image",
-          zoom: {
-            value: 100,
-            min: 10,
-            max: 1000,
-            in: zoomIn,
-            out: vi.fn(),
-            reset: vi.fn(),
-          },
-          metadata: [{ label: "Dimensions", value: "640 x 480" }],
-        }}
-      />
+      <>
+        <TabStripActionsSlot pane="files" />
+        <FileViewerRuntimeProvider tabId={tab.id}>
+          <FileTabButton icon={Crosshair} label="grab" onClick={() => {}} />
+        </FileViewerRuntimeProvider>
+      </>
     )
-
-    await waitFor(() =>
-      expect(screen.getByText("Dimensions: 640 x 480")).toBeTruthy()
-    )
-    fireEvent.click(screen.getByLabelText("imageZoomIn"))
-    expect(zoomIn).toHaveBeenCalledTimes(1)
+    expect(screen.queryByLabelText("grab")).toBeNull()
   })
 
-  it("renders PDF navigation and Office refresh/external actions", async () => {
-    const previous = vi.fn()
-    const refresh = vi.fn()
-    const openExternal = vi.fn()
-    const pdf = makeResourceTab("pdf")
-    useWorkspaceFileStore.getState().insertFileTab(pdf)
-
-    const view = render(
-      <Surface
-        tab={pdf}
-        state={{
-          kind: "pdf",
-          zoom: { value: 100, min: 10, max: 300, in: vi.fn(), out: vi.fn() },
-          pdf: {
-            page: 2,
-            total: 4,
-            setPage: previous,
-            fitWidth: vi.fn(),
-          },
-          openExternal,
-        }}
-      />
+  it("通用操作全部收在「⋯」里，tab 栏上只有一个按钮", async () => {
+    const tab = makeTextTab("/repo/a.md")
+    render(<Surface tab={tab} />)
+    const strip = screen.getByTestId("tab-strip")
+    expect(strip.querySelectorAll("button")).toHaveLength(1)
+    openMenu()
+    expect(await screen.findByText("sendToAgent")).toBeTruthy()
+    expect(screen.getByText("textZoom")).toBeTruthy()
+    expect(screen.getByText("wordWrap")).toBeTruthy()
+    fireEvent.click(screen.getByText("startEditing"))
+    expect(useWorkspaceFileStore.getState().editingFileTabIds.has(tab.id)).toBe(
+      true
     )
+  })
 
-    await waitFor(() => expect(screen.getByLabelText("pdfPage")).toBeTruthy())
-    fireEvent.click(screen.getByLabelText("pdfPrevious"))
-    expect(previous).toHaveBeenCalledWith(1)
-    fireEvent.click(screen.getByLabelText("pdfOpenExternal"))
-    expect(openExternal).toHaveBeenCalledTimes(1)
-
+  it("只读文本没有编辑项；HTML 声明了 sourcePreview 才有预览切换", async () => {
+    const view = render(<Surface tab={makeTextTab("/repo/a.md", true)} />)
+    openMenu()
+    await screen.findByText("sendToAgent")
+    expect(screen.queryByText("startEditing")).toBeNull()
+    expect(screen.queryByText("preview")).toBeNull()
     view.unmount()
-    const office = makeResourceTab("office")
-    useWorkspaceFileStore.getState().insertFileTab(office)
-    const grab = vi.fn()
-    render(
-      <Surface
-        tab={office}
-        state={{
-          kind: "office",
-          refresh,
-          openExternal,
-          elementGrab: { active: false, toggle: grab },
-        }}
-      />
-    )
-    await waitFor(() =>
-      expect(screen.getByLabelText("previewWatchRetry")).toBeTruthy()
-    )
-    fireEvent.click(screen.getByLabelText("previewWatchRetry"))
-    expect(refresh).toHaveBeenCalledTimes(1)
-    // 元素抓取能力已随沙箱文档化下线：控制器仍可能带 elementGrab（防旧
-    // 快照），但 capability 没有声明 → 按钮不渲染（消失，不是灰按钮）。
-    expect(screen.queryByLabelText("previewElementGrab")).toBeNull()
-    expect(grab).not.toHaveBeenCalled()
+
+    render(<Surface tab={makeTextTab("/repo/index.html")} />)
+    openMenu()
+    expect(await screen.findByText("preview")).toBeTruthy()
+  })
+
+  it("远程浏览器（手机）不给外部打开：打开的会是宿主机上的应用", async () => {
+    env.remote = true
+    render(<Surface tab={makePdfTab()} />)
+    openMenu()
+    expect(await screen.findByText("sendToAgent")).toBeTruthy()
+    expect(screen.queryByText("openExternal")).toBeNull()
+    env.remote = false
+  })
+
+  it("PDF：菜单里有发给 Agent 与外部打开（用文件绝对路径），没有文本缩放", async () => {
+    render(<Surface tab={makePdfTab()} />)
+    openMenu()
+    expect(await screen.findByText("sendToAgent")).toBeTruthy()
+    expect(screen.queryByText("startEditing")).toBeNull()
+    expect(screen.queryByText("textZoom")).toBeNull()
+    fireEvent.click(screen.getByText("openExternal"))
+    expect(openPath).toHaveBeenCalledWith("/repo/a.pdf")
   })
 })

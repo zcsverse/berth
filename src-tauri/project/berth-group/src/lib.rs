@@ -452,10 +452,13 @@ pub fn control(ctx: &Ctx, name: &str, member: &str, action: &str, terminal: Opti
     Ok(written)
 }
 
-/// 例行发群：到点以用户身份发给 `member`，带 `source: routine`（不进别人的群上下文）；`key` 幂等。
+/// 例行发群：到点以用户身份发给 `member`（专家不在群里先入群），带 `source: routine`（不进别人的群上下文）；`key` 幂等。
 /// 成员正在回答时不发，返回 `None`。
 pub fn routine(ctx: &Ctx, member: &str, text: &str, key: &str) -> TaskResult<Option<u64>> {
     let (name, _, events) = project_existing(ctx, group::MAIN_GROUP)?;
+    // 专家还不在群里就按专家页的配置入群（与发消息同一规则）。
+    admit(ctx, &name, &events, &[Some(member.to_owned())])?;
+    let events = group::events(&ctx.main, &name)?;
     if !group::members(&events).iter().any(|present| present.name == member) {
         return Err(TaskError::new("not_found", format!("{member} is not a member")));
     }

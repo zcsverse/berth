@@ -211,10 +211,14 @@ async acp(ctx) {
 }
 ```
 
-- `ctx.paths.tmp` 活到 ACP 进程退出，包装脚本、会话配置都放这里。
+- `ctx.paths.tmp` 活到 ACP 进程退出，包装脚本、会话配置都放这里。`acp()` 返回后 launch 进程就退出了，
+  不能再按它的 pid 判断会话是否还在（agy：agents 目录里放指向 tmp 的软链，悬空即清）。
+- Agent 若把会话文件的绝对路径记进共享索引（Codex 的 `state_*.sqlite`），隔离目录在 tmp 下删掉后
+  `session/load` 就找不到；这类索引不要软链进会话目录，让 Agent 回落到按文件查找。
 - 目标 CLI 自己没有审批机制时，可以用它的扩展 / hook 在每个工具调用前请求确认，适配器把确认转成
   `session/request_permission`，这时才声明 `approvesAllTools: true`（pi：扩展里 `pi.on("tool_call", …)` 调 `ctx.ui.confirm`）。
-- `delegation` 只在实测适配器会把 `mcpServers` 交给 Agent 时才开（pi-acp 0.0.34 不会）。
+- `delegation` 只在实测适配器会把 `mcpServers` 交给 Agent 时才开（pi-acp 0.0.34 不会，cline 3.0.62 未确认；
+  codex-acp 2.12.0、claude-agent-acp 0.112.0、agy、grok、hermes 会）。
 - 关掉适配器会推给客户端的启动横幅（pi 的 `quietStartup`），否则会混进第一轮回答。
 
 ## 5. 包内脚本：`berth tools run`
@@ -300,3 +304,18 @@ berth tools run <id> private/x.js [参数]                 # 单独跑包内脚�
 - 第三方：插件目录放进一个 git 仓库，用户 `berth tools install <git 地址>`；`berth tools update` / `remove` /
   `enable` / `disable` 管理生命周期，状态记在 `$BERTH_HOME/plugins.json`。
 - 发布前：`berth tools check` clean；`requires` 写全；密钥不进包（MCP 里写 `$ENV_NAME`）。
+
+## 10. 设备监控（`devices` 插件）
+
+侧栏列出设备，阅读区「监控」页看 CPU、内存、磁盘、网速。Linux / macOS 走已有节点连接；Windows 没有常驻节点，每次 `ssh <目标> berth node stats`。
+
+Windows 前提：开启 OpenSSH Server，`berth` 在 PATH（或设备探测记下的路径可执行）。本机 `~/.ssh/config` 建议：
+
+```
+Host *
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h:%p
+  ControlPersist 10m
+```
+
+这样一次性命令复用连接，避免每次握手。

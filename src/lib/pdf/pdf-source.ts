@@ -1,4 +1,5 @@
 import { getTransport, isDesktop } from "@/lib/transport"
+import { parseDeviceRef } from "@/lib/transport/device"
 
 const MAX_LOCAL_RANGE_BYTES = 256 * 1024
 
@@ -54,17 +55,19 @@ async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
     rootPath: file.rootPath,
     path: file.path,
   })
+  // 对方设备的 PDF：open 靠参数里的设备路径路由过去，后续调用只带 sourceId，要显式发给同一台设备
+  const options = { device: parseDeviceRef(file.rootPath)?.deviceId }
   const length = opened.length
   if (!Number.isFinite(length) || length <= 0) {
     await transport
-      .call("close_local_pdf_source", { sourceId: opened.sourceId })
+      .call("close_local_pdf_source", { sourceId: opened.sourceId }, options)
       .catch(() => undefined)
     throw new Error(`Invalid PDF length: ${length}`)
   }
   const MAX_LOCAL_BYTES = 80 * 1024 * 1024
   if (length > MAX_LOCAL_BYTES) {
     await transport
-      .call("close_local_pdf_source", { sourceId: opened.sourceId })
+      .call("close_local_pdf_source", { sourceId: opened.sourceId }, options)
       .catch(() => undefined)
     throw new Error(
       `PDF is too large to preview in-app (${length} bytes). Open externally instead.`
@@ -83,11 +86,11 @@ async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
       ) {
         if (signal.aborted) throw new DOMException("Aborted", "AbortError")
         const chunkEnd = Math.min(chunkBegin + MAX_LOCAL_RANGE_BYTES, end)
-        const result = await transport.call("read_local_pdf_range", {
-          sourceId: opened.sourceId,
-          begin: chunkBegin,
-          end: chunkEnd,
-        })
+        const result = await transport.call(
+          "read_local_pdf_range",
+          { sourceId: opened.sourceId, begin: chunkBegin, end: chunkEnd },
+          options
+        )
         if (signal.aborted) throw new DOMException("Aborted", "AbortError")
         const chunk = coercePdfRangeBytes(result)
         if (chunk.byteLength !== chunkEnd - chunkBegin) {
@@ -101,7 +104,7 @@ async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
     },
     async close() {
       await transport
-        .call("close_local_pdf_source", { sourceId: opened.sourceId })
+        .call("close_local_pdf_source", { sourceId: opened.sourceId }, options)
         .catch(() => undefined)
     },
   }

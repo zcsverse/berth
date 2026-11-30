@@ -7,7 +7,6 @@ import {
 
 const getTerminalSession = vi.fn()
 const getRuntimeCapabilities = vi.fn()
-const openTab = vi.fn()
 const openTerminalTab = vi.fn()
 const showInstanceExpired = vi.fn()
 const showCleared = vi.fn()
@@ -28,7 +27,6 @@ vi.mock("next-intl", () => ({
 let tabsState: {
   tabsHydrated: boolean
   tabs: Array<Record<string, unknown>>
-  openTab: typeof openTab
   openTerminalTab: typeof openTerminalTab
 }
 
@@ -93,7 +91,6 @@ describe("DeepLinkBootstrap terminal links", () => {
   beforeEach(() => {
     getTerminalSession.mockReset()
     getRuntimeCapabilities.mockReset()
-    openTab.mockReset()
     openTerminalTab.mockReset()
     showInstanceExpired.mockReset()
     showCleared.mockReset()
@@ -114,7 +111,6 @@ describe("DeepLinkBootstrap terminal links", () => {
     tabsState = {
       tabsHydrated: true,
       tabs: [],
-      openTab,
       openTerminalTab,
     }
   })

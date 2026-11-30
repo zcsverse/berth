@@ -8,14 +8,18 @@ import {
   useState,
   type DragEvent,
 } from "react"
-import { useLocale } from "next-intl"
+import { useLocale, useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
+import { toErrorMessage } from "@/lib/app-error"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
+import { useRepoClone } from "@/hooks/use-repo-clone"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
+import { AgentRunStrip, useRunAgent } from "./agent-run"
 import { useOpenProjectSession } from "@/sessions/project/open-project-session"
 import {
   localizedTitle,
+  renderPluginView,
   usePluginViewsStore,
   type PluginView,
 } from "@/lib/plugins/plugin-views"
@@ -71,6 +75,8 @@ export function PluginPageFrame({
   const lastPageContent = useRef<string | null>(
     host.context.kind === "editor" ? host.context.content : null
   )
+  // 文件当前内容：新连接按它补推（握手给的是打开时的快照，之前推的那次可能随旧连接一起丢了）
+  const latestContent = useRef(externalContent)
 
   useEffect(() => {
     const frame = frameRef.current
@@ -87,6 +93,18 @@ export function PluginPageFrame({
       () => setRevealed(true)
     )
     connection.current = linked
+    // 新连接的页面从握手内容开始；文件已不同（加载完才到、开发模式 effect 重挂）就补推一次
+    const context = hostRef.current.context
+    lastPageContent.current = context.kind === "editor" ? context.content : null
+    const latest = latestContent.current
+    if (
+      latest !== undefined &&
+      lastPageContent.current !== null &&
+      latest !== lastPageContent.current
+    ) {
+      lastPageContent.current = latest
+      linked.send("editor.externalChange", { content: latest })
+    }
     return () => {
       linked.dispose()
       connection.current = null
@@ -105,6 +123,7 @@ export function PluginPageFrame({
   }, [host])
 
   useEffect(() => {
+    latestContent.current = externalContent
     if (externalContent === undefined) return
     if (externalContent === lastPageContent.current) return
     lastPageContent.current = externalContent
@@ -189,6 +208,100 @@ export function PluginPageFrame({
   )
 }
 
+/** 插件页面共用的视图打开与仓库克隆能力（给 `ui.openView` / `ui.cloneRepo` 使用）。 */
+function usePluginPageActions(plugin: string) {
+  const locale = useLocale()
+  const tViews = useTranslations("PluginViews")
+  const { activeFolder } = useActiveFolder()
+  const { openPluginPageTab, openReadonlyTextPreview } =
+    useWorkspaceRuntimeActions()
+  const { clone, dialog } = useRepoClone()
+
+  const openView = useCallback(
+    async ({
+      view,
+      params,
+      tabTitle,
+    }: {
+      view: string
+      params: Record<string, string>
+      tabTitle?: string
+    }) => {
+      const target = usePluginViewsStore
+        .getState()
+        .views.find((item) => item.plugin === plugin && item.id === view)
+      if (!target) {
+        throw new Error(`view ${plugin}/${view} not found`)
+      }
+      const fallbackTitle = localizedTitle(target.title, locale) || view
+      const title = tabTitle ?? fallbackTitle
+      if (target.page) {
+        openPluginPageTab({
+          plugin,
+          viewId: target.id,
+          page: target.page,
+          params,
+          title,
+          description: fallbackTitle,
+          permissions: target.permissions,
+          icon: target.icon,
+          lifetime: "global",
+        })
+        return
+      }
+      const id = `plugin-view:${plugin}/${view}?${new URLSearchParams(params)}`
+      const open = (nextTitle: string, content: string) =>
+        openReadonlyTextPreview({
+          id,
+          title: nextTitle,
+          path: `${view}.md`,
+          content,
+          lifetime: "global",
+        })
+      open(title, tViews("loading"))
+      const project = activeFolder
+        ? {
+            id: String(activeFolder.id),
+            name: activeFolder.name,
+            root: activeFolder.path,
+          }
+        : null
+      const result = await renderPluginView({
+        plugin,
+        view,
+        params,
+        filter: null,
+        locale,
+        project,
+      }).catch((err) => {
+        open(title, tViews("failed", { error: toErrorMessage(err) }))
+        throw err
+      })
+      if (result.type !== "detail") {
+        open(title, tViews("tabNeedsDetail"))
+        return
+      }
+      open(result.title ?? title, result.markdown)
+    },
+    [
+      plugin,
+      locale,
+      activeFolder,
+      openPluginPageTab,
+      openReadonlyTextPreview,
+      tViews,
+    ]
+  )
+
+  const cloneRepo = useCallback(
+    (url: string, options?: { pickDirectory?: boolean }) =>
+      clone(url, { pickDirectory: options?.pickDirectory }),
+    [clone]
+  )
+
+  return { openView, cloneRepo, dialog }
+}
+
 /** 侧栏的第 2 层视图：`files.*` 与 `env.project` 取当前项目。 */
 export function PluginSidebarPage({
   view,
@@ -202,6 +315,12 @@ export function PluginSidebarPage({
   const locale = useLocale()
   const { openFilePreview } = useWorkspaceRuntimeActions()
   const { send: sendToAgent } = useSendToAgent()
+  const runAgent = useRunAgent(activeFolder?.id ?? null, view.plugin)
+  const {
+    openView,
+    cloneRepo,
+    dialog: cloneDialog,
+  } = usePluginPageActions(view.plugin)
   // 打开会话的函数每次渲染都是新的：经 ref 取最新的，免得每次渲染都换页面的宿主。
   const openSession = useOpenProjectSession(activeFolder?.id ?? 0)
   const openSessionRef = useRef(openSession)
@@ -248,11 +367,24 @@ export function PluginSidebarPage({
       notify: (message, kind) =>
         kind === "error" ? toast.error(message) : toast(message),
       sendToAgent: (text) => void sendToAgent(text),
+      runAgent,
+      openView,
+      cloneRepo,
       openSession: activeFolder
         ? (session) => void openSessionRef.current(session)
         : undefined,
     }),
-    [view, activeFolder, locale, openFilePreview, sendToAgent, setHeaderTabs]
+    [
+      view,
+      activeFolder,
+      locale,
+      openFilePreview,
+      sendToAgent,
+      runAgent,
+      setHeaderTabs,
+      openView,
+      cloneRepo,
+    ]
   )
   return (
     <>
@@ -263,17 +395,26 @@ export function PluginSidebarPage({
           onChange={(value) => setHeader((current) => ({ ...current, value }))}
         />
       ) : null}
-      {/* 页面只在载入时读项目：换项目要重新载入 */}
-      <PluginPageFrame
-        key={activeFolder?.id ?? ""}
-        page={view.page ?? ""}
-        host={host}
-        acceptFileDrop
-        deferReveal
-        title={localizedTitle(view.title, locale)}
-        headerTab={header.value}
-        editorPath={activePath}
-      />
+      <div className="flex h-full min-h-0 flex-col">
+        <div className="min-h-0 flex-1">
+          {/* 页面只在载入时读项目：换项目要重新载入 */}
+          <PluginPageFrame
+            key={activeFolder?.id ?? ""}
+            page={view.page ?? ""}
+            host={host}
+            acceptFileDrop
+            deferReveal
+            title={localizedTitle(view.title, locale)}
+            headerTab={header.value}
+            editorPath={activePath}
+          />
+        </div>
+        <AgentRunStrip
+          folderId={activeFolder?.id ?? null}
+          plugin={view.plugin}
+        />
+      </div>
+      {cloneDialog}
     </>
   )
 }
@@ -284,6 +425,12 @@ export function PluginTabPage({ tab }: { tab: PluginPageWorkspaceTab }) {
   const locale = useLocale()
   const { openFilePreview } = useWorkspaceRuntimeActions()
   const { send: sendToAgent } = useSendToAgent()
+  const runAgent = useRunAgent(activeFolder?.id ?? null, tab.plugin)
+  const {
+    openView,
+    cloneRepo,
+    dialog: cloneDialog,
+  } = usePluginPageActions(tab.plugin)
   const openSession = useOpenProjectSession(activeFolder?.id ?? 0)
   const openSessionRef = useRef(openSession)
   useEffect(() => {
@@ -315,11 +462,15 @@ export function PluginTabPage({ tab }: { tab: PluginPageWorkspaceTab }) {
       notify: (message, kind) =>
         kind === "error" ? toast.error(message) : toast(message),
       sendToAgent: (text) => void sendToAgent(text),
+      runAgent,
+      openView,
+      cloneRepo,
       openSession: activeFolder
         ? (session) => void openSessionRef.current(session)
         : undefined,
     }),
     [
+      runAgent,
       tab.plugin,
       tab.viewId,
       tab.params,
@@ -328,9 +479,27 @@ export function PluginTabPage({ tab }: { tab: PluginPageWorkspaceTab }) {
       locale,
       openFilePreview,
       sendToAgent,
+      openView,
+      cloneRepo,
     ]
   )
   return (
-    <PluginPageFrame page={page} host={host} deferReveal title={tab.title} />
+    <>
+      <div className="flex h-full min-h-0 flex-col">
+        <div className="min-h-0 flex-1">
+          <PluginPageFrame
+            page={page}
+            host={host}
+            deferReveal
+            title={tab.title}
+          />
+        </div>
+        <AgentRunStrip
+          folderId={activeFolder?.id ?? null}
+          plugin={tab.plugin}
+        />
+      </div>
+      {cloneDialog}
+    </>
   )
 }

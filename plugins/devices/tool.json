@@ -2,9 +2,9 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "devices",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "engines": {
-    "berth": ">=0.38.7"
+    "berth": ">=0.39.1"
   },
   "permissions": [
     "devices"
@@ -30,6 +30,16 @@
         "icon": "icon.svg",
         "location": "sidebar",
         "page": "ui/index.html"
+      },
+      {
+        "id": "monitor",
+        "title": {
+          "en": "Monitor",
+          "zh-CN": "监控"
+        },
+        "icon": "icon.svg",
+        "location": "tab",
+        "page": "ui/monitor.html"
       }
     ]
   },

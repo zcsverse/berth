@@ -27,6 +27,7 @@
 - 调后端走 `src/lib/transport/`，不直接 `fetch` / `invoke`。
 - 模板字符串里 NUL 写 `\u0000`，不写 `\0` / `\x00`（SWC 会压成非法 `\00`，0.38.7 卡启动页）。
 - 侧栏视图选项只放顶栏：`SidebarHeaderTabs` / `SidebarHeaderActions` / `SidebarHeaderButton`。
+- 阅读区页面的工具栏：宽控件（分页、筛选、搜索）用 `FileViewerToolbar`，图标开关用 `FileTabButton`（tab 栏右侧）；不放就不占位。通用文件操作由 `capabilities` 声明，不在 `file-workspace-header.tsx` 按 tab 类型分支。
 - 列表用文件列表行，不用卡片；样式用主题 token。
 - 新增设置页先考虑并入现有页；要加就同时改 `catalog.ts`、`settings-tab.ts`、`SETTINGS_PAGE_LOADERS`、双语 i18n。
 - 新增命令：`commands.ts` 登记、`command-controller.tsx` 实现、补 `WorkspaceCommands.<id>` 双语。

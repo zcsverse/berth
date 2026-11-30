@@ -1,7 +1,7 @@
 use std::os::fd::AsFd;
 
-use rustix::termios::tcgetwinsize;
 use berth_term_proto::{TerminalGeometry, TerminalPixels, TerminalSize};
+use rustix::termios::tcgetwinsize;
 
 #[cfg(target_os = "linux")]
 #[path = "resize/linux.rs"]

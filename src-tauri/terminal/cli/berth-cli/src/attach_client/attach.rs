@@ -10,13 +10,13 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::process::{kill_process, Signal};
 use berth_term_proto::{
     decode_attach_data_frame, encode_attach_data, encode_attach_data_into_slice,
     encode_attach_message, AttachFrameDecoder, AttachMessage, TerminalError, TerminalGeometry,
     TerminalSize, ATTACH_DATA_HEADER_LEN,
 };
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::{kill_process, Signal};
 
 use crate::attach_client::ClientError;
 

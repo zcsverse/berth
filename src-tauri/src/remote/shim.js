@@ -84,7 +84,7 @@
         runCallback(handler, { event: name, id, payload })
       }
     },
-    // 宿主丢了这一页的状态（重启、掉线太久、断线超过半分钟期间有事件、事件溢出）：界面已不可信，
+    // 宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出）：界面已不可信，
     // 整页重载拿最新状态。
     onReset: () => location.reload(),
     notice,
@@ -97,6 +97,8 @@
     "open_logs_dir",
     "update_traffic_light_position",
     "send_notification",
+    // 宿主托盘菜单的语言跟宿主走，不跟浏览器的语言
+    "set_tray_locale",
   ])
 
   // 返回 undefined 表示交给宿主执行。

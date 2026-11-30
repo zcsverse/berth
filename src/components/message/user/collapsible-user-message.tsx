@@ -5,21 +5,18 @@ import { useTranslations } from "next-intl"
 import { ChevronDown, ChevronUp } from "lucide-react"
 
 import { cn } from "@/lib/utils"
-import type { AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
 
-import { ContentPartsRenderer } from "../thread/content-parts-renderer"
+import { PlainTextWithBadges } from "./plain-text-with-badges"
 
 /**
  * Caps a user message's rendered height (mirrors Codex desktop) and reveals a
- * "Show more"/"Show less" toggle once it's actually clipped. Assistant
- * messages are out of scope by design — this is only ever used from the
- * `group.role === "user"` branch in `HistoricalMessageGroup`, so `role` isn't
- * a prop here.
+ * "Show more"/"Show less" toggle once it's actually clipped. 用户的话按纯文本 +
+ * 引用徽标显示（不走 Markdown），与输入框一致。
  */
 export const CollapsibleUserMessage = memo(function CollapsibleUserMessage({
-  parts,
+  text,
 }: {
-  parts: AdaptedContentPart[]
+  text: string
 }) {
   const t = useTranslations("Folder.chat.messageList")
   const contentRef = useRef<HTMLDivElement>(null)
@@ -46,7 +43,7 @@ export const CollapsibleUserMessage = memo(function CollapsibleUserMessage({
     const observer = new ResizeObserver(measure)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [parts, expanded])
+  }, [text, expanded])
 
   const clipped = !expanded
 
@@ -62,7 +59,9 @@ export const CollapsibleUserMessage = memo(function CollapsibleUserMessage({
           clipped && isOverflowing && "collapsed-user-message-fade"
         )}
       >
-        <ContentPartsRenderer parts={parts} role="user" />
+        <div className="break-words text-sm">
+          <PlainTextWithBadges text={text} />
+        </div>
       </div>
       {isOverflowing && (
         <button

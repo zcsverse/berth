@@ -3,7 +3,6 @@ import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
-import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 
 const mocks = vi.hoisted(() => ({
   listGroups: vi.fn(),
@@ -271,24 +270,6 @@ describe("GroupMembersPanel", () => {
     )
   })
 
-  it("opens a private chat as a terminal with the expert in the group's directory", async () => {
-    mocks.experts = [{ id: "agent-1", expert: { name: "Front" } }]
-    mocks.members[0] = { ...(mocks.members[0] as object), expertName: "Front" }
-    renderPanel()
-    fireEvent.pointerDown(
-      document.querySelector("[data-member-menu='agent-1']")!,
-      { button: 0, ctrlKey: false }
-    )
-    fireEvent.click(await screen.findByText("Chat in a terminal"))
-    const shelf = useStatusBarLaunchStore.getState()
-    expect(shelf.activeLaunchAgentId).toBe("tool")
-    expect(shelf.launchPreset).toEqual({
-      expert: "agent-1",
-      folderId: 7,
-      workingDirectory: "/repo/group-dir",
-    })
-  })
-
   it("shows the delegation a member is working on under its name", () => {
     const at = { timestamp_ms: 1_000 }
     mocks.events = [
@@ -389,6 +370,8 @@ describe("GroupMembersPanel", () => {
     mocks.members = [{ ...(mocks.members[0] as object), handedTo: "t1" }]
     renderPanel()
     await screen.findByText("Frontend")
+    // 不用悬停也看得出会话在终端里。
+    expect(screen.getByText(/In terminal ·/)).toBeInTheDocument()
     fireEvent.click(
       screen.getByRole("button", { name: "Jump to its terminal" })
     )

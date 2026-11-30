@@ -23,6 +23,33 @@ const MANIFEST_FILE_EXTENSION: &str = "json";
 /// `BERTH_HOME` 覆盖名（两宿主共用）。
 pub const BERTH_HOME_ENV: &str = "BERTH_HOME";
 
+/// `BERTH_TOOLS_DIR` 覆盖名：显式指定已安装插件根目录，优先级高于 plugins.json 中的 `directory`。
+pub const BERTH_TOOLS_DIR_ENV: &str = "BERTH_TOOLS_DIR";
+
+/// 将 `~` / `~/...` 展开为用户主目录。
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// 将用户配置的插件目录字符串解析为路径（支持 `~`；相对路径相对于 `berth_home_dir()`）。
+pub fn resolve_tools_directory(raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        berth_home_dir().join(expanded)
+    }
+}
+
 /// `$BERTH_HOME` if set (and non-empty), else `~/.berth/`.
 ///
 /// Returns the relative `.berth` path when no home directory is available;
@@ -36,10 +63,33 @@ pub fn berth_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(BERTH_DIR_NAME))
 }
 
-/// Root directory for CLI Tool Manifests and tool asset dirs:
-/// `$BERTH_HOME/tools`, else `~/.berth/tools`.
-pub fn tools_root() -> PathBuf {
+/// 默认的插件安装根目录：`$BERTH_HOME/tools`（默认 `~/.berth/tools`）。
+pub fn default_tools_root() -> PathBuf {
     berth_home_dir().join(CLI_TOOLS_DIR_NAME)
+}
+
+/// 已安装插件（Tool Assets）根目录：
+/// 1. `$BERTH_TOOLS_DIR`（非空）
+/// 2. `$BERTH_HOME/plugins.json` 中的 `directory`（非空）
+/// 3. 默认 `$BERTH_HOME/tools`
+pub fn tools_root() -> PathBuf {
+    if let Some(custom) = std::env::var_os(BERTH_TOOLS_DIR_ENV).filter(|value| !value.is_empty()) {
+        return resolve_tools_directory(&custom.to_string_lossy());
+    }
+    if let Some(configured) = crate::plugins::configured_tools_directory() {
+        return resolve_tools_directory(&configured);
+    }
+    default_tools_root()
+}
+
+/// 插件持久化数据目录：`$BERTH_HOME/state/<id>`。
+pub fn plugin_state_dir(id: &str) -> Result<PathBuf, ToolCoreError> {
+    if !is_valid_manifest_id(id) {
+        return Err(ToolCoreError::invalid_input(
+            "plugin id must match [a-z0-9][a-z0-9._-]* (max 128 chars)",
+        ));
+    }
+    Ok(berth_home_dir().join("state").join(id))
 }
 
 /// The derived, disposable index file name (not a manifest itself).
@@ -108,13 +158,17 @@ fn launch_script_arg(command: &[String]) -> Option<&Path> {
 }
 
 /// 从 pane 启动命令取出 Agent 工具 `<id>`；宿主据此认出 Agent pane，门铃只往 Agent pane 粘贴正文。
-/// 只认 `tools/<id>/launch.js` 这个形状，所以 [`launch_script`] 给出的必须是 tools 根下的路径，不能是 canonical 路径。
+/// 认可当前 `tools_root()` 下的 `<root>/<id>/launch.js`，同时也兼容默认目录名 `tools/<id>/launch.js`。
 pub fn launch_tool_id(command: &[String]) -> Option<String> {
     let tool_dir = launch_script_arg(command)?.parent()?;
-    if tool_dir.parent()?.file_name()? != "tools" {
+    let parent = tool_dir.parent()?;
+    let under_configured_root = parent == tools_root();
+    let under_default_name = parent.file_name().is_some_and(|name| name == CLI_TOOLS_DIR_NAME);
+    if !under_configured_root && !under_default_name {
         return None;
     }
-    Some(tool_dir.file_name()?.to_str()?.to_owned())
+    let id = tool_dir.file_name()?.to_str()?;
+    is_valid_manifest_id(id).then(|| id.to_owned())
 }
 
 /// 新会话也在启动时定好 id：`projectSessions` 项声明 `"assignNew": true`（launch.js 能用指定 id 新建会话）

@@ -33,6 +33,8 @@ import {
   type FileViewerKind,
 } from "@/lib/files/file-viewer-definition"
 import { FileViewerHost } from "@/components/files/viewers/registry"
+import { FileViewerToolbar } from "@/components/files/file-viewer-runtime"
+import { DiffOverviewToolbar } from "@/components/files/diff-overview-toolbar"
 import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import {
   viewerFallback,
@@ -54,6 +56,11 @@ const LazyPluginTabPage = lazy(() =>
 const LazyTranscriptReader = lazy(() =>
   import("@/sessions/components/transcript-reader").then((m) => ({
     default: m.TranscriptReader,
+  }))
+)
+const LazyTranscriptToolbar = lazy(() =>
+  import("@/sessions/components/transcript-toolbar").then((m) => ({
+    default: m.TranscriptToolbar,
   }))
 )
 const LazyDiffViewer = lazy(() =>
@@ -300,7 +307,16 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
   if (activeFileTab.kind === "transcript") {
     return (
       <Suspense fallback={viewerFallback}>
-        <LazyTranscriptReader key={activeFileTab.id} tab={activeFileTab} />
+        <FileViewerToolbar>
+          <LazyTranscriptToolbar
+            key={activeFileTab.id}
+            conversationId={activeFileTab.conversationId}
+          />
+        </FileViewerToolbar>
+        <LazyTranscriptReader
+          key={activeFileTab.id}
+          conversationId={activeFileTab.conversationId}
+        />
       </Suspense>
     )
   }
@@ -314,6 +330,8 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
   }
 
   if (activeFileTab.kind === "plugin-page") {
+    // 隐藏的文件 tab 仍挂着编辑器；监控页会轮询，不可见时卸掉 iframe，切回来再挂。
+    if (!visible) return null
     return (
       <Suspense fallback={viewerFallback}>
         <LazyPluginTabPage key={activeFileTab.id} tab={activeFileTab} />
@@ -495,6 +513,12 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
       activeFileTab.loading && !isTabRendererReady(activeFileTab)
     return (
       <div className="h-full relative">
+        <FileViewerToolbar>
+          <DiffOverviewToolbar
+            key={activeFileTab.id}
+            tabId={activeFileTab.id}
+          />
+        </FileViewerToolbar>
         {activeFileTab.loading && <ViewerLoadingBadge />}
         {diffListColdLoad ? (
           <ViewerLoading />

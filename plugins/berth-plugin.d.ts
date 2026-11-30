@@ -480,9 +480,16 @@ declare module "berth" {
     }): Promise<{ path: string }>
   }
 
-  /** agent@1 · 两者 · 权限 `agent`。放进当前 Agent 的输入框，用户确认后才发送。 */
+  /** agent@1 · 两者 · 权限 `agent`。 */
   export interface AgentApi {
+    /** 引用：放进用户当前 Agent 终端的输入框，用户确认后才发送。 */
     attach(item: { label: string; text: string; path?: string }): Promise<void>
+    /**
+     * 仅页面 · 就地执行：交给本空间默认专家（后台 ACP 成员，私聊账本）去做，立即返回。
+     * 进度、审批、「查看过程」由宿主显示在本插件页底部；结果写回文件时编辑器经 `onExternalChange` 收到。
+     * 没有配好 Agent 的专家时 reject。
+     */
+    run(input: { prompt: string; label?: string }): Promise<{ seq: number }>
   }
 
   /** 一台设备（可经 SSH 连接的其他机器）。 */
@@ -513,9 +520,24 @@ declare module "berth" {
     raw?: string | null
   }
 
+  /** `devices.stats` 的快照。字节为单位；`at` 毫秒；`uptime` 秒；没有负载均值时 `load` 为 null。 */
+  export interface DeviceStats {
+    at: number
+    host: string
+    os: string
+    arch: string
+    uptime: number
+    cpu: { percent: number; cores: number }
+    load: [number, number, number] | null
+    memory: { used: number; total: number }
+    swap: { used: number; total: number }
+    disks: { mount: string; used: number; total: number }[]
+    net: { rx: number; tx: number }
+  }
+
   /**
    * devices@1 · 仅页面 · 权限 `devices`。设备管理：增删、检测、挑选显示在侧栏的对方项目、在对方建项目、
-   * 开 SSH 终端、配置免密。连接与对方项目 / 终端并入本机由宿主负责。本机是列表里 id 0 的设备。
+   * 开 SSH 终端、配置免密、资源快照。连接与对方项目 / 终端并入本机由宿主负责。本机是列表里 id 0 的设备。
    */
   export interface DevicesApi {
     /** 全部设备；`selected` 是宿主要求选中的设备（从侧栏设备分组打开面板时）。 */
@@ -564,6 +586,11 @@ declare module "berth" {
       path?: string
     ): Promise<{ id?: number; name: string } | null>
     openTerminal(id: number): Promise<void>
+    /**
+     * 资源快照。对方太旧 reject `device.berthOutdated`，没装 Berth reject `device.noBerth`，
+     * 超时 `device.timeout`。
+     */
+    stats(id: number): Promise<DeviceStats>
     /** 开终端跑 ssh-copy-id：已添加的传 id，添加前传 SSH 目标。 */
     setupKey(device: number | string): Promise<void>
     onChange(listener: () => void): () => void
@@ -657,6 +684,14 @@ declare module "berth" {
     notify(message: string, kind?: "info" | "error"): Promise<void>
     /** 用系统浏览器打开 http(s) / mailto 链接。 */
     openUrl(url: string): Promise<void>
+    /** 打开同插件声明的 `location: "tab"` 视图（第 2 层页面或第 1 层 detail）。 */
+    openView(
+      view: string,
+      params?: Record<string, string>,
+      tabTitle?: string
+    ): Promise<void>
+    /** 调用宿主 Git 克隆流程并在完成后作为项目打开。 */
+    cloneRepo(url: string, options?: { pickDirectory?: boolean }): Promise<void>
     /** 界面语言（`zh-CN`、`en`）。 */
     readonly locale: string
     /** 本页面是哪个入口打开的；`berth.ready` 之后才有值。 */

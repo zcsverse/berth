@@ -38,6 +38,7 @@ import {
   SettingsSidebar,
   useSettingsTitle,
 } from "@/components/settings/settings-sidebar"
+import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary"
 
 const LazyTasksPage = lazy(() =>
   import("@/components/project-management/pages/berth-tasks").then((m) => ({
@@ -246,96 +247,102 @@ export const Sidebar = memo(function Sidebar() {
         ) : null}
 
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {currentView === "projects" && (
-            <ProjectSplit visible={isOpen} maximized={panelMaximized} />
-          )}
+          <PanelErrorBoundary
+            label={`sidebar:${currentView}`}
+            resetKey={`${currentView}:${mainFolder?.id ?? ""}`}
+            folderId={mainFolder?.id ?? null}
+          >
+            {currentView === "projects" && (
+              <ProjectSplit visible={isOpen} maximized={panelMaximized} />
+            )}
 
-          {currentView === "group" && (
-            <div className="flex h-full min-h-0 flex-col overflow-hidden">
-              {mainFolder ? (
-                <Suspense fallback={tabFallback}>
-                  <LazyGroupPanel
-                    folderId={mainFolder.id}
-                    active={isOpen && currentView === "group"}
-                  />
-                </Suspense>
-              ) : (
-                <AuxPanelNoFolderEmpty />
-              )}
-            </div>
-          )}
-
-          {currentView === "tasks" && (
-            <div className="h-full min-h-0 overflow-hidden">
-              {mainFolder ? (
-                <Suspense fallback={tabFallback}>
-                  <LazyTasksPage
-                    folderId={mainFolder.id}
-                    folderPath={mainFolder.path}
-                    visible={isOpen && currentView === "tasks"}
-                    active={currentView === "tasks"}
-                    selectedAgent={mainFolder.default_agent_type ?? "claude"}
-                    onSelectAgent={() => {}}
-                  />
-                </Suspense>
-              ) : (
-                <AuxPanelNoFolderEmpty />
-              )}
-            </div>
-          )}
-
-          {currentView === "memory" && (
-            <div className="h-full min-h-0 overflow-hidden">
-              {mainFolder ? (
-                <Suspense fallback={tabFallback}>
-                  <LazyMemoryPage
-                    folderId={mainFolder.id}
-                    folderPath={mainFolder.path}
-                    active={isOpen && currentView === "memory"}
-                  />
-                </Suspense>
-              ) : (
-                <AuxPanelNoFolderEmpty />
-              )}
-            </div>
-          )}
-
-          {currentView === "settings" && <SettingsSidebar open={isOpen} />}
-
-          {pluginViews
-            .filter(
-              (view) =>
-                view.page && visitedPages.includes(pluginSidebarViewId(view))
-            )
-            .map((view) => {
-              const id = pluginSidebarViewId(view)
-              return (
-                <div
-                  key={id}
-                  hidden={id !== currentView}
-                  className="h-full min-h-0 overflow-hidden"
-                >
+            {currentView === "group" && (
+              <div className="flex h-full min-h-0 flex-col overflow-hidden">
+                {mainFolder ? (
                   <Suspense fallback={tabFallback}>
-                    <LazyPluginSidebarPage
-                      view={view}
-                      active={id === currentView}
+                    <LazyGroupPanel
+                      folderId={mainFolder.id}
+                      active={isOpen && currentView === "group"}
                     />
                   </Suspense>
-                </div>
-              )
-            })}
+                ) : (
+                  <AuxPanelNoFolderEmpty />
+                )}
+              </div>
+            )}
 
-          {pluginView && !pluginView.page && (
-            <div className="h-full min-h-0 overflow-hidden">
-              <Suspense fallback={tabFallback}>
-                <LazyPluginViewPanel
-                  key={currentView}
-                  plugin={pluginView.plugin}
-                  view={pluginView.id}
-                />
-              </Suspense>
-            </div>
-          )}
+            {currentView === "tasks" && (
+              <div className="h-full min-h-0 overflow-hidden">
+                {mainFolder ? (
+                  <Suspense fallback={tabFallback}>
+                    <LazyTasksPage
+                      folderId={mainFolder.id}
+                      folderPath={mainFolder.path}
+                      visible={isOpen && currentView === "tasks"}
+                      active={currentView === "tasks"}
+                      selectedAgent={mainFolder.default_agent_type ?? "claude"}
+                      onSelectAgent={() => {}}
+                    />
+                  </Suspense>
+                ) : (
+                  <AuxPanelNoFolderEmpty />
+                )}
+              </div>
+            )}
+
+            {currentView === "memory" && (
+              <div className="h-full min-h-0 overflow-hidden">
+                {mainFolder ? (
+                  <Suspense fallback={tabFallback}>
+                    <LazyMemoryPage
+                      folderId={mainFolder.id}
+                      folderPath={mainFolder.path}
+                      active={isOpen && currentView === "memory"}
+                    />
+                  </Suspense>
+                ) : (
+                  <AuxPanelNoFolderEmpty />
+                )}
+              </div>
+            )}
+
+            {currentView === "settings" && <SettingsSidebar open={isOpen} />}
+
+            {pluginViews
+              .filter(
+                (view) =>
+                  view.page && visitedPages.includes(pluginSidebarViewId(view))
+              )
+              .map((view) => {
+                const id = pluginSidebarViewId(view)
+                return (
+                  <div
+                    key={id}
+                    hidden={id !== currentView}
+                    className="h-full min-h-0 overflow-hidden"
+                  >
+                    <Suspense fallback={tabFallback}>
+                      <LazyPluginSidebarPage
+                        view={view}
+                        active={id === currentView}
+                      />
+                    </Suspense>
+                  </div>
+                )
+              })}
+
+            {pluginView && !pluginView.page && (
+              <div className="h-full min-h-0 overflow-hidden">
+                <Suspense fallback={tabFallback}>
+                  <LazyPluginViewPanel
+                    key={currentView}
+                    plugin={pluginView.plugin}
+                    view={pluginView.id}
+                  />
+                </Suspense>
+              </div>
+            )}
+          </PanelErrorBoundary>
         </div>
       </div>
     </aside>

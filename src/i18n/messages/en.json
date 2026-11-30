@@ -336,7 +336,7 @@
     },
     "programTitle": "Git program",
     "accountsTitle": "Accounts",
-    "accountsNote": "Berth uses these accounts itself: credentials for git push/pull, and stars and trending in Discover. The gh CLI has its own login (run `gh auth login` in a terminal); the two are independent."
+    "accountsNote": "Berth uses these accounts itself for git push/pull credentials. The gh CLI and the GitHub sidebar plugin use gh's own login (run `gh auth login` in a terminal); the two are independent."
   },
   "ShortcutControlPanel": {
     "sectionTitle": "Shortcuts",
@@ -1338,6 +1338,14 @@
         "fileCount": "{count, plural, one {# file} other {# files}}"
       },
       "copyAbsolutePathHint": "{path} (click to copy absolute path)",
+      "location": {
+        "preview": "Preview",
+        "file": "File",
+        "terminal": "Terminal",
+        "session": "Session",
+        "chat": "Chat",
+        "settings": "Settings"
+      },
       "stats": {
         "conversations": "{count} conversations",
         "summary": "{conversations} conversations / {messages} messages"
@@ -1379,7 +1387,6 @@
           "agents": "Processes in terminals",
           "background": "Background"
         },
-        "none": "None",
         "more": "{count} more"
       }
     },
@@ -1395,7 +1402,7 @@
         "commits": "Commit history",
         "changes": "Changes",
         "group": "Group",
-        "tasks": "Tasks",
+        "tasks": "To-dos",
         "memory": "Memory",
         "collaboration": "Collaboration",
         "terminal": "Terminal"
@@ -1446,10 +1453,12 @@
       "zoomOut": "Zoom out",
       "zoomIn": "Zoom in",
       "resetZoom": "Reset zoom",
-      "wordWrap": "Toggle word wrap",
+      "wordWrap": "Word wrap",
       "startEditing": "Edit (Ctrl+E)",
       "stopEditing": "Done editing, back to reading (Ctrl+E)",
       "openExternal": "Open externally",
+      "moreActions": "More actions",
+      "textZoom": "Text size",
       "maximize": "Maximize",
       "restore": "Restore",
       "emptyDirectory": "Empty folder"
@@ -2125,7 +2134,9 @@
         "newDirectory": "New directory",
         "description": "Enter a name for the new {kind}.",
         "placeholderFile": "file-name.ext",
-        "placeholderDirectory": "folder-name"
+        "placeholderDirectory": "folder-name",
+        "todo": "To-do (as an idea)",
+        "todoPlaceholder": "Write your idea, press Enter to add it"
       },
       "renameDialog": {
         "renameDirectory": "Rename directory",
@@ -2349,10 +2360,6 @@
           "connectionFailed": "Connection failed"
         }
       },
-      "shared": {
-        "attachedResources": "Attached resources",
-        "toolCallFailed": "Tool call failed"
-      },
       "messageThread": {
         "emptyTitle": "No messages yet",
         "emptyDescription": "Start a conversation to see messages here"
@@ -2496,205 +2503,23 @@
         "errorUnsupportedLinkProtocol": "This link protocol is not supported."
       },
       "messageList": {
-        "attachedResources": "Attached resources",
-        "loading": "Loading...",
-        "error": "Error: {message}",
-        "errorTitle": "Session load failed",
         "errorActionReload": "Reload",
-        "errorActionNewSession": "New conversation",
         "emptyConversation": "No messages in this conversation.",
-        "systemMessage": "System message",
-        "copyMessage": "Copy",
-        "copied": "Copied",
         "downloadImage": "Download image",
         "downloadFailed": "Download failed: {message}",
-        "imageGeneration": "Image generation",
-        "imageGenerationPending": "Generating image…",
-        "imageGenerationFailed": "Image generation failed",
-        "model": "Model",
-        "tokenStats": "Token usage",
-        "tokenInput": "Input",
-        "tokenOutput": "Output",
-        "tokenCacheRead": "Cache read",
-        "tokenCacheWrite": "Cache write",
-        "duration": "Duration",
-        "completedAt": "Completed at",
-        "jumpToPreviousUserMessage": "Jump to user message",
         "showMore": "Show more",
         "showLess": "Show less"
       },
-      "liveTurnStats": {
-        "thinking": "Thinking...",
-        "streaming": "Streaming",
-        "elapsedHours": "{value}h",
-        "elapsedMinutes": "{value}m",
-        "elapsedSeconds": "{value}s",
-        "toolUseCount": "{count} tool {count, plural, one {use} other {uses}}"
-      },
       "tool": {
-        "parameters": "Parameters",
         "error": "Error",
-        "result": "Result",
-        "status": {
-          "inputAvailable": "Running",
-          "inputStreaming": "Pending",
-          "outputAvailable": "Completed",
-          "outputError": "Error"
-        }
+        "result": "Result"
       },
       "toolCallBlock": {
         "tool": "Tool",
         "error": "Error",
         "result": "Result"
       },
-      "delegation": {
-        "subAgentRunning": "Sub-agent running…",
-        "noDetail": "No detail available yet.",
-        "unknownAgent": "Sub-agent",
-        "openDetail": "Open conversation",
-        "detailTitle": "Sub-agent conversation",
-        "detailDescription": "Read-only view of the delegated sub-agent's conversation.",
-        "waitForResult": "Waiting for task {task} result",
-        "waitForResultNoTask": "Waiting for task result",
-        "cancelTask": "Canceling task {task}",
-        "cancelTaskNoTask": "Canceling task",
-        "resultPageOf": "{current} / {total}",
-        "prevResult": "Previous result",
-        "nextResult": "Next result",
-        "noResultText": "No result captured for this check.",
-        "status": {
-          "starting": "starting",
-          "running": "running",
-          "checked": "checked",
-          "waiting": "awaiting approval",
-          "ok": "done",
-          "err": {
-            "default": "failed",
-            "delegation_disabled": "disabled",
-            "depth_limit": "depth limit",
-            "invalid_agent_type": "bad agent",
-            "spawn_failed": "spawn failed",
-            "send_failed": "send failed",
-            "timeout": "timeout",
-            "canceled": "canceled",
-            "child_refusal": "subagent refused",
-            "child_max_tokens": "subagent token limit",
-            "child_max_turn_requests": "subagent request limit",
-            "child_empty": "subagent no output",
-            "child_unknown": "subagent unknown error",
-            "unknown": "unknown task"
-          }
-        }
-      },
       "contentParts": {
-        "showingTailOutput": "Showing tail output while streaming for performance.",
-        "result": "Result",
-        "unknown": "unknown",
-        "inputTruncated": "Input was truncated — diff may be incomplete.",
-        "replaceAll": "REPLACE ALL",
-        "filesCount": "Files: {count}",
-        "update": "update",
-        "moreFiles": "+{count} more files",
-        "timeoutMs": "Timeout: {timeout}ms",
-        "backgroundTrue": "Background: true",
-        "offset": "Offset: {offset}",
-        "limit": "Limit: {limit}",
-        "pages": "Pages: {pages}",
-        "mode": "Mode: {mode}",
-        "cell": "Cell: {cell}",
-        "pathLabel": "Path:",
-        "globLabel": "Glob:",
-        "typeLabel": "Type:",
-        "outputLabel": "Output:",
-        "caseInsensitive": "Case insensitive",
-        "multiline": "Multiline",
-        "promptLabel": "Prompt",
-        "subjectLabel": "Subject",
-        "taskLabel": "Task",
-        "nameLabel": "Name:",
-        "agentPromptLabel": "Prompt",
-        "agentModelLabel": "Model",
-        "agentRunning": "Running...",
-        "agentFallbackTitle": "Sub-agent starting…",
-        "agentStatsBash": "Commands",
-        "agentStatsRead": "Files read",
-        "agentStatsSearch": "Searches",
-        "agentStatsEdit": "Edits",
-        "agentStatsOther": "Other",
-        "goal": {
-          "title": "Goal:",
-          "titleWithStatus": "Goal {status}",
-          "objective": "Objective",
-          "statusLabel": "Status",
-          "tokensUsed": "Tokens used",
-          "budget": "Budget",
-          "remaining": "Remaining",
-          "elapsed": "Elapsed",
-          "tokens": "tokens",
-          "status": {
-            "active": "active",
-            "paused": "paused",
-            "blocked": "blocked",
-            "usageLimited": "usage limited",
-            "budgetLimited": "budget limited",
-            "complete": "complete"
-          }
-        },
-        "field": {
-          "file": "File",
-          "notebook": "Notebook",
-          "command": "Command",
-          "old": "Old",
-          "new": "New",
-          "pattern": "Pattern",
-          "path": "Path",
-          "query": "Query",
-          "url": "URL",
-          "description": "Description",
-          "content": "Content",
-          "source": "Source",
-          "prompt": "Prompt",
-          "subject": "Subject",
-          "taskId": "Task ID",
-          "status": "Status",
-          "skill": "Skill",
-          "args": "Args",
-          "offset": "Offset",
-          "limit": "Limit",
-          "glob": "Glob",
-          "type": "Type",
-          "output": "Output",
-          "replaceAll": "Replace All",
-          "language": "Language",
-          "timeout": "Timeout",
-          "background": "Background",
-          "agentType": "Agent Type",
-          "library": "Library",
-          "libraryId": "Library ID"
-        },
-        "title": {
-          "edit": "Edit",
-          "command": "Command",
-          "todoWrite": "TodoWrite",
-          "read": "Read",
-          "write": "Write",
-          "notebookEdit": "NotebookEdit",
-          "editFiles": "Edit ({count} files)",
-          "editWithTarget": "Edit {target}",
-          "readWithTarget": "Read {target}",
-          "writeWithTarget": "Write {target}",
-          "notebookEditWithTarget": "NotebookEdit {target}",
-          "globWithPattern": "Glob {pattern}",
-          "grepWithPattern": "Grep {pattern}",
-          "taskCreateWithSubject": "TaskCreate: {subject}",
-          "taskUpdateWithStatus": "TaskUpdate #{id} -> {status}",
-          "taskUpdate": "TaskUpdate #{id}",
-          "webFetchWithUrl": "WebFetch {url}",
-          "webSearchWithQuery": "WebSearch: {query}",
-          "todosProgress": "Todos ({done}/{total})",
-          "skillWithName": "Skill: {name}",
-          "genericWithContext": "{tool}: {context}"
-        },
         "toolGroup": {
           "search": "{count, plural, one {Explored # search} other {Explored # searches}}",
           "command": "{count, plural, one {Ran # command} other {Ran # commands}}",
@@ -2708,24 +2533,6 @@
           "other": "{count, plural, one {Used # tool} other {Used # tools}}",
           "errorSuffix": "{count, plural, one {# failed} other {# failed}}",
           "joiner": " · "
-        },
-        "planMode": {
-          "entered": "Entered plan mode",
-          "planLabel": "Plan",
-          "submitted": "Plan submitted",
-          "switched": "Switched mode"
-        },
-        "backgroundTask": {
-          "title": "Background task",
-          "titleWithId": "Background task · {id}",
-          "running": "Running",
-          "completed": "Completed",
-          "failed": "Failed",
-          "stopped": "Stopped",
-          "exitCode": "exit {code}",
-          "polledTimes": "Polled {count} times",
-          "runningInBackground": "Background",
-          "launchNote": "Running in background · {id}"
         }
       },
       "messageNav": {
@@ -2738,42 +2545,6 @@
         "remove": "Remove",
         "noDiffDataAvailable": "No diff data available for {filePath}"
       },
-      "replyArtifacts": {
-        "title": "Files changed",
-        "fileCount": "{count, plural, one {# file} other {# files}}",
-        "newFilesTitle": "New files",
-        "revealInFolder": "Show in file manager",
-        "openFile": "Open {filePath}",
-        "openInEditor": "Open in editor",
-        "remove": "Remove",
-        "noDiffDataAvailable": "No diff data available for {filePath}"
-      },
-      "askQuestion": {
-        "title": "The agent needs your input",
-        "subtitle": "Answer below, then submit. You can skip anytime.",
-        "recommended": "Recommended",
-        "other": "Other",
-        "otherPlaceholder": "Type your answer…",
-        "singleSelect": "Single",
-        "multiSelect": "Multiple",
-        "skip": "Skip",
-        "next": "Next",
-        "submit": "Submit",
-        "submitError": "Couldn't submit. Please try again."
-      },
-      "feedbackCheckResult": {
-        "count": "{count, plural, =1 {1 feedback note} other {# feedback notes}}",
-        "expand": "Show all feedback",
-        "collapse": "Collapse",
-        "errorTitle": "Feedback check failed"
-      },
-      "askQuestionResult": {
-        "title": "Question",
-        "answeredLabel": "Q&A:",
-        "awaiting": "Waiting for your answer…",
-        "declined": "You dismissed this — the agent used its own judgment.",
-        "noSelection": "No selection"
-      },
       "configStale": {
         "agentConfigTitle": "Agent settings updated",
         "modelProviderTitle": "Model provider updated",
@@ -2784,32 +2555,6 @@
         "dismiss": "Dismiss",
         "reconnectFailed": "Failed to reconnect session",
         "applied": "New configuration applied"
-      },
-      "collabAgent": {
-        "title": "Sub-agent",
-        "errorTitle": "Sub-agent task failed",
-        "statesLabel": "Sub-agents",
-        "statusRunning": "Running",
-        "statusCompleted": "Completed",
-        "statusFailed": "Failed",
-        "statusPending": "Starting",
-        "statusInterrupted": "Interrupted",
-        "statusClosed": "Closed",
-        "statusNotFound": "Not found",
-        "opSpawn": "Starting sub-agent",
-        "opWait": "Fetching sub-agent result",
-        "opClose": "Closing sub-agent",
-        "opResume": "Resuming sub-agent"
-      },
-      "backgroundTasks": {
-        "running": "{count, plural, one {# background task running} other {# background tasks running}}",
-        "settling": "Syncing background results…",
-        "settledFallback": "Background task finished ({status})",
-        "cardRunning": "Running in background",
-        "cardLaunchedPending": "Launched in background",
-        "cardCompleted": "Background task completed",
-        "cardFinishedWithStatus": "Background task finished ({status})",
-        "cardResultPending": "Result not returned yet"
       }
     },
     "diffPreview": {
@@ -3442,8 +3187,25 @@
       "agentCapabilityStores": "Manage its MCP servers and Skills from Berth",
       "agentPromptInput": "Berth can send prompts to it",
       "agentInterruptKey": "Berth can interrupt its running task",
+      "agentAcp": "Can join group collaboration via ACP protocol",
       "preview": "Previews {exts} files in Berth",
-      "extract": "Lets agents read the text of {exts} files"
+      "extract": "Lets agents read the text of {exts} files",
+      "view": "Provides {count, plural, one {# custom view} other {# custom views}} in Berth",
+      "editor": "Handles editing and rendering for {exts} files",
+      "settings": "Provides structured settings form or custom settings page",
+      "guide": "Provides usage instructions for agents"
+    },
+    "permissions": {
+      "title": "Requested permissions",
+      "none": "No special permissions declared (only basic capabilities and plugin-scoped storage).",
+      "process": "Run local commands and external binaries",
+      "fs": "Read and write paths on the local filesystem",
+      "projectFiles": "Read and write files in the active workspace project",
+      "tasks": "Read and manage project tasks",
+      "knowledge": "Search and write knowledge base content",
+      "agent": "Attach content or references to the active agent terminal",
+      "network": "Make outbound HTTP requests or load remote images",
+      "devices": "Inspect and manage remote devices and SSH terminals"
     },
     "programTitle": "Required program",
     "programChecking": "Checking…",
@@ -3500,11 +3262,99 @@
     "tabDevelop": "Develop",
     "capabilitiesTitle": "Provides in Berth",
     "goModelProviders": "Model providers",
-    "defaultsNote": "Values preselected each time you open the launch bar. They are the same values the launch bar remembers, so a change in either place shows up in both.",
     "agentGuideAgent": "This guide is given to the agent when it starts.",
     "openPackageDir": "Open folder",
     "openManifest": "Open tool.json",
-    "dangerTitle": "Remove plugin"
+    "dangerTitle": "Remove plugin",
+    "customDirBadge": "Custom folder",
+    "changeDir": "Change folder",
+    "dirDialogTitle": "Configure installed plugins folder",
+    "dirDialogDescription": "Default folder is {defaultDir}. You can switch to a custom folder (does not affect expert agent-native plugins in ~/.berth/plugins). Shared between GUI and CLI.",
+    "dirPathLabel": "Plugin install directory",
+    "dirPathPlaceholder": "Enter an absolute path or browse…",
+    "dirBrowse": "Browse…",
+    "dirMigrateLabel": "Migrate installed plugins from current folder to the new folder",
+    "dirMigrateHint": "Existing plugins with the same ID in the destination are skipped rather than overwritten; symlinked dev roots are copied without deleting source files.",
+    "dirResetDefault": "Reset to default",
+    "dirSave": "Apply folder",
+    "dirSaving": "Applying…",
+    "dirUpdated": "Plugin folder updated",
+    "dirUpdatedSummary": "Migrated {migrated} plugin(s), skipped {skipped}.",
+    "groupExtensions": "Views & Editors",
+    "searchPlaceholder": "Filter installed plugins…",
+    "filterAll": "All",
+    "filterAgents": "Agents",
+    "filterExtensions": "Views/Editors",
+    "filterTools": "Tools",
+    "filterDisabled": "Disabled",
+    "noMatch": "No matching plugins.",
+    "sourceOfficial": "Official",
+    "sourceCustom": "Custom repo",
+    "sourceLocal": "Local",
+    "repoCount": "{count, plural, one {# repo} other {# repos}}",
+    "manageRepos": "Manage repositories",
+    "repoAddTitle": "Add custom plugin repository",
+    "repoNamePlaceholder": "Repository name (optional)",
+    "repoUrlPlaceholder": "Git repo URL (https://, git@, #subdir, or local path)",
+    "repoAdd": "Add repository",
+    "repoAdding": "Adding…",
+    "repoAdded": "Added repository {name}",
+    "repoRemoved": "Removed repository {name}",
+    "repoBuiltinBadge": "Official",
+    "repoDelete": "Delete repository",
+    "repoAll": "All repositories",
+    "repoSearchPlaceholder": "Search repository plugins…",
+    "repoEmpty": "No plugins match the current filter.",
+    "repoDirectInstallTitle": "Install directly from Git URL",
+    "repoDirectInstallPlaceholder": "Enter plugin Git URL (append #subdir for multi-plugin repos)",
+    "repoDirectInstallAction": "Install",
+    "repoSourceDiffHint": "Installed from a different source",
+    "tabConfig": "Configure",
+    "updatePackage": "Update plugin",
+    "updatingPackage": "Updating…",
+    "packageUpdated": "Updated plugin {name}",
+    "enginesLabel": "Berth {range}",
+    "homepage": "Homepage",
+    "viewsTitle": "Contributed views",
+    "viewSidebar": "Sidebar",
+    "viewTab": "Tab",
+    "editorsTitle": "Contributed file editors",
+    "editorEmbedBadge": "Markdown embed",
+    "skillsTitle": "Bundled agent skills",
+    "configTitle": "Plugin settings",
+    "configLoading": "Loading plugin settings…",
+    "configEmpty": "This plugin does not declare structured settings fields. You can still inspect or edit its persistent storage below.",
+    "configSaved": "Saved setting {key}",
+    "configCleared": "Cleared setting {key}",
+    "configSave": "Save",
+    "configClear": "Clear",
+    "configSecretSet": "Configured ({masked})",
+    "configSecretPlaceholder": "Enter a new secret value…",
+    "configDefaultValue": "Default: {value}",
+    "configActionsTitle": "Quick actions",
+    "configActionRunning": "Running…",
+    "configActionResult": "Action output",
+    "configCustomPageTitle": "Plugin settings page",
+    "storageTitle": "Persistent data & storage (storage.json)",
+    "storageDirLabel": "Data folder",
+    "openStateDir": "Open data folder",
+    "storageFilesLabel": "Files in folder",
+    "storageModeTable": "Key-Value",
+    "storageModeJson": "Raw JSON",
+    "storageAddKey": "Add entry",
+    "storageKeyPlaceholder": "Key name (e.g. apiUrl)",
+    "storageValuePlaceholder": "Value (string, number, boolean, or JSON)",
+    "storageAdd": "Add",
+    "storageSave": "Save storage",
+    "storageReset": "Clear storage",
+    "storageResetConfirm": "Clear this plugin's storage.json? This cannot be undone.",
+    "storageSaved": "Saved plugin storage",
+    "storageResetDone": "Cleared plugin storage",
+    "storageEmpty": "storage.json is currently empty. Add entries below or switch to Raw JSON.",
+    "storageInvalidJson": "Invalid JSON. Storage data must be a JSON object.",
+    "sourceInfoTitle": "Install source & revision",
+    "sourceLabel": "Source",
+    "revLabel": "Revision"
   },
   "ExpertsPlaceholder": {
     "title": "Experts",
@@ -3706,10 +3556,13 @@
   },
   "BerthTasks": {
     "lifecycle": {
-      "begin": "Begin task",
+      "begin": "Approve plan and start",
       "complete": "Complete and archive",
       "reopen": "Reopen task",
-      "cancel": "Abandon task"
+      "cancel": "Abandon task",
+      "plan": "Ask Agent to plan",
+      "planPrompt": "Read \"我的想法\" (my idea) in task {task} and write the goal, out of scope, conventions and steps following the space template (each step with a short title, a phase and the idea version it comes from). Ask me first if anything is unclear, and do not edit my idea.",
+      "beginPrompt": "Start working on task {task} by its plan: read the whole task file once, begin with the first unfinished step, record the commit and verify result after each step, and wait for my confirmation."
     },
     "workspace": {
       "members": "Members",
@@ -3717,17 +3570,11 @@
       "changes": "View changes",
       "noMemberSession": "No running terminal or linked Agent session is available for {member}."
     },
-    "title": "Berth Tasks",
-    "subtitle": "View Agent-managed tasks for this space",
-    "embeddedSubtitle": "Agent-managed project workflow — view progress here",
     "loading": "Loading tasks…",
     "refresh": "Refresh",
     "duration": "Latency",
     "errorTitle": "Tasks unavailable",
-    "agentBootstrapHint": "This page only shows status; Agents maintain tasks with berth project . task.",
-    "initializeAgent": "Initialize Agent files",
-    "developerNamePrompt": "Developer name",
-    "devTasks": "Space tasks",
+    "agentBootstrapHint": "Tasks could not be read. Ask an Agent to check the task files with berth project . task.",
     "automations": {
       "new": "Run on a schedule",
       "edit": "Edit schedule",
@@ -3758,7 +3605,7 @@
       "markUnreviewed": "Mark as unreviewed",
       "openResult": "Open result",
       "prompt": "Extra notes (optional; the task body is the instruction)",
-      "agent": "Agent",
+      "agent": "Run by",
       "preset": "Schedule preset",
       "daily": "Daily",
       "weekdays": "Weekdays",
@@ -3768,36 +3615,37 @@
       "enabled": "Enabled",
       "save": "Save",
       "time": "Time",
-      "hint": "At the scheduled time an unattended agent works on this task in its directory; results are listed below. Archiving the task stops the schedule."
-    },
-    "overview": {
-      "title": "Space task storage",
-      "mode": "Mode",
-      "developer": "Developer",
-      "storage": "Storage",
-      "shared": "Shared storage",
-      "yes": "Yes",
-      "no": "No"
+      "hint": "At the scheduled time this task runs unattended: an expert works in the background with progress and approvals in the project group; a terminal agent opens a terminal in the task directory. Results are listed below. Archiving the task stops the schedule.",
+      "experts": "Experts (run in the background; the reply is the result)",
+      "terminalAgents": "Terminal agents",
+      "viewInGroup": "View in group"
     },
     "tasks": {
-      "empty": "No Agent-created tasks yet",
-      "archivedTitle": "Archived",
       "runningTitle": "In progress",
       "planningTitle": "Planning",
       "truncated": "Only the first 200 tasks are shown.",
       "runState": {
+        "idea": "Idea",
         "planning": "Planning",
         "running": "Running",
         "merged": "Merged",
         "completed": "Completed"
       },
       "unreadable": "{count} task(s) could not be read",
-      "assignGroup": "Move to group",
+      "assignGroup": "Work on it in",
       "needsYou": "Needs you",
       "members": "{count} members",
       "loading": "Loading…",
       "abandoned": "Abandoned",
-      "more": "More actions"
+      "more": "More actions",
+      "runningCount": "{count} tasks in progress",
+      "ideasTitle": "Ideas",
+      "awaitingPlan": "Needs your OK",
+      "writingPlan": "Plan in progress",
+      "newIdea": "Jot down an idea",
+      "ideaPlaceholder": "Write it down first…",
+      "ideasEmpty": "No ideas yet. Click to jot one down and align with an Agent later.",
+      "archiveEmpty": "Nothing archived yet"
     },
     "panes": {
       "attentionCount": "{count, plural, one {# agent needs attention} other {# agents need attention}}"
@@ -3814,8 +3662,6 @@
         "with": "Chatting with {name}",
         "back": "Back to group"
       },
-      "fromIdea": "From idea {id}",
-      "ideaMissing": "Idea {id} not found",
       "openCommit": "View this commit's changes",
       "expand": "Show full reply (~{count} chars)",
       "collapse": "Collapse",
@@ -3910,25 +3756,45 @@
         "noAgent": "No agent chosen",
         "editExpert": "Edit expert",
         "emptyExperts": "No experts yet. Click \"+\" in the header to create one.",
-        "sectionExperts": "Experts"
+        "sectionExperts": "Experts",
+        "inTerminal": "In terminal"
       },
       "sessions": {
         "title": "Sessions",
         "untitled": "Untitled session"
       },
       "steps": {
-        "title": "Steps",
-        "todo": "To do",
-        "committed": "Committed",
-        "merged": "Merged",
-        "edit": "Edit steps",
+        "edit": "Edit plan",
         "add": "Add step",
         "remove": "Remove",
         "save": "Save",
         "cancel": "Cancel",
         "do": "What to do",
         "change": "Where to change",
-        "verify": "How to verify"
+        "verify": "How to verify",
+        "title": "Short title",
+        "phase": "Phase",
+        "confirm": "Approve",
+        "reject": "Send back",
+        "rejectPrompt": "{step} of task {task} did not pass, because: ",
+        "reopen": "Reopen",
+        "restore": "Restore",
+        "skip": "Skip",
+        "editOne": "Edit",
+        "skipReason": "Why skip it (optional), Enter to confirm",
+        "reasonLabel": "Reason",
+        "result": "Result",
+        "notes": "Notes",
+        "unfinished": "Open",
+        "all": "All",
+        "noPhase": "No phase",
+        "shown": {
+          "confirmed": "Approved",
+          "skipped": "Skipped",
+          "awaiting": "Needs your OK",
+          "current": "In progress",
+          "todo": "To do"
+        }
       },
       "output": {
         "title": "Output ({count} commits)",
@@ -4029,9 +3895,7 @@
         "inTerminal": "Session is open in a terminal; group messages are delivered after it returns",
         "jump": "Show terminal",
         "return": "Return to group",
-        "returnHint": "Close that terminal and bring the session back to the group (including what was said there)",
-        "private": "Chat in a terminal",
-        "privateHint": "Open a terminal with this expert in the group's directory; it stays out of the group."
+        "returnHint": "Close that terminal and bring the session back to the group (including what was said there)"
       },
       "older": "Load earlier messages",
       "routine": {
@@ -4066,6 +3930,76 @@
         "newSession": "Switching the agent starts a new session; the group's messages stay.",
         "apply": "Apply"
       }
+    },
+    "todo": {
+      "today": "Today",
+      "items": "Items",
+      "archive": "Archive",
+      "template": "Item template",
+      "loading": "Loading…",
+      "pluginMissing": "Check-ins and reminders live in the To-dos plugin, which is not installed or is disabled.",
+      "daily": "Check-ins",
+      "reminders": "Reminders",
+      "newDaily": "Add a daily check-in",
+      "newReminder": "Add a reminder",
+      "dailyPlaceholder": "Something to do every day…",
+      "reminderPlaceholder": "Remind me to…",
+      "dailyEmpty": "No daily check-ins yet",
+      "remindersEmpty": "No reminders due",
+      "streak": "🔥 {count}",
+      "dueToday": "Today",
+      "handToAgent": "Hand to Agent",
+      "handToAgentPrompt": "Please take care of this reminder: {title}. Tick it off with the todos plugin when done (see the todos usage in berth tools).",
+      "remove": "Delete",
+      "left": "{count} left",
+      "allDone": "All done for today",
+      "enableTodos": "Install and enable To-dos",
+      "expandToIdea": "Expand into an idea"
+    },
+    "idea": {
+      "title": "My idea",
+      "version": "v{v} · {date}",
+      "ownerHint": "Only you edit this",
+      "changed": "Edited",
+      "revert": "Revert",
+      "done": "Done",
+      "saveAs": "Save as v{v}",
+      "clickToEdit": "Click to edit",
+      "added": "new in v{v}",
+      "empty": "Nothing yet. Click to write what you want and why.",
+      "noChange": "(no new paragraphs)"
+    },
+    "page": {
+      "now": "Now",
+      "plan": "Plan",
+      "noPlan": "not yet",
+      "editBody": "Edit full text",
+      "closeBody": "Close full text",
+      "notes": "Notes ({count})",
+      "summary": "Wrap-up",
+      "ideaCreated": "Turned into an idea",
+      "toIdea": "Turn into an idea",
+      "toInbox": "Goes to the knowledge inbox on archive",
+      "ideaHint": "Once the idea is clear, ask an Agent to write the goal, conventions and steps from this version; work starts after you approve.",
+      "writePlan": "Ask Agent to plan from v{v}",
+      "doNow": "Small enough, just do it",
+      "doNowPrompt": "Read \"我的想法\" (my idea) in task {task} and do it in one commit, then write the result under 完成总结 (wrap-up). Ask me first if anything is unclear.",
+      "drop": "Drop",
+      "stages": {
+        "idea": "Idea",
+        "plan": "Plan",
+        "run": "Do",
+        "verify": "Verify",
+        "done": "Done",
+        "awaiting": "Needs your OK",
+        "writing": "Being written",
+        "confirmed": "Approved",
+        "verified": "{count}/{total} approved",
+        "abandoned": "Abandoned"
+      },
+      "where": "Where",
+      "whereMain": "Main project",
+      "whereHint": "To move it to a worktree group, pick one under \"…\" in the top bar"
     }
   },
   "WorkspaceCommands": {
@@ -4126,8 +4060,8 @@
       "description": "Open Settings in the workspace"
     },
     "open_berth_tasks": {
-      "title": "Open Berth Tasks",
-      "description": "Open space tasks"
+      "title": "Open To-dos",
+      "description": "Open the To-dos sidebar: Today, Items and Archive"
     },
     "open_git": {
       "title": "Open Git",
@@ -4229,6 +4163,21 @@
     "unavailable": "The Agent terminal isn't available",
     "copiedInstead": "{reason}; copied to clipboard instead"
   },
+  "AgentRun": {
+    "noProject": "Open a project before handing work to an agent",
+    "noExpert": "No expert has an agent yet: pick an agent for one in the Group sidebar first",
+    "state": {
+      "queued": "{name} queued",
+      "working": "{name} working",
+      "done": "{name} done",
+      "stopped": "{name} stopped"
+    },
+    "view": "View progress",
+    "stop": "Stop",
+    "target": "Hand future work to",
+    "sendTo": "Hand to {name}",
+    "dismiss": "Dismiss"
+  },
   "PluginViews": {
     "refresh": "Refresh",
     "retry": "Try again",
@@ -4301,5 +4250,13 @@
     "search": "Search files",
     "maximize": "Maximize",
     "restore": "Restore"
+  },
+  "PanelError": {
+    "title": "This panel encountered an error",
+    "hint": "Other panels remain usable. Try retrying or switching views.",
+    "retry": "Retry",
+    "remoteDeviceFallback": "Remote device",
+    "versionMismatch": "{device} is running Berth {remote} (local is {local}). Some features may not work properly — please update the remote device.",
+    "versionUnknown": "{device} is running an older version of Berth (local is {local}). Some features may not work properly — please update the remote device."
   }
 }

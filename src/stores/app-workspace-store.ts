@@ -244,8 +244,6 @@ function reuseFolderDetails(
 // window — 512 deletions — far exceeds any realistic late/out-of-order event
 // delay, so a row can never be resurrected in practice while memory stays
 // bounded across a long-lived session.
-/** worktree 对账同时在飞的请求数上限。 */
-const RECONCILE_CONCURRENCY = 4
 const DELETED_TOMBSTONE_CAP = 512
 
 // Tombstones for soft-deleted ids: a stale/out-of-order `upsert` that lands
@@ -928,35 +926,36 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     },
 
     refreshProjectMembers: async (...folderIds) => {
-      // 现读可能新增 folder（git 侧 worktree add），结果以全量重拉为准；某个项目失败
-      // 不能拦住重拉。每个项目一个 git 进程；项目多时一次全发会占满远程通道，挡住其他请求。
+      // 现读可能新增 folder（群组 worktree 登记），结果以全量重拉为准。整批一条命令（后端限并发）：
+      // 远程浏览器上逐个发要排很多轮往返；读失败的项目缺席，保留原标记。
       const { allFolders } = get()
-      const queue = [
+      const projectIds = [
         ...new Set(
           folderIds
             .map((id) => allFolders.find((f) => f.id === id)?.project_id)
             .filter((id): id is number => id != null)
         ),
       ]
-      const worker = async () => {
-        for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
-          try {
-            const members = await listProjectMembers(id)
-            const memberFlags = new Map(get().memberFlags)
-            for (const { id, stale } of members) memberFlags.set(id, { stale })
-            set({
-              memberFlags,
-              staleMembers: [
-                ...get().staleMembers.filter((f) => f.project_id !== id),
-                ...members.filter((m) => m.stale),
-              ],
-            })
-          } catch (err) {
-            console.error("[AppWorkspace] refreshProjectMembers failed:", err)
-          }
+      if (projectIds.length > 0) {
+        try {
+          const byProject = await listProjectMembers(projectIds)
+          const read = Object.keys(byProject).map(Number)
+          const fresh = Object.values(byProject).flat()
+          const memberFlags = new Map(get().memberFlags)
+          for (const { id, stale } of fresh) memberFlags.set(id, { stale })
+          set({
+            memberFlags,
+            staleMembers: [
+              ...get().staleMembers.filter(
+                (f) => f.project_id == null || !read.includes(f.project_id)
+              ),
+              ...fresh.filter((m) => m.stale),
+            ],
+          })
+        } catch (err) {
+          console.error("[AppWorkspace] refreshProjectMembers failed:", err)
         }
       }
-      await Promise.all(Array.from({ length: RECONCILE_CONCURRENCY }, worker))
       await get().fetchFolders()
     },
 

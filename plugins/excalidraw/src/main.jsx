@@ -175,12 +175,52 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
   }
   // 改图记录变了（外部改写、Agent 经 history.js 写入）→ 面板重读
   const [revision, setRevision] = useState(0)
+  // 空间图库索引同步：打开或保存画板时 O(1) 登记该条并增量刷新单张静态缩略图（已封存画板自动跳过）
+  const galleryTimer = useRef(undefined)
+  const galleryRevision = useRef(0)
+  const syncGallery = useCallback(
+    async (sceneText) => {
+      if (!historyPath || context.readOnly) return
+      try {
+        const thumbSrc = await renderEmbed({
+          path: context.path,
+          content: sceneText,
+          theme: "light",
+        }).catch(() => null)
+        await berth.scripts.run("private/gallery.js", {
+          action: "register",
+          relative: context.path,
+          thumbSrc: thumbSrc || undefined,
+        })
+        galleryRevision.current++
+        context.notify()
+      } catch {
+        // 索引同步不阻塞画板编辑
+      }
+    },
+    [context, historyPath]
+  )
+  const scheduleGallerySync = useCallback(
+    (sceneText) => {
+      if (!historyPath || context.readOnly) return
+      clearTimeout(galleryTimer.current)
+      galleryTimer.current = setTimeout(() => {
+        void syncGallery(sceneText)
+      }, 1200)
+    },
+    [historyPath, context.readOnly, syncGallery]
+  )
+  useEffect(() => {
+    void syncGallery(initialContent)
+    return () => clearTimeout(galleryTimer.current)
+  }, [initialContent, syncGallery])
   useEffect(
     () =>
       context.onExternalChange((next) => {
         if (next === written.current) return
         reload(next)
         if (!historyPath) return
+        scheduleGallerySync(next)
         // Agent 绕过 history.js 直接写画板时也留一版；经 apply 写入的内容已在记录里，不重复记
         void berth.scripts
           .run("private/history.js", {
@@ -192,7 +232,7 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
           .catch(() => {})
           .then(() => setRevision((value) => value + 1))
       }),
-    [context, historyPath]
+    [context, historyPath, scheduleGallerySync]
   )
 
   // 侧栏只发语义请求；场景、选区、最新手改与恢复仍由这个画板拥有。
@@ -204,6 +244,7 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
           path: historyPath,
           selected: describeSelection(api).length,
           revision,
+          galleryRevision: galleryRevision.current,
           libraryRevision: library.current.revision,
           librarySaving: library.current.saving,
           libraryError: library.current.error,
@@ -273,16 +314,33 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
                 : "Select elements to save first."
             )
           assertLibraryElements(elements)
+          const customName =
+            typeof input?.name === "string" && input.name.trim()
+              ? input.name.trim()
+              : undefined
           await api.updateLibrary({
             libraryItems: [
               {
                 id: libraryItemId(),
                 status: "unpublished",
                 created: Date.now(),
+                name: customName,
                 elements: structuredClone(elements),
               },
             ],
             merge: true,
+          })
+          return null
+        }
+        if (method === "library.rename") {
+          const id = typeof input?.id === "string" ? input.id : ""
+          const name = typeof input?.name === "string" ? input.name.trim() : ""
+          if (!id || !items.some((entry) => entry.id === id))
+            throw new Error("Library item not found")
+          await api.updateLibrary({
+            libraryItems: items.map((entry) =>
+              entry.id === id ? { ...entry, name: name || undefined } : entry
+            ),
           })
           return null
         }
@@ -454,6 +512,7 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
           if (next === written.current) return
           written.current = next
           context.change(next)
+          scheduleGallerySync(next)
         }
         clearTimeout(timer.current)
         timer.current = setTimeout(flush, SAVE_DEBOUNCE_MS)

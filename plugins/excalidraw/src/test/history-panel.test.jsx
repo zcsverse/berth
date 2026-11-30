@@ -14,13 +14,14 @@ const api = vi.hoisted(() => ({
   attach: vi.fn(),
   notify: vi.fn(),
   copy: vi.fn(),
+  agentRun: vi.fn(),
 }))
 vi.mock("../clipboard.js", () => ({ copyText: api.copy }))
 vi.stubGlobal("berth", {
   ui: { locale: "zh-CN", notify: api.notify },
   editor: { request: api.request },
   scripts: { run: api.run },
-  agent: { attach: api.attach },
+  agent: { attach: api.attach, run: api.agentRun },
 })
 const { HistoryPanel, describeSelection } = await import("../history-panel.jsx")
 
@@ -41,9 +42,7 @@ const typeRequest = () => {
       target: { value: "改成蓝色" },
     }
   )
-  fireEvent.click(
-    screen.getByRole("button", { name: "保存要求并复制给 Agent" })
-  )
+  fireEvent.click(screen.getByRole("button", { name: "交给 Agent 修改" }))
 }
 afterEach(() => {
   cleanup()
@@ -52,27 +51,52 @@ afterEach(() => {
 })
 
 describe("侧栏改图", () => {
-  it("保存后复制完整路径、要求、选区和存档说明，不投递也不清空草稿", async () => {
+  it("存档后交给后台专家：带完整路径、要求、选区和存档说明，交出去后清空草稿", async () => {
     api.run.mockResolvedValue({ versions: [] })
     api.request.mockResolvedValue({
       content: "latest unsaved",
       selection: ["rect-1 (rectangle)"],
     })
+    api.agentRun.mockResolvedValue({ seq: 7 })
     mount()
     expect(screen.getByText("已选中 2 个元素，只改它们")).toBeTruthy()
     typeRequest()
-    await waitFor(() => expect(api.copy).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(api.agentRun).toHaveBeenCalledTimes(1))
     expect(api.run).toHaveBeenCalledWith("private/history.js", {
       action: "request",
       path: "/repo/a.excalidraw",
       content: "latest unsaved",
       text: "改成蓝色",
     })
-    expect(api.copy.mock.calls[0][0]).toContain("rect-1")
-    expect(api.copy.mock.calls[0][0]).toContain("/repo/a.excalidraw")
-    expect(api.copy.mock.calls[0][0]).toContain("改成蓝色")
-    expect(api.copy.mock.calls[0][0]).toContain("private/history.js apply")
+    const { label, prompt } = api.agentRun.mock.calls[0][0]
+    expect(label).toBe("a.excalidraw")
+    expect(prompt).toContain("rect-1")
+    expect(prompt).toContain("/repo/a.excalidraw")
+    expect(prompt).toContain("改成蓝色")
+    expect(prompt).toContain("private/history.js apply")
+    await waitFor(() =>
+      expect(api.notify).toHaveBeenCalledWith(
+        "已交给 Agent，进度和审批在本栏底部"
+      )
+    )
+    expect(api.copy).not.toHaveBeenCalled()
     expect(api.attach).not.toHaveBeenCalled()
+    expect(
+      screen.getByRole("textbox", { name: "修改要求", exact: true })
+    ).toHaveValue("")
+  })
+
+  it("交不出去（没配专家）时退回复制说明，并说明原因、保留草稿", async () => {
+    api.run.mockResolvedValue({ versions: [] })
+    api.request.mockResolvedValue({ content: "latest", selection: [] })
+    api.agentRun.mockRejectedValue(new Error("没有专家"))
+    mount()
+    typeRequest()
+    await waitFor(() => expect(api.copy).toHaveBeenCalledTimes(1))
+    expect(api.copy.mock.calls[0][0]).toContain("改成蓝色")
+    await waitFor(() =>
+      expect(api.notify.mock.calls[0][0]).toContain("没有专家")
+    )
     expect(
       screen.getByRole("textbox", { name: "修改要求", exact: true })
     ).toHaveValue("改成蓝色")
@@ -96,11 +120,11 @@ describe("侧栏改图", () => {
     resolve({ versions: [] })
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "保存要求并复制给 Agent" }).disabled
+        screen.getByRole("button", { name: "交给 Agent 修改" }).disabled
       ).toBe(false)
     )
+    expect(api.agentRun).not.toHaveBeenCalled()
     expect(api.copy).not.toHaveBeenCalled()
-    expect(api.attach).not.toHaveBeenCalled()
   })
 
   it("恢复通过编辑器并带最新内容校验，不直接覆盖磁盘", async () => {
@@ -167,11 +191,11 @@ describe("侧栏改图", () => {
     expect(screen.getByText("当前画板：a.excalidraw")).toBeTruthy()
   })
 
-  it("复制期间继续输入的新草稿不被清掉", async () => {
+  it("交出去期间继续输入的新草稿不被清掉", async () => {
     api.run.mockResolvedValue({ versions: [] })
     api.request.mockResolvedValue({ content: "latest", selection: [] })
     let sent
-    api.copy.mockImplementation(
+    api.agentRun.mockImplementation(
       () =>
         new Promise((done) => {
           sent = done
@@ -208,9 +232,10 @@ describe("侧栏改图", () => {
       })
     ).toHaveLength(45)
   })
-  it("自动复制失败时保留草稿并展示可以手动复制的完整说明", async () => {
+  it("交不出去且自动复制也失败时保留草稿并展示可以手动复制的完整说明", async () => {
     api.run.mockResolvedValue({ versions: [] })
     api.request.mockResolvedValue({ content: "latest", selection: ["rect-1"] })
+    api.agentRun.mockRejectedValue(new Error("没有专家"))
     api.copy.mockRejectedValue(new Error("请手动复制"))
     mount()
     typeRequest()
@@ -236,8 +261,8 @@ describe("侧栏改图", () => {
     mount()
     typeRequest()
     expect(await screen.findByRole("alert")).toHaveTextContent("disk full")
+    expect(api.agentRun).not.toHaveBeenCalled()
     expect(api.copy).not.toHaveBeenCalled()
-    expect(api.attach).not.toHaveBeenCalled()
     expect(
       screen.getByRole("textbox", { name: "修改要求", exact: true })
     ).toHaveValue("改成蓝色")

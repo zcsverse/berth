@@ -134,7 +134,12 @@ pub fn inspect(
     let agent = manifest["agent"].as_str().unwrap_or_default();
     let agent = safe_id(agent, "agent")?;
     berth_tool_core::plugins::ensure_enabled(&agent).map_err(|error| error.to_string())?;
-    let script = std::fs::canonicalize(home.join("tools").join(&agent).join("launch.js"))
+    let tools_dir = if home == berth_tool_core::paths::berth_home_dir() {
+        berth_tool_core::paths::tools_root()
+    } else {
+        home.join("tools")
+    };
+    let script = std::fs::canonicalize(tools_dir.join(&agent).join("launch.js"))
         .map_err(|error| format!("{agent}: {error}"))?;
     let package = script.parent().ok_or("launch script has no package directory")?;
     inspect_with(crate::host_for(package, project)?, &script, manifest)

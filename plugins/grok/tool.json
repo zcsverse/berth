@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "grok",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "engines": {
     "berth": ">=0.37"
   },
@@ -97,7 +97,8 @@
           }
         }
       ],
-      "interruptKey": "C-c"
+      "interruptKey": "C-c",
+      "acp": true
     },
     "install": {
       "bin": "grok",

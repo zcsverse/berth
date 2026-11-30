@@ -1,12 +1,15 @@
 "use client"
 
-import { memo, useEffect, useRef, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { PanelLeft, Puzzle, Settings } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
-import { useAttentionCount } from "@/lib/terminal/agent-panes"
+import { listBerthTasks } from "@/lib/agent/berth-tasks"
+import { useActiveFolder } from "@/contexts/active-folder-context"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { mainFolderId } from "@/lib/workspace/projects"
 import { usePlatform } from "@/hooks/use-platform"
 import { hasNativeWindowChrome } from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
@@ -93,7 +96,7 @@ export function SidebarViewNav({ className }: { className?: string }) {
             aria-pressed={active}
           >
             {item.icon}
-            {item.id === "projects" ? <AttentionBadge /> : null}
+            {item.id === "tasks" ? <RunningTasksBadge /> : null}
           </Button>
         )
       })}
@@ -118,15 +121,54 @@ function PluginViewIcon({ src }: { src?: string | null }) {
   )
 }
 
-/** 全部项目未读「需要关注」的 Agent 数，为 0 时不渲染。 */
-function AttentionBadge() {
-  const t = useTranslations("BerthTasks.panes")
-  const count = useAttentionCount()
+/** 角标刷新间隔：只读任务文件，不跑 git。 */
+const RUNNING_TASKS_POLL_MS = 10_000
+
+/** 当前项目进行中的任务数（未归档且状态为 in_progress），为 0 时不渲染。 */
+function RunningTasksBadge() {
+  const t = useTranslations("BerthTasks.tasks")
+  const { activeFolder } = useActiveFolder()
+  // 任务是项目级的：在任一成员里都读主成员（与侧栏任务视图一致）。
+  const folderId = useAppWorkspaceStore((state) =>
+    activeFolder
+      ? (state.allFolders.find((f) => f.id === mainFolderId(activeFolder))
+          ?.id ?? activeFolder.id)
+      : null
+  )
+  // 计数连同读到它的项目一起存：切项目后旧数不显示。
+  const [loaded, setLoaded] = useState<{ folderId: number; count: number }>()
+  useEffect(() => {
+    if (folderId == null) return
+    let cancelled = false
+    const load = () => {
+      if (document.visibilityState !== "visible") return
+      void listBerthTasks(folderId)
+        .then((response) => {
+          if (cancelled || !response.ok) return
+          setLoaded({
+            folderId,
+            count: response.result.tasks.filter(
+              (task) => !task.archived && task.status === "in_progress"
+            ).length,
+          })
+        })
+        .catch(() => {})
+    }
+    load()
+    const timer = setInterval(load, RUNNING_TASKS_POLL_MS)
+    document.addEventListener("visibilitychange", load)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      document.removeEventListener("visibilitychange", load)
+    }
+  }, [folderId])
+  const count = loaded?.folderId === folderId ? loaded.count : 0
   if (count === 0) return null
   return (
     <span
-      title={t("attentionCount", { count })}
-      className="pointer-events-none absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-amber-500 px-0.5 text-[0.625rem] font-semibold leading-none text-white"
+      title={t("runningCount", { count })}
+      className="pointer-events-none absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-sky-500 px-0.5 text-[0.625rem] font-semibold leading-none text-white"
     >
       {count}
     </span>

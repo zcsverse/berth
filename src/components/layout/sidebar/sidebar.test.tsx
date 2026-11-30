@@ -13,7 +13,6 @@ import { useAppUiStore } from "@/stores/app-ui-store"
 // Stable spies + mutable active-folder, referenced from the hoisted mock
 // factories below (vi.mock is hoisted above imports).
 const spies = vi.hoisted(() => ({
-  openTab: vi.fn(),
   // Latest props the stubbed conversation list received.
   listProps: null as {
     visible?: boolean
@@ -37,9 +36,7 @@ vi.mock("@/components/layout/sidebar/project-panel", () => ({
   },
 }))
 vi.mock("@/contexts/tab-context", () => ({
-  useTabActions: () => ({
-    openTab: spies.openTab,
-  }),
+  useTabActions: () => ({}),
 }))
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }))
 vi.mock("@/hooks/use-appearance", () => ({

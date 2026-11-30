@@ -118,19 +118,6 @@ pub async fn open_folder_core(
         .map_err(AppCommandError::from)
 }
 
-/// 项目成员列表（侧栏展开、当前项目的 worktree 指纹变化时现读）：群组 worktree 的登记与失效 / 临时标记
-/// 在 `folder_service::discover_members`（git 新出现的检出不登记），这里只补一件宿主侧的事——想法、知识库只在主项目有一份，
-/// 其他仍在的 checkout 去掉副本（没有副本时只是两次 stat）。项目不存在时返回空。
-pub async fn list_project_members_core(
-    db: &AppDatabase,
-    project_id: i32,
-) -> Result<Vec<ProjectMember>, AppCommandError> {
-    let members = folder_service::discover_members(&db.conn, project_id)
-        .await
-        .map_err(AppCommandError::from)?;
-    Ok(members)
-}
-
 /// 把刚建好的 git worktree 目录登记为来源 folder 所属项目的成员。来源未知 / 非正数 /
 /// 不属于项目时退化为自成一个项目，不报错。
 pub async fn open_worktree_folder_core(
@@ -615,13 +602,42 @@ pub async fn rename_worktree(
     rename_worktree_core(&db, &manager, folder_id, &name).await
 }
 
+/// 一批项目的成员（侧栏展开、当前项目的 worktree 指纹变化时现读），项目 id → 成员；登记群组
+/// worktree 与失效 / 临时标记在 `folder_service::discover_members`。一次取回整批：远程浏览器上逐个
+/// 发要排很多轮往返。每个项目一个 git 进程（同步调用，所以各占一个任务才真正并行），同时至多
+/// `MEMBERS_CONCURRENCY` 个；某个项目失败只跳过它，不存在的项目成员为空。
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn list_project_members(
     db: tauri::State<'_, AppDatabase>,
-    project_id: i32,
-) -> Result<Vec<ProjectMember>, AppCommandError> {
-    list_project_members_core(&db, project_id).await
+    project_ids: Vec<i32>,
+) -> Result<std::collections::HashMap<i32, Vec<ProjectMember>>, AppCommandError> {
+    use futures::StreamExt;
+    const MEMBERS_CONCURRENCY: usize = 4;
+    let members = futures::stream::iter(project_ids)
+        .map(|id| {
+            let conn = db.conn.clone();
+            tauri::async_runtime::spawn(async move {
+                (id, folder_service::discover_members(&conn, id).await)
+            })
+        })
+        .buffer_unordered(MEMBERS_CONCURRENCY)
+        .filter_map(|joined| async move {
+            match joined {
+                Ok((id, Ok(members))) => Some((id, members)),
+                Ok((id, Err(error))) => {
+                    tracing::warn!("list project members {id}: {error}");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!("list project members: {error}");
+                    None
+                }
+            }
+        })
+        .collect()
+        .await;
+    Ok(members)
 }
 
 #[cfg(feature = "tauri-runtime")]

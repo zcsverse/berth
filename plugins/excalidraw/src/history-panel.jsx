@@ -1,4 +1,4 @@
-// 侧栏的「改图」面板：用户保存想法并复制给 Agent（可先选中要改的元素），下面是每一版的缩略图时间线，
+// 侧栏的「改图」面板：用户保存想法并交给后台专家去改（agent.run；交不出去时复制，可先选中要改的元素），下面是每一版的缩略图时间线，
 // 可以和当前对比、回到任意一版。记录与存档在 private/history.js，这里只显示和发请求。
 import { useEffect, useRef, useState } from "react"
 import { copyText } from "./clipboard.js"
@@ -12,12 +12,14 @@ const TEXT = {
     close: "收起",
     placeholder: "说说想怎么改……可先选中要改的元素",
     selected: (n) => `已选中 ${n} 个元素，只改它们`,
-    copy: "保存要求并复制给 Agent",
-    copied: "已复制修改说明，请粘贴给任意 Agent 执行",
+    copy: "交给 Agent 修改",
+    sent: "已交给 Agent，进度和审批在本栏底部",
+    copied: (reason) => `没交出去（${reason}），已复制修改说明，请粘贴给 Agent`,
     copyFailed: "自动复制失败，请在下方选中完整说明，手动复制给 Agent。",
     preview: "给 Agent 的修改说明",
     draftLabel: "修改要求",
-    copyHint: "这里不会自动投递或执行；复制后粘贴给 Agent。",
+    copyHint:
+      "交给默认专家在后台修改，画板改好后自动刷新；交不出去时改为复制说明。",
     pending: "最近保存的要求：",
     empty:
       "还没有记录。保存要求时会存档当前画板，Agent 修改后可在这里对比版本。",
@@ -48,14 +50,16 @@ const TEXT = {
     placeholder:
       "Describe the change… optionally select the elements to revise",
     selected: (n) => `${n} selected elements; only these change`,
-    copy: "Save request and copy for agent",
-    copied: "Revision instructions copied. Paste them into any agent to run.",
+    copy: "Hand to agent",
+    sent: "Handed to the agent; progress and approvals show at the bottom of this panel",
+    copied: (reason) =>
+      `Could not hand it over (${reason}); instructions copied, paste them into an agent.`,
     copyFailed:
       "Automatic copy failed. Select the full instructions below and copy them manually.",
     preview: "Revision instructions for agent",
     draftLabel: "Revision request",
     copyHint:
-      "Nothing is delivered or executed automatically. Copy and paste into your agent.",
+      "The default expert revises it in the background and the drawing refreshes when done; if that fails the instructions are copied instead.",
     pending: "Latest saved request: ",
     empty:
       "No versions yet. Saving a request archives the drawing so agent revisions can be compared here.",
@@ -228,7 +232,7 @@ export function HistoryPanel({
     if (mounted.current) setBusy(false)
   }
 
-  const copyRequest = () =>
+  const sendRequest = () =>
     run(async () => {
       const request = draft.current.trim()
       if (!request) return
@@ -237,9 +241,18 @@ export function HistoryPanel({
       await editorCall("state")
       if (!mounted.current || !isCurrent()) return
       const instructions = t.ask(path, request, selection)
-      setCopyPreview(instructions)
-      await copyText(instructions, t.copyFailed)
-      await berth.ui.notify(t.copied)
+      try {
+        await berth.agent.run({ label: editorPath, prompt: instructions })
+      } catch (cause) {
+        // 没配专家等交不出去：退回复制，说明留在下面可手动复制
+        setCopyPreview(instructions)
+        await copyText(instructions, t.copyFailed)
+        await berth.ui.notify(t.copied(cause?.message ?? String(cause)))
+        return
+      }
+      // 交出去了：清掉这条草稿（交的过程中又写了新的就留着）
+      if (draft.current.trim() === request) updateDraft("")
+      await berth.ui.notify(t.sent)
     })
 
   const restore = (id) =>
@@ -293,7 +306,7 @@ export function HistoryPanel({
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault()
-                copyRequest()
+                sendRequest()
               }
             }}
           />
@@ -303,7 +316,7 @@ export function HistoryPanel({
           <button
             className="berth-primary"
             disabled={busy || !text.trim()}
-            onClick={copyRequest}
+            onClick={sendRequest}
           >
             {t.copy}
           </button>

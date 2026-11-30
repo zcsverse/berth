@@ -25,8 +25,10 @@ const eslintConfig = defineConfig([
     "REMOVE/**",
     "perf/**",
     "outputs/**",
-    // 打包的第三方产物（pi-acp）
+    // 打包的第三方产物（pi-acp、codex-acp、claude-agent-acp）
     "plugins/pi/private/acp/**",
+    "plugins/codex/private/acp/**",
+    "plugins/claude/private/acp/**",
   ]),
   eslintConfigPrettier,
   eslintPluginPrettierRecommended,

@@ -34,9 +34,6 @@ vi.mock("@/hooks/workspace/use-open-folder-picker", () => ({
   }),
 }))
 
-const mobile = vi.hoisted(() => ({ value: false }))
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => mobile.value }))
-
 vi.mock("@/hooks/use-agent-profiles", () => ({
   useAgentProfilesStore: (
     selector: (state: { agents: typeof demoProfiles }) => unknown
@@ -85,34 +82,19 @@ function renderStatusBar() {
 describe("StatusBar integration with LaunchShelf", () => {
   beforeEach(() => {
     localStorage.clear()
-    mobile.value = false
     useAppUiStore.getState().resetAppUi()
     useStatusBarLaunchStore.setState({ activeLaunchAgentId: null })
   })
 
-  it("on mobile shows only the segments of the visible surface", async () => {
-    mobile.value = true
-    useAppUiStore.setState({
-      sidebarRestored: true,
-      auxPanelRestored: true,
-      sidebarOpen: false,
-      auxPanelOpen: false,
-    })
+  it("hides while the soft keyboard is open but keeps usage mounted", async () => {
     const { container } = renderStatusBar()
     await screen.findByText("45%")
-    const shown = () =>
-      [...container.querySelectorAll<HTMLElement>("[data-status-segment]")]
-        .filter((segment) => !segment.classList.contains("hidden"))
-        .map((segment) => segment.dataset.statusSegment)
-
-    expect(shown()).toEqual(["workspace"])
-    act(() => useAppUiStore.setState({ sidebarOpen: true }))
-    expect(shown()).toEqual(["alerts", "project"])
-    act(() =>
-      useAppUiStore.setState({ sidebarOpen: false, auxPanelOpen: true })
-    )
+    const root = container.querySelector("[data-slot='status-bar']")
+      ?.parentElement as HTMLElement
+    expect(root.classList.contains("hidden")).toBe(false)
+    act(() => useAppUiStore.setState({ softKeyboardOpen: true }))
+    expect(root.classList.contains("hidden")).toBe(true)
     // 用量段只是藏起来，仍挂载着（启动栏靠它同步用量）。
-    expect(shown()).toEqual(["agents"])
     expect(screen.getByText("45%")).toBeDefined()
   })
 

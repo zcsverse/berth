@@ -60,6 +60,14 @@ const BERTH_HOOKS = {
   Interrupt: "idle",
 }
 const TRUST_QUERY_TIMEOUT_MS = 10_000
+// 启动栏 sandbox → codex-acp 的模式 id（群组 ACP 模式）。
+/** @type {Record<string, string>} */
+const ACP_MODES = {
+  "read-only": "read-only",
+  "workspace-write": "workspace-write",
+  "danger-full-access": "agent-full-access",
+  "bypass-all": "agent-full-access",
+}
 
 const { fs, data, process } = berth
 
@@ -79,6 +87,9 @@ const withV1 = (/** @type {string} */ url) =>
   url.endsWith("/v1") ? url : `${url}/v1`
 const userCodexHome = (/** @type {import("berth").LaunchContext} */ ctx) =>
   berth.env.vars.CODEX_HOME || `${ctx.paths.home}/.codex`
+/** sh 单引号转义。 */
+const shellQuote = (/** @type {string} */ text) =>
+  `'${text.replace(/'/g, `'\\''`)}'`
 const readJson = async (/** @type {string} */ path) =>
   JSON.parse(await fs.readText(path))
 
@@ -164,10 +175,15 @@ async function prepareMarketplace(
   return selected
 }
 
-/** 软链运行状态、去掉用户级 MCP 的 config.toml、专家 skills、插件 marketplace；派发的 worker 预先信任目录。 */
+/**
+ * 软链运行状态、去掉用户级 MCP 的 config.toml、专家 skills、插件 marketplace；派发的 worker 预先信任目录。
+ * ACP 模式不软链 state 库：库里记的 rollout 路径是 `<会话 CODEX_HOME>/sessions/…`，会话目录删掉后
+ * app-server 按 id 恢复（session/load）就找不到；会话目录里新建的库没有这条，Codex 改为扫 sessions/ 找到它。
+ */
 async function prepareSessionHome(
   /** @type {import("berth").LaunchContext} */ ctx,
-  /** @type {string} */ home
+  /** @type {string} */ home,
+  /** @type {boolean} */ terminal
 ) {
   const source = userCodexHome(ctx)
   const names = (await fs.stat(source)) ? await fs.list(source) : []
@@ -175,7 +191,8 @@ async function prepareSessionHome(
     if (
       !EXCLUDED.has(name) &&
       !name.startsWith("berth-expert-") &&
-      !(ctx.expert && isNativeMemory(name))
+      !(ctx.expert && isNativeMemory(name)) &&
+      (terminal || !/^state_\d+\.sqlite/.test(name))
     )
       await fs.symlink(`${source}/${name}`, `${home}/${name}`)
   }
@@ -573,6 +590,62 @@ async function reportAssets(/** @type {import("berth").LaunchContext} */ ctx) {
   ctx.report?.(items)
 }
 
+/** profile 的各项并进会话 config.toml（表按键合并），返回空参数。 */
+async function mergeProfile(
+  /** @type {string} */ home,
+  /** @type {string} */ profile
+) {
+  const path = `${home}/${profile}.config.toml`
+  const overlay = await data.parseToml(await fs.readText(path))
+  const config = await readConfig(home)
+  for (const [key, value] of Object.entries(overlay))
+    config[key] =
+      value && typeof value === "object" && !Array.isArray(value)
+        ? { ...config[key], ...value }
+        : value
+  await writeConfig(home, config)
+  await fs.remove(path)
+  return []
+}
+
+/** launch 与 acp 共用的装配：在 home 里组装会话 CODEX_HOME，返回 codex 全局参数与环境。 */
+async function assemble(
+  /** @type {import("berth").LaunchContext} */ ctx,
+  /** @type {string} */ home,
+  /** @type {boolean} */ terminal
+) {
+  const provider = providerOverrides(ctx.provider)
+  const expert = ctx.expert
+  ctx.plan({
+    expert: expert?.id ?? null,
+    skills: expert ? expert.skills.map((skill) => skill.name) : [],
+    mcp: expert ? Object.keys(expert.mcp) : [],
+  })
+  const selected = await prepareSessionHome(ctx, home, terminal)
+  const catalogPath = await writeProviderCatalog(ctx, home)
+  const env = { ...provider.env, CODEX_HOME: home }
+  await installPlugins(selected, env)
+  // 终端状态 hook 只给终端会话；群组 ACP 成员的状态由运行时直接收发。
+  if (terminal) await writeBerthHooks(ctx, home, env)
+  const profile = await writeProfile(ctx, home, selected)
+  await reportAssets(ctx)
+  const args = [
+    // app-server 不接受 --profile：ACP 模式把 profile 合并进会话 config.toml（会话目录本就只给这一次用）。
+    ...(terminal ? ["--profile", profile] : await mergeProfile(home, profile)),
+    // 启动阻塞框：Update 框的 Enter = npm install -g；只关本会话。不涉及信任，手动启动也关。
+    "-c",
+    "check_for_update_on_startup=false",
+    ...provider.args,
+  ]
+  if (catalogPath) {
+    args.push("-c", `model_catalog_json=${catalogPath}`)
+    const fallback = ctx.provider?.models[0]?.id
+    if (terminal && !hasModelArg(ctx.args) && fallback)
+      args.push("-m", fallback)
+  }
+  return { args, env }
+}
+
 /** @type {import("berth").AgentHooks} */
 export default {
   args(inputs) {
@@ -596,45 +669,63 @@ export default {
   },
 
   async launch(ctx) {
-    const provider = providerOverrides(ctx.provider)
-    const expert = ctx.expert
-    ctx.plan({
-      expert: expert?.id ?? null,
-      skills: expert ? expert.skills.map((skill) => skill.name) : [],
-      mcp: expert ? Object.keys(expert.mcp) : [],
-    })
     await sweepStaleSessions(ctx.paths.home, ".berth-codex-session-")
     const home = `${ctx.paths.home}/.berth-codex-session-${process.pid}-${Date.now()}`
     await fs.mkdir(home, { mode: 0o700 })
     try {
-      const selected = await prepareSessionHome(ctx, home)
-      const catalogPath = await writeProviderCatalog(ctx, home)
-      const env = { ...provider.env, CODEX_HOME: home }
-      await installPlugins(selected, env)
-      await writeBerthHooks(ctx, home, env)
-      const profile = await writeProfile(ctx, home, selected)
-      await reportAssets(ctx)
-      const args = [
-        "--profile",
-        profile,
+      const { args, env } = await assemble(ctx, home, true)
+      args.push(
         // 回合结束 / 待审批时发 OSC 9，termd 记为 attention；默认 unfocused 在 termd 里不触发。
         "-c",
         "tui.notifications=true",
         "-c",
-        'tui.notification_condition="always"',
-        // 启动阻塞框：Update 框的 Enter = npm install -g；只关本会话。不涉及信任，手动启动也关。
-        "-c",
-        "check_for_update_on_startup=false",
-        ...provider.args,
-      ]
-      if (catalogPath) {
-        args.push("-c", `model_catalog_json=${catalogPath}`)
-        const fallback = ctx.provider?.models[0]?.id
-        if (!hasModelArg(ctx.args) && fallback) args.push("-m", fallback)
-      }
+        'tui.notification_condition="always"'
+      )
       return await process.run("codex", [...args, ...ctx.args], { env })
     } finally {
       await fs.remove(home)
+    }
+  },
+
+  async acp(ctx) {
+    const node = await process.which("node")
+    if (!node)
+      throw new Error("找不到 node：codex-acp 需要 Node.js，先装 Node 再试")
+    const codex = await process.which("codex")
+    if (!codex) throw new Error("找不到 codex，先在设置 → 工具里安装 Codex CLI")
+    // 会话 CODEX_HOME 放在 ctx.paths.tmp：活到适配器退出；会话记录经软链落在用户的 ~/.codex/sessions。
+    const home = `${ctx.paths.tmp}/codex-home`
+    await fs.mkdir(home, { mode: 0o700 })
+    const { args, env } = await assemble(ctx, home, false)
+    // app-server 不认 -m：启动栏选的（或服务商的第一个）模型经 config 覆盖给。
+    const model = textInput(ctx.inputs, "model") ?? ctx.provider?.models[0]?.id
+    if (model) args.push("-c", `model=${JSON.stringify(model)}`)
+    // codex-acp 起 `$CODEX_PATH app-server`，不让加参数：经包装脚本带上服务商与模型覆盖。
+    const wrap = `${ctx.paths.tmp}/codex-wrap`
+    await fs.writeText(
+      wrap,
+      `#!/bin/sh\nexec ${[codex, ...args].map(shellQuote).join(" ")} "$@"\n`,
+      { mode: 0o700 }
+    )
+    const sandbox = ctx.inputs.sandbox
+    return {
+      argv: [node, `${ctx.paths.package}/private/acp/codex-acp.mjs`],
+      env: {
+        ...env,
+        CODEX_PATH: wrap,
+        // 启动栏的 sandbox → codex-acp 的初始模式；缺省是它的 agent（自动审查）。
+        ...(sandbox === undefined
+          ? {}
+          : { INITIAL_AGENT_MODE: ACP_MODES[String(sandbox)] ?? "agent" }),
+        // ChatGPT 登录走用户已有的 auth.json，不弹浏览器登录。
+        NO_BROWSER: "1",
+      },
+      // codex-acp 把 session/new 的 mcpServers 交给 Codex（2.12.0 实测 stdio MCP 可调用）。
+      delegation: true,
+      // Codex 按审批策略只对越界操作请求确认，不是每个工具调用都问。
+      approvesAllTools: false,
+      // codex-acp 的 model 配置项的值就是模型 id。
+      modelOption: ctx.provider && model ? model : undefined,
     }
   },
 }

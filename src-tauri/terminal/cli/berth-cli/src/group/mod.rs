@@ -199,24 +199,52 @@ fn execute(ctx: &Ctx, command: GroupCommand) -> TaskResult<Value> {
         }
         GroupCommand::Who { name } => berth_group::who(ctx, &name),
         GroupCommand::Ls => berth_group::groups(ctx),
-        GroupCommand::Create { name, title, cwd } => berth_group::create_group(ctx, &name, title.as_deref(), cwd.as_deref()),
-        GroupCommand::Rename { name, title } => berth_group::rename_group(ctx, &name, title.as_deref()),
+        GroupCommand::Create { name, title, cwd } => {
+            berth_group::create_group(ctx, &name, title.as_deref(), cwd.as_deref())
+        }
+        GroupCommand::Rename { name, title } => {
+            berth_group::rename_group(ctx, &name, title.as_deref())
+        }
         GroupCommand::Delete { name } => berth_group::delete_group(ctx, &name),
-        GroupCommand::Settings { name, cwd, main_dir } => {
-            let cwd = if main_dir { Some(None) } else { cwd.as_deref().map(Some) };
+        GroupCommand::Settings {
+            name,
+            cwd,
+            main_dir,
+        } => {
+            let cwd = if main_dir {
+                Some(None)
+            } else {
+                cwd.as_deref().map(Some)
+            };
             berth_group::configure_group(ctx, &name, cwd)
         }
-        GroupCommand::Join { name, as_name, acp, expert, cwd } => {
+        GroupCommand::Join {
+            name,
+            as_name,
+            acp,
+            expert,
+            cwd,
+        } => {
             if let Some(cwd) = cwd {
                 berth_group::check_dir(ctx, &name, &cwd)?;
             }
-            let inputs = expert.map(|expert| ("expert".to_owned(), json!(expert))).into_iter().collect();
+            let inputs = expert
+                .map(|expert| ("expert".to_owned(), json!(expert)))
+                .into_iter()
+                .collect();
             berth_group::join_acp(ctx, &name, Some(&as_name), &acp, inputs, None)
         }
-        GroupCommand::Approve { name, request, option } => berth_group::approve(ctx, &name, request, option),
-        GroupCommand::Member { name, member, action, terminal } => {
-            berth_group::control(ctx, &name, &member, &action, terminal)
-        }
+        GroupCommand::Approve {
+            name,
+            request,
+            option,
+        } => berth_group::approve(ctx, &name, request, option),
+        GroupCommand::Member {
+            name,
+            member,
+            action,
+            terminal,
+        } => berth_group::control(ctx, &name, &member, &action, terminal),
         GroupCommand::Spawn {
             name,
             as_name,
@@ -229,20 +257,20 @@ fn execute(ctx: &Ctx, command: GroupCommand) -> TaskResult<Value> {
             input,
             text,
         } => berth_group::spawn(
-                ctx,
-                SpawnRequest {
-                    group: name,
-                    lead: as_name.unwrap_or_default(),
-                    worker,
-                    agent,
-                    expert,
-                    preset,
-                    branch,
-                    task,
-                    inputs: input,
-                    text,
-                },
-            ),
+            ctx,
+            SpawnRequest {
+                group: name,
+                lead: as_name.unwrap_or_default(),
+                worker,
+                agent,
+                expert,
+                preset,
+                branch,
+                task,
+                inputs: input,
+                text,
+            },
+        ),
         GroupCommand::Post {
             name,
             as_name,
@@ -334,7 +362,9 @@ fn hook(event: &str, gui: Option<&OsString>) {
         return;
     };
     let mut raw = String::new();
-    let _ = std::io::stdin().take(HOOK_INPUT_MAX).read_to_string(&mut raw);
+    let _ = std::io::stdin()
+        .take(HOOK_INPUT_MAX)
+        .read_to_string(&mut raw);
     let payload: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
     if let (Some(signal), Some(tty)) = (
         berth_group::hook_signal(event, &payload),

@@ -14,6 +14,71 @@ import {
 import { cn } from "@/lib/utils"
 import { WindowControls } from "@/components/layout/chrome/window-controls"
 import { TerminalCommandsMenu } from "@/components/layout/aux-panel/terminal-commands"
+import { useIsMobile } from "@/hooks/use-mobile"
+
+/**
+ * 手机浏览器（远程）没有窗口可拖、也没有窗口按钮：不挂标题栏，侧栏 / 辅助面板开关并进 tab 栏，
+ * 省下一整行。Tauri 窄窗口同样走手机布局，但标题栏承担拖动与窗口按钮，仍保留。
+ */
+export function useInlineMobileChrome(): boolean {
+  const isMobile = useIsMobile()
+  // 远程页注入了 Tauri shim，isDesktop() 也为真；要看的是有没有原生窗口
+  return isMobile && !hasNativeWindowChrome()
+}
+
+/** 开关放进 tab 栏时与 tab 栏小按钮同尺寸（TAB_TOOLBAR_BUTTON：24px、图标 14px）。 */
+export const TAB_BAR_TOGGLE = "h-6 w-6 rounded-md [&_svg]:size-3.5"
+
+export function SidebarToggleButton({ className }: { className?: string }) {
+  const tTitleBar = useTranslations("Folder.folderTitleBar")
+  const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
+  const toggle = useAppUiStore((state) => state.toggleSidebar)
+  const label = tTitleBar(sidebarOpen ? "hideSidebar" : "showSidebar")
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      className={cn("h-8 w-8 shrink-0", className)}
+      onClick={toggle}
+      title={label}
+      aria-label={label}
+    >
+      <Menu className="h-4 w-4" />
+    </Button>
+  )
+}
+
+/** 辅助面板开关；面板打开时左侧带出指令菜单。 */
+export function AuxPanelToggleButton({ className }: { className?: string }) {
+  const tTitleBar = useTranslations("Folder.folderTitleBar")
+  const auxPanelOpen = useAppUiStore((state) => state.auxPanelOpen)
+  const toggleAuxPanel = useAppUiStore((state) => state.toggleAuxPanel)
+  const { activeFolder } = useActiveFolder()
+  const isChatMode = useIsActiveChatMode()
+  return (
+    <>
+      {auxPanelOpen && (
+        <TerminalCommandsMenu className={cn("h-8 w-8 shrink-0", className)} />
+      )}
+      <Button
+        variant="ghost"
+        size="icon"
+        className={cn(
+          "h-8 w-8 shrink-0",
+          auxPanelOpen && "bg-accent",
+          className
+        )}
+        onClick={toggleAuxPanel}
+        disabled={!activeFolder && !isChatMode}
+        title={tTitleBar("toggleAuxPanel")}
+        aria-label={tTitleBar("toggleAuxPanel")}
+        aria-pressed={auxPanelOpen}
+      >
+        <PanelRight className="h-4 w-4" />
+      </Button>
+    </>
+  )
+}
 
 /**
  * Mobile-only workspace title bar (`h-10`, matching the desktop column strip).
@@ -32,13 +97,6 @@ import { TerminalCommandsMenu } from "@/components/layout/aux-panel/terminal-com
  * self-nulls elsewhere), exactly like the desktop edges.
  */
 export function FolderTitleBar() {
-  const tTitleBar = useTranslations("Folder.folderTitleBar")
-  const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
-  const toggle = useAppUiStore((state) => state.toggleSidebar)
-  const auxPanelOpen = useAppUiStore((state) => state.auxPanelOpen)
-  const toggleAuxPanel = useAppUiStore((state) => state.toggleAuxPanel)
-  const { activeFolder } = useActiveFolder()
-  const isChatMode = useIsActiveChatMode()
   const { isMac } = usePlatform()
   const showMacInset = isMac && hasNativeWindowChrome()
 
@@ -55,16 +113,7 @@ export function FolderTitleBar() {
       )}
       {/* 设置在侧栏图标列底部（与桌面活动栏一致），这里只留侧栏开关。 */}
       <div className="flex shrink-0 items-center gap-1 pl-2">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8 shrink-0"
-          onClick={toggle}
-          title={tTitleBar(sidebarOpen ? "hideSidebar" : "showSidebar")}
-          aria-label={tTitleBar(sidebarOpen ? "hideSidebar" : "showSidebar")}
-        >
-          <Menu className="h-4 w-4" />
-        </Button>
+        <SidebarToggleButton />
       </div>
       {/* Empty middle is a full-height window-drag region. */}
       <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
@@ -72,18 +121,7 @@ export function FolderTitleBar() {
         primary-resource action in the resource menu above, never a legacy
         panel toggle. */}
       <div className="flex shrink-0 items-center gap-1 pr-2">
-        {auxPanelOpen && <TerminalCommandsMenu className="h-8 w-8 shrink-0" />}
-        <Button
-          variant="ghost"
-          size="icon"
-          className={cn("h-8 w-8 shrink-0", auxPanelOpen && "bg-accent")}
-          onClick={toggleAuxPanel}
-          disabled={!activeFolder && !isChatMode}
-          title={tTitleBar("toggleAuxPanel")}
-          aria-label={tTitleBar("toggleAuxPanel")}
-        >
-          <PanelRight className="h-4 w-4" />
-        </Button>
+        <AuxPanelToggleButton />
       </div>
       {/* Windows/Linux caption buttons; self-nulls on macOS / web. */}
       <WindowControls />

@@ -401,10 +401,10 @@ pub async fn due(
         .filter(automation::Column::NextRunAt.lte(now))
         .all(conn)
         .await?;
-    // 只有挂在任务上的才触发；旧的独立自动化停用（自动化已并入任务）。
+    // 只有挂在任务上的、发给成员的才触发；旧的独立自动化停用（自动化已并入任务）。
     Ok(rows
         .into_iter()
-        .filter(|r| config(r).is_some_and(|c| c.task.is_some()))
+        .filter(|r| config(r).is_some_and(|c| c.task.is_some() || c.member.is_some()))
         .collect())
 }
 

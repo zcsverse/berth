@@ -34,6 +34,54 @@ import { useExperts } from "./expert-editor"
 import { GroupSection } from "./group-members"
 
 /**
+ * 将 `group.list` 返回值归一化为聊天群列表：
+ * - 新版（≥ 0.39）返回 `{ groups: ChatGroup[] }`，过滤掉私聊账本（`dm`）；
+ * - 兼容跨设备连接旧版（0.38.x）返回 `{ groups: string[], worktrees?: Record<string, string> }`，
+ *   避免把字符串当成对象渲染时抛出 TypeError 导致白屏。
+ */
+export function normalizeChatGroups(result: unknown): ChatGroup[] {
+  if (!result || typeof result !== "object") return []
+  const raw = result as {
+    groups?: unknown
+    worktrees?: Record<string, unknown>
+  }
+  if (!Array.isArray(raw.groups)) return []
+  const worktrees =
+    raw.worktrees && typeof raw.worktrees === "object" ? raw.worktrees : null
+
+  const normalized: ChatGroup[] = []
+  for (const item of raw.groups) {
+    if (typeof item === "string") {
+      if (!item) continue
+      const cwd = worktrees?.[item]
+      normalized.push({
+        name: item,
+        title: null,
+        cwd: typeof cwd === "string" ? cwd : "",
+        members: [],
+        dm: null,
+      })
+      continue
+    }
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    if (typeof record.name !== "string" || !record.name) continue
+    const dm = typeof record.dm === "string" ? record.dm : null
+    if (dm) continue
+    normalized.push({
+      name: record.name,
+      title: typeof record.title === "string" ? record.title : null,
+      cwd: typeof record.cwd === "string" ? record.cwd : "",
+      members: Array.isArray(record.members)
+        ? record.members.filter((m): m is string => typeof m === "string")
+        : [],
+      dm: null,
+    })
+  }
+  return normalized
+}
+
+/**
  * 空间的群列表：权威来源是后端 `group.list`（groups.json + 各群账本），去掉与专家的私聊（`dm`）；
  * 这里只缓存最近一次读到的，群的增删改、成员进出后调 `reload` 失效。
  */
@@ -48,7 +96,7 @@ export const useChatGroups = create<{
       set((state) => ({
         byFolder: {
           ...state.byFolder,
-          [folderId]: response.result.groups.filter((group) => !group.dm),
+          [folderId]: normalizeChatGroups(response.result),
         },
       }))
   },
@@ -100,10 +148,14 @@ export function GroupList({ folderId }: { folderId: number }) {
     store.setFocusedMember(null)
     showProjectHome()
   }
-  const dirOf = (cwd: string) =>
-    dirs.find((dir) => trimSlash(dir.path) === trimSlash(cwd))?.label ??
-    cwd.split(/[\\/]/).filter(Boolean).pop() ??
-    cwd
+  const dirOf = (cwd: string) => {
+    if (!cwd) return ""
+    return (
+      dirs.find((dir) => trimSlash(dir.path) === trimSlash(cwd))?.label ??
+      cwd.split(/[\\/]/).filter(Boolean).pop() ??
+      cwd
+    )
+  }
   return (
     <GroupSection
       title={t("section")}

@@ -19,7 +19,6 @@ import {
 } from "@/lib/workspace/primary-tabs"
 import { extractAppCommandError } from "@/lib/app-error"
 import type { WorkspacePane } from "@/lib/workspace/workspace-tab-registry"
-import { resolveDefaultAgent } from "@/lib/agent/resolve-default-agent"
 import {
   agentTypeForTool,
   useAgentProfilesStore,
@@ -56,11 +55,10 @@ import type {
  *
  * The store owns all state, the cross-derive-stable `tabs` derivation, and every
  * mutation + orchestration action (hydration, debounced CAS save, cross-client
- * `primary-tabs://changed` apply, sub-session summary seeding, provisional-agent
- * correction, post-hydration recovery). `TabRuntimeEffects` (in
- * `contexts/tab-context.tsx`) is a thin component that injects the React-land
- * dependencies (i18n labels, `activateConversationPane`, the
- * agent availability list) and drives the effects that need a React lifecycle
+ * `primary-tabs://changed` apply, sub-session summary seeding, post-hydration
+ * recovery). `TabRuntimeEffects` (in `contexts/tab-context.tsx`) is a thin
+ * component that injects the React-land dependencies (i18n labels,
+ * `activateConversationPane`) and drives the effects that need a React lifecycle
  * (platform subscriptions, timers, gates).
  */
 
@@ -69,39 +67,13 @@ export interface ConversationTabItemInternal {
   kind: "conversation"
   folderId: number
   conversationId: number | null
-  /** The runtime session key used by ConversationRuntimeContext.
-   *  For new conversations this is a virtual (negative) ID that differs
-   *  from the persisted `conversationId`. */
-  runtimeConversationId?: number
   /** Authoritative shared tab id when `id` remains a local `new-*` runtime key. */
   persistedId?: string
   agentType: AgentType
   title: string
   isPinned: boolean
   workingDir?: string
-  /**
-   * Marks `agentType` as a system best-guess that should be replaced once
-   * the agent list becomes fresh. True for draft tabs whose default came
-   * from a stale localStorage seed or the cold-start placeholder;
-   * cleared by `confirmDraftAgent` (user click), `bindConversationTab`
-   * (draft → real conversation), or the correction effect (fresh agent
-   * list arrives). **Not persisted** to primary_tabs — hydrated drafts
-   * default to false and are re-evaluated only when their agent_type is
-   * no longer in the fresh sorted list (the `!sortedAvailableAgents.
-   * includes(...)` branch of correction). Internal-only: no UI component
-   * reads it, so a stale `true` value is harmless if correction never
-   * runs (e.g. Contract discovery keeps failing).
-   */
-  agentTypeProvisional?: boolean
-  /**
-   * Marks a draft tab as "chat mode" (folderless). Set by `openChatModeTab`,
-   * cleared implicitly once the draft binds to a real conversation (whose hidden
-   * hidden chat folder then drives chat-mode chrome via `useIsActiveChatMode`).
-   * **Internal-only and never persisted** — drafts (`conversationId == null`) are
-   * not written to primary_tabs, so this flag only ever lives in memory for the
-   * pre-send draft. While set, the draft has no resolvable folder, so the
-   * composer hides the branch picker and shows the "no-folder" chip.
-   */
+  /** 旧版聊天模式草稿的标记。草稿已无新建入口，现在恒为空；读它的地方（状态栏、`useIsActiveChatMode`）随草稿一起清理。 */
   isChat?: boolean
 }
 
@@ -112,15 +84,6 @@ export type TabItemInternal =
   | TerminalTabItemInternal
 
 export type TabItem = TabItemInternal
-
-interface DraftRetargetRequest {
-  tabId: string
-  expectedAgent: AgentType
-  folderId: number
-  workingDir: string
-  agentType: AgentType
-  provisional: boolean
-}
 
 /** i18n strings the store needs for seed titles, injected from `TabProvider`
  *  (the store itself is locale-agnostic). Defaults to the raw keys until the
@@ -136,7 +99,6 @@ export interface TabLabels {
 export interface TabStoreState {
   rawTabs: TabItemInternal[]
   activeTabId: string | null
-  draftRetargetRequests: DraftRetargetRequest[]
   tabsHydrated: boolean
   terminalInventoryResolved: boolean
   terminalInventoryHasSnapshot: boolean
@@ -154,13 +116,6 @@ export interface TabStoreState {
   saveReconcileTick: number
 
   // ── Mutations ──────────────────────────────────────────────────────────────
-  openTab: (
-    folderId: number,
-    conversationId: number,
-    agentType: AgentType,
-    pin?: boolean,
-    title?: string
-  ) => void
   openTerminalTab: (tab: TerminalTab, activate?: boolean) => void
   activateFolderWorkspace: (folderId: number) => void
   /** 切到没有项目的工作区：不再选中任何项目，主区回到空状态。 */
@@ -170,15 +125,6 @@ export interface TabStoreState {
     resume: FolderWorkspaceResume
   ) => void
   getFolderWorkspaceResume: (folderId: number) => FolderWorkspaceResume | null
-  /**
-   * Compatibility helper for explicitly materializing pinned conversation tabs
-   * for every top-level conversation belonging to `folderId`. Uses the exact
-   * folder id (no parent/worktree merge). Idempotent: existing tabs are
-   * preserved with their runtime state; only missing conversations get new tabs.
-   * Hydration, folder selection, and conversation refresh paths must not call
-   * this helper; users open individual sessions through `openTab` instead.
-   */
-  ensureFolderConversationTabs: (folderId: number) => void
   updateTerminalLastKnownCwd: (terminalId: string, cwd: string) => void
   closeTab: (tabId: string) => void
   closeConversationTab: (
@@ -191,33 +137,6 @@ export interface TabStoreState {
   closeTabsByFolder: (folderId: number) => void
   switchTab: (tabId: string) => void
   pinTab: (tabId: string) => void
-  openNewConversationTab: (
-    folderId: number,
-    workingDir: string,
-    options?: {
-      inheritFromActive?: boolean
-      folderDefaultAgent?: AgentType | null
-      /** 默认激活。配置页预连接传 false，避免把项目管理顶掉。 */
-      activate?: boolean
-    }
-  ) => void
-  openChatModeTab: () => void
-  setChatDraftWorkingDir: (tabId: string, workingDir: string) => void
-  confirmDraftAgent: (tabId: string, agentType: AgentType) => void
-  setDraftAgentFromFallback: (tabId: string, agentType: AgentType) => void
-  bindConversationTab: (
-    tabId: string,
-    conversationId: number,
-    agentType: AgentType,
-    title: string,
-    runtimeConversationId?: number,
-    folderId?: number,
-    workingDir?: string
-  ) => void
-  setTabRuntimeConversationId: (
-    tabId: string,
-    runtimeConversationId: number
-  ) => void
   reorderTabs: (reorderedTabs: TabItem[]) => void
   consumeRemoteActivation: () => boolean
 
@@ -231,9 +150,7 @@ export interface TabStoreState {
   refetchTabs: () => Promise<void>
   applyTerminalInventory: (descriptors: TerminalDescriptor[]) => void
   markTerminalInventoryUnavailable: () => void
-  correctDraftAgents: () => void
   recoverActiveContext: () => void
-  consumeDraftRetargets: () => void
   syncActiveFolderId: () => void
   persistLastActiveContext: () => void
 
@@ -248,7 +165,6 @@ export interface TabStoreState {
       pane: FolderWorkspacePane
     }) => void
   }) => void
-  setAgentAvailability: (sortedTypes: AgentType[], fresh: boolean) => void
 }
 
 /** Per-window/session identity stamped on every tab save and echoed back on
@@ -272,8 +188,6 @@ interface TabRuntime {
     folderId: number
     pane: FolderWorkspacePane
   }) => void
-  sortedAvailableAgents: AgentType[]
-  agentsFresh: boolean
 }
 
 function defaultRuntime(): TabRuntime {
@@ -285,8 +199,6 @@ function defaultRuntime(): TabRuntime {
     },
     activateConversationPane: () => null,
     applyFolderWorkspace: () => {},
-    sortedAvailableAgents: [],
-    agentsFresh: false,
   }
 }
 
@@ -369,7 +281,6 @@ const childSeedBuffer = new Map<
   { summary?: DbConversationSummary; deleted?: boolean }
 >()
 let seedEpoch = 0
-let correctionRan = false
 let recoveryRan = false
 let persistedTerminalPreferences: TerminalTabItemInternal[] = []
 let latestTerminalInventory: TerminalDescriptor[] = []
@@ -406,36 +317,6 @@ export function getFolderActivationGeneration(): number {
   return folderActivationGeneration
 }
 
-function makeConversationTabId(
-  folderId: number,
-  agentType: AgentType,
-  conversationId: number
-): string {
-  return `conv-${folderId}-${agentType}-${conversationId}`
-}
-
-function makeNewConversationTabId(): string {
-  return `new-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-}
-
-function findTabIndexForConversation(
-  tabs: TabItemInternal[],
-  folderId: number,
-  agentType: AgentType,
-  conversationId: number
-): number {
-  const canonicalId = makeConversationTabId(folderId, agentType, conversationId)
-  const idx = tabs.findIndex((t) => t.id === canonicalId)
-  if (idx >= 0) return idx
-  return tabs.findIndex(
-    (t) =>
-      isConversationTab(t) &&
-      t.folderId === folderId &&
-      t.conversationId === conversationId &&
-      t.agentType === agentType
-  )
-}
-
 /** Field-wise equality for derived tab items. Backs the cross-derive reuse in
  *  the `tabs` derivation: an item whose every field matches the previous derive
  *  keeps its old reference, so downstream `Object.is` gates (consumers' memos)
@@ -469,13 +350,11 @@ function sameDerivedTab(a: TabItemInternal, b: TabItemInternal): boolean {
     a.kind === b.kind &&
     a.folderId === b.folderId &&
     a.conversationId === b.conversationId &&
-    a.runtimeConversationId === b.runtimeConversationId &&
     a.persistedId === b.persistedId &&
     a.agentType === b.agentType &&
     a.title === b.title &&
     a.isPinned === b.isPinned &&
     a.workingDir === b.workingDir &&
-    a.agentTypeProvisional === b.agentTypeProvisional &&
     a.isChat === b.isChat
   )
 }
@@ -533,28 +412,6 @@ function recomputeTabs() {
     ...(nextActiveTabId !== st.activeTabId
       ? { activeTabId: nextActiveTabId }
       : {}),
-  })
-}
-
-/** Pick the agent + provisional flag for a new draft tab. Wraps the pure
- *  `resolveDefaultAgent` helper with tab-store-scoped lookups (folder default
- *  from the live app-workspace store, latest sorted types, fresh flag). */
-function resolveAgentForFolder(
-  folderId: number,
-  inherit: AgentType | null,
-  // `undefined` = look the folder default up; `null` = explicitly none.
-  folderDefaultOverride?: AgentType | null
-): { agentType: AgentType; provisional: boolean } {
-  const folderDefault =
-    folderDefaultOverride !== undefined
-      ? folderDefaultOverride
-      : (useAppWorkspaceStore.getState().folders.find((f) => f.id === folderId)
-          ?.default_agent_type ?? null)
-  return resolveDefaultAgent({
-    folderDefault,
-    inherit,
-    sortedTypes: runtime.sortedAvailableAgents,
-    fresh: runtime.agentsFresh,
   })
 }
 
@@ -749,7 +606,6 @@ function initialTabState() {
   return {
     rawTabs: [] as TabItemInternal[],
     activeTabId: null as string | null,
-    draftRetargetRequests: [] as DraftRetargetRequest[],
     tabsHydrated: false,
     terminalInventoryResolved: false,
     terminalInventoryHasSnapshot: false,
@@ -761,72 +617,6 @@ function initialTabState() {
 
 export const useTabStore = create<TabStoreState>()((set, get) => ({
   ...initialTabState(),
-
-  openTab: (folderId, conversationId, agentType, pin = false, title) => {
-    const prevState = get()
-    const existingIndex = findTabIndexForConversation(
-      prevState.rawTabs,
-      folderId,
-      agentType,
-      conversationId
-    )
-
-    if (existingIndex >= 0) {
-      const activateTabId = prevState.rawTabs[existingIndex].id
-      if (pin && !prevState.rawTabs[existingIndex].isPinned) {
-        const updated = [...prevState.rawTabs]
-        updated[existingIndex] = { ...updated[existingIndex], isPinned: true }
-        set({ rawTabs: updated, activeTabId: activateTabId })
-        recomputeTabs()
-      } else if (prevState.activeTabId !== activateTabId) {
-        set({ activeTabId: activateTabId })
-      }
-      focusOpenedTab(folderId)
-      return
-    }
-
-    // Format the seed title so a draft/conversation title carrying an inline
-    // reference link (`[README.md](file://…)`) shows its label, not raw
-    // Markdown, before the `tabs` derivation re-derives it from the refreshed
-    // conversation list.
-    const resolvedTitle =
-      formatConversationTitle(
-        title ??
-          useAppWorkspaceStore
-            .getState()
-            .conversations.find(
-              (c) =>
-                c.id === conversationId &&
-                c.agent_type === agentType &&
-                c.folder_id === folderId
-            )?.title
-      ) || runtime.labels.untitledConversation
-
-    const tabId = makeConversationTabId(folderId, agentType, conversationId)
-    const newTab: TabItemInternal = {
-      id: tabId,
-      kind: "conversation",
-      folderId,
-      conversationId,
-      agentType,
-      title: resolvedTitle,
-      isPinned: pin,
-    }
-
-    if (pin) {
-      set({ rawTabs: [...prevState.rawTabs, newTab], activeTabId: tabId })
-      recomputeTabs()
-      focusOpenedTab(folderId)
-      return
-    }
-
-    // New conversations always append a fresh tab. The former preview-replace
-    // branch (reusing the first unpinned slot) was removed so tabs no longer
-    // disappear under the user.
-    set({ rawTabs: [...prevState.rawTabs, newTab], activeTabId: tabId })
-    recomputeTabs()
-    focusOpenedTab(folderId)
-  },
 
   openTerminalTab: (tab, activate = true) => {
     persistedTerminalPreferences = [
@@ -891,56 +681,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
   },
 
   getFolderWorkspaceResume,
-
-  ensureFolderConversationTabs: (folderId) => {
-    const conversations = useAppWorkspaceStore.getState().conversations
-    const folderConversations = conversations.filter(
-      (c) => c.folder_id === folderId && c.kind !== "chat"
-    )
-    if (folderConversations.length === 0) return
-
-    const prev = get()
-    const existingTabIds = new Set<string>()
-    for (const tab of prev.rawTabs) {
-      if (isConversationTab(tab) && tab.conversationId != null) {
-        existingTabIds.add(
-          `${tab.folderId}-${tab.agentType}-${tab.conversationId}`
-        )
-      }
-    }
-
-    let hasNew = false
-    const newTabs: TabItemInternal[] = []
-    for (const conv of folderConversations) {
-      const key = `${folderId}-${conv.agent_type}-${conv.id}`
-      if (existingTabIds.has(key)) continue
-      // Also check by canonical id in case an existing tab uses a different key
-      const canonicalId = makeConversationTabId(
-        folderId,
-        conv.agent_type,
-        conv.id
-      )
-      if (prev.rawTabs.some((tab) => tab.id === canonicalId)) continue
-
-      const resolvedTitle =
-        formatConversationTitle(conv.title) ||
-        runtime.labels.untitledConversation
-      newTabs.push({
-        id: canonicalId,
-        kind: "conversation",
-        folderId,
-        conversationId: conv.id,
-        agentType: conv.agent_type,
-        title: resolvedTitle,
-        isPinned: true,
-      })
-      hasNew = true
-    }
-
-    if (!hasNew) return
-    set({ rawTabs: [...prev.rawTabs, ...newTabs] })
-    recomputeTabs()
-  },
 
   updateTerminalLastKnownCwd: (terminalId, cwd) => {
     const normalized = cwd.trim()
@@ -1177,256 +917,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     })
     if (nextIndex !== reorderedTabs.length) return
     set({ rawTabs: merged })
-    recomputeTabs()
-  },
-
-  openNewConversationTab: (folderId, workingDir, options) => {
-    // Hidden legacy chat folders are read-only compatibility records. New ACP
-    // drafts must always target an explicit project/worktree folder.
-    if (
-      useAppWorkspaceStore.getState().allFolders.find((f) => f.id === folderId)
-        ?.kind === "chat"
-    ) {
-      get().openChatModeTab()
-      return
-    }
-    const activate = options?.activate !== false
-    const inheritFromActive = options?.inheritFromActive === true
-    let inherit: AgentType | null = null
-    if (inheritFromActive) {
-      const st = get()
-      const activeTab = st.rawTabs.find((t) => t.id === st.activeTabId)
-      if (
-        activeTab &&
-        isConversationTab(activeTab) &&
-        (activeTab.conversationId != null || !activeTab.agentTypeProvisional)
-      ) {
-        inherit = activeTab.agentType
-      }
-    }
-    const { agentType: targetAgent, provisional } = resolveAgentForFolder(
-      folderId,
-      inherit,
-      options?.folderDefaultAgent
-    )
-
-    const tabId = makeNewConversationTabId()
-    const prevState = get()
-    // Singleton: reuse any existing draft tab regardless of folder, so only one
-    // new-conversation tab can exist at a time.
-    const existingTab = prevState.rawTabs.find(
-      (t) => isConversationTab(t) && t.conversationId == null
-    ) as ConversationTabItemInternal | undefined
-
-    if (!existingTab) {
-      const newTab: TabItemInternal = {
-        id: tabId,
-        kind: "conversation",
-        folderId,
-        conversationId: null,
-        agentType: targetAgent,
-        title: runtime.labels.newConversation,
-        isPinned: true,
-        workingDir,
-        agentTypeProvisional: provisional,
-      }
-      set({
-        rawTabs: [...prevState.rawTabs, newTab],
-        ...(activate ? { activeTabId: tabId } : {}),
-      })
-      recomputeTabs()
-      if (activate) focusOpenedTab(folderId)
-      return
-    }
-
-    const folderChanged = existingTab.folderId !== folderId
-    const workingDirChanged = existingTab.workingDir !== workingDir
-    const agentChanged = existingTab.agentType !== targetAgent
-    const provisionalChanged =
-      (existingTab.agentTypeProvisional ?? false) !== provisional
-
-    if (folderChanged || agentChanged) {
-      set({
-        ...(activate ? { activeTabId: existingTab.id } : {}),
-        draftRetargetRequests: [
-          ...prevState.draftRetargetRequests,
-          {
-            tabId: existingTab.id,
-            expectedAgent: existingTab.agentType,
-            folderId,
-            workingDir,
-            agentType: targetAgent,
-            provisional,
-          },
-        ],
-      })
-    } else if (workingDirChanged || provisionalChanged) {
-      set({
-        rawTabs: prevState.rawTabs.map((tab) =>
-          tab.id === existingTab.id
-            ? { ...tab, workingDir, agentTypeProvisional: provisional }
-            : tab
-        ),
-        ...(activate ? { activeTabId: existingTab.id } : {}),
-      })
-      recomputeTabs()
-    } else if (activate && prevState.activeTabId !== existingTab.id) {
-      set({ activeTabId: existingTab.id })
-    }
-    if (activate) focusOpenedTab(folderId)
-  },
-
-  openChatModeTab: () => {
-    const prevState = get()
-    const existingChatDraft = prevState.rawTabs.find(
-      (tab) =>
-        isConversationTab(tab) &&
-        tab.conversationId == null &&
-        tab.isChat === true
-    )
-    if (existingChatDraft) {
-      if (prevState.activeTabId !== existingChatDraft.id) {
-        set({ activeTabId: existingChatDraft.id })
-      }
-      focusOpenedTab(0)
-      return
-    }
-
-    const { agentType, provisional } = resolveAgentForFolder(0, null)
-    const tab: ConversationTabItemInternal = {
-      id: makeNewConversationTabId(),
-      kind: "conversation",
-      folderId: 0,
-      conversationId: null,
-      agentType,
-      title: runtime.labels.newConversation,
-      isPinned: true,
-      agentTypeProvisional: provisional,
-      isChat: true,
-    }
-    set({ rawTabs: [...prevState.rawTabs, tab], activeTabId: tab.id })
-    recomputeTabs()
-    focusOpenedTab(0)
-  },
-
-  setChatDraftWorkingDir: (tabId, workingDir) => {
-    const prev = get().rawTabs
-    const next = prev.map((tab) => {
-      if (tab.id !== tabId) return tab
-      if (!isConversationTab(tab)) return tab
-      // Guard against a stale eager-prepare result landing after the draft
-      // already bound, retargeted, or left chat mode. Only patch a still-unbound
-      // chat draft, and skip a redundant write to keep the reference stable.
-      if (
-        tab.conversationId != null ||
-        tab.isChat !== true ||
-        tab.workingDir === workingDir
-      ) {
-        return tab
-      }
-      return { ...tab, workingDir }
-    })
-    if (next.every((tab, i) => tab === prev[i])) return
-    set({ rawTabs: next })
-    recomputeTabs()
-  },
-
-  confirmDraftAgent: (tabId, agentType) => {
-    const prev = get().rawTabs
-    const next = prev.map((t) => {
-      if (t.id !== tabId) return t
-      if (!isConversationTab(t)) return t
-      if (t.conversationId != null) return t // not a draft
-      if (t.agentType === agentType && !t.agentTypeProvisional) return t
-      return { ...t, agentType, agentTypeProvisional: false }
-    })
-    if (next.every((t, i) => t === prev[i])) return
-    set({ rawTabs: next })
-    recomputeTabs()
-  },
-
-  setDraftAgentFromFallback: (tabId, agentType) => {
-    const prev = get().rawTabs
-    const next = prev.map((t) => {
-      if (t.id !== tabId) return t
-      if (!isConversationTab(t)) return t
-      if (t.conversationId != null) return t // not a draft
-      if (t.agentType === agentType && t.agentTypeProvisional) return t
-      return { ...t, agentType, agentTypeProvisional: true }
-    })
-    if (next.every((t, i) => t === prev[i])) return
-    set({ rawTabs: next })
-    recomputeTabs()
-  },
-
-  bindConversationTab: (
-    tabId,
-    conversationId,
-    agentType,
-    title,
-    runtimeConversationId,
-    folderId,
-    workingDir
-  ) => {
-    const prevState = get()
-    const nextTabs = prevState.rawTabs.flatMap((tab) => {
-      if (tab.id === tabId) {
-        if (!isConversationTab(tab)) return [tab]
-        const nextTab: TabItemInternal = {
-          ...tab,
-          conversationId,
-          agentType,
-          title: formatConversationTitle(title) || tab.title,
-          runtimeConversationId,
-          agentTypeProvisional: false,
-          ...(folderId != null ? { folderId } : {}),
-          ...(workingDir != null ? { workingDir } : {}),
-        }
-        return [nextTab]
-      }
-      // Drop any other tab that already represents the same (conversationId,
-      // agentType) — conversation IDs are globally unique.
-      if (
-        isConversationTab(tab) &&
-        tab.conversationId === conversationId &&
-        tab.agentType === agentType
-      ) {
-        return []
-      }
-      return [tab]
-    })
-
-    const activeStillExists =
-      prevState.activeTabId != null &&
-      nextTabs.some((tab) => tab.id === prevState.activeTabId)
-    const boundTab = nextTabs.find((tab) => tab.id === tabId)
-
-    set({
-      rawTabs: nextTabs,
-      activeTabId: activeStillExists
-        ? prevState.activeTabId
-        : (boundTab?.id ?? nextTabs[0]?.id ?? null),
-    })
-    recomputeTabs()
-  },
-
-  setTabRuntimeConversationId: (tabId, runtimeConversationId) => {
-    const prev = get().rawTabs
-    const target = prev.find((tab) => tab.id === tabId)
-    if (
-      !target ||
-      !isConversationTab(target) ||
-      target.runtimeConversationId === runtimeConversationId
-    ) {
-      return
-    }
-    set({
-      rawTabs: prev.map((tab) =>
-        tab.id === tabId && isConversationTab(tab)
-          ? { ...tab, runtimeConversationId }
-          : tab
-      ),
-    })
     recomputeTabs()
   },
 
@@ -1841,70 +1331,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     set({ terminalInventoryResolved: true })
   },
 
-  correctDraftAgents: () => {
-    const candidates = get().rawTabs.filter((tab) => {
-      if (!isConversationTab(tab)) return false
-      if (tab.conversationId != null) return false
-      if (tab.agentTypeProvisional) return true
-      if (!runtime.sortedAvailableAgents.includes(tab.agentType)) return true
-      return false
-    })
-    if (candidates.length === 0) return
-
-    for (const tab of candidates as ConversationTabItemInternal[]) {
-      void (async () => {
-        const { agentType: newAgent } = resolveAgentForFolder(
-          tab.folderId,
-          null
-        )
-        const current = get().rawTabs.find((t) => t.id === tab.id)
-        if (
-          !current ||
-          !isConversationTab(current) ||
-          current.conversationId != null
-        )
-          return
-
-        if (current.agentType === newAgent) {
-          if (!current.agentTypeProvisional) return
-          const prev = get().rawTabs
-          const next = prev.map((t) =>
-            t.id === tab.id &&
-            isConversationTab(t) &&
-            t.conversationId == null &&
-            t.agentTypeProvisional
-              ? { ...t, agentTypeProvisional: false }
-              : t
-          )
-          if (next.every((t, i) => t === prev[i])) return
-          set({ rawTabs: next })
-          recomputeTabs()
-          return
-        }
-
-        const expectedAgent = current.agentType
-        const prev = get().rawTabs
-        const target = prev.find((t) => t.id === tab.id)
-        if (!target || !isConversationTab(target)) return
-        if (target.conversationId != null) return
-        if (
-          target.agentType !== expectedAgent &&
-          !target.agentTypeProvisional
-        ) {
-          return
-        }
-        set({
-          rawTabs: prev.map((t) =>
-            t.id === tab.id
-              ? { ...t, agentType: newAgent, agentTypeProvisional: false }
-              : t
-          ),
-        })
-        recomputeTabs()
-      })()
-    }
-  },
-
   recoverActiveContext: () => {
     const hint = loadLastActiveContext()
     const folders = useAppWorkspaceStore.getState().folders
@@ -1931,49 +1357,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const first = folders.find((f) => f.kind !== "chat")
     if (first) {
       activateFolder(first.id)
-    }
-  },
-
-  consumeDraftRetargets: () => {
-    const consumedRequests = get().draftRetargetRequests
-    if (consumedRequests.length === 0) return
-
-    const prev = get().draftRetargetRequests
-    const matchesPrefix = consumedRequests.every(
-      (request, index) => prev[index] === request
-    )
-    if (matchesPrefix) {
-      set({
-        draftRetargetRequests: prev.slice(consumedRequests.length),
-      })
-    }
-
-    for (const request of consumedRequests) {
-      const rawTabs = get().rawTabs
-      const target = rawTabs.find((tab) => tab.id === request.tabId)
-      if (!target || !isConversationTab(target)) continue
-      if (target.conversationId != null) continue
-      if (
-        target.agentType !== request.expectedAgent &&
-        !target.agentTypeProvisional
-      ) {
-        continue
-      }
-      set({
-        rawTabs: rawTabs.map((tab) =>
-          tab.id === request.tabId && isConversationTab(tab)
-            ? {
-                ...tab,
-                folderId: request.folderId,
-                workingDir: request.workingDir,
-                agentType: request.agentType,
-                agentTypeProvisional: request.provisional,
-                isChat: false,
-              }
-            : tab
-        ),
-      })
-      recomputeTabs()
     }
   },
 
@@ -2040,11 +1423,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       runtime.applyFolderWorkspace = deps.applyFolderWorkspace
     }
   },
-
-  setAgentAvailability: (sortedTypes, fresh) => {
-    runtime.sortedAvailableAgents = sortedTypes
-    runtime.agentsFresh = fresh
-  },
 }))
 
 useTabStore.subscribe((state, prev) => {
@@ -2053,17 +1431,7 @@ useTabStore.subscribe((state, prev) => {
   }
 })
 
-/**
- * Correction / recovery are one-shot per session (module flags). `TabProvider`
- * calls these gate wrappers when their conditions flip, replacing the former
- * `correctionRanRef` / `recoveryRanRef`.
- */
-export function runCorrectionOnce() {
-  if (correctionRan) return
-  correctionRan = true
-  useTabStore.getState().correctDraftAgents()
-}
-
+/** 启动恢复每个会话只跑一次（模块标记），`TabProvider` 在条件满足时调用。 */
 export function runRecoveryOnce() {
   if (recoveryRan) return
   recoveryRan = true
@@ -2088,12 +1456,10 @@ useAppWorkspaceStore.subscribe(() => {
 export function useTabActions() {
   return useTabStore(
     useShallow((s) => ({
-      openTab: s.openTab,
       openTerminalTab: s.openTerminalTab,
       activateFolderWorkspace: s.activateFolderWorkspace,
       leaveFolderWorkspace: s.leaveFolderWorkspace,
       rememberFolderWorkspace: s.rememberFolderWorkspace,
-      ensureFolderConversationTabs: s.ensureFolderConversationTabs,
       updateTerminalLastKnownCwd: s.updateTerminalLastKnownCwd,
       closeTab: s.closeTab,
       closeConversationTab: s.closeConversationTab,
@@ -2102,13 +1468,6 @@ export function useTabActions() {
       closeTabsByFolder: s.closeTabsByFolder,
       switchTab: s.switchTab,
       pinTab: s.pinTab,
-      openNewConversationTab: s.openNewConversationTab,
-      openChatModeTab: s.openChatModeTab,
-      setChatDraftWorkingDir: s.setChatDraftWorkingDir,
-      confirmDraftAgent: s.confirmDraftAgent,
-      setDraftAgentFromFallback: s.setDraftAgentFromFallback,
-      bindConversationTab: s.bindConversationTab,
-      setTabRuntimeConversationId: s.setTabRuntimeConversationId,
       reorderTabs: s.reorderTabs,
       consumeRemoteActivation: s.consumeRemoteActivation,
     }))
@@ -2137,7 +1496,6 @@ export function resetTabStore() {
   childSummaryInFlight.clear()
   childSeedBuffer.clear()
   seedEpoch = 0
-  correctionRan = false
   recoveryRan = false
   persistedTerminalPreferences = []
   latestTerminalInventory = []
@@ -2174,10 +1532,7 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   const remoteTerminalPreferences = change.tabs.filter(isTerminalTab)
   persistedTerminalPreferences = remoteTerminalPreferences
 
-  // Persisted conversations are shared primary-tab truth. Only local drafts stay outside the snapshot.
-  const localTabs = prev.rawTabs.filter(
-    (tab) => isConversationTab(tab) && tab.conversationId == null
-  )
+  // Persisted conversations are shared primary-tab truth.
   const remoteConversations = change.tabs.filter(isConversationTab)
   const projectedTerminals = prev.terminalInventoryHasSnapshot
     ? projectTerminalInventory(
@@ -2192,7 +1547,6 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   const nextTabs: TabItemInternal[] = [
     ...remoteConversations,
     ...projectedTerminals,
-    ...localTabs,
   ]
   const nextActiveId = pickTabInFolder(
     nextTabs,

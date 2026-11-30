@@ -12,6 +12,34 @@
 
 import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
+import { isRemoteBrowser } from "./detect"
+
+/** `device.stats` 的快照。字节为单位；`at` 毫秒；`load` 没有时为 null。 */
+export interface DeviceStats {
+  at: number
+  host: string
+  os: string
+  arch: string
+  uptime: number
+  cpu: { percent: number; cores: number }
+  load: [number, number, number] | null
+  memory: { used: number; total: number }
+  swap: { used: number; total: number }
+  disks: { mount: string; used: number; total: number }[]
+  net: { rx: number; tx: number }
+}
+
+/** 一台设备的资源快照。id 0 是本机。失败抛 `device.*` 错误码。 */
+export async function deviceStats(id: number): Promise<DeviceStats> {
+  // 动态引入：runtime-bridge 反过来引 transport，静态引入会成环。
+  const { runtimeBridgeOperation } = await import("@/lib/runtime-bridge")
+  const response = await runtimeBridgeOperation<DeviceStats>({
+    method: "device.stats",
+    params: { deviceId: id },
+  })
+  if (!response.ok) throw new Error(response.error.message)
+  return response.result
+}
 
 const PREFIX = "berth-device://"
 const ID_SPAN = 1_000_000
@@ -247,7 +275,13 @@ export function deviceSession(
           })
           port = fetching
         }
-        return port.then((value) => `ws://localhost:${value}${path}`)
+        // 远程浏览器连不到宿主的回环端口：经同源的 `/__berth/device/<id>` 由宿主转过去
+        // （端口仍要先取，`device.connect` 负责把它开起来）
+        return port.then((value) =>
+          isRemoteBrowser()
+            ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/__berth/device/${deviceId}${path}`
+            : `ws://localhost:${value}${path}`
+        )
       },
       deliver: (channel, packet) => internals().runCallback(channel, packet),
       alive: (channel) => internals().callbacks.has(channel),

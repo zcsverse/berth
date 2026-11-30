@@ -16,6 +16,7 @@ import { editorForPath, usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import type { PageHost } from "@/lib/plugins/plugin-page"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { PluginPageFrame } from "@/components/plugins/plugin-page-frame"
+import { AgentRunStrip, useRunAgent } from "@/components/plugins/agent-run"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { ImagePreview } from "@/components/files/image-preview"
@@ -95,7 +96,7 @@ function PluginEditorTextViewer({
   const editor = editorForPath(editors, tab.path)
   const allFolders = useAppWorkspaceStore((state) => state.allFolders)
   const locale = useLocale()
-  const { root, project } = useMemo(() => {
+  const { root, project, folderId } = useMemo(() => {
     const folder = findOwningFolder(tab.path, allFolders)
     const owner = folder
       ? allFolders.find((item) => item.id === folder.folderId)
@@ -105,8 +106,10 @@ function PluginEditorTextViewer({
       project: owner
         ? { id: String(owner.id), name: owner.name, root: owner.path }
         : null,
+      folderId: owner?.id ?? null,
     }
   }, [allFolders, tab.path])
+  const runAgent = useRunAgent(folderId, editor?.plugin ?? "")
   const relPath =
     root && tab.path.length > root.length
       ? tab.path.slice(root.replace(/[\\/]+$/, "").length + 1)
@@ -143,6 +146,7 @@ function PluginEditorTextViewer({
             notify: (message, kind) =>
               kind === "error" ? toast.error(message) : toast(message),
             sendToAgent: (text) => void sendToAgent(text),
+            runAgent,
           }
         : null,
     [
@@ -157,18 +161,24 @@ function PluginEditorTextViewer({
       updateFileTabContent,
       openFilePreview,
       sendToAgent,
+      runAgent,
     ]
   )
   if (!visible || !editor || !host) return null
   if (tab.loading && !tab.content) return <ViewerLoading />
   return (
-    <PluginPageFrame
-      page={editor.page}
-      host={host}
-      externalContent={tab.content}
-      acceptFileDrop={!tab.readonly}
-      title={tab.title}
-    />
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1">
+        <PluginPageFrame
+          page={editor.page}
+          host={host}
+          externalContent={tab.content}
+          acceptFileDrop={!tab.readonly}
+          title={tab.title}
+        />
+      </div>
+      <AgentRunStrip folderId={folderId} plugin={editor.plugin} />
+    </div>
   )
 }
 

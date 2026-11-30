@@ -251,7 +251,9 @@ jobs:
           sudo apt-get install -y \
             libgtk-4-dev \
             libdbus-1-dev \
-            patchelf
+            patchelf \
+            xvfb \
+            dbus-x11
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -406,6 +408,17 @@ jobs:
           args: --target ${{ matrix.target }} --bundles deb,rpm
           includeUpdaterJson: false
           retryAttempts: 2
+
+      # 真实安装刚打出的 .deb 并在 xvfb 下拉起正式版 berth-gui，验证未卡启动页且无 CSP / 致命 JS 错；
+      # 失败会阻断 publish-release，防止残次正式包公开。
+      - name: Smoke test packaged Linux app
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1)
+          [ -n "$deb" ] || { echo "::error::No .deb bundle found"; exit 1; }
+          bash scripts/smoke-release-linux.sh "$deb"
 
       - name: Build and upload to draft release (Windows)
         if: contains(matrix.target, 'windows')

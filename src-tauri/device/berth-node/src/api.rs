@@ -96,6 +96,8 @@ pub enum Request {
         /// 流编号。
         stream: u64,
     },
+    /// 资源快照（[`crate::stats::collect`] 的结果）。无参。
+    Stats,
 }
 
 /// 隧道流的优先级（线上形式）。

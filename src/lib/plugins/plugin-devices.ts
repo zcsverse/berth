@@ -21,7 +21,7 @@ import {
   type Device,
   type DeviceCheck,
 } from "@/lib/devices"
-import { deviceLineState } from "@/lib/transport/device"
+import { deviceLineState, deviceStats } from "@/lib/transport/device"
 import { createAndOpenPrimaryTerminal } from "@/lib/terminal/create-and-open-primary-terminal"
 import { getCurrentAppVersion } from "@/lib/updater"
 import { toErrorMessage } from "@/lib/app-error"
@@ -226,6 +226,15 @@ export async function handleDevicesCall(
         device.localDir
       )
       return null
+    }
+    case "devices.stats": {
+      const id = Number(params.id)
+      if (!Number.isFinite(id)) throw new Error("deviceId is required")
+      const stats = await deviceStats(id)
+      // 监控页轮询计数：dev 里 run-js 读 window.__deviceStatsPolls，tab 隐藏后应停住。
+      const counter = globalThis as { __deviceStatsPolls?: number }
+      counter.__deviceStatsPolls = (counter.__deviceStatsPolls ?? 0) + 1
+      return stats
     }
     case "devices.setupKey": {
       // 本机没有密钥就生成一把，再开终端跑 ssh-copy-id；指纹与密码由用户在终端里确认，Berth 不经手。

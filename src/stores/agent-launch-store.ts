@@ -9,7 +9,7 @@ export type AgentLaunchRequestSeed = {
   folderId: number
   workingDirectory: string
   preferredAgentType?: AgentType | null
-  /** 透传给 openNewConversationTab：从当前 active tab 继承 agent。 */
+  /** 从当前 active tab 继承 agent。 */
   inheritFromActive?: boolean
   /** Launch-bar first prompt, consumed once by the normal conversation draft. */
   initialDraft?: PromptDraft | null

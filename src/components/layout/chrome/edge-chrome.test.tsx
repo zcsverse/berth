@@ -59,7 +59,7 @@ describe("window edge chrome components", () => {
     expect(screen.getByRole("button", { name: /Sidebar/i })).toBeDefined()
     expect(screen.queryByRole("button", { name: /Open Folder/i })).toBeNull()
     expect(screen.getByRole("button", { name: "Spaces" })).toBeDefined()
-    expect(screen.getByRole("button", { name: "Tasks" })).toBeDefined()
+    expect(screen.getByRole("button", { name: "To-dos" })).toBeDefined()
   })
 
   it("keeps only the aux panel toggle on RightEdgeChrome", () => {

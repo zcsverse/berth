@@ -4,10 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { MouseEvent as ReactMouseEvent } from "react"
 import type { PDFDocumentProxy } from "pdfjs-dist"
 import { useTranslations } from "next-intl"
-import { Highlighter } from "lucide-react"
+import { ChevronLeft, ChevronRight, Highlighter } from "lucide-react"
 import { toast } from "@/lib/notify"
 import type { WorkspaceFileRef } from "@/lib/files/file-workspace-tab"
-import type { FileViewerToolbarState } from "@/lib/files/file-viewer-definition"
 import { openPdfDocument } from "@/lib/pdf/open-pdf-document"
 import {
   acquirePdfSession,
@@ -19,10 +18,13 @@ import {
   savePdfReadingPosition,
   type PdfReadingPosition,
 } from "@/lib/pdf/pdf-reading-position"
-import { joinRootRel } from "@/lib/files/file-open-target"
-import { isLocalDesktop, openPath, openUrl } from "@/lib/platform"
+import { openUrl } from "@/lib/platform"
 import { useSplitLayoutTransaction } from "@/lib/workspace/split-layout-transaction-context"
-import { useFileViewerController } from "@/components/files/file-viewer-runtime"
+import {
+  FILE_TOOLBAR_BUTTON,
+  FileViewerToolbar,
+  ZoomControls,
+} from "@/components/files/file-viewer-runtime"
 import {
   createHighlight,
   loadHighlights,
@@ -86,7 +88,6 @@ export function PdfPreview({
     translateRef.current = t
   }, [t])
   const { rootPath, path } = file
-  const localDesktop = isLocalDesktop()
   const layoutTransaction = useSplitLayoutTransaction()
   const containerRef = useRef<HTMLDivElement>(null)
   const viewerElementRef = useRef<HTMLDivElement>(null)
@@ -142,16 +143,6 @@ export function PdfPreview({
       cancelled = true
     }
   }, [])
-
-  const handleOpenExternal = useCallback(async () => {
-    try {
-      await openPath(joinRootRel(rootPath, path))
-    } catch (caught) {
-      toast.error(translateRef.current("pdfOpenExternalFailed"), {
-        description: caught instanceof Error ? caught.message : String(caught),
-      })
-    }
-  }, [path, rootPath])
 
   const openSession = useCallback(
     (signal: AbortSignal) =>
@@ -328,6 +319,7 @@ export function PdfPreview({
     linkService.setDocument(pdfDoc)
 
     const applyFitWidthIfNeeded = () => {
+      viewerElement.style.transform = ""
       if (!fitWidthRef.current || container.clientWidth <= 0) return
       const page = viewer.getPageView?.(viewer.currentPageNumber - 1)
       const currentScale = viewer.currentScale
@@ -358,8 +350,17 @@ export function PdfPreview({
         initPages()
         return
       }
+      if (layoutTransaction?.isPreviewing()) previewFitWidth()
       if (layoutTransaction) layoutTransaction.schedule(applyFitWidthIfNeeded)
       else applyFitWidthIfNeeded()
+    }
+    // 拖分隔线时只用 CSS 缩放跟住宽度（不重画页面），松手再按新宽度重新栅格化；
+    // 不跟的话页面保持旧宽度，右侧被裁掉，像被旁边的面板盖住
+    const previewFitWidth = () => {
+      const page = viewer.getPageView?.(viewer.currentPageNumber - 1)
+      if (!fitWidthRef.current || !page || page.width <= 0) return
+      viewerElement.style.transformOrigin = "0 0"
+      viewerElement.style.transform = `scale(${container.clientWidth / page.width})`
     }
     const resizeObserver = new ResizeObserver(scheduleFitWidth)
     resizeObserver.observe(container)
@@ -367,6 +368,7 @@ export function PdfPreview({
     return () => {
       viewerRef.current = null
       resizeObserver.disconnect()
+      viewerElement.style.transform = ""
       eventBus.off("pagesinit", handlePagesInit)
       eventBus.off("pagechanging", handlePageChanging)
       eventBus.off("scalechanging", handleScaleChanging)
@@ -708,44 +710,63 @@ export function PdfPreview({
     fitWidthRef.current = true
     viewer.currentScaleValue = "page-width"
   }, [])
-  const toolbarController = useMemo<FileViewerToolbarState>(
-    () => ({
-      kind: "pdf",
-      ...(status === "ready"
-        ? {
-            zoom: {
-              value: Math.round(scale * 100),
-              min: MIN_SCALE * 100,
-              max: MAX_SCALE * 100,
-              in: () => stepZoom("in"),
-              out: () => stepZoom("out"),
-            },
-            pdf: {
-              page: activePage,
-              total,
-              setPage,
-              fitWidth: applyFitWidth,
-            },
-          }
-        : {}),
-      ...(localDesktop ? { openExternal: handleOpenExternal } : {}),
-    }),
-    [
-      activePage,
-      applyFitWidth,
-      handleOpenExternal,
-      localDesktop,
-      scale,
-      setPage,
-      status,
-      stepZoom,
-      total,
-    ]
-  )
-  useFileViewerController(toolbarController)
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
+      {status === "ready" && (
+        <FileViewerToolbar>
+          <div className="flex h-full min-w-0 items-center gap-0.5 overflow-x-auto px-3">
+            <button
+              type="button"
+              onClick={() => setPage(activePage - 1)}
+              disabled={activePage <= 1}
+              className={FILE_TOOLBAR_BUTTON}
+              aria-label={t("pdfPrevious")}
+              title={t("pdfPrevious")}
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <input
+              aria-label={t("pdfPage")}
+              type="number"
+              min={1}
+              max={total || undefined}
+              value={activePage}
+              onChange={(event) => setPage(Number(event.target.value) || 1)}
+              className="h-7 w-12 rounded border border-border bg-background px-1 text-center text-xs tabular-nums"
+            />
+            <span className="px-1 text-xs tabular-nums text-muted-foreground">
+              / {total || "-"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPage(activePage + 1)}
+              disabled={total < 1 || activePage >= total}
+              className={FILE_TOOLBAR_BUTTON}
+              aria-label={t("pdfNext")}
+              title={t("pdfNext")}
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+            <ZoomControls
+              value={Math.round(scale * 100)}
+              min={MIN_SCALE * 100}
+              max={MAX_SCALE * 100}
+              onZoomIn={() => stepZoom("in")}
+              onZoomOut={() => stepZoom("out")}
+              zoomInLabel={t("pdfZoomIn")}
+              zoomOutLabel={t("pdfZoomOut")}
+            />
+            <button
+              type="button"
+              onClick={applyFitWidth}
+              className="shrink-0 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-primary/8"
+            >
+              {t("pdfFitWidth")}
+            </button>
+          </div>
+        </FileViewerToolbar>
+      )}
       {status === "loading" && (
         <div className="p-3 text-sm text-muted-foreground">
           {t("pdfLoading")}

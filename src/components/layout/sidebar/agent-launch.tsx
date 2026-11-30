@@ -45,7 +45,6 @@ import {
 
 /**
  * 选中 Agent 的启动栏表单与启动按钮；新建协作对话框、群页加成员也复用它。
- * `defaultsOnly`：设置页的「默认启动选项」，只改记住的取值（与启动栏同一份），不启动、不选会话。
  * `launch`：不开终端，把选择交给调用方（群组运行时自己管会话，不选会话）；`launchLabel` 换按钮文字。
  */
 export function AgentLaunchShelfContent({
@@ -57,7 +56,6 @@ export function AgentLaunchShelfContent({
   prepareLaunch,
   launch,
   launchLabel,
-  defaultsOnly = false,
 }: {
   agentId: string
   workingDirectory: string
@@ -67,7 +65,6 @@ export function AgentLaunchShelfContent({
   prepareLaunch?: () => Promise<Record<string, string | boolean>>
   launch?: (choice: AgentLaunchChoice) => Promise<void>
   launchLabel?: string
-  defaultsOnly?: boolean
 }) {
   const tProjectSessions = useTranslations("Folder.projectSessions")
 
@@ -97,7 +94,6 @@ export function AgentLaunchShelfContent({
 
   // 按 Enter 键触发启动
   useEffect(() => {
-    if (defaultsOnly) return
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Enter") {
         const target = e.target instanceof Element ? e.target : null
@@ -121,18 +117,14 @@ export function AgentLaunchShelfContent({
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [defaultsOnly, showLaunchButton, busy, handleLaunchCli])
+  }, [showLaunchButton, busy, handleLaunchCli])
 
   return (
     <>
       {/* 中间：单列参数表单，开关/输入自带标签 */}
       <div className="flex flex-col gap-3">
         {(renderedItems ?? [])
-          .filter(
-            (item) =>
-              !(defaultsOnly || launch) ||
-              item.optionsFrom !== "projectSessions"
-          )
+          .filter((item) => !launch || item.optionsFrom !== "projectSessions")
           // 群组入群：专家已在上一步选好并预填，不再显示。
           .filter(
             (item) => !(launch && expert) || item.optionsFrom !== "experts"
@@ -192,7 +184,7 @@ export function AgentLaunchShelfContent({
       </div>
 
       {/* 底部：通栏启动按钮，Enter 同效 */}
-      {showLaunchButton && !defaultsOnly && (
+      {showLaunchButton && (
         <div className="shrink-0 pt-2.5 border-t border-border/60">
           <Button
             variant="default"

@@ -259,7 +259,7 @@ export function AppearanceProvider({
     readBool(STORAGE_KEY_EDITOR_LIGATURES, false)
   )
   const [editorWordWrap, setEditorWordWrapState] = useState<boolean>(() =>
-    readBool(STORAGE_KEY_EDITOR_WORD_WRAP, false)
+    readBool(STORAGE_KEY_EDITOR_WORD_WRAP, true)
   )
   const [editorVim, setEditorVimState] = useState<boolean>(() =>
     readBool(STORAGE_KEY_EDITOR_VIM, false)
@@ -531,7 +531,7 @@ export function AppearanceProvider({
         readFontSize(STORAGE_KEY_TERMINAL_FONT_SIZE, DEFAULT_TERMINAL_FONT_SIZE)
       )
       setEditorLigaturesState(readBool(STORAGE_KEY_EDITOR_LIGATURES, false))
-      setEditorWordWrapState(readBool(STORAGE_KEY_EDITOR_WORD_WRAP, false))
+      setEditorWordWrapState(readBool(STORAGE_KEY_EDITOR_WORD_WRAP, true))
       setEditorVimState(readBool(STORAGE_KEY_EDITOR_VIM, false))
       setTerminalLigaturesState(readBool(STORAGE_KEY_TERMINAL_LIGATURES, false))
       // 仅界面字体落到 --font-sans；编辑器/终端字体由各自组件读取 provider 状态后应用。

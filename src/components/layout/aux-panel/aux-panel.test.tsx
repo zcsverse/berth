@@ -23,7 +23,25 @@ const selectTerminal = (id: string | null) =>
   }))
 
 vi.mock("@/components/tabs/tab-bar", () => ({
-  TabBar: () => <div data-testid="mock-tab-bar">TabBar</div>,
+  TabBar: ({
+    leadingTabs,
+    afterTabs,
+    trailing,
+  }: {
+    leadingTabs?: (menu: React.ReactNode) => React.ReactNode
+    afterTabs?: React.ReactNode
+    trailing?: React.ReactNode
+  }) => (
+    <div data-testid="mock-tab-bar">
+      TabBar
+      <div data-testid="leading">{leadingTabs?.(null)}</div>
+      <div data-testid="after-tabs">{afterTabs}</div>
+      {trailing}
+    </div>
+  ),
+}))
+vi.mock("@/components/layout/sidebar/agent-launch", () => ({
+  AgentLaunchMenu: () => <button aria-label="launch" />,
 }))
 
 vi.mock("@/components/workspace/workspace-pane-content", () => ({
@@ -37,7 +55,17 @@ vi.mock("@/components/workspace/workspace-pane-drop-area", () => ({
     children,
 }))
 
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }))
+// 远程浏览器同样带 Tauri shim：isDesktop 为真，靠 isRemoteBrowser 区分
+const env = vi.hoisted(() => ({ mobile: false, remote: false }))
+vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => env.mobile }))
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  isDesktop: () => true,
+  isRemoteBrowser: () => env.remote,
+}))
+vi.mock("@/hooks/use-is-active-chat-mode", () => ({
+  useIsActiveChatMode: () => false,
+}))
 vi.mock("@/hooks/use-platform", () => ({
   usePlatform: () => ({ isWindows: false, isLinux: false, isMac: true }),
 }))
@@ -56,6 +84,8 @@ const render = (element: React.ReactNode) =>
 
 describe("AuxPanel", () => {
   beforeEach(() => {
+    env.mobile = false
+    env.remote = false
     folder.id = 1
     useAppUiStore.setState({ auxPanelOpen: true })
     selectTerminal(null)
@@ -67,6 +97,31 @@ describe("AuxPanel", () => {
     expect(screen.getByTestId("mock-pane-content")).toHaveTextContent(
       "conversation"
     )
+  })
+
+  it("手机浏览器没有标题栏：侧栏与辅助面板开关在面板 tab 栏两端", () => {
+    env.mobile = true
+    env.remote = true
+    render(<AuxPanel />)
+    expect(screen.getByLabelText(/Sidebar$/)).toBeInTheDocument()
+    expect(screen.getByLabelText("Toggle Auxiliary Panel")).toBeInTheDocument()
+  })
+
+  it("Tauri 窄窗口保留标题栏：面板 tab 栏不重复放开关", () => {
+    env.mobile = true
+    env.remote = false
+    render(<AuxPanel />)
+    expect(screen.queryByLabelText("Toggle Auxiliary Panel")).toBeNull()
+  })
+
+  it("启动入口（+）跟在最后一个 tab 后面，不挤在条首", () => {
+    render(<AuxPanel />)
+    expect(
+      screen.getByTestId("after-tabs").contains(screen.getByLabelText("launch"))
+    ).toBe(true)
+    expect(
+      screen.getByTestId("leading").querySelector("[aria-label=launch]")
+    ).toBeNull()
   })
 
   it("returns null when closed and not forced via present", () => {

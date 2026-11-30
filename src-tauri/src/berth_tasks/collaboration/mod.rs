@@ -24,6 +24,7 @@ pub async fn call(
         "task.view" => group::task_view(&root, &params),
         "task.start" => group::start(&root, &params),
         "task.save" => group::save(&root, &params),
+        "task.create" => group::create(&root, &params),
         "task.finish" => group::finish(&root, &params),
         "group.read" => group::read(&root, &params),
         "group.assign" => group::assign(&root, &params),

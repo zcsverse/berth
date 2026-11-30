@@ -4,10 +4,16 @@ import { useCallback, useState } from "react"
 import Image from "next/image"
 import { Download } from "lucide-react"
 import { useTranslations } from "next-intl"
-import type { UserImageDisplay } from "@/lib/adapters/ai-elements-adapter"
 import { ImagePreviewDialog } from "@/components/ui/image-preview-dialog"
 import { downloadImage } from "@/lib/files/image-download"
 import { toErrorMessage } from "@/lib/app-error"
+
+export interface UserImageDisplay {
+  name: string
+  data: string
+  mime_type: string
+  uri?: string | null
+}
 
 interface UserImageAttachmentsProps {
   images: UserImageDisplay[]

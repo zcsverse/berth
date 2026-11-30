@@ -8,6 +8,7 @@ const TEXT = {
     retry: "重试",
     missingRepo: "未指定仓库参数。",
     openGithub: "GitHub",
+    clone: "克隆仓库",
     star: "星标",
     starred: "已星标",
     copyClone: "复制 Clone",
@@ -51,6 +52,7 @@ const TEXT = {
     retry: "Retry",
     missingRepo: "Repository parameter is missing.",
     openGithub: "GitHub",
+    clone: "Clone",
     star: "Star",
     starred: "Starred",
     copyClone: "Copy clone",
@@ -291,6 +293,28 @@ function renderHero(/** @type {any} */ repo) {
     )
   }
   actions.push(
+    h(
+      "button",
+      {
+        onclick: () => {
+          if (typeof berth.ui.cloneRepo === "function") {
+            void berth.ui
+              .cloneRepo(repo.cloneUrl)
+              .catch((err) =>
+                berth.ui.notify(
+                  err instanceof Error ? err.message : String(err),
+                  "error"
+                )
+              )
+            return
+          }
+          void copyText(`git clone ${repo.cloneUrl}`).then((ok) => {
+            if (ok) void berth.ui.notify(t.copied, "info")
+          })
+        },
+      },
+      [t.clone]
+    ),
     h(
       "button",
       {

@@ -698,8 +698,16 @@ pub(crate) fn agent_argv(
             )
         })?;
     let cli = std::env::current_exe().map_err(|error| format!("berth-cli: {error}"))?;
-    let mut argv = vec![lossless_path(&cli)?, "tools".to_owned(), "launch".to_owned()];
-    argv.extend([lossless_path(&script)?, "--berth-launch-inputs".to_owned(), payload.clone()]);
+    let mut argv = vec![
+        lossless_path(&cli)?,
+        "tools".to_owned(),
+        "launch".to_owned(),
+    ];
+    argv.extend([
+        lossless_path(&script)?,
+        "--berth-launch-inputs".to_owned(),
+        payload.clone(),
+    ]);
     Ok((argv, payload))
 }
 
@@ -874,7 +882,6 @@ fn capture_excerpt(text: &str, lines: u32, bytes: usize) -> (String, bool) {
         .sum();
     excerpt_tail(&text[..text.len() - padding], lines, bytes)
 }
-
 
 fn parse_input(
     text: Option<String>,

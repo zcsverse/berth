@@ -34,7 +34,11 @@ fn with_provider(script: &Path, args: &[String]) -> Result<Vec<String>, String> 
         match arg.as_str() {
             "--berth-provider-id" => {
                 let value = iter.next().ok_or("--berth-provider-id requires a value")?;
-                id = Some(value.parse::<i32>().map_err(|_| format!("invalid provider id: {value}"))?);
+                id = Some(
+                    value
+                        .parse::<i32>()
+                        .map_err(|_| format!("invalid provider id: {value}"))?,
+                );
             }
             "--berth-provider-model" => model = iter.next().cloned(),
             _ => rest.push(arg.clone()),
@@ -53,7 +57,14 @@ fn with_provider(script: &Path, args: &[String]) -> Result<Vec<String>, String> 
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    rest.extend(runtime.block_on(crate::provider_launch::resolve(&instance, agent, id, model.as_deref(), false, true))?);
+    rest.extend(runtime.block_on(crate::provider_launch::resolve(
+        &instance,
+        agent,
+        id,
+        model.as_deref(),
+        false,
+        true,
+    ))?);
     Ok(rest)
 }
 
@@ -61,8 +72,8 @@ fn with_provider(script: &Path, args: &[String]) -> Result<Vec<String>, String> 
 fn inject_desktop() {
     use berth_plugin_api::{ApiError, Reason};
     berth_plugin_api::set_desktop(Box::new(|params| {
-        let params: berth_control_proto::EditorRenderParams = serde_json::from_value(params)
-            .map_err(|error| ApiError::invalid(error.to_string()))?;
+        let params: berth_control_proto::EditorRenderParams =
+            serde_json::from_value(params).map_err(|error| ApiError::invalid(error.to_string()))?;
         let result = crate::gui_client::editor_render(&params).map_err(|error| {
             let reason = match error.kind {
                 "gui_unavailable" | "incompatible_version" => Reason::Unsupported,
@@ -72,13 +83,17 @@ fn inject_desktop() {
                 _ => Reason::Internal,
             };
             let message = if error.kind == "gui_unavailable" {
-                format!("Berth is not running; open Berth and retry ({})", error.message)
+                format!(
+                    "Berth is not running; open Berth and retry ({})",
+                    error.message
+                )
             } else {
                 error.message
             };
             ApiError::new(reason, message)
         })?;
-        serde_json::to_value(result).map_err(|error| ApiError::new(Reason::Internal, error.to_string()))
+        serde_json::to_value(result)
+            .map_err(|error| ApiError::new(Reason::Internal, error.to_string()))
     }));
 }
 

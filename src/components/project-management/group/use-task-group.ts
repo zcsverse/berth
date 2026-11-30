@@ -18,14 +18,12 @@ import {
   openExpertDm,
   PROJECT_GROUP,
 } from "@/lib/agent/berth-group"
+import { onDataChanged, spaceTopic } from "@/lib/data-watch"
 import { toast } from "@/lib/notify"
 import { onAgentChanged } from "@/lib/terminal/agent-panes"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 
-const POLL_MS = 2_000
-/** 有成员正在回答（Berth / ACP 成员的过程在流式更新）时读得勤一些。 */
-const LIVE_POLL_MS = 400
-/** 后台进程空闲 10 分钟会退出；视图开着时隔一会儿确认一次。 */
+/** 后台进程空闲 10 分钟会退出；视图开着时隔一会儿确认一次（保活，不读数据）。 */
 const WATCH_MS = 60_000
 
 export interface TaskGroupState {
@@ -61,15 +59,15 @@ const EMPTY: GroupData = {
 const PAGE = 200
 
 /**
- * 一个空间里一个群的数据。同一个群的群页、成员栏、交接面板读的是同一份：共用一个轮询，
- * 而不是各开一个 2 秒定时器重复读。
+ * 一个空间里一个群的数据。同一个群的群页、成员栏、交接面板读的是同一份：共用一个订阅，
+ * 群目录有写入（消息、成员正在回答的过程）时推送过来才读。
  */
 interface GroupFeed {
   folderId: number
   group: string
   data: GroupData
   listeners: Set<() => void>
-  /** 视图激活中的持有者数；为 0 时停止轮询，数据保留供下次立即显示。 */
+  /** 视图激活中的持有者数；为 0 时停止订阅，数据保留供下次立即显示。 */
   holders: number
   cursor: number
   snapshot: string
@@ -216,15 +214,9 @@ function start(feed: GroupFeed): () => void {
     if (document.visibilityState === "visible") void load(feed)
   }
   tick()
-  let last = 0
-  // 每 LIVE_POLL_MS 看一眼：有人在答就读，否则满 POLL_MS 才读。
-  const poll = window.setInterval(() => {
-    const live = feed.data.members.some((member) => member.busy)
-    if (!live && Date.now() - last < POLL_MS) return
-    last = Date.now()
-    tick()
-  }, LIVE_POLL_MS)
-  // hook 贴回回答、送达后立即重读，不等下一轮轮询。
+  // 群消息、成员回答过程（`.live.json`）都在空间目录里：写了就推送
+  const stopData = onDataChanged(spaceTopic(feed.folderId), tick)
+  // hook 贴回回答、送达后立即重读
   const stopListening = onAgentChanged(tick)
   const watch = window.setInterval(() => {
     if (feed.data.name) ensureWatch(feed)
@@ -232,7 +224,7 @@ function start(feed: GroupFeed): () => void {
   if (feed.data.name) ensureWatch(feed)
   document.addEventListener("visibilitychange", tick)
   return () => {
-    window.clearInterval(poll)
+    stopData()
     window.clearInterval(watch)
     stopListening()
     document.removeEventListener("visibilitychange", tick)

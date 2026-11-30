@@ -28,18 +28,23 @@ import {
   ReasoningTrigger,
 } from "@/components/ai-elements/reasoning"
 import { PlanEntriesList } from "@/components/message/cards/plan-card"
-import {
-  ContentPartsRenderer,
-  ToolOpenByDefault,
-} from "@/components/message/thread/content-parts-renderer"
+import { CodeBlock } from "@/components/ai-elements/lazy-code-block"
+import { Terminal } from "@/components/ai-elements/terminal"
+import { ToolOutput } from "@/components/ai-elements/tool"
+import { UnifiedDiffPreview } from "@/components/diff/unified-diff-preview"
 import { CollapsibleUserMessage } from "@/components/message/user/collapsible-user-message"
 import {
-  adaptMessageTurn,
-  type AdaptedContentPart,
-  type AdapterMessageText,
-} from "@/lib/adapters/ai-elements-adapter"
+  UserImageAttachments,
+  type UserImageDisplay,
+} from "@/components/message/user/user-image-attachments"
 import { toErrorMessage } from "@/lib/app-error"
-import type { ContentBlock, SessionPart } from "@/lib/types"
+import { generateUnifiedDiff } from "@/lib/git/unified-diff-generator"
+import type {
+  ContentBlock,
+  ImageData,
+  SessionPart,
+  ToolDetail,
+} from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { isResultPart, isToolPart } from "@/sessions/exchanges"
 import { loadRawTurns } from "@/sessions/transcript-toc"
@@ -192,24 +197,100 @@ export const PromptParts = memo(function PromptParts({
   parts: PlacedPart[]
 }) {
   const texts = parts.filter((placed) => placed.part.kind === "text")
-  const images = parts.filter((placed) => placed.part.kind === "image").length
-  const t = useTranslations("Folder.sessionViewer")
+  const images = parts.filter((placed) => placed.part.kind === "image")
   return (
     <Message from="user">
       <MessageContent>
         {texts.map((placed) => (
           <PromptText key={placed.ordinal} source={source} placed={placed} />
         ))}
-        {images > 0 && (
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-            <ImageIcon className="size-3.5" />
-            {t("partImages", { count: images })}
-          </span>
-        )}
+        {images.length > 0 && <ImageParts source={source} parts={images} />}
       </MessageContent>
     </Message>
   )
 })
+
+/** 原文里每个图片块（贴的图、生成的图）按出现顺序；生成失败的没有图，记 null。 */
+function rawImages(blocks: ContentBlock[]): (ImageData | null)[] {
+  return blocks.flatMap((block) =>
+    block.type === "image"
+      ? [block]
+      : block.type === "image_generation"
+        ? [block.image ?? null]
+        : []
+  )
+}
+
+function toDisplay(images: ImageData[]): UserImageDisplay[] {
+  return images.map((image, index) => ({
+    ...image,
+    name: `image-${index + 1}.${image.mime_type.split("/")[1] ?? "png"}`,
+  }))
+}
+
+/** 图片：Part 里不带图，先显示张数（生成图附提示词），点了按轮取原文里对应序号的图。 */
+function ImageParts({
+  source,
+  parts,
+}: {
+  source: PartSource
+  parts: PlacedPart[]
+}) {
+  const t = useTranslations("Folder.sessionViewer")
+  const [images, setImages] = useState<ImageData[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const prompts = parts.flatMap((placed) => placed.part.text ?? [])
+  const load = () => {
+    setLoading(true)
+    const entries = [...new Set(parts.map((placed) => placed.entry))]
+    loadRawTurns(source.conversationId, source.generation, entries)
+      .then((turns) => {
+        const byEntry = new Map(
+          entries.map((entry) => [
+            entry,
+            rawImages(
+              turns
+                .filter((turn) => turn.entry === entry)
+                .flatMap((turn) => turn.blocks)
+            ),
+          ])
+        )
+        setImages(
+          parts.flatMap(
+            (placed) => byEntry.get(placed.entry)?.[placed.ordinal] ?? []
+          )
+        )
+      })
+      .catch((reason) => setError(toErrorMessage(reason)))
+      .finally(() => setLoading(false))
+  }
+  return (
+    <div className="space-y-1">
+      {prompts.map((prompt, index) => (
+        <p key={index} className="text-xs text-muted-foreground">
+          {prompt}
+        </p>
+      ))}
+      {images ? (
+        <UserImageAttachments images={toDisplay(images)} />
+      ) : (
+        <button
+          type="button"
+          disabled={loading}
+          onClick={load}
+          className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+        >
+          <ImageIcon className="size-3.5" />
+          {loading
+            ? t("partLoading")
+            : t("partImages", { count: parts.length })}
+        </button>
+      )}
+      {error && <PartError error={error} />}
+    </div>
+  )
+}
 
 function PromptText({
   source,
@@ -219,13 +300,9 @@ function PromptText({
   placed: PlacedPart
 }) {
   const { text, full, loading, error, load } = useFullText(source, placed)
-  const parts = useMemo<AdaptedContentPart[]>(
-    () => [{ type: "text", text }],
-    [text]
-  )
   return (
     <>
-      <CollapsibleUserMessage parts={parts} />
+      <CollapsibleUserMessage text={text} />
       {!full && (placed.part.cut ?? 0) > 0 && (
         <CutNotice cut={placed.part.cut!} onShowAll={load} loading={loading} />
       )}
@@ -286,21 +363,125 @@ interface ToolItem {
   result: PlacedPart | null
 }
 
-/** 一次工具调用：标题、路径、增删行数；点开按这一轮与结果那一轮的位置取原文，用原来的卡片显示。 */
+/** 点开后显示的原文：声明过的工具带 `berth.detail`，没声明的只有参数原文。 */
+interface ToolRaw {
+  detail: ToolDetail | null
+  input: string | null
+  output: string | null
+  isError: boolean
+  images: ImageData[]
+}
+
+const DETAIL_META_KEY = "berth.detail"
+
+/** 从这次调用与结果所在的几轮原文里取出调用参数、声明详情与结果。 */
+function toolRawOf(blocks: ContentBlock[], call: string | undefined): ToolRaw {
+  const raw: ToolRaw = {
+    detail: null,
+    input: null,
+    output: null,
+    isError: false,
+    images: [],
+  }
+  for (const block of blocks) {
+    if (block.type === "tool_use" && block.tool_use_id === call) {
+      raw.input = block.input_preview
+      raw.detail =
+        (block.meta?.[DETAIL_META_KEY] as ToolDetail | undefined) ?? null
+    } else if (block.type === "tool_result" && block.tool_use_id === call) {
+      raw.output = block.output_preview
+      raw.isError = block.is_error
+      raw.images = block.images ?? []
+    }
+  }
+  return raw
+}
+
+/** 参数原文：是 JSON 就缩进排版。 */
+function prettyInput(input: string): string {
+  try {
+    return JSON.stringify(JSON.parse(input), null, 2)
+  } catch {
+    return input
+  }
+}
+
+/** 结果按 markdown 显示的种类（提问的回答、子 Agent 的汇报）。 */
+const MARKDOWN_RESULT = new Set(["question", "delegate"])
+
+/** 按声明的种类与字段显示，不读各家参数格式。 */
+function ToolRawBody({ kind, raw }: { kind: string; raw: ToolRaw }) {
+  const { detail } = raw
+  return (
+    <div className="space-y-2">
+      {detail ? (
+        <>
+          {detail.commands?.map((command, index) => (
+            <CodeBlock key={`c${index}`} code={command} language="bash" />
+          ))}
+          {detail.edits?.map((edit, index) => {
+            const diff = generateUnifiedDiff(
+              edit.old,
+              edit.new,
+              edit.path ?? undefined
+            )
+            return diff ? (
+              <UnifiedDiffPreview
+                key={`e${index}`}
+                diffText={diff}
+                clickableFilePath
+              />
+            ) : null
+          })}
+          {detail.patches?.map((patch, index) => (
+            <UnifiedDiffPreview
+              key={`p${index}`}
+              diffText={patch}
+              clickableFilePath
+            />
+          ))}
+          {detail.texts?.map((text, index) => (
+            <MessageResponse key={`t${index}`}>{text}</MessageResponse>
+          ))}
+        </>
+      ) : (
+        raw.input && (
+          <pre className="max-h-60 overflow-auto rounded-md bg-muted/50 p-2 text-xs whitespace-pre-wrap break-all">
+            {prettyInput(raw.input)}
+          </pre>
+        )
+      )}
+      {raw.output &&
+        (kind === "command" && !raw.isError ? (
+          <Terminal output={raw.output} className="max-h-80" />
+        ) : MARKDOWN_RESULT.has(kind) && !raw.isError ? (
+          <MessageResponse>{raw.output}</MessageResponse>
+        ) : (
+          <ToolOutput
+            output={raw.isError ? undefined : raw.output}
+            errorText={raw.isError ? raw.output : undefined}
+          />
+        ))}
+      {raw.images.length > 0 && (
+        <UserImageAttachments images={toDisplay(raw.images)} />
+      )}
+    </div>
+  )
+}
+
+/** 一次工具调用：标题、路径、增删行数；点开按这一轮与结果那一轮的位置取原文，按声明的种类显示。 */
 const ToolPartCard = memo(function ToolPartCard({
   source,
   item,
-  text,
 }: {
   source: PartSource
   item: ToolItem
-  text: AdapterMessageText
 }) {
   const t = useTranslations("Folder.sessionViewer")
   const { call, result } = item
   const part = call.part
   const [open, setOpen] = useState(false)
-  const [raw, setRaw] = useState<AdaptedContentPart[] | null>(null)
+  const [raw, setRaw] = useState<ToolRaw | null>(null)
   const [error, setError] = useState<string | null>(null)
   const failed = result?.part.kind === "error"
   const title = part.title ?? part.tool ?? t("partTool")
@@ -319,40 +500,15 @@ const ToolPartCard = memo(function ToolPartCard({
     const entries = [call.entry]
     if (result && result.entry !== call.entry) entries.push(result.entry)
     loadRawTurns(source.conversationId, source.generation, entries)
-      .then((turns) => {
-        const blocks = turns
-          .flatMap((turn) => turn.blocks)
-          .filter((block) =>
-            block.type === "tool_use"
-              ? block.tool_use_id === part.call
-              : block.type === "tool_result" && block.tool_use_id === part.call
-          )
-        if (blocks.length === 0) return
-        const adapted = adaptMessageTurn(
-          {
-            id: `${call.entry}:${part.call}`,
-            role: "assistant",
-            blocks,
-            timestamp: turns[0].timestamp,
-          },
-          text
-        ).content
-        // 适配层把单个调用也包成工具组；这里已是用户点开的那一张，直接显示卡片
+      .then((turns) =>
         setRaw(
-          adapted.flatMap((piece) =>
-            piece.type === "tool-group" ? piece.items : [piece]
+          toolRawOf(
+            turns.flatMap((turn) => turn.blocks),
+            part.call
           )
         )
-      })
+      )
       .catch((reason) => setError(toErrorMessage(reason)))
-  }
-
-  if (open && raw) {
-    return (
-      <ToolOpenByDefault.Provider value>
-        <ContentPartsRenderer parts={raw} role="assistant" />
-      </ToolOpenByDefault.Provider>
-    )
   }
 
   return (
@@ -417,6 +573,8 @@ const ToolPartCard = memo(function ToolPartCard({
         <div className="space-y-1 border-t border-border/60 px-3 py-2">
           {error ? (
             <PartError error={error} />
+          ) : raw ? (
+            <ToolRawBody kind={part.kind} raw={raw} />
           ) : (
             <>
               {part.text && (
@@ -436,15 +594,7 @@ const ToolPartCard = memo(function ToolPartCard({
 })
 
 /** 连续几次工具调用收成一行摘要，点开逐个列出（与原来的工具组一致）。 */
-function ToolRun({
-  source,
-  items,
-  text,
-}: {
-  source: PartSource
-  items: ToolItem[]
-  text: AdapterMessageText
-}) {
+function ToolRun({ source, items }: { source: PartSource; items: ToolItem[] }) {
   const t = useTranslations("Folder.chat.contentParts.toolGroup")
   const [open, setOpen] = useState(false)
   const counts = new Map<GroupKind, number>()
@@ -490,7 +640,6 @@ function ToolRun({
               key={`${item.call.entry}:${item.call.part.call ?? item.call.ordinal}`}
               source={source}
               item={item}
-              text={text}
             />
           ))}
         </div>
@@ -506,11 +655,9 @@ function ToolRun({
 export const ProcessParts = memo(function ProcessParts({
   source,
   parts,
-  text,
 }: {
   source: PartSource
   parts: PlacedPart[]
-  text: AdapterMessageText
 }) {
   const t = useTranslations("Folder.sessionViewer")
   const nodes = useMemo(() => {
@@ -533,7 +680,6 @@ export const ProcessParts = memo(function ProcessParts({
           key={`run-${items[0].call.entry}-${items[0].call.ordinal}-${items[0].call.part.call}`}
           source={source}
           items={items}
-          text={text}
         />
       )
     }
@@ -547,9 +693,7 @@ export const ProcessParts = memo(function ProcessParts({
         }
         if (STANDALONE.has(part.kind)) {
           flush()
-          out.push(
-            <ToolPartCard key={key} source={source} item={item} text={text} />
-          )
+          out.push(<ToolPartCard key={key} source={source} item={item} />)
         } else {
           run.push(item)
         }
@@ -566,7 +710,6 @@ export const ProcessParts = memo(function ProcessParts({
               call: { ...placed, part: { ...part, title: t("partResult") } },
               result: placed,
             }}
-            text={text}
           />
         )
         continue
@@ -575,21 +718,13 @@ export const ProcessParts = memo(function ProcessParts({
       if (part.kind === "thinking") {
         out.push(<ThinkingPart key={key} source={source} placed={placed} />)
       } else if (part.kind === "image") {
-        out.push(
-          <span
-            key={key}
-            className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-          >
-            <ImageIcon className="size-3.5" />
-            {part.text ?? t("partImages", { count: 1 })}
-          </span>
-        )
+        out.push(<ImageParts key={key} source={source} parts={[placed]} />)
       } else {
         out.push(<TextPart key={key} source={source} placed={placed} />)
       }
     }
     flush()
     return out
-  }, [parts, source, text, t])
+  }, [parts, source, t])
   return <div className="space-y-4">{nodes}</div>
 })

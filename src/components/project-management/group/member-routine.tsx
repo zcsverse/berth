@@ -64,7 +64,8 @@ export function MemberRoutineDialog({
       try {
         const found =
           (await listAutomations(folderId)).find(
-            (item) => item.member === member
+            // 任务定时也可能发给这位成员，那条归任务页管。
+            (item) => item.member === member && !item.task
           ) ?? null
         setRoutine(found)
         setRuns(

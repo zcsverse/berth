@@ -7,7 +7,6 @@ import {
   PRIMARY_TABS_CHANGED_EVENT,
 } from "@/lib/types"
 import type {
-  AgentType,
   ConversationChange,
   ConversationTab,
   DbConversationSummary,
@@ -79,13 +78,6 @@ vi.mock("@/lib/platform", () => ({
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
   useWorkspaceRuntimeActions: () => ({
     activateConversationPane: activateConversationPaneMock,
-  }),
-}))
-
-vi.mock("@/hooks/use-sorted-available-agents", () => ({
-  useSortedAvailableAgents: () => ({
-    sortedTypes: ["codex" satisfies AgentType],
-    fresh: true,
   }),
 }))
 
@@ -236,14 +228,38 @@ function renderTabs() {
   )
 }
 
+/** 放一个已保存的会话主标签并激活（会话主标签已无新建入口，只剩持久化恢复的）。
+ *  换一份会话列表触发 `tabs` 重新派生，与运行时同一条路。 */
+function seedConversationTab(
+  folderId: number,
+  conversationId: number,
+  title = `Conversation ${conversationId}`
+) {
+  const tab: ConversationTabItemInternal = {
+    id: `conv-${folderId}-codex-${conversationId}`,
+    kind: "conversation",
+    folderId,
+    conversationId,
+    agentType: "codex",
+    title,
+    isPinned: true,
+  }
+  const state = useTabStore.getState()
+  useTabStore.setState({
+    rawTabs: [...state.rawTabs.filter((item) => item.id !== tab.id), tab],
+    activeTabId: tab.id,
+  })
+  useAppWorkspaceStore.setState({
+    conversations: [...useAppWorkspaceStore.getState().conversations],
+  })
+}
+
 function openConversationTab(
   folderId: number,
   conversationId: number,
   title: string
 ) {
-  act(() => {
-    latestContext?.openTab(folderId, conversationId, "codex", true, title)
-  })
+  act(() => seedConversationTab(folderId, conversationId, title))
 }
 
 describe("TabProvider tab state transitions", () => {
@@ -288,7 +304,6 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
 
     act(() => {
-      latestContext?.setTabRuntimeConversationId("conv-1-codex-1", -1)
       latestContext?.closeTab("conv-1-codex-1")
     })
 
@@ -390,66 +405,6 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
   })
 
-  it("keeps an existing draft active when reopening a draft after closing it in the same batch", () => {
-    renderTabs()
-
-    expect(latestContext).not.toBeNull()
-
-    act(() => {
-      latestContext?.openNewConversationTab(1, "/repo")
-    })
-
-    const draftTabId = latestContext?.activeTabId
-    expect(draftTabId).toMatch(/^new-/)
-
-    act(() => {
-      latestContext?.closeTab(draftTabId!)
-      latestContext?.openNewConversationTab(1, "/repo")
-    })
-
-    const activeId = latestContext?.activeTabId ?? ""
-    expect(activeId).toMatch(/^new-/)
-    expect(screen.getByTestId("active")).toHaveTextContent(activeId)
-    expect(screen.getByTestId("tabs")).toHaveTextContent(activeId)
-  })
-
-  it("redirects a new-conversation action targeting a hidden chat folder to chat mode", () => {
-    // The open-folder list (`folders`) excludes chat folders after refetch, but
-    // `allFolders` keeps them — chat detection must read `allFolders`, else a
-    // "new conversation" from an active chat conversation would pile a normal
-    // draft onto the hidden per-conversation chat folder.
-    const chatFolder: FolderDetail = {
-      id: 42,
-      name: "Chat",
-      path: "/data/chat-sessions/x",
-      git_branch: null,
-      default_agent_type: null,
-      last_opened_at: "2026-06-11T00:00:00Z",
-      sort_order: 99,
-      color: "inherit",
-      project: null,
-      kind: "chat",
-    }
-    act(() => {
-      useAppWorkspaceStore.setState({
-        folders: defaultFoldersMock,
-        allFolders: [...defaultFoldersMock, chatFolder],
-      })
-    })
-    renderTabs()
-    expect(latestContext).not.toBeNull()
-
-    act(() => {
-      latestContext?.openNewConversationTab(42, "/data/chat-sessions/x")
-    })
-
-    const activeId = latestContext?.activeTabId ?? ""
-    const draft = latestContext?.tabs.find((t) => t.id === activeId)
-    expect(activeId).toMatch(/^new-/)
-    expect(draft?.isChat).toBe(true)
-    expect(draft?.folderId).toBe(0)
-  })
-
   it("returns to the project workspace when closing a bound chat tab", () => {
     const chatFolder: FolderDetail = {
       id: 42,
@@ -473,7 +428,7 @@ describe("TabProvider tab state transitions", () => {
     expect(latestContext).not.toBeNull()
 
     act(() => {
-      latestContext?.openTab(42, 5, "codex", true, "chat conversation")
+      seedConversationTab(42, 5, "chat conversation")
     })
     act(() => {
       latestContext?.closeTab("conv-42-codex-5")
@@ -484,117 +439,6 @@ describe("TabProvider tab state transitions", () => {
     )
     expect(repl).toBeUndefined()
     expect(latestContext?.activeTabId).toBeNull()
-  })
-
-  it("opens a new draft in the target folder after closing the previous draft", async () => {
-    renderTabs()
-
-    expect(latestContext).not.toBeNull()
-
-    act(() => {
-      latestContext?.openNewConversationTab(1, "/repo")
-    })
-
-    const draftTabId = latestContext?.activeTabId
-    expect(draftTabId).toMatch(/^new-/)
-
-    act(() => {
-      latestContext?.closeTab(draftTabId!)
-      latestContext?.openNewConversationTab(2, "/other")
-    })
-
-    const nextDraftId = latestContext?.activeTabId ?? ""
-    expect(nextDraftId).toMatch(/^new-/)
-    expect(nextDraftId).not.toBe(draftTabId)
-    expect(screen.getByTestId("active")).toHaveTextContent(nextDraftId)
-    expect(screen.getByTestId("tabs")).toHaveTextContent(nextDraftId)
-
-    await waitFor(() => {
-      expect(screen.getByTestId("active-folder")).toHaveTextContent("2")
-    })
-  })
-
-  it("can create a draft tab without stealing the active project surface", () => {
-    renderTabs()
-    expect(latestContext).not.toBeNull()
-
-    openConversationTab(1, 1, "First")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
-    activateConversationPaneMock.mockClear()
-
-    act(() => {
-      latestContext?.openNewConversationTab(1, "/repo", { activate: false })
-    })
-
-    const tabsText = screen.getByTestId("tabs").textContent ?? ""
-    expect(tabsText).toMatch(/new-/)
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
-    expect(activateConversationPaneMock).not.toHaveBeenCalled()
-  })
-
-  it("applies the supplied folderDefaultAgent for a folder not in the open list", () => {
-    // Regression: navigating a branch switch to a just-reopened (closed) folder
-    // passes that folder's saved default agent explicitly, because `foldersRef`
-    // only catches up on the next render. Folder 999 is absent from the
-    // provider's folders, so without the override the draft would fall back to
-    // sortedTypes[0] ("codex"); the override must win.
-    renderTabs()
-    expect(latestContext).not.toBeNull()
-
-    act(() => {
-      latestContext?.openNewConversationTab(999, "/closed-wt", {
-        folderDefaultAgent: "claude_code",
-      })
-    })
-
-    const activeId = latestContext?.activeTabId
-    const draft = latestContext?.tabs.find((tab) => tab.id === activeId)
-    expect(draft?.folderId).toBe(999)
-    expect(draft?.agentType).toBe("claude_code")
-  })
-
-  it("activates an opened tab when another tab update is already queued", () => {
-    renderTabs()
-
-    expect(latestContext).not.toBeNull()
-
-    openConversationTab(1, 1, "First")
-
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
-
-    act(() => {
-      latestContext?.setTabRuntimeConversationId("conv-1-codex-1", -1)
-      latestContext?.openTab(1, 2, "codex", true, "Second")
-    })
-
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
-  })
-
-  it("keeps the retained draft tab active when binding it over an existing duplicate conversation tab", () => {
-    renderTabs()
-
-    expect(latestContext).not.toBeNull()
-
-    openConversationTab(1, 1, "First")
-    act(() => {
-      latestContext?.openNewConversationTab(1, "/repo")
-    })
-
-    const draftTabId = latestContext?.activeTabId
-    expect(draftTabId).toMatch(/^new-/)
-
-    act(() => {
-      latestContext?.setTabRuntimeConversationId(draftTabId!, -1)
-      latestContext?.bindConversationTab(draftTabId!, 1, "codex", "First", -1)
-    })
-
-    expect(screen.getByTestId("tabs")).toHaveTextContent(draftTabId!)
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-1"
-    )
-    expect(screen.getByTestId("active")).toHaveTextContent(draftTabId!)
   })
 })
 
@@ -754,7 +598,7 @@ describe("TabProvider terminal-first persistence sync", () => {
     )
   })
 
-  it("persists a locally opened bound ConversationTab", async () => {
+  it("persists an open ConversationTab together with terminals", async () => {
     const terminal = terminalTab("term-only")
     listTerminalSessionsMock.mockResolvedValue([descriptorFromTab(terminal)])
     await renderHydrated()
@@ -868,40 +712,11 @@ describe("TabProvider post-hydration recovery", () => {
     )
   })
 
-  it("activates the first folder when there is no hint and can materialize historical tabs", async () => {
+  it("activates the first folder when there is no hint", async () => {
     await renderHydrated()
     await waitFor(() =>
       expect(screen.getByTestId("active-folder")).toHaveTextContent("1")
     )
-    act(() => latestContext?.ensureFolderConversationTabs(1))
-    await waitFor(() =>
-      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-    )
-    expect(latestContext?.tabs.map((tab) => tab.id)).toEqual(
-      expect.arrayContaining(["conv-1-codex-1", "conv-1-codex-2"])
-    )
-    expect(latestContext?.tabs.map((tab) => tab.id)).not.toContain(
-      "conv-2-codex-3"
-    )
-  })
-
-  it("materializes an exact folder's historical tabs idempotently", async () => {
-    await renderHydrated()
-    act(() => latestContext?.ensureFolderConversationTabs(1))
-    await waitFor(() =>
-      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    )
-
-    act(() => {
-      latestContext?.ensureFolderConversationTabs(2)
-      latestContext?.ensureFolderConversationTabs(2)
-    })
-
-    const ids = latestContext?.tabs.map((tab) => tab.id) ?? []
-    expect(ids).toContain("conv-2-codex-3")
-    expect(ids.filter((id) => id === "conv-2-codex-3")).toHaveLength(1)
-    expect(ids.filter((id) => id === "conv-1-codex-1")).toHaveLength(1)
-    expect(ids.filter((id) => id === "conv-1-codex-2")).toHaveLength(1)
   })
 
   it("keeps the normal empty shell without synthesizing an Agent draft when there are no folders", async () => {
@@ -941,7 +756,7 @@ describe("TabProvider post-hydration recovery", () => {
     await renderHydrated()
     saveLastActiveContextMock.mockClear()
     act(() => {
-      latestContext?.openTab(1, 1, "codex", true, "First")
+      seedConversationTab(1, 1, "First")
       latestContext?.switchTab("conv-1-codex-1")
     })
     await waitFor(() =>
@@ -1030,7 +845,7 @@ describe("TabProvider sub-session tabs", () => {
     renderTabs()
     await act(async () => {})
     act(() => {
-      latestContext?.openTab(1, 1, "codex", true)
+      seedConversationTab(1, 1)
     })
     await act(async () => {})
     expect(getFolderConversationMock).not.toHaveBeenCalled()
@@ -1056,7 +871,7 @@ describe("TabProvider sub-session tabs", () => {
     renderTabs()
     await act(async () => {})
     act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+      seedConversationTab(1, 99)
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledWith(99)
@@ -1072,7 +887,7 @@ describe("TabProvider sub-session tabs", () => {
     renderTabs()
     await act(async () => {})
     act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+      seedConversationTab(1, 99)
     })
     await act(async () => {})
     expect(getFolderConversationMock).not.toHaveBeenCalled()
@@ -1087,7 +902,7 @@ describe("TabProvider sub-session tabs", () => {
     renderTabs()
     await act(async () => {})
     act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+      seedConversationTab(1, 99)
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
@@ -1100,7 +915,7 @@ describe("TabProvider sub-session tabs", () => {
     await act(async () => {})
     // Reopen → a pruned cache forces a fresh fetch (a leaked entry would not).
     act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+      seedConversationTab(1, 99)
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledTimes(2)
@@ -1118,9 +933,9 @@ describe("TabProvider sub-session tabs", () => {
     await act(async () => {})
     // Open three unresolved tabs; the last one opened is active by default.
     act(() => {
-      latestContext?.openTab(1, 90, "codex", false, "Ninety")
-      latestContext?.openTab(1, 91, "codex", false, "Ninety-one")
-      latestContext?.openTab(1, 92, "codex", true, "Ninety-two")
+      seedConversationTab(1, 90, "Ninety")
+      seedConversationTab(1, 91, "Ninety-one")
+      seedConversationTab(1, 92, "Ninety-two")
     })
     await act(async () => {})
     // Only the active tab (92) should have been fetched.
@@ -1141,8 +956,8 @@ describe("TabProvider sub-session tabs", () => {
     await act(async () => {})
     // Open two unresolved tabs; the second is active.
     act(() => {
-      latestContext?.openTab(1, 90, "codex", false, "Ninety")
-      latestContext?.openTab(1, 91, "codex", true, "Ninety-one")
+      seedConversationTab(1, 90, "Ninety")
+      seedConversationTab(1, 91, "Ninety-one")
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
@@ -1169,8 +984,8 @@ describe("TabProvider sub-session tabs", () => {
     await act(async () => {})
     // Open two unresolved tabs; only the active one (92) should seed.
     act(() => {
-      latestContext?.openTab(1, 91, "codex", false, "Ninety-one")
-      latestContext?.openTab(1, 92, "codex", true, "Ninety-two")
+      seedConversationTab(1, 91, "Ninety-one")
+      seedConversationTab(1, 92, "Ninety-two")
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledTimes(1)

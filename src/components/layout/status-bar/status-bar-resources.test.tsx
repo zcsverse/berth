@@ -49,7 +49,8 @@ describe("StatusBarResources", () => {
             cpuPercent: 3,
             memory: GB,
             processes: [
-              { pid: 10, name: "berth-gui", cpuPercent: 3, memory: GB },
+              { pid: 10, name: "berth-gui", cpuPercent: 2, memory: GB / 2 },
+              { pid: 11, name: "berth-gui", cpuPercent: 1, memory: GB / 2 },
             ],
           },
           { kind: "agents", cpuPercent: 0, memory: 0, processes: [] },
@@ -62,8 +63,13 @@ describe("StatusBarResources", () => {
     expect(trigger.textContent).toContain("Mem 25%")
 
     fireEvent.click(trigger)
+    // 同名进程合成一行，不列 pid
     expect(await screen.findByText("berth-gui")).toBeTruthy()
+    expect(screen.getByText("×2")).toBeTruthy()
+    expect(screen.queryByText("10")).toBeNull()
     expect(screen.getByText("Interface")).toBeTruthy()
+    // 空组不列
+    expect(screen.queryByText("Processes in terminals")).toBeNull()
     expect(screen.getByText("50.0 GB / 100.0 GB")).toBeTruthy()
     // 没有交换区就不列
     expect(screen.queryByText("Swap")).toBeNull()

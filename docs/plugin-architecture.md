@@ -80,8 +80,9 @@
 
 页面环境：
 - 地址：桌面 `http://berth-plugin.localhost/<id>/<包内路径>`（CEF 三平台一致），与主窗口不同源，
-  iframe `sandbox="allow-scripts allow-same-origin"`；远程浏览器经同源的 `/__berth/plugin/<id>/…`，iframe 只给
-  `allow-scripts`（不透明源，资源响应带 CORS；`localStorage` 由桥换成内存实现）。插件停用后地址即失效。
+  iframe `sandbox="allow-scripts allow-same-origin"`；远程浏览器经同源的 `/__berth/plugin/<令牌>/<id>/…`，iframe 只给
+  `allow-scripts`（不透明源，取资源不带 cookie，由地址里从登录 session 派生的令牌鉴权；资源响应带 CORS 与
+  `Referrer-Policy: no-referrer`；`localStorage` 由桥换成内存实现）。插件停用后地址即失效。
 - 宿主在 html 的 `<head>` 最前注入桥脚本（`berth-plugin-api/src/page.js`），页面里的 `window.berth` 就是它；
   页面 CSP 只许加载包内资源与 data / blob（声明了 `network` 权限的插件额外放行 `img-src https:`），不许联网请求、不许再嵌 frame。页面脚本必须是包内文件，不能写内联 `<script>`
   或 `onclick=` 之类的内联事件：CEF 往每个框架注入自己的脚本并把哈希追加进 `script-src`，`'unsafe-inline'` 随之失效，
@@ -90,7 +91,8 @@
   之后 `berth.ready` resolve。宿主发通知 `ui.theme`、`editor.externalChange`、`editor.drop`，调钩子 `editor.render`；
   页面发通知 `editor.change`、`ui.key`（带修饰键的按键，宿主当作自己的快捷键处理；Ctrl/⌘+S 归宿主保存）。
 - 宿主实现的方法：`devices.*`（权限 `devices`，`src/lib/plugins/plugin-devices.ts`）、`files.readText` / `readBase64` / `open`（相对 files 根，权限 `project.files`；`open` 也收绝对路径，只把文件开给用户，内容不回页面）、`agent.attach`（权限 `agent`，
-  放进当前 Agent 终端的输入框，没有时复制到剪贴板）、`sessions.open`（无需权限，在工作区打开项目里的 Agent 会话，内容不回页面）、`ui.notify` / `openUrl`、`env.project`、`scripts.run`；`storage`、`data` 经接口层后端执行。
+  放进当前 Agent 终端的输入框，没有时复制到剪贴板）、`agent.run`（权限 `agent`，发进默认专家的私聊交给后台成员去做，不碰终端；
+  进度、审批、「查看过程」在插件页底部状态条，`src/components/plugins/agent-run.tsx`）、`sessions.open`（无需权限，在工作区打开项目里的 Agent 会话，内容不回页面）、`ui.notify` / `openUrl`、`env.project`、`scripts.run`；`storage`、`data` 经接口层后端执行。
 
 ### 2.5 界面两层
 
@@ -124,7 +126,7 @@
 | `env` | 两者 | 无 | 平台、Berth 版本、当前项目、调用方 Agent（`agent()`） |
 | `data` | 脚本 | 无 | TOML 解析 / 生成（JSON 用内置 `JSON`） |
 | `http` | 脚本 | `network` | 发 HTTP 请求（`fetch`、并发 `fetchAll`，可选宿主退避重试 `retry`），拿状态、响应头与文本 |
-| `devices` | 页面 | `devices` | 设备管理：列、增删、检测（`inspect` 只给原始结果，检查清单由插件得出）、挑选显示在侧栏的对方项目、在对方建项目、开 SSH 终端、配置免密；通知 `devices.changed` / `devices.select`。宿主按契约认面板：有 `devices` 权限的侧栏 `view.page`，不认插件 id。本机是 id 0 的设备（概览、项目、`addProject` 弹目录选择框、开终端）。连接与对方项目 / 终端并入本机由宿主负责 |
+| `devices` | 页面 | `devices` | 设备管理：列、增删、检测（`inspect` 只给原始结果，检查清单由插件得出）、挑选显示在侧栏的对方项目、在对方建项目、开 SSH 终端、配置免密、资源快照（`stats(id)`，id 0 为本机；对方太旧 `device.berthOutdated`，没装 `device.noBerth`）；通知 `devices.changed` / `devices.select`。宿主按契约认面板：有 `devices` 权限的侧栏 `view.page`，不认插件 id。本机是 id 0 的设备（概览、项目、`addProject` 弹目录选择框、开终端）。连接与对方项目 / 终端并入本机由宿主负责 |
 | `editor` | 两者 | 无（`render` 要 `fs`） | `render`：请 Berth 窗口用本插件 `embed` 编辑器页面把文件渲染成图片写盘（只在 `tools run/call`，要求窗口开着） |
 
 ## 4. 接入点（`contributes`）
@@ -140,6 +142,7 @@
 | `extract` | 后缀、程序参数 | — | 文档文本进 Agent 上下文 |
 | `install` | 程序名、路径、版本参数、更新来源；包内安装脚本 | — | 一键安装 / 更新 |
 | `guide` | 包内 `usage.md` | — | Agent 提示词、`berth tools show` |
+| `settings` | 声明式 `fields`（可选 `script` / `storageKey` / `actions`）与/或自定义 `page`（包内 HTML） | — | 设置 → 工具页的配置表单、自定义设置页、数据持久化（`storage.json`） |
 
 新增接入点 = 新增一个键 + 宿主一处消费，不动已有键。
 
@@ -284,8 +287,11 @@
 | 2026-11-11 | 新增脚本命名空间 `editor@1`（`render`，经 control `editor.render` 交给窗口）；`onRender` 入参加 `format`；插件包约定目录加 `skills/`，`tools show` 列出包内 skill；侧栏页面收文件树拖放（通知 `view.drop`，`ViewContext.onDrop`）；脚本 `fs.readBase64` |
 | 2026-11-11 | http@1 加 `fetchAll` 与请求可选 `retry`；页面 `scripts.run` 第三参 `{ signal }`（宿主中断脚本与进行中的 http，经 `scripts.cancel`）；env@1 加 `agent()`；knowledge@1 脚本实现 `findSource` / `addSource`（berth-cli 与 GUI 都注入）；错误可带 `data`（`BerthError.data`） |
 | 2026-11-24 | 开放 `view` 的 `location: "tab"` + `page`（阅读区 `PluginTabPage` 承载第 2 层页面）；`open-view` 增加可选 `tabTitle`；`PluginPageFrame` 放行剪贴板权限；声明 `network` 权限的插件页面 CSP 放行 `img-src https:` |
+| 2026-11-25 | 新增 `settings` 接入点（`contributes.settings`：支持第 1 层声明式 `fields` + 可选 `script`/`actions` 与第 2 层自定义 `page`）；`plugins.json` 支持自定义插件目录（`directory`）与多插件仓库（`repositories`） |
 | 2026-11-22 | 新增页面命名空间 `sessions@1`（`open`；随侧栏群组「会话」页并入 `sounding` 插件） |
 | 2026-11-20 | 新增页面命名空间 `devices@1` 与权限 `devices`（随设备管理提取成 `devices` 插件；同日未发布前改定：`inspect` 只给原始结果，本机为 id 0，面板按权限认） |
+| 2026-11-26 | agent@1 页面加 `run({ prompt, label? })`：交给后台专家（私聊账本），返回 `{ seq }`；默认专家本机记住，状态条里可换 |
+| 2026-11-26 | `devices@1` 加 `stats(id)`：资源快照，错误码 `device.berthOutdated` / `device.noBerth` / `device.timeout` |
 | 2026-10-30 | 界面两层（§2.5）；`view` 接入点定义第 1 层声明式视图（§4.1，`list` / `detail`，动作 `open-url` / `open-view` / `script` / `copy`；`req.locale` / `refresh` / `dropdown`；`list.dropdown` / `note`；图标名与 `inline` 动作；动作 `clone` / `send-to-agent`）；新增 `http@1` |
 
 ## 8. 与现状的迁移
@@ -302,4 +308,6 @@
 - 内置设备页 → 官方 `devices` 插件的侧栏 `view.page`（经 `devices@1`）；2026-11-20 删除内置设备页与添加设备 / 在设备上建项目 /
   在设备上启动的对话框（`docs/REMOVED.md`）。设备连接、项目列表里的设备分组仍在宿主（状态栏设备段已删，见 `docs/REMOVED.md`）。
 - 内置「想法」→ 官方 `ideas` 插件的侧栏 `view.page`；2026-11-06 删除内置代码，数据从 `.berth/knowledge/想法/` 移到
-  `.berth/ideas/`（`docs/REMOVED.md`）。
+  `.berth/ideas/`（`docs/REMOVED.md`）。2026-11-26 想法并回宿主的任务：一件事一个任务文件，从「想法」走到「已完成」，侧栏「待办」统一显示；
+  `ideas` 插件删除，旧数据在首次列任务时迁移；`todos` 插件去掉侧栏页面，只留数据与脚本，显示在「待办 · 今天」
+  （`docs/REMOVED.md`）。

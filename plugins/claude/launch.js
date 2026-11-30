@@ -236,6 +236,50 @@ function reportAssets(
   ctx.report?.(items)
 }
 
+/** launch 与 acp 共用的装配：会话设置、专家资产、提示词与服务商环境（各自再换成 CLI 参数或 SDK 选项）。 */
+async function assemble(
+  /** @type {import("berth").LaunchContext} */ ctx,
+  /** @type {string | null} */ model
+) {
+  const env = providerEnv(ctx.provider)
+  const root = ctx.paths.tmp
+  const settings = JSON.parse(
+    await berth.fs.readText(`${ctx.paths.package}/private/base-settings.json`)
+  )
+  Object.assign(settings, pickerSettings(ctx.provider, model))
+  const expert = ctx.expert
+  /** @type {string[]} */
+  const plugins = []
+  let mcpPath = null
+  if (expert) {
+    // 专家记忆由专家资产提供；原生记忆按项目存，混进来就分不清了。
+    env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1"
+    if (expert.skills.length)
+      plugins.push(await skillsPlugin(`${root}/skills-plugin`, expert.skills))
+    for (const plugin of expert.plugins) plugins.push(plugin.path)
+    // inspect() 按这个路径核对 MCP。
+    if (Object.keys(expert.mcp).length)
+      mcpPath = await writePrivate(`${root}/mcp.json`, {
+        mcpServers: expert.mcp,
+      })
+  }
+  // 专家提示词 + Berth 能力索引合成一份：每个经 Berth 启动的会话都知道可用的 berth 命令。
+  const memory = await memoryIndex(ctx)
+  const prompt = [expert?.prompt, memory?.text, ctx.brief]
+    .filter(Boolean)
+    .join("\n\n")
+  ctx.plan({
+    expert: expert?.id ?? null,
+    prompt: Boolean(expert?.prompt),
+    skills: expert ? expert.skills.map((skill) => skill.name) : [],
+    mcp: expert ? Object.keys(expert.mcp) : [],
+    settingSources: SETTING_SOURCES,
+    claudeConfigDir: berth.env.vars.CLAUDE_CONFIG_DIR ?? null,
+  })
+  reportAssets(ctx, memory)
+  return { env, settings, plugins, mcpPath, prompt }
+}
+
 /** @type {import("berth").AgentHooks} */
 export default {
   args(inputs) {
@@ -337,60 +381,66 @@ export default {
   },
 
   async launch(ctx) {
-    const env = providerEnv(ctx.provider)
-    const root = ctx.paths.tmp
-    const settings = JSON.parse(
-      await berth.fs.readText(`${ctx.paths.package}/private/base-settings.json`)
-    )
-    Object.assign(
-      settings,
-      pickerSettings(ctx.provider, selectedModel(ctx.args))
+    const { env, settings, plugins, mcpPath, prompt } = await assemble(
+      ctx,
+      selectedModel(ctx.args)
     )
     settings.hooks = berthHooks(ctx)
     const args = [
       "--setting-sources",
       SETTING_SOURCES,
       "--settings",
-      await writePrivate(`${root}/settings.json`, settings),
+      await writePrivate(`${ctx.paths.tmp}/settings.json`, settings),
     ]
-    const expert = ctx.expert
-    if (expert) {
-      // 专家记忆由专家资产提供；原生记忆按项目存，混进来就分不清了。
-      env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1"
-      if (expert.skills.length)
-        args.push(
-          "--plugin-dir",
-          await skillsPlugin(`${root}/skills-plugin`, expert.skills)
-        )
-      for (const plugin of expert.plugins)
-        args.push("--plugin-dir", plugin.path)
-      if (Object.keys(expert.mcp).length) {
-        args.push(
-          `--mcp-config=${await writePrivate(`${root}/mcp.json`, { mcpServers: expert.mcp })}`
-        )
-      }
-    }
-    // 专家提示词 + Berth 能力索引合成一个文件：每个经 Berth 启动的会话都知道可用的 berth 命令。
-    const memory = await memoryIndex(ctx)
-    const prompt = [expert?.prompt, memory?.text, ctx.brief]
-      .filter(Boolean)
-      .join("\n\n")
+    for (const plugin of plugins) args.push("--plugin-dir", plugin)
+    if (mcpPath) args.push(`--mcp-config=${mcpPath}`)
     if (prompt) {
-      const promptPath = `${root}/system-prompt.md`
+      const promptPath = `${ctx.paths.tmp}/system-prompt.md`
       await berth.fs.writeText(promptPath, prompt + "\n", { mode: 0o600 })
       args.push("--append-system-prompt-file", promptPath)
     }
     args.push(...ctx.args)
-    ctx.plan({
-      expert: expert?.id ?? null,
-      prompt: Boolean(expert?.prompt),
-      skills: expert ? expert.skills.map((skill) => skill.name) : [],
-      mcp: expert ? Object.keys(expert.mcp) : [],
-      settingSources: SETTING_SOURCES,
-      claudeConfigDir: berth.env.vars.CLAUDE_CONFIG_DIR ?? null,
-    })
-    reportAssets(ctx, memory)
     await trustCwdForScheduledRun(ctx)
     return berth.process.run("claude", args, { env })
+  },
+
+  async acp(ctx) {
+    const node = await berth.process.which("node")
+    if (!node)
+      throw new Error(
+        "找不到 node：claude-agent-acp 需要 Node.js，先装 Node 再试"
+      )
+    const claude = await berth.process.which("claude")
+    if (!claude)
+      throw new Error("找不到 claude，先在设置 → 工具里安装 Claude Code")
+    const model = textInput(ctx.inputs, "model")
+    const { env, settings, plugins, mcpPath, prompt } = await assemble(
+      ctx,
+      model
+    )
+    // 适配器把这些选项交给 Claude Agent SDK（_meta.claudeCode.options），与终端启动的参数一一对应。
+    // 启动栏的权限模式、推理强度没有对应：适配器的初始模式只读 settings 文件，会话里可再切。
+    /** @type {Record<string, unknown>} */
+    const options = {
+      settingSources: SETTING_SOURCES.split(","),
+      settings,
+      plugins: plugins.map((path) => ({ type: "local", path })),
+      env,
+    }
+    if (mcpPath) options.mcpServers = ctx.expert?.mcp
+    if (model) options.model = model
+    return {
+      argv: [node, `${ctx.paths.package}/private/acp/claude-agent-acp.mjs`],
+      // 用用户自己装的 claude，不用 SDK 自带的那份（打包时没带）。
+      env: { CLAUDE_CODE_EXECUTABLE: claude },
+      sessionMeta: {
+        claudeCode: { options },
+        // 追加在 Claude Code 默认系统提示词之后，同终端的 --append-system-prompt-file。
+        ...(prompt ? { systemPrompt: { append: prompt } } : {}),
+      },
+      // claude-agent-acp 把 session/new 的 mcpServers 并进会话（0.112.0 实测可调用）。
+      delegation: true,
+      modelOption: ctx.provider && model ? model : undefined,
+    }
   },
 }

@@ -267,7 +267,8 @@ fn create_writes_a_single_task_file_and_done_then_archive() {
             description: String::new(),
             branch: None,
             base: None,
-            idea: Some("2026-10-17-101500".into()),
+            idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -276,19 +277,17 @@ fn create_writes_a_single_task_file_and_done_then_archive() {
     let path = repo.data.join("tasks").join(format!("{name}.md"));
     assert_eq!(created["prd"].as_str().unwrap(), path.to_str().unwrap());
     let text = fs::read_to_string(&path).unwrap();
-    for heading in ["## 目标", "## 不做", "## 试用建议", "## 记录"] {
-        assert_eq!(text.matches(heading).count(), 1, "{heading}");
-    }
-    assert!(!text.contains("## 步骤") && !text.contains("## 验收") && !text.contains("priority"), "{text}");
+    assert!(text.ends_with("---\n\n## 我的想法\n\n## Agent\n"), "{text}");
     assert_eq!(created["task"]["title"], "新任务: 带冒号");
-    assert_eq!(created["task"]["status"], "规划中");
+    assert_eq!(created["task"]["status"], "想法");
+    assert_eq!(created["task"]["type"], "任务");
     let view = show(&repo.main, Some("fresh")).unwrap();
     assert_eq!(view.title, "新任务: 带冒号");
-    assert_eq!(view.idea.as_deref(), Some("2026-10-17-101500"));
+    assert_eq!(view.kind, "任务");
     assert!(!view.prd_text.contains("title:"), "正文不带 frontmatter");
-    assert_eq!(view.steps[0].id.as_deref(), Some("S1"));
+    assert!(view.steps.is_empty(), "新事项没有步骤，等 Agent 写");
 
-    // 带描述时描述就是正文。
+    // 描述是 Agent 自己的补充，进「Agent」一节；类型只认猜想 / 任务。
     let described = create(
         &repo.main,
         CreateOptions {
@@ -298,11 +297,25 @@ fn create_writes_a_single_task_file_and_done_then_archive() {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
     let text = fs::read_to_string(described["prd"].as_str().unwrap()).unwrap();
-    assert!(text.ends_with("---\n\n## 目标\n\n一句话结果。\n\n## 验收\n\n- [ ] 做完\n"));
+    assert!(text.ends_with("## Agent\n\n## 目标\n\n一句话结果。\n\n## 验收\n\n- [ ] 做完\n"), "{text}");
+    let wrong = create(
+        &repo.main,
+        CreateOptions {
+            title: "错的".into(),
+            slug: None,
+            description: String::new(),
+            branch: None,
+            base: None,
+            idea: None,
+            kind: Some("杂项".into()),
+        },
+    );
+    assert_eq!(wrong.unwrap_err().code, "invalid_input");
     let listed = list(&repo.main, false, 200).unwrap();
     let entry = listed["tasks"]
         .as_array()
@@ -310,7 +323,7 @@ fn create_writes_a_single_task_file_and_done_then_archive() {
         .iter()
         .find(|task| task["id"] == name.as_str())
         .unwrap();
-    assert_eq!(entry["status"], "planning");
+    assert_eq!(entry["status"], "idea");
     assert_eq!(entry["title"], "新任务: 带冒号");
 
     // 旧任务（目录）与单文件任务并存。
@@ -323,7 +336,7 @@ fn create_writes_a_single_task_file_and_done_then_archive() {
     assert!(fs::read_to_string(&archived_path).unwrap().contains("status: 已完成"));
 }
 
-const PLAN: &str = "- id: S1\n  do: 写 a\n  change: a.txt\n  verify: cat a.txt\n- id: S2\n  do: 写 b\n  change: b.txt\n  verify: cat b.txt\n";
+const PLAN: &str = "- id: S1\n  title: 写 a\n  do: 写 a\n  change: a.txt\n  verify: cat a.txt\n- id: S2\n  title: 写 b\n  do: 写 b\n  change: b.txt\n  verify: cat b.txt\n";
 
 #[test]
 fn single_file_task_steps_are_ticked_from_trailer_commits() {
@@ -332,18 +345,29 @@ fn single_file_task_steps_are_ticked_from_trailer_commits() {
     let name = show(&repo.main, Some("flow")).unwrap().task_dir_name;
     let path = repo.data.join("tasks").join(format!("{name}.md"));
 
-    // 占位步骤没填完不能开工。
+    // 没有步骤不能开工；步骤缺标题也不行。
     let error = begin(&repo.main, "flow").unwrap_err();
     assert_eq!(error.code, "invalid_state");
-    assert!(error.message.contains("S1.do"), "{}", error.message);
+    assert!(error.message.contains("No steps"), "{}", error.message);
+    let mut untitled: Vec<FileStep> = serde_yaml::from_str(PLAN).unwrap();
+    untitled[1].title.clear();
+    save(&repo.main, "flow", SaveOptions { steps: Some(untitled), ..Default::default() }).unwrap();
+    assert!(begin(&repo.main, "flow").unwrap_err().message.contains("S2.title"));
 
     // 任务页保存步骤与正文；正文以加载时为基准，磁盘已变就拒绝。
     let steps: Vec<FileStep> = serde_yaml::from_str(PLAN).unwrap();
     let body = show(&repo.main, Some("flow")).unwrap().prd_text;
-    let edited = body.replace("## 记录", "## 记录\n\n- 用户补充");
-    save(&repo.main, "flow", Some(steps), Some((body.clone(), edited.clone()))).unwrap();
+    let edited = body.replace("## Agent", "## Agent\n\n用户补充");
+    save(
+        &repo.main,
+        "flow",
+        SaveOptions { steps: Some(steps), body: Some((body.clone(), edited.clone())), ..Default::default() },
+    )
+    .unwrap();
     assert_eq!(
-        save(&repo.main, "flow", None, Some((body, "x".into()))).unwrap_err().code,
+        save(&repo.main, "flow", SaveOptions { body: Some((body, "x".into())), ..Default::default() })
+            .unwrap_err()
+            .code,
         "conflict"
     );
     let text = fs::read_to_string(&path).unwrap();
@@ -366,7 +390,6 @@ fn single_file_task_steps_are_ticked_from_trailer_commits() {
     assert_eq!(ticked["next"]["id"], "S2");
     assert_eq!(ticked["next"]["verify"], "cat b.txt");
     assert_eq!(ticked["steps"], json!(["[x] S1 写 a", "[ ] S2 写 b"]));
-    assert_eq!(ticked["notes"], json!(["- 用户补充"]));
     let text = fs::read_to_string(&path).unwrap();
     // 像数字的短 hash 会被 YAML 加引号，这里不比引号。
     assert!(text.contains("commit: ") && text.contains(&hash), "{text}");
@@ -383,9 +406,10 @@ fn single_file_task_steps_are_ticked_from_trailer_commits() {
     repo.commit(&repo.main, "b.txt", &format!("feat: b\n\nTask: {name} S2"));
     let last = step(&repo.main, "flow", "S2").unwrap();
     assert!(last["next"].is_null());
-    // 不要求逐条确认；主目录直接提交：最后一步记下就完成并归档。
-    assert!(last.get("acceptance").is_none());
-    assert_eq!(last["settled"]["archived"], true);
+    assert!(last["then"].as_str().unwrap().contains("user marks it done"), "做完最后一步不自动完成");
+    assert!(!show(&repo.main, Some("flow")).unwrap().archived);
+    // 用户点「完成」才归档。
+    complete(&repo.main, Some("flow")).unwrap();
     let view = show(&repo.main, Some("flow")).unwrap();
     assert!(view.archived && !view.abandoned);
 
@@ -403,13 +427,13 @@ fn single_file_task_steps_are_ticked_from_trailer_commits() {
 fn planned_task(repo: &Repo, slug: &str) -> String {
     new_task(repo, slug);
     let steps: Vec<FileStep> = serde_yaml::from_str(PLAN).unwrap();
-    save(&repo.main, slug, Some(steps), None).unwrap();
+    save(&repo.main, slug, SaveOptions { steps: Some(steps), ..Default::default() }).unwrap();
     begin(&repo.main, slug).unwrap();
     show(&repo.main, Some(slug)).unwrap().task_dir_name
 }
 
 #[test]
-fn a_worktree_task_archives_only_after_every_step_is_merged() {
+fn a_task_with_every_step_merged_stays_open_until_the_user_completes_it() {
     let repo = Repo::new();
     let name = planned_task(&repo, "merged");
     let wt = repo.worktree("feat");
@@ -417,66 +441,99 @@ fn a_worktree_task_archives_only_after_every_step_is_merged() {
     repo.commit(&wt, "a.txt", &format!("feat: a\n\nTask: {name} S1"));
     repo.commit(&wt, "b.txt", &format!("feat: b\n\nTask: {name} S2"));
     step(&wt, "merged", "S1").unwrap();
-    let last = step(&wt, "merged", "S2").unwrap();
-    assert!(last.get("settled").is_none(), "没合并不归档");
-    assert!(settle_merged(&repo.main).unwrap().is_empty());
-    assert!(!show(&repo.main, Some("merged")).unwrap().archived);
-
+    step(&wt, "merged", "S2").unwrap();
     sh(&repo.main, &["git", "merge", "-q", "--no-ff", "-m", "merge", "feat"]);
-    // 记下提交的文件和合并后的状态都在主项目：下一次任务列表补上归档。
-    let settled = settle_merged(&repo.main).unwrap();
-    assert_eq!(settled.len(), 1);
-    assert_eq!(settled[0]["taskDirName"], name.as_str());
-    assert!(show(&repo.main, Some("merged")).unwrap().archived);
-    assert!(settle_merged(&repo.main).unwrap().is_empty());
+    list(&repo.main, true, 200).unwrap();
+    let view = show(&repo.main, Some("merged")).unwrap();
+    assert!(view.steps.iter().all(|step| step.state == "merged"));
+    assert!(!view.archived && view.state == "running", "全部合并也不自动归档");
 }
 
 #[test]
-fn partly_merged_stepless_legacy_and_unticked_tasks_stay_open() {
+fn an_idea_keeps_its_type_and_its_text_is_edited_in_place() {
     let repo = Repo::new();
-    // 只完成一步。
-    let name = planned_task(&repo, "partial");
-    repo.commit(&repo.main, "a.txt", &format!("feat: a\n\nTask: {name} S1"));
-    step(&repo.main, "partial", "S1").unwrap();
-    // 提交都进了分支，但最后一步还没 `step`：不抢在它前面归档。
-    repo.commit(&repo.main, "b.txt", &format!("feat: b\n\nTask: {name} S2"));
-    // 没有步骤的单文件任务。
-    new_task(&repo, "stepless");
-    save(&repo.main, "stepless", Some(Vec::new()), None).unwrap();
-    // 旧任务（Repo::new 的 demo）即使验收和步骤都勾了也不动。
-    fs::write(
-        repo.data.join("tasks/10-01-demo/prd.md"),
-        PRD.replace("[ ]", "[x]"),
+    let created = create(
+        &repo.main,
+        CreateOptions {
+            title: "群组消息折叠".into(),
+            slug: Some("fold".into()),
+            description: String::new(),
+            branch: None,
+            base: None,
+            idea: Some("一屏全是工具调用".into()),
+            kind: Some("猜想".into()),
+        },
     )
     .unwrap();
-    assert!(settle_merged(&repo.main).unwrap().is_empty());
-    for task in ["partial", "stepless", "demo"] {
-        assert!(!show(&repo.main, Some(task)).unwrap().archived, "{task}");
-    }
+    let name = created["taskDirName"].as_str().unwrap().to_owned();
+    let text = fs::read_to_string(created["prd"].as_str().unwrap()).unwrap();
+    assert!(text.contains("status: 想法") && text.contains("type: 猜想") && !text.contains("steps:"), "{text}");
+    assert!(text.contains("## 我的想法\n\n一屏全是工具调用\n\n## Agent"), "{text}");
+    let listed = list(&repo.main, false, 200).unwrap();
+    assert!(listed["tasks"].as_array().unwrap().iter().any(|task| task["id"] == name.as_str() && task["status"] == "idea"));
+    assert!(listed.get("template").is_none());
+    let view = show(&repo.main, Some("fold")).unwrap();
+    assert_eq!((view.state, view.kind.as_str()), ("idea", "猜想"));
+
+    // 用户改想法：以加载时的内容为基准，就地改，不留版本；磁盘已变就拒绝。
+    let idea = |base: &str, next: &str| SaveOptions { idea: Some((base.into(), next.into())), ..Default::default() };
+    save(&repo.main, "fold", idea("一屏全是工具调用", "一屏全是工具调用\n\n折成一行")).unwrap();
+    assert_eq!(save(&repo.main, "fold", idea("旧的", "x")).unwrap_err().code, "conflict");
+    assert!(show(&repo.main, Some("fold")).unwrap().prd_text.contains("折成一行\n\n## Agent"));
+    assert!(!repo.data.join("tasks/.history").exists());
+
+    // 类型可以改；有了步骤仍是想法，开工才进行中。
+    let kind = |kind: &str| SaveOptions { kind: Some(kind.into()), ..Default::default() };
+    assert_eq!(save(&repo.main, "fold", kind("杂项")).unwrap_err().code, "invalid_input");
+    save(&repo.main, "fold", kind("任务")).unwrap();
+    let steps: Vec<FileStep> = serde_yaml::from_str(PLAN).unwrap();
+    save(&repo.main, "fold", SaveOptions { steps: Some(steps), ..Default::default() }).unwrap();
+    let view = show(&repo.main, Some("fold")).unwrap();
+    assert_eq!((view.state, view.kind.as_str()), ("idea", "任务"));
+    begin(&repo.main, "fold").unwrap();
+    assert_eq!(show(&repo.main, Some("fold")).unwrap().state, "running");
 }
 
 #[test]
-fn a_reopened_task_stays_open_until_a_new_step_lands() {
+fn old_ideas_are_merged_into_tasks_once() {
     let repo = Repo::new();
-    let name = planned_task(&repo, "again");
-    repo.commit(&repo.main, "a.txt", &format!("feat: a\n\nTask: {name} S1"));
-    step(&repo.main, "again", "S1").unwrap();
-    repo.commit(&repo.main, "b.txt", &format!("feat: b\n\nTask: {name} S2"));
-    step(&repo.main, "again", "S2").unwrap();
-    assert!(show(&repo.main, Some("again")).unwrap().archived);
+    let target = planned_task(&repo, "landed");
+    let ideas = repo.data.join("ideas");
+    fs::create_dir_all(ideas.join("归档")).unwrap();
+    fs::write(
+        ideas.join("2026-10-13-223110-2.idea.md"),
+        "---\ntype: 想法\nstatus: 讨论中\ntags: [工具栏]\n---\n\n工具栏改成固定骨架\n\n## 讨论\n\n- 10-13 Agent：先量\n\n## 结论\n",
+    )
+    .unwrap();
+    fs::write(
+        ideas.join("归档/2026-10-14-055950.idea.md"),
+        format!("---\nstatus: 已落地\n---\n\n要一个落地的东西\n\n## 讨论\n\n## 结论\n\n→ 任务 {target}\n"),
+    )
+    .unwrap();
+    fs::write(
+        ideas.join("归档/2026-10-15-000000.idea.md"),
+        "---\nstatus: 已放下\n---\n\n不做的事\n\n## 结论\n\n放下：重复\n",
+    )
+    .unwrap();
 
-    reopen(&repo.main, "again").unwrap();
-    assert!(settle_merged(&repo.main).unwrap().is_empty(), "重开不能马上又被归档");
-    assert!(!show(&repo.main, Some("again")).unwrap().archived);
+    let listed = list(&repo.main, true, 200).unwrap();
+    assert_eq!(listed["migratedIdeas"], 3, "{listed}");
+    assert!(!ideas.exists() && repo.data.join("ideas.migrated").is_dir(), "原目录留作备份");
 
-    let mut steps: Vec<FileStep> = serde_yaml::from_str(PLAN).unwrap();
-    for (item, commit) in steps.iter_mut().zip(show(&repo.main, Some("again")).unwrap().steps) {
-        item.commit = commit.commit.map(|commit| commit.hash);
-    }
-    steps.push(FileStep { id: "S3".into(), action: "修".into(), change: "c".into(), verify: "v".into(), commit: None });
-    save(&repo.main, "again", Some(steps), None).unwrap();
-    repo.commit(&repo.main, "c.txt", &format!("fix: c\n\nTask: {name} S3"));
-    assert_eq!(step(&repo.main, "again", "S3").unwrap()["settled"]["archived"], true);
+    let open = show(&repo.main, Some("10-13-idea")).unwrap();
+    assert_eq!(open.state, "idea");
+    assert!(open.prd_text.contains("## 我的想法\n\n工具栏改成固定骨架") && open.prd_text.contains("先量"));
+    assert_eq!(open.kind, "猜想");
+    assert!(open.prd_text.contains("## Agent\n\n- 10-13 Agent：先量"), "{}", open.prd_text);
+    assert!(show(&repo.main, Some("landed")).unwrap().prd_text.contains("要一个落地的东西"));
+    let dropped = show(&repo.main, Some("10-15-idea")).unwrap();
+    assert!(dropped.archived && dropped.prd_text.contains("放下：重复"));
+
+    // 再来一份同 id 的旧想法：已迁过的跳过。
+    fs::create_dir_all(&ideas).unwrap();
+    fs::write(ideas.join("2026-10-13-223110-2.idea.md"), "---\nstatus: 待讨论\n---\n\n重复\n").unwrap();
+    assert!(list(&repo.main, true, 200).unwrap().get("migratedIdeas").is_none());
+    assert!(repo.data.join("ideas.migrated-2").is_dir());
 }
 
 #[test]
@@ -492,6 +549,7 @@ fn create_and_start_report_running_tasks_and_warn_past_the_limit() {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -500,7 +558,7 @@ fn create_and_start_report_running_tasks_and_warn_past_the_limit() {
     planned_task(&repo, "three");
     new_task(&repo, "four");
     let steps: Vec<FileStep> = serde_yaml::from_str(PLAN).unwrap();
-    save(&repo.main, "four", Some(steps), None).unwrap();
+    save(&repo.main, "four", SaveOptions { steps: Some(steps), ..Default::default() }).unwrap();
     let started = begin(&repo.main, "four").unwrap();
     assert_eq!(started["running"].as_array().unwrap().len(), 4);
     assert!(started["warning"].as_str().unwrap().contains("4 tasks"), "警告但不阻止");
@@ -629,7 +687,12 @@ fn archiving_fills_the_knowledge_inbox_and_reopening_clears_it() {
     repo.commit(&repo.main, "a.txt", &format!("feat: a\n\nTask: {name} S1"));
     step(&repo.main, "boxed", "S1").unwrap();
     repo.commit(&repo.main, "b.txt", &format!("feat: b\n\nTask: {name} S2"));
-    let last = step(&repo.main, "boxed", "S2").unwrap();
+    step(&repo.main, "boxed", "S2").unwrap();
+    let body = show(&repo.main, Some("boxed")).unwrap().prd_text;
+    let agent = file::replace_section(&body, file::AGENT_SECTION, "结论：先测量");
+    let edited = file::replace_section(&agent, file::IDEA_SECTION, "第一段\n\n第二段");
+    save(&repo.main, "boxed", SaveOptions { body: Some((body, edited)), ..Default::default() }).unwrap();
+    let last = json!({"settled": complete(&repo.main, Some("boxed")).unwrap()});
 
     let items = inbox::list(&repo.main).unwrap();
     assert_eq!(items.len(), 1);
@@ -639,6 +702,8 @@ fn archiving_fills_the_knowledge_inbox_and_reopening_clears_it() {
     let text = fs::read_to_string(repo.data.join(&items[0].path)).unwrap();
     assert!(text.contains("## 提交\n\n- S1 ") && text.contains("写 a"), "{text}");
     assert!(text.contains("## 偏离记录\n\n- S1 换了文件"), "{text}");
+    assert!(text.contains("## Agent\n\n结论：先测量"), "{text}");
+    assert!(text.contains("## 我的想法\n\n第一段\n\n第二段"), "想法保留分段：{text}");
     assert!(text.contains("tasks/archive/"), "{text}");
 
     reopen(&repo.main, "boxed").unwrap();
@@ -1079,6 +1144,7 @@ fn a_task_assigned_to_a_worktree_group_inherits_its_branch_and_worktree() {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -1122,6 +1188,7 @@ fn new_task(repo: &Repo, slug: &str) {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -1402,6 +1469,7 @@ fn worktree_task_creation_uses_its_group_and_main_content_root() {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -1415,7 +1483,7 @@ fn worktree_task_creation_uses_its_group_and_main_content_root() {
         Some(group.as_str())
     );
     let view = show(&path, Some(name)).unwrap();
-    assert_eq!(view.state, "planning");
+    assert_eq!(view.state, "idea");
     assert_eq!(view.worktree.as_deref(), Some(path.to_str().unwrap()));
     assert!(created["task"].get("assignee").is_none());
 }
@@ -1452,6 +1520,7 @@ fn checkout_group_is_independent_of_tasks_and_preserves_history() {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -1675,6 +1744,7 @@ fn worktree_lists_only_tasks_assigned_to_its_group_from_main_records() {
             branch: None,
             base: None,
             idea: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -1757,4 +1827,52 @@ fn group_settings_default_and_chat_groups_skip_checkout_records() {
     // 群列表：main 在前，checkout 记录不算群。
     assert_eq!(group::chat_groups(main).unwrap(), vec!["main".to_owned(), "review".to_owned()]);
     assert!(!group::is_chat_group(main, &checkouts.iter().find(|(name, _)| name != "main").unwrap().0).unwrap());
+}
+
+#[test]
+fn personal_checkins_and_reminders_are_plain_files_and_old_todos_migrate_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("personal");
+    let today = "2026-11-26";
+    let daily = personal::add(&root, "学六级", "打卡", Some("2026-12-01"), today).unwrap();
+    assert_eq!((daily.id.as_str(), daily.due.as_deref()), ("学六级", None), "文件名就是标题，打卡没有日子");
+    let text = fs::read_to_string(&daily.path).unwrap();
+    assert!(text.contains("type: 打卡") && text.contains("## 我的想法\n\n学六级\n\n## Agent"), "{text}");
+    assert_eq!(personal::add(&root, "学六级", "打卡", None, today).unwrap().id, "学六级-2");
+    assert_eq!(personal::add(&root, "", "打卡", None, today).unwrap_err().code, "invalid_input");
+    assert_eq!(personal::add(&root, "x", "猜想", None, today).unwrap_err().code, "invalid_input");
+
+    // 打卡记今天、连续天数从今天往回数；提醒切换完成日。正文原样保留。
+    fs::write(&daily.path, text.replace("## Agent", "## Agent\n\n每天 30 分钟")).unwrap();
+    personal::toggle(&root, "学六级", "2026-11-25").unwrap();
+    let checked = personal::toggle(&root, "学六级", today).unwrap();
+    assert_eq!((checked.log.len(), checked.streak), (2, 2));
+    assert!(fs::read_to_string(&daily.path).unwrap().contains("每天 30 分钟"));
+    assert_eq!(personal::toggle(&root, "学六级", today).unwrap().streak, 1, "今天取消后从昨天数");
+    let reminder = personal::add(&root, "交房租", "提醒", Some("2026-11-30"), today).unwrap();
+    assert_eq!(personal::toggle(&root, &reminder.id, today).unwrap().done.as_deref(), Some(today));
+    assert_eq!(personal::toggle(&root, &reminder.id, today).unwrap().done, None);
+
+    let listed = personal::list(&root, today).unwrap();
+    let kinds: Vec<&str> = listed["items"].as_array().unwrap().iter().map(|item| item["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["打卡", "打卡", "提醒"], "打卡在前");
+    personal::remove(&root, "学六级-2").unwrap();
+    assert_eq!(personal::remove(&root, "学六级-2").unwrap_err().code, "not_found");
+    assert_eq!(personal::remove(&root, "../x").unwrap_err().code, "invalid_input");
+
+    // 旧 To-dos 插件数据迁成文件，原文件留作备份；再迁一次什么都不做。
+    let storage = dir.path().join("storage.json");
+    fs::write(
+        &storage,
+        r#"{"todos":[{"id":"a","title":"背单词","repeat":"daily","due":null,"done":null,"log":["2026-11-26"]},{"id":"b","title":"买菜","repeat":"none","due":"2026-11-27","done":null,"log":[]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(personal::migrate(&root, &storage).unwrap(), 2);
+    assert!(!storage.exists() && dir.path().join("storage.json.migrated").is_file());
+    assert_eq!(personal::migrate(&root, &storage).unwrap(), 0);
+    let items = personal::list(&root, today).unwrap()["items"].clone();
+    let word = items.as_array().unwrap().iter().find(|item| item["title"] == "背单词").unwrap();
+    assert_eq!((word["kind"].as_str(), word["streak"].as_u64()), (Some("打卡"), Some(1)));
+    let food = items.as_array().unwrap().iter().find(|item| item["title"] == "买菜").unwrap();
+    assert_eq!(food["due"], "2026-11-27");
 }

@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <button id="compile" class="primary" type="button"></button>
+      <span id="status" role="status"></span>
+      <span class="spacer"></span>
+      <button id="passage" type="button" hidden></button>
+      <button id="note" type="button" hidden></button>
+      <button id="open-pdf" type="button" hidden></button>
+    </header>
+    <section id="note-panel" hidden>
+      <div id="note-excerpt" class="muted"></div>
+      <textarea id="note-text" rows="2"></textarea>
+      <div class="note-actions">
+        <label><input id="note-tell" type="checkbox" checked /> <span id="note-tell-label"></span></label>
+        <span class="spacer"></span>
+        <button id="note-cancel" type="button"></button>
+        <button id="note-save" class="primary" type="button"></button>
+      </div>
+    </section>
+    <section id="passage-panel" hidden>
+      <div class="note-actions">
+        <strong id="passage-title"></strong>
+        <span class="spacer"></span>
+        <button id="passage-close" type="button"></button>
+      </div>
+      <p id="passage-warning" hidden></p>
+      <ul id="passage-list"></ul>
+    </section>
+    <div class="body">
+      <div class="main">
+        <div id="editor"></div>
+        <div id="diff" hidden>
+          <div class="diff-bar">
+            <strong id="diff-title"></strong>
+            <span id="diff-legend" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="diff-restore" class="primary" type="button"></button>
+            <button id="diff-close" type="button"></button>
+          </div>
+          <div id="merge"></div>
+        </div>
+        <section id="problems" hidden></section>
+      </div>
+    </div>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

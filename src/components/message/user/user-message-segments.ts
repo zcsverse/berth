@@ -23,8 +23,7 @@ export type UserMessageSegment =
 const REFERENCE_URI_SCHEME = /^(?:file:|berth:)/i
 
 /** Strip a CommonMark angle-bracket destination (`<uri>`) to the bare uri, so the
- *  scheme test and `parseBerthReferenceUri` see a clean value (mirrors the reload
- *  adapter's unwrap in `ai-elements-adapter.handleMarkdownLink`). */
+ *  scheme test and `parseBerthReferenceUri` see a clean value. */
 function unwrapDestination(destination: string): string {
   const trimmed = destination.trim()
   return trimmed.startsWith("<") && trimmed.endsWith(">")

@@ -246,7 +246,7 @@ describe("ActivePathStatus component", () => {
 
     render(<ActivePathStatus />)
 
-    expect(screen.getByText("Settings")).toBeTruthy()
+    expect(screen.getByText("location.settings")).toBeTruthy()
   })
 
   it("directly copies item absolute path on click", async () => {

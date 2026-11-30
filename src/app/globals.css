@@ -1379,8 +1379,8 @@ html[data-berth-tab-dragging="true"] iframe {
   margin-block: 0.5em;
 }
 .md-prose table {
-  width: max-content;
-  min-width: 100%;
+  /* 撑满正文栏、单元格内换行，不必左右滑；列多到挤不下时 wrapper 仍可横向滚动 */
+  width: 100%;
   border: 0;
   border-collapse: collapse;
 }
@@ -1389,6 +1389,7 @@ html[data-berth-tab-dragging="true"] iframe {
   background: transparent;
 }
 .md-prose :is(th, td) {
+  overflow-wrap: anywhere;
   padding: 0.35em 0.6em;
   border: 1px solid var(--border);
   text-align: left;
@@ -1431,6 +1432,13 @@ html[data-berth-tab-dragging="true"] iframe {
 .cm-editor.atomic-cm-editor .cm-line.cm-atomic-h3 {
   font-size: 1.25em;
   font-weight: 600;
+}
+/* 表格撑满正文栏、单元格内换行（包默认 max-content，宽表要左右滑）；列多到挤不下时外层仍可横向滚动 */
+.cm-editor.atomic-cm-editor .cm-atomic-table table {
+  width: 100%;
+}
+.cm-editor.atomic-cm-editor .cm-atomic-table :is(th, td) {
+  overflow-wrap: anywhere;
 }
 /* 表格单元格行内代码（patches/@atomic-editor__editor 补丁）：光标进入时露出反引号 */
 .cm-atomic-table-cell-source .cm-atomic-code-wrap.active > .cm-atomic-mark {

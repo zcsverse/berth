@@ -229,6 +229,55 @@ function reportAssets(
   ctx.report?.(items)
 }
 
+/** launch 与 acp 共用的装配：会话 CLINE_DIR 镜像、专家 MCP、模式设置副本，返回 cline 进程环境。 */
+async function assemble(
+  /** @type {import("berth").LaunchContext} */ ctx,
+  /** @type {string | null} */ mode
+) {
+  const expert = ctx.expert
+  /** @type {Record<string, unknown>} */
+  const servers = {}
+  for (const [serverId, spec] of Object.entries(expert?.mcp ?? {}))
+    servers[serverId] = clineTransport(serverId, spec)
+  const skills = expert?.skills ?? []
+  const memory = await memoryIndex(ctx)
+  const session = ctx.paths.tmp
+  const configDir = `${session}/config`
+  await fs.mkdir(configDir)
+  await prepareConfigDir(ctx, configDir, skills, memory)
+  const mcpPath = `${session}/mcp.json`
+  await fs.writeText(
+    mcpPath,
+    JSON.stringify({ mcpServers: servers }, null, 2) + "\n",
+    { mode: 0o600 }
+  )
+  const shared = []
+  for (const path of sharedUserPaths(ctx.paths.home))
+    if (await nonEmpty(path)) shared.push(path)
+  ctx.plan({
+    expert: expert?.id ?? null,
+    skills: skills.map((skill) => skill.name),
+    mcp: Object.keys(servers).sort(),
+    sharedNotIsolated: shared,
+  })
+  reportAssets(ctx, shared, memory)
+  // local：会话在本进程跑。默认 auto 会经 data/locks 找到或拉起常驻 hub，hub 用的是
+  // 它自己启动时的 CLINE_DIR——既会绕过本会话镜像，也会让本会话拉起的 hub 污染之后的普通会话
+  /** @type {Record<string, string>} */
+  const env = {
+    CLINE_DIR: configDir,
+    CLINE_MCP_SETTINGS_PATH: mcpPath,
+    CLINE_SESSION_BACKEND_MODE: "local",
+  }
+  if (mode !== null)
+    env.CLINE_GLOBAL_SETTINGS_PATH = await writeModeSettings(
+      ctx.paths.home,
+      session,
+      mode
+    )
+  return env
+}
+
 /** @type {import("berth").AgentHooks} */
 export default {
   args(inputs) {
@@ -261,47 +310,26 @@ export default {
       mode = clineArgs[index + 1]
       clineArgs = [...clineArgs.slice(0, index), ...clineArgs.slice(index + 2)]
     }
-    const expert = ctx.expert
-    /** @type {Record<string, unknown>} */
-    const servers = {}
-    for (const [serverId, spec] of Object.entries(expert?.mcp ?? {}))
-      servers[serverId] = clineTransport(serverId, spec)
-    const skills = expert?.skills ?? []
-    const memory = await memoryIndex(ctx)
-    const session = ctx.paths.tmp
-    const configDir = `${session}/config`
-    await fs.mkdir(configDir)
-    await prepareConfigDir(ctx, configDir, skills, memory)
-    const mcpPath = `${session}/mcp.json`
-    await fs.writeText(
-      mcpPath,
-      JSON.stringify({ mcpServers: servers }, null, 2) + "\n",
-      { mode: 0o600 }
-    )
-    const shared = []
-    for (const path of sharedUserPaths(ctx.paths.home))
-      if (await nonEmpty(path)) shared.push(path)
-    ctx.plan({
-      expert: expert?.id ?? null,
-      skills: skills.map((skill) => skill.name),
-      mcp: Object.keys(servers).sort(),
-      sharedNotIsolated: shared,
-    })
-    reportAssets(ctx, shared, memory)
-    // local：会话在本进程跑。默认 auto 会经 data/locks 找到或拉起常驻 hub，hub 用的是
-    // 它自己启动时的 CLINE_DIR——既会绕过本会话镜像，也会让本会话拉起的 hub 污染之后的普通会话
-    /** @type {Record<string, string>} */
-    const env = {
-      CLINE_DIR: configDir,
-      CLINE_MCP_SETTINGS_PATH: mcpPath,
-      CLINE_SESSION_BACKEND_MODE: "local",
-    }
-    if (mode !== null)
-      env.CLINE_GLOBAL_SETTINGS_PATH = await writeModeSettings(
-        ctx.paths.home,
-        session,
-        mode
-      )
+    const env = await assemble(ctx, mode)
     return await process.run("cline", clineArgs, { env })
+  },
+
+  async acp(ctx) {
+    const cline = await process.which("cline")
+    if (!cline) throw new Error("找不到 cline，先在设置 → 工具里安装 Cline CLI")
+    const inputs = ctx.inputs
+    // 群成员是派活的对象：未指定模式时用 act（同派发的 worker），不沿用用户上次停留的 plan。
+    const mode = MODES.has(String(inputs.mode)) ? String(inputs.mode) : "act"
+    const args = ["--acp"]
+    if ("thinking" in inputs) args.push("--thinking", String(inputs.thinking))
+    const autoApprove = inputs["auto-approve"]
+    if (autoApprove !== undefined)
+      args.push("--auto-approve", String(autoApprove).toLowerCase())
+    return {
+      argv: [cline, ...args],
+      env: await assemble(ctx, mode),
+      // 3.0.62 在 session/new 时不起客户端给的 mcpServers，没法确认会转交。
+      delegation: false,
+    }
   },
 }

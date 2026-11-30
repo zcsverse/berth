@@ -233,7 +233,7 @@ function renderPdfSurface(
   )
   return render(
     <FileViewerRuntimeProvider tabId={tab.id}>
-      <FileWorkspaceHeader tabId={tab.id} />
+      <FileWorkspaceHeader />
       {transaction ? (
         <SplitLayoutTransactionProvider transaction={transaction}>
           {preview}
@@ -316,16 +316,6 @@ describe("PdfPreview", () => {
     fireEvent.click(screen.getByLabelText("pdfZoomIn"))
     expect(viewerInstances[0].currentScale).toBeCloseTo(0.9)
     expect(screen.getByText("90%")).toBeTruthy()
-  })
-
-  it("opens the absolute path in the local system viewer", async () => {
-    isLocalDesktop.mockReturnValue(true)
-    renderPdfSurface("/repo/docs/a.pdf")
-
-    fireEvent.click(screen.getByLabelText("pdfOpenExternal"))
-    await waitFor(() =>
-      expect(openPath).toHaveBeenCalledWith("/repo/docs/a.pdf")
-    )
   })
 
   it("waits until a hidden (kept-alive) host is visible before laying out pages", async () => {

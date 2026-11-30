@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it } from "vitest"
 
 import { CollapsibleUserMessage } from "./collapsible-user-message"
 import enMessages from "@/i18n/messages/en.json"
-import type { AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
 
 function renderWithIntl(ui: ReactElement) {
   return render(
@@ -15,7 +14,7 @@ function renderWithIntl(ui: ReactElement) {
   )
 }
 
-const TEXT_PART: AdaptedContentPart[] = [{ type: "text", text: "hello world" }]
+const TEXT = "hello world"
 
 // jsdom does no layout: scrollHeight/clientHeight (defined on Element, per
 // Element-impl.js) both default to 0, which already reads as "not
@@ -68,7 +67,7 @@ describe("CollapsibleUserMessage", () => {
   })
 
   it("renders short content with no toggle", () => {
-    renderWithIntl(<CollapsibleUserMessage parts={TEXT_PART} />)
+    renderWithIntl(<CollapsibleUserMessage text={TEXT} />)
 
     expect(screen.getByText("hello world")).toBeInTheDocument()
     expect(
@@ -82,7 +81,7 @@ describe("CollapsibleUserMessage", () => {
   it("shows a Show more toggle when content overflows the collapsed height", () => {
     restoreMetrics = mockScrollMetrics(600, 240)
 
-    renderWithIntl(<CollapsibleUserMessage parts={TEXT_PART} />)
+    renderWithIntl(<CollapsibleUserMessage text={TEXT} />)
 
     const content = screen.getByTestId("collapsible-user-message-content")
     const toggle = screen.getByTestId("collapsible-user-message-toggle")
@@ -95,7 +94,7 @@ describe("CollapsibleUserMessage", () => {
   it("expands to Show less on click and removes the clamp", () => {
     restoreMetrics = mockScrollMetrics(600, 240)
 
-    renderWithIntl(<CollapsibleUserMessage parts={TEXT_PART} />)
+    renderWithIntl(<CollapsibleUserMessage text={TEXT} />)
 
     fireEvent.click(screen.getByTestId("collapsible-user-message-toggle"))
 

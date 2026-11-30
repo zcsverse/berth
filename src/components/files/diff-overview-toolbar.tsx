@@ -18,7 +18,7 @@ const iconBtn =
   "flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-primary/8 hover:text-foreground transition-colors disabled:pointer-events-none disabled:opacity-35"
 
 /**
- * 差异总览 tab 的顶部工具栏（挂在统一 FileWorkspaceHeader 的 h-10 槽位内）：
+ * 差异总览 tab 的顶部工具栏（经 FileViewerToolbar 放进阅读区工具栏行）：
  * 左侧放全部展开/折叠与文件筛选，右侧放复制哈希与刷新。
  */
 export function DiffOverviewToolbar({ tabId }: { tabId: string }) {

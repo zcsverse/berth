@@ -6,7 +6,10 @@ import { editorDocumentRegistry } from "@/lib/editor/document-registry"
 import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { ConversationDetailPanel } from "@/components/conversations/conversation-detail-panel"
-import { FileWorkspaceHeader } from "@/components/files/file-workspace-header"
+import {
+  FileTabActionBar,
+  FileWorkspaceHeader,
+} from "@/components/files/file-workspace-header"
 import { FileWorkspacePanel } from "@/components/files/file-workspace-panel"
 import { FileViewerRuntimeProvider } from "@/components/files/file-viewer-runtime"
 import { PerfProfiler } from "@/lib/perf/profiler"
@@ -124,7 +127,8 @@ export function WorkspacePaneContent({
             )}
           >
             <FileViewerRuntimeProvider tabId={tabId}>
-              <FileWorkspaceHeader tabId={tabId} />
+              {visible && <FileTabActionBar pane={pane} />}
+              <FileWorkspaceHeader />
               {/* flex-1, not h-full: with the header above, h-full overflows by the
                 header height and the tail slides under the status bar. */}
               <div className="relative min-h-0 flex-1 overflow-hidden">

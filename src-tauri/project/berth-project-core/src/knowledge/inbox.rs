@@ -1,4 +1,5 @@
-//! 待入库清单 `knowledge/待入库/`（空间目录下）：任务、想法归档时各生成一个文件，等用户说要维护时再逐条处理。
+//! 待入库清单 `knowledge/待入库/`（空间目录下）：任务归档时生成一个文件，等用户说要维护时再逐条处理。
+//! 旧版「想法」插件生成过 `kind: 想法` 的条目，照旧能列出和处理，只是不再新增。
 //! 处理后移到 `待入库/已处理/` 并写明结果；计数只算未处理的。这个目录不算笔记（见 `service::is_note`）。
 
 use std::fs;
@@ -13,7 +14,7 @@ use crate::tasks::fsutil;
 
 pub const DIR: &str = "待入库";
 const DONE_DIR: &str = "已处理";
-const KINDS: [&str; 2] = ["任务", "想法"];
+const KINDS: [&str; 1] = ["任务"];
 const RESULTS: [&str; 3] = ["已完成", "已放弃", "已放下"];
 const SOURCE_MAX: usize = 128;
 
@@ -24,7 +25,7 @@ pub struct InboxItem {
     /// 项目相对路径。
     pub path: String,
     pub kind: String,
-    /// 来源任务名或想法 id，也是文件名。
+    /// 来源任务名（旧条目可能是想法 id），也是文件名。
     pub source: String,
     pub title: String,
     pub result: String,
@@ -177,7 +178,8 @@ mod tests {
         let tmp = project();
         let main = tmp.path();
         assert!(list(main).unwrap().is_empty());
-        let item = add(main, "想法", "2026-11-07-101500", "标题: 带冒号", "已放下", "正文").unwrap();
+        assert!(add(main, "想法", "2026-11-07-101500", "T", "已放下", "").is_err(), "想法并进任务后不再单独入库");
+        let item = add(main, "任务", "2026-11-07-101500", "标题: 带冒号", "已放弃", "正文").unwrap();
         assert_eq!(item.path, "knowledge/待入库/2026-11-07-101500.md");
         assert_eq!(item.title, "标题: 带冒号");
         add(main, "任务", "11-07-demo", "T", "已完成", "").unwrap();

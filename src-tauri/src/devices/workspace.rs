@@ -98,6 +98,16 @@ pub(super) async fn port(device: i32, node: &Arc<Node>) -> Result<u16, String> {
     Ok(port)
 }
 
+/// 这台设备已在监听的本机端口；`device.connect` 之前为 `None`。远程浏览器连不到宿主的回环地址，
+/// 由远程服务按设备 id 转发到这里（`remote::device_line`）。
+pub fn proxy_port(device: i32) -> Option<u16> {
+    PROXIES
+        .lock()
+        .expect("proxies lock")
+        .get(&device)
+        .map(|proxy| proxy.port)
+}
+
 /// 节点推来的字节按流分给各连接。
 async fn route(mut pushes: UnboundedReceiver<(Push, Vec<u8>)>, sinks: Sinks) {
     while let Some((push, body)) = pushes.recv().await {

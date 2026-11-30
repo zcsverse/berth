@@ -54,6 +54,25 @@ pub(crate) enum ToolsCommand {
     Update(lifecycle::TargetArgs),
     /// 删除插件目录与它在 plugins.json 中的记录。
     Remove(lifecycle::TargetArgs),
+    /// 管理插件仓库源（官方仓库 + 自定义仓库链接）。
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+    /// 查看或调整已安装插件的磁盘目录。
+    Dir {
+        /// 新的插件目录路径；省略且未指定 --reset 时仅打印当前目录。
+        path: Option<String>,
+        /// 恢复为默认目录（$BERTH_HOME/tools）。
+        #[arg(long)]
+        reset: bool,
+        /// 切换目录时把旧目录下已安装的插件迁移到新目录。
+        #[arg(long)]
+        migrate: bool,
+        /// 输出一个机器可读的 JSON 对象。
+        #[arg(long)]
+        json: bool,
+    },
     /// 运行 Agent 插件的启动脚本（launch.js）。由 Berth 在终端里调用，参数同启动栏。
     #[command(hide = true)]
     Launch {
@@ -94,6 +113,32 @@ pub(crate) enum ToolsCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum RepoCommand {
+    /// 列出已配置的插件仓库。
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 添加一个自定义插件仓库链接（支持远程 git URL、#subdir 或本地 git 仓库路径）。
+    Add {
+        /// git 仓库 URL 或本地路径。
+        url: String,
+        /// 仓库显示名称（省略时从 URL 推导）。
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 删除一个自定义插件仓库。
+    Remove {
+        /// 仓库 id。
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 pub(crate) use describe::brief;
 
 pub(crate) fn run(command: ToolsCommand) -> Result<(), CliError> {
@@ -107,6 +152,17 @@ pub(crate) fn run(command: ToolsCommand) -> Result<(), CliError> {
         ToolsCommand::Install { source, json } => lifecycle::install(&source, json),
         ToolsCommand::Update(args) => lifecycle::update(args),
         ToolsCommand::Remove(args) => lifecycle::remove(args),
+        ToolsCommand::Repo { command } => match command {
+            RepoCommand::List { json } => lifecycle::repo_list(json),
+            RepoCommand::Add { url, name, json } => lifecycle::repo_add(&name, &url, json),
+            RepoCommand::Remove { id, json } => lifecycle::repo_remove(&id, json),
+        },
+        ToolsCommand::Dir {
+            path,
+            reset,
+            migrate,
+            json,
+        } => lifecycle::directory(path.as_deref(), reset, migrate, json),
         ToolsCommand::Launch { script, args } => scripts::launch(&script, &args),
         ToolsCommand::Run { tool, script, args } => scripts::run(&tool, &script, &args),
         ToolsCommand::Call {
