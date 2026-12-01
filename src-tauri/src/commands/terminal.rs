@@ -615,12 +615,8 @@ mod tool_asset_launch_tests {
             assert_eq!(&args[..2], ["tools", "launch"]);
             let args = &args[2..];
             assert_eq!(
-                args[0],
-                package
-                    .join("launch.js")
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
+                std::path::Path::new(&args[0]).canonicalize().unwrap(),
+                package.join("launch.js").canonicalize().unwrap()
             );
             assert_eq!(args[1], "--berth-launch-inputs");
             let payload: serde_json::Value = serde_json::from_str(&args[2]).unwrap();

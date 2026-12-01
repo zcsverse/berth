@@ -1,11 +1,17 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react"
 import { AlertTriangle, Loader2, Plus, Trash2, UserCog } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { create } from "zustand"
 
-import { MessageResponse } from "@/components/ai-elements/message"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
@@ -16,6 +22,13 @@ import { confirmDialog } from "@/lib/platform"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { cn } from "@/lib/utils"
 import { ExpertAvatarPicker } from "./expert-avatar"
+
+// 首屏不带入 streamdown / parse5：仅在打开技能详情时按需加载 markdown 渲染器。
+const LazyMessageResponse = lazy(() =>
+  import("@/components/ai-elements/message").then((m) => ({
+    default: m.MessageResponse,
+  }))
+)
 
 /** `experts/<id>.json` 的字段，与宿主读专家（`berth-plugin-api` agent.rs）一致。 */
 interface Expert {
@@ -823,7 +836,9 @@ function AssetDetail({
       ) : !body ? (
         <p className="text-xs text-muted-foreground">{t("noDetail")}</p>
       ) : kind === "skills" ? (
-        <MessageResponse>{body}</MessageResponse>
+        <Suspense fallback={null}>
+          <LazyMessageResponse>{body}</LazyMessageResponse>
+        </Suspense>
       ) : (
         <pre className="whitespace-pre-wrap break-all rounded-md bg-muted/30 p-3 text-xs">
           {body}

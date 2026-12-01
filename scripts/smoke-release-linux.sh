@@ -90,7 +90,9 @@ webview_errors=$(grep -h '\[webview:main\]' "$BERTH_DATA_DIR"/logs/berth.*.log 2
 if [ -n "$webview_errors" ]; then
   echo "=== smoke: [webview:main] lines ==="
   printf '%s\n' "$webview_errors"
-  if printf '%s\n' "$webview_errors" | grep -Eiq 'Content Security Policy|SyntaxError|ReferenceError|ChunkLoadError|Uncaught'; then
+  # 排除 Tauri CEF 内部初始占位页（data: URI 尚未切到 http://tauri.localhost 前）的竞态噪音。
+  app_webview_errors=$(printf '%s\n' "$webview_errors" | grep -v 'data-tauri-cef-internal' || true)
+  if printf '%s\n' "$app_webview_errors" | grep -Eiq 'Content Security Policy|SyntaxError|ReferenceError|ChunkLoadError|Uncaught'; then
     echo "smoke: fatal webview error detected" >&2
     dump_diagnostics
     exit 1

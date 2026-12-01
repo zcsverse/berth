@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useEffect, useMemo, useState } from "react"
+import { lazy, memo, Suspense, useEffect, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
@@ -18,12 +18,17 @@ import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 import { createAndOpenPrimaryTerminalDetailed } from "@/lib/terminal/create-and-open-primary-terminal"
 import { handleTerminalExit } from "@/lib/terminal/terminal-exit-cleanup"
 import { removeTerminalRecordIdempotent } from "@/lib/terminal/terminal-record-cleanup"
-import { TranscriptReader } from "@/sessions/components/transcript-reader"
 import { workspaceTabRefEqual } from "@/lib/workspace/workspace-pane-model"
 import type {
   WorkspacePane,
   WorkspaceTabRef,
 } from "@/lib/workspace/workspace-tab-placement"
+
+const TranscriptReader = lazy(() =>
+  import("@/sessions/components/transcript-reader").then((m) => ({
+    default: m.TranscriptReader,
+  }))
+)
 
 /**
  * Renders primary tabs (terminals, conversations). With `pane`, only the tabs
@@ -167,8 +172,10 @@ export const ConversationDetailPanel = memo(function ConversationDetailPanel({
         />
       ) : null
     ) : paneVisible && tab.conversationId != null ? (
-      // 会话主标签已没有新建入口，只剩旧版保存下来的；与会话文件标签用同一个阅读器
-      <TranscriptReader conversationId={tab.conversationId} />
+      // 会话主标签已没有新建入口，只剩旧版保存下来的；与会话文件标签用同一个阅读器（按需加载）
+      <Suspense fallback={null}>
+        <TranscriptReader conversationId={tab.conversationId} />
+      </Suspense>
     ) : null
 
     return (
