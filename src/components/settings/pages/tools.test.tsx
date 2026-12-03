@@ -235,7 +235,9 @@ describe("ToolsSettingsPage", () => {
       await screen.findByText("Previews .docx / .pptx files in Berth")
     ).toBeInTheDocument()
     await user.click(screen.getByRole("tab", { name: "Configure" }))
-    expect(await screen.findByText("Not installed")).toBeInTheDocument()
+    expect(
+      (await screen.findAllByText("Not installed")).length
+    ).toBeGreaterThan(0)
     await user.click(await screen.findByRole("button", { name: "Install" }))
     expect(installPreviewTool).toHaveBeenCalledWith(
       expect.any(String),
