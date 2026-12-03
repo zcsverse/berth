@@ -147,6 +147,64 @@ describe("remote line", () => {
     vi.useRealTimers()
   })
 
+  it("a stalled line rides out a relay hiccup; keys typed in it are not dropped as stale", async () => {
+    vi.useFakeTimers()
+    const remote = session()
+    await vi.advanceTimersByTimeAsync(0)
+    const terms = () =>
+      FakeSocket.all.filter((s) => s.url.includes("/__berth/term"))
+    terms()[0].open()
+    void remote.call("terminal_attach_channel", {
+      terminalId: "t",
+      clientId: "c",
+      onOutput: "__CHANNEL__:7",
+    })
+    await remote.call("terminal_write_attached_raw", new Uint8Array([97]), {
+      "x-berth-terminal-id": "t",
+      "x-berth-client-id": "c",
+    })
+
+    // 中继上常见的数秒卡顿：不拆连接（以前 5 秒就判死重建）。
+    await vi.advanceTimersByTimeAsync(8000)
+    expect(terms()).toHaveLength(1)
+
+    // 真断了：判死后立即重连，卡顿开始时敲的键照样补发。
+    await vi.advanceTimersByTimeAsync(8000)
+    expect(terms()).toHaveLength(2)
+    terms()[1].open()
+    expect(
+      terms()[1].sent.filter((d) => d instanceof Uint8Array && d[0] === 4)
+    ).toHaveLength(1)
+    vi.useRealTimers()
+  })
+
+  it("reports how long the line has been silent once it stalls, and clears on data", async () => {
+    // 卡了多久按 performance.now 算：默认的假时钟不含它。
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    })
+    const stall = vi.fn()
+    session({ stall })
+    await vi.advanceTimersByTimeAsync(0)
+    for (const socket of FakeSocket.all) socket.open()
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(stall).toHaveBeenLastCalledWith(0)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(stall.mock.lastCall?.[0]).toBeGreaterThanOrEqual(4000)
+
+    for (const socket of FakeSocket.all) socket.receive('{"pong":true}')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(stall).toHaveBeenLastCalledWith(0)
+    vi.useRealTimers()
+  })
+
   it("writing to a terminal that is not attached fails instead of going nowhere", async () => {
     const remote = session()
     await expect(

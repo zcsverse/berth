@@ -297,9 +297,6 @@ export function CatalogView({
               </Badge>
             ) : null}
           </div>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {t("catalogDescription")}
-          </p>
           {catalog && repos.length <= 1 ? (
             <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
               {catalog.repository}

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest"
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import {
   MobileTerminalKeys,
@@ -58,6 +58,7 @@ describe("MobileTerminalKeys", () => {
         terminalId="t1"
         ctrlArmed={false}
         onCtrlArmedChange={onCtrl}
+        keyboardOpen
         {...noop}
       />
     )
@@ -75,6 +76,89 @@ describe("MobileTerminalKeys", () => {
     expect(sendInput.mock.calls.every((call) => call[0] === "t1")).toBe(true)
   })
 
+  it("a tap fires on touchend without a click (iOS would blur the terminal); a swipe does not", () => {
+    render(
+      <MobileTerminalKeys
+        terminalId="t1"
+        ctrlArmed={false}
+        onCtrlArmedChange={() => {}}
+        keyboardOpen
+        {...noop}
+      />
+    )
+    const tab = screen.getByRole("button", { name: "Tab" })
+    const at = (x: number) => [{ clientX: x, clientY: 10 }]
+
+    fireEvent.touchStart(tab, { touches: at(50) })
+    const tapped = fireEvent.touchEnd(tab, { changedTouches: at(52) })
+    expect(tapped).toBe(false) // 默认动作被取消：不产生点击，也不让输入框失焦
+    expect(sendInput.mock.calls.map((call) => decode(call[1]))).toEqual(["\t"])
+
+    fireEvent.touchStart(tab, { touches: at(50) })
+    fireEvent.touchEnd(tab, { changedTouches: at(120) })
+    expect(sendInput).toHaveBeenCalledTimes(1)
+  })
+
+  it("holding an arrow repeats it until release; a swipe stops the repeat", () => {
+    vi.useFakeTimers()
+    render(
+      <MobileTerminalKeys
+        terminalId="t1"
+        ctrlArmed={false}
+        onCtrlArmedChange={() => {}}
+        keyboardOpen
+        {...noop}
+      />
+    )
+    const up = screen.getByRole("button", { name: "Up" })
+    const at = (x: number) => [{ clientX: x, clientY: 10 }]
+
+    fireEvent.touchStart(up, { touches: at(50) })
+    vi.advanceTimersByTime(400 + 60 * 2)
+    fireEvent.touchEnd(up, { changedTouches: at(50) })
+    // 按住期间发了 3 次，松手不再补一次。
+    expect(sendInput).toHaveBeenCalledTimes(3)
+    vi.advanceTimersByTime(1000)
+    expect(sendInput).toHaveBeenCalledTimes(3)
+
+    // 横划键行：不连发，也不算点按。
+    sendInput.mockReset()
+    fireEvent.touchStart(up, { touches: at(50) })
+    fireEvent.touchMove(up, { touches: at(90) })
+    vi.advanceTimersByTime(1000)
+    fireEvent.touchEnd(up, { changedTouches: at(90) })
+    expect(sendInput).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it("with the keyboard down the Ctrl slot becomes Enter; the menu keys fit before paste", async () => {
+    const user = userEvent.setup()
+    render(
+      <MobileTerminalKeys
+        terminalId="t1"
+        ctrlArmed={false}
+        onCtrlArmedChange={() => {}}
+        keyboardOpen={false}
+        {...noop}
+      />
+    )
+    expect(screen.queryByRole("button", { name: "Ctrl" })).toBeNull()
+    await user.click(screen.getByRole("button", { name: "enter" }))
+    expect(decode(sendInput.mock.calls[0][1])).toBe("\r")
+
+    const labels = screen.getAllByRole("button").map((b) => b.textContent)
+    expect(labels.slice(0, 8)).toEqual([
+      "Esc",
+      "Tab",
+      "^C",
+      "↑",
+      "↓",
+      "←",
+      "→",
+      "⏎",
+    ])
+  })
+
   it("Ctrl arms the modifier instead of sending; any key disarms it", async () => {
     const user = userEvent.setup()
     const onCtrl = vi.fn()
@@ -83,6 +167,7 @@ describe("MobileTerminalKeys", () => {
         terminalId="t1"
         ctrlArmed
         onCtrlArmedChange={onCtrl}
+        keyboardOpen
         {...noop}
       />
     )
@@ -106,6 +191,7 @@ describe("MobileTerminalKeys", () => {
         terminalId="t1"
         ctrlArmed={false}
         onCtrlArmedChange={vi.fn()}
+        keyboardOpen
         onPaste={onPaste}
         onSelect={vi.fn()}
       />
@@ -130,6 +216,7 @@ describe("MobileTerminalKeys", () => {
         terminalId="t1"
         ctrlArmed={false}
         onCtrlArmedChange={vi.fn()}
+        keyboardOpen
         onPaste={onPaste}
         onSelect={vi.fn()}
       />
@@ -148,6 +235,7 @@ describe("MobileTerminalKeys", () => {
         terminalId="t1"
         ctrlArmed={false}
         onCtrlArmedChange={vi.fn()}
+        keyboardOpen
         onPaste={() => true}
         onSelect={onSelect}
       />

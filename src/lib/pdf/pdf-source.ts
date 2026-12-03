@@ -78,28 +78,37 @@ async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
     length,
     sourceVersion: opened.sourceVersion,
     async read(begin, end, signal) {
+      // 分块并发请求：远程浏览器每次往返都有网络延迟，串行读时等待按块数累加
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError")
       const bytes = new Uint8Array(end - begin)
+      const chunks: Promise<void>[] = []
       for (
         let chunkBegin = begin;
         chunkBegin < end;
         chunkBegin += MAX_LOCAL_RANGE_BYTES
       ) {
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError")
         const chunkEnd = Math.min(chunkBegin + MAX_LOCAL_RANGE_BYTES, end)
-        const result = await transport.call(
-          "read_local_pdf_range",
-          { sourceId: opened.sourceId, begin: chunkBegin, end: chunkEnd },
-          options
+        chunks.push(
+          transport
+            .call(
+              "read_local_pdf_range",
+              { sourceId: opened.sourceId, begin: chunkBegin, end: chunkEnd },
+              options
+            )
+            .then((result) => {
+              if (signal.aborted)
+                throw new DOMException("Aborted", "AbortError")
+              const chunk = coercePdfRangeBytes(result)
+              if (chunk.byteLength !== chunkEnd - chunkBegin) {
+                throw new Error(
+                  `PDF range size mismatch: expected ${chunkEnd - chunkBegin}, got ${chunk.byteLength}`
+                )
+              }
+              bytes.set(chunk, chunkBegin - begin)
+            })
         )
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError")
-        const chunk = coercePdfRangeBytes(result)
-        if (chunk.byteLength !== chunkEnd - chunkBegin) {
-          throw new Error(
-            `PDF range size mismatch: expected ${chunkEnd - chunkBegin}, got ${chunk.byteLength}`
-          )
-        }
-        bytes.set(chunk, chunkBegin - begin)
       }
+      await Promise.all(chunks)
       return bytes
     },
     async close() {

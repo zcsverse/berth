@@ -72,6 +72,29 @@
     setTimeout(() => el.remove(), 4000)
   }
 
+  // 连接卡住时顶部的一条提示（同 mosh）：卡了多少秒，收到数据就去掉。
+  let stallEl = null
+  function stall(ms) {
+    if (!ms) {
+      stallEl?.remove()
+      stallEl = null
+      return
+    }
+    if (!stallEl) {
+      stallEl = document.createElement("div")
+      stallEl.setAttribute("role", "status")
+      stallEl.style.cssText =
+        "position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 6px);transform:translateX(-50%);" +
+        "z-index:2147483647;padding:4px 12px;border-radius:999px;background:rgba(180,83,9,.92);" +
+        "color:#fff;font:12px system-ui,sans-serif;pointer-events:none;white-space:nowrap"
+      document.body.appendChild(stallEl)
+    }
+    const seconds = Math.floor(ms / 1000)
+    stallEl.textContent = navigator.language.startsWith("zh")
+      ? `连接卡顿：${seconds} 秒没收到宿主响应`
+      : `Connection stalled: no response from host for ${seconds}s`
+  }
+
   const session = createRemoteSession({
     url: (path) =>
       `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${path}`,
@@ -88,6 +111,7 @@
     // 整页重载拿最新状态。
     onReset: () => location.reload(),
     notice,
+    stall,
   })
 
   const WINDOW_READS =

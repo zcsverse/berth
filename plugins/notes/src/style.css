@@ -1,0 +1,281 @@
+/* 颜色与字体取宿主的 --berth-* 变量；纸张数据是白的，暗色主题下反相显示。按钮按手指 / 笔点按的尺寸。 */
+:root {
+  color-scheme: light dark;
+}
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+body {
+  display: flex;
+  flex-direction: column;
+  font: 12px/1.5 var(--berth-font-sans, system-ui, sans-serif);
+  color: var(--berth-foreground);
+  background: var(--berth-muted, #e5e7eb);
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.muted {
+  color: var(--berth-muted-foreground, gray);
+}
+.error {
+  color: var(--berth-destructive, #d33);
+  white-space: pre-wrap;
+}
+button,
+select,
+input {
+  min-height: 30px;
+  padding: 2px 8px;
+  font: inherit;
+  color: inherit;
+  background: var(--berth-background);
+  border: 1px solid var(--berth-border);
+  border-radius: 4px;
+  touch-action: manipulation;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+button.on {
+  color: var(--berth-primary-foreground, white);
+  background: var(--berth-primary);
+  border-color: var(--berth-primary);
+}
+
+#toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  overflow-x: auto;
+  background: var(--berth-background);
+  border-bottom: 1px solid var(--berth-border);
+}
+#toolbar .group {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+}
+#toolbar .group + .group {
+  border-left: 1px solid var(--berth-border);
+}
+#toolbar .group.end {
+  margin-left: auto;
+  border-left: none;
+}
+.icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+button.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  background: none;
+  border-color: transparent;
+  border-radius: 8px;
+}
+button.icon-btn[aria-pressed="true"] {
+  color: var(--berth-primary);
+  background: var(--berth-accent, rgba(127, 127, 127, 0.15));
+}
+button.swatch {
+  width: 22px;
+  min-height: 22px;
+  height: 22px;
+  margin: 0 3px;
+  padding: 0;
+  background: var(--c);
+  border: none;
+  border-radius: 50%;
+}
+button.swatch.on {
+  box-shadow:
+    0 0 0 2px var(--berth-background),
+    0 0 0 4px var(--berth-primary);
+}
+button.width {
+  width: 30px;
+  padding: 0;
+  background: none;
+  border-color: transparent;
+  border-radius: 8px;
+}
+button.width.on {
+  color: var(--berth-primary);
+  background: var(--berth-accent, rgba(127, 127, 127, 0.15));
+  border-color: transparent;
+}
+button.width i {
+  display: block;
+  width: var(--w);
+  height: var(--w);
+  margin: auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+/* 「更多」菜单：原生 popover，点外面自动收起 */
+#more {
+  inset: auto;
+  top: 48px;
+  right: 8px;
+  margin: 0;
+  padding: 6px;
+  min-width: 200px;
+  color: inherit;
+  background: var(--berth-popover, var(--berth-background));
+  border: 1px solid var(--berth-border);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+}
+#more:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+#more label,
+#more .row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+}
+button.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  text-align: left;
+  background: none;
+  border-color: transparent;
+}
+button.menu-item:hover,
+button.icon-btn:not(:disabled):hover {
+  background: var(--berth-accent, rgba(127, 127, 127, 0.15));
+}
+
+#scroller {
+  flex: 1;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+#text {
+  max-width: 900px;
+  margin: 8px auto 0;
+  padding: 0 16px;
+}
+#text pre {
+  max-height: 30vh;
+  overflow: auto;
+  padding: 8px;
+  white-space: pre-wrap;
+  font: inherit;
+  background: var(--berth-background);
+  border: 1px solid var(--berth-border);
+  border-radius: 4px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+#pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: max-content;
+  min-width: 100%;
+  padding: 16px;
+  box-sizing: border-box;
+}
+.page {
+  position: relative;
+  flex: none;
+  /* 笔、手指的手势全由页面自己处理：不滚动、不缩放、不长按选择 */
+  touch-action: none;
+}
+.page canvas {
+  display: block;
+  height: var(--h);
+  background: white;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+}
+/* 暗色主题：纸张和笔迹整体反相（色相转回来，蓝还是蓝），色块跟着反相，与纸上看到的一致；
+   底图数据与给 Agent 的渲染图不受影响 */
+.dark .page canvas,
+.dark .page svg,
+.dark button.swatch {
+  filter: invert(0.9) hue-rotate(180deg);
+}
+.page svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: var(--h);
+  overflow: visible;
+}
+.page footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+.lasso {
+  fill: rgba(37, 99, 235, 0.06);
+  stroke: #2563eb;
+  stroke-width: 0.8;
+  stroke-dasharray: 4 3;
+}
+.selection {
+  fill: none;
+  stroke: #2563eb;
+  stroke-width: 0.8;
+  stroke-dasharray: 4 3;
+}
+
+dialog {
+  width: min(90vw, 560px);
+  max-height: 70vh;
+  padding: 8px;
+  color: inherit;
+  background: var(--berth-background);
+  border: 1px solid var(--berth-border);
+  border-radius: 6px;
+}
+dialog header {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+dialog input {
+  flex: 1;
+}
+dialog .files {
+  max-height: 55vh;
+  overflow: auto;
+}
+.file-row[hidden] {
+  display: none;
+}
+.file-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--berth-border);
+  border-radius: 0;
+}

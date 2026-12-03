@@ -22,6 +22,7 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { AppUiRuntime } from "@/components/runtime/app-ui-runtime"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { cn } from "@/lib/utils"
+import { isRemoteBrowser } from "@/lib/transport"
 import { TabProvider } from "@/contexts/tab-context"
 import { PointerProvider } from "@/pointer"
 import { DevicesProvider } from "@/components/devices/devices"
@@ -778,7 +779,10 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
 
 function FolderLayoutShell() {
   const isMobile = useIsMobile()
-  useVisualViewportInsets(isMobile)
+  // 平板屏宽超过手机断点也会弹软键盘；桌面浏览器只拉矮窗口会被误认成键盘，所以要求触屏。
+  useVisualViewportInsets(
+    isMobile || (isRemoteBrowser() && navigator.maxTouchPoints > 0)
+  )
   const { isWindows, isLinux } = usePlatform()
   const winLinuxControls = hasNativeWindowChrome() && (isWindows || isLinux)
   const {

@@ -227,7 +227,7 @@ describe("BerthTasksPanel", () => {
       result: { taskDirName: "11-26-idea", prd: "/x.md" },
     })
     renderPanel({ tasks: [] }, { onChanged })
-    await user.click(screen.getByText(/No ideas yet/))
+    await user.click(screen.getByText("Jot down an idea"))
     await user.type(
       screen.getByLabelText("Write it down first…"),
       "Fold group messages{Enter}"

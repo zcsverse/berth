@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { useMarkAttentionSeen } from "@/lib/terminal/agent-panes"
 import { bindLinuxWebKitTerminalIme } from "@/lib/terminal/linux-webkit-ime"
+import { createPredictiveEcho } from "@/lib/terminal/predictive-echo"
+import { isRemoteBrowser } from "@/lib/transport"
 import type { TerminalSnapshot } from "@/lib/terminal/terminal-stream"
 import {
   recordTerminalDroppedBytes,
@@ -42,6 +44,7 @@ import {
 } from "@/lib/terminal/terminal-resize-coordinator"
 import { useSplitLayoutTransaction } from "@/lib/workspace/split-layout-transaction-context"
 import { useZoomLevel, useTerminalFont } from "@/hooks/use-appearance"
+import { FONT_SIZES } from "@/lib/font-presets"
 import { detectPlatform, isWebKitEngine } from "@/hooks/use-platform"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { sanitizeTerminalPaste } from "@/lib/content-reference/serialize"
@@ -257,8 +260,14 @@ export function TerminalView({
   const isVisibleRef = useRef(isVisible)
   const onProcessExitedRef = useRef(onProcessExited)
   const { zoomLevel } = useZoomLevel()
-  const { terminalFontStack, terminalFontSize, terminalLigatures } =
-    useTerminalFont()
+  const {
+    terminalFontStack,
+    terminalFontSize,
+    setTerminalFontSize,
+    terminalLigatures,
+  } = useTerminalFont()
+  const setTerminalFontSizeRef = useRef(setTerminalFontSize)
+  setTerminalFontSizeRef.current = setTerminalFontSize
   const zoomLevelRef = useRef(zoomLevel)
   const terminalFontRef = useRef(terminalFontStack)
   const terminalSizeRef = useRef(terminalFontSize)
@@ -330,6 +339,10 @@ export function TerminalView({
   useEffect(() => {
     mobileCtrlRef.current = mobileCtrl
   }, [mobileCtrl])
+  // 键盘收起时 Ctrl 键位换成回车：按着的 Ctrl 一并松开，不留到下次打字才生效。
+  useEffect(() => {
+    if (!softKeyboardOpen) setMobileCtrl(false)
+  }, [softKeyboardOpen])
   const tTerminal = useTranslations("Folder.terminal")
   /** Local attach failure when runtime store has no structured status yet. */
   const [localAttachError, setLocalAttachError] = useState<string | null>(null)
@@ -527,12 +540,39 @@ export function TerminalView({
       let touchY: number | null = null
       let touchMoved = false
       let touchRemainder = 0
+      // 双指捏合调字号（同 Termius / Blink）：按设置里的字号档位走，指距每变 PINCH_STEP 倍
+      // 走一档；写回终端字号设置（按设备保存），字号变化照常触发 resize。
+      const PINCH_STEP = 1.15
+      let pinch: { distance: number; index: number } | null = null
+      const spread = (touches: TouchList) =>
+        Math.hypot(
+          touches[0].clientX - touches[1].clientX,
+          touches[0].clientY - touches[1].clientY
+        )
       const onHostTouchStart = (event: TouchEvent) => {
         touchY = event.touches.length === 1 ? event.touches[0].clientY : null
         touchMoved = false
         touchRemainder = 0
+        const index = FONT_SIZES.indexOf(terminalSizeRef.current)
+        const distance = event.touches.length === 2 ? spread(event.touches) : 0
+        pinch = distance > 0 && index >= 0 ? { distance, index } : null
       }
       const onHostTouchMove = (event: TouchEvent) => {
+        if (pinch && event.touches.length === 2) {
+          // 不让页面自己缩放
+          event.preventDefault()
+          const steps = Math.round(
+            Math.log(spread(event.touches) / pinch.distance) /
+              Math.log(PINCH_STEP)
+          )
+          const size =
+            FONT_SIZES[
+              Math.min(Math.max(pinch.index + steps, 0), FONT_SIZES.length - 1)
+            ]
+          if (size !== terminalSizeRef.current)
+            setTerminalFontSizeRef.current(size)
+          return
+        }
         if (touchY === null || event.touches.length !== 1) return
         const y = event.touches[0].clientY
         // 小于几像素当作点按（聚焦终端、弹键盘），不滚
@@ -1094,6 +1134,10 @@ export function TerminalView({
         return true
       })
 
+      // 远程浏览器：按键回显要等一个往返，先在本地画出预测（见 predictive-echo.ts）。
+      const predictiveEcho = isRemoteBrowser()
+        ? createPredictiveEcho(term)
+        : null
       const onDataDisposable = term.onData((typed: string) => {
         let data = typed
         if (data === "\x1b[I" || data === "\x1b[O") return
@@ -1105,6 +1149,7 @@ export function TerminalView({
           setMobileCtrl(false)
         }
         actions.sendInput(terminalId, data)
+        predictiveEcho?.input(data)
       })
 
       try {
@@ -1153,6 +1198,7 @@ export function TerminalView({
         liveOutputRef.current = null
         themeObserver.disconnect()
         onDataDisposable.dispose()
+        predictiveEcho?.dispose()
         resizeObserver.disconnect()
         fullyVisibleObserver?.disconnect()
         cancelFrame(previewFrame)
@@ -1187,6 +1233,7 @@ export function TerminalView({
         liveOutputRef.current = null
         themeObserver.disconnect()
         onDataDisposable.dispose()
+        predictiveEcho?.dispose()
         resizeObserver.disconnect()
         fullyVisibleObserver?.disconnect()
         cancelFrame(previewFrame)
@@ -1278,8 +1325,8 @@ export function TerminalView({
   }, [terminalLigatures])
 
   const loadingLabel = "Attaching terminal..."
-  // 额外键行补的是软键盘缺的键：键盘收起时不占终端的行。
-  const showMobileKeys = isActive && isMobile && !loading && softKeyboardOpen
+  // 额外键行常驻：不弹键盘也能用方向键、回车、Esc 操作 Agent 的菜单。
+  const showMobileKeys = isActive && isMobile && !loading
 
   const statusBanner =
     isActive && !loading
@@ -1362,6 +1409,7 @@ export function TerminalView({
             terminalId={terminalId}
             ctrlArmed={mobileCtrl}
             onCtrlArmedChange={setMobileCtrl}
+            keyboardOpen={softKeyboardOpen}
             onPaste={(text) => pasteIntoSurface(sanitizeTerminalPaste(text))}
             onSelect={openSelect}
           />

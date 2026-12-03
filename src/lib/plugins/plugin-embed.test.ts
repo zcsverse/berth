@@ -12,6 +12,12 @@ const { request, connect } = vi.hoisted(() => {
   }))
   return { request, connect }
 })
+const { subscribe } = vi.hoisted(() => ({ subscribe: vi.fn() }))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getCurrentWindow: async () => null,
+  subscribe,
+}))
 vi.mock("@/lib/plugins/plugin-page", () => ({
   connectPluginPage: connect,
   pluginAssetUrl: (plugin: string, path: string) =>
@@ -20,7 +26,11 @@ vi.mock("@/lib/plugins/plugin-page", () => ({
 }))
 
 import { usePluginViewsStore, type PluginEditor } from "./plugin-views"
-import { embedEditorForPath, renderPluginEmbed } from "./plugin-embed"
+import {
+  embedEditorForPath,
+  listenForEditorRenders,
+  renderPluginEmbed,
+} from "./plugin-embed"
 
 const drawing: PluginEditor = {
   plugin: "excalidraw",
@@ -34,6 +44,14 @@ const drawing: PluginEditor = {
 }
 
 describe("plugin embeds", () => {
+  it("leaves editor.render requests to the desktop window, not remote browsers", async () => {
+    Object.assign(window, { __BERTH_REMOTE__: true })
+    listenForEditorRenders()
+    await Promise.resolve()
+    expect(subscribe).not.toHaveBeenCalled()
+    delete (window as { __BERTH_REMOTE__?: boolean }).__BERTH_REMOTE__
+  })
+
   it("finds only embeddable editors by suffix", () => {
     usePluginViewsStore.setState({
       editors: [

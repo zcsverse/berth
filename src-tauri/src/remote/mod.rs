@@ -160,7 +160,7 @@ struct Remote<R: tauri::Runtime> {
     hooked: Mutex<HashSet<String>>,
     /// 主窗口 URL，只用来让 IPC 按本地来源鉴权，来源不变就取一次。`webview.url()` 在 Linux 上
     /// 同步等主线程回话：每条命令都取的话，主线程一忙，命令连接的收发循环就跟着停住，
-    /// 页面 10 秒收不到 pong 判定断线重连（日志里成串的 `drop silent silent=10001ms`）。
+    /// 页面久收不到 pong 就判定断线重连（日志里成串的 `drop silent`）。
     main_url: std::sync::OnceLock<tauri::Url>,
     /// 已登录浏览器 cookie 的值（`listen` 按密码算出）；`None` 时一律拒绝。
     session: std::sync::RwLock<Option<String>>,
@@ -620,7 +620,9 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
                 bytes = inject_shim(bytes, plugin_token(remote).as_deref().unwrap_or("-"));
             }
             // 正式版的 chunk 名带内容哈希；dev 的不一定，永久缓存会拿到旧代码。
-            let immutable = !tauri::is_dev() && path.starts_with("/_next/static/");
+            // pdf.js 资源路径带版本号（`/pdfjs/<版本>/`），dev 下也不会变。
+            let immutable = path.starts_with("/pdfjs/")
+                || (!tauri::is_dev() && path.starts_with("/_next/static/"));
             respond(
                 &headers,
                 StatusCode::OK,
@@ -830,7 +832,7 @@ async fn serve<R: tauri::Runtime>(
                         break;
                     }
                     last_out = Instant::now();
-                    // 一次发送卡住期间读循环不转、pong 也回不去：页面 10 秒没数据就断线重连
+                    // 一次发送卡住期间读循环不转、pong 也回不去：页面久收不到数据就断线重连
                     if started.elapsed() > SLOW_SEND {
                         tracing::warn!(
                             "[remote] {client_id}: slow send {bytes} bytes in {}ms",

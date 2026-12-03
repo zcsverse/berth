@@ -583,17 +583,13 @@ function ProjectHomeBody({
                     notes: documents.length,
                   })}
                 >
-                  {documents.length === 0 ? (
-                    <p className="py-2 text-xs text-muted-foreground">
-                      {t("knowledge.empty")}
-                    </p>
-                  ) : (
+                  {documents.length > 0 ? (
                     <KnowledgeOrbit
                       documents={documents}
                       edges={snapshot.edges}
                       onSelectNote={() => showSidebarView("memory")}
                     />
-                  )}
+                  ) : null}
                 </Section>
               )}
             </div>

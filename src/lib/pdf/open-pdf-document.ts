@@ -4,6 +4,7 @@ import type {
   PDFPageProxy,
 } from "pdfjs-dist"
 import type { WorkspaceFileRef } from "@/lib/files/file-workspace-tab"
+import { isRemoteBrowser } from "@/lib/transport"
 import { openPdfSource, type PdfSource } from "./pdf-source"
 import { PDFJS_WORKER_URL, pdfDocumentAssetOptions } from "./pdfjs-assets"
 
@@ -146,7 +147,9 @@ async function openPdfDocumentAttempt(
       range: new SourceRangeTransport(rangeSource.length, null),
       length: rangeSource.length,
       disableStream: true,
-      // 首屏之后后台把剩余分块读完：按需读的话快速滚动时新页面要等数据，先空白再出现
+      // 首屏之后后台把剩余分块读完：按需读的话快速滚动时新页面要等数据，先空白再出现。
+      // 远程浏览器除外：慢线路上整份预取会和当前页、终端、界面请求抢同一条连接
+      disableAutoFetch: isRemoteBrowser(),
       rangeChunkSize: 256 * 1024,
       ...pdfDocumentAssetOptions,
     }

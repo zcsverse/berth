@@ -1,0 +1,54 @@
+{
+  "$schema": "urn:berth:tool-asset:1",
+  "protocol": "berth.tool/1",
+  "id": "notes",
+  "version": "0.1.0",
+  "engines": {
+    "berth": ">=0.39.1"
+  },
+  "requires": {
+    "editor": 1,
+    "env": 1,
+    "fs": 1
+  },
+  "permissions": ["project.files", "fs", "agent"],
+  "knowledge": {
+    "notes": {
+      "kind": "guide",
+      "title": {
+        "en": "Handwritten notebooks",
+        "zh-CN": "手写笔记本"
+      },
+      "path": "usage.md"
+    }
+  },
+  "contributes": {
+    "identity": {
+      "name": "Notes",
+      "roles": [],
+      "tags": ["notes", "handwriting", "stylus"],
+      "description": "Handwritten notebooks (.note.md) for stylus and touch: paper templates, imported PDF pages and images to write on, pen, highlighter, eraser, lasso, palm rejection and pinch zoom. Your agent can render the pages to read them and transcribe them into the file's text."
+    },
+    "editor": [
+      {
+        "id": "notebook",
+        "title": {
+          "en": "Notebook",
+          "zh-CN": "手写笔记"
+        },
+        "suffixes": [".note.md"],
+        "page": "page/index.html",
+        "embed": true,
+        "new": [
+          {
+            "title": {
+              "en": "Handwritten notebook",
+              "zh-CN": "手写笔记"
+            },
+            "name": "笔记.note.md"
+          }
+        ]
+      }
+    ]
+  }
+}

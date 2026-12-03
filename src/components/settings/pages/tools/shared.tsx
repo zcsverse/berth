@@ -258,9 +258,7 @@ export function InstallStatus({
   } else {
     status = (
       <div className="flex flex-wrap items-center gap-3">
-        <p className="text-muted-foreground">
-          {info.installScript ? t("programMissing") : t("programMissingManual")}
-        </p>
+        <p className="text-muted-foreground">{t("programMissing")}</p>
         {info.installScript ? (
           <Button
             size="sm"

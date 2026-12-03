@@ -51,6 +51,12 @@ const {
   resizeCallbacks: [] as Array<() => void>,
 }))
 
+// 手写层接管 Ink 批注会包一层 getPage；这里只测会话生命周期，不让它替换测试里的 spy
+vi.mock("@/lib/pdf/pdf-ink", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pdf/pdf-ink")>()),
+  installInkOwnership: () => ({ pageInk: async () => [] }),
+}))
+
 vi.mock("next-intl", () => ({
   useTranslations: () => translate,
 }))
@@ -83,6 +89,8 @@ vi.mock("@/lib/pdf/pdf-highlight-store", async (importOriginal) => {
 
 vi.mock("pdfjs-dist", () => ({
   AbortException: class AbortException extends Error {},
+  AnnotationEditorType: { DISABLE: -1, NONE: 0, INK: 15 },
+  AnnotationEditorParamsType: { INK_COLOR: 21, INK_THICKNESS: 22 },
 }))
 
 vi.mock("pdfjs-dist/web/pdf_viewer.mjs", () => {
@@ -282,6 +290,7 @@ describe("PdfPreview", () => {
       sourceVersion: "v1",
       document: {
         numPages: 2,
+        annotationStorage: {},
         getPage: async () => ({
           getTextContent: async () => ({ items: [] }),
         }),
@@ -389,6 +398,7 @@ describe("PdfPreview", () => {
       })
       const document = {
         numPages: 1,
+        annotationStorage: {},
         getPage: vi.fn(async () => ({
           getTextContent: async () => {
             if (file.path === "a.pdf") await pendingTextContent
@@ -430,7 +440,7 @@ describe("PdfPreview", () => {
       if (closed) throw new Error("viewer used a closed document")
       return Promise.resolve(null)
     })
-    const document = { numPages: 2, getPage }
+    const document = { numPages: 2, annotationStorage: {}, getPage }
     const close = vi.fn(async () => {
       closed = true
     })

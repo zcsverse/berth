@@ -268,10 +268,6 @@ export function AdvancedSettings() {
                 <h2 className="text-sm font-semibold">{t("versionTitle")}</h2>
               </div>
 
-              <p className="text-xs text-muted-foreground leading-5">
-                {t("updateDescription")}
-              </p>
-
               <div className="rounded-md border bg-muted/20 px-3 py-3 text-xs space-y-2">
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-muted-foreground">

@@ -1,0 +1,45 @@
+{
+  "$schema": "urn:berth:tool-asset:1",
+  "protocol": "berth.tool/1",
+  "id": "exam",
+  "version": "0.1.0",
+  "engines": {
+    "berth": ">=0.39.1"
+  },
+  "requires": {
+    "env": 1,
+    "fs": 1,
+    "storage": 1
+  },
+  "permissions": ["project.files", "fs", "agent"],
+  "knowledge": {
+    "exam": {
+      "kind": "guide",
+      "title": {
+        "en": "Practicing exam papers",
+        "zh-CN": "做试卷与试卷格式"
+      },
+      "path": "usage.md"
+    }
+  },
+  "contributes": {
+    "identity": {
+      "name": "Exam",
+      "roles": [],
+      "tags": ["exam", "study", "listening"],
+      "description": "Practice exam papers kept in the project's exam/ folder: the paper PDF opens in the reading area for handwriting, the sidebar plays the listening audio by section, fills the answer sheet, grades it with explanations, and hands the results to your agent."
+    },
+    "view": [
+      {
+        "id": "exam",
+        "title": {
+          "en": "Exam",
+          "zh-CN": "考试"
+        },
+        "icon": "icon.svg",
+        "location": "sidebar",
+        "page": "ui/index.html"
+      }
+    ]
+  }
+}

@@ -90,3 +90,21 @@
   outline: 2px solid color-mix(in oklch, var(--ring) 30%, transparent);
   outline-offset: 1px;
 }
+
+/* 手写笔迹层（use-pdf-ink.ts）：每页一个 SVG，盖在文字层之上；输入在滚动容器上统一接管 */
+.pdf-viewer-container .berth-pdf-ink {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.pdf-viewer-container.berth-pdf-inking {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}

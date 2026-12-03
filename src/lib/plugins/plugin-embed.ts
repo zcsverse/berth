@@ -6,6 +6,7 @@ import {
 } from "@/lib/api"
 import { isPathUnderRoot, splitAbsPath } from "@/lib/files/file-open-target"
 import { getCurrentWindow, subscribe } from "@/lib/platform"
+import { isRemoteBrowser } from "@/lib/transport"
 import {
   connectPluginPage,
   pluginAssetUrl,
@@ -118,9 +119,10 @@ let listening = false
 /**
  * 插件脚本 `berth.editor.render`（经 control 的 `editor.render`）：只用该插件自己的嵌入编辑器，
  * 按后缀选；渲染结果交回后端写盘。只在主窗口订阅，重复调用无副作用。
+ * 远程浏览器拿不到窗口、插件列表也可能是旧的，不订阅：否则会抢先回「没有嵌入编辑器」。
  */
 export function listenForEditorRenders(): void {
-  if (listening) return
+  if (listening || isRemoteBrowser()) return
   listening = true
   void (async () => {
     const win = await getCurrentWindow()

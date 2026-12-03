@@ -1260,6 +1260,14 @@ export async function saveFileContent(
   })
 }
 
+/** 按绝对路径整份写入二进制内容（base64）；父目录须已存在。 */
+export async function saveBinaryFile(
+  path: string,
+  dataBase64: string
+): Promise<void> {
+  return getTransport().call("save_binary_file", { path, dataBase64 })
+}
+
 export async function saveFileCopy(
   rootPath: string,
   path: string,

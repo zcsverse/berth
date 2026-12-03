@@ -299,9 +299,9 @@ export function PluginDetailView({
                 </Button>
               }
             >
-              <p className="text-muted-foreground">
-                {enabled ? t("launchNote") : t("launchDisabled")}
-              </p>
+              {enabled ? null : (
+                <p className="text-muted-foreground">{t("launchDisabled")}</p>
+              )}
             </Card>
           ) : null}
 

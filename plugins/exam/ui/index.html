@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <!-- 播放器不随答题卡重绘，换页、作答时不断播 -->
+    <section id="player" hidden>
+      <audio controls preload="auto"></audio>
+      <div id="player-bar" class="row"></div>
+      <div id="transcript"></div>
+    </section>
+    <main id="app"></main>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

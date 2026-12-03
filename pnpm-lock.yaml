@@ -170,6 +170,9 @@ importers:
       pdfjs-dist:
         specifier: 6.1.200
         version: 6.1.200
+      perfect-freehand:
+        specifier: ^1.2.0
+        version: 1.2.0
       postcss:
         specifier: ^8.5.6
         version: 8.5.6

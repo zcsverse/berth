@@ -1,0 +1,137 @@
+/* 颜色与字体取宿主的 --berth-* 变量，随主题变化。按钮按手指 / 笔点按的尺寸放大。 */
+:root {
+  color-scheme: light dark;
+}
+body {
+  margin: 0;
+  font: 12px/1.5 var(--berth-font-sans, system-ui, sans-serif);
+  color: var(--berth-foreground);
+  background: transparent;
+}
+main {
+  padding: 8px;
+}
+h2 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.muted {
+  color: var(--berth-muted-foreground, gray);
+}
+.error {
+  color: var(--berth-destructive, #d33);
+  white-space: pre-wrap;
+}
+.banner {
+  padding: 6px 8px;
+  border: 1px solid var(--berth-border);
+  border-radius: 4px;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+button {
+  min-height: 28px;
+  padding: 2px 8px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--berth-border);
+  border-radius: 3px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+button:hover:not(:disabled) {
+  border-color: var(--berth-primary);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button.on {
+  color: var(--berth-primary-foreground, white);
+  background: var(--berth-primary);
+  border-color: var(--berth-primary);
+}
+.title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--berth-border);
+  cursor: pointer;
+}
+.file-row:hover,
+.file-row.current {
+  background: var(--berth-accent, rgba(127, 127, 127, 0.1));
+}
+.actions {
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.group {
+  margin: 6px 0 2px;
+}
+.question {
+  align-items: flex-start;
+  padding: 3px 0;
+}
+.num {
+  width: 2.2em;
+  flex: none;
+  padding-top: 5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+button.opt {
+  width: 30px;
+  padding: 0;
+}
+button.right {
+  border-color: #16a34a;
+  box-shadow: inset 0 0 0 1px #16a34a;
+}
+button.wrong {
+  color: white;
+  background: var(--berth-destructive, #d33);
+  border-color: var(--berth-destructive, #d33);
+}
+#player {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px;
+  background: var(--berth-background);
+  border-bottom: 1px solid var(--berth-border);
+}
+#player audio {
+  width: 100%;
+  margin-bottom: 4px;
+}
+#transcript {
+  max-height: 30vh;
+  overflow-y: auto;
+}
+#transcript p {
+  margin: 2px 0;
+}
+#transcript p.now {
+  background: var(--berth-accent, rgba(250, 204, 21, 0.3));
+}

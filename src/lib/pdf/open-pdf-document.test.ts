@@ -133,7 +133,7 @@ describe("openPdfDocument", () => {
     expect(destroyTask).toHaveBeenCalledTimes(1)
   })
 
-  it("uses bounded range loading without automatic prefetch", async () => {
+  it("uses bounded range loading with background prefetch on desktop", async () => {
     openPdfSource.mockResolvedValue({
       kind: "range",
       length: 10,
@@ -158,8 +158,10 @@ describe("openPdfDocument", () => {
         rangeChunkSize: 256 * 1024,
       })
     )
-    expect(getDocument.mock.calls[0]?.[0]).not.toHaveProperty(
-      "disableAutoFetch"
+    // 桌面端照常后台预取；远程浏览器才关
+    expect(getDocument.mock.calls[0]?.[0]).toHaveProperty(
+      "disableAutoFetch",
+      false
     )
     await session.close()
   })

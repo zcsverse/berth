@@ -25,21 +25,30 @@ const ETAG_MAX_BODY = 2048
 // 超过这么久的命令记到宿主日志（总耗时 vs 宿主执行耗时），用来定位远程卡顿。
 const SLOW_IPC_MS = 3000
 // 断线前没送到的终端输入，重连时已过这么久就丢弃并提示：断线期间敲的键不在很久之后突然执行。
-const STALE_INPUT_MS = 10000
-// 线路判活：前台时每 PING_MS 发 ping；一段时间（各线路的 deadMs）没收到任何数据、或 ping 没等到
+// 须大于「判死 + 建连」的最长耗时（DEAD_MS + CONNECT_MS），否则卡顿刚开始时敲的键
+// 会在重连后被当成过期输入丢掉。
+const STALE_INPUT_MS = 30000
+// 线路判活：前台时每 PING_MS 发 ping；DEAD_MS 没收到任何数据、或 ping 没等到
 // pong，就当连接已死立刻重建。对端 RST 时页面常收不到 close（实测手机上要等 40 秒）；下行可能
 // 还在收数据而上行已死，只看「有没有数据进来」会把它当活的，用户的输入全丢。
 // 后台不 ping（省电），靠宿主 15 秒心跳，IDLE_MS 没数据才重连（iOS 切后台后常无声断开）。
 // 新连接 CONNECT_MS 内没建立就放弃重来：线路可能还没恢复，那次握手会一直挂着。
+// 阈值按中继链路（RTT 200ms+、偶发丢包）定：TCP 一次丢包重传加退避就要 1–4 秒，判死太早会把
+// 自己能恢复的连接拆掉，新连接还要在同一条链路上重新握手，一次 5 秒卡顿被放大成 8–13 秒中断
+// （2026-12 实测：专线 5 秒判死时约每 10 秒重建一次）。量级参照 VS Code Remote（20 秒无数据才判超时）。
 const PING_MS = 2000
-// 专线上只有小帧，pong 不会排在大块后面；命令线可能正下载大响应，慢链路上给足余量。
-const TERMINAL_DEAD_MS = 5000
-const COMMAND_DEAD_MS = 10000
+const DEAD_MS = 15000
 const IDLE_MS = 40000
-const CONNECT_MS = 5000
+// 新建连接的握手：SYN 丢包重传 1 + 2 + 4 秒，5 秒不够。
+const CONNECT_MS = 10000
 // 回到前台时用 ping 探测旧连接，这么久没回音就重建。
-const PROBE_MS = 3000
+const PROBE_MS = 8000
+// 断线后第一次立即重连，之后从 RETRY_MIN_MS 起翻倍退避。
+const RETRY_MIN_MS = 500
 const RETRY_MAX_MS = 4000
+// 前台时线路这么久没收到任何数据（ping 每 PING_MS 一次，正常时 pong 在一个往返内回来），就提示
+// 用户连接卡住了（同 mosh 的「Last contact N seconds ago」），收到数据即消失。
+const STALL_SHOW_MS = 4000
 // 断线超过这么久才记日志（看重连到底花了多久）。
 const LOG_OUTAGE_MS = 3000
 // 主线程卡顿的采样间隔，以及晚到多少才记一次。
@@ -131,7 +140,8 @@ function channelOfOutput(output) {
  * - `onReset()`：宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出），
  *   页面要重拉状态；终端已各自重新同步；
  * - `onState(open, error)`：命令线通断；
- * - `notice(text)`：给用户的一句提示。
+ * - `notice(text)`：给用户的一句提示；
+ * - `stall(ms)`：前台时每秒一次，线路已卡住多久（未到 STALL_SHOW_MS 为 0）。
  */
 export function createRemoteSession(options) {
   const client = crypto.randomUUID()
@@ -480,13 +490,13 @@ export function createRemoteSession(options) {
   }
 
   // 线路：一条 WebSocket，断了就退避重连，新连接接管宿主上的队列，断线期间的消息补发。
-  function createLine(path, deadMs, handlers) {
+  function createLine(path, handlers) {
     // 当前连接；地址还在取（`options.url` 异步）时是一个占位对象。
     let socket = null
     // 收到的数据消息条数（不含 resumed 与心跳）：重连时告诉宿主，旧连接上丢的由它补发。
     let received = 0
     let everConnected = false
-    let retryDelay = 500
+    let retryDelay = 0
     let retryTimer = null
     let idleTimer = null
     let lostAt = null
@@ -503,6 +513,7 @@ export function createRemoteSession(options) {
       },
       ping,
       wake,
+      silentSince: () => lastReceivedAt,
       // 进后台：不再 ping，看门狗换回宿主心跳的节奏。
       relax() {
         if (line.open) watchdog(socket, IDLE_MS, "silent")
@@ -547,15 +558,15 @@ export function createRemoteSession(options) {
         line.connections += 1
         lastReceivedAt = performance.now()
         pingAt = null
-        retryDelay = 500
-        watchdog(ws, foreground() ? deadMs : IDLE_MS, "silent")
+        retryDelay = 0
+        watchdog(ws, foreground() ? DEAD_MS : IDLE_MS, "silent")
         handlers.open()
         handlers.state?.(true, null)
       }
       ws.onmessage = (event) => {
         if (socket !== ws) return
         lastReceivedAt = performance.now()
-        watchdog(ws, foreground() ? deadMs : IDLE_MS, "silent")
+        watchdog(ws, foreground() ? DEAD_MS : IDLE_MS, "silent")
         if (typeof event.data !== "string") {
           received += 1
           receiveBinary(event.data)
@@ -614,12 +625,15 @@ export function createRemoteSession(options) {
       socket = null
       if (lostAt === null) lostAt = performance.now()
       retryTimer = setTimeout(connect, retryDelay)
-      retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS)
+      retryDelay = Math.min(
+        Math.max(retryDelay * 2, RETRY_MIN_MS),
+        RETRY_MAX_MS
+      )
     }
     function ping() {
       if (!line.open) return
       if (pingAt !== null) {
-        if (performance.now() - pingAt > deadMs) drop(socket, "no pong")
+        if (performance.now() - pingAt > DEAD_MS) drop(socket, "no pong")
         return
       }
       pingAt = performance.now()
@@ -632,7 +646,7 @@ export function createRemoteSession(options) {
     // 线路可能刚恢复：没连着就立刻重连（不等退避）；连着就探测，死了再重建。
     function wake() {
       if (!socket) {
-        retryDelay = 500
+        retryDelay = 0
         connect()
         return
       }
@@ -655,7 +669,7 @@ export function createRemoteSession(options) {
     resyncTerminals()
     options.onReset()
   }
-  const commands = createLine("/__berth/ws", COMMAND_DEAD_MS, {
+  const commands = createLine("/__berth/ws", {
     open() {
       if (events.length > 0) syncSubscriptions()
       for (const data of outbox.splice(0)) commands.send(data)
@@ -664,7 +678,7 @@ export function createRemoteSession(options) {
     reset,
     state: options.onState,
   })
-  const terminalLine = createLine("/__berth/term", TERMINAL_DEAD_MS, {
+  const terminalLine = createLine("/__berth/term", {
     open() {
       resendCalls(terminalLine)
       resendInput()
@@ -676,6 +690,16 @@ export function createRemoteSession(options) {
   setInterval(() => {
     if (foreground()) for (const line of lines) line.ping()
   }, PING_MS)
+  // 后台期间不 ping、页面也可能被挂起，没收到数据不算卡：从回到前台起算。
+  let visibleAt = performance.now()
+  setInterval(() => {
+    if (!foreground() || !options.stall) return
+    const now = performance.now()
+    let silent = 0
+    for (const line of lines)
+      silent = Math.max(silent, now - Math.max(line.silentSince(), visibleAt))
+    options.stall(silent >= STALL_SHOW_MS ? Math.round(silent) : 0)
+  }, 1000)
   // 页面真正关掉（刷新、关标签页；进 bfcache 不算）：告诉宿主立即丢弃这一页，不等它超时。
   window.addEventListener("pagehide", (event) => {
     if (!event.persisted) for (const line of lines) line.close(4000, "bye")
@@ -684,8 +708,10 @@ export function createRemoteSession(options) {
     for (const line of lines) line.wake()
   }
   document.addEventListener("visibilitychange", () => {
-    if (foreground()) wakeAll()
-    else {
+    if (foreground()) {
+      visibleAt = performance.now()
+      wakeAll()
+    } else {
       hiddenAt = performance.now()
       for (const line of lines) line.relax()
     }

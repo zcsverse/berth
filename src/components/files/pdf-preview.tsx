@@ -4,9 +4,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { MouseEvent as ReactMouseEvent } from "react"
 import type { PDFDocumentProxy } from "pdfjs-dist"
 import { useTranslations } from "next-intl"
-import { ChevronLeft, ChevronRight, Highlighter } from "lucide-react"
+import {
+  ChevronLeft,
+  ChevronRight,
+  Eraser,
+  Highlighter,
+  PenLine,
+  Redo2,
+  Undo2,
+} from "lucide-react"
 import { toast } from "@/lib/notify"
+import { cn } from "@/lib/utils"
 import type { WorkspaceFileRef } from "@/lib/files/file-workspace-tab"
+import { saveBinaryFile } from "@/lib/api"
+import { encodeBase64 } from "@/lib/terminal/terminal-stream"
 import { openPdfDocument } from "@/lib/pdf/open-pdf-document"
 import {
   acquirePdfSession,
@@ -22,6 +33,7 @@ import { openUrl } from "@/lib/platform"
 import { useSplitLayoutTransaction } from "@/lib/workspace/split-layout-transaction-context"
 import {
   FILE_TOOLBAR_BUTTON,
+  FileTabButton,
   FileViewerToolbar,
   ZoomControls,
 } from "@/components/files/file-viewer-runtime"
@@ -43,7 +55,9 @@ import {
 import { useOptionalPointer, type PointerSelectionAction } from "@/pointer"
 import type { MenuAnchor } from "@/pointer/position"
 import { installSafeGetComputedStyle } from "@/lib/safe-get-computed-style"
+import { installInkOwnership } from "@/lib/pdf/pdf-ink"
 import { PdfHighlightLayer } from "./pdf-highlight-layer"
+import { usePdfInk } from "./use-pdf-ink"
 import { PdfHighlightPalette, PdfCommentEditor } from "./pdf-comment-editor"
 
 import "pdfjs-dist/web/pdf_viewer.css"
@@ -75,6 +89,18 @@ const SCALE_STEP = 1.2
 
 type PdfViewerModule = typeof import("pdfjs-dist/web/pdf_viewer.mjs")
 type PdfViewerInstance = InstanceType<PdfViewerModule["PDFViewer"]>
+type PdfjsModule = typeof import("pdfjs-dist")
+
+/** 手写笔颜色与粗细（粗细单位是 PDF 点，写进文件的 Ink 线宽）。 */
+const INK_COLORS = [
+  { value: "#111827", label: "pdfInkBlack" },
+  { value: "#dc2626", label: "pdfInkRed" },
+  { value: "#2563eb", label: "pdfInkBlue" },
+] as const
+const INK_THICKNESS = [
+  { value: 1.2, label: "pdfInkThin" },
+  { value: 2.4, label: "pdfInkThick" },
+] as const
 
 export function PdfPreview({
   file,
@@ -94,8 +120,14 @@ export function PdfPreview({
   const viewerRef = useRef<PdfViewerInstance | null>(null)
   const fitWidthRef = useRef(true)
   const [viewerModule, setViewerModule] = useState<PdfViewerModule | null>(null)
+  const pdfjsRef = useRef<PdfjsModule | null>(null)
+  // 手写：Berth 自己的笔迹层（use-pdf-ink），退出手写时写成 Ink 批注整份写回 PDF（增量更新，不改原内容）。
+  const [inkAvailable, setInkAvailable] = useState(false)
+  const [inkSaving, setInkSaving] = useState(false)
   const sessionAcquireRef = useRef<PdfSessionAcquire | null>(null)
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
+  const ink = usePdfInk(pdfDoc)
+  const { attach: attachInk, setInking } = ink
   const [loadedSessionKey, setLoadedSessionKey] = useState<string | null>(null)
   const [total, setTotal] = useState(0)
   const [activePage, setActivePage] = useState(1)
@@ -129,6 +161,7 @@ export function PdfPreview({
             pdfjsLib?: typeof pdfjsLib
           }
         ).pdfjsLib = pdfjsLib
+        pdfjsRef.current = pdfjsLib
         return import("pdfjs-dist/web/pdf_viewer.mjs")
       })
       .then((module) => {
@@ -287,6 +320,13 @@ export function PdfPreview({
     let initPending = false
     const hidden = () => container.checkVisibility?.() === false
     const handlePagesInit = () => {
+      // 文档权限禁止修改时 pdf.js 不装编辑器（模式为 DISABLE），不给手写入口
+      const lib = pdfjsRef.current
+      setInkAvailable(
+        !!lib &&
+          (viewer.annotationEditorMode as unknown as number) !==
+            lib.AnnotationEditorType.DISABLE
+      )
       if (hidden()) initPending = true
       else initPages()
     }
@@ -315,6 +355,13 @@ export function PdfPreview({
     eventBus.on("pagechanging", handlePageChanging)
     eventBus.on("scalechanging", handleScaleChanging)
     eventBus.on("updateviewarea", handleViewArea)
+    // 先接管文件里的 Ink 批注再交给 viewer：页面第一次画底图就跳过它们
+    installInkOwnership(pdfDoc)
+    const detachInk = attachInk(
+      viewer as unknown as Parameters<typeof attachInk>[0],
+      eventBus as unknown as Parameters<typeof attachInk>[1],
+      container
+    )
     viewer.setDocument(pdfDoc)
     linkService.setDocument(pdfDoc)
 
@@ -367,6 +414,9 @@ export function PdfPreview({
 
     return () => {
       viewerRef.current = null
+      setInkAvailable(false)
+      setInking(false)
+      detachInk()
       resizeObserver.disconnect()
       viewerElement.style.transform = ""
       eventBus.off("pagesinit", handlePagesInit)
@@ -384,6 +434,7 @@ export function PdfPreview({
       viewerSession.release()
     }
   }, [
+    attachInk,
     initialPage,
     layoutTransaction,
     loadedSessionKey,
@@ -392,6 +443,7 @@ export function PdfPreview({
     pdfDoc,
     rootPath,
     sessionKey,
+    setInking,
     viewerModule,
   ])
 
@@ -711,11 +763,137 @@ export function PdfPreview({
     viewer.currentScaleValue = "page-width"
   }, [])
 
+  const toggleInk = useCallback(async () => {
+    if (!pdfDoc || inkSaving) return
+    if (!ink.inking) {
+      setInking(true)
+      return
+    }
+    setInking(false)
+    setInkSaving(true)
+    try {
+      const bytes = await ink.serialize()
+      if (bytes) {
+        await saveBinaryFile(
+          `${rootPath.replace(/[\\/]+$/, "")}/${path}`,
+          encodeBase64(bytes)
+        )
+      }
+    } catch {
+      toast.error(t("pdfInkSaveFailed"))
+    } finally {
+      setInkSaving(false)
+    }
+  }, [ink, inkSaving, path, pdfDoc, rootPath, setInking, t])
+
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
+      {status === "ready" && inkAvailable && (
+        <FileTabButton
+          icon={PenLine}
+          label={inkSaving ? t("pdfInkSaving") : t("pdfInk")}
+          onClick={() => void toggleInk()}
+          pressed={ink.inking}
+        />
+      )}
       {status === "ready" && (
         <FileViewerToolbar>
           <div className="flex h-full min-w-0 items-center gap-0.5 overflow-x-auto px-3">
+            {ink.inking && (
+              <>
+                {INK_COLORS.map((color) => {
+                  const active = ink.mode === "pen" && ink.color === color.value
+                  return (
+                    <button
+                      key={color.value}
+                      type="button"
+                      onClick={() => {
+                        ink.setMode("pen")
+                        ink.setColor(color.value)
+                      }}
+                      className={FILE_TOOLBAR_BUTTON}
+                      aria-label={t(color.label)}
+                      title={t(color.label)}
+                      aria-pressed={active}
+                    >
+                      <span
+                        className={cn(
+                          "h-3.5 w-3.5 rounded-full",
+                          active &&
+                            "ring-2 ring-primary ring-offset-1 ring-offset-background"
+                        )}
+                        style={{ backgroundColor: color.value }}
+                      />
+                    </button>
+                  )
+                })}
+                {(
+                  [
+                    {
+                      mode: "highlighter",
+                      icon: Highlighter,
+                      label: "pdfInkHighlighter",
+                    },
+                    { mode: "eraser", icon: Eraser, label: "pdfInkEraser" },
+                  ] as const
+                ).map(({ mode, icon: Icon, label }) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => ink.setMode(mode)}
+                    className={cn(
+                      FILE_TOOLBAR_BUTTON,
+                      ink.mode === mode && "text-primary"
+                    )}
+                    aria-label={t(label)}
+                    title={t(label)}
+                    aria-pressed={ink.mode === mode}
+                  >
+                    <Icon className="h-4 w-4" />
+                  </button>
+                ))}
+                {INK_THICKNESS.map((thickness) => (
+                  <button
+                    key={thickness.value}
+                    type="button"
+                    onClick={() => ink.setWidth(thickness.value)}
+                    className={cn(
+                      FILE_TOOLBAR_BUTTON,
+                      ink.width === thickness.value && "text-primary"
+                    )}
+                    aria-label={t(thickness.label)}
+                    title={t(thickness.label)}
+                    aria-pressed={ink.width === thickness.value}
+                  >
+                    <span
+                      className="w-3.5 rounded-full bg-current"
+                      style={{ height: Math.round(thickness.value * 1.5) }}
+                    />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={ink.undo}
+                  disabled={!ink.canUndo}
+                  className={FILE_TOOLBAR_BUTTON}
+                  aria-label={t("pdfInkUndo")}
+                  title={t("pdfInkUndo")}
+                >
+                  <Undo2 className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={ink.redo}
+                  disabled={!ink.canRedo}
+                  className={FILE_TOOLBAR_BUTTON}
+                  aria-label={t("pdfInkRedo")}
+                  title={t("pdfInkRedo")}
+                >
+                  <Redo2 className="h-4 w-4" />
+                </button>
+                <span className="mx-1 h-4 w-px shrink-0 bg-border" />
+              </>
+            )}
             <button
               type="button"
               onClick={() => setPage(activePage - 1)}
@@ -735,7 +913,7 @@ export function PdfPreview({
               onChange={(event) => setPage(Number(event.target.value) || 1)}
               className="h-7 w-12 rounded border border-border bg-background px-1 text-center text-xs tabular-nums"
             />
-            <span className="px-1 text-xs tabular-nums text-muted-foreground">
+            <span className="shrink-0 px-1 text-xs tabular-nums text-muted-foreground">
               / {total || "-"}
             </span>
             <button
