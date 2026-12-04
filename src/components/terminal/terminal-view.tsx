@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl"
 import { useMarkAttentionSeen } from "@/lib/terminal/agent-panes"
 import { bindLinuxWebKitTerminalIme } from "@/lib/terminal/linux-webkit-ime"
 import { createPredictiveEcho } from "@/lib/terminal/predictive-echo"
+import { openUrl } from "@/lib/platform"
 import { isRemoteBrowser } from "@/lib/transport"
 import type { TerminalSnapshot } from "@/lib/terminal/terminal-stream"
 import {
@@ -23,7 +24,10 @@ import {
   skipUnchangedXtermStyleWrites,
   waitForTerminalFont,
 } from "@/lib/terminal/terminal-surface"
-import { DEFAULT_TERMINAL_SCROLLBACK } from "@/lib/terminal/terminal-constants"
+import {
+  DEFAULT_TERMINAL_SCROLLBACK,
+  TERMINAL_URL_REGEX,
+} from "@/lib/terminal/terminal-constants"
 import {
   createTerminalWriteAdapter,
   invokeTerminalWriteCallback,
@@ -421,7 +425,11 @@ export function TerminalView({
       if (cancelled || !containerRef.current) return
 
       const fitAddon = new FitAddon()
-      const webLinksAddon = new WebLinksAddon()
+      // 默认的 window.open() 在桌面 webview 里会落到应用自身地址上，改由系统浏览器打开
+      const webLinksAddon = new WebLinksAddon(
+        (_event, uri) => void openUrl(uri),
+        { urlRegex: TERMINAL_URL_REGEX }
+      )
       const term = new Terminal({
         cursorBlink: false,
         scrollback: DEFAULT_TERMINAL_SCROLLBACK,

@@ -10,6 +10,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::{ImageFormat, ImageReader};
@@ -131,18 +132,60 @@ pub fn set_background(image_base64: &str) -> Result<(), AppCommandError> {
     write_background_atomic(&bytes)
 }
 
-/// Read the stored background, or `Ok(None)` when none is set. A missing file
-/// is the normal "no background" state, not an error.
-pub fn read_background() -> Result<Option<BackgroundAsset>, AppCommandError> {
+/// 原始字节形式的背景图（供远程 HTTP 只读 GET 端点直接返回，跳过 Base64）。
+pub struct BackgroundRaw {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    pub etag: String,
+}
+
+fn etag_from_metadata(meta: &fs::Metadata) -> String {
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("\"bg-{}-{mtime_nanos:x}\"", meta.len())
+}
+
+/// 仅通过 metadata 计算当前壁纸的 ETag，用于 HTTP 304 协商时避免整文件读盘。
+pub fn background_etag() -> Result<Option<String>, AppCommandError> {
     let path = background_path();
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(BackgroundAsset {
-            mime: sniff_mime(&bytes).to_string(),
-            data_base64: BASE64.encode(&bytes),
-        })),
+    match fs::metadata(&path) {
+        Ok(meta) => Ok(Some(etag_from_metadata(&meta))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(AppCommandError::io(err)),
     }
+}
+
+/// 读取当前壁纸原始字节与 MIME/ETag，不存在时返回 `Ok(None)`。
+pub fn read_background_raw() -> Result<Option<BackgroundRaw>, AppCommandError> {
+    let path = background_path();
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppCommandError::io(err)),
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppCommandError::io(err)),
+    };
+    Ok(Some(BackgroundRaw {
+        mime: sniff_mime(&bytes),
+        bytes,
+        etag: etag_from_metadata(&meta),
+    }))
+}
+
+/// Read the stored background, or `Ok(None)` when none is set. A missing file
+/// is the normal "no background" state, not an error.
+pub fn read_background() -> Result<Option<BackgroundAsset>, AppCommandError> {
+    Ok(read_background_raw()?.map(|raw| BackgroundAsset {
+        mime: raw.mime.to_string(),
+        data_base64: BASE64.encode(&raw.bytes),
+    }))
 }
 
 /// Remove the stored background. Idempotent — an already-absent file is success.

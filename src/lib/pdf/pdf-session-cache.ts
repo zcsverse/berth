@@ -28,11 +28,15 @@ const MAX_WARM_SESSIONS = 3
 const IDLE_EVICTION_MS = 10 * 60 * 1000
 const entries = new Map<string, PdfSessionEntry>()
 
+function fileKeyPrefix(file: WorkspaceFileRef): string {
+  return `${file.rootPath}\u0000${file.path}\u0000`
+}
+
 export function pdfSessionKey(
   file: WorkspaceFileRef,
   sourceRevision: number
 ): string {
-  return `${file.rootPath}\u0000${file.path}\u0000${sourceRevision}`
+  return `${fileKeyPrefix(file)}${sourceRevision}`
 }
 
 function clearIdleTimer(entry: PdfSessionEntry): void {
@@ -44,6 +48,10 @@ function clearIdleTimer(entry: PdfSessionEntry): void {
 function closeEntry(entry: PdfSessionEntry): Promise<void> {
   if (entries.get(entry.key) !== entry) return Promise.resolve()
   entries.delete(entry.key)
+  return disposeEntry(entry)
+}
+
+function disposeEntry(entry: PdfSessionEntry): Promise<void> {
   clearIdleTimer(entry)
   const session = entry.session
   entry.session = null
@@ -79,6 +87,11 @@ function releaseEntry(entry: PdfSessionEntry): void {
   entry.refCount -= 1
   entry.lastUsedAt = Date.now()
   if (entry.refCount > 0) return
+  // 已退役的会话不在表里，用完即关
+  if (entries.get(entry.key) !== entry) {
+    void disposeEntry(entry)
+    return
+  }
   if (!entry.session) {
     void closeEntry(entry)
     return
@@ -133,6 +146,16 @@ export function acquirePdfSession(
   }
   const promise = entry.opening.then((session) => ({ session, release }))
   return { promise, release }
+}
+
+/** 文件被改写后调用：这份文件的旧会话不再给后来的打开复用；正在用的等释放时再关。 */
+export function retirePdfSessions(file: WorkspaceFileRef): void {
+  const prefix = fileKeyPrefix(file)
+  for (const [key, entry] of entries) {
+    if (!key.startsWith(prefix)) continue
+    entries.delete(key)
+    if (entry.refCount === 0) void disposeEntry(entry)
+  }
 }
 
 export async function __resetPdfSessionCacheForTests(): Promise<void> {

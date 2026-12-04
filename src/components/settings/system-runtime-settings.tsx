@@ -25,6 +25,7 @@ import {
 import type { AvailableTerminalShells, TerminalShellOption } from "@/lib/types"
 import { usePlatform } from "@/hooks/use-platform"
 import { relaunchApp } from "@/lib/updater"
+import { isLocalDesktop } from "@/lib/platform"
 import { toErrorMessage } from "@/lib/app-error"
 
 const TERMINAL_SHELL_OPTION_SYSTEM = "system"
@@ -393,10 +394,16 @@ export function SystemRuntimeSettings() {
               <span className="text-muted-foreground">
                 {t("restartRequired")}
               </span>
-              <Button size="sm" onClick={restartNow} disabled={savingRendering}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                {t("restartNow")}
-              </Button>
+              {isLocalDesktop() && (
+                <Button
+                  size="sm"
+                  onClick={restartNow}
+                  disabled={savingRendering}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t("restartNow")}
+                </Button>
+              )}
             </div>
           )}
         </section>

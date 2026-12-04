@@ -346,7 +346,8 @@ berth CLI
 本机前端（同一套界面）
   → src/lib/transport（唯一后端出口）：参数里有对方身份的调用发给那台设备（transport/device.ts）
       身份：路径 berth-device://<设备><对方路径>，终端 id berth-device://<设备>#<对方 id>，项目 id 取负
-  → 协议客户端 transport/remote-line.js（与浏览器远程访问同一份；命令线 + 终端专线，补发、ETag、压缩）
+  → 协议客户端 transport/remote-line.js（与浏览器远程访问同一份；命令按 id 去重重发、事件流续传、终端专线）
+  → 命令：本机 Rust 的 h2c 客户端 device_fetch（webview 对明文 localhost 只有 h1）；事件流与终端专线：页面直连
   → 本机回环端口（devices/workspace.rs，每设备一个）
   → 这台设备唯一的节点连接：berth_node::client::Client → ssh <目标> berth node stdio
   → 对方常驻 berth node serve 的隧道（Connect / Send / Shut）
@@ -356,7 +357,7 @@ berth CLI
 - **协议**（`src-tauri/device/berth-node`，帧格式写在 crate 文档）：握手带协议版本号，不一致即拒绝；
   消息带优先级（终端交互 > 普通 > 传输），大块切片让交互插队；基于时延的拥塞控制让非交互流量只用空闲带宽；
   按确认点续传；zstd 压缩。性能保证由最差链路模拟测试证明（`scripts/dev-trial cargo test -p berth-node`）。
-- **一条连接**：每台设备一个节点会话，承载隧道（终端专线 Interactive、命令线 Normal、其余 Bulk）、概览等请求
+- **一条连接**：每台设备一个节点会话，承载隧道（终端专线 Interactive、命令（h2c）与事件流 Normal、其余 Bulk）、概览等请求
   与文件传输（Bulk）；有按键时传输再让路几秒。拆成多条 SSH 反而互相抢链路。
 - **节点请求**只剩对方 GUI 不运行时也要用的：设备概览（含打开的项目与 GUI 是否在运行）、添加项目、浏览目录、
   启动栏、传输。对方项目的内容一律走对方 GUI 的命令。

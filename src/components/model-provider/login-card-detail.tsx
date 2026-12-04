@@ -16,7 +16,7 @@ import {
   type LoginModel,
   type ProviderModel,
 } from "@/lib/model-provider"
-import { openPath } from "@/lib/platform"
+import { openUrl } from "@/lib/platform"
 import {
   fetchOfficialAccountUsage,
   type UsageState,
@@ -61,7 +61,7 @@ export function LoginCardDetail({
                     size="icon"
                     className="h-8 w-8 shrink-0"
                     aria-label={t("website")}
-                    onClick={() => void openPath(first.website as string)}
+                    onClick={() => void openUrl(first.website as string)}
                   >
                     <ExternalLink className="h-3.5 w-3.5" aria-hidden />
                   </Button>

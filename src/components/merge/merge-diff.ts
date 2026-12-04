@@ -5,6 +5,8 @@
  * them into MergeHunks classified as left-only, right-only, or conflict.
  */
 
+import { diff } from "@codemirror/merge"
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -32,122 +34,48 @@ export interface MergeHunk {
 }
 
 // ---------------------------------------------------------------------------
-// LCS-based line diff
+// Line diff
 // ---------------------------------------------------------------------------
 
-/**
- * Compute the Longest Common Subsequence table for two string arrays.
- * Returns a 2D array where dp[i][j] = LCS length for a[0..i-1], b[0..j-1].
- */
-function lcsTable(a: string[], b: string[]): number[][] {
-  const m = a.length
-  const n = b.length
-  const dp: number[][] = Array.from({ length: m + 1 }, () =>
-    new Array<number>(n + 1).fill(0)
-  )
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (a[i - 1] === b[j - 1]) {
-        dp[i][j] = dp[i - 1][j - 1] + 1
-      } else {
-        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1])
-      }
-    }
-  }
-  return dp
-}
+// 代理区码元会被 diff 当成字符对处理，不能拿来当行号。
+const SURROGATE_START = 0xd800
+const SURROGATE_COUNT = 0x800
+const MAX_DISTINCT_LINES = 0x10000 - SURROGATE_COUNT
 
 /**
- * Backtrack the LCS table to produce edit operations.
- * Returns an array of { type, aIdx, bIdx } entries.
- */
-interface EditOp {
-  type: "equal" | "delete" | "insert"
-  aIdx: number // index in a (-1 for insert)
-  bIdx: number // index in b (-1 for delete)
-}
-
-function backtrackLCS(a: string[], b: string[], dp: number[][]): EditOp[] {
-  const ops: EditOp[] = []
-  let i = a.length
-  let j = b.length
-
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && a[i - 1] === b[j - 1]) {
-      ops.push({ type: "equal", aIdx: i - 1, bIdx: j - 1 })
-      i--
-      j--
-    } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      ops.push({ type: "insert", aIdx: -1, bIdx: j - 1 })
-      j--
-    } else {
-      ops.push({ type: "delete", aIdx: i - 1, bIdx: -1 })
-      i--
-    }
-  }
-
-  return ops.reverse()
-}
-
-/**
- * Compute line-level diff hunks between old (a) and new (b) arrays.
+ * 行级 diff：每个不同的行映射成一个 UTF-16 码元，交给 `@codemirror/merge` 的
+ * Myers diff 逐码元比较，结果即是逐行比较。
  */
 export function computeLineDiff(a: string[], b: string[]): DiffHunk[] {
-  const dp = lcsTable(a, b)
-  const ops = backtrackLCS(a, b, dp)
-
-  const hunks: DiffHunk[] = []
-  let idx = 0
-
-  while (idx < ops.length) {
-    const op = ops[idx]
-
-    if (op.type === "equal") {
-      idx++
-      continue
-    }
-
-    // Start of a change region
-    let baseStart = op.type === "delete" ? op.aIdx : -1
-    let baseCount = 0
-    const newLines: string[] = []
-
-    while (idx < ops.length && ops[idx].type !== "equal") {
-      const cur = ops[idx]
-      if (cur.type === "delete") {
-        if (baseStart === -1) baseStart = cur.aIdx
-        baseCount++
-      } else {
-        // insert
-        if (baseStart === -1) {
-          // Pure insertion — position it at the next base line
-          // Find the previous equal op's aIdx + 1, or 0
-          baseStart = findInsertionPoint(ops, idx)
-        }
-        newLines.push(b[cur.bIdx])
+  const codes = new Map<string, string>()
+  const encode = (lines: string[]) => {
+    let out = ""
+    for (const line of lines) {
+      let code = codes.get(line)
+      if (code === undefined) {
+        const n = codes.size
+        code = String.fromCharCode(
+          n < SURROGATE_START ? n : n + SURROGATE_COUNT
+        )
+        codes.set(line, code)
       }
-      idx++
+      out += code
     }
-
-    hunks.push({ baseStart, baseCount, newLines })
+    return out
   }
-
-  return hunks
-}
-
-/**
- * For a pure insertion (no deletes in this hunk), determine
- * where in the base array to anchor it.
- */
-function findInsertionPoint(ops: EditOp[], currentIdx: number): number {
-  // Walk backwards to find the last "equal" or "delete" op
-  for (let k = currentIdx - 1; k >= 0; k--) {
-    if (ops[k].type === "equal" || ops[k].type === "delete") {
-      return ops[k].aIdx + 1
-    }
+  const encodedA = encode(a)
+  const encodedB = encode(b)
+  // ponytail: 超过约 6.3 万种不同行时整体当一块替换；真遇到再换成按块分段 diff。
+  if (codes.size > MAX_DISTINCT_LINES) {
+    return a.length === 0 && b.length === 0
+      ? []
+      : [{ baseStart: 0, baseCount: a.length, newLines: [...b] }]
   }
-  // If nothing found, insert at start
-  return 0
+  return diff(encodedA, encodedB).map((change) => ({
+    baseStart: change.fromA,
+    baseCount: change.toA - change.fromA,
+    newLines: b.slice(change.fromB, change.toB),
+  }))
 }
 
 // ---------------------------------------------------------------------------

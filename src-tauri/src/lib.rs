@@ -740,6 +740,8 @@ mod tauri_app {
                 app_update_commands::restart_app,
                 system_settings::get_remote_access,
                 system_settings::update_remote_access,
+                crate::devices::device_fetch,
+                crate::devices::device_fetch_cancel,
                 system_settings::get_system_language_settings,
                 system_settings::update_system_language_settings,
                 system_settings::get_system_terminal_settings,

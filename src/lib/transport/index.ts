@@ -1,4 +1,8 @@
-import { assertTauriEnvironment, detectEnvironment } from "./detect"
+import {
+  assertTauriEnvironment,
+  detectEnvironment,
+  isRemoteBrowser,
+} from "./detect"
 import type { Transport } from "./types"
 import { TauriTransport } from "./tauri-transport"
 import { installPerfBridge, withPerf } from "@/lib/perf"
@@ -7,6 +11,7 @@ import {
   deviceSession,
   parseDeviceRef,
   routeArgs,
+  routeHeaders,
   subscribeDevice,
   subscribeDevices,
 } from "./device"
@@ -50,19 +55,21 @@ function withDeviceRouting(base: Transport): Transport {
         device(target),
         target,
         command,
-        routed?.args ?? args ?? {}
+        routed?.args ?? args ?? {},
+        undefined,
+        options?.signal
       )
     },
     async callRaw(command, body, headers) {
-      // 原始字节调用只有终端写入：按头里的终端 id 认设备。
-      const ref = parseDeviceRef(
-        decodeURIComponent(headers["x-berth-terminal-id"] ?? "")
+      const routed = routeHeaders(headers)
+      if (!routed) return base.callRaw!(command, body, headers)
+      return deviceCall(
+        device(routed.deviceId),
+        routed.deviceId,
+        command,
+        body,
+        routed.headers
       )
-      if (!ref) return base.callRaw!(command, body, headers)
-      return deviceCall(device(ref.deviceId), ref.deviceId, command, body, {
-        ...headers,
-        "x-berth-terminal-id": encodeURIComponent(ref.value),
-      })
     },
     async subscribe<T>(event: string, handler: (payload: T) => void) {
       // 按对方终端 id 订阅的事件（如 `terminal://exit/<id>`）只在那台设备上订。
@@ -95,4 +102,30 @@ export function getTransport(): Transport {
 
 export function isDesktop(): boolean {
   return detectEnvironment() === "tauri"
+}
+
+/**
+ * 远程浏览器模式下探测受 cookie 鉴权的只读壁纸端点 `/__berth/background`。
+ * 返回 `undefined` 表示非远程模式或对端尚未支持该端点（调用方回退到旧 RPC）。
+ */
+export async function probeRemoteBackgroundUrl(): Promise<
+  string | null | undefined
+> {
+  if (!isRemoteBrowser()) return undefined
+  try {
+    const probe = await fetch("/__berth/background", {
+      method: "HEAD",
+      credentials: "same-origin",
+      cache: "no-store",
+    })
+    if (probe.headers.get("x-berth-background") !== "1") return undefined
+    if (probe.status === 404) return null
+    if (!probe.ok) return undefined
+    const etag = probe.headers.get("etag")
+    return etag
+      ? `/__berth/background?v=${encodeURIComponent(etag)}`
+      : "/__berth/background"
+  } catch {
+    return undefined
+  }
 }

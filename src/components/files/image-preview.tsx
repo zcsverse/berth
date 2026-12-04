@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl"
 import type { ImageResourceFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import { useSplitLayoutTransaction } from "@/lib/workspace/split-layout-transaction-context"
 import {
+  bindCtrlWheelZoom,
   FileViewerToolbar,
   ZoomControls,
 } from "@/components/files/file-viewer-runtime"
@@ -104,22 +105,14 @@ export function ImagePreview({
   // 隐藏时滚动容器随 <img> 卸掉，切回时恢复上次的滚动位置
   const scrollPos = useRef({ left: 0, top: 0 })
   const roRef = useRef<ResizeObserver | null>(null)
-  const wheelHandler = useRef((e: WheelEvent) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault()
-      setZoom((z) => {
-        const delta = e.deltaY > 0 ? -ZOOM_STEP : ZOOM_STEP
-        return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z + delta))
-      })
-    }
-  })
+  const unbindWheelRef = useRef<(() => void) | null>(null)
 
   const scrollCallbackRef = useCallback(
     (el: HTMLDivElement | null) => {
       // Tear down previous
-      const prev = scrollRef.current
-      if (prev) {
-        prev.removeEventListener("wheel", wheelHandler.current)
+      if (unbindWheelRef.current) {
+        unbindWheelRef.current()
+        unbindWheelRef.current = null
       }
       if (roRef.current) {
         roRef.current.disconnect()
@@ -151,8 +144,12 @@ export function ImagePreview({
       roRef.current = new ResizeObserver(onResize)
       roRef.current.observe(el)
 
-      // Wheel handler with { passive: false } so preventDefault works
-      el.addEventListener("wheel", wheelHandler.current, { passive: false })
+      unbindWheelRef.current = bindCtrlWheelZoom(el, (direction) => {
+        setZoom((z) => {
+          const delta = direction === "in" ? ZOOM_STEP : -ZOOM_STEP
+          return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z + delta))
+        })
+      })
     },
     [layoutTransaction]
   )

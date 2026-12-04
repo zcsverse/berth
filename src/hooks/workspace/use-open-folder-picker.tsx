@@ -2,7 +2,7 @@
 
 import { useCallback, useState } from "react"
 import { toast } from "@/lib/notify"
-import { isDesktop, openFileDialog } from "@/lib/platform"
+import { isLocalDesktop, openFileDialog } from "@/lib/platform"
 import { openFolderInWorkspace } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { DirectoryBrowserDialog } from "@/components/shared/directory-browser-dialog"
@@ -40,7 +40,7 @@ export function useOpenFolderPicker() {
 
   const openFolderPicker = useCallback(async () => {
     if (busy) return
-    if (isDesktop()) {
+    if (isLocalDesktop()) {
       try {
         const result = await openFileDialog({
           directory: true,

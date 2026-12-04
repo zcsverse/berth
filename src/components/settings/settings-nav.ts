@@ -1,6 +1,7 @@
 import { Cable, SlidersHorizontal, Wrench, type LucideIcon } from "lucide-react"
 import { create } from "zustand"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { isLocalDesktop } from "@/lib/platform"
 import type { SettingsPageId } from "@/lib/workspace/settings-tab"
 
 /** 活动栏里设置的页面：「通用」合并外观与高级，侧栏列出它们的分节。 */
@@ -39,6 +40,20 @@ export const GENERAL_SECTIONS = {
 
 export type GeneralPage = keyof typeof GENERAL_SECTIONS
 
+/** 只能在宿主桌面上用的分节（备份读写走系统文件框）：远程浏览器里不列出。 */
+const LOCAL_ONLY_SECTIONS: readonly string[] = ["backup"]
+
+/** 当前环境下这一页列出的分节。 */
+export function generalSections<P extends GeneralPage>(
+  page: P
+): readonly (typeof GENERAL_SECTIONS)[P][number][] {
+  const all: readonly (typeof GENERAL_SECTIONS)[P][number][] =
+    GENERAL_SECTIONS[page]
+  return isLocalDesktop()
+    ? all
+    : all.filter((id) => !LOCAL_ONLY_SECTIONS.includes(id))
+}
+
 export const isGeneralPage = (page: string): page is GeneralPage =>
   page in GENERAL_SECTIONS
 
@@ -53,7 +68,7 @@ export const useGeneralSectionStore = create<{ section: string | null }>(
 /** 该页当前显示的分节：选中的分节不属于这页（如从命令面板直接打开）时取第一节。 */
 export function useGeneralSection(page: GeneralPage): string {
   const section = useGeneralSectionStore((s) => s.section)
-  const sections: readonly string[] = GENERAL_SECTIONS[page]
+  const sections: readonly string[] = generalSections(page)
   return section && sections.includes(section) ? section : sections[0]
 }
 
@@ -61,6 +76,7 @@ export function useGeneralSection(page: GeneralPage): string {
 export function useGeneralSectionShown(page: GeneralPage) {
   const section = useGeneralSection(page)
   const isMobile = useIsMobile()
+  const listed: readonly string[] = generalSections(page)
   return (id: (typeof GENERAL_SECTIONS)[GeneralPage][number]) =>
-    isMobile || id === section
+    listed.includes(id) && (isMobile || id === section)
 }

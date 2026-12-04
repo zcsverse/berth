@@ -255,7 +255,8 @@ fn read_text_full(target: &Path, hard_limit: usize) -> Result<String, AppCommand
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn atomic_write_text(path: &Path, bytes: &[u8]) -> Result<(), AppCommandError> {
+/// 先写同目录临时文件再替换：任何时候中断，目标文件要么是完整旧版、要么是完整新版。
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppCommandError> {
     let parent = path.parent().ok_or_else(|| {
         AppCommandError::invalid_input("Cannot determine parent directory for target file")
             .with_detail(path.display().to_string())
@@ -1236,22 +1237,56 @@ pub async fn read_file_for_edit(
     .await
 }
 
+/// 只传改动段：磁盘内容（UTF-8 字节）的 `[start, end)` 换成 `insert`。
+#[derive(Debug, serde::Deserialize)]
+pub struct TextPatch {
+    start: usize,
+    end: usize,
+    insert: String,
+}
+
+/// 按改动段拼出新内容；越界、不在字符边界、拼出的整份与 `sha256` 不符都返回 `None`（页面改传整份）。
+fn apply_text_patch(current: &[u8], patch: &TextPatch, sha256: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if patch.start > patch.end || patch.end > current.len() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(current.len() - (patch.end - patch.start) + patch.insert.len());
+    bytes.extend_from_slice(&current[..patch.start]);
+    bytes.extend_from_slice(patch.insert.as_bytes());
+    bytes.extend_from_slice(&current[patch.end..]);
+    if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(sha256) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// 给 `content` 整份写；或给 `patch` + `sha256`（整份新内容的哈希）只传改动段，须同时给 `expected_etag`。
+/// 改动段请求不带 `content`：旧宿主缺参报错，页面改传整份，不会把改动段当整份写下。
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn save_file_content(
     root_path: String,
     path: String,
-    content: String,
+    content: Option<String>,
     expected_etag: Option<String>,
+    patch: Option<TextPatch>,
+    sha256: Option<String>,
 ) -> Result<FileSaveResult, AppCommandError> {
     let root = PathBuf::from(&root_path);
     if !root.exists() || !root.is_dir() {
         return Err(AppCommandError::not_found("Folder does not exist"));
     }
-    if content.len() > FILE_SAVE_HARD_LIMIT {
-        return Err(
-            AppCommandError::invalid_input("File is too large to save in editor")
-                .with_detail(format!("max_bytes={FILE_SAVE_HARD_LIMIT}")),
-        );
+    let too_large = || {
+        AppCommandError::invalid_input("File is too large to save in editor")
+            .with_detail(format!("max_bytes={FILE_SAVE_HARD_LIMIT}"))
+    };
+    if content.as_ref().is_some_and(|content| content.len() > FILE_SAVE_HARD_LIMIT) {
+        return Err(too_large());
+    }
+    if content.is_none() && (patch.is_none() || sha256.is_none() || expected_etag.is_none()) {
+        return Err(AppCommandError::invalid_input(
+            "Either content or patch with sha256 and expected etag is required",
+        ));
     }
 
     let target = resolve_tree_path(&root, &path)?;
@@ -1292,8 +1327,17 @@ pub async fn save_file_content(
                 ));
             }
         }
+        let content = match (content, patch, sha256) {
+            (Some(content), _, _) => content,
+            (None, Some(patch), Some(sha256)) => apply_text_patch(&current_bytes, &patch, &sha256)
+                .ok_or_else(|| AppCommandError::invalid_input("Patched content does not match"))?,
+            _ => unreachable!("checked above"),
+        };
+        if content.len() > FILE_SAVE_HARD_LIMIT {
+            return Err(too_large());
+        }
 
-        atomic_write_text(&target, content.as_bytes())?;
+        atomic_write(&target, content.as_bytes())?;
 
         let after_meta = std::fs::metadata(&target).map_err(AppCommandError::io)?;
         let etag = compute_etag(content.as_bytes(), &after_meta);
@@ -1400,7 +1444,7 @@ pub async fn save_file_copy(
                 "Unable to create copy file: too many existing local copies",
             )
         })?;
-        atomic_write_text(&created_path, content.as_bytes())?;
+        atomic_write(&created_path, content.as_bytes())?;
 
         let metadata = std::fs::metadata(&created_path).map_err(AppCommandError::io)?;
         let etag = compute_etag(content.as_bytes(), &metadata);
@@ -1822,7 +1866,9 @@ mod workspace_confinement_tests {
         let write_res = save_file_content(
             root.path().to_string_lossy().into_owned(),
             "link".to_string(),
-            "clobber".to_string(),
+            Some("clobber".to_string()),
+            None,
+            None,
             None,
         )
         .await;
@@ -2118,6 +2164,26 @@ mod file_tree_symlink_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_text_patch_checks_bounds_boundaries_and_hash() {
+        use sha2::{Digest, Sha256};
+        let sha = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+        let patch = |start, end, insert: &str| TextPatch { start, end, insert: insert.to_string() };
+        let current = "a中b".as_bytes(); // 中 占 3 字节：[1, 4)
+
+        assert_eq!(
+            apply_text_patch(current, &patch(1, 4, "文字"), &sha("a文字b")).as_deref(),
+            Some("a文字b")
+        );
+        // 哈希不符、越界、切在字符中间都拒绝
+        assert!(apply_text_patch(current, &patch(1, 4, "x"), &sha("ayb")).is_none());
+        assert!(apply_text_patch(current, &patch(4, 9, "x"), &sha("a中x")).is_none());
+        // 删掉「中」的一个续字节：哈希对得上，但结果不是 UTF-8
+        let broken = [&current[..2], &current[3..]].concat();
+        let broken_sha = format!("{:x}", Sha256::digest(&broken));
+        assert!(apply_text_patch(current, &patch(2, 3, ""), &broken_sha).is_none());
+    }
 
     fn write_file(root: &std::path::Path, rel: &str, contents: &str) {
         let full = root.join(rel);

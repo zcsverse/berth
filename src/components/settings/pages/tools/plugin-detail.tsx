@@ -123,7 +123,8 @@ export function PluginDetailView({
   updatingPackage: boolean
   onSetEnabled: (enabled: boolean) => void
   onUpdatePackage: () => void
-  onPack: () => void
+  /** 打包到本机文件：没有（远程浏览器里选不了宿主上的保存位置）就不显示。 */
+  onPack?: () => void
   onRemove: () => void
 }) {
   const t = useTranslations("ToolsSettings")
@@ -558,15 +559,17 @@ export function PluginDetailView({
                 <FileJson className="mr-1.5 h-3.5 w-3.5" />
                 {t("openManifest")}
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7"
-                onClick={onPack}
-              >
-                <Package className="mr-1.5 h-3.5 w-3.5" />
-                {t("pack")}
-              </Button>
+              {onPack && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7"
+                  onClick={onPack}
+                >
+                  <Package className="mr-1.5 h-3.5 w-3.5" />
+                  {t("pack")}
+                </Button>
+              )}
             </div>
             <p className="mt-3 text-xs text-muted-foreground">
               {t("contributes")}

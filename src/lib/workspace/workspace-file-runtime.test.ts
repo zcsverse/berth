@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import * as api from "@/lib/api"
+import { buildFileTabId } from "@/lib/files/file-tab-id"
 import { isTextFileTab } from "@/lib/files/file-workspace-tab"
 import {
   createWorkspaceFileRuntime,
@@ -171,6 +172,102 @@ describe("workspace file runtime", () => {
 
     expect(useWorkspaceFileStore.getState().fileTabs).toHaveLength(0)
     expect(useWorkspaceFileStore.getState().activeFileTabId).toBeNull()
+  })
+
+  it("a resource tab's own write-back echo is consumed once", () => {
+    const path = "/repo/docs/a.pdf"
+    useWorkspaceFileStore.getState().setFileTabs([
+      {
+        id: buildFileTabId({ kind: "file", path }),
+        kind: "file",
+        dataMode: "resource",
+        path,
+        preview: { kind: "pdf", revision: 0 },
+        readonly: true,
+      } as never,
+    ])
+    const runtime = createWorkspaceFileRuntime()
+    expect(runtime.consumeSelfWriteEcho(path)).toBe(false)
+    runtime.noteResourceSelfWrite(path)
+    expect(runtime.consumeSelfWriteEcho(path)).toBe(true)
+    expect(runtime.consumeSelfWriteEcho(path)).toBe(false)
+  })
+
+  it("ignores external-change inspection while a text tab is actively saving", async () => {
+    const readSpy = vi.spyOn(api, "readFileForEdit")
+    const path = "/repo/src/note.md"
+    const tabId = buildFileTabId({ kind: "file", path })
+    useWorkspaceFileStore.getState().setFileTabs([
+      {
+        id: tabId,
+        kind: "file",
+        dataMode: "text",
+        path,
+        content: "editing",
+        savedContent: "old",
+        isDirty: true,
+        etag: "etag-1",
+        saveState: "saving",
+        loading: false,
+        readonly: false,
+      } as never,
+    ])
+    const runtime = createWorkspaceFileRuntime()
+    await expect(runtime.inspectExternalChange(tabId)).resolves.toEqual({
+      kind: "none",
+    })
+    expect(readSpy).not.toHaveBeenCalled()
+  })
+
+  it("drops an external-change read that a save overtook while it was in flight", async () => {
+    const path = "/repo/src/note.md"
+    const tabId = buildFileTabId({ kind: "file", path })
+    useWorkspaceFileStore.getState().setFileTabs([
+      {
+        id: tabId,
+        kind: "file",
+        dataMode: "text",
+        path,
+        content: "v1",
+        savedContent: "v1",
+        isDirty: false,
+        etag: "etag-1",
+        saveState: "idle",
+        loading: false,
+        readonly: false,
+      } as never,
+    ])
+    let finishRead: (
+      value: Awaited<ReturnType<typeof api.readFileForEdit>>
+    ) => void = () => {}
+    vi.spyOn(api, "readFileForEdit").mockReturnValue(
+      new Promise((resolve) => (finishRead = resolve))
+    )
+    const runtime = createWorkspaceFileRuntime()
+    const decision = runtime.inspectExternalChange(tabId)
+    // 读盘还没回来，一次保存先完成了：tab 已是更新的 v3
+    useWorkspaceFileStore.getState().setFileTabs((tabs) =>
+      tabs.map((tab) =>
+        tab.id === tabId
+          ? ({
+              ...tab,
+              content: "v3",
+              savedContent: "v3",
+              etag: "etag-3",
+            } as never)
+          : tab
+      )
+    )
+    // 慢到的读盘是保存前的 v2：不能拿它把 v3 换掉
+    finishRead({
+      path: "note.md",
+      content: "v2",
+      etag: "etag-2",
+      mtime_ms: 2,
+      readonly: false,
+      line_ending: "lf",
+    })
+    await expect(decision).resolves.toEqual({ kind: "none" })
   })
 })
 

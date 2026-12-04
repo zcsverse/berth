@@ -238,7 +238,11 @@
       "copy": "复制地址",
       "copied": "地址已复制",
       "bindFailed": "{address}：{message}",
-      "saveFailed": "保存失败：{message}"
+      "saveFailed": "保存失败：{message}",
+      "certificate": "HTTPS 证书",
+      "certPath": "证书文件（PEM）",
+      "keyPath": "私钥文件（PEM）",
+      "needCertificate": "先设置证书；没有证书不会监听。"
     },
     "languageTitle": "语言",
     "languageDescription": "设置应用语言。跟随系统时，若系统语言不受支持将回退为英文。",

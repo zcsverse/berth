@@ -13,6 +13,7 @@ vi.mock("@/lib/api", () => ({
 }))
 
 vi.mock("@/lib/platform", () => ({
+  isLocalDesktop: () => true,
   revealItemInDir: vi.fn(),
 }))
 

@@ -30,6 +30,11 @@ const transcript = /** @type {HTMLElement} */ (
 )
 /** @param {any} input */
 const call = (input) => berth.scripts.run(API, input)
+/** @type {Promise<void>} 当前卷听力的下载（重复调用等同一次） */
+let audioLoad = Promise.resolve()
+// 听力等用户碰播放器才下载：打开试卷时让阅读区的原卷 PDF 先用满带宽
+player.addEventListener("pointerdown", () => void loadAudio())
+player.addEventListener("focusin", () => void loadAudio())
 
 await berth.ready
 await berth.ui.setHeaderTabs(PAGES, model.page)
@@ -53,22 +58,36 @@ async function load() {
   } catch (error) {
     model.error = String(error)
   }
+  // 换了卷：上一卷的听力不留在播放器里
+  if (model.audioOf && model.audioOf !== model.paper?.id) {
+    model.audioOf = null
+    URL.revokeObjectURL(audio.src)
+    audio.removeAttribute("src")
+    audio.load()
+  }
   render()
-  void loadAudio()
 }
 
 /** 当前卷的听力载入播放器（只在换卷时读一次）。 */
-async function loadAudio() {
+function loadAudio() {
   const paper = model.paper
-  if (!paper?.audio || model.audioOf === paper.id) return
-  model.audioOf = paper.id
+  if (paper?.audio && model.audioOf !== paper.id) {
+    model.audioOf = paper.id
+    audioLoad = fetchAudio(paper.id)
+  }
+  return audioLoad
+}
+
+/** @param {string} id */
+async function fetchAudio(id) {
   try {
-    const base64 = await call({ action: "audio", id: paper.id })
+    const base64 = await call({ action: "audio", id })
+    if (model.audioOf !== id) return
     const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))
     if (audio.src) URL.revokeObjectURL(audio.src)
     audio.src = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }))
   } catch (error) {
-    model.audioOf = null
+    if (model.audioOf === id) model.audioOf = null
     berth.ui.notify(`听力载入失败：${error}`, "error")
   }
 }
@@ -130,17 +149,20 @@ function askTutor() {
 }
 
 /** @param {string} id 听力分段 */
-function playSegment(id) {
+async function playSegment(id) {
   const segment = model.paper?.audio?.segments.find(
     (/** @type {any} */ s) => s.id === id
   )
-  if (!segment || !audio.src) return
+  if (!segment) return
+  await loadAudio()
+  if (!audio.src) return
   // 跳过段首指导语，从原文开始
   const first = segment.lines?.find(
     (/** @type {any} */ l) => l.kind !== "directions"
   )
   audio.currentTime = first?.start ?? segment.start
-  void audio.play()
+  // 下载久了点击手势失效，浏览器可能拒绝自动播放：再点一次即可
+  audio.play().catch(() => {})
 }
 
 document.addEventListener("click", (event) => {
@@ -157,7 +179,7 @@ document.addEventListener("click", (event) => {
     void berth.files.open(`exam/${model.paper.id}/paper.pdf`)
   else if (act === "sheet")
     void berth.files.open(`exam/${model.paper.id}/answers.md`)
-  else if (act === "segment") playSegment(String(id))
+  else if (act === "segment") void playSegment(String(id))
   else if (act === "back")
     audio.currentTime = Math.max(0, audio.currentTime - 5)
   else if (act === "speed") {

@@ -208,7 +208,9 @@ export function StatusBarUsage({
     const tick = () => {
       if (document.visibilityState === "visible") void load(false)
     }
-    const interval = window.setInterval(() => void load(true), USAGE_REFRESH_MS)
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load(true)
+    }, USAGE_REFRESH_MS)
     const onVisibility = () => {
       if (document.visibilityState === "visible") tick()
     }

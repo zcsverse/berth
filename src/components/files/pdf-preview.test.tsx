@@ -318,11 +318,46 @@ describe("PdfPreview", () => {
     )
   })
 
+  it("a tap that leaves the selection unchanged does not re-apply it", async () => {
+    const { container } = renderPdfSurface()
+    await waitFor(() => expect(viewerInstances).toHaveLength(1))
+    const viewer = container.querySelector(".pdfViewer")!
+    const text = document.createTextNode("hello brave world")
+    viewer.appendChild(text)
+    const selection = window.getSelection()!
+    // 跨两个词、两端都在词中间：松手整理时会被吸附成整词
+    selection.setBaseAndExtent(text, 2, text, 8)
+    const setBaseAndExtent = vi.spyOn(Selection.prototype, "setBaseAndExtent")
+
+    // 轻点旁边想取消：按下到松开之间选区没变，不该再整理（iOS 会因此保留选区）
+    fireEvent.pointerDown(document.body)
+    fireEvent.pointerUp(document.body)
+    expect(setBaseAndExtent).not.toHaveBeenCalled()
+
+    // 真正拖选（按下后选区变了）照旧吸附整词
+    fireEvent.pointerDown(document.body)
+    selection.setBaseAndExtent(text, 1, text, 9)
+    setBaseAndExtent.mockClear()
+    fireEvent.pointerUp(document.body)
+    expect(setBaseAndExtent).toHaveBeenCalledWith(text, 0, text, 11)
+    setBaseAndExtent.mockRestore()
+  })
+
   it("zooms continuously from the viewer resolved scale", async () => {
     renderPdfSurface()
     await waitFor(() => expect(screen.getByText("75%")).toBeTruthy())
 
     fireEvent.click(screen.getByLabelText("pdfZoomIn"))
+    expect(viewerInstances[0].currentScale).toBeCloseTo(0.9)
+    expect(screen.getByText("90%")).toBeTruthy()
+
+    const container = document.querySelector(
+      ".pdf-viewer-container"
+    ) as HTMLElement
+    fireEvent.wheel(container, { ctrlKey: true, deltaY: -100 })
+    expect(viewerInstances[0].currentScale).toBeCloseTo(1.08)
+    expect(screen.getByText("108%")).toBeTruthy()
+    fireEvent.wheel(container, { ctrlKey: true, deltaY: 100 })
     expect(viewerInstances[0].currentScale).toBeCloseTo(0.9)
     expect(screen.getByText("90%")).toBeTruthy()
   })

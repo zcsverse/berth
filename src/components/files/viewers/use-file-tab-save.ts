@@ -2,9 +2,10 @@
 
 import { useEffect, useRef } from "react"
 import type { TextFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import { savePendingFileDraft } from "@/lib/files/file-session-state"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 
-const AUTO_SAVE_DELAY_MS = 5000
+const DEFAULT_AUTO_SAVE_DELAY_MS = 2000
 
 /**
  * 文本 buffer 类 tab 的落盘入口：停笔自动保存、窗口失焦 / 隐藏保存、Ctrl+S。
@@ -12,7 +13,15 @@ const AUTO_SAVE_DELAY_MS = 5000
  */
 export function useFileTabSave(
   tab: TextFileWorkspaceTab,
-  { active, isComposing = false }: { active: boolean; isComposing?: boolean }
+  {
+    active,
+    isComposing = false,
+    autoSaveDelayMs = DEFAULT_AUTO_SAVE_DELAY_MS,
+  }: {
+    active: boolean
+    isComposing?: boolean
+    autoSaveDelayMs?: number
+  }
 ) {
   const { saveFileTab } = useWorkspaceRuntimeActions()
   const scope = tab.id
@@ -22,10 +31,24 @@ export function useFileTabSave(
   // 保存只看文件可写：切回阅读时未保存的改动照常落盘
   const canEdit = !tab.readonly
 
-  const autoSaveGuardRef = useRef({ canEdit, fileIsDirty, fileSaveState })
+  const autoSaveGuardRef = useRef({
+    canEdit,
+    fileIsDirty,
+    fileSaveState,
+    path: tab.path,
+    content,
+    etag: tab.etag,
+  })
   useEffect(() => {
-    autoSaveGuardRef.current = { canEdit, fileIsDirty, fileSaveState }
-  }, [canEdit, fileIsDirty, fileSaveState])
+    autoSaveGuardRef.current = {
+      canEdit,
+      fileIsDirty,
+      fileSaveState,
+      path: tab.path,
+      content,
+      etag: tab.etag,
+    }
+  }, [canEdit, fileIsDirty, fileSaveState, tab.path, content, tab.etag])
 
   useEffect(() => {
     if (!canEdit || !fileIsDirty || fileSaveState !== "idle" || isComposing) {
@@ -41,9 +64,10 @@ export function useFileTabSave(
         return
       }
       void saveFileTab(scope)
-    }, AUTO_SAVE_DELAY_MS)
+    }, autoSaveDelayMs)
     return () => clearTimeout(timer)
   }, [
+    autoSaveDelayMs,
     canEdit,
     fileIsDirty,
     fileSaveState,
@@ -56,11 +80,15 @@ export function useFileTabSave(
   useEffect(() => {
     const saveOnDeactivation = () => {
       const guard = autoSaveGuardRef.current
-      if (
-        !guard.canEdit ||
-        !guard.fileIsDirty ||
-        guard.fileSaveState === "saving"
-      ) {
+      if (!guard.canEdit || !guard.fileIsDirty) {
+        return
+      }
+      // 移动端切后台时异步保存可能被系统挂起，先同步存一份带 etag 的会话草稿兜底。
+      savePendingFileDraft(guard.path, {
+        content: guard.content,
+        etag: guard.etag,
+      })
+      if (guard.fileSaveState === "saving") {
         return
       }
       void saveFileTab(scope)
@@ -69,9 +97,11 @@ export function useFileTabSave(
       if (document.visibilityState === "hidden") saveOnDeactivation()
     }
     window.addEventListener("blur", saveOnDeactivation)
+    window.addEventListener("pagehide", saveOnDeactivation)
     document.addEventListener("visibilitychange", onVisibilityChange)
     return () => {
       window.removeEventListener("blur", saveOnDeactivation)
+      window.removeEventListener("pagehide", saveOnDeactivation)
       document.removeEventListener("visibilitychange", onVisibilityChange)
     }
   }, [scope, saveFileTab])

@@ -3,9 +3,12 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react"
 import { createPortal } from "react-dom"
 import type { LucideIcon } from "lucide-react"
@@ -217,4 +220,82 @@ export function ZoomControls({
       </button>
     </>
   )
+}
+
+export type WheelZoomDirection = "in" | "out"
+
+// 鼠标滚轮一格约 100–120px，触控板双指捏合每帧约 2–10px；按阈值累积可避免触控板一次捏合飙满。
+const WHEEL_ZOOM_THRESHOLD = 40
+const WHEEL_ZOOM_IDLE_RESET_MS = 200
+
+/**
+ * 为阅读区滚动容器绑定 Ctrl/Cmd + 滚轮（以及触控板双指捏合）缩放。
+ * 手机/平板触摸屏不派发 wheel 事件，不会干扰移动端滚动与缩放。
+ */
+export function bindCtrlWheelZoom(
+  element: HTMLElement,
+  onZoom: (direction: WheelZoomDirection) => void
+): () => void {
+  let accumulated = 0
+  let lastTimestamp = 0
+
+  const handleWheel = (event: WheelEvent) => {
+    if (!event.ctrlKey && !event.metaKey) return
+    event.preventDefault()
+
+    if (event.deltaY === 0) return
+
+    const now = event.timeStamp || Date.now()
+    if (now - lastTimestamp > WHEEL_ZOOM_IDLE_RESET_MS) {
+      accumulated = 0
+    }
+    lastTimestamp = now
+
+    const normalizedDelta =
+      event.deltaMode === 1
+        ? event.deltaY * 40
+        : event.deltaMode === 2
+          ? event.deltaY * 400
+          : event.deltaY
+
+    if (
+      accumulated !== 0 &&
+      Math.sign(accumulated) !== Math.sign(normalizedDelta)
+    ) {
+      accumulated = 0
+    }
+    accumulated += normalizedDelta
+
+    if (Math.abs(accumulated) < WHEEL_ZOOM_THRESHOLD) return
+    const direction: WheelZoomDirection = accumulated < 0 ? "in" : "out"
+    // 单次事件最多步进一档并清零，避免鼠标一格（100–120px）连跳多档。
+    accumulated = 0
+    onZoom(direction)
+  }
+
+  element.addEventListener("wheel", handleWheel, { passive: false })
+  return () => {
+    element.removeEventListener("wheel", handleWheel)
+  }
+}
+
+/** 在 Ref 指向的容器上启用 Ctrl/Cmd + 滚轮缩放。 */
+export function useCtrlWheelZoom(
+  ref: RefObject<HTMLElement | null>,
+  onZoom: (direction: WheelZoomDirection) => void,
+  enabled = true
+) {
+  const onZoomRef = useRef(onZoom)
+  useEffect(() => {
+    onZoomRef.current = onZoom
+  }, [onZoom])
+
+  useEffect(() => {
+    if (!enabled) return
+    const element = ref.current
+    if (!element) return
+    return bindCtrlWheelZoom(element, (direction) =>
+      onZoomRef.current(direction)
+    )
+  }, [ref, enabled])
 }

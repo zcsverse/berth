@@ -8,7 +8,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react"
-import { revealItemInDir } from "@/lib/platform"
+import { isLocalDesktop, revealItemInDir } from "@/lib/platform"
 import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import { joinFsPath } from "@/lib/files/path-utils"
@@ -270,7 +270,7 @@ export function RenderNode({
           <ContextMenuItem onSelect={() => onRequestRename(node)}>
             {tCommon("rename")}
           </ContextMenuItem>
-          {isDeviceProject ? null : (
+          {isDeviceProject || !isLocalDesktop() ? null : (
             <ContextMenuItem onSelect={() => void handleOpenInSystemExplorer()}>
               {systemExplorerLabel}
             </ContextMenuItem>
@@ -459,7 +459,7 @@ export function RenderNode({
         <ContextMenuItem onSelect={() => onRequestRename(node)}>
           {tCommon("rename")}
         </ContextMenuItem>
-        {isDeviceProject ? null : (
+        {isDeviceProject || !isLocalDesktop() ? null : (
           <ContextMenuItem
             onSelect={() => void handleOpenDirInSystemExplorer()}
           >

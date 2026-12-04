@@ -218,6 +218,12 @@
       readText: (path) => call("files.readText", { path }),
       readBase64: (path) => call("files.readBase64", { path }),
       open: (path) => call("files.open", { path }),
+      openPdf: (path) =>
+        call("files.openPdf", { path }).then(({ id, length }) => ({
+          length,
+          read: (begin, end) => call("files.readPdf", { id, begin, end }),
+          close: () => call("files.closePdf", { id }),
+        })),
     },
     storage: {
       get: (key) =>

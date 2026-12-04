@@ -1,5 +1,6 @@
 export interface RemoteSessionOptions {
-  url(path: string): string | Promise<string>
+  base(): string | Promise<string>
+  request?(path: string, init: RequestInit): Promise<Response>
   deliver(
     channel: number,
     packet: { index: number; message: ArrayBuffer }
@@ -9,17 +10,20 @@ export interface RemoteSessionOptions {
   onReset(): void
   onState?(open: boolean, error: unknown): void
   notice(text: string): void
+  stall?(ms: number): void
 }
 
 export interface RemoteSession {
   call<T>(
     cmd: string,
     payload: unknown,
-    headers?: Record<string, string>
+    headers?: Record<string, string>,
+    signal?: AbortSignal
   ): Promise<T>
   setEvents(names: string[]): void
   log(text: string): void
   readonly open: boolean
+  dispose(): void
 }
 
 export function createRemoteSession(

@@ -90,7 +90,8 @@ function PluginEditorTextViewer({
   active,
 }: FileViewerProps & { tab: TextFileWorkspaceTab }) {
   const { updateFileTabContent, openFilePreview } = useWorkspaceRuntimeActions()
-  useFileTabSave(tab, { active })
+  // 插件交来的已是成段改动（如 notes 每笔一交），宿主等得短些，写完就刷新也来得及落盘
+  useFileTabSave(tab, { active, autoSaveDelayMs: 800 })
   const { send: sendToAgent } = useSendToAgent()
   const editors = usePluginViewsStore((state) => state.editors)
   const editor = editorForPath(editors, tab.path)
@@ -114,16 +115,31 @@ function PluginEditorTextViewer({
     root && tab.path.length > root.length
       ? tab.path.slice(root.replace(/[\\/]+$/, "").length + 1)
       : tab.title
+  // 刷新后恢复的 tab、被逐出冷内容的 tab 都是 stale + 空内容，要等补读：拿空串启动，
+  // 插件会把读到的文件当成外部改写，以自己的空白为准写回去
+  const contentReady =
+    tab.content !== "" || !(tab.loading || (tab.stale && !tab.isDirty))
   // 初始内容用于握手期快照；后续内容变更经 externalContent 通道下发，不放进 host 依赖避免每次编辑重建 host。
+  // 加载中内容为空时不能提前锁死空串，否则加载完会以空内容启动插件编辑器并反向覆盖磁盘。
   const [initialSnapshot, setInitialSnapshot] = useState(() => ({
     tabId: tab.id,
+    ready: contentReady,
     content: tab.content,
   }))
-  if (initialSnapshot.tabId !== tab.id) {
-    setInitialSnapshot({ tabId: tab.id, content: tab.content })
+  if (
+    initialSnapshot.tabId !== tab.id ||
+    (!initialSnapshot.ready && contentReady)
+  ) {
+    setInitialSnapshot({
+      tabId: tab.id,
+      ready: contentReady,
+      content: tab.content,
+    })
   }
   const initialContent =
-    initialSnapshot.tabId === tab.id ? initialSnapshot.content : tab.content
+    initialSnapshot.tabId === tab.id && initialSnapshot.ready
+      ? initialSnapshot.content
+      : tab.content
   const host = useMemo<PageHost | null>(
     () =>
       editor
@@ -165,7 +181,7 @@ function PluginEditorTextViewer({
     ]
   )
   if (!visible || !editor || !host) return null
-  if (tab.loading && !tab.content) return <ViewerLoading />
+  if (!contentReady) return <ViewerLoading />
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1">

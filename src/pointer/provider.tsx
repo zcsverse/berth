@@ -226,8 +226,15 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   }, [excerpt, activeFolder?.path])
   /* eslint-enable react-hooks/set-state-in-effect */
 
+  // 来源报告选区没了时要再对一次菜单：selectionchange 那一刻上报还在（预览层合并到下一帧才报），
+  // 菜单因此留着；iOS 轻点旁边时就成了关不掉、非得点一项的菜单。
+  // 只在「有 → 没了」时对：不少来源在按 pointer 依赖的 effect 清理里报 null，
+  // 菜单一变 pointer 就变，每次都对会互相触发到 React 报更新过深。
+  const syncMenuRef = useRef<(() => void) | null>(null)
   const reportSelection = useCallback((selection: PointerSelection | null) => {
+    const had = reportedRef.current
     reportedRef.current = selection
+    if (!selection && had) syncMenuRef.current?.()
   }, [])
 
   const registerSelectionAction = useCallback(
@@ -455,6 +462,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       }
     }
 
+    syncMenuRef.current = onSelectionChange
     document.addEventListener("pointerdown", onPointerDown)
     document.addEventListener("pointerup", onPointerUp)
     document.addEventListener("mouseup", onPointerUp)
@@ -470,6 +478,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       document.removeEventListener("contextmenu", onContextMenu, true)
       document.removeEventListener("selectionchange", onSelectionChange)
       window.removeEventListener("scroll", onScroll, true)
+      syncMenuRef.current = null
     }
   }, [closeMenu, menu, syncMenuWithSelection])
 

@@ -1246,12 +1246,64 @@ export async function readFileForEdit(
   return getTransport().call("read_file_for_edit", { rootPath, path })
 }
 
+const utf8 = new TextEncoder()
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes)
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("")
+}
+
+/** `base` → `next` 的单段改动：首尾相同部分之外的一段，偏移按 UTF-8 字节，不切开代理对。 */
+function textPatch(base: string, next: string) {
+  const limit = Math.min(base.length, next.length)
+  let head = 0
+  while (head < limit && base[head] === next[head]) head += 1
+  let tail = 0
+  while (
+    tail < limit - head &&
+    base[base.length - 1 - tail] === next[next.length - 1 - tail]
+  )
+    tail += 1
+  const isLow = (text: string, index: number) =>
+    index < text.length && /[\uDC00-\uDFFF]/.test(text[index])
+  if (isLow(base, head) || isLow(next, head)) head -= 1
+  if (isLow(base, base.length - tail) || isLow(next, next.length - tail))
+    tail -= 1
+  const start = utf8.encode(base.slice(0, head)).length
+  return {
+    start,
+    end: start + utf8.encode(base.slice(head, base.length - tail)).length,
+    insert: next.slice(head, next.length - tail),
+  }
+}
+
+/**
+ * 整份保存文本。给了 `base`（磁盘上 `expectedEtag` 那一版的内容）时只传改动段，宿主按整份的
+ * SHA-256 核对；核对不过、旧宿主不认或算不了哈希时改传整份。
+ */
 export async function saveFileContent(
   rootPath: string,
   path: string,
   content: string,
-  expectedEtag?: string | null
+  expectedEtag?: string | null,
+  base?: string
 ): Promise<FileSaveResult> {
+  if (base !== undefined && expectedEtag) {
+    try {
+      // 不带 content：旧宿主缺参报错，不会把改动段当整份写下
+      return await getTransport().call<FileSaveResult>("save_file_content", {
+        rootPath,
+        path,
+        expectedEtag,
+        patch: textPatch(base, content),
+        sha256: await sha256Hex(utf8.encode(content)),
+      })
+    } catch {
+      // 改传整份：冲突等真实错误由整份保存原样报出
+    }
+  }
   return getTransport().call("save_file_content", {
     rootPath,
     path,
@@ -1260,12 +1312,33 @@ export async function saveFileContent(
   })
 }
 
-/** 按绝对路径整份写入二进制内容（base64）；父目录须已存在。 */
+/**
+ * 按绝对路径写入二进制内容（原始字节体）；父目录须已存在。
+ * `keep`：宿主文件的前 `keep` 字节应已与 `bytes` 相同（如 pdf.js 增量保存在原文件后续写），
+ * 只传其后的尾段，宿主按整份的 SHA-256 核对；核对不过、旧宿主不认或算不了哈希时改传整份。
+ */
 export async function saveBinaryFile(
   path: string,
-  dataBase64: string
+  bytes: Uint8Array,
+  keep = 0
 ): Promise<void> {
-  return getTransport().call("save_binary_file", { path, dataBase64 })
+  const transport = getTransport()
+  if (!transport.callRaw) throw new Error("Binary IPC is unavailable")
+  if (keep > 0 && keep <= bytes.length) {
+    try {
+      // 路径放 x-berth-splice-path、不放 x-berth-path：旧宿主缺头报错，不会把尾段当整份写下
+      return await transport.callRaw("save_binary_file", bytes.slice(keep), {
+        "x-berth-splice-path": encodeURIComponent(path),
+        "x-berth-splice-at": String(keep),
+        "x-berth-sha256": await sha256Hex(bytes),
+      })
+    } catch {
+      // 改传整份
+    }
+  }
+  return transport.callRaw("save_binary_file", bytes, {
+    "x-berth-path": encodeURIComponent(path),
+  })
 }
 
 export async function saveFileCopy(

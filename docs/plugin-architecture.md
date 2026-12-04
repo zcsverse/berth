@@ -90,7 +90,7 @@
 - 桥与宿主经 postMessage 说 §2.2 的 JSON-RPC：页面发 `page.hello`，宿主回通知 `page.init`（上下文、主题变量、语言），
   之后 `berth.ready` resolve。宿主发通知 `ui.theme`、`editor.externalChange`、`editor.drop`，调钩子 `editor.render`；
   页面发通知 `editor.change`、`ui.key`（带修饰键的按键，宿主当作自己的快捷键处理；Ctrl/⌘+S 归宿主保存）。
-- 宿主实现的方法：`devices.*`（权限 `devices`，`src/lib/plugins/plugin-devices.ts`）、`files.readText` / `readBase64` / `open`（相对 files 根，权限 `project.files`；`open` 也收绝对路径，只把文件开给用户，内容不回页面）、`agent.attach`（权限 `agent`，
+- 宿主实现的方法：`devices.*`（权限 `devices`，`src/lib/plugins/plugin-devices.ts`）、`files.readText` / `readBase64` / `open` / `openPdf`（`openPdf` 按范围读 PDF，句柄随页面关闭；相对 files 根，权限 `project.files`；`open` 也收绝对路径，只把文件开给用户，内容不回页面）、`agent.attach`（权限 `agent`，
   放进当前 Agent 终端的输入框，没有时复制到剪贴板）、`agent.run`（权限 `agent`，发进默认专家的私聊交给后台成员去做，不碰终端；
   进度、审批、「查看过程」在插件页底部状态条，`src/components/plugins/agent-run.tsx`）、`sessions.open`（无需权限，在工作区打开项目里的 Agent 会话，内容不回页面）、`ui.notify` / `openUrl`、`env.project`、`scripts.run`；`storage`、`data` 经接口层后端执行。
 

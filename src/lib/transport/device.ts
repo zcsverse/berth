@@ -1,5 +1,7 @@
 // 对方设备上的项目在本机 Berth 里直接用：界面与状态都是本机的，只有属于对方项目的后端调用
-// 经节点隧道发给对方 GUI，只传参数与结果。连接与协议是远程访问的同一份客户端（`./remote-line.js`）。
+// 经节点隧道发给对方 GUI，只传参数与结果。协议是远程访问的同一份客户端（`./remote-line.js`）：
+// 命令经本机 Rust 的 h2c 客户端（`device_fetch`，webview 对明文 localhost 只有 h1），事件流与终端专线
+// 直连本机为这台设备开的回环端口。
 //
 // 对方的东西在本机的身份：
 // - 路径 `berth-device://<设备 id><对方绝对路径>`；
@@ -7,8 +9,8 @@
 // - 项目 id 取负：`-(设备 id × 1e6 + 对方 id)`，与本机 id 永不相同。
 // 调用参数里出现这些身份就发给那台设备（换回对方的值），结果里对方的路径、终端与项目 id 换成本机身份。
 //
-// 每台设备一个会话、两条线：命令线 `/__berth/ws` 走节点隧道普通道，终端专线 `/__berth/term` 走交互道
-// （终端输出、按键、改尺寸，不排在文件等大响应后面）。
+// 隧道分道：命令与事件走普通道，终端专线 `/__berth/term` 走交互道（终端输出、按键，不排在文件等
+// 大响应后面）。
 
 import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
@@ -153,6 +155,26 @@ export function routeArgs(
   return device === null ? null : { deviceId: device, args: mapped }
 }
 
+/** 原始字节调用的参数都在头里（URL 编码）：哪个头是对方的终端 id / 路径就发给那台设备，头里换成对方的值。 */
+export function routeHeaders(
+  headers: Record<string, string>
+): { deviceId: number; headers: Record<string, string> } | null {
+  let device: number | null = null
+  const routed: Record<string, string> = {}
+  for (const [name, value] of Object.entries(headers)) {
+    const parsed = parseDeviceRef(decodeURIComponent(value))
+    if (!parsed) {
+      routed[name] = value
+      continue
+    }
+    if (device !== null && device !== parsed.deviceId)
+      throw new Error("a call cannot span two devices")
+    device = parsed.deviceId
+    routed[name] = encodeURIComponent(parsed.value)
+  }
+  return device === null ? null : { deviceId: device, headers: routed }
+}
+
 /** 各设备打开的项目根（对方绝对路径）：结果里据此认出对方路径。 */
 const roots = new Map<number, string[]>()
 
@@ -190,6 +212,48 @@ function localize(
     }
   )
   return { value: mapped, touched }
+}
+
+/**
+ * 经本机 Rust 发给对方 GUI 的一个请求（`device_fetch`）：回的是 `[u32 头长][{status, headers}][体]`。
+ * 远程浏览器里这一步也是调本机宿主的命令，由宿主转给对方。
+ */
+async function deviceFetch(
+  deviceId: number,
+  path: string,
+  init: RequestInit
+): Promise<Response> {
+  const { invoke } = await import("@tauri-apps/api/core")
+  const token = crypto.randomUUID()
+  const cancel = () => {
+    void invoke("device_fetch_cancel", { token }).catch(() => {})
+  }
+  init.signal?.addEventListener("abort", cancel, { once: true })
+  try {
+    const body = init.body ? new Uint8Array(init.body as ArrayBufferLike) : []
+    const raw = await invoke<ArrayBuffer>("device_fetch", body, {
+      headers: {
+        ...(init.headers as Record<string, string>),
+        "berth-device": String(deviceId),
+        "berth-path": path,
+        "berth-method": init.method ?? "GET",
+        "berth-token": token,
+      },
+    })
+    if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError")
+    const bytes = new Uint8Array(raw)
+    const len = new DataView(raw).getUint32(0)
+    const head = JSON.parse(
+      new TextDecoder().decode(bytes.subarray(4, 4 + len))
+    ) as { status: number; headers: [string, string][] }
+    const empty = head.status === 204 || head.status === 304
+    return new Response(empty ? null : bytes.slice(4 + len), {
+      status: head.status,
+      headers: head.headers,
+    })
+  } finally {
+    init.signal?.removeEventListener("abort", cancel)
+  }
 }
 
 /** 页面里 Tauri 的回调表：对方的终端输出交给本机 `Channel`（按包序号排序）。 */
@@ -265,7 +329,7 @@ export function deviceSession(
   let opened = false
   const device: Device = {
     session: createRemoteSession({
-      url(path) {
+      base() {
         if (!port || stale) {
           stale = false
           opened = false
@@ -279,9 +343,14 @@ export function deviceSession(
         // （端口仍要先取，`device.connect` 负责把它开起来）
         return port.then((value) =>
           isRemoteBrowser()
-            ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/__berth/device/${deviceId}${path}`
-            : `ws://localhost:${value}${path}`
+            ? `${location.origin}/__berth/device/${deviceId}`
+            : `http://localhost:${value}`
         )
+      },
+      // 端口开着 Rust 那边才有到对方的客户端：先取端口（连不上就随断线重试）。
+      async request(path, init) {
+        await port
+        return deviceFetch(deviceId, path, init)
       },
       deliver: (channel, packet) => internals().runCallback(channel, packet),
       alive: (channel) => internals().callbacks.has(channel),
@@ -315,15 +384,30 @@ export function deviceSession(
   return device
 }
 
+/** 设备已删除：关掉它的会话（定时器、连接、重连探测），排队的调用以 AbortError 结束。 */
+export function forgetDevice(deviceId: number): void {
+  const device = devices.get(deviceId)
+  if (!device) return
+  devices.delete(deviceId)
+  roots.delete(deviceId)
+  device.session.dispose()
+}
+
 /** 发给这台设备的调用（参数已换成对方的值），结果换回本机身份。 */
 export async function deviceCall<T>(
   device: Device,
   deviceId: number,
   command: string,
   payload: unknown,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  signal?: AbortSignal
 ): Promise<T> {
-  const value = await device.session.call<unknown>(command, payload, headers)
+  const value = await device.session.call<unknown>(
+    command,
+    payload,
+    headers,
+    signal
+  )
   return localize(deviceId, value).value as T
 }
 

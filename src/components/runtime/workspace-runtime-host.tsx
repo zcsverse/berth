@@ -33,6 +33,7 @@ import type { TabItem } from "@/stores/tab-store"
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { languageFromPath } from "@/lib/files/language-detect"
 import {
+  isResourceFileTab,
   isTextFileTab,
   type BaseWorkspaceTab,
   type FileWorkspaceTab,
@@ -359,7 +360,12 @@ export function WorkspaceRuntimeHost() {
     for (const id of splitShownTabIds) {
       if (!id || id === activeFileTabId) continue
       const tab = fileTabs.find((candidate) => candidate.id === id)
-      if (tab && isTextFileTab(tab) && tab.stale && !tab.loading) {
+      if (
+        tab &&
+        (isTextFileTab(tab) || isResourceFileTab(tab)) &&
+        tab.stale &&
+        !tab.loading
+      ) {
         void actions.reloadOpenFileBackground(tab.path)
       }
     }

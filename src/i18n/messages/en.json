@@ -238,7 +238,11 @@
       "copy": "Copy address",
       "copied": "Address copied",
       "bindFailed": "{address}: {message}",
-      "saveFailed": "Save failed: {message}"
+      "saveFailed": "Save failed: {message}",
+      "certificate": "HTTPS certificate",
+      "certPath": "Certificate file (PEM)",
+      "keyPath": "Private key file (PEM)",
+      "needCertificate": "Set a certificate first; remote access stays off without one."
     },
     "languageTitle": "Language",
     "languageDescription": "Set app language. When following system locale, unsupported languages fall back to English.",

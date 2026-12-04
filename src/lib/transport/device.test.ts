@@ -7,6 +7,7 @@ import {
   parseDeviceFolderId,
   parseDeviceRef,
   routeArgs,
+  routeHeaders,
   subscribeDevices,
 } from "./device"
 
@@ -62,6 +63,29 @@ describe("device routing", () => {
     expect(parseDeviceRef(devicePath(4, "/srv/a"))).toEqual({
       deviceId: 4,
       value: "/srv/a",
+    })
+  })
+
+  it("raw calls route by any header carrying a device ref", () => {
+    expect(
+      routeHeaders({ "x-berth-path": encodeURIComponent("/home/a b.pdf") })
+    ).toBeNull()
+    expect(
+      routeHeaders({
+        "x-berth-path": encodeURIComponent(devicePath(4, "/srv/a b.pdf")),
+      })
+    ).toEqual({
+      deviceId: 4,
+      headers: { "x-berth-path": encodeURIComponent("/srv/a b.pdf") },
+    })
+    expect(
+      routeHeaders({
+        "x-berth-terminal-id": encodeURIComponent(deviceTerminalId(2, "t.1")),
+        "x-berth-input-sequence": "5",
+      })
+    ).toEqual({
+      deviceId: 2,
+      headers: { "x-berth-terminal-id": "t.1", "x-berth-input-sequence": "5" },
     })
   })
 })

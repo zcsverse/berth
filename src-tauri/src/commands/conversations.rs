@@ -1604,6 +1604,7 @@ pub async fn get_folder_conversation<R: tauri::Runtime>(
         .map(|detail| ConversationReadResult::Detail(Box::new(detail)));
     // 大会话解析和序列化的峰值用完后 glibc 不还给系统；等响应发出后归还空闲页
     // （实测每次 6–37 MB，耗时 1–10 ms）。
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(1));
         crate::platform::memory::trim();

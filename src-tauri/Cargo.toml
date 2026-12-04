@@ -21,7 +21,7 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.40.1"
+version = "0.40.2"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -112,9 +112,14 @@ futures = "0.3"
 reqwest = { version = "0.13", features = ["stream", "json", "query", "form"] }
 flate2 = "1"
 # 远程访问页的 HTTP 服务（`src/remote/`）；与 provider proxy 同一套，不另起依赖。
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-# 远程访问页的 WebSocket（命令、事件、终端同一条连接）；debug-bridge 已带入同一版本。
+# h2 让命令各占一条流（多路复用、流控、取消由协议负责）；h1 只剩终端专线的 WebSocket 升级。
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+# 远程访问的 HTTPS（浏览器只在 TLS 上用 h2）；reqwest 已带入同一版本，provider 显式用 ring。
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# 读证书里的主机名，设置页据此给出能用的 https 地址（按 IP 打开会证书不符）；rustls 已带入同一版本。
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+# 远程终端专线的 WebSocket；debug-bridge 已带入同一版本。
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 http-body-util = "0.1"
 tar = "0.4"
@@ -198,16 +203,16 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32
 libc = "0.2"
 
 # 上游 v3 分支的 fork（含 alpha.6 之后的修复，如 Linux 打包 #16338），分支 berth/cef-close-commands 在
-# 上游 17a5273 之上补了：屏蔽 Ctrl+W 等关闭命令（关掉宿主 browser 后窗口空死）、Chrome 保留快捷键先交给页面（终端要 Ctrl+W/T/N）；升级时在 fork 上 rebase 后改 rev。
+# 上游 17a5273 之上补了：屏蔽 Ctrl+W 等关闭命令（关掉宿主 browser 后窗口空死）、Chrome 保留快捷键先交给页面（终端要 Ctrl+W/T/N）、Linux 空闲主线程不再满核（移植上游 PR #16721，合并后可去掉）；升级时在 fork 上 rebase 后改 rev。
 [patch.crates-io]
-tauri = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-build = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-runtime = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-runtime-cef = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-macros = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-codegen = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-utils = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
-tauri-plugin = { git = "https://github.com/zcsverse/tauri", rev = "01894b62eb6f005dd5e63d1a86e0f5cc61277a81" }
+tauri = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-build = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-runtime = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-runtime-cef = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-macros = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-codegen = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-utils = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
+tauri-plugin = { git = "https://github.com/zcsverse/tauri", rev = "4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c" }
 
 [dev-dependencies]
 tempfile = "3"

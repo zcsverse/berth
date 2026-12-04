@@ -1,14 +1,21 @@
-//! 远程访问的监听地址与访问密码：设置页由用户填写，保存即重新绑定，不用重启。
-//! 没设密码不监听。地址随实例的库、密码随实例的凭据文件：dev 与正式版各一份。
+//! 远程访问的监听地址、访问密码与 HTTPS 证书：设置页由用户填写，保存即重新绑定，不用重启。
+//! 没设密码或证书不监听（浏览器只在 TLS 上用 h2）。地址与证书路径随实例的库、密码随实例的
+//! 凭据文件：dev 与正式版各一份。证书文件续期后，下一次握手即换上新证书。
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use berth_project_core::service::app_metadata_service;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::{crypto, ServerConfig};
+use tokio_rustls::TlsAcceptor;
 
 use super::{accept_loop, Remote, PORT};
 use crate::app_error::AppCommandError;
@@ -22,6 +29,11 @@ pub struct RemoteAccessSettings {
     /// `ip` 或 `ip:port`（IPv6 写 `[ip]:port`），不写端口用本实例默认端口。
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// PEM 证书链与私钥的路径（如 `tailscale cert` 生成的）。
+    #[serde(default)]
+    pub cert_path: String,
+    #[serde(default)]
+    pub key_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +51,8 @@ pub struct RemoteAccessStatus {
     pub has_password: bool,
     /// 正在监听的 `ip:port`。
     pub listening: Vec<String>,
+    /// 证书签给的主机名：浏览器要用它打开，按 IP 打开会证书不符。
+    pub hostnames: Vec<String>,
     pub errors: Vec<BindError>,
 }
 
@@ -70,6 +84,7 @@ impl<R: tauri::Runtime> Listeners<R> {
         let has_password = password().await?.is_some();
         let bound = self.bound.lock().await;
         Ok(RemoteAccessStatus {
+            hostnames: hostnames(Path::new(&settings.cert_path)),
             settings,
             default_port: PORT,
             has_password,
@@ -93,6 +108,13 @@ impl<R: tauri::Runtime> Listeners<R> {
         for address in &settings.addresses {
             parse_address(address).ok_or_else(|| {
                 AppCommandError::invalid_input(format!("Invalid address: {address}"))
+            })?;
+        }
+        settings.cert_path = settings.cert_path.trim().to_owned();
+        settings.key_path = settings.key_path.trim().to_owned();
+        if !settings.cert_path.is_empty() || !settings.key_path.is_empty() {
+            Tls::load(&settings.cert_path, &settings.key_path).map_err(|error| {
+                AppCommandError::invalid_input(format!("Invalid certificate: {error}"))
             })?;
         }
         if let Some(password) = password {
@@ -138,6 +160,13 @@ impl<R: tauri::Runtime> Listeners<R> {
             tracing::info!("[remote] no password; remote access disabled");
             return;
         }
+        let tls = match Tls::load(&settings.cert_path, &settings.key_path) {
+            Ok(tls) => Arc::new(tls),
+            Err(error) => {
+                tracing::info!("[remote] no certificate ({error}); remote access disabled");
+                return;
+            }
+        };
 
         let addrs: std::collections::BTreeSet<SocketAddr> = settings
             .addresses
@@ -147,11 +176,13 @@ impl<R: tauri::Runtime> Listeners<R> {
         for addr in addrs {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(listener) => {
-                    tracing::info!("[remote] listening on http://{addr}/");
+                    tracing::info!("[remote] listening on https://{addr}/");
                     bound.listening.push(addr.to_string());
-                    bound
-                        .tasks
-                        .push(tokio::spawn(accept_loop(listener, self.remote.clone())));
+                    bound.tasks.push(tokio::spawn(accept_loop(
+                        listener,
+                        self.remote.clone(),
+                        tls.clone(),
+                    )));
                 }
                 Err(error) => {
                     tracing::info!("[remote] {addr} unavailable ({error})");
@@ -163,6 +194,79 @@ impl<R: tauri::Runtime> Listeners<R> {
             }
         }
     }
+}
+
+/// 证书与私钥：文件改过（续期）就在下一次握手前重新读。
+pub(super) struct Tls {
+    cert: PathBuf,
+    key: PathBuf,
+    current: Mutex<(Option<SystemTime>, TlsAcceptor)>,
+}
+
+impl Tls {
+    fn load(cert: &str, key: &str) -> Result<Self, String> {
+        if cert.is_empty() || key.is_empty() {
+            return Err("certificate and key paths are required".into());
+        }
+        let (cert, key) = (PathBuf::from(cert), PathBuf::from(key));
+        let acceptor = acceptor(&cert, &key)?;
+        Ok(Self {
+            current: Mutex::new((modified(&cert, &key), acceptor)),
+            cert,
+            key,
+        })
+    }
+
+    pub(super) fn acceptor(&self) -> TlsAcceptor {
+        let mut current = self.current.lock().expect("remote tls");
+        let stamp = modified(&self.cert, &self.key);
+        if stamp != current.0 {
+            // 续期写到一半读到的坏文件：沿用旧证书，下次握手再试。
+            match acceptor(&self.cert, &self.key) {
+                Ok(acceptor) => *current = (stamp, acceptor),
+                Err(error) => tracing::warn!("[remote] reload certificate: {error}"),
+            }
+        }
+        current.1.clone()
+    }
+}
+
+fn hostnames(cert: &Path) -> Vec<String> {
+    let Some(Ok(leaf)) = CertificateDer::pem_file_iter(cert)
+        .ok()
+        .and_then(|mut certs| certs.next())
+    else {
+        return Vec::new();
+    };
+    let Ok(parsed) = webpki::EndEntityCert::try_from(&leaf) else {
+        return Vec::new();
+    };
+    parsed
+        .valid_dns_names()
+        .filter(|name| !name.starts_with('*'))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn modified(cert: &Path, key: &Path) -> Option<SystemTime> {
+    let time = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    time(cert).max(time(key))
+}
+
+fn acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor, String> {
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| format!("{}: {error}", cert.display()))?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|error| format!("{}: {error}", key.display()))?;
+    // 依赖树里 ring 与 aws-lc 两个 provider 都在，不指定时 rustls 无法自选。
+    let mut config = ServerConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|error| error.to_string())?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 pub(super) async fn load(

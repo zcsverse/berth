@@ -404,11 +404,19 @@ declare module "berth" {
 
   /**
    * files@1 · 两者 · 权限 `project.files`。路径相对项目根，不能越出项目（编辑器页面的根见 `EditorContext.path`）。
-   * 页面里目前只有 `readText`、`readBase64`、`open`（`open` 也收绝对路径），其余 reject `unsupported`。
+   * 页面里目前只有 `readText`、`readBase64`、`open`（`open` 也收绝对路径）、`openPdf`，其余 reject `unsupported`。
    */
+  export interface PdfFile {
+    readonly length: number
+    read(begin: number, end: number): Promise<Uint8Array>
+    close(): Promise<void>
+  }
+
   export interface FilesApi {
     readText(path: string): Promise<string>
     readBase64(path: string): Promise<string>
+    /** 仅页面：按范围读 PDF（交给 pdf.js 的 `PDFDataRangeTransport`），不整份传；页面关掉时宿主自动关闭。 */
+    openPdf(path: string): Promise<PdfFile>
     writeText(path: string, text: string): Promise<void>
     list(dir: string): Promise<Array<{ name: string; dir: boolean }>>
     /** 外部修改、Agent 写入都会触发。 */

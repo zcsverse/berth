@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   __resetPdfSessionCacheForTests,
   acquirePdfSession,
+  pdfSessionKey,
+  retirePdfSessions,
 } from "./pdf-session-cache"
 
 function createSession() {
@@ -57,5 +59,36 @@ describe("pdf session cache", () => {
     expect(created[0]!.close).toHaveBeenCalledTimes(1)
     for (const item of created.slice(1))
       expect(item.close).not.toHaveBeenCalled()
+  })
+
+  it("a retired file opens fresh; the in-use session closes on release", async () => {
+    const file = { rootPath: "/w", path: "a.pdf" }
+    const idle = createSession()
+    const inUse = createSession()
+    const fresh = createSession()
+    ;(
+      await acquirePdfSession(pdfSessionKey(file, 0), async () => idle.session)
+        .promise
+    ).release()
+    const lease = await acquirePdfSession(
+      pdfSessionKey(file, 1),
+      async () => inUse.session
+    ).promise
+
+    retirePdfSessions(file)
+    await Promise.resolve()
+    expect(idle.close).toHaveBeenCalledTimes(1)
+    expect(inUse.close).not.toHaveBeenCalled()
+
+    const reopened = await acquirePdfSession(
+      pdfSessionKey(file, 1),
+      async () => fresh.session
+    ).promise
+    expect(reopened.session).toBe(fresh.session)
+    reopened.release()
+
+    lease.release()
+    await Promise.resolve()
+    expect(inUse.close).toHaveBeenCalledTimes(1)
   })
 })

@@ -65,7 +65,12 @@ use tokio::sync::mpsc::UnboundedReceiver;
 #[cfg(feature = "tauri-runtime")]
 mod workspace;
 #[cfg(feature = "tauri-runtime")]
-pub use workspace::proxy_port;
+pub use workspace::{device_http, proxy_port};
+#[cfg(feature = "tauri-runtime")]
+pub use workspace::{
+    __cmd__device_fetch, __cmd__device_fetch_cancel, __tauri_command_name_device_fetch,
+    __tauri_command_name_device_fetch_cancel, device_fetch, device_fetch_cancel,
+};
 
 use crate::db::AppDatabase;
 use crate::event_bridge::{emit_event, EventEmitter};
@@ -279,6 +284,10 @@ pub async fn dispatch(
                 .map_err(|error| error.to_string())?;
             if let Ok(bytes) = serde_json::to_vec(&overview) {
                 let _ = node.cache.put("device", &bytes);
+            }
+            // 对方远程访问协议与本机不同（旧版不报 `remote`）：要升级，连上也只会反复失败。
+            if overview["remote"] != berth_node::REMOTE_PROTOCOL {
+                return Err("device.berthOutdated".into());
             }
             // 旧版对方不报 `window` 字段：要升级；报了但为空：对方 GUI 没在运行——除非对方能起
             // 无界面宿主（`hostable`，无显示器的设备），由隧道在首个连接时拉起。

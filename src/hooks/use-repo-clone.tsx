@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl"
 import { cloneRepository, openFolderInWorkspace } from "@/lib/api"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
-import { isDesktop, openFileDialog } from "@/lib/platform"
+import { isLocalDesktop, openFileDialog } from "@/lib/platform"
 import { useGitCredential } from "@/contexts/git-credential-context"
 import { DirectoryBrowserDialog } from "@/components/shared/directory-browser-dialog"
 
@@ -58,7 +58,7 @@ export function useRepoClone() {
   }, [])
 
   const pickTargetDir = useCallback(async (): Promise<string | null> => {
-    if (isDesktop()) {
+    if (isLocalDesktop()) {
       const selected = await openFileDialog({
         directory: true,
         multiple: false,

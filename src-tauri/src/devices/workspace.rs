@@ -1,10 +1,12 @@
-//! 到对方 GUI 的命令线：对方项目在本机 Berth 里直接用，界面是本机的，属于对方项目的调用
+//! 到对方 GUI 的线路：对方项目在本机 Berth 里直接用，界面是本机的，属于对方项目的调用
 //! 由前端（`src/lib/transport/device.ts`）经这里发给对方 GUI，只传参数与结果。
 //!
-//! 本机每台设备一个回环端口，接到的每条连接（WebSocket 命令线、终端专线）作为一条隧道流经这台设备
-//! 唯一的节点会话（[`super::Node`]，[`Request::Connect`] 等）送到对方 `berth node`，再接到对方 GUI 的
-//! 设备 socket（`remote::DEVICE_SOCKET`）。会话自带优先级与基于时延的拥塞控制：终端专线插队，命令线
-//! 普通，其余只用空闲带宽（S3 实测，见任务 11-01-device-window）；有按键时文件传输再让路一会儿。
+//! 本机每台设备一个回环端口，接到的每条连接作为一条隧道流经这台设备唯一的节点会话
+//! （[`super::Node`]，[`Request::Connect`] 等）送到对方 `berth node`，再接到对方 GUI 的设备 socket
+//! （`remote::DEVICE_SOCKET`）。命令由这里的 h2c 客户端发（[`device_fetch`]，所有调用多路复用在
+//! 一条流上；webview 对明文 localhost 只有 h1，同主机 6 个连接不够用），事件流与终端专线由页面直连
+//! 端口。会话自带优先级与基于时延的拥塞控制：终端专线插队，命令与事件普通，其余只用空闲带宽
+//! （S3 实测，见任务 11-01-device-window）；有按键时文件传输再让路一会儿。隧道自带 zstd，这条线上不再 gzip。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +41,8 @@ type Sinks = Arc<Mutex<HashMap<u64, UnboundedSender<Piece>>>>;
 struct Proxy {
     port: u16,
     current: Arc<Mutex<(Arc<Node>, Sinks)>>,
+    /// 到对方 GUI 的 h2c 客户端（经本端口）：节点会话换了，旧连接随隧道流关闭，下一个请求重连。
+    http: reqwest::Client,
 }
 
 static PROXIES: LazyLock<Mutex<HashMap<i32, Proxy>>> = LazyLock::new(Mutex::default);
@@ -91,10 +95,19 @@ pub(super) async fn port(device: i32, node: &Arc<Node>) -> Result<u16, String> {
             }
         });
     }
+    let http = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .no_proxy()
+        // 隧道无声断掉时由 PING 发现，关掉连接让请求出错、下一个请求重连。
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true)
+        .build()
+        .map_err(|error| error.to_string())?;
     PROXIES
         .lock()
         .expect("proxies lock")
-        .insert(device, Proxy { port, current });
+        .insert(device, Proxy { port, current, http });
     Ok(port)
 }
 
@@ -106,6 +119,108 @@ pub fn proxy_port(device: i32) -> Option<u16> {
         .expect("proxies lock")
         .get(&device)
         .map(|proxy| proxy.port)
+}
+
+/// 到这台设备 GUI 的 h2c 客户端；`device.connect` 之前为 `None`。
+pub fn device_http(device: i32) -> Option<reqwest::Client> {
+    PROXIES
+        .lock()
+        .expect("proxies lock")
+        .get(&device)
+        .map(|proxy| proxy.http.clone())
+}
+
+/// 进行中的 [`device_fetch`]：页面中止时按令牌取消（丢掉请求即重置这条 h2 流）。
+static FETCHES: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+    LazyLock::new(Mutex::default);
+
+/// 把页面的一个请求发给对方 GUI（`src/lib/transport/device.ts` 的 `request`）。请求：原始字节体，
+/// `berth-device` / `berth-path` / `berth-method` / `berth-token` 说明发到哪，其余 `berth-*`、
+/// `content-type`、`if-none-match`、`last-event-id` 原样转发。响应 `[u32 头长][{status, headers}][体]`。
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn device_fetch(
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, crate::app_error::AppCommandError> {
+    use crate::app_error::AppCommandError;
+    let text = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    };
+    let device: i32 = text("berth-device")
+        .parse()
+        .map_err(|_| AppCommandError::invalid_input("Missing berth-device header"))?;
+    let (path, token) = (text("berth-path").to_owned(), text("berth-token").to_owned());
+    if !path.starts_with("/__berth/") {
+        return Err(AppCommandError::invalid_input("Invalid berth-path header"));
+    }
+    let method = reqwest::Method::from_bytes(text("berth-method").as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+    let port = proxy_port(device);
+    let (Some(port), Some(http)) = (port, device_http(device)) else {
+        return Err(AppCommandError::task_execution_failed("device.notConnected"));
+    };
+    let mut forward = http.request(method, format!("http://127.0.0.1:{port}{path}"));
+    for (name, value) in request.headers() {
+        let name = name.as_str();
+        let routing = matches!(
+            name,
+            "berth-device" | "berth-path" | "berth-method" | "berth-token"
+        );
+        if !routing
+            && (name.starts_with("berth-")
+                || matches!(name, "content-type" | "if-none-match" | "last-event-id"))
+        {
+            forward = forward.header(name, value.as_bytes());
+        }
+    }
+    let body = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => Vec::new(),
+    };
+    let task = tokio::spawn(async move {
+        let response = forward.body(body).send().await?;
+        let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
+            .collect();
+        let body = response.bytes().await?;
+        Ok::<_, reqwest::Error>((status, headers, body))
+    });
+    if !token.is_empty() {
+        FETCHES
+            .lock()
+            .expect("device fetches")
+            .insert(token.clone(), task.abort_handle());
+    }
+    let result = task.await;
+    FETCHES.lock().expect("device fetches").remove(&token);
+    let (status, headers, body) = match result {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => return Err(AppCommandError::task_execution_failed(error.to_string())),
+        Err(_) => return Err(AppCommandError::task_execution_failed("aborted")),
+    };
+    let head = serde_json::to_vec(&serde_json::json!({ "status": status, "headers": headers }))
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(4 + head.len() + body.len());
+    out.extend_from_slice(&(head.len() as u32).to_be_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&body);
+    Ok(tauri::ipc::Response::new(out))
+}
+
+/// 页面中止了一个 [`device_fetch`]。
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub fn device_fetch_cancel(token: String) {
+    if let Some(task) = FETCHES.lock().expect("device fetches").remove(&token) {
+        task.abort();
+    }
 }
 
 /// 节点推来的字节按流分给各连接。
@@ -134,11 +249,11 @@ async fn stream(socket: TcpStream, node: Arc<Node>, sinks: Sinks) {
         Ok(0) | Err(_) => return,
         Ok(n) => n,
     };
-    // 按请求行分道：终端专线 / 命令线 / 其余（插件页）。
+    // 按请求行分道：终端专线 / 命令（h2c）与事件流 / 其余（插件页）。
     let head = &buf[..n];
     let lane = if head.starts_with(b"GET /__berth/term") {
         Lane::Interactive
-    } else if head.starts_with(b"GET /__berth/ws") {
+    } else if head.starts_with(b"PRI * HTTP/2.0") || head.starts_with(b"GET /__berth/events") {
         Lane::Normal
     } else {
         Lane::Bulk

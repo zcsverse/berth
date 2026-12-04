@@ -32,9 +32,11 @@ type PageView = {
   }
 }
 type Viewer = { getPageView(index: number): PageView | undefined }
+/** 放大后 pdf.js 另画的高清局部（PDFPageDetailView）也发渲染事件，它没有 viewport，指回所属页面。 */
+type RenderSource = PageView | { pageView: PageView }
 type EventBus = {
-  on(name: string, listener: (event: { source: PageView }) => void): void
-  off(name: string, listener: (event: { source: PageView }) => void): void
+  on(name: string, listener: (event: { source: RenderSource }) => void): void
+  off(name: string, listener: (event: { source: RenderSource }) => void): void
 }
 
 export type InkMode = InkTool | "eraser"
@@ -72,6 +74,7 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
   const [color, setColor] = useState("#111827")
   const [width, setWidth] = useState(1.2)
   const [history, setHistory] = useState({ undo: 0, redo: 0 })
+  const [changeRevision, setChangeRevision] = useState(0)
   const [host, setHost] = useState<{
     viewer: Viewer
     container: HTMLElement
@@ -83,21 +86,28 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
   const pathCache = useRef(new WeakMap<InkStroke, string>())
   const undoRef = useRef<Op[]>([])
   const redoRef = useRef<Op[]>([])
+  const revisionRef = useRef(0)
+  const savedRevisionRef = useRef(0)
   const stylusSeenRef = useRef(readStylusSeen())
   const settingsRef = useRef({ mode, color, width })
   settingsRef.current = { mode, color, width }
 
-  // 换文档（含写回后重新加载）就整套重来
+  // 换文档（含外部改动后重新加载）就整套重来；自己写回不重载，内存里的文档与笔迹仍对得上
   useEffect(() => {
     pagesRef.current = new Map()
     originalRef.current = new Map()
     svgsRef.current = new Map()
     undoRef.current = []
     redoRef.current = []
+    revisionRef.current = 0
+    savedRevisionRef.current = 0
     setHistory({ undo: 0, redo: 0 })
+    setChangeRevision(0)
   }, [pdfDoc])
 
   const syncHistory = useCallback(() => {
+    revisionRef.current += 1
+    setChangeRevision(revisionRef.current)
     setHistory({ undo: undoRef.current.length, redo: redoRef.current.length })
   }, [])
 
@@ -163,7 +173,8 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
   /** 由 viewer 建好后调用；返回解绑函数。 */
   const attach = useCallback(
     (viewer: Viewer, eventBus: EventBus, container: HTMLElement) => {
-      const onPage = ({ source }: { source: PageView }) => mountPage(source)
+      const onPage = ({ source }: { source: RenderSource }) =>
+        mountPage("pageView" in source ? source.pageView : source)
       eventBus.on("pagerender", onPage)
       eventBus.on("pagerendered", onPage)
       setHost({ viewer, container })
@@ -238,7 +249,9 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
       y: number
       top: number
       left: number
+      moved: boolean
     } | null = null
+    const PAN_SLOP_PX = 8
     const palms = new Set<number>()
     let penUpAt = 0
 
@@ -341,8 +354,12 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
           y: event.clientY,
           top: container.scrollTop,
           left: container.scrollLeft,
+          moved: false,
         }
         return
+      }
+      if (event.pointerType === "pen") {
+        event.preventDefault()
       }
       if (draw || (event.pointerType === "mouse" && event.button !== 0)) return
       const pageElement = (event.target as Element | null)?.closest?.(
@@ -383,9 +400,14 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
 
     const onMove = (event: PointerEvent) => {
       if (pan && event.pointerId === pan.id) {
+        event.preventDefault()
         event.stopPropagation()
-        container.scrollTop = pan.top - (event.clientY - pan.y)
-        container.scrollLeft = pan.left - (event.clientX - pan.x)
+        const dx = event.clientX - pan.x
+        const dy = event.clientY - pan.y
+        if (!pan.moved && Math.hypot(dx, dy) < PAN_SLOP_PX) return
+        pan.moved = true
+        container.scrollTop = pan.top - dy
+        container.scrollLeft = pan.left - dx
         return
       }
       if (draw && event.pointerId === draw.id) {
@@ -404,8 +426,15 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
       }
     }
 
+    // iOS Safari 等在已有横/纵向滚动条的容器上，仅靠 touch-action: none 仍会触发原生滚动，
+    // 手写期间显式阻止 touchmove 默认行为，所有滚动由上面的受控 pan 接管。
+    const onTouchMove = (event: TouchEvent) => {
+      event.preventDefault()
+    }
+
     // 手写时整个阅读区不让浏览器自己滚动 / 选字 / 弹放大镜，滚动由上面的手指拖动接管
     container.classList.add("berth-pdf-inking")
+    container.addEventListener("touchmove", onTouchMove, { passive: false })
     container.addEventListener("pointerdown", onDown, true)
     container.addEventListener("pointermove", onMove, true)
     window.addEventListener("pointerup", onUp, true)
@@ -413,6 +442,7 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
     return () => {
       finish()
       container.classList.remove("berth-pdf-inking")
+      container.removeEventListener("touchmove", onTouchMove)
       container.removeEventListener("pointerdown", onDown, true)
       container.removeEventListener("pointermove", onMove, true)
       window.removeEventListener("pointerup", onUp, true)
@@ -420,9 +450,13 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
     }
   }, [apply, host, inking, record, renderPage, strokeElement])
 
-  /** 手写改动写进 pdf.js 的批注存储，返回整份新 PDF；没有改动返回 null。 */
+  /**
+   * 手写改动写进 pdf.js 的批注存储，返回整份新 PDF、对应 revision 与 `keep`（打开时的原文件长度：
+   * pdf.js 增量保存在原文件之后续写，前这么多字节不变）；无未保存改动返回 null。
+   */
   const serialize = useCallback(async () => {
-    if (!pdfDoc || undoRef.current.length === 0) return null
+    if (!pdfDoc || revisionRef.current === savedRevisionRef.current) return null
+    const revision = revisionRef.current
     const storage = pdfDoc.annotationStorage
     const changes = inkStorageChanges(originalRef.current, pagesRef.current)
     const keys = changes.map((change, index) => {
@@ -432,11 +466,19 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
       return key
     })
     try {
-      return await pdfDoc.saveDocument()
+      const bytes = await pdfDoc.saveDocument()
+      const { length: keep } = await pdfDoc.getDownloadInfo()
+      return { bytes, revision, keep }
     } finally {
       for (const key of keys) storage.remove(key)
     }
   }, [pdfDoc])
+
+  const markSaved = useCallback((revision: number) => {
+    if (revision > savedRevisionRef.current) {
+      savedRevisionRef.current = revision
+    }
+  }, [])
 
   return {
     inking,
@@ -449,9 +491,11 @@ export function usePdfInk(pdfDoc: PDFDocumentProxy | null) {
     setWidth,
     canUndo: history.undo > 0,
     canRedo: history.redo > 0,
+    changeRevision,
     undo,
     redo,
     attach,
     serialize,
+    markSaved,
   }
 }

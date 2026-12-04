@@ -5,17 +5,6 @@
 ;(function () {
   if (window.__TAURI_INTERNALS__) return
 
-  // http 非 localhost 不是安全上下文：没有 crypto.randomUUID，前端有多处在用。
-  if (!crypto.randomUUID) {
-    crypto.randomUUID = function () {
-      const b = crypto.getRandomValues(new Uint8Array(16))
-      b[6] = (b[6] & 0x0f) | 0x40
-      b[8] = (b[8] & 0x3f) | 0x80
-      const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")
-      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
-    }
-  }
-
   // Next dev 的热更新 WebSocket 连不上宿主，重连 12 次后会整页重载（约 43 秒一次）。
   // 给它一个永远停在 CONNECTING 的假连接：不触发断线，也就不重载；远端要新代码时手动刷新。
   const NativeWebSocket = window.WebSocket
@@ -96,8 +85,7 @@
   }
 
   const session = createRemoteSession({
-    url: (path) =>
-      `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${path}`,
+    base: () => location.origin,
     deliver: runCallback,
     alive: (channel) => callbacks.has(channel),
     onEvent(name, payload) {
@@ -108,7 +96,7 @@
       }
     },
     // 宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出）：界面已不可信，
-    // 整页重载拿最新状态。
+    // 整页重载拿最新状态；登录失效时重载即回到登录页。
     onReset: () => location.reload(),
     notice,
     stall,
@@ -187,7 +175,7 @@
     const headers = Object.fromEntries(
       new Headers((options && options.headers) || {})
     )
-    return session.call(cmd, payload || {}, headers)
+    return session.call(cmd, payload || {}, headers, options && options.signal)
   }
 
   // 页面报错记到宿主日志：远端浏览器（iPad Safari 等）不便打开开发者工具。

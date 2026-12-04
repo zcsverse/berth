@@ -49,11 +49,10 @@ import {
   clampImageBlur,
   clampPanelOpacity,
   isValidFillMode,
-  createBackgroundObjectUrl,
-  revokeBackgroundObjectUrl,
-  readWorkspaceBackground,
-  setWorkspaceBackground,
   clearWorkspaceBackground,
+  resolveWorkspaceBackgroundUrl,
+  revokeBackgroundObjectUrl,
+  setWorkspaceBackground,
   type WorkspaceBgFillMode,
 } from "@/lib/workspace/workspace-background"
 
@@ -400,17 +399,20 @@ export function AppearanceProvider({
   // 切换的竞态）。写入窗口收不到自己的 storage 事件，本地一致性全靠这个守卫。
   const reloadGenRef = useRef(0)
 
-  // 从磁盘重新读取背景图并刷新 blob URL（revoke 旧、建新或置 null）。写/换/删图
+  // 从磁盘/只读端点重新获取背景图 URL（revoke 旧 blob URL，置新或置 null）。写/换/删图
   // 与跨窗口版本戳变更都复用它，确保 URL 生命周期与磁盘状态一致。
   const reloadWorkspaceBackgroundImage = useCallback(async () => {
     const gen = ++reloadGenRef.current
     try {
-      const asset = await readWorkspaceBackground()
-      // 期间有更新的请求（写/清空/更晚的 reload）→ 丢弃本次过期结果，也不建 blob。
-      if (gen !== reloadGenRef.current) return
+      const nextUrl = await resolveWorkspaceBackgroundUrl()
+      // 期间有更新的请求（写/清空/更晚的 reload）→ 丢弃本次过期结果，并及时释放新建 blob。
+      if (gen !== reloadGenRef.current) {
+        revokeBackgroundObjectUrl(nextUrl)
+        return
+      }
       setWorkspaceBgImageUrlState((prev) => {
-        revokeBackgroundObjectUrl(prev)
-        return asset ? createBackgroundObjectUrl(asset) : null
+        if (prev !== nextUrl) revokeBackgroundObjectUrl(prev)
+        return nextUrl
       })
     } catch {
       // 读盘失败静默（无背景即可）。

@@ -4,8 +4,6 @@
 // 页面底可以是纸张模板、导入的 PDF 页或图片。读写、自动保存归宿主（docs/plugin-architecture.md §4.2）；
 // embed 模式把整本渲染成 PNG，给 Agent 看手写内容（private/render.js）。
 import "./style.css"
-import * as pdfjs from "pdfjs-dist"
-import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import {
   HIGHLIGHTER_OPACITY,
   inkStrokeHit,
@@ -19,7 +17,15 @@ import { bounds, lassoSelect, moveStroke } from "./ink.js"
 /** @typedef {import("./format.js").Page} Page */
 /** @typedef {import("./format.js").Stroke} Stroke */
 
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
+// pdf.js 只在有 PDF 底图时才加载：主包少四百多 KB，远程慢线路上打开普通笔记不等它
+const loadPdfjs = () =>
+  Promise.all([
+    import("pdfjs-dist"),
+    import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
+  ]).then(([pdfjs, worker]) => {
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default
+    return pdfjs
+  })
 const PDF_OPTIONS = {
   cMapUrl: new URL("pdfjs/cmaps/", location.href).href,
   cMapPacked: true,
@@ -36,7 +42,6 @@ const STYLES = /** @type {const} */ ([
   ["blank", "空白"],
 ])
 const HISTORY_LIMIT = 100
-const SAVE_DEBOUNCE_MS = 400
 /** 橡皮半径（屏幕 CSS 像素） */
 const ERASER_RADIUS = 10
 /** 笔抬起后这么久内落下的触摸也当手掌 */
@@ -67,12 +72,33 @@ const bytes = (base64) => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))
 function pdfDoc(src) {
   let doc = pdfDocs.get(src)
   if (!doc) {
-    doc = berth.files
-      .readBase64(src)
-      .then(
-        (data) =>
-          pdfjs.getDocument({ data: bytes(data), ...PDF_OPTIONS }).promise
-      )
+    doc = Promise.all([berth.files.openPdf(src), loadPdfjs()]).then(
+      ([file, pdfjs]) => {
+        // 按范围读：只取画到的页，远程慢线路上不等整份 PDF
+        const range = new pdfjs.PDFDataRangeTransport(file.length, null)
+        /** @type {(error: unknown) => void} */
+        let fail = () => {}
+        const failed = new Promise((_, reject) => (fail = reject))
+        range.requestDataRange = (begin, end) => {
+          file.read(begin, end).then(
+            (chunk) => range.onDataRange(begin, chunk),
+            (error) => {
+              fail(error)
+              void task.destroy()
+            }
+          )
+        }
+        const task = pdfjs.getDocument({
+          range,
+          length: file.length,
+          disableStream: true,
+          disableAutoFetch: true,
+          rangeChunkSize: 64 * 1024,
+          ...PDF_OPTIONS,
+        })
+        return Promise.race([task.promise, failed])
+      }
+    )
     doc.catch(() => pdfDocs.delete(src))
     pdfDocs.set(src, doc)
   }
@@ -239,20 +265,18 @@ function startEditor(context, content) {
   const paths = new WeakMap()
 
   // ── 保存 ──
-  let saveTimer = 0
-  const flush = () => {
-    if (!saveTimer) return
-    clearTimeout(saveTimer)
-    saveTimer = 0
-    context.change(serializeNote(model.note))
-  }
-  const save = () => {
-    clearTimeout(saveTimer)
-    saveTimer = window.setTimeout(flush, SAVE_DEBOUNCE_MS)
-  }
-  context.onFlush(flush)
-  // 外部改写（Agent 写了文字区）：只取文字区，笔迹以打开中的为准，免得并发写丢笔画
+  // 每一笔落下就交给宿主（防抖归宿主）：刷新时宿主先于本页卸载，攒在这里的笔画来不及交出去
+  const save = () => context.change(serializeNote(model.note))
+  // 外部改写（Agent 写了文字区）：只取文字区，笔迹以打开中的为准，免得并发写丢笔画。
+  // 打开后还没动过笔就整份采用：没有要保护的笔画，以自己为准只会把文件写回打开时的样子
   context.onExternalChange((next) => {
+    if (model.undo.length === 0 && model.redo.length === 0) {
+      model.note = parseNote(next)
+      model.selection = null
+      renderPages()
+      renderText()
+      return
+    }
     model.note.text = parseNote(next).text
     renderText()
     if (serializeNote(model.note) !== next) save()
@@ -588,7 +612,6 @@ function startEditor(context, content) {
   }
 
   function transcribe() {
-    flush()
     const path = context.path
     void berth.agent
       .run({

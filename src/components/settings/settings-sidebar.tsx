@@ -5,6 +5,7 @@ import { SettingsListTarget } from "@/components/settings/settings-split"
 import {
   GENERAL_SECTIONS,
   SETTINGS_NAV,
+  generalSections,
   isGeneralPage,
   settingsNavOf,
   useGeneralSectionStore,
@@ -50,12 +51,12 @@ function GeneralSections({ page }: { page: keyof typeof GENERAL_SECTIONS }) {
             <p className="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
               {tPanels(group)}
             </p>
-            {GENERAL_SECTIONS[group].map((section, index) => {
+            {generalSections(group).map((section, index) => {
               const active =
                 page === group &&
                 (selected === section ||
                   (index === 0 &&
-                    !(GENERAL_SECTIONS[group] as readonly string[]).includes(
+                    !(generalSections(group) as readonly string[]).includes(
                       selected ?? ""
                     )))
               return (

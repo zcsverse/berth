@@ -25,6 +25,11 @@ import {
   fileTabsForFolderScope,
   type FolderPathEntry,
 } from "@/lib/workspace/tab-scope"
+import {
+  clearPendingFileDraft,
+  consumeMatchingFileDraft,
+  markFileSaving,
+} from "@/lib/files/file-session-state"
 import { buildFileTabId } from "@/lib/files/file-tab-id"
 import { emitWorkspaceFileSaved } from "@/lib/workspace/workspace-file-events"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -179,6 +184,8 @@ export interface WorkspaceFileRuntime {
     context: WorkspaceFileRuntimeContext
   ): void
   consumeSelfWriteEcho(path: string): boolean
+  /** 资源文件（PDF 等）由页面自己写回后登记，监听到的这次改动不再重载。 */
+  noteResourceSelfWrite(path: string): void
   /** Invalidates asynchronous work when a tab leaves the collection. */
   invalidateFileTab(tabId: string): void
   /** 冷内容 LRU 预算逐出；返回实际卸载的 tab 数。 */
@@ -279,7 +286,8 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
   const inFlight = new Map<string, number>()
   const composing = new Set<string>()
   const deferredSaves = new Map<string, { force?: boolean }>()
-  const selfWriteEcho = new Map<string, { etag: string; at: number }>()
+  // 资源文件没有 etag，记 null。
+  const selfWriteEcho = new Map<string, { etag: string | null; at: number }>()
   let nextGeneration = 0
 
   const beginGeneration = (tabId: string): number => {
@@ -397,7 +405,12 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
     tabId: string
   ): Promise<WorkspaceFileChangeDecision> => {
     const snapshot = tabFor(tabId)
-    if (!snapshot || !isTextFileTab(snapshot) || snapshot.loading) {
+    if (
+      !snapshot ||
+      !isTextFileTab(snapshot) ||
+      snapshot.loading ||
+      snapshot.saveState === "saving"
+    ) {
       return { kind: "none" }
     }
     const io = splitAbsPath(snapshot.path)
@@ -420,7 +433,11 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
       !live ||
       !isTextFileTab(live) ||
       live.loading ||
-      live.path !== snapshot.path
+      live.saveState === "saving" ||
+      live.path !== snapshot.path ||
+      // 读盘期间 tab 已换了版本（保存完成、别处重载）：这次读到的可能比它旧，作废；
+      // 真有外部改动，文件监听会再发一次
+      (live.etag ?? null) !== (snapshot.etag ?? null)
     ) {
       return { kind: "none" }
     }
@@ -487,23 +504,33 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
         context.translate("previewRequestTimedOut")
       )
       if (!settleGeneration(seed.id, decision.generation)) return
+      const restoredDraft = !result.readonly
+        ? consumeMatchingFileDraft(path, result.etag, result.content)
+        : null
       useWorkspaceFileStore.getState().setFileTabs((tabs) =>
         tabs.map((tab) =>
           tab.id === seed.id && isTextFileTab(tab)
-            ? {
-                ...tab,
-                content: result.content,
-                savedContent: result.content,
-                isDirty: false,
-                etag: result.etag,
-                mtimeMs: result.mtime_ms,
-                readonly: tab.readonly || result.readonly,
-                lineEnding: result.line_ending,
-                saveState: "idle",
-                saveError: null,
-                loading: false,
-                stale: false,
-              }
+            ? (() => {
+                const effectiveReadonly = tab.readonly || result.readonly
+                const useDraft =
+                  !effectiveReadonly &&
+                  restoredDraft !== null &&
+                  restoredDraft !== result.content
+                return {
+                  ...tab,
+                  content: useDraft ? restoredDraft : result.content,
+                  savedContent: result.content,
+                  isDirty: useDraft,
+                  etag: result.etag,
+                  mtimeMs: result.mtime_ms,
+                  readonly: effectiveReadonly,
+                  lineEnding: result.line_ending,
+                  saveState: "idle",
+                  saveError: null,
+                  loading: false,
+                  stale: false,
+                }
+              })()
             : tab
         )
       )
@@ -666,36 +693,42 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
             : candidate
         )
       )
+    markFileSaving(tab.path, contentAtSaveStart)
     try {
       const result = await withTimeout(
         saveFileContent(
           io.rootPath,
           io.ioPath,
           contentAtSaveStart,
-          expectedEtag
+          expectedEtag,
+          tab.savedContent
         ),
         20_000,
         context.translate("saveRequestTimedOut")
       )
       selfWriteEcho.set(tab.path, { etag: result.etag, at: Date.now() })
+      let stillDirty = false
       useWorkspaceFileStore.getState().setFileTabs((tabs) =>
-        tabs.map((candidate) =>
-          candidate.id === tabId && isTextFileTab(candidate)
-            ? {
-                ...candidate,
-                etag: result.etag,
-                mtimeMs: result.mtime_ms,
-                readonly: result.readonly,
-                lineEnding: result.line_ending,
-                savedContent: contentAtSaveStart,
-                isDirty: candidate.content !== contentAtSaveStart,
-                stale: false,
-                saveState: "idle",
-                saveError: null,
-              }
-            : candidate
-        )
+        tabs.map((candidate) => {
+          if (candidate.id !== tabId || !isTextFileTab(candidate)) {
+            return candidate
+          }
+          stillDirty = candidate.content !== contentAtSaveStart
+          return {
+            ...candidate,
+            etag: result.etag,
+            mtimeMs: result.mtime_ms,
+            readonly: result.readonly,
+            lineEnding: result.line_ending,
+            savedContent: contentAtSaveStart,
+            isDirty: stillDirty,
+            stale: false,
+            saveState: "idle",
+            saveError: null,
+          }
+        })
       )
+      if (!stillDirty) clearPendingFileDraft(tab.path)
       emitWorkspaceFileSaved(tab.path)
       return true
     } catch (error) {
@@ -710,6 +743,8 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
           )
         )
       return false
+    } finally {
+      markFileSaving(tab.path, null)
     }
   }
 
@@ -908,9 +943,14 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
       path: normalizeAbsPath(path),
     })
     const tab = tabFor(tabId)
+    if (record.etag === null) return Boolean(tab && isResourceFileTab(tab))
     return Boolean(
       tab && isTextFileTab(tab) && !tab.isDirty && tab.etag === record.etag
     )
+  }
+
+  const noteResourceSelfWrite = (path: string): void => {
+    selfWriteEcho.set(normalizeAbsPath(path), { etag: null, at: Date.now() })
   }
 
   const invalidateFileTab = (tabId: string): void => {
@@ -986,6 +1026,7 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
     bumpResourceRevision,
     setFileTabComposing,
     consumeSelfWriteEcho,
+    noteResourceSelfWrite,
     invalidateFileTab,
     unloadColdTextContent,
   }

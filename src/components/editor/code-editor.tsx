@@ -34,6 +34,10 @@ import {
   createCapabilityExtensions,
   openEditorSearch,
 } from "@/lib/editor/extensions"
+import {
+  loadEditorScrollTop,
+  saveEditorScrollTop,
+} from "@/lib/files/file-session-state"
 
 // 调用方常传内联对象 / `?? []`，按值比较，避免每次渲染都重配 Compartment
 const NO_EXTENSION: Extension = []
@@ -208,7 +212,7 @@ export const CodeEditor = forwardRef<EditorHandle, CodeEditorProps>(
       const runtime: EditorDocumentRuntime = cached ?? {
         id: documentId,
         state,
-        scrollTop: 0,
+        scrollTop: loadEditorScrollTop(documentId),
         appearance: appearanceSlot,
         capabilities: capabilitiesSlot,
         language: languageSlot,
@@ -237,11 +241,44 @@ export const CodeEditor = forwardRef<EditorHandle, CodeEditorProps>(
       viewRef.current = view
       runtime.state = view.state
       editorDocumentRegistry.set(runtime)
-      if (runtime.scrollTop) view.scrollDOM.scrollTop = runtime.scrollTop
+      let restoreFrame: number | null = null
+      if (runtime.scrollTop) {
+        const targetTop = runtime.scrollTop
+        view.scrollDOM.scrollTop = targetTop
+        restoreFrame = requestAnimationFrame(() => {
+          restoreFrame = null
+          if (viewRef.current === view) view.scrollDOM.scrollTop = targetTop
+        })
+      }
+
+      let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null
+      const persistScrollNow = () => {
+        if (scrollSaveTimer !== null) {
+          clearTimeout(scrollSaveTimer)
+          scrollSaveTimer = null
+        }
+        const top = view.scrollDOM.scrollTop
+        runtime.scrollTop = top
+        saveEditorScrollTop(documentId, top)
+      }
+      const onScroll = () => {
+        if (scrollSaveTimer !== null) return
+        scrollSaveTimer = setTimeout(() => {
+          scrollSaveTimer = null
+          const top = view.scrollDOM.scrollTop
+          runtime.scrollTop = top
+          saveEditorScrollTop(documentId, top)
+        }, 200)
+      }
+      view.scrollDOM.addEventListener("scroll", onScroll, { passive: true })
+      window.addEventListener("pagehide", persistScrollNow)
 
       return () => {
+        if (restoreFrame !== null) cancelAnimationFrame(restoreFrame)
+        view.scrollDOM.removeEventListener("scroll", onScroll)
+        window.removeEventListener("pagehide", persistScrollNow)
+        persistScrollNow()
         runtime.state = view.state
-        runtime.scrollTop = view.scrollDOM.scrollTop
         if (preserveState) editorDocumentRegistry.set(runtime)
         else editorDocumentRegistry.delete(documentId)
         view.destroy()

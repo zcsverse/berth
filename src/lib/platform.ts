@@ -1,4 +1,5 @@
 import { isDesktop, getTransport } from "./transport"
+import { isRemoteBrowser } from "./transport/detect"
 import type { UnsubscribeFn } from "./transport/types"
 
 /**
@@ -8,11 +9,11 @@ import type { UnsubscribeFn } from "./transport/types"
 export { isDesktop }
 
 /**
- * True for the local desktop app. Kept as a named helper so call sites that
- * historically distinguished remote-desktop windows keep compiling.
+ * 本机桌面窗口。远程浏览器里 shim 也让 `isDesktop()` 为真（调用都转发给宿主），但系统文件框、
+ * 在文件管理器中显示、重启等只能开在宿主桌面上：这类入口按它分流到浏览器替代或不显示。
  */
 export function isLocalDesktop(): boolean {
-  return isDesktop()
+  return isDesktop() && !isRemoteBrowser()
 }
 
 /**

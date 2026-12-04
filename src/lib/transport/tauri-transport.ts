@@ -15,9 +15,13 @@ export class TauriTransport implements Transport {
     // Tauri invoke() has no client-side timeout — the IPC channel runs
     // for as long as the command needs. `options.timeoutMs` is part
     // of the Transport contract for web-mode parity, ignored here.
-    void options
     const { invoke } = await import("@tauri-apps/api/core")
-    return invoke(command, args)
+    if (!options?.signal) return invoke(command, args)
+    // 远程浏览器的 shim 读 `signal` 取消；桌面原生 IPC 忽略它
+    const withSignal = { signal: options.signal } as unknown as Parameters<
+      typeof invoke
+    >[2]
+    return invoke(command, args, withSignal)
   }
 
   async callRaw<T>(

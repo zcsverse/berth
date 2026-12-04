@@ -11,12 +11,14 @@ if (typeof globalThis !== "undefined" && typeof PointerEvent === "undefined") {
   // jsdom 还不实现 PointerEvent；pointer 适配器用 pointerdown 取选区。
   class PointerEventPolyfill extends MouseEvent {
     pointerId: number
+    pointerType: string
     constructor(
       type: string,
-      init: MouseEventInit & { pointerId?: number } = {}
+      init: MouseEventInit & { pointerId?: number; pointerType?: string } = {}
     ) {
       super(type, init)
       this.pointerId = init.pointerId ?? 1
+      this.pointerType = init.pointerType ?? "mouse"
     }
   }
   ;(

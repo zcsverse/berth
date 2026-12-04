@@ -382,6 +382,42 @@ describe("workspace runtime", () => {
     )
   })
 
+  it("reloads a restored image in the other split pane without taking focus", async () => {
+    useAppWorkspaceStore.setState({
+      allFolders: folders as never,
+      activeFolderId: 1,
+    })
+    vi.spyOn(api, "readFileBase64").mockResolvedValue("aW1hZ2U=")
+    const runtime = createWorkspaceRuntime()
+    await runtime.openFilePreview("/repo/a.png", undefined, deps)
+    await runtime.openFilePreview("/repo/b.png", undefined, deps)
+    // 刷新后恢复出来的样子：没有图片内容、待补读
+    useWorkspaceFileStore.getState().setFileTabs((tabs) =>
+      tabs.map((tab) =>
+        tab.path === "/repo/a.png" && isResourceFileTab(tab)
+          ? {
+              ...tab,
+              stale: true,
+              preview: { kind: "image", revision: 0, blob: null },
+            }
+          : tab
+      )
+    )
+    const focused = useWorkspaceLayoutStore.getState().activeWorkspaceTab?.id
+
+    await runtime.reloadOpenFileBackground("/repo/a.png", deps)
+
+    const tab = useWorkspaceFileStore
+      .getState()
+      .fileTabs.find((candidate) => candidate.path === "/repo/a.png")
+    const preview = tab && isResourceFileTab(tab) ? tab.preview : null
+    expect(preview?.kind === "image" ? preview.blob?.size : null).toBe(5)
+    expect(tab?.stale).toBe(false)
+    expect(useWorkspaceLayoutStore.getState().activeWorkspaceTab?.id).toBe(
+      focused
+    )
+  })
+
   it("loads a working-tree diff into a stable file tab", async () => {
     useAppWorkspaceStore.setState({
       allFolders: folders as never,

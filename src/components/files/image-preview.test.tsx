@@ -79,6 +79,12 @@ describe("ImagePreview shared toolbar controller", () => {
     expect(screen.getByText("imageFileSize: 1 B")).toBeTruthy()
     fireEvent.click(screen.getByLabelText("imageZoomIn"))
     await waitFor(() => expect(screen.getByText("125%")).toBeTruthy())
+
+    const scroller = image.closest(".overflow-auto") as HTMLElement
+    fireEvent.wheel(scroller, { ctrlKey: true, deltaY: -100 })
+    await waitFor(() => expect(screen.getByText("150%")).toBeTruthy())
+    fireEvent.wheel(scroller, { ctrlKey: true, deltaY: 100 })
+    await waitFor(() => expect(screen.getByText("125%")).toBeTruthy())
   })
 
   it("renders no image while hidden and revokes the URL on hide", () => {

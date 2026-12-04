@@ -210,9 +210,11 @@ export function useOpenFileTabsWatch({
           if (strategy.reloadPolicy === "workspace-resource") {
             for (const change of resourceChanges) {
               if (
-                change.fullScan ||
-                (change.changedSet &&
-                  tabPathAffected(tab.path, change.changedSet))
+                (change.fullScan ||
+                  (change.changedSet &&
+                    tabPathAffected(tab.path, change.changedSet))) &&
+                // 页面自己写回（如 PDF 手写保存）的回声：内存里已是最新，不从头重载。
+                !consumeSelfWriteEcho(tab.path)
               ) {
                 bumpResourceRevision(tab.path)
               }

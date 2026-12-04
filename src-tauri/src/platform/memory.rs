@@ -6,10 +6,7 @@
 
 /// 立即归还空闲页。
 pub fn trim() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    berth_term_os::memory::trim_process_heap();
 }
 
 /// 起一个后台线程，每分钟归还一次；进程退出时随之结束。

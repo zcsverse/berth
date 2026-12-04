@@ -8,6 +8,7 @@
 //!   不投影 `tool.json` views，不拼目标 CLI argv。
 //! - `list_agents`：列出所有 agent 工具目录（详见 `tool::profile`）。
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppCommandError;
@@ -127,32 +128,8 @@ pub(crate) fn image_data_url(path: &std::path::Path) -> Result<Option<String>, A
     let bytes = std::fs::read(path).map_err(AppCommandError::io)?;
     Ok(Some(format!(
         "data:{mime};base64,{}",
-        base64_encode(&bytes)
+        STANDARD.encode(&bytes)
     )))
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[(triple >> 18) as usize & 0x3f] as char);
-        out.push(TABLE[(triple >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(triple >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[triple as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 fn load(agent: &str) -> Result<LaunchbarFile, AppCommandError> {

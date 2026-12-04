@@ -58,6 +58,7 @@ pub(crate) async fn device() -> Result<Value, ApiError> {
         "arch": std::env::consts::ARCH,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": berth_node::PROTOCOL_VERSION,
+        "remote": berth_node::REMOTE_PROTOCOL,
         "home": std::env::var("HOME").unwrap_or_default(),
         "projects": projects,
     }))

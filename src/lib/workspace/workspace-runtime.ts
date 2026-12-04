@@ -532,20 +532,23 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
     )
   }
 
+  /** `background`：补读已打开的 tab（拆分视图另一侧），不抢激活。 */
   const loadResource = async (
     seed: ResourceFileWorkspaceTab,
-    deps: WorkspaceRuntimeDependencies
+    deps: WorkspaceRuntimeDependencies,
+    background = false
   ): Promise<void> => {
     const existing = currentTab(seed.id)
     if (resources.has(seed.id)) {
-      activateLayoutTab(seed.id, deps)
+      if (!background) activateLayoutTab(seed.id, deps)
       return
     }
     if (!existing) {
+      if (background) return
       useWorkspaceFileStore.getState().insertFileTab(seed)
       activateLayoutTab(seed.id, deps)
     } else {
-      activateLayoutTab(seed.id, deps)
+      if (!background) activateLayoutTab(seed.id, deps)
       if (existing.saveState === "error") markRetry(seed.id)
       else markRefreshing(seed.id)
     }
@@ -1417,8 +1420,18 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
     openTranscriptTab,
     openTaskTab,
     openPluginPageTab,
-    reloadOpenFileBackground: (path, deps) =>
-      workspaceFileRuntime.reloadOpenFileBackground(path, runtimeContext(deps)),
+    reloadOpenFileBackground: (path, deps) => {
+      // 图片等资源 tab 要读到内容才显示：同样后台补读
+      const tab = currentTab(
+        buildFileTabId({ kind: "file", path: normalizeAbsPath(path) })
+      )
+      return tab && isResourceFileTab(tab)
+        ? loadResource(tab, deps, true)
+        : workspaceFileRuntime.reloadOpenFileBackground(
+            path,
+            runtimeContext(deps)
+          )
+    },
     bumpResourceRevision: (path) =>
       workspaceFileRuntime.bumpResourceRevision(path),
     applyExternalReload: (path, fetched, deps) =>

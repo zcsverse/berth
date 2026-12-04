@@ -33,6 +33,7 @@ const openFileDialog = vi.fn()
 const confirmDialog = vi.fn()
 
 vi.mock("@/lib/platform", () => ({
+  isLocalDesktop: () => true,
   openPath: vi.fn(),
   openUrl: vi.fn(),
   revealItemInDir: vi.fn(),

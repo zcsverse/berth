@@ -1,5 +1,5 @@
-import { isDesktop, saveFileDialog } from "@/lib/platform"
-import { getTransport } from "@/lib/transport"
+import { isLocalDesktop, saveFileDialog } from "@/lib/platform"
+import { saveBinaryFile } from "@/lib/api"
 
 /**
  * Save an inline base64 image to user-chosen disk location.
@@ -19,8 +19,9 @@ export async function downloadImage(opts: {
   suggestedName: string
 }): Promise<boolean> {
   const { data, mime_type, suggestedName } = opts
+  const bytes = base64ToUint8Array(data)
 
-  if (isDesktop()) {
+  if (isLocalDesktop()) {
     const ext = extensionForMime(mime_type)
     const path = await saveFileDialog({
       defaultPath: suggestedName,
@@ -28,11 +29,10 @@ export async function downloadImage(opts: {
     })
     if (!path) return false
 
-    await getTransport().call("save_binary_file", { path, dataBase64: data })
+    await saveBinaryFile(path, bytes)
     return true
   }
 
-  const bytes = base64ToUint8Array(data)
   const blob = new Blob([bytes as BlobPart], { type: mime_type })
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")

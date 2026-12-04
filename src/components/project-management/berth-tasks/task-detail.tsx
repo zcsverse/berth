@@ -15,6 +15,7 @@ import { FileViewerToolbar } from "@/components/files/file-viewer-runtime"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { spaceTopic, useDataReload } from "@/lib/data-watch"
+import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { TaskWorkspaceTab } from "@/lib/files/file-workspace-tab"
@@ -58,7 +59,7 @@ export function TaskDetail({ tab }: { tab: TaskWorkspaceTab }) {
             setError(null)
           } else setError(response.error.message)
         })
-        .catch(() => {}),
+        .catch((error) => setError(toErrorMessage(error))),
     [tab.folderId, tab.taskDirName]
   )
   const [focusVersion, setFocusVersion] = useState<number | null>(null)

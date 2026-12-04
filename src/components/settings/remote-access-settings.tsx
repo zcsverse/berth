@@ -8,22 +8,27 @@ import { Input } from "@/components/ui/input"
 import { getRemoteAccess, updateRemoteAccess } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
-import type { RemoteAccessStatus } from "@/lib/types"
+import type { RemoteAccessSettings, RemoteAccessStatus } from "@/lib/types"
 import { copyTextToClipboard } from "@/lib/utils"
 
-/** Settings → 高级 → 远程访问：用户填写监听地址与访问密码，保存即重新监听。 */
+/** Settings → 高级 → 远程访问：用户填写监听地址、访问密码与 HTTPS 证书，保存即重新监听。 */
 export function RemoteAccessSettingsSection() {
   const t = useTranslations("SystemSettings.remote")
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null)
   // 末尾恒有一个空行，填了就是新地址。
   const [drafts, setDrafts] = useState<string[]>([""])
   const [password, setPassword] = useState("")
+  const [cert, setCert] = useState({ certPath: "", keyPath: "" })
   const [saving, setSaving] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
 
   const show = useCallback((next: RemoteAccessStatus) => {
     setStatus(next)
     setDrafts([...next.settings.addresses, ""])
+    setCert({
+      certPath: next.settings.certPath,
+      keyPath: next.settings.keyPath,
+    })
   }, [])
 
   useEffect(() => {
@@ -32,10 +37,19 @@ export function RemoteAccessSettingsSection() {
       .catch((err) => setLoadError(toErrorMessage(err)))
   }, [show])
 
-  const save = async (addresses: string[], nextPassword?: string) => {
+  const save = async (
+    changes: Partial<RemoteAccessSettings>,
+    nextPassword?: string
+  ) => {
+    if (!status) return false
     setSaving(true)
     try {
-      show(await updateRemoteAccess({ addresses }, nextPassword))
+      show(
+        await updateRemoteAccess(
+          { ...status.settings, ...changes },
+          nextPassword
+        )
+      )
       return true
     } catch (err) {
       toast.error(t("saveFailed", { message: toErrorMessage(err) }))
@@ -52,14 +66,42 @@ export function RemoteAccessSettingsSection() {
     if (!status) return
     const next = filled(list)
     if (next.join("\n") !== status.settings.addresses.join("\n")) {
-      void save(next)
+      void save({ addresses: next })
     }
   }
 
   const savePassword = async (value: string) => {
     if (!status) return
-    if (await save(filled(drafts), value)) setPassword("")
+    if (await save({ addresses: filled(drafts) }, value)) setPassword("")
   }
+
+  // 证书与私钥成对：两个都填了（或都清空）才保存。
+  const saveCertificate = () => {
+    if (!status) return
+    const next = {
+      certPath: cert.certPath.trim(),
+      keyPath: cert.keyPath.trim(),
+    }
+    const changed =
+      next.certPath !== status.settings.certPath ||
+      next.keyPath !== status.settings.keyPath
+    if (changed && !next.certPath === !next.keyPath) void save(next)
+  }
+
+  // 证书签给主机名：按主机名打开，按 IP 打开会证书不符。
+  // 按证书主机名列：多个监听地址同端口时会得到同一个网址，去重
+  const urls = status
+    ? [
+        ...new Set(
+          status.listening.flatMap((addr) => {
+            const port = addr.slice(addr.lastIndexOf(":") + 1)
+            return status.hostnames.length > 0
+              ? status.hostnames.map((host) => `https://${host}:${port}/`)
+              : [`https://${addr}/`]
+          })
+        ),
+      ]
+    : []
 
   const copy = async (url: string) => {
     if (await copyTextToClipboard(url)) toast.success(t("copied"))
@@ -133,6 +175,32 @@ export function RemoteAccessSettingsSection() {
 
           <div className="space-y-2">
             <p className="text-xs font-medium text-muted-foreground">
+              {t("certificate")}
+            </p>
+            {(["certPath", "keyPath"] as const).map((field) => (
+              <Input
+                key={field}
+                className="max-w-96"
+                aria-label={t(field)}
+                placeholder={t(field)}
+                value={cert[field]}
+                onChange={(e) =>
+                  setCert((current) => ({
+                    ...current,
+                    [field]: e.target.value,
+                  }))
+                }
+                onBlur={saveCertificate}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur()
+                }}
+                disabled={saving}
+              />
+            ))}
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">
               {t("addresses")}
             </p>
             {drafts.map((draft, index) => {
@@ -191,13 +259,16 @@ export function RemoteAccessSettingsSection() {
               <p className="text-xs text-muted-foreground">
                 {t("needPassword")}
               </p>
+            ) : !status.settings.certPath ? (
+              <p className="text-xs text-muted-foreground">
+                {t("needCertificate")}
+              </p>
             ) : status.listening.length === 0 ? (
               <p className="text-xs text-muted-foreground">{t("off")}</p>
             ) : (
-              status.listening.map((addr) => {
-                const url = `http://${addr}/`
+              urls.map((url) => {
                 return (
-                  <div key={addr} className="flex items-center gap-2 text-sm">
+                  <div key={url} className="flex items-center gap-2 text-sm">
                     <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
                       {url}
                     </code>

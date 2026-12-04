@@ -12,6 +12,7 @@ import {
 } from "@/lib/agent/berth-tasks"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { spaceTopic, useDataReload } from "@/lib/data-watch"
+import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -59,7 +60,7 @@ export function BerthTasksPanel({
             )
           )
         })
-        .catch(() => {}),
+        .catch((error) => setViewError(toErrorMessage(error))),
     [folderId]
   )
 

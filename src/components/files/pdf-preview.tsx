@@ -17,10 +17,11 @@ import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { WorkspaceFileRef } from "@/lib/files/file-workspace-tab"
 import { saveBinaryFile } from "@/lib/api"
-import { encodeBase64 } from "@/lib/terminal/terminal-stream"
+import { workspaceFileRuntime } from "@/lib/workspace/workspace-file-runtime"
 import { openPdfDocument } from "@/lib/pdf/open-pdf-document"
 import {
   acquirePdfSession,
+  retirePdfSessions,
   pdfSessionKey,
   type PdfSessionAcquire,
 } from "@/lib/pdf/pdf-session-cache"
@@ -35,6 +36,7 @@ import {
   FILE_TOOLBAR_BUTTON,
   FileTabButton,
   FileViewerToolbar,
+  useCtrlWheelZoom,
   ZoomControls,
 } from "@/components/files/file-viewer-runtime"
 import {
@@ -124,6 +126,11 @@ export function PdfPreview({
   // 手写：Berth 自己的笔迹层（use-pdf-ink），退出手写时写成 Ink 批注整份写回 PDF（增量更新，不改原内容）。
   const [inkAvailable, setInkAvailable] = useState(false)
   const [inkSaving, setInkSaving] = useState(false)
+  const inkSavingRef = useRef(false)
+  const inkResaveQueuedRef = useRef(false)
+  const lastSelfInkWriteAtRef = useRef(0)
+  const [appliedRevision, setAppliedRevision] = useState(sourceRevision)
+  const ignoredRevisionRef = useRef<number | null>(null)
   const sessionAcquireRef = useRef<PdfSessionAcquire | null>(null)
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
   const ink = usePdfInk(pdfDoc)
@@ -146,9 +153,26 @@ export function PdfPreview({
   const hydratedRef = useRef(false)
   const dirtyRef = useRef(false)
 
+  // 手写中或刚自动写回的窗口内，忽略文件监听带来的 sourceRevision 抖动；
+  // 记录已忽略的 revision，避免退出手写瞬间又补触发一次无意义重载。
+  useEffect(() => {
+    if (sourceRevision === appliedRevision) return
+    if (ignoredRevisionRef.current === sourceRevision) return
+    if (
+      ink.inking ||
+      inkSavingRef.current ||
+      Date.now() - lastSelfInkWriteAtRef.current < 5000
+    ) {
+      ignoredRevisionRef.current = sourceRevision
+      return
+    }
+    ignoredRevisionRef.current = null
+    setAppliedRevision(sourceRevision)
+  }, [appliedRevision, ink.inking, sourceRevision])
+
   const sessionKey = useMemo(
-    () => pdfSessionKey({ rootPath, path }, sourceRevision),
-    [path, rootPath, sourceRevision]
+    () => pdfSessionKey({ rootPath, path }, appliedRevision),
+    [appliedRevision, path, rootPath]
   )
 
   useEffect(() => {
@@ -181,12 +205,12 @@ export function PdfPreview({
     (signal: AbortSignal) =>
       openPdfDocument({
         file: { rootPath, path },
-        revision: sourceRevision,
+        revision: appliedRevision,
         signal,
         requestPassword: async () =>
           window.prompt(translateRef.current("pdfPassword")) ?? null,
       }),
-    [path, rootPath, sourceRevision]
+    [appliedRevision, path, rootPath]
   )
 
   useEffect(() => {
@@ -526,11 +550,25 @@ export function PdfPreview({
   // 用 pointerup 而不是 mouseup：文字层拖选在 pointerdown 上 preventDefault，
   // 兼容 mouse 事件不会再派发。拖选（pdf-reading-selection）把指针捕获在外层容器上，
   // 松手事件不经过本组件，所以挂在 document 上，排在拖选收尾之后。
+  // 只整理这一次按压里新起的选区：轻点旁边想取消时选区还在（浏览器在松手后才清），
+  // 这时再吸附 / 重画会把它重新设回去，iOS 上就怎么点都取消不掉。
+  const pressEndsRef = useRef<SelectionEnds | null>(null)
+  const handleSelectionPointerDown = useCallback(() => {
+    const selection = window.getSelection()
+    pressEndsRef.current = selection ? selectionEnds(selection) : null
+  }, [])
   const handleSelectionPointerUp = useCallback(() => {
     const viewerElement = viewerElementRef.current
     const container = containerRef.current
     const selection = window.getSelection()
+    const before = pressEndsRef.current
+    pressEndsRef.current = null
     if (!viewerElement || !container || !selection) return
+    if (
+      before &&
+      selectionEnds(selection).every((end, index) => end === before[index])
+    )
+      return
     if (viewerElement.contains(selection.anchorNode))
       snapSelectionToWords(selection)
     const geom = capturePdfSelectionGeometry(viewerElement)
@@ -556,12 +594,14 @@ export function PdfPreview({
       clearSettledSelection(container)
     }
     document.addEventListener("selectionchange", onSelectionChange)
+    document.addEventListener("pointerdown", handleSelectionPointerDown)
     document.addEventListener("pointerup", handleSelectionPointerUp)
     return () => {
       document.removeEventListener("selectionchange", onSelectionChange)
+      document.removeEventListener("pointerdown", handleSelectionPointerDown)
       document.removeEventListener("pointerup", handleSelectionPointerUp)
     }
-  }, [handleSelectionPointerUp])
+  }, [handleSelectionPointerDown, handleSelectionPointerUp])
 
   const captureCurrentSelection = useCallback(() => {
     // 当前选区仍在页面里时以它为准（含键盘扩选），否则用松手时记下的那份。
@@ -756,12 +796,74 @@ export function PdfPreview({
     viewer.currentScale = next
   }, [])
 
+  useCtrlWheelZoom(containerRef, stepZoom)
+
   const applyFitWidth = useCallback(() => {
     const viewer = viewerRef.current
     if (!viewer) return
     fitWidthRef.current = true
     viewer.currentScaleValue = "page-width"
   }, [])
+
+  const saveInkNow = useCallback(async () => {
+    if (!pdfDoc) return
+    if (inkSavingRef.current) {
+      inkResaveQueuedRef.current = true
+      return
+    }
+    inkSavingRef.current = true
+    setInkSaving(true)
+    try {
+      do {
+        inkResaveQueuedRef.current = false
+        const serialized = await ink.serialize()
+        if (!serialized) break
+        const target = `${rootPath.replace(/[\\/]+$/, "")}/${path}`
+        // 写盘前先登记自写回声与本地时间窗：远程 SSE 文件变更事件往往比 saveBinaryFile
+        // 的响应更早到达，且大文件截断+写入可能拆出多次 inotify 事件。
+        lastSelfInkWriteAtRef.current = Date.now()
+        workspaceFileRuntime.noteResourceSelfWrite(target)
+        await saveBinaryFile(target, serialized.bytes, serialized.keep)
+        lastSelfInkWriteAtRef.current = Date.now()
+        workspaceFileRuntime.noteResourceSelfWrite(target)
+        ink.markSaved(serialized.revision)
+        retirePdfSessions({ rootPath, path })
+      } while (inkResaveQueuedRef.current)
+    } catch {
+      toast.error(t("pdfInkSaveFailed"))
+    } finally {
+      inkSavingRef.current = false
+      setInkSaving(false)
+    }
+  }, [ink, path, pdfDoc, rootPath, t])
+
+  // 手写停笔 2 秒自动落盘，避免不点退出按钮直接刷新/切后台丢失全部笔迹
+  useEffect(() => {
+    if (!pdfDoc || ink.changeRevision === 0) return
+    const timer = window.setTimeout(() => {
+      void saveInkNow()
+    }, 2000)
+    return () => window.clearTimeout(timer)
+  }, [ink.changeRevision, pdfDoc, saveInkNow])
+
+  // 切后台 / 失焦 / 刷新前立即补存未落盘笔迹
+  useEffect(() => {
+    if (!pdfDoc) return
+    const flushInk = () => {
+      if (ink.changeRevision > 0) void saveInkNow()
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushInk()
+    }
+    window.addEventListener("blur", flushInk)
+    window.addEventListener("pagehide", flushInk)
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      window.removeEventListener("blur", flushInk)
+      window.removeEventListener("pagehide", flushInk)
+      document.removeEventListener("visibilitychange", onVisibility)
+    }
+  }, [ink.changeRevision, pdfDoc, saveInkNow])
 
   const toggleInk = useCallback(async () => {
     if (!pdfDoc || inkSaving) return
@@ -770,21 +872,8 @@ export function PdfPreview({
       return
     }
     setInking(false)
-    setInkSaving(true)
-    try {
-      const bytes = await ink.serialize()
-      if (bytes) {
-        await saveBinaryFile(
-          `${rootPath.replace(/[\\/]+$/, "")}/${path}`,
-          encodeBase64(bytes)
-        )
-      }
-    } catch {
-      toast.error(t("pdfInkSaveFailed"))
-    } finally {
-      setInkSaving(false)
-    }
-  }, [ink, inkSaving, path, pdfDoc, rootPath, setInking, t])
+    await saveInkNow()
+  }, [ink.inking, inkSaving, pdfDoc, saveInkNow, setInking])
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">

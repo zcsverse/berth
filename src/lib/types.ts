@@ -1215,6 +1215,9 @@ export interface ToolUpdateCheck {
 export interface RemoteAccessSettings {
   /** `ip` 或 `ip:port`，不写端口用本实例默认端口。 */
   addresses: string[]
+  /** PEM 证书链与私钥的路径；没有就不监听（浏览器只在 HTTPS 上用 HTTP/2）。 */
+  certPath: string
+  keyPath: string
 }
 
 export interface RemoteAccessStatus {
@@ -1224,6 +1227,8 @@ export interface RemoteAccessStatus {
   hasPassword: boolean
   /** 正在监听的 `ip:port`。 */
   listening: string[]
+  /** 证书签给的主机名：按它打开，按 IP 打开会证书不符。 */
+  hostnames: string[]
   errors: { address: string; message: string }[]
 }
 

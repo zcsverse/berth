@@ -152,6 +152,24 @@ describe("bindPdfReadingSelection", () => {
     expect(event.defaultPrevented).toBe(true)
     dispose()
   })
+
+  it("leaves a finger on the text to the browser, so a swipe scrolls", () => {
+    const hello = spanAt(0, 0, "Hello")
+    const { root } = mountLayer([hello])
+    const dispose = bindPdfReadingSelection(root)
+    const event = new PointerEvent("pointerdown", {
+      button: 0,
+      pointerType: "touch",
+      clientX: 10,
+      clientY: 6,
+      bubbles: true,
+      cancelable: true,
+    })
+    hello.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(false)
+    expect(window.getSelection()?.toString()).toBe("")
+    dispose()
+  })
 })
 
 describe("caretFromPointInPdfTextLayer while dragging", () => {

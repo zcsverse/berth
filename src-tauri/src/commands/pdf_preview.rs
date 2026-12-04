@@ -90,18 +90,24 @@ pub async fn read_local_pdf_range<R: tauri::Runtime>(
     let mut file = tokio::fs::File::open(&source.canonical_target)
         .await
         .map_err(AppCommandError::io)?;
+    let changed = || AppCommandError::invalid_input("PDF source changed");
     let metadata = file.metadata().await.map_err(AppCommandError::io)?;
     if source.source_version.as_ref() != Some(&local_version(&metadata)) {
-        return Err(AppCommandError::invalid_input("PDF source changed"));
+        return Err(changed());
     }
     let size = validate_range(begin, end, metadata.len())?;
     file.seek(std::io::SeekFrom::Start(begin))
         .await
         .map_err(AppCommandError::io)?;
     let mut bytes = vec![0; size];
-    file.read_exact(&mut bytes)
-        .await
-        .map_err(AppCommandError::io)?;
+    let read = file.read_exact(&mut bytes).await;
+    // 读的途中文件可能被改写（保存、外部程序都会原地截断再写）：读完再核对一次版本，
+    // 变了就按换源处理，不交出半截或新旧混杂的内容。
+    let metadata = file.metadata().await.map_err(AppCommandError::io)?;
+    if source.source_version.as_ref() != Some(&local_version(&metadata)) {
+        return Err(changed());
+    }
+    read.map_err(AppCommandError::io)?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 

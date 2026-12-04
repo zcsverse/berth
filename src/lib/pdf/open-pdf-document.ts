@@ -124,6 +124,7 @@ async function openPdfDocumentAttempt(
     }
   } else if (source.kind === "range") {
     const rangeSource = source
+    const remote = isRemoteBrowser()
     const rangeAbortController = new AbortController()
     class SourceRangeTransport extends PDFDataRangeTransport {
       requestDataRange(begin: number, end: number): void {
@@ -149,8 +150,9 @@ async function openPdfDocumentAttempt(
       disableStream: true,
       // 首屏之后后台把剩余分块读完：按需读的话快速滚动时新页面要等数据，先空白再出现。
       // 远程浏览器除外：慢线路上整份预取会和当前页、终端、界面请求抢同一条连接
-      disableAutoFetch: isRemoteBrowser(),
-      rangeChunkSize: 256 * 1024,
+      disableAutoFetch: remote,
+      // 远程按小块取：首屏只要文件尾的 xref 和首页对象，256KB 一块在慢线路上多等十几秒
+      rangeChunkSize: remote ? 64 * 1024 : 256 * 1024,
       ...pdfDocumentAssetOptions,
     }
   } else {

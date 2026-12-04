@@ -1,41 +1,47 @@
-// 远程访问协议的客户端，唯一实现（帧格式见 `src-tauri/src/remote/mod.rs` 顶部）。两处使用：
+// 远程访问协议的客户端，唯一实现（协议见 `src-tauri/src/remote/mod.rs` 顶部）。两处使用：
 // - 浏览器经 URL 打开 Berth：`remote/mod.rs` 把本文件（去掉 `export`）与 `shim.js` 一起注入页面；
-// - 本机 Berth 用对方设备的项目：`./device.ts`（经节点隧道连对方 GUI 的设备 socket）。
+// - 本机 Berth 用对方设备的项目：`./device.ts`（命令经本机 Rust 的 h2c 客户端，事件与终端专线直连）。
 // 不依赖任何模块、不碰页面全局状态（窗口、Tauri 内部接口归调用方），协议只在这里改。
 //
-// 一个会话两条 WebSocket：命令线 /__berth/ws 走命令与事件；终端专线 /__berth/term 只走终端
-// （attach / resize / detach、按键字节流、输出）。按键不是一次次命令：本地入队即返回，按字节偏移
-// 可靠送达，断线重连后从宿主确认的位置补发，不丢也不重复。
+// 命令是 HTTP/2 上的 `POST /__berth/invoke/<命令>`（多路复用、流控、取消、压缩、304 都归协议与浏览器），
+// 事件是 SSE `/__berth/events`；终端专线 `/__berth/term` 是一条 WebSocket，只走终端：按键不是一次次
+// 命令，本地入队即返回，按字节偏移可靠送达，断线重连后从宿主确认的位置补发，不丢也不重复。
 
 const FRAME_TERMINAL = 1
-const FRAME_RESPONSE = 2
 const FRAME_TERMINAL_DEFLATE = 3
 const FRAME_INPUT = 4
-// gzip 压缩的事件 `[5][gzip 后的 {"e","p"}]`：连接时带 `ze=1`，宿主对大事件才这样发。
-const FRAME_EVENT_GZIP = 5
-const FLAG_OK = 1
-const FLAG_JSON = 2
-const FLAG_FIRST = 4
-const FLAG_LAST = 8
-const FLAG_GZIP = 16
-const FLAG_NOT_MODIFIED = 32
-const FLAG_SNAPSHOT = 64
-// 同一命令同一小请求体的上次结果：宿主算出结果未变只回「未变」（轮询省带宽）。
+// attach / resize 的快照：`[u32 长度][JSON][ANSI 原始字节]`。
+const SNAPSHOT_MIME = "application/x-berth-snapshot"
+// 同一命令同一小请求体的上次结果：宿主算出结果未变只回 304（轮询省带宽）。
 const ETAG_MAX_BODY = 2048
+// 上次结果留在页面堆里：单条超过上限（图片、壁纸等 base64 正文）不留，总量超过时丢最久未用的。
+const ETAG_MAX_RESULT = 1024 * 1024
+const ETAG_CACHE_BYTES = 8 * 1024 * 1024
+// 超过 ETAG_STORE_MIN 的结果（插图、插件读的音频等）存进 Cache Storage：刷新页面后照样带 ETag 问，
+// 内容没变宿主只回 304。单条超过上限不存。按大小分两档各自计数、先存的先删：一堆小图挤不掉大文件，
+// 最坏占用 8 × 64MB + 64 × 1MB。
+const ETAG_STORE_MIN = 64 * 1024
+const ETAG_STORE_MAX = 64 * 1024 * 1024
+const ETAG_STORE_TIERS = [
+  { name: "berth-results", above: ETAG_MAX_RESULT, entries: 8 },
+  { name: "berth-results-small", above: ETAG_STORE_MIN, entries: 64 },
+]
 // 超过这么久的命令记到宿主日志（总耗时 vs 宿主执行耗时），用来定位远程卡顿。
 const SLOW_IPC_MS = 3000
 // 断线前没送到的终端输入，重连时已过这么久就丢弃并提示：断线期间敲的键不在很久之后突然执行。
 // 须大于「判死 + 建连」的最长耗时（DEAD_MS + CONNECT_MS），否则卡顿刚开始时敲的键
 // 会在重连后被当成过期输入丢掉。
 const STALE_INPUT_MS = 30000
-// 线路判活：前台时每 PING_MS 发 ping；DEAD_MS 没收到任何数据、或 ping 没等到
-// pong，就当连接已死立刻重建。对端 RST 时页面常收不到 close（实测手机上要等 40 秒）；下行可能
-// 还在收数据而上行已死，只看「有没有数据进来」会把它当活的，用户的输入全丢。
-// 后台不 ping（省电），靠宿主 15 秒心跳，IDLE_MS 没数据才重连（iOS 切后台后常无声断开）。
+// 线路判活：前台时每 PING_MS 探测一次（命令线 `GET /__berth/ping`，终端专线发 `ping`）；DEAD_MS 没回音
+// 就当连接已死：命令中止重发、专线与事件流重建。对端 RST 时页面常收不到 close（实测手机上要等 40 秒）；
+// 下行可能还在收数据而上行已死，只看「有没有数据进来」会把它当活的，用户的输入全丢。
+// 后台不探测（省电），靠宿主 15 秒心跳，IDLE_MS 没数据才重建（iOS 切后台后常无声断开）。
 // 新连接 CONNECT_MS 内没建立就放弃重来：线路可能还没恢复，那次握手会一直挂着。
 // 阈值按中继链路（RTT 200ms+、偶发丢包）定：TCP 一次丢包重传加退避就要 1–4 秒，判死太早会把
 // 自己能恢复的连接拆掉，新连接还要在同一条链路上重新握手，一次 5 秒卡顿被放大成 8–13 秒中断
 // （2026-12 实测：专线 5 秒判死时约每 10 秒重建一次）。量级参照 VS Code Remote（20 秒无数据才判超时）。
+// ponytail: h2 下命令共用浏览器管的那条连接，页面拆不掉它；判死后的重发仍可能落在死连接上，
+// 直到浏览器自己发现（Chrome 靠 PING 健康检查，约 10–20 秒）。
 const PING_MS = 2000
 const DEAD_MS = 15000
 const IDLE_MS = 40000
@@ -46,7 +52,7 @@ const PROBE_MS = 8000
 // 断线后第一次立即重连，之后从 RETRY_MIN_MS 起翻倍退避。
 const RETRY_MIN_MS = 500
 const RETRY_MAX_MS = 4000
-// 前台时线路这么久没收到任何数据（ping 每 PING_MS 一次，正常时 pong 在一个往返内回来），就提示
+// 前台时线路这么久没收到任何数据（ping 每 PING_MS 一次，正常时在一个往返内回来），就提示
 // 用户连接卡住了（同 mosh 的「Last contact N seconds ago」），收到数据即消失。
 const STALL_SHOW_MS = 4000
 // 断线超过这么久才记日志（看重连到底花了多久）。
@@ -66,16 +72,6 @@ const DEFLATE = (() => {
     return false
   }
 })()
-
-// `[u32 meta 长度][meta JSON][请求体]`
-function frame(meta, body) {
-  const head = encoder.encode(JSON.stringify(meta))
-  const out = new Uint8Array(4 + head.length + body.length)
-  new DataView(out.buffer).setUint32(0, head.length)
-  out.set(head, 4)
-  out.set(body, 4 + head.length)
-  return out
-}
 
 // 与 Tauri IPC 同样的序列化：字节原样发，其余 JSON（Channel 等按 `__TAURI_TO_IPC_KEY__` 取值）。
 function serialize(payload) {
@@ -107,13 +103,6 @@ function serialize(payload) {
   return { json: true, data }
 }
 
-async function gunzip(bytes) {
-  const stream = new Response(bytes).body.pipeThrough(
-    new DecompressionStream("gzip")
-  )
-  return new Uint8Array(await new Response(stream).arrayBuffer())
-}
-
 function toBase64(bytes) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
@@ -132,20 +121,106 @@ function channelOfOutput(output) {
   return Number(String(ref).replace("__CHANNEL__:", ""))
 }
 
+function abortError() {
+  return new DOMException("Aborted", "AbortError")
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 /**
  * 到一个宿主的会话。`options`：
- * - `url(path)`：WebSocket 地址（不含查询串），可返回 Promise；失败按断线退避重试；
+ * - `base()`：宿主地址（`https://host`、`http://localhost:<端口>`，不含路径），可返回 Promise；
+ *   事件流与终端专线由它推出，失败按断线退避重试；
+ * - `request(path, init)`：发一个 HTTP 请求，返回 `Response`；不给就是 `fetch(base() + path)`；
  * - `deliver(channel, packet)` / `alive(channel)`：终端输出交给 Tauri `Channel` 回调（`{index, message}`）；
- * - `onEvent(name, payload)`：命令线上的事件；
- * - `onReset()`：宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出），
- *   页面要重拉状态；终端已各自重新同步；
- * - `onState(open, error)`：命令线通断；
+ * - `onEvent(name, payload)`：订阅的事件；
+ * - `onReset()`：宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出）或
+ *   登录失效，页面要重拉状态；终端已各自重新同步；
+ * - `onState(open, error)`：线路通断；
  * - `notice(text)`：给用户的一句提示；
  * - `stall(ms)`：前台时每秒一次，线路已卡住多久（未到 STALL_SHOW_MS 为 0）。
  */
 export function createRemoteSession(options) {
-  const client = crypto.randomUUID()
+  const page = crypto.randomUUID()
+  const request =
+    options.request ??
+    (async (path, init) => fetch(`${await options.base()}${path}`, init))
+  // key → { etag, value, size }；Map 按插入顺序，命中时重新插入即最近使用。
   const lastResult = new Map()
+  let lastResultBytes = 0
+  function forgetResult(key) {
+    const entry = lastResult.get(key)
+    if (!entry) return
+    lastResult.delete(key)
+    lastResultBytes -= entry.size
+  }
+  function keepResult(key, etag, value, size) {
+    forgetResult(key)
+    if (size > ETAG_MAX_RESULT) return
+    lastResult.set(key, { etag, value, size })
+    lastResultBytes += size
+    for (const oldest of lastResult.keys()) {
+      if (lastResultBytes <= ETAG_CACHE_BYTES) break
+      forgetResult(oldest)
+    }
+  }
+  // 较大结果的持久副本：`Cache Storage` 不可用（非安全上下文、非 http 页面）时全部跳过。
+  // 每档记着存过哪些：轮询等小调用不必每次去查 Cache Storage。
+  const stores = ETAG_STORE_TIERS.map((tier) => {
+    const cache =
+      typeof caches === "undefined"
+        ? Promise.resolve(null)
+        : caches.open(tier.name).catch(() => null)
+    const known = cache
+      .then(async (c) => new Set((await c?.keys())?.map((r) => r.url)))
+      .catch(() => new Set())
+    return { ...tier, cache, known }
+  })
+  const storeUrl = (key) =>
+    new URL(`/__berth/result-cache/${encodeURIComponent(key)}`, location.href)
+      .href
+  async function storedResult(key) {
+    const url = storeUrl(key)
+    for (const store of stores) {
+      if (!(await store.known).has(url)) continue
+      try {
+        const response = await (await store.cache)?.match(url)
+        const etag = response?.headers.get("etag")
+        if (etag) return { etag, stored: response }
+      } catch {
+        // 读不出来当没存过
+      }
+    }
+    return undefined
+  }
+  async function storeResult(key, etag, type, bytes) {
+    const url = storeUrl(key)
+    const target = stores.find((store) => bytes.length > store.above)
+    try {
+      for (const store of stores) {
+        const cache = await store.cache
+        const known = await store.known
+        if (!cache) continue
+        if (store !== target) {
+          // 同一结果换了档：旧档那份带着旧 ETag，留着会让下次问错
+          if (known.delete(url)) await cache.delete(url)
+          continue
+        }
+        await cache.put(
+          url,
+          new Response(bytes, { headers: { etag, "content-type": type } })
+        )
+        known.add(url)
+        const keys = await cache.keys()
+        for (const old of keys.slice(0, -store.entries)) {
+          known.delete(old.url)
+          await cache.delete(old)
+        }
+      }
+    } catch {
+      // 配额满等：下次照常整份下载
+    }
+  }
   // 最近一次转入后台的时刻：期间挂起的调用不算慢（手机锁屏动辄几分钟）。
   let hiddenAt = 0
   const foreground = () => document.visibilityState === "visible"
@@ -153,14 +228,20 @@ export function createRemoteSession(options) {
   // 自上次收到数据以来最长的一次，区分是页面卡住没处理数据，还是线路上真的没数据。
   const stalls = []
   let tickAt = performance.now()
-  setInterval(() => {
-    const now = performance.now()
-    const late = now - tickAt - LAG_TICK_MS
-    tickAt = now
-    if (late < LAG_RECORD_MS) return
-    stalls.push([now, late])
-    if (stalls.length > 32) stalls.shift()
-  }, LAG_TICK_MS)
+  // dispose 之后：定时器与全局监听全部撤掉，不再重连 / 探测，调用一律中止。
+  let disposed = false
+  const life = new AbortController()
+  const intervals = []
+  intervals.push(
+    setInterval(() => {
+      const now = performance.now()
+      const late = now - tickAt - LAG_TICK_MS
+      tickAt = now
+      if (late < LAG_RECORD_MS) return
+      stalls.push([now, late])
+      if (stalls.length > 32) stalls.shift()
+    }, LAG_TICK_MS)
+  )
   // `since` 之后最长的卡顿（含此刻仍在卡的部分）。
   function worstLag(since) {
     let worst = Math.max(0, performance.now() - tickAt - LAG_TICK_MS)
@@ -169,98 +250,363 @@ export function createRemoteSession(options) {
     return Math.round(worst)
   }
 
-  // 连接断开时：没有 id 的日志先攒着；带 id 的命令留在 calls 里，连上后重发。
-  const outbox = []
-  function control(cmd, text) {
-    const data = frame({ cmd }, encoder.encode(text))
-    if (!commands.send(data) && cmd === "__log") outbox.push(data)
+  // —— 命令线的通断：收到宿主的任何回音（命令结果、ping、事件）即为通 ——
+  let up = false
+  let lastContact = performance.now()
+  let lostAt = null
+  const waiters = []
+  function contact() {
+    lastContact = performance.now()
+    if (up) return
+    up = true
+    const outage = lostAt === null ? 0 : Math.round(performance.now() - lostAt)
+    lostAt = null
+    if (outage > LOG_OUTAGE_MS) log(`commands reconnected after ${outage}ms`)
+    options.onState?.(true, null)
+    for (const resolve of waiters.splice(0)) resolve()
+  }
+  function down(reason) {
+    if (!up && lostAt !== null) return
+    if (up) {
+      const silent = Math.round(performance.now() - lastContact)
+      log(
+        `commands drop ${reason} silent=${silent}ms lag=${worstLag(lastContact)}ms visible=${foreground()}`
+      )
+    }
+    up = false
+    lostAt = performance.now()
+    options.onState?.(false, reason)
+    void probe()
+  }
+  // 等线路恢复：没通时退避探测，通了一起放行。
+  function online() {
+    if (up || disposed) return Promise.resolve()
+    return new Promise((resolve) => {
+      waiters.push(resolve)
+      void probe()
+    })
+  }
+  let probing = false
+  async function probe() {
+    if (probing) return
+    probing = true
+    let delay = 0
+    while (!up && !disposed) {
+      await sleep(delay)
+      await ping(CONNECT_MS)
+      delay = Math.min(Math.max(delay * 2, RETRY_MIN_MS), RETRY_MAX_MS)
+    }
+    probing = false
+  }
+  // 前台每 PING_MS 一次的探测还在途。
+  let pinging = false
+  // 探测一次；`timeout` 内没回音算失败。
+  async function ping(timeout) {
+    const attempt = new AbortController()
+    const timer = setTimeout(() => attempt.abort(), timeout)
+    try {
+      const response = await request("/__berth/ping", {
+        signal: attempt.signal,
+        cache: "no-store",
+      })
+      if (response.status === 401) unauthorized()
+      else contact()
+      return true
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  function unauthorized() {
+    // 登录失效（改了密码）：整页重载回到登录页；存在本机的结果、PDF 块（`berth-*` 缓存）一并清掉。
+    if (typeof caches !== "undefined")
+      void caches
+        .keys()
+        .then((names) =>
+          Promise.all(
+            names
+              .filter((name) => name.startsWith("berth-"))
+              .map((name) => caches.delete(name))
+          )
+        )
+        .catch(() => {})
+    options.onReset()
   }
 
+  // 日志：没通时攒着，通了再发。
+  const outbox = []
+  function log(text) {
+    outbox.push(text)
+    if (outbox.length > 32) outbox.shift()
+    if (outbox.length === 1) void flushLog()
+  }
+  async function flushLog() {
+    while (outbox.length) {
+      try {
+        await request("/__berth/log", {
+          method: "POST",
+          body: encoder.encode(outbox[0]),
+        })
+        outbox.shift()
+      } catch {
+        if (disposed) return
+        await online()
+      }
+    }
+  }
+
+  // —— 命令 ——
+  // 进行中的请求：判死时一起中止，各自等线路恢复后用同一 id 重发。
+  const inflight = new Set()
+  let nextCallId = 1
+  // 断线期间排着的同一请求（同命令、同小请求体）只留一份：轮询断线时照常触发，
+  // 重连后不该一下补执行几十条一样的。带 signal 的不合并（一方取消不能连带另一方）。
+  const offline = new Map()
+  function ipc(cmd, payload, headers, signal, term) {
+    if (signal?.aborted) return Promise.reject(abortError())
+    const { json, data } = serialize(payload)
+    const key = json && data.length <= ETAG_MAX_BODY ? `${cmd}\n${data}` : null
+    const coalesce = key && !signal && !up
+    if (coalesce && offline.has(key)) return offline.get(key)
+    const promise = run({
+      id: nextCallId++,
+      cmd,
+      // runtime_bridge_operation 一个命令名下几十个方法：慢日志带上方法名才能定位。
+      label: payload?.args?.method ? `${cmd}:${payload.args.method}` : cmd,
+      key,
+      json,
+      body: json ? encoder.encode(data) : data,
+      headers: headers || {},
+      signal,
+      term,
+      started: performance.now(),
+      reconnects: 0,
+    })
+    if (coalesce) {
+      offline.set(key, promise)
+      const forget = () => offline.delete(key)
+      promise.then(forget, forget)
+    }
+    return promise
+  }
+
+  async function run(call) {
+    const head = {
+      "content-type": call.json
+        ? "application/json"
+        : "application/octet-stream",
+      // 宿主按它去重：断线重发的同一调用只执行一次。
+      "berth-call": `${page}:${call.id}`,
+    }
+    if (call.term) head["berth-term"] = page
+    for (const [name, value] of Object.entries(call.headers))
+      head[`berth-h-${name}`] = value
+    for (;;) {
+      if (call.signal?.aborted || disposed) throw abortError()
+      const cached = call.key
+        ? (lastResult.get(call.key) ?? (await storedResult(call.key)))
+        : undefined
+      const attempt = new AbortController()
+      const abort = () => attempt.abort()
+      call.signal?.addEventListener("abort", abort, { once: true })
+      inflight.add(attempt)
+      let response
+      let bytes
+      try {
+        response = await request(
+          `/__berth/invoke/${encodeURIComponent(call.cmd)}`,
+          {
+            method: "POST",
+            body: call.body,
+            headers: cached ? { ...head, "if-none-match": cached.etag } : head,
+            signal: attempt.signal,
+          }
+        )
+        bytes = new Uint8Array(await response.arrayBuffer())
+      } catch (error) {
+        if (call.signal?.aborted || disposed) throw abortError()
+        // 网络错误或判死中止：线路恢复后用同一 id 重发。原因（如对方版本过旧）交给调用方显示。
+        down(error)
+        call.reconnects += 1
+        await online()
+        continue
+      } finally {
+        inflight.delete(attempt)
+        call.signal?.removeEventListener("abort", abort)
+      }
+      contact()
+      return finish(call, response, bytes, cached)
+    }
+  }
+
+  async function finish(call, response, bytes, cached) {
+    const timing = /host;dur=(\d+)/.exec(
+      response.headers.get("server-timing") || ""
+    )
+    const total = Math.round(performance.now() - call.started)
+    if (total > SLOW_IPC_MS && hiddenAt < call.started) {
+      log(
+        // up / down：请求体、响应体字节；lag：期间页面主线程最长卡顿——区分线路排队与本页卡住
+        `slow ${call.label} total=${total}ms host=${timing ? timing[1] : "?"}ms up=${call.body.byteLength}B down=${bytes.byteLength}B lag=${worstLag(call.started)}ms reconnects=${call.reconnects}`
+      )
+    }
+    if (response.status === 304 && cached?.stored) {
+      return decode(
+        cached.stored.headers.get("content-type") || "",
+        new Uint8Array(await cached.stored.arrayBuffer()),
+        true
+      )
+    }
+    if (response.status === 304 && cached) {
+      // 请求途中可能已被淘汰或替换：只刷新仍是这一条的。
+      if (lastResult.get(call.key) === cached) {
+        lastResult.delete(call.key)
+        lastResult.set(call.key, cached)
+      }
+      return cached.value
+    }
+    if (response.status === 401) {
+      unauthorized()
+      throw "sign in required"
+    }
+    const type = response.headers.get("content-type") || ""
+    const value = await decode(type, bytes, response.ok)
+    if (!response.ok) throw value
+    const etag = response.headers.get("etag")
+    if (call.key && etag) {
+      keepResult(call.key, etag, value, bytes.length)
+      if (bytes.length > ETAG_STORE_MIN && bytes.length <= ETAG_STORE_MAX)
+        void storeResult(call.key, etag, type, bytes)
+    }
+    return value
+  }
+
+  async function decode(type, bytes, ok) {
+    if (type.startsWith(SNAPSHOT_MIME)) {
+      // attach 快照：补回前端要的 base64。
+      const len = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0)
+      const value = JSON.parse(decoder.decode(bytes.subarray(4, 4 + len)))
+      value.ansiBase64 = await toBase64(bytes.subarray(4 + len))
+      return value
+    }
+    if (type.startsWith("application/json"))
+      return JSON.parse(decoder.decode(bytes))
+    return ok ? bytes.buffer : decoder.decode(bytes)
+  }
+
+  // 判死：中止在途的请求（各自重发）、重建事件流与终端专线。
+  function dead(reason) {
+    down(reason)
+    for (const attempt of inflight) attempt.abort()
+    restartEvents(reason)
+  }
+
+  // —— 事件流（SSE） ——
   let events = []
   let subscribeTimer = null
   function syncSubscriptions() {
     clearTimeout(subscribeTimer)
     subscribeTimer = setTimeout(() => {
-      control("__subscribe", JSON.stringify(events))
+      // 失败不重试：事件流重连后的 hello 会重订。
+      request(`/__berth/subscribe?client=${page}`, {
+        method: "POST",
+        body: encoder.encode(JSON.stringify(events)),
+      }).catch(() => {})
     }, 20)
   }
 
-  // id → 进行中的命令；断线重连后按 id 顺序在原线路重发，宿主按 id 去重（已执行的补发结果）。
-  const calls = new Map()
-  let nextCallId = 1
-  function ipc(cmd, payload, headers, line) {
-    const { json, data } = serialize(payload)
-    const key = json && data.length <= ETAG_MAX_BODY ? `${cmd}\n${data}` : null
-    const cached = key ? lastResult.get(key) : undefined
-    const id = nextCallId++
-    const meta = { id, cmd, json, h: headers || {} }
-    if (cached) meta.etag = cached.etag
-    const body = json ? encoder.encode(data) : data
-    return new Promise((resolve, reject) => {
-      const call = {
-        // runtime_bridge_operation 一个命令名下几十个方法：慢日志带上方法名才能定位。
-        cmd: payload?.args?.method ? `${cmd}:${payload.args.method}` : cmd,
-        key,
-        cached,
-        frame: frame(meta, body),
-        started: performance.now(),
-        line,
-        connection: line.connections,
-        parts: null,
-        resolve,
-        reject,
-      }
-      calls.set(id, call)
-      line.send(call.frame)
-    })
-  }
-
-  async function finish(id, call, flags, took, etag) {
-    calls.delete(id)
-    const total = Math.round(performance.now() - call.started)
-    if (total > SLOW_IPC_MS && hiddenAt < call.started) {
-      control(
-        "__log",
-        `slow ${call.cmd} total=${total}ms host=${took}ms reconnects=${call.line.connections - call.connection}`
-      )
-    }
+  // 事件按到达顺序交付；处理出错照样往下走，错误异步抛出交给页面的错误上报。
+  function queueEvent(message) {
     try {
-      if (flags & FLAG_NOT_MODIFIED && call.cached) {
-        call.resolve(call.cached.value)
-        return
-      }
-      let bytes = new Uint8Array(
-        call.parts.reduce((n, part) => n + part.length, 0)
-      )
-      let offset = 0
-      for (const part of call.parts) {
-        bytes.set(part, offset)
-        offset += part.length
-      }
-      if (flags & FLAG_GZIP) bytes = await gunzip(bytes)
-      let value
-      if (flags & FLAG_SNAPSHOT) {
-        // attach 快照：`[u32 长度][JSON][ANSI 原始字节]`，补回前端要的 base64。
-        const len = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0)
-        value = JSON.parse(decoder.decode(bytes.subarray(4, 4 + len)))
-        value.ansiBase64 = await toBase64(bytes.subarray(4 + len))
-      } else {
-        value =
-          flags & FLAG_JSON ? JSON.parse(decoder.decode(bytes)) : bytes.buffer
-      }
-      if (!(flags & FLAG_OK)) {
-        call.reject(value)
-        return
-      }
-      if (call.key) lastResult.set(call.key, { etag, value })
-      call.resolve(value)
+      options.onEvent(message.e, message.p)
     } catch (error) {
-      call.reject(error)
+      setTimeout(() => {
+        throw error
+      })
     }
   }
 
-  // 终端专线上的 attach：channel → 状态。按键按累计字节偏移编号，宿主确认后丢弃；
-  // `next` 是交给 Channel 的下一个包序号。
+  let source = null
+  // 已收的事件条数：重连时告诉宿主，旧连接上丢的由它补发。
+  let received = 0
+  let everConnected = false
+  let eventsTimer = null
+  let eventsDelay = 0
+  function openEvents() {
+    clearTimeout(eventsTimer)
+    if (disposed) return
+    const pending = {}
+    source = pending
+    Promise.resolve()
+      .then(() => options.base())
+      .then(
+        (base) => {
+          if (source !== pending) return
+          // 浏览器自带的重连沿用这个地址，但带上 Last-Event-ID，宿主优先认它。
+          const es = new EventSource(
+            `${base}/__berth/events?client=${page}&received=${received}`
+          )
+          source = es
+          watchEvents(es, CONNECT_MS)
+          es.addEventListener("hello", (event) => {
+            if (source !== es) return
+            heard(es)
+            eventsDelay = 0
+            const { resumed } = JSON.parse(event.data)
+            if (everConnected && !resumed) reset()
+            everConnected = true
+            if (events.length > 0) syncSubscriptions()
+          })
+          es.addEventListener("beat", () => {
+            if (source === es) heard(es)
+          })
+          es.onmessage = (event) => {
+            if (source !== es) return
+            heard(es)
+            received = Number(event.lastEventId) || received + 1
+            queueEvent(JSON.parse(event.data))
+          }
+          es.onerror = () => {
+            // 还在 CONNECTING 是浏览器在自行重连；CLOSED 是它放弃了（非 200 等），由这里重建。
+            if (source === es && es.readyState === EventSource.CLOSED)
+              restartEvents("events closed")
+          }
+        },
+        (error) => {
+          if (source !== pending) return
+          // 取不到地址（如对方 GUI 没开、版本过旧）：原因交给调用方显示
+          options.onState?.(false, error)
+          restartEvents("events unavailable")
+        }
+      )
+  }
+  function heard(es) {
+    contact()
+    watchEvents(es, IDLE_MS)
+  }
+  // 宿主每 15 秒一个 beat：久没动静就是连接已无声断掉。
+  function watchEvents(es, ms) {
+    clearTimeout(eventsTimer)
+    eventsTimer = setTimeout(() => {
+      if (source === es) restartEvents("events silent")
+    }, ms)
+  }
+  function restartEvents(reason) {
+    if (source instanceof EventSource) source.close()
+    source = null
+    clearTimeout(eventsTimer)
+    if (disposed) return
+    if (reason !== "events closed") log(`events restart: ${reason}`)
+    eventsTimer = setTimeout(openEvents, eventsDelay)
+    eventsDelay = Math.min(
+      Math.max(eventsDelay * 2, RETRY_MIN_MS),
+      RETRY_MAX_MS
+    )
+  }
+
+  // —— 终端专线 ——
+  // channel → 状态。按键按累计字节偏移编号，宿主确认后丢弃；`next` 是交给 Channel 的下一个包序号。
   const terminals = new Map()
   // 每路终端一个解压流：宿主共享一个 deflate 上下文，块必须按序喂进同一个流。
   const inflaters = new Map()
@@ -319,58 +665,15 @@ export function createRemoteSession(options) {
     inflater.writer.abort().catch(() => {})
   }
 
-  // 事件按到达顺序交付：压缩的要异步解压，排在它后面的明文事件也等它。处理出错照样往下走，
-  // 错误异步抛出交给页面的错误上报。
-  let eventChain = Promise.resolve()
-  function queueEvent(read) {
-    eventChain = eventChain
-      .then(read)
-      .then((message) => options.onEvent(message.e, message.p))
-      .catch((error) =>
-        setTimeout(() => {
-          throw error
-        })
-      )
-  }
-
   function receiveBinary(buffer) {
     const view = new DataView(buffer)
     const kind = view.getUint8(0)
-    if (kind === FRAME_EVENT_GZIP) {
-      queueEvent(async () =>
-        JSON.parse(decoder.decode(await gunzip(new Uint8Array(buffer, 1))))
-      )
-      return
-    }
     if (kind === FRAME_TERMINAL) {
       deliver(view.getUint32(1), view.getUint32(5), buffer.slice(9))
-      return
-    }
-    if (kind === FRAME_TERMINAL_DEFLATE) {
+    } else if (kind === FRAME_TERMINAL_DEFLATE) {
       inflate(view.getUint32(1), new Uint8Array(buffer, 5))
-      return
-    }
-    if (kind === FRAME_INPUT) {
+    } else if (kind === FRAME_INPUT) {
       acked(view.getUint32(1), Number(view.getBigUint64(5)))
-      return
-    }
-    if (kind !== FRAME_RESPONSE) return
-    const id = view.getUint32(1)
-    const call = calls.get(id)
-    if (!call) return
-    const flags = view.getUint8(5)
-    // 首块重新开始拼：宿主从缓存重发的整份结果覆盖之前拼了一半的。
-    if (flags & FLAG_FIRST) call.parts = []
-    if (!call.parts) return
-    call.parts.push(new Uint8Array(buffer, 18))
-    if (flags & FLAG_LAST) {
-      finish(
-        id,
-        call,
-        flags,
-        view.getUint32(6),
-        view.getBigUint64(10).toString(16)
-      )
     }
   }
 
@@ -446,7 +749,7 @@ export function createRemoteSession(options) {
         chunks: [],
         next: 0,
       })
-      return ipc(cmd, payload, headers, terminalLine).catch((error) => {
+      return ipc(cmd, payload, headers, undefined, true).catch((error) => {
         terminals.delete(channel)
         throw error
       })
@@ -475,7 +778,8 @@ export function createRemoteSession(options) {
         cmd,
         { ch: channel, rows: payload.rows, cols: payload.cols },
         headers,
-        terminalLine
+        undefined,
+        true
       )
     }
     if (cmd === "terminal_detach") {
@@ -484,14 +788,14 @@ export function createRemoteSession(options) {
         terminals.delete(channel)
         closeInflater(channel)
       }
-      return ipc(cmd, payload, headers, terminalLine)
+      return ipc(cmd, payload, headers, undefined, true)
     }
     return undefined
   }
 
-  // 线路：一条 WebSocket，断了就退避重连，新连接接管宿主上的队列，断线期间的消息补发。
-  function createLine(path, handlers) {
-    // 当前连接；地址还在取（`options.url` 异步）时是一个占位对象。
+  // 专线：一条 WebSocket，断了就退避重连，新连接接管宿主上的队列，断线期间的消息补发。
+  function createTerminalLine() {
+    // 当前连接；地址还在取（`options.base` 异步）时是一个占位对象。
     let socket = null
     // 收到的数据消息条数（不含 resumed 与心跳）：重连时告诉宿主，旧连接上丢的由它补发。
     let received = 0
@@ -506,7 +810,6 @@ export function createRemoteSession(options) {
     let attempts = 0
     const line = {
       open: false,
-      connections: 0,
       send(data) {
         if (line.open) socket.send(data)
         return line.open
@@ -521,6 +824,13 @@ export function createRemoteSession(options) {
       close(code, reason) {
         if (socket instanceof WebSocket) socket.close(code, reason)
       },
+      dispose() {
+        clearTimeout(retryTimer)
+        clearTimeout(idleTimer)
+        line.open = false
+        line.close(4000, "bye")
+        socket = null
+      },
     }
     function watchdog(ws, ms, reason) {
       clearTimeout(idleTimer)
@@ -529,25 +839,24 @@ export function createRemoteSession(options) {
     function connect() {
       clearTimeout(retryTimer)
       retryTimer = null
+      if (disposed) return
       attempts += 1
       const pending = {}
       socket = pending
       Promise.resolve()
-        .then(() => options.url(path))
+        .then(() => options.base())
         .then(
           (base) => {
             if (socket === pending) open(base)
           },
-          (error) => {
-            if (socket !== pending) return
-            handlers.state?.(false, error)
-            retry()
+          () => {
+            if (socket === pending) retry()
           }
         )
     }
     function open(base) {
       const ws = new WebSocket(
-        `${base}?client=${client}&received=${received}&ze=1${DEFLATE ? "&z=1" : ""}`
+        `${base.replace(/^http/, "ws")}/__berth/term?client=${page}&received=${received}${DEFLATE ? "&z=1" : ""}`
       )
       ws.binaryType = "arraybuffer"
       socket = ws
@@ -555,13 +864,10 @@ export function createRemoteSession(options) {
       ws.onopen = () => {
         if (socket !== ws) return
         line.open = true
-        line.connections += 1
         lastReceivedAt = performance.now()
         pingAt = null
         retryDelay = 0
         watchdog(ws, foreground() ? DEAD_MS : IDLE_MS, "silent")
-        handlers.open()
-        handlers.state?.(true, null)
       }
       ws.onmessage = (event) => {
         if (socket !== ws) return
@@ -577,24 +883,19 @@ export function createRemoteSession(options) {
           pingAt = null
           return
         }
-        if (message.resumed !== undefined) {
-          const outage =
-            lostAt === null ? 0 : Math.round(performance.now() - lostAt)
-          if (outage > LOG_OUTAGE_MS) {
-            control(
-              "__log",
-              `${path} reconnected after ${outage}ms attempts=${attempts} resumed=${message.resumed}`
-            )
-          }
-          lostAt = null
-          attempts = 0
-          if (everConnected && !message.resumed) handlers.reset()
-          everConnected = true
-          return
+        if (message.resumed === undefined) return
+        const outage =
+          lostAt === null ? 0 : Math.round(performance.now() - lostAt)
+        if (outage > LOG_OUTAGE_MS) {
+          log(
+            `/__berth/term reconnected after ${outage}ms attempts=${attempts} resumed=${message.resumed}`
+          )
         }
-        if (message.e === undefined) return
-        received += 1
-        queueEvent(() => message)
+        lostAt = null
+        attempts = 0
+        if (everConnected && !message.resumed) reset()
+        everConnected = true
+        resendInput()
       }
       ws.onclose = (event) => drop(ws, `close ${event.code}`)
     }
@@ -605,14 +906,11 @@ export function createRemoteSession(options) {
       socket = null
       line.open = false
       if (wasOpen) {
-        // 进 outbox，重连后再发：旧连接已不可信。
         const silent = Math.round(performance.now() - lastReceivedAt)
-        control(
-          "__log",
-          `${path} drop ${reason} silent=${silent}ms pending=${calls.size} lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
+        log(
+          `/__berth/term drop ${reason} silent=${silent}ms lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
         )
       }
-      handlers.state?.(false, reason)
       clearTimeout(idleTimer)
       try {
         ws.close()
@@ -623,6 +921,7 @@ export function createRemoteSession(options) {
     }
     function retry() {
       socket = null
+      if (disposed) return
       if (lostAt === null) lostAt = performance.now()
       retryTimer = setTimeout(connect, retryDelay)
       retryDelay = Math.min(
@@ -660,69 +959,78 @@ export function createRemoteSession(options) {
     return line
   }
 
-  // 宿主按 id 去重：已执行的补发结果，没收到的才执行。
-  function resendCalls(line) {
-    for (const call of calls.values())
-      if (call.line === line) line.send(call.frame)
-  }
   function reset() {
     resyncTerminals()
     options.onReset()
   }
-  const commands = createLine("/__berth/ws", {
-    open() {
-      if (events.length > 0) syncSubscriptions()
-      for (const data of outbox.splice(0)) commands.send(data)
-      resendCalls(commands)
-    },
-    reset,
-    state: options.onState,
-  })
-  const terminalLine = createLine("/__berth/term", {
-    open() {
-      resendCalls(terminalLine)
-      resendInput()
-    },
-    reset,
-  })
-  const lines = [commands, terminalLine]
 
-  setInterval(() => {
-    if (foreground()) for (const line of lines) line.ping()
-  }, PING_MS)
-  // 后台期间不 ping、页面也可能被挂起，没收到数据不算卡：从回到前台起算。
+  const terminalLine = createTerminalLine()
+  openEvents()
+
+  // 前台探测命令线：DEAD_MS 没回音判死（没通时由 `probe` 退避探测）。
+  intervals.push(
+    setInterval(() => {
+      if (!foreground()) return
+      terminalLine.ping()
+      if (pinging || !up) return
+      pinging = true
+      void ping(DEAD_MS).then((ok) => {
+        pinging = false
+        if (!ok && up) dead("no pong")
+      })
+    }, PING_MS)
+  )
+  // 后台期间不探测、页面也可能被挂起，没收到数据不算卡：从回到前台起算。
   let visibleAt = performance.now()
-  setInterval(() => {
-    if (!foreground() || !options.stall) return
-    const now = performance.now()
-    let silent = 0
-    for (const line of lines)
-      silent = Math.max(silent, now - Math.max(line.silentSince(), visibleAt))
-    options.stall(silent >= STALL_SHOW_MS ? Math.round(silent) : 0)
-  }, 1000)
+  intervals.push(
+    setInterval(() => {
+      if (!foreground() || !options.stall) return
+      const now = performance.now()
+      // 终端专线只在有终端挂着时算：没有终端时它被代理重置、重连，用户什么也没少
+      const since =
+        terminals.size > 0
+          ? Math.min(lastContact, terminalLine.silentSince())
+          : lastContact
+      const silent = now - Math.max(since, visibleAt)
+      options.stall(silent >= STALL_SHOW_MS ? Math.round(silent) : 0)
+    }, 1000)
+  )
   // 页面真正关掉（刷新、关标签页；进 bfcache 不算）：告诉宿主立即丢弃这一页，不等它超时。
-  window.addEventListener("pagehide", (event) => {
-    if (!event.persisted) for (const line of lines) line.close(4000, "bye")
-  })
+  window.addEventListener(
+    "pagehide",
+    (event) => {
+      if (event.persisted) return
+      terminalLine.close(4000, "bye")
+      if (source instanceof EventSource) source.close()
+    },
+    { signal: life.signal }
+  )
   const wakeAll = () => {
-    for (const line of lines) line.wake()
+    terminalLine.wake()
+    if (!source) openEvents()
+    void ping(PROBE_MS)
   }
-  document.addEventListener("visibilitychange", () => {
-    if (foreground()) {
-      visibleAt = performance.now()
-      wakeAll()
-    } else {
-      hiddenAt = performance.now()
-      for (const line of lines) line.relax()
-    }
-  })
-  window.addEventListener("online", wakeAll)
+  document.addEventListener(
+    "visibilitychange",
+    () => {
+      if (foreground()) {
+        visibleAt = performance.now()
+        wakeAll()
+      } else {
+        hiddenAt = performance.now()
+        terminalLine.relax()
+      }
+    },
+    { signal: life.signal }
+  )
+  window.addEventListener("online", wakeAll, { signal: life.signal })
 
   return {
-    /** 发一条命令（`payload` 按 Tauri IPC 序列化）；终端命令走专线。 */
-    call(cmd, payload, headers = {}) {
+    /** 发一条命令（`payload` 按 Tauri IPC 序列化）；终端命令落在专线上；`signal` 中止即取消。 */
+    call(cmd, payload, headers = {}, signal) {
       return (
-        terminal(cmd, payload, headers) ?? ipc(cmd, payload, headers, commands)
+        terminal(cmd, payload, headers) ??
+        ipc(cmd, payload, headers, signal, false)
       )
     },
     /** 要收的事件名（全量替换）。 */
@@ -731,11 +1039,25 @@ export function createRemoteSession(options) {
       syncSubscriptions()
     },
     /** 记一行到宿主日志。 */
-    log(text) {
-      control("__log", text)
-    },
+    log,
     get open() {
-      return commands.open
+      return up
+    },
+    /** 不再使用（如设备已删除）：撤掉定时器、监听与连接，在途与排队的调用以 AbortError 结束。 */
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const id of intervals) clearInterval(id)
+      life.abort()
+      clearTimeout(subscribeTimer)
+      clearTimeout(eventsTimer)
+      if (source instanceof EventSource) source.close()
+      source = null
+      terminalLine.dispose()
+      for (const attempt of inflight) attempt.abort()
+      for (const resolve of waiters.splice(0)) resolve()
+      lastResult.clear()
+      lastResultBytes = 0
     },
   }
 }

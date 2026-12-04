@@ -79,7 +79,12 @@ import {
   type ProviderModel,
 } from "@/lib/model-provider"
 import { fetchProviderBalance, type UsageState } from "@/lib/transport/usage"
-import { openFileDialog, openPath, saveFileDialog } from "@/lib/platform"
+import {
+  isLocalDesktop,
+  openFileDialog,
+  openUrl,
+  saveFileDialog,
+} from "@/lib/platform"
 import { type ModelProviderInfo } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { SettingsSplit } from "@/components/settings/settings-split"
@@ -295,18 +300,22 @@ export function ModelProviderSettings() {
                       <Download className="h-3.5 w-3.5" />
                       {t("importCcSwitch")}
                     </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => void handleTransfer("import")}
-                    >
-                      <FileInput className="h-3.5 w-3.5" />
-                      {t("transfer.import")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => void handleTransfer("export")}
-                    >
-                      <FileOutput className="h-3.5 w-3.5" />
-                      {t("transfer.export")}
-                    </DropdownMenuItem>
+                    {isLocalDesktop() && (
+                      <>
+                        <DropdownMenuItem
+                          onSelect={() => void handleTransfer("import")}
+                        >
+                          <FileInput className="h-3.5 w-3.5" />
+                          {t("transfer.import")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onSelect={() => void handleTransfer("export")}
+                        >
+                          <FileOutput className="h-3.5 w-3.5" />
+                          {t("transfer.export")}
+                        </DropdownMenuItem>
+                      </>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -963,7 +972,7 @@ function ProviderDetailForm({
                     size="icon"
                     className="h-8 w-8 shrink-0"
                     aria-label={t("website")}
-                    onClick={() => void openPath(websiteUrl)}
+                    onClick={() => void openUrl(websiteUrl)}
                   >
                     <ExternalLink className="h-3.5 w-3.5" aria-hidden />
                   </Button>

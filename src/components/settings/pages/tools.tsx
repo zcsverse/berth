@@ -30,7 +30,12 @@ import { Input } from "@/components/ui/input"
 import { SettingsSplit } from "@/components/settings/settings-split"
 import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
-import { openPath, revealItemInDir, saveFileDialog } from "@/lib/platform"
+import {
+  isLocalDesktop,
+  openPath,
+  revealItemInDir,
+  saveFileDialog,
+} from "@/lib/platform"
 import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import {
   toolAssets,
@@ -404,17 +409,19 @@ export function ToolsSettingsPage() {
           <FolderCog className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">{t("changeDir")}</span>
         </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-8 w-8"
-          title={t("openDir")}
-          aria-label={t("openDir")}
-          onClick={() => void openPath(root)}
-          disabled={!root}
-        >
-          <FolderOpen className="h-4 w-4" />
-        </Button>
+        {isLocalDesktop() && (
+          <Button
+            size="icon"
+            variant="ghost"
+            className="h-8 w-8"
+            title={t("openDir")}
+            aria-label={t("openDir")}
+            onClick={() => void openPath(root)}
+            disabled={!root}
+          >
+            <FolderOpen className="h-4 w-4" />
+          </Button>
+        )}
         <Button
           size="icon"
           variant="ghost"
@@ -623,7 +630,9 @@ export function ToolsSettingsPage() {
                 void setEnabled(detail.summary.id, checked)
               }
               onUpdatePackage={() => void updatePackage(detail.summary)}
-              onPack={() => void pack(detail.summary)}
+              onPack={
+                isLocalDesktop() ? () => void pack(detail.summary) : undefined
+              }
               onRemove={() => setRemoving(detail.summary)}
             />
           ) : null}

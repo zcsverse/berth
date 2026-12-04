@@ -3,40 +3,38 @@
 //! （同一份代码，Tauri 换 MockRuntime，主窗口是不渲染的 mock webview，派发不变）。
 //!
 //! 客户端只有一份：`src/lib/transport/remote-line.js`。浏览器页面里它与 `shim.js` 一起注入
-//! （shim 实现 `__TAURI_INTERNALS__`）；另一台 Berth 由 `src/lib/transport/device.ts` 使用。本服务端：
-//! - `GET /__berth/ws?client=<页面 id>&received=<已收条数>[&z=1]`：每个浏览器页面一条 WebSocket，命令请求 / 响应（带 id 多路复用）、订阅的事件
-//!   （`listen_any`）、终端输出包都在上面。命令交给主窗口 webview 的 `on_message`，走 Tauri 自己的
-//!   命令分发与 ACL，所有命令无需逐个适配；唯一的 Channel 命令 `terminal_attach_channel` 在这里直接
-//!   attach。断线期间消息留在有界队列里，重连后补发。
-//! - `GET /__berth/term?client=<页面 id>&received=<已收条数>[&z=1]`：终端专线，每页一条，只走终端：
-//!   attach / resize / detach 命令（帧格式同上）、按键字节流、终端输出与输入确认。专线上只有小帧，
-//!   回显不排在大响应后面，命令线丢包重传也不拖住终端；断线接管与补发同命令线。
+//! （shim 实现 `__TAURI_INTERNALS__`）；另一台 Berth 由 `src/lib/transport/device.ts` 使用。
+//!
+//! 浏览器经 HTTPS（设置页导入的证书）连上来，命令与事件走 HTTP/2：每个命令一条流，多路复用、
+//! 流控、取消（RST_STREAM）、压缩与「未变」（ETag / 304）都是协议与浏览器自带的。设备 socket 上是
+//! 明文 h2c（另一台 Berth 的 Rust 端发起，见 `devices::workspace`）。本服务端：
+//! - `POST /__berth/invoke/<命令>`：请求体与 Tauri IPC 相同（JSON 或原始字节，按 Content-Type）；
+//!   `Berth-H-<名>` 头去掉前缀后作为 IPC 头。命令交给主窗口 webview 的 `on_message`，走 Tauri 自己的
+//!   命令分发与 ACL，所有命令无需逐个适配。成功 200、命令出错 422（JSON 错误值）；attach / resize 的
+//!   快照以 `SNAPSHOT_MIME` 回（ANSI 原始字节不走 base64，gzip 后比 base64 小三成）。
+//!   `Berth-Call: <页面 id>:<调用 id>`：断线后页面用同一 id 重发，执行中的等同一结果、已完成的回放，
+//!   非幂等命令不会执行两次。`Berth-Term: <页面 id>`：终端 attach / resize / detach 落在这一页的终端专线上。
+//!   `Server-Timing: host;dur=<毫秒>` 是宿主执行耗时，页面据此区分慢在宿主还是慢在线路。
+//! - `GET /__berth/events?client=<页面 id>&received=<已收条数>`：事件流（SSE，`id:` 即条数，浏览器
+//!   自带重连时以 `Last-Event-ID` 续传）。首条 `hello` 带 `resumed`：宿主丢了这一页的状态（重启、
+//!   掉线太久、断线期间事件溢出）时为 false，页面整页重拉。`beat` 是空闲心跳。支持 deflate 时
+//!   整条流共用一个压缩上下文（逐条 sync flush）。
+//! - `POST /__berth/subscribe?client=<页面 id>`（请求体是事件名数组）、`POST /__berth/log`、`GET /__berth/ping`。
+//! - `GET /__berth/term?client=<页面 id>&received=<已收条数>[&z=1]`：终端专线 WebSocket，每页一条，只走
+//!   按键字节流、终端输出与输入确认；单独一条 TCP，命令线上的大响应与丢包重传不拖住回显。断线接管
+//!   与补发同事件流。
 //! - 其余 GET：前端静态资源（dev 转发 devUrl，正式版读内嵌资源）。
 //!
-//! 为什么是一条 WebSocket：每个命令一个 HTTP 请求时，浏览器同主机只开 6 个连接，突发的几十个
-//! 命令把槽位占满，终端输入也排在后面（宿主执行 0–26ms，浏览器端等了 3–114s）。
+//! 鉴权：设置页设访问密码，浏览器先过登录页（`/__berth/login`）拿 cookie；没设密码或证书不监听。
 //!
-//! 带宽按 100 kbps 级中继设计：大于 1KB 的 JSON 响应 gzip；终端输出按路 deflate；attach 快照
-//! 的 ANSI 不走 base64（`FLAG_SNAPSHOT`），原始字节 gzip 比 base64 后再 gzip 小三成；响应带 ETag（轮询未变只回「未变」）；
-//! 大响应切成小块与终端、事件轮流发，打开大文件不卡住终端回显；正式版 `/_next/static/` 永久缓存。
-//! 鉴权：设置页设访问密码，浏览器先过登录页（`/__berth/login`）拿 cookie；没设密码不监听。
-//!
-//! 帧格式（大端）：
-//! - 页面 → 宿主，二进制：`[u32 meta 长度][meta JSON][请求体]`，meta =
-//!   `{id, cmd, json, h?, etag?}`；`cmd` 为 `__subscribe`（请求体是事件名数组）/ `__log` 时不带 id。
-//! - 页面 → 宿主，文本 `ping`：页面在前台时定时发，宿主立即回 `{"pong":true}`；只有它能证明上行
-//!   还通（对端 RST 后下行可能还在收数据，页面的输入却全丢了）。
-//! - 终端专线，页面 → 宿主，二进制 `[4][u32 channel][u64 偏移][按键字节]`（首字节 4；命令帧首字节是
-//!   u32 meta 长度的高位，恒为 0）：偏移是这路 attach 的累计输入字节数，宿主按偏移去重（重连补发恰好
-//!   执行一次），比已收位置大则视为页面丢弃了过期输入、直接跳过；序号由宿主按 termd 契约生成。
-//! - 宿主 → 页面，文本：`{"resumed":bool}`（每次连上的第一条）、`{"e":事件,"p":载荷}`、`{}`（心跳）、
-//!   `{"pong":true}`。页面带 `ze=1` 时，不小于 `GZIP_MIN_BYTES` 的事件改发二进制
-//!   `[5][gzip 后的 {"e":事件,"p":载荷}]`。
-//! - 宿主 → 页面，二进制：`[1][u32 channel][u32 序号][终端包]`；页面带 `z=1` 时改发
-//!   `[3][u32 channel][deflate 块]`：每路终端一个 raw deflate 上下文（sync flush），解出
-//!   `[u32 长度][终端包]` 序列，序号由页面按到达顺序自数。TUI 重绘高度重复，共享上下文约省 90%；
-//!   `[2][u32 id][u8 flags][u32 宿主耗时 ms][u64 etag][响应块]`，flags 见 `FLAG_*`；
-//!   终端专线另有 `[4][u32 channel][u64 偏移]`：该偏移之前的输入已写进终端，页面可丢弃缓冲。
+//! 终端专线帧（大端，二进制）：
+//! - 页面 → 宿主 `[4][u32 channel][u64 偏移][按键字节]`：偏移是这路 attach 的累计输入字节数，宿主按
+//!   偏移去重（重连补发恰好执行一次），比已收位置大则视为页面丢弃了过期输入、直接跳过；序号由宿主按
+//!   termd 契约生成。页面 → 宿主文本 `ping`：宿主立即回 `{"pong":true}`。
+//! - 宿主 → 页面：文本 `{"resumed":bool}`（每次连上的第一条）、`{}`（心跳）、`{"pong":true}`；二进制
+//!   `[1][u32 channel][u32 序号][终端包]`，页面带 `z=1` 时改发 `[3][u32 channel][deflate 块]`：每路终端
+//!   一个 raw deflate 上下文（sync flush），解出 `[u32 长度][终端包]` 序列，序号由页面按到达顺序自数
+//!   （TUI 重绘高度重复，共享上下文约省 90%）；`[4][u32 channel][u64 偏移]`：该偏移之前的输入已写进终端。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -46,23 +44,22 @@ use std::io::Write;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use serde::Deserialize;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
 use tauri::webview::InvokeRequest;
 use tauri::{Listener, Manager};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
@@ -86,36 +83,45 @@ const EVENT_QUEUE: usize = 4096;
 /// 页面断线超过这么久就不再给它排队事件，只记下错过了（重连后整页重拉，不补发攒下的事件洪水）。
 /// 手机切到别的 App 几分钟再回来照常排队补发，不必重载（总量由 `EVENT_QUEUE` 封顶）。
 const EVENT_GRACE: Duration = Duration::from_secs(5 * 60);
-/// 终端输出单独排队，满了推流等待（宿主侧按既有机制改发重同步），不挤占事件。
+/// 终端输出单独排队，满了推流等待（宿主侧按既有机制改发重同步）。
 const TERMINAL_QUEUE: usize = 256;
-/// 命令响应块（每块至多 `CHUNK_BYTES`）的排队上限，约 64 MB：满了说明页面收不动，断开让它重拉。
-const RESPONSE_QUEUE: usize = 4096;
-/// 页面断线超过这么久就丢弃它的队列与终端 attach（重连时页面就得整页重载）。断线超过
+/// 页面断线超过这么久就丢弃它的队列、调用记录与终端 attach（重连时页面就得整页重载）。断线超过
 /// `EVENT_GRACE` 的页面回来本来就要重载，留久了只占内存；页面真正关掉时 shim 发 `CLOSE_BYE`，不等这么久。
 const CLIENT_TTL: Duration = Duration::from_secs(10 * 60);
 /// 设备 socket 上的连接（另一台 Berth）不受 `EVENT_GRACE` 限制：它重连见 `resumed: false` 不会重载，
 /// 断线期间的事件照旧排队补发，留得也久。
 const TRUSTED_CLIENT_TTL: Duration = Duration::from_secs(2 * 60 * 60);
-/// 最近发出的数据消息留这么多字节：连接无声断掉时，已交给旧连接却没到页面的那几条按页面报的
+/// 最近发出的事件 / 终端消息留这么多字节：连接无声断掉时，已交给旧连接却没到页面的那几条按页面报的
 /// 已收条数补发（终端包按序号交付，丢一包后面全卡住）。
 const SENT_KEEP_BYTES: usize = 2 * 1024 * 1024;
 /// 页面关闭（不是切后台）时 shim 用的关闭码：宿主立即丢弃这一页。
 const CLOSE_BYE: u16 = 4000;
-/// 空闲时的心跳间隔：shim 久收不到数据就判定连接已死并重连（iOS 切后台后连接常无声断掉）。
+/// 空闲时的心跳间隔：页面久收不到数据就判定连接已死并重连（iOS 切后台后连接常无声断掉）。
 const HEARTBEAT: Duration = Duration::from_secs(15);
-/// 远程诊断：超过它的事件（压缩前）、超过它的单次发送记 warn。
+/// h2 连接的 PING：对端久不回就关连接，死连接上的流随之结束、页面的请求出错重发。
+const H2_PING: Duration = Duration::from_secs(15);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
+/// TLS 握手的时限：扫描器、半开连接不留任务。
+const TLS_HANDSHAKE: Duration = Duration::from_secs(20);
+/// 远程诊断：超过它的事件、超过它的单次发送记 warn。
 const LARGE_EVENT_BYTES: usize = 64 * 1024;
 const SLOW_SEND: Duration = Duration::from_secs(1);
-/// 响应切块大小：3 Mbps 下约 40ms 一块，块与块之间让终端和事件插队。
-const CHUNK_BYTES: usize = 16 * 1024;
-/// 内核未发送数据上限：约一块响应，慢链路上排队不超过百毫秒级。
-#[cfg(target_os = "linux")]
-const UNSENT_LOWAT: usize = CHUNK_BYTES;
-/// 最近完成的响应留着：断线时没收到的，页面重连后重发同一 id 直接补。
-/// 按总字节限：断线的页面要留半小时；放不下的响应断线后让页面重试。
+/// 内核里没发出的数据上限（约一个 TLS 记录 / h2 帧）：其余留在 h2 的各流队列里，按流轮转发出，
+/// 小响应、终端回显不排在内核里几 MB 的大响应后面。
+const UNSENT_BYTES: usize = 16 * 1024;
+/// 对端上行在途数据上限（h2 接收窗口，hyper 默认 1MB）：浏览器无法限制自己的发送缓冲，
+/// 大上传会把弱网上行队列灌满，同连接上的 ping、终端输入、小命令排在后面几秒。
+/// 代价是单连接上传吞吐不超过 窗口 / RTT（RTT 200ms 约 1.3MB/s）。
+const RECV_WINDOW: u32 = 256 * 1024;
+/// 最近完成的调用结果留着：断线时没收到的，页面重连后重发同一 id 直接补。
+/// 按总字节限；放不下的结果断线后让页面重试。
 const DONE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// 桌面主窗口：浏览器的命令都以它的身份执行（同一套 ACL 与窗口作用域）。
 const MAIN_WINDOW: &str = "main";
+const JSON_MIME: &str = "application/json";
+/// attach / resize 的快照：`[u32 meta 长度][快照 JSON（无 ansiBase64）][ANSI 原始字节]`，
+/// 页面在本地补回 `ansiBase64`。
+const SNAPSHOT_MIME: &str = "application/x-berth-snapshot";
 /// 注入页面的脚本：协议客户端（与本机 Berth 连对方设备共用一份，去掉 `export` 成页面内函数）
 /// 加上 `shim.js`，包在一个函数作用域里。
 static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -131,24 +137,12 @@ static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 pub const DEVICE_SOCKET: &str = "remote.sock";
 
 const FRAME_TERMINAL: u8 = 1;
-const FRAME_RESPONSE: u8 = 2;
 const FRAME_TERMINAL_DEFLATE: u8 = 3;
 /// 终端专线：页面 → 宿主为按键字节流，宿主 → 页面为输入确认。
 const FRAME_INPUT: u8 = 4;
-/// gzip 压缩的事件（页面带 `ze=1` 才发）。
-const FRAME_EVENT_GZIP: u8 = 5;
 /// 输入遇到终端执行队列满时的重试：每次间隔与最多次数（约 5 秒）。
 const INPUT_RETRY_DELAY: Duration = Duration::from_millis(20);
 const INPUT_RETRIES: usize = 250;
-const FLAG_OK: u8 = 1;
-const FLAG_JSON: u8 = 2;
-const FLAG_FIRST: u8 = 4;
-const FLAG_LAST: u8 = 8;
-const FLAG_GZIP: u8 = 16;
-const FLAG_NOT_MODIFIED: u8 = 32;
-/// attach 快照：响应体是 `[u32 meta 长度][快照 JSON（无 ansiBase64）][ANSI 原始字节]`，
-/// 页面在本地补回 `ansiBase64`。
-const FLAG_SNAPSHOT: u8 = 64;
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Pending = Pin<Box<dyn Future<Output = InvokeResponse> + Send>>;
@@ -159,19 +153,17 @@ struct Remote<R: tauri::Runtime> {
     /// 已挂 `listen_any` 的事件名；不卸载，每个名字一个闭包。
     hooked: Mutex<HashSet<String>>,
     /// 主窗口 URL，只用来让 IPC 按本地来源鉴权，来源不变就取一次。`webview.url()` 在 Linux 上
-    /// 同步等主线程回话：每条命令都取的话，主线程一忙，命令连接的收发循环就跟着停住，
-    /// 页面久收不到 pong 就判定断线重连（日志里成串的 `drop silent`）。
+    /// 同步等主线程回话：每条命令都取的话，主线程一忙，命令就跟着停住。
     main_url: std::sync::OnceLock<tauri::Url>,
     /// 已登录浏览器 cookie 的值（`listen` 按密码算出）；`None` 时一律拒绝。
     session: std::sync::RwLock<Option<String>>,
 }
 
-/// 一个浏览器页面（shim 生成的随机 id）。
+/// 一个页面（shim 生成的随机 id）：事件流与调用去重。终端专线另是一个（`<页面 id>/term`）。
 struct Client {
-    tx: mpsc::Sender<Message>,
-    terminal_tx: mpsc::Sender<Message>,
-    response_tx: mpsc::Sender<Message>,
-    rx: Mutex<Receivers>,
+    /// 页面：事件（SSE 消息）；终端专线：终端包与输入确认。
+    tx: mpsc::Sender<Bytes>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
     /// 第几条连接：新连接接管队列，旧连接（可能已无声断开）随即结束。
     generation: AtomicU64,
     takeover: Notify,
@@ -180,8 +172,6 @@ struct Client {
     events: Mutex<HashSet<String>>,
     /// 页面能解 deflate-raw：之后 attach 的终端输出压缩发送。
     deflate: AtomicBool,
-    /// 页面能解 gzip 事件帧（`ze=1`）：大事件压缩后以二进制帧发。
-    gzip_events: AtomicBool,
     /// 经设备 socket 连上的（另一台 Berth）：断线期间事件照旧排队，见 `TRUSTED_CLIENT_TTL`。
     trusted: AtomicBool,
     /// 是终端专线（`/__berth/term`）。
@@ -192,36 +182,39 @@ struct Client {
     disconnected_at: Mutex<Option<Instant>>,
 }
 
-struct Receivers {
-    events: mpsc::Receiver<Message>,
-    terminal: mpsc::Receiver<Message>,
-    responses: mpsc::Receiver<Message>,
-    /// 轮流发的起点：终端刷屏时命令响应照样有份。
-    turn: usize,
-}
-
-/// 页面的命令 id 单调递增；重连后页面重发还没收到响应的请求（同一 id）。
+/// 页面的调用：页面 id 内调用 id 唯一；断线后页面用同一 id 重发。
 #[derive(Default)]
 struct Calls {
-    last_id: u64,
-    running: HashSet<u64>,
-    done: VecDeque<(u64, Vec<Message>)>,
+    /// 执行中：重发的请求等同一个结果。
+    running: HashMap<u64, Vec<oneshot::Sender<Arc<Reply>>>>,
+    done: VecDeque<(u64, Arc<Reply>)>,
     done_bytes: usize,
+    /// 执行过的 id：结果已从 `done` 挤出时，重发据此回「请重试」而不是再执行一次。
+    // ponytail: 每次调用留 8 字节，页面存活期间不清理；页面至多断线 `CLIENT_TTL` 后整体回收。
+    seen: HashSet<u64>,
 }
 
-/// 发给这一页的数据消息（不含首条 `resumed` 与心跳）：总条数与最近的若干条。
+/// 一次调用的结果，可回放给重发的请求。
+struct Reply {
+    ok: bool,
+    mime: &'static str,
+    body: Bytes,
+    took: Duration,
+}
+
+/// 发给这一页的数据消息（不含首条 `resumed`/`hello` 与心跳）：总条数与最近的若干条。
 #[derive(Default)]
 struct Sent {
     count: u64,
-    recent: VecDeque<Message>,
+    recent: VecDeque<Bytes>,
     recent_bytes: usize,
 }
 
 impl Sent {
-    fn record(&mut self, message: &Message) {
+    fn record(&mut self, message: Bytes) {
         self.count += 1;
         self.recent_bytes += message.len();
-        self.recent.push_back(message.clone());
+        self.recent.push_back(message);
         while self.recent_bytes > SENT_KEEP_BYTES {
             let Some(old) = self.recent.pop_front() else {
                 break;
@@ -231,23 +224,11 @@ impl Sent {
     }
 
     /// 页面已收 `received` 条：返回还没到它手里的那些；缺口已不在保留范围内时返回 None。
-    fn missing(&self, received: u64) -> Option<Vec<Message>> {
+    fn missing(&self, received: u64) -> Option<Vec<Bytes>> {
         let gap = usize::try_from(self.count.checked_sub(received)?).ok()?;
         let start = self.recent.len().checked_sub(gap)?;
         Some(self.recent.range(start..).cloned().collect())
     }
-}
-
-#[derive(Deserialize)]
-struct Meta {
-    #[serde(default)]
-    id: u64,
-    cmd: String,
-    #[serde(default)]
-    json: bool,
-    #[serde(default)]
-    h: HashMap<String, String>,
-    etag: Option<String>,
 }
 
 /// 启动远程访问：监听地址按设置页（`listen`）绑定，可在运行中改。
@@ -275,7 +256,7 @@ pub async fn host<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 }
 
 /// 设备窗口的入口：数据目录下仅本用户可读写的 Unix socket，另一台设备经 `ssh -L` 转发进来。
-/// 能连上就已过了本用户的 SSH 认证，所以免登录；不设访问密码也监听。
+/// 能连上就已过了本用户的 SSH 认证，所以免登录；不设访问密码也监听。明文（h2c / h1）。
 #[cfg(unix)]
 async fn device_socket<R: tauri::Runtime>(remote: Arc<Remote<R>>) {
     use std::os::unix::fs::PermissionsExt;
@@ -304,8 +285,12 @@ async fn device_socket<R: tauri::Runtime>(remote: Arc<Remote<R>>) {
     }
 }
 
-/// 一个监听地址的接受循环；任务被 abort 时只停接受新连接。
-async fn accept_loop<R: tauri::Runtime>(listener: tokio::net::TcpListener, remote: Arc<Remote<R>>) {
+/// 一个监听地址的接受循环（TLS）；任务被 abort 时只停接受新连接。
+async fn accept_loop<R: tauri::Runtime>(
+    listener: tokio::net::TcpListener,
+    remote: Arc<Remote<R>>,
+    tls: Arc<listen::Tls>,
+) {
     loop {
         let Ok((socket, _)) = listener.accept().await else {
             continue;
@@ -313,16 +298,23 @@ async fn accept_loop<R: tauri::Runtime>(listener: tokio::net::TcpListener, remot
         // 终端回显一个字节也立刻发，不等 Nagle 攒包。
         let _ = socket.set_nodelay(true);
         limit_unsent(&socket);
-        tokio::spawn(serve_connection(socket, remote.clone(), false));
+        let (remote, acceptor) = (remote.clone(), tls.acceptor());
+        tokio::spawn(async move {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(TLS_HANDSHAKE, acceptor.accept(socket)).await
+            {
+                serve_connection(stream, remote, false).await;
+            }
+        });
     }
 }
 
-/// 设备 socket 的发送缓冲压小：节点按链路节奏读，读不动时这里的写就阻塞，分块轮转
+/// 设备 socket 的发送缓冲压小：节点按链路节奏读，读不动时这里的写就阻塞，h2 的按流轮转
 /// （大响应与小响应、事件交替）才起作用；默认缓冲会先吞下几百 KB 再排进链路。
 #[cfg(unix)]
 fn small_send_buffer(socket: &tokio::net::UnixStream) {
     use std::os::fd::AsRawFd;
-    let size = CHUNK_BYTES as libc::c_int;
+    let size = UNSENT_BYTES as libc::c_int;
     // SAFETY: fd 在 socket 存活期间有效，参数是指向 c_int 的指针与其长度。
     let _ = unsafe {
         libc::setsockopt(
@@ -335,7 +327,8 @@ fn small_send_buffer(socket: &tokio::net::UnixStream) {
     };
 }
 
-/// 一条连接上的 HTTP / WebSocket；`trusted` 的连接（设备 socket）免登录。
+/// 一条连接上的 HTTP：h2（命令、事件、静态资源）或 h1（终端专线的 WebSocket 升级）。
+/// `trusted` 的连接（设备 socket）免登录。
 async fn serve_connection<R: tauri::Runtime, S>(socket: S, remote: Arc<Remote<R>>, trusted: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -344,25 +337,36 @@ where
         let remote = remote.clone();
         async move { Ok::<_, Infallible>(handle(&remote, request, trusted).await) }
     });
-    let _ = http1::Builder::new()
-        .serve_connection(TokioIo::new(socket), service)
-        .with_upgrades()
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .initial_connection_window_size(RECV_WINDOW)
+        .initial_stream_window_size(RECV_WINDOW)
+        .keep_alive_interval(H2_PING)
+        .keep_alive_timeout(H2_PING_TIMEOUT);
+    let _ = builder
+        .serve_connection_with_upgrades(TokioIo::new(socket), service)
         .await;
 }
 
-/// 内核里没发出的数据最多留 `UNSENT_LOWAT`，其余留在应用队列。不限时内核发送缓冲可涨到
-/// 4MB，在 ~200kbps 的中继上要排几分钟：轮流调度失效，宿主 8ms 的命令浏览器等了 26s，
-/// 终端回显也排在大输出后面。
-#[cfg(target_os = "linux")]
+/// 内核里没发出的数据最多留 `UNSENT_BYTES`，其余留在 h2 的流队列。不限时内核发送缓冲可涨到
+/// 4MB，在 ~200kbps 的链路上要排几分钟：按流轮转失效，宿主 8ms 的命令浏览器等了 26s。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn limit_unsent(socket: &tokio::net::TcpStream) {
     use std::os::fd::AsRawFd;
-    let lowat = UNSENT_LOWAT as libc::c_int;
+    #[cfg(target_os = "linux")]
+    use libc::TCP_NOTSENT_LOWAT;
+    // libc crate 没给 apple 导出；值取自 macOS `<netinet/tcp.h>`。
+    #[cfg(target_os = "macos")]
+    const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+    let lowat = UNSENT_BYTES as libc::c_int;
     // SAFETY: fd 在 socket 存活期间有效，参数是指向 c_int 的指针与其长度。
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_TCP,
-            libc::TCP_NOTSENT_LOWAT,
+            TCP_NOTSENT_LOWAT,
             std::ptr::addr_of!(lowat).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -375,8 +379,8 @@ fn limit_unsent(socket: &tokio::net::TcpStream) {
     }
 }
 
-// ponytail: 只在 Linux 设；macOS 宿主要远程时再补（同名选项）。
-#[cfg(not(target_os = "linux"))]
+// ponytail: Windows 没有这个选项，有 Windows 宿主的弱网实测再定。
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn limit_unsent(_socket: &tokio::net::TcpStream) {}
 
 /// 丢掉断线太久的页面：接收端随之释放，挂在上面的终端推流发送失败后 detach。
@@ -390,26 +394,20 @@ async fn reap<R: tauri::Runtime>(remote: Arc<Remote<R>>) {
 
 impl Client {
     fn new(terminal_line: bool) -> Self {
-        let (tx, events) = mpsc::channel(EVENT_QUEUE);
-        let (terminal_tx, terminal) = mpsc::channel(TERMINAL_QUEUE);
-        let (response_tx, responses) = mpsc::channel(RESPONSE_QUEUE);
+        let (tx, rx) = mpsc::channel(if terminal_line {
+            TERMINAL_QUEUE
+        } else {
+            EVENT_QUEUE
+        });
         Client {
             tx,
-            terminal_tx,
-            response_tx,
-            rx: Mutex::new(Receivers {
-                events,
-                terminal,
-                responses,
-                turn: 0,
-            }),
+            rx: Mutex::new(rx),
             generation: AtomicU64::new(0),
             takeover: Notify::new(),
             calls: Mutex::default(),
             sent: Mutex::default(),
             events: Mutex::default(),
             deflate: AtomicBool::new(false),
-            gzip_events: AtomicBool::new(false),
             trusted: AtomicBool::new(false),
             terminal_line,
             channels: Mutex::default(),
@@ -449,18 +447,103 @@ impl Client {
         !gone
     }
 
-    fn queue_event(&self, message: Message) {
+    fn queue_event(&self, message: Bytes) {
         if self.tx.try_send(message).is_err() {
             self.lagged.store(true, Ordering::Relaxed);
         }
     }
 
-    /// 响应排队；满了说明页面收不动：断开当前连接，页面重连见 `resumed: false` 整页重拉。
-    fn queue_response(&self, message: Message) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.response_tx.try_send(message) {
-            self.lagged.store(true, Ordering::Relaxed);
-            self.takeover.notify_waiters();
+    /// 新连接接管这一页（旧连接随即结束）：返回第几条连接、宿主是否还保有这一页的状态、要补发的消息。
+    /// 不保有（宿主重启、页面掉线太久被回收、断线期间溢出、旧连接上丢的已补不回）且页面之前连上过时，
+    /// 页面整页重载。
+    fn connect(&self, received: u64) -> (u64, bool, Vec<Bytes>) {
+        self.takeover.notify_waiters();
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let lagged = self.lagged.swap(false, Ordering::Relaxed);
+        *self
+            .disconnected_at
+            .lock()
+            .expect("client disconnected_at") = None;
+        let missing = self.sent.lock().expect("client sent").missing(received);
+        let resumed = generation > 1 && !lagged && missing.is_some();
+        (generation, resumed, missing.unwrap_or_default())
+    }
+
+    /// 连接结束；被新连接接管的不算断线。
+    fn disconnect(&self, generation: u64) -> bool {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
         }
+        *self
+            .disconnected_at
+            .lock()
+            .expect("client disconnected_at") = Some(Instant::now());
+        true
+    }
+
+    fn next_outgoing(&self) -> impl Future<Output = Option<Bytes>> + '_ {
+        std::future::poll_fn(move |cx| self.rx.lock().expect("client rx").poll_recv(cx))
+    }
+
+    /// 一次调用结束：叫醒等它的请求，结果留给之后的重发。
+    fn finish(&self, id: u64, reply: Arc<Reply>) {
+        let mut calls = self.calls.lock().expect("client calls");
+        let waiters = calls.running.remove(&id).unwrap_or_default();
+        let size = reply.body.len();
+        if size <= DONE_MAX_BYTES {
+            while calls.done_bytes + size > DONE_MAX_BYTES {
+                let Some((_, old)) = calls.done.pop_front() else {
+                    break;
+                };
+                calls.done_bytes -= old.body.len();
+            }
+            calls.done_bytes += size;
+            calls.done.push_back((id, reply.clone()));
+        }
+        drop(calls);
+        for waiter in waiters {
+            let _ = waiter.send(reply.clone());
+        }
+    }
+}
+
+/// 按调用 id 只执行一次：执行中的等同一个结果，已完成的回放；结果已不在的回「请重试」。
+/// 执行在单独的任务里：页面中止请求（流被重置）时执行照常完成，结果留给可能的重发。
+async fn once<F>(client: Arc<Client>, id: u64, run: F) -> Arc<Reply>
+where
+    F: Future<Output = Reply> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut calls = client.calls.lock().expect("client calls");
+        if let Some((_, reply)) = calls.done.iter().find(|(done, _)| *done == id) {
+            return reply.clone();
+        }
+        if let Some(waiters) = calls.running.get_mut(&id) {
+            waiters.push(tx);
+        } else if !calls.seen.insert(id) {
+            return Arc::new(failed(
+                "The connection dropped before the reply arrived; retry.",
+            ));
+        } else {
+            calls.running.insert(id, vec![tx]);
+            let client = client.clone();
+            tokio::spawn(async move {
+                let reply = Arc::new(run.await);
+                client.finish(id, reply);
+            });
+        }
+    }
+    rx.await
+        .unwrap_or_else(|_| Arc::new(failed("The command was dropped without a response.")))
+}
+
+fn failed(message: &str) -> Reply {
+    Reply {
+        ok: false,
+        mime: JSON_MIME,
+        body: serde_json::to_vec(message).unwrap_or_default().into(),
+        took: Duration::ZERO,
     }
 }
 
@@ -502,32 +585,14 @@ impl<R: tauri::Runtime> Remote<R> {
             if payload.is_empty() { "null" } else { payload }
         );
         if line.len() > LARGE_EVENT_BYTES {
-            // 事件整条发、不切块：慢链路上一条大事件就能让页面超过判活时限
+            // 事件整条发、不切块：慢链路上一条大事件会让后面的事件都等它
             tracing::warn!("[remote] large event {event}: {} bytes", line.len());
         }
-        // 压缩版按需算一次，所有能解的页面共用。
-        let mut gzipped: Option<Option<Message>> = None;
-        let text = Message::Text(line.as_str().into());
+        let line = Bytes::from(line);
         for client in self.clients.lock().expect("remote clients").values() {
-            if !client.takes_event(event) {
-                continue;
+            if client.takes_event(event) {
+                client.queue_event(line.clone());
             }
-            let compressed = (line.len() >= GZIP_MIN_BYTES
-                && client.gzip_events.load(Ordering::Relaxed))
-            .then(|| {
-                gzipped
-                    .get_or_insert_with(|| {
-                        gzip(
-                            vec![FRAME_EVENT_GZIP],
-                            line.as_bytes(),
-                            flate2::Compression::fast(),
-                        )
-                        .map(|frame| Message::Binary(frame.into()))
-                    })
-                    .clone()
-            })
-            .flatten();
-            client.queue_event(compressed.unwrap_or_else(|| text.clone()));
         }
     }
 }
@@ -557,42 +622,54 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
         }
         return plain(StatusCode::UNAUTHORIZED, "sign in required");
     }
-    if let Some(rest) = path.strip_prefix("/__berth/device/") {
-        return device_line(request, rest);
+    if let Some(cmd) = path.strip_prefix("/__berth/invoke/") {
+        let cmd = urlencoding::decode(cmd).map(|cmd| cmd.into_owned());
+        return match cmd {
+            Ok(cmd) => call(remote, request, cmd).await,
+            Err(_) => plain(StatusCode::BAD_REQUEST, "invalid command"),
+        };
     }
-    if path == "/__berth/ws" || path == "/__berth/term" {
-        let query: HashMap<String, String> = request
-            .uri()
-            .query()
-            .map(|query| {
-                query
-                    .split('&')
-                    .filter_map(|pair| pair.split_once('='))
-                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let received = query.get("received").and_then(|value| value.parse().ok());
-        let deflate = query.get("z").is_some_and(|value| value == "1");
-        let gzip_events = query.get("ze").is_some_and(|value| value == "1");
-        // 专线与命令线各是一个独立的 Client（各自的队列、补发计数）。
-        let line = |client: &String| {
-            if path == "/__berth/term" {
-                format!("{client}/term")
-            } else {
-                client.clone()
+    if let Some(rest) = path.strip_prefix("/__berth/device/") {
+        return device_line(request, rest).await;
+    }
+    let query = query(&request);
+    match path.as_str() {
+        "/__berth/events" => return events(remote, &request, &query, trusted),
+        "/__berth/term" => {
+            return match query.get("client") {
+                Some(client) => upgrade(
+                    remote,
+                    request,
+                    format!("{client}/term"),
+                    query.get("received").and_then(|value| value.parse().ok()).unwrap_or(0),
+                    (query.get("z").is_some_and(|value| value == "1"), trusted),
+                ),
+                None => plain(StatusCode::BAD_REQUEST, "client is required"),
+            };
+        }
+        "/__berth/ping" => return empty_response(StatusCode::NO_CONTENT),
+        "/__berth/background" => return background_image(&request).await,
+        "/__berth/subscribe" | "/__berth/log" => {
+            if request.method() != Method::POST {
+                return plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
             }
-        };
-        return match query.get("client") {
-            Some(client) => upgrade(
-                remote,
-                request,
-                line(client),
-                received.unwrap_or(0),
-                (deflate, gzip_events, trusted),
-            ),
-            None => plain(StatusCode::BAD_REQUEST, "client is required"),
-        };
+            let Some(body) = read_body(request, 1024 * 1024).await else {
+                return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+            };
+            if path == "/__berth/log" {
+                // 浏览器页面的未捕获错误、慢命令：远端（如 iPad Safari）没有开发者工具可看。
+                tracing::warn!("[remote] page: {}", String::from_utf8_lossy(&body));
+            } else if let Some(client) = query.get("client") {
+                let events: HashSet<String> = serde_json::from_slice(&body).unwrap_or_default();
+                remote.subscribe(&remote.client(client), events);
+            }
+            return empty_response(StatusCode::NO_CONTENT);
+        }
+        _ => {}
+    }
+    // 不认识的接口不落到静态页：回 200 的页面会让旧版客户端把「没有这个接口」当成成功、反复重试。
+    if path.starts_with("/__berth/") {
+        return plain(StatusCode::NOT_FOUND, "unknown endpoint");
     }
     if request.method() != Method::GET {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "GET only");
@@ -606,7 +683,7 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
         return Response::builder()
             .status(StatusCode::FOUND)
             .header(header::LOCATION, if page.is_empty() { "/" } else { page })
-            .body(full(Vec::new()))
+            .body(empty())
             .unwrap_or_default();
     }
     let query = request
@@ -627,7 +704,7 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
                 &headers,
                 StatusCode::OK,
                 &mime,
-                bytes,
+                bytes.into(),
                 immutable.then_some(path.as_str()),
             )
         }
@@ -635,21 +712,285 @@ async fn handle<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Inc
     }
 }
 
-/// 远程浏览器到另一台设备的线路（`/__berth/device/<设备 id>/__berth/ws|term?…`）。桌面页面直接连
-/// 宿主为这台设备开的回环端口（`devices::proxy_port`），浏览器在别的机器上连不到，由这里转过去：
-/// 先回浏览器的升级，再向回环端口发一条同样的升级请求，两边字节原样对拷。只转已开端口的设备，
-/// 不带浏览器的 cookie。
-fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
+fn query<B>(request: &Request<B>) -> HashMap<String, String> {
+    request
+        .uri()
+        .query()
+        .map(|query| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn read_body(request: Request<Incoming>, limit: usize) -> Option<Bytes> {
+    http_body_util::Limited::new(request.into_body(), limit)
+        .collect()
+        .await
+        .ok()
+        .map(|body| body.to_bytes())
+}
+
+/// `POST /__berth/invoke/<命令>`：以桌面主窗口的身份执行，按 `Berth-Call` 去重。
+async fn call<R: tauri::Runtime>(remote: &Arc<Remote<R>>, request: Request<Incoming>, cmd: String) -> Response<Body> {
+    if request.method() != Method::POST {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
+    }
+    let headers = request.headers().clone();
+    let Some(body) = read_body(request, MAX_BODY_BYTES).await else {
+        return plain(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("The request body exceeds {MAX_BODY_BYTES} bytes."),
+        );
+    };
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let json = text(header::CONTENT_TYPE.as_str()).is_some_and(|value| value.starts_with(JSON_MIME));
+    let term = text("berth-term").map(|page| remote.client(&format!("{page}/term")));
+    let mut forwarded = HeaderMap::new();
+    for (name, value) in &headers {
+        if let Some(name) = name.as_str().strip_prefix("berth-h-") {
+            if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
+                forwarded.insert(name, value.clone());
+            }
+        }
+    }
+    let run = execute(remote.clone(), term, cmd, json, forwarded, body);
+    let call = text("berth-call").and_then(|value| {
+        let (page, id) = value.rsplit_once(':')?;
+        Some((page.to_owned(), id.parse::<u64>().ok()?))
+    });
+    let reply = match call {
+        Some((page, id)) => once(remote.client(&page), id, run).await,
+        None => Arc::new(run.await),
+    };
+    let status = if reply.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    let mut response = respond(&headers, status, reply.mime, reply.body.clone(), None);
+    if let Ok(timing) = HeaderValue::from_str(&format!("host;dur={}", reply.took.as_millis())) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("server-timing"), timing);
+    }
+    response
+}
+
+async fn execute<R: tauri::Runtime>(
+    remote: Arc<Remote<R>>,
+    term: Option<Arc<Client>>,
+    cmd: String,
+    json: bool,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    let started = Instant::now();
+    let response = invoke(&remote, term.as_ref(), &cmd, json, headers, body).await;
+    if let InvokeResponse::Err(InvokeError(error)) = &response {
+        // 轮询命令（如 termd 未启动时的 terminal_list_sessions）每 2 秒同样失败一次：
+        // 只在失败内容变化时记，连续重复不刷屏。
+        static LAST_FAILURE: Mutex<String> = Mutex::new(String::new());
+        let line = format!("{cmd} failed: {error}");
+        let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != line {
+            tracing::warn!("[remote] {line}");
+            *last = line;
+        }
+    }
+    let snapshot = cmd == "terminal_attach_channel" || cmd == "terminal_resize_attached";
+    let (ok, mime, body) = match response {
+        InvokeResponse::Ok(InvokeResponseBody::Json(json)) => (true, JSON_MIME, json.into_bytes()),
+        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) if snapshot => (true, SNAPSHOT_MIME, bytes),
+        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) => (true, "application/octet-stream", bytes),
+        InvokeResponse::Err(InvokeError(value)) => {
+            (false, JSON_MIME, serde_json::to_vec(&value).unwrap_or_default())
+        }
+    };
+    Reply {
+        ok,
+        mime,
+        body: body.into(),
+        took: started.elapsed(),
+    }
+}
+
+/// `GET /__berth/events`：这一页的事件流（SSE）。
+fn events<R: tauri::Runtime>(
+    remote: &Arc<Remote<R>>,
+    request: &Request<Incoming>,
+    query: &HashMap<String, String>,
+    trusted: bool,
+) -> Response<Body> {
+    let Some(page) = query.get("client") else {
+        return plain(StatusCode::BAD_REQUEST, "client is required");
+    };
+    // 浏览器自带的重连沿用旧地址，但带上最后收到的 id
+    let received = request
+        .headers()
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .or_else(|| query.get("received")?.parse().ok())
+        .unwrap_or(0);
+    let client = remote.client(page);
+    client.trusted.store(trusted, Ordering::Relaxed);
+    let deflate = accepts(request.headers(), "deflate");
+    let (tx, mut rx) = mpsc::channel::<Bytes>(1);
+    tokio::spawn(stream_events(page.clone(), client, received, tx, deflate));
+    let body = StreamBody::new(futures::stream::poll_fn(move |cx| {
+        rx.poll_recv(cx)
+            .map(|chunk| chunk.map(|chunk| Ok::<_, Infallible>(Frame::data(chunk))))
+    }));
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache");
+    if deflate {
+        response = response.header(header::CONTENT_ENCODING, "deflate");
+    }
+    if trusted {
+        // 另一台 Berth 的页面从自己的源直连回环端口（`device.ts`）；不带 cookie，放行即可。
+        response = response.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    }
+    response
+        .body(BodyExt::boxed_unsync(body))
+        .unwrap_or_default()
+}
+
+/// 事件流的一条连接：先补发页面没收到的，再接着发队列；空闲时心跳。
+async fn stream_events(page: String, client: Arc<Client>, received: u64, body: mpsc::Sender<Bytes>, deflate: bool) {
+    let (generation, resumed, missing) = client.connect(received);
+    let takeover = client.takeover.notified();
+    tokio::pin!(takeover);
+    takeover.as_mut().enable();
+    // 整条流共用一个压缩上下文（zlib 格式，即 `Content-Encoding: deflate`），逐条 sync flush。
+    let mut compress = deflate.then(|| flate2::Compress::new(flate2::Compression::fast(), true));
+    let mut encode = |text: &[u8]| -> Option<Bytes> {
+        let Some(compress) = compress.as_mut() else {
+            return Some(Bytes::copy_from_slice(text));
+        };
+        let mut out = Vec::with_capacity(text.len() / 2 + 64);
+        deflate_sync(compress, text, &mut out).then(|| out.into())
+    };
+    let hello = format!("retry: 1000\nevent: hello\ndata: {{\"resumed\":{resumed}}}\n\n");
+    let mut ended = "replay failed";
+    let mut alive = match encode(hello.as_bytes()) {
+        Some(chunk) => body.send(chunk).await.is_ok(),
+        None => false,
+    };
+    for message in missing {
+        if !alive {
+            break;
+        }
+        alive = match encode(&message) {
+            Some(chunk) => body.send(chunk).await.is_ok(),
+            None => false,
+        };
+    }
+    if alive {
+        let mut heartbeat =
+            tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = &mut takeover => {
+                    ended = "takeover";
+                    break;
+                }
+                _ = body.closed() => {
+                    ended = "closed";
+                    break;
+                }
+                line = client.next_outgoing() => {
+                    let Some(line) = line else { break };
+                    let message = {
+                        let mut sent = client.sent.lock().expect("client sent");
+                        let mut message = format!("id: {}\ndata: ", sent.count + 1).into_bytes();
+                        message.extend_from_slice(&line);
+                        message.extend_from_slice(b"\n\n");
+                        let message = Bytes::from(message);
+                        sent.record(message.clone());
+                        message
+                    };
+                    heartbeat.reset();
+                    encode(&message)
+                }
+                _ = heartbeat.tick() => encode(b"event: beat\ndata: 0\n\n"),
+            };
+            let Some(chunk) = chunk else {
+                ended = "compress failed";
+                break;
+            };
+            let (bytes, started) = (chunk.len(), Instant::now());
+            if body.send(chunk).await.is_err() {
+                ended = "closed";
+                break;
+            }
+            if started.elapsed() > SLOW_SEND {
+                tracing::warn!(
+                    "[remote] {page}: slow event send {bytes} bytes in {}ms",
+                    started.elapsed().as_millis()
+                );
+            }
+        }
+    }
+    if client.disconnect(generation) && ended != "closed" {
+        tracing::warn!("[remote] {page}: event stream {generation} ended: {ended}");
+    }
+}
+
+/// 远程浏览器到另一台设备的线路（`/__berth/device/<设备 id>/__berth/term|events?…`）。桌面页面直接连
+/// 宿主为这台设备开的回环端口（`devices::proxy_port`），浏览器在别的机器上连不到，由这里转过去。只转
+/// 已开端口的设备，不带浏览器的 cookie。命令不经这里：浏览器调本机的 `device_fetch`。
+async fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
     let Some((device, path)) = rest.split_once('/') else {
         return plain(StatusCode::NOT_FOUND, "device line not found");
     };
-    let Some(port) = device.parse().ok().and_then(crate::devices::proxy_port) else {
+    let Some(device) = device.parse::<i32>().ok() else {
+        return plain(StatusCode::NOT_FOUND, "device line not found");
+    };
+    let Some(port) = crate::devices::proxy_port(device) else {
         return plain(StatusCode::NOT_FOUND, "device is not connected");
     };
-    let path = format!("/{path}");
-    if path != "/__berth/ws" && path != "/__berth/term" {
-        return plain(StatusCode::NOT_FOUND, "device line not found");
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    match format!("/{path}").as_str() {
+        "/__berth/term" => device_terminal(request, port, &query),
+        "/__berth/events" => {
+            let Some(http) = crate::devices::device_http(device) else {
+                return plain(StatusCode::NOT_FOUND, "device is not connected");
+            };
+            let mut forward = http.get(format!("http://127.0.0.1:{port}/__berth/events{query}"));
+            if let Some(last) = request.headers().get("last-event-id") {
+                forward = forward.header("last-event-id", last.as_bytes());
+            }
+            match forward.send().await {
+                Ok(response) if response.status().is_success() => {
+                    let stream = response
+                        .bytes_stream()
+                        .take_while(|chunk| std::future::ready(chunk.is_ok()))
+                        .map(|chunk| Ok::<_, Infallible>(Frame::data(chunk.unwrap_or_default())));
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header(header::CACHE_CONTROL, "no-cache")
+                        .body(BodyExt::boxed_unsync(StreamBody::new(stream)))
+                        .unwrap_or_default()
+                }
+                Ok(response) => plain(StatusCode::BAD_GATEWAY, &response.status().to_string()),
+                Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+            }
+        }
+        _ => plain(StatusCode::NOT_FOUND, "device line not found"),
     }
+}
+
+/// 终端专线：先回浏览器的升级，再向回环端口发一条同样的升级请求，两边字节原样对拷。
+fn device_terminal(request: Request<Incoming>, port: u16, query: &str) -> Response<Body> {
     let Some(key) = request
         .headers()
         .get(header::SEC_WEBSOCKET_KEY)
@@ -658,12 +999,11 @@ fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
     else {
         return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
     };
-    let query = request
-        .uri()
-        .query()
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
     let accept = derive_accept_key(key.as_bytes());
+    let head = format!(
+        "GET /__berth/term{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+    );
     tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let Ok(upgraded) = hyper::upgrade::on(request).await else {
@@ -673,10 +1013,6 @@ fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
             return;
         };
         let _ = line.set_nodelay(true);
-        let head = format!(
-            "GET {path}{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
-             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
-        );
         if line.write_all(head.as_bytes()).await.is_err() {
             return;
         }
@@ -696,6 +1032,10 @@ fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
         let mut browser = TokioIo::new(upgraded);
         let _ = tokio::io::copy_bidirectional(&mut browser, &mut line).await;
     });
+    switching_protocols(accept)
+}
+
+fn switching_protocols(accept: String) -> Response<Body> {
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "Upgrade")
@@ -710,7 +1050,7 @@ fn upgrade<R: tauri::Runtime>(
     request: Request<Incoming>,
     client_id: String,
     received: u64,
-    (deflate, gzip_events, trusted): (bool, bool, bool),
+    (deflate, trusted): (bool, bool),
 ) -> Response<Body> {
     let Some(key) = request.headers().get(header::SEC_WEBSOCKET_KEY) else {
         return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
@@ -729,51 +1069,34 @@ fn upgrade<R: tauri::Runtime>(
                 .await;
         let client = remote.client(&client_id);
         client.deflate.store(deflate, Ordering::Relaxed);
-        client.gzip_events.store(gzip_events, Ordering::Relaxed);
         client.trusted.store(trusted, Ordering::Relaxed);
-        serve(&remote, &client_id, client, received, socket).await;
+        serve_terminal(&remote, &client_id, client, received, socket).await;
     });
-    Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::UPGRADE, "websocket")
-        .header(header::SEC_WEBSOCKET_ACCEPT, accept)
-        .body(empty())
-        .unwrap_or_default()
+    switching_protocols(accept)
 }
 
-/// 一条连接：接管这一页的队列（旧连接随即结束）。第一条告诉页面宿主是否还保有它的状态：
-/// `resumed: false` 且页面之前连上过（宿主重启、页面掉线太久被回收、断线期间事件溢出、
-/// 旧连接上丢的消息已补不回），页面就整页重载；否则先补发页面没收到的，再接着发队列。
-async fn serve<R: tauri::Runtime>(
+/// 终端专线的一条连接：接管这一页专线的队列（旧连接随即结束），先补发页面没收到的，再接着发。
+async fn serve_terminal<R: tauri::Runtime>(
     remote: &Arc<Remote<R>>,
     client_id: &str,
     client: Arc<Client>,
     received: u64,
     mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
 ) {
-    client.takeover.notify_waiters();
+    let (generation, resumed, missing) = client.connect(received);
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
     takeover.as_mut().enable();
-    let generation = client.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let lagged = client.lagged.swap(false, Ordering::Relaxed);
-    *client
-        .disconnected_at
-        .lock()
-        .expect("client disconnected_at") = None;
-    let missing = client.sent.lock().expect("client sent").missing(received);
-    let resumed = generation > 1 && !lagged && missing.is_some();
-    let first = format!("{{\"resumed\":{resumed}}}");
     let mut bye = false;
-    // 连接为什么结束：对端 RST 时页面常收不到 close，要靠 shim 的探测发现。
+    // 连接为什么结束：对端 RST 时页面常收不到 close，要靠页面的探测发现。
     let mut ended = "replay failed".to_owned();
+    let first = format!("{{\"resumed\":{resumed}}}");
     let mut alive = socket.send(Message::Text(first.into())).await.is_ok();
-    for message in missing.into_iter().flatten() {
+    for message in missing {
         if !alive {
             break;
         }
-        alive = socket.send(message).await.is_ok();
+        alive = socket.send(Message::Binary(message)).await.is_ok();
     }
     // 最近一次收到页面的帧 / 发出成功：连接结束时记下，与页面的断线日志对照（线路停了还是页面卡了）
     let (mut last_in, mut last_out) = (Instant::now(), Instant::now());
@@ -793,12 +1116,8 @@ async fn serve<R: tauri::Runtime>(
                         last_in = Instant::now();
                     }
                     match incoming {
-                        Some(Ok(Message::Binary(frame))) => {
-                            if frame.first() == Some(&FRAME_INPUT) {
-                                input(&client, &frame);
-                            } else {
-                                request(remote, &client, frame);
-                            }
+                        Some(Ok(Message::Binary(frame))) if frame.first() == Some(&FRAME_INPUT) => {
+                            input(&client, &frame);
                         }
                         // 页面的探测：立刻回 pong（证明上行也通），不进补发计数。
                         Some(Ok(Message::Text(text))) if text.as_str() == "ping" => {
@@ -824,10 +1143,11 @@ async fn serve<R: tauri::Runtime>(
                         Some(Ok(_)) => {}
                     }
                 }
-                message = next_outgoing(&client) => {
-                    client.sent.lock().expect("client sent").record(&message);
+                message = client.next_outgoing() => {
+                    let Some(message) = message else { break };
+                    client.sent.lock().expect("client sent").record(message.clone());
                     let (bytes, started) = (message.len(), Instant::now());
-                    if let Err(error) = socket.send(message).await {
+                    if let Err(error) = socket.send(Message::Binary(message)).await {
                         ended = format!("send error: {error}");
                         break;
                     }
@@ -861,111 +1181,29 @@ async fn serve<R: tauri::Runtime>(
             last_out.elapsed().as_millis()
         );
     }
-    if client.generation.load(Ordering::SeqCst) != generation {
+    if !client.disconnect(generation) {
         return;
     }
     if bye {
-        remote
-            .clients
-            .lock()
-            .expect("remote clients")
-            .remove(client_id);
-        return;
+        // 页面关了：专线与这一页的事件、调用记录一起丢掉
+        let mut clients = remote.clients.lock().expect("remote clients");
+        clients.remove(client_id);
+        clients.remove(client_id.trim_end_matches("/term"));
     }
-    *client
-        .disconnected_at
-        .lock()
-        .expect("client disconnected_at") = Some(Instant::now());
-}
-
-/// 终端、事件、命令响应三队轮流取一条。
-fn next_outgoing(client: &Client) -> impl Future<Output = Message> + '_ {
-    std::future::poll_fn(move |cx| {
-        let mut rx = client.rx.lock().expect("client rx");
-        for step in 0..3 {
-            let which = (rx.turn + step) % 3;
-            let polled = match which {
-                0 => rx.terminal.poll_recv(cx),
-                1 => rx.events.poll_recv(cx),
-                _ => rx.responses.poll_recv(cx),
-            };
-            if let Poll::Ready(Some(message)) = polled {
-                rx.turn = which + 1;
-                return Poll::Ready(message);
-            }
-        }
-        Poll::Pending
-    })
-}
-
-/// 解一帧请求并开始执行：派发在读循环里按到达顺序进行（与 webview 自己的 IPC 一样），
-/// 等结果在单独的任务里，慢命令不挡后面的命令。
-fn request<R: tauri::Runtime>(remote: &Arc<Remote<R>>, client: &Arc<Client>, frame: Bytes) {
-    let Some((meta, body)) = split_frame(&frame) else {
-        tracing::warn!("[remote] malformed request frame");
-        return;
-    };
-    match meta.cmd.as_str() {
-        "__subscribe" => {
-            let events: HashSet<String> = serde_json::from_slice(&body).unwrap_or_default();
-            remote.subscribe(client, events);
-            return;
-        }
-        "__log" => {
-            // 浏览器页面的未捕获错误、慢命令：远端（如 iPad Safari）没有开发者工具可看。
-            tracing::warn!("[remote] page: {}", String::from_utf8_lossy(&body));
-            return;
-        }
-        _ => {}
-    }
-    let id = meta.id;
-    {
-        let mut calls = client.calls.lock().expect("client calls");
-        if let Some((_, frames)) = calls.done.iter().find(|(done, _)| *done == id) {
-            // 断线时没收到的响应：原样补发（页面按 id 去重）。
-            for frame in frames {
-                client.queue_response(frame.clone());
-            }
-            return;
-        }
-        if calls.running.contains(&id) {
-            return;
-        }
-        if id <= calls.last_id {
-            drop(calls);
-            let error = failure("The connection dropped before the reply arrived; retry.".into());
-            send_response(client, id, &meta.cmd, error, Duration::ZERO, None);
-            return;
-        }
-        calls.last_id = id;
-        calls.running.insert(id);
-    }
-    let started = Instant::now();
-    let client = client.clone();
-    let pending = invoke(remote, &client, &meta, body);
-    tokio::spawn(async move {
-        let response = pending.await;
-        send_response(
-            &client,
-            id,
-            &meta.cmd,
-            response,
-            started.elapsed(),
-            meta.etag.as_deref(),
-        );
-    });
-}
-
-fn split_frame(frame: &Bytes) -> Option<(Meta, Bytes)> {
-    let len = u32::from_be_bytes(frame.get(..4)?.try_into().ok()?) as usize;
-    let meta = serde_json::from_slice(frame.get(4..4 + len)?).ok()?;
-    Some((meta, frame.slice(4 + len..)))
 }
 
 /// 以桌面主窗口的身份执行一条命令，结果与 Tauri IPC 协议一致。同步部分（含主线程派发）立即执行。
-fn invoke<R: tauri::Runtime>(remote: &Arc<Remote<R>>, client: &Arc<Client>, meta: &Meta, body: Bytes) -> Pending {
+/// 终端 attach / resize / detach 落在 `term`（这一页的终端专线）上。
+fn invoke<R: tauri::Runtime>(
+    remote: &Arc<Remote<R>>,
+    term: Option<&Arc<Client>>,
+    cmd: &str,
+    json: bool,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Pending {
     let ready = |response: InvokeResponse| -> Pending { Box::pin(async move { response }) };
-    let body = if meta.json {
+    let body = if json {
         match serde_json::from_slice(&body) {
             Ok(value) => InvokeBody::Json(value),
             Err(_) if body.is_empty() => InvokeBody::Json(serde_json::Value::Null),
@@ -974,18 +1212,25 @@ fn invoke<R: tauri::Runtime>(remote: &Arc<Remote<R>>, client: &Arc<Client>, meta
     } else {
         InvokeBody::Raw(body.to_vec())
     };
-    if meta.cmd == "terminal_attach_channel" {
-        let remote = remote.clone();
-        let client = client.clone();
-        return Box::pin(async move { attach_terminal(&remote, &client, body).await });
-    }
-    if meta.cmd == "terminal_resize_attached" {
-        if let Some(pending) = resize_on_channel(client, &body) {
-            return pending;
+    if matches!(
+        cmd,
+        "terminal_attach_channel" | "terminal_resize_attached" | "terminal_detach"
+    ) {
+        let Some(term) = term else {
+            return ready(failure("Terminal calls need the page's terminal line.".into()));
+        };
+        match cmd {
+            "terminal_attach_channel" => {
+                let (remote, term) = (remote.clone(), term.clone());
+                return Box::pin(async move { attach_terminal(&remote, &term, body).await });
+            }
+            "terminal_resize_attached" => {
+                if let Some(pending) = resize_on_channel(term, &body) {
+                    return pending;
+                }
+            }
+            _ => forget_channels(term, &body),
         }
-    }
-    if meta.cmd == "terminal_detach" {
-        forget_channels(client, &body);
     }
     let app = &remote.app;
     let Some(webview) = app.get_webview(MAIN_WINDOW) else {
@@ -1000,23 +1245,14 @@ fn invoke<R: tauri::Runtime>(remote: &Arc<Remote<R>>, client: &Arc<Client>, meta
             Err(error) => return ready(failure(error.to_string())),
         },
     };
-    let mut headers = HeaderMap::new();
-    for (name, value) in &meta.h {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            headers.insert(name, value);
-        }
-    }
-    let content_type = if meta.json {
-        "application/json"
+    let content_type = if json {
+        JSON_MIME
     } else {
         "application/octet-stream"
     };
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     let request = InvokeRequest {
-        cmd: meta.cmd.clone(),
+        cmd: cmd.to_owned(),
         callback: CallbackFn(0),
         error: CallbackFn(1),
         url,
@@ -1043,12 +1279,12 @@ fn invoke<R: tauri::Runtime>(remote: &Arc<Remote<R>>, client: &Arc<Client>, meta
     })
 }
 
-/// 终端输出走这一页的连接：`[1][u32 channel][u32 序号][包]`，由 shim 交给前端 `Channel` 的回调
+/// 终端输出走这一页的终端专线：`[1][u32 channel][u32 序号][包]`，由 shim 交给前端 `Channel` 的回调
 /// （与桌面 Channel 消息形状相同）。
 struct ChannelSink {
     channel: u32,
     index: u64,
-    tx: mpsc::Sender<Message>,
+    tx: mpsc::Sender<Bytes>,
     deflate: Option<flate2::Compress>,
 }
 
@@ -1064,7 +1300,7 @@ impl TerminalPacketSink for ChannelSink {
             if !deflate_sync(compress, &input, &mut frame) {
                 return false;
             }
-            return self.tx.send(Message::Binary(frame.into())).await.is_ok();
+            return self.tx.send(frame.into()).await.is_ok();
         }
         let mut frame = Vec::with_capacity(9 + packet.len());
         frame.push(FRAME_TERMINAL);
@@ -1073,11 +1309,11 @@ impl TerminalPacketSink for ChannelSink {
         frame.extend_from_slice(&(self.index as u32).to_be_bytes());
         frame.extend_from_slice(&packet);
         self.index += 1;
-        self.tx.send(Message::Binary(frame.into())).await.is_ok()
+        self.tx.send(frame.into()).await.is_ok()
     }
 }
 
-/// 压缩 `input` 并 sync flush，追加到 `out`：页面收到这一块就能解出全部内容。
+/// 压缩 `input` 并 sync flush，追加到 `out`：对端收到这一块就能解出全部内容。
 fn deflate_sync(compress: &mut flate2::Compress, input: &[u8], out: &mut Vec<u8>) -> bool {
     let start = compress.total_in();
     loop {
@@ -1128,7 +1364,7 @@ async fn attach_terminal<R: tauri::Runtime>(
     let sink = ChannelSink {
         channel,
         index: 0,
-        tx: client.terminal_tx.clone(),
+        tx: client.tx.clone(),
         deflate: client
             .deflate
             .load(Ordering::Relaxed)
@@ -1146,7 +1382,7 @@ async fn attach_terminal<R: tauri::Runtime>(
     }
 }
 
-/// 快照响应：ANSI 不走 base64（`FLAG_SNAPSHOT`），页面在本地补回 `ansiBase64`。
+/// 快照响应：ANSI 不走 base64（`SNAPSHOT_MIME`），页面在本地补回 `ansiBase64`。
 fn snapshot_response(mut snapshot: crate::terminal::protocol::TerminalSnapshot) -> InvokeResponse {
     let ansi = std::mem::take(&mut snapshot.ansi);
     match serde_json::to_vec(&snapshot) {
@@ -1195,7 +1431,7 @@ fn open_channel(
     let (ops, rx) = mpsc::unbounded_channel();
     tokio::spawn(run_channel(
         manager.clone(),
-        client.response_tx.clone(),
+        client.tx.clone(),
         channel,
         (terminal_id.clone(), client_id.clone()),
         rx,
@@ -1288,7 +1524,7 @@ fn forget_channels(client: &Client, body: &InvokeBody) {
 /// 一路 attach 的输入执行者：逐个写入 / resize，序号取 termd 已收下的下一个；写完回确认。
 async fn run_channel(
     manager: TerminalManager,
-    acks: mpsc::Sender<Message>,
+    acks: mpsc::Sender<Bytes>,
     channel: u32,
     ids: (String, String),
     mut ops: mpsc::UnboundedReceiver<TermOp>,
@@ -1314,7 +1550,7 @@ async fn run_channel(
                 frame.extend_from_slice(&channel.to_be_bytes());
                 frame.extend_from_slice(&end.to_be_bytes());
                 // 队列满时丢掉这条确认：确认是累计的，下一条会覆盖它。
-                let _ = acks.try_send(Message::Binary(frame.into()));
+                let _ = acks.try_send(frame.into());
             }
             TermOp::Resize { rows, cols, reply } => {
                 let result = ordered(
@@ -1379,108 +1615,6 @@ fn failure(message: String) -> InvokeResponse {
     InvokeResponse::Err(InvokeError(serde_json::Value::String(message)))
 }
 
-/// 响应切块排进这一页的响应队列，并留一份给断线重发。
-fn send_response(
-    client: &Client,
-    id: u64,
-    cmd: &str,
-    response: InvokeResponse,
-    took: Duration,
-    etag: Option<&str>,
-) {
-    if let InvokeResponse::Err(InvokeError(error)) = &response {
-        // 轮询命令（如 termd 未启动时的 terminal_list_sessions）每 2 秒同样失败一次：
-        // 只在失败内容变化时记，连续重复不刷屏。
-        static LAST_FAILURE: Mutex<String> = Mutex::new(String::new());
-        let line = format!("{cmd} failed: {error}");
-        let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != line {
-            tracing::warn!("[remote] {line}");
-            *last = line;
-        }
-    }
-    let snapshot = cmd == "terminal_attach_channel" || cmd == "terminal_resize_attached";
-    let frames = response_frames(id, response, took, etag, snapshot);
-    for frame in &frames {
-        client.queue_response(frame.clone());
-    }
-    let mut calls = client.calls.lock().expect("client calls");
-    calls.running.remove(&id);
-    let size: usize = frames.iter().map(Message::len).sum();
-    if size <= DONE_MAX_BYTES {
-        while calls.done_bytes + size > DONE_MAX_BYTES {
-            let Some((_, old)) = calls.done.pop_front() else {
-                break;
-            };
-            calls.done_bytes -= old.iter().map(Message::len).sum::<usize>();
-        }
-        calls.done_bytes += size;
-        calls.done.push_back((id, frames));
-    }
-}
-
-fn response_frames(
-    id: u64,
-    response: InvokeResponse,
-    took: Duration,
-    etag: Option<&str>,
-    snapshot: bool,
-) -> Vec<Message> {
-    let (mut flags, mut bytes) = match response {
-        InvokeResponse::Ok(InvokeResponseBody::Json(json)) => {
-            (FLAG_OK | FLAG_JSON, json.into_bytes())
-        }
-        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) if snapshot => {
-            (FLAG_OK | FLAG_SNAPSHOT, bytes)
-        }
-        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) => (FLAG_OK, bytes),
-        InvokeResponse::Err(InvokeError(value)) => {
-            (FLAG_JSON, serde_json::to_vec(&value).unwrap_or_default())
-        }
-    };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    let hash = hasher.finish();
-    // 只缓存成功结果：出错不回「未变」。
-    if flags & FLAG_OK != 0 && etag == Some(format!("{hash:x}").as_str()) {
-        flags |= FLAG_NOT_MODIFIED;
-        bytes.clear();
-    } else if flags & (FLAG_JSON | FLAG_SNAPSHOT) != 0 && bytes.len() >= GZIP_MIN_BYTES {
-        if let Some(gzipped) = gzip(Vec::new(), &bytes, flate2::Compression::fast()) {
-            flags |= FLAG_GZIP;
-            bytes = gzipped;
-        }
-    }
-    let took = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
-    let chunks: Vec<&[u8]> = if bytes.is_empty() {
-        vec![&[]]
-    } else {
-        bytes.chunks(CHUNK_BYTES).collect()
-    };
-    let last = chunks.len() - 1;
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(index, chunk)| {
-            let mut chunk_flags = flags;
-            if index == 0 {
-                chunk_flags |= FLAG_FIRST;
-            }
-            if index == last {
-                chunk_flags |= FLAG_LAST;
-            }
-            let mut frame = Vec::with_capacity(18 + chunk.len());
-            frame.push(FRAME_RESPONSE);
-            frame.extend_from_slice(&(id as u32).to_be_bytes());
-            frame.push(chunk_flags);
-            frame.extend_from_slice(&took.to_be_bytes());
-            frame.extend_from_slice(&hash.to_be_bytes());
-            frame.extend_from_slice(chunk);
-            Message::Binary(frame.into())
-        })
-        .collect()
-}
-
 /// 把 shim 插在 `<head>` 最前：先于页面所有脚本执行。插件资源令牌一并交给前端。
 fn inject_shim(html: Vec<u8>, plugin_token: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(&html);
@@ -1528,7 +1662,8 @@ async fn plugin_page(path: &str, headers: &HeaderMap) -> Response<Body> {
     .unwrap_or_else(|error| Err(error.to_string()));
     match asset {
         Ok(asset) => {
-            let mut response = respond(headers, StatusCode::OK, asset.mime, asset.bytes, None);
+            let mut response =
+                respond(headers, StatusCode::OK, asset.mime, asset.bytes.into(), None);
             let target = response.headers_mut();
             target.insert(
                 header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -1589,13 +1724,83 @@ async fn asset<R: tauri::Runtime>(
     Ok((asset.mime_type, asset.bytes))
 }
 
+/// `GET`/`HEAD /__berth/background`：受登录 cookie 保护的只读工作区壁纸端点。
+/// 返回原始图片字节 + ETag/304，让远程浏览器直接吃原生磁盘缓存、免 Base64 进 JS 堆。
+async fn background_image(request: &Request<Incoming>) -> Response<Body> {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD only");
+    }
+    let if_none_match = request
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let etag = match tokio::task::spawn_blocking(crate::backgrounds::background_etag).await {
+        Ok(Ok(Some(etag))) => etag,
+        Ok(Ok(None)) => {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header("x-berth-background", "1")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(empty())
+                .unwrap_or_default();
+        }
+        Ok(Err(err)) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+
+    let matched = if_none_match.as_deref() == Some(etag.as_str());
+    if matched {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header("x-berth-background", "1")
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header("x-content-type-options", "nosniff")
+            .body(empty())
+            .unwrap_or_default();
+    }
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("x-berth-background", "1")
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header("x-content-type-options", "nosniff")
+            .body(empty())
+            .unwrap_or_default();
+    }
+
+    match tokio::task::spawn_blocking(crate::backgrounds::read_background_raw).await {
+        Ok(Ok(Some(raw))) => Response::builder()
+            .status(StatusCode::OK)
+            .header("x-berth-background", "1")
+            .header(header::CONTENT_TYPE, raw.mime)
+            .header(header::ETAG, &raw.etag)
+            .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header("x-content-type-options", "nosniff")
+            .body(full(Bytes::from(raw.bytes)))
+            .unwrap_or_default(),
+        Ok(Ok(None)) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("x-berth-background", "1")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(empty())
+            .unwrap_or_default(),
+        Ok(Err(err)) => plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
 /// 统一出口：ETag / 304、缓存头、按需 gzip。`immutable` 是内容永不变的静态资源的路径：
 /// 永久缓存，压缩结果按路径留着，同一资源不再重复压缩。
 fn respond(
     request: &HeaderMap,
     status: StatusCode,
     mime: &str,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     immutable: Option<&str>,
 ) -> Response<Body> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1623,10 +1828,10 @@ fn respond(
         .status(status)
         .header(header::CONTENT_TYPE, mime)
         .header(header::VARY, "accept-encoding");
-    if bytes.len() >= GZIP_MIN_BYTES && compressible(mime) && accepts_gzip(request) {
+    if bytes.len() >= GZIP_MIN_BYTES && compressible(mime) && accepts(request, "gzip") {
         let gzipped = match immutable {
             Some(path) => static_gzip(path, &bytes),
-            None => gzip(Vec::new(), &bytes, flate2::Compression::default()).map(Bytes::from),
+            None => gzip(&bytes, flate2::Compression::fast()).map(Bytes::from),
         };
         if let Some(gzipped) = gzipped {
             return builder
@@ -1638,9 +1843,8 @@ fn respond(
     builder.body(full(bytes)).unwrap_or_default()
 }
 
-/// 压缩后追加到 `out` 之后（帧头可以先放进 `out`）。
-fn gzip(out: Vec<u8>, bytes: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(out, level);
+fn gzip(bytes: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder.write_all(bytes).ok()?;
     encoder.finish().ok()
 }
@@ -1652,7 +1856,7 @@ fn static_gzip(path: &str, bytes: &[u8]) -> Option<Bytes> {
     if let Some(hit) = CACHE.lock().expect("gzip cache").get(path) {
         return Some(hit.clone());
     }
-    let gzipped = Bytes::from(gzip(Vec::new(), bytes, flate2::Compression::default())?);
+    let gzipped = Bytes::from(gzip(bytes, flate2::Compression::default())?);
     CACHE
         .lock()
         .expect("gzip cache")
@@ -1668,18 +1872,26 @@ fn empty() -> Body {
     full(Vec::new())
 }
 
+fn empty_response(status: StatusCode) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .body(empty())
+        .unwrap_or_default()
+}
+
 fn compressible(mime: &str) -> bool {
     mime.starts_with("text/")
+        || mime == SNAPSHOT_MIME
         || ["javascript", "json", "svg", "xml", "wasm"]
             .iter()
             .any(|kind| mime.contains(kind))
 }
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
     headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("gzip"))
+        .is_some_and(|value| value.split(',').any(|item| item.trim().starts_with(encoding)))
 }
 
 /// 登录 cookie 名：dev 与正式版同 IP 不同端口，cookie 不分端口，名字要分开。
@@ -1708,13 +1920,10 @@ async fn login<R: tauri::Runtime>(remote: &Remote<R>, request: Request<Incoming>
     if request.method() != Method::POST {
         return html(StatusCode::OK, LOGIN_PAGE);
     }
-    let Ok(body) = http_body_util::Limited::new(request.into_body(), 4096)
-        .collect()
-        .await
-    else {
+    let Some(body) = read_body(request, 4096).await else {
         return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
     };
-    let input = String::from_utf8_lossy(&body.to_bytes()).into_owned();
+    let input = String::from_utf8_lossy(&body).into_owned();
     let session = remote.session.read().expect("remote session").clone();
     match session {
         Some(session) if listen::check_password(&input, &session).await => Response::builder()
@@ -1722,7 +1931,7 @@ async fn login<R: tauri::Runtime>(remote: &Remote<R>, request: Request<Incoming>
             .header(
                 header::SET_COOKIE,
                 format!(
-                    "{SESSION_COOKIE}={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000"
+                    "{SESSION_COOKIE}={session}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000"
                 ),
             )
             .body(empty())
@@ -1772,6 +1981,15 @@ mod tests {
         *client.disconnected_at.lock().unwrap() = Instant::now().checked_sub(for_);
     }
 
+    fn reply(body: &'static [u8]) -> Reply {
+        Reply {
+            ok: true,
+            mime: JSON_MIME,
+            body: Bytes::from_static(body),
+            took: Duration::ZERO,
+        }
+    }
+
     #[test]
     fn a_page_gone_past_the_grace_gets_no_events_and_is_told_to_reload() {
         let client = subscribed("e");
@@ -1810,27 +2028,54 @@ mod tests {
     }
 
     #[test]
-    fn a_full_response_queue_marks_the_page_lagged() {
-        let client = subscribed("e");
-        for _ in 0..RESPONSE_QUEUE {
-            client.queue_response(Message::Binary(Bytes::from_static(b"x")));
+    fn a_reconnect_replays_what_the_page_missed() {
+        let client = Client::new(true);
+        let (first, resumed, _) = client.connect(0);
+        assert!(!resumed, "第一条连接没有可续的状态");
+        for message in [&b"a"[..], b"b", b"c"] {
+            client.sent.lock().unwrap().record(Bytes::from_static(message));
         }
-        assert!(!client.lagged.load(Ordering::Relaxed));
-        client.queue_response(Message::Binary(Bytes::from_static(b"x")));
-        assert!(client.lagged.load(Ordering::Relaxed));
+        assert!(client.disconnect(first));
+        let (_, resumed, missing) = client.connect(1);
+        assert!(resumed);
+        assert_eq!(missing, [&b"b"[..], b"c"]);
+        assert!(!client.disconnect(first), "被接管的旧连接不算断线");
+    }
+
+    #[tokio::test]
+    async fn a_resent_call_runs_once() {
+        let client = Arc::new(Client::new(false));
+        let (release, gate) = oneshot::channel::<()>();
+        let runs = Arc::new(AtomicU64::new(0));
+        let run = |runs: Arc<AtomicU64>| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            reply(b"1")
+        };
+        let first = tokio::spawn(once(client.clone(), 7, {
+            let runs = runs.clone();
+            async move {
+                let _ = gate.await;
+                run(runs).await
+            }
+        }));
+        tokio::task::yield_now().await;
+        // 执行中重发：等同一个结果
+        let second = tokio::spawn(once(client.clone(), 7, run(runs.clone())));
+        tokio::task::yield_now().await;
+        let _ = release.send(());
+        assert_eq!(first.await.unwrap().body, second.await.unwrap().body);
+        // 已完成后重发：回放
+        assert_eq!(once(client.clone(), 7, run(runs.clone())).await.body, "1");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // 结果被挤出后重发：不再执行，让页面重试
+        client.calls.lock().unwrap().done.clear();
+        assert!(!once(client, 7, run(runs.clone())).await.ok);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn event_frames_gunzip_to_the_plain_line_and_static_assets_compress_once() {
-        let line = br#"{"e":"x","p":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
-        let frame = gzip(vec![FRAME_EVENT_GZIP], line, flate2::Compression::fast()).unwrap();
-        assert_eq!(frame[0], FRAME_EVENT_GZIP);
-        let mut plain = Vec::new();
-        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&frame[1..]), &mut plain)
-            .unwrap();
-        assert_eq!(plain, line);
-
-        let first = static_gzip("/_next/static/test.js", line).unwrap();
+    fn static_assets_compress_once() {
+        let first = static_gzip("/_next/static/test.js", b"aaaaaaaa").unwrap();
         // 第二次不再压缩：内容不同也拿回缓存的同一份（同一块内存）。
         let second = static_gzip("/_next/static/test.js", b"changed").unwrap();
         assert_eq!(first.as_ptr(), second.as_ptr());

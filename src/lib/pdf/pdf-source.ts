@@ -1,7 +1,12 @@
 import { getTransport, isDesktop } from "@/lib/transport"
+import { isRemoteBrowser } from "@/lib/transport/detect"
 import { parseDeviceRef } from "@/lib/transport/device"
 
 const MAX_LOCAL_RANGE_BYTES = 256 * 1024
+// 远程浏览器把读过的块存进 Cache Storage：同一版本（长度、修改时间、文件 id 都没变）刷新后再打开
+// 不再下载。打开时删掉同一文件其他版本的块；总块数超过上限时丢最早存的。
+const RANGE_CACHE = "berth-pdf-ranges"
+const RANGE_CACHE_ENTRIES = 2048
 
 export interface PdfFileRef {
   rootPath: string
@@ -45,6 +50,34 @@ function coercePdfRangeBytes(result: unknown): Uint8Array {
   )
 }
 
+const fileCacheUrl = (file: PdfFileRef) =>
+  new URL(
+    `/__berth/pdf-cache/${encodeURIComponent(file.rootPath)}/${encodeURIComponent(file.path)}/`,
+    location.href
+  ).href
+
+async function openRangeCache(
+  file: PdfFileRef,
+  version: string
+): Promise<Cache | null> {
+  if (!isRemoteBrowser() || typeof caches === "undefined") return null
+  try {
+    const cache = await caches.open(RANGE_CACHE)
+    const prefix = fileCacheUrl(file)
+    const current = `${prefix}${encodeURIComponent(version)}/`
+    const keys = await cache.keys()
+    const stale = keys.filter(
+      (key) => key.url.startsWith(prefix) && !key.url.startsWith(current)
+    )
+    const kept = keys.filter((key) => !stale.includes(key))
+    for (const key of [...stale, ...kept.slice(0, -RANGE_CACHE_ENTRIES)])
+      await cache.delete(key)
+    return cache
+  } catch {
+    return null
+  }
+}
+
 async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
   const transport = getTransport()
   const opened = await transport.call<{
@@ -73,6 +106,23 @@ async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
       `PDF is too large to preview in-app (${length} bytes). Open externally instead.`
     )
   }
+  const cache = await openRangeCache(file, opened.sourceVersion)
+  const versionUrl = `${fileCacheUrl(file)}${encodeURIComponent(opened.sourceVersion)}/`
+  const readChunk = async (begin: number, end: number, signal: AbortSignal) => {
+    const url = `${versionUrl}${begin}-${end}`
+    const stored = await cache?.match(url).catch(() => undefined)
+    if (stored) return new Uint8Array(await stored.arrayBuffer())
+    const chunk = coercePdfRangeBytes(
+      await transport.call(
+        "read_local_pdf_range",
+        { sourceId: opened.sourceId, begin, end },
+        { ...options, signal }
+      )
+    )
+    if (chunk.byteLength === end - begin)
+      void cache?.put(url, new Response(chunk.slice())).catch(() => undefined)
+    return chunk
+  }
   return {
     kind: "range",
     length,
@@ -89,23 +139,15 @@ async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
       ) {
         const chunkEnd = Math.min(chunkBegin + MAX_LOCAL_RANGE_BYTES, end)
         chunks.push(
-          transport
-            .call(
-              "read_local_pdf_range",
-              { sourceId: opened.sourceId, begin: chunkBegin, end: chunkEnd },
-              options
-            )
-            .then((result) => {
-              if (signal.aborted)
-                throw new DOMException("Aborted", "AbortError")
-              const chunk = coercePdfRangeBytes(result)
-              if (chunk.byteLength !== chunkEnd - chunkBegin) {
-                throw new Error(
-                  `PDF range size mismatch: expected ${chunkEnd - chunkBegin}, got ${chunk.byteLength}`
-                )
-              }
-              bytes.set(chunk, chunkBegin - begin)
-            })
+          readChunk(chunkBegin, chunkEnd, signal).then((chunk) => {
+            if (signal.aborted) throw new DOMException("Aborted", "AbortError")
+            if (chunk.byteLength !== chunkEnd - chunkBegin) {
+              throw new Error(
+                `PDF range size mismatch: expected ${chunkEnd - chunkBegin}, got ${chunk.byteLength}`
+              )
+            }
+            bytes.set(chunk, chunkBegin - begin)
+          })
         )
       }
       await Promise.all(chunks)

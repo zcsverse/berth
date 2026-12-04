@@ -1,8 +1,7 @@
-import { gzipSync } from "node:zlib"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createRemoteSession } from "./remote-line"
 
-/** 假的 WebSocket：记下发出的帧，测试里手动开、收、断。 */
+/** 假的终端专线 WebSocket：记下发出的帧，测试里手动开、收、断。 */
 class FakeSocket {
   static all: FakeSocket[] = []
   readonly sent: (string | Uint8Array)[] = []
@@ -17,9 +16,9 @@ class FakeSocket {
     this.sent.push(data)
   }
   close() {}
-  open() {
+  open(resumed = false) {
     this.onopen?.()
-    this.onmessage?.({ data: '{"resumed":false}' })
+    this.onmessage?.({ data: JSON.stringify({ resumed }) })
   }
   receive(data: ArrayBuffer | string) {
     this.onmessage?.({ data })
@@ -27,42 +26,83 @@ class FakeSocket {
   drop() {
     this.onclose?.({ code: 1006 })
   }
-  /** 发出的二进制请求帧：meta 与请求体。 */
-  requests() {
-    return this.sent
-      .filter((d): d is Uint8Array => d instanceof Uint8Array && d[0] === 0)
-      .map((d) => {
-        const len = new DataView(d.buffer, d.byteOffset).getUint32(0)
-        return {
-          meta: JSON.parse(new TextDecoder().decode(d.subarray(4, 4 + len))),
-          body: new TextDecoder().decode(d.subarray(4 + len)),
-        }
-      })
+  inputs() {
+    return this.sent.filter((d) => d instanceof Uint8Array && d[0] === 4)
   }
 }
 
-/** `[2][u32 id][u8 flags][u32 ms][u64 etag][body]` */
-function response(id: number, flags: number, etag: bigint, body: string) {
-  const bytes = new TextEncoder().encode(body)
-  const out = new Uint8Array(18 + bytes.length)
-  const view = new DataView(out.buffer)
-  out[0] = 2
-  view.setUint32(1, id)
-  out[5] = flags
-  view.setBigUint64(10, etag)
-  out.set(bytes, 18)
-  return out.buffer
+/** 假的事件流。 */
+class FakeEventSource {
+  static CLOSED = 2
+  static all: FakeEventSource[] = []
+  readyState = 1
+  onmessage: ((event: { data: string; lastEventId: string }) => void) | null =
+    null
+  onerror: (() => void) | null = null
+  private listeners = new Map<string, ((event: { data: string }) => void)[]>()
+  constructor(readonly url: string) {
+    FakeEventSource.all.push(this)
+  }
+  addEventListener(name: string, listener: (event: { data: string }) => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener])
+  }
+  close() {
+    this.readyState = FakeEventSource.CLOSED
+  }
+  hello(resumed: boolean) {
+    for (const listener of this.listeners.get("hello") ?? [])
+      listener({ data: JSON.stringify({ resumed }) })
+  }
+  event(id: number, e: string, p: unknown) {
+    this.onmessage?.({
+      data: JSON.stringify({ e, p }),
+      lastEventId: String(id),
+    })
+  }
 }
 
-const OK_JSON_WHOLE = 1 | 2 | 4 | 8
-const NOT_MODIFIED = OK_JSON_WHOLE | 32
+interface Sent {
+  path: string
+  init: RequestInit
+  resolve(response: Response): void
+  reject(error: unknown): void
+}
+
+/** 假的 HTTP：记下请求，测试里逐个回。中止即以 AbortError 拒绝。`pong`：探测立即有回音。 */
+function fakeRequest({ pong = false } = {}) {
+  const sent: Sent[] = []
+  const request = (path: string, init: RequestInit = {}) =>
+    new Promise<Response>((resolve, reject) => {
+      if (pong && path === "/__berth/ping")
+        return resolve(new Response(null, { status: 204 }))
+      sent.push({ path, init, resolve, reject })
+      init.signal?.addEventListener("abort", () =>
+        reject(new DOMException("Aborted", "AbortError"))
+      )
+    })
+  const calls = () => sent.filter((s) => s.path.startsWith("/__berth/invoke/"))
+  const pings = () => sent.filter((s) => s.path === "/__berth/ping")
+  return { sent, request, calls, pings }
+}
+
+const header = (sent: Sent, name: string) =>
+  (sent.init.headers as Record<string, string>)[name]
+
+const json = (body: unknown, init: ResponseInit = {}) =>
+  new Response(JSON.stringify(body), {
+    ...init,
+    headers: { "content-type": "application/json", ...init.headers },
+  })
+
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 function session(
+  http: ReturnType<typeof fakeRequest>,
   overrides: Partial<Parameters<typeof createRemoteSession>[0]> = {}
 ) {
   return createRemoteSession({
-    url: (path) => `ws://host${path}`,
+    base: () => "https://host",
+    request: http.request,
     deliver: () => {},
     alive: () => true,
     onEvent: () => {},
@@ -72,88 +112,276 @@ function session(
   })
 }
 
-/** `[5][gzip 后的 {"e","p"}]` */
-function gzipEvent(e: string, p: unknown) {
-  const gz = gzipSync(JSON.stringify({ e, p }))
-  const out = new Uint8Array(1 + gz.length)
-  out[0] = 5
-  out.set(gz, 1)
-  return out.buffer
-}
-
 describe("remote line", () => {
   beforeEach(() => {
     FakeSocket.all = []
+    FakeEventSource.all = []
     vi.stubGlobal("WebSocket", FakeSocket)
+    vi.stubGlobal("EventSource", FakeEventSource)
   })
-  afterEach(() => vi.unstubAllGlobals())
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
 
   it("calls round-trip; an unchanged result comes back as a cached value", async () => {
-    const remote = session()
+    const http = fakeRequest()
+    const remote = session(http)
+    const first = remote.call("terminal_list_sessions", {}, { "x-a": "1" })
     await flush()
-    const [commands] = FakeSocket.all
-    expect(commands.url).toMatch(
-      /^ws:\/\/host\/__berth\/ws\?client=.+&received=0/
-    )
-    commands.open()
-
-    const first = remote.call("terminal_list_sessions", {})
-    let [request] = commands.requests()
-    expect(request.meta).toMatchObject({ id: 1, cmd: "terminal_list_sessions" })
-    commands.receive(response(1, OK_JSON_WHOLE, 0xabn, '[{"terminalId":"t"}]'))
+    const [call] = http.calls()
+    expect(call.path).toBe("/__berth/invoke/terminal_list_sessions")
+    expect(header(call, "berth-call")).toMatch(/^.+:1$/)
+    expect(header(call, "berth-h-x-a")).toBe("1")
+    expect(header(call, "berth-term")).toBeUndefined()
+    call.resolve(json([{ terminalId: "t" }], { headers: { etag: '"ab"' } }))
     await expect(first).resolves.toEqual([{ terminalId: "t" }])
 
     const second = remote.call("terminal_list_sessions", {})
-    request = commands.requests()[1]
-    expect(request.meta.etag).toBe("ab")
-    commands.receive(response(2, NOT_MODIFIED, 0xabn, ""))
+    await flush()
+    const again = http.calls()[1]
+    expect(header(again, "if-none-match")).toBe('"ab"')
+    again.resolve(new Response(null, { status: 304 }))
     await expect(second).resolves.toEqual([{ terminalId: "t" }])
   })
 
-  it("keys go out as input frames and survive a reconnect until acked", async () => {
+  it("dispose ends pending calls and stops reconnecting", async () => {
     vi.useFakeTimers()
-    const remote = session()
+    const http = fakeRequest()
+    const remote = session(http)
+    const pending = remote.call("terminal_list_sessions", {})
     await vi.advanceTimersByTimeAsync(0)
-    const terminal = FakeSocket.all.find((s) =>
-      s.url.includes("/__berth/term")
-    )!
+    // 线路断了：调用改为等恢复，后台开始退避探测
+    http.calls()[0].reject(new TypeError("network"))
+    await vi.advanceTimersByTimeAsync(0)
+
+    remote.dispose()
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+    const sent = http.sent.length
+    const sockets = FakeSocket.all.length
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(http.sent.length).toBe(sent)
+    expect(FakeSocket.all.length).toBe(sockets)
+    await expect(remote.call("x", {})).rejects.toMatchObject({
+      name: "AbortError",
+    })
+  })
+
+  it("a result over the size cap is not kept for 304", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    const big = "x".repeat(1024 * 1024 + 1)
+    const first = remote.call("read_file_base64", { path: "/a.png" })
+    await flush()
+    http.calls()[0].resolve(json(big, { headers: { etag: '"big"' } }))
+    await expect(first).resolves.toBe(big)
+
+    void remote.call("read_file_base64", { path: "/a.png" })
+    await flush()
+    expect(header(http.calls()[1], "if-none-match")).toBeUndefined()
+  })
+
+  /** 按名字分开的 Cache Storage 替身。 */
+  function fakeCaches() {
+    const named = new Map<string, Map<string, Response>>()
+    vi.stubGlobal("caches", {
+      open: async (name: string) => {
+        const entries = named.get(name) ?? new Map<string, Response>()
+        named.set(name, entries)
+        return {
+          match: async (url: string) => entries.get(url)?.clone(),
+          put: async (url: string, response: Response) => {
+            entries.delete(url)
+            entries.set(url, response)
+          },
+          keys: async () => [...entries.keys()].map((url) => ({ url })),
+          delete: async (request: string | { url: string }) =>
+            entries.delete(typeof request === "string" ? request : request.url),
+        }
+      },
+    })
+    return (name: string) => named.get(name)?.size ?? 0
+  }
+
+  /** 一个会话里调一次 `plugin_views`，宿主回 `body`（带 ETag）。 */
+  async function fetchOnce(request: string, body: string, etag: string) {
+    const http = fakeRequest()
+    const result = session(http).call("plugin_views", { request })
+    await flush()
+    http.calls()[0].resolve(json(body, { headers: { etag } }))
+    await expect(result).resolves.toBe(body)
+    await flush()
+  }
+
+  /** 刷新页面后再调：应带上存下的 ETag，304 时拿回存下的内容。 */
+  async function reloadTakes304(request: string, body: string, etag: string) {
+    const reloaded = fakeRequest()
+    const result = session(reloaded).call("plugin_views", { request })
+    await flush()
+    const again = reloaded.calls()[0]
+    expect(header(again, "if-none-match")).toBe(etag)
+    again.resolve(new Response(null, { status: 304 }))
+    await expect(result).resolves.toBe(body)
+  }
+
+  it("a large result is stored and outlives a reload: the next page takes a 304", async () => {
+    const size = fakeCaches()
+    const big = "x".repeat(1024 * 1024 + 1)
+    await fetchOnce("audio", big, '"big"')
+    expect(size("berth-results")).toBe(1)
+    await reloadTakes304("audio", big, '"big"')
+  })
+
+  it("medium results go to their own tier and cannot push a large one out", async () => {
+    const size = fakeCaches()
+    const big = "x".repeat(1024 * 1024 + 1)
+    await fetchOnce("audio", big, '"big"')
+    const image = "y".repeat(100 * 1024)
+    for (let i = 0; i < 70; i++) await fetchOnce(`img${i}`, image, `"i${i}"`)
+    expect(size("berth-results-small")).toBe(64)
+    expect(size("berth-results")).toBe(1)
+    await reloadTakes304("img69", image, '"i69"')
+    await reloadTakes304("audio", big, '"big"')
+  })
+
+  it("a command error rejects with the host's error value", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    const pending = remote.call("write_file", { path: "/x" })
+    await flush()
+    http.calls()[0].resolve(json({ code: "io" }, { status: 422 }))
+    await expect(pending).rejects.toEqual({ code: "io" })
+  })
+
+  it("a call that fails on the network is resent with the same id once the host answers", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http)
+    const pending = remote.call("create_file", { path: "/x" })
+    await vi.advanceTimersByTimeAsync(0)
+    http.calls()[0].reject(new TypeError("network"))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(http.calls()).toHaveLength(1)
+    // 线路恢复：探测有回音后同一 id 重发（宿主按 id 去重，不会执行两次）
+    http
+      .pings()
+      .at(-1)!
+      .resolve(new Response(null, { status: 204 }))
+    await vi.advanceTimersByTimeAsync(0)
+    const [first, resent] = http.calls()
+    expect(header(resent, "berth-call")).toBe(header(first, "berth-call"))
+    resent.resolve(json(true))
+    await expect(pending).resolves.toBe(true)
+  })
+
+  it("identical calls queued while offline go out once", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    const polls = [1, 2, 3].map(() => remote.call("get_git_head", { p: 1 }))
+    void remote.call("get_git_head", { p: 2 })
+    await flush()
+    const bodies = http
+      .calls()
+      .map((c) => new TextDecoder().decode(c.init.body as Uint8Array))
+    expect(bodies).toEqual(['{"p":1}', '{"p":2}'])
+    http.calls()[0].resolve(json("main"))
+    await expect(Promise.all(polls)).resolves.toEqual(["main", "main", "main"])
+  })
+
+  it("an aborted call rejects, resets its request, and is not resent", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    const abort = new AbortController()
+    const pending = remote.call("read_local_pdf_range", {}, {}, abort.signal)
+    await flush()
+    abort.abort()
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+    expect(http.calls()[0].init.signal?.aborted).toBe(true)
+    await flush()
+    expect(http.calls()).toHaveLength(1)
+  })
+
+  it("a host that stops answering pings has its calls aborted and resent", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http)
+    await vi.advanceTimersByTimeAsync(0)
+    FakeEventSource.all[0].hello(false)
+    const pending = remote.call("get_git_head", {})
+    await vi.advanceTimersByTimeAsync(0)
+    const stuck = http.calls()[0]
+    // 前台每 2 秒探测一次；15 秒没回音判死：在途调用中止，等线路恢复后重发
+    await vi.advanceTimersByTimeAsync(2000 + 15000)
+    expect(stuck.init.signal?.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(10)
+    http
+      .pings()
+      .at(-1)!
+      .resolve(new Response(null, { status: 204 }))
+    await vi.advanceTimersByTimeAsync(0)
+    const resent = http.calls().at(-1)!
+    expect(resent).not.toBe(stuck)
+    resent.resolve(json("main"))
+    await expect(pending).resolves.toBe("main")
+  })
+
+  it("attach rides the page's terminal line; keys go out as input frames and survive a reconnect until acked", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http)
+    await vi.advanceTimersByTimeAsync(0)
+    const terminal = FakeSocket.all[0]
+    expect(terminal.url).toMatch(
+      /^wss:\/\/host\/__berth\/term\?client=.+&received=0/
+    )
     terminal.open()
 
-    void remote.call("terminal_attach_channel", {
+    const attached = remote.call("terminal_attach_channel", {
       terminalId: "t",
       clientId: "c",
       onOutput: "__CHANNEL__:7",
     })
+    await vi.advanceTimersByTimeAsync(0)
+    const [attach] = http.calls()
+    expect(header(attach, "berth-term")).toBe(
+      header(attach, "berth-call").split(":")[0]
+    )
+    const meta = new TextEncoder().encode('{"rows":1}')
+    const snapshot = new Uint8Array(4 + meta.length + 2)
+    new DataView(snapshot.buffer).setUint32(0, meta.length)
+    snapshot.set(meta, 4)
+    snapshot.set([104, 105], 4 + meta.length)
+    attach.resolve(
+      new Response(snapshot, {
+        headers: { "content-type": "application/x-berth-snapshot" },
+      })
+    )
+    vi.useRealTimers()
+    await expect(attached).resolves.toEqual({ rows: 1, ansiBase64: "aGk=" })
+    vi.useFakeTimers()
+
     const write = () =>
       remote.call("terminal_write_attached_raw", new Uint8Array([104, 105]), {
         "x-berth-terminal-id": "t",
         "x-berth-client-id": "c",
       })
     await expect(write()).resolves.toBeNull()
-    const inputs = () =>
-      terminal.sent.filter((d) => d instanceof Uint8Array && d[0] === 4)
-    expect(inputs()).toHaveLength(1)
+    expect(terminal.inputs()).toHaveLength(1)
 
     // 断线重连：没确认的按键从原偏移补发。
     terminal.drop()
     await vi.advanceTimersByTimeAsync(600)
-    const again = FakeSocket.all.filter((s) =>
-      s.url.includes("/__berth/term")
-    )[1]
-    again.open()
-    expect(
-      again.sent.filter((d) => d instanceof Uint8Array && d[0] === 4)
-    ).toHaveLength(1)
-    vi.useRealTimers()
+    const again = FakeSocket.all[1]
+    again.open(true)
+    expect(again.inputs()).toHaveLength(1)
   })
 
-  it("a stalled line rides out a relay hiccup; keys typed in it are not dropped as stale", async () => {
+  it("a stalled terminal line rides out a relay hiccup; keys typed in it are not dropped as stale", async () => {
     vi.useFakeTimers()
-    const remote = session()
+    const http = fakeRequest()
+    const remote = session(http)
     await vi.advanceTimersByTimeAsync(0)
-    const terms = () =>
-      FakeSocket.all.filter((s) => s.url.includes("/__berth/term"))
-    terms()[0].open()
+    FakeSocket.all[0].open()
     void remote.call("terminal_attach_channel", {
       terminalId: "t",
       clientId: "c",
@@ -166,16 +394,13 @@ describe("remote line", () => {
 
     // 中继上常见的数秒卡顿：不拆连接（以前 5 秒就判死重建）。
     await vi.advanceTimersByTimeAsync(8000)
-    expect(terms()).toHaveLength(1)
+    expect(FakeSocket.all).toHaveLength(1)
 
     // 真断了：判死后立即重连，卡顿开始时敲的键照样补发。
     await vi.advanceTimersByTimeAsync(8000)
-    expect(terms()).toHaveLength(2)
-    terms()[1].open()
-    expect(
-      terms()[1].sent.filter((d) => d instanceof Uint8Array && d[0] === 4)
-    ).toHaveLength(1)
-    vi.useRealTimers()
+    expect(FakeSocket.all).toHaveLength(2)
+    FakeSocket.all[1].open(true)
+    expect(FakeSocket.all[1].inputs()).toHaveLength(1)
   })
 
   it("reports how long the line has been silent once it stalls, and clears on data", async () => {
@@ -189,24 +414,65 @@ describe("remote line", () => {
         "performance",
       ],
     })
+    const http = fakeRequest()
     const stall = vi.fn()
-    session({ stall })
+    session(http, { stall })
     await vi.advanceTimersByTimeAsync(0)
-    for (const socket of FakeSocket.all) socket.open()
+    FakeSocket.all[0].open()
+    FakeEventSource.all[0].hello(false)
 
     await vi.advanceTimersByTimeAsync(3000)
     expect(stall).toHaveBeenLastCalledWith(0)
     await vi.advanceTimersByTimeAsync(2000)
     expect(stall.mock.lastCall?.[0]).toBeGreaterThanOrEqual(4000)
 
-    for (const socket of FakeSocket.all) socket.receive('{"pong":true}')
+    for (const ping of http.pings())
+      ping.resolve(new Response(null, { status: 204 }))
+    FakeSocket.all[0].receive('{"pong":true}')
     await vi.advanceTimersByTimeAsync(1000)
     expect(stall).toHaveBeenLastCalledWith(0)
-    vi.useRealTimers()
+  })
+
+  it("a silent terminal line only counts as a stall while a terminal is attached", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    })
+    const http = fakeRequest()
+    const stall = vi.fn()
+    const remote = session(http, { stall })
+    await vi.advanceTimersByTimeAsync(0)
+    FakeSocket.all[0].open()
+    FakeEventSource.all[0].hello(false)
+
+    // 命令线照常回 ping，终端专线一直不回：没挂终端时不算卡。
+    const answerPings = () => {
+      for (const ping of http.pings())
+        ping.resolve(new Response(null, { status: 204 }))
+    }
+    for (let i = 0; i < 5; i += 1) {
+      answerPings()
+      await vi.advanceTimersByTimeAsync(1000)
+    }
+    expect(stall).toHaveBeenLastCalledWith(0)
+
+    void remote.call("terminal_attach_channel", {
+      terminalId: "t",
+      clientId: "c",
+      onOutput: "__CHANNEL__:7",
+    })
+    answerPings()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(stall.mock.lastCall?.[0]).toBeGreaterThanOrEqual(4000)
   })
 
   it("writing to a terminal that is not attached fails instead of going nowhere", async () => {
-    const remote = session()
+    const remote = session(fakeRequest())
     await expect(
       remote.call("terminal_write_attached_raw", new Uint8Array([1]), {
         "x-berth-terminal-id": "x",
@@ -215,43 +481,56 @@ describe("remote line", () => {
     ).rejects.toMatch(/not attached/)
   })
 
-  it("compressed event frames decode to the plain payload, in arrival order", async () => {
+  it("events arrive in order; subscriptions are posted for this page", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
     const seen: [string, unknown][] = []
-    session({ onEvent: (name, payload) => seen.push([name, payload]) })
-    await flush()
-    const [commands] = FakeSocket.all
-    expect(commands.url).toContain("ze=1")
-    commands.open()
-    const big = { tree: "x".repeat(5000) }
-    commands.receive('{"e":"a","p":1}')
-    commands.receive(gzipEvent("folder://workspace-state-event", big))
-    commands.receive('{"e":"b","p":2}')
-    await vi.waitFor(() => expect(seen).toHaveLength(3))
+    const remote = session(http, {
+      onEvent: (name, payload) => seen.push([name, payload]),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const [events] = FakeEventSource.all
+    expect(events.url).toMatch(
+      /^https:\/\/host\/__berth\/events\?client=.+&received=0$/
+    )
+    remote.setEvents(["a", "b"])
+    await vi.advanceTimersByTimeAsync(20)
+    const subscribe = http.sent.find((s) =>
+      s.path.startsWith("/__berth/subscribe")
+    )!
+    expect(subscribe.path).toBe(
+      `/__berth/subscribe?client=${new URL(events.url).searchParams.get("client")}`
+    )
+    expect(new TextDecoder().decode(subscribe.init.body as Uint8Array)).toBe(
+      '["a","b"]'
+    )
+    events.hello(false)
+    events.event(1, "a", 1)
+    events.event(2, "b", { x: 2 })
     expect(seen).toEqual([
       ["a", 1],
-      ["folder://workspace-state-event", big],
-      ["b", 2],
+      ["b", { x: 2 }],
     ])
   })
 
   it("a reconnect the host cannot resume (resumed=false) makes the page re-pull", async () => {
     vi.useFakeTimers()
     const onReset = vi.fn()
-    session({ onReset })
+    session(fakeRequest({ pong: true }), { onReset })
     await vi.advanceTimersByTimeAsync(0)
-    const lines = () =>
-      FakeSocket.all.filter((s) => s.url.includes("/__berth/ws"))
-    lines()[0].open()
+    FakeEventSource.all[0].hello(false)
+    FakeEventSource.all[0].event(3, "a", 1)
     expect(onReset).not.toHaveBeenCalled()
-    lines()[0].drop()
-    await vi.advanceTimersByTimeAsync(600)
-    lines()[1].onopen?.()
-    lines()[1].receive('{"resumed":true}')
+    // 宿主心跳停了：重建事件流，带上已收条数
+    await vi.advanceTimersByTimeAsync(40000 + 600)
+    const [, reopened] = FakeEventSource.all
+    expect(reopened.url).toContain("received=3")
+    reopened.hello(true)
     expect(onReset).not.toHaveBeenCalled()
-    lines()[1].drop()
+    reopened.close()
+    reopened.onerror?.()
     await vi.advanceTimersByTimeAsync(1100)
-    lines()[2].open()
+    FakeEventSource.all[2].hello(false)
     expect(onReset).toHaveBeenCalledTimes(1)
-    vi.useRealTimers()
   })
 })

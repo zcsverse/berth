@@ -4,6 +4,20 @@ vi.mock("@/lib/api", () => ({
   readWorkspaceFileBase64: vi.fn(async () => btoa("hello")),
 }))
 vi.mock("@/lib/platform", () => ({ openUrl: vi.fn(async () => {}) }))
+const pdf = vi.hoisted(() => ({
+  read: vi.fn(
+    async (begin: number, end: number) => new Uint8Array(end - begin)
+  ),
+  close: vi.fn(async () => {}),
+}))
+vi.mock("@/lib/pdf/pdf-source", () => ({
+  openPdfSource: vi.fn(async () => ({
+    kind: "range",
+    length: 100,
+    sourceVersion: "v",
+    ...pdf,
+  })),
+}))
 vi.mock("@/lib/plugins/plugin-views", () => ({
   callPluginBackend: vi.fn(async () => "stored"),
   runPluginAction: vi.fn(async () => 42),
@@ -45,6 +59,35 @@ describe("resolvePagePath", () => {
 })
 
 describe("handlePageCall", () => {
+  it("reads a PDF by range and closes it with the page", async () => {
+    const owned = new Set<string>()
+    const opened = (await handlePageCall(
+      host(),
+      "files.openPdf",
+      { path: "a.pdf" },
+      owned
+    )) as { id: string; length: number }
+    expect(opened.length).toBe(100)
+    const chunk = await handlePageCall(
+      host(),
+      "files.readPdf",
+      { id: opened.id, begin: 10, end: 20 },
+      owned
+    )
+    expect(chunk).toHaveLength(10)
+    expect(pdf.read).toHaveBeenCalledWith(10, 20, expect.any(AbortSignal))
+    await handlePageCall(host(), "files.closePdf", { id: opened.id }, owned)
+    expect(pdf.close).toHaveBeenCalled()
+    expect(owned.size).toBe(0)
+    await expect(
+      handlePageCall(host(), "files.readPdf", {
+        id: opened.id,
+        begin: 0,
+        end: 1,
+      })
+    ).rejects.toThrow(/closed/)
+  })
+
   it("reads files relative to the root only with project.files", async () => {
     await expect(
       handlePageCall(host(), "files.readText", { path: "notes/a.md" })

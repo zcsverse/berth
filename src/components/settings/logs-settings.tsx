@@ -42,7 +42,7 @@ import {
   subscribeLogAppended,
   subscribeLogSettingsChanged,
 } from "@/lib/api"
-import { revealItemInDir } from "@/lib/platform"
+import { isLocalDesktop, revealItemInDir } from "@/lib/platform"
 import { toErrorMessage } from "@/lib/app-error"
 import type {
   LogLevel,
@@ -777,18 +777,20 @@ export function LogsSettings() {
               <Trash2 className="h-3.5 w-3.5" />
               {t("clear")}
             </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                handleOpenFolder().catch((err) => {
-                  console.error("[LogsSettings] open folder failed:", err)
-                })
-              }}
-            >
-              <FolderOpen className="h-3.5 w-3.5" />
-              {t("openFolder")}
-            </Button>
+            {isLocalDesktop() && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  handleOpenFolder().catch((err) => {
+                    console.error("[LogsSettings] open folder failed:", err)
+                  })
+                }}
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {t("openFolder")}
+              </Button>
+            )}
           </div>
         </div>
 

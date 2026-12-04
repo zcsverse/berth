@@ -74,7 +74,8 @@ vi.mock("@/hooks/use-agent-profiles", () => ({
 }))
 
 vi.mock("@/lib/platform", () => ({
-  openPath: vi.fn(),
+  isLocalDesktop: () => true,
+  openUrl: vi.fn(),
 }))
 
 const relay: ModelProviderInfo = {

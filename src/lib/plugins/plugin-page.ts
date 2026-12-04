@@ -1,4 +1,5 @@
 import { readWorkspaceFileBase64 } from "@/lib/api"
+import { openPdfSource, type PdfSource } from "@/lib/pdf/pdf-source"
 import { openUrl } from "@/lib/platform"
 import {
   handleDevicesCall,
@@ -257,13 +258,60 @@ const decodeUtf8 = (base64: string) =>
     Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))
   )
 
-/** 页面的一次调用 → 宿主能力。导出给测试；不认识的方法 reject `unsupported`。 */
+/** 页面经 `files.openPdf` 打开的 PDF：按范围读，不整份传（远程慢线路上几 MB 的底图要等几分钟）。 */
+const pdfSources = new Map<
+  string,
+  { source: PdfSource; abort: AbortController }
+>()
+
+function pdfSource(id: unknown) {
+  const entry = pdfSources.get(String(id))
+  if (!entry) throw new PageError("not-found", "PDF handle is closed")
+  return entry
+}
+
+async function closePdfSource(id: string) {
+  const entry = pdfSources.get(id)
+  if (!entry) return
+  pdfSources.delete(id)
+  entry.abort.abort()
+  await entry.source.close()
+}
+
+/**
+ * 页面的一次调用 → 宿主能力。导出给测试；不认识的方法 reject `unsupported`。
+ * `owned`：这个页面打开的 PDF 句柄，页面关掉时一并关闭。
+ */
 export async function handlePageCall(
   host: PageHost,
   method: string,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  owned?: Set<string>
 ): Promise<unknown> {
   switch (method) {
+    case "files.openPdf": {
+      const root = requireFiles(host)
+      const source = await openPdfSource({
+        rootPath: root,
+        path: resolvePagePath(params.path),
+      })
+      const id = crypto.randomUUID()
+      pdfSources.set(id, { source, abort: new AbortController() })
+      owned?.add(id)
+      return { id, length: source.length }
+    }
+    case "files.readPdf": {
+      const { source, abort } = pdfSource(params.id)
+      if (source.kind !== "range") {
+        throw new PageError("unsupported", "PDF source is not range-readable")
+      }
+      return source.read(Number(params.begin), Number(params.end), abort.signal)
+    }
+    case "files.closePdf": {
+      owned?.delete(String(params.id))
+      await closePdfSource(String(params.id))
+      return null
+    }
     case "files.readBase64": {
       const root = requireFiles(host)
       return readWorkspaceFileBase64(root, resolvePagePath(params.path))
@@ -513,6 +561,7 @@ export function connectPluginPage(
   // 页面就绪前的通知与请求排队，`page.init` 之后按序送出
   let ready = false
   let queue: RpcMessage[] = []
+  const pdfHandles = new Set<string>()
 
   // 页面可能是不透明源（远程浏览器），只能以 "*" 投递；收方校验 source 是宿主窗口
   const deliver = (message: RpcMessage) =>
@@ -539,7 +588,7 @@ export function connectPluginPage(
     }
     if (message.id !== undefined) {
       const id = message.id
-      handlePageCall(host, message.method, params)
+      handlePageCall(host, message.method, params, pdfHandles)
         .then(
           (result) => post({ id, result: result ?? null }),
           (error: unknown) =>
@@ -667,6 +716,8 @@ export function connectPluginPage(
       for (const waiter of waiting.values())
         waiter.reject(new Error("page closed"))
       waiting.clear()
+      for (const id of pdfHandles) void closePdfSource(id)
+      pdfHandles.clear()
     },
   }
   const page = { host: () => host, connection }

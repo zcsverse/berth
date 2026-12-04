@@ -191,6 +191,8 @@ export function bindPdfReadingSelection(root: HTMLElement): () => void {
 
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return
+    // 手指交给浏览器：滑动是滚动，长按才选词。接管的话按下即起选区、滑动变扩选。
+    if (event.pointerType === "touch") return
     if (!pdfTextLayerFromNode(event.target as Node | null)) return
     cache = new WeakMap()
     const caret = caretFromPointInPdfTextLayer(

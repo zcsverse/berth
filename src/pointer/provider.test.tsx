@@ -230,6 +230,107 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
     })
   })
 
+  it("closes the toolbar when the source reports its selection gone after the DOM cleared", async () => {
+    const handle: { pointer: ReturnType<typeof usePointer> | null } = {
+      pointer: null,
+    }
+    function PreviewHarness() {
+      const pointer = usePointer()
+      useEffect(() => {
+        handle.pointer = pointer
+      }, [pointer])
+      return <div>Preview text</div>
+    }
+    const { getByText, getByRole, queryByRole } = renderWithProvider(
+      <PreviewHarness />
+    )
+    const textNode = getByText("Preview text")
+    const range = document.createRange()
+    range.selectNodeContents(textNode)
+    vi.spyOn(range, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 200,
+      bottom: 120,
+      width: 100,
+      height: 20,
+      x: 100,
+      y: 100,
+      toJSON: () => {},
+    })
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    handle.pointer!.reportSelection({
+      excerpt: "Preview text",
+      editable: false,
+    })
+    fireEvent.mouseUp(textNode, { button: 0 })
+    await waitFor(() => {
+      expect(getByRole("toolbar", { name: "Selection Actions" })).not.toBeNull()
+    })
+
+    // iOS 轻点旁边：浏览器清掉选区，预览层下一帧才报告选区没了
+    selection?.removeAllRanges()
+    fireEvent(document, new Event("selectionchange"))
+    // 等浏览器自己的 selectionchange 都派发完，预览层（rAF 合并）才报告
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(getByRole("toolbar", { name: "Selection Actions" })).not.toBeNull()
+    handle.pointer!.reportSelection(null)
+
+    await waitFor(() => {
+      expect(queryByRole("toolbar")).toBeNull()
+    })
+  })
+
+  it("clearing a report that is already empty does not re-sync the menu", async () => {
+    // 同 file-workspace-panel：按 pointer 依赖、卸载时报 null。菜单一变 pointer 就变，
+    // 若每次报 null 都重排菜单（setMenu），会和这里互相触发直到 React 报更新过深。
+    const handle: { pointer: ReturnType<typeof usePointer> | null } = {
+      pointer: null,
+    }
+    let renders = 0
+    function PanelHarness() {
+      const pointer = usePointer()
+      useEffect(() => {
+        handle.pointer = pointer
+        renders += 1
+      }, [pointer])
+      useEffect(() => () => pointer.reportSelection(null), [pointer])
+      return <div>Panel text</div>
+    }
+    const { getByText, getByRole } = renderWithProvider(<PanelHarness />)
+    const textNode = getByText("Panel text")
+    const range = document.createRange()
+    range.selectNodeContents(textNode)
+    vi.spyOn(range, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 200,
+      bottom: 120,
+      width: 100,
+      height: 20,
+      x: 100,
+      y: 100,
+      toJSON: () => {},
+    })
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    handle.pointer!.reportSelection({ excerpt: "Panel text", editable: false })
+    fireEvent.mouseUp(textNode, { button: 0 })
+    await waitFor(() => {
+      expect(getByRole("toolbar", { name: "Selection Actions" })).not.toBeNull()
+    })
+
+    // 选区还在时来源报告没了：菜单重排一次，之后不该再循环
+    renders = 0
+    handle.pointer!.reportSelection(null)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(renders).toBeLessThanOrEqual(2)
+    expect(getByRole("toolbar", { name: "Selection Actions" })).not.toBeNull()
+  })
+
   it("keeps floating toolbar open after releasing right-click on custom surface", async () => {
     function TerminalHarness() {
       const pointer = usePointer()

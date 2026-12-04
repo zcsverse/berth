@@ -9,6 +9,8 @@ export interface CallOptions {
   timeoutMs?: number
   /** 发给这台设备（不带项目参数的设备级调用，如对方的工具、服务商）；不填按参数里的设备地址路由。 */
   device?: number
+  /** 中止后不再等结果；远程连接上宿主同时丢掉还没发出的响应。桌面 IPC 不能中途取消，忽略。 */
+  signal?: AbortSignal
 }
 
 /**

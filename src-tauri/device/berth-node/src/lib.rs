@@ -51,3 +51,8 @@ pub use frame::{
     DataFrame, Decoder, Frame, Priority, ProtoError, SessionId, MAX_FRAME_LEN, PROTOCOL_VERSION,
 };
 pub use session::{Event, Message, Outgoing, Role, Session, Stats};
+
+/// 对方 GUI 设备 socket 上的远程访问协议版本（`src-tauri/src/remote/mod.rs`），由对方的设备概览报出。
+/// 与本机不一致时本机不连它的项目、提示升级：旧版对未知路径回静态页，事件流与命令只会反复失败。
+/// 2：命令与事件改走 HTTP/2（h2c）与 SSE。
+pub const REMOTE_PROTOCOL: u16 = 2;

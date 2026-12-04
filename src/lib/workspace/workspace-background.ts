@@ -8,7 +8,7 @@
 // provider; only the image itself round-trips through here.
 
 import { base64ToBlob } from "@/lib/files/local-image"
-import { getTransport } from "@/lib/transport"
+import { getTransport, probeRemoteBackgroundUrl } from "@/lib/transport"
 
 // ─── Types ───
 
@@ -115,6 +115,19 @@ export function revokeBackgroundObjectUrl(
 }
 
 // ─── Transport bindings (dual-mode) ───
+
+/**
+ * 解析当前工作区壁纸的可显示 URL：
+ * - 远程浏览器优先走受 cookie 鉴权的只读 `GET /__berth/background`（含 ETag/304），
+ *   让浏览器原生磁盘缓存接管，避免 16MB 壁纸经 Base64 驻留 JS 堆；
+ * - 旧版宿主（无 `x-berth-background` 响应头）或桌面端回退到 `background_read` + Blob URL。
+ */
+export async function resolveWorkspaceBackgroundUrl(): Promise<string | null> {
+  const remoteUrl = await probeRemoteBackgroundUrl()
+  if (remoteUrl !== undefined) return remoteUrl
+  const asset = await readWorkspaceBackground()
+  return asset ? createBackgroundObjectUrl(asset) : null
+}
 
 /** Returns the stored background asset, or `null` when none is set. */
 export async function readWorkspaceBackground(): Promise<BackgroundAsset | null> {

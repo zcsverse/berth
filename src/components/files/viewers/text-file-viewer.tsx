@@ -34,6 +34,7 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
 import { HtmlPreview } from "@/components/files/html-preview"
+import { useCtrlWheelZoom } from "@/components/files/file-viewer-runtime"
 import { useMarkdownLivePreview } from "@/components/files/use-markdown-live-preview"
 import { PreviewSelectionLayer } from "@/components/content-reference/preview-selection-layer"
 import { useFileReveal } from "./use-file-reveal"
@@ -109,6 +110,8 @@ export function TextFileViewer({
   const fileZoom = useWorkspaceFileStore(
     (state) => state.fileZoomByTab[tab.id] ?? 100
   )
+  const setFileZoom = useWorkspaceFileStore((state) => state.setFileZoom)
+  const viewerContainerRef = useRef<HTMLDivElement>(null)
   const { openFilePreview, updateFileTabContent, setFileTabComposing } =
     useWorkspaceRuntimeActions()
   const pointer = useOptionalPointer()
@@ -125,6 +128,15 @@ export function TextFileViewer({
   const previewRoot = owningFolder?.rootPath ?? io?.rootPath ?? null
   const isMarkdownEditor = kind === "markdown"
   const isHtmlPreview = isPreviewTab && kind === "html"
+  const handleWheelZoom = useCallback(
+    (direction: "in" | "out") => {
+      const current =
+        useWorkspaceFileStore.getState().fileZoomByTab[tab.id] ?? 100
+      setFileZoom(tab.id, current + (direction === "in" ? 10 : -10))
+    },
+    [setFileZoom, tab.id]
+  )
+  useCtrlWheelZoom(viewerContainerRef, handleWheelZoom, !isHtmlPreview)
   const markdownLivePreview = useMarkdownLivePreview({
     enabled: isMarkdownEditor,
     path,
@@ -294,7 +306,7 @@ export function TextFileViewer({
   }
 
   return (
-    <div className="h-full relative">
+    <div ref={viewerContainerRef} className="h-full relative">
       {tab.loading && <ViewerLoadingBadge />}
       <div className="h-full min-h-0 min-w-0 max-w-full overflow-hidden">
         {content !== "" || !tab.loading ? (

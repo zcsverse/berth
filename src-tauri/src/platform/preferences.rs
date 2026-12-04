@@ -44,7 +44,13 @@ pub fn save(prefs: &AppPreferences) -> io::Result<()> {
     }
     let serialized = serde_json::to_string_pretty(prefs)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    fs::write(&path, serialized)
+    // 先写临时文件再替换：写到一半被杀不会留下半截文件、让全部设置回到默认
+    crate::commands::workspace_files::atomic_write(&path, serialized.as_bytes()).map_err(|err| {
+        io::Error::other(match err.detail {
+            Some(detail) => format!("{}: {detail}", err.message),
+            None => err.message,
+        })
+    })
 }
 
 #[cfg(test)]

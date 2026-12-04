@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { create } from "zustand"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { subscribe } from "@/lib/platform"
+import { forgetDevice } from "@/lib/transport/device"
 import type { FolderDetail } from "@/lib/types"
 
 export interface Device {
@@ -123,7 +124,10 @@ export const showDeviceProject = (
   path: string,
   shown: boolean
 ) => call<string[]>("device.show", { deviceId, path, shown })
-export const removeDevice = (id: number) => call<null>("device.remove", { id })
+export const removeDevice = async (id: number) => {
+  await call<null>("device.remove", { id })
+  forgetDevice(id)
+}
 /** `~/.ssh/config` 里尚未添加的 Host 别名。 */
 export const deviceCandidates = () => call<string[]>("device.candidates")
 /** 本机公钥路径；没有就生成一把。 */
