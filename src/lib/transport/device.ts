@@ -15,6 +15,7 @@
 import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
 import { isRemoteBrowser } from "./detect"
+import { randomUUID } from "@/lib/utils"
 
 /** `device.stats` 的快照。字节为单位；`at` 毫秒；`load` 没有时为 null。 */
 export interface DeviceStats {
@@ -224,7 +225,7 @@ async function deviceFetch(
   init: RequestInit
 ): Promise<Response> {
   const { invoke } = await import("@tauri-apps/api/core")
-  const token = crypto.randomUUID()
+  const token = randomUUID()
   const cancel = () => {
     void invoke("device_fetch_cancel", { token }).catch(() => {})
   }
@@ -291,6 +292,24 @@ const devices = new Map<number, Device>()
 const broadcasts = new Map<string, Map<Handler, boolean>>()
 const stateWatchers = new Set<() => void>()
 
+let wakeListenerInstalled = false
+function ensureWakeListener() {
+  if (wakeListenerInstalled || typeof window === "undefined") return
+  wakeListenerInstalled = true
+  const notifyWake = () => {
+    if (devices.size === 0) return
+    void import("@/lib/runtime-bridge")
+      .then(({ runtimeBridgeOperation }) =>
+        runtimeBridgeOperation({ method: "device.reconnect", params: {} })
+      )
+      .catch(() => {})
+  }
+  window.addEventListener("online", notifyWake)
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") notifyWake()
+  })
+}
+
 function listen(
   device: Device,
   event: string,
@@ -320,6 +339,7 @@ export function deviceSession(
   deviceId: number,
   connect: () => Promise<number>
 ): Device {
+  ensureWakeListener()
   const existing = devices.get(deviceId)
   if (existing) return existing
   // 端口取一次，两条线共用；取到之后一次也没连上就重新取（对方 GUI 没开、刚关），

@@ -7,11 +7,16 @@ repository.workspace = true
 description = "Berth node protocol: frames, resumable sessions, priority scheduling and a worst-link simulator."
 
 [dependencies]
+base64 = "0.22"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "io-util", "process", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "io-util", "net", "process", "sync", "time", "macros"] }
 # 只用 stream 编解码；默认特性里的 legacy / zdict_builder 用不到。
 zstd = { version = "0.13", default-features = false }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network"] }

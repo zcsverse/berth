@@ -1,6 +1,24 @@
 import type { ModelProviderInfo } from "@/lib/types"
 import { archivedModels, parseModelEntry, type ProviderModel } from "./models"
 
+interface RawKeyGroup {
+  id?: string | number
+  name?: string
+  models?: unknown[]
+}
+
+/** 宽松解析 `discovery_json` 里的分组列表（兼容历史 `groupKeys` 字段）。 */
+function parseDiscoveryKeyGroups(discoveryJson?: string | null): RawKeyGroup[] {
+  if (!discoveryJson) return []
+  try {
+    const parsed = JSON.parse(discoveryJson)
+    const groups = parsed?.keyGroups || parsed?.groupKeys
+    return Array.isArray(groups) ? groups : []
+  } catch {
+    return []
+  }
+}
+
 /** 启动栏与设置页共用：档案上的模型列表。 */
 export function providerCatalogModels(
   provider: ModelProviderInfo,
@@ -20,27 +38,21 @@ export function providerCatalogModels(
       if (parsed.length > 0) return parsed
     }
   }
-  if (provider.discovery_json) {
-    try {
-      const parsed = JSON.parse(provider.discovery_json)
-      const groups = parsed?.keyGroups || parsed?.groupKeys
-      if (Array.isArray(groups)) {
-        const result: ProviderModel[] = []
-        const seen = new Set<string>()
-        for (const g of groups) {
-          if (Array.isArray(g.models)) {
-            for (const m of g.models) {
-              const model = parseModelEntry(m)
-              if (model && !seen.has(model.id)) {
-                seen.add(model.id)
-                result.push(model)
-              }
-            }
-          }
+  const groups = parseDiscoveryKeyGroups(provider.discovery_json)
+  if (groups.length > 0) {
+    const result: ProviderModel[] = []
+    const seen = new Set<string>()
+    for (const g of groups) {
+      if (!Array.isArray(g.models)) continue
+      for (const m of g.models) {
+        const model = parseModelEntry(m)
+        if (model && !seen.has(model.id)) {
+          seen.add(model.id)
+          result.push(model)
         }
-        if (result.length > 0) return result
       }
-    } catch {}
+    }
+    if (result.length > 0) return result
   }
   // 仅在未指定特定 agentType（如设置页回显）时，退回查找首个有效 overlay
   if (!agentType) {
@@ -89,26 +101,16 @@ export function launchModelOptions(
   models: ProviderModel[]
 ): LaunchModelOption[] {
   const groups = new Map<string, { id: string; name: string }[]>()
-  try {
-    const parsed = provider?.discovery_json
-      ? JSON.parse(provider.discovery_json)
-      : null
-    const list = parsed?.keyGroups || parsed?.groupKeys
-    if (Array.isArray(list)) {
-      list.forEach((group, index) => {
-        const id = String(group?.id ?? index + 1)
-        const name = String(group?.name || id)
-        for (const entry of Array.isArray(group?.models) ? group.models : []) {
-          const model = parseModelEntry(entry)
-          if (model)
-            groups.set(model.id, [
-              ...(groups.get(model.id) ?? []),
-              { id, name },
-            ])
-        }
-      })
+  parseDiscoveryKeyGroups(provider?.discovery_json).forEach((group, index) => {
+    const id = String(group?.id ?? index + 1)
+    const name = String(group?.name || id)
+    for (const entry of Array.isArray(group?.models) ? group.models : []) {
+      const model = parseModelEntry(entry)
+      if (model) {
+        groups.set(model.id, [...(groups.get(model.id) ?? []), { id, name }])
+      }
     }
-  } catch {}
+  })
   return models.flatMap((model) => {
     const owners = groups.get(model.id) ?? []
     if (owners.length < 2) return [{ value: model.id, label: model.id }]

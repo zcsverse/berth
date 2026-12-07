@@ -104,6 +104,9 @@
           }
         }
       ],
+      "telemetry": {
+        "otlp": {}
+      },
       "acp": true
     },
     "install": {

@@ -11,11 +11,23 @@ description = "Command-line frontend for the Berth terminal multiplexer."
 name = "berth"
 path = "src/main.rs"
 
+[features]
+default = ["serve"]
+# 无头宿主（berth serve）：包含 berth-core + 远程访问服务；关闭可编译轻量纯 CLI。
+serve = ["dep:berth-core", "dep:async-trait", "dep:tracing"]
+# 将前端静态导出目录（BERTH_EMBED_STATIC_DIR 或仓库根 out/）内嵌进二进制，实现真正单文件部署。
+embed-frontend = ["serve"]
+# 系统钥匙串（Secret Service）。默认关闭以避免在无头服务器上引入 libdbus，凭据存 0600 文件。
+os-keyring = ["serve", "berth-core/os-keyring"]
+
 [dependencies]
+async-trait = { version = "0.1", optional = true }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tracing = { version = "0.1", optional = true }
+berth-core = { path = "../../../core/berth-core", optional = true }
 berth-control-proto = { path = "../../../control/berth-control-proto" }
 berth-project-core = { path = "../../../project/berth-project-core" }
 berth-group = { path = "../../../project/berth-group" }
@@ -28,7 +40,7 @@ berth-tool-core = { path = "../../../tool/berth-tool-core" }
 berth-plugin-api = { path = "../../../tool/berth-plugin-api" }
 berth-provider-proxy = { path = "../../../provider/berth-provider-proxy" }
 berth-node = { path = "../../../device/berth-node" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "io-std", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "io-std", "macros", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 which = "7"
 

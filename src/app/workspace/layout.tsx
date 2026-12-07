@@ -22,7 +22,7 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { AppUiRuntime } from "@/components/runtime/app-ui-runtime"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { cn } from "@/lib/utils"
-import { isRemoteBrowser } from "@/lib/transport"
+import { isRemoteBrowser, useRemoteLiteMode } from "@/lib/transport"
 import { TabProvider } from "@/contexts/tab-context"
 import { PointerProvider } from "@/pointer"
 import { DevicesProvider } from "@/components/devices/devices"
@@ -48,6 +48,7 @@ import { FileWorkspaceTabBar } from "@/components/files/file-workspace-tab-bar"
 import { ExternalConflictDialog } from "@/components/files/external-conflict-dialog"
 import { DeepLinkBootstrap } from "@/components/workspace/deep-link-bootstrap"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
+import { GroupPermissionAlerts } from "@/components/project-management/group/group-permission-alerts"
 import { WorkspaceOpenFileListener } from "@/components/workspace/workspace-open-file-listener"
 import { WorkspaceCurrentSelection } from "@/components/workspace/workspace-current-selection"
 import { HeavyPluginsWarmup } from "@/components/ai-elements/heavy-plugins-warmup"
@@ -400,6 +401,7 @@ function MobileFolderTitleBar() {
 function MobileFolderWorkspaceShell() {
   useSettingsViewSync()
   const inlineChrome = useInlineMobileChrome()
+  const remoteLite = useRemoteLiteMode()
   const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
   const sidebarRestored = useAppUiStore((state) => state.sidebarRestored)
   const toggleSidebar = useAppUiStore((state) => state.toggleSidebar)
@@ -407,6 +409,7 @@ function MobileFolderWorkspaceShell() {
   const auxRestored = useAppUiStore((state) => state.auxPanelRestored)
   const toggleAux = useAppUiStore((state) => state.toggleAuxPanel)
   const keyboardOpen = useAppUiStore((state) => state.softKeyboardOpen)
+  const hideBottomBar = keyboardOpen || remoteLite
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden">
@@ -416,12 +419,12 @@ function MobileFolderWorkspaceShell() {
           showCloseButton={false}
           className={cn(
             "w-[85%] max-w-[360px] p-0 data-[side=left]:h-auto",
-            keyboardOpen
+            hideBottomBar
               ? "data-[side=left]:bottom-[var(--vv-gap,0px)]"
               : LEFT_ABOVE_STATUS_BAR
           )}
           overlayClassName={
-            keyboardOpen ? "bottom-[var(--vv-gap,0px)]" : ABOVE_STATUS_BAR
+            hideBottomBar ? "bottom-[var(--vv-gap,0px)]" : ABOVE_STATUS_BAR
           }
           // 状态栏露在抽屉下面且可点（项目段兼作侧栏下方面板的开关），点它不收起侧栏。
           onInteractOutside={(event) => {
@@ -459,7 +462,7 @@ function MobileFolderWorkspaceShell() {
             inlineChrome
               ? "data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top))]"
               : "data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top)+var(--spacing)*10)]",
-            keyboardOpen
+            hideBottomBar
               ? "pb-[env(safe-area-inset-bottom)] data-[side=right]:bottom-[var(--vv-gap,0px)]"
               : RIGHT_ABOVE_STATUS_BAR
           )}
@@ -792,7 +795,9 @@ function FolderLayoutShell() {
     workspaceBgImageBlur,
     workspaceBgFillMode,
   } = useWorkspaceBackground()
-  const showBackground = workspaceBgEnabled && workspaceBgImageUrl !== null
+  const remoteLite = useRemoteLiteMode()
+  const showBackground =
+    !remoteLite && workspaceBgEnabled && workspaceBgImageUrl !== null
   const fillStyle = FILL_MODE_STYLE[workspaceBgFillMode]
 
   return (
@@ -885,6 +890,8 @@ function WorkspaceLayoutInner() {
                             resolvable even with the aux file tree closed. */}
           <ExternalConflictDialog />
           <WorkspaceOpenFolderListener />
+          {/* 群成员停在审批上：任何页面都在状态栏告警里提醒。 */}
+          <GroupPermissionAlerts />
           {/* CLI control socket 的 `berth open` 请求：main 窗口打开文件。 */}
           <WorkspaceOpenFileListener />
           <WorkspaceCurrentSelection />

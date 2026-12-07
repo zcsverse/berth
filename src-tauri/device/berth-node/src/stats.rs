@@ -92,6 +92,21 @@ pub fn collect() -> Result<Stats, String> {
     guard.as_mut().expect("sampler").sample()
 }
 
+/// 仅采集当前网卡累计收发字节（与 [`collect`] 使用同一过滤规则，无 CPU 采样等待）。
+pub fn collect_net() -> Result<Net, String> {
+    let networks = Networks::new_with_refreshed_list().map_err(|error| error.to_string())?;
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    for (name, data) in networks.iter() {
+        if !keep_nic(&name.to_string_lossy()) {
+            continue;
+        }
+        rx = rx.saturating_add(data.total_received());
+        tx = tx.saturating_add(data.total_transmitted());
+    }
+    Ok(Net { rx, tx })
+}
+
 impl Sampler {
     fn open() -> Result<Self, String> {
         Ok(Self {

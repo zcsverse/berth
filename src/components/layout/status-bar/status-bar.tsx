@@ -6,6 +6,8 @@ import { StatusBarUpdate } from "@/components/layout/status-bar/status-bar-updat
 import { StatusBarUsage } from "@/components/layout/status-bar/status-bar-usage"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { useRemoteLiteMode } from "@/lib/transport"
 import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 import { StatusBarContext } from "@/components/layout/status-bar/status-bar-context"
 import { StatusBarProject } from "@/components/layout/status-bar/status-bar-project"
@@ -26,11 +28,12 @@ export const StatusBar = memo(function StatusBar({
   const setUsageStates = useStatusBarLaunchStore((s) => s.setUsageStates)
   // 只用 CSS 藏：用量段卸载会停掉启动栏依赖的用量同步。
   const keyboardOpen = useAppUiStore((s) => s.softKeyboardOpen)
+  const isMobile = useIsMobile()
+  const remoteLite = useRemoteLiteMode()
+  const hidden = keyboardOpen || (isMobile && remoteLite)
 
   return (
-    <div
-      className={cn("relative shrink-0", keyboardOpen && "hidden", className)}
-    >
+    <div className={cn("relative shrink-0", hidden && "hidden", className)}>
       {/* Segment widths track the sidebar / aux panes via CSS variables the
           shell writes (--status-left / --status-right); a collapsed pane
           falls back to content width so its segment never disappears. */}

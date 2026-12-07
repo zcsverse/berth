@@ -1,4 +1,5 @@
 import type { IDisposable, ITerminalAddon, Terminal } from "@xterm/xterm"
+import { isRemoteLiteMode } from "@/lib/transport"
 
 /**
  * 可见终端用 WebGL 渲染，DOM 渲染器兜底。
@@ -89,6 +90,8 @@ function loadWebglAddon(): Promise<() => WebglAddonLike> {
 }
 
 function forcedDom(): boolean {
+  // 远程轻量模式禁用 WebGL：免去下载 addon-webgl，且避免移动端 GL 上下文丢失与耗电
+  if (isRemoteLiteMode()) return true
   try {
     return localStorage.getItem(DEBUG_RENDERER_KEY) === "dom"
   } catch {

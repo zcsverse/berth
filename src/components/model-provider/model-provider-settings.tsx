@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react"
 import {
+  Bell,
+  CalendarClock,
   CloudDownload,
   Download,
   ExternalLink,
@@ -54,6 +56,8 @@ import {
   type KnownEndpoint,
 } from "@/components/model-provider/endpoint-list"
 import { LoginCardDetail } from "@/components/model-provider/login-card-detail"
+import { ProviderSubscriptionSection } from "@/components/model-provider/provider-subscription-section"
+import { ProviderTokenUsage } from "@/components/model-provider/provider-token-usage"
 import {
   createModelProvider,
   deleteModelProvider,
@@ -75,10 +79,27 @@ import {
   type LoginEntry,
   resolveProviderProtocolUrls,
   serializeModels,
+  listProviderSubscriptions,
+  saveProviderSubscription,
+  evaluateProviderAlerts,
+  setProviderAlertPrefs,
+  emptySubscriptionPayload,
+  monthlyEquivalentByCurrency,
+  daysUntilYmd,
+  formatCountdownSeconds,
+  alertSeverityWeight,
   type ModelApi,
   type ProviderModel,
+  type ProviderAlert,
+  type ProviderAlertPrefs,
+  type ProviderSubscriptionPayload,
 } from "@/lib/model-provider"
-import { fetchProviderBalance, type UsageState } from "@/lib/transport/usage"
+import {
+  fetchProviderBalance,
+  readAccountUsage,
+  subscribeProviderUsageUpdated,
+  type UsageState,
+} from "@/lib/transport/usage"
 import {
   isLocalDesktop,
   openFileDialog,
@@ -134,9 +155,29 @@ export function ModelProviderSettings() {
   const t = useTranslations("ModelProviderSettings")
   const [providers, setProviders] = useState<ModelProviderInfo[]>([])
   const [loading, setLoading] = useState(true)
-  /** 选中的档案 id;"new" = 新建空表单;null = 空态。 */
-  const [selected, setSelected] = useState<number | "new" | null>(null)
+  /** 选中的档案 id;"new" = 新建服务商;"new-ledger" = 新建纯订阅台账;null = 空态。 */
+  const [selected, setSelected] = useState<
+    number | "new" | "new-ledger" | null
+  >(null)
   const [importing, setImporting] = useState(false)
+  const [subscriptions, setSubscriptions] = useState<
+    Record<string, ProviderSubscriptionPayload>
+  >({})
+  const [usageByKey, setUsageByKey] = useState<Record<string, UsageState>>({})
+  const [alerts, setAlerts] = useState<ProviderAlert[]>([])
+  const [alertPrefs, setAlertPrefs] = useState<ProviderAlertPrefs>({
+    osNotificationsEnabled: true,
+    dndEnabled: false,
+    dndStart: "23:00",
+    dndEnd: "08:00",
+  })
+  const [filterKind, setFilterKind] = useState<
+    "all" | "callable" | "ledger" | "alerts"
+  >("all")
+  const [sortBy, setSortBy] = useState<"default" | "alerts" | "expiry">(
+    "default"
+  )
+  const [showAlertPrefs, setShowAlertPrefs] = useState(false)
   // 登录凭证卡由 tool.json `logins` 声明生成（不落库），同 loginId 并为一张卡。
   const [loginEntries, setLoginEntries] = useState<LoginEntry[]>([])
   const [loginCheckedAt, setLoginCheckedAt] = useState<Date | null>(null)
@@ -152,6 +193,65 @@ export function ModelProviderSettings() {
   useEffect(() => {
     void loadLogins()
   }, [loadLogins])
+  const loadSubscriptionsAndAlerts = useCallback(async () => {
+    try {
+      const [subs, snap] = await Promise.all([
+        listProviderSubscriptions().catch(
+          () => ({}) as Record<string, ProviderSubscriptionPayload>
+        ),
+        evaluateProviderAlerts(false).catch(() => null),
+      ])
+      setSubscriptions(subs ?? {})
+      if (snap) {
+        setAlerts(snap.alerts ?? [])
+        if (snap.prefs) setAlertPrefs(snap.prefs)
+      }
+    } catch {
+      // 忽略异常，不影响主列表
+    }
+  }, [])
+  useEffect(() => {
+    void loadSubscriptionsAndAlerts()
+  }, [loadSubscriptionsAndAlerts])
+  useEffect(() => {
+    let alive = true
+    const applyStates = (states: UsageState[]) => {
+      if (!alive || !Array.isArray(states)) return
+      const next: Record<string, UsageState> = {}
+      for (const state of states) {
+        if (state.subject.startsWith("provider:")) {
+          next[state.subject] = state
+        } else {
+          next[`login:${state.subject}`] = state
+        }
+      }
+      setUsageByKey(next)
+    }
+    void readAccountUsage()
+      .then(applyStates)
+      .catch(() => {})
+    let unsub: (() => void) | null = null
+    void subscribeProviderUsageUpdated((state) => {
+      if (!alive || !state) return
+      const key = state.subject.startsWith("provider:")
+        ? state.subject
+        : `login:${state.subject}`
+      setUsageByKey((prev) => ({ ...prev, [key]: state }))
+      void loadSubscriptionsAndAlerts()
+    })
+      .then((fn) => {
+        if (alive) {
+          unsub = fn
+        } else {
+          fn()
+        }
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+      unsub?.()
+    }
+  }, [loadSubscriptionsAndAlerts])
   const loginCards = useMemo(() => {
     const cards = new Map<string, LoginEntry[]>()
     for (const entry of loginEntries) {
@@ -160,10 +260,140 @@ export function ModelProviderSettings() {
     return [...cards.values()]
   }, [loginEntries])
   const selectedLogin = loginCards.find((card) => card[0]?.loginId === loginId)
-  const selectProvider = (id: number | "new" | null) => {
+  const selectProvider = (id: number | "new" | "new-ledger" | null) => {
     setLoginId(null)
     setSelected(id)
   }
+
+  const alertsByKey = useMemo(() => {
+    const map = new Map<string, ProviderAlert[]>()
+    for (const alert of alerts) {
+      const list = map.get(alert.targetKey) ?? []
+      list.push(alert)
+      map.set(alert.targetKey, list)
+    }
+    return map
+  }, [alerts])
+
+  const monthlyTotals = useMemo(
+    () => monthlyEquivalentByCurrency(subscriptions),
+    [subscriptions]
+  )
+
+  const formatAlertBadge = useCallback(
+    (targetKey: string) => {
+      const top = alertsByKey.get(targetKey)?.[0]
+      if (!top) return null
+      let label = ""
+      if (top.kind === "expired") {
+        label = t("sub.badgeExpired")
+      } else if (top.kind === "expiring_soon") {
+        const d = top.daysRemaining ?? 0
+        label =
+          d === 0
+            ? t("sub.badgeExpiresToday")
+            : t("sub.badgeExpiresIn", { days: d })
+      } else if (top.kind === "reset_card_expired") {
+        label = t("sub.badgeCardExpired")
+      } else if (top.kind === "reset_card_expiring") {
+        label = t("sub.badgeCardExpiring", { days: top.daysRemaining ?? 0 })
+      } else if (top.kind === "low_balance") {
+        label = t("sub.badgeLowBalance")
+      } else if (top.kind === "waste_risk") {
+        label = t("sub.badgeWaste", { percent: top.remainingPercent ?? 0 })
+      }
+      return { label, severity: top.severity }
+    },
+    [alertsByKey, t]
+  )
+
+  const formatLiveSummary = useCallback(
+    (targetKey: string): string | null => {
+      const state = usageByKey[targetKey]
+      if (!state || state.status !== "ready" || state.windows.length === 0) {
+        return null
+      }
+      const win = state.windows[0]
+      if (win.usedPercent != null) {
+        const rem = Math.max(0, Math.min(100, 100 - win.usedPercent))
+        const nowSecs = Math.floor(Date.now() / 1000)
+        const resetSecs =
+          win.resetsAt != null
+            ? (win.resetsAt > 1_000_000_000_000
+                ? Math.floor(win.resetsAt / 1000)
+                : win.resetsAt) - nowSecs
+            : null
+        return resetSecs && resetSecs > 0
+          ? `${rem}% · ${formatCountdownSeconds(resetSecs)}`
+          : `${rem}%`
+      }
+      if (win.remaining != null) {
+        const unit =
+          win.unit === "CNY"
+            ? "¥"
+            : win.unit === "USD"
+              ? "$"
+              : `${win.unit ?? ""} `
+        return `${unit}${win.remaining.toFixed(1)}`
+      }
+      return null
+    },
+    [usageByKey]
+  )
+
+  const visibleProviders = useMemo(() => {
+    const filtered = providers.filter((p) => {
+      const key = `provider:${p.id}`
+      if (filterKind === "callable") return p.kind !== "ledger"
+      if (filterKind === "ledger") return p.kind === "ledger"
+      if (filterKind === "alerts")
+        return (alertsByKey.get(key)?.length ?? 0) > 0
+      return true
+    })
+    if (sortBy === "default") return filtered
+    return [...filtered].sort((a, b) => {
+      const keyA = `provider:${a.id}`
+      const keyB = `provider:${b.id}`
+      if (sortBy === "alerts") {
+        const wa = alertSeverityWeight(alertsByKey.get(keyA)?.[0]?.severity)
+        const wb = alertSeverityWeight(alertsByKey.get(keyB)?.[0]?.severity)
+        if (wa !== wb) return wb - wa
+      }
+      if (sortBy === "expiry" || sortBy === "alerts") {
+        const da = daysUntilYmd(subscriptions[keyA]?.subscription?.expiresAt)
+        const db = daysUntilYmd(subscriptions[keyB]?.subscription?.expiresAt)
+        const na = da ?? 999_999
+        const nb = db ?? 999_999
+        if (na !== nb) return na - nb
+      }
+      return a.id - b.id
+    })
+  }, [alertsByKey, filterKind, providers, sortBy, subscriptions])
+
+  const visibleLoginCards = useMemo(() => {
+    if (filterKind === "ledger") return []
+    if (filterKind === "alerts") {
+      return loginCards.filter((card) => {
+        const usageEntry = card.find((item) => item.hasUsage && item.agentType)
+        const key = `login:${usageEntry?.agentType || card[0]?.agentType || card[0]?.loginId || ""}`
+        return (alertsByKey.get(key)?.length ?? 0) > 0
+      })
+    }
+    return loginCards
+  }, [alertsByKey, filterKind, loginCards])
+
+  const handleUpdateAlertPrefs = useCallback(
+    async (next: ProviderAlertPrefs) => {
+      setAlertPrefs(next)
+      try {
+        const saved = await setProviderAlertPrefs(next)
+        setAlertPrefs(saved)
+      } catch (err: unknown) {
+        toast.error(toErrorMessage(err))
+      }
+    },
+    []
+  )
 
   const loadProviders = useCallback(async () => {
     try {
@@ -182,7 +412,7 @@ export function ModelProviderSettings() {
 
   // 选中行被删/被过滤时回落到空态。
   useEffect(() => {
-    if (selected === "new") return
+    if (selected === "new" || selected === "new-ledger") return
     if (selected != null && !providers.some((p) => p.id === selected)) {
       setSelected(null)
     }
@@ -190,7 +420,7 @@ export function ModelProviderSettings() {
 
   const selectedProvider = useMemo(
     () =>
-      selected === "new" || selected == null
+      selected === "new" || selected === "new-ledger" || selected == null
         ? null
         : (providers.find((p) => p.id === selected) ?? null),
     [providers, selected]
@@ -253,10 +483,10 @@ export function ModelProviderSettings() {
 
   const afterSave = useCallback(
     async (id?: number) => {
-      await loadProviders()
+      await Promise.all([loadProviders(), loadSubscriptionsAndAlerts()])
       setSelected(id ?? null)
     },
-    [loadProviders]
+    [loadProviders, loadSubscriptionsAndAlerts]
   )
 
   return (
@@ -295,6 +525,12 @@ export function ModelProviderSettings() {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem
+                      onSelect={() => selectProvider("new-ledger")}
+                    >
+                      <CalendarClock className="h-3.5 w-3.5" />
+                      {t("sub.newLedger")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
                       onSelect={() => void handleImportCcSwitch()}
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -318,39 +554,194 @@ export function ModelProviderSettings() {
                     )}
                   </DropdownMenuContent>
                 </DropdownMenu>
+                <Button
+                  size="sm"
+                  variant={showAlertPrefs ? "secondary" : "outline"}
+                  className="relative h-7 w-7 shrink-0 px-0"
+                  title={t("sub.alertSettings")}
+                  aria-label={t("sub.alertSettings")}
+                  onClick={() => setShowAlertPrefs((v) => !v)}
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  {alerts.length > 0 && (
+                    <span className="absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-destructive px-0.5 text-[9px] font-semibold text-destructive-foreground">
+                      {alerts.length}
+                    </span>
+                  )}
+                </Button>
               </div>
+
+              {showAlertPrefs && (
+                <div className="space-y-2 rounded-md border bg-muted/20 p-2 text-[11px]">
+                  <label className="flex items-center justify-between gap-2">
+                    <span>{t("sub.osNotifications")}</span>
+                    <Switch
+                      checked={alertPrefs.osNotificationsEnabled}
+                      onCheckedChange={(osNotificationsEnabled) =>
+                        void handleUpdateAlertPrefs({
+                          ...alertPrefs,
+                          osNotificationsEnabled,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span>{t("sub.dndEnabled")}</span>
+                    <Switch
+                      checked={alertPrefs.dndEnabled}
+                      onCheckedChange={(dndEnabled) =>
+                        void handleUpdateAlertPrefs({
+                          ...alertPrefs,
+                          dndEnabled,
+                        })
+                      }
+                    />
+                  </label>
+                  {alertPrefs.dndEnabled && (
+                    <div className="flex items-center gap-1">
+                      <Input
+                        type="time"
+                        className="h-6 flex-1 px-1 text-[11px]"
+                        value={alertPrefs.dndStart}
+                        onChange={(e) =>
+                          void handleUpdateAlertPrefs({
+                            ...alertPrefs,
+                            dndStart: e.target.value || "23:00",
+                          })
+                        }
+                      />
+                      <span>-</span>
+                      <Input
+                        type="time"
+                        className="h-6 flex-1 px-1 text-[11px]"
+                        value={alertPrefs.dndEnd}
+                        onChange={(e) =>
+                          void handleUpdateAlertPrefs({
+                            ...alertPrefs,
+                            dndEnd: e.target.value || "08:00",
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(monthlyTotals.length > 0 ||
+                providers.some((p) => p.kind === "ledger") ||
+                alerts.length > 0) && (
+                <div className="space-y-1">
+                  {monthlyTotals.length > 0 && (
+                    <div className="flex items-center justify-between px-0.5 text-[11px] text-muted-foreground">
+                      <span>{t("sub.monthlySummary")}</span>
+                      <span className="font-medium text-foreground">
+                        {monthlyTotals
+                          .map(
+                            (m) =>
+                              `${m.currency === "CNY" ? "¥" : m.currency === "USD" ? "$" : `${m.currency} `}${m.monthlyAmount}`
+                          )
+                          .join(" + ")}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1">
+                    <select
+                      value={filterKind}
+                      onChange={(e) =>
+                        setFilterKind(
+                          e.target.value as
+                            | "all"
+                            | "callable"
+                            | "ledger"
+                            | "alerts"
+                        )
+                      }
+                      className="h-6 flex-1 rounded border bg-background px-1 text-[11px]"
+                    >
+                      <option value="all">{t("sub.filterAll")}</option>
+                      <option value="callable">
+                        {t("sub.filterCallable")}
+                      </option>
+                      <option value="ledger">{t("sub.filterLedger")}</option>
+                      <option value="alerts">{t("sub.filterAlerts")}</option>
+                    </select>
+                    <select
+                      value={sortBy}
+                      onChange={(e) =>
+                        setSortBy(
+                          e.target.value as "default" | "alerts" | "expiry"
+                        )
+                      }
+                      className="h-6 flex-1 rounded border bg-background px-1 text-[11px]"
+                    >
+                      <option value="default">{t("sub.sortDefault")}</option>
+                      <option value="alerts">{t("sub.sortAlerts")}</option>
+                      <option value="expiry">{t("sub.sortExpiry")}</option>
+                    </select>
+                  </div>
+                </div>
+              )}
             </div>
             <ScrollArea className="min-h-0 flex-1">
               <div className="space-y-0.5 p-1.5">
-                {loginCards.length > 0 ? (
+                {visibleLoginCards.length > 0 ? (
                   <>
                     <div className="px-2.5 pb-0.5 pt-1 text-[11px] text-muted-foreground">
                       {t("loginSection")}
                     </div>
-                    {loginCards.map((card) => (
-                      <button
-                        key={card[0].loginId}
-                        type="button"
-                        onClick={() => {
-                          setSelected(null)
-                          setLoginId(card[0].loginId)
-                        }}
-                        className={cn(
-                          "flex w-full items-center rounded-md px-2.5 py-2 text-left text-sm transition-colors",
-                          selectedLogin === card
-                            ? "bg-muted font-medium text-foreground"
-                            : "text-foreground/80 hover:bg-muted/50 hover:text-foreground"
-                        )}
-                        title={card.map((entry) => entry.agentName).join(" · ")}
-                      >
-                        <span className="min-w-0 truncate">
-                          {card[0].label}
-                        </span>
-                        <span className="ml-auto shrink-0 pl-2 text-[10px] text-muted-foreground">
-                          {card.map((entry) => entry.agentName).join(" · ")}
-                        </span>
-                      </button>
-                    ))}
+                    {visibleLoginCards.map((card) => {
+                      const usageEntry = card.find(
+                        (item) => item.hasUsage && item.agentType
+                      )
+                      const loginKey = `login:${usageEntry?.agentType || card[0]?.agentType || card[0]?.loginId || ""}`
+                      const badge = formatAlertBadge(loginKey)
+                      const liveSummary = formatLiveSummary(loginKey)
+                      return (
+                        <button
+                          key={card[0].loginId}
+                          type="button"
+                          onClick={() => {
+                            setSelected(null)
+                            setLoginId(card[0].loginId)
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-1.5 rounded-md px-2.5 py-2 text-left text-sm transition-colors",
+                            selectedLogin === card
+                              ? "bg-muted font-medium text-foreground"
+                              : "text-foreground/80 hover:bg-muted/50 hover:text-foreground"
+                          )}
+                          title={card
+                            .map((entry) => entry.agentName)
+                            .join(" · ")}
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            {card[0].label}
+                          </span>
+                          {badge ? (
+                            <span
+                              className={cn(
+                                "shrink-0 rounded px-1 py-0.5 text-[10px] font-medium",
+                                badge.severity === "critical"
+                                  ? "bg-destructive/15 text-destructive"
+                                  : badge.severity === "warning"
+                                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                                    : "bg-blue-500/15 text-blue-600 dark:text-blue-400"
+                              )}
+                            >
+                              {badge.label}
+                            </span>
+                          ) : liveSummary ? (
+                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                              {liveSummary}
+                            </span>
+                          ) : (
+                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                              {card.map((entry) => entry.agentName).join(" · ")}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
                     <div className="my-1 border-t" />
                   </>
                 ) : null}
@@ -358,28 +749,57 @@ export function ModelProviderSettings() {
                   <div className="flex justify-center py-6">
                     <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
                   </div>
-                ) : providers.length === 0 ? (
+                ) : visibleProviders.length === 0 ? (
                   <div className="flex flex-col items-center gap-1 py-6 text-muted-foreground">
                     <Server className="h-6 w-6 opacity-40" />
                     <span className="text-[11px]">{t("noProviders")}</span>
                   </div>
                 ) : (
-                  providers.map((provider) => (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      onClick={() => selectProvider(provider.id)}
-                      className={cn(
-                        "flex w-full items-center rounded-md px-2.5 py-2 text-left text-sm transition-colors",
-                        selected === provider.id
-                          ? "bg-muted font-medium text-foreground"
-                          : "text-foreground/80 hover:bg-muted/50 hover:text-foreground"
-                      )}
-                      title={provider.name}
-                    >
-                      <span className="min-w-0 truncate">{provider.name}</span>
-                    </button>
-                  ))
+                  visibleProviders.map((provider) => {
+                    const key = `provider:${provider.id}`
+                    const badge = formatAlertBadge(key)
+                    const liveSummary = formatLiveSummary(key)
+                    return (
+                      <button
+                        key={provider.id}
+                        type="button"
+                        onClick={() => selectProvider(provider.id)}
+                        className={cn(
+                          "flex w-full items-center gap-1.5 rounded-md px-2.5 py-2 text-left text-sm transition-colors",
+                          selected === provider.id
+                            ? "bg-muted font-medium text-foreground"
+                            : "text-foreground/80 hover:bg-muted/50 hover:text-foreground"
+                        )}
+                        title={provider.name}
+                      >
+                        <span className="min-w-0 flex-1 truncate">
+                          {provider.name}
+                        </span>
+                        {badge ? (
+                          <span
+                            className={cn(
+                              "shrink-0 rounded px-1 py-0.5 text-[10px] font-medium",
+                              badge.severity === "critical"
+                                ? "bg-destructive/15 text-destructive"
+                                : badge.severity === "warning"
+                                  ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                                  : "bg-blue-500/15 text-blue-600 dark:text-blue-400"
+                            )}
+                          >
+                            {badge.label}
+                          </span>
+                        ) : liveSummary ? (
+                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                            {liveSummary}
+                          </span>
+                        ) : provider.kind === "ledger" ? (
+                          <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
+                            {t("sub.ledgerBadge")}
+                          </span>
+                        ) : null}
+                      </button>
+                    )
+                  })
                 )}
               </div>
             </ScrollArea>
@@ -387,14 +807,29 @@ export function ModelProviderSettings() {
         }
       >
         {selectedLogin ? (
-          <LoginCardDetail
-            key={selectedLogin[0].loginId}
-            entries={selectedLogin}
-            checkedAt={loginCheckedAt}
-            onRecheck={() => void loadLogins()}
-          />
-        ) : selected === "new" ? (
+          (() => {
+            const usageEntry = selectedLogin.find(
+              (item) => item.hasUsage && item.agentType
+            )
+            const loginKey = `login:${usageEntry?.agentType || selectedLogin[0]?.agentType || selectedLogin[0]?.loginId || ""}`
+            return (
+              <LoginCardDetail
+                key={selectedLogin[0].loginId}
+                entries={selectedLogin}
+                checkedAt={loginCheckedAt}
+                onRecheck={() => void loadLogins()}
+                subscription={subscriptions[loginKey]}
+                onSubscriptionChange={(next) => {
+                  setSubscriptions((prev) => ({ ...prev, [loginKey]: next }))
+                  void loadSubscriptionsAndAlerts()
+                }}
+              />
+            )
+          })()
+        ) : selected === "new" || selected === "new-ledger" ? (
           <ProviderDetailForm
+            key={selected}
+            initialKind={selected === "new-ledger" ? "ledger" : "custom"}
             onSaved={afterSave}
             onCancel={() => setSelected(null)}
           />
@@ -402,6 +837,15 @@ export function ModelProviderSettings() {
           <ProviderDetailForm
             key={selectedProvider.id}
             provider={selectedProvider}
+            subscription={subscriptions[`provider:${selectedProvider.id}`]}
+            usageState={usageByKey[`provider:${selectedProvider.id}`] ?? null}
+            onSubscriptionChange={(next) => {
+              setSubscriptions((prev) => ({
+                ...prev,
+                [`provider:${selectedProvider.id}`]: next,
+              }))
+              void loadSubscriptionsAndAlerts()
+            }}
             onSaved={afterSave}
             onCancel={() => setSelected(null)}
           />
@@ -514,10 +958,21 @@ function parseViaProxy(discoveryJson?: string | null): boolean {
   }
 }
 
+/** 档案是否开启「在状态栏显示用量」（`discovery_json.showInStatusBar`，后端同名字段）。 */
+function parseShowInStatusBar(discoveryJson?: string | null): boolean {
+  if (!discoveryJson) return false
+  try {
+    return JSON.parse(discoveryJson)?.showInStatusBar === true
+  } catch {
+    return false
+  }
+}
+
 function serializeDiscoveryConfig(
   endpoints: EndpointRow[],
   keyGroups: KeyGroupItem[],
   viaProxy: boolean,
+  showInStatusBar: boolean,
   defaultApis: ModelApi[] | undefined,
   existingDiscoveryJson?: string | null
 ): string | null {
@@ -563,6 +1018,11 @@ function serializeDiscoveryConfig(
   } else {
     delete base.viaProxy
   }
+  if (showInStatusBar) {
+    base.showInStatusBar = true
+  } else {
+    delete base.showInStatusBar
+  }
   if (defaultApis?.length) {
     base.defaultApis = defaultApis
   } else {
@@ -575,16 +1035,31 @@ function serializeDiscoveryConfig(
 /** 档案详情表单(新建/编辑统一共用)。 */
 function ProviderDetailForm({
   provider,
+  initialKind = "custom",
+  subscription,
+  usageState = null,
+  onSubscriptionChange,
   onSaved,
   onCancel,
 }: {
   provider?: ModelProviderInfo
+  initialKind?: "custom" | "ledger"
+  subscription?: ProviderSubscriptionPayload
+  usageState?: UsageState | null
+  onSubscriptionChange?: (next: ProviderSubscriptionPayload) => void
   onSaved: (id?: number) => Promise<void>
   onCancel: () => void
 }) {
   const t = useTranslations("ModelProviderSettings")
+  const isLedger = (provider?.kind ?? initialKind) === "ledger"
   const [name, setName] = useState(provider?.name ?? "")
   const [website, setWebsite] = useState(provider?.website ?? "")
+  const [subDraft, setSubDraft] = useState<ProviderSubscriptionPayload>(
+    subscription ?? emptySubscriptionPayload()
+  )
+  useEffect(() => {
+    setSubDraft(subscription ?? emptySubscriptionPayload())
+  }, [subscription])
   // API 模式专属状态
   const [endpoints, setEndpoints] = useState<EndpointRow[]>(() => {
     const rows = parseEndpoints(provider?.discovery_json, provider?.api_url)
@@ -609,6 +1084,9 @@ function ProviderDetailForm({
   )
   const [viaProxy, setViaProxy] = useState(() =>
     parseViaProxy(provider?.discovery_json)
+  )
+  const [showInStatusBar, setShowInStatusBar] = useState(() =>
+    parseShowInStatusBar(provider?.discovery_json)
   )
   const [defaultApis, setDefaultApis] = useState(() =>
     providerDefaultApis(provider)
@@ -733,6 +1211,8 @@ function ProviderDetailForm({
         const result = await fetchProviderBalance({
           apiUrl: effectiveUrl,
           apiKey: group.key.trim(),
+          providerId: provider?.id ?? null,
+          providerName: name.trim() || provider?.name || null,
         })
         setGroupBalances((prev) => ({ ...prev, [group.id]: result }))
       } catch (err: unknown) {
@@ -741,7 +1221,7 @@ function ProviderDetailForm({
         setGroupBalanceLoading((prev) => ({ ...prev, [group.id]: false }))
       }
     },
-    [endpoints, t]
+    [endpoints, name, provider, t]
   )
 
   const handleAddKeyGroup = useCallback(() => {
@@ -792,6 +1272,47 @@ function ProviderDetailForm({
       setError(t("nameRequired"))
       return
     }
+    const websiteValue = website.trim() || null
+    if (isLedger) {
+      setSaving(true)
+      setError(null)
+      try {
+        if (provider) {
+          await updateModelProvider({
+            id: provider.id,
+            name: name.trim() !== provider.name ? name.trim() : undefined,
+            apiUrl: "",
+            apiKey: "",
+            agentType: "",
+            website:
+              (websiteValue ?? "") !== (provider.website ?? "")
+                ? (websiteValue ?? "")
+                : undefined,
+            kind: "ledger",
+          })
+          await saveProviderSubscription(`provider:${provider.id}`, subDraft)
+          toast.success(t("editSuccess"))
+          await onSaved(provider.id)
+        } else {
+          const created = await createModelProvider({
+            name: name.trim(),
+            apiUrl: "",
+            apiKey: "",
+            agentType: "",
+            website: websiteValue,
+            kind: "ledger",
+          })
+          await saveProviderSubscription(`provider:${created.id}`, subDraft)
+          toast.success(t("createSuccess"))
+          await onSaved(created.id)
+        }
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : t("saveFailed"))
+      } finally {
+        setSaving(false)
+      }
+      return
+    }
     // 旧 api_url 列存首个地址（已知协议优先），供旧读法回退。
     const effectiveUrl =
       KNOWN_ENDPOINTS.map((kind) => urlOf(endpoints, kind)).find(Boolean) ||
@@ -826,19 +1347,19 @@ function ProviderDetailForm({
       endpoints,
       keyGroups,
       viaProxy,
+      showInStatusBar,
       defaultApis,
       provider?.discovery_json
     )
     // 哪个 Agent 能用这份档案由端点 × 模型接口决定（启动档案按 tool.json apis 匹配），
     // 不再按 Agent 写白名单与逐 Agent 的模型副本；空 overlays 清掉旧版本留下的副本。
-    const websiteValue = website.trim() || null
     const kindValue = "custom"
 
     setSaving(true)
     setError(null)
     try {
       if (provider) {
-        const { affectedRunningSessions } = await updateModelProvider({
+        await updateModelProvider({
           id: provider.id,
           name: name.trim() !== provider.name ? name.trim() : undefined,
           apiUrl: effectiveUrl,
@@ -855,11 +1376,6 @@ function ProviderDetailForm({
           discoveryJson: discoveryJsonValue,
         })
         toast.success(t("editSuccess"))
-        if (affectedRunningSessions > 0) {
-          toast.info(
-            t("affectedRunningSessions", { count: affectedRunningSessions })
-          )
-        }
         await onSaved(provider.id)
       } else {
         const created = await createModelProvider({
@@ -874,6 +1390,16 @@ function ProviderDetailForm({
           overlays: [],
           discoveryJson: discoveryJsonValue,
         })
+        if (
+          subDraft.subscription ||
+          subDraft.quotaReset ||
+          subDraft.resetCards.length > 0
+        ) {
+          await saveProviderSubscription(
+            `provider:${created.id}`,
+            subDraft
+          ).catch(() => {})
+        }
         toast.success(t("createSuccess"))
         await onSaved(created.id)
       }
@@ -887,9 +1413,12 @@ function ProviderDetailForm({
     endpoints,
     keyGroups,
     viaProxy,
+    showInStatusBar,
     defaultApis,
     website,
     provider,
+    isLedger,
+    subDraft,
     t,
     onSaved,
   ])
@@ -909,7 +1438,6 @@ function ProviderDetailForm({
           : err instanceof Error
             ? err.message
             : String(err)
-      const prefix = "PROVIDER_IN_USE:"
       // 库里已删、前端仍缓存旧行时：当作删除成功并刷新名单
       if (/model provider not found/i.test(msg)) {
         toast.success(t("deleteSuccess"))
@@ -917,12 +1445,7 @@ function ProviderDetailForm({
         await onSaved()
         return
       }
-      if (msg.includes(prefix)) {
-        const agentNames = msg.substring(msg.indexOf(prefix) + prefix.length)
-        toast.error(t("deleteBlockedByAgent", { agents: agentNames }))
-      } else {
-        toast.error(msg)
-      }
+      toast.error(msg)
     }
   }, [provider, onSaved, t])
 
@@ -981,234 +1504,252 @@ function ProviderDetailForm({
             </div>
           </div>
 
-          <div className="space-y-4">
-            {/* 接口地址（按协议）：直接平铺，按需选填 */}
-            <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3">
-              <div>
-                <span className="text-xs font-medium text-foreground/90">
+          {!isLedger && (
+            <div className="space-y-4">
+              {/* 该服务商的按时间 × 模型 Token 用量（无数据时自动不显示） */}
+              {provider ? (
+                <ProviderTokenUsage providerKey={`provider:${provider.id}`} />
+              ) : null}
+
+              {/* 接口地址（按协议）：直接平铺，按需选填 */}
+              <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3">
+                <span className="block text-xs font-medium text-foreground/90">
                   {t("protocolUrls")}
                 </span>
-                <p className="text-[11px] text-muted-foreground">
-                  {t("protocolUrlsHint")}
-                </p>
-              </div>
-              <EndpointList
-                rows={endpoints}
-                onChange={setEndpoints}
-                providerId={provider?.id}
-                access={proxyAccess}
-              />
-              <div className="space-y-1 border-t pt-2.5">
-                <span className="text-xs font-medium text-foreground/90">
-                  {t("defaultApis")}
-                </span>
-                <ApiToggles
-                  value={defaultApis}
-                  label={(api) =>
-                    t("defaultApiToggle", { api: API_LABELS[api] })
-                  }
-                  onChange={setDefaultApis}
+                <EndpointList
+                  rows={endpoints}
+                  onChange={setEndpoints}
+                  providerId={provider?.id}
+                  access={proxyAccess}
                 />
-                <p className="text-[11px] text-muted-foreground">
-                  {t("defaultApisHint")}
-                </p>
+                <div className="space-y-1 border-t pt-2.5">
+                  <span className="text-xs font-medium text-foreground/90">
+                    {t("defaultApis")}
+                  </span>
+                  <ApiToggles
+                    value={defaultApis}
+                    label={(api) =>
+                      t("defaultApiToggle", { api: API_LABELS[api] })
+                    }
+                    onChange={setDefaultApis}
+                  />
+                </div>
               </div>
-            </div>
 
-            {/* 经 Berth 代理启动：Agent 只拿到本机代理地址与占位令牌 */}
-            <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/20 p-3">
-              <div>
+              {/* 经 Berth 代理启动：Agent 只拿到本机代理地址与占位令牌 */}
+              <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/20 p-3">
                 <label
                   htmlFor="mp-via-proxy"
                   className="text-xs font-medium text-foreground/90"
                 >
                   {t("viaProxy")}
                 </label>
-                <p className="text-[11px] text-muted-foreground">
-                  {t("viaProxyHint")}
-                </p>
-              </div>
-              <Switch
-                id="mp-via-proxy"
-                checked={viaProxy}
-                onCheckedChange={setViaProxy}
-              />
-            </div>
-
-            {/* 分组密钥与模型列表 */}
-            <div className="space-y-3">
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-foreground/90">
-                    {t("keyGroupsSectionTitle")}
-                  </span>
-                </div>
-                <p className="text-[11px] text-muted-foreground">
-                  {t("keyGroupsSectionHint")}
-                </p>
+                <Switch
+                  id="mp-via-proxy"
+                  checked={viaProxy}
+                  onCheckedChange={setViaProxy}
+                />
               </div>
 
-              <div className="space-y-3">
-                {keyGroups.map((group) => (
-                  <div
-                    key={group.id}
-                    className="space-y-3 rounded-lg border bg-muted/15 p-3"
-                  >
-                    {/* 分组卡片顶部：名称与删除 */}
-                    <div className="flex items-center justify-between gap-2 border-b pb-2">
-                      <Input
-                        value={group.name}
-                        onChange={(e) =>
-                          handleUpdateKeyGroupName(group.id, e.target.value)
-                        }
-                        placeholder={t("groupName")}
-                        aria-label={t("groupName")}
-                        className="h-7 w-40 text-xs"
-                      />
-                      {keyGroups.length > 1 ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
-                          onClick={() => handleDeleteKeyGroup(group.id)}
-                          title={t("deleteGroup")}
-                        >
-                          <Trash2 className="mr-1 h-3.5 w-3.5" />
-                          {t("deleteGroup")}
-                        </Button>
-                      ) : null}
-                    </div>
-
-                    {/* 分组 API 密钥与余额查询 */}
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between">
-                        <label className="text-xs font-medium text-foreground/90">
-                          {t("groupKey")}
-                        </label>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-6 px-2 text-[11px]"
-                          disabled={
-                            groupBalanceLoading[group.id] || !group.key.trim()
-                          }
-                          onClick={() => void handleQueryGroupBalance(group)}
-                        >
-                          {groupBalanceLoading[group.id] ? (
-                            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                          ) : (
-                            <Wallet className="mr-1 h-3 w-3" />
-                          )}
-                          {groupBalanceLoading[group.id]
-                            ? t("balance.querying")
-                            : t("balance.query")}
-                        </Button>
-                      </div>
-                      <Input
-                        value={group.key}
-                        onChange={(e) =>
-                          handleUpdateKeyGroupKey(group.id, e.target.value)
-                        }
-                        placeholder={t("apiKeyPlaceholder")}
-                        className="h-8 font-mono text-xs"
-                      />
-                      {groupBalances[group.id] ? (
-                        <div className="pt-0.5">
-                          {groupBalances[group.id].status === "ready" &&
-                          groupBalances[group.id].windows.length > 0 ? (
-                            <div className="text-xs text-muted-foreground">
-                              {groupBalances[group.id].windows.map((window) => {
-                                const parts = usageWindowParts(
-                                  window,
-                                  t as unknown as UsageTranslator
-                                )
-                                return (
-                                  <span key={window.id} className="mr-3">
-                                    {parts.usage}
-                                    {parts.reset ? ` · ${parts.reset}` : ""}
-                                  </span>
-                                )
-                              })}
-                            </div>
-                          ) : groupBalances[group.id].status ===
-                            "unavailable" ? (
-                            <p className="text-[11px] text-muted-foreground">
-                              {groupBalances[group.id].diagnostics[0]
-                                ?.message || t("balance.unsupported")}
-                            </p>
-                          ) : groupBalances[group.id].status === "missing" ? (
-                            <p className="text-[11px] text-muted-foreground">
-                              {t("balance.notSignedIn")}
-                            </p>
-                          ) : (
-                            <p className="text-[11px] text-red-400">
-                              {groupBalances[group.id].diagnostics
-                                .map((d) => d.message)
-                                .join(" ") || t("balance.error")}
-                            </p>
-                          )}
-                        </div>
-                      ) : null}
-                    </div>
-
-                    {/* 分组专属模型列表 */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <label className="text-xs font-medium text-foreground/90">
-                            {t("groupModelList")}
-                          </label>
-                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                            {t("modelsCount", { count: group.models.length })}
-                          </span>
-                        </div>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-6 px-2 text-[11px]"
-                          disabled={fetchingGroupId === group.id}
-                          onClick={() => void handleFetchGroupModels(group)}
-                        >
-                          {fetchingGroupId === group.id ? (
-                            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                          ) : (
-                            <CloudDownload className="mr-1 h-3 w-3" />
-                          )}
-                          {t("fetchModels")}
-                        </Button>
-                      </div>
-                      <ModelMappingEditor
-                        details={modelDetails}
-                        value={group.models}
-                        onChange={(m) =>
-                          handleUpdateKeyGroupModels(group.id, m)
-                        }
-                        onDecide={
-                          canDecide
-                            ? (model) => setDecisionModel(model.id.trim())
-                            : undefined
-                        }
-                      />
-                    </div>
-                  </div>
-                ))}
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-8 w-full border-dashed gap-1 text-xs"
-                  onClick={handleAddKeyGroup}
+              {/* 状态栏用量投影开关 */}
+              <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+                <label
+                  htmlFor="mp-show-in-status-bar"
+                  className="text-xs font-medium text-foreground/90"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  {t("addGroupKey")}
-                </Button>
+                  {t("showInStatusBar")}
+                </label>
+                <Switch
+                  id="mp-show-in-status-bar"
+                  checked={showInStatusBar}
+                  onCheckedChange={setShowInStatusBar}
+                />
+              </div>
+
+              {/* 分组密钥与模型列表 */}
+              <div className="space-y-3">
+                <span className="block text-xs font-medium text-foreground/90">
+                  {t("keyGroupsSectionTitle")}
+                </span>
+
+                <div className="space-y-3">
+                  {keyGroups.map((group) => (
+                    <div
+                      key={group.id}
+                      className="space-y-3 rounded-lg border bg-muted/15 p-3"
+                    >
+                      {/* 分组卡片顶部：名称与删除 */}
+                      <div className="flex items-center justify-between gap-2 border-b pb-2">
+                        <Input
+                          value={group.name}
+                          onChange={(e) =>
+                            handleUpdateKeyGroupName(group.id, e.target.value)
+                          }
+                          placeholder={t("groupName")}
+                          aria-label={t("groupName")}
+                          className="h-7 w-40 text-xs"
+                        />
+                        {keyGroups.length > 1 ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+                            onClick={() => handleDeleteKeyGroup(group.id)}
+                            title={t("deleteGroup")}
+                          >
+                            <Trash2 className="mr-1 h-3.5 w-3.5" />
+                            {t("deleteGroup")}
+                          </Button>
+                        ) : null}
+                      </div>
+
+                      {/* 分组 API 密钥与余额查询 */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-medium text-foreground/90">
+                            {t("groupKey")}
+                          </label>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={
+                              groupBalanceLoading[group.id] || !group.key.trim()
+                            }
+                            onClick={() => void handleQueryGroupBalance(group)}
+                          >
+                            {groupBalanceLoading[group.id] ? (
+                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                            ) : (
+                              <Wallet className="mr-1 h-3 w-3" />
+                            )}
+                            {groupBalanceLoading[group.id]
+                              ? t("balance.querying")
+                              : t("balance.query")}
+                          </Button>
+                        </div>
+                        <Input
+                          value={group.key}
+                          onChange={(e) =>
+                            handleUpdateKeyGroupKey(group.id, e.target.value)
+                          }
+                          placeholder={t("apiKeyPlaceholder")}
+                          className="h-8 font-mono text-xs"
+                        />
+                        {groupBalances[group.id] ? (
+                          <div className="pt-0.5">
+                            {groupBalances[group.id].status === "ready" &&
+                            groupBalances[group.id].windows.length > 0 ? (
+                              <div className="text-xs text-muted-foreground">
+                                {groupBalances[group.id].windows.map(
+                                  (window) => {
+                                    const parts = usageWindowParts(
+                                      window,
+                                      t as unknown as UsageTranslator
+                                    )
+                                    return (
+                                      <span key={window.id} className="mr-3">
+                                        {parts.usage}
+                                        {parts.reset ? ` · ${parts.reset}` : ""}
+                                      </span>
+                                    )
+                                  }
+                                )}
+                              </div>
+                            ) : groupBalances[group.id].status ===
+                              "unavailable" ? (
+                              <p className="text-[11px] text-muted-foreground">
+                                {groupBalances[group.id].diagnostics[0]
+                                  ?.message || t("balance.unsupported")}
+                              </p>
+                            ) : groupBalances[group.id].status === "missing" ? (
+                              <p className="text-[11px] text-muted-foreground">
+                                {t("balance.notSignedIn")}
+                              </p>
+                            ) : (
+                              <p className="text-[11px] text-red-400">
+                                {groupBalances[group.id].diagnostics
+                                  .map((d) => d.message)
+                                  .join(" ") || t("balance.error")}
+                              </p>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {/* 分组专属模型列表 */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <label className="text-xs font-medium text-foreground/90">
+                              {t("groupModelList")}
+                            </label>
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              {t("modelsCount", { count: group.models.length })}
+                            </span>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={fetchingGroupId === group.id}
+                            onClick={() => void handleFetchGroupModels(group)}
+                          >
+                            {fetchingGroupId === group.id ? (
+                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                            ) : (
+                              <CloudDownload className="mr-1 h-3 w-3" />
+                            )}
+                            {t("fetchModels")}
+                          </Button>
+                        </div>
+                        <ModelMappingEditor
+                          details={modelDetails}
+                          value={group.models}
+                          onChange={(m) =>
+                            handleUpdateKeyGroupModels(group.id, m)
+                          }
+                          onDecide={
+                            canDecide
+                              ? (model) => setDecisionModel(model.id.trim())
+                              : undefined
+                          }
+                        />
+                      </div>
+                    </div>
+                  ))}
+
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 w-full border-dashed gap-1 text-xs"
+                    onClick={handleAddKeyGroup}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {t("addGroupKey")}
+                  </Button>
+                </div>
               </div>
             </div>
-          </div>
+          )}
+
+          <ProviderSubscriptionSection
+            targetKey={provider ? `provider:${provider.id}` : null}
+            value={subDraft}
+            hasAutoUsage={false}
+            websiteUrl={websiteUrl}
+            usageState={usageState}
+            defaultPlanOpen={isLedger && !provider}
+            onDraftChange={setSubDraft}
+            onUpdated={(next) => {
+              setSubDraft(next)
+              onSubscriptionChange?.(next)
+            }}
+          />
         </div>
       </ScrollArea>
 

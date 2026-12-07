@@ -1,0 +1,354 @@
+"use client"
+
+import { useCallback, useEffect, useRef, useState } from "react"
+import {
+  ArrowLeft,
+  ArrowRight,
+  ExternalLink,
+  RefreshCw,
+  Send,
+} from "lucide-react"
+import { useTranslations } from "next-intl"
+import { openUrl } from "@/lib/platform"
+import { isRemoteBrowser } from "@/lib/transport/detect"
+import { toast } from "@/lib/notify"
+import { cn } from "@/lib/utils"
+import type { BrowserWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import { useSendToAgent } from "@/hooks/use-send-to-agent"
+import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
+import {
+  FILE_TOOLBAR_BUTTON,
+  FileTabButton,
+  FileViewerToolbar,
+} from "@/components/files/file-viewer-runtime"
+import {
+  browserAction,
+  normalizeBrowserUrl,
+  updateBrowserTabMeta,
+  type BrowserConsoleEntry,
+  type BrowserSnapshot,
+} from "./browser-actions"
+import { RemoteBrowserCanvas } from "./remote-browser-canvas"
+
+// 会被原生 WebView 盖住的 DOM 浮层；不含 tooltip（悬停即出现，隐藏 WebView 会闪）。
+const OVERLAY_SELECTOR = [
+  "[role='dialog']",
+  "[role='alertdialog']",
+  "[role='menu']",
+  "[role='listbox']",
+  "[data-slot='popover-content']",
+  "dialog[open]",
+].join(",")
+
+function hasActiveOverlay(): boolean {
+  if (typeof document === "undefined") return false
+  return document.querySelector(OVERLAY_SELECTOR) !== null
+}
+
+/**
+ * 通用浏览器 Tab 内容区：
+ * - 桌面端（Tauri 3 CEF）：挂载原生 Chromium 子 WebView，共享全局登录态，弹窗/切 Tab 时自动隐藏避免遮挡。
+ * - 手机/远程端：通过宿主 CEF CDP 画面流展示真实页面并转发点击、滚动与输入，另可在系统浏览器打开。
+ * 视图卸载只隐藏原生 WebView；Tab 关闭时由 `installBrowserEvents` 销毁。
+ */
+export function BrowserWorkspaceView({
+  tab,
+  visible,
+  active,
+}: {
+  tab: BrowserWorkspaceTab
+  visible: boolean
+  active: boolean
+}) {
+  const t = useTranslations("Browser")
+  const remote = isRemoteBrowser()
+  const { isActive: settingsActive } = useSettingsWorkspace()
+  const { send: sendToAgent } = useSendToAgent()
+
+  const [address, setAddress] = useState(tab.url)
+  const [remoteRefresh, setRemoteRefresh] = useState(0)
+  const [sendingToAgent, setSendingToAgent] = useState(false)
+  const [overlayBlocked, setOverlayBlocked] = useState(false)
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const mountedNativeRef = useRef(false)
+  const initialUrlRef = useRef(tab.url)
+
+  // 地址栏与原生导航保持同步（编辑中不强覆盖）
+  const editingRef = useRef(false)
+  useEffect(() => {
+    if (!editingRef.current) {
+      setAddress(tab.url)
+    }
+  }, [tab.url])
+
+  // 监测主界面浮层（命令面板、下拉菜单、设置弹窗等），避免原生 CEF 子窗口遮挡 DOM 浮层
+  useEffect(() => {
+    if (remote) return
+    const check = () => setOverlayBlocked(hasActiveOverlay())
+    check()
+    const observer = new MutationObserver(check)
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open", "data-state"],
+    })
+    return () => observer.disconnect()
+  }, [remote])
+
+  const shouldShowNative =
+    !remote && visible && active && !settingsActive && !overlayBlocked
+
+  const syncBounds = useCallback(() => {
+    if (remote || !mountedNativeRef.current) return
+    const el = viewportRef.current
+    if (!el || !shouldShowNative) {
+      void browserAction({
+        action: "set_visible",
+        tabId: tab.id,
+        visible: false,
+      }).catch(() => undefined)
+      return
+    }
+    const rect = el.getBoundingClientRect()
+    void browserAction({
+      action: "bounds",
+      tabId: tab.id,
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+      visible: rect.width >= 4 && rect.height >= 4,
+    }).catch(() => undefined)
+  }, [remote, shouldShowNative, tab.id])
+
+  // 桌面端挂载原生 CEF Child WebView（已存在则复用，地址不变不重新导航）
+  useEffect(() => {
+    if (remote) return
+    const el = viewportRef.current
+    const rect = el?.getBoundingClientRect()
+    mountedNativeRef.current = true
+    void browserAction({
+      action: "open",
+      tabId: tab.id,
+      url: initialUrlRef.current,
+      x: rect?.left ?? 0,
+      y: rect?.top ?? 0,
+      width: rect?.width ?? 800,
+      height: rect?.height ?? 600,
+      visible: Boolean(rect && rect.width >= 4 && rect.height >= 4),
+    }).catch((error) => {
+      toast.error(String((error as Error)?.message ?? error))
+    })
+
+    return () => {
+      mountedNativeRef.current = false
+      void browserAction({
+        action: "set_visible",
+        tabId: tab.id,
+        visible: false,
+      }).catch(() => undefined)
+    }
+  }, [remote, tab.id])
+
+  // 视口尺寸、Tab 切换、浮层状态变化时同步原生 WebView bounds / 显隐
+  useEffect(() => {
+    if (remote) return
+    syncBounds()
+    const el = viewportRef.current
+    if (!el) return
+    const ro = new ResizeObserver(() => syncBounds())
+    ro.observe(el)
+    window.addEventListener("resize", syncBounds)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener("resize", syncBounds)
+    }
+  }, [remote, syncBounds])
+
+  const navigateTo = useCallback(
+    (raw: string) => {
+      const nextUrl = normalizeBrowserUrl(raw)
+      setAddress(nextUrl)
+      updateBrowserTabMeta(tab.id, { url: nextUrl })
+      void browserAction({
+        action: "navigate",
+        tabId: tab.id,
+        url: nextUrl,
+      })
+        .then(() => {
+          if (remote) setRemoteRefresh((n) => n + 1)
+        })
+        .catch((error) => {
+          if (remote) {
+            // 宿主尚未挂载该 Tab 时，交由 screenshot 自动隐藏创建并导航
+            setRemoteRefresh((n) => n + 1)
+            return
+          }
+          toast.error(String((error as Error)?.message ?? error))
+        })
+    },
+    [remote, tab.id]
+  )
+
+  const handleBack = () => {
+    void browserAction({ action: "back", tabId: tab.id })
+      .then(() => {
+        if (remote) setRemoteRefresh((n) => n + 1)
+      })
+      .catch(() => undefined)
+  }
+
+  const handleForward = () => {
+    void browserAction({ action: "forward", tabId: tab.id })
+      .then(() => {
+        if (remote) setRemoteRefresh((n) => n + 1)
+      })
+      .catch(() => undefined)
+  }
+
+  const handleReload = () => {
+    void browserAction({ action: "reload", tabId: tab.id })
+      .then(() => {
+        if (remote) setRemoteRefresh((n) => n + 1)
+      })
+      .catch(() => {
+        if (remote) setRemoteRefresh((n) => n + 1)
+      })
+  }
+
+  const handleOpenExternal = () => {
+    if (remote) {
+      window.open(tab.url, "_blank", "noopener,noreferrer")
+    } else {
+      void openUrl(tab.url, { external: true })
+    }
+  }
+
+  const handleSendToAgent = async () => {
+    if (sendingToAgent) return
+    setSendingToAgent(true)
+    try {
+      const [snapshot, logs] = await Promise.all([
+        browserAction<BrowserSnapshot>({
+          action: "snapshot",
+          tabId: tab.id,
+        }).catch(() => null),
+        browserAction<BrowserConsoleEntry[]>({
+          action: "console",
+          tabId: tab.id,
+        }).catch(() => []),
+      ])
+      const parts: string[] = [
+        t("agentPage", {
+          title: snapshot?.title || tab.title,
+          url: snapshot?.url || tab.url,
+        }),
+      ]
+      if (Array.isArray(logs) && logs.length > 0) {
+        const recent = logs
+          .slice(-10)
+          .map((item) => `[${item.level}] ${item.text}`)
+          .join("\n")
+        parts.push(`${t("agentConsole")}\n\`\`\`\n${recent}\n\`\`\``)
+      }
+      if (snapshot?.text) {
+        parts.push(`${t("agentExcerpt")}\n${snapshot.text.slice(0, 6000)}`)
+      }
+      await sendToAgent(parts.join("\n\n"))
+    } catch (error) {
+      toast.error(String((error as Error)?.message ?? error))
+    } finally {
+      setSendingToAgent(false)
+    }
+  }
+
+  const btnClass = cn(
+    FILE_TOOLBAR_BUTTON,
+    "text-muted-foreground hover:text-foreground"
+  )
+
+  return (
+    <div className="flex h-full min-h-0 w-full flex-col bg-background">
+      {active && (
+        <>
+          <FileViewerToolbar>
+            <div className="flex h-full min-w-0 items-center gap-1 px-2">
+              <button
+                type="button"
+                className={btnClass}
+                title={t("back")}
+                aria-label={t("back")}
+                onClick={handleBack}
+              >
+                <ArrowLeft className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                className={btnClass}
+                title={t("forward")}
+                aria-label={t("forward")}
+                onClick={handleForward}
+              >
+                <ArrowRight className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                className={btnClass}
+                title={t("reload")}
+                aria-label={t("reload")}
+                onClick={handleReload}
+              >
+                <RefreshCw className="size-3.5" />
+              </button>
+              <form
+                className="min-w-0 flex-1"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  editingRef.current = false
+                  navigateTo(address)
+                }}
+              >
+                <input
+                  type="text"
+                  value={address}
+                  onFocus={(event) => {
+                    editingRef.current = true
+                    event.currentTarget.select()
+                  }}
+                  onBlur={() => {
+                    editingRef.current = false
+                  }}
+                  onChange={(event) => setAddress(event.target.value)}
+                  placeholder={t("addressPlaceholder")}
+                  aria-label={t("addressPlaceholder")}
+                  className="h-7 w-full rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground outline-none focus:border-primary/60 focus:bg-background"
+                />
+              </form>
+            </div>
+          </FileViewerToolbar>
+          <FileTabButton
+            icon={Send}
+            label={t("sendToAgent")}
+            onClick={() => void handleSendToAgent()}
+          />
+          <FileTabButton
+            icon={ExternalLink}
+            label={t("openExternal")}
+            onClick={handleOpenExternal}
+          />
+        </>
+      )}
+      <div ref={viewportRef} className="relative min-h-0 flex-1 bg-background">
+        {remote ? (
+          <RemoteBrowserCanvas
+            tabId={tab.id}
+            url={tab.url}
+            active={visible && active && !settingsActive}
+            refreshSignal={remoteRefresh}
+          />
+        ) : null}
+      </div>
+    </div>
+  )
+}

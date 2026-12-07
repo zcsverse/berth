@@ -12,6 +12,7 @@ let unlisten: Promise<() => void> | null = null
 
 export const spaceTopic = (folderId: number) => `space:${folderId}`
 export const pluginTopic = (plugin: string) => `plugin:${plugin}`
+export const PERSONAL_TODOS_TOPIC = "personal:todos"
 
 /** 订阅一个主题；全部订阅共用一个事件监听，最后一个退订时摘掉。 */
 export function onDataChanged(topic: string, listener: () => void) {

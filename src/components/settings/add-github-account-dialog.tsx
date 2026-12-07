@@ -84,7 +84,7 @@ export function AddGitHubAccountForm({
     })
     const url = `${base}/settings/tokens/new?${params.toString()}`
     try {
-      await openUrl(url)
+      await openUrl(url, { external: true })
     } catch {
       // fallback: ignore if opener fails
     }

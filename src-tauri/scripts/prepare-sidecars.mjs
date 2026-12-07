@@ -336,15 +336,24 @@ function main() {
   }
 
   const { target: cliTarget, dev: devBuild } = parseArgs(process.argv.slice(2))
-  const target =
-    cliTarget || process.env.TAURI_TARGET_TRIPLE || resolveHostTriple()
+  const hostTriple = resolveHostTriple()
+  const target = cliTarget || process.env.TAURI_TARGET_TRIPLE || hostTriple
   const isWindows = target.includes("windows")
   const ext = isWindows ? ".exe" : ""
-  const profile = devBuild ? "sidecar-dev" : "release"
+  // 本地 dev 默认复用 cargo `dev` profile 且不传 `--target`，与 `berth-gui` 共享 target/debug 缓存；
+  // 设 `BERTH_SIDECAR_OPT=1` 可切回优化的 `sidecar-dev` profile。
+  const shareHostDevCache =
+    devBuild && process.env.BERTH_SIDECAR_OPT !== "1" && target === hostTriple
+  const profile = devBuild
+    ? shareHostDevCache
+      ? "dev"
+      : "sidecar-dev"
+    : "release"
+  const profileDir = profile === "dev" ? "debug" : profile
   const metadata = loadCargoMetadata()
   const toolchain = loadToolchainFingerprint()
   const cache = loadCache()
-  log(`target triple: ${target}`)
+  log(`target triple: ${target} (profile: ${profile})`)
 
   // cargo build needs to run from src-tauri so it resolves the local manifest
   // and shares the swatinem/rust-cache key with other cargo invocations.
@@ -366,7 +375,9 @@ function main() {
       SRC_TAURI,
       process.env.CARGO_TARGET_DIR || "target"
     )
-    const built = join(targetDir, target, profile, `${binary.binaryName}${ext}`)
+    const built = shareHostDevCache
+      ? join(targetDir, profileDir, `${binary.binaryName}${ext}`)
+      : join(targetDir, target, profileDir, `${binary.binaryName}${ext}`)
     const dest = join(BINARIES_DIR, `${binary.sidecarName}-${target}${ext}`)
     const destination = relative(SRC_TAURI, dest)
     const artifactUsable = isUsableArtifact(dest, target)
@@ -387,10 +398,18 @@ function main() {
     }
 
     const profileArgs =
-      profile === "release" ? ["--release"] : ["--profile", profile]
+      profile === "release"
+        ? ["--release"]
+        : profile === "dev"
+          ? []
+          : ["--profile", profile]
+    const profileLabel =
+      profileArgs.length > 0
+        ? profileArgs.join(" ")
+        : "dev (shared debug cache)"
     const featureLabel = binary.noDefaultFeatures
-      ? `${profileArgs.join(" ")} --no-default-features`
-      : profileArgs.join(" ")
+      ? `${profileLabel} --no-default-features`
+      : profileLabel
     log(
       `building ${binary.sidecarName} from ${binary.packageName}/${binary.binaryName} ` +
         `(${featureLabel})`
@@ -405,7 +424,7 @@ function main() {
     ]
     if (binary.noDefaultFeatures) args.push("--no-default-features")
     if (binary.features) args.push("--features", binary.features.join(","))
-    args.push("--target", target)
+    if (!shareHostDevCache) args.push("--target", target)
     execFileSync("cargo", args, { stdio: "inherit", cwd: SRC_TAURI })
 
     if (!isUsableArtifact(built, target)) {

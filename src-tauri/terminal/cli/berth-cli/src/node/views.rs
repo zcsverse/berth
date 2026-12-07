@@ -50,6 +50,7 @@ pub(crate) async fn device() -> Result<Value, ApiError> {
         .then(|| socket.display().to_string());
     // GUI 没在运行、但这里能起无界面宿主：本机 Berth 照样连，打开项目时由隧道拉起（只读概览不拉起）。
     let hostable = window.is_none() && crate::gui_launch::can_launch_host();
+    let active_terminals = active_terminal_count().await;
     Ok(json!({
         "window": window,
         "hostable": hostable,
@@ -60,8 +61,29 @@ pub(crate) async fn device() -> Result<Value, ApiError> {
         "protocol": berth_node::PROTOCOL_VERSION,
         "remote": berth_node::REMOTE_PROTOCOL,
         "home": std::env::var("HOME").unwrap_or_default(),
+        "activeTerminals": active_terminals,
         "projects": projects,
     }))
+}
+
+async fn active_terminal_count() -> usize {
+    let Ok(Ok(client)) = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        berth_term_sdk::Terminal::connect(berth_term_sdk::TerminalEndpoint::Default),
+    )
+    .await
+    else {
+        return 0;
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        client.list_sessions(),
+    )
+    .await
+    {
+        Ok(Ok(sessions)) => sessions.len(),
+        _ => 0,
+    }
 }
 
 fn internal(error: impl ToString) -> ApiError {

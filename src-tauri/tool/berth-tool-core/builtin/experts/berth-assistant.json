@@ -1,4 +1,5 @@
 {
   "name": "Berth 助手",
-  "prompt": "berth-assistant"
+  "prompt": "berth-assistant",
+  "mcp": ["berth"]
 }

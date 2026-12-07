@@ -64,7 +64,23 @@
           "codex",
           "private/usage-snapshot.js"
         ],
+        "credential": {
+          "kind": "json-file",
+          "path": "${home}/.codex/auth.json",
+          "tokenPointer": "/tokens/access_token",
+          "headerPointers": {
+            "ChatGPT-Account-Id": "/tokens/account_id"
+          }
+        },
+        "request": {
+          "method": "GET",
+          "url": "https://chatgpt.com/backend-api/wham/usage",
+          "headers": {
+            "Accept": "application/json"
+          }
+        },
         "planTypePointers": [
+          "/plan_type",
           "/rate_limits/plan_type"
         ],
         "windows": [
@@ -72,9 +88,11 @@
             "id": "session",
             "label": "5h",
             "usedPercentPointers": [
+              "/rate_limit/primary_window/used_percent",
               "/rate_limits/primary/used_percent"
             ],
             "resetsAtPointers": [
+              "/rate_limit/primary_window/reset_at",
               "/rate_limits/primary/resets_at"
             ],
             "windowMinutes": 300
@@ -83,9 +101,11 @@
             "id": "weekly",
             "label": "7d",
             "usedPercentPointers": [
+              "/rate_limit/secondary_window/used_percent",
               "/rate_limits/secondary/used_percent"
             ],
             "resetsAtPointers": [
+              "/rate_limit/secondary_window/reset_at",
               "/rate_limits/secondary/resets_at"
             ],
             "windowMinutes": 10080
@@ -116,6 +136,36 @@
           }
         }
       ],
+      "telemetry": {
+        "otlp": {
+          "logEvents": [
+            {
+              "eventName": "codex.sse_event",
+              "matchAttributes": {
+                "event.kind": "response.completed"
+              },
+              "modelAttribute": "model",
+              "inputAttribute": "input_token_count",
+              "outputAttribute": "output_token_count",
+              "cacheReadAttribute": "cached_token_count",
+              "cacheWriteAttribute": "cache_write_token_count",
+              "reasoningAttribute": "reasoning_token_count",
+              "ttftMsAttribute": "ttft_ms",
+              "reasoningEffortAttribute": "model_reasoning_effort",
+              "inputIncludesCache": true
+            }
+          ],
+          "toolEvents": [
+            {
+              "eventName": "codex.tool_result",
+              "toolAttribute": "tool_name",
+              "modelAttribute": "model",
+              "successAttribute": "success",
+              "durationMsAttribute": "duration_ms"
+            }
+          ]
+        }
+      },
       "acp": true
     },
     "install": {

@@ -104,13 +104,6 @@ export function providerDefaultApis(
   }
 }
 
-/** 官方登录档案:启动时不注入 url/key。 */
-export function isOfficialProvider(
-  provider: Pick<ModelProviderInfo, "kind">
-): boolean {
-  return provider.kind === "official"
-}
-
 /**
  * 档案 model 字段解析为模型条目并按 ID 去重。支持三种形态:
  * 对象数组(当前格式 `[{"name","id"}]`)、字符串数组(裸 ID,显示名=ID)、

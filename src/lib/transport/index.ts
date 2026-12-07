@@ -17,7 +17,13 @@ import {
 } from "./device"
 
 export type { Transport, UnsubscribeFn, CallOptions } from "./types"
-export { isRemoteBrowser } from "./detect"
+export { isHeadlessHost, isRemoteBrowser } from "./detect"
+export {
+  isRemoteLiteMode,
+  setRemoteLiteMode,
+  useRemoteLiteMode,
+  useRemoteLiteStore,
+} from "./remote-lite"
 
 let _shellTransport: Transport | null = null
 

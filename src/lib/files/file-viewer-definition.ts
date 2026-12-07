@@ -5,6 +5,7 @@ export type FileViewerKind =
   | "text"
   | "markdown"
   | "html"
+  | "notebook"
   | "plugin"
   | "image"
   | "office"
@@ -91,6 +92,13 @@ export const FILE_VIEWER_DEFINITIONS: Readonly<
       openExternal: true,
     },
   },
+  // 内置手写笔记本（.note.md）：内容仍是文本 buffer，保存链路同文本
+  notebook: {
+    kind: "notebook",
+    dataMode: "text",
+    reloadPolicy: "text-buffer",
+    capabilities: {},
+  },
   // 插件编辑器（§4.2）：内容仍是文本 buffer，保存链路同文本；工具栏由插件页面自己画
   plugin: {
     kind: "plugin",
@@ -128,6 +136,7 @@ export function fileViewerKindFromPath(
 ): FileViewerKind {
   const lower = path.toLowerCase()
   if (editorSuffixes.some((suffix) => lower.endsWith(suffix))) return "plugin"
+  if (lower.endsWith(".note.md")) return "notebook"
 
   const base = path.split(/[\\/]/).pop() ?? path
   const ext = base.split(".").pop()?.toLowerCase() ?? ""

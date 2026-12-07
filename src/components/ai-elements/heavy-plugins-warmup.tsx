@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect } from "react"
+import { useRemoteLiteMode } from "@/lib/transport"
 import { prefetchHeavyPlugins } from "./streamdown-plugins"
 
 /**
@@ -30,7 +31,11 @@ import { prefetchHeavyPlugins } from "./streamdown-plugins"
  * Every listener/handle is torn down on unmount.
  */
 export function HeavyPluginsWarmup() {
+  const remoteLite = useRemoteLiteMode()
+
   useEffect(() => {
+    // 远程轻量模式跳过 shiki 预热，避免在低带宽首屏下载数 MB 高亮引擎
+    if (remoteLite) return
     let warmed = false
 
     // A named declaration (hoisted) so it can reference itself for self-removal.
@@ -70,7 +75,7 @@ export function HeavyPluginsWarmup() {
       window.removeEventListener("keydown", warm, true)
       cancelIdle()
     }
-  }, [])
+  }, [remoteLite])
 
   return null
 }

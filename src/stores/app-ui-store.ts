@@ -80,6 +80,8 @@ export interface AppUiStore {
   auxPanelWidth: number
   auxPanelMinWidth: number
   auxPanelMaxWidth: number
+  /** 手机上辅助面板是被侧栏挤掉的：侧栏关上时还原。 */
+  auxDisplacedBySidebar: boolean
   pendingRevealPath: string | null
 
   pushAlert: (
@@ -149,6 +151,7 @@ const INITIAL_STATE = {
   auxPanelWidth: APP_UI_DEFAULTS.auxPanelWidth,
   auxPanelMinWidth: APP_UI_DEFAULTS.auxPanelMinWidth,
   auxPanelMaxWidth: APP_UI_DEFAULTS.auxPanelMaxWidth,
+  auxDisplacedBySidebar: false,
   pendingRevealPath: null,
 } satisfies Omit<
   AppUiStore,
@@ -179,7 +182,8 @@ const INITIAL_STATE = {
   | "consumeProjectFileSearch"
 >
 
-/** 手机上侧栏与辅助面板互斥：任何更新后两个都开着，只留后打开的那个。 */
+/** 手机上侧栏与辅助面板互斥：任何更新后两个都开着，只留后打开的那个。
+ * 被侧栏挤掉的辅助面板在侧栏关上时回来；`revealMainArea` 清掉标记，去主区。 */
 const mobileExclusivePanels =
   (creator: StateCreator<AppUiStore>): StateCreator<AppUiStore> =>
   (set, get, api) =>
@@ -190,11 +194,15 @@ const mobileExclusivePanels =
             ...state,
             ...(typeof partial === "function" ? partial(state) : partial),
           }
-          if (!next.mobileLayout || !next.sidebarOpen || !next.auxPanelOpen)
-            return next
-          return state.auxPanelOpen
-            ? { ...next, auxPanelOpen: false }
-            : { ...next, sidebarOpen: false }
+          if (!next.mobileLayout)
+            return { ...next, auxDisplacedBySidebar: false }
+          if (next.sidebarOpen && next.auxPanelOpen)
+            return state.auxPanelOpen
+              ? { ...next, auxPanelOpen: false, auxDisplacedBySidebar: true }
+              : { ...next, sidebarOpen: false, auxDisplacedBySidebar: false }
+          if (next.auxDisplacedBySidebar && !next.sidebarOpen)
+            return { ...next, auxPanelOpen: true, auxDisplacedBySidebar: false }
+          return next
         })) as typeof set,
       get,
       api
@@ -311,7 +319,11 @@ const appUiState: StateCreator<AppUiStore> = (set, get) => ({
     }),
   revealMainArea: () => {
     if (!get().mobileLayout) return
-    set({ auxPanelOpen: false, sidebarOpen: false })
+    set({
+      auxPanelOpen: false,
+      sidebarOpen: false,
+      auxDisplacedBySidebar: false,
+    })
   },
   setAuxPanelWidth: (width) =>
     set((state) => ({

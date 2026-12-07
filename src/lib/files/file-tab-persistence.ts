@@ -20,6 +20,7 @@ export type PersistedFileReaderTab =
       folderId: number
     }
   | { kind: "task"; taskDirName: string; title: string; folderId: number }
+  | { kind: "browser"; id: string; url: string; title: string; folderId: null }
 
 export interface PersistedFileReaderState {
   version: 2
@@ -88,6 +89,21 @@ function parseTab(value: unknown): PersistedFileReaderTab | null {
     }
   }
 
+  if (
+    tab.kind === "browser" &&
+    typeof tab.id === "string" &&
+    typeof tab.url === "string" &&
+    typeof tab.title === "string"
+  ) {
+    return {
+      kind: "browser",
+      id: tab.id,
+      url: tab.url,
+      title: tab.title,
+      folderId: null,
+    }
+  }
+
   // 历史 localStorage 里可能残留 web reader tab(模块已删除);
   // parseTab 对未知 kind 返回 null,由调用侧 flatMap 静默丢弃。
 
@@ -134,6 +150,17 @@ export function serializeFileReaderState(
             taskDirName: tab.taskDirName,
             title: tab.title,
             folderId: tab.folderId,
+          },
+        ]
+      }
+      if (tab.kind === "browser") {
+        return [
+          {
+            kind: "browser",
+            id: tab.id,
+            url: tab.url,
+            title: tab.title,
+            folderId: null,
           },
         ]
       }

@@ -82,6 +82,29 @@ describe("app UI store", () => {
     expect([ui.sidebarOpen, ui.auxPanelOpen]).toEqual([true, true])
   })
 
+  it("closing the mobile sidebar brings back the aux panel it displaced", () => {
+    const state = useAppUiStore.getState()
+    state.setMobileLayout(true)
+    state.setAuxPanelOpen(true)
+
+    useAppUiStore.getState().toggleSidebar()
+    let ui = useAppUiStore.getState()
+    expect([ui.sidebarOpen, ui.auxPanelOpen]).toEqual([true, false])
+    ui.toggleSidebar()
+    ui = useAppUiStore.getState()
+    expect([ui.sidebarOpen, ui.auxPanelOpen]).toEqual([false, true])
+
+    // 从侧栏打开主区内容：去主区，不回辅助面板。
+    ui.toggleSidebar()
+    useAppUiStore.getState().revealMainArea()
+    ui = useAppUiStore.getState()
+    expect([ui.sidebarOpen, ui.auxPanelOpen]).toEqual([false, false])
+    ui.toggleSidebar()
+    useAppUiStore.getState().toggleSidebar()
+    ui = useAppUiStore.getState()
+    expect([ui.sidebarOpen, ui.auxPanelOpen]).toEqual([false, false])
+  })
+
   it("resets pending reveals and all UI state explicitly", () => {
     const state = useAppUiStore.getState()
     state.revealInFileTree("src/app/page.tsx")

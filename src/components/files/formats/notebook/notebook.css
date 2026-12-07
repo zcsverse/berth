@@ -1,0 +1,311 @@
+/* 内置手写笔记本（.note.md）：完全作用域于 .berth-notebook，复用 Berth 主题 token。 */
+.berth-notebook {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--foreground);
+  background: var(--muted);
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.berth-notebook .muted {
+  color: var(--muted-foreground);
+}
+
+.berth-notebook .error {
+  color: var(--destructive);
+  white-space: pre-wrap;
+}
+
+.berth-notebook button,
+.berth-notebook select,
+.berth-notebook input {
+  min-height: 30px;
+  padding: 2px 8px;
+  font: inherit;
+  color: inherit;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  touch-action: manipulation;
+}
+
+.berth-notebook button {
+  cursor: pointer;
+}
+
+.berth-notebook button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.berth-notebook button.on {
+  color: var(--primary-foreground);
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.berth-notebook .nb-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  overflow-x: auto;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+}
+
+.berth-notebook .nb-toolbar .group {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+}
+
+.berth-notebook .nb-toolbar .group + .group {
+  border-left: 1px solid var(--border);
+}
+
+.berth-notebook .nb-toolbar .group.end {
+  margin-left: auto;
+  border-left: none;
+}
+
+.berth-notebook .icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.berth-notebook button.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  background: none;
+  border-color: transparent;
+  border-radius: 8px;
+}
+
+.berth-notebook button.icon-btn[aria-pressed="true"] {
+  color: var(--primary);
+  background: var(--accent);
+}
+
+.berth-notebook button.swatch {
+  width: 22px;
+  min-height: 22px;
+  height: 22px;
+  margin: 0 3px;
+  padding: 0;
+  background: var(--c);
+  border: none;
+  border-radius: 50%;
+}
+
+.berth-notebook button.swatch.on {
+  box-shadow:
+    0 0 0 2px var(--background),
+    0 0 0 4px var(--primary);
+}
+
+.berth-notebook button.width {
+  width: 30px;
+  padding: 0;
+  background: none;
+  border-color: transparent;
+  border-radius: 8px;
+}
+
+.berth-notebook button.width.on {
+  color: var(--primary);
+  background: var(--accent);
+  border-color: transparent;
+}
+
+.berth-notebook button.width i {
+  display: block;
+  width: var(--w);
+  height: var(--w);
+  margin: auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.berth-notebook .nb-more {
+  inset: auto;
+  top: 48px;
+  right: 8px;
+  margin: 0;
+  padding: 6px;
+  min-width: 200px;
+  color: inherit;
+  background: var(--popover, var(--background));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+}
+
+.berth-notebook .nb-more:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.berth-notebook .nb-more label,
+.berth-notebook .nb-more .row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+}
+
+.berth-notebook button.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  text-align: left;
+  background: none;
+  border-color: transparent;
+}
+
+.berth-notebook button.menu-item:hover,
+.berth-notebook button.icon-btn:not(:disabled):hover {
+  background: var(--accent);
+}
+
+.berth-notebook .nb-scroller {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.berth-notebook .nb-text {
+  max-width: 900px;
+  margin: 8px auto 0;
+  padding: 0 16px;
+}
+
+.berth-notebook .nb-text pre {
+  max-height: 30vh;
+  overflow: auto;
+  padding: 8px;
+  white-space: pre-wrap;
+  font: inherit;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.berth-notebook .nb-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: max-content;
+  min-width: 100%;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.berth-notebook .page {
+  position: relative;
+  flex: none;
+  touch-action: none;
+}
+
+.berth-notebook .page canvas {
+  display: block;
+  height: var(--h);
+  background: white;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+}
+
+.dark .berth-notebook .page canvas,
+.dark .berth-notebook .page svg,
+.dark .berth-notebook button.swatch {
+  filter: invert(0.9) hue-rotate(180deg);
+}
+
+.berth-notebook .page svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: var(--h);
+  overflow: visible;
+}
+
+.berth-notebook .page footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.berth-notebook .lasso {
+  fill: rgba(37, 99, 235, 0.06);
+  stroke: #2563eb;
+  stroke-width: 0.8;
+  stroke-dasharray: 4 3;
+}
+
+.berth-notebook .selection {
+  fill: none;
+  stroke: #2563eb;
+  stroke-width: 0.8;
+  stroke-dasharray: 4 3;
+}
+
+.berth-notebook dialog {
+  width: min(90vw, 560px);
+  max-height: 70vh;
+  padding: 8px;
+  color: inherit;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.berth-notebook dialog header {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.berth-notebook dialog input {
+  flex: 1;
+}
+
+.berth-notebook dialog .files {
+  max-height: 55vh;
+  overflow: auto;
+}
+
+.berth-notebook .file-row[hidden] {
+  display: none;
+}
+
+.berth-notebook .file-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}

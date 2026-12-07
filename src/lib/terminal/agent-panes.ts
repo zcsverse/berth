@@ -21,9 +21,10 @@ export interface AgentPaneRow {
 }
 
 export const DEFAULT_INTERRUPT_KEY = "Escape"
+const TERMINAL_INVENTORY_CHANGED_EVENT = "terminal://inventory-changed"
 /**
- * 兜底轮询：报 hook 的 Agent（本机与各设备）由 `agent.changed` 即时唤醒，只有不报 hook 的靠它。
- * 每轮要问本机 termd 和每台已连设备，不宜太密。
+ * 兜底轮询：本机与各设备的清单变化由 `terminal://inventory-changed`、Agent hook 由 `agent.changed` 即时唤醒；
+ * 不报 hook 的 Agent 状态来自 OSC `agent_signal` 与最近输出时间，没有事件，只能靠它，不宜放慢。
  */
 const POLL_MS = 10_000
 
@@ -187,15 +188,28 @@ function acquire(): () => void {
     tick()
     timer = window.setInterval(tick, POLL_MS)
     const stopLocal = onAgentChanged(tick)
-    // 清单含各设备的终端：设备上 hook 报告变化同样唤醒（事件不带路径，不按项目过滤）。
-    const stopDevices = subscribeDevices(
+    let disposedInventory = false
+    let disposeInventory: (() => void) | null = null
+    void subscribe<unknown>(TERMINAL_INVENTORY_CHANGED_EVENT, tick)
+      .then((unsubscribe) => {
+        if (disposedInventory) unsubscribe()
+        else disposeInventory = unsubscribe
+      })
+      .catch(() => {})
+    const stopInventory = () => {
+      disposedInventory = true
+      disposeInventory?.()
+    }
+    // 清单含各设备的终端：设备上 hook 报告变化、终端增删同样唤醒（事件不带路径，不按项目过滤）。
+    // 旧版设备不发清单事件，靠兜底轮询。
+    const stopDevices = [
       AGENT_CHANGED_EVENT,
-      () => tick(),
-      false
-    )
+      TERMINAL_INVENTORY_CHANGED_EVENT,
+    ].map((event) => subscribeDevices(event, () => tick(), false))
     stopListening = () => {
       stopLocal()
-      stopDevices()
+      stopInventory()
+      for (const stop of stopDevices) stop()
     }
     document.addEventListener("visibilitychange", onVisibility)
   }

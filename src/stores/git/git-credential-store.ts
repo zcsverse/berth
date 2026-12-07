@@ -190,7 +190,9 @@ export const useGitCredentialStore = create<GitCredentialState>()(
         scopes: "repo,read:org,workflow,gist,read:user,user:email",
       })
       try {
-        await openUrl(`${base}/settings/tokens/new?${params.toString()}`)
+        await openUrl(`${base}/settings/tokens/new?${params.toString()}`, {
+          external: true,
+        })
       } catch {
         // ignore
       }

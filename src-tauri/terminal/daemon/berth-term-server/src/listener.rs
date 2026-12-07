@@ -353,12 +353,14 @@ fn request_cancels_on_peer_disconnect(request: &Request) -> bool {
             if matches!(wait.mode, WaitForMode::Wait | WaitForMode::Lock)
     ) || matches!(
         request,
-        Request::SdkWaitForOutput(_) | Request::SdkWaitForOutputRef(_)
+        Request::SdkWaitForOutput(_)
+            | Request::SdkWaitForOutputRef(_)
+            | Request::WaitLifecycleEvent(_)
     )
 }
 
 fn request_counts_as_detached_activity(request: &Request) -> bool {
-    !matches!(request, Request::Handshake(_))
+    !matches!(request, Request::Handshake(_) | Request::WaitLifecycleEvent(_))
 }
 
 fn drain_finished_connection_tasks(tasks: &mut JoinSet<io::Result<()>>) {

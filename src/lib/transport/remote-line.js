@@ -127,6 +127,233 @@ function abortError() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** 非安全上下文（纯 HTTP 局域网 / Tailscale IP）下 `crypto.randomUUID` 为 undefined，降级到 `getRandomValues`。 */
+function safeRandomUUID() {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  let hex = ""
+  for (let i = 0; i < 16; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0")
+  }
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+/**
+ * 页面级共享的聚合 WebSocket 事件通道（`/__berth/events-ws`）：
+ * 纯 HTTP/1.1 下宿主 + 多台 SSH 设备的事件流合并进同一条 WS，避免撞上浏览器 6 连接池上限。
+ */
+function getEventsMux() {
+  if (typeof window === "undefined" || typeof WebSocket === "undefined") {
+    return null
+  }
+  if (window.__BERTH_EVENTS_MUX__) return window.__BERTH_EVENTS_MUX__
+  const streams = new Map()
+  let ws = null
+  let open = false
+  let everOpened = false
+  let unsupported = false
+  let retryTimer = null
+  let retryDelay = 0
+  let idleTimer = null
+
+  function sendJson(obj) {
+    if (open && ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify(obj))
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+
+  function resetIdle() {
+    clearTimeout(idleTimer)
+    if (!ws) return
+    idleTimer = setTimeout(() => {
+      if (ws) {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+      }
+    }, IDLE_MS)
+  }
+
+  function connect() {
+    clearTimeout(retryTimer)
+    retryTimer = null
+    if (unsupported || streams.size === 0 || ws) return
+    const url = `${location.origin.replace(/^http/, "ws")}/__berth/events-ws`
+    let socket
+    try {
+      socket = new WebSocket(url)
+    } catch {
+      unsupported = true
+      fallbackAll()
+      return
+    }
+    ws = socket
+    const connectTimer = setTimeout(() => {
+      if (ws === socket && !open) {
+        try {
+          socket.close()
+        } catch {
+          // ignore
+        }
+      }
+    }, CONNECT_MS)
+    socket.onopen = () => {
+      clearTimeout(connectTimer)
+      if (ws !== socket) return
+      open = true
+      everOpened = true
+      retryDelay = 0
+      resetIdle()
+      for (const entry of streams.values()) {
+        sendJson(entry.openCmd())
+      }
+    }
+    socket.onmessage = (event) => {
+      if (ws !== socket) return
+      resetIdle()
+      let msg
+      try {
+        msg = JSON.parse(event.data)
+      } catch {
+        return
+      }
+      if (msg.pong || (msg.type === "beat" && !msg.stream)) {
+        for (const entry of streams.values()) entry.onBeat()
+        return
+      }
+      const entry = streams.get(msg.stream)
+      if (!entry) return
+      if (msg.type === "hello") {
+        const resumed =
+          typeof msg.resumed === "boolean"
+            ? msg.resumed
+            : Boolean(msg.data?.resumed)
+        entry.onHello(resumed)
+      } else if (msg.type === "beat") {
+        entry.onBeat()
+      } else if (msg.type === "event") {
+        entry.onEvent(msg.id, msg.data)
+      } else if (msg.type === "closed") {
+        entry.onClosed(msg.error || "closed")
+      }
+    }
+    socket.onclose = () => {
+      clearTimeout(connectTimer)
+      clearTimeout(idleTimer)
+      if (ws !== socket) return
+      const wasOpen = open
+      ws = null
+      open = false
+      if (!everOpened && !wasOpen) {
+        // 首次建连即失败（如旧宿主或反代禁用 WS）：回退到原 SSE 通道。
+        unsupported = true
+        fallbackAll()
+        return
+      }
+      if (streams.size > 0) {
+        retryTimer = setTimeout(connect, retryDelay)
+        retryDelay = Math.min(
+          Math.max(retryDelay * 2, RETRY_MIN_MS),
+          RETRY_MAX_MS
+        )
+      }
+    }
+  }
+
+  function fallbackAll() {
+    const entries = [...streams.values()]
+    streams.clear()
+    for (const entry of entries) entry.onFallback()
+  }
+
+  const mux = {
+    get unsupported() {
+      return unsupported
+    },
+    attach(stream, entry) {
+      streams.set(stream, entry)
+      if (open) sendJson(entry.openCmd())
+      else connect()
+      return () => {
+        if (streams.get(stream) !== entry) return
+        streams.delete(stream)
+        sendJson({ op: "close", stream })
+        if (streams.size === 0 && ws) {
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
+          ws = null
+          open = false
+          clearTimeout(idleTimer)
+          clearTimeout(retryTimer)
+        }
+      }
+    },
+    wake() {
+      if (unsupported || streams.size === 0) return
+      if (!ws) {
+        retryDelay = 0
+        connect()
+      } else if (open) {
+        try {
+          ws.send("ping")
+        } catch {
+          // ignore
+        }
+      }
+    },
+    closeAll() {
+      clearTimeout(retryTimer)
+      clearTimeout(idleTimer)
+      streams.clear()
+      if (ws) {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        ws = null
+        open = false
+      }
+    },
+  }
+  window.__BERTH_EVENTS_MUX__ = mux
+  return mux
+}
+
+function muxStreamForBase(base, page) {
+  if (typeof location === "undefined") return null
+  if (base === location.origin) {
+    return { stream: `host:${page}`, deviceId: undefined }
+  }
+  const prefix = `${location.origin}/__berth/device/`
+  if (base.startsWith(prefix)) {
+    const id = Number(base.slice(prefix.length))
+    if (Number.isInteger(id) && id > 0) {
+      return { stream: `device:${id}:${page}`, deviceId: id }
+    }
+  }
+  return null
+}
+
 /**
  * 到一个宿主的会话。`options`：
  * - `base()`：宿主地址（`https://host`、`http://localhost:<端口>`，不含路径），可返回 Promise；
@@ -141,7 +368,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
  * - `stall(ms)`：前台时每秒一次，线路已卡住多久（未到 STALL_SHOW_MS 为 0）。
  */
 export function createRemoteSession(options) {
-  const page = crypto.randomUUID()
+  const page = safeRandomUUID()
   const request =
     options.request ??
     (async (path, init) => fetch(`${await options.base()}${path}`, init))
@@ -528,14 +755,51 @@ export function createRemoteSession(options) {
   }
 
   let source = null
+  let detachMux = null
   // 已收的事件条数：重连时告诉宿主，旧连接上丢的由它补发。
   let received = 0
   let everConnected = false
   let eventsTimer = null
   let eventsDelay = 0
+  function openSse(base, pending) {
+    if (source !== pending) return
+    // 浏览器自带的重连沿用这个地址，但带上 Last-Event-ID，宿主优先认它。
+    const es = new EventSource(
+      `${base}/__berth/events?client=${page}&received=${received}`
+    )
+    source = es
+    watchEvents(es, CONNECT_MS)
+    es.addEventListener("hello", (event) => {
+      if (source !== es) return
+      heard(es)
+      eventsDelay = 0
+      const { resumed } = JSON.parse(event.data)
+      if (everConnected && !resumed) reset()
+      everConnected = true
+      if (events.length > 0) syncSubscriptions()
+    })
+    es.addEventListener("beat", () => {
+      if (source === es) heard(es)
+    })
+    es.onmessage = (event) => {
+      if (source !== es) return
+      heard(es)
+      received = Number(event.lastEventId) || received + 1
+      queueEvent(JSON.parse(event.data))
+    }
+    es.onerror = () => {
+      // 还在 CONNECTING 是浏览器在自行重连；CLOSED 是它放弃了（非 200 等），由这里重建。
+      if (source === es && es.readyState === EventSource.CLOSED)
+        restartEvents("events closed")
+    }
+  }
   function openEvents() {
     clearTimeout(eventsTimer)
     if (disposed) return
+    if (detachMux) {
+      detachMux()
+      detachMux = null
+    }
     const pending = {}
     source = pending
     Promise.resolve()
@@ -543,35 +807,51 @@ export function createRemoteSession(options) {
       .then(
         (base) => {
           if (source !== pending) return
-          // 浏览器自带的重连沿用这个地址，但带上 Last-Event-ID，宿主优先认它。
-          const es = new EventSource(
-            `${base}/__berth/events?client=${page}&received=${received}`
-          )
-          source = es
-          watchEvents(es, CONNECT_MS)
-          es.addEventListener("hello", (event) => {
-            if (source !== es) return
-            heard(es)
-            eventsDelay = 0
-            const { resumed } = JSON.parse(event.data)
-            if (everConnected && !resumed) reset()
-            everConnected = true
-            if (events.length > 0) syncSubscriptions()
-          })
-          es.addEventListener("beat", () => {
-            if (source === es) heard(es)
-          })
-          es.onmessage = (event) => {
-            if (source !== es) return
-            heard(es)
-            received = Number(event.lastEventId) || received + 1
-            queueEvent(JSON.parse(event.data))
+          const muxTarget = muxStreamForBase(base, page)
+          const mux = muxTarget ? getEventsMux() : null
+          if (mux && !mux.unsupported) {
+            const token = {}
+            source = token
+            detachMux = mux.attach(muxTarget.stream, {
+              openCmd: () => ({
+                op: "open",
+                stream: muxTarget.stream,
+                client: page,
+                received,
+                ...(muxTarget.deviceId !== undefined
+                  ? { deviceId: muxTarget.deviceId }
+                  : {}),
+              }),
+              onHello(resumed) {
+                if (source !== token) return
+                heard(token)
+                eventsDelay = 0
+                if (everConnected && !resumed) reset()
+                everConnected = true
+                if (events.length > 0) syncSubscriptions()
+              },
+              onBeat() {
+                if (source === token) heard(token)
+              },
+              onEvent(id, data) {
+                if (source !== token) return
+                heard(token)
+                received = Number(id) || received + 1
+                queueEvent(data)
+              },
+              onClosed() {
+                if (source === token) restartEvents("events closed")
+              },
+              onFallback() {
+                if (source !== token) return
+                detachMux = null
+                openSse(base, token)
+              },
+            })
+            watchEvents(token, CONNECT_MS)
+            return
           }
-          es.onerror = () => {
-            // 还在 CONNECTING 是浏览器在自行重连；CLOSED 是它放弃了（非 200 等），由这里重建。
-            if (source === es && es.readyState === EventSource.CLOSED)
-              restartEvents("events closed")
-          }
+          openSse(base, pending)
         },
         (error) => {
           if (source !== pending) return
@@ -593,6 +873,10 @@ export function createRemoteSession(options) {
     }, ms)
   }
   function restartEvents(reason) {
+    if (detachMux) {
+      detachMux()
+      detachMux = null
+    }
     if (source instanceof EventSource) source.close()
     source = null
     clearTimeout(eventsTimer)
@@ -1001,12 +1285,14 @@ export function createRemoteSession(options) {
     (event) => {
       if (event.persisted) return
       terminalLine.close(4000, "bye")
+      if (detachMux) detachMux()
       if (source instanceof EventSource) source.close()
     },
     { signal: life.signal }
   )
   const wakeAll = () => {
     terminalLine.wake()
+    window.__BERTH_EVENTS_MUX__?.wake()
     if (!source) openEvents()
     void ping(PROBE_MS)
   }
@@ -1040,6 +1326,8 @@ export function createRemoteSession(options) {
     },
     /** 记一行到宿主日志。 */
     log,
+    /** 立刻探测并重连（跳过退避等待）。 */
+    wake: wakeAll,
     get open() {
       return up
     },
@@ -1051,6 +1339,10 @@ export function createRemoteSession(options) {
       life.abort()
       clearTimeout(subscribeTimer)
       clearTimeout(eventsTimer)
+      if (detachMux) {
+        detachMux()
+        detachMux = null
+      }
       if (source instanceof EventSource) source.close()
       source = null
       terminalLine.dispose()

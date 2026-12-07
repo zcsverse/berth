@@ -1,28 +1,19 @@
-pub mod tool;
-
-/// Automation 计划变更时唤醒 deadline 驱动的调度器。
-/// `Notify::notify_one` 在无等待者时会保留一个 permit,调度器 tick 期间的变更不会丢失。
-pub(crate) static AUTOMATION_SCHEDULER_WAKE: std::sync::LazyLock<tokio::sync::Notify> =
-    std::sync::LazyLock::new(tokio::sync::Notify::new);
-
 /// 无界面宿主（`berth-gui --headless`，无显示器设备）：Tauri 运行时换成 MockRuntime——
 /// 不建 webview，命令仍经同一套 `on_message` 派发与 ACL（任务 11-02-device-first）。
 #[cfg(feature = "tauri-runtime")]
 pub(crate) static HEADLESS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::args().any(|arg| arg == "--headless"));
 
-mod app_error;
-pub mod backgrounds;
+// 不依赖图形栈的领域在 `berth-core`，按原路径重导出：`crate::git::…` 等写法不变。
+pub use berth_core::{
+    app_error, backgrounds, berth_agents, berth_tasks, control, data_watch, devices, git, knowledge,
+    logging, model_provider, models, platform, preview_watch, remote, sessions, system_resources,
+    terminal, tool, translate, versioned_file_responder, workspace_state,
+};
 pub mod commands;
 #[cfg(feature = "tauri-runtime")]
-mod control;
-// 复用纯内存回执实现执行轻量回归，不为测试链接桌面运行时。
-#[cfg(all(test, feature = "test-utils", not(feature = "tauri-runtime")))]
-#[path = "control/pending.rs"]
-mod control_pending;
+mod core_bridge;
 pub mod db;
-pub mod devices;
-pub mod data_watch;
 pub mod event_bridge;
 #[cfg(all(target_os = "linux", feature = "tauri-runtime"))]
 mod cef_focus;
@@ -30,59 +21,25 @@ mod cef_focus;
 mod file_clipboard;
 #[cfg(feature = "tauri-runtime")]
 mod file_drag;
-pub mod git;
-#[cfg(all(unix, feature = "tauri-runtime"))]
-mod host_lock;
-pub mod knowledge;
-pub mod logging;
-pub mod model_provider;
-pub mod models;
-pub mod platform;
-#[cfg(feature = "tauri-runtime")]
-mod remote;
-pub mod preview_watch;
-pub mod sessions;
-pub mod system_resources;
-pub mod terminal;
-pub mod berth_agents;
-pub mod berth_tasks;
-pub mod translate;
+#[cfg(unix)]
+pub use berth_core::host_lock;
 pub mod update;
-pub mod versioned_file_responder;
-pub mod workspace_state;
-
-/// Sweep leftover ACP binary cache trash from the retired installer path.
-/// Safe to call any time; intended to be invoked once at startup from a
-/// detached OS thread. Does not block, does not panic, errors are silently dropped.
-pub fn sweep_acp_binary_trash() {
-    crate::berth_agents::binary_cache::sweep_trash();
-}
 
 #[cfg(feature = "tauri-runtime")]
 mod tauri_app {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::model_provider::commands as usage_commands;
     use crate::commands::{
-        app_update as app_update_commands, automations as automation_commands,
-        background as background_commands, backup, conversations,
-        current_document as current_document_commands,
-        editor_language_packs as editor_language_pack_commands, file_io, folder_commands, folders,
-        git, launchbar as launchbar_commands, logging as logging_commands,
-        model_provider as model_provider_commands, notification,
-        pdf_preview as pdf_preview_commands, plugin_views as plugin_view_commands,
-        preview_tools as preview_tools_commands, primary_tabs,
-        quick_messages as quick_messages_commands, runtime_bridge as runtime_bridge_commands,
-        system_settings, terminal as terminal_commands, tool_assets as tool_asset_commands,
-        translate as translate_commands, version_control, windows, workspace_files,
-        workspace_state as workspace_state_commands,
+        app_update as app_update_commands,
+        notification,
+        terminal_tauri as terminal_commands,
+        windows,
     };
     use crate::terminal::manager::TerminalManager;
     use crate::{
-        control, db,
+        db,
         git::credential,
         platform::{paths, process},
-        workspace_state::current_document,
     };
     use tauri::Manager;
     use tauri_runtime_cef::{ConsoleMessageLevel, WebviewWindowBuilderCefExt};
@@ -112,7 +69,13 @@ mod tauri_app {
         } else {
             msg.message
         };
-        tracing::error!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
+        let is_benign_noise = text.contains("ResizeObserver loop")
+            || msg.source.contains("data-tauri-cef-internal");
+        if is_benign_noise {
+            tracing::debug!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
+        } else {
+            tracing::error!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
+        }
     }
 
     /// CEF 运行时参数。
@@ -166,6 +129,14 @@ mod tauri_app {
     }
 
     fn run_with(builder: tauri::Builder) {
+        // debug 桌面构建服务 dev 实例（`~/.berth-dev`、berth-dev.db），与正式版并存。
+        berth_core::instance::set(if cfg!(debug_assertions) {
+            berth_core::instance::BuildInstance::Dev
+        } else {
+            berth_core::instance::BuildInstance::Release
+        });
+        // 核心在主线程同步代码里派发后台任务时用 Tauri 的运行时。
+        berth_core::rt::set_handle(tauri::async_runtime::handle().inner().clone());
         // Install the logging subscriber first so it captures everything from
         // here on. The file appender's logs dir is resolved from env (no DB
         // needed); hold the guard for the whole process so buffered file lines
@@ -177,14 +148,6 @@ mod tauri_app {
         }
         process::ensure_node_in_path();
         process::ensure_user_npm_prefix_in_path();
-
-        let workspace_resources =
-            std::sync::Arc::new(crate::workspace_state::resource::WorkspaceResourceLeaseStore::new());
-        let workspace_transfer = std::sync::Arc::new(
-            crate::workspace_state::transfer::WorkspaceTransferManager::new_with_resources_from_env(
-                workspace_resources.clone(),
-            ),
-        );
 
         // Must be the first plugin: it short-circuits second launches by
         // signalling the running instance and exiting before any other
@@ -198,7 +161,20 @@ mod tauri_app {
         let builder = if *crate::HEADLESS {
             builder
         } else {
-            builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+                // 热启动（Windows / Linux）：解析新实例传入的文件或目录路径并入队，再唤起主窗口。
+                let cwd_path = (!cwd.is_empty()).then(|| std::path::PathBuf::from(&cwd));
+                let targets = berth_core::control::open_targets::resolve_cli_args(
+                    args,
+                    cwd_path.as_deref(),
+                );
+                if !targets.is_empty() {
+                    let core = app.try_state::<std::sync::Arc<berth_core::Core>>();
+                    berth_core::control::open_targets::enqueue_targets(
+                        core.as_deref().map(|c| &c.emitter),
+                        &targets,
+                    );
+                }
                 windows::show_main_window(app);
             }))
         };
@@ -233,15 +209,12 @@ mod tauri_app {
 
         let app = builder
             .manage(TerminalManager::new())
-            .manage(control::CurrentTerminalSelection::default())
-            .manage(workspace_resources)
-            .manage(workspace_transfer)
             // Source of truth for an in-flight app self-update so the upgrade
             // UI can survive navigation while download progress continues.
             .manage(crate::update::new_update_state_handle())
             // 插件页面的包内资源（docs/plugin-architecture.md §2.4），与主窗口不同源。
             .register_asynchronous_uri_scheme_protocol("berth-plugin", |_ctx, request, responder| {
-                crate::commands::plugin_views::page_protocol(request, responder)
+                crate::core_bridge::page_protocol(request, responder)
             })
             .setup(|app| {
                 let setup_started = std::time::Instant::now();
@@ -355,87 +328,50 @@ mod tauri_app {
                             .map_err(|error| error.to_string()),
                     )
                     .map_err(|error| error.to_string())?;
-                app.manage(database);
-                crate::data_watch::init(crate::event_bridge::EventEmitter::tauri(
-                    app.handle().clone(),
-                ));
-                // control socket 是尽力启动的本机控制面；复用 folder 核心
-                // 实现响应 CLI 的 project/open 请求。
-                crate::control::spawn(
+                let core = std::sync::Arc::new(berth_core::Core::new(
                     db::AppDatabase {
-                        conn: app.state::<db::AppDatabase>().conn.clone(),
+                        conn: database.conn.clone(),
                     },
-                    crate::event_bridge::EventEmitter::tauri(app.handle().clone()),
-                    app.handle().clone(),
-                );
-                {
-                    use std::fs::OpenOptions;
-                    let lock_path = effective_data_dir.join(format!(
-                        "{}.automations.lock",
-                        db::database_file_name()
-                    ));
-                    let scheduler_lock = OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .read(true)
-                        .write(true)
-                        .open(&lock_path)
-                        .ok()
-                        .and_then(|file| file.try_lock().ok().map(|_| file));
-                    let scheduler_db = db::AppDatabase {
-                        conn: app.state::<db::AppDatabase>().conn.clone(),
-                    };
-                    let scheduler_terminal = app.state::<TerminalManager>().inner().clone_ref();
-                    let scheduler_emitter = crate::event_bridge::EventEmitter::tauri(app.handle().clone());
-                    if let Some(scheduler_lock) = scheduler_lock {
-                        tauri::async_runtime::spawn(async move {
-                            let _scheduler_lock = scheduler_lock;
-                            let mut scheduler_state = automation_commands::SchedulerState::default();
-                            loop {
-                                automation_commands::scheduler_tick(
-                                    &scheduler_db,
-                                    &scheduler_terminal,
-                                    scheduler_emitter.clone(),
-                                    &mut scheduler_state,
-                                )
-                                .await;
-                                // deadline 驱动:休眠到最近的 next_run_at,计划变更即时唤醒
-                                let delay =
-                                    automation_commands::scheduler_sleep(&scheduler_db).await;
-                                tokio::select! {
-                                    _ = tokio::time::sleep(delay) => {}
-                                    _ = crate::AUTOMATION_SCHEDULER_WAKE.notified() => {}
-                                }
-                            }
-                        });
-                    } else {
-                        tracing::info!("[automation] scheduler lock unavailable; scheduler disabled in this process");
+                    effective_data_dir.clone(),
+                    crate::event_bridge::tauri(app.handle().clone()),
+                    app.state::<TerminalManager>().inner().clone_ref(),
+                ));
+                berth_core::services::start(&core);
+                // control socket 是尽力启动的本机控制面（CLI `berth` → 本宿主），主窗口即桌面主窗口。
+                let browser_app = app.handle().clone();
+                berth_core::control::register_browser_handler(std::sync::Arc::new(move |params| {
+                    let app = browser_app.clone();
+                    Box::pin(async move {
+                        crate::commands::browser::browser_action_from_value(app, params).await
+                    })
+                }));
+                let main_window = app.handle().clone();
+                berth_core::control::spawn(&core, move || {
+                    main_window
+                        .get_webview_window("main")
+                        .map(|window| window.is_visible().unwrap_or(false))
+                });
+                app.manage(core);
+                app.manage(database);
+                // 冷启动：解析命令行传入的外部文件/目录路径并登记到 pending 注册表，
+                // 等主窗口前端挂载后通过 WorkspaceOpenFileListener 领取打开。
+                if !*crate::HEADLESS {
+                    let cwd = std::env::current_dir().ok();
+                    let targets = berth_core::control::open_targets::resolve_cli_args(
+                        std::env::args(),
+                        cwd.as_deref(),
+                    );
+                    if !targets.is_empty() {
+                        let core = app.state::<std::sync::Arc<berth_core::Core>>();
+                        berth_core::control::open_targets::enqueue_targets(
+                            Some(&core.emitter),
+                            &targets,
+                        );
                     }
                 }
-
                 let db = app.state::<db::AppDatabase>();
-                tauri::async_runtime::spawn(crate::model_provider::secrets::import_legacy_keyring(
-                    db.conn.clone(),
-                ));
-                // 服务商凭据代理：端口被占（CLI 代理在跑）则跳过。
-                tauri::async_runtime::spawn(crate::model_provider::proxy::host(db.conn.clone()));
                 // 远程访问页：按设置页填写的监听地址绑定；没填或没设密码不监听。
-                tauri::async_runtime::spawn(crate::remote::host(app.handle().clone()));
-                // 长时间运行后 glibc 留着的空闲页定期还给系统
-                crate::platform::memory::spawn_periodic_trim();
-
-                // Logging phase 2/3: override the default level from the
-                // persisted `logging.level` now that the DB is open, then wire
-                // the emitter so the Logs viewer's live tail (`logs://appended`)
-                // starts flowing.
-                tauri::async_runtime::block_on(crate::logging::init::apply_persisted_level(
-                    &db.conn,
-                ));
-                if let Some(hub) = crate::logging::hub::log_hub() {
-                    hub.set_emitter(crate::event_bridge::EventEmitter::tauri(
-                        app.handle().clone(),
-                    ));
-                }
+                tauri::async_runtime::spawn(crate::core_bridge::host_remote(app.handle().clone()));
 
                 // Load saved appearance settings before any window is created.
                 tauri::async_runtime::block_on(windows::load_saved_zoom(&db.conn));
@@ -461,54 +397,6 @@ mod tauri_app {
                     "[Startup] settings + tray ready +{}ms",
                     setup_started.elapsed().as_millis()
                 );
-
-                // 旧 ACP 垃圾位于正式版共享缓存；开发实例不可清扫正式版目录。
-                if !cfg!(debug_assertions) {
-                    std::thread::spawn(|| {
-                        let _ = std::panic::catch_unwind(|| {
-                            crate::sweep_acp_binary_trash();
-                        });
-                    });
-                }
-
-                // Reclaim orphaned chat scratch dirs (pre-send drafts that never
-                // bound to a conversation, plus dirs left behind by deleted chat
-                // conversations). Background, non-blocking; failures are logged
-                // but non-fatal — anything still in use is left for next startup.
-                {
-                    let gc_conn = app.state::<db::AppDatabase>().conn.clone();
-                    let gc_data_dir = effective_data_dir.clone();
-                    tauri::async_runtime::spawn(async move {
-                        match crate::commands::conversations::gc_orphan_chat_dirs_core(
-                            &gc_conn,
-                            &gc_data_dir,
-                        )
-                        .await
-                        {
-                            Ok(n) if n > 0 => tracing::info!(
-                                "[conversations] chat-dir GC: reclaimed {n} orphan scratch dir(s)"
-                            ),
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::error!("[conversations] chat-dir GC failed: {err}")
-                            }
-                        }
-                    });
-                }
-
-                app.manage(std::sync::Arc::new(
-                    crate::workspace_state::current_document::CurrentDocumentContextStore::new(),
-                ));
-
-                // Plugin preview servers: reap dead children + ref0
-                // stragglers (live previews are never swept). Override via
-                // `BERTH_PREVIEW_WATCH_IDLE_TIMEOUT_SECS` (`0` disables).
-                if let Some(idle_timeout) = crate::preview_watch::idle_timeout_from_env() {
-                    tauri::async_runtime::spawn(crate::preview_watch::preview_idle_sweep_task(
-                        idle_timeout,
-                        std::time::Duration::from_secs(crate::preview_watch::SWEEP_INTERVAL_SECS),
-                    ));
-                }
 
                 // Single-window workspace: ensure the main window exists.
                 // Workspace state (open folders, opened tabs, active tab) is
@@ -584,11 +472,9 @@ mod tauri_app {
                             api.prevent_close();
                             if windows::can_hide_to_tray() {
                                 let _ = window.hide();
-                                if let Some(selection) = window.app_handle().try_state::<control::CurrentTerminalSelection>() {
-                                    selection.clear();
-                                }
-                                if let Some(store) = window.app_handle().try_state::<std::sync::Arc<current_document::CurrentDocumentContextStore>>() {
-                                    store.clear_workspace();
+                                if let Some(core) = window.app_handle().try_state::<std::sync::Arc<berth_core::Core>>() {
+                                    core.current_terminal.clear();
+                                    core.current_document.clear_workspace();
                                 }
                             } else {
                                 windows::request_quit(window.app_handle());
@@ -606,233 +492,22 @@ mod tauri_app {
                     }
                 }
             })
-            .invoke_handler(tauri::generate_handler![
+            .invoke_handler(crate::core_bridge::invoke_handler(tauri::generate_handler![
                 crate::file_clipboard::clipboard_read_files,
                 crate::file_clipboard::clipboard_write_files,
                 crate::file_drag::start_file_drag,
-                conversations::list_project_agent_sessions,
-                conversations::list_project_session_overview,
-                conversations::project_token_usage,
-                conversations::get_conversation,
-                conversations::list_all_conversations,
-                conversations::list_child_conversations,
-                conversations::list_opened_tabs,
-                conversations::save_opened_tabs,
-                primary_tabs::list_primary_tabs,
-                primary_tabs::list_legacy_resource_archive,
-                primary_tabs::save_primary_tabs,
-                conversations::resolve_project_agent_session,
-                conversations::scan_importable_sessions,
-                conversations::import_selected_sessions,
-                conversations::get_folder_conversation,
-                conversations::get_conversation_source_revision,
-                conversations::list_folders,
-                conversations::get_stats,
-                conversations::get_sidebar_data,
-                conversations::create_conversation,
-                conversations::create_chat_conversation,
-                conversations::create_chat_dir,
-                conversations::update_conversation_title,
-                conversations::update_conversation_pinned,
-                conversations::delete_conversation,
-                folders::load_folder_history,
-                folders::get_folder,
-                folders::list_open_folder_details,
-                folders::list_all_folder_details,
-                folders::open_folder,
-                folders::open_worktree_folder,
-                folders::resolve_worktree_folder,
-                folders::open_folder_in_workspace,
-                folders::open_folder_by_id,
-                folders::remove_folder_from_workspace,
-                folders::list_project_members,
-                folders::reorder_folders,
-                folders::update_folder_alias,
-                folders::rename_worktree,
-                folders::update_folder_default_agent,
-                folders::remove_folder_from_history,
-                folders::create_folder_directory,
-                git::clone_repository,
-                current_document_commands::set_current_document_context,
-                control::set_current_workspace_terminal,
-                git::get_git_branch,
-                git::get_git_head,
-                git::git_init,
-                git::git_pull,
-                git::git_start_pull_merge,
-                git::git_has_merge_head,
-                git::git_fetch,
-                git::git_push_info,
-                git::git_push,
-                git::git_new_branch,
-                git::git_worktree_add,
-                git::git_checkout,
-                git::git_reset,
-                git::git_list_branches,
-                git::git_stash_push,
-                git::git_stash_pop,
-                git::git_stash_list,
-                git::git_stash_apply,
-                git::git_stash_drop,
-                git::git_stash_clear,
-                git::git_stash_show,
-                git::git_status,
-                git::git_is_tracked,
-                git::git_diff,
-                git::git_diff_with_branch,
-                git::git_show_diff,
-                git::git_show_file,
-                git::git_commit,
-                git::git_rollback_file,
-                git::git_add_files,
-                git::git_list_all_branches,
-                git::git_list_remotes,
-                git::git_fetch_remote,
-                git::git_add_remote,
-                git::git_remove_remote,
-                git::git_set_remote_url,
-                git::git_merge,
-                git::git_rebase,
-                git::git_delete_branch,
-                git::git_delete_remote_branch,
-                git::git_list_conflicts,
-                git::git_conflict_file_versions,
-                git::git_resolve_conflict,
-                git::git_abort_operation,
-                git::git_continue_operation,
-                workspace_state_commands::start_workspace_state_stream,
-                workspace_state_commands::stop_workspace_state_stream,
-                workspace_state_commands::get_workspace_snapshot,
-                workspace_files::get_home_directory,
-                workspace_files::list_directory_entries,
-                workspace_files::list_directory_with_files,
-                workspace_files::get_file_tree,
-                workspace_files::list_workspace_files,
-                workspace_files::resolve_workspace_reference,
-                workspace_files::read_file_base64,
-                workspace_files::read_workspace_file_base64,
-                workspace_files::read_file_preview,
-                workspace_files::read_file_for_edit,
-                workspace_files::save_file_content,
-                workspace_files::save_file_copy,
-                workspace_files::rename_file_tree_entry,
-                workspace_files::move_file_tree_entry,
-                workspace_files::copy_file_tree_entry,
-                workspace_files::delete_file_tree_entry,
-                workspace_files::create_file_tree_entry,
-                git::git_log,
-                git::git_commit_days,
-                git::git_current_user,
-                git::git_commit_files,
-                git::git_search_authors,
-                git::git_commit_branches,
-                pdf_preview_commands::open_local_pdf_source,
-                pdf_preview_commands::read_local_pdf_range,
-                pdf_preview_commands::close_local_pdf_source,
                 windows::update_traffic_light_position,
                 windows::update_appearance_mode,
                 windows::set_tray_locale,
-                background_commands::background_read,
-                background_commands::background_set,
-                background_commands::background_clear,
                 app_update_commands::app_update_state,
                 app_update_commands::perform_app_update,
                 app_update_commands::restart_app,
-                system_settings::get_remote_access,
-                system_settings::update_remote_access,
-                crate::devices::device_fetch,
-                crate::devices::device_fetch_cancel,
-                system_settings::get_system_language_settings,
-                system_settings::update_system_language_settings,
-                system_settings::get_system_terminal_settings,
-                system_settings::update_system_terminal_settings,
-                system_settings::get_available_terminal_shells,
-                system_settings::probe_terminal_shell_path,
-                system_settings::get_system_rendering_settings,
-                system_settings::update_system_rendering_settings,
-                logging_commands::get_log_settings,
-                logging_commands::set_log_settings,
-                logging_commands::get_recent_logs,
-                logging_commands::list_log_files,
-                logging_commands::open_logs_dir,
-                logging_commands::read_log_file,
-                runtime_bridge_commands::runtime_bridge_operation,
-                editor_language_pack_commands::editor_language_pack_operation,
-                version_control::detect_git,
-                version_control::test_git_path,
-                version_control::get_git_settings,
-                version_control::update_git_settings,
-                version_control::get_github_accounts,
-                version_control::validate_github_token,
-                version_control::update_github_accounts,
-                version_control::save_account_token,
-                version_control::get_account_token,
-                version_control::delete_account_token,
-                launchbar_commands::launchbar,
-                tool_asset_commands::tool_assets,
-                plugin_view_commands::plugin_views,
-                automation_commands::automations,
-                preview_tools_commands::install_preview_tool,
-                preview_tools_commands::preview_tool_status,
-                preview_tools_commands::tool_update_check,
-                preview_tools_commands::start_preview_watch,
-                preview_tools_commands::stop_preview_watch,
-                preview_tools_commands::preview_watch_refresh_html,
-                folder_commands::list_folder_commands,
-                folder_commands::create_folder_command,
-                folder_commands::update_folder_command,
-                folder_commands::delete_folder_command,
-                folder_commands::reorder_folder_commands,
-                folder_commands::bootstrap_folder_commands_from_package_json,
-                quick_messages_commands::quick_messages_list,
-                quick_messages_commands::quick_messages_create,
-                quick_messages_commands::quick_messages_update,
-                quick_messages_commands::quick_messages_delete,
-                quick_messages_commands::quick_messages_reorder,
-                terminal_commands::terminal_create,
-                terminal_commands::terminal_list_sessions,
-                terminal_commands::terminal_get_session,
+                crate::core_bridge::device_fetch,
+                crate::core_bridge::device_fetch_cancel,
                 terminal_commands::terminal_attach_channel,
-                terminal_commands::terminal_detach,
-                terminal_commands::terminal_write_attached_raw,
-                terminal_commands::terminal_resize_attached,
-                terminal_commands::terminal_set_attached_visible,
-                terminal_commands::terminal_send_key,
-                terminal_commands::terminal_send_line,
-                terminal_commands::terminal_terminate,
-                terminal_commands::terminal_remove_record,
                 notification::send_notification,
-                translate_commands::translate_text,
-                translate_commands::get_translate_settings,
-                translate_commands::update_translate_settings,
-                file_io::save_binary_file,
-                file_io::save_text_file,
-                backup::backup_create,
-                backup::backup_inspect,
-                backup::backup_scan_external_conflicts,
-                backup::backup_restore_stage,
-                backup::backup_cancel,
-                model_provider_commands::list_model_providers,
-                model_provider_commands::create_model_provider,
-                model_provider_commands::update_model_provider,
-                model_provider_commands::delete_model_provider,
-                model_provider_commands::get_agent_provider_binding,
-                model_provider_commands::set_agent_provider_binding,
-                model_provider_commands::import_cc_switch_providers,
-                model_provider_commands::fetch_provider_models,
-                model_provider_commands::model_provider_systemone,
-                model_provider_commands::model_provider_transfer,
-                model_provider_commands::model_provider_proxy_access,
-                usage_commands::read_account_usage,
-                usage_commands::fetch_provider_balance,
-                usage_commands::fetch_official_account_usage,
-                usage_commands::list_login_cards,
-                usage_commands::fetch_login_models,
-                usage_commands::save_login_presets,
-                // CLI file.open 请求在主窗口的领取/回执交接面（control 长期缝合点）。
-                crate::control::workspace_open_file_handoff,
-                crate::control::render::editor_render_complete,
-            ])
+                crate::commands::browser::browser_action,
+            ]))
             .build(tauri::generate_context!())
             .expect("error while building tauri application");
         // 无界面宿主不进事件循环（MockRuntime 的 `run` 是每秒处理一条消息的测试循环）：
@@ -852,6 +527,22 @@ mod tauri_app {
                         tm.detach_all();
                     }
                     crate::preview_watch::stop_all_preview_watches();
+                }
+                tauri::RunEvent::Opened { urls } => {
+                    // macOS（Finder 打开方式 / 双击 / 拖到 Dock 图标）：
+                    // tauri-runtime-cef 的 NSApplicationDelegate::application:openURLs:
+                    // 会通过 RunEvent::Opened 派发 file:// URL 列表。
+                    let targets = berth_core::control::open_targets::resolve_url_strings(
+                        urls.iter().map(|url| url.as_str()),
+                    );
+                    if !targets.is_empty() {
+                        let core = app.try_state::<std::sync::Arc<berth_core::Core>>();
+                        berth_core::control::open_targets::enqueue_targets(
+                            core.as_deref().map(|c| &c.emitter),
+                            &targets,
+                        );
+                    }
+                    windows::show_main_window(app);
                 }
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {

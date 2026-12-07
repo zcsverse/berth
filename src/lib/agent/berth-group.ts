@@ -486,6 +486,20 @@ export function pendingPermissions(events: readonly GroupEvent[]) {
   )
 }
 
+/** 空间里一条还在等用户应答的审批（`group.list` `asks`）；`dm` 是私聊账本对应的专家。 */
+export interface PendingAsk {
+  group: string
+  seq: number
+  member: string
+  text: string | null
+  dm: string | null
+}
+
+/** 空间里各群还在等用户应答的审批：只看有成员正在一轮里的群，不补建群。 */
+export function listPendingAsks(folderId: number) {
+  return call<{ asks: PendingAsk[] }>(folderId, "group.list", { asks: true })
+}
+
 /** 当前 checkout 的唯一群组（`all` 时为项目全部群组），内部键与目录显示名分离。 */
 export function listGroups(folderId: number, all = false) {
   return call<{

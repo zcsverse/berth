@@ -1289,6 +1289,15 @@ pub const V1_FRAME_LEDGER: &[FrameLedgerEntry] = &[
         None,
         "Capability-gated waiting pane output cursor; pinned bincode tag 123.",
     ),
+    entry(
+        c2s(124),
+        FrameDirection::ClientToServer,
+        ACTIVE,
+        "WaitLifecycleEventRequest",
+        FrameFeature::Server,
+        None,
+        "Capability-gated daemon lifecycle change wait; pinned bincode tag 124.",
+    ),
     // Reserved client→server slot. Removed values must be listed and never reused.
     entry(
         c2s(0x7FFE),
@@ -2155,6 +2164,15 @@ pub const V1_FRAME_LEDGER: &[FrameLedgerEntry] = &[
         None,
         "已删除：原 web-share 响应（曾是最后一个变体，已从枚举移除）。标签 93 永不复用。",
     ),
+    entry(
+        s2c(94),
+        FrameDirection::ServerToClient,
+        ACTIVE,
+        "LifecycleEventResponse",
+        FrameFeature::Server,
+        None,
+        "Capability-gated daemon lifecycle change response; pinned bincode tag 94.",
+    ),
     // Reserved server→client slot. Removed values must be listed and never reused.
     entry(
         s2c(0x7FFE),
@@ -2308,6 +2326,7 @@ pub const fn frame_kind_for_request(request: &Request) -> FrameKind {
         Request::CapturePaneRef(_) => c2s(121),
         Request::PaneWindow(_) => c2s(122),
         Request::PaneOutputCursorWait(_) => c2s(123),
+        Request::WaitLifecycleEvent(_) => c2s(124),
     }
 }
 
@@ -2408,6 +2427,8 @@ pub const fn frame_kind_for_response(response: &Response) -> FrameKind {
         Response::ReleaseSessionLease(_) => s2c(90),
         Response::Reserved91 => s2c(91),
         Response::Reserved92 => s2c(92),
+        Response::Reserved93 => s2c(93),
+        Response::LifecycleEvent(_) => s2c(94),
     }
 }
 

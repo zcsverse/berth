@@ -197,6 +197,7 @@ fn read_only_request_allowed(request: &Request) -> bool {
                 | Request::UnsubscribePaneOutput(_)
                 | Request::PaneOutputCursor(_)
                 | Request::PaneOutputCursorWait(_)
+                | Request::WaitLifecycleEvent(_)
                 | Request::PaneSnapshot(_)
                 | Request::PaneSnapshotRef(_)
                 | Request::ResolveTarget(_)

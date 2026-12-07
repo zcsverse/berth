@@ -752,11 +752,7 @@ export function SidebarProjectList({
                       onClick={() => openDevicesPanel(group.id)}
                       title={tDevices("openPage")}
                       aria-label={tDevices("openPage")}
-                      className={cn(
-                        "flex size-6 shrink-0 items-center justify-center rounded hover:text-sidebar-foreground",
-                        group.state !== "offline" &&
-                          "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                      )}
+                      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground/75 hover:text-sidebar-foreground"
                     >
                       <Server className="size-3.5" />
                     </button>
@@ -848,6 +844,11 @@ export function SidebarProjectList({
           icon={Search}
           label={t("searchProjectsPlaceholder")}
           onClick={searching ? closeSearch : openSearch}
+        />
+        <SidebarHeaderButton
+          icon={Server}
+          label={tDevices("openPage")}
+          onClick={() => openDevicesPanel(0)}
         />
         <SidebarHeaderButton
           icon={Plus}

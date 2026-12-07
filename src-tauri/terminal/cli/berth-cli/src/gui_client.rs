@@ -431,6 +431,26 @@ pub(crate) fn editor_render(
     decode_response(response)
 }
 
+
+/// 控制已运行 Berth 桌面端的内置通用浏览器（共享登录态 Chromium）。
+pub(crate) fn browser_action(
+    params: serde_json::Value,
+) -> Result<serde_json::Value, GuiClientError> {
+    let mut session = open_session(
+        berth_control_proto::CAPABILITY_BROWSER,
+        None,
+        LaunchPolicy::ProbeOnly,
+        None,
+    )?;
+    // 宿主侧把 timeoutMs 限在 30s 内，渲染等待之后还有逐次 eval 与快照（最多约 8s）。
+    let timeout_ms = params["timeoutMs"].as_u64().unwrap_or(10_000).min(30_000);
+    let budget = Duration::from_millis(timeout_ms) + Duration::from_secs(10);
+    write_frame(&mut session.stream, &RpcRequest::browser_action(2, params))?;
+    let response: RpcResponse = read_frame(&mut session.stream, budget)?;
+    ensure_response_id(&response, 2)?;
+    decode_response(response)
+}
+
 /// Agent hook 之后唤醒 GUI 立即刷新；GUI 没开就算了，不拉起。
 pub(crate) fn agent_changed(cli_override: Option<&OsString>) -> Result<(), GuiClientError> {
     let mut session = open_session(

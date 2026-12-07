@@ -815,8 +815,8 @@ fn ledger_active_size_matches_request_and_response_variant_count() {
         .iter()
         .filter(|entry| matches!(entry.status, FrameStatus::Active))
         .count();
-    // Active entries = 76 Request variants + 53 Response variants（不含 Reserved<标签> 占位）。
-    assert_eq!(active_count, 76 + 53, "active ledger size mismatch");
+    // Active entries = 77 Request variants + 54 Response variants（不含 Reserved<标签> 占位）。
+    assert_eq!(active_count, 77 + 54, "active ledger size mismatch");
 }
 
 /// 已删除命令的占位变体必须仍编码为原 bincode 标签，台账条目为 Reserved：
@@ -925,6 +925,7 @@ fn reserved_response_placeholders_keep_their_bincode_tags() {
         Response::Reserved77,
         Response::Reserved91,
         Response::Reserved92,
+        Response::Reserved93,
     ] {
         let kind = frame_kind_for_response(&response);
         let encoded = bincode::serialize(&response).expect("encodes");

@@ -32,6 +32,11 @@ pub struct Todo {
     pub path: String,
 }
 
+/// 本机今天的日期字符串 `YYYY-MM-DD`。
+pub fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
 /// 个人目录；调用方取一次，传给下面各函数（单测传临时目录）。
 pub fn dir() -> TaskResult<PathBuf> {
     crate::space::personal_dir()
@@ -161,6 +166,12 @@ pub fn add(root: &Path, title: &str, kind: &str, due: Option<&str>, today: &str)
     if title.is_empty() || title.chars().count() > 200 {
         return Err(TaskError::new("invalid_input", "Title must contain 1 to 200 characters"));
     }
+    // MCP / 旧版 todos 插件用英文别名
+    let kind = match kind {
+        "daily" => DAILY,
+        "none" => "提醒",
+        other => other,
+    };
     if !KINDS.contains(&kind) {
         return Err(TaskError::new("invalid_input", format!("Type must be one of: {}", KINDS.join(", "))));
     }

@@ -6,7 +6,10 @@ use berth_term_engine::{
     command_parser::{CommandArgument, ParsedCommand},
     HookDispatch, LifecycleEvent,
 };
-use berth_term_proto::{HookName, Request, Response, ScopeSelector, Target, WindowTarget};
+use berth_term_proto::{
+    HookName, LifecycleEventResponse, Request, Response, ScopeSelector, Target,
+    WaitLifecycleEventRequest, WindowTarget,
+};
 use tokio::sync::{broadcast, watch};
 use tracing::warn;
 
@@ -29,7 +32,56 @@ pub(crate) struct QueuedLifecycleEvent {
     pub(in crate::handler) current_target: Option<Target>,
 }
 
+const MAX_LIFECYCLE_WAIT_MS: u32 = 30_000;
+
 impl RequestHandler {
+    /// 递增生命周期版本号，唤醒所有等待清单变化的客户端。
+    pub(in crate::handler) fn bump_lifecycle_version(&self) {
+        self.lifecycle_version.send_modify(|version| {
+            *version = version.saturating_add(1);
+        });
+    }
+
+    /// 挂起等待直到生命周期版本大于 `since_version` 或超时。
+    pub(in crate::handler) async fn handle_wait_lifecycle_event(
+        &self,
+        request: WaitLifecycleEventRequest,
+    ) -> Response {
+        let mut rx = self.lifecycle_version.subscribe();
+        let current = *rx.borrow_and_update();
+        if current > request.since_version {
+            return Response::LifecycleEvent(LifecycleEventResponse {
+                version: current,
+                changed: true,
+            });
+        }
+        let timeout = std::time::Duration::from_millis(u64::from(
+            request.timeout_ms.min(MAX_LIFECYCLE_WAIT_MS),
+        ));
+        if timeout.is_zero() {
+            return Response::LifecycleEvent(LifecycleEventResponse {
+                version: current,
+                changed: false,
+            });
+        }
+        match tokio::time::timeout(timeout, rx.changed()).await {
+            Ok(Ok(())) => {
+                let next = *rx.borrow_and_update();
+                Response::LifecycleEvent(LifecycleEventResponse {
+                    version: next,
+                    changed: next > request.since_version,
+                })
+            }
+            _ => {
+                let next = *rx.borrow();
+                Response::LifecycleEvent(LifecycleEventResponse {
+                    version: next,
+                    changed: next > request.since_version,
+                })
+            }
+        }
+    }
+
     pub(crate) fn subscribe_lifecycle_events(&self) -> broadcast::Receiver<QueuedLifecycleEvent> {
         self.hook_events.subscribe()
     }
@@ -60,6 +112,7 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) async fn emit(&self, event: LifecycleEvent) {
+        self.bump_lifecycle_version();
         if let LifecycleEvent::PaneModeChanged { target } = &event {
             self.refresh_automatic_window_name_for_pane_target(target)
                 .await;
@@ -75,6 +128,7 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) async fn emit_without_attached_refresh(&self, event: LifecycleEvent) {
+        self.bump_lifecycle_version();
         if hooks_disabled() {
             return;
         }
@@ -86,6 +140,7 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) fn emit_prepared(&self, event: QueuedLifecycleEvent) {
+        self.bump_lifecycle_version();
         if hooks_disabled() {
             return;
         }

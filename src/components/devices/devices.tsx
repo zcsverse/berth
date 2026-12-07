@@ -22,12 +22,7 @@ import {
   type DeviceState,
   type NodeChannelStatus,
 } from "@/lib/devices"
-import {
-  pluginSidebarViewId,
-  usePluginViewsStore,
-  type PluginView,
-} from "@/lib/plugins/plugin-views"
-import { useSidebarViewStore } from "@/components/layout/sidebar/views"
+import { openDevicesOverviewTab } from "@/components/devices/device-actions"
 
 export type DeviceStatus = DeviceState["state"]
 
@@ -44,6 +39,8 @@ const ERROR_KEYS = {
   "device.nameTaken": "errors.nameTaken",
   "device.targetInvalid": "errors.targetInvalid",
   "device.timeout": "errors.timeout",
+  "device.authRequired": "errors.authRequired",
+  "device.authFailed": "errors.authFailed",
 } as const
 
 export function useDeviceErrorText() {
@@ -133,6 +130,7 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
           message: result.message,
         },
       }))
+      return result
     },
     [onChanged]
   )
@@ -148,7 +146,7 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
         delete next[device.id]
         return next
       })
-      void probe(device)
+      return probe(device)
     },
     [probe]
   )
@@ -165,10 +163,27 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
             }
           : checked
       const state = current?.state ?? "checking"
+      const rttMs =
+        node && (node.state === "online" || node.state === "degraded")
+          ? (node.rtt_ms ?? null)
+          : null
+      const transport =
+        node && (node.state === "online" || node.state === "degraded")
+          ? (node.transport ?? "ssh")
+          : null
+      const degraded = node?.state === "degraded"
+      const reasonCode =
+        node && (node.state === "offline" || node.state === "failed")
+          ? (node.reason_code ?? null)
+          : null
       return {
         state,
         message: current?.message ?? null,
         keyMissing: state === "offline" && needsKeySetup(current?.message),
+        rttMs,
+        transport,
+        degraded,
+        reasonCode,
       }
     },
     [nodeStatus, status]
@@ -195,27 +210,16 @@ export function useDevices() {
   return useDeviceSnapshotStore()
 }
 
-/** 设备面板（有 `devices` 权限的侧栏页面视图，官方为 `devices` 插件）；没有时为 null，入口随之隐藏。 */
+/** 设备面板现已内置于核心，始终可用。 */
 export function useDevicesPanelView() {
-  return usePluginViewsStore(
-    (state) => state.views.find(isDevicesPanel) ?? null
-  )
+  return true
 }
 
-/** 打开设备面板并选中 `deviceId`；没有面板时什么也不做。 */
+/** 打开中心区多机设备面板并选中 `deviceId`。 */
 export function openDevicesPanel(deviceId?: number) {
-  const view = usePluginViewsStore.getState().views.find(isDevicesPanel)
-  if (!view) return
   if (deviceId != null) {
     // 先清再设：同一台设备再点一次也通知面板
     useDevicesPanelStore.setState({ selected: null })
-    useDevicesPanelStore.setState({ selected: deviceId })
   }
-  useSidebarViewStore.getState().setView(pluginSidebarViewId(view))
+  openDevicesOverviewTab(deviceId)
 }
-
-/** 设备面板按契约认：有 `devices` 权限的侧栏页面视图，不认插件 id。 */
-export const isDevicesPanel = (view: PluginView) =>
-  view.location === "sidebar" &&
-  view.page != null &&
-  view.permissions.includes("devices")

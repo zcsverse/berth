@@ -105,6 +105,8 @@ export interface LoginEntry {
   /** null = 无法判断。只回答在不在，Berth 不读取或返回凭证内容。 */
   credentialPresent?: boolean | null
   hasModels: boolean
+  /** 该订阅账号用量是否在状态栏显示（默认 true）。 */
+  showInStatusBar?: boolean
 }
 
 export async function listLoginCards(device?: number): Promise<LoginEntry[]> {

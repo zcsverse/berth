@@ -247,7 +247,7 @@ describe("TauriTerminalStream resize barrier", () => {
     expect((await iterator.next()).done).toBe(true)
   })
 
-  it("requests resync when resize output exceeds the bounded buffer", async () => {
+  it("streams high-volume output during resize without buffering overflow or resync", async () => {
     channelState.channels.length = 0
     const resizeGate = deferred<void>()
     const transport = {
@@ -257,7 +257,7 @@ describe("TauriTerminalStream resize barrier", () => {
         }
         if (command === "terminal_resize_attached") {
           await resizeGate.promise
-          return snapshotWire(1)
+          return snapshotWire(0)
         }
         throw new Error(`unexpected call: ${command}`)
       },
@@ -276,7 +276,7 @@ describe("TauriTerminalStream resize barrier", () => {
     const channel = channelState.channels[0]
     expect(channel).toBeDefined()
 
-    const nextEvent = attachment.events[Symbol.asyncIterator]().next()
+    const iterator = attachment.events[Symbol.asyncIterator]()
     const resize = attachment.resize(1, 24, 80)
     for (let sequence = 1; sequence <= 257; sequence += 1) {
       channel.onmessage?.(outputPacket(sequence, "x"))
@@ -284,11 +284,102 @@ describe("TauriTerminalStream resize barrier", () => {
     resizeGate.resolve()
     await resize
 
-    await expect(nextEvent).resolves.toMatchObject({
-      done: false,
-      value: {
-        type: "resyncRequired",
+    for (let sequence = 1; sequence <= 257; sequence += 1) {
+      const next = await iterator.next()
+      expect(next).toMatchObject({
+        done: false,
+        value: {
+          type: "output",
+          sequenceStart: sequence,
+          sequence,
+        },
+      })
+    }
+
+    await attachment.detach()
+  })
+
+  it("forwards inline snapshot and resizeAck frames in stream order", async () => {
+    channelState.channels.length = 0
+    let attachArgs: unknown = null
+    const transport = {
+      async call(command: string, args: unknown) {
+        if (command === "terminal_attach_channel") {
+          attachArgs = args
+          return snapshotWire(0)
+        }
+        if (command === "terminal_detach") return undefined
+        throw new Error(`unexpected call: ${command}`)
       },
+      async callRaw() {},
+      async subscribe() {
+        return () => {}
+      },
+      isDesktop: () => true,
+    } as unknown as Transport
+
+    const attachment = await new TauriTerminalStream(transport).attach({
+      terminalId: "t1",
+      clientId: "c1",
+      clientLabel: "test",
+    })
+    expect(attachArgs).toMatchObject({ frameVersion: 2 })
+    const channel = channelState.channels[0]
+    expect(channel).toBeDefined()
+
+    const iterator = attachment.events[Symbol.asyncIterator]()
+
+    // 构造 ResizeAck 帧 (kind = 4)
+    const ackBytes = new Uint8Array(24)
+    ackBytes.set([0x54, 0x56, 2, 4])
+    const ackView = new DataView(ackBytes.buffer)
+    ackView.setBigUint64(4, 1n)
+    ackView.setBigUint64(12, 1n)
+    ackView.setUint16(20, 40)
+    ackView.setUint16(22, 120)
+
+    // 构造流内 Snapshot 帧 (kind = 3)
+    const meta = new TextEncoder().encode(
+      JSON.stringify({
+        terminalId: "t1",
+        backendInstanceId: "backend-1",
+        rows: 40,
+        cols: 120,
+        historyTruncated: false,
+        status: "running",
+      })
+    )
+    const ansi = new TextEncoder().encode("fresh-screen")
+    const snapBytes = new Uint8Array(20 + 4 + meta.length + ansi.length)
+    snapBytes.set([0x54, 0x56, 2, 3])
+    const snapView = new DataView(snapBytes.buffer)
+    snapView.setBigUint64(4, 10n)
+    snapView.setBigUint64(12, 10n)
+    snapView.setUint32(20, meta.length)
+    snapBytes.set(meta, 24)
+    snapBytes.set(ansi, 24 + meta.length)
+
+    channel.onmessage?.(outputPacket(1, "old"))
+    channel.onmessage?.(ackBytes.buffer)
+    channel.onmessage?.(snapBytes.buffer)
+    // 快照已覆盖旧序号 9，应被丢弃；11 应正常交付
+    channel.onmessage?.(outputPacket(9, "stale"))
+    channel.onmessage?.(outputPacket(11, "after"))
+
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: "output", sequence: 1 },
+    })
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: "resizeAck", sequence: 1, rows: 40, cols: 120 },
+    })
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: {
+        type: "snapshot",
+        snapshot: { sequence: 10, rows: 40, cols: 120 },
+      },
+    })
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: "output", sequence: 11 },
     })
 
     await attachment.detach()

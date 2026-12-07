@@ -66,20 +66,11 @@ export interface TerminalSnapshotPainter {
   /** Mark the next small visible output batch as user-interactive. */
   markUserInput: () => void
   /**
-   * Apply a visual-only grid change. It never calls the backend and is held
-   * until a snapshot/authoritative resize fence is idle.
+   * 改 xterm 网格，不重放画面、不调后端；快照绘制或输出写入进行中时延后到其结束。
+   * 后端尺寸经独立的 resize 请求下发，确认帧（ResizeAck）在输出流内按序到达，
+   * 期间输出照常显示。reset 只留给快照/重同步，否则选区与滚动位置会被 resize 风暴清掉。
    */
   requestLocalResize: (nextSize: SnapshotPaintSize) => void
-  /**
-   * Apply a backend-confirmed geometry change without replaying the screen.
-   * Ordinary layout changes must not reset xterm: reset is reserved for an
-   * authoritative snapshot/resync, otherwise selection and scroll state are
-   * destroyed by a resize storm.
-   */
-  resizeTerminal: (
-    nextSize: SnapshotPaintSize,
-    apply: () => Promise<boolean>
-  ) => Promise<boolean>
   paintSnapshot: (
     snapshot: TerminalSnapshot,
     options: SnapshotPaintOptions
@@ -101,17 +92,10 @@ interface QueuedLiveWrite {
   order: number
 }
 
-interface PendingResize {
-  nextSize: SnapshotPaintSize
-  apply: () => Promise<boolean>
-  waiters: Array<(applied: boolean) => void>
-}
-
 /**
- * Owns the only transition from live output to an authoritative snapshot or
- * confirmed geometry. A snapshot adopts its encoded grid before replay; an
- * ordinary layout resize remains a separate operation so it cannot reset the
- * user's screen.
+ * Owns the only transition from live output to an authoritative snapshot. A
+ * snapshot adopts its encoded grid before replay; an ordinary layout resize
+ * remains a separate local operation so it cannot reset the user's screen.
  *
  * Live bytes and snapshot bytes are passed to xterm unchanged; the host
  * appends the modes the app has enabled (alternate screen, mouse, paste,
@@ -129,7 +113,6 @@ export function createTerminalSnapshotPainter(
   let painting = false
   let pumpRunning = false
   let pending: PendingSnapshot | null = null
-  let pendingResize: PendingResize | null = null
   let activeSnapshot: TerminalSnapshot | null = null
   let activeSourceGeneration: number | null = null
   let activeWaiters: Array<() => void> = []
@@ -647,32 +630,6 @@ export function createTerminalSnapshotPainter(
     }
   }
 
-  const resizeOne = async (
-    request: PendingResize,
-    completed: Array<() => void>
-  ): Promise<void> => {
-    const viewport = captureViewport()
-    let applied = false
-    try {
-      // Keep live output behind the same ordered fence as snapshots. Output
-      // produced while the backend handles SIGWINCH is replayed only after
-      // xterm has adopted the confirmed geometry.
-      await waitForFence()
-      applied = await request.apply()
-      if (applied && !disposed) {
-        // 后端确认的网格必须覆盖 resize fence 期间排队的 preview 尺寸。
-        pendingLocalResize = null
-        if (resizeTermIfNeeded(request.nextSize)) restoreViewport(viewport)
-      }
-    } catch {
-      applied = false
-    } finally {
-      for (const resolve of request.waiters) {
-        completed.push(() => resolve(applied))
-      }
-    }
-  }
-
   const pump = async () => {
     if (pumpRunning || disposed) return
     pumpRunning = true
@@ -682,25 +639,9 @@ export function createTerminalSnapshotPainter(
     const liveCutoff = nextLiveOrder
     let barrierDrained = false
     try {
-      while (!disposed && (pending || pendingResize)) {
-        if (pending) {
-          await paintSnapshotBatch(
-            completed,
-            barrierDrained ? null : liveCutoff
-          )
-          barrierDrained = true
-        }
-        if (pendingResize) {
-          if (!barrierDrained) {
-            if (hasLiveWritesThrough(liveCutoff)) {
-              await drainLiveWritesThrough(liveCutoff)
-            }
-            barrierDrained = true
-          }
-          const request = pendingResize
-          pendingResize = null
-          await resizeOne(request, completed)
-        }
+      while (!disposed && pending) {
+        await paintSnapshotBatch(completed, barrierDrained ? null : liveCutoff)
+        barrierDrained = true
       }
     } finally {
       painting = false
@@ -716,7 +657,7 @@ export function createTerminalSnapshotPainter(
 
       // A request can arrive while the final hooks or live-write flush is
       // running. Start another transaction without dropping it.
-      if (!disposed && (pending || pendingResize)) void pump()
+      if (!disposed && pending) void pump()
     }
   }
 
@@ -827,19 +768,6 @@ export function createTerminalSnapshotPainter(
       })
     },
 
-    resizeTerminal(nextSize, apply) {
-      if (disposed) return Promise.resolve(false)
-      return new Promise<boolean>((resolve) => {
-        const waiters = pendingResize?.waiters ?? []
-        pendingResize = {
-          nextSize,
-          apply,
-          waiters: [...waiters, resolve],
-        }
-        void pump()
-      })
-    },
-
     dispose() {
       if (disposed) return
       clearLiveDrainSchedule()
@@ -847,13 +775,10 @@ export function createTerminalSnapshotPainter(
       disposed = true
       resolveActiveWait()
       const waiters = [...(pending?.waiters ?? []), ...activeWaiters]
-      const resizeWaiters = pendingResize?.waiters ?? []
       pending = null
-      pendingResize = null
       activeWaiters = []
       pendingLocalResize = null
       for (const resolve of waiters) resolve()
-      for (const resolve of resizeWaiters) resolve(false)
     },
   }
 }

@@ -34,7 +34,7 @@ pub async fn load(
     else {
         return Ok(None);
     };
-    if provider.kind == model_provider::KIND_OFFICIAL {
+    if provider.kind != model_provider::KIND_CUSTOM {
         return Ok(None);
     }
     let overlay_models = model_provider_overlay::Entity::find()
@@ -49,10 +49,10 @@ pub async fn load(
     }))
 }
 
-/// 可注入 / 经代理使用的全部档案（排除官方档案），按 id 升序。
+/// 可注入 / 经代理使用的全部档案（仅 custom，排除 official 与 ledger），按 id 升序。
 pub async fn list_custom(conn: &DatabaseConnection) -> Result<Vec<model_provider::Model>, DbError> {
     Ok(model_provider::Entity::find()
-        .filter(model_provider::Column::Kind.ne(model_provider::KIND_OFFICIAL))
+        .filter(model_provider::Column::Kind.eq(model_provider::KIND_CUSTOM))
         .order_by_asc(model_provider::Column::Id)
         .all(conn)
         .await?)

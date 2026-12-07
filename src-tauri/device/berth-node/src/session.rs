@@ -160,6 +160,7 @@ pub struct Session {
     control: VecDeque<Frame>,
     ack_pending: bool,
     last_heard: Option<Instant>,
+    last_pong: Option<(u64, Instant)>,
     /// 最近一次调用方给的时间：算下次唤醒时过滤掉已过去的时刻。
     clock: Option<Instant>,
     stats: Stats,
@@ -194,6 +195,7 @@ impl Session {
             control: VecDeque::new(),
             ack_pending: false,
             last_heard: None,
+            last_pong: None,
             clock: None,
             stats: Stats::default(),
         }
@@ -212,6 +214,11 @@ impl Session {
     /// 最近一次收到任何帧的时间（心跳判活用）。
     pub fn last_heard(&self) -> Option<Instant> {
         self.last_heard
+    }
+
+    /// 最近一次收到的心跳回复 `(token, 收到时刻)`，供客户端计算实时 RTT。
+    pub fn last_pong(&self) -> Option<(u64, Instant)> {
+        self.last_pong
     }
 
     /// 计数。
@@ -497,7 +504,9 @@ impl Session {
             }
             Frame::Ack { ack } => self.on_ack(now, ack),
             Frame::Ping { token } => self.control.push_back(Frame::Pong { token }),
-            Frame::Pong { .. } => {}
+            Frame::Pong { token } => {
+                self.last_pong = Some((token, now));
+            }
         }
         Ok(())
     }

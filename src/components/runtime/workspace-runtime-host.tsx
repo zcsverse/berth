@@ -40,6 +40,7 @@ import {
   type ResourcePreviewState,
 } from "@/lib/files/file-workspace-tab"
 import { fileTabsForFolderScope } from "@/lib/workspace/tab-scope"
+import { installBrowserEvents } from "@/components/browser/browser-actions"
 import { resolveFolderWorkspaceChrome } from "@/lib/workspace/folder-workspace-chrome"
 import { workspaceRuntime } from "@/lib/workspace/workspace-runtime"
 import { type WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
@@ -53,6 +54,22 @@ function fileRef(id: string, type?: FileWorkspaceTab["kind"]): WorkspaceTabRef {
 }
 
 function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
+  if (tab.kind === "browser") {
+    return {
+      id: tab.id,
+      kind: "browser",
+      folderId: null,
+      lifetime: "global",
+      url: tab.url,
+      title: tab.title,
+      description: tab.url,
+      path: null,
+      readonly: true,
+      loading: false,
+      saveState: "idle",
+      saveError: null,
+    }
+  }
   if (tab.kind === "task") {
     return {
       id: buildTaskTabId(tab.folderId, tab.taskDirName),
@@ -152,6 +169,8 @@ export function WorkspaceRuntimeHost() {
   const { activeFolder, activeFolderId } = useActiveFolder()
   const folders = useAppWorkspaceStore((state) => state.allFolders)
   const actions = useWorkspaceRuntimeActions()
+  const closeFileTabRef = useRef(actions.closeFileTab)
+  closeFileTabRef.current = actions.closeFileTab
   const activePane = useWorkspaceLayoutStore((state) => state.activePane)
   const previousPaneRef = useRef(activePane)
   const initialScopeRef = useRef(activeFolderId)
@@ -201,6 +220,9 @@ export function WorkspaceRuntimeHost() {
     if (active) {
       useWorkspaceLayoutStore.getState().activateFileTab(active)
     }
+    installBrowserEvents({
+      closeTab: (tabId) => void closeFileTabRef.current(tabId),
+    })
     persistenceReady.current = true
   }, [])
 

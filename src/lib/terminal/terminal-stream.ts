@@ -69,6 +69,13 @@ export type TerminalStreamEvent =
       snapshot: TerminalSnapshot
     }
   | {
+      type: "resizeAck"
+      terminalId: string
+      sequence: number
+      rows: number
+      cols: number
+    }
+  | {
       type: "connectionState"
       state: "connected" | "disconnected"
     }

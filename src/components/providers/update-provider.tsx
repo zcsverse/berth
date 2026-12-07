@@ -11,6 +11,7 @@ import {
 } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
+import { isHeadlessHost } from "@/lib/transport"
 import {
   type AppUpdateState,
   getAppUpdateState,
@@ -91,6 +92,9 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   // Arm the subscription BEFORE fetching the snapshot so no transition is
   // missed in the gap, then fetch the current snapshot.
   useEffect(() => {
+    // 无头宿主不提供桌面自更新命令，跳过订阅与快照拉取。
+    if (isHeadlessHost()) return
+
     let cancelled = false
     let unsub: (() => void) | null = null
 

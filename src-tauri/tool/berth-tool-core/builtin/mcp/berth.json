@@ -1,0 +1,6 @@
+{
+  "name": "Berth",
+  "description": "Berth 工作区原生协作工具（项目、文件搜索、Git、终端、知识库、任务与群组）",
+  "command": "${BERTH_BIN}",
+  "args": ["mcp", "serve"]
+}

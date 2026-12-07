@@ -1,5 +1,6 @@
 import { saveFileDialog } from "./platform"
-import { getTransport } from "./transport"
+import { getTransport, isHeadlessHost } from "./transport"
+import { sha256Hex } from "./utils"
 import type {
   AgentType,
   AppLocale,
@@ -37,6 +38,8 @@ import type {
   GitCommitResult,
   GitRemote,
   GitStashEntry,
+  GitCheckpoint,
+  GitCheckpointRestoreResult,
   FolderCommand,
   TerminalDescriptor,
   CreateTerminalSessionRequest,
@@ -54,6 +57,8 @@ import type {
   SystemLanguageSettings,
   RemoteAccessSettings,
   RemoteAccessStatus,
+  RemotePairingInfo,
+  RemoteSessionInfo,
   SystemRenderingSettings,
   SystemTerminalSettings,
   GitCredentials,
@@ -62,7 +67,6 @@ import type {
   GitHubAccountsSettings,
   GitHubTokenValidation,
   ModelProviderInfo,
-  UpdateModelProviderResult,
   QuickMessage,
   PreviewToolInfo,
   ToolUpdateCheck,
@@ -84,11 +88,13 @@ export async function listProjectAgentSessions(
 
 export async function listProjectSessionOverview(
   folderId: number,
-  limit: number
+  limit: number,
+  sinceMs?: number
 ): Promise<ProjectSessionOverview> {
   return getTransport().call("list_project_session_overview", {
     folderId,
     limit,
+    ...(sinceMs !== undefined ? { sinceMs } : {}),
   })
 }
 
@@ -195,14 +201,17 @@ export async function refreshPreviewWatchHtml(port: number): Promise<string> {
 }
 
 export async function setTrayLocale(locale: AppLocale): Promise<void> {
+  if (isHeadlessHost()) return
   return getTransport().call("set_tray_locale", { locale })
 }
 
 export async function updateTrafficLightPosition(zoom: number): Promise<void> {
+  if (isHeadlessHost()) return
   return getTransport().call("update_traffic_light_position", { zoom })
 }
 
 export async function updateAppearanceMode(mode: string): Promise<void> {
+  if (isHeadlessHost()) return
   return getTransport().call("update_appearance_mode", { mode })
 }
 
@@ -221,6 +230,26 @@ export async function updateRemoteAccess(
     settings,
     password: password ?? null,
   })
+}
+
+export async function createRemotePairing(
+  deviceName?: string
+): Promise<RemotePairingInfo> {
+  return getTransport().call("create_remote_pairing", {
+    deviceName: deviceName ?? null,
+  })
+}
+
+export async function listRemoteSessions(): Promise<RemoteSessionInfo[]> {
+  return getTransport().call("list_remote_sessions")
+}
+
+export async function revokeRemoteSession(sessionId: string): Promise<boolean> {
+  return getTransport().call("revoke_remote_session", { sessionId })
+}
+
+export async function revokeAllRemoteSessions(): Promise<number> {
+  return getTransport().call("revoke_all_remote_sessions")
 }
 
 export async function getSystemLanguageSettings(): Promise<SystemLanguageSettings> {
@@ -711,6 +740,45 @@ export async function gitStashShow(
   return getTransport().call("git_stash_show", { path, stashRef })
 }
 
+export async function gitCheckpointCreate(
+  path: string,
+  label?: string
+): Promise<GitCheckpoint> {
+  return getTransport().call("git_checkpoint_create", {
+    path,
+    label: label ?? null,
+  })
+}
+
+export async function gitCheckpointList(
+  path: string,
+  limit?: number
+): Promise<GitCheckpoint[]> {
+  return getTransport().call("git_checkpoint_list", {
+    path,
+    limit: limit ?? null,
+  })
+}
+
+export async function gitCheckpointRestore(
+  path: string,
+  id: string,
+  skipBackup?: boolean
+): Promise<GitCheckpointRestoreResult> {
+  return getTransport().call("git_checkpoint_restore", {
+    path,
+    id,
+    skipBackup: skipBackup ?? null,
+  })
+}
+
+export async function gitCheckpointDelete(
+  path: string,
+  id: string
+): Promise<void> {
+  return getTransport().call("git_checkpoint_delete", { path, id })
+}
+
 export async function gitListRemotes(path: string): Promise<GitRemote[]> {
   return getTransport().call("git_list_remotes", { path })
 }
@@ -925,8 +993,11 @@ export async function editorRenderComplete(
 // and the group ledger instead of waiting for the next poll.
 export const AGENT_CHANGED_EVENT = "agent://changed"
 
+export type WorkspaceOpenTargetKind = "file" | "folder"
+
 export interface WorkspaceOpenFilePayload {
   path: string
+  kind?: WorkspaceOpenTargetKind
   line: number | null
 }
 
@@ -936,6 +1007,7 @@ export interface WorkspaceOpenFilePayload {
 export interface WorkspaceOpenFileClaim {
   request_id: number
   path: string
+  kind?: WorkspaceOpenTargetKind
   line: number | null
   remaining_ms: number
 }
@@ -1158,9 +1230,14 @@ export async function getFileTree(
  * nested files are reachable while the payload stays small. Used by file search.
  */
 export async function listWorkspaceFiles(
-  path: string
+  path: string,
+  options?: { query?: string; limit?: number }
 ): Promise<WorkspaceFileEntry[]> {
-  return getTransport().call("list_workspace_files", { path })
+  return getTransport().call("list_workspace_files", {
+    path,
+    ...(options?.query !== undefined ? { query: options.query } : {}),
+    ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+  })
 }
 
 /**
@@ -1247,13 +1324,6 @@ export async function readFileForEdit(
 }
 
 const utf8 = new TextEncoder()
-
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes)
-  return Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0")
-  ).join("")
-}
 
 /** `base` → `next` 的单段改动：首尾相同部分之外的一段，偏移按 UTF-8 字节，不切开代理对。 */
 function textPatch(base: string, next: string) {
@@ -1428,7 +1498,8 @@ export async function gitLog(
   skip?: number,
   author?: string,
   allBranches?: boolean,
-  withFiles?: boolean
+  withFiles?: boolean,
+  includeUnpushed?: boolean
 ): Promise<GitLogResult> {
   return getTransport().call("git_log", {
     path,
@@ -1439,6 +1510,7 @@ export async function gitLog(
     author: author ?? null,
     allBranches: allBranches ?? null,
     withFiles: withFiles ?? null,
+    includeUnpushed: includeUnpushed ?? null,
   })
 }
 
@@ -1611,7 +1683,7 @@ export async function updateModelProvider(params: {
   overlays?: { agent_type: string; models: string }[] | null
   kind?: string | null
   discoveryJson?: string | null
-}): Promise<UpdateModelProviderResult> {
+}): Promise<ModelProviderInfo> {
   return getTransport().call("update_model_provider", {
     id: params.id,
     name: params.name ?? null,
@@ -1829,5 +1901,238 @@ export async function editorLanguagePackOperation(
       query: options?.query ?? null,
       packageName: options?.packageName ?? null,
     },
+  })
+}
+
+// ── 内置 Office 文档工作台（OOXML 引擎 + org.berth.office.actions 扩展点） ──────────
+
+export type OfficeFormat = "docx" | "pptx" | "xlsx"
+
+export type OfficeTextAlign = "left" | "center" | "right" | "justify"
+
+export interface OfficeTextFormat {
+  bold?: boolean
+  italic?: boolean
+  fontSizePt?: number
+  color?: string
+  align?: OfficeTextAlign
+}
+
+export interface OfficeInspectItem {
+  path: string
+  kind: string
+  label?: string
+  text: string
+  meta?: Record<string, unknown>
+}
+
+export interface OfficeInspectResult {
+  format: OfficeFormat
+  summary: Record<string, unknown>
+  items: OfficeInspectItem[]
+  truncated: boolean
+  mtimeMs?: number | null
+}
+
+export interface OfficeReadItem {
+  path: string
+  kind: string
+  text: string
+  style?: string
+  format?: OfficeTextFormat
+}
+
+export interface OfficeReadResult {
+  format: OfficeFormat
+  items: OfficeReadItem[]
+}
+
+export type OfficeEditOp =
+  | {
+      op: "set_text"
+      path: string
+      text: string
+      format?: OfficeTextFormat
+    }
+  | {
+      op: "set_format"
+      path: string
+      format: OfficeTextFormat
+    }
+  | {
+      op: "insert_paragraph"
+      afterPath?: string
+      text: string
+      heading?: number
+      format?: OfficeTextFormat
+    }
+  | {
+      op: "delete_node"
+      path: string
+    }
+  | {
+      op: "insert_table_row"
+      tablePath: string
+      cells: string[]
+      afterRow?: number
+    }
+  | {
+      op: "add_slide"
+      title?: string
+      body?: string
+      afterSlide?: number
+    }
+  | {
+      op: "delete_slide"
+      slide: number
+    }
+  | {
+      op: "set_cell"
+      path: string
+      value: unknown
+    }
+
+export interface OfficeCreateResponse {
+  path: string
+  format: OfficeFormat
+  mtimeMs?: number | null
+}
+
+export interface OfficeEditResponse {
+  format: OfficeFormat
+  applied: number
+  mtimeMs?: number | null
+}
+
+export interface OfficeSaveBinaryResponse {
+  mtimeMs?: number | null
+}
+
+export interface OfficeReadBinaryResponse {
+  base64: string
+  mtimeMs?: number | null
+}
+
+export interface OfficeActionInfo {
+  toolId: string
+  toolName: string
+  id: string
+  label: string | Record<string, string>
+  icon?: string
+  extensions: string[]
+  paramsSchema?: unknown
+}
+
+export interface OfficeActionRunResult {
+  stdout: string
+  stderr: string
+  mtimeMs?: number | null
+}
+
+/** 在工作区内创建标准空白 Office 文档（`.docx` / `.pptx` / `.xlsx`）；文件已存在时返回 `already_exists` 错误。 */
+export async function officeCreateDocument(
+  rootPath: string,
+  path: string,
+  options?: { format?: OfficeFormat | null; title?: string | null }
+): Promise<OfficeCreateResponse> {
+  return getTransport().call("office_create_document", {
+    rootPath,
+    path,
+    format: options?.format ?? null,
+    title: options?.title ?? null,
+  })
+}
+
+/** 读取 Office 文档结构大纲、元素 `data-path` 摘要与当前文件 mtimeMs。 */
+export async function officeInspectDocument(
+  rootPath: string,
+  path: string,
+  options?: { maxItems?: number; maxBytes?: number }
+): Promise<OfficeInspectResult> {
+  return getTransport().call("office_inspect_document", {
+    rootPath,
+    path,
+    maxItems: options?.maxItems ?? null,
+    maxBytes: options?.maxBytes ?? null,
+  })
+}
+
+/** 按 `data-path`（或默认第 1 页/首个 Sheet）读取详细文本与基础格式。 */
+export async function officeReadDocument(
+  rootPath: string,
+  path: string,
+  targetPath?: string | null
+): Promise<OfficeReadResult> {
+  return getTransport().call("office_read_document", {
+    rootPath,
+    path,
+    targetPath: targetPath ?? null,
+  })
+}
+
+/** 轻量读取 Office 文档原始二进制（base64）与 mtimeMs，跳过全篇 XML 解析。 */
+export async function officeReadBinary(
+  rootPath: string,
+  path: string,
+  maxBytes?: number | null
+): Promise<OfficeReadBinaryResponse> {
+  return getTransport().call("office_read_binary", {
+    rootPath,
+    path,
+    maxBytes: maxBytes ?? null,
+  })
+}
+
+/** 提交结构化轻改操作并原子写回原文件（支持 `expectedMtimeMs` 乐观冲突检测）。 */
+export async function officeEditDocument(
+  rootPath: string,
+  path: string,
+  ops: OfficeEditOp[],
+  expectedMtimeMs?: number | null
+): Promise<OfficeEditResponse> {
+  return getTransport().call("office_edit_document", {
+    rootPath,
+    path,
+    ops,
+    expectedMtimeMs: expectedMtimeMs ?? null,
+  })
+}
+
+/** 原子写回完整 OOXML 二进制文档（含 ZIP 完整性校验与 `expectedMtimeMs` 乐观冲突检测）。 */
+export async function officeSaveDocumentBase64(
+  rootPath: string,
+  path: string,
+  base64: string,
+  expectedMtimeMs?: number | null
+): Promise<OfficeSaveBinaryResponse> {
+  return getTransport().call("office_save_document_base64", {
+    rootPath,
+    path,
+    base64,
+    expectedMtimeMs: expectedMtimeMs ?? null,
+  })
+}
+
+/** 查询适用于指定文档路径的已启用 `org.berth.office.actions` 插件动作。 */
+export async function officeListActions(
+  path: string
+): Promise<OfficeActionInfo[]> {
+  return getTransport().call("office_list_actions", { path })
+}
+
+/** 执行插件注册的 Office 动作，传入目标文件路径与当前选中元素的 `data-path` 列表。 */
+export async function officeRunAction(
+  rootPath: string,
+  path: string,
+  toolId: string,
+  actionId: string,
+  paths: string[]
+): Promise<OfficeActionRunResult> {
+  return getTransport().call("office_run_action", {
+    rootPath,
+    path,
+    toolId,
+    actionId,
+    paths,
   })
 }

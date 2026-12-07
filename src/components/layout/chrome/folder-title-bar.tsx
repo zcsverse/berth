@@ -26,8 +26,9 @@ export function useInlineMobileChrome(): boolean {
   return isMobile && !hasNativeWindowChrome()
 }
 
-/** 开关放进 tab 栏时与 tab 栏小按钮同尺寸（TAB_TOOLBAR_BUTTON：24px、图标 14px）。 */
-export const TAB_BAR_TOGGLE = "h-6 w-6 rounded-md [&_svg]:size-3.5"
+/** 开关放进 tab 栏时：桌面与小按钮同尺寸，手机端放大触控热区避免误触。 */
+export const TAB_BAR_TOGGLE =
+  "h-6 w-6 rounded-md [&_svg]:size-3.5 max-md:h-9 max-md:w-9 max-md:[&_svg]:size-4"
 
 export function SidebarToggleButton({ className }: { className?: string }) {
   const tTitleBar = useTranslations("Folder.folderTitleBar")

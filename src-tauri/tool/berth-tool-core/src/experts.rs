@@ -238,6 +238,15 @@ pub fn latest_launch(home: &Path, target: &str) -> Result<Value, String> {
         .unwrap_or(Value::Null))
 }
 
+/// 只读文件前 `max_bytes` 字节解析 frontmatter（避免为 1 行 description 读取整份大 SKILL.md）。
+fn read_head_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// 专家列表 + 可选资产 + 目录路径，一次给全（资产几百个，前端本地过滤）。
 pub fn catalog(home: &Path) -> Result<Value, String> {
     let mut experts = Vec::new();
@@ -259,7 +268,7 @@ pub fn catalog(home: &Path) -> Result<Value, String> {
         .filter(|path| path.is_dir())
         .filter_map(|path| {
             let id = path.file_name()?.to_str()?.to_owned();
-            let description = std::fs::read_to_string(path.join("SKILL.md")).ok().and_then(|text| description(&text));
+            let description = read_head_utf8(&path.join("SKILL.md"), 4096).and_then(|text| description(&text));
             Some(json!({ "id": id, "description": description }))
         })
         .collect::<Vec<_>>();

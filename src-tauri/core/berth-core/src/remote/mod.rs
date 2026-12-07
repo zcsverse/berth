@@ -1,0 +1,3221 @@
+//! 远程访问：tailnet 上的浏览器打开的就是桌面 GUI 本身；另一台 Berth 也经设备 socket 用同一协议
+//! 使用本机的项目（只传数据，界面是它自己的）。桌面（berth-gui）与无头宿主（berth-host）共用本服务，
+//! 宿主差异只在 [`Shell`]：核心路由表以外的命令、事件来源、前端资源。
+//!
+//! 客户端只有一份：`src/lib/transport/remote-line.js`。浏览器页面里它与 `shim.js` 一起注入
+//! （shim 实现 `__TAURI_INTERNALS__`）；另一台 Berth 由 `src/lib/transport/device.ts` 使用。
+//!
+//! 浏览器经 HTTPS（设置页导入的证书）连上来，命令与事件走 HTTP/2：每个命令一条流，多路复用、
+//! 流控、取消（RST_STREAM）、压缩与「未变」（ETag / 304）都是协议与浏览器自带的。设备 socket 上是
+//! 明文 h2c（另一台 Berth 的 Rust 端发起，见 `devices::workspace`）。本服务端：
+//! - `POST /__berth/invoke/<命令>`：请求体与 Tauri IPC 相同（JSON 或原始字节，按 Content-Type）；
+//!   `Berth-H-<名>` 头去掉前缀后作为 IPC 头。命令先查核心路由表（[`crate::router`]），查不到交给
+//!   [`Shell::invoke`]（桌面是主窗口 webview 的 `on_message`，走 Tauri 自己的命令分发与 ACL）。成功 200、命令出错 422（JSON 错误值）；attach / resize 的
+//!   快照以 `SNAPSHOT_MIME` 回（ANSI 原始字节不走 base64，gzip 后比 base64 小三成）。
+//!   `Berth-Call: <页面 id>:<调用 id>`：断线后页面用同一 id 重发，执行中的等同一结果、已完成的回放，
+//!   非幂等命令不会执行两次。`Berth-Term: <页面 id>`：终端 attach / resize / detach 落在这一页的终端专线上。
+//!   `Server-Timing: host;dur=<毫秒>` 是宿主执行耗时，页面据此区分慢在宿主还是慢在线路。
+//! - `GET /__berth/events?client=<页面 id>&received=<已收条数>`：事件流（SSE，`id:` 即条数，浏览器
+//!   自带重连时以 `Last-Event-ID` 续传）。首条 `hello` 带 `resumed`：宿主丢了这一页的状态（重启、
+//!   掉线太久、断线期间事件溢出）时为 false，页面整页重拉。`beat` 是空闲心跳。支持 deflate 时
+//!   整条流共用一个压缩上下文（逐条 sync flush）。
+//! - `POST /__berth/subscribe?client=<页面 id>`（请求体是事件名数组）、`POST /__berth/log`、`GET /__berth/ping`。
+//! - `GET /__berth/term?client=<页面 id>&received=<已收条数>[&z=1]`：终端专线 WebSocket，每页一条，只走
+//!   按键字节流、终端输出与输入确认；单独一条 TCP，命令线上的大响应与丢包重传不拖住回显。断线接管
+//!   与补发同事件流。
+//! - 其余 GET：前端静态资源（dev 转发 devUrl，正式版读内嵌资源）。
+//!
+//! 鉴权：设置页设访问密码，浏览器先过登录页（`/__berth/login`）拿 cookie；没设密码或证书不监听。
+//!
+//! 终端专线帧（大端，二进制）：
+//! - 页面 → 宿主 `[4][u32 channel][u64 偏移][按键字节]`：偏移是这路 attach 的累计输入字节数，宿主按
+//!   偏移去重（重连补发恰好执行一次），比已收位置大则视为页面丢弃了过期输入、直接跳过；序号由宿主按
+//!   termd 契约生成。页面 → 宿主文本 `ping`：宿主立即回 `{"pong":true}`。
+//! - 宿主 → 页面：文本 `{"resumed":bool}`（每次连上的第一条）、`{}`（心跳）、`{"pong":true}`；二进制
+//!   `[1][u32 channel][u32 序号][终端包]`，页面带 `z=1` 时改发 `[3][u32 channel][deflate 块]`：每路终端
+//!   一个 raw deflate 上下文（sync flush），解出 `[u32 长度][终端包]` 序列，序号由页面按到达顺序自数
+//!   （TUI 重绘高度重复，共享上下文约省 90%）；`[4][u32 channel][u64 偏移]`：该偏移之前的输入已写进终端。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
+use std::future::Future;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::{SinkExt, StreamExt};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+use crate::app_error::AppCommandError;
+use crate::terminal::packet::TerminalPacketSink;
+use crate::terminal::error::{TerminalError, TerminalErrorCode};
+use crate::terminal::manager::{TerminalManager, TerminalOperationError};
+use crate::Core;
+
+pub mod assets;
+mod shell;
+pub use shell::{HeaderMap, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell};
+
+pub mod listen;
+
+/// 正式版与 dev 实例同时运行时各占一个端口。
+/// 本实例的默认端口：dev 与正式版同机并存。
+fn port() -> u16 {
+    crate::instance::pick(7421, 7420)
+}
+/// 上传附件、保存大文件是最大的请求体；超出视为异常。
+const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// 小于此大小不压缩：gzip 头尾开销抵掉收益。
+const GZIP_MIN_BYTES: usize = 1024;
+/// 每个页面的待发事件上限：满了就标记溢出，重连后让页面整页重载。
+const EVENT_QUEUE: usize = 4096;
+/// 页面断线超过这么久就不再给它排队事件，只记下错过了（重连后整页重拉，不补发攒下的事件洪水）。
+/// 手机切到别的 App 几分钟再回来照常排队补发，不必重载（总量由 `EVENT_QUEUE` 封顶）。
+const EVENT_GRACE: Duration = Duration::from_secs(5 * 60);
+/// 终端输出单独排队，满了推流等待（宿主侧按既有机制改发重同步）。
+const TERMINAL_QUEUE: usize = 256;
+/// 页面断线超过这么久就丢弃它的队列、调用记录与终端 attach（重连时页面就得整页重载）。断线超过
+/// `EVENT_GRACE` 的页面回来本来就要重载，留久了只占内存；页面真正关掉时 shim 发 `CLOSE_BYE`，不等这么久。
+const CLIENT_TTL: Duration = Duration::from_secs(10 * 60);
+/// 设备 socket 上的连接（另一台 Berth）不受 `EVENT_GRACE` 限制：它重连见 `resumed: false` 不会重载，
+/// 断线期间的事件照旧排队补发，留得也久。
+const TRUSTED_CLIENT_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+/// 最近发出的事件 / 终端消息留这么多字节：连接无声断掉时，已交给旧连接却没到页面的那几条按页面报的
+/// 已收条数补发（终端包按序号交付，丢一包后面全卡住）。
+const SENT_KEEP_BYTES: usize = 2 * 1024 * 1024;
+/// 页面关闭（不是切后台）时 shim 用的关闭码：宿主立即丢弃这一页。
+const CLOSE_BYE: u16 = 4000;
+/// 空闲时的心跳间隔：页面久收不到数据就判定连接已死并重连（iOS 切后台后连接常无声断掉）。
+const HEARTBEAT: Duration = Duration::from_secs(15);
+/// h2 连接的 PING：对端久不回就关连接，死连接上的流随之结束、页面的请求出错重发。
+const H2_PING: Duration = Duration::from_secs(15);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
+/// TLS 握手的时限：扫描器、半开连接不留任务。
+const TLS_HANDSHAKE: Duration = Duration::from_secs(20);
+/// 远程诊断：超过它的事件、超过它的单次发送记 warn。
+const LARGE_EVENT_BYTES: usize = 64 * 1024;
+/// 远程 SSE 上 `folder://workspace-state-event` 超过此阈值时退化为轻量 `requires_resync` 通知，
+/// 避免整棵目录树 JSON 堵住慢链路 SSE；前端收到后走带压缩与 ETag 的 HTTP/2 快照拉取。
+const REMOTE_WORKSPACE_EVENT_COMPACT_BYTES: usize = 16 * 1024;
+const SLOW_SEND: Duration = Duration::from_secs(1);
+/// 内核里没发出的数据上限（约一个 TLS 记录 / h2 帧）：其余留在 h2 的各流队列里，按流轮转发出，
+/// 小响应、终端回显不排在内核里几 MB 的大响应后面。
+const UNSENT_BYTES: usize = 16 * 1024;
+/// 对端上行在途数据上限（h2 接收窗口，hyper 默认 1MB）：浏览器无法限制自己的发送缓冲，
+/// 大上传会把弱网上行队列灌满，同连接上的 ping、终端输入、小命令排在后面几秒。
+/// 代价是单连接上传吞吐不超过 窗口 / RTT（RTT 200ms 约 1.3MB/s）。
+const RECV_WINDOW: u32 = 256 * 1024;
+/// 最近完成的调用结果留着：断线时没收到的，页面重连后重发同一 id 直接补。
+/// 按总字节限；放不下的结果断线后让页面重试。
+const DONE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const JSON_MIME: &str = "application/json";
+/// attach / resize 的快照：`[u32 meta 长度][快照 JSON（无 ansiBase64）][ANSI 原始字节]`，
+/// 页面在本地补回 `ansiBase64`。
+const SNAPSHOT_MIME: &str = "application/x-berth-snapshot";
+/// 注入页面的脚本：协议客户端（与本机 Berth 连对方设备共用一份，去掉 `export` 成页面内函数）
+/// 加上 `shim.js`，包在一个函数作用域里。
+static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    const LINE: &str = include_str!("../../../../../src/lib/transport/remote-line.js");
+    format!(
+        "(function(){{\n{}\n{}\n}})()",
+        LINE.replacen("export function createRemoteSession", "function createRemoteSession", 1),
+        include_str!("shim.js")
+    )
+});
+/// 设备 socket 在数据目录下的文件名（`berth node` 的设备视图按同名报给对方）。
+#[cfg(unix)]
+pub const DEVICE_SOCKET: &str = "remote.sock";
+
+const FRAME_TERMINAL: u8 = 1;
+const FRAME_TERMINAL_DEFLATE: u8 = 3;
+/// 终端专线：页面 → 宿主为按键字节流，宿主 → 页面为输入确认。
+const FRAME_INPUT: u8 = 4;
+/// 输入遇到终端执行队列满时的重试：每次间隔与最多次数（约 5 秒）。
+const INPUT_RETRY_DELAY: Duration = Duration::from_millis(20);
+const INPUT_RETRIES: usize = 250;
+
+/// 登录防爆破：同 IP 连续输错 5 次锁定 5 分钟。
+const MAX_LOGIN_FAILURES: u32 = 5;
+const LOGIN_LOCKOUT: Duration = Duration::from_secs(5 * 60);
+/// 活跃时间写库节流间隔。
+const SESSION_TOUCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// 跨进程撤销会话检测周期（保证 CLI 撤销在 2 秒内踢下线）。
+const SESSION_SYNC_INTERVAL: Duration = Duration::from_millis(1500);
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+#[derive(Debug, Clone, Copy)]
+struct ConnInfo {
+    trusted: bool,
+    is_tls: bool,
+    peer_ip: Option<IpAddr>,
+}
+
+#[derive(Debug, Default)]
+struct LoginAttempt {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+struct Remote {
+    core: Arc<Core>,
+    shell: Arc<dyn Shell>,
+    clients: Mutex<HashMap<String, Arc<Client>>>,
+    /// 已向宿主订阅的事件名；不退订，每个名字一个闭包。
+    hooked: Mutex<HashSet<String>>,
+    /// 当前密码哈希（用于校验密码与派生插件令牌）；`None` 时拒绝密码登录。
+    session: std::sync::RwLock<Option<String>>,
+    /// 会话令牌哈希盐（与 `keyring_store` 同步，热路径无锁计算）。
+    salt: std::sync::RwLock<Option<String>>,
+    /// 有效的多设备会话：`token_hash -> session_id`，与 `remote_sessions` 表同步。
+    sessions: std::sync::RwLock<HashMap<String, String>>,
+    /// 会话最近活跃写库节流表：`session_id -> 上次写库时刻`。
+    last_touch: Mutex<HashMap<String, Instant>>,
+    /// 登录防爆破计数器：`IpAddr -> 失败记录`。
+    login_guard: Mutex<HashMap<IpAddr, LoginAttempt>>,
+    /// 聚合事件 WebSocket 连接的撤销通知器：`(session_id, Notify)`。
+    ws_mux_revokers: Mutex<Vec<(Option<String>, Arc<Notify>)>>,
+}
+
+/// 一个页面（shim 生成的随机 id）：事件流与调用去重。终端专线另是一个（`<页面 id>/term`）。
+struct Client {
+    /// 页面：事件（SSE 消息）；终端专线：终端包与输入确认。
+    tx: mpsc::Sender<Bytes>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
+    /// 第几条连接：新连接接管队列，旧连接（可能已无声断开）随即结束。
+    generation: AtomicU64,
+    takeover: Notify,
+    calls: Mutex<Calls>,
+    sent: Mutex<Sent>,
+    events: Mutex<HashSet<String>>,
+    /// 页面能解 deflate-raw：之后 attach 的终端输出压缩发送。
+    deflate: AtomicBool,
+    /// 经设备 socket 连上的（另一台 Berth）：断线期间事件照旧排队，见 `TRUSTED_CLIENT_TTL`。
+    trusted: AtomicBool,
+    /// 是终端专线（`/__berth/term`）。
+    terminal_line: bool,
+    /// 终端专线：channel → 这路 attach 的输入状态。
+    channels: Mutex<HashMap<u32, TermChannel>>,
+    lagged: AtomicBool,
+    disconnected_at: Mutex<Option<Instant>>,
+    /// 绑定该连接的持久会话 ID（撤销会话时据此立即踢断）。
+    session_id: Mutex<Option<String>>,
+    /// 是否已被主动撤销。
+    revoked: AtomicBool,
+}
+
+/// 页面的调用：页面 id 内调用 id 唯一；断线后页面用同一 id 重发。
+#[derive(Default)]
+struct Calls {
+    /// 执行中：重发的请求等同一个结果。
+    running: HashMap<u64, Vec<oneshot::Sender<Arc<Reply>>>>,
+    done: VecDeque<(u64, Arc<Reply>)>,
+    done_bytes: usize,
+    /// 执行过的 id：结果已从 `done` 挤出时，重发据此回「请重试」而不是再执行一次。
+    // ponytail: 每次调用留 8 字节，页面存活期间不清理；页面至多断线 `CLIENT_TTL` 后整体回收。
+    seen: HashSet<u64>,
+}
+
+/// 一次调用的结果，可回放给重发的请求。
+struct Reply {
+    ok: bool,
+    mime: &'static str,
+    body: Bytes,
+    took: Duration,
+}
+
+/// 发给这一页的数据消息（不含首条 `resumed`/`hello` 与心跳）：总条数与最近的若干条。
+#[derive(Default)]
+struct Sent {
+    count: u64,
+    recent: VecDeque<Bytes>,
+    recent_bytes: usize,
+}
+
+impl Sent {
+    fn record(&mut self, message: Bytes) {
+        self.count += 1;
+        self.recent_bytes += message.len();
+        self.recent.push_back(message);
+        while self.recent_bytes > SENT_KEEP_BYTES {
+            let Some(old) = self.recent.pop_front() else {
+                break;
+            };
+            self.recent_bytes -= old.len();
+        }
+    }
+
+    /// 页面已收 `received` 条：返回还没到它手里的那些；缺口已不在保留范围内时返回 None。
+    fn missing(&self, received: u64) -> Option<Vec<Bytes>> {
+        let gap = usize::try_from(self.count.checked_sub(received)?).ok()?;
+        let start = self.recent.len().checked_sub(gap)?;
+        Some(self.recent.range(start..).cloned().collect())
+    }
+}
+
+/// 启动远程访问：监听地址按设置页（`listen`）绑定，可在运行中改（命令 `get_remote_access` /
+/// `update_remote_access`，见 [`routes`]）。每个 [`Core`] 只启动一次。
+pub async fn host(core: Arc<Core>, shell: Arc<dyn Shell>) {
+    let conn = core.db.conn.clone();
+    let remote = Arc::new(Remote {
+        core: core.clone(),
+        shell,
+        clients: Mutex::default(),
+        hooked: Mutex::default(),
+        session: std::sync::RwLock::default(),
+        salt: std::sync::RwLock::default(),
+        sessions: std::sync::RwLock::default(),
+        last_touch: Mutex::default(),
+        login_guard: Mutex::default(),
+        ws_mux_revokers: Mutex::default(),
+    });
+    tokio::spawn(reap(remote.clone()));
+    tokio::spawn(sync_sessions_loop(remote.clone()));
+    let settings = match listen::load(&conn).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!("[remote] load settings: {error}");
+            listen::RemoteAccessSettings::default()
+        }
+    };
+    #[cfg(unix)]
+    tokio::spawn(device_socket(remote.clone()));
+    let listeners = Arc::new(listen::Listeners::new(remote, conn));
+    if core.remote.set(listeners.clone()).is_err() {
+        tracing::warn!("[remote] already hosted for this core");
+        return;
+    }
+    listeners.apply(&settings).await;
+}
+
+/// 远程访问设置：没启动（启动早期）时报「正在启动」。
+fn listeners(core: &Core) -> Result<&Arc<listen::Listeners>, AppCommandError> {
+    core.remote
+        .get()
+        .ok_or_else(|| AppCommandError::task_execution_failed("Remote access is starting"))
+}
+
+/// 是否有至少一个远程浏览器页面当前在线（不含终端专线与设备 socket 连接）。
+/// 无头宿主 `berth serve` 用它向 `control.sock` 报告「主窗口」是否可见。
+pub fn has_connected_client(core: &Core) -> bool {
+    core.remote
+        .get()
+        .is_some_and(|listeners| listeners.has_connected_client())
+}
+
+impl Remote {
+    pub(super) fn has_connected_client(&self) -> bool {
+        let clients = self.clients.lock().expect("remote clients");
+        clients.values().any(|client| {
+            !client.terminal_line
+                && !client.trusted.load(Ordering::Relaxed)
+                && client
+                    .disconnected_at
+                    .lock()
+                    .expect("client disconnected_at")
+                    .is_none()
+        })
+    }
+
+    /// 从数据库重新同步有效会话，并将已失效会话的活跃连接立即踢下线。
+    pub(super) async fn refresh_sessions(&self, conn: &sea_orm::DatabaseConnection) {
+        let Ok(active) = listen::active_session_hashes(conn).await else {
+            return;
+        };
+        let valid_ids: HashSet<String> = active.values().cloned().collect();
+        *self.sessions.write().expect("remote sessions") = active;
+        let clients = self.clients.lock().expect("remote clients");
+        for client in clients.values() {
+            if client.trusted.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(sid) = client.session_id.lock().expect("client session_id").as_deref() {
+                if !valid_ids.contains(sid) {
+                    client.revoke();
+                }
+            }
+        }
+        drop(clients);
+        let mut revokers = self.ws_mux_revokers.lock().expect("ws_mux_revokers");
+        revokers.retain(|(sid, notify)| {
+            if let Some(sid) = sid.as_deref() {
+                if !valid_ids.contains(sid) {
+                    notify.notify_waiters();
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    /// 立即断开指定会话绑定的全部活跃 SSE/WS 连接。
+    pub(super) fn disconnect_session(&self, session_id: &str) {
+        let clients = self.clients.lock().expect("remote clients");
+        for client in clients.values() {
+            if client
+                .session_id
+                .lock()
+                .expect("client session_id")
+                .as_deref()
+                == Some(session_id)
+            {
+                client.revoke();
+            }
+        }
+        drop(clients);
+        let mut revokers = self.ws_mux_revokers.lock().expect("ws_mux_revokers");
+        revokers.retain(|(sid, notify)| {
+            if sid.as_deref() == Some(session_id) {
+                notify.notify_waiters();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// 立即断开全部浏览器客户端连接（不影响受信任的设备 socket）。
+    pub(super) fn revoke_all_clients(&self) {
+        let clients = self.clients.lock().expect("remote clients");
+        for client in clients.values() {
+            if !client.trusted.load(Ordering::Relaxed) {
+                client.revoke();
+            }
+        }
+        drop(clients);
+        let mut revokers = self.ws_mux_revokers.lock().expect("ws_mux_revokers");
+        for (_, notify) in revokers.drain(..) {
+            notify.notify_waiters();
+        }
+    }
+
+    fn register_session_in_memory(&self, raw_token: &str, session_id: &str) {
+        let Some(salt) = self.salt.read().expect("remote salt").clone() else {
+            return;
+        };
+        let hash = listen::hash_session_token(&salt, raw_token);
+        self.sessions
+            .write()
+            .expect("remote sessions")
+            .insert(hash, session_id.to_owned());
+    }
+
+    fn register_ws_revoker(&self, session_id: Option<String>) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        self.ws_mux_revokers
+            .lock()
+            .expect("ws_mux_revokers")
+            .push((session_id, notify.clone()));
+        notify
+    }
+
+    fn unregister_ws_revoker(&self, notify: &Arc<Notify>) {
+        self.ws_mux_revokers
+            .lock()
+            .expect("ws_mux_revokers")
+            .retain(|(_, existing)| !Arc::ptr_eq(existing, notify));
+    }
+}
+
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    use listen::RemoteAccessSettings;
+    crate::routes! { table;
+        get_remote_access(core) => async { listeners(&core)?.status().await };
+        // `password`：不传不改，空串清除（清除后不再监听）。
+        update_remote_access(core, settings: RemoteAccessSettings, password: Option<String>) =>
+            async { listeners(&core)?.update(settings, password).await };
+        create_remote_pairing(core, device_name: Option<String>) =>
+            async { listeners(&core)?.create_pairing(device_name).await };
+        list_remote_sessions(core) =>
+            async { listeners(&core)?.list_sessions().await };
+        revoke_remote_session(core, session_id: String) =>
+            async { listeners(&core)?.revoke_session(&session_id).await };
+        revoke_all_remote_sessions(core) =>
+            async { listeners(&core)?.revoke_all_sessions().await };
+    }
+}
+
+/// 设备窗口的入口：数据目录下仅本用户可读写的 Unix socket，另一台设备经 `ssh -L` 转发进来。
+/// 能连上就已过了本用户的 SSH 认证，所以免登录；不设访问密码也监听。明文（h2c / h1）。
+#[cfg(unix)]
+async fn device_socket(remote: Arc<Remote>) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = remote.core.data_dir.join(DEVICE_SOCKET);
+    let _ = std::fs::remove_file(&path);
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::warn!("[remote] bind {}: {error}", path.display());
+            return;
+        }
+    };
+    // ponytail: bind 与改权限之间有极短窗口；数据目录本身属于本用户。
+    if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!("[remote] chmod {}: {error}", path.display());
+        return;
+    }
+    loop {
+        if let Ok((socket, _)) = listener.accept().await {
+            small_send_buffer(&socket);
+            tokio::spawn(serve_connection(
+                socket,
+                remote.clone(),
+                ConnInfo {
+                    trusted: true,
+                    is_tls: false,
+                    peer_ip: None,
+                },
+            ));
+        }
+    }
+}
+
+/// 一个监听地址的接受循环（支持纯 HTTP 与可选 TLS）；任务被 abort 时只停接受新连接。
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    remote: Arc<Remote>,
+    tls: Option<Arc<listen::Tls>>,
+) {
+    loop {
+        let Ok((socket, peer)) = listener.accept().await else {
+            continue;
+        };
+        // 终端回显一个字节也立刻发，不等 Nagle 攒包。
+        let _ = socket.set_nodelay(true);
+        limit_unsent(&socket);
+        let remote = remote.clone();
+        let peer_ip = Some(peer.ip());
+        match &tls {
+            Some(tls) => {
+                let acceptor = tls.acceptor();
+                tokio::spawn(async move {
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(TLS_HANDSHAKE, acceptor.accept(socket)).await
+                    {
+                        serve_connection(
+                            stream,
+                            remote,
+                            ConnInfo {
+                                trusted: false,
+                                is_tls: true,
+                                peer_ip,
+                            },
+                        )
+                        .await;
+                    }
+                });
+            }
+            None => {
+                tokio::spawn(serve_connection(
+                    socket,
+                    remote,
+                    ConnInfo {
+                        trusted: false,
+                        is_tls: false,
+                        peer_ip,
+                    },
+                ));
+            }
+        }
+    }
+}
+
+/// 设备 socket 的发送缓冲压小：节点按链路节奏读，读不动时这里的写就阻塞，h2 的按流轮转
+/// （大响应与小响应、事件交替）才起作用；默认缓冲会先吞下几百 KB 再排进链路。
+#[cfg(unix)]
+fn small_send_buffer(socket: &tokio::net::UnixStream) {
+    use std::os::fd::AsRawFd;
+    let size = UNSENT_BYTES as libc::c_int;
+    // SAFETY: fd 在 socket 存活期间有效，参数是指向 c_int 的指针与其长度。
+    let _ = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::addr_of!(size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
+/// 一条连接上的 HTTP：h2（命令、事件、静态资源）或 h1（纯 HTTP / WebSocket 升级）。
+/// `conn.trusted` 的连接（设备 socket）免登录。
+async fn serve_connection<S>(socket: S, remote: Arc<Remote>, conn: ConnInfo)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |request| {
+        let remote = remote.clone();
+        async move { Ok::<_, Infallible>(handle(&remote, request, conn).await) }
+    });
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .initial_connection_window_size(RECV_WINDOW)
+        .initial_stream_window_size(RECV_WINDOW)
+        .keep_alive_interval(H2_PING)
+        .keep_alive_timeout(H2_PING_TIMEOUT);
+    let _ = builder
+        .serve_connection_with_upgrades(TokioIo::new(socket), service)
+        .await;
+}
+
+/// 内核里没发出的数据最多留 `UNSENT_BYTES`，其余留在 h2 的流队列。不限时内核发送缓冲可涨到
+/// 4MB，在 ~200kbps 的链路上要排几分钟：按流轮转失效，宿主 8ms 的命令浏览器等了 26s。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn limit_unsent(socket: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    use libc::TCP_NOTSENT_LOWAT;
+    // libc crate 没给 apple 导出；值取自 macOS `<netinet/tcp.h>`。
+    #[cfg(target_os = "macos")]
+    const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+    let lowat = UNSENT_BYTES as libc::c_int;
+    // SAFETY: fd 在 socket 存活期间有效，参数是指向 c_int 的指针与其长度。
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            std::ptr::addr_of!(lowat).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        tracing::warn!(
+            "[remote] TCP_NOTSENT_LOWAT failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+// ponytail: Windows 没有这个选项，有 Windows 宿主的弱网实测再定。
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn limit_unsent(_socket: &tokio::net::TcpStream) {}
+
+/// 丢掉断线太久的页面：接收端随之释放，挂在上面的终端推流发送失败后 detach。
+async fn reap(remote: Arc<Remote>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut clients = remote.clients.lock().expect("remote clients");
+        clients.retain(|_, client| !client.expired());
+    }
+}
+
+/// 定期同步 SQLite 中的有效会话表：确保 CLI 跨进程撤销设备会话在 2 秒内强制断开其连接。
+async fn sync_sessions_loop(remote: Arc<Remote>) {
+    loop {
+        tokio::time::sleep(SESSION_SYNC_INTERVAL).await;
+        let has_browser = {
+            let clients = remote.clients.lock().expect("remote clients");
+            let has_c = clients
+                .values()
+                .any(|client| !client.trusted.load(Ordering::Relaxed));
+            drop(clients);
+            has_c || !remote.ws_mux_revokers.lock().expect("ws_mux_revokers").is_empty()
+        };
+        if has_browser {
+            remote.refresh_sessions(&remote.core.db.conn).await;
+        }
+    }
+}
+
+impl Client {
+    fn new(terminal_line: bool) -> Self {
+        let (tx, rx) = mpsc::channel(if terminal_line {
+            TERMINAL_QUEUE
+        } else {
+            EVENT_QUEUE
+        });
+        Client {
+            tx,
+            rx: Mutex::new(rx),
+            generation: AtomicU64::new(0),
+            takeover: Notify::new(),
+            calls: Mutex::default(),
+            sent: Mutex::default(),
+            events: Mutex::default(),
+            deflate: AtomicBool::new(false),
+            trusted: AtomicBool::new(false),
+            terminal_line,
+            channels: Mutex::default(),
+            lagged: AtomicBool::new(false),
+            disconnected_at: Mutex::new(Some(Instant::now())),
+            session_id: Mutex::new(None),
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    fn set_session_id(&self, sid: Option<String>) {
+        if let Some(sid) = sid {
+            *self.session_id.lock().expect("client session_id") = Some(sid);
+        }
+        self.revoked.store(false, Ordering::Relaxed);
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Relaxed);
+        self.takeover.notify_waiters();
+    }
+
+    /// 断线多久了；连着时为 None。
+    fn away_for(&self) -> Option<Duration> {
+        self.disconnected_at
+            .lock()
+            .expect("client disconnected_at")
+            .map(|since| since.elapsed())
+    }
+
+    /// 断线太久，该丢弃了。
+    fn expired(&self) -> bool {
+        let ttl = if self.trusted.load(Ordering::Relaxed) {
+            TRUSTED_CLIENT_TTL
+        } else {
+            CLIENT_TTL
+        };
+        self.away_for().is_some_and(|away| away > ttl)
+    }
+
+    /// 这一页要不要收这条事件：断线超过 `EVENT_GRACE` 的浏览器页不再排队，记下错过了，重连时 `resumed: false`。
+    fn takes_event(&self, event: &str) -> bool {
+        if !self.events.lock().expect("client events").contains(event) {
+            return false;
+        }
+        let gone = !self.trusted.load(Ordering::Relaxed)
+            && self.away_for().is_some_and(|away| away > EVENT_GRACE);
+        if gone {
+            self.lagged.store(true, Ordering::Relaxed);
+        }
+        !gone
+    }
+
+    fn queue_event(&self, message: Bytes) {
+        if self.tx.try_send(message).is_err() {
+            self.lagged.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 新连接接管这一页（旧连接随即结束）：返回第几条连接、宿主是否还保有这一页的状态、要补发的消息。
+    /// 不保有（宿主重启、页面掉线太久被回收、断线期间溢出、旧连接上丢的已补不回）且页面之前连上过时，
+    /// 页面整页重载。
+    fn connect(&self, received: u64) -> (u64, bool, Vec<Bytes>) {
+        self.takeover.notify_waiters();
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let lagged = self.lagged.swap(false, Ordering::Relaxed);
+        *self
+            .disconnected_at
+            .lock()
+            .expect("client disconnected_at") = None;
+        let missing = self.sent.lock().expect("client sent").missing(received);
+        let resumed = generation > 1 && !lagged && missing.is_some();
+        (generation, resumed, missing.unwrap_or_default())
+    }
+
+    /// 连接结束；被新连接接管的不算断线。
+    fn disconnect(&self, generation: u64) -> bool {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        *self
+            .disconnected_at
+            .lock()
+            .expect("client disconnected_at") = Some(Instant::now());
+        true
+    }
+
+    fn next_outgoing(&self) -> impl Future<Output = Option<Bytes>> + '_ {
+        std::future::poll_fn(move |cx| self.rx.lock().expect("client rx").poll_recv(cx))
+    }
+
+    /// 一次调用结束：叫醒等它的请求，结果留给之后的重发。
+    fn finish(&self, id: u64, reply: Arc<Reply>) {
+        let mut calls = self.calls.lock().expect("client calls");
+        let waiters = calls.running.remove(&id).unwrap_or_default();
+        let size = reply.body.len();
+        if size <= DONE_MAX_BYTES {
+            while calls.done_bytes + size > DONE_MAX_BYTES {
+                let Some((_, old)) = calls.done.pop_front() else {
+                    break;
+                };
+                calls.done_bytes -= old.body.len();
+            }
+            calls.done_bytes += size;
+            calls.done.push_back((id, reply.clone()));
+        }
+        drop(calls);
+        for waiter in waiters {
+            let _ = waiter.send(reply.clone());
+        }
+    }
+}
+
+/// 按调用 id 只执行一次：执行中的等同一个结果，已完成的回放；结果已不在的回「请重试」。
+/// 执行在单独的任务里：页面中止请求（流被重置）时执行照常完成，结果留给可能的重发。
+async fn once<F>(client: Arc<Client>, id: u64, run: F) -> Arc<Reply>
+where
+    F: Future<Output = Reply> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut calls = client.calls.lock().expect("client calls");
+        if let Some((_, reply)) = calls.done.iter().find(|(done, _)| *done == id) {
+            return reply.clone();
+        }
+        if let Some(waiters) = calls.running.get_mut(&id) {
+            waiters.push(tx);
+        } else if !calls.seen.insert(id) {
+            return Arc::new(failed(
+                "The connection dropped before the reply arrived; retry.",
+            ));
+        } else {
+            calls.running.insert(id, vec![tx]);
+            let client = client.clone();
+            tokio::spawn(async move {
+                let reply = Arc::new(run.await);
+                client.finish(id, reply);
+            });
+        }
+    }
+    rx.await
+        .unwrap_or_else(|_| Arc::new(failed("The command was dropped without a response.")))
+}
+
+fn failed(message: &str) -> Reply {
+    Reply {
+        ok: false,
+        mime: JSON_MIME,
+        body: serde_json::to_vec(message).unwrap_or_default().into(),
+        took: Duration::ZERO,
+    }
+}
+
+impl Remote {
+    fn client(&self, id: &str) -> Arc<Client> {
+        self.clients
+            .lock()
+            .expect("remote clients")
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(Client::new(id.ends_with("/term"))))
+            .clone()
+    }
+
+    fn subscribe(self: &Arc<Self>, client: &Client, mut events: HashSet<String>) {
+        // 页面传来的名字不可信：Tauri 对非法事件名（如带 `.` 的终端 id）直接 panic，panic 发生在
+        // 持锁期间会毒化 `hooked`，之后所有页面一订阅就断线。这类名字本机也收不到，丢掉即可。
+        events.retain(|event| {
+            event
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '/' | ':' | '_'))
+        });
+        let mut hooked = self.hooked.lock().expect("remote hooked");
+        for event in &events {
+            if hooked.insert(event.clone()) {
+                let remote = self.clone();
+                let name = event.clone();
+                self.shell.listen(
+                    event,
+                    Box::new(move |payload| remote.broadcast(&name, payload)),
+                );
+            }
+        }
+        *client.events.lock().expect("client events") = events;
+    }
+
+    fn broadcast(&self, event: &str, payload: &str) {
+        let compacted = compact_large_remote_event(event, payload);
+        let effective_payload = compacted.as_deref().unwrap_or(payload);
+        let line = format!(
+            "{{\"e\":{},\"p\":{}}}",
+            serde_json::to_string(event).unwrap_or_default(),
+            if effective_payload.is_empty() {
+                "null"
+            } else {
+                effective_payload
+            }
+        );
+        if line.len() > LARGE_EVENT_BYTES {
+            // 事件整条发、不切块：慢链路上一条大事件会让后面的事件都等它
+            tracing::warn!("[remote] large event {event}: {} bytes", line.len());
+        }
+        let line = Bytes::from(line);
+        for client in self.clients.lock().expect("remote clients").values() {
+            if client.takes_event(event) {
+                client.queue_event(line.clone());
+            }
+        }
+    }
+}
+
+/// 远程 SSE 推送保护：超大 `folder://workspace-state-event`（如整棵目录树替换）不走未压缩 SSE，
+/// 改发同 seq 的轻量 `requires_resync: true` 信号，由前端按需走 HTTP/2 压缩快照补齐。
+fn compact_large_remote_event(event: &str, payload: &str) -> Option<String> {
+    if event != "folder://workspace-state-event"
+        || payload.len() <= REMOTE_WORKSPACE_EVENT_COMPACT_BYTES
+    {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct WorkspaceEventHeader {
+        root_path: String,
+        seq: u64,
+        version: u16,
+        kind: String,
+    }
+    let header: WorkspaceEventHeader = serde_json::from_str(payload).ok()?;
+    serde_json::to_string(&serde_json::json!({
+        "root_path": header.root_path,
+        "seq": header.seq,
+        "version": header.version,
+        "kind": header.kind,
+        "payload": [],
+        "requires_resync": true,
+        "changed_paths": [],
+    }))
+    .ok()
+}
+
+/// 本机 webview 的源：正式版 CEF 把应用协议挂在 `http://tauri.localhost`（`custom_scheme_url`，
+/// 三平台一致），dev 是 `tauri.conf.json` 的 devUrl。设备页面的事件流与终端专线从这里跨源直连回环端口。
+const WEBVIEW_ORIGINS: &[&str] = &["http://tauri.localhost"];
+const DEV_ORIGIN: &str = "http://localhost:3000";
+
+/// 浏览器带来的 `Origin` 是否可信。没有 `Origin` 的是非浏览器客户端（宿主代发的设备请求、
+/// reqwest、CLI），放行；有就只认：与请求自身 `Host` 同源、本机 webview、证书里的主机名（https）。
+/// 同 IP 不同端口的页面不算同源——cookie 的同站判断不看端口，这里要看。
+fn origin_allowed(origin: Option<&str>, host: Option<&str>, cert_hostnames: &[String]) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    if WEBVIEW_ORIGINS.contains(&origin) || (cfg!(debug_assertions) && origin == DEV_ORIGIN) {
+        return true;
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if host.is_some_and(|host| host.eq_ignore_ascii_case(authority)) {
+        return true;
+    }
+    // 证书主机名可能经反向代理访问（`Host` 被改写、端口不同），只认 https。
+    let name = authority.rsplit_once(':').map_or(authority, |(name, _)| name);
+    scheme == "https" && cert_hostnames.iter().any(|cert| cert.eq_ignore_ascii_case(name))
+}
+
+/// 不可信 `Origin` 的请求记一条日志，同一 (origin, path) 只记一次。
+// ponytail: 当前只记录、照常放行；观察一个 dev 周期确认无误报后改为拒绝，并把 trusted 响应的
+// `Access-Control-Allow-Origin: *` 收为回显允许的 origin。去重表满 256 条就清空重来。
+fn check_origin(request: &Request<Incoming>, path: &str, trusted: bool) {
+    let headers = request.headers();
+    let origin = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok());
+    // h2 没有 `Host` 头，取 `:authority`。
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| request.uri().authority().map(|authority| authority.as_str()));
+    if origin_allowed(origin, host, &listen::cert_hostnames()) {
+        return;
+    }
+    // 插件页地址里带令牌，不进日志。
+    let path = if path.starts_with("/__berth/plugin/") {
+        "/__berth/plugin/*"
+    } else {
+        path
+    };
+    static SEEN: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
+    let origin = origin.unwrap_or_default();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashSet::new);
+    if seen.len() >= 256 {
+        seen.clear();
+    }
+    if !seen.insert((origin.to_owned(), path.to_owned())) {
+        return;
+    }
+    let websocket = headers
+        .get(header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    tracing::warn!(
+        "[remote] untrusted origin {origin} path={path} trusted={trusted} websocket={websocket} host={}",
+        host.unwrap_or_default()
+    );
+}
+
+async fn handle(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo) -> Response<Body> {
+    let trusted = conn.trusted;
+    let path = request.uri().path().to_owned();
+    check_origin(&request, &path, trusted);
+    if path == "/__berth/login" {
+        return login(remote, request, conn).await;
+    }
+    if path == "/__berth/pair" {
+        return pair(remote, request, conn).await;
+    }
+    // 插件页是不透明源，取自己的资源不带 cookie：靠地址里的令牌鉴权（见 `plugin_token`）。
+    if let Some(rest) = path.strip_prefix("/__berth/plugin/") {
+        let (token, rest) = rest.split_once('/').unwrap_or((rest, ""));
+        if !trusted && plugin_token(remote).as_deref() != Some(token) {
+            return plain(StatusCode::UNAUTHORIZED, "sign in required");
+        }
+        if request.method() != Method::GET {
+            return plain(StatusCode::METHOD_NOT_ALLOWED, "GET only");
+        }
+        let headers = request.headers().clone();
+        return plugin_page(&format!("/{rest}"), &headers).await;
+    }
+    // 清单与图标由浏览器不带 cookie 地取（添加到主屏幕），放行；其余都要登录。
+    let public = path == "/manifest.webmanifest" || path.starts_with("/icon");
+    let session_id = if trusted {
+        None
+    } else {
+        signed_in(remote, request.headers())
+    };
+    if !public && !trusted && session_id.is_none() {
+        if request.method() == Method::GET && !path.starts_with("/__berth/") {
+            return html(StatusCode::UNAUTHORIZED, LOGIN_PAGE);
+        }
+        return plain(StatusCode::UNAUTHORIZED, "sign in required");
+    }
+    if let Some(cmd) = path.strip_prefix("/__berth/invoke/") {
+        let cmd = urlencoding::decode(cmd).map(|cmd| cmd.into_owned());
+        return match cmd {
+            Ok(cmd) => call(remote, request, cmd).await,
+            Err(_) => plain(StatusCode::BAD_REQUEST, "invalid command"),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/__berth/device/") {
+        return device_line(request, rest).await;
+    }
+    let query = query(&request);
+    match path.as_str() {
+        "/__berth/events" => return events(remote, &request, &query, trusted, session_id),
+        "/__berth/events-ws" => return events_ws(remote, request, trusted, session_id),
+        "/__berth/term" => {
+            return match query.get("client") {
+                Some(client) => upgrade(
+                    remote,
+                    request,
+                    format!("{client}/term"),
+                    query.get("received").and_then(|value| value.parse().ok()).unwrap_or(0),
+                    (query.get("z").is_some_and(|value| value == "1"), trusted),
+                    session_id,
+                ),
+                None => plain(StatusCode::BAD_REQUEST, "client is required"),
+            };
+        }
+        "/__berth/ping" => return empty_response(StatusCode::NO_CONTENT),
+        "/__berth/background" => return background_image(&request).await,
+        "/__berth/subscribe" | "/__berth/log" => {
+            if request.method() != Method::POST {
+                return plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
+            }
+            let Some(body) = read_body(request, 1024 * 1024).await else {
+                return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+            };
+            if path == "/__berth/log" {
+                // 浏览器页面的未捕获错误、慢命令：远端（如 iPad/iPhone Safari）没有开发者工具可看。
+                // 手机切后台导致的静默断线（visible=false）属正常生命周期，降级为 debug 避免刷屏。
+                let text = String::from_utf8_lossy(&body);
+                if text.contains("visible=false") && text.contains("drop silent") {
+                    tracing::debug!("[remote] page: {}", text);
+                } else {
+                    tracing::warn!("[remote] page: {}", text);
+                }
+            } else if let Some(client) = query.get("client") {
+                let events: HashSet<String> = serde_json::from_slice(&body).unwrap_or_default();
+                remote.subscribe(&remote.client(client), events);
+            }
+            return empty_response(StatusCode::NO_CONTENT);
+        }
+        _ => {}
+    }
+    // 不认识的接口不落到静态页：回 200 的页面会让旧版客户端把「没有这个接口」当成成功、反复重试。
+    if path.starts_with("/__berth/") {
+        return plain(StatusCode::NOT_FOUND, "unknown endpoint");
+    }
+    if request.method() != Method::GET {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "GET only");
+    }
+    let headers = request.headers().clone();
+    // 静态导出的路由跳转先取 `<页面>.txt`（RSC 载荷），失败时 Next 整页导航到这个 URL，
+    // 浏览器就把 `workspace.txt` 当文件下载。Next 的 RSC 请求（导航与预取）一律带 `RSC: 1`，
+    // 不带的就是整页导航，送回页面本身；不靠 `Sec-Fetch-Dest`（老 iOS / App 内置浏览器不发）。
+    if path.ends_with(".txt") && !headers.contains_key("rsc") {
+        let page = path.trim_end_matches(".txt").trim_end_matches("index");
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, if page.is_empty() { "/" } else { page })
+            .body(empty())
+            .unwrap_or_default();
+    }
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    match remote.shell.asset(&path, &query, &headers).await {
+        Ok((mime, mut bytes)) => {
+            if mime.starts_with("text/html") {
+                bytes = inject_shim(
+                    bytes,
+                    plugin_token(remote).as_deref().unwrap_or("-"),
+                    remote.shell.headless(),
+                );
+            }
+            // 正式版的 chunk 名带内容哈希；dev 的不一定，永久缓存会拿到旧代码。
+            // pdf.js 资源路径带版本号（`/pdfjs/<版本>/`），dev 下也不会变。
+            let immutable = path.starts_with("/pdfjs/")
+                || (!remote.shell.dev() && path.starts_with("/_next/static/"));
+            respond(
+                &headers,
+                StatusCode::OK,
+                &mime,
+                bytes.into(),
+                immutable.then_some(path.as_str()),
+            )
+        }
+        Err(error) => plain(StatusCode::NOT_FOUND, &error),
+    }
+}
+
+fn query<B>(request: &Request<B>) -> HashMap<String, String> {
+    request
+        .uri()
+        .query()
+        .map(|query| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn read_body(request: Request<Incoming>, limit: usize) -> Option<Bytes> {
+    http_body_util::Limited::new(request.into_body(), limit)
+        .collect()
+        .await
+        .ok()
+        .map(|body| body.to_bytes())
+}
+
+/// `POST /__berth/invoke/<命令>`：以桌面主窗口的身份执行，按 `Berth-Call` 去重。
+async fn call(remote: &Arc<Remote>, request: Request<Incoming>, cmd: String) -> Response<Body> {
+    if request.method() != Method::POST {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
+    }
+    let headers = request.headers().clone();
+    let Some(body) = read_body(request, MAX_BODY_BYTES).await else {
+        return plain(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("The request body exceeds {MAX_BODY_BYTES} bytes."),
+        );
+    };
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let json = text(header::CONTENT_TYPE.as_str()).is_some_and(|value| value.starts_with(JSON_MIME));
+    let term = text("berth-term").map(|page| remote.client(&format!("{page}/term")));
+    let mut forwarded = HeaderMap::new();
+    for (name, value) in &headers {
+        if let Some(name) = name.as_str().strip_prefix("berth-h-") {
+            if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
+                forwarded.insert(name, value.clone());
+            }
+        }
+    }
+    let run = execute(remote.clone(), term, cmd, json, forwarded, body);
+    let call = text("berth-call").and_then(|value| {
+        let (page, id) = value.rsplit_once(':')?;
+        Some((page.to_owned(), id.parse::<u64>().ok()?))
+    });
+    let reply = match call {
+        Some((page, id)) => once(remote.client(&page), id, run).await,
+        None => Arc::new(run.await),
+    };
+    let status = if reply.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    let mut response = respond(&headers, status, reply.mime, reply.body.clone(), None);
+    if let Ok(timing) = HeaderValue::from_str(&format!("host;dur={}", reply.took.as_millis())) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("server-timing"), timing);
+    }
+    response
+}
+
+async fn execute(
+    remote: Arc<Remote>,
+    term: Option<Arc<Client>>,
+    cmd: String,
+    json: bool,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    let started = Instant::now();
+    let response = invoke(&remote, term.as_ref(), &cmd, json, headers, body).await;
+    if let InvokeResponse::Err(InvokeError(error)) = &response {
+        // 轮询命令（如 termd 未启动时的 terminal_list_sessions）每 2 秒同样失败一次：
+        // 只在失败内容变化时记，连续重复不刷屏。
+        static LAST_FAILURE: Mutex<String> = Mutex::new(String::new());
+        let line = format!("{cmd} failed: {error}");
+        let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != line {
+            tracing::warn!("[remote] {line}");
+            *last = line;
+        }
+    }
+    let snapshot = cmd == "terminal_attach_channel" || cmd == "terminal_resize_attached";
+    let (ok, mime, body) = match response {
+        InvokeResponse::Ok(InvokeResponseBody::Json(json)) => (true, JSON_MIME, json.into_bytes()),
+        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) if snapshot => (true, SNAPSHOT_MIME, bytes),
+        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) => (true, "application/octet-stream", bytes),
+        InvokeResponse::Err(InvokeError(value)) => {
+            (false, JSON_MIME, serde_json::to_vec(&value).unwrap_or_default())
+        }
+    };
+    Reply {
+        ok,
+        mime,
+        body: body.into(),
+        took: started.elapsed(),
+    }
+}
+
+/// `GET /__berth/events`：这一页的事件流（SSE）。
+fn events(
+    remote: &Arc<Remote>,
+    request: &Request<Incoming>,
+    query: &HashMap<String, String>,
+    trusted: bool,
+    session_id: Option<String>,
+) -> Response<Body> {
+    let Some(page) = query.get("client") else {
+        return plain(StatusCode::BAD_REQUEST, "client is required");
+    };
+    // 浏览器自带的重连沿用旧地址，但带上最后收到的 id
+    let received = request
+        .headers()
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .or_else(|| query.get("received")?.parse().ok())
+        .unwrap_or(0);
+    let client = remote.client(page);
+    client.trusted.store(trusted, Ordering::Relaxed);
+    client.set_session_id(session_id);
+    let deflate = accepts(request.headers(), "deflate");
+    let (tx, mut rx) = mpsc::channel::<Bytes>(1);
+    tokio::spawn(stream_events(page.clone(), client, received, tx, deflate));
+    let body = StreamBody::new(futures::stream::poll_fn(move |cx| {
+        rx.poll_recv(cx)
+            .map(|chunk| chunk.map(|chunk| Ok::<_, Infallible>(Frame::data(chunk))))
+    }));
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        // 通知 Nginx 等反向代理禁用 SSE 缓冲，防止弱网/公网反代攒包拖慢心跳导致误判断线。
+        .header("x-accel-buffering", "no");
+    if deflate {
+        response = response.header(header::CONTENT_ENCODING, "deflate");
+    }
+    if trusted {
+        // 另一台 Berth 的页面从自己的源直连回环端口（`device.ts`）；不带 cookie，放行即可。
+        response = response.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    }
+    response
+        .body(BodyExt::boxed_unsync(body))
+        .unwrap_or_default()
+}
+
+/// 事件流的一条连接：先补发页面没收到的，再接着发队列；空闲时心跳。
+async fn stream_events(page: String, client: Arc<Client>, received: u64, body: mpsc::Sender<Bytes>, deflate: bool) {
+    let (generation, resumed, missing) = client.connect(received);
+    let takeover = client.takeover.notified();
+    tokio::pin!(takeover);
+    takeover.as_mut().enable();
+    // 整条流共用一个压缩上下文（zlib 格式，即 `Content-Encoding: deflate`），逐条 sync flush。
+    let mut compress = deflate.then(|| flate2::Compress::new(flate2::Compression::fast(), true));
+    let mut encode = |text: &[u8]| -> Option<Bytes> {
+        let Some(compress) = compress.as_mut() else {
+            return Some(Bytes::copy_from_slice(text));
+        };
+        let mut out = Vec::with_capacity(text.len() / 2 + 64);
+        deflate_sync(compress, text, &mut out).then(|| out.into())
+    };
+    let hello = format!("retry: 1000\nevent: hello\ndata: {{\"resumed\":{resumed}}}\n\n");
+    let mut ended = "replay failed";
+    let mut alive = match encode(hello.as_bytes()) {
+        Some(chunk) => body.send(chunk).await.is_ok(),
+        None => false,
+    };
+    for message in missing {
+        if !alive {
+            break;
+        }
+        alive = match encode(&message) {
+            Some(chunk) => body.send(chunk).await.is_ok(),
+            None => false,
+        };
+    }
+    if alive {
+        let mut heartbeat =
+            tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = &mut takeover => {
+                    ended = "takeover";
+                    break;
+                }
+                _ = body.closed() => {
+                    ended = "closed";
+                    break;
+                }
+                line = client.next_outgoing() => {
+                    let Some(line) = line else { break };
+                    let message = {
+                        let mut sent = client.sent.lock().expect("client sent");
+                        let mut message = format!("id: {}\ndata: ", sent.count + 1).into_bytes();
+                        message.extend_from_slice(&line);
+                        message.extend_from_slice(b"\n\n");
+                        let message = Bytes::from(message);
+                        sent.record(message.clone());
+                        message
+                    };
+                    heartbeat.reset();
+                    encode(&message)
+                }
+                _ = heartbeat.tick() => encode(b"event: beat\ndata: 0\n\n"),
+            };
+            let Some(chunk) = chunk else {
+                ended = "compress failed";
+                break;
+            };
+            let (bytes, started) = (chunk.len(), Instant::now());
+            if body.send(chunk).await.is_err() {
+                ended = "closed";
+                break;
+            }
+            if started.elapsed() > SLOW_SEND {
+                tracing::warn!(
+                    "[remote] {page}: slow event send {bytes} bytes in {}ms",
+                    started.elapsed().as_millis()
+                );
+            }
+        }
+    }
+    if client.disconnect(generation) && ended != "closed" {
+        tracing::warn!("[remote] {page}: event stream {generation} ended: {ended}");
+    }
+}
+
+/// 远程浏览器到另一台设备的线路（`/__berth/device/<设备 id>/__berth/term|events?…`）。桌面页面直接连
+/// 宿主为这台设备开的回环端口（`devices::proxy_port`），浏览器在别的机器上连不到，由这里转过去。只转
+/// 已开端口的设备，不带浏览器的 cookie。命令不经这里：浏览器调本机的 `device_fetch`。
+async fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
+    let Some((device, path)) = rest.split_once('/') else {
+        return plain(StatusCode::NOT_FOUND, "device line not found");
+    };
+    let Some(device) = device.parse::<i32>().ok() else {
+        return plain(StatusCode::NOT_FOUND, "device line not found");
+    };
+    let Some(port) = crate::devices::proxy_port(device) else {
+        return plain(StatusCode::NOT_FOUND, "device is not connected");
+    };
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    match format!("/{path}").as_str() {
+        "/__berth/term" => device_terminal(request, port, &query),
+        "/__berth/events" => {
+            let Some(http) = crate::devices::device_http(device) else {
+                return plain(StatusCode::NOT_FOUND, "device is not connected");
+            };
+            let mut forward = http.get(format!("http://127.0.0.1:{port}/__berth/events{query}"));
+            if let Some(last) = request.headers().get("last-event-id") {
+                forward = forward.header("last-event-id", last.as_bytes());
+            }
+            match forward.send().await {
+                Ok(response) if response.status().is_success() => {
+                    let stream = response
+                        .bytes_stream()
+                        .take_while(|chunk| std::future::ready(chunk.is_ok()))
+                        .map(|chunk| Ok::<_, Infallible>(Frame::data(chunk.unwrap_or_default())));
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header(header::CACHE_CONTROL, "no-cache")
+                        .body(BodyExt::boxed_unsync(StreamBody::new(stream)))
+                        .unwrap_or_default()
+                }
+                Ok(response) => plain(StatusCode::BAD_GATEWAY, &response.status().to_string()),
+                Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+            }
+        }
+        _ => plain(StatusCode::NOT_FOUND, "device line not found"),
+    }
+}
+
+/// 终端专线：先回浏览器的升级，再向回环端口发一条同样的升级请求，两边字节原样对拷。
+fn device_terminal(request: Request<Incoming>, port: u16, query: &str) -> Response<Body> {
+    let Some(key) = request
+        .headers()
+        .get(header::SEC_WEBSOCKET_KEY)
+        .and_then(|key| key.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    let head = format!(
+        "GET /__berth/term{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+    );
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let Ok(mut line) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            return;
+        };
+        let _ = line.set_nodelay(true);
+        if line.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        // 对方的响应头不转（浏览器这边已回过 101），读到空行为止；不是 101 就断开，页面按断线重连
+        let mut line = tokio::io::BufReader::new(line);
+        let mut header_line = String::new();
+        let mut first = true;
+        loop {
+            header_line.clear();
+            match line.read_line(&mut header_line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) if first && !header_line.contains(" 101 ") => return,
+                Ok(_) if header_line == "\r\n" => break,
+                Ok(_) => first = false,
+            }
+        }
+        let mut browser = TokioIo::new(upgraded);
+        let _ = tokio::io::copy_bidirectional(&mut browser, &mut line).await;
+    });
+    switching_protocols(accept)
+}
+
+fn switching_protocols(accept: String) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+        .body(empty())
+        .unwrap_or_default()
+}
+
+/// `GET /__berth/events-ws`：单条 WebSocket 聚合事件通道。
+/// 将当前宿主与经其代理的多台 SSH 设备的事件流合并到同一条 WebSocket 上，
+/// 彻底避免纯 HTTP/1.1 下多条 SSE 耗尽浏览器 6 连接池上限。
+fn events_ws(
+    remote: &Arc<Remote>,
+    request: Request<Incoming>,
+    trusted: bool,
+    session_id: Option<String>,
+) -> Response<Body> {
+    let Some(key) = request.headers().get(header::SEC_WEBSOCKET_KEY) else {
+        return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    let remote = remote.clone();
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BODY_BYTES))
+            .max_frame_size(Some(MAX_BODY_BYTES));
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        serve_events_ws(&remote, trusted, session_id, socket).await;
+    });
+    switching_protocols(accept)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum MuxEventCmd {
+    Open {
+        stream: String,
+        client: String,
+        #[serde(default)]
+        received: u64,
+        #[serde(rename = "deviceId")]
+        device_id: Option<i32>,
+    },
+    Subscribe {
+        client: String,
+        events: HashSet<String>,
+    },
+    Close {
+        stream: String,
+    },
+}
+
+async fn serve_events_ws(
+    remote: &Arc<Remote>,
+    trusted: bool,
+    session_id: Option<String>,
+    mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+) {
+    let revoker = remote.register_ws_revoker(session_id.clone());
+    let revoked = revoker.notified();
+    tokio::pin!(revoked);
+    revoked.as_mut().enable();
+
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(512);
+    let mut streams: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut revoked => {
+                let _ = socket.close(None).await;
+                break;
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.as_str() == "ping" {
+                            if socket.send(Message::Text("{\"pong\":true}".into())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let Ok(cmd) = serde_json::from_str::<MuxEventCmd>(&text) else {
+                            continue;
+                        };
+                        match cmd {
+                            MuxEventCmd::Open { stream, client, received, device_id } => {
+                                if let Some(old) = streams.remove(&stream) {
+                                    old.abort();
+                                }
+                                let tx = out_tx.clone();
+                                let stream_name = stream.clone();
+                                let handle = match device_id {
+                                    None => {
+                                        let c = remote.client(&client);
+                                        c.trusted.store(trusted, Ordering::Relaxed);
+                                        c.set_session_id(session_id.clone());
+                                        tokio::spawn(forward_host_events_ws(stream_name, c, received, tx))
+                                    }
+                                    Some(device_id) => {
+                                        tokio::spawn(forward_device_events_ws(stream_name, device_id, client, received, tx))
+                                    }
+                                };
+                                streams.insert(stream, handle);
+                            }
+                            MuxEventCmd::Subscribe { client, events } => {
+                                remote.subscribe(&remote.client(&client), events);
+                            }
+                            MuxEventCmd::Close { stream } => {
+                                if let Some(handle) = streams.remove(&stream) {
+                                    handle.abort();
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            Some(frame) = out_rx.recv() => {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+                heartbeat.reset();
+            }
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Text("{\"type\":\"beat\"}".into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (_, handle) in streams.drain() {
+        handle.abort();
+    }
+    remote.unregister_ws_revoker(&revoker);
+}
+
+async fn forward_host_events_ws(
+    stream: String,
+    client: Arc<Client>,
+    received: u64,
+    out: mpsc::Sender<String>,
+) {
+    let (generation, resumed, missing) = client.connect(received);
+    let takeover = client.takeover.notified();
+    tokio::pin!(takeover);
+    takeover.as_mut().enable();
+
+    let hello = serde_json::json!({
+        "stream": stream,
+        "type": "hello",
+        "resumed": resumed,
+    })
+    .to_string();
+    if out.send(hello).await.is_err() {
+        client.disconnect(generation);
+        return;
+    }
+
+    for message in missing {
+        if let Some(frame) = sse_bytes_to_ws_frame(&stream, &message) {
+            if out.send(frame).await.is_err() {
+                client.disconnect(generation);
+                return;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut takeover => break,
+            _ = out.closed() => break,
+            line = client.next_outgoing() => {
+                let Some(line) = line else { break };
+                let (id, line_str) = {
+                    let mut sent = client.sent.lock().expect("client sent");
+                    let next_id = sent.count + 1;
+                    let mut sse = format!("id: {next_id}\ndata: ").into_bytes();
+                    sse.extend_from_slice(&line);
+                    sse.extend_from_slice(b"\n\n");
+                    sent.record(Bytes::from(sse));
+                    (next_id, String::from_utf8_lossy(&line).into_owned())
+                };
+                let frame = format!(
+                    "{{\"stream\":{},\"type\":\"event\",\"id\":{id},\"data\":{line_str}}}",
+                    serde_json::to_string(&stream).unwrap_or_default()
+                );
+                if out.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    client.disconnect(generation);
+}
+
+fn sse_bytes_to_ws_frame(stream: &str, sse: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(sse).ok()?;
+    let mut id: u64 = 0;
+    let mut data = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("id: ") {
+            id = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("data: ") {
+            data = Some(rest.trim());
+        }
+    }
+    let data = data?;
+    Some(format!(
+        "{{\"stream\":{},\"type\":\"event\",\"id\":{id},\"data\":{data}}}",
+        serde_json::to_string(stream).unwrap_or_default()
+    ))
+}
+
+async fn forward_device_events_ws(
+    stream: String,
+    device_id: i32,
+    client_id: String,
+    received: u64,
+    out: mpsc::Sender<String>,
+) {
+    let closed_frame = |reason: &str| {
+        serde_json::json!({
+            "stream": stream,
+            "type": "closed",
+            "error": reason,
+        })
+        .to_string()
+    };
+    let Some(port) = crate::devices::proxy_port(device_id) else {
+        let _ = out.send(closed_frame("device is not connected")).await;
+        return;
+    };
+    let Some(http) = crate::devices::device_http(device_id) else {
+        let _ = out.send(closed_frame("device is not connected")).await;
+        return;
+    };
+    let url = format!("http://127.0.0.1:{port}/__berth/events?client={client_id}&received={received}");
+    let response = match http.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            let _ = out.send(closed_frame(&resp.status().to_string())).await;
+            return;
+        }
+        Err(error) => {
+            let _ = out.send(closed_frame(&error.to_string())).await;
+            return;
+        }
+    };
+
+    let mut body_stream = response.bytes_stream();
+    let mut buf = String::new();
+    let stream_json = serde_json::to_string(&stream).unwrap_or_default();
+
+    while let Some(chunk) = body_stream.next().await {
+        let Ok(bytes) = chunk else {
+            break;
+        };
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(idx) = buf.find("\n\n") {
+            let block = buf[..idx].to_owned();
+            buf.drain(..idx + 2);
+            let mut event_kind = "";
+            let mut id: u64 = 0;
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event_kind = rest.trim();
+                } else if let Some(rest) = line.strip_prefix("id:") {
+                    id = rest.trim().parse().unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(rest.trim_start());
+                }
+            }
+            if data.is_empty() {
+                continue;
+            }
+            let frame = match event_kind {
+                "hello" => format!(
+                    "{{\"stream\":{stream_json},\"type\":\"hello\",\"data\":{data}}}"
+                ),
+                "beat" => format!("{{\"stream\":{stream_json},\"type\":\"beat\"}}"),
+                _ => format!(
+                    "{{\"stream\":{stream_json},\"type\":\"event\",\"id\":{id},\"data\":{data}}}"
+                ),
+            };
+            if out.send(frame).await.is_err() {
+                return;
+            }
+        }
+    }
+    let _ = out.send(closed_frame("eof")).await;
+}
+
+fn upgrade(
+    remote: &Arc<Remote>,
+    request: Request<Incoming>,
+    client_id: String,
+    received: u64,
+    (deflate, trusted): (bool, bool),
+    session_id: Option<String>,
+) -> Response<Body> {
+    let Some(key) = request.headers().get(header::SEC_WEBSOCKET_KEY) else {
+        return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    let remote = remote.clone();
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BODY_BYTES))
+            .max_frame_size(Some(MAX_BODY_BYTES));
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        let client = remote.client(&client_id);
+        client.deflate.store(deflate, Ordering::Relaxed);
+        client.trusted.store(trusted, Ordering::Relaxed);
+        client.set_session_id(session_id);
+        serve_terminal(&remote, &client_id, client, received, socket).await;
+    });
+    switching_protocols(accept)
+}
+
+/// 终端专线的一条连接：接管这一页专线的队列（旧连接随即结束），先补发页面没收到的，再接着发。
+async fn serve_terminal(
+    remote: &Arc<Remote>,
+    client_id: &str,
+    client: Arc<Client>,
+    received: u64,
+    mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+) {
+    let (generation, resumed, missing) = client.connect(received);
+    let takeover = client.takeover.notified();
+    tokio::pin!(takeover);
+    takeover.as_mut().enable();
+    let mut bye = false;
+    // 连接为什么结束：对端 RST 时页面常收不到 close，要靠页面的探测发现。
+    let mut ended = "replay failed".to_owned();
+    let first = format!("{{\"resumed\":{resumed}}}");
+    let mut alive = socket.send(Message::Text(first.into())).await.is_ok();
+    for message in missing {
+        if !alive {
+            break;
+        }
+        alive = socket.send(Message::Binary(message)).await.is_ok();
+    }
+    // 最近一次收到页面的帧 / 发出成功：连接结束时记下，与页面的断线日志对照（线路停了还是页面卡了）
+    let (mut last_in, mut last_out) = (Instant::now(), Instant::now());
+    if alive {
+        let mut heartbeat =
+            tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut takeover => {
+                    ended = "takeover".into();
+                    break;
+                }
+                incoming = socket.next() => {
+                    // 只算收到的帧，读错 / EOF 不算（断线时它们总在最后一刻到）
+                    if matches!(incoming, Some(Ok(_))) {
+                        last_in = Instant::now();
+                    }
+                    match incoming {
+                        Some(Ok(Message::Binary(frame))) if frame.first() == Some(&FRAME_INPUT) => {
+                            input(&client, &frame);
+                        }
+                        // 页面的探测：立刻回 pong（证明上行也通），不进补发计数。
+                        Some(Ok(Message::Text(text))) if text.as_str() == "ping" => {
+                            if socket.send(Message::Text("{\"pong\":true}".into())).await.is_err() {
+                                ended = "pong send failed".into();
+                                break;
+                            }
+                            last_out = Instant::now();
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            ended = format!("close frame {frame:?}");
+                            bye = frame.is_some_and(|frame| u16::from(frame.code) == CLOSE_BYE);
+                            break;
+                        }
+                        Some(Err(error)) => {
+                            ended = format!("read error: {error}");
+                            break;
+                        }
+                        None => {
+                            ended = "read eof".into();
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+                message = client.next_outgoing() => {
+                    let Some(message) = message else { break };
+                    client.sent.lock().expect("client sent").record(message.clone());
+                    let (bytes, started) = (message.len(), Instant::now());
+                    if let Err(error) = socket.send(Message::Binary(message)).await {
+                        ended = format!("send error: {error}");
+                        break;
+                    }
+                    last_out = Instant::now();
+                    // 一次发送卡住期间读循环不转、pong 也回不去：页面久收不到数据就断线重连
+                    if started.elapsed() > SLOW_SEND {
+                        tracing::warn!(
+                            "[remote] {client_id}: slow send {bytes} bytes in {}ms",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    heartbeat.reset();
+                }
+                _ = heartbeat.tick() => {
+                    if socket.send(Message::Text("{}".into())).await.is_err() {
+                        ended = "heartbeat send failed".into();
+                        break;
+                    }
+                    last_out = Instant::now();
+                }
+            }
+        }
+    }
+    // 页面正常关掉（bye）不必看；其余是断线，带上两个方向各自停了多久
+    if bye {
+        tracing::info!("[remote] {client_id}: connection {generation} ended: {ended}");
+    } else {
+        tracing::warn!(
+            "[remote] {client_id}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
+            last_in.elapsed().as_millis(),
+            last_out.elapsed().as_millis()
+        );
+    }
+    if !client.disconnect(generation) {
+        return;
+    }
+    if bye {
+        // 页面关了：专线与这一页的事件、调用记录一起丢掉
+        let mut clients = remote.clients.lock().expect("remote clients");
+        clients.remove(client_id);
+        clients.remove(client_id.trim_end_matches("/term"));
+    }
+}
+
+/// 执行一条命令，结果与 Tauri IPC 协议一致：核心路由表优先，其余交给宿主。同步部分立即执行。
+/// 终端 attach / resize / detach 落在 `term`（这一页的终端专线）上。
+fn invoke(
+    remote: &Arc<Remote>,
+    term: Option<&Arc<Client>>,
+    cmd: &str,
+    json: bool,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Pending {
+    let ready = |response: InvokeResponse| -> Pending { Box::pin(async move { response }) };
+    let body = if json {
+        match serde_json::from_slice(&body) {
+            Ok(value) => InvokeBody::Json(value),
+            Err(_) if body.is_empty() => InvokeBody::Json(serde_json::Value::Null),
+            Err(error) => return ready(failure(error.to_string())),
+        }
+    } else {
+        InvokeBody::Raw(body.to_vec())
+    };
+    if matches!(
+        cmd,
+        "terminal_attach_channel" | "terminal_resize_attached" | "terminal_detach"
+    ) {
+        let Some(term) = term else {
+            return ready(failure("Terminal calls need the page's terminal line.".into()));
+        };
+        match cmd {
+            "terminal_attach_channel" => {
+                let (remote, term) = (remote.clone(), term.clone());
+                return Box::pin(async move { attach_terminal(&remote, &term, body).await });
+            }
+            "terminal_resize_attached" => {
+                if let Some(pending) = resize_on_channel(term, &body) {
+                    return pending;
+                }
+            }
+            _ => forget_channels(term, &body),
+        }
+    }
+    if let Some(handler) = crate::router::find(cmd) {
+        let pending = handler(
+            remote.core.clone(),
+            crate::router::Caller::main(),
+            body,
+            headers,
+        );
+        return Box::pin(async move {
+            match pending.await {
+                Ok(body) => InvokeResponse::Ok(body),
+                Err(error) => InvokeResponse::Err(InvokeError(error)),
+            }
+        });
+    }
+    let content_type = if json {
+        JSON_MIME
+    } else {
+        "application/octet-stream"
+    };
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    remote.shell.invoke(cmd, body, headers)
+}
+
+/// 终端输出走这一页的终端专线：`[1][u32 channel][u32 序号][包]`，由 shim 交给前端 `Channel` 的回调
+/// （与桌面 Channel 消息形状相同）。
+struct ChannelSink {
+    channel: u32,
+    index: u64,
+    tx: mpsc::Sender<Bytes>,
+    deflate: Option<flate2::Compress>,
+}
+
+impl TerminalPacketSink for ChannelSink {
+    fn min_output_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(16)
+    }
+
+    async fn send_packet(&mut self, packet: Vec<u8>) -> bool {
+        if let Some(compress) = &mut self.deflate {
+            let mut input = Vec::with_capacity(4 + packet.len());
+            input.extend_from_slice(&(packet.len() as u32).to_be_bytes());
+            input.extend_from_slice(&packet);
+            let mut frame = Vec::with_capacity(5 + packet.len() / 2 + 64);
+            frame.push(FRAME_TERMINAL_DEFLATE);
+            frame.extend_from_slice(&self.channel.to_be_bytes());
+            if !deflate_sync(compress, &input, &mut frame) {
+                return false;
+            }
+            return self.tx.send(frame.into()).await.is_ok();
+        }
+        let mut frame = Vec::with_capacity(9 + packet.len());
+        frame.push(FRAME_TERMINAL);
+        frame.extend_from_slice(&self.channel.to_be_bytes());
+        // ponytail: 序号截成 u32，单个 attach 超过 40 亿包才回绕
+        frame.extend_from_slice(&(self.index as u32).to_be_bytes());
+        frame.extend_from_slice(&packet);
+        self.index += 1;
+        self.tx.send(frame.into()).await.is_ok()
+    }
+}
+
+/// 压缩 `input` 并 sync flush，追加到 `out`：对端收到这一块就能解出全部内容。
+fn deflate_sync(compress: &mut flate2::Compress, input: &[u8], out: &mut Vec<u8>) -> bool {
+    let start = compress.total_in();
+    loop {
+        if out.capacity() - out.len() < 64 {
+            out.reserve(out.capacity().max(256));
+        }
+        let consumed = (compress.total_in() - start) as usize;
+        if compress
+            .compress_vec(&input[consumed..], out, flate2::FlushCompress::Sync)
+            .is_err()
+        {
+            return false;
+        }
+        // 输入吃完且输出没写满，sync flush 才算完成。
+        if (compress.total_in() - start) as usize == input.len() && out.len() < out.capacity() {
+            return true;
+        }
+    }
+}
+
+async fn attach_terminal(
+    remote: &Remote,
+    client: &Arc<Client>,
+    body: InvokeBody,
+) -> InvokeResponse {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        terminal_id: String,
+        client_id: String,
+        on_output: String,
+    }
+    let InvokeBody::Json(value) = body else {
+        return failure("terminal_attach_channel expects JSON".into());
+    };
+    let args: Args = match serde_json::from_value(value) {
+        Ok(args) => args,
+        Err(error) => return failure(error.to_string()),
+    };
+    let Some(channel) = args
+        .on_output
+        .strip_prefix("__CHANNEL__:")
+        .and_then(|id| id.parse().ok())
+    else {
+        return failure("onOutput must be a channel".into());
+    };
+    let ids = (args.terminal_id.clone(), args.client_id.clone());
+    let sink = ChannelSink {
+        channel,
+        index: 0,
+        tx: client.tx.clone(),
+        deflate: client
+            .deflate
+            .load(Ordering::Relaxed)
+            .then(|| flate2::Compress::new(flate2::Compression::fast(), false)),
+    };
+    let manager = remote.core.terminals.clone();
+    match manager
+        .attach_to_sink(args.terminal_id, args.client_id, sink)
+        .await
+        .map_err(AppCommandError::from)
+    {
+        Ok(snapshot) => {
+            open_channel(&manager, client, channel, ids);
+            snapshot_response(snapshot)
+        }
+        Err(error) => InvokeResponse::Err(InvokeError(
+            serde_json::to_value::<AppCommandError>(error).unwrap_or_default(),
+        )),
+    }
+}
+
+/// 快照响应：ANSI 不走 base64（`SNAPSHOT_MIME`），页面在本地补回 `ansiBase64`。
+fn snapshot_response(mut snapshot: crate::terminal::protocol::TerminalSnapshot) -> InvokeResponse {
+    let ansi = std::mem::take(&mut snapshot.ansi);
+    match serde_json::to_vec(&snapshot) {
+        Ok(json) => {
+            let mut body = Vec::with_capacity(4 + json.len() + ansi.len());
+            body.extend_from_slice(&(json.len() as u32).to_be_bytes());
+            body.extend_from_slice(&json);
+            body.extend_from_slice(&ansi);
+            InvokeResponse::Ok(InvokeResponseBody::Raw(body))
+        }
+        Err(error) => failure(error.to_string()),
+    }
+}
+
+/// 专线上一路 attach 的输入：按键与 resize 在同一条有序队列里执行（共用 termd 的输入序号）。
+struct TermChannel {
+    terminal_id: String,
+    client_id: String,
+    /// 已收下的输入字节数：页面重连后补发的部分按它去重。
+    accepted: u64,
+    ops: mpsc::UnboundedSender<TermOp>,
+}
+
+enum TermOp {
+    Input {
+        data: Vec<u8>,
+        end: u64,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+        reply: tokio::sync::oneshot::Sender<InvokeResponse>,
+    },
+}
+
+/// 只在终端专线上登记：按键与 resize 只走专线。
+fn open_channel(
+    manager: &TerminalManager,
+    client: &Arc<Client>,
+    channel: u32,
+    (terminal_id, client_id): (String, String),
+) {
+    if !client.terminal_line {
+        return;
+    }
+    let (ops, rx) = mpsc::unbounded_channel();
+    tokio::spawn(run_channel(
+        manager.clone(),
+        client.tx.clone(),
+        channel,
+        (terminal_id.clone(), client_id.clone()),
+        rx,
+    ));
+    client.channels.lock().expect("client channels").insert(
+        channel,
+        TermChannel {
+            terminal_id,
+            client_id,
+            accepted: 0,
+            ops,
+        },
+    );
+}
+
+/// 页面的按键字节：按偏移去重后排进这路的输入队列。
+fn input(client: &Client, frame: &[u8]) {
+    let Some((channel, offset, data)) = frame.get(13..).and_then(|data| {
+        let channel = u32::from_be_bytes(frame.get(1..5)?.try_into().ok()?);
+        let offset = u64::from_be_bytes(frame.get(5..13)?.try_into().ok()?);
+        Some((channel, offset, data))
+    }) else {
+        tracing::warn!("[remote] malformed input frame");
+        return;
+    };
+    let mut channels = client.channels.lock().expect("client channels");
+    let Some(state) = channels.get_mut(&channel) else {
+        return;
+    };
+    let end = offset + data.len() as u64;
+    if end <= state.accepted {
+        return;
+    }
+    let skip = usize::try_from(state.accepted.saturating_sub(offset)).unwrap_or(usize::MAX);
+    state.accepted = end;
+    let _ = state.ops.send(TermOp::Input {
+        data: data[skip.min(data.len())..].to_vec(),
+        end,
+    });
+}
+
+fn resize_on_channel(client: &Client, body: &InvokeBody) -> Option<Pending> {
+    #[derive(Deserialize)]
+    struct Args {
+        ch: u32,
+        rows: u16,
+        cols: u16,
+    }
+    let InvokeBody::Json(value) = body else {
+        return None;
+    };
+    let args: Args = serde_json::from_value(value.clone()).ok()?;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let channels = client.channels.lock().expect("client channels");
+    let sent = channels.get(&args.ch).is_some_and(|state| {
+        state
+            .ops
+            .send(TermOp::Resize {
+                rows: args.rows,
+                cols: args.cols,
+                reply,
+            })
+            .is_ok()
+    });
+    if !sent {
+        return Some(Box::pin(async {
+            failure("The terminal is not attached on this connection.".into())
+        }));
+    }
+    Some(Box::pin(async move {
+        rx.await
+            .unwrap_or_else(|_| failure("The terminal input lane stopped.".into()))
+    }))
+}
+
+/// detach 前丢掉这路的输入状态（队列里已收下的输入照样写完）；detach 本身照常走命令分发。
+fn forget_channels(client: &Client, body: &InvokeBody) {
+    let InvokeBody::Json(value) = body else {
+        return;
+    };
+    let field = |name: &str| value.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+    let (terminal_id, client_id) = (field("terminalId"), field("clientId"));
+    client
+        .channels
+        .lock()
+        .expect("client channels")
+        .retain(|_, state| state.terminal_id != terminal_id || state.client_id != client_id);
+}
+
+/// 一路 attach 的输入执行者：逐个写入 / resize，序号取 termd 已收下的下一个；写完回确认。
+async fn run_channel(
+    manager: TerminalManager,
+    acks: mpsc::Sender<Bytes>,
+    channel: u32,
+    ids: (String, String),
+    mut ops: mpsc::UnboundedReceiver<TermOp>,
+) {
+    while let Some(op) = ops.recv().await {
+        match op {
+            TermOp::Input { data, end } => {
+                let result = ordered_write(&manager, &ids, &data).await;
+                if let Err(error) = result {
+                    tracing::warn!("[remote] terminal input dropped: {error}");
+                }
+                let mut frame = Vec::with_capacity(13);
+                frame.push(FRAME_INPUT);
+                frame.extend_from_slice(&channel.to_be_bytes());
+                frame.extend_from_slice(&end.to_be_bytes());
+                // 队列满时丢掉这条确认：确认是累计的，下一条会覆盖它。
+                let _ = acks.try_send(frame.into());
+            }
+            TermOp::Resize { rows, cols, reply } => {
+                let result = ordered_resize(&manager, &ids, cols, rows).await;
+                let _ = reply.send(match result {
+                    Ok(snapshot) => snapshot_response(snapshot),
+                    Err(error) => InvokeResponse::Err(InvokeError(
+                        serde_json::to_value(AppCommandError::from(error)).unwrap_or_default(),
+                    )),
+                });
+            }
+        }
+    }
+}
+
+fn is_input_backpressure<T>(result: &Result<T, TerminalOperationError>) -> bool {
+    matches!(
+        result,
+        Err(TerminalOperationError::Runtime(
+            TerminalError::InputBackpressure
+        )) | Err(TerminalOperationError::Protocol(
+            TerminalErrorCode::InputBackpressure
+        ))
+    )
+}
+
+async fn ordered_write(
+    manager: &TerminalManager,
+    (terminal, client): &(String, String),
+    data: &[u8],
+) -> Result<(), TerminalOperationError> {
+    for _ in 0..INPUT_RETRIES {
+        let sequence = manager.accepted_input_sequence(terminal, client)? + 1;
+        let result = manager
+            .write_attached(terminal, client, sequence, data)
+            .await
+            .map(|_| ());
+        if !is_input_backpressure(&result) {
+            return result;
+        }
+        tokio::time::sleep(INPUT_RETRY_DELAY).await;
+    }
+    Err(TerminalErrorCode::InputBackpressure.into())
+}
+
+async fn ordered_resize(
+    manager: &TerminalManager,
+    (terminal, client): &(String, String),
+    cols: u16,
+    rows: u16,
+) -> Result<crate::terminal::protocol::TerminalSnapshot, TerminalOperationError> {
+    for _ in 0..INPUT_RETRIES {
+        let sequence = manager.accepted_input_sequence(terminal, client)? + 1;
+        let result = manager
+            .resize_attached(terminal, client, sequence, cols, rows)
+            .await;
+        if !is_input_backpressure(&result) {
+            return result;
+        }
+        tokio::time::sleep(INPUT_RETRY_DELAY).await;
+    }
+    Err(TerminalErrorCode::InputBackpressure.into())
+}
+
+fn failure(message: String) -> InvokeResponse {
+    InvokeResponse::Err(InvokeError(serde_json::Value::String(message)))
+}
+
+/// 把 shim 插在 `<head>` 最前：先于页面所有脚本执行。插件资源令牌与无头标记一并交给前端。
+fn inject_shim(html: Vec<u8>, plugin_token: &str, headless: bool) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&html);
+    let Some(head) = text.find("<head") else {
+        return html;
+    };
+    let Some(close) = text[head..].find('>') else {
+        return html;
+    };
+    let at = head + close + 1;
+    let mut injected = String::with_capacity(text.len() + SHIM.len() + 64);
+    injected.push_str(&text[..at]);
+    injected.push_str("<script>window.__BERTH_PLUGIN_TOKEN__=");
+    injected.push_str(&serde_json::to_string(plugin_token).unwrap_or_default());
+    injected.push_str(";window.__BERTH_HOST_HEADLESS__=");
+    injected.push_str(if headless { "true" } else { "false" });
+    injected.push(';');
+    injected.push_str(&SHIM);
+    injected.push_str("</script>");
+    injected.push_str(&text[at..]);
+    injected.into_bytes()
+}
+
+/// 插件资源地址里的令牌（`/__berth/plugin/<令牌>/<插件>/…`），由 session 派生：随密码一起变，
+/// 只能读插件资源，经 Referer 泄露也拿不到 cookie。没设密码时为 `None`，只有设备 socket 能取。
+fn plugin_token(remote: &Remote) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let session = remote.session.read().expect("remote session").clone()?;
+    let digest = format!("{:x}", Sha256::digest(format!("plugin\n{session}")));
+    Some(digest[..32].to_owned())
+}
+
+/// 插件页面资源（docs/plugin-architecture.md §2.4）。与本页同源，所以页面 iframe 不带
+/// allow-same-origin（不透明源，碰不到宿主）；它取自己的资源成了跨源请求，回 CORS 头。
+async fn plugin_page(path: &str, headers: &HeaderMap) -> Response<Body> {
+    // 不透明源下 CSP 的 'self' 不可靠，写明本服务的地址
+    let origin = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .map(|host| format!("http://{host} https://{host}"))
+        .unwrap_or_else(|| "'self'".to_owned());
+    let path = path.to_owned();
+    let asset = tokio::task::spawn_blocking(move || {
+        crate::tool::plugin_page::page_asset(&path, &origin)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    match asset {
+        Ok(asset) => {
+            let mut response =
+                respond(headers, StatusCode::OK, asset.mime, asset.bytes.into(), None);
+            let target = response.headers_mut();
+            target.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+            // 地址里带令牌：不随外部图片等请求的 Referer 发出去
+            target.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            if let Some(csp) = asset.csp.and_then(|csp| HeaderValue::from_str(&csp).ok()) {
+                target.insert(header::CONTENT_SECURITY_POLICY, csp);
+            }
+            response
+        }
+        Err(error) => plain(StatusCode::NOT_FOUND, &error),
+    }
+}
+
+/// `GET`/`HEAD /__berth/background`：受登录 cookie 保护的只读工作区壁纸端点。
+/// 返回原始图片字节 + ETag/304，让远程浏览器直接吃原生磁盘缓存、免 Base64 进 JS 堆。
+async fn background_image(request: &Request<Incoming>) -> Response<Body> {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD only");
+    }
+    let if_none_match = request
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let etag = match tokio::task::spawn_blocking(crate::backgrounds::background_etag).await {
+        Ok(Ok(Some(etag))) => etag,
+        Ok(Ok(None)) => {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header("x-berth-background", "1")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(empty())
+                .unwrap_or_default();
+        }
+        Ok(Err(err)) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+
+    let matched = if_none_match.as_deref() == Some(etag.as_str());
+    if matched {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header("x-berth-background", "1")
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header("x-content-type-options", "nosniff")
+            .body(empty())
+            .unwrap_or_default();
+    }
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("x-berth-background", "1")
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header("x-content-type-options", "nosniff")
+            .body(empty())
+            .unwrap_or_default();
+    }
+
+    match tokio::task::spawn_blocking(crate::backgrounds::read_background_raw).await {
+        Ok(Ok(Some(raw))) => Response::builder()
+            .status(StatusCode::OK)
+            .header("x-berth-background", "1")
+            .header(header::CONTENT_TYPE, raw.mime)
+            .header(header::ETAG, &raw.etag)
+            .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header("x-content-type-options", "nosniff")
+            .body(full(Bytes::from(raw.bytes)))
+            .unwrap_or_default(),
+        Ok(Ok(None)) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("x-berth-background", "1")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(empty())
+            .unwrap_or_default(),
+        Ok(Err(err)) => plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+/// 统一出口：ETag / 304、缓存头、按需 gzip。`immutable` 是内容永不变的静态资源的路径：
+/// 永久缓存，压缩结果按路径留着，同一资源不再重复压缩。
+fn respond(
+    request: &HeaderMap,
+    status: StatusCode,
+    mime: &str,
+    bytes: Bytes,
+    immutable: Option<&str>,
+) -> Response<Body> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let etag = format!("\"{:x}\"", hasher.finish());
+    let cache = if immutable.is_some() {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let matched = status == StatusCode::OK
+        && request
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| value.as_bytes() == etag.as_bytes());
+    let builder = Response::builder()
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, cache);
+    if matched {
+        return builder
+            .status(StatusCode::NOT_MODIFIED)
+            .body(empty())
+            .unwrap_or_default();
+    }
+    let builder = builder
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::VARY, "accept-encoding");
+    if bytes.len() >= GZIP_MIN_BYTES && compressible(mime) && accepts(request, "gzip") {
+        let gzipped = match immutable {
+            Some(path) => static_gzip(path, &bytes),
+            None => gzip(&bytes, flate2::Compression::fast()).map(Bytes::from),
+        };
+        if let Some(gzipped) = gzipped {
+            return builder
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(full(gzipped))
+                .unwrap_or_default();
+        }
+    }
+    builder.body(full(bytes)).unwrap_or_default()
+}
+
+fn gzip(bytes: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok()
+}
+
+/// 永久缓存的静态资源按路径留压缩结果：正式版内嵌资源只有那几个 chunk，总量就是前端包大小。
+fn static_gzip(path: &str, bytes: &[u8]) -> Option<Bytes> {
+    static CACHE: std::sync::LazyLock<Mutex<HashMap<String, Bytes>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    if let Some(hit) = CACHE.lock().expect("gzip cache").get(path) {
+        return Some(hit.clone());
+    }
+    let gzipped = Bytes::from(gzip(bytes, flate2::Compression::default())?);
+    CACHE
+        .lock()
+        .expect("gzip cache")
+        .insert(path.to_owned(), gzipped.clone());
+    Some(gzipped)
+}
+
+fn full(bytes: impl Into<Bytes>) -> Body {
+    BodyExt::boxed_unsync(Full::new(bytes.into()))
+}
+
+fn empty() -> Body {
+    full(Vec::new())
+}
+
+fn empty_response(status: StatusCode) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .body(empty())
+        .unwrap_or_default()
+}
+
+fn compressible(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime == SNAPSHOT_MIME
+        || ["javascript", "json", "svg", "xml", "wasm"]
+            .iter()
+            .any(|kind| mime.contains(kind))
+}
+
+fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|item| item.trim().starts_with(encoding)))
+}
+
+/// 登录 cookie 名：dev 与正式版同 IP 不同端口，cookie 不分端口，名字要分开。
+fn session_cookie() -> &'static str {
+    crate::instance::pick("berth_remote_dev", "berth_remote")
+}
+const LOGIN_PAGE: &str = include_str!("login.html");
+
+/// 仅在真实 TLS 连接或反代显式传递 `X-Forwarded-Proto: https` 时给 Cookie 附加 `Secure`。
+fn is_https_request(is_tls: bool, headers: &HeaderMap) -> bool {
+    if is_tls {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie(raw_token: &str, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!(
+        "{}={raw_token}; Path=/; HttpOnly{secure_attr}; SameSite=Lax; Max-Age=31536000",
+        session_cookie()
+    )
+}
+
+fn parse_device_name(headers: &HeaderMap) -> String {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let lower = ua.to_ascii_lowercase();
+    let os = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        "Android"
+    } else if lower.contains("mac os") || lower.contains("macintosh") {
+        "macOS"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "Browser"
+    };
+    let browser = if lower.contains("edg/") {
+        "Edge"
+    } else if lower.contains("chrome/") || lower.contains("crios/") {
+        "Chrome"
+    } else if lower.contains("firefox/") || lower.contains("fxios/") {
+        "Firefox"
+    } else if lower.contains("safari/") {
+        "Safari"
+    } else {
+        ""
+    };
+    if browser.is_empty() {
+        os.to_owned()
+    } else {
+        format!("{os} · {browser}")
+    }
+}
+
+fn signed_in(remote: &Arc<Remote>, headers: &HeaderMap) -> Option<String> {
+    let salt = remote.salt.read().expect("remote salt").clone()?;
+    let sessions = remote.sessions.read().expect("remote sessions");
+    if sessions.is_empty() {
+        return None;
+    }
+    let cookie_name = session_cookie();
+    let session_id = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find_map(|(name, value)| {
+            if name != cookie_name {
+                return None;
+            }
+            let hash = listen::hash_session_token(&salt, value);
+            sessions.get(&hash).cloned()
+        })?;
+    drop(sessions);
+
+    // 节流更新最近活跃时间，避免每次静态资源请求都写 SQLite。
+    let should_touch = {
+        let mut last = remote.last_touch.lock().expect("last_touch");
+        let now = Instant::now();
+        match last.get(&session_id) {
+            Some(at) if now.duration_since(*at) < SESSION_TOUCH_INTERVAL => false,
+            _ => {
+                last.insert(session_id.clone(), now);
+                true
+            }
+        }
+    };
+    if should_touch {
+        let conn = remote.core.db.conn.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            listen::touch_session(&conn, &sid).await;
+        });
+    }
+    Some(session_id)
+}
+
+fn check_login_lockout(remote: &Remote, ip: Option<IpAddr>) -> Option<u64> {
+    let ip = ip?;
+    let mut guard = remote.login_guard.lock().expect("login_guard");
+    let record = guard.get_mut(&ip)?;
+    if let Some(until) = record.locked_until {
+        let now = Instant::now();
+        if until > now {
+            return Some(until.duration_since(now).as_secs().max(1));
+        }
+        record.locked_until = None;
+        record.failures = 0;
+    }
+    None
+}
+
+fn record_login_failure(remote: &Remote, ip: Option<IpAddr>) -> Option<u64> {
+    let ip = ip?;
+    let mut guard = remote.login_guard.lock().expect("login_guard");
+    let record = guard.entry(ip).or_default();
+    record.failures += 1;
+    if record.failures >= MAX_LOGIN_FAILURES {
+        record.locked_until = Some(Instant::now() + LOGIN_LOCKOUT);
+        return Some(LOGIN_LOCKOUT.as_secs());
+    }
+    None
+}
+
+fn clear_login_failures(remote: &Remote, ip: Option<IpAddr>) {
+    if let Some(ip) = ip {
+        remote.login_guard.lock().expect("login_guard").remove(&ip);
+    }
+}
+
+/// `POST /__berth/login`，请求体是密码原文：
+/// 连续输错 5 次锁定同 IP 5 分钟；校验通过后在 `remote_sessions` 建独立设备会话并种动态 Cookie。
+async fn login(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo) -> Response<Body> {
+    if request.method() != Method::POST {
+        return html(StatusCode::OK, LOGIN_PAGE);
+    }
+    if let Some(retry_after) = check_login_lockout(remote, conn.peer_ip) {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, retry_after.to_string())
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )
+            .body(full(format!("too many attempts; retry after {retry_after}s").into_bytes()))
+            .unwrap_or_default();
+    }
+    let headers = request.headers().clone();
+    let Some(body) = read_body(request, 4096).await else {
+        return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+    };
+    let input = String::from_utf8_lossy(&body).into_owned();
+    let expected_hash = remote.session.read().expect("remote session").clone();
+    match expected_hash {
+        Some(expected_hash) if listen::check_password(&input, &expected_hash).await => {
+            clear_login_failures(remote, conn.peer_ip);
+            let device_name = parse_device_name(&headers);
+            let remote_ip = conn
+                .peer_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let Ok((raw_token, info)) =
+                listen::create_session(&remote.core.db.conn, &device_name, &remote_ip).await
+            else {
+                return plain(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session");
+            };
+            remote.register_session_in_memory(&raw_token, &info.id);
+            let secure = is_https_request(conn.is_tls, &headers);
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(
+                    header::SET_COOKIE,
+                    build_session_cookie(&raw_token, secure),
+                )
+                .body(empty())
+                .unwrap_or_default()
+        }
+        _ => {
+            let locked = record_login_failure(remote, conn.peer_ip);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(retry_after) = locked {
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, retry_after.to_string())
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    )
+                    .body(full(
+                        format!("too many attempts; retry after {retry_after}s").into_bytes(),
+                    ))
+                    .unwrap_or_default();
+            }
+            plain(StatusCode::UNAUTHORIZED, "wrong password")
+        }
+    }
+}
+
+const PAIR_PAGE: &str = r#"<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Berth</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        font: 14px system-ui, sans-serif;
+      }
+      main {
+        display: grid;
+        gap: 10px;
+        text-align: center;
+      }
+      #error { color: #d33; margin: 0; }
+      a { color: inherit; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p id="error" role="alert"></p>
+      <a id="login" href="/__berth/login" hidden>登录 · Sign in</a>
+    </main>
+    <script>
+      (async () => {
+        const token = new URLSearchParams(location.search).get("token") || ""
+        const errEl = document.getElementById("error")
+        const loginEl = document.getElementById("login")
+        if (!token) {
+          errEl.textContent = "invalid or expired pairing token"
+          loginEl.hidden = false
+          return
+        }
+        try {
+          const res = await fetch("/__berth/pair", {
+            method: "POST",
+            credentials: "same-origin",
+            body: token,
+          })
+          if (res.ok) {
+            location.replace("/")
+            return
+          }
+          errEl.textContent = (await res.text()) || "invalid or expired pairing token"
+          loginEl.hidden = false
+        } catch {
+          errEl.textContent = "network error"
+          loginEl.hidden = false
+        }
+      })()
+    </script>
+  </body>
+</html>"#;
+
+fn is_prefetch_request(headers: &HeaderMap) -> bool {
+    ["purpose", "sec-purpose", "x-moz"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("prefetch"))
+    })
+}
+
+fn pair_get(remote: &Arc<Remote>, headers: &HeaderMap) -> Response<Body> {
+    if signed_in(remote, headers).is_some() {
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/")
+            .body(empty())
+            .unwrap_or_default();
+    }
+    if is_prefetch_request(headers) {
+        return empty_response(StatusCode::NO_CONTENT);
+    }
+    html(StatusCode::OK, PAIR_PAGE)
+}
+
+async fn pair_post(
+    remote: &Arc<Remote>,
+    headers: &HeaderMap,
+    token: &str,
+    conn: ConnInfo,
+) -> Response<Body> {
+    if let Some(retry_after) = check_login_lockout(remote, conn.peer_ip) {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, retry_after.to_string())
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )
+            .body(full(
+                format!("too many attempts; retry after {retry_after}s").into_bytes(),
+            ))
+            .unwrap_or_default();
+    }
+
+    match listen::consume_pairing(&remote.core.db.conn, token).await {
+        Ok(Some(label)) => {
+            clear_login_failures(remote, conn.peer_ip);
+            let device_name = if label.is_empty() {
+                parse_device_name(headers)
+            } else {
+                label
+            };
+            let remote_ip = conn
+                .peer_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let Ok((raw_token, info)) =
+                listen::create_session(&remote.core.db.conn, &device_name, &remote_ip).await
+            else {
+                return plain(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session");
+            };
+            remote.register_session_in_memory(&raw_token, &info.id);
+            let secure = is_https_request(conn.is_tls, headers);
+            let cookie = build_session_cookie(&raw_token, secure);
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::SET_COOKIE, cookie)
+                .body(empty())
+                .unwrap_or_default()
+        }
+        _ => {
+            let _ = record_login_failure(remote, conn.peer_ip);
+            #[cfg(not(test))]
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            plain(StatusCode::UNAUTHORIZED, "invalid or expired pairing token")
+        }
+    }
+}
+
+/// `GET` / `HEAD` / `POST /__berth/pair`：
+/// - `GET` 绝不消费一次性令牌（防止 Safari 等浏览器预加载/预检提前销毁令牌），仅返回轻量提交页；
+/// - 仅 `POST` 执行 `consume_pairing` 消费令牌、创建独立会话并下发 Cookie。
+async fn pair(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo) -> Response<Body> {
+    let method = request.method().clone();
+    if method == Method::HEAD {
+        return empty_response(StatusCode::NO_CONTENT);
+    }
+    if method == Method::GET {
+        return pair_get(remote, request.headers());
+    }
+    if method != Method::POST {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or POST only");
+    }
+    let headers = request.headers().clone();
+    let query_token = query(&request).remove("token");
+    let token = if let Some(body) = read_body(request, 4096).await {
+        let body_str = String::from_utf8_lossy(&body).trim().to_owned();
+        if !body_str.is_empty() {
+            body_str
+        } else {
+            query_token.unwrap_or_default()
+        }
+    } else {
+        return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+    };
+    pair_post(remote, &headers, &token, conn).await
+}
+
+fn html(status: StatusCode, page: &str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(full(page.as_bytes().to_vec()))
+        .unwrap_or_default()
+}
+
+fn plain(status: StatusCode, message: &str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )
+        .body(full(message.as_bytes().to_vec()))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_allowed_only_trusts_same_origin_webview_and_cert_names() {
+        let certs = ["berth.example.ts.net".to_owned()];
+        let allowed = |origin, host| origin_allowed(origin, host, &certs);
+        // 非浏览器客户端不带 Origin。
+        assert!(allowed(None, Some("localhost:47001")));
+        assert!(allowed(Some("https://192.168.1.5:8443"), Some("192.168.1.5:8443")));
+        assert!(allowed(Some("http://tauri.localhost"), Some("localhost:47001")));
+        assert!(allowed(Some("http://localhost:3000"), Some("127.0.0.1:48001")));
+        assert!(allowed(Some("https://berth.example.ts.net"), Some("127.0.0.1:8443")));
+        assert!(allowed(Some("https://BERTH.example.ts.net:8443"), None));
+        // 证书主机名只认 https。
+        assert!(!allowed(Some("http://berth.example.ts.net"), Some("127.0.0.1:8443")));
+        // 同 IP 不同端口：cookie 同站，但不同源。
+        assert!(!allowed(Some("http://192.168.1.5:9000"), Some("192.168.1.5:8443")));
+        assert!(!allowed(Some("http://localhost:5173"), Some("localhost:47001")));
+        assert!(!allowed(Some("https://evil.example"), Some("192.168.1.5:8443")));
+        assert!(!allowed(Some("null"), Some("192.168.1.5:8443")));
+    }
+
+    fn subscribed(event: &str) -> Client {
+        let client = Client::new(false);
+        client.events.lock().unwrap().insert(event.to_owned());
+        *client.disconnected_at.lock().unwrap() = None;
+        client
+    }
+
+    fn away(client: &Client, for_: Duration) {
+        *client.disconnected_at.lock().unwrap() = Instant::now().checked_sub(for_);
+    }
+
+    fn reply(body: &'static [u8]) -> Reply {
+        Reply {
+            ok: true,
+            mime: JSON_MIME,
+            body: Bytes::from_static(body),
+            took: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn a_page_gone_past_the_grace_gets_no_events_and_is_told_to_reload() {
+        let client = subscribed("e");
+        assert!(client.takes_event("e"));
+        assert!(!client.takes_event("other"));
+        away(&client, Duration::from_secs(5));
+        assert!(client.takes_event("e"), "短暂断线照常排队");
+        assert!(!client.lagged.load(Ordering::Relaxed));
+        away(&client, EVENT_GRACE + Duration::from_secs(1));
+        assert!(!client.takes_event("e"));
+        assert!(client.lagged.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pages_disconnected_past_the_ttl_expire() {
+        let client = subscribed("e");
+        assert!(!client.expired());
+        away(&client, CLIENT_TTL + Duration::from_secs(1));
+        assert!(client.expired());
+    }
+
+    #[test]
+    fn a_device_socket_page_keeps_queueing_while_away() {
+        let client = subscribed("e");
+        client.trusted.store(true, Ordering::Relaxed);
+        away(&client, EVENT_GRACE + Duration::from_secs(1));
+        assert!(
+            client.takes_event("e"),
+            "另一台 Berth 断线超过宽限也照旧排队"
+        );
+        assert!(!client.lagged.load(Ordering::Relaxed));
+        away(&client, CLIENT_TTL + Duration::from_secs(1));
+        assert!(!client.expired());
+        away(&client, TRUSTED_CLIENT_TTL + Duration::from_secs(1));
+        assert!(client.expired());
+    }
+
+    #[test]
+    fn a_reconnect_replays_what_the_page_missed() {
+        let client = Client::new(true);
+        let (first, resumed, _) = client.connect(0);
+        assert!(!resumed, "第一条连接没有可续的状态");
+        for message in [&b"a"[..], b"b", b"c"] {
+            client.sent.lock().unwrap().record(Bytes::from_static(message));
+        }
+        assert!(client.disconnect(first));
+        let (_, resumed, missing) = client.connect(1);
+        assert!(resumed);
+        assert_eq!(missing, [&b"b"[..], b"c"]);
+        assert!(!client.disconnect(first), "被接管的旧连接不算断线");
+    }
+
+    #[tokio::test]
+    async fn a_resent_call_runs_once() {
+        let client = Arc::new(Client::new(false));
+        let (release, gate) = oneshot::channel::<()>();
+        let runs = Arc::new(AtomicU64::new(0));
+        let run = |runs: Arc<AtomicU64>| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            reply(b"1")
+        };
+        let first = tokio::spawn(once(client.clone(), 7, {
+            let runs = runs.clone();
+            async move {
+                let _ = gate.await;
+                run(runs).await
+            }
+        }));
+        tokio::task::yield_now().await;
+        // 执行中重发：等同一个结果
+        let second = tokio::spawn(once(client.clone(), 7, run(runs.clone())));
+        tokio::task::yield_now().await;
+        let _ = release.send(());
+        assert_eq!(first.await.unwrap().body, second.await.unwrap().body);
+        // 已完成后重发：回放
+        assert_eq!(once(client.clone(), 7, run(runs.clone())).await.body, "1");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // 结果被挤出后重发：不再执行，让页面重试
+        client.calls.lock().unwrap().done.clear();
+        assert!(!once(client, 7, run(runs.clone())).await.ok);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn static_assets_compress_once() {
+        let first = static_gzip("/_next/static/test.js", b"aaaaaaaa").unwrap();
+        // 第二次不再压缩：内容不同也拿回缓存的同一份（同一块内存）。
+        let second = static_gzip("/_next/static/test.js", b"changed").unwrap();
+        assert_eq!(first.as_ptr(), second.as_ptr());
+    }
+
+    #[test]
+    fn cookie_secure_flag_tracks_tls_and_forwarded_proto() {
+        let plain_headers = HeaderMap::new();
+        assert!(!is_https_request(false, &plain_headers));
+        assert!(is_https_request(true, &plain_headers));
+        assert!(!build_session_cookie("tok", false).contains("Secure"));
+        assert!(build_session_cookie("tok", true).contains("; Secure;"));
+
+        let mut proxied = HeaderMap::new();
+        proxied.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https, http"),
+        );
+        assert!(is_https_request(false, &proxied));
+    }
+
+    #[test]
+    fn device_name_parses_common_user_agents() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1"),
+        );
+        assert_eq!(parse_device_name(&h), "iPhone · Safari");
+
+        h.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+        );
+        assert_eq!(parse_device_name(&h), "Linux · Chrome");
+    }
+
+    #[test]
+    fn sse_frame_converts_to_ws_mux_frame() {
+        let frame = sse_bytes_to_ws_frame("host", b"id: 42\ndata: {\"e\":\"x\",\"p\":1}\n\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(parsed["stream"], "host");
+        assert_eq!(parsed["type"], "event");
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["data"]["e"], "x");
+    }
+
+    struct DummyShell;
+
+    #[async_trait::async_trait]
+    impl Shell for DummyShell {
+        fn invoke(&self, _cmd: &str, _body: InvokeBody, _headers: HeaderMap) -> Pending {
+            Box::pin(async { InvokeResponse::Ok(InvokeResponseBody::Json("null".into())) })
+        }
+        fn listen(&self, _event: &str, _deliver: Box<dyn Fn(&str) + Send + Sync>) {}
+        async fn asset(
+            &self,
+            _path: &str,
+            _query: &str,
+            _headers: &HeaderMap,
+        ) -> Result<(String, Vec<u8>), String> {
+            Err("not found".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn pair_get_never_consumes_token_and_post_consumes_once() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(
+            db,
+            tmp.path().to_path_buf(),
+            crate::event_bridge::EventEmitter::host(|_, _| {}),
+            TerminalManager::new(),
+        ));
+        let salt = crate::platform::keyring_store::run_blocking(
+            crate::platform::keyring_store::get_or_create_remote_access_salt,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let remote = Arc::new(Remote {
+            core: core.clone(),
+            shell: Arc::new(DummyShell),
+            clients: Mutex::default(),
+            hooked: Mutex::default(),
+            session: std::sync::RwLock::default(),
+            salt: std::sync::RwLock::new(Some(salt)),
+            sessions: std::sync::RwLock::default(),
+            last_touch: Mutex::default(),
+            login_guard: Mutex::default(),
+            ws_mux_revokers: Mutex::default(),
+        });
+
+        let pairing = listen::create_pairing(
+            &core.db.conn,
+            Some("Test Safari".to_owned()),
+            &["http://100.64.0.1:7420/".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        // 1. 预加载 GET 与多次普通 GET 均不消费一次性令牌
+        let mut prefetch_headers = HeaderMap::new();
+        prefetch_headers.insert(
+            HeaderName::from_static("sec-purpose"),
+            HeaderValue::from_static("prefetch"),
+        );
+        assert_eq!(pair_get(&remote, &prefetch_headers).status(), StatusCode::NO_CONTENT);
+
+        let plain_headers = HeaderMap::new();
+        for _ in 0..3 {
+            let res = pair_get(&remote, &plain_headers);
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert!(listen::list_sessions(&core.db.conn).await.unwrap().is_empty());
+
+        // 2. 首次 POST 消费令牌、创建持久化会话并下发 Cookie（纯 HTTP 不带 Secure）
+        let conn = ConnInfo {
+            trusted: false,
+            is_tls: false,
+            peer_ip: Some("100.64.0.14".parse().unwrap()),
+        };
+        let first_post = pair_post(&remote, &plain_headers, &pairing.token, conn).await;
+        assert_eq!(first_post.status(), StatusCode::NO_CONTENT);
+        let set_cookie = first_post
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie must be present")
+            .to_owned();
+        assert!(!set_cookie.contains("Secure"));
+        assert_eq!(listen::list_sessions(&core.db.conn).await.unwrap().len(), 1);
+
+        // 3. 二次 POST 同一令牌必须失败（401）
+        let second_post = pair_post(&remote, &plain_headers, &pairing.token, conn).await;
+        assert_eq!(second_post.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. 已携带有效 Cookie 再次 GET /__berth/pair 直接 302 跳转首页
+        let cookie_pair = set_cookie.split(';').next().unwrap();
+        let mut authed_headers = HeaderMap::new();
+        authed_headers.insert(header::COOKIE, HeaderValue::from_str(cookie_pair).unwrap());
+        let authed_get = pair_get(&remote, &authed_headers);
+        assert_eq!(authed_get.status(), StatusCode::FOUND);
+        assert_eq!(
+            authed_get.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+    }
+
+    #[test]
+    fn compact_large_remote_event_shrinks_oversized_workspace_state_event() {
+        let small = r#"{"root_path":"/repo","seq":3,"version":1,"kind":"tree","payload":[],"requires_resync":false,"changed_paths":[]}"#;
+        assert!(compact_large_remote_event("folder://workspace-state-event", small).is_none());
+
+        let huge_nodes = "a".repeat(REMOTE_WORKSPACE_EVENT_COMPACT_BYTES + 1024);
+        let large = format!(
+            r#"{{"root_path":"/repo","seq":42,"version":1,"kind":"tree","payload":[{{"type":"tree_replace","nodes":"{huge_nodes}"}}],"requires_resync":false,"changed_paths":["src/a.ts"]}}"#
+        );
+        let compacted = compact_large_remote_event("folder://workspace-state-event", &large)
+            .expect("oversized workspace-state-event should be compacted");
+        assert!(compacted.len() < 256);
+        let value: serde_json::Value = serde_json::from_str(&compacted).unwrap();
+        assert_eq!(value["root_path"], "/repo");
+        assert_eq!(value["seq"], 42);
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["requires_resync"], true);
+        assert_eq!(value["payload"], serde_json::json!([]));
+
+        // 其他事件不受影响
+        assert!(compact_large_remote_event("other://event", &large).is_none());
+    }
+}

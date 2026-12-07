@@ -58,6 +58,10 @@ pub const CAPABILITY_AGENT_CHANGED: &str = "agent.changed.v1";
 pub const METHOD_EDITOR_RENDER: &str = "editor.render";
 /// GUI 能用插件的嵌入页面渲染编辑器文件。
 pub const CAPABILITY_EDITOR_RENDER: &str = "editor.render.v1";
+/// 内置通用浏览器控制命令（open / list / navigate / snapshot / console / click / fill / eval / fetch_rendered）。
+pub const METHOD_BROWSER_ACTION: &str = "browser.action";
+/// GUI 具备内置通用浏览器控制能力。
+pub const CAPABILITY_BROWSER: &str = "browser.v1";
 /// 工作区摘录的默认行数。
 pub const DEFAULT_EXCERPT_LINES: u32 = 80;
 /// 工作区摘录允许请求的最大行数。
@@ -234,6 +238,11 @@ impl RpcRequest {
     #[must_use]
     pub fn agent_changed(id: u64) -> Self {
         Self::new(id, METHOD_AGENT_CHANGED, serde_json::json!({}))
+    }
+
+    /// Builds a [`METHOD_BROWSER_ACTION`] request targeting Berth's built-in browser.
+    pub fn browser_action(id: u64, params: serde_json::Value) -> Self {
+        Self::new(id, METHOD_BROWSER_ACTION, params)
     }
 
     /// 创建当前 GUI 终端绑定的只读查询。

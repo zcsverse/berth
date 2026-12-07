@@ -3,35 +3,30 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import { Check, Lightbulb, Plus, Send, X } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { createTask } from "@/lib/agent/berth-tasks"
-import { pluginTopic, useDataReload } from "@/lib/data-watch"
+import { PERSONAL_TODOS_TOPIC, useDataReload } from "@/lib/data-watch"
 import { toast } from "@/lib/notify"
-import { runPluginAction } from "@/lib/plugins/plugin-views"
-import { toolAssets } from "@/lib/transport/tool-assets"
+import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { cn } from "@/lib/utils"
 
-/** 打卡与提醒存在 `todos` 插件的数据里（个人、不分项目），读写只走它的脚本，Agent 用的是同一份。 */
-const PLUGIN = "todos"
-const SCRIPT = "ui/api.js"
-
+/** 个人打卡与提醒：后端直接读写 `<data_dir>/personal/*.md`，不分项目，GUI 与 Agent MCP 共用同一份。 */
 interface Todo {
   id: string
   title: string
-  repeat: "none" | "daily"
+  kind: "打卡" | "提醒" | string
   due: string | null
   done: string | null
   log: string[]
-  streak?: number
+  streak: number
+  path: string
 }
 
 interface TodosList {
   today: string
-  todayItems: Todo[]
-  planned: Todo[]
+  dir: string
+  items: Todo[]
 }
 
 /** 本地日期 `YYYY-MM-DD`（与插件 `dayOf` 一致）。 */
@@ -53,7 +48,6 @@ export function TodayList({
 }) {
   const t = useTranslations("BerthTasks.todo")
   const locale = useLocale()
-  const { activeFolder } = useActiveFolder()
   const { send } = useSendToAgent()
   const [data, setData] = useState<TodosList | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -61,47 +55,40 @@ export function TodayList({
   const workspace = useWorkspaceRuntimeActions()
 
   const call = useCallback(
-    async (input: Record<string, unknown>) => {
-      const project = activeFolder
-        ? {
-            id: String(activeFolder.id),
-            name: activeFolder.name,
-            root: activeFolder.path,
-          }
-        : { id: String(folderId), name: "", root: "" }
-      return runPluginAction({
-        plugin: PLUGIN,
-        script: SCRIPT,
-        input: { today: localDay(), ...input },
-        project,
+    async <T = unknown,>(
+      action: string,
+      params: Record<string, unknown> = {}
+    ) => {
+      const response = await runtimeBridgeOperation<T>({
+        method: `personal.${action}`,
+        params: { today: localDay(), ...params },
       })
+      if (!response.ok) throw new Error(response.error.message)
+      return response.result
     },
-    [activeFolder, folderId]
+    []
   )
 
   const load = useCallback(
     () =>
-      call({ action: "list" })
-        .then((result) => {
-          const list = result as TodosList | null
-          if (!list?.todayItems) throw new Error(t("pluginMissing"))
+      call<TodosList>("list")
+        .then((list) => {
           setData(list)
           setError(null)
         })
-        // 插件没装、停用或是旧版都读不到：统一提示，按钮负责装上或启用
-        .catch(() => setError(t("pluginMissing"))),
-    [call, t]
+        .catch((cause) => setError(String((cause as Error)?.message ?? cause))),
+    [call]
   )
 
   useEffect(() => {
     void load()
   }, [load])
-  // Agent 经 `berth tools call todos` 改了插件存储也会推送
-  useDataReload(pluginTopic(PLUGIN), load, active)
+  // Agent 经 MCP 或直接改了 personal/*.md 也会推送刷新
+  useDataReload(PERSONAL_TODOS_TOPIC, load, active)
 
-  const act = async (input: Record<string, unknown>) => {
+  const act = async (action: string, params: Record<string, unknown>) => {
     try {
-      await call(input)
+      await call(action, params)
     } catch (cause) {
       toast.error(String((cause as Error)?.message ?? cause))
     }
@@ -115,31 +102,12 @@ export function TodayList({
       idea: todo.title,
     })
     if (!response.ok) return void toast.error(response.error.message)
-    await act({ action: "remove", id: todo.id })
+    await act("remove", { id: todo.id })
     workspace.openTaskTab({
       folderId,
       taskDirName: response.result.taskDirName,
       title: todo.title.slice(0, 60),
     })
-  }
-
-  /** 打卡与提醒的数据在 To-dos 插件里：没装就从插件仓库装，停用了就启用。 */
-  const enableTodos = async () => {
-    try {
-      const listed = await toolAssets({ type: "list" })
-      const tool =
-        listed.type === "list"
-          ? listed.tools.find((item) => item.id === PLUGIN)
-          : undefined
-      await toolAssets(
-        tool
-          ? { type: "set_enabled", id: PLUGIN, enabled: true }
-          : { type: "install", source: PLUGIN }
-      )
-      await load()
-    } catch (cause) {
-      toast.error(String((cause as Error)?.message ?? cause))
-    }
   }
 
   const heading =
@@ -149,27 +117,17 @@ export function TodayList({
     return (
       <div className="space-y-2 px-2 text-xs text-muted-foreground">
         <p>{error ?? t("loading")}</p>
-        {error ? (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            onClick={() => void enableTodos()}
-          >
-            {t("enableTodos")}
-          </Button>
-        ) : null}
       </div>
     )
   }
 
-  const daily = data.todayItems.filter((todo) => todo.repeat === "daily")
-  const reminders = [
-    ...data.todayItems.filter((todo) => todo.repeat !== "daily"),
-    ...data.planned,
-  ]
+  const isDaily = (todo: Todo) => todo.kind === "打卡"
+  const daily = data.items.filter(isDaily)
+  const reminders = data.items.filter(
+    (todo) => !isDaily(todo) && (todo.done === null || todo.done === data.today)
+  )
   const isDone = (todo: Todo) =>
-    todo.repeat === "daily" ? todo.log.includes(data.today) : todo.done !== null
+    isDaily(todo) ? todo.log.includes(data.today) : todo.done !== null
   const left = [...daily, ...reminders].filter((todo) => !isDone(todo)).length
   const date = new Date(`${data.today}T00:00:00`).toLocaleDateString(locale, {
     month: "long",
@@ -208,7 +166,7 @@ export function TodayList({
           today={data.today}
           onDone={(value) => {
             setAdding(null)
-            if (value) void act({ action: "add", repeat: kind, ...value })
+            if (value) void act("add", { kind, ...value })
           }}
         />
       ) : null}
@@ -235,7 +193,7 @@ export function TodayList({
                       ? "border-chart-2 bg-chart-2 text-background"
                       : "border-muted-foreground/70 hover:border-foreground"
                   )}
-                  onClick={() => void act({ action: "toggle", id: todo.id })}
+                  onClick={() => void act("toggle", { id: todo.id })}
                 >
                   {done ? (
                     <Check
@@ -245,21 +203,27 @@ export function TodayList({
                     />
                   ) : null}
                 </button>
-                <span
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (todo.path) {
+                      void workspace.openFilePreview(todo.path, { folderId })
+                    }
+                  }}
                   className={cn(
-                    "min-w-0 flex-1 truncate text-xs",
+                    "min-w-0 flex-1 truncate text-left text-xs",
                     done && "text-muted-foreground"
                   )}
                 >
                   {todo.title}
-                </span>
+                </button>
                 <span
                   className={cn(
                     "shrink-0 text-[11px] text-muted-foreground group-hover:hidden",
                     overdue && "text-destructive"
                   )}
                 >
-                  {todo.repeat === "daily"
+                  {isDaily(todo)
                     ? todo.streak
                       ? t("streak", { count: todo.streak })
                       : null
@@ -270,7 +234,7 @@ export function TodayList({
                       : null}
                 </span>
                 <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-                  {todo.repeat !== "daily" && !done ? (
+                  {!isDaily(todo) && !done ? (
                     <button
                       type="button"
                       className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -281,7 +245,7 @@ export function TodayList({
                       <Lightbulb aria-hidden="true" className="size-3.5" />
                     </button>
                   ) : null}
-                  {todo.repeat !== "daily" && !done ? (
+                  {!isDaily(todo) && !done ? (
                     <button
                       type="button"
                       className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -299,7 +263,7 @@ export function TodayList({
                     className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-destructive"
                     title={t("remove")}
                     aria-label={t("remove")}
-                    onClick={() => void act({ action: "remove", id: todo.id })}
+                    onClick={() => void act("remove", { id: todo.id })}
                   >
                     <X aria-hidden="true" className="size-3.5" />
                   </button>

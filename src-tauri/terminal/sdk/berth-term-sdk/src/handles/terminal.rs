@@ -299,6 +299,45 @@ impl Terminal {
         crate::capabilities::daemon_instance(&client).await
     }
 
+    /// 检查已连接的 daemon 是否支持 `WaitLifecycleEvent` 推送能力（旧 daemon 返回 `false`）。
+    pub async fn supports_lifecycle_wait(&self) -> Result<bool> {
+        let client = self
+            .connect_transport_for_operation(self.resolved_timeout(None))
+            .await?;
+        let capabilities = crate::capabilities::negotiated_capabilities(&client).await?;
+        Ok(capabilities
+            .iter()
+            .any(|cap| cap == berth_term_proto::CAPABILITY_DAEMON_LIFECYCLE_WAIT))
+    }
+
+    /// 挂起等待 daemon 生命周期版本推进；返回 `(最新版本号, 是否有变化)`。
+    pub async fn wait_lifecycle_event(
+        &self,
+        since_version: u64,
+        timeout_ms: u32,
+    ) -> Result<(u64, bool)> {
+        let client = self
+            .connect_transport_for_operation(self.resolved_timeout(None))
+            .await?;
+        let response = client
+            .request(Request::WaitLifecycleEvent(
+                berth_term_proto::WaitLifecycleEventRequest {
+                    since_version,
+                    timeout_ms,
+                },
+            ))
+            .await?;
+        match response {
+            Response::LifecycleEvent(payload) => Ok((payload.version, payload.changed)),
+            response => Err(TerminalError::protocol(
+                berth_term_proto::TerminalError::Server(format!(
+                    "Berth daemon sent `{}` response for wait-lifecycle-event",
+                    response.command_name()
+                )),
+            )),
+        }
+    }
+
     /// Returns `true` when this facade's persistent transport is known dead
     /// (the daemon closed it or the transport actor exited).
     ///

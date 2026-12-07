@@ -31,7 +31,10 @@ export interface BaseWorkspaceTab {
 export interface TextFileWorkspaceTab extends BaseWorkspaceTab {
   kind: "file"
   dataMode: "text"
-  previewKind: Extract<FileViewerKind, "text" | "markdown" | "html">
+  previewKind: Extract<
+    FileViewerKind,
+    "text" | "markdown" | "html" | "notebook"
+  >
   path: string
   language: string
   content: string
@@ -114,6 +117,25 @@ export interface PluginPageWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
+/** 多设备状态总览与单机配置面板（单实例）。 */
+export interface DevicesWorkspaceTab extends BaseWorkspaceTab {
+  kind: "devices"
+  path: null
+  readonly: true
+}
+
+export const DEVICES_TAB_ID = "devices:overview"
+
+/** 内置通用浏览器 Tab（桌面端原生 CEF Child WebView，手机/远程端反代/iframe）。 */
+export interface BrowserWorkspaceTab extends BaseWorkspaceTab {
+  kind: "browser"
+  url: string
+  path: null
+  readonly: true
+}
+
+export const BROWSER_TAB_PREFIX = "browser:"
+
 export interface WorkspaceFileRef {
   rootPath: string
   path: string
@@ -147,6 +169,8 @@ export type FileWorkspaceTab =
   | TranscriptWorkspaceTab
   | TaskWorkspaceTab
   | PluginPageWorkspaceTab
+  | DevicesWorkspaceTab
+  | BrowserWorkspaceTab
 
 export function isTextFileTab(
   tab: FileWorkspaceTab

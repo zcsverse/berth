@@ -81,4 +81,63 @@ describe("decodeTauriTerminalPacket", () => {
       data: new Uint8Array([0xe4, 0xb8, 0xad]),
     })
   })
+
+  it("decodes an inline snapshot packet (kind 3) with raw ANSI payload", () => {
+    const meta = new TextEncoder().encode(
+      JSON.stringify({
+        terminalId: "term-1",
+        backendInstanceId: "backend-1",
+        rows: 30,
+        cols: 120,
+        historyTruncated: false,
+        status: "running",
+        exitCode: null,
+        exitedAt: null,
+        lastKnownCwd: "/tmp",
+      })
+    )
+    const ansi = new Uint8Array([0x1b, 0x5b, 0x32, 0x4a, 0x68, 0x69])
+    const payload = new Uint8Array(4 + meta.length + ansi.length)
+    new DataView(payload.buffer).setUint32(0, meta.length)
+    payload.set(meta, 4)
+    payload.set(ansi, 4 + meta.length)
+
+    const decoded = decodeTauriTerminalPacket(
+      packet(3, 55n, Array.from(payload))
+    )
+    expect(decoded).toEqual({
+      type: "snapshot",
+      snapshot: {
+        terminalId: "term-1",
+        backendInstanceId: "backend-1",
+        sequence: 55,
+        rows: 30,
+        cols: 120,
+        ansi,
+        historyTruncated: false,
+        status: "running",
+        exitCode: null,
+        exitedAt: null,
+        lastKnownCwd: "/tmp",
+      },
+    })
+  })
+
+  it("decodes a resizeAck packet (kind 4) and rejects malformed payloads", () => {
+    const payload = [0x00, 0x28, 0x00, 0x78] // rows=40, cols=120
+    expect(decodeTauriTerminalPacket(packet(4, 12n, payload))).toEqual({
+      type: "resizeAck",
+      sequence: 12,
+      rows: 40,
+      cols: 120,
+    })
+    expect(decodeTauriTerminalPacket(packet(4, 12n, [0x00, 0x28]))).toEqual({
+      type: "invalid",
+    })
+    expect(
+      decodeTauriTerminalPacket(packet(3, 12n, [0x00, 0x00, 0x00, 0xff]))
+    ).toEqual({
+      type: "invalid",
+    })
+  })
 })

@@ -25,8 +25,7 @@ use berth_node::api::{self, ApiError, Push, Reply, Request};
 use berth_node::{Decoder, Event, Frame, Outgoing, Priority, Session, SessionId};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
@@ -44,9 +43,21 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 请求处理的共用环境。
-pub(crate) struct Ctx;
+pub(crate) struct Ctx {
+    /// 节点探针运行时（周期流量累计 + 异步 TCPing 环形探测）。
+    probe: Arc<berth_node::probe::ProbeRuntime>,
+}
 
 impl Ctx {
+    /// 按数据目录初始化节点环境，流量账本落盘于 `<data_dir>/probe-traffic.json`。
+    pub(crate) fn new(data_dir: &Path) -> Self {
+        Self {
+            probe: Arc::new(berth_node::probe::ProbeRuntime::new(
+                data_dir.join("probe-traffic.json"),
+            )),
+        }
+    }
+
     /// 文件访问范围：对方库里全部项目的根目录。
     async fn scope(&self) -> Result<files::Scope, ApiError> {
         let roots: Vec<PathBuf> = views::catalog()
@@ -182,8 +193,9 @@ pub(crate) fn serve() -> Result<(), CliError> {
     let executable = std::env::current_exe()
         .ok()
         .and_then(|path| Executable::new(path).ok());
+    let ctx = Ctx::new(&data_dir());
     runtime()?
-        .block_on(serve_at(&path, Ctx, LINGER, executable))
+        .block_on(serve_at(&path, ctx, LINGER, executable))
         .map_err(CliError::from_runtime)
 }
 
@@ -233,6 +245,7 @@ async fn serve_at(
     let Some(listener) = bind(path)? else {
         return Ok(());
     };
+    ctx.probe.start_background();
     let hub = Arc::new(Hub {
         sessions: Mutex::new(HashMap::new()),
         epoch: AtomicU64::new(0),
@@ -292,7 +305,13 @@ impl Hub {
         }
         let (tx, rx) = unbounded_channel();
         sessions.insert(id, tx.clone());
-        let actor = Actor::new(self.ctx.clone(), tx.clone(), rx, self.linger);
+        let actor = Actor::new(
+            self.ctx.clone(),
+            Arc::downgrade(self),
+            tx.clone(),
+            rx,
+            self.linger,
+        );
         let hub = self.clone();
         tokio::spawn(async move {
             actor.run().await;
@@ -302,8 +321,10 @@ impl Hub {
     }
 }
 
-async fn read_frame(
-    reader: &mut OwnedReadHalf,
+type NodeWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
     decoder: &mut Decoder,
     buf: &mut [u8],
 ) -> io::Result<Frame> {
@@ -325,7 +346,12 @@ async fn read_frame(
 
 /// 一条字节流：读到 Hello 后交给对应会话，之后把收到的帧转过去。
 async fn connection(hub: Arc<Hub>, stream: UnixStream) {
-    let (mut reader, writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
+    connection_io(hub, reader, Box::new(writer)).await;
+}
+
+/// 通用字节流入口：Unix socket（SSH 管道）与 QUIC 双向流共用同一逻辑，按 `SessionId` 无缝接管续传。
+async fn connection_io<R: AsyncRead + Unpin>(hub: Arc<Hub>, mut reader: R, writer: NodeWriter) {
     let mut decoder = Decoder::synced();
     let mut buf = vec![0; 64 * 1024];
     let hello = tokio::time::timeout(
@@ -368,7 +394,7 @@ pub(crate) enum Cmd {
     /// 新字节流。
     Transport {
         epoch: u64,
-        writer: OwnedWriteHalf,
+        writer: NodeWriter,
         hello: Frame,
     },
     /// 字节流上的一帧。
@@ -388,8 +414,9 @@ pub(crate) enum Cmd {
 /// 一个会话：持有 [`Session`] 与当前字节流，派发请求、写出帧。
 struct Actor {
     ctx: Arc<Ctx>,
+    hub: std::sync::Weak<Hub>,
     session: Session,
-    writer: Option<(u64, OwnedWriteHalf)>,
+    writer: Option<(u64, NodeWriter)>,
     tx: UnboundedSender<Cmd>,
     rx: UnboundedReceiver<Cmd>,
     tasks: HashMap<u64, AbortHandle>,
@@ -402,12 +429,14 @@ struct Actor {
 impl Actor {
     fn new(
         ctx: Arc<Ctx>,
+        hub: std::sync::Weak<Hub>,
         tx: UnboundedSender<Cmd>,
         rx: UnboundedReceiver<Cmd>,
         linger: Duration,
     ) -> Self {
         Self {
             ctx,
+            hub,
             session: Session::server(),
             writer: None,
             tx,
@@ -511,6 +540,13 @@ impl Actor {
             }
             return self.reply(id, priority, Ok((Value::Null, Vec::new())));
         }
+        if matches!(request, Request::QuicBootstrap) {
+            let result = match self.hub.upgrade() {
+                Some(hub) => start_quic_bootstrap(hub),
+                None => Err(ApiError::new("unavailable", "node hub closed")),
+            };
+            return self.reply(id, Priority::Normal, result);
+        }
         let (ctx, tx) = (self.ctx.clone(), self.tx.clone());
         let priority = request.priority();
         let task = tokio::spawn(async move {
@@ -529,7 +565,7 @@ impl Actor {
 
     fn on_cmd(&mut self, cmd: Cmd) {
         let now = std::time::Instant::now();
-        let current = |epoch: u64, writer: &Option<(u64, OwnedWriteHalf)>| {
+        let current = |epoch: u64, writer: &Option<(u64, NodeWriter)>| {
             writer.as_ref().is_some_and(|(e, _)| *e == epoch)
         };
         match cmd {
@@ -599,18 +635,55 @@ fn value(result: Result<impl serde::Serialize, ApiError>) -> Result<(Value, Vec<
     Ok((serde_json::to_value(result?).map_err(internal)?, Vec::new()))
 }
 
+/// 启动一次性 QUIC UDP 监听（随机端口、一次性 Ed25519 自签证书指纹、一次性令牌），
+/// 等待客户端在 10 秒内接入并校验令牌后，无缝接入 `connection_io` 接管会话。
+fn start_quic_bootstrap(hub: Arc<Hub>) -> Result<(Value, Vec<u8>), ApiError> {
+    let bind_addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+    let listener = berth_node::quic::QuicListener::bind(bind_addr).map_err(internal)?;
+    let info = listener.info().clone();
+    tokio::spawn(async move {
+        if let Ok((recv, send, _conn)) = listener
+            .accept_authenticated(Duration::from_secs(10))
+            .await
+        {
+            connection_io(hub, recv, Box::new(send)).await;
+            drop(_conn);
+            drop(listener);
+        }
+    });
+    value(Ok::<_, ApiError>(info))
+}
+
 /// 请求（隧道之外）。
 async fn handle(ctx: &Ctx, request: Request, body: Vec<u8>) -> Result<(Value, Vec<u8>), ApiError> {
     match request {
         Request::Device => value(views::device().await),
         Request::ProjectAdd { path } => value(blocking(move || views::project_add(&path)).await),
         Request::Dirs { path } => value(blocking(move || views::dirs(path.as_deref())).await),
-        Request::Stats => value(
-            blocking(|| {
-                berth_node::stats::collect().map_err(|message| ApiError::new("internal", message))
-            })
-            .await,
-        ),
+        Request::Stats => {
+            let probe = Arc::clone(&ctx.probe);
+            value(
+                blocking(move || {
+                    let stats = berth_node::stats::collect()
+                        .map_err(|message| ApiError::new("internal", message))?;
+                    let _ = probe.record_net_sample(stats.net.rx, stats.net.tx);
+                    Ok(stats)
+                })
+                .await,
+            )
+        }
+        Request::ProbeSync { config } => {
+            ctx.probe.sync(config);
+            value(Ok::<_, ApiError>(json!({ "ok": true })))
+        }
+        Request::ProbeSnapshot => {
+            let probe = Arc::clone(&ctx.probe);
+            value(blocking(move || Ok(probe.snapshot())).await)
+        }
+        Request::ProbeHistory { hours } => {
+            let probe = Arc::clone(&ctx.probe);
+            value(blocking(move || Ok(probe.history(hours))).await)
+        }
         request => {
             let scope = ctx.scope().await?;
             blocking(move || file_request(&scope, request, &body)).await

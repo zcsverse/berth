@@ -478,6 +478,36 @@ fn routine_posts_once_and_settles_by_the_members_turn() {
 }
 
 #[test]
+fn a_routine_stuck_on_a_permission_is_reminded_and_stopped() {
+    let project = Project::new();
+    let ctx = project.ctx();
+    group::ensure_group(&project.main, &project.group()).unwrap();
+    join(&project, "a", &project.main);
+    let append = |event: Value| group::seq(&group::append(&project.main, group::MAIN_GROUP, event).unwrap());
+    let seq = crate::routine(&ctx, "a", "汇报", "routine:1").unwrap().unwrap();
+    let ask = append(json!({"kind": "system", "event": "permission", "author": "a", "to": "user", "reply_to": seq, "text": "rm -rf"}));
+    // 成员不在一轮里（没有 live 文件）：不读账本、不提醒。
+    assert_eq!(crate::asks(&project.main).unwrap()["asks"], json!([]));
+    let live = group::runtime_dir(&project.main).join("acp").join(group::MAIN_GROUP);
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join("a.live.json"), json!({"ask": seq, "lines": []}).to_string()).unwrap();
+    let asks = crate::asks(&project.main).unwrap();
+    assert_eq!(asks["asks"], json!([{"group": "main", "seq": ask, "member": "a", "text": "rm -rf", "dm": null}]));
+    // 别的例行（不是卡住的这一轮）不停；卡在审批的这一轮停下。
+    assert!(!crate::stop_stuck_routine(&ctx, "a", seq + 100).unwrap());
+    assert!(crate::stop_stuck_routine(&ctx, "a", seq).unwrap());
+    let events = project.events(&project.group());
+    assert!(events.iter().any(|event| event["event"] == "acp_stop" && event["to"] == "a"));
+    // 应答过 / 这一轮已结束：不再算待审批。
+    append(json!({"kind": "system", "event": "permission_reply", "author": "user", "reply_to": ask, "option": null}));
+    assert!(crate::pending_permissions(&project.events(&project.group())).is_empty());
+    let again = append(json!({"kind": "system", "event": "permission", "author": "a", "to": "user", "reply_to": seq, "text": "ls"}));
+    assert_eq!(crate::pending_permissions(&project.events(&project.group())).len(), 1);
+    append(json!({"kind": "message", "author": "a", "to": "user", "reply_to": seq, "text": "（已取消）"}));
+    assert!(crate::pending_permissions(&project.events(&project.group())).is_empty(), "#{again}");
+}
+
+#[test]
 fn routine_to_an_expert_not_in_the_group_joins_it_first() {
     fake_home();
     let project = Project::new();

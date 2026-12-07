@@ -6,6 +6,7 @@ import {
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { getTransport } from "@/lib/transport"
+import { randomUUID } from "@/lib/utils"
 import type {
   PreviewInstallEvent,
   PreviewToolInfo,
@@ -88,7 +89,7 @@ export const useToolsSettingsStore = create<{
           [id]: { ...(state.installs[id] ?? IDLE_RUN), ...run },
         },
       }))
-    const taskId = crypto.randomUUID()
+    const taskId = randomUUID()
     patch({ running: true, log: null, error: null })
     const unsubscribe = await getTransport()
       .subscribe<PreviewInstallEvent>("app://preview-tool-install", (event) => {

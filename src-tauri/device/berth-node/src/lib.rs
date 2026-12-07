@@ -41,6 +41,8 @@ pub mod api;
 pub mod cache;
 pub mod client;
 pub mod frame;
+pub mod probe;
+pub mod quic;
 mod sched;
 pub mod session;
 pub mod sim;

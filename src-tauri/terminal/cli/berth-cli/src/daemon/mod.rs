@@ -156,6 +156,10 @@ fn run_hidden_daemon(args: DaemonArgs) -> io::Result<()> {
         config = config.with_startup_ready_event(ready_event);
     }
     set_daemon_process_name();
+    // termd 不装 tracing subscriber，panic 由 hook 追加写日志目录下的 panic.log；
+    // 轻量构建（无 serve）没有 berth-core，只剩 stderr。
+    #[cfg(feature = "serve")]
+    berth_core::logging::init::install_panic_hook();
     berth_term_os::memory::configure_daemon_allocator();
     berth_term_os::scope::move_to_own_scope("berth-termd", std::process::id());
     let runtime = server_runtime::build_daemon_runtime()?;

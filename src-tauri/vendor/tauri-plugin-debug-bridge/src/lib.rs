@@ -286,10 +286,13 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Option<Config>> {
             let registry = window_registry.clone();
             move |webview| target::register_window(&registry, &webview)
         })
-        // Hook the console on every page load so output from all webviews
+        // Hook the console on every local page load so output from all app webviews
         // (children included) streams, and navigation can't shed the hook.
-        .on_page_load(|webview, _payload| {
-            let _ = webview.eval(logs::console_hook_js(webview.label()));
+        // 跳过外部网页（如内嵌浏览器打开的 https 站点），避免在无权上下文注入 hook。
+        .on_page_load(|webview, payload| {
+            if logs::is_local_url(payload.url()) {
+                let _ = webview.eval(logs::console_hook_js(webview.label()));
+            }
         })
         .on_event({
             let registry = window_registry.clone();

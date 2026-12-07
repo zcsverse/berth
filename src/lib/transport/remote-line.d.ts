@@ -22,6 +22,7 @@ export interface RemoteSession {
   ): Promise<T>
   setEvents(names: string[]): void
   log(text: string): void
+  wake(): void
   readonly open: boolean
   dispose(): void
 }

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
 
 const listBerthTasks = vi.fn()
-const runPluginAction = vi.fn()
+const runtimeBridgeOperation = vi.fn()
 const sendToAgent = vi.fn()
 
 vi.mock("@/lib/agent/berth-tasks", async (importOriginal) => ({
@@ -13,9 +13,10 @@ vi.mock("@/lib/agent/berth-tasks", async (importOriginal) => ({
   listBerthTasks: (...args: unknown[]) => listBerthTasks(...args),
 }))
 
-vi.mock("@/lib/plugins/plugin-views", async (importOriginal) => ({
+vi.mock("@/lib/runtime-bridge", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  runPluginAction: (...args: unknown[]) => runPluginAction(...args),
+  runtimeBridgeOperation: (...args: unknown[]) =>
+    runtimeBridgeOperation(...args),
 }))
 vi.mock("@/hooks/use-send-to-agent", () => ({
   useSendToAgent: () => ({ send: sendToAgent }),
@@ -39,11 +40,14 @@ describe("BerthTasksConsole", () => {
 
   beforeEach(() => {
     localStorage.removeItem("berth.todo.tab")
-    runPluginAction.mockResolvedValue({
-      today: "2026-11-26",
-      todos: [],
-      todayItems: [],
-      planned: [],
+    runtimeBridgeOperation.mockResolvedValue({
+      ok: true,
+      result: {
+        today: "2026-11-26",
+        dir: "/tmp/personal",
+        items: [],
+      },
+      meta: null,
     })
     listBerthTasks.mockResolvedValue({
       ok: true,
@@ -68,30 +72,36 @@ describe("BerthTasksConsole", () => {
     expect(await screen.findByText("not in space")).toBeInTheDocument()
   })
 
-  it("shows today's check-ins and reminders from the todos plugin", async () => {
+  it("shows today's check-ins and reminders from built-in personal todos", async () => {
     const user = userEvent.setup()
     const daily = {
       id: "d",
       title: "Read 30 min",
-      repeat: "daily",
+      kind: "打卡",
       due: null,
       done: null,
       log: ["2026-11-25"],
       streak: 1,
+      path: "/tmp/personal/d.md",
     }
     const reminder = {
       id: "r",
       title: "Reply to reviewers",
-      repeat: "none",
+      kind: "提醒",
       due: "2026-11-26",
       done: null,
       log: [],
+      streak: 0,
+      path: "/tmp/personal/r.md",
     }
-    runPluginAction.mockResolvedValue({
-      today: "2026-11-26",
-      todos: [daily, reminder],
-      todayItems: [daily, reminder],
-      planned: [],
+    runtimeBridgeOperation.mockResolvedValue({
+      ok: true,
+      result: {
+        today: "2026-11-26",
+        dir: "/tmp/personal",
+        items: [daily, reminder],
+      },
+      meta: null,
     })
     renderConsole()
     expect(await screen.findByText("Read 30 min")).toBeVisible()
@@ -99,11 +109,10 @@ describe("BerthTasksConsole", () => {
     expect(screen.getByText("2 left")).toBeVisible()
     await user.click(screen.getByRole("checkbox", { name: "Read 30 min" }))
     await waitFor(() =>
-      expect(runPluginAction).toHaveBeenCalledWith(
+      expect(runtimeBridgeOperation).toHaveBeenCalledWith(
         expect.objectContaining({
-          plugin: "todos",
-          script: "ui/api.js",
-          input: expect.objectContaining({ action: "toggle", id: "d" }),
+          method: "personal.toggle",
+          params: expect.objectContaining({ id: "d" }),
         })
       )
     )
@@ -117,11 +126,11 @@ describe("BerthTasksConsole", () => {
       "Renew{Enter}"
     )
     await waitFor(() =>
-      expect(runPluginAction).toHaveBeenCalledWith(
+      expect(runtimeBridgeOperation).toHaveBeenCalledWith(
         expect.objectContaining({
-          input: expect.objectContaining({
-            action: "add",
-            repeat: "none",
+          method: "personal.add",
+          params: expect.objectContaining({
+            kind: "none",
             title: "Renew",
             due: "2026-11-26",
           }),

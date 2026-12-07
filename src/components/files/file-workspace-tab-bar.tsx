@@ -21,7 +21,11 @@ import {
 } from "@/components/ui/popover"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { createFileTreeEntry } from "@/lib/api"
-import { createUniqueRootFile } from "@/lib/files/create-unique-root-file"
+import {
+  createFileFromPreset,
+  listFileCreationPresets,
+  type FileCreationPreset,
+} from "@/lib/files/file-creation-registry"
 import type { WorkspaceFileOpenOptions } from "@/lib/workspace/workspace-runtime"
 import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
@@ -29,12 +33,15 @@ import {
   localizedTitle,
   runPluginAction,
   usePluginViewsStore,
-  type PluginEditor,
   type PluginView,
 } from "@/lib/plugins/plugin-views"
 import { workspaceTabKey } from "@/lib/workspace/workspace-tab-placement"
 import { createTask } from "@/lib/agent/berth-tasks"
 import { useAppUiStore } from "@/stores/app-ui-store"
+import {
+  looksLikeBrowserUrl,
+  openBrowserTab,
+} from "@/components/browser/browser-actions"
 import { showProjectHome } from "@/lib/workspace/project-home"
 import { cn } from "@/lib/utils"
 import {
@@ -43,6 +50,7 @@ import {
   TAB_BAR_TOGGLE,
   useInlineMobileChrome,
 } from "@/components/layout/chrome/folder-title-bar"
+import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 
 // Desktop main-workspace tab strip. Settings is a mode entered from the
 // activity bar, not a tab here.
@@ -102,43 +110,18 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
       afterTabs={<NewFileButton />}
       trailing={
         inlineChrome ? (
-          <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
+          <>
+            <StatusBarAlerts
+              hideWhenEmpty
+              className="h-9 rounded-md px-1.5 hover:bg-accent"
+            />
+            <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
+          </>
         ) : null
       }
     />
   )
 })
-
-// 一键新建的预设：空文件即空白笔记；插件编辑器的 `new` 接在后面（空文件即空画板等）
-const FILE_PRESETS = [
-  { key: "markdown", stem: "untitled", ext: ".md" },
-] as const
-
-type FilePreset = { key: string; label: string; stem: string; ext: string }
-
-/** 插件编辑器的 `new`：文件名按编辑器后缀切成 stem + ext（`drawing.excalidraw.md`）。 */
-function pluginFilePresets(
-  editors: readonly PluginEditor[],
-  locale: string
-): FilePreset[] {
-  return editors.flatMap((editor) =>
-    editor.new.map((file) => {
-      const lower = file.name.toLowerCase()
-      const suffix =
-        editor.suffixes
-          .filter((candidate) => lower.endsWith(candidate))
-          .sort((a, b) => b.length - a.length)[0] ??
-        (file.name.includes(".") ? file.name.slice(file.name.indexOf(".")) : "")
-      return {
-        key: `${editor.plugin}/${editor.id}/${file.name}`,
-        label: localizedTitle(file.title, locale),
-        stem:
-          file.name.slice(0, file.name.length - suffix.length) || "untitled",
-        ext: file.name.slice(file.name.length - suffix.length),
-      }
-    })
-  )
-}
 
 function NewFileMenuRow({
   label,
@@ -184,14 +167,13 @@ function NewFileButton() {
   const locale = useLocale()
   const editors = usePluginViewsStore((state) => state.editors)
   const views = usePluginViewsStore((state) => state.views)
-  const presets = useMemo<FilePreset[]>(
-    () => [
-      ...FILE_PRESETS.map((preset) => ({
-        ...preset,
-        label: t(`createDialog.${preset.key}`),
-      })),
-      ...pluginFilePresets(editors, locale),
-    ],
+  const presets = useMemo<FileCreationPreset[]>(
+    () =>
+      listFileCreationPresets({
+        editors,
+        locale,
+        translateBuiltin: (key) => t(`createDialog.${key}`),
+      }),
     [editors, locale, t]
   )
   if (!activeFolder) return null
@@ -215,20 +197,21 @@ function NewFileButton() {
     }
   }
 
-  const create = (preset?: FilePreset) => {
+  const create = (preset?: FileCreationPreset) => {
     const trimmed = name.trim()
     if (!trimmed && !preset) return
+    // 直接输入网址或本地端口（如 https://...、localhost:3000、:5173）时直开浏览器 Tab
+    if (!preset && looksLikeBrowserUrl(trimmed)) {
+      setOpen(false)
+      setName("")
+      openBrowserTab(trimmed)
+      return
+    }
     return createAndOpen(
       () =>
         // 预设：填了名字就用它（去掉重复的后缀），否则用默认名；重名自动加序号
         preset
-          ? createUniqueRootFile(
-              activeFolder.path,
-              (trimmed.endsWith(preset.ext)
-                ? trimmed.slice(0, -preset.ext.length)
-                : trimmed) || preset.stem,
-              preset.ext
-            )
+          ? createFileFromPreset(activeFolder.path, preset, trimmed)
           : createFileTreeEntry(activeFolder.path, "", trimmed, "file"),
       () => ({ folderId: activeFolder.id })
     )
@@ -340,6 +323,17 @@ function NewFileButton() {
               onClick={() => void create(preset)}
             />
           ))}
+          <NewFileMenuRow
+            label={t("createDialog.browser")}
+            ext="http://"
+            disabled={creating}
+            onClick={() => {
+              const target = name.trim()
+              setOpen(false)
+              setName("")
+              openBrowserTab(target)
+            }}
+          />
           <NewFileMenuRow
             label={t("createDialog.todo")}
             disabled={creating}

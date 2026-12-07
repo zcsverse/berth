@@ -458,6 +458,15 @@ async function assemble(
       throw new Error(`pi extension not found: ${path}`)
     extensions.push(path)
   }
+  // 会话级本机 OTLP 遥测扩展：本机端点就绪时自动挂载，纯指标上报、不反代、不影响 Pi。
+  const telemetryExt = `${pkg}/private/extensions/berth-telemetry.ts`
+  if (
+    ctx.telemetry?.endpoint &&
+    ctx.telemetry?.token &&
+    (await fs.stat(telemetryExt))
+  ) {
+    extensions.push(telemetryExt)
+  }
 
   const args = []
   if (expert?.prompt) args.push("--append-system-prompt", expert.prompt)
@@ -514,6 +523,13 @@ async function assemble(
   })
   await reportAssets(ctx, sharedNames, memory)
   const env = { ...providerEnv, PI_CODING_AGENT_DIR: agentDir }
+  if (ctx.telemetry?.endpoint && ctx.telemetry?.token) {
+    env.BERTH_TELEMETRY_ENDPOINT = ctx.telemetry.endpoint
+    env.BERTH_TELEMETRY_TOKEN = ctx.telemetry.token
+    if (ctx.telemetry.provider) {
+      env.BERTH_TELEMETRY_PROVIDER = ctx.telemetry.provider
+    }
+  }
   return { args: [...args, ...(await inputArgs(ctx, acp))], env }
 }
 

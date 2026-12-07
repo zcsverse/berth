@@ -32,7 +32,7 @@ import {
   fileViewerKindFromTab,
   type FileViewerKind,
 } from "@/lib/files/file-viewer-definition"
-import { FileViewerHost } from "@/components/files/viewers/registry"
+import { FileViewerHost } from "@/components/files/formats/registry"
 import { FileViewerToolbar } from "@/components/files/file-viewer-runtime"
 import { DiffOverviewToolbar } from "@/components/files/diff-overview-toolbar"
 import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
@@ -40,7 +40,7 @@ import {
   viewerFallback,
   ViewerLoading,
   ViewerLoadingBadge,
-} from "@/components/files/viewers/viewer-states"
+} from "@/components/files/formats/shared/viewer-states"
 
 // 非文件文档的查看器懒加载（手写 lazy+Suspense，理由见 viewers/text-file-viewer.tsx）。
 const LazyTaskDetail = lazy(() =>
@@ -51,6 +51,16 @@ const LazyTaskDetail = lazy(() =>
 const LazyPluginTabPage = lazy(() =>
   import("@/components/plugins/plugin-page-frame").then((m) => ({
     default: m.PluginTabPage,
+  }))
+)
+const LazyDevicesOverviewPage = lazy(() =>
+  import("@/components/devices/devices-overview-page").then((m) => ({
+    default: m.DevicesOverviewPage,
+  }))
+)
+const LazyBrowserWorkspaceView = lazy(() =>
+  import("@/components/browser/browser-workspace-view").then((m) => ({
+    default: m.BrowserWorkspaceView,
   }))
 )
 const LazyTranscriptReader = lazy(() =>
@@ -82,7 +92,9 @@ function isTabRendererReady(tab: FileWorkspaceTab): boolean {
   if (
     tab.kind === "transcript" ||
     tab.kind === "task" ||
-    tab.kind === "plugin-page"
+    tab.kind === "plugin-page" ||
+    tab.kind === "devices" ||
+    tab.kind === "browser"
   )
     return true
   if (tab.kind === "rich-diff") {
@@ -325,6 +337,28 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     return (
       <Suspense fallback={viewerFallback}>
         <LazyTaskDetail key={activeFileTab.id} tab={activeFileTab} />
+      </Suspense>
+    )
+  }
+
+  if (activeFileTab.kind === "devices") {
+    if (!visible) return null
+    return (
+      <Suspense fallback={viewerFallback}>
+        <LazyDevicesOverviewPage key={activeFileTab.id} />
+      </Suspense>
+    )
+  }
+
+  if (activeFileTab.kind === "browser") {
+    return (
+      <Suspense fallback={viewerFallback}>
+        <LazyBrowserWorkspaceView
+          key={activeFileTab.id}
+          tab={activeFileTab}
+          visible={visible}
+          active={active}
+        />
       </Suspense>
     )
   }

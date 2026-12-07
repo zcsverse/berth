@@ -30,8 +30,10 @@ const DEAD_AFTER: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 写不出去这么久就当字节流断了。
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-/// 重连退避：1、2、4 … 秒，封顶。
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// 重连退避：1、2、4、8 … 秒，封顶 15 秒。
+const BACKOFF_MAX: Duration = Duration::from_secs(15);
+/// 往返时延超过该阈值时状态标记为 `degraded`。
+const DEGRADED_RTT_MS: u64 = 500;
 
 /// 一条字节流。
 pub struct Link {
@@ -49,6 +51,89 @@ pub struct Link {
 pub type Connector =
     Box<dyn FnMut() -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send>> + Send>;
 
+/// 精确断连根因码分类，供前端与诊断视图直接展示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorReason {
+    /// SSH 公钥或主机密钥认证失败。
+    SshAuthFailed,
+    /// 网络不可达或 DNS 解析失败。
+    NetworkUnreachable,
+    /// 端口被拒或连接超时。
+    PortBlocked,
+    /// 远端未安装 `berth`。
+    BerthNotInstalled,
+    /// 远端协议或 `berth` 版本不兼容。
+    VersionMismatch,
+    /// 远端宿主（GUI 或无头服务）未运行。
+    HostNotRunning,
+    /// 其他未知原因。
+    Unknown,
+}
+
+/// 按 SSH / 节点错误原文归类精确根因码。
+pub fn classify_error(raw: &str) -> ErrorReason {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("publickey")
+        || lower.contains("authentication failed")
+        || lower.contains("host key verification failed")
+        || lower.contains("too many authentication failures")
+    {
+        return ErrorReason::SshAuthFailed;
+    }
+    if lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("unreachable")
+    {
+        return ErrorReason::NetworkUnreachable;
+    }
+    if lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("operation timed out")
+        || lower.contains("timed out")
+    {
+        return ErrorReason::PortBlocked;
+    }
+    if lower.contains("command not found")
+        || lower.contains("not recognized")
+        || lower.contains("no such file or directory")
+        || lower.contains("cannot find the file")
+        || lower.contains("device.noberth")
+    {
+        return ErrorReason::BerthNotInstalled;
+    }
+    if lower.contains("version")
+        || lower.contains("protocol")
+        || lower.contains("berthoutdated")
+        || lower.contains("mismatch")
+        || lower.contains("unknown variant")
+        || lower.contains("unrecognized subcommand")
+    {
+        return ErrorReason::VersionMismatch;
+    }
+    if lower.contains("windowunavailable")
+        || lower.contains("remote.sock")
+        || lower.contains("host not running")
+    {
+        return ErrorReason::HostNotRunning;
+    }
+    ErrorReason::Unknown
+}
+
+/// 当前活跃传输通道类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    /// OpenSSH 管道。
+    Ssh,
+    /// QUIC 多路复用通道（经 SSH 引导升级）。
+    Quic,
+}
+
 /// 连接状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -58,12 +143,27 @@ pub enum Status {
         /// 连续失败次数。
         attempt: u32,
     },
-    /// 在线。
-    Online,
+    /// 在线（带最近一次心跳测得的实时 RTT 毫秒数与传输通道）。
+    Online {
+        /// 最近一次应用层心跳往返时延（毫秒）。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u64>,
+        /// 当前传输通道（`ssh` 或 `quic`）。
+        transport: TransportKind,
+    },
+    /// 在线但高延迟（RTT 超过阈值）。
+    Degraded {
+        /// 最近一次应用层心跳往返时延（毫秒）。
+        rtt_ms: u64,
+        /// 当前传输通道（`ssh` 或 `quic`）。
+        transport: TransportKind,
+    },
     /// 断开，`retry_in_ms` 后自动重连（[`Client::retry`] 立即重连）。
     Offline {
         /// 原因。
         error: String,
+        /// 精确根因码。
+        reason_code: ErrorReason,
         /// 连续失败次数。
         attempt: u32,
         /// 距下次重连的毫秒数。
@@ -73,7 +173,16 @@ pub enum Status {
     Failed {
         /// 原因。
         error: String,
+        /// 精确根因码。
+        reason_code: ErrorReason,
     },
+}
+
+impl Status {
+    /// 当前是否处于可用连接状态（`online` 或 `degraded`）。
+    pub fn is_online(&self) -> bool {
+        matches!(self, Self::Online { .. } | Self::Degraded { .. })
+    }
 }
 
 /// 一个请求的回复去处。
@@ -88,6 +197,7 @@ enum Cmd {
     Cancel(u64),
     Retry,
     Yield(Instant),
+    UpgradeLink(Link),
 }
 
 /// 一条节点连接。drop 后后台任务结束、字节流关闭。
@@ -114,6 +224,9 @@ impl Client {
             status: status_tx,
             connector,
             attempt: 0,
+            pending_ping: None,
+            rtt_ms: None,
+            transport: TransportKind::Ssh,
         };
         tokio::spawn(actor.run());
         let client = Self {
@@ -137,6 +250,38 @@ impl Client {
     /// 有终端交互（按键）：到 `until` 之前这条连接的非交互流量半速、不探测，给它让路。
     pub fn yield_until(&self, until: std::time::Instant) {
         let _ = self.tx.send(Cmd::Yield(until.into()));
+    }
+
+    /// 将当前已建立的 SSH 字节流无缝切换至新建立的 QUIC 字节流（零丢包、不断会话）。
+    pub fn upgrade_to_quic(&self, link: Link) {
+        let _ = self.tx.send(Cmd::UpgradeLink(link));
+    }
+
+    /// 经当前已建立的 SSH 通道向远端发起 QUIC 引导升级；
+    /// 若远端不支持、证书指纹校验失败或 UDP 握手超时（≤ 2 秒），返回 `false` 并无感保留 SSH 管道。
+    pub async fn try_upgrade_quic(&self, host: &str) -> bool {
+        let Ok((value, _)) = self
+            .request(&Request::QuicBootstrap, &[], Duration::from_secs(3))
+            .await
+        else {
+            return false;
+        };
+        let Ok(info) = serde_json::from_value::<crate::quic::QuicBootstrapInfo>(value) else {
+            return false;
+        };
+        let Ok(link) = crate::quic::connect_quic(
+            host,
+            info.port,
+            &info.cert_sha256,
+            &info.token,
+            crate::quic::DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        else {
+            return false;
+        };
+        self.upgrade_to_quic(link);
+        true
     }
 
     /// 发一个请求，`timeout` 内没有回复返回 `timeout` 错误；断线期间请求排队，续上后发出。
@@ -192,6 +337,8 @@ enum End {
     Lost(String),
     /// 对方拒绝，不自动重连。
     Rejected(String),
+    /// 已通过 SSH 引导成功升级为 QUIC 字节流，无缝切换不进入离线态。
+    Upgraded(Link),
     /// 句柄已 drop。
     Closed,
 }
@@ -204,6 +351,10 @@ struct Actor {
     status: watch::Sender<Status>,
     connector: Connector,
     attempt: u32,
+    /// 最近发出的心跳 `(token, 发送时刻)`，用于收到 Pong 时计算实时 RTT。
+    pending_ping: Option<(u64, std::time::Instant)>,
+    rtt_ms: Option<u64>,
+    transport: TransportKind,
 }
 
 fn now() -> std::time::Instant {
@@ -219,24 +370,41 @@ async fn sleep_until(at: Option<std::time::Instant>) {
 
 impl Actor {
     async fn run(mut self) {
+        let mut pending_quic: Option<Link> = None;
         loop {
-            let _ = self.status.send(Status::Connecting {
-                attempt: self.attempt,
-            });
-            let wait = match self.connect().await {
+            let end = if let Some(link) = pending_quic.take() {
+                self.transport = TransportKind::Quic;
+                self.serve(link).await
+            } else {
+                self.transport = TransportKind::Ssh;
+                let _ = self.status.send(Status::Connecting {
+                    attempt: self.attempt,
+                });
+                self.connect().await
+            };
+            let wait = match end {
                 End::Closed => return,
+                End::Upgraded(link) => {
+                    pending_quic = Some(link);
+                    continue;
+                }
                 End::Lost(error) => {
                     self.attempt += 1;
+                    self.pending_ping = None;
                     let delay = backoff(self.attempt);
+                    let reason_code = classify_error(&error);
                     let _ = self.status.send(Status::Offline {
                         error,
+                        reason_code,
                         attempt: self.attempt,
                         retry_in_ms: delay.as_millis() as u64,
                     });
                     Some(delay)
                 }
                 End::Rejected(error) => {
-                    let _ = self.status.send(Status::Failed { error });
+                    self.pending_ping = None;
+                    let reason_code = classify_error(&error);
+                    let _ = self.status.send(Status::Failed { error, reason_code });
                     None
                 }
             };
@@ -253,7 +421,11 @@ impl Actor {
             tokio::select! {
                 cmd = self.rx.recv() => match cmd {
                     None => return false,
-                    Some(Cmd::Retry) => return true,
+                    Some(Cmd::Retry) => {
+                        // 休眠唤醒或手动重试：立即重置退避计数并重连。
+                        self.attempt = 0;
+                        return true;
+                    }
                     Some(cmd) => self.on_cmd(cmd),
                 },
                 _ = sleep_until(self.session.next_timeout()) => self.on_timeout(),
@@ -323,6 +495,7 @@ impl Actor {
                 cmd = self.rx.recv() => match cmd {
                     None => break End::Closed,
                     Some(Cmd::Retry) => {}
+                    Some(Cmd::UpgradeLink(quic_link)) => break End::Upgraded(quic_link),
                     Some(cmd) => self.on_cmd(cmd),
                 },
                 _ = sleep_until(self.session.next_timeout()) => self.on_timeout(),
@@ -331,7 +504,9 @@ impl Actor {
                     if now().duration_since(heard) > DEAD_AFTER {
                         break End::Lost("no response from node".into());
                     }
-                    self.session.ping(random_u64());
+                    let token = random_u64();
+                    self.pending_ping = Some((token, now()));
+                    self.session.ping(token);
                 }
             }
         };
@@ -347,7 +522,31 @@ impl Actor {
                 Err(error) => return Some(End::Lost(error.to_string())),
             };
             match self.session.handle(now(), frame) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let (Some((expected, sent_at)), Some((got, pong_at))) =
+                        (self.pending_ping, self.session.last_pong())
+                    {
+                        if expected == got {
+                            self.pending_ping = None;
+                            let rtt = pong_at.saturating_duration_since(sent_at).as_millis() as u64;
+                            self.rtt_ms = Some(rtt);
+                            if self.session.is_open() {
+                                let next = if rtt > DEGRADED_RTT_MS {
+                                    Status::Degraded {
+                                        rtt_ms: rtt,
+                                        transport: self.transport,
+                                    }
+                                } else {
+                                    Status::Online {
+                                        rtt_ms: Some(rtt),
+                                        transport: self.transport,
+                                    }
+                                };
+                                let _ = self.status.send(next);
+                            }
+                        }
+                    }
+                }
                 Err(
                     error @ (crate::ProtoError::Rejected(_) | crate::ProtoError::Version { .. }),
                 ) => return Some(End::Rejected(error.to_string())),
@@ -383,7 +582,10 @@ impl Actor {
             match event {
                 Event::Connected { .. } => {
                     self.attempt = 0;
-                    let _ = self.status.send(Status::Online);
+                    let _ = self.status.send(Status::Online {
+                        rtt_ms: self.rtt_ms,
+                        transport: self.transport,
+                    });
                 }
                 Event::Message(message) if message.reply => {
                     if let Some(reply) = self.pending.remove(&message.id) {
@@ -430,6 +632,7 @@ impl Actor {
                 }
             }
             Cmd::Retry => {}
+            Cmd::UpgradeLink(_) => {}
             Cmd::Yield(until) => self.session.set_yield_until(until.into_std()),
         }
     }
@@ -463,7 +666,8 @@ const BERTH_CANDIDATES: &[&str] = &[
     "/usr/bin/berth-cli",
 ];
 
-/// 探测对方 berth 路径的远端命令：找到则打印路径并以 0 退出，找不到以 1 退出。
+/// 探测对方 berth 路径的远端命令：找到则打印路径，找不到不输出；都以 0 退出。
+/// 非 0 只来自 ssh 本身（连不上），调用方一次握手就同时测了连通与 berth。
 /// 上次记下的路径（`preferred`）仍可执行就沿用：对方装了多个 Berth 时不在它们之间来回换。
 /// 包一层 `sh -c`，登录 shell 是 fish / zsh 也照样跑。
 pub fn probe_command(preferred: Option<&str>) -> String {
@@ -474,7 +678,7 @@ pub fn probe_command(preferred: Option<&str>) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let script = format!(
-        "for b in {candidates} \"$(command -v berth)\"; do [ -n \"$b\" ] && [ -x \"$b\" ] && {{ printf '%s\\n' \"$b\"; exit 0; }}; done; exit 1"
+        "for b in {candidates} \"$(command -v berth)\"; do [ -n \"$b\" ] && [ -x \"$b\" ] && {{ printf '%s\\n' \"$b\"; exit 0; }}; done; exit 0"
     );
     format!("sh -c {}", sh_quote(&script))
 }
@@ -495,10 +699,16 @@ pub fn ssh(target: String, command: String) -> Connector {
                     "-o",
                     "BatchMode=yes",
                     "-o",
-                    "ConnectTimeout=15",
-                    // 心跳由协议层做；关掉 ssh 自己的，免得两套判活互相干扰。
+                    "StrictHostKeyChecking=accept-new",
                     "-o",
-                    "ServerAliveInterval=0",
+                    "ConnectTimeout=15",
+                    // 强制开启 SSH 层 TCP/应用保活，避免 NAT/防火墙静默丢弃空闲连接。
+                    "-o",
+                    "ServerAliveInterval=10",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "-o",
+                    "TCPKeepAlive=yes",
                     "--",
                     &target,
                     &command,
@@ -530,6 +740,33 @@ pub fn ssh(target: String, command: String) -> Connector {
             })
         })
     })
+}
+
+/// 通过 `ssh -G <target>` 解析最终连接主机名（兼容 `~/.ssh/config` 别名）；失败时退回解析 `user@host`。
+pub async fn resolve_ssh_hostname(target: &str) -> Option<String> {
+    if let Ok(output) = tokio::process::Command::new("ssh")
+        .args(["-G", "--", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if let Some(host) = line.strip_prefix("hostname ") {
+                    let host = host.trim();
+                    if !host.is_empty() {
+                        return Some(host.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let host = target.rsplit_once('@').map_or(target, |(_, h)| h);
+    let host = host.trim();
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 #[cfg(test)]

@@ -19,6 +19,24 @@ use crate::{forward, plain, Credential, ProxyBody, UpstreamClient};
 
 /// 请求体上限。补全请求带图片也在几十 MiB 内；超出视为异常，避免撑爆宿主进程。
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// OTLP 遥测单包上限（正常事件几 KB，单次指标批次在 1 MiB 内）。
+const MAX_TELEMETRY_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// 交给宿主处理的本机 OTLP 遥测上报（只收纯统计数字，不转发上游）。
+pub struct TelemetryRequest {
+    /// 去掉 `/otel` 前缀后的路径，如 `/v1/logs`、`/v1/metrics`。
+    pub path: String,
+    /// 调用方出示的本机令牌。
+    pub token: String,
+    /// `Content-Type`（如 `application/json` 或 `application/x-protobuf`）。
+    pub content_type: String,
+    /// 可选请求头 `x-berth-provider`（作为 OTLP resource attributes 的回退）。
+    pub provider_header: Option<String>,
+    /// 可选请求头 `x-berth-agent`（作为 OTLP resource attributes 的回退）。
+    pub agent_header: Option<String>,
+    /// 原始请求体字节。
+    pub body: Bytes,
+}
 
 /// 交给宿主解析的一次路由。
 pub struct RouteRequest {
@@ -45,8 +63,30 @@ pub enum Denied {
     InvalidToken,
 }
 
+/// 代理透传 2xx 响应完成后的旁路观测快照（只含协议/模型/首字延迟与含 usage 的片段）。
+pub struct ProxyUsageTap {
+    pub provider: String,
+    pub protocol: String,
+    pub request_model: Option<String>,
+    pub status: u16,
+    pub content_type: String,
+    pub ttft_ms: i64,
+    pub body: Vec<u8>,
+}
+
 pub trait Resolver: Send + Sync + 'static {
     fn resolve(&self, request: RouteRequest) -> impl Future<Output = Result<Route, Denied>> + Send;
+
+    /// 可选：接收 `/otel/*` 标准 OTLP 遥测包。未实现时返回 `UnknownProvider`。
+    fn ingest_telemetry(
+        &self,
+        _request: TelemetryRequest,
+    ) -> impl Future<Output = Result<(), Denied>> + Send {
+        async { Err(Denied::UnknownProvider) }
+    }
+
+    /// 可选：代理转发 2xx 响应结束后的旁路用量回调（仅未带 `~` 标记的路由触发）。
+    fn on_proxy_response(&self, _tap: ProxyUsageTap) {}
 }
 
 /// 在 `listener` 上服务直到出错。`listener` 须绑定在 loopback 地址上。
@@ -66,7 +106,7 @@ pub async fn serve<R: Resolver>(
             let service = service_fn(move |request| {
                 let client = client.clone();
                 let resolver = resolver.clone();
-                async move { Ok::<_, Infallible>(handle(&client, &*resolver, port, request).await) }
+                async move { Ok::<_, Infallible>(handle(&client, resolver, port, request).await) }
             });
             let _ = http1::Builder::new()
                 .preserve_header_case(true)
@@ -79,7 +119,7 @@ pub async fn serve<R: Resolver>(
 
 async fn handle<R: Resolver>(
     client: &UpstreamClient,
-    resolver: &R,
+    resolver: Arc<R>,
     port: u16,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
@@ -89,13 +129,64 @@ async fn handle<R: Resolver>(
     if !is_local_host(request.headers(), port) {
         return plain(StatusCode::FORBIDDEN, "unexpected host");
     }
+    if let Some(otel_path) = request.uri().path().strip_prefix("/otel") {
+        let otel_path = otel_path.to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let Some(token) = presented_token(request.headers(), query.as_deref()) else {
+            return plain(StatusCode::UNAUTHORIZED, "missing berth token");
+        };
+        let content_type = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_owned();
+        let provider_header = request
+            .headers()
+            .get("x-berth-provider")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let agent_header = request
+            .headers()
+            .get("x-berth-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body: Bytes = match Limited::new(request.into_body(), MAX_TELEMETRY_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "telemetry body too large"),
+        };
+        return match resolver
+            .ingest_telemetry(TelemetryRequest {
+                path: otel_path,
+                token,
+                content_type,
+                provider_header,
+                agent_header,
+                body,
+            })
+            .await
+        {
+            Ok(()) => plain(StatusCode::OK, "{}"),
+            Err(Denied::UnknownProvider) => {
+                plain(StatusCode::NOT_FOUND, "telemetry endpoint not enabled")
+            }
+            Err(Denied::InvalidToken) => plain(StatusCode::UNAUTHORIZED, "invalid berth token"),
+        };
+    }
     let Some((provider, protocol, rest)) = split_route(request.uri().path()) else {
         return plain(
             StatusCode::NOT_FOUND,
             "expected /p/<provider>/<protocol>/<path>",
         );
     };
-    let (provider, protocol, rest) = (provider.to_owned(), protocol.to_owned(), rest.to_owned());
+    let (raw_provider, protocol, rest) = (provider.to_owned(), protocol.to_owned(), rest.to_owned());
+    let (provider, should_tap) = match raw_provider.strip_suffix('~') {
+        Some(stripped) if !stripped.is_empty() => (stripped.to_owned(), false),
+        _ => (raw_provider, true),
+    };
     let query = request.uri().query().map(str::to_owned);
     let Some(token) = presented_token(request.headers(), query.as_deref()) else {
         return plain(StatusCode::UNAUTHORIZED, "missing berth token");
@@ -110,10 +201,10 @@ async fn handle<R: Resolver>(
         .and_then(|value| value.get("model")?.as_str().map(str::to_owned));
     let route = match resolver
         .resolve(RouteRequest {
-            provider,
-            protocol,
+            provider: provider.clone(),
+            protocol: protocol.clone(),
             token: token.clone(),
-            model,
+            model: model.clone(),
         })
         .await
     {
@@ -128,7 +219,24 @@ async fn handle<R: Resolver>(
         key: &route.key,
     };
     let url = upstream_url(&route.upstream_base, &rest, query.as_deref(), credential);
-    forward(client, parts, body, &url, credential).await
+    let on_done = should_tap.then(|| {
+        let resolver = resolver.clone();
+        let provider = provider.clone();
+        let protocol = protocol.clone();
+        let request_model = model.clone();
+        Box::new(move |status: u16, content_type: String, ttft_ms: i64, body: Vec<u8>| {
+            resolver.on_proxy_response(ProxyUsageTap {
+                provider,
+                protocol,
+                request_model,
+                status,
+                content_type,
+                ttft_ms,
+                body,
+            });
+        }) as Box<dyn FnOnce(u16, String, i64, Vec<u8>) + Send + Sync + 'static>
+    });
+    forward(client, parts, body, &url, credential, on_done).await
 }
 
 fn is_local_host(headers: &HeaderMap, port: u16) -> bool {

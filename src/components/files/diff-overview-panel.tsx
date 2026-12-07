@@ -32,7 +32,7 @@ import {
 } from "@/components/ui/context-menu"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { SplitHandle, SplitPane, SplitView } from "@/components/ui/split-view"
-import { viewerFallback } from "@/components/files/viewers/viewer-states"
+import { viewerFallback } from "@/components/files/formats/shared/viewer-states"
 
 const LazyUnifiedDiffPreview = lazy(() =>
   import("@/components/diff/unified-diff-preview").then((m) => ({

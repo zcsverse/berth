@@ -15,10 +15,11 @@ export type UsageTranslator = (
   values?: Record<string, string | number>
 ) => string
 
-/** 倒计时文本：`3d 5h` / `2h 10m` / `45m`。 */
+/** 倒计时文本：`3d 5h` / `2h 10m` / `45m` / `<1m`。 */
 export function formatResetDuration(ms: number): string | null {
   if (ms <= 0) return null
   const totalMins = Math.floor(ms / 60_000)
+  if (totalMins < 1) return "<1m"
   if (totalMins < 60) return `${totalMins}m`
   const hours = Math.floor(totalMins / 60)
   const mins = totalMins % 60
@@ -66,7 +67,9 @@ export function usageWindowParts(
     percent && absolute
       ? t("usageWithAbsoluteFormat", { percent, absolute })
       : (percent ?? absolute)
-  if (typeof window.resetsAt !== "number") return { usage, reset: null }
+  if (typeof window.resetsAt !== "number" || window.resetsAt <= 0) {
+    return { usage, reset: null }
+  }
   // 重置时间已过：后端已把用量按 0 计，这里标明数字来自重置而非新数据
   const countdown = formatResetDuration(window.resetsAt - now)
   return {

@@ -8,7 +8,7 @@
 //! 本构建时报 [`InstanceState::UpgradeRequired`] 并指向 GUI，不就地迁移、不 install
 //! 迁移记录表。连接使用 `mode=ro`，不改 journal mode，也不重建写连接池。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sea_orm::{
@@ -144,6 +144,60 @@ async fn pending_migration_count(conn: &DatabaseConnection) -> Result<usize, DbE
     Ok(total.saturating_sub(applied))
 }
 
+/// 迁移前快照所在目录（数据根下）。
+pub const PRE_MIGRATION_BACKUP_DIR: &str = "backups";
+/// 每个库只保留最近几份迁移前快照。
+const PRE_MIGRATION_BACKUP_KEEP: usize = 2;
+
+/// 迁移前快照的文件名前缀：`<库文件名>.pre-migration-`，后接时间戳，字典序即时间序。
+fn pre_migration_backup_prefix(instance: &DataInstance) -> String {
+    format!("{}.pre-migration-", instance.db_file_name())
+}
+
+/// 已有迁移记录且还有待执行迁移时，用 `VACUUM INTO` 生成一致快照（WAL 下直接复制文件不安全），
+/// 并只保留最近 [`PRE_MIGRATION_BACKUP_KEEP`] 份同类快照。全新库或无待执行迁移返回 `None`。
+async fn backup_before_migration(
+    conn: &DatabaseConnection,
+    instance: &DataInstance,
+) -> Result<Option<PathBuf>, DbError> {
+    let applied = applied_migration_versions(conn).await?.unwrap_or_default();
+    if applied.is_empty() || pending_migration_count(conn).await? == 0 {
+        return Ok(None);
+    }
+
+    let dir = instance.data_dir().join(PRE_MIGRATION_BACKUP_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let prefix = pre_migration_backup_prefix(instance);
+    let path = dir.join(format!(
+        "{prefix}{}",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S%3f")
+    ));
+    let target = path.to_string_lossy().replace('\'', "''");
+    conn.execute(Statement::from_string(
+        DbBackend::Sqlite,
+        format!("VACUUM INTO '{target}'"),
+    ))
+    .await
+    .map_err(|error| DbError::Migration(format!("{}: {error}", path.display())))?;
+
+    // 清理只针对本库的迁移前快照，不碰目录里的其他文件。
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    old.sort();
+    let excess = old.len().saturating_sub(PRE_MIGRATION_BACKUP_KEEP);
+    for stale in &old[..excess] {
+        let _ = std::fs::remove_file(stale);
+    }
+    Ok(Some(path))
+}
+
 /// 打开（必要时升级）一个数据实例。
 ///
 /// 返回 `(None, 非 Ready 状态)` 时**不得**把结果投影成空列表：调用方必须
@@ -231,10 +285,24 @@ pub async fn open_or_upgrade(
                 return (None, classify_open_error(&detail, &db_path));
             }
         }
-    } else if let Err(error) = Migrator::up(&migrate_conn, None).await {
-        let detail = error.to_string();
-        let _ = migrate_conn.close().await;
-        return (None, classify_open_error(&detail, &db_path));
+    } else {
+        // 迁移不可回退：有待执行迁移时先在同一迁移连接上留快照，备份失败就不迁移。
+        let backup = match backup_before_migration(&migrate_conn, instance).await {
+            Ok(backup) => backup,
+            Err(error) => {
+                let detail = format!("pre-migration backup failed, migrations not run: {error}");
+                let _ = migrate_conn.close().await;
+                return (None, classify_open_error(&detail, &db_path));
+            }
+        };
+        if let Err(error) = Migrator::up(&migrate_conn, None).await {
+            let mut detail = error.to_string();
+            if let Some(backup) = backup {
+                detail.push_str(&format!("; pre-migration backup: {}", backup.display()));
+            }
+            let _ = migrate_conn.close().await;
+            return (None, classify_open_error(&detail, &db_path));
+        }
     }
     if let Err(error) = migrate_conn.close().await {
         return (

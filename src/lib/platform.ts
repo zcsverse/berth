@@ -27,15 +27,32 @@ export async function subscribe<T>(
 }
 
 /**
- * Open a URL in the default browser.
+ * 使用系统默认浏览器 / 外部应用打开 URL。
  */
-export async function openUrl(url: string): Promise<void> {
+export async function openExternalUrl(url: string): Promise<void> {
   if (isDesktop()) {
     const { openUrl: tauriOpenUrl } = await import("@tauri-apps/plugin-opener")
     await tauriOpenUrl(url)
   } else {
     window.open(url, "_blank")
   }
+}
+
+/**
+ * 打开 URL：本机桌面端对 `http(s)://` 默认在 Berth 内置浏览器 Tab 打开；
+ * 显式传 `{ external: true }`、非网页协议（如 `mailto:`）或远程浏览器下退回系统浏览器。
+ */
+export async function openUrl(
+  url: string,
+  options?: { external?: boolean }
+): Promise<void> {
+  if (!options?.external && isLocalDesktop() && /^https?:\/\//i.test(url)) {
+    const { openBrowserTab } =
+      await import("@/components/browser/browser-actions")
+    openBrowserTab(url)
+    return
+  }
+  await openExternalUrl(url)
 }
 
 /**

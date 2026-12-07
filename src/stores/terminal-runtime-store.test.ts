@@ -293,6 +293,51 @@ describe("terminal-runtime-store personal console", () => {
     })
   })
 
+  it("keeps the tab disconnected while termd is unavailable and clears it only when the terminal is gone", async () => {
+    const fake = fakeStream()
+    let failure = "terminal_runtime_unavailable"
+    fake.stream.attach = async () => {
+      throw new Error(JSON.stringify({ code: failure, message: "x" }))
+    }
+    __setTerminalStreamForTests(fake.stream)
+    const closeTab = vi.fn()
+    useTabStore.setState({
+      closeTab,
+      tabs: [
+        {
+          kind: "terminal",
+          id: "tab-1",
+          terminalId: "t1",
+          backendInstanceId: "backend-test",
+          folderId: null,
+          title: "Terminal",
+          initialCwd: "/tmp",
+          shell: "bash",
+          detachedFolderLabel: null,
+          detachedFolderPath: null,
+          isPinned: false,
+        },
+      ],
+    })
+
+    await useTerminalRuntimeStore.getState().attachTerminal("t1")
+
+    expect(closeTab).not.toHaveBeenCalled()
+    expect(useTerminalRuntimeStore.getState().sessions.t1).toMatchObject({
+      status: "disconnected",
+      errorMessage: null,
+    })
+
+    // termd 恢复后重新 attach，终端确实没了才清理标签。
+    failure = "terminal_not_found"
+    await useTerminalRuntimeStore
+      .getState()
+      .retrySnapshot("t1", "runtime_available")
+
+    expect(closeTab).toHaveBeenCalledWith("tab-1")
+    expect(useTerminalRuntimeStore.getState().sessions.t1).toBeUndefined()
+  })
+
   it("uses one operation sequence for writes and resizes", async () => {
     const fake = fakeStream()
     __setTerminalStreamForTests(fake.stream)

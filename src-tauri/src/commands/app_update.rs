@@ -34,7 +34,7 @@ pub async fn perform_app_update<R: tauri::Runtime>(
     state: tauri::State<'_, AppUpdateStateHandle>,
 ) -> Result<AppUpdateState, AppCommandError> {
     let handle = state.inner().clone();
-    let emitter = EventEmitter::tauri(app.clone());
+    let emitter = crate::event_bridge::tauri(app.clone());
 
     let (started, snap) = update_state::try_begin(&handle, &emitter);
     if !started {
@@ -104,7 +104,7 @@ pub async fn restart_app<R: tauri::Runtime>(
     state: tauri::State<'_, AppUpdateStateHandle>,
 ) -> Result<(), AppCommandError> {
     let handle = state.inner().clone();
-    let emitter = EventEmitter::tauri(app.clone());
+    let emitter = crate::event_bridge::tauri(app.clone());
     // Atomically claim the relaunch (flips to `Restarting`) only if an update is
     // genuinely staged — same authority check as the server `restart_impl`.
     // Guards a stale window / direct IPC call from relaunching during

@@ -1106,10 +1106,13 @@ export function GitLogTab() {
     const path = folder?.path
     if (!path) return
     try {
-      const [allBranches, current] = await Promise.all([
-        gitListAllBranches(path),
-        getGitBranch(path),
-      ])
+      // `git_list_all_branches` 已在单次 git 调用中顺带返回 current_branch，
+      // 仅对不带该字段的旧宿主回退 `getGitBranch`，砍掉一次远程往返。
+      const allBranches = await gitListAllBranches(path)
+      const current =
+        allBranches.current_branch !== undefined
+          ? allBranches.current_branch
+          : await getGitBranch(path)
       // Ignore a response that resolved after a folder switch.
       if (folderPathRef.current !== path) return
       setBranchList(allBranches)
@@ -1193,7 +1196,7 @@ export function GitLogTab() {
         if (gen !== logGenRef.current) return
         setEntries(result.entries)
         entriesRef.current = result.entries
-        const more = result.entries.length >= PAGE_SIZE
+        const more = result.has_more ?? result.entries.length >= PAGE_SIZE
         setHasMore(more)
         hasMoreRef.current = more
       } catch (e) {
@@ -1261,7 +1264,7 @@ export function GitLogTab() {
       const next = [...entriesRef.current, ...result.entries]
       entriesRef.current = next
       setEntries(next)
-      const more = result.entries.length >= PAGE_SIZE
+      const more = result.has_more ?? result.entries.length >= PAGE_SIZE
       hasMoreRef.current = more
       setHasMore(more)
     } catch {

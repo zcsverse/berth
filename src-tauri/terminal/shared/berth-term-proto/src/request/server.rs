@@ -26,3 +26,12 @@ pub struct ServerAccessRequest {
     #[serde(default)]
     pub user: Option<String>,
 }
+
+/// Request payload for `wait-lifecycle-event`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitLifecycleEventRequest {
+    /// 客户端上次观察到的生命周期版本号；若 daemon 当前版本大于它则立即返回。
+    pub since_version: u64,
+    /// 最长等待毫秒数（由 daemon 钳制上限）。
+    pub timeout_ms: u32,
+}

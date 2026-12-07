@@ -1,5 +1,5 @@
 //! Locate and launch the desktop GUI binary when the control socket is down.
-//! 没有显示器时以 `--headless` 拉起同一个 GUI 二进制，作为无界面宿主（见任务 11-02-device-first）。
+//! 没有显示器时直接以当前 `berth` 二进制拉起 `berth serve` 无头宿主。
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -23,9 +23,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 /// reachable. Failures to even try (no binary, no display) are `Err` with a
 /// user-facing message.
 pub(crate) fn try_launch_gui(deadline: Option<Instant>) -> Result<bool, String> {
-    let binary = locate_gui_binary()
-        .ok_or("cannot find the berth-gui binary; set BERTH_GUI_BINARY or install the GUI")?;
-    spawn_detached(&binary, !display_available())?;
+    if !display_available() {
+        spawn_headless_host()?;
+    } else {
+        let binary = locate_gui_binary()
+            .ok_or("cannot find the berth-gui binary; set BERTH_GUI_BINARY or install the GUI")?;
+        spawn_detached(&binary, &[])?;
+    }
 
     let endpoint = match endpoint_for_label("gui") {
         Ok(endpoint) => endpoint,
@@ -39,6 +43,26 @@ pub(crate) fn try_launch_gui(deadline: Option<Instant>) -> Result<bool, String> 
         std::thread::sleep(POLL_INTERVAL);
     }
     Ok(false)
+}
+
+/// 无显示器环境下拉起无头宿主：
+/// - 启用 `serve` feature 时直接用当前可执行文件拉起 `berth serve`；
+/// - 关闭 `serve` feature（轻量纯 CLI 构建）时优雅回退到 `berth-gui --headless`。
+/// 不阻塞等待 GUI 控制面 socket（调用方如 `node/tunnel` 自行轮询 `remote.sock`）。
+pub(crate) fn spawn_headless_host() -> Result<(), String> {
+    #[cfg(feature = "serve")]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|error| format!("cannot locate current berth binary: {error}"))?;
+        spawn_detached(&exe, &["serve"])
+    }
+    #[cfg(not(feature = "serve"))]
+    {
+        let binary = locate_gui_binary().ok_or(
+            "cannot find the berth-gui binary; set BERTH_GUI_BINARY or rebuild berth-cli with the `serve` feature",
+        )?;
+        spawn_detached(&binary, &["--headless"])
+    }
 }
 
 /// BERTH_GUI_BINARY → CLI 同目录 sibling → APPIMAGE。
@@ -58,9 +82,19 @@ fn locate_gui_binary() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// 没有显示器且找得到 GUI 二进制：[`try_launch_gui`] 会以 `--headless` 起无界面宿主。
+/// 没有显示器时是否具备拉起无头宿主的能力。
 pub(crate) fn can_launch_host() -> bool {
-    !display_available() && locate_gui_binary().is_some()
+    if display_available() {
+        return false;
+    }
+    #[cfg(feature = "serve")]
+    {
+        std::env::current_exe().is_ok()
+    }
+    #[cfg(not(feature = "serve"))]
+    {
+        locate_gui_binary().is_some()
+    }
 }
 
 fn sibling_gui(cli: &std::path::Path) -> PathBuf {
@@ -94,11 +128,9 @@ fn linux_has_display(display: Option<&std::ffi::OsStr>, wayland: Option<&std::ff
     present(display) || present(wayland)
 }
 
-fn spawn_detached(binary: &std::path::Path, headless: bool) -> Result<(), String> {
+fn spawn_detached(binary: &std::path::Path, args: &[&str]) -> Result<(), String> {
     let mut command = Command::new(binary);
-    if headless {
-        command.arg("--headless");
-    }
+    command.args(args);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

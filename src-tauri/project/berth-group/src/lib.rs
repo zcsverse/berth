@@ -509,6 +509,69 @@ pub fn routine_failed(main: &Path, member: &str, text: &str) -> TaskResult<()> {
     Ok(())
 }
 
+/// 还没应答、那一轮也还没结束的审批请求（与群页 `pendingPermissions` 同一规则）。
+pub fn pending_permissions(events: &[Value]) -> Vec<&Value> {
+    let mut answered = std::collections::HashSet::new();
+    let mut ended = std::collections::HashSet::new();
+    for event in events {
+        let Some(reply_to) = event.get("reply_to").and_then(Value::as_u64) else { continue };
+        if text(event, "event") == Some("permission_reply") {
+            answered.insert(reply_to);
+        }
+        if let (Some(author), false) = (text(event, "author"), text(event, "event") == Some("permission")) {
+            ended.insert((author, reply_to));
+        }
+    }
+    events
+        .iter()
+        .filter(|event| text(event, "event") == Some("permission"))
+        .filter(|event| !answered.contains(&group::seq(event)))
+        .filter(|event| {
+            let turn = event.get("reply_to").and_then(Value::as_u64).unwrap_or_default();
+            !text(event, "author").is_some_and(|author| ended.contains(&(author, turn)))
+        })
+        .collect()
+}
+
+/// 空间里各群还在等用户应答的审批：`[{group, seq, member, text, dm}]`，供全局提醒。只读，不补建群：
+/// 只看有成员正在一轮里（`acp/<群>/<成员>.live.json`）的群，空闲时不读账本。
+pub fn asks(main: &Path) -> TaskResult<Value> {
+    let mut rows = Vec::new();
+    let root = group::runtime_dir(main).join("acp");
+    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let answering = std::fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|file| file.file_name().to_string_lossy().ends_with(".live.json"));
+        if !answering || !group::has_ledger(main, &name) {
+            continue;
+        }
+        let events = group::events_shared(main, &name)?;
+        let dm = group::info(main, &name)?.and_then(|entry| entry.get("dm").cloned());
+        for ask in pending_permissions(&events) {
+            rows.push(json!({
+                "group": name, "seq": group::seq(ask), "member": ask["author"], "text": ask["text"], "dm": dm,
+            }));
+        }
+    }
+    Ok(json!({ "asks": rows }))
+}
+
+/// 例行超时：成员这一轮（回答 `seq`）卡在等审批时停下这一轮（同 `control stop`），成员回到空闲、
+/// 之后的例行照常发；返回是否停了。正在输出的不动（不是卡在审批，可能只是任务长）。
+pub fn stop_stuck_routine(ctx: &Ctx, member: &str, seq: u64) -> TaskResult<bool> {
+    let events = group::events(&ctx.main, group::MAIN_GROUP)?;
+    let stuck = pending_permissions(&events).iter().any(|ask| {
+        text(ask, "author") == Some(member) && ask.get("reply_to").and_then(Value::as_u64) == Some(seq)
+    });
+    if stuck {
+        control(ctx, group::MAIN_GROUP, member, "stop", None)?;
+    }
+    Ok(stuck)
+}
+
 /// 应答 ACP 成员的审批请求（`permission` 事件的 seq）；`option` 为 None 即取消。
 pub fn approve(ctx: &Ctx, name: &str, request: u64, option: Option<String>) -> TaskResult<Value> {
     let (name, _, events) = project_existing(ctx, name)?;

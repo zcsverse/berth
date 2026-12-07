@@ -10,11 +10,14 @@ import { toIntlLocale } from "@/lib/i18n"
 import { APPEARANCE_INIT_SCRIPT } from "@/lib/appearance-script"
 import { AppearanceProvider } from "@/components/appearance-provider"
 import { ClipboardFallbackInit } from "@/components/clipboard-fallback-init"
+import { ProviderAlertWatcher } from "@/components/model-provider/provider-alert-watcher"
 import { WindowResizeGrips } from "@/components/layout/chrome/window-resize-grips"
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
+  // iOS 聚焦字号小于 16px 的输入框会自动放大页面；限住最大缩放即可（iOS 仍可双指缩放）。
+  maximumScale: 1,
   viewportFit: "cover",
 }
 
@@ -91,6 +94,7 @@ export default async function RootLayout({
             >
               <AppearanceProvider>
                 <ClipboardFallbackInit />
+                <ProviderAlertWatcher />
                 <WindowResizeGrips />
                 {children}
               </AppearanceProvider>

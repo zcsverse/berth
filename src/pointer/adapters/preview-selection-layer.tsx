@@ -247,8 +247,39 @@ export function PreviewSelectionLayer({
       typeof window !== "undefined"
         ? findPdfPageNumber(domSel?.anchorNode ?? null, range)
         : null
-    report(text, undefined, page)
-  }, [container, enabled, pointer, report])
+    let officePaths: string[] | undefined
+    if (documentKind === "office" && container && range) {
+      const found = new Set<string>()
+      const addClosest = (node: Node | null) => {
+        const el =
+          node instanceof Element ? node : (node?.parentElement ?? null)
+        const hit = el?.closest("[data-path]")
+        const value = hit?.getAttribute("data-path")?.trim()
+        if (value) found.add(value)
+      }
+      addClosest(range.startContainer)
+      addClosest(range.endContainer)
+      for (const el of container.querySelectorAll("[data-path]")) {
+        try {
+          if (range.intersectsNode(el)) {
+            const value = el.getAttribute("data-path")?.trim()
+            if (value) found.add(value)
+          }
+        } catch {
+          // 忽略跨文档或已移除节点
+        }
+      }
+      if (found.size > 0) officePaths = Array.from(found)
+    }
+    const syntheticMessage = officePaths
+      ? ({
+          event: "selection",
+          url: "",
+          dataPaths: officePaths,
+        } as DocumentFrameContextMessage)
+      : undefined
+    report(text, syntheticMessage, page)
+  }, [container, documentKind, enabled, pointer, report])
 
   useEffect(() => {
     if (!enabled) return

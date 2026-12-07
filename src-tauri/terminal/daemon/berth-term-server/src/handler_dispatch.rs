@@ -284,6 +284,9 @@ impl RequestHandler {
                 self.handle_pane_output_cursor_wait(connection_id, request)
                     .await,
             ),
+            Request::WaitLifecycleEvent(request) => {
+                HandleOutcome::response(self.handle_wait_lifecycle_event(request).await)
+            }
             Request::SdkWaitForOutput(request) => HandleOutcome::response(
                 self.handle_sdk_wait_for_output(connection_id, request)
                     .await,
@@ -426,6 +429,7 @@ fn request_waits_for_windows_deferred_panes(request: &Request) -> bool {
             | Request::UnsubscribePaneOutput(_)
             | Request::PaneOutputCursor(_)
             | Request::PaneOutputCursorWait(_)
+            | Request::WaitLifecycleEvent(_)
             | Request::SdkWaitForOutput(_)
             | Request::SdkWaitForOutputRef(_)
             | Request::CancelSdkWait(_)

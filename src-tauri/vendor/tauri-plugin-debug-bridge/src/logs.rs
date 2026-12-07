@@ -23,18 +23,33 @@ pub fn console_hook_js(label: &str) -> String {
     if (window.__debugBridgeConsoleHooked) return;
     window.__debugBridgeConsoleHooked = true;
     const __label = {label_json};
+    let __disabled = false;
 
     function send(level, message, kind, detail) {{
-        window.__TAURI_INTERNALS__.invoke(
-            'plugin:debug-bridge|console_callback',
-            {{
-                level: level,
-                message: message,
-                label: __label,
-                kind: kind || 'console',
-                detail: detail || null,
+        if (__disabled) return;
+        const internals = window.__TAURI_INTERNALS__;
+        if (!internals || typeof internals.invoke !== 'function') {{
+            __disabled = true;
+            return;
+        }}
+        try {{
+            const p = internals.invoke(
+                'plugin:debug-bridge|console_callback',
+                {{
+                    level: level,
+                    message: message,
+                    label: __label,
+                    kind: kind || 'console',
+                    detail: detail || null,
+                }}
+            );
+            if (p && typeof p.catch === 'function') {{
+                // 外部网页等无权调用 console_callback 时熔断，避免拒绝异常再次触发 unhandledrejection 死循环。
+                p.catch(function() {{ __disabled = true; }});
             }}
-        );
+        }} catch (_e) {{
+            __disabled = true;
+        }}
     }}
 
     function hook(level, origFn) {{
@@ -149,12 +164,28 @@ pub async fn console_ws<R: Runtime>(
     ws.on_upgrade(move |socket| handle_console(socket, state))
 }
 
+/// 仅对应用本地页面注入 debug-bridge console hook，跳过外部网页（如内嵌浏览器 Tab），
+/// 避免在无 IPC 权限的第三方页面触发 ACL 拒绝。
+pub fn is_local_url(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "tauri" | "asset")
+        || matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "tauri.localhost")
+        )
+}
+
 async fn handle_console<R: Runtime>(socket: WebSocket, state: Arc<BridgeState<R>>) {
-    // Inject the console hook into every webview (idempotent) — a page loaded
+    // Inject the console hook into every local webview (idempotent) — a page loaded
     // before the plugin registered would otherwise never be hooked.
     for entry in crate::target::list_windows(&state) {
         for target in &entry.targets {
-            let _ = target.eval(&console_hook_js(&target.label()));
+            let local = target
+                .url()
+                .and_then(|raw| tauri::Url::parse(&raw).ok())
+                .is_some_and(|url| is_local_url(&url));
+            if local {
+                let _ = target.eval(&console_hook_js(&target.label()));
+            }
         }
     }
     pump(socket, Some("js")).await

@@ -11,6 +11,7 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { mainFolderId } from "@/lib/workspace/projects"
 import { usePlatform } from "@/hooks/use-platform"
+import { useRemoteLiteMode } from "@/lib/transport"
 import { hasNativeWindowChrome } from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
 import type { SettingsPageId } from "@/lib/workspace/settings-tab"
@@ -127,6 +128,7 @@ const RUNNING_TASKS_POLL_MS = 10_000
 /** 当前项目进行中的任务数（未归档且状态为 in_progress），为 0 时不渲染。 */
 function RunningTasksBadge() {
   const t = useTranslations("BerthTasks.tasks")
+  const remoteLite = useRemoteLiteMode()
   const { activeFolder } = useActiveFolder()
   // 任务是项目级的：在任一成员里都读主成员（与侧栏任务视图一致）。
   const folderId = useAppWorkspaceStore((state) =>
@@ -138,7 +140,8 @@ function RunningTasksBadge() {
   // 计数连同读到它的项目一起存：切项目后旧数不显示。
   const [loaded, setLoaded] = useState<{ folderId: number; count: number }>()
   useEffect(() => {
-    if (folderId == null) return
+    // 远程轻量模式停用 10 秒后台轮询，打开任务视图时再读取
+    if (remoteLite || folderId == null) return
     let cancelled = false
     const load = () => {
       if (document.visibilityState !== "visible") return
@@ -162,7 +165,8 @@ function RunningTasksBadge() {
       clearInterval(timer)
       document.removeEventListener("visibilitychange", load)
     }
-  }, [folderId])
+  }, [folderId, remoteLite])
+  if (remoteLite) return null
   const count = loaded?.folderId === folderId ? loaded.count : 0
   if (count === 0) return null
   return (

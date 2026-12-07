@@ -1,0 +1,239 @@
+"use client"
+
+import { subscribe } from "@/lib/platform"
+import { isRemoteBrowser } from "@/lib/transport/detect"
+import { BROWSER_TAB_PREFIX } from "@/lib/files/file-workspace-tab"
+import { getTransport } from "@/lib/transport"
+import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
+
+const DEFAULT_BROWSER_URL = "https://www.google.com"
+
+let nextBrowserSeq = 1
+
+export interface BrowserActionRequest {
+  action:
+    | "open"
+    | "navigate"
+    | "bounds"
+    | "set_visible"
+    | "back"
+    | "forward"
+    | "reload"
+    | "close"
+    | "list"
+    | "eval"
+    | "console"
+    | "snapshot"
+    | "click"
+    | "fill"
+    | "fetch_rendered"
+    | "screenshot"
+    | "mouse"
+    | "input"
+  tabId?: string
+  url?: string
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  visible?: boolean
+  js?: string
+  selector?: string
+  text?: string
+  timeoutMs?: number
+  kind?: "click" | "wheel"
+  deltaX?: number
+  deltaY?: number
+  key?: string
+  quality?: number
+}
+
+export interface BrowserScreenshotResult {
+  dataUrl: string
+  width: number
+  height: number
+  url: string
+  title: string
+}
+
+export interface BrowserSnapshot {
+  url: string
+  title: string
+  text: string
+  links?: { text: string; href: string }[]
+  inputs?: {
+    tag: string
+    type: string
+    name: string
+    placeholder: string
+    ariaLabel: string
+  }[]
+}
+
+export interface BrowserConsoleEntry {
+  level: string
+  text: string
+  at: number
+}
+
+/** 规范化用户输入：支持 `:3000`、`localhost:5173`、裸域名或搜索词。 */
+export function normalizeBrowserUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return DEFAULT_BROWSER_URL
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  if (trimmed.startsWith(":")) return `http://localhost${trimmed}`
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)) {
+    return `http://${trimmed}`
+  }
+  if (!/\s/.test(trimmed) && trimmed.includes(".")) {
+    return `https://${trimmed}`
+  }
+  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`
+}
+
+/** 判断一段输入是否看起来像网址或本地端口（用于在 Tab 栏 `+` 输入框直开浏览器）。 */
+export function looksLikeBrowserUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  return (
+    /^https?:\/\//i.test(trimmed) ||
+    /^:\d{2,5}(\/.*)?$/.test(trimmed) ||
+    /^(localhost|127\.0\.0\.1):\d{2,5}(\/.*)?$/i.test(trimmed)
+  )
+}
+
+export async function browserAction<T = unknown>(
+  args: BrowserActionRequest
+): Promise<T> {
+  return getTransport().call<T>("browser_action", { args })
+}
+
+function titleFromUrl(url: string): string {
+  try {
+    const parsed = new URL(url)
+    return parsed.host || url
+  } catch {
+    return url
+  }
+}
+
+/** 打开通用浏览器 Tab 并切换焦点；`id` 由后端给定（Agent 打开）时，已存在就只激活。 */
+export function openBrowserTab(
+  rawUrl = "",
+  options: { id?: string; title?: string } = {}
+): string {
+  const url = normalizeBrowserUrl(rawUrl)
+  const id =
+    options.id ||
+    `${BROWSER_TAB_PREFIX}${Date.now().toString(36)}-${nextBrowserSeq++}`
+  const fileStore = useWorkspaceFileStore.getState()
+  if (!fileStore.fileTabs.some((tab) => tab.id === id)) {
+    fileStore.insertFileTab({
+      id,
+      kind: "browser",
+      folderId: null,
+      lifetime: "global",
+      title: options.title?.trim() || titleFromUrl(url),
+      description: url,
+      url,
+      path: null,
+      readonly: true,
+      loading: false,
+      saveState: "idle",
+      saveError: null,
+    })
+  }
+  fileStore.setActiveFileTabId(id)
+  useWorkspaceLayoutStore.getState().selectWorkspaceTab({
+    kind: "file",
+    id,
+    type: "browser",
+  })
+  return id
+}
+
+/** 根据原生 WebView 导航/标题事件更新对应 Browser Tab 的元数据。 */
+export function updateBrowserTabMeta(
+  tabId: string,
+  patch: { url?: string; title?: string }
+): void {
+  useWorkspaceFileStore.setState((state) => ({
+    fileTabs: state.fileTabs.map((tab) => {
+      if (tab.id !== tabId || tab.kind !== "browser") return tab
+      const nextUrl = patch.url ?? tab.url
+      const nextTitle =
+        patch.title && patch.title.trim() ? patch.title.trim() : tab.title
+      return {
+        ...tab,
+        url: nextUrl,
+        title: nextTitle,
+        description: nextUrl,
+      }
+    }),
+  }))
+}
+
+function browserTabIds(): Set<string> {
+  return new Set(
+    useWorkspaceFileStore
+      .getState()
+      .fileTabs.filter((tab) => tab.kind === "browser")
+      .map((tab) => tab.id)
+  )
+}
+
+let browserEventsInstalled = false
+
+/**
+ * 桌面端常驻：同步原生 CEF 浏览器的导航/标题、`target=_blank` 与 Agent 打开的新 Tab；
+ * Tab 从工作区移除时才销毁原生 WebView（视图卸载只隐藏）。在文件 Tab 恢复之后调用一次：
+ * 先关掉没有对应 Tab 的原生 WebView（前端整页刷新后的残留）。
+ */
+export function installBrowserEvents(host: {
+  /** Agent 经控制面关掉 Tab 后，走正常的关闭流程移除界面上的 Tab。 */
+  closeTab: (tabId: string) => void
+}): void {
+  if (isRemoteBrowser() || browserEventsInstalled) return
+  browserEventsInstalled = true
+  void subscribe<{ tabId: string; url: string }>(
+    "browser://navigated",
+    ({ tabId, url }) => updateBrowserTabMeta(tabId, { url })
+  ).catch(() => undefined)
+  void subscribe<{ tabId: string; title: string }>(
+    "browser://title-changed",
+    ({ tabId, title }) => updateBrowserTabMeta(tabId, { title })
+  ).catch(() => undefined)
+  void subscribe<{ url: string; tabId?: string }>(
+    "browser://open-tab",
+    ({ url, tabId }) => {
+      if (url) openBrowserTab(url, { id: tabId })
+    }
+  ).catch(() => undefined)
+  void subscribe<{ tabId: string }>("browser://closed", ({ tabId }) => {
+    if (browserTabIds().has(tabId)) host.closeTab(tabId)
+  }).catch(() => undefined)
+
+  let known = browserTabIds()
+  useWorkspaceFileStore.subscribe(() => {
+    const next = browserTabIds()
+    for (const id of known) {
+      if (!next.has(id)) {
+        void browserAction({ action: "close", tabId: id }).catch(
+          () => undefined
+        )
+      }
+    }
+    known = next
+  })
+
+  void browserAction<{ tabs: { tabId: string }[] }>({ action: "list" })
+    .then(({ tabs }) => {
+      const open = browserTabIds()
+      for (const { tabId } of tabs) {
+        if (!open.has(tabId)) {
+          void browserAction({ action: "close", tabId }).catch(() => undefined)
+        }
+      }
+    })
+    .catch(() => undefined)
+}

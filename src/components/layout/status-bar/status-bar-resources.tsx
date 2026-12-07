@@ -13,6 +13,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
+import { useRemoteLiteMode } from "@/lib/transport"
 import { cn } from "@/lib/utils"
 
 /** `system.resources` 的返回（`src-tauri/src/system_resources.rs`）；CPU% 都按整机口径。 */
@@ -83,6 +84,7 @@ function formatBytes(bytes: number): string {
 /** 状态栏「资源」段：整机 CPU / 内存，点开看磁盘与 Berth 各进程的占用。 */
 export function StatusBarResources({ className }: { className?: string }) {
   const t = useTranslations("Folder.statusBar.resources")
+  const remoteLite = useRemoteLiteMode()
   const [snapshot, setSnapshot] = useState<ResourceSnapshot | null>(null)
   const [open, setOpen] = useState(false)
 
@@ -96,6 +98,8 @@ export function StatusBarResources({ className }: { className?: string }) {
   }, [])
 
   useEffect(() => {
+    // 远程轻量模式收起时不跑后台 10 秒轮询，仅在展开查看时按需拉取
+    if (remoteLite && !open) return
     const timeout = window.setTimeout(() => void load(), 0)
     const interval = window.setInterval(
       () => void load(),
@@ -107,12 +111,15 @@ export function StatusBarResources({ className }: { className?: string }) {
       window.clearInterval(interval)
       document.removeEventListener("visibilitychange", load)
     }
-  }, [open, load])
+  }, [open, load, remoteLite])
 
-  if (!snapshot) return null
-  const { machine, berth } = snapshot
-  const cpu = Math.round(machine.cpuPercent)
-  const memory = percent(machine.memoryUsed, machine.memoryTotal)
+  if (!snapshot && !remoteLite) return null
+  const machine = snapshot?.machine
+  const berth = snapshot?.berth ?? []
+  const cpu = machine ? Math.round(machine.cpuPercent) : null
+  const memory = machine
+    ? percent(machine.memoryUsed, machine.memoryTotal)
+    : null
   const berthCpu = berth.reduce((sum, group) => sum + group.cpuPercent, 0)
   const berthMemory = berth.reduce((sum, group) => sum + group.memory, 0)
 
@@ -130,92 +137,105 @@ export function StatusBarResources({ className }: { className?: string }) {
           data-berth-status-resources-trigger
         >
           <Cpu className="size-3.5 shrink-0" />
-          <span className={usageTextColorClass(cpu)}>
-            {t("cpu")} {cpu}%
-          </span>
-          <span className="text-muted-foreground/60">·</span>
-          <span className={usageTextColorClass(memory)}>
-            {t("memoryShort")} {memory}%
-          </span>
+          {cpu !== null && memory !== null ? (
+            <>
+              <span className={usageTextColorClass(cpu)}>
+                {t("cpu")} {cpu}%
+              </span>
+              <span className="text-muted-foreground/60">·</span>
+              <span className={usageTextColorClass(memory)}>
+                {t("memoryShort")} {memory}%
+              </span>
+            </>
+          ) : null}
         </button>
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="w-96 p-3">
-        <div className="mb-2 text-xs font-semibold text-foreground">
-          {t("machine")}
-        </div>
-        <div className="space-y-1.5 text-[11px]">
-          <MeterRow
-            label={t("cpu")}
-            value={cpu}
-            detail={t("cores", { count: machine.cpuCount })}
-          />
-          <MeterRow
-            label={t("memory")}
-            value={memory}
-            detail={`${formatBytes(machine.memoryUsed)} / ${formatBytes(machine.memoryTotal)}`}
-          />
-          {machine.swapTotal > 0 && (
-            <MeterRow
-              label={t("swap")}
-              value={percent(machine.swapUsed, machine.swapTotal)}
-              detail={`${formatBytes(machine.swapUsed)} / ${formatBytes(machine.swapTotal)}`}
-            />
-          )}
-          {machine.disks.map((disk) => (
-            <MeterRow
-              key={disk.mount}
-              label={disk.mount}
-              value={percent(disk.used, disk.total)}
-              detail={`${formatBytes(disk.used)} / ${formatBytes(disk.total)}`}
-            />
-          ))}
-        </div>
+        {!machine || cpu === null || memory === null ? (
+          <div className="py-4 text-center text-xs text-muted-foreground">
+            ...
+          </div>
+        ) : (
+          <>
+            <div className="mb-2 text-xs font-semibold text-foreground">
+              {t("machine")}
+            </div>
+            <div className="space-y-1.5 text-[11px]">
+              <MeterRow
+                label={t("cpu")}
+                value={cpu}
+                detail={t("cores", { count: machine.cpuCount })}
+              />
+              <MeterRow
+                label={t("memory")}
+                value={memory}
+                detail={`${formatBytes(machine.memoryUsed)} / ${formatBytes(machine.memoryTotal)}`}
+              />
+              {machine.swapTotal > 0 && (
+                <MeterRow
+                  label={t("swap")}
+                  value={percent(machine.swapUsed, machine.swapTotal)}
+                  detail={`${formatBytes(machine.swapUsed)} / ${formatBytes(machine.swapTotal)}`}
+                />
+              )}
+              {machine.disks.map((disk) => (
+                <MeterRow
+                  key={disk.mount}
+                  label={disk.mount}
+                  value={percent(disk.used, disk.total)}
+                  detail={`${formatBytes(disk.used)} / ${formatBytes(disk.total)}`}
+                />
+              ))}
+            </div>
 
-        <div className="mb-2 mt-3 flex items-baseline gap-2 border-t border-border pt-3 text-xs font-semibold text-foreground">
-          {t("berth")}
-          <span className="ml-auto font-normal tabular-nums text-muted-foreground">
-            CPU {berthCpu.toFixed(1)}% · {formatBytes(berthMemory)}
-          </span>
-        </div>
-        <div className="max-h-72 space-y-2.5 overflow-y-auto text-[11px]">
-          {berth
-            .filter((group) => group.processes.length > 0)
-            .map((group) => {
-              const rows = mergeByName(group.processes)
-              return (
-                <div key={group.kind}>
-                  <div className="flex items-baseline gap-2 font-medium">
-                    {t(`groups.${group.kind}`)}
-                    <span className="ml-auto tabular-nums text-muted-foreground">
-                      {group.cpuPercent.toFixed(1)}% ·{" "}
-                      {formatBytes(group.memory)}
-                    </span>
-                  </div>
-                  {rows.slice(0, TOP_PROCESSES).map((row) => (
-                    <div
-                      key={row.name}
-                      className="flex items-baseline gap-2 pl-3 text-muted-foreground"
-                    >
-                      <span className="min-w-0 truncate">{row.name}</span>
-                      {row.count > 1 && (
-                        <span className="shrink-0 text-[10px] text-muted-foreground/60">
-                          ×{row.count}
+            <div className="mb-2 mt-3 flex items-baseline gap-2 border-t border-border pt-3 text-xs font-semibold text-foreground">
+              {t("berth")}
+              <span className="ml-auto font-normal tabular-nums text-muted-foreground">
+                CPU {berthCpu.toFixed(1)}% · {formatBytes(berthMemory)}
+              </span>
+            </div>
+            <div className="max-h-72 space-y-2.5 overflow-y-auto text-[11px]">
+              {berth
+                .filter((group) => group.processes.length > 0)
+                .map((group) => {
+                  const rows = mergeByName(group.processes)
+                  return (
+                    <div key={group.kind}>
+                      <div className="flex items-baseline gap-2 font-medium">
+                        {t(`groups.${group.kind}`)}
+                        <span className="ml-auto tabular-nums text-muted-foreground">
+                          {group.cpuPercent.toFixed(1)}% ·{" "}
+                          {formatBytes(group.memory)}
                         </span>
+                      </div>
+                      {rows.slice(0, TOP_PROCESSES).map((row) => (
+                        <div
+                          key={row.name}
+                          className="flex items-baseline gap-2 pl-3 text-muted-foreground"
+                        >
+                          <span className="min-w-0 truncate">{row.name}</span>
+                          {row.count > 1 && (
+                            <span className="shrink-0 text-[10px] text-muted-foreground/60">
+                              ×{row.count}
+                            </span>
+                          )}
+                          <span className="ml-auto shrink-0 tabular-nums">
+                            {row.cpuPercent.toFixed(1)}% ·{" "}
+                            {formatBytes(row.memory)}
+                          </span>
+                        </div>
+                      ))}
+                      {rows.length > TOP_PROCESSES && (
+                        <div className="pl-3 text-muted-foreground/60">
+                          {t("more", { count: rows.length - TOP_PROCESSES })}
+                        </div>
                       )}
-                      <span className="ml-auto shrink-0 tabular-nums">
-                        {row.cpuPercent.toFixed(1)}% · {formatBytes(row.memory)}
-                      </span>
                     </div>
-                  ))}
-                  {rows.length > TOP_PROCESSES && (
-                    <div className="pl-3 text-muted-foreground/60">
-                      {t("more", { count: rows.length - TOP_PROCESSES })}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-        </div>
+                  )
+                })}
+            </div>
+          </>
+        )}
       </PopoverContent>
     </Popover>
   )

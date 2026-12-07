@@ -15,7 +15,7 @@ pub use session::{
 
 #[path = "response/server.rs"]
 mod server;
-pub use server::KillServerResponse;
+pub use server::{KillServerResponse, LifecycleEventResponse};
 
 #[path = "response/target.rs"]
 mod target;
@@ -254,6 +254,10 @@ pub enum Response {
     Reserved91,
     /// 已删除（原 `shutdown-if-idle`）。只占住 bincode 标签 92，永不复用。
     Reserved92,
+    /// 已删除（原 `web-share`）。只占住 bincode 标签 93，永不复用。
+    Reserved93,
+    /// Success payload for `wait-lifecycle-event`.
+    LifecycleEvent(LifecycleEventResponse),
 }
 
 impl Response {
@@ -315,6 +319,7 @@ impl Response {
             Self::ReleaseSessionLease(_) => "release-session-lease",
             Self::ResolveTarget(_) => "resolve-target",
             Self::Handshake(_) => "handshake",
+            Self::LifecycleEvent(_) => "wait-lifecycle-event",
             Self::ShowBuffer(_) => "show-buffer",
             Self::Reserved9
             | Self::Reserved11
@@ -355,7 +360,8 @@ impl Response {
             | Self::Reserved76
             | Self::Reserved77
             | Self::Reserved91
-            | Self::Reserved92 => "reserved",
+            | Self::Reserved92
+            | Self::Reserved93 => "reserved",
         }
     }
 

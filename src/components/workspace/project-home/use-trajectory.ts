@@ -132,10 +132,10 @@ export function useTrajectory(
 
   useEffect(() => {
     let disposed = false
-    listProjectSessionOverview(folderId, 30)
+    const since = startOfToday()
+    listProjectSessionOverview(folderId, 30, since)
       .then((overview) => {
         if (disposed) return
-        const since = startOfToday()
         setItems(
           overview.items
             .filter(
@@ -162,6 +162,14 @@ export function useTrajectory(
     let disposed = false
     for (const item of items) {
       const key = `${item.agent}:${item.sessionId}`
+      // 后端 `list_project_session_overview` 已批量附带本地 conversationId 时直接命中，省掉逐条 RPC。
+      if (item.conversationId != null) {
+        resolved.set(key, item.conversationId)
+        setIds((prev) =>
+          key in prev ? prev : { ...prev, [key]: item.conversationId! }
+        )
+        continue
+      }
       const known = resolved.get(key)
       if (known !== undefined) {
         setIds((prev) => (key in prev ? prev : { ...prev, [key]: known }))

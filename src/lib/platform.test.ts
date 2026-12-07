@@ -1,23 +1,64 @@
-import { afterEach, describe, expect, it } from "vitest"
-import { isLocalDesktop } from "./platform"
-import { generalSections } from "@/components/settings/settings-nav"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const win = window as unknown as Record<string, unknown>
+const mocks = vi.hoisted(() => ({
+  isDesktop: vi.fn(() => true),
+  isRemoteBrowser: vi.fn(() => false),
+  tauriOpenUrl: vi.fn(async () => {}),
+  openBrowserTab: vi.fn(() => "browser-tab-1"),
+}))
 
-describe("isLocalDesktop", () => {
-  afterEach(() => {
-    delete win.__TAURI_INTERNALS__
-    delete win.__BERTH_REMOTE__
+vi.mock("./transport", () => ({
+  isDesktop: mocks.isDesktop,
+  getTransport: vi.fn(),
+}))
+
+vi.mock("./transport/detect", () => ({
+  isRemoteBrowser: mocks.isRemoteBrowser,
+}))
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: mocks.tauriOpenUrl,
+  openPath: vi.fn(),
+  revealItemsInDir: vi.fn(),
+}))
+
+vi.mock("@/components/browser/browser-actions", () => ({
+  openBrowserTab: mocks.openBrowserTab,
+}))
+
+import { openUrl } from "./platform"
+
+describe("openUrl", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.isDesktop.mockReturnValue(true)
+    mocks.isRemoteBrowser.mockReturnValue(false)
   })
 
-  it("is the desktop window, not a remote browser that the shim makes look like one", () => {
-    win.__TAURI_INTERNALS__ = {}
-    expect(isLocalDesktop()).toBe(true)
-    expect(generalSections("advanced")).toContain("backup")
+  it("opens http(s) URLs in the built-in browser tab on local desktop", async () => {
+    await openUrl("https://example.com/docs")
+    expect(mocks.openBrowserTab).toHaveBeenCalledWith(
+      "https://example.com/docs"
+    )
+    expect(mocks.tauriOpenUrl).not.toHaveBeenCalled()
+  })
 
-    // 远程浏览器：shim 同样注入 __TAURI_INTERNALS__，系统文件框等入口要走浏览器替代或不显示
-    win.__BERTH_REMOTE__ = true
-    expect(isLocalDesktop()).toBe(false)
-    expect(generalSections("advanced")).not.toContain("backup")
+  it("uses system browser when external option is set", async () => {
+    await openUrl("https://example.com/docs", { external: true })
+    expect(mocks.openBrowserTab).not.toHaveBeenCalled()
+    expect(mocks.tauriOpenUrl).toHaveBeenCalledWith("https://example.com/docs")
+  })
+
+  it("uses system handler for non-http protocols like mailto", async () => {
+    await openUrl("mailto:hi@example.com")
+    expect(mocks.openBrowserTab).not.toHaveBeenCalled()
+    expect(mocks.tauriOpenUrl).toHaveBeenCalledWith("mailto:hi@example.com")
+  })
+
+  it("falls back to external opener in remote browser sessions", async () => {
+    mocks.isRemoteBrowser.mockReturnValue(true)
+    await openUrl("https://example.com/docs")
+    expect(mocks.openBrowserTab).not.toHaveBeenCalled()
+    expect(mocks.tauriOpenUrl).toHaveBeenCalledWith("https://example.com/docs")
   })
 })

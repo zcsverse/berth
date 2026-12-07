@@ -6,12 +6,12 @@
 use std::fs;
 use std::path::Path;
 
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
-use sea_orm_migration::MigratorTrait;
 use berth_project_core::instance::{DataInstance, InstanceState, RELEASE_DB_FILE_NAME};
 use berth_project_core::migration::Migrator;
-use berth_project_core::open::open_or_upgrade;
+use berth_project_core::open::{open_or_upgrade, PRE_MIGRATION_BACKUP_DIR};
 use berth_project_core::service::folder_service;
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
+use sea_orm_migration::MigratorTrait;
 
 async fn seed_projects(data_dir: &Path, names: &[&str]) {
     // 建库动作只能由桌面宿主的策略（CreateIfMissing）完成；CLI 只读策略不建库。
@@ -384,4 +384,135 @@ async fn fixture_connection(instance: &DataInstance) -> sea_orm::DatabaseConnect
     Database::connect(options)
         .await
         .expect("fixture connection")
+}
+
+/// 只跑前 3 条迁移的旧实例（含 WAL），模拟待升级的库。
+async fn seed_partial_schema(instance: &DataInstance) {
+    let conn = fixture_connection(instance).await;
+    conn.execute(Statement::from_string(
+        DbBackend::Sqlite,
+        "PRAGMA journal_mode=WAL;".to_owned(),
+    ))
+    .await
+    .expect("wal");
+    Migrator::up(&conn, Some(3)).await.expect("partial migrate");
+    conn.close().await.expect("close partial db");
+}
+
+fn pre_migration_backups(instance: &DataInstance) -> Vec<String> {
+    let prefix = format!("{}.pre-migration-", instance.db_file_name());
+    let Ok(entries) = fs::read_dir(instance.data_dir().join(PRE_MIGRATION_BACKUP_DIR)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// 有待执行迁移时，升级前在数据根 `backups/` 下留一份迁移前快照，快照停在旧 schema。
+#[tokio::test]
+async fn pending_migrations_take_a_pre_migration_backup() {
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = DataInstance::create_if_missing(dir.path(), RELEASE_DB_FILE_NAME);
+    seed_partial_schema(&owner).await;
+
+    let (conn, state) = open_or_upgrade(&owner).await;
+    assert_eq!(state, InstanceState::Ready);
+    conn.expect("ready").close().await.expect("close");
+
+    let backups = pre_migration_backups(&owner);
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let snapshot = DataInstance::existing_only(
+        dir.path().join(PRE_MIGRATION_BACKUP_DIR),
+        backups[0].clone(),
+    );
+    let (_, state) = open_or_upgrade(&snapshot).await;
+    assert!(
+        matches!(state, InstanceState::UpgradeRequired { .. }),
+        "snapshot must keep the pre-migration schema, got {state:?}"
+    );
+}
+
+/// 全新库与已是最新的库都不备份。
+#[tokio::test]
+async fn no_backup_without_pending_migrations() {
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = DataInstance::create_if_missing(dir.path(), RELEASE_DB_FILE_NAME);
+    for _ in 0..2 {
+        let (conn, state) = open_or_upgrade(&owner).await;
+        assert_eq!(state, InstanceState::Ready);
+        conn.expect("ready").close().await.expect("close");
+    }
+    assert!(pre_migration_backups(&owner).is_empty());
+}
+
+/// 只保留最近 2 份本库的迁移前快照，不碰其他文件。
+#[tokio::test]
+async fn pre_migration_backups_keep_only_the_latest_two() {
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = DataInstance::create_if_missing(dir.path(), RELEASE_DB_FILE_NAME);
+    let backup_dir = dir.path().join(PRE_MIGRATION_BACKUP_DIR);
+    fs::create_dir_all(&backup_dir).expect("backup dir");
+    for stamp in [
+        "20000101-000000000",
+        "20000102-000000000",
+        "20000103-000000000",
+    ] {
+        fs::write(
+            backup_dir.join(format!("berth.db.pre-migration-{stamp}")),
+            b"old",
+        )
+        .expect("old");
+    }
+    let others = [
+        "berth-dev.db.pre-migration-20000101-000000000",
+        "manual.zip",
+    ];
+    for name in others {
+        fs::write(backup_dir.join(name), b"keep").expect("other");
+    }
+    seed_partial_schema(&owner).await;
+
+    let (conn, state) = open_or_upgrade(&owner).await;
+    assert_eq!(state, InstanceState::Ready);
+    conn.expect("ready").close().await.expect("close");
+
+    let backups = pre_migration_backups(&owner);
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    assert_eq!(backups[0], "berth.db.pre-migration-20000103-000000000");
+    for name in others {
+        assert!(backup_dir.join(name).is_file(), "{name} must be kept");
+    }
+}
+
+/// 备份失败就不迁移：报错，库仍停在旧 schema。
+#[tokio::test]
+async fn failed_backup_blocks_migration() {
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = DataInstance::create_if_missing(dir.path(), RELEASE_DB_FILE_NAME);
+    seed_partial_schema(&owner).await;
+    // 让备份目录无法创建。
+    fs::write(dir.path().join(PRE_MIGRATION_BACKUP_DIR), b"not a dir").expect("blocker");
+
+    let (conn, state) = open_or_upgrade(&owner).await;
+    assert!(conn.is_none());
+    assert!(
+        state.message().contains("pre-migration backup failed"),
+        "{state:?}"
+    );
+    let read_only = DataInstance::existing_only(dir.path(), RELEASE_DB_FILE_NAME);
+    let (_, state) = open_or_upgrade(&read_only).await;
+    assert!(
+        matches!(state, InstanceState::UpgradeRequired { .. }),
+        "{state:?}"
+    );
 }

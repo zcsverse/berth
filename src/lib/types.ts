@@ -77,6 +77,7 @@ export type AppErrorCode =
   | "sequence_gap"
   | "snapshot_unavailable"
   | "terminal_transport_disconnected"
+  | "terminal_runtime_unavailable"
   | (string & {})
 
 export interface RuntimeCapabilities {
@@ -406,6 +407,8 @@ export interface ProjectSessionOverviewItem {
   origin: "berth" | "external" | "unknown"
   /** 在跑时绑定它的群成员名。 */
   liveMember: string | null
+  /** 已在本地 SQLite 入库的 conversation id（后端一次批量附带，前端免逐条 resolve）。 */
+  conversationId?: number | null
 }
 
 /** 一天 × 一个 Agent × 一个模型的 token 用量（`project_token_usage`）。 */
@@ -1213,11 +1216,36 @@ export interface ToolUpdateCheck {
 
 /** 远程访问监听设置（按实例存）。 */
 export interface RemoteAccessSettings {
+  /** 主开关（缺省视为 true，向后兼容旧配置）。 */
+  enabled?: boolean
   /** `ip` 或 `ip:port`，不写端口用本实例默认端口。 */
   addresses: string[]
-  /** PEM 证书链与私钥的路径；没有就不监听（浏览器只在 HTTPS 上用 HTTP/2）。 */
+  /** PEM 证书链与私钥的路径（可选，留空走纯 HTTP）。 */
   certPath: string
   keyPath: string
+}
+
+export type NetworkInterfaceKind = "tailscale" | "lan" | "all"
+
+export interface NetworkInterfaceInfo {
+  ip: string
+  name: string
+  kind: NetworkInterfaceKind
+}
+
+export interface RemoteSessionInfo {
+  id: string
+  deviceName: string
+  remoteIp: string
+  createdAt: string
+  lastActiveAt: string
+  expiresAt: string
+}
+
+export interface RemotePairingInfo {
+  token: string
+  expiresAt: string
+  urls: string[]
 }
 
 export interface RemoteAccessStatus {
@@ -1225,11 +1253,21 @@ export interface RemoteAccessStatus {
   defaultPort: number
   /** 没设密码不监听。 */
   hasPassword: boolean
+  /** 当前是否以自定义证书启用 HTTPS。 */
+  tlsEnabled?: boolean
   /** 正在监听的 `ip:port`。 */
   listening: string[]
   /** 证书签给的主机名：按它打开，按 IP 打开会证书不符。 */
   hostnames: string[]
   errors: { address: string; message: string }[]
+  /** 当前宿主是否为无头模式（`berth serve` / `berth-gui --headless`）。 */
+  isHeadless?: boolean
+  /** 本机探测到的网卡地址列表。 */
+  interfaces?: NetworkInterfaceInfo[]
+  /** 纯 HTTP 监听公网或 `0.0.0.0` 时的风险标识。 */
+  publicHttpWarning?: boolean
+  /** 已登录的 Web 设备会话列表。 */
+  sessions?: RemoteSessionInfo[]
 }
 
 export type AppLocale = "en" | "zh_cn"
@@ -1345,6 +1383,8 @@ export interface GitBranchList {
   local: string[]
   remote: string[]
   worktree_branches: string[]
+  /** 当前检出的本地分支（后端单次 `git branch` 顺带返回）。 */
+  current_branch?: string | null
 }
 
 /**
@@ -1496,6 +1536,21 @@ export interface GitStashEntry {
   ref_name: string
 }
 
+export interface GitCheckpoint {
+  id: string
+  refName: string
+  commit: string
+  label: string
+  createdAtMs: number
+  headCommit: string | null
+}
+
+export interface GitCheckpointRestoreResult {
+  restoredId: string
+  backupId: string | null
+  removedFiles: number
+}
+
 export type FileTreeNode =
   | {
       kind: "file"
@@ -1624,6 +1679,8 @@ export interface WorkspaceSnapshotResponse {
 export interface GitLogResult {
   entries: GitLogEntry[]
   has_upstream: boolean
+  /** 是否还有下一页（后端多取 1 条精准计算）。 */
+  has_more?: boolean
 }
 
 export interface GitLogEntry {
@@ -1765,13 +1822,4 @@ export interface ModelProviderInfo {
   overlays?: ProviderOverlayInfo[]
   created_at: string
   updated_at: string
-}
-
-/** Result of `updateModelProvider` (mirror of Rust `UpdateModelProviderResult`):
- *  the updated provider plus how many running sessions the credential/model
- *  cascade left on stale (launch-time) config — for the settings-side
- *  "N sessions need restart" toast. */
-export interface UpdateModelProviderResult {
-  provider: ModelProviderInfo
-  affectedRunningSessions: number
 }

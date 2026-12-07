@@ -11,6 +11,7 @@ import {
   useTerminalInventoryQueryState,
 } from "@/lib/terminal/terminal-inventory-query"
 import { runRecoveryOnce, useTabStore, type TabItem } from "@/stores/tab-store"
+import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 import {
   CONVERSATION_CHANGED_EVENT,
   PRIMARY_TABS_CHANGED_EVENT,
@@ -101,6 +102,14 @@ export function TabProvider({ children }: TabProviderProps) {
   useEffect(() => {
     if (inventoryStatus === "ready" && inventoryHasSnapshot) {
       useTabStore.getState().applyTerminalInventory(inventoryDescriptors)
+      // 清单读成功说明 termd 可达：先前因 termd 不可用断开的终端重新 attach，
+      // 终端确实没了时 attach 收到 terminal_not_found 再按原路径清理。
+      const runtime = useTerminalRuntimeStore.getState()
+      for (const [terminalId, session] of Object.entries(runtime.sessions)) {
+        if (session.status === "disconnected") {
+          void runtime.retrySnapshot(terminalId, "runtime_available")
+        }
+      }
     } else if (inventoryStatus === "error") {
       useTabStore.getState().markTerminalInventoryUnavailable()
     }

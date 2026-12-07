@@ -30,6 +30,14 @@
     "agent": {
       "projectType": "antigravity",
       "sessions": "session-spec",
+      "logins": [
+        {
+          "id": "antigravity",
+          "label": "Antigravity 订阅",
+          "website": "https://antigravity.google",
+          "credentialFile": "${home}/.gemini/antigravity-cli/settings.json"
+        }
+      ],
       "capabilityStores": {
         "mcp": "mcp-store",
         "skills": {
@@ -42,7 +50,13 @@
       },
       "usage": {
         "label": "Account usage",
-        "path": "${home}/.cache/berth/agy-statusline.json",
+        "command": [
+          "${berth}",
+          "tools",
+          "run",
+          "agy",
+          "private/usage.js"
+        ],
         "planTypePointers": [
           "/plan_tier"
         ],

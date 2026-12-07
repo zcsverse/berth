@@ -15,6 +15,8 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import { normalizeAbsPath } from "@/lib/files/file-open-target"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useTabStore } from "@/contexts/tab-context"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 
 /** 事件只负责唤醒；回执来自本请求对应的可见文件与实际编辑器落点。 */
@@ -34,12 +36,48 @@ export function WorkspaceOpenFileListener() {
     // 复用既有单槽，后一请求只能在前一请求结算后开始。
     let queue: Promise<void> = Promise.resolve()
 
+    const runFolderClaim = async (
+      claim: WorkspaceOpenFileClaim,
+      claimedAt: number
+    ) => {
+      let outcome: WorkspaceOpenFileOutcome
+      try {
+        const budget = claim.remaining_ms - (Date.now() - claimedAt)
+        if (budget <= 0) throw new Error("folder open timed out before opening")
+        const store = useAppWorkspaceStore.getState()
+        const targetNorm = normalizeAbsPath(claim.path)
+        const existing = store.folders.find(
+          (folder) => normalizeAbsPath(folder.path) === targetNorm
+        )
+        if (existing) {
+          useTabStore.getState().activateFolderWorkspace(existing.id)
+        } else {
+          const detail = await store.openFolder(claim.path)
+          if (!disposed) {
+            useTabStore.getState().activateFolderWorkspace(detail.id)
+          }
+        }
+        outcome = { state: "opened", path: claim.path, line: null }
+      } catch (error) {
+        const message = toErrorMessage(error)
+        if (!disposed) {
+          toast.error(actions.current.t("openFailed"), { description: message })
+        }
+        outcome = { state: "failed", message }
+      }
+      await settleOpenFileRequest(claim.request_id, outcome)
+    }
+
     const runClaim = async (
       claim: WorkspaceOpenFileClaim,
       claimedAt: number
     ) => {
       if (disposed || handled.has(claim.request_id)) return
       handled.add(claim.request_id)
+      if (claim.kind === "folder") {
+        await runFolderClaim(claim, claimedAt)
+        return
+      }
       const controller = new AbortController()
       cancelActive = () => controller.abort(new Error("file reveal cancelled"))
       let onReveal!: (outcome: WorkspaceOpenFileOutcome) => void

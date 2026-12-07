@@ -145,7 +145,7 @@ async fn request_gets_its_reply() {
         .unwrap();
     assert_eq!(value["id"], 1);
     assert_eq!(body, b"body");
-    assert_eq!(*client.status().borrow(), Status::Online);
+    assert!(client.status().borrow().is_online());
 }
 
 #[tokio::test(start_paused = true)]
@@ -182,7 +182,7 @@ async fn a_stalled_node_is_noticed_within_15_seconds_and_reconnected() {
         stalled.elapsed()
     );
     assert!(matches!(status, Status::Offline { attempt: 1, .. }));
-    wait_for(&client, |s| *s == Status::Online).await;
+    wait_for(&client, |s| s.is_online()).await;
     assert_eq!(seen.lock().unwrap().links, 2);
     client
         .request(&dirs(), &[], Duration::from_secs(10))
@@ -254,7 +254,13 @@ async fn a_rejecting_node_is_not_retried_until_asked() {
     });
     let (client, _pushes) = Client::start(connector);
     let status = wait_for(&client, |s| matches!(s, Status::Failed { .. })).await;
-    assert!(matches!(status, Status::Failed { error } if error.contains("mismatch")));
+    assert!(matches!(
+        status,
+        Status::Failed {
+            error,
+            reason_code: ErrorReason::VersionMismatch,
+        } if error.contains("mismatch")
+    ));
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(connects.load(Ordering::Relaxed), 1);
     client.retry();
@@ -304,6 +310,58 @@ fn probe_finds_berth_outside_path_and_node_command_quotes_it() {
     };
     assert_eq!(probe(&pinned), pinned.to_string_lossy());
     assert_eq!(probe(&home.join("gone")), berth.to_string_lossy());
+    // 没装也以 0 退出（本机装了 /usr/bin/berth-cli 时会打印它）：非 0 只留给 ssh 连不上。
+    std::fs::remove_file(&berth).unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(probe_command(None))
+        .env("HOME", &home)
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_ne!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        berth.to_string_lossy()
+    );
     std::fs::remove_dir_all(&home).unwrap();
     assert_eq!(node_command("/a b/it's"), r"'/a b/it'\''s' node stdio");
+}
+
+#[test]
+fn backoff_caps_at_15_seconds() {
+    assert_eq!(backoff(1), Duration::from_secs(1));
+    assert_eq!(backoff(2), Duration::from_secs(2));
+    assert_eq!(backoff(3), Duration::from_secs(4));
+    assert_eq!(backoff(4), Duration::from_secs(8));
+    assert_eq!(backoff(5), Duration::from_secs(15));
+    assert_eq!(backoff(10), Duration::from_secs(15));
+}
+
+#[test]
+fn classify_error_covers_all_root_causes() {
+    assert_eq!(
+        classify_error("Permission denied (publickey)."),
+        ErrorReason::SshAuthFailed
+    );
+    assert_eq!(
+        classify_error("ssh: connect to host 10.0.0.2 port 22: Network is unreachable"),
+        ErrorReason::NetworkUnreachable
+    );
+    assert_eq!(
+        classify_error("ssh: connect to host 10.0.0.2 port 22: Connection refused"),
+        ErrorReason::PortBlocked
+    );
+    assert_eq!(
+        classify_error("bash: line 1: berth: command not found"),
+        ErrorReason::BerthNotInstalled
+    );
+    assert_eq!(
+        classify_error("protocol version mismatch"),
+        ErrorReason::VersionMismatch
+    );
+    assert_eq!(
+        classify_error("device.windowUnavailable"),
+        ErrorReason::HostNotRunning
+    );
 }

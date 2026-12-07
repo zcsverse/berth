@@ -335,6 +335,8 @@ function mapAttachErrorStatus(err: unknown): TerminalRuntimeStatus {
   const code = errorCode(err)
   if (code === "terminal_exited") return "exited"
   if (code === "terminal_transport_disconnected") return "disconnected"
+  // termd 没起来或已崩溃：终端是否还在未知，保留标签显示断开，termd 恢复后重新 attach。
+  if (code === "terminal_runtime_unavailable") return "disconnected"
   if (code === "snapshot_unavailable") return "degraded"
   return "degraded"
 }
@@ -846,6 +848,13 @@ function applyEvent(
     return
   }
 
+  if (event.type === "resizeAck") {
+    if (event.sequence > session.sequence) {
+      patchSession(set, terminalId, { sequence: event.sequence })
+    }
+    return
+  }
+
   if (event.type === "statusChanged") {
     // Status events also carry sequence when contiguous.
     if (
@@ -1120,7 +1129,9 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
           const message = toErrorMessage(err) || "attach failed"
           patchSession(set, terminalId, {
             status,
-            errorMessage: message,
+            // 后端文案只有英文；termd 不可用时清空，横幅显示双语的「已断开」。
+            errorMessage:
+              code === "terminal_runtime_unavailable" ? null : message,
           })
         }
       },

@@ -150,12 +150,16 @@ beforeAll(() => {
   })) as unknown as typeof window.matchMedia
 })
 
+import { clearLoginModelsCache } from "@/components/model-provider/login-card-detail"
+
 describe("ModelProviderSettings login credentials", () => {
   beforeEach(() => {
+    window.localStorage.clear()
+    clearLoginModelsCache()
     mocks.listModelProviders.mockReset().mockResolvedValue([relay])
   })
 
-  it("merges declared logins by id into one card and reads models on open", async () => {
+  it("merges declared logins by id into one card and reads models once with cache", async () => {
     mocks.fetchLoginModels.mockImplementation(async (agentId: string) =>
       agentId === "pi"
         ? { models: [{ id: "openai-codex/gpt-5.5", name: "gpt-5.5" }] }
@@ -166,20 +170,18 @@ describe("ModelProviderSettings login credentials", () => {
 
     expect(await screen.findByText("Login credentials")).toBeInTheDocument()
     expect(await screen.findByText("Relay")).toBeInTheDocument()
-    // 两个 Agent 的同 id 声明只出一张卡。
+    // 两个 Agent 的同 id 声明合并成一张卡、一份去重模型列表。
     await user.click(
       screen.getByRole("button", { name: /ChatGPT subscription/ })
     )
 
     expect(screen.getByText("Credential found")).toBeInTheDocument()
     expect(screen.getByText("Credential not found")).toBeInTheDocument()
-    // 打开即读取，无需手动点；读取失败如实显示原因。
-    expect(
-      await screen.findByDisplayValue("openai-codex/gpt-5.5")
-    ).toBeInTheDocument()
-    expect(
-      await screen.findByText(/Failed to read models: codex not found/)
-    ).toBeInTheDocument()
+    // 去掉来源前缀（openai-codex/gpt-5.5 → gpt-5.5）
+    expect(await screen.findByText("gpt-5.5")).toBeInTheDocument()
+    expect(screen.queryByText("openai-codex/gpt-5.5")).toBeNull()
+    // 只有一份预选编辑器，不再按 Agent 重复平铺
+    expect(screen.getAllByRole("button", { name: "Add Model" })).toHaveLength(1)
     // 不落库：没有保存 / 删除档案按钮。
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull()
@@ -195,17 +197,9 @@ describe("ModelProviderSettings login credentials", () => {
     )
 
     // 预选项复用服务商页的模型编辑器：添加行 → 填 id → 保存。
-    await user.click(
-      (await screen.findAllByRole("button", { name: "Add Model" }))[0]
-    )
-    await user.type(
-      screen.getAllByPlaceholderText("Upstream Model ID")[0],
-      "gpt-5.5"
-    )
-    mocks.fetchLoginModels.mockResolvedValue({
-      models: [{ id: "gpt-5.5", name: "gpt-5.5", preset: true }],
-    })
-    await user.click(screen.getAllByRole("button", { name: "Save presets" })[0])
+    await user.click(await screen.findByRole("button", { name: "Add Model" }))
+    await user.type(screen.getByPlaceholderText("Upstream Model ID"), "gpt-5.5")
+    await user.click(screen.getByRole("button", { name: "Save presets" }))
 
     expect(mocks.saveLoginPresets).toHaveBeenCalledWith("codex", "chatgpt", [
       { id: "gpt-5.5", name: "gpt-5.5" },
@@ -216,9 +210,7 @@ describe("ModelProviderSettings login credentials", () => {
 describe("ModelProviderSettings key groups", () => {
   beforeEach(() => {
     mocks.listModelProviders.mockReset().mockResolvedValue([groupedProvider])
-    mocks.updateModelProvider
-      .mockReset()
-      .mockResolvedValue({ affectedRunningSessions: 0 })
+    mocks.updateModelProvider.mockReset().mockResolvedValue(groupedProvider)
   })
 
   it("renders key groups with independent keys and models", async () => {

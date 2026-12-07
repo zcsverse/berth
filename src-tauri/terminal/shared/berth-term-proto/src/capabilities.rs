@@ -36,6 +36,8 @@ pub const CAPABILITY_SDK_PANE_GENERATION_GUARD: &str = "sdk.pane.generation_guar
 pub const CAPABILITY_TERMINAL_CREATE_BINDING: &str = "sdk.terminal.create.binding";
 /// daemon 支持 `PaneOutputCursorWait`：无输出时在 daemon 端等待，而不是由 SDK 退避轮询。
 pub const CAPABILITY_PANE_OUTPUT_CURSOR_WAIT: &str = "sdk.pane.output_cursor_wait";
+/// daemon 支持 `WaitLifecycleEvent`：等待终端清单生命周期版本变化，替代客户端轮询。
+pub const CAPABILITY_DAEMON_LIFECYCLE_WAIT: &str = "daemon.lifecycle.wait";
 /// Stable feature id for daemon-side SDK pane input broadcast.
 pub const CAPABILITY_SDK_PANE_BROADCAST: &str = "sdk.pane.broadcast";
 /// Stable feature id for daemon-side app-owned session leases.
@@ -119,6 +121,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     CAPABILITY_TARGET_CLIENT_COMMANDS,
     CAPABILITY_CLI_TARGET_ACTIONS,
     CAPABILITY_CLI_CAPTURE_TARGET_ACTION,
+    CAPABILITY_DAEMON_LIFECYCLE_WAIT,
 ];
 
 /// Client-to-server version and capability negotiation request.

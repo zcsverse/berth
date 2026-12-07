@@ -1,35 +1,19 @@
+//! 桌面专属命令；其余命令在 `berth-core`，按原路径重导出，经核心路由表派发（见 `crate::core_bridge`）。
+
 #[cfg(feature = "tauri-runtime")]
 pub mod app_update;
-pub mod automations;
-pub mod background;
-pub mod backup;
-pub mod conversations;
-pub mod current_document;
-pub mod editor_language_packs;
 #[cfg(feature = "tauri-runtime")]
-pub mod file_io;
-pub mod folder_commands;
-pub mod folders;
-pub mod git;
-pub mod launchbar;
-pub mod logging;
-pub mod model_provider;
+pub mod browser;
 #[cfg(feature = "tauri-runtime")]
 pub mod notification;
-pub(crate) mod path_guard;
 #[cfg(feature = "tauri-runtime")]
-pub mod pdf_preview;
-pub mod plugin_views;
-pub mod preview_tools;
-pub mod primary_tabs;
-pub mod quick_messages;
-pub mod runtime_bridge;
-pub mod system_settings;
-pub mod terminal;
-pub mod tool_assets;
-pub mod translate;
-pub mod version_control;
+pub mod terminal_tauri;
 #[cfg(feature = "tauri-runtime")]
 pub mod windows;
-pub mod workspace_files;
-pub mod workspace_state;
+
+pub use berth_core::commands::{
+    automations, background, backup, conversations, current_document, editor_language_packs,
+    file_io, folder_commands, folders, git, launchbar, logging, model_provider, path_guard,
+    pdf_preview, plugin_views, preview_tools, primary_tabs, quick_messages, runtime_bridge,
+    system_settings, terminal, tool_assets, translate, workspace_files, workspace_state,
+};

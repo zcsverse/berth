@@ -30,10 +30,7 @@ import { createAndOpenFolderTerminal } from "@/lib/terminal/create-and-open-prim
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { useWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
-import {
-  useFileTree,
-  type FlatFileEntry,
-} from "@/hooks/workspace/use-file-tree"
+import { type FlatFileEntry } from "@/hooks/workspace/use-file-tree"
 import { findOwningFolder } from "@/lib/files/file-open-target"
 import {
   pastePathsIntoPane,
@@ -61,6 +58,7 @@ import {
   getGitBranch,
   gitListAllBranches,
   gitRollbackFile,
+  listWorkspaceFiles,
   moveFileTreeEntry,
   readFilePreview,
   renameFileTreeEntry,
@@ -92,7 +90,6 @@ import {
   buildVisibleTreeRows,
   resolveTreeKeyboardAction,
 } from "@/lib/files/file-tree-keyboard"
-import { rankFileMatches } from "@/lib/files/file-search-match"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -287,19 +284,54 @@ export function FileTreeTab({
     },
     [onSearchQueryChange]
   )
-  const {
-    allFiles,
-    loading: fileSearchLoading,
-    reset: resetFileSearch,
-  } = useFileTree({
-    folderPath: folder?.path,
-    enabled: Boolean(fileSearchQuery.trim()) && Boolean(folder?.path),
-  })
   const fileSearchActive = fileSearchQuery.trim().length > 0
-  const filteredFileSearchResults = useMemo(
-    () => rankFileMatches(fileSearchQuery, allFiles, 100),
-    [allFiles, fileSearchQuery]
-  )
+  const [filteredFileSearchResults, setFilteredFileSearchResults] = useState<
+    FlatFileEntry[]
+  >([])
+  const [fileSearchLoading, setFileSearchLoading] = useState(false)
+  const [fileSearchRev, setFileSearchRev] = useState(0)
+  const resetFileSearch = useCallback(() => {
+    setFilteredFileSearchResults([])
+    setFileSearchRev((rev) => rev + 1)
+  }, [])
+
+  // 搜索下沉到 Rust 侧：只取 Top 100 命中结果，避免把整棵工作区数万条文件经网络拉到前端过滤。
+  useEffect(() => {
+    const trimmed = fileSearchQuery.trim()
+    const folderPath = folder?.path
+    if (!trimmed || !folderPath) {
+      setFilteredFileSearchResults([])
+      setFileSearchLoading(false)
+      return
+    }
+    let canceled = false
+    setFileSearchLoading(true)
+    const timer = window.setTimeout(() => {
+      void listWorkspaceFiles(folderPath, { query: trimmed, limit: 100 })
+        .then((files) => {
+          if (canceled) return
+          setFilteredFileSearchResults(
+            files.map((f) => ({
+              name: f.name,
+              relativePath: f.path,
+              kind: f.kind,
+              lowerPath: f.path.toLowerCase(),
+              lowerName: f.name.toLowerCase(),
+            }))
+          )
+        })
+        .catch(() => {
+          if (!canceled) setFilteredFileSearchResults([])
+        })
+        .finally(() => {
+          if (!canceled) setFileSearchLoading(false)
+        })
+    }, 100)
+    return () => {
+      canceled = true
+      window.clearTimeout(timer)
+    }
+  }, [fileSearchQuery, fileSearchRev, folder?.path])
 
   useEffect(() => {
     // Search results belong to the folder currently shown by the deferred tree.

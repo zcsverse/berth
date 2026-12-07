@@ -20,7 +20,7 @@ description: 用 Berth 的 smart-search 插件联网搜索与取证：按问题�
 | 中文、国内、政策监管、公告、今日新闻 | `zhipu` | 来源列表，不出 AI 回答 |
 | 库、SDK、API、框架文档 | `c7 library` → `c7 docs` | 先找库 id 再取片段 |
 | 官方域名、论文、产品页、可信来源 | `exa` | 知道域名时加 `--include-domains`；Exa 不是所有核实的万能第二跳 |
-| 给了网址、结论依赖页面原文 | `fetch` | Tavily extract → Firecrawl scrape |
+| 给了网址、结论依赖页面原文 | `fetch` | Tavily extract → Firecrawl scrape；失败（需登录、SPA）时用 MCP `berth_browser` 的 `fetch_rendered` |
 
 `search` 内部已按意图补充：文档类问题加 Context7 / Exa 来源，中文实时类问题加智谱来源，问题里带网址会抓取该页。
 

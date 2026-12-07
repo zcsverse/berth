@@ -610,9 +610,11 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "berth-cli"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
+ "async-trait",
  "berth-control-proto",
+ "berth-core",
  "berth-group",
  "berth-node",
  "berth-plugin-api",
@@ -635,6 +637,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
  "which 7.0.3",
  "windows-sys 0.61.2",
@@ -642,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "berth-control-proto"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -650,25 +653,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "berth-group"
-version = "0.40.2"
-dependencies = [
- "agent-client-protocol",
- "berth-project-core",
- "berth-tool-core",
- "futures",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
-name = "berth-gui"
-version = "0.40.2"
+name = "berth-core"
+version = "0.40.3"
 dependencies = [
  "aes-gcm",
- "arboard",
  "argon2",
  "async-trait",
  "base64 0.22.1",
@@ -687,28 +675,108 @@ dependencies = [
  "chrono-tz",
  "cron",
  "dirs 6.0.0",
+ "flate2",
+ "futures",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ignore",
+ "image",
+ "keyring",
+ "kill_tree",
+ "libc",
+ "notify",
+ "opentelemetry-proto",
+ "prost",
+ "quick-xml",
+ "rand 0.8.8",
+ "reqwest",
+ "rusqlite",
+ "rustls-webpki",
+ "sea-orm",
+ "sea-orm-migration",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tar",
+ "temp-env",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml 0.8.2",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "urlencoding",
+ "uuid",
+ "walkdir",
+ "which 7.0.3",
+ "windows-sys 0.59.0",
+ "zip 2.4.2",
+]
+
+[[package]]
+name = "berth-group"
+version = "0.40.3"
+dependencies = [
+ "agent-client-protocol",
+ "berth-project-core",
+ "berth-tool-core",
+ "futures",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "berth-gui"
+version = "0.40.3"
+dependencies = [
+ "aes-gcm",
+ "arboard",
+ "argon2",
+ "async-trait",
+ "base64 0.22.1",
+ "berth-control-proto",
+ "berth-core",
+ "berth-group",
+ "berth-plugin-api",
+ "berth-project-core",
+ "berth-provider-proxy",
+ "berth-term-ipc",
+ "berth-term-os",
+ "berth-term-proto",
+ "berth-term-sdk",
+ "berth-tool-core",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "dirs 6.0.0",
  "drag",
  "fix-path-env",
  "flate2",
  "futures",
  "futures-util",
  "gtk4",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ignore",
  "image",
  "insta",
- "keyring",
  "kill_tree",
  "libc",
  "mac-notification-sys",
  "notify",
+ "opentelemetry-proto",
+ "prost",
  "rand 0.8.8",
  "raw-window-handle",
  "reqwest",
  "rusqlite",
- "rustls-webpki",
  "sea-orm",
  "sea-orm-migration",
  "serde",
@@ -731,8 +799,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
  "tokio-util",
  "toml 0.8.2",
  "tracing",
@@ -749,8 +815,13 @@ dependencies = [
 
 [[package]]
 name = "berth-node"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
+ "base64 0.22.1",
+ "quinn",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -762,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "berth-plugin-api"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "base64 0.22.1",
  "berth-tool-core",
@@ -778,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "berth-project-core"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "async-trait",
  "berth-tool-core",
@@ -803,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "berth-provider-proxy"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "bytes",
  "http",
@@ -820,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-engine"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "berth-term-proto",
  "chrono",
@@ -831,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-ipc"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "berth-term-os",
  "libc",
@@ -843,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-os"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "berth-term-types",
  "libc",
@@ -853,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-proto"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "berth-term-types",
  "bincode",
@@ -864,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-pty"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "berth-term-os",
  "berth-term-types",
@@ -877,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-sdk"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "berth-term-ipc",
  "berth-term-os",
@@ -895,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-server"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "async-recursion",
  "berth-control-proto",
@@ -914,14 +985,14 @@ dependencies = [
 
 [[package]]
 name = "berth-term-types"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "berth-tool-core"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "dirs 6.0.0",
  "rusqlite",
@@ -1556,6 +1627,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-hex"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "proptest",
+ "serde_core",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1660,6 +1743,12 @@ dependencies = [
  "core-foundation 0.10.1",
  "libc",
 ]
+
+[[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpufeatures"
@@ -5011,6 +5100,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "opentelemetry"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
+dependencies = [
+ "js-sys",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
+dependencies = [
+ "base64 0.22.1",
+ "const-hex",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost",
+ "serde",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "portable-atomic",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5698,6 +5823,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.1",
+ "chacha20",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.2",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "pulldown-cmark"
 version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5947,6 +6111,15 @@ name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -7565,7 +7738,7 @@ dependencies = [
 [[package]]
 name = "tauri"
 version = "3.0.0-alpha.6"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7612,7 +7785,7 @@ dependencies = [
 [[package]]
 name = "tauri-build"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "anyhow",
  "cargo_toml",
@@ -7634,7 +7807,7 @@ dependencies = [
 [[package]]
 name = "tauri-codegen"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "base64 0.23.1",
  "brotli",
@@ -7660,7 +7833,7 @@ dependencies = [
 [[package]]
 name = "tauri-macros"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -7673,7 +7846,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "anyhow",
  "glob",
@@ -7863,7 +8036,7 @@ dependencies = [
 [[package]]
 name = "tauri-runtime"
 version = "3.0.0-alpha.5"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "cookie",
  "dpi",
@@ -7883,7 +8056,7 @@ dependencies = [
 [[package]]
 name = "tauri-runtime-cef"
 version = "3.0.0-alpha.7"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "base64 0.22.1",
  "cef",
@@ -7921,7 +8094,7 @@ dependencies = [
 [[package]]
 name = "tauri-utils"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c#4bf9a092bcd5b193e2a87cba5e6d5630e00c8a8c"
+source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
 dependencies = [
  "anyhow",
  "brotli",
@@ -8573,6 +8746,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicase"

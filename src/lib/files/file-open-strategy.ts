@@ -6,7 +6,10 @@ import {
 export type FileOpenStrategy =
   | {
       dataMode: "text"
-      previewKind: Extract<FileViewerKind, "text" | "markdown" | "html">
+      previewKind: Extract<
+        FileViewerKind,
+        "text" | "markdown" | "html" | "notebook"
+      >
       reloadPolicy: "text-buffer"
     }
   | {

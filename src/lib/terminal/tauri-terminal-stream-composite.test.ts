@@ -364,10 +364,9 @@ describe("T1-B real adapter × runtime × sink resize interleavings", () => {
     expect(h.session()?.status).toBe("connected")
   })
 
-  it("scenario E: resize-window overflow requests resync and recovers the stream", async () => {
-    // 交错 5:resize 在途期间输出超过缓冲上限(256 事件),adapter 发
-    // resyncRequired → runtime 重挂 → 会话恢复 connected,后续输出
-    // 正常交付(不因 overflow 永久滞留 disconnected)。
+  it("scenario E: high-volume output during resize flows through without overflow reattach", async () => {
+    // S2 移除前端 duringResize 屏障后：resize 在途期间大量输出直接按序流过，
+    // 不再触发缓冲区溢出与重挂，同一条 attachment 连续交付全部字节。
     const h = await setupHarness()
     const resize = h.actions.resize("t1", 30, 100)
     await tick()
@@ -379,14 +378,13 @@ describe("T1-B real adapter × runtime × sink resize interleavings", () => {
     await tick()
     await tick()
 
-    // resyncRequired 路径:重挂发生,会话回到 connected。
-    expect(h.attachCount()).toBeGreaterThan(1)
+    expect(h.attachCount()).toBe(1)
     expect(h.session()?.status).toBe("connected")
+    expect(h.sink().length).toBe(257)
 
-    // 重挂后新输出继续交付(重挂快照 seq 3 → 新包 seq 4 连续)。
-    h.feed(4, 4, "c")
+    h.feed(258, 258, "c")
     await tick()
-    expect(h.sink()).toBe("c")
+    expect(h.sink().endsWith("c")).toBe(true)
   })
 
   it("scenario F: detach during in-flight resize does not leak events into the old attachment", async () => {

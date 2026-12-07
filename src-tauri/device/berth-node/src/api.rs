@@ -98,6 +98,21 @@ pub enum Request {
     },
     /// 资源快照（[`crate::stats::collect`] 的结果）。无参。
     Stats,
+    /// SSH 引导升级 QUIC：请求远端开启一次性 UDP 监听并返回端口、证书 SHA-256 指纹与令牌。
+    QuicBootstrap,
+    /// 下发或更新节点探针运行配置（周期流量配额与 TCPing 探测目标）。
+    ProbeSync {
+        /// 探针运行配置。
+        config: crate::probe::ProbeRuntimeConfig,
+    },
+    /// 拉取节点探针快照（周期流量累计与各目标延迟/丢包环形历史）。
+    ProbeSnapshot,
+    /// 拉取节点探针长周期（默认 24h）延迟历史与统计摘要。
+    ProbeHistory {
+        /// 查询时间窗（小时，默认 24，上限 24）。
+        #[serde(default)]
+        hours: Option<u16>,
+    },
 }
 
 /// 隧道流的优先级（线上形式）。
@@ -261,5 +276,24 @@ mod tests {
         assert_eq!(json["op"], "project_add");
         let parsed: Request = serde_json::from_str(r#"{"op":"device"}"#).unwrap();
         assert_eq!(parsed, Request::Device);
+
+        let snap_json = serde_json::to_value(Request::ProbeSnapshot).unwrap();
+        assert_eq!(snap_json["op"], "probe_snapshot");
+        assert_eq!(
+            serde_json::from_value::<Request>(snap_json).unwrap(),
+            Request::ProbeSnapshot
+        );
+
+        let sync = Request::ProbeSync {
+            config: crate::probe::ProbeRuntimeConfig::default(),
+        };
+        let sync_json = serde_json::to_value(&sync).unwrap();
+        assert_eq!(sync_json["op"], "probe_sync");
+        assert_eq!(serde_json::from_value::<Request>(sync_json).unwrap(), sync);
+
+        let hist = Request::ProbeHistory { hours: Some(24) };
+        let hist_json = serde_json::to_value(&hist).unwrap();
+        assert_eq!(hist_json["op"], "probe_history");
+        assert_eq!(serde_json::from_value::<Request>(hist_json).unwrap(), hist);
     }
 }

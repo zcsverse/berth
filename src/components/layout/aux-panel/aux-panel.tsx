@@ -21,6 +21,7 @@ import {
   TAB_BAR_TOGGLE,
   useInlineMobileChrome,
 } from "@/components/layout/chrome/folder-title-bar"
+import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 
 export const AuxPanel = memo(function AuxPanel({
   present,
@@ -78,7 +79,13 @@ export const AuxPanel = memo(function AuxPanel({
             afterTabs={<AgentLaunchMenu />}
             trailing={
               inlineChrome ? (
-                <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
+                <>
+                  <StatusBarAlerts
+                    hideWhenEmpty
+                    className="h-9 rounded-md px-1.5 hover:bg-accent"
+                  />
+                  <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
+                </>
               ) : null
             }
           />

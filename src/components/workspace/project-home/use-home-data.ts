@@ -27,7 +27,20 @@ interface HomeData {
 }
 
 async function worktreeGit(path: string): Promise<WorktreeGit> {
-  const head = (await gitLog(path, 1)).entries[0]
+  // 首页只展示最新一条提交标题与时间：跳过 --raw/--numstat/--shortstat 与 unpushed rev-list。
+  const head = (
+    await gitLog(
+      path,
+      1,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      false
+    )
+  ).entries[0]
   return {
     commit: head
       ? { message: head.message.split("\n")[0], date: head.date }

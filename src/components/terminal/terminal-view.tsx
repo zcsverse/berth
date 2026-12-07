@@ -6,7 +6,7 @@ import { useMarkAttentionSeen } from "@/lib/terminal/agent-panes"
 import { bindLinuxWebKitTerminalIme } from "@/lib/terminal/linux-webkit-ime"
 import { createPredictiveEcho } from "@/lib/terminal/predictive-echo"
 import { openUrl } from "@/lib/platform"
-import { isRemoteBrowser } from "@/lib/transport"
+import { isRemoteBrowser, useRemoteLiteMode } from "@/lib/transport"
 import type { TerminalSnapshot } from "@/lib/terminal/terminal-stream"
 import {
   recordTerminalDroppedBytes,
@@ -26,6 +26,8 @@ import {
 } from "@/lib/terminal/terminal-surface"
 import {
   DEFAULT_TERMINAL_SCROLLBACK,
+  MAX_TERMINAL_COLS,
+  MAX_TERMINAL_ROWS,
   TERMINAL_URL_REGEX,
 } from "@/lib/terminal/terminal-constants"
 import {
@@ -712,7 +714,10 @@ export function TerminalView({
         ) {
           return null
         }
-        return { cols: dimensions.cols, rows: dimensions.rows }
+        return {
+          cols: Math.min(dimensions.cols, MAX_TERMINAL_COLS),
+          rows: Math.min(dimensions.rows, MAX_TERMINAL_ROWS),
+        }
       }
 
       const resetPreviewHysteresis = () => {
@@ -830,53 +835,46 @@ export function TerminalView({
         measure: measureGrid,
         apply: async ({ cols, rows }) => {
           recordTerminalResize(terminalId, performanceMode, "requested")
-          // Commit: apply the final grid locally first (measured reflow is
-          // a few ms), so the visible surface never lingers in a
-          // clipped/letterboxed intermediate state across the PTY round
-          // trip — large drags showed that gap as a flash. The confirmed
-          // geometry afterwards remains authoritative: resizeTerminal
-          // below still runs, and sameGrid makes it a no-op.
+          // Commit：先在本地改网格（reflow 只要几毫秒），避免 PTY 往返期间画面停在裁切/留边的
+          // 中间态。后端确认帧在输出流内按序到达，等回执期间输出照常显示，不扣住。
           snapshotPainter.requestLocalResize({ cols, rows })
-          const applied = await snapshotPainter.resizeTerminal(
-            { cols, rows },
-            async () => {
-              const sourceGeneration =
-                useTerminalRuntimeStore.getState().sessions[terminalId]
-                  ?.attachmentGeneration ?? 0
-              const snapshot = await getTerminalRuntimeActions().resize(
-                terminalId,
-                rows,
-                cols
-              )
-              if (cancelled || !snapshot) {
-                resizeAwaitingSnapshot = true
-                if (
-                  !cancelled &&
-                  resizeRetryTimer === null &&
-                  resizeRetries < 3
-                ) {
-                  resizeRetries += 1
-                  resizeRetryTimer = setTimeout(() => {
-                    resizeRetryTimer = null
-                    if (!cancelled) requestResize()
-                  }, 500)
-                }
-                return false
-              }
-              const currentSession =
-                useTerminalRuntimeStore.getState().sessions[terminalId]
+          const applied = await (async () => {
+            const sourceGeneration =
+              useTerminalRuntimeStore.getState().sessions[terminalId]
+                ?.attachmentGeneration ?? 0
+            const snapshot = await getTerminalRuntimeActions().resize(
+              terminalId,
+              rows,
+              cols
+            )
+            if (cancelled || !snapshot) {
+              resizeAwaitingSnapshot = true
               if (
-                !currentSession ||
-                currentSession.attachmentGeneration !== sourceGeneration
+                !cancelled &&
+                resizeRetryTimer === null &&
+                resizeRetries < 3
               ) {
-                resizeAwaitingSnapshot = true
-                return false
+                resizeRetries += 1
+                resizeRetryTimer = setTimeout(() => {
+                  resizeRetryTimer = null
+                  if (!cancelled) requestResize()
+                }, 500)
               }
-              resizeAwaitingSnapshot = false
-              resizeRetries = 0
-              return true
+              return false
             }
-          )
+            const currentSession =
+              useTerminalRuntimeStore.getState().sessions[terminalId]
+            if (
+              !currentSession ||
+              currentSession.attachmentGeneration !== sourceGeneration
+            ) {
+              resizeAwaitingSnapshot = true
+              return false
+            }
+            resizeAwaitingSnapshot = false
+            resizeRetries = 0
+            return true
+          })()
           if (applied) {
             lastPreviewGrid = { cols, rows }
             resetPreviewHysteresis()
@@ -1315,13 +1313,15 @@ export function TerminalView({
     requestAnimationFrame(requestResize)
   }, [requestResize, terminalFontStack, terminalFontSize, zoomLevel])
 
+  const remoteLite = useRemoteLiteMode()
   // React to the ligature toggle. Lazily loads @xterm/addon-ligatures on enable,
   // disposes it on disable.
   useEffect(() => {
-    terminalLigaturesRef.current = terminalLigatures
+    const enabled = terminalLigatures && !remoteLite
+    terminalLigaturesRef.current = enabled
     const term = termRef.current
     if (!term) return
-    if (terminalLigatures) {
+    if (enabled) {
       enableTerminalLigatures(
         term,
         ligaturesAddonRef,
@@ -1330,7 +1330,7 @@ export function TerminalView({
     } else {
       disableTerminalLigatures(ligaturesAddonRef)
     }
-  }, [terminalLigatures])
+  }, [terminalLigatures, remoteLite])
 
   const loadingLabel = "Attaching terminal..."
   // 额外键行常驻：不弹键盘也能用方向键、回车、Esc 操作 Agent 的菜单。

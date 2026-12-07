@@ -16,6 +16,7 @@ mod gui_client;
 mod gui_launch;
 mod guide;
 mod knowledge;
+mod mcp;
 mod member;
 #[cfg(unix)]
 mod node;
@@ -23,6 +24,12 @@ mod project;
 mod provider_launch;
 mod provider_proxy;
 mod provider_run;
+#[cfg(feature = "serve")]
+mod remote;
+mod self_update;
+#[cfg(feature = "serve")]
+mod serve;
+mod service;
 mod session;
 mod shim;
 mod task;
@@ -111,6 +118,38 @@ enum Command {
     Node {
         #[command(subcommand)]
         command: NodeCommand,
+    },
+
+    /// 无头宿主：在无显示器环境（服务器 / Docker）提供远程访问与设备接入，零图形依赖。
+    #[cfg(feature = "serve")]
+    Serve,
+
+    /// 配置与管理 Web 远程访问（选网卡、设密码、一次性配对与已登录设备撤销）。
+    #[cfg(feature = "serve")]
+    Remote {
+        #[command(subcommand)]
+        command: remote::RemoteCommand,
+    },
+
+    /// 管理无头常驻系统服务（Linux `systemd --user` / macOS `launchd`）。
+    Service {
+        #[command(subcommand)]
+        command: service::ServiceCommand,
+    },
+
+    /// 平滑升级单二进制 `berth`（校验 SHA256，重启 `berth serve` 不杀 `berth-termd`）。
+    SelfUpdate(self_update::SelfUpdateArgs),
+
+    /// 标准 MCP Server（JSON-RPC 2.0 over stdio），供外部 Agent 调用 Berth 能力。
+    Mcp {
+        #[command(subcommand)]
+        command: mcp::McpCommand,
+    },
+
+    /// 控制运行中 Berth 桌面端的内置通用浏览器（共享登录态 Chromium）。
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
     },
 
     /// 查询本机 Berth GUI 控制服务。
@@ -344,6 +383,48 @@ enum InboxCommand {
         #[arg(long)]
         outcome: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrowserCommand {
+    /// 在 Berth 界面打开一个新的浏览器 Tab。
+    Open { url: String },
+    /// 列出已打开的浏览器 Tab。
+    List,
+    /// 读取指定浏览器 Tab 的页面正文与链接快照。
+    Snapshot { tab_id: String },
+    /// 读取指定浏览器 Tab 的 Console 报错日志。
+    Console { tab_id: String },
+    /// 用共享登录态的后台 Chromium 真实渲染并抓取网页正文。
+    Fetch {
+        url: String,
+        #[arg(long, default_value_t = 12000)]
+        timeout_ms: u64,
+    },
+}
+
+fn run_browser_command(command: BrowserCommand) -> Result<(), CliError> {
+    let payload = match command {
+        BrowserCommand::Open { url } => serde_json::json!({ "action": "open", "url": url }),
+        BrowserCommand::List => serde_json::json!({ "action": "list" }),
+        BrowserCommand::Snapshot { tab_id } => {
+            serde_json::json!({ "action": "snapshot", "tabId": tab_id })
+        }
+        BrowserCommand::Console { tab_id } => {
+            serde_json::json!({ "action": "console", "tabId": tab_id })
+        }
+        BrowserCommand::Fetch { url, timeout_ms } => serde_json::json!({
+            "action": "fetch_rendered",
+            "url": url,
+            "timeoutMs": timeout_ms
+        }),
+    };
+    let result = gui_client::browser_action(payload).map_err(|e| CliError::user(e.message))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
+    );
+    Ok(())
 }
 
 #[derive(Debug, Subcommand)]
@@ -779,6 +860,11 @@ fn main() -> ExitCode {
     if daemon::should_run_as_daemon(&raw_args) {
         return daemon::run_from_args(raw_args.into_iter().skip(1));
     }
+    // git 凭证助手（askpass 脚本以 --credential-helper 参数调用）：stdout 是协议通道。
+    #[cfg(feature = "serve")]
+    if raw_args.iter().any(|arg| arg == OsStr::new("--credential-helper")) {
+        return serve::run_credential_helper();
+    }
     // 任务、群组、知识库按空间存放；拿不到库（没装 GUI 的机器）时沿用仓库里的 `.berth/`。
     if let Ok(instance) = project::resolve_instance(false) {
         berth_project_core::space::configure(&instance);
@@ -844,6 +930,26 @@ fn print_node_stats() -> Result<(), CliError> {
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
+    #[cfg(feature = "serve")]
+    if let Command::Serve = cli.command {
+        return serve::run();
+    }
+    #[cfg(feature = "serve")]
+    if let Command::Remote { command } = cli.command {
+        return remote::run(command);
+    }
+    if let Command::Service { command } = cli.command {
+        return service::run(command);
+    }
+    if let Command::SelfUpdate(args) = cli.command {
+        return self_update::run(args);
+    }
+    if let Command::Mcp { command } = cli.command {
+        return mcp::run(command);
+    }
+    if let Command::Browser { command } = cli.command {
+        return run_browser_command(command);
+    }
     if let Command::Node { command } = &cli.command {
         // stats 不经 unix 的 node 模块：Windows 设备靠这一次性命令当探针。
         if let NodeCommand::Stats = command {
@@ -1340,8 +1446,17 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         | Command::Open { .. } => {
             unreachable!("GUI commands are handled before connecting to the daemon")
         }
-        Command::Tools { .. } | Command::Node { .. } => {
-            unreachable!("tools and node commands are handled before connecting to the daemon")
+        Command::Tools { .. }
+        | Command::Node { .. }
+        | Command::Mcp { .. }
+        | Command::Browser { .. }
+        | Command::Service { .. }
+        | Command::SelfUpdate(_) => {
+            unreachable!("tools, node, mcp, browser, service and self-update commands are handled before connecting to the daemon")
+        }
+        #[cfg(feature = "serve")]
+        Command::Serve | Command::Remote { .. } => {
+            unreachable!("serve/remote commands are handled before connecting to the daemon")
         }
     }
 }

@@ -45,6 +45,7 @@ pub const AGENT_KEYS: &[(&str, &str)] = &[
     ("promptInput", "agent.promptInput"),
     ("interruptKey", "agent.interruptKey"),
     ("acp", "agent.acp"),
+    ("telemetry", "agent.telemetry"),
 ];
 
 /// 宿主认识的 `extensions` 命名空间。
@@ -53,6 +54,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     crate::file_tools::PREVIEW,
     crate::file_tools::EXTRACT,
     crate::file_tools::INSTALL,
+    crate::file_tools::OFFICE_ACTIONS,
     crate::views::VIEW,
     crate::editors::EDITOR,
     crate::settings::SETTINGS,
@@ -101,6 +103,12 @@ pub fn contributions(dir: &Path, raw: &Value) -> Vec<String> {
     }
     if crate::settings::parse(raw).0.is_some() {
         points.push("settings".to_string());
+    }
+    if !crate::file_tools::parse_office_actions("", dir, raw)
+        .0
+        .is_empty()
+    {
+        points.push("office.actions".to_string());
     }
     points
 }
@@ -161,6 +169,7 @@ fn declared_package_paths(raw: &Value) -> Vec<&str> {
         .chain(crate::views::package_paths(raw))
         .chain(crate::editors::package_paths(raw))
         .chain(crate::settings::package_paths(raw))
+        .chain(crate::file_tools::office_action_package_paths(raw))
         .collect()
 }
 
@@ -225,6 +234,7 @@ pub fn check_package(dir: &Path, raw: &Value) -> Vec<AssetDiagnostic> {
     findings.extend(crate::views::parse(raw).1);
     findings.extend(crate::editors::parse(raw).1);
     findings.extend(crate::settings::parse(raw).1);
+    findings.extend(crate::file_tools::parse_office_actions("", dir, raw).1);
     findings.extend(
         FILE_TOOL_POINTS
             .iter()

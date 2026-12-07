@@ -1841,6 +1841,9 @@ fn personal_checkins_and_reminders_are_plain_files_and_old_todos_migrate_once() 
     assert_eq!(personal::add(&root, "学六级", "打卡", None, today).unwrap().id, "学六级-2");
     assert_eq!(personal::add(&root, "", "打卡", None, today).unwrap_err().code, "invalid_input");
     assert_eq!(personal::add(&root, "x", "猜想", None, today).unwrap_err().code, "invalid_input");
+    let aliases = dir.path().join("aliases");
+    assert_eq!(personal::add(&aliases, "背单词", "daily", None, today).unwrap().kind, "打卡", "英文别名归一");
+    assert_eq!(personal::add(&aliases, "交作业", "none", None, today).unwrap().kind, "提醒");
 
     // 打卡记今天、连续天数从今天往回数；提醒切换完成日。正文原样保留。
     fs::write(&daily.path, text.replace("## Agent", "## Agent\n\n每天 30 分钟")).unwrap();

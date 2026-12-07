@@ -4,6 +4,8 @@ use sea_orm::entity::prelude::*;
 pub const KIND_CUSTOM: &str = "custom";
 /// 官方登录:启动时不注入,CLI 走原生订阅。
 pub const KIND_OFFICIAL: &str = "official";
+/// 仅台账订阅（纯网页/App AI 订阅）：不参与 Agent 启动、代理或注入，仅用于订阅/重置/提醒管理。
+pub const KIND_LEDGER: &str = "ledger";
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "model_provider")]

@@ -73,6 +73,8 @@ export function isProviderVisibleForLaunchbar(
   provider: ModelProviderInfo,
   filter: LaunchbarProviderFilter
 ): boolean {
+  if (provider.kind === "ledger") return false
+
   const protocols = (filter.protocols ?? []).filter(Boolean)
   if (protocols.length === 0) return false
 

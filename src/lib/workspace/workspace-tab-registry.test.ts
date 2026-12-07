@@ -12,6 +12,8 @@ const readerTypes: WorkspaceTabType[] = [
   "transcript",
   "task",
   "plugin-page",
+  "devices",
+  "browser",
   "conversation",
   "global",
 ]

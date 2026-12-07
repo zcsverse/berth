@@ -107,6 +107,19 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
     data["passthrough"] = json!(request.passthrough);
     data["expert"] = expert.unwrap_or(Value::Null);
     data["provider"] = provider.unwrap_or(Value::Null);
+    data["telemetry"] = match (
+        request.telemetry_endpoint,
+        request.telemetry_token,
+        request.telemetry_provider,
+    ) {
+        (Some(endpoint), Some(token), Some(provider_key)) => json!({
+            "endpoint": endpoint,
+            "token": token,
+            "provider": provider_key,
+            "agent": host.plugin_id,
+        }),
+        _ => Value::Null,
+    };
     data["project"] = (extras.project_view)();
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     data["paths"] = json!({
@@ -192,6 +205,9 @@ struct LaunchRequest {
     inputs: Map<String, Value>,
     passthrough: Vec<String>,
     provider_file: Option<PathBuf>,
+    telemetry_endpoint: Option<String>,
+    telemetry_token: Option<String>,
+    telemetry_provider: Option<String>,
 }
 
 fn parse_argv(argv: &[String]) -> Result<LaunchRequest, String> {
@@ -201,6 +217,9 @@ fn parse_argv(argv: &[String]) -> Result<LaunchRequest, String> {
         inputs: Map::new(),
         passthrough: Vec::new(),
         provider_file: None,
+        telemetry_endpoint: None,
+        telemetry_token: None,
+        telemetry_provider: None,
     };
     let mut seen_inputs = false;
     let mut args = argv.iter();
@@ -228,6 +247,27 @@ fn parse_argv(argv: &[String]) -> Result<LaunchRequest, String> {
                     .filter(|_| request.expert_id.is_none())
                     .ok_or("--berth-expert requires one value")?;
                 request.expert_id = Some(safe_id(id, "expert")?);
+            }
+            "--berth-telemetry-endpoint" => {
+                let val = args
+                    .next()
+                    .filter(|_| request.telemetry_endpoint.is_none())
+                    .ok_or("--berth-telemetry-endpoint requires one value")?;
+                request.telemetry_endpoint = Some(val.clone());
+            }
+            "--berth-telemetry-token" => {
+                let val = args
+                    .next()
+                    .filter(|_| request.telemetry_token.is_none())
+                    .ok_or("--berth-telemetry-token requires one value")?;
+                request.telemetry_token = Some(val.clone());
+            }
+            "--berth-telemetry-provider" => {
+                let val = args
+                    .next()
+                    .filter(|_| request.telemetry_provider.is_none())
+                    .ok_or("--berth-telemetry-provider requires one value")?;
+                request.telemetry_provider = Some(val.clone());
             }
             _ => request.passthrough.push(arg.clone()),
         }
@@ -381,7 +421,8 @@ fn neutral_mcp(mut spec: Value) -> Value {
     spec
 }
 
-/// MCP 定义里的 `"$NAME"` 换成环境变量（缺失报错），`${BERTH_HOME}` / `${BERTH_EXPERT}` 换成资产目录 / 专家 id。
+/// MCP 定义里的 `"$NAME"` 换成环境变量（缺失报错），`${BERTH_HOME}` / `${BERTH_EXPERT}` / `${BERTH_BIN}`
+/// 换成资产目录 / 专家 id / 当前 berth 可执行文件路径。
 fn expand_env(value: Value, home: &Path, expert: &str) -> Result<Value, String> {
     Ok(match value {
         Value::Object(map) => {
@@ -400,10 +441,19 @@ fn expand_env(value: Value, home: &Path, expert: &str) -> Result<Value, String> 
                 .map(|item| expand_env(item, home, expert))
                 .collect::<Result<_, _>>()?,
         ),
-        Value::String(text) if text.contains("${BERTH_HOME}") || text.contains("${BERTH_EXPERT}") => {
+        Value::String(text)
+            if text.contains("${BERTH_HOME}")
+                || text.contains("${BERTH_EXPERT}")
+                || text.contains("${BERTH_BIN}") =>
+        {
+            let bin = std::env::current_exe()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "berth".to_owned());
             json!(text
                 .replace("${BERTH_HOME}", &home.to_string_lossy())
-                .replace("${BERTH_EXPERT}", expert))
+                .replace("${BERTH_EXPERT}", expert)
+                .replace("${BERTH_BIN}", &bin))
         }
         Value::String(text) if text.starts_with('$') => {
             let name = &text[1..];
@@ -799,7 +849,7 @@ mod tests {
         std::fs::write(root.join("prompts/dev.md"), "be terse\n").unwrap();
         std::fs::write(
             root.join("mcp/m.json"),
-            r#"{"command":"${BERTH_HOME}/bin/m","env":{"PATH":"$PATH"}}"#,
+            r#"{"command":"${BERTH_HOME}/bin/m","args":["${BERTH_BIN}"],"env":{"PATH":"$PATH"}}"#,
         )
         .unwrap();
         let expert = load_expert(root, "dev").unwrap();
@@ -809,6 +859,10 @@ mod tests {
         assert_eq!(
             expert["mcp"]["m"]["command"],
             json!(format!("{}/bin/m", root.display()))
+        );
+        assert_eq!(
+            expert["mcp"]["m"]["args"][0],
+            json!(std::env::current_exe().unwrap().to_string_lossy().as_ref())
         );
         assert_eq!(
             expert["mcp"]["m"]["env"]["PATH"],

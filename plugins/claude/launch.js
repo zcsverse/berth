@@ -242,6 +242,24 @@ async function assemble(
   /** @type {string | null} */ model
 ) {
   const env = providerEnv(ctx.provider)
+  // 会话级本机 OTLP 日志遥测：只收纯指标统计，显式关闭 prompt 上报，不改用户全局配置。
+  if (ctx.telemetry?.endpoint && ctx.telemetry?.token) {
+    env.CLAUDE_CODE_ENABLE_TELEMETRY = "1"
+    env.OTEL_LOGS_EXPORTER = "otlp"
+    env.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL = "http/protobuf"
+    env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = ctx.telemetry.endpoint
+    env.OTEL_EXPORTER_OTLP_HEADERS = `Authorization=Bearer ${ctx.telemetry.token}`
+    env.OTEL_LOG_USER_PROMPTS = "0"
+    if (ctx.telemetry.provider) {
+      env.OTEL_RESOURCE_ATTRIBUTES = [
+        berth.env.vars.OTEL_RESOURCE_ATTRIBUTES,
+        `berth.provider=${ctx.telemetry.provider}`,
+        `berth.agent=${ctx.telemetry.agent || "claude"}`,
+      ]
+        .filter(Boolean)
+        .join(",")
+    }
+  }
   const root = ctx.paths.tmp
   const settings = JSON.parse(
     await berth.fs.readText(`${ctx.paths.package}/private/base-settings.json`)

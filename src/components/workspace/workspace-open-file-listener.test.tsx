@@ -14,6 +14,10 @@ const openFilePreview =
 const claimOpenFileRequests = vi.fn<() => Promise<WorkspaceOpenFileClaim[]>>()
 const settleOpenFileRequest =
   vi.fn<(id: number, outcome: WorkspaceOpenFileOutcome) => Promise<void>>()
+const openFolder =
+  vi.fn<(path: string) => Promise<{ id: number; path: string }>>()
+const activateFolderWorkspace = vi.fn<(folderId: number) => void>()
+let mockFolders: Array<{ id: number; path: string }> = []
 
 vi.mock("next-intl", () => ({ useTranslations: () => (key: string) => key }))
 vi.mock("@/lib/platform", () => ({
@@ -22,6 +26,21 @@ vi.mock("@/lib/platform", () => ({
 }))
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
   useWorkspaceRuntimeActions: () => ({ openFilePreview }),
+}))
+vi.mock("@/stores/app-workspace-store", () => ({
+  useAppWorkspaceStore: {
+    getState: () => ({
+      folders: mockFolders,
+      openFolder,
+    }),
+  },
+}))
+vi.mock("@/contexts/tab-context", () => ({
+  useTabStore: {
+    getState: () => ({
+      activateFolderWorkspace,
+    }),
+  },
 }))
 vi.mock("@/lib/notify", () => ({ toast: { error: vi.fn() } }))
 vi.mock("@/lib/api", () => ({
@@ -65,9 +84,11 @@ function completeReveal(line: number | null = 3, path = "/synthetic/file.rs") {
 beforeEach(() => {
   vi.clearAllMocks()
   useWorkspaceFileStore.getState().reset()
+  mockFolders = []
   getCurrentWindow.mockResolvedValue({ label: "main" })
   subscribe.mockResolvedValue(vi.fn())
   openFilePreview.mockImplementation(registerReveal)
+  openFolder.mockResolvedValue({ id: 42, path: "/synthetic/project" })
   claimOpenFileRequests.mockResolvedValue([])
   settleOpenFileRequest.mockResolvedValue(undefined)
 })
@@ -347,5 +368,75 @@ describe("WorkspaceOpenFileListener", () => {
     await waitFor(() => expect(getCurrentWindow).toHaveBeenCalled())
     expect(subscribe).not.toHaveBeenCalled()
     expect(claimOpenFileRequests).not.toHaveBeenCalled()
+  })
+
+  it("switches to an already-open folder workspace without calling openFolder", async () => {
+    mockFolders = [{ id: 12, path: "/synthetic/existing-project" }]
+    claimOpenFileRequests.mockResolvedValue([
+      {
+        request_id: 21,
+        path: "/synthetic/existing-project",
+        kind: "folder",
+        line: null,
+        remaining_ms: 30_000,
+      },
+    ])
+    render(<WorkspaceOpenFileListener />)
+    await waitFor(() =>
+      expect(activateFolderWorkspace).toHaveBeenCalledWith(12)
+    )
+    expect(openFolder).not.toHaveBeenCalled()
+    expect(openFilePreview).not.toHaveBeenCalled()
+    expect(settleOpenFileRequest).toHaveBeenCalledWith(21, {
+      state: "opened",
+      path: "/synthetic/existing-project",
+      line: null,
+    })
+  })
+
+  it("opens and activates a new folder workspace when not yet open", async () => {
+    claimOpenFileRequests.mockResolvedValue([
+      {
+        request_id: 22,
+        path: "/synthetic/project",
+        kind: "folder",
+        line: null,
+        remaining_ms: 30_000,
+      },
+    ])
+    render(<WorkspaceOpenFileListener />)
+    await waitFor(() =>
+      expect(openFolder).toHaveBeenCalledWith("/synthetic/project")
+    )
+    await waitFor(() =>
+      expect(activateFolderWorkspace).toHaveBeenCalledWith(42)
+    )
+    expect(settleOpenFileRequest).toHaveBeenCalledWith(22, {
+      state: "opened",
+      path: "/synthetic/project",
+      line: null,
+    })
+  })
+
+  it("toasts and settles failed when opening a folder rejects", async () => {
+    openFolder.mockRejectedValue(new Error("permission denied"))
+    claimOpenFileRequests.mockResolvedValue([
+      {
+        request_id: 23,
+        path: "/synthetic/forbidden",
+        kind: "folder",
+        line: null,
+        remaining_ms: 30_000,
+      },
+    ])
+    render(<WorkspaceOpenFileListener />)
+    await waitFor(() =>
+      expect(settleOpenFileRequest).toHaveBeenCalledWith(23, {
+        state: "failed",
+        message: "permission denied",
+      })
+    )
+    expect(toast.error).toHaveBeenCalled()
+    expect(activateFolderWorkspace).not.toHaveBeenCalled()
   })
 })

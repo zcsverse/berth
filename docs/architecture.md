@@ -1,19 +1,21 @@
 # Berth 当前架构与数据流
 
-> 核验基线：2026-09-21 当前工作树；项目只读连接边界于 2026-09-22 复验更新。本文描述“现在如何运行”，不是路线图。
+> 核验基线：2026-12-05 当前工作树（`feat/headless-core` 桌面与无头双形态宿主基线）。本文描述“现在如何运行”，不是路线图。
 > 产品取舍、禁止事项与验证纪律以 `AGENTS.md` 为准；历史删除只查
 > `docs/REMOVED.md`。
 
 ## 1. 产品边界
 
-Berth 是一个本地桌面工作台：项目是容器，Agent 在项目目录里的原生 CLI/PTY 中工作。
+Berth 是一个面向本地与自托管环境的项目工作台：项目是容器，Agent 在项目目录里的原生 CLI/PTY 中工作。
 产品循环是读取本地会话、选择资产与启动参数、运行 CLI、把文件/Git/任务/知识产出收回项目。
-简称「读 / 配 / 跑 / 收」：读 = 按项目归位各 Agent 本地会话（`src-tauri/src/sessions/`），
+简称「读 / 配 / 跑 / 收」：读 = 按项目归位各 Agent 本地会话（`src-tauri/core/berth-core/src/sessions/`），
 配 = 给项目挑 Agent / 服务商 / 启动资产（`~/.berth/tools/<id>/`），跑 = 在项目目录启动 Agent CLI
 （termd），收 = 产出落回知识库、任务、Git。新功能要落在其中一步；删掉后主线仍走得通的是「卫星」，
 必须挂在主线上。
 
-当前明确不是：生产 Web/server、ACP GUI 对话客户端、Chat Channels 客户端、Agent
+宿主具备**桌面**（`berth-gui`，Tauri 3 + CEF）与**无头**（`berth serve`，零图形依赖）双形态，两者进程内链接同一份纯 Rust 核心 `berth-core`；浏览器经远程访问（免证书 HTTP + 聚合 WebSocket `/__berth/events-ws`，可选自定义 PEM 证书走 HTTPS/h2 + 注入 shim）或另一台 Berth 经设备 socket（`remote.sock`）接入同一套核心命令。
+
+当前明确不是：多租户 SaaS、ACP GUI 对话客户端、Chat Channels 客户端、Agent
 品牌配置中心、内置 Skills/MCP 管理矩阵或第二套终端生命周期。
 
 ## 2. 技术栈与运行单元
@@ -21,17 +23,20 @@ Berth 是一个本地桌面工作台：项目是容器，Agent 在项目目录�
 | 层 | 当前实现 | 事实入口 |
 |---|---|---|
 | 前端 | Next.js 16、React 19、静态导出、next-intl、Zustand | `package.json`、`next.config.ts`、`src/` |
-| 桌面壳 | Tauri 2 | `src-tauri/tauri.conf.json`、`src-tauri/src/lib.rs` |
-| Rust 领域 | Rust 2021、Tokio、SeaORM、SQLite | `src-tauri/Cargo.toml`、`src-tauri/src/` |
+| 桌面壳 | Tauri 3 + CEF（窗口/托盘/剪贴板/拖拽/更新/通知 + `core_bridge`） | `src-tauri/tauri.conf.json`、`src-tauri/src/lib.rs`、`src-tauri/src/core_bridge.rs` |
+| 业务核心 | 纯 Rust 无图形 `berth-core`（统一命令路由表、Raw 字节路由、远程访问服务、后台服务、CLI 控制面） | `src-tauri/core/berth-core/` |
+| 统一 CLI / 无头宿主 | `berth` 单二进制（`berth serve` 无头宿主 + 可选 `embed-frontend` 内嵌前端 + `berth-termd` 守护 + `berth node` + `berth mcp serve`） | `src-tauri/terminal/cli/berth-cli/` |
 | 终端 | `berth-termd` daemon + SDK + GUI/CLI adapters | `src-tauri/terminal/` |
-| Tool 核心 | 纯 Rust `berth-tool-core` | `src-tauri/tool/berth-tool-core/` |
-| 项目核心 | 纯 Rust `berth-project-core`（实体 + 迁移 owner + 数据实例解析 + 项目领域服务） | `src-tauri/project/berth-project-core/` |
+| Tool / 插件核心 | 纯 Rust `berth-tool-core` + `berth-plugin-api` | `src-tauri/tool/berth-tool-core/`、`src-tauri/tool/berth-plugin-api/` |
+| 项目与群组核心 | 纯 Rust `berth-project-core` + `berth-group`（实体 + 迁移 owner + 数据实例解析 + 项目/群组领域服务） | `src-tauri/project/berth-project-core/`、`src-tauri/project/berth-group/` |
+| 凭据代理 | 纯 Rust `berth-provider-proxy` | `src-tauri/provider/berth-provider-proxy/` |
 | GUI 控制协议 | 零 IO DTO/codec crate | `src-tauri/control/berth-control-proto/` |
 
 ![Berth 框架结构图](./diagrams/framework.svg)
 
-Next 使用 `output: "export"`，生产前端输出到 `out/`，由 Tauri `frontendDist` 加载。
-`src/lib/transport/detect.ts` 将普通浏览器判为 `unsupported`，生产产品只有桌面 transport。
+Next 使用 `output: "export"`，生产前端输出到 `out/`：
+- 桌面模式由 Tauri `frontendDist` 内嵌加载；
+- 远程浏览器访问由 `berth-core/src/remote/mod.rs` 注入 `src/lib/transport/remote-line.js`、`src-tauri/core/berth-core/src/remote/shim.js` 以及 `window.__BERTH_HOST_HEADLESS__` 标记（`src/lib/transport/detect.ts` 的 `isRemoteBrowser()` / `isHeadlessHost()`）；未注入 shim 的裸浏览器仍被判为 `unsupported`。
 
 ## 3. 仓库结构
 
@@ -46,12 +51,14 @@ Next 使用 `output: "export"`，生产前端输出到 `out/`，由 Tauri `front
 │   └── ...                      # 专项契约、验证、删除历史
 ├── src/                         # Next 静态前端
 ├── src-tauri/
-│   ├── src/                     # GUI Rust crate
-│   ├── project/                 # 项目持久化核心 crate（berth-project-core）
-│   ├── tool/                    # Tool core crate
-│   ├── control/                 # GUI control 协议 crate
+│   ├── src/                     # 桌面壳 berth-gui（Tauri 3 + CEF + core_bridge）
+│   ├── core/berth-core/         # 纯 Rust 无图形核心（命令路由表、远程服务、后台服务）
+│   ├── project/                 # 项目持久化核心（berth-project-core）与群组（berth-group）
+│   ├── tool/                    # Tool core（berth-tool-core）与插件运行面（berth-plugin-api）
+│   ├── provider/                # 服务商本地代理（berth-provider-proxy）
+│   ├── control/                 # GUI control 协议 crate（berth-control-proto）
 │   ├── device/berth-node/       # 节点协议 crate（GUI 与 CLI 共用，见 §7.11）
-│   └── terminal/                # shared / daemon / sdk / cli
+│   └── terminal/                # shared / daemon / sdk / cli（berth 单二进制）
 ├── .trellis/spec/               # 修改模块前读取的可执行契约
 ├── .berth/tasks/                # 任务 prd（`berth task` 写；旧 `.trellis/tasks` 只读退回）
 └── .agents/skills/              # 项目级 Agent skills
@@ -65,31 +72,53 @@ Next 使用 `output: "export"`，生产前端输出到 `out/`，由 Tauri `front
 - [工作区布局图](./diagrams/workspace-layout.svg)
 - [核心数据流图](./diagrams/data-flow.svg)
 
-## 4. 桌面启动
+## 4. 宿主启动（桌面与无头双形态）
+
+同一数据目录通过 `berth-core::host_lock`（`src-tauri/core/berth-core/src/host_lock.rs`）保证同一时间仅有一个宿主服务，桌面启动时向无头宿主发 `SIGTERM` 接管。
+
+### 桌面形态（`berth-gui`）
 
 ```text
 src-tauri/src/main.rs
-  ├─ --credential-helper → git_credential::run_credential_helper() → 退出
-  └─ 普通启动 → berth_lib::run()
+  ├─ --credential-helper → berth_core::git::credential::run_credential_helper() → 退出
+  └─ 普通启动 → berth_lib::run()（Tauri 3 + CEF；--headless 时切 MockRuntime）
 ```
 
-`src-tauri/src/lib.rs` 的 setup 建立日志、平台 PATH/Tauri plugins、TerminalManager、
-工作区资源 manager、有效 `BERTH_DATA_DIR`、SQLite/migrations、GUI control socket、
-automation scheduler、代理/日志/窗口设置和主窗口，最后注册 commands。
+`src-tauri/src/lib.rs` 的 setup 建立日志、平台 PATH/Tauri plugins、`TerminalManager`、有效 `BERTH_DATA_DIR`、SQLite/migrations、构造 `Arc<berth_core::Core>` 并启动 `berth_core::services::start(&core)`、`berth_core::control::spawn`（CLI 控制面）与 `core_bridge::host_remote`（远程访问服务），最后创建主窗口。
 
-生产 Tauri state 是分别 `manage()` 的 `AppDatabase`、`TerminalManager`、窗口状态等。
-`src-tauri/src/app_state.rs` 的 `AppState` 主要是共享测试构造边界，不能据此推断生产运行时
-由一个全局 `AppState` 承载。
+桌面 IPC 由 `src-tauri/src/core_bridge.rs` 的 `invoke_handler` 包裹 `tauri::generate_handler!`：
+- 核心路由表命中的命令先过窗口白名单 `is_trusted_window(webview.label())`（与 `src-tauri/capabilities/default.json` 保持一致），再直接派发给 `berth-core`（支持 JSON 与原始字节 `InvokeBody::Raw` / `InvokeResponseBody::Raw`）；
+- `generate_handler!` 仅保留 12 条桌面专属命令（剪贴板文件、拖拽、窗口样式/托盘、应用自更新、`device_fetch`、`terminal_attach_channel`、系统通知）。
+
+### 无头形态（`berth serve`）
+
+```text
+src-tauri/terminal/cli/berth-cli/src/main.rs
+  ├─ --__internal-daemon → 终端守护进程（berth-termd）
+  ├─ --credential-helper → serve::run_credential_helper()
+  ├─ berth serve         → serve::run()（berth-core + HeadlessShell + remote.sock / HTTP(S) + login shell PATH 导入）
+  ├─ berth remote        → remote::run()（setup / status / pair / devices / revoke，共用 SQLite + keyring）
+  ├─ berth service       → service::run()（Linux systemd --user + linger 检测 / macOS launchd）
+  ├─ berth self-update   → self_update::run()（SHA256 校验原子替换，平滑重启 serve 不杀 berth-termd）
+  └─ berth mcp serve     → mcp::run()（标准 stdio MCP Server，见 §7.10）
+```
+
+`berth-cli/src/serve.rs` 特点（零 GTK / X11 / Wayland / CEF / `libdbus` 动态依赖）：
+- `berth-cli/Cargo.toml` 提供 `default = ["serve"]`、`embed-frontend`（编译期 `build.rs` 内嵌静态前端 `out/` 实现单文件部署）与可选 `os-keyring`（默认关闭，凭据落数据目录 0600 文件）；
+- 静态资源优先级：**显式 `BERTH_STATIC_DIR` > 编译期内嵌前端（`embed-frontend`） > 可执行文件旁 `out/`**；缺失 `index.html` 时打启动 `WARN`；
+- Unix 下用 `tokio::select!` 同时监听 `SIGINT` 与 `SIGTERM`，优雅退出时清理 `remote.sock` 并释放单宿主锁；
+- 通过 `RemoteAccessStatus.isHeadless` 与注入 `window.__BERTH_HOST_HEADLESS__` 向前端报告无头状态，前端（`isHeadlessHost()`）直接隐藏桌面自更新、托盘与窗口专属调用；
+- 无显示器环境下 `berth-cli/src/gui_launch.rs` 与 `node/tunnel.rs` 直接通过 `std::env::current_exe()` 拉起 `berth serve`。
 
 ### 路径
 
 | 数据 | 根目录 | 解析入口 |
 |---|---|---|
-| tools、experts、prompts、skills、mcp 等用户资产 | `$BERTH_HOME`，默认 `~/.berth` | `src-tauri/src/platform/paths.rs` |
-| SQLite、uploads、logs、cache | `$BERTH_DATA_DIR` 或 Tauri app data | `src-tauri/src/platform/paths.rs` |
+| tools、experts、prompts、skills、mcp 等用户资产 | `$BERTH_HOME`，默认 `~/.berth` | `src-tauri/core/berth-core/src/platform/paths.rs` |
+| SQLite、uploads、logs、cache、`remote.sock` | `$BERTH_DATA_DIR` 或实例默认数据目录 | `src-tauri/core/berth-core/src/platform/paths.rs` |
 | Trellis、knowledge 等项目状态 | 项目内 `.trellis/` / `.berth/` | 各领域模块 |
 
-开发脚本允许 HOME 与 DATA 分离。禁止在其他模块手拼这些根目录。
+开发脚本允许 HOME 与 DATA 分离（`berth-core::instance` 在运行时区分 `Dev` / `Release` 实例）。禁止在其他模块手拼这些根目录。
 
 ## 5. 前端框架
 
@@ -146,17 +175,16 @@ git / 任务（含协作）/ 记忆是侧栏视图（`useSidebarViewStore`），
 React / Zustand action
   → src/lib/api.ts 或领域 facade
   → src/lib/transport/getTransport()
-  → TauriTransport.call / subscribe
-  → Tauri command
-  → Rust core / service
-  → SQLite / filesystem / keyring / process / terminal SDK
+  → TauriTransport.call / subscribe（桌面直调或远程 shim 经 HTTP/2 /__berth/invoke/<cmd>）
+  → berth-core::router（统一核心命令路由表，213 条核心命令，支持 JSON 与 Raw 字节体）
+     ├─ 命中 → berth-core 领域/service → SQLite / filesystem / keyring / process / terminal SDK
+     └─ 未命中 → 宿主外壳（桌面：12 条 Tauri 专属命令；无头：明确报不支持）
 ```
 
 `src/lib/transport/tauri-transport.ts` 是业务 `invoke` / event adapter。业务模块不得用
 HTTP `fetch` 或直接 `invoke` 绕过它。
 
-Rust command 的目标形态是 serde 参数与 Tauri State → `*_core` 普通引用 → 领域/service →
-`AppCommandError`。公开 command 注册表位于 `src-tauri/src/lib.rs`，它是稳定 IPC 契约。
+核心命令统一在 `src-tauri/core/berth-core/src/router.rs` 经 `routes!` / `router::register` 登记（登记时重名直接 panic，并由单测守卫全领域覆盖）；桌面专属命令留在 `src-tauri/src/lib.rs` 的 `generate_handler!`。
 
 ## 7. 核心数据流
 
@@ -237,9 +265,10 @@ Tool parser 只投影声明，不访问 keyring 或网络。
 ```text
 TerminalView / terminal-runtime-store
   → terminal_* frontend API
-  → commands/terminal_tauri.rs
-  → commands/terminal.rs core
-  → src-tauri/src/terminal/TerminalSessionManager
+  → berth-core/src/commands/terminal.rs（核心路由：create/list/get/send/detach/resize/terminate/write_raw 等）
+  → 桌面专属：src-tauri/src/commands/terminal_tauri.rs（terminal_attach_channel）
+  → 远程专线：berth-core/src/remote/mod.rs（/__berth/term WebSocket + ChannelSink）
+  → berth-core/src/terminal/TerminalSessionManager
   → berth-term-sdk → local IPC → berth-termd → engine → PTY
 ```
 
@@ -321,12 +350,12 @@ file tree / open request
 文本进入 CodeMirror；PDF、Office、Image、HTML、插件编辑器（如 Excalidraw 画板）共享 file workspace tab 和
 Header/runtime seam。详细分类见 `.trellis/spec/frontend/file-viewers.md`。
 
-### 7.10 CLI 请求桌面动作
+### 7.10 CLI 请求桌面动作与标准 MCP Server
 
 ```text
 berth CLI
   → berth-control-proto JSON-RPC line protocol
-  → src-tauri/src/control local socket
+  → src-tauri/core/berth-core/src/control/ local socket
   → shared folder/file core
   → workspace events
   → main window claim / complete
@@ -335,6 +364,8 @@ berth CLI
 当前方法包括 hello、GUI status、project add、file open。`project ls` 已改为 CLI 直连共享
 项目 crate（GUI 未运行也可用，见 §7.1），只读探测不拉起 GUI。
 该通道与 terminal daemon IPC 完全独立。
+
+此外，`berth mcp serve`（`src-tauri/terminal/cli/berth-cli/src/mcp.rs`）提供标准 MCP JSON-RPC 2.0 over stdio 出口，精选暴露 12 个高频 Agent 协作原语（项目列表、Rust 6 档文件搜索、打开文件、Git status/diff 含 64 KiB UTF-8 安全截断、终端列表/抓屏/发送、知识库检索、任务列表/创建、群消息发送），直接复用 `berth-core` / `berth-cli` 既有实现。
 
 ### 7.11 远端 Berth 节点（多设备）
 
@@ -354,9 +385,10 @@ berth CLI
   → 对方 GUI 的设备 socket remote.sock（remote/mod.rs，与浏览器远程访问同一个服务端）
 ```
 
-- **协议**（`src-tauri/device/berth-node`，帧格式写在 crate 文档）：握手带协议版本号，不一致即拒绝；
+- **协议与传输**（`src-tauri/device/berth-node`，帧格式写在 crate 文档）：握手带协议版本号，不一致即拒绝；
   消息带优先级（终端交互 > 普通 > 传输），大块切片让交互插队；基于时延的拥塞控制让非交互流量只用空闲带宽；
-  按确认点续传；zstd 压缩。性能保证由最差链路模拟测试证明（`scripts/dev-trial cargo test -p berth-node`）。
+  按确认点续传；zstd 压缩；SSH 启动强制保活并支持实时 RTT 统计、指数退避（封顶 15s）与精确错误码分类。
+  上线后通过已鉴权的 SSH 通道向远端发起 `QuicBootstrap`（`berth_node::quic`），交换临时 UDP 端口、一次性 Ed25519 自签证书 SHA-256 指纹与令牌，仅信任该精确指纹升级至 **QUIC** 传输；若远端不支持或 UDP 被拦截导致握手超时（≤ 2 秒），自动无感回退至当前 SSH 管道。性能保证由最差链路模拟测试证明（`cargo test -p berth-node`）。
 - **一条连接**：每台设备一个节点会话，承载隧道（终端专线 Interactive、命令（h2c）与事件流 Normal、其余 Bulk）、概览等请求
   与文件传输（Bulk）；有按键时传输再让路几秒。拆成多条 SSH 反而互相抢链路。
 - **节点请求**只剩对方 GUI 不运行时也要用的：设备概览（含打开的项目与 GUI 是否在运行）、添加项目、浏览目录、
@@ -391,20 +423,23 @@ GUI 仍由 `db::database_file_name()` 提供库名，不声称 GUI 也消费了�
 
 ## 9. 事件与可靠性
 
-`src-tauri/src/event_bridge.rs` 定义 folder、conversation、tabs、workspace、terminal、
+`src-tauri/core/berth-core/src/event_bridge.rs`（桌面由 `src-tauri/src/event_bridge.rs` 桥接 Tauri，无头由 `HeadlessShell` 进程内分发至远程 SSE）定义 folder、conversation、tabs、workspace、terminal、
 automation、logs 等事件。事件是失效通知或流通道，不替代持久化事实。需要冷启动可靠性
 的动作必须有 claim/snapshot/reload 路径，不能只依赖“刚好订阅到了事件”。
 
 ## 10. 高风险边界
 
-- `src-tauri/src/lib.rs`：启动顺序与公开 command；
-- `src-tauri/src/platform/paths.rs`：HOME/DATA 路径；
-- `src-tauri/src/event_bridge.rs`：跨窗口事件；
-- `src-tauri/src/sessions/`：reader、索引和 identity reconcile；
+- `src-tauri/core/berth-core/src/router.rs`：核心命令路由表（JSON / Raw 与重名防护）；
+- `src-tauri/src/core_bridge.rs`：桌面窗口白名单校验与核心直调桥；
+- `src-tauri/src/lib.rs`：桌面启动顺序与 12 条桌面专属 command；
+- `src-tauri/terminal/cli/berth-cli/src/{serve.rs,mcp.rs}`：无头宿主与标准 MCP Server 入口；
+- `src-tauri/core/berth-core/src/platform/paths.rs`：HOME/DATA 路径；
+- `src-tauri/core/berth-core/src/event_bridge.rs`：跨窗口 / 远程事件；
+- `src-tauri/core/berth-core/src/sessions/`：reader、索引和 identity reconcile；
 - `src-tauri/project/berth-project-core/src/migration/`：不可逆历史；
-- `src-tauri/src/platform/keyring_store.rs`、`model_provider/secrets.rs`：密钥；
-- `src-tauri/src/terminal/`、`src-tauri/terminal/`：daemon/SDK/PTY；
-- `src/lib/transport/`：唯一业务 IPC；
+- `src-tauri/core/berth-core/src/platform/keyring_store.rs`、`model_provider/secrets.rs`：密钥与 0600 文件回退；
+- `src-tauri/core/berth-core/src/terminal/`、`src-tauri/terminal/`：daemon/SDK/PTY；
+- `src/lib/transport/`：唯一业务 IPC 与 `isRemoteBrowser()` / `isHeadlessHost()`；
 - `src/app/workspace/layout.tsx`：持久 surface 与全局 lifecycle；
 - `src/lib/workbench/catalog.ts`：当前页面/panel 事实表。
 

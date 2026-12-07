@@ -48,6 +48,11 @@ mod m20261101_000001_drop_device_project;
 mod m20261120_000001_project;
 mod m20261120_000002_space_dirs;
 mod m20261121_000001_drop_project_reference;
+mod m20261204_000001_provider_token_usage;
+mod m20261204_000002_provider_tool_usage;
+mod m20261204_000003_provider_telemetry_events;
+mod m20261207_000001_remote_sessions;
+mod m20261207_000002_provider_subscription;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -102,6 +107,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261120_000001_project::Migration),
             Box::new(m20261120_000002_space_dirs::Migration),
             Box::new(m20261121_000001_drop_project_reference::Migration),
+            Box::new(m20261204_000001_provider_token_usage::Migration),
+            Box::new(m20261204_000002_provider_tool_usage::Migration),
+            Box::new(m20261204_000003_provider_telemetry_events::Migration),
+            Box::new(m20261207_000001_remote_sessions::Migration),
+            Box::new(m20261207_000002_provider_subscription::Migration),
         ]
     }
 }

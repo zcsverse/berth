@@ -26,6 +26,11 @@ import {
   type ConversationTabItemInternal,
 } from "@/stores/tab-store"
 import { _resetTerminalInventoryQuery } from "@/lib/terminal/terminal-inventory-query"
+import {
+  resetTerminalRuntimeStore,
+  useTerminalRuntimeStore,
+  type TerminalRuntimeSession,
+} from "@/stores/terminal-runtime-store"
 
 const listOpenedTabsMock = vi.fn<(...args: unknown[]) => unknown>()
 // 显式返回类型：无标注时 () => [] 推断为 never[]，mockResolvedValue
@@ -73,6 +78,7 @@ vi.mock("@/lib/api", () => ({
 
 vi.mock("@/lib/platform", () => ({
   subscribe: (...args: unknown[]) => subscribeMock(...args),
+  isLocalDesktop: () => true,
 }))
 
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
@@ -541,6 +547,28 @@ describe("TabProvider terminal-first persistence sync", () => {
       expect(saveOpenedTabsMock).not.toHaveBeenCalled()
     } finally {
       errorSpy.mockRestore()
+    }
+  })
+
+  it("re-attaches disconnected terminals once the inventory reads termd again", async () => {
+    const original = useTerminalRuntimeStore.getState().retrySnapshot
+    const retrySnapshot = vi.fn(async () => {})
+    useTerminalRuntimeStore.setState({
+      retrySnapshot,
+      sessions: {
+        down: { status: "disconnected" } as TerminalRuntimeSession,
+        live: { status: "connected" } as TerminalRuntimeSession,
+      },
+    })
+
+    try {
+      await renderHydrated()
+
+      expect(retrySnapshot).toHaveBeenCalledWith("down", "runtime_available")
+      expect(retrySnapshot).not.toHaveBeenCalledWith("live", expect.anything())
+    } finally {
+      useTerminalRuntimeStore.setState({ retrySnapshot: original })
+      resetTerminalRuntimeStore()
     }
   })
 

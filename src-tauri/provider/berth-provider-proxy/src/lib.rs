@@ -11,12 +11,16 @@
 mod connect;
 mod server;
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
 use bytes::Bytes;
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use hyper::body::{Body, Frame};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::proxy::matcher::Matcher;
@@ -24,7 +28,7 @@ use hyper_util::rt::TokioExecutor;
 
 pub use connect::UpstreamConnector;
 
-pub use server::{serve, Denied, Resolver, Route, RouteRequest};
+pub use server::{serve, Denied, ProxyUsageTap, Resolver, Route, RouteRequest, TelemetryRequest};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type ProxyBody = BoxBody<Bytes, BoxError>;
@@ -55,6 +59,16 @@ pub fn port(dev: bool) -> u16 {
 /// 某档案经代理的根地址，调用方再拼 `/<protocol>`。
 pub fn provider_base_url(port: u16, provider_id: i32) -> String {
     format!("http://127.0.0.1:{port}/p/{provider_id}")
+}
+
+/// 某档案经代理但跳过代理侧 Token 旁路记账的根地址（供已内置 OTLP/扩展遥测的 Agent 防重算）。
+pub fn provider_base_url_no_tap(port: u16, provider_id: i32) -> String {
+    format!("http://127.0.0.1:{port}/p/{provider_id}~")
+}
+
+/// 本机 OTLP 日志遥测上报地址（`/otel/v1/logs`）。
+pub fn telemetry_logs_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/otel/v1/logs")
 }
 
 /// 本机端口上是否有代理在监听（启动 Agent 前检查，不在就直接报错，不起一个必然失败的 Agent）。
@@ -139,12 +153,119 @@ pub fn rebuild_request_headers(
 /// `http1::Builder` 的 `preserve_header_case(true)`（头名大小写带到上游与回程）和
 /// `auto_date_header(false)`（不补上游没发的 `date`）。
 /// 错误响应不带上游细节：URL 可能含 `?key=`，错误文本可能回显凭据。
+/// 旁路观察者缓存上限（只为提取响应体/SSE 尾帧里的 usage，绝不无限缓存大响应）。
+const MAX_TAP_BYTES: usize = 256 * 1024;
+
+type TapCallback = Box<dyn FnOnce(u16, String, i64, Vec<u8>) + Send + Sync + 'static>;
+
+/// 零拷贝透传响应体：逐帧原样返回给调用方，同时旁路收集首字延迟与含 usage 的片段。
+struct TapBody<B> {
+    inner: B,
+    status: u16,
+    content_type: String,
+    started_at: Instant,
+    first_chunk_ms: Option<i64>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    on_done: Option<TapCallback>,
+}
+
+impl<B> TapBody<B> {
+    fn emit(&mut self) {
+        if let Some(cb) = self.on_done.take() {
+            let mut combined = std::mem::take(&mut self.head);
+            if !self.tail.is_empty() {
+                combined.push(b'\n');
+                combined.extend_from_slice(&self.tail);
+            }
+            cb(
+                self.status,
+                std::mem::take(&mut self.content_type),
+                self.first_chunk_ms.unwrap_or(0),
+                combined,
+            );
+        }
+    }
+
+    fn record_chunk(&mut self, bytes: &[u8]) {
+        if self.first_chunk_ms.is_none() && !bytes.is_empty() {
+            self.first_chunk_ms = Some(self.started_at.elapsed().as_millis() as i64);
+        }
+        // 前 64 KiB 保留头部（Anthropic SSE 的 message_start 在流开头含 input_tokens），
+        // 超出后只滚动保留末尾 192 KiB（OpenAI / Anthropic / Gemini 的 usage 均在流尾）。
+        const HEAD_LIMIT: usize = 64 * 1024;
+        const TAIL_LIMIT: usize = MAX_TAP_BYTES - HEAD_LIMIT;
+        if self.head.len() < HEAD_LIMIT {
+            let take = (HEAD_LIMIT - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                self.append_tail(&bytes[take..], TAIL_LIMIT);
+            }
+        } else {
+            self.append_tail(bytes, TAIL_LIMIT);
+        }
+    }
+
+    fn append_tail(&mut self, bytes: &[u8], limit: usize) {
+        if bytes.len() >= limit {
+            self.tail.clear();
+            self.tail.extend_from_slice(&bytes[bytes.len() - limit..]);
+            return;
+        }
+        if self.tail.len() + bytes.len() > limit {
+            let drop_n = self.tail.len() + bytes.len() - limit;
+            self.tail.drain(..drop_n);
+        }
+        self.tail.extend_from_slice(bytes);
+    }
+}
+
+impl<B> Drop for TapBody<B> {
+    fn drop(&mut self) {
+        self.emit();
+    }
+}
+
+impl<B> Body for TapBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.record_chunk(data);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.emit();
+                Poll::Ready(Some(Err(err.into())))
+            }
+            Poll::Ready(None) => {
+                self.emit();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// 转发一次请求到 `upstream_url`（完整 URL，含路径与查询）。
 pub async fn forward(
     client: &UpstreamClient,
     parts: Parts,
     body: Bytes,
     upstream_url: &str,
     credential: Credential<'_>,
+    on_done: Option<TapCallback>,
 ) -> Response<ProxyBody> {
     let Ok(uri) = upstream_url.parse::<Uri>() else {
         return plain(StatusCode::BAD_GATEWAY, "invalid upstream url");
@@ -152,6 +273,7 @@ pub async fn forward(
     let Some(authority) = uri.authority().map(|a| a.to_string()) else {
         return plain(StatusCode::BAD_GATEWAY, "invalid upstream url");
     };
+    let started_at = Instant::now();
     let mut upstream = Request::new(Full::new(body));
     *upstream.method_mut() = parts.method;
     *upstream.uri_mut() = uri;
@@ -173,7 +295,28 @@ pub async fn forward(
             ] {
                 parts.headers.remove(name);
             }
-            Response::from_parts(parts, body.map_err(BoxError::from).boxed())
+            let status = parts.status.as_u16();
+            if let Some(cb) = on_done.filter(|_| (200..300).contains(&status)) {
+                let content_type = parts
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let tapped = TapBody {
+                    inner: body,
+                    status,
+                    content_type,
+                    started_at,
+                    first_chunk_ms: None,
+                    head: Vec::new(),
+                    tail: Vec::new(),
+                    on_done: Some(cb),
+                };
+                Response::from_parts(parts, tapped.boxed())
+            } else {
+                Response::from_parts(parts, body.map_err(BoxError::from).boxed())
+            }
         }
         Err(_) => plain(StatusCode::BAD_GATEWAY, "upstream request failed"),
     }

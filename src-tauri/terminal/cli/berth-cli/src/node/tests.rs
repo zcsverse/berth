@@ -22,7 +22,7 @@ async fn start() -> (tempfile::TempDir, std::path::PathBuf) {
     isolate_data();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node.sock");
-    let ctx = Ctx;
+    let ctx = Ctx::new(dir.path());
     let serve_path = path.clone();
     tokio::spawn(async move { serve_at(&serve_path, ctx, Duration::from_secs(60), None).await });
     for _ in 0..100 {
@@ -43,8 +43,15 @@ async fn replaced_executable_stops_active_server_and_allows_restart() {
     std::fs::write(&exe, b"old").unwrap();
     let executable = Executable::new(exe.clone()).unwrap();
     let server_path = path.clone();
+    let probe_dir = dir.path().to_path_buf();
     let server = tokio::spawn(async move {
-        serve_at(&server_path, Ctx, Duration::from_secs(60), Some(executable)).await
+        serve_at(
+            &server_path,
+            Ctx::new(&probe_dir),
+            Duration::from_secs(60),
+            Some(executable),
+        )
+        .await
     });
     let mut stream = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -74,10 +81,16 @@ async fn replaced_executable_stops_active_server_and_allows_restart() {
         .unwrap();
     assert!(!path.exists());
     let server_path = path.clone();
-    let restarted =
-        tokio::spawn(
-            async move { serve_at(&server_path, Ctx, Duration::from_secs(60), None).await },
-        );
+    let probe_dir = dir.path().to_path_buf();
+    let restarted = tokio::spawn(async move {
+        serve_at(
+            &server_path,
+            Ctx::new(&probe_dir),
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+    });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if UnixStream::connect(&path).await.is_ok() {
@@ -310,4 +323,87 @@ async fn node_reports_errors_and_rejects_other_protocol_versions() {
     .await
     .unwrap();
     assert!(matches!(frame, Frame::Reject { .. }));
+}
+
+#[tokio::test]
+async fn node_probe_sync_and_snapshot_roundtrip() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            if listener.accept().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (_dir, path) = start().await;
+    let mut session = Session::client(SessionId([12; 16]));
+    let mut conn = open(&path).await;
+    session.connect();
+
+    let sync = Request::ProbeSync {
+        config: berth_node::probe::ProbeRuntimeConfig {
+            traffic: Some(berth_node::probe::TrafficQuotaConfig {
+                limit_bytes: 1024 * 1024 * 1024,
+                reset_day: 1,
+                mode: berth_node::probe::TrafficMode::Both,
+            }),
+            monitors: vec![berth_node::probe::ProbeMonitorTarget {
+                id: "m1".into(),
+                name: "回环".into(),
+                host: "127.0.0.1".into(),
+                port,
+                interval_secs: 10,
+            }],
+        },
+    };
+    session.send(Outgoing::request(
+        1,
+        Priority::Normal,
+        api::encode(&sync, &[]),
+    ));
+    let events = exchange(&mut conn, &mut session, 2).await;
+    let (_, reply) = reply_of(&events[1]).unwrap();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    session.send(Outgoing::request(
+        2,
+        Priority::Normal,
+        api::encode(&Request::ProbeSnapshot, &[]),
+    ));
+    let events = exchange(&mut conn, &mut session, 1).await;
+    let (_, reply) = reply_of(&events[0]).unwrap();
+    match reply {
+        Reply::Ok(value) => {
+            let snap: berth_node::probe::ProbeSnapshot = serde_json::from_value(value).unwrap();
+            assert!(snap.traffic.is_some());
+            assert_eq!(snap.monitors.len(), 1);
+            assert_eq!(snap.monitors[0].id, "m1");
+            assert!(!snap.monitors[0].samples.is_empty());
+        }
+        other => panic!("预期返回探针快照，实际为 {other:?}"),
+    }
+
+    session.send(Outgoing::request(
+        3,
+        Priority::Normal,
+        api::encode(&Request::ProbeHistory { hours: Some(24) }, &[]),
+    ));
+    let events = exchange(&mut conn, &mut session, 1).await;
+    let (_, reply) = reply_of(&events[0]).unwrap();
+    match reply {
+        Reply::Ok(value) => {
+            let hist: berth_node::probe::ProbeHistorySnapshot =
+                serde_json::from_value(value).unwrap();
+            assert_eq!(hist.hours, 24);
+            assert_eq!(hist.monitors.len(), 1);
+            assert_eq!(hist.monitors[0].id, "m1");
+            assert!(hist.monitors[0].sample_count >= 1);
+        }
+        other => panic!("预期返回 24h 探针历史，实际为 {other:?}"),
+    }
+    accept_task.abort();
 }

@@ -8,7 +8,11 @@
 // provider; only the image itself round-trips through here.
 
 import { base64ToBlob } from "@/lib/files/local-image"
-import { getTransport, probeRemoteBackgroundUrl } from "@/lib/transport"
+import {
+  getTransport,
+  isRemoteLiteMode,
+  probeRemoteBackgroundUrl,
+} from "@/lib/transport"
 
 // ─── Types ───
 
@@ -123,6 +127,8 @@ export function revokeBackgroundObjectUrl(
  * - 旧版宿主（无 `x-berth-background` 响应头）或桌面端回退到 `background_read` + Blob URL。
  */
 export async function resolveWorkspaceBackgroundUrl(): Promise<string | null> {
+  // 远程轻量模式跳过壁纸探测与下载，减少移动流量与合成开销
+  if (isRemoteLiteMode()) return null
   const remoteUrl = await probeRemoteBackgroundUrl()
   if (remoteUrl !== undefined) return remoteUrl
   const asset = await readWorkspaceBackground()

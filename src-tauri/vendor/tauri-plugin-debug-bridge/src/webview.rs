@@ -153,10 +153,12 @@ fn wrap_eval_js(js_code: &str, id: &str, as_expression: bool) -> String {
                     {{ id: '{id}', success: true, value: __result, error: null }}
                 );
             }} catch(__e) {{
-                await window.__TAURI_INTERNALS__.invoke(
-                    'plugin:debug-bridge|eval_callback',
-                    {{ id: '{id}', success: false, value: null, error: __e.toString() }}
-                );
+                try {{
+                    await window.__TAURI_INTERNALS__.invoke(
+                        'plugin:debug-bridge|eval_callback',
+                        {{ id: '{id}', success: false, value: null, error: String(__e) }}
+                    );
+                }} catch(_cbErr) {{}}
             }}
         }})()"#,
         code = code_body,

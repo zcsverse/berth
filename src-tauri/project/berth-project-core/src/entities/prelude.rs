@@ -14,3 +14,4 @@ pub use super::primary_tab::Entity as PrimaryTab;
 pub use super::project::Entity as Project;
 pub use super::project_agent_session_index::Entity as ProjectAgentSessionIndex;
 pub use super::quick_message::Entity as QuickMessage;
+pub use super::remote_session::Entity as RemoteSession;

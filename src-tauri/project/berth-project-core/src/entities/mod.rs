@@ -14,4 +14,7 @@ pub mod prelude;
 pub mod primary_tab;
 pub mod project;
 pub mod project_agent_session_index;
+pub mod provider_alert_sent;
+pub mod provider_subscription;
 pub mod quick_message;
+pub mod remote_session;

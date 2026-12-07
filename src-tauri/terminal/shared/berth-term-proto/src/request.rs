@@ -61,7 +61,7 @@ pub use session::{
 
 #[path = "request/server.rs"]
 mod server;
-pub use server::{KillServerRequest, ServerAccessRequest};
+pub use server::{KillServerRequest, ServerAccessRequest, WaitLifecycleEventRequest};
 
 #[path = "request/client.rs"]
 mod client;
@@ -340,6 +340,8 @@ pub enum Request {
     PaneWindow(PaneWindowRequest),
     /// Capability-gated pane output cursor that waits daemon-side for output.
     PaneOutputCursorWait(PaneOutputCursorWaitRequest),
+    /// Capability-gated daemon lifecycle change wait (replaces client inventory polling).
+    WaitLifecycleEvent(WaitLifecycleEventRequest),
 }
 
 impl Request {
@@ -392,6 +394,7 @@ impl Request {
             }
             Self::UnsubscribePaneOutput(_) => "unsubscribe-pane-output",
             Self::PaneOutputCursor(_) | Self::PaneOutputCursorWait(_) => "pane-output-cursor",
+            Self::WaitLifecycleEvent(_) => "wait-lifecycle-event",
             Self::SdkWaitForOutput(_) | Self::SdkWaitForOutputRef(_) => "sdk-wait-output",
             Self::CancelSdkWait(_) => "cancel-sdk-wait",
             Self::PaneInput(_) => "send-keys",

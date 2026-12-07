@@ -12,6 +12,9 @@ const subscribe = vi.fn(async () => () => {})
 vi.mock("@/lib/transport", () => ({
   getTransport: () => ({ call, subscribe }),
   isDesktop: () => true,
+  isHeadlessHost: () => false,
+  isRemoteLiteMode: () => false,
+  useRemoteLiteMode: () => false,
 }))
 
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.16.0" }))
@@ -30,6 +33,10 @@ vi.mock("@/lib/platform", () => ({ openUrl: vi.fn(), isDesktop: () => true }))
 // 这里测整页内容：分节过滤（侧栏选中哪节显示哪节）不在本测试范围。
 vi.mock("@/components/settings/settings-nav", () => ({
   useGeneralSectionShown: () => () => true,
+}))
+vi.mock("@/components/settings/mobile-general-settings-shell", () => ({
+  MobileGeneralSettingsShell: ({ children }: { children: React.ReactNode }) =>
+    children,
 }))
 vi.mock("./backup-settings", () => ({ BackupSettings: () => null }))
 vi.mock("./logs-settings", () => ({ LogsSettings: () => null }))

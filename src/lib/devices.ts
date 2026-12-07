@@ -6,6 +6,7 @@ import { create } from "zustand"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { subscribe } from "@/lib/platform"
 import { forgetDevice } from "@/lib/transport/device"
+import { useDeviceMetricsStore } from "@/stores/device-metrics-store"
 import type { FolderDetail } from "@/lib/types"
 
 export interface Device {
@@ -19,14 +20,144 @@ export interface Device {
   node?: DeviceNode | null
   /** 挑到侧栏显示的对方项目（主成员在对方的路径）；没挑过的不进侧栏。 */
   shown: string[]
+  /** 已保存的探针配置（未配置时为 `null` 或缺省）。 */
+  probeConfig?: DeviceProbeConfig | null
 }
+
+/** 周期流量统计口径。 */
+export type TrafficMode = "both" | "tx" | "rx" | "max"
+
+/** 价格计费周期。 */
+export type PricePeriod = "month" | "year" | "quarter" | "onetime"
+
+/** 设备资产元数据。 */
+export interface DeviceProbeMeta {
+  /** 国家/地区二位码（如 `US`/`HK`/`JP`/`CN`/`SG`/`DE`）。 */
+  region?: string
+  /** 备注条。 */
+  note?: string
+  /** 价格数值。 */
+  priceAmount?: number
+  /** 币种（如 `USD`/`CNY`/`EUR`）。 */
+  priceCurrency?: string
+  /** 计费周期。 */
+  pricePeriod?: PricePeriod
+  /** 到期日期（ISO `YYYY-MM-DD`）。 */
+  expiresAt?: string
+}
+
+/** 月流量配额配置。 */
+export interface TrafficQuotaConfig {
+  /** 周期流量上限（字节）。 */
+  limitBytes: number
+  /** 每月重置日（1..=28）。 */
+  resetDay?: number
+  /** 统计口径（默认 `both`）。 */
+  mode?: TrafficMode
+}
+
+/** 单个 TCPing 探测目标。 */
+export interface ProbeMonitorTarget {
+  id: string
+  name: string
+  host: string
+  port: number
+  intervalSecs?: number
+}
+
+/** 单台设备的探针配置（持久化于 `devices/<id|local>/probe.json`）。 */
+export interface DeviceProbeConfig {
+  meta?: DeviceProbeMeta
+  traffic?: TrafficQuotaConfig
+  monitors?: ProbeMonitorTarget[]
+  isWatcher?: boolean
+}
+
+/** 周期流量快照。 */
+export interface TrafficCycleSnapshot {
+  cycleStart: string
+  cycleRx: number
+  cycleTx: number
+  usedBytes: number
+  limitBytes: number
+  remainingBytes: number
+  daysUntilReset: number
+  resetDay: number
+  mode: TrafficMode
+}
+
+/** 单次 TCPing 探测样本。 */
+export interface ProbeSample {
+  at: number
+  rttMs: number | null
+}
+
+/** 单个目标的探测历史快照。 */
+export interface MonitorProbeSnapshot {
+  id: string
+  name: string
+  host: string
+  port: number
+  latestRttMs: number | null
+  lossPercent: number
+  samples: ProbeSample[]
+}
+
+/** 节点探针综合快照。 */
+export interface ProbeSnapshot {
+  at: number
+  traffic?: TrafficCycleSnapshot | null
+  monitors: MonitorProbeSnapshot[]
+  /** 远端节点版本过旧不支持探针快照时为 true。 */
+  unsupported?: boolean
+}
+
+/** 单个探测目标的 24h 完整历史与统计摘要。 */
+export interface MonitorHistorySnapshot {
+  id: string
+  name: string
+  host: string
+  port: number
+  avgRttMs?: number | null
+  minRttMs?: number | null
+  maxRttMs?: number | null
+  lossPercent: number
+  sampleCount: number
+  samples: ProbeSample[]
+}
+
+/** 节点探针长周期（默认 24h）延迟历史快照。 */
+export interface ProbeHistorySnapshot {
+  at: number
+  hours: number
+  monitors: MonitorHistorySnapshot[]
+  unsupported?: boolean
+}
+
+export type NodeErrorReason =
+  | "ssh_auth_failed"
+  | "network_unreachable"
+  | "port_blocked"
+  | "berth_not_installed"
+  | "version_mismatch"
+  | "host_not_running"
+  | "unknown"
+
+export type NodeTransportKind = "ssh" | "quic"
 
 /** 一条节点连接的状态（`berth_node::client::Status`）。 */
 export type NodeChannelStatus =
   | { state: "connecting"; attempt: number }
-  | { state: "online" }
-  | { state: "offline"; error: string; attempt: number; retry_in_ms: number }
-  | { state: "failed"; error: string }
+  | { state: "online"; rtt_ms?: number; transport?: NodeTransportKind }
+  | { state: "degraded"; rtt_ms: number; transport?: NodeTransportKind }
+  | {
+      state: "offline"
+      error: string
+      reason_code?: NodeErrorReason
+      attempt: number
+      retry_in_ms: number
+    }
+  | { state: "failed"; error: string; reason_code?: NodeErrorReason }
 
 export interface DeviceNode {
   /** 对方 berth 的路径。 */
@@ -49,6 +180,8 @@ export interface NodeOverview {
   window?: string | null
   /** GUI 没在运行但能起无界面宿主 */
   hostable?: boolean
+  /** 远端活跃终端数 */
+  activeTerminals?: number
   projects: NodeProject[]
 }
 
@@ -56,10 +189,11 @@ export interface DeviceCheck {
   ok: boolean
   /** 连不上时 ssh 的最后一行错误，或 `device.*` 错误码。 */
   message: string | null
+  reasonCode?: NodeErrorReason | null
   node?: DeviceNode | null
 }
 
-/** 设备面板（`devices` 插件）要选中的设备；从设备分组头打开面板时写入。 */
+/** 中心区多机设备面板当前选中的设备；从空间栏打开面板时写入。 */
 export const useDevicesPanelStore = create<{ selected: number | null }>()(
   () => ({
     selected: null,
@@ -72,24 +206,33 @@ export interface DeviceState {
   /** 连不上时 ssh 的错误或 `device.*` 错误码 */
   message: string | null
   keyMissing: boolean
+  /** 实时往返时延（毫秒） */
+  rttMs?: number | null
+  /** 当前传输通道（`ssh` / `quic`） */
+  transport?: NodeTransportKind | null
+  /** 是否高延迟降级 */
+  degraded?: boolean
+  /** 精确断连根因码 */
+  reasonCode?: NodeErrorReason | null
 }
 
 /**
  * 设备列表与在线状态的唯一来源：`DevicesProvider`（`components/devices/devices.tsx`）探测后写入，
- * 项目列表与插件接口层（`plugin-devices.ts`）读与订阅。
+ * 空间栏项目列表与多机设备面板共用这一份状态。
  */
 export const useDeviceSnapshotStore = create<{
   /** 本机（项目列表与设备面板把它当一台设备显示）；读到前为 null */
   local: LocalDevice | null
   devices: Device[]
   statusOf: (device: Device) => DeviceState
-  recheck: (device: Device) => void
+  /** 重新检测并返回结果（状态同时写进 store）。 */
+  recheck: (device: Device) => Promise<DeviceCheck>
   reload: () => void
 }>()(() => ({
   local: null,
   devices: [],
   statusOf: () => ({ state: "checking", message: null, keyMissing: false }),
-  recheck: () => {},
+  recheck: async () => ({ ok: false, message: null }),
   reload: () => {},
 }))
 
@@ -110,14 +253,52 @@ export interface LocalDevice {
   host: string
   os: string
   arch: string
+  probeConfig?: DeviceProbeConfig | null
 }
 export const localDevice = () => call<LocalDevice>("device.local")
+/** 读取设备探针配置（本机传 0）。 */
+export const getDeviceProbeConfig = (deviceId: number) =>
+  call<DeviceProbeConfig | null>("device.probeConfigGet", { deviceId })
+/** 保存设备探针配置并自动同步给在线节点（本机传 0）。 */
+export const setDeviceProbeConfig = (
+  deviceId: number,
+  config: DeviceProbeConfig
+) => call<DeviceProbeConfig>("device.probeConfigSet", { deviceId, config })
+/** 拉取设备探针快照（周期流量 + TCPing 环形历史；老版本节点优雅降级返回空快照）。 */
+export const fetchDeviceProbeSnapshot = (deviceId: number) =>
+  call<ProbeSnapshot>("device.probeSnapshot", { deviceId })
+/** 拉取设备长周期（默认 24h）延迟历史与统计摘要；老版本节点优雅降级返回空。 */
+export const fetchDeviceProbeHistory = (deviceId: number, hours = 24) =>
+  call<ProbeHistorySnapshot>("device.probeHistory", { deviceId, hours })
+/** 读取全局探测目标模板列表。 */
+export const getProbeTemplates = () =>
+  call<{ monitors: ProbeMonitorTarget[] }>("device.probeTemplatesGet")
+/** 保存全局探测目标模板列表。 */
+export const setProbeTemplates = (monitors: ProbeMonitorTarget[]) =>
+  call<{ monitors: ProbeMonitorTarget[] }>("device.probeTemplatesSet", {
+    monitors,
+  })
+/** 将探测目标模板批量应用到全部设备（支持 merge / replace 与可选本机）。 */
+export const applyProbeTemplate = (
+  monitors: ProbeMonitorTarget[],
+  mode: "replace" | "merge" = "merge",
+  includeLocal = true
+) =>
+  call<{ updated: number }>("device.probeApplyTemplate", {
+    monitors,
+    mode,
+    includeLocal,
+  })
 /** 测连接；带 `deviceId` 时顺带重新探测对方的 berth（`node` 非空即节点设备）。 */
 export const checkDevice = (target: string, deviceId?: number) =>
   call<DeviceCheck>("device.check", { target, deviceId })
-/** 先测连接，连得上才保存；失败抛出错误码或 ssh 错误。 */
-export const addDevice = (name: string, target: string) =>
-  call<Device>("device.add", { name, target })
+/** 先测连接，连得上才保存；传入 `password` 时用一次性密码自动配置公钥免密（不落盘密码）。 */
+export const addDevice = (name: string, target: string, password?: string) =>
+  call<Device>("device.add", {
+    name,
+    target,
+    ...(password ? { password } : {}),
+  })
 /** 对方项目「显示在侧栏」开关；返回新的选择。 */
 export const showDeviceProject = (
   deviceId: number,
@@ -127,6 +308,7 @@ export const showDeviceProject = (
 export const removeDevice = async (id: number) => {
   await call<null>("device.remove", { id })
   forgetDevice(id)
+  useDeviceMetricsStore.getState().remove(id)
 }
 /** `~/.ssh/config` 里尚未添加的 Host 别名。 */
 export const deviceCandidates = () => call<string[]>("device.candidates")
@@ -142,6 +324,59 @@ export const deviceNode = (deviceId: number) =>
 /** 到对方 GUI 的本机回环端口（`devices/workspace.rs`）；对方 GUI 未运行时失败。 */
 export const deviceConnect = (deviceId: number) =>
   call<{ port: number }>("device.connect", { deviceId })
+/** 立即重置退避并重连设备（不传 deviceId 则重连全部）。 */
+export const reconnectDevice = (deviceId?: number) =>
+  call<null>("device.reconnect", deviceId != null ? { deviceId } : {})
+/** 平滑重启远端 `berth serve`（不动 `berth-termd`）。 */
+export const restartDeviceServe = (deviceId: number) =>
+  call<{ ok: boolean; output: string }>("device.restartServe", { deviceId })
+/** 拉取远端最近 N 行服务日志（默认 200 行）。 */
+export const fetchDeviceLogs = (deviceId: number, lines = 200) =>
+  call<{ logs: string }>("device.logs", { deviceId, lines })
+/** 触发远端 `berth self-update` 平滑升级（不杀 `berth-termd`）。 */
+export const selfUpdateDevice = (deviceId: number, version?: string) =>
+  call<{ ok: boolean; output: string }>("device.selfUpdate", {
+    deviceId,
+    ...(version ? { version } : {}),
+  })
+/** 经 SSH 一键安装远端 `berth` 并拉起常驻服务。 */
+export const installDeviceBerth = (deviceId: number) =>
+  call<{ ok: boolean; output: string; node?: DeviceNode | null }>(
+    "device.installBerth",
+    { deviceId }
+  )
+/** 导出清单中的单台设备条目（仅名称、SSH target 与可选探针配置）。 */
+export interface DeviceInventoryItem {
+  name: string
+  target: string
+  probeConfig?: DeviceProbeConfig
+}
+
+/** 导出非敏感设备清单（仅名称、SSH target 与可选探针配置，不含密钥或凭据）。 */
+export interface DeviceInventoryFile {
+  version: number
+  devices: DeviceInventoryItem[]
+  localProbeConfig?: DeviceProbeConfig
+  probeTemplates?: ProbeMonitorTarget[]
+}
+export const exportDeviceInventory = () =>
+  call<DeviceInventoryFile>("device.export")
+/** 导入设备清单（按 target 去重，已存在设备补齐探针配置；支持本机探针配置与全局模板）。 */
+export const importDeviceInventory = (
+  devices: DeviceInventoryItem[],
+  localProbeConfig?: DeviceProbeConfig,
+  probeTemplates?: ProbeMonitorTarget[]
+) =>
+  call<{ added: number; skipped: number; probeUpdated?: number }>(
+    "device.import",
+    {
+      devices,
+      ...(localProbeConfig ? { localProbeConfig } : {}),
+      ...(probeTemplates && probeTemplates.length > 0
+        ? { probeTemplates }
+        : {}),
+    }
+  )
 /** 节点协议的请求（`berth_node::api::Request`），只列前端用到的：浏览对方目录、在对方添加项目。 */
 export type NodeRequest =
   | { op: "project_add"; path: string }
@@ -337,7 +572,9 @@ export function nodeOnline(
   status: NodeChannelStatus | null | undefined
 ): "checking" | "online" | "offline" {
   if (!status || status.state === "connecting") return "checking"
-  return status.state === "online" ? "online" : "offline"
+  return status.state === "online" || status.state === "degraded"
+    ? "online"
+    : "offline"
 }
 
 /** 连接失败是否因为还没配免密登录（服务器要密码）。 */

@@ -65,7 +65,10 @@ function GeneralSections({ page }: { page: keyof typeof GENERAL_SECTIONS }) {
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => {
-                    useGeneralSectionStore.setState({ section })
+                    useGeneralSectionStore.setState({
+                      section,
+                      mobileDetailOpen: true,
+                    })
                     openSettings(group)
                   }}
                   className={cn(

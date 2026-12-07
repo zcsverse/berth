@@ -8,7 +8,6 @@
 
 export {
   archivedModels,
-  isOfficialProvider,
   formatTokens,
   mergeFetchedModels,
   parseModelEntry,
@@ -58,3 +57,36 @@ export {
   type AgentProviderBinding,
   type ImportCcSwitchSummary,
 } from "./api"
+export {
+  listProviderSubscriptions,
+  saveProviderSubscription,
+  renewProviderSubscription,
+  consumeProviderResetCard,
+  evaluateProviderAlerts,
+  setProviderAlertPrefs,
+  sendDesktopNotification,
+  emptySubscriptionPayload,
+  daysUntilYmd,
+  monthlyEquivalentByCurrency,
+  nextManualResetTimestamp,
+  formatCountdownSeconds,
+  alertSeverityWeight,
+  type CycleUnit,
+  type BillingCycle,
+  type BillingMode,
+  type SubscriptionBilling,
+  type ManualResetCycle,
+  type QuotaResetConfig,
+  type ResetCard,
+  type ProviderSubscriptionPayload,
+  type ProviderAlertPrefs,
+  type AlertSeverity,
+  type AlertKind,
+  type ProviderAlert,
+  type TriggeredAlertNotification,
+  type ProviderAlertSnapshot,
+} from "./subscription"
+export {
+  extractBillingInfoFromPageText,
+  type ExtractedBillingInfo,
+} from "./page-extract"

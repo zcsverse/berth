@@ -147,4 +147,35 @@ describe("file reader persistence", () => {
     }
     expect(parseFileReaderState(JSON.stringify(saved)).tabs).toEqual([])
   })
+
+  it("round-trips browser tabs by id, url and title", () => {
+    const state = serializeFileReaderState(
+      [
+        {
+          id: "browser:agent-1-1",
+          kind: "browser",
+          folderId: null,
+          lifetime: "global",
+          url: "https://example.com/docs",
+          title: "Docs",
+          description: "https://example.com/docs",
+          path: null,
+          readonly: true,
+          loading: false,
+          saveState: "idle",
+          saveError: null,
+        },
+      ],
+      "browser:agent-1-1"
+    )
+    expect(parseFileReaderState(JSON.stringify(state)).tabs).toEqual([
+      {
+        kind: "browser",
+        id: "browser:agent-1-1",
+        url: "https://example.com/docs",
+        title: "Docs",
+        folderId: null,
+      },
+    ])
+  })
 })

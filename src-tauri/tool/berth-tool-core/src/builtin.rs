@@ -17,6 +17,8 @@ pub const EXPERT: &str = "berth-assistant";
 const FILES: &[(&str, &str)] = &[
     ("experts/berth-assistant.json", include_str!("../builtin/experts/berth-assistant.json")),
     ("prompts/berth-assistant.md", include_str!("../builtin/prompts/berth-assistant.md")),
+    ("mcp/berth.json", include_str!("../builtin/mcp/berth.json")),
+    ("skills/office-docs/SKILL.md", include_str!("../builtin/skills/office-docs/SKILL.md")),
 ];
 
 /// 对齐内置文件；返回本次写入的文件。
@@ -94,6 +96,18 @@ mod tests {
         let expert: serde_json::Value = serde_json::from_str(FILES[0].1).unwrap();
         assert_eq!(FILES[0].0, format!("experts/{EXPERT}.json"));
         assert_eq!(FILES[1].0, format!("prompts/{}.md", expert["prompt"].as_str().unwrap()));
+        assert_eq!(FILES[2].0, "mcp/berth.json");
+        let mcp: serde_json::Value = serde_json::from_str(FILES[2].1).unwrap();
+        assert_eq!(mcp["command"], "${BERTH_BIN}");
+        assert_eq!(mcp["args"], serde_json::json!(["mcp", "serve"]));
+        assert!(expert["mcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "berth"));
+        assert!(FILES
+            .iter()
+            .any(|(path, body)| *path == "skills/office-docs/SKILL.md" && body.contains("name: office-docs")));
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

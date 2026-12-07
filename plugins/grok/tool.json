@@ -64,18 +64,35 @@
           "grok",
           "private/usage-snapshot.js"
         ],
+        "credential": {
+          "kind": "json-file",
+          "path": "${home}/.grok/auth.json",
+          "tokenPointer": "/key",
+          "fromObjectValues": true,
+          "preferKeyPrefix": "https://auth.x.ai"
+        },
+        "request": {
+          "method": "GET",
+          "url": "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+          "headers": {
+            "Accept": "application/json"
+          }
+        },
         "planTypePointers": [
-          "/tier"
+          "/tier",
+          "/subscriptionTier"
         ],
         "windows": [
           {
             "id": "weekly",
             "label": "7d",
             "usedPercentPointers": [
-              "/credits/creditUsagePercent"
+              "/credits/creditUsagePercent",
+              "/creditUsagePercent"
             ],
             "resetsAtPointers": [
-              "/credits/currentPeriod/end"
+              "/credits/currentPeriod/end",
+              "/currentPeriod/end"
             ],
             "windowMinutes": 10080
           }

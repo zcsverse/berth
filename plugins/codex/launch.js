@@ -213,6 +213,22 @@ async function prepareSessionHome(
     const projects = (config.projects ??= {})
     projects[ctx.paths.cwd] ??= { trust_level: "trusted" }
   }
+  // 会话级本机 OTLP 日志上报：只推纯 token 统计，显式关闭 prompt 内容记录，不改用户全局配置。
+  if (ctx.telemetry?.endpoint && ctx.telemetry?.token) {
+    config.otel = {
+      ...(config.otel && typeof config.otel === "object" ? config.otel : {}),
+      log_user_prompt: false,
+      exporter: {
+        "otlp-http": {
+          endpoint: ctx.telemetry.endpoint,
+          protocol: "json",
+          headers: {
+            Authorization: `Bearer ${ctx.telemetry.token}`,
+          },
+        },
+      },
+    }
+  }
   await writeConfig(home, config)
   return selected
 }
@@ -624,6 +640,16 @@ async function assemble(
   const selected = await prepareSessionHome(ctx, home, terminal)
   const catalogPath = await writeProviderCatalog(ctx, home)
   const env = { ...provider.env, CODEX_HOME: home }
+  if (ctx.telemetry?.provider) {
+    const attrs = [
+      berth.env.vars.OTEL_RESOURCE_ATTRIBUTES,
+      `berth.provider=${ctx.telemetry.provider}`,
+      `berth.agent=${ctx.telemetry.agent || "codex"}`,
+    ]
+      .filter(Boolean)
+      .join(",")
+    env.OTEL_RESOURCE_ATTRIBUTES = attrs
+  }
   await installPlugins(selected, env)
   // 终端状态 hook 只给终端会话；群组 ACP 成员的状态由运行时直接收发。
   if (terminal) await writeBerthHooks(ctx, home, env)

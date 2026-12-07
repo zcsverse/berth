@@ -4,8 +4,12 @@ import { describe, expect, it, vi } from "vitest"
 import enMessages from "@/i18n/messages/en.json"
 
 const readAccountUsageMock = vi.hoisted(() => vi.fn())
+const subscribeUpdatedMock = vi.hoisted(() => vi.fn())
+const subscribeChangedMock = vi.hoisted(() => vi.fn())
 vi.mock("@/lib/transport/usage", () => ({
   readAccountUsage: readAccountUsageMock,
+  subscribeProviderUsageUpdated: subscribeUpdatedMock,
+  subscribeProviderUsageChanged: subscribeChangedMock,
 }))
 
 vi.mock("@/hooks/use-agent-profiles", () => ({
@@ -26,7 +30,10 @@ function renderUsage() {
 
 describe("StatusBarUsage", () => {
   beforeEach(() => {
+    window.localStorage.clear()
     readAccountUsageMock.mockReset()
+    subscribeUpdatedMock.mockReset().mockResolvedValue(() => {})
+    subscribeChangedMock.mockReset().mockResolvedValue(() => {})
   })
 
   it("renders nothing when all agents are missing (not signed in)", async () => {
@@ -41,7 +48,8 @@ describe("StatusBarUsage", () => {
     ).toBeNull()
   })
 
-  it("renders a badge with the max window percent for a ready agent", async () => {
+  it("renders a badge with max window percent, countdown, and 0% accounts", async () => {
+    const future = Date.now() + 3 * 3_600_000 + 30 * 60_000
     readAccountUsageMock.mockResolvedValue([
       {
         subject: "codex",
@@ -49,7 +57,7 @@ describe("StatusBarUsage", () => {
         planType: null,
         windows: [
           { id: "session", label: "5h", usedPercent: 42 },
-          { id: "weekly", label: "7d", usedPercent: 71 },
+          { id: "weekly", label: "7d", usedPercent: 71, resetsAt: future },
         ],
         diagnostics: [],
       },
@@ -64,11 +72,14 @@ describe("StatusBarUsage", () => {
     renderUsage()
     await vi.waitFor(() => {
       const trigger = screen.getByLabelText("Account usage")
-      // 徽章形态:图标 + 迷你进度条 + 最紧窗口的百分比与窗口名;agent 名只在悬停提示里。
-      expect(trigger.querySelector('[title="codex · 7d 71%"]')).not.toBeNull()
-      expect(trigger.textContent).toContain("71%7d")
-      // 0% 的不上栏
-      expect(trigger.textContent).not.toContain("0%7d")
+      // 徽章形态:图标 + 迷你进度条 + 百分比；0% 也照常显示；名字与倒计时放在悬停提示和弹层里
+      expect(trigger.textContent).toContain("71%")
+      expect(trigger.textContent).not.toContain("3h")
+      expect(trigger.textContent).toContain("0%")
+      expect(trigger.textContent).not.toContain("codex")
+      expect(trigger.textContent).not.toContain("grok")
+      const withTooltip = trigger.querySelector('[title*="codex · 7d 71%"]')
+      expect(withTooltip?.getAttribute("title")).toContain("3h")
       const bar = trigger.querySelector("[data-usage-bar], .h-\\[6px\\]")
       expect(bar).not.toBeNull()
     })
@@ -146,9 +157,14 @@ describe("StatusBarUsage", () => {
       },
     ])
 
-    // 打开弹层即强刷
+    // 打开弹层后点击手动刷新按钮触发强刷
     const trigger = screen.getByLabelText("Account usage")
     fireEvent.click(trigger)
+    const refreshBtn = document.querySelector(
+      "[data-berth-status-usage-refresh]"
+    ) as HTMLElement
+    expect(refreshBtn).not.toBeNull()
+    fireEvent.click(refreshBtn)
 
     // SWR 容错：依然保留 55% 的进度条，而不是把触发器打成红警叹号
     await vi.waitFor(() => {
@@ -184,7 +200,60 @@ describe("StatusBarUsage", () => {
     })
     document.dispatchEvent(event)
 
-    // 在 2 分钟保鲜期内，不应发起二次请求
+    // 在保鲜期内，不应发起二次请求
     expect(readAccountUsageMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("renders balance-only API provider usage with label and reacts to push events", async () => {
+    const { act } = await import("@testing-library/react")
+    let pushHandler: ((state: unknown) => void) | null = null
+    subscribeUpdatedMock.mockImplementation(
+      async (handler: (state: unknown) => void) => {
+        pushHandler = handler
+        return () => {}
+      }
+    )
+    readAccountUsageMock.mockResolvedValue([
+      {
+        subject: "provider:12",
+        label: "DeepSeek",
+        providerId: 12,
+        status: "ready",
+        planType: null,
+        windows: [
+          { id: "balance", label: "Balance", remaining: 42.5, unit: "CNY" },
+        ],
+        diagnostics: [],
+      },
+    ])
+    renderUsage()
+    await vi.waitFor(() => {
+      const trigger = screen.getByLabelText("Account usage")
+      // 底栏不显示名字，只显示图标和余量；名字在 title 里
+      expect(trigger.textContent).not.toContain("DeepSeek")
+      expect(trigger.textContent).toContain("42.50 CNY")
+      expect(
+        trigger.querySelector('[title="DeepSeek · 42.50 CNY"]')
+      ).not.toBeNull()
+    })
+
+    // 模拟设置页点击查余额后后端广播更新，状态栏毫秒级同步
+    await act(async () => {
+      pushHandler?.({
+        subject: "provider:12",
+        label: "DeepSeek",
+        providerId: 12,
+        status: "ready",
+        planType: null,
+        windows: [
+          { id: "balance", label: "Balance", remaining: 38, unit: "CNY" },
+        ],
+        diagnostics: [],
+      })
+    })
+    await vi.waitFor(() => {
+      const trigger = screen.getByLabelText("Account usage")
+      expect(trigger.textContent).toContain("38 CNY")
+    })
   })
 })

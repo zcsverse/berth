@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use berth_term_engine::events::{PaneSnapshotCoalescerRegistry, SubscriptionLimits};
 use berth_term_ipc::PeerIdentity;
 use berth_term_proto::{TerminalError, TerminalSize, WindowTarget, DAEMON_INSTANCE_TOKEN_HEX_LEN};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 
 use crate::daemon::ShutdownHandle;
 #[path = "handler_alerts.rs"]
@@ -136,6 +136,8 @@ pub(crate) struct RequestHandler {
     prompt_history: Arc<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Arc<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
+    /// 单调递增的生命周期版本号：session/window/pane 创建、关闭、退出或状态变化时递增。
+    lifecycle_version: Arc<watch::Sender<u64>>,
     startup_config_errors: Arc<Mutex<Vec<TerminalError>>>,
     server_socket_path: Arc<StdMutex<PathBuf>>,
     server_access: Arc<StdMutex<ServerAccessStore>>,
@@ -177,6 +179,7 @@ impl Clone for RequestHandler {
             prompt_history: self.prompt_history.clone(),
             wait_for: self.wait_for.clone(),
             hook_events: self.hook_events.clone(),
+            lifecycle_version: self.lifecycle_version.clone(),
             startup_config_errors: self.startup_config_errors.clone(),
             server_socket_path: self.server_socket_path.clone(),
             server_access: self.server_access.clone(),
@@ -214,6 +217,7 @@ pub(crate) struct WeakRequestHandler {
     prompt_history: Weak<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Weak<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
+    lifecycle_version: Weak<watch::Sender<u64>>,
     startup_config_errors: Weak<Mutex<Vec<TerminalError>>>,
     server_socket_path: Weak<StdMutex<PathBuf>>,
     server_access: Weak<StdMutex<ServerAccessStore>>,
@@ -249,6 +253,7 @@ impl WeakRequestHandler {
             prompt_history: self.prompt_history.upgrade()?,
             wait_for: self.wait_for.upgrade()?,
             hook_events: self.hook_events.clone(),
+            lifecycle_version: self.lifecycle_version.upgrade()?,
             startup_config_errors: self.startup_config_errors.upgrade()?,
             server_socket_path: self.server_socket_path.upgrade()?,
             server_access: self.server_access.upgrade()?,
@@ -400,6 +405,7 @@ impl RequestHandler {
             prompt_history: Arc::new(Mutex::new(prompt_support::PromptHistoryStore::default())),
             wait_for: Arc::new(StdMutex::new(WaitForStore::default())),
             hook_events,
+            lifecycle_version: Arc::new(watch::channel(0).0),
             startup_config_errors: Arc::new(Mutex::new(Vec::new())),
             server_socket_path: Arc::new(StdMutex::new(PathBuf::from("/tmp/rmux-test.sock"))),
             server_access: Arc::new(StdMutex::new(ServerAccessStore::new(owner_uid))),
@@ -441,6 +447,7 @@ impl RequestHandler {
             prompt_history: Arc::downgrade(&self.prompt_history),
             wait_for: Arc::downgrade(&self.wait_for),
             hook_events: self.hook_events.clone(),
+            lifecycle_version: Arc::downgrade(&self.lifecycle_version),
             startup_config_errors: Arc::downgrade(&self.startup_config_errors),
             server_socket_path: Arc::downgrade(&self.server_socket_path),
             server_access: Arc::downgrade(&self.server_access),

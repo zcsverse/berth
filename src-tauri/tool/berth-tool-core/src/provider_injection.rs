@@ -117,12 +117,77 @@ pub struct ProxyRoute<'a> {
     pub token: &'a str,
 }
 
+/// 服务商 `discovery_json` 的强类型只读视图（统一兼容旧字段名 `groupKeys` / `api_url`）。
+/// 各模块不再各自手写 `serde_json::Value` 查键。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryConfig {
+    #[serde(default)]
+    pub endpoints: BTreeMap<String, DiscoveryEndpoint>,
+    #[serde(default, alias = "groupKeys")]
+    pub key_groups: Vec<DiscoveryKeyGroup>,
+    #[serde(default)]
+    pub via_proxy: bool,
+    #[serde(default)]
+    pub show_in_status_bar: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryEndpoint {
+    #[serde(default, alias = "api_url")]
+    pub api_url: Option<String>,
+    #[serde(default, alias = "api_key")]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryKeyGroup {
+    #[serde(default)]
+    pub id: Option<Value>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+impl DiscoveryConfig {
+    /// 宽松解析 `discovery_json`；空串或损坏 JSON 返回默认值。
+    pub fn parse(raw: Option<&str>) -> Self {
+        raw.and_then(|s| serde_json::from_str::<Self>(s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 取某个协议端点的非空 URL。
+    pub fn endpoint_url(&self, protocol: &str) -> Option<String> {
+        self.endpoints
+            .get(protocol)
+            .and_then(|ep| ep.api_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// 取首个非空分组 Key（供余额查询回退）。
+    pub fn first_group_key(&self) -> Option<String> {
+        self.key_groups
+            .iter()
+            .filter_map(|g| g.key.as_deref())
+            .map(str::trim)
+            .find(|k| !k.is_empty())
+            .map(str::to_owned)
+    }
+}
+
 /// 档案是否开启「经 Berth 代理」（`discovery_json.viaProxy`）。
 pub fn via_proxy(discovery_json: Option<&str>) -> bool {
-    discovery_json
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.get("viaProxy")?.as_bool())
-        .unwrap_or(false)
+    DiscoveryConfig::parse(discovery_json).via_proxy
+}
+
+/// 档案是否开启「在状态栏显示用量」（`discovery_json.showInStatusBar`）。
+pub fn show_in_status_bar(discovery_json: Option<&str>) -> bool {
+    DiscoveryConfig::parse(discovery_json).show_in_status_bar
 }
 
 /// 某协议实际访问的上游根地址与 Key：端点覆盖主地址 / 主 Key，分组 Key 优先。
@@ -161,24 +226,18 @@ fn path_safe(group: &str) -> bool {
 
 /// 档案声明了端点的协议；旧档案只有 `api_url`，任何协议名都解析到它，记作 `any`。
 pub fn endpoint_protocols(discovery_json: Option<&str>) -> Vec<String> {
-    let declared: Vec<String> = discovery_json
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| {
-            let endpoints = value.get("endpoints")?.as_object()?;
-            Some(
-                endpoints
-                    .iter()
-                    .filter(|(_, endpoint)| {
-                        endpoint
-                            .get("apiUrl")
-                            .and_then(Value::as_str)
-                            .is_some_and(|url| !url.trim().is_empty())
-                    })
-                    .map(|(protocol, _)| protocol.clone())
-                    .collect(),
-            )
+    let config = DiscoveryConfig::parse(discovery_json);
+    let declared: Vec<String> = config
+        .endpoints
+        .into_iter()
+        .filter(|(_, endpoint)| {
+            endpoint
+                .api_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
         })
-        .unwrap_or_default();
+        .map(|(protocol, _)| protocol)
+        .collect();
     if declared.is_empty() {
         vec!["any".to_owned()]
     } else {

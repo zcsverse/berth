@@ -26,7 +26,8 @@ Berth 插件（`$BERTH_HOME/tools/<id>/`）只能往本表列出的位置接入�
 | `agent.interruptKey` | `…interruptKey` | 终端打断键（`src/lib/terminal/agent-panes.ts`） |
 | `agent.acp` | `…acp`（布尔）+ `launch.js` 导出 `acp(ctx)` | 能否进群当 ACP 成员（`berth group join --acp`，`src-tauri/project/berth-group/src/acp.rs`） |
 | `guide` | `usage.md` | 设置页「工具」详情、`berth tools show <id>`；非 Agent 插件启用时列进 `berth guide --brief`，各 Agent 的 `launch.js` 把它（`ctx.brief`）追加进系统提示词 |
-| `preview` | `extensions["org.berth.preview"]`：`extensions`（后缀）、`argv`、`protocol`、可选 `script`（包内文件） | 文件标签页实时预览（`src-tauri/src/preview_watch/`） |
+| `preview` | `extensions["org.berth.preview"]`：`extensions`（后缀）、`argv`、`protocol`、可选 `script`（包内文件） | 第三方格式或自定义文件标签页实时预览（`src-tauri/src/preview_watch/`）；`.docx`/`.pptx`/`.xlsx` 默认已由内置 Office 查看器处理 |
+| `office.actions` | `extensions["org.berth.office.actions"]`：动作数组 `[{ id, label, icon?, extensions, script?, argv?, paramsSchema? }]` | 内置 Office 文档查看器工具栏动作（`src-tauri/core/berth-core/src/commands/office.rs`、`src/components/files/office/office-toolbar.tsx`） |
 | `extract` | `extensions["org.berth.extract"]`：`extensions`、`argv` | 当前文档文本抽取，给 Agent 的上下文（`workspace_state/current_document.rs`） |
 | `install` | `extensions["org.berth.install"]`：`bin`、`paths.unix/windows`、`version`，可选 `update`、`latest`；包内 `install.sh` / `install.ps1` | 预览缺程序时的一键安装；设置 → 工具 的安装状态、检查更新与更新（`commands/preview_tools.rs`） |
 | `view` | `contributes.view`：`id`、`title`、`icon`、`location`（`sidebar` / `tab`）、`script`（第 1 层）或 `page`（第 2 层，只在侧栏） | 侧栏活动栏入口与原生渲染（`src-tauri/src/commands/plugin_views.rs`、`src/components/plugins/plugin-view-panel.tsx`），页面在 `plugin-page-frame.tsx`；视图数据格式见 `docs/plugin-architecture.md` §4.1，调试用 `berth tools call <id> <脚本> --hook render` |
@@ -35,9 +36,30 @@ Berth 插件（`$BERTH_HOME/tools/<id>/`）只能往本表列出的位置接入�
 
 封闭键表在 `berth-tool-core/src/package.rs` 的 `AGENT_KEYS` / `KNOWN_EXTENSIONS`，改动时与本表同步。
 
-### 文件工具（preview / extract / install）
+### 文件工具（preview / office.actions / extract / install）
 
-**边界**：哪些格式算「文档」、怎么打开（标签页、工具栏、刷新、自动预览）、沙箱与脚本注入、拾取元素交给
+**内置 Office 查看器与 `org.berth.preview` 的关系**：`.docx` / `.pptx` / `.xlsx` 默认由 Berth 内置 OOXML 引擎与 Office 文档查看器直接打开、大纲导航与轻改，不再要求安装外部预览插件；`org.berth.preview`（`watch/1` 协议）仍保留供第三方格式或自定义预览器使用。
+
+**Office 工具栏插件动作（`org.berth.office.actions`）**：插件可为 `.docx` / `.pptx` / `.xlsx` 文档查看器注册自定义工具栏动作（如格式转换、模板校验、导出脚本），由 `berth-tool-core/src/file_tools.rs` 解析，只对**启用**的插件生效：
+
+```json
+"org.berth.office.actions": [
+  {
+    "id": "export-pdf",
+    "label": { "zh-CN": "导出 PDF", "en": "Export PDF" },
+    "icon": "file-output",
+    "extensions": ["docx", "pptx"],
+    "script": "private/export-pdf.js",
+    "argv": ["{file}", "--paths", "{paths}"],
+    "paramsSchema": { "type": "object", "properties": {} }
+  }
+]
+```
+
+- 字段：`id`（`[a-z0-9-]+`，同插件内唯一）、`label`（非空字符串或 `{ "<语言>": "<文本>" }`）、`icon`（可选）、`extensions`（`docx` / `pptx` / `xlsx`）、`script`（可选，包内脚本相对路径，不得逃逸插件目录；`.js`/`.mjs`/`.cjs` 用 `node`、`.py` 用 `python3`、其余直接执行）、`argv`（命令参数模板；省略 `script` 时配合 `org.berth.install` 指定的程序或 `argv[0]` 执行）、`paramsSchema`（可选 JSON Schema 对象）。
+- 占位符与环境变量：宿主在执行时展开 `argv` 中的整段 `{file}`（文档绝对路径）与 `{paths}`（当前选中元素的 `data-path` 数组的 JSON 字符串），若使用 `script` 且 `argv` 为空则默认传入 `[file, pathsJson]`；同时注入环境变量 `BERTH_OFFICE_FILE` 与 `BERTH_OFFICE_PATHS`，工作目录设为插件包目录。
+
+**边界（preview / extract / install）**：哪些格式算「文档」、怎么打开（标签页、工具栏、刷新、自动预览）、沙箱与脚本注入、拾取元素交给
 Agent、当前文档进上下文、缺程序时提示安装，都归 Berth；插件只提供实现：用哪个程序、`watch/1` 服务、
 渲染器的 DOM 适配脚本、文本抽取命令、安装脚本。格式目录是宿主的 `file_tools::DOCUMENT_FORMATS`
 （docx / xlsx / pptx，前端 `OFFICE_EXTENSIONS` 同步）——没装插件时也要按文档打开并提示安装，所以不能
@@ -155,5 +177,4 @@ berth tools check aider
 | PDF 文本抽取 | `current_document.rs` 写死 `pdftotext` | 按需改走 `extract` |
 | 启动栏选项来源 | `optionsFrom`：`experts`、`projectSessions`、`providerModels`、`providerVendor` | 按需 |
 
-前端按 Berth 的文档格式目录把 docx / xlsx / pptx 归为 Office 文档（标签页类型、拾取单元 `office`），这是
-宿主的格式分类，不是工具选择；由哪个插件、哪个程序预览只由上面的声明决定。
+前端按 Berth 的文档格式目录把 docx / xlsx / pptx 归为 Office 文档（标签页类型、拾取单元 `office`），默认由内置 Office 查看器处理，并通过 `org.berth.office.actions` 挂载启用的插件工具栏动作；第三方格式预览与文本抽取由上面的 `preview` / `extract` / `install` 声明决定。
