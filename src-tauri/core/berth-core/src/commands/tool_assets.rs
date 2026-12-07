@@ -1033,6 +1033,13 @@ fn read_package_document(package: &Path, name: &str) -> Result<Option<String>, A
         .map_err(AppCommandError::io)
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        tool_assets(core, request: ToolAssetsRequest) => tool_assets(request);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,12 +1133,5 @@ mod tests {
             None => std::env::remove_var("BERTH_HOME"),
         }
         let _ = std::fs::remove_dir_all(home);
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        tool_assets(core, request: ToolAssetsRequest) => tool_assets(request);
     }
 }

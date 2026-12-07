@@ -601,6 +601,20 @@ pub async fn preview_watch_refresh_html(port: u16) -> Result<String, AppCommandE
         .map_err(Into::into)
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        install_preview_tool(core, task_id: String, path: String, tool_id: Option<String>, update: Option<bool>) =>
+            install_preview_tool(task_id, path, tool_id, update, core.emitter.clone());
+        start_preview_watch(core, root_path: String, path: String) =>
+            start_preview_watch(root_path, path, core.emitter.clone());
+        tool_update_check(core, tool_id: String) => tool_update_check(tool_id);
+        preview_tool_status(core, tool_id: String) => async { Ok::<_, crate::app_error::AppCommandError>(preview_tool_status(tool_id).await) };
+        stop_preview_watch(core, root_path: String, path: String) => stop_preview_watch(root_path, path);
+        preview_watch_refresh_html(core, port: u16) => preview_watch_refresh_html(port);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,19 +835,5 @@ mod tests {
         let tail = bounded_tail(&multibyte, 800);
         assert!(tail.starts_with('…'));
         assert!(tail.chars().skip(1).all(|c| c == 'あ'));
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        install_preview_tool(core, task_id: String, path: String, tool_id: Option<String>, update: Option<bool>) =>
-            install_preview_tool(task_id, path, tool_id, update, core.emitter.clone());
-        start_preview_watch(core, root_path: String, path: String) =>
-            start_preview_watch(root_path, path, core.emitter.clone());
-        tool_update_check(core, tool_id: String) => tool_update_check(tool_id);
-        preview_tool_status(core, tool_id: String) => async { Ok::<_, crate::app_error::AppCommandError>(preview_tool_status(tool_id).await) };
-        stop_preview_watch(core, root_path: String, path: String) => stop_preview_watch(root_path, path);
-        preview_watch_refresh_html(core, port: u16) => preview_watch_refresh_html(port);
     }
 }

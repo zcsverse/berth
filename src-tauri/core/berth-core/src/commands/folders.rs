@@ -499,14 +499,14 @@ pub async fn get_folder(
     folder_id: i32,
 ) -> Result<FolderDetail, DbError> {
     let db = &core.db;
-    get_folder_core(&db, folder_id).await
+    get_folder_core(db, folder_id).await
 }
 
 pub async fn load_folder_history(
     core: &crate::Core,
 ) -> Result<Vec<FolderHistoryEntry>, AppCommandError> {
     let db = &core.db;
-    load_folder_history_core(&db).await
+    load_folder_history_core(db).await
 }
 
 pub async fn remove_folder_from_history(
@@ -514,21 +514,21 @@ pub async fn remove_folder_from_history(
     path: String,
 ) -> Result<(), AppCommandError> {
     let db = &core.db;
-    remove_folder_from_history_core(&db, path).await
+    remove_folder_from_history_core(db, path).await
 }
 
 pub async fn list_open_folder_details(
     core: &crate::Core,
 ) -> Result<Vec<FolderDetail>, AppCommandError> {
     let db = &core.db;
-    list_open_folder_details_core(&db).await
+    list_open_folder_details_core(db).await
 }
 
 pub async fn list_all_folder_details(
     core: &crate::Core,
 ) -> Result<Vec<FolderDetail>, AppCommandError> {
     let db = &core.db;
-    list_all_folder_details_core(&db).await
+    list_all_folder_details_core(db).await
 }
 
 pub async fn open_folder(
@@ -536,7 +536,7 @@ pub async fn open_folder(
     path: String,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    open_folder_core(&db, path).await
+    open_folder_core(db, path).await
 }
 
 pub async fn open_worktree_folder(
@@ -545,7 +545,7 @@ pub async fn open_worktree_folder(
     source_folder_id: i32,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    open_worktree_folder_core(&db, path, source_folder_id).await
+    open_worktree_folder_core(db, path, source_folder_id).await
 }
 
 pub async fn open_folder_in_workspace(
@@ -554,7 +554,7 @@ pub async fn open_folder_in_workspace(
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
     let emitter = core.emitter.clone();
-    open_folder_in_workspace_core(&emitter, &db, path).await
+    open_folder_in_workspace_core(&emitter, db, path).await
 }
 
 pub async fn open_folder_by_id(
@@ -562,7 +562,7 @@ pub async fn open_folder_by_id(
     folder_id: i32,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    open_folder_by_id_core(&db, folder_id).await
+    open_folder_by_id_core(db, folder_id).await
 }
 
 pub async fn remove_folder_from_workspace(
@@ -574,9 +574,9 @@ pub async fn remove_folder_from_workspace(
     let db = &core.db;
     let manager = &core.terminals;
     if delete_worktree.unwrap_or(false) {
-        remove_worktree_directory_core(&db, &manager, folder_id, force.unwrap_or(false)).await?;
+        remove_worktree_directory_core(db, manager, folder_id, force.unwrap_or(false)).await?;
     }
-    remove_folder_from_workspace_core(&core.emitter.clone(), &db, folder_id, Some(&manager))
+    remove_folder_from_workspace_core(&core.emitter.clone(), db, folder_id, Some(manager))
         .await
 }
 
@@ -587,7 +587,7 @@ pub async fn rename_worktree(
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
     let manager = &core.terminals;
-    rename_worktree_core(&db, &manager, folder_id, &name).await
+    rename_worktree_core(db, manager, folder_id, &name).await
 }
 
 /// 一批项目的成员（侧栏展开、当前项目的 worktree 指纹变化时现读），项目 id → 成员；登记群组
@@ -632,7 +632,7 @@ pub async fn reorder_folders(
     ids: Vec<i32>,
 ) -> Result<(), AppCommandError> {
     let db = &core.db;
-    reorder_folders_core(&db, ids).await
+    reorder_folders_core(db, ids).await
 }
 
 pub async fn update_folder_alias(
@@ -643,7 +643,7 @@ pub async fn update_folder_alias(
     pinned: Option<bool>,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    update_folder_alias_core(&db, folder_id, alias, update_alias, pinned).await
+    update_folder_alias_core(db, folder_id, alias, update_alias, pinned).await
 }
 
 pub async fn update_folder_default_agent(
@@ -652,7 +652,7 @@ pub async fn update_folder_default_agent(
     default_agent_type: Option<crate::models::agent::AgentType>,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    update_folder_default_agent_core(&db, folder_id, default_agent_type).await
+    update_folder_default_agent_core(db, folder_id, default_agent_type).await
 }
 
 pub async fn create_folder_directory(
@@ -736,7 +736,30 @@ pub async fn resolve_worktree_folder(
     branch: String,
 ) -> Result<WorktreeResolution, AppCommandError> {
     let db = &core.db;
-    resolve_worktree_folder_core(&db, repo_path, branch).await
+    resolve_worktree_folder_core(db, repo_path, branch).await
+}
+
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        get_folder(core, folder_id: i32) => get_folder(&core, folder_id);
+        load_folder_history(core) => load_folder_history(&core);
+        remove_folder_from_history(core, path: String) => remove_folder_from_history(&core, path);
+        list_open_folder_details(core) => list_open_folder_details(&core);
+        list_all_folder_details(core) => list_all_folder_details(&core);
+        open_folder(core, path: String) => open_folder(&core, path);
+        open_worktree_folder(core, path: String, source_folder_id: i32) => open_worktree_folder(&core, path, source_folder_id);
+        open_folder_in_workspace(core, path: String) => open_folder_in_workspace(&core, path);
+        open_folder_by_id(core, folder_id: i32) => open_folder_by_id(&core, folder_id);
+        remove_folder_from_workspace(core, folder_id: i32, delete_worktree: Option<bool>, force: Option<bool>) => remove_folder_from_workspace(&core, folder_id, delete_worktree, force);
+        rename_worktree(core, folder_id: i32, name: String) => rename_worktree(&core, folder_id, name);
+        list_project_members(core, project_ids: Vec<i32>) => list_project_members(&core, project_ids);
+        reorder_folders(core, ids: Vec<i32>) => reorder_folders(&core, ids);
+        update_folder_alias(core, folder_id: i32, alias: Option<String>, update_alias: Option<bool>, pinned: Option<bool>) => update_folder_alias(&core, folder_id, alias, update_alias, pinned);
+        update_folder_default_agent(core, folder_id: i32, default_agent_type: Option<crate::models::agent::AgentType>) => update_folder_default_agent(&core, folder_id, default_agent_type);
+        create_folder_directory(core, path: String) => create_folder_directory(path);
+        resolve_worktree_folder(core, repo_path: String, branch: String) => resolve_worktree_folder(&core, repo_path, branch);
+    }
 }
 
 /// Accumulates a commit's file changes, merging the `--raw` (status) and
@@ -1086,28 +1109,5 @@ mod tests {
             .await
             .expect("clear agent");
         assert_eq!(cleared.default_agent_type, None);
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        get_folder(core, folder_id: i32) => get_folder(&core, folder_id);
-        load_folder_history(core) => load_folder_history(&core);
-        remove_folder_from_history(core, path: String) => remove_folder_from_history(&core, path);
-        list_open_folder_details(core) => list_open_folder_details(&core);
-        list_all_folder_details(core) => list_all_folder_details(&core);
-        open_folder(core, path: String) => open_folder(&core, path);
-        open_worktree_folder(core, path: String, source_folder_id: i32) => open_worktree_folder(&core, path, source_folder_id);
-        open_folder_in_workspace(core, path: String) => open_folder_in_workspace(&core, path);
-        open_folder_by_id(core, folder_id: i32) => open_folder_by_id(&core, folder_id);
-        remove_folder_from_workspace(core, folder_id: i32, delete_worktree: Option<bool>, force: Option<bool>) => remove_folder_from_workspace(&core, folder_id, delete_worktree, force);
-        rename_worktree(core, folder_id: i32, name: String) => rename_worktree(&core, folder_id, name);
-        list_project_members(core, project_ids: Vec<i32>) => list_project_members(&core, project_ids);
-        reorder_folders(core, ids: Vec<i32>) => reorder_folders(&core, ids);
-        update_folder_alias(core, folder_id: i32, alias: Option<String>, update_alias: Option<bool>, pinned: Option<bool>) => update_folder_alias(&core, folder_id, alias, update_alias, pinned);
-        update_folder_default_agent(core, folder_id: i32, default_agent_type: Option<crate::models::agent::AgentType>) => update_folder_default_agent(&core, folder_id, default_agent_type);
-        create_folder_directory(core, path: String) => create_folder_directory(path);
-        resolve_worktree_folder(core, repo_path: String, branch: String) => resolve_worktree_folder(&core, repo_path, branch);
     }
 }

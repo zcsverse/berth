@@ -438,7 +438,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
                 folder_id,
                 rows,
                 cols,
-                client_id: client_id.or_else(|| Some(caller.window)),
+                client_id: client_id.or(Some(caller.window)),
             };
             let extra_env = prepare_credential_env(&core.data_dir);
             // Agent 启动：选中档案写成一次性启动档案，`--berth-provider <文件>` 走独立 argv

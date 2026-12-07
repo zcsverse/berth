@@ -554,6 +554,13 @@ pub async fn editor_language_pack_operation(
     editor_language_pack_operation_core(&data_dir, operation).await
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        editor_language_pack_operation(core, operation: LanguagePackOperation) => editor_language_pack_operation(&core, operation);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine;
@@ -601,12 +608,5 @@ mod tests {
         assert!(snapshot.catalog.is_empty());
         assert!(snapshot.installed.is_empty());
         assert_eq!(snapshot.catalog_status, "unconfigured");
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        editor_language_pack_operation(core, operation: LanguagePackOperation) => editor_language_pack_operation(&core, operation);
     }
 }

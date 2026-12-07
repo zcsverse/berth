@@ -287,6 +287,18 @@ pub async fn read_log_file(
     read_log_file_core(&name, max_bytes)
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        get_log_settings(core) => get_log_settings(&core);
+        set_log_settings(core, settings: LogSettings) => set_log_settings(&core, settings);
+        get_recent_logs(core, limit: usize, min_level: Option<LogLevel>, search: Option<String>) => get_recent_logs(limit, min_level, search);
+        list_log_files(core) => list_log_files();
+        open_logs_dir(core) => open_logs_dir();
+        read_log_file(core, name: String, max_bytes: Option<usize>) => read_log_file(name, max_bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,17 +435,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(raw, r#"{"level":"debug"}"#);
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        get_log_settings(core) => get_log_settings(&core);
-        set_log_settings(core, settings: LogSettings) => set_log_settings(&core, settings);
-        get_recent_logs(core, limit: usize, min_level: Option<LogLevel>, search: Option<String>) => get_recent_logs(limit, min_level, search);
-        list_log_files(core) => list_log_files();
-        open_logs_dir(core) => open_logs_dir();
-        read_log_file(core, name: String, max_bytes: Option<usize>) => read_log_file(name, max_bytes);
     }
 }

@@ -805,7 +805,7 @@ fn list_workspace_files_blocking(
             }
         }
         // 稳定排序：同分保持遍历字母序。
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|b| std::cmp::Reverse(b.0));
         scored.truncate(cap);
         return Ok(scored.into_iter().map(|(_, entry)| entry).collect());
     }
@@ -2145,6 +2145,29 @@ mod file_tree_symlink_tests {
     }
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        get_home_directory(core) => get_home_directory();
+        list_directory_entries(core, path: String) => list_directory_entries(path);
+        list_directory_with_files(core, path: String) => list_directory_with_files(path);
+        get_file_tree(core, path: String, max_depth: Option<usize>) => get_file_tree(path, max_depth);
+        list_workspace_files(core, path: String, query: Option<String>, limit: Option<usize>) => list_workspace_files(path, query, limit);
+        resolve_workspace_reference(core, root: String, text: String) => resolve_workspace_reference(root, text);
+        read_file_base64(core, path: String, max_bytes: Option<usize>) => read_file_base64(path, max_bytes);
+        read_workspace_file_base64(core, root_path: String, path: String, max_bytes: Option<usize>) => read_workspace_file_base64(root_path, path, max_bytes);
+        read_file_preview(core, root_path: String, path: String) => read_file_preview(root_path, path);
+        read_file_for_edit(core, root_path: String, path: String) => read_file_for_edit(root_path, path);
+        save_file_content(core, root_path: String, path: String, content: Option<String>, expected_etag: Option<String>, patch: Option<TextPatch>, sha256: Option<String>) => save_file_content(root_path, path, content, expected_etag, patch, sha256);
+        save_file_copy(core, root_path: String, path: String, content: String) => save_file_copy(root_path, path, content);
+        rename_file_tree_entry(core, root_path: String, path: String, new_name: String) => rename_file_tree_entry(root_path, path, new_name);
+        move_file_tree_entry(core, root_path: String, source_path: String, dest_dir: String) => move_file_tree_entry(root_path, source_path, dest_dir);
+        copy_file_tree_entry(core, source: String, root_path: String, dest_dir: String) => copy_file_tree_entry(source, root_path, dest_dir);
+        delete_file_tree_entry(core, root_path: String, path: String) => delete_file_tree_entry(root_path, path);
+        create_file_tree_entry(core, root_path: String, path: String, name: String, kind: String) => create_file_tree_entry(root_path, path, name, kind);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2634,28 +2657,5 @@ mod tests {
         .unwrap();
         assert!(subseq.iter().any(|e| e.path == "src/deep/sub/rtr_file.rs"));
         assert!(!subseq.iter().any(|e| e.path == "src/alpha.md"));
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        get_home_directory(core) => get_home_directory();
-        list_directory_entries(core, path: String) => list_directory_entries(path);
-        list_directory_with_files(core, path: String) => list_directory_with_files(path);
-        get_file_tree(core, path: String, max_depth: Option<usize>) => get_file_tree(path, max_depth);
-        list_workspace_files(core, path: String, query: Option<String>, limit: Option<usize>) => list_workspace_files(path, query, limit);
-        resolve_workspace_reference(core, root: String, text: String) => resolve_workspace_reference(root, text);
-        read_file_base64(core, path: String, max_bytes: Option<usize>) => read_file_base64(path, max_bytes);
-        read_workspace_file_base64(core, root_path: String, path: String, max_bytes: Option<usize>) => read_workspace_file_base64(root_path, path, max_bytes);
-        read_file_preview(core, root_path: String, path: String) => read_file_preview(root_path, path);
-        read_file_for_edit(core, root_path: String, path: String) => read_file_for_edit(root_path, path);
-        save_file_content(core, root_path: String, path: String, content: Option<String>, expected_etag: Option<String>, patch: Option<TextPatch>, sha256: Option<String>) => save_file_content(root_path, path, content, expected_etag, patch, sha256);
-        save_file_copy(core, root_path: String, path: String, content: String) => save_file_copy(root_path, path, content);
-        rename_file_tree_entry(core, root_path: String, path: String, new_name: String) => rename_file_tree_entry(root_path, path, new_name);
-        move_file_tree_entry(core, root_path: String, source_path: String, dest_dir: String) => move_file_tree_entry(root_path, source_path, dest_dir);
-        copy_file_tree_entry(core, source: String, root_path: String, dest_dir: String) => copy_file_tree_entry(source, root_path, dest_dir);
-        delete_file_tree_entry(core, root_path: String, path: String) => delete_file_tree_entry(root_path, path);
-        create_file_tree_entry(core, root_path: String, path: String, name: String, kind: String) => create_file_tree_entry(root_path, path, name, kind);
     }
 }

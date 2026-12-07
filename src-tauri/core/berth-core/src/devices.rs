@@ -1466,9 +1466,10 @@ impl DeviceProbeConfig {
     }
 }
 
+type LocalProbeSlot = Mutex<Option<(PathBuf, Arc<ProbeRuntime>)>>;
+
 /// 本机进程内探针运行时（复用 `berth_node::probe::ProbeRuntime`，不启子进程）。
-static LOCAL_PROBE: LazyLock<Mutex<Option<(PathBuf, Arc<ProbeRuntime>)>>> =
-    LazyLock::new(|| Mutex::new(None));
+static LOCAL_PROBE: LazyLock<LocalProbeSlot> = LazyLock::new(|| Mutex::new(None));
 
 fn probe_dir(mount_root: &Path, device_id: i32) -> PathBuf {
     if device_id == 0 {

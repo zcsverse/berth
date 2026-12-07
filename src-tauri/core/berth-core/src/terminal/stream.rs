@@ -621,13 +621,13 @@ pub(super) async fn handle_attach_command(
                         rows,
                         cols,
                     )));
-                    return false;
+                    false
                 }
                 Err(error) => {
                     let terminal_error = terminal_error_from_sdk(error, Some(terminal_id));
                     let fatal = is_fatal_attachment_error(&terminal_error);
                     let _ = reply.send(Err(operation_error_for_terminal(terminal_error)));
-                    return fatal;
+                    fatal
                 }
             }
         }

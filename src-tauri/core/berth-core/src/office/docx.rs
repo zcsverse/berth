@@ -33,8 +33,10 @@ enum BodyNode {
     Table { index: usize, span: Span },
 }
 
+type ScannedBodyNodes = (Vec<BodyNode>, Option<usize>, Option<usize>);
+
 /// 扫描 `<w:body>` 的直接子节点 `<w:p>`、`<w:tbl>` 以及 `<w:sectPr>` 的起始位置。
-fn scan_body_nodes(xml: &str) -> Result<(Vec<BodyNode>, Option<usize>, Option<usize>), OfficeError> {
+fn scan_body_nodes(xml: &str) -> Result<ScannedBodyNodes, OfficeError> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
     let mut depth: usize = 0;
@@ -242,12 +244,11 @@ fn parse_paragraph_info(p_xml: &str) -> (String, Option<String>, TextFormat) {
                 match name {
                     b"t" => in_t = false,
                     b"pPr" => in_ppr = false,
-                    b"rPr" => {
-                        if in_rpr {
+                    b"rPr"
+                        if in_rpr => {
                             in_rpr = false;
                             saw_rpr = true;
                         }
-                    }
                     _ => {}
                 }
             }
@@ -654,8 +655,8 @@ fn apply_format_to_run(r_xml: &str, fmt: &TextFormat) -> Result<String, OfficeEr
 fn extract_opening_tag(elem_xml: &str) -> Option<String> {
     let end = elem_xml.find('>')?;
     let tag = &elem_xml[..=end];
-    if tag.ends_with("/>") {
-        Some(format!("{}>", &tag[..tag.len() - 2]))
+    if let Some(prefix) = tag.strip_suffix("/>") {
+        Some(format!("{prefix}>"))
     } else {
         Some(tag.to_string())
     }

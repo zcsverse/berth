@@ -340,11 +340,10 @@ pub async fn git_checkpoint_restore(
         let rel = String::from_utf8_lossy(raw);
         if !target_files.contains(rel.as_ref()) {
             let abs = root.join(rel.as_ref());
-            if abs.is_file() || abs.is_symlink() {
-                if std::fs::remove_file(&abs).is_ok() {
+            if (abs.is_file() || abs.is_symlink())
+                && std::fs::remove_file(&abs).is_ok() {
                     removed_files += 1;
                 }
-            }
         }
     }
 

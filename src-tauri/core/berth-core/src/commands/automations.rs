@@ -333,7 +333,7 @@ pub async fn automations(
 ) -> Result<AutomationsResponse, AppCommandError> {
     let db = &core.db;
     let manager = &core.terminals;
-    automations_core(&db, &manager, core.emitter.clone(), request).await
+    automations_core(db, manager, core.emitter.clone(), request).await
 }
 
 /// 一次运行怎么启动：目录、首条消息、环境、启动输入。
@@ -936,6 +936,13 @@ pub async fn scheduler_tick(
     }
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        automations(core, request: AutomationsRequest) => automations(&core, request);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,12 +1102,5 @@ mod tests {
         assert!(prompt_launch_args("").is_empty());
         assert_eq!(prompt_launch_args("review the diff"), ["review the diff"]);
         assert_eq!(prompt_launch_args("-p secret"), ["--", "-p secret"]);
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        automations(core, request: AutomationsRequest) => automations(&core, request);
     }
 }

@@ -2221,6 +2221,34 @@ fn parse_error_to_app_error(error: ParseError) -> AppCommandError {
     }
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        list_all_conversations(core, folder_ids: Option<Vec<i32>>, agent_type: Option<AgentType>, search: Option<String>, sort_by: Option<String>, include_children: Option<bool>) => list_all_conversations(&core, folder_ids, agent_type, search, sort_by, include_children);
+        list_child_conversations(core, parent_conversation_id: i32) => list_child_conversations(&core, parent_conversation_id);
+        list_opened_tabs(core) => list_opened_tabs(&core);
+        save_opened_tabs(core, items: Vec<OpenedTab>, expected_version: i64, origin: String) => save_opened_tabs(&core, items, expected_version, origin);
+        list_project_agent_sessions(core, request: ProjectAgentSessionPageRequest) => list_project_agent_sessions(&core, request);
+        list_project_session_overview(core, folder_id: i32, limit: Option<u32>, since_ms: Option<u64>) => list_project_session_overview(&core, folder_id, limit, since_ms);
+        project_token_usage(core, folder_id: i32, days: u32) => project_token_usage(&core, folder_id, days);
+        get_conversation(core, agent_type: AgentType, conversation_id: String) => get_conversation(agent_type, conversation_id);
+        list_folders(core) => list_folders(&core);
+        get_stats(core) => get_stats(&core);
+        get_sidebar_data(core) => get_sidebar_data(&core);
+        resolve_project_agent_session(core, folder_id: i32, agent_type: AgentType, external_id: String) => resolve_project_agent_session(&core, folder_id, agent_type, external_id);
+        scan_importable_sessions(core) => scan_importable_sessions(&core);
+        import_selected_sessions(core, selections: Vec<SelectedSessionKey>) => import_selected_sessions(&core, selections);
+        get_conversation_source_revision(core, conversation_id: i32) => get_conversation_source_revision(&core, conversation_id);
+        get_folder_conversation(core, conversation_id: i32, read: Option<ConversationRead>) => get_folder_conversation(&core, conversation_id, read);
+        create_conversation(core, folder_id: i32, agent_type: AgentType, title: Option<String>) => create_conversation(&core, folder_id, agent_type, title);
+        create_chat_conversation(core, agent_type: AgentType, title: Option<String>, existing_dir: Option<String>) => create_chat_conversation(&core, agent_type, title, existing_dir);
+        create_chat_dir(core) => create_chat_dir(&core);
+        update_conversation_title(core, conversation_id: i32, title: String) => update_conversation_title(&core, conversation_id, title);
+        update_conversation_pinned(core, conversation_id: i32, pinned: bool) => update_conversation_pinned(&core, conversation_id, pinned);
+        delete_conversation(core, conversation_id: i32) => delete_conversation(&core, conversation_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4337,33 +4365,5 @@ mod tests {
                 .is_err(),
             "a row FK violation must propagate through the strict importer"
         );
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        list_all_conversations(core, folder_ids: Option<Vec<i32>>, agent_type: Option<AgentType>, search: Option<String>, sort_by: Option<String>, include_children: Option<bool>) => list_all_conversations(&core, folder_ids, agent_type, search, sort_by, include_children);
-        list_child_conversations(core, parent_conversation_id: i32) => list_child_conversations(&core, parent_conversation_id);
-        list_opened_tabs(core) => list_opened_tabs(&core);
-        save_opened_tabs(core, items: Vec<OpenedTab>, expected_version: i64, origin: String) => save_opened_tabs(&core, items, expected_version, origin);
-        list_project_agent_sessions(core, request: ProjectAgentSessionPageRequest) => list_project_agent_sessions(&core, request);
-        list_project_session_overview(core, folder_id: i32, limit: Option<u32>, since_ms: Option<u64>) => list_project_session_overview(&core, folder_id, limit, since_ms);
-        project_token_usage(core, folder_id: i32, days: u32) => project_token_usage(&core, folder_id, days);
-        get_conversation(core, agent_type: AgentType, conversation_id: String) => get_conversation(agent_type, conversation_id);
-        list_folders(core) => list_folders(&core);
-        get_stats(core) => get_stats(&core);
-        get_sidebar_data(core) => get_sidebar_data(&core);
-        resolve_project_agent_session(core, folder_id: i32, agent_type: AgentType, external_id: String) => resolve_project_agent_session(&core, folder_id, agent_type, external_id);
-        scan_importable_sessions(core) => scan_importable_sessions(&core);
-        import_selected_sessions(core, selections: Vec<SelectedSessionKey>) => import_selected_sessions(&core, selections);
-        get_conversation_source_revision(core, conversation_id: i32) => get_conversation_source_revision(&core, conversation_id);
-        get_folder_conversation(core, conversation_id: i32, read: Option<ConversationRead>) => get_folder_conversation(&core, conversation_id, read);
-        create_conversation(core, folder_id: i32, agent_type: AgentType, title: Option<String>) => create_conversation(&core, folder_id, agent_type, title);
-        create_chat_conversation(core, agent_type: AgentType, title: Option<String>, existing_dir: Option<String>) => create_chat_conversation(&core, agent_type, title, existing_dir);
-        create_chat_dir(core) => create_chat_dir(&core);
-        update_conversation_title(core, conversation_id: i32, title: String) => update_conversation_title(&core, conversation_id, title);
-        update_conversation_pinned(core, conversation_id: i32, pinned: bool) => update_conversation_pinned(&core, conversation_id, pinned);
-        delete_conversation(core, conversation_id: i32) => delete_conversation(&core, conversation_id);
     }
 }

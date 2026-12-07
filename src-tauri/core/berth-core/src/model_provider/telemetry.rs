@@ -576,11 +576,7 @@ fn parse_kv_array(items: &[Value]) -> Vec<KeyValue> {
                 Some(any_value::Value::IntValue(i))
             } else if let Some(d) = val.get("doubleValue").and_then(Value::as_f64) {
                 Some(any_value::Value::DoubleValue(d))
-            } else if let Some(b) = val.get("boolValue").and_then(Value::as_bool) {
-                Some(any_value::Value::BoolValue(b))
-            } else {
-                None
-            };
+            } else { val.get("boolValue").and_then(Value::as_bool).map(any_value::Value::BoolValue) };
             Some(KeyValue {
                 key,
                 value: any.map(|v| opentelemetry_proto::tonic::common::v1::AnyValue {
@@ -761,7 +757,7 @@ where
                             .success_attribute
                             .as_deref()
                             .and_then(|k| attrs.get(k))
-                            .map(|v| attr_bool(v))
+                            .map(attr_bool)
                             .unwrap_or(true);
                         let duration_ms = rule
                             .duration_ms_attribute

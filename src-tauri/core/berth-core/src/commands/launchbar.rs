@@ -245,6 +245,13 @@ pub fn expert_options() -> Result<Vec<serde_json::Value>, AppCommandError> {
         .collect())
 }
 
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        launchbar(core, request: LaunchbarRequest) => launchbar(request);
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -388,12 +395,5 @@ mod tests {
             assert!(data_url.starts_with("data:image/svg+xml;base64,"));
             assert!(load_icon("ghost").unwrap().is_none());
         });
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        launchbar(core, request: LaunchbarRequest) => launchbar(request);
     }
 }

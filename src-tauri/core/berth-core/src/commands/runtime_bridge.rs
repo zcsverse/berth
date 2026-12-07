@@ -47,7 +47,7 @@ pub async fn runtime_bridge_operation(
             let folder_id = args
                 .folder_id
                 .ok_or_else(|| AppCommandError::invalid_input("folderId is required"))?;
-            let folder = crate::commands::folders::get_folder_core(&db, folder_id)
+            let folder = crate::commands::folders::get_folder_core(db, folder_id)
                 .await
                 .map_err(AppCommandError::from)?;
             let project_root = std::path::PathBuf::from(folder.path);
@@ -149,7 +149,7 @@ pub async fn runtime_bridge_operation(
                 .folder_id
                 .ok_or_else(|| AppCommandError::invalid_input("folderId is required"))?;
             let started = Instant::now();
-            let outcome = project_member(&db, folder_id, action, &params).await;
+            let outcome = project_member(db, folder_id, action, &params).await;
             return Ok(match outcome {
                 Ok(result) => json!({
                     "ok": true,
@@ -172,7 +172,7 @@ pub async fn runtime_bridge_operation(
             let folder_id = args
                 .folder_id
                 .ok_or_else(|| AppCommandError::invalid_input("folderId is required"))?;
-            let folder = crate::commands::folders::get_folder_core(&db, folder_id)
+            let folder = crate::commands::folders::get_folder_core(db, folder_id)
                 .await
                 .map_err(AppCommandError::from)?;
             let project_root = std::path::PathBuf::from(folder.path);

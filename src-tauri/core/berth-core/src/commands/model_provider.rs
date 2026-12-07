@@ -400,7 +400,7 @@ pub async fn update_model_provider_and_refresh(
     .await?;
 
     crate::model_provider::usage::cache_invalidate(&format!("provider:{id}"));
-    crate::event_bridge::emit_event(emitter, "provider-usage:changed", &id);
+    crate::event_bridge::emit_event(emitter, "provider-usage:changed", id);
 
     Ok(provider)
 }
@@ -443,7 +443,7 @@ pub async fn list_model_providers(
     include_secrets: Option<bool>,
 ) -> Result<Vec<ModelProviderInfo>, AppCommandError> {
     let db = &core.db;
-    list_model_providers_core(&db, include_secrets.unwrap_or(true)).await
+    list_model_providers_core(db, include_secrets.unwrap_or(true)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,7 +462,7 @@ pub async fn create_model_provider(
 ) -> Result<ModelProviderInfo, AppCommandError> {
     let db = &core.db;
     let created = create_model_provider_core(
-        &db,
+        db,
         name,
         api_url,
         api_key,
@@ -476,7 +476,7 @@ pub async fn create_model_provider(
     )
     .await?;
     let emitter = core.emitter.clone();
-    crate::event_bridge::emit_event(&emitter, "provider-usage:changed", &created.id);
+    crate::event_bridge::emit_event(&emitter, "provider-usage:changed", created.id);
     Ok(created)
 }
 
@@ -498,7 +498,7 @@ pub async fn update_model_provider(
     let db = &core.db;
     let emitter = core.emitter.clone();
     update_model_provider_and_refresh(
-        &db,
+        db,
         id,
         name,
         api_url,
@@ -520,9 +520,9 @@ pub async fn delete_model_provider(
     id: i32,
 ) -> Result<(), AppCommandError> {
     let db = &core.db;
-    delete_model_provider_core(&db, id).await?;
+    delete_model_provider_core(db, id).await?;
     let emitter = core.emitter.clone();
-    crate::event_bridge::emit_event(&emitter, "provider-usage:changed", &id);
+    crate::event_bridge::emit_event(&emitter, "provider-usage:changed", id);
     Ok(())
 }
 
@@ -535,7 +535,7 @@ pub async fn get_agent_provider_binding(
     agent_type: String,
 ) -> Result<crate::model_provider::binding::AgentProviderBinding, AppCommandError> {
     let db = &core.db;
-    crate::model_provider::binding::get(&db, &agent_type).await
+    crate::model_provider::binding::get(db, &agent_type).await
 }
 
 pub async fn set_agent_provider_binding(
@@ -545,14 +545,14 @@ pub async fn set_agent_provider_binding(
     model_key: Option<String>,
 ) -> Result<(), AppCommandError> {
     let db = &core.db;
-    crate::model_provider::binding::set(&db, &agent_type, provider_id, model_key).await
+    crate::model_provider::binding::set(db, &agent_type, provider_id, model_key).await
 }
 
 pub async fn import_cc_switch_providers(
     core: &crate::Core,
 ) -> Result<crate::model_provider::import::ImportSummary, AppCommandError> {
     let db = &core.db;
-    crate::model_provider::import::import_from_cc_switch(&db).await
+    crate::model_provider::import::import_from_cc_switch(db).await
 }
 
 pub async fn fetch_provider_models(
@@ -572,8 +572,8 @@ pub async fn model_provider_transfer(
 ) -> Result<crate::model_provider::import::TransferSummary, AppCommandError> {
     let db = &core.db;
     match operation.as_str() {
-        "export" => crate::model_provider::import::export_to_file(&db, &path).await,
-        "import" => crate::model_provider::import::import_from_file(&db, &path).await,
+        "export" => crate::model_provider::import::export_to_file(db, &path).await,
+        "import" => crate::model_provider::import::import_from_file(db, &path).await,
         other => Err(AppCommandError::invalid_input(format!(
             "unknown operation '{other}', expected export or import"
         ))),
@@ -740,7 +740,7 @@ pub async fn set_provider_alert_prefs(
     crate::db::service::provider_subscription_service::set_alert_prefs(&core.db.conn, &prefs)
         .await
         .map_err(AppCommandError::from)?;
-    crate::event_bridge::emit_event(&core.emitter, "provider-subscription:changed", &"prefs");
+    crate::event_bridge::emit_event(&core.emitter, "provider-subscription:changed", "prefs");
     Ok(prefs)
 }
 
@@ -828,7 +828,7 @@ pub async fn evaluate_provider_alerts(
     }
 
     // 按严重度降序排列
-    alerts.sort_by(|a, b| b.severity.cmp(&a.severity));
+    alerts.sort_by_key(|b| std::cmp::Reverse(b.severity));
 
     let mut newly_triggered = Vec::new();
     if trigger_notifications.unwrap_or(false)
@@ -863,6 +863,29 @@ pub async fn evaluate_provider_alerts(
         prefs,
         newly_triggered,
     })
+}
+
+/// 本文件的命令登记进核心路由表（[`crate::router`]）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes! { table;
+        list_model_providers(core, include_secrets: Option<bool>) => list_model_providers(&core, include_secrets);
+        create_model_provider(core, name: String, api_url: String, api_key: String, agent_type: String, model: Option<String>, website: Option<String>, agent_allowlist: Option<Vec<String>>, kind: Option<String>, overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>, discovery_json: Option<String>) => create_model_provider(&core, name, api_url, api_key, agent_type, model, website, agent_allowlist, kind, overlays, discovery_json);
+        update_model_provider(core, id: i32, name: Option<String>, api_url: Option<String>, api_key: Option<String>, agent_type: Option<String>, model: Option<String>, website: Option<String>, agent_allowlist: Option<Vec<String>>, overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>, kind: Option<String>, discovery_json: Option<String>) => update_model_provider(&core, id, name, api_url, api_key, agent_type, model, website, agent_allowlist, overlays, kind, discovery_json);
+        delete_model_provider(core, id: i32) => delete_model_provider(&core, id);
+        get_agent_provider_binding(core, agent_type: String) => get_agent_provider_binding(&core, agent_type);
+        set_agent_provider_binding(core, agent_type: String, provider_id: Option<i32>, model_key: Option<String>) => set_agent_provider_binding(&core, agent_type, provider_id, model_key);
+        import_cc_switch_providers(core) => import_cc_switch_providers(&core);
+        fetch_provider_models(core, protocol: String, api_url: String, api_key: String) => fetch_provider_models(protocol, api_url, api_key);
+        model_provider_transfer(core, operation: String, path: String) => model_provider_transfer(&core, operation, path);
+        model_provider_proxy_access(core) => model_provider_proxy_access();
+        model_provider_systemone(core, provider_id: i32, model: String, state: serde_json::Value, questions: serde_json::Value) => model_provider_systemone(&core, provider_id, model, state, questions);
+        list_provider_subscriptions(core) => list_provider_subscriptions(&core);
+        save_provider_subscription(core, target_key: String, payload: crate::model_provider::subscription::ProviderSubscriptionPayload) => save_provider_subscription(&core, target_key, payload);
+        renew_provider_subscription(core, target_key: String) => renew_provider_subscription(&core, target_key);
+        consume_provider_reset_card(core, target_key: String, card_id: String, delta: i32) => consume_provider_reset_card(&core, target_key, card_id, delta);
+        evaluate_provider_alerts(core, trigger_notifications: Option<bool>) => evaluate_provider_alerts(&core, trigger_notifications);
+        set_provider_alert_prefs(core, prefs: crate::model_provider::subscription::ProviderAlertPrefs) => set_provider_alert_prefs(&core, prefs);
+    }
 }
 
 #[cfg(test)]
@@ -1136,28 +1159,5 @@ mod tests {
         assert!(validate_model(Some(&"a".repeat(10_000))).is_ok());
         assert!(validate_model(Some(&"a".repeat(262_145))).is_err());
         assert!(validate_model(None).is_ok());
-    }
-}
-
-/// 本文件的命令登记进核心路由表（[`crate::router`]）。
-pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        list_model_providers(core, include_secrets: Option<bool>) => list_model_providers(&core, include_secrets);
-        create_model_provider(core, name: String, api_url: String, api_key: String, agent_type: String, model: Option<String>, website: Option<String>, agent_allowlist: Option<Vec<String>>, kind: Option<String>, overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>, discovery_json: Option<String>) => create_model_provider(&core, name, api_url, api_key, agent_type, model, website, agent_allowlist, kind, overlays, discovery_json);
-        update_model_provider(core, id: i32, name: Option<String>, api_url: Option<String>, api_key: Option<String>, agent_type: Option<String>, model: Option<String>, website: Option<String>, agent_allowlist: Option<Vec<String>>, overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>, kind: Option<String>, discovery_json: Option<String>) => update_model_provider(&core, id, name, api_url, api_key, agent_type, model, website, agent_allowlist, overlays, kind, discovery_json);
-        delete_model_provider(core, id: i32) => delete_model_provider(&core, id);
-        get_agent_provider_binding(core, agent_type: String) => get_agent_provider_binding(&core, agent_type);
-        set_agent_provider_binding(core, agent_type: String, provider_id: Option<i32>, model_key: Option<String>) => set_agent_provider_binding(&core, agent_type, provider_id, model_key);
-        import_cc_switch_providers(core) => import_cc_switch_providers(&core);
-        fetch_provider_models(core, protocol: String, api_url: String, api_key: String) => fetch_provider_models(protocol, api_url, api_key);
-        model_provider_transfer(core, operation: String, path: String) => model_provider_transfer(&core, operation, path);
-        model_provider_proxy_access(core) => model_provider_proxy_access();
-        model_provider_systemone(core, provider_id: i32, model: String, state: serde_json::Value, questions: serde_json::Value) => model_provider_systemone(&core, provider_id, model, state, questions);
-        list_provider_subscriptions(core) => list_provider_subscriptions(&core);
-        save_provider_subscription(core, target_key: String, payload: crate::model_provider::subscription::ProviderSubscriptionPayload) => save_provider_subscription(&core, target_key, payload);
-        renew_provider_subscription(core, target_key: String) => renew_provider_subscription(&core, target_key);
-        consume_provider_reset_card(core, target_key: String, card_id: String, delta: i32) => consume_provider_reset_card(&core, target_key, card_id, delta);
-        evaluate_provider_alerts(core, trigger_notifications: Option<bool>) => evaluate_provider_alerts(&core, trigger_notifications);
-        set_provider_alert_prefs(core, prefs: crate::model_provider::subscription::ProviderAlertPrefs) => set_provider_alert_prefs(&core, prefs);
     }
 }
