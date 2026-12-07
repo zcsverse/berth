@@ -558,7 +558,7 @@ fn merge_samples(
 ) -> Vec<ProbeSample> {
     let cutoff = now_ms.saturating_sub(MAX_HISTORY_WINDOW_MS);
     let mut by_at: BTreeMap<u64, Option<u32>> = BTreeMap::new();
-    for s in secondary.into_iter().chain(primary.into_iter()) {
+    for s in secondary.into_iter().chain(primary) {
         if s.at >= cutoff {
             by_at.insert(s.at, s.rtt_ms);
         }

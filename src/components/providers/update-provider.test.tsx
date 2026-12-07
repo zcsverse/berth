@@ -25,6 +25,7 @@ const subscribe = vi.fn(
 vi.mock("@/lib/transport", () => ({
   getTransport: () => ({ call, subscribe }),
   isDesktop: () => false,
+  isHeadlessHost: () => false,
 }))
 
 vi.mock("@/lib/notify", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))

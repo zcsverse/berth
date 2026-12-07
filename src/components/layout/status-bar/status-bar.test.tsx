@@ -54,6 +54,8 @@ vi.mock("@/lib/transport/usage", () => ({
       diagnostics: [],
     },
   ]),
+  subscribeProviderUsageUpdated: vi.fn().mockResolvedValue(() => {}),
+  subscribeProviderUsageChanged: vi.fn().mockResolvedValue(() => {}),
 }))
 
 vi.mock("@/lib/transport/launchbar", () => ({
