@@ -116,6 +116,7 @@ const REMOTE_WORKSPACE_EVENT_COMPACT_BYTES: usize = 16 * 1024;
 const SLOW_SEND: Duration = Duration::from_secs(1);
 /// 内核里没发出的数据上限（约一个 TLS 记录 / h2 帧）：其余留在 h2 的各流队列里，按流轮转发出，
 /// 小响应、终端回显不排在内核里几 MB 的大响应后面。
+#[cfg(unix)]
 const UNSENT_BYTES: usize = 16 * 1024;
 /// 对端上行在途数据上限（h2 接收窗口，hyper 默认 1MB）：浏览器无法限制自己的发送缓冲，
 /// 大上传会把弱网上行队列灌满，同连接上的 ping、终端输入、小命令排在后面几秒。

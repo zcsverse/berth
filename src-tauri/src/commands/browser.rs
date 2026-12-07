@@ -76,11 +76,11 @@ struct BrowserTabMeta {
     height: f64,
 }
 
+type CdpPendingMap = Mutex<HashMap<i32, tokio::sync::oneshot::Sender<Result<Value, String>>>>;
+
 static TABS: OnceLock<Mutex<HashMap<String, BrowserTabMeta>>> = OnceLock::new();
 static CDP_OBSERVERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static CDP_PENDING: OnceLock<
-    Mutex<HashMap<i32, tokio::sync::oneshot::Sender<Result<Value, String>>>>,
-> = OnceLock::new();
+static CDP_PENDING: OnceLock<CdpPendingMap> = OnceLock::new();
 
 fn tabs_map() -> &'static Mutex<HashMap<String, BrowserTabMeta>> {
     TABS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -90,8 +90,7 @@ fn cdp_observers() -> &'static Mutex<HashSet<String>> {
     CDP_OBSERVERS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn cdp_pending(
-) -> &'static Mutex<HashMap<i32, tokio::sync::oneshot::Sender<Result<Value, String>>>> {
+fn cdp_pending() -> &'static CdpPendingMap {
     CDP_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

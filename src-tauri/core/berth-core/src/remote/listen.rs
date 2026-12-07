@@ -540,6 +540,7 @@ fn platform_interfaces() -> Vec<NetworkInterfaceInfo> {
 }
 
 /// 过滤容器 / 虚拟机常见虚拟网桥与虚拟网卡前缀，仅保留 Tailscale/WireGuard 等隧道及真实局域网网卡。
+#[cfg_attr(not(unix), allow(dead_code))]
 fn is_virtual_container_iface(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     const IGNORED_PREFIXES: &[&str] = &[

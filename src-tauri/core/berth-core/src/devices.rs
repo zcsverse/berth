@@ -930,8 +930,10 @@ async fn check(target: &str) -> Result<(), String> {
 }
 
 /// 临时文件 RAII 守卫：退出作用域立即删除临时 askpass 脚本。
+#[cfg(unix)]
 struct TempFileGuard(PathBuf);
 
+#[cfg(unix)]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -940,6 +942,7 @@ impl Drop for TempFileGuard {
 
 /// 仅用一次 SSH 密码通过 OpenSSH 原生 `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`
 /// 自动将本机公钥幂等写入远端 `~/.ssh/authorized_keys`（绝不把密码写入磁盘或命令行参数）。
+#[cfg(unix)]
 async fn install_public_key_with_password(target: &str, password: &str) -> Result<(), String> {
     let pub_path = ensure_key().await?;
     let pub_key = std::fs::read_to_string(&pub_path)
@@ -957,7 +960,6 @@ async fn install_public_key_with_password(target: &str, password: &str) -> Resul
     ));
     let _guard = TempFileGuard(helper_path.clone());
 
-    #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -969,10 +971,6 @@ async fn install_public_key_with_password(target: &str, password: &str) -> Resul
             .map_err(|error| format!("create askpass helper: {error}"))?;
         file.write_all(b"#!/bin/sh\nprintf '%s\\n' \"$BERTH_SSH_PASS\"\n")
             .map_err(|error| format!("write askpass helper: {error}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        return Err("Password-assisted SSH key setup is supported on Unix hosts".into());
     }
 
     let quoted_key = sh_quote(&pub_key);
@@ -1015,6 +1013,11 @@ async fn install_public_key_with_password(target: &str, password: &str) -> Resul
         }
         Err(err) => Err(err),
     }
+}
+
+#[cfg(not(unix))]
+async fn install_public_key_with_password(_target: &str, _password: &str) -> Result<(), String> {
+    Err("Password-assisted SSH key setup is supported on Unix hosts".into())
 }
 
 /// 本机已有的公钥；都没有就生成 `~/.ssh/id_ed25519`（无口令，与 `ssh-keygen` 默认位置一致）。
