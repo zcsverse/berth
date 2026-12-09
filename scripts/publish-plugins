@@ -2,11 +2,17 @@
 # 把私有仓库某个提交的 plugins/ 发布到公开插件仓库（根下每个子目录一个插件），
 # 「设置 → 插件 → 插件仓库」和 `berth tools install <id>` 从这里取。源码只在 plugins/ 维护。
 #
-#   scripts/publish-plugins [<ref>，默认 main]
+#   scripts/publish-plugins [--check] [<ref>，默认 main]
+#   --check：仅校验改动过的插件是否已递增 tool.json 的 version，不实际构建与推送。
 set -euo pipefail
 
-PLUGINS=git@github.com:zqverse0/berth-plugins.git
+PLUGINS=git@github.com:zcsverse/berth-plugins.git
 
+check_only=false
+if [ "${1:-}" = "--check" ]; then
+  check_only=true
+  shift
+fi
 ref=${1:-main}
 repo=$(git rev-parse --show-toplevel)
 rev=$(git -C "$repo" rev-parse --short "$ref")
@@ -29,6 +35,7 @@ if [ -n "$last" ] && git -C "$repo" cat-file -e "$last^{commit}" 2>/dev/null; th
     exit 1
   fi
 fi
+$check_only && exit 0
 
 find "$work" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 git -C "$repo" archive "$ref" plugins | tar -x -C "$work" --strip-components=1
@@ -52,7 +59,7 @@ cd "$work"
 {
   echo "# Berth 插件"
   echo
-  echo "Berth 的官方插件，源码在 [zqverse0/berth](https://github.com/zqverse0/berth) 的 \`plugins/\`，此仓库由发布脚本同步。"
+  echo "Berth 的官方插件，源码在 [zcsverse/berth](https://github.com/zcsverse/berth) 的 \`plugins/\`，此仓库由发布脚本同步。"
   echo
   echo "在 Berth「设置 → 插件 → 插件仓库」里点选安装，或在终端运行 \`berth tools install <id>\`："
   echo

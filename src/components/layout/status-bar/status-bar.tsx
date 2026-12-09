@@ -6,8 +6,6 @@ import { StatusBarUpdate } from "@/components/layout/status-bar/status-bar-updat
 import { StatusBarUsage } from "@/components/layout/status-bar/status-bar-usage"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
-import { useIsMobile } from "@/hooks/use-mobile"
-import { useRemoteLiteMode } from "@/lib/transport"
 import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 import { StatusBarContext } from "@/components/layout/status-bar/status-bar-context"
 import { StatusBarProject } from "@/components/layout/status-bar/status-bar-project"
@@ -26,11 +24,9 @@ export const StatusBar = memo(function StatusBar({
   className?: string
 }) {
   const setUsageStates = useStatusBarLaunchStore((s) => s.setUsageStates)
-  // 只用 CSS 藏：用量段卸载会停掉启动栏依赖的用量同步。
+  // 只用 CSS 藏：用量段卸载会停掉启动栏依赖的用量同步；仅软键盘弹出时让出空间。
   const keyboardOpen = useAppUiStore((s) => s.softKeyboardOpen)
-  const isMobile = useIsMobile()
-  const remoteLite = useRemoteLiteMode()
-  const hidden = keyboardOpen || (isMobile && remoteLite)
+  const hidden = keyboardOpen
 
   return (
     <div className={cn("relative shrink-0", hidden && "hidden", className)}>

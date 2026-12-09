@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,6 +74,9 @@ struct BrowserTabMeta {
     /// 当前逻辑视口宽高（用于远程画面坐标换算）。
     width: f64,
     height: f64,
+    /// 远程端最近一次截图/输入的时间；有值表示桌面没显示它、正被放在屏幕外供远程使用。
+    #[serde(skip)]
+    remote_seen: Option<Instant>,
 }
 
 type CdpPendingMap = Mutex<HashMap<i32, tokio::sync::oneshot::Sender<Result<Value, String>>>>;
@@ -207,10 +210,15 @@ where
     }
 }
 
+/// 桌面端显示时接管 Tab，清掉远程屏幕外状态。桌面只隐藏自己显示着的 Tab（见各 `was_visible`），
+/// 不碰远程放在屏幕外的那份。
 fn set_tab_visible(tab_id: &str, visible: bool) {
     if let Ok(mut map) = tabs_map().lock() {
         if let Some(meta) = map.get_mut(tab_id) {
             meta.visible = visible;
+            if visible {
+                meta.remote_seen = None;
+            }
         }
     }
 }
@@ -220,6 +228,24 @@ fn tab_visible(tab_id: &str) -> bool {
         .lock()
         .map(|map| map.get(tab_id).is_some_and(|meta| meta.visible))
         .unwrap_or(false)
+}
+
+/// Linux X11 下在主线程队列尾部把可见的浏览器子 WebView 提到 `main` 之上，
+/// 确保排在刚发出的 `set_bounds` / `show` / `reload` 之后生效。
+fn raise_browser_overlays<R: tauri::Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "linux")]
+    {
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = app_clone.get_window(MAIN_WINDOW) {
+                crate::cef_focus::raise_overlay_webviews(&window);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+    }
 }
 
 /// Berth 主界面的源（dev 是 devUrl，正式版是应用协议）。浏览器 Tab 载入它会被 Tauri 当成本地页面、
@@ -374,6 +400,85 @@ fn make_bounds(x: f64, y: f64, width: f64, height: f64) -> tauri::Rect {
     }
 }
 
+/// 离屏但保持映射的 bounds（放到窗口可见区域之外，不调 hide/was_hidden(1)，
+/// 让远程截图与 CDP 鼠标/键盘输入在桌面未展示该 Tab 时仍能正常合成与响应）。
+fn make_offscreen_bounds(width: f64, height: f64) -> tauri::Rect {
+    tauri::Rect {
+        position: LogicalPosition::new(-20_000.0, 0.0).into(),
+        size: LogicalSize::new(width.max(320.0), height.max(240.0)).into(),
+    }
+}
+
+/// 远程端停止截图/输入超过这么久，就把屏幕外的 Tab 隐藏回去，不再持续渲染。
+const REMOTE_IDLE: Duration = Duration::from_secs(15);
+
+/// 远程端对桌面不可见的浏览器 Tab 执行截图或输入前，确保它处于屏幕外已映射状态（不卡合成器）。
+/// 只在首次激活时移位并 show；远程空闲 `REMOTE_IDLE` 后由看门狗隐藏。
+fn ensure_remote_active<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview: &tauri::Webview<R>,
+    tab_id: &str,
+    fallback_width: f64,
+    fallback_height: f64,
+) {
+    let size = {
+        let Ok(mut map) = tabs_map().lock() else {
+            return;
+        };
+        let Some(meta) = map.get_mut(tab_id) else {
+            return;
+        };
+        if meta.visible {
+            return;
+        }
+        let first = meta.remote_seen.is_none();
+        meta.remote_seen = Some(Instant::now());
+        if !first {
+            return;
+        }
+        (meta.width, meta.height)
+    };
+    let (width, height) = if size.0 >= 4.0 && size.1 >= 4.0 {
+        size
+    } else {
+        (fallback_width, fallback_height)
+    };
+    let _ = webview.set_bounds(make_offscreen_bounds(width, height));
+    let _ = webview.show();
+
+    let app = app.clone();
+    let tab_id = tab_id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(REMOTE_IDLE).await;
+            {
+                let Ok(mut map) = tabs_map().lock() else {
+                    return;
+                };
+                // Tab 已关闭，或桌面已显示它（set_tab_visible 清了 remote_seen）
+                let Some(meta) = map.get_mut(&tab_id) else {
+                    return;
+                };
+                let Some(seen) = meta.remote_seen else {
+                    return;
+                };
+                if seen.elapsed() < REMOTE_IDLE {
+                    continue;
+                }
+                meta.remote_seen = None;
+            }
+            if let Ok(webview) = get_child_webview(&app, &tab_id) {
+                let _ = webview.hide();
+                // 隐藏期间桌面刚好把它显示出来：补一次 show，避免桌面端去重后不再重发
+                if tab_visible(&tab_id) {
+                    let _ = webview.show();
+                }
+            }
+            return;
+        }
+    });
+}
+
 /// Agent 经控制面可用的操作；`eval` / `bounds` / `set_visible` 只给界面用。
 const CONTROL_ACTIONS: &[&str] = &[
     "open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click",
@@ -424,7 +529,7 @@ where
             let seq = NEXT_AGENT_TAB.fetch_add(1, Ordering::Relaxed);
             args.tab_id = Some(format!("browser:agent-{millis}-{seq}"));
             args.visible = Some(false);
-            let opened = open_tab(&app, &args).map_err(|e| e.to_string())?;
+            let opened = open_tab(&app, &args, false).map_err(|e| e.to_string())?;
             let _ = app.emit(
                 "browser://open-tab",
                 json!({ "tabId": opened["tabId"], "url": opened["url"] }),
@@ -447,7 +552,7 @@ where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
 {
     match args.action.as_str() {
-        "open" => open_tab(&app, &args),
+        "open" => open_tab(&app, &args, false),
         "navigate" => {
             let tab_id = require_tab_id(&args)?;
             let url = normalize_url(args.url.as_deref().unwrap_or_default())?;
@@ -461,6 +566,9 @@ where
                     meta.url = url.to_string();
                 }
             }
+            if tab_visible(&tab_id) {
+                raise_browser_overlays(&app);
+            }
             Ok(json!({ "url": url.to_string() }))
         }
         "bounds" => {
@@ -473,11 +581,16 @@ where
             let width = args.width.unwrap_or(0.0);
             let height = args.height.unwrap_or(0.0);
             let visible = args.visible.unwrap_or(true) && width >= 4.0 && height >= 4.0;
+            let was_visible = tab_visible(&tab_id);
             if visible {
                 let _ = webview.set_bounds(make_bounds(x, y, width, height));
-                let _ = webview.show();
+                // 已可见时不再重复调 show()，避免每次 resize 反复触发 was_hidden(0) / XMapWindow
+                if !was_visible {
+                    let _ = webview.show();
+                }
                 set_tab_bounds_meta(&tab_id, width, height);
-            } else {
+                raise_browser_overlays(&app);
+            } else if was_visible {
                 let _ = webview.hide();
             }
             set_tab_visible(&tab_id, visible);
@@ -491,7 +604,8 @@ where
             let visible = args.visible.unwrap_or(false);
             if visible {
                 let _ = webview.show();
-            } else {
+                raise_browser_overlays(&app);
+            } else if tab_visible(&tab_id) {
                 let _ = webview.hide();
             }
             set_tab_visible(&tab_id, visible);
@@ -515,6 +629,9 @@ where
             webview
                 .reload()
                 .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+            if tab_visible(&tab_id) {
+                raise_browser_overlays(&app);
+            }
             Ok(json!({ "ok": true }))
         }
         "close" => {
@@ -614,26 +731,28 @@ where
         }
         "screenshot" => {
             let tab_id = require_tab_id(&args)?;
+            let req_w = args.width.unwrap_or(960.0).max(320.0);
+            let req_h = args.height.unwrap_or(680.0).max(320.0);
             let webview = match get_child_webview(&app, &tab_id) {
                 Ok(w) => w,
                 Err(_) if args.url.is_some() => {
-                    // 手机远程打开桌面尚未挂载的 Tab：以隐藏方式在宿主创建 CEF 视图
+                    // 手机远程打开桌面尚未挂载的 Tab：直接在屏幕外创建、不 hide，避免 was_hidden(1)
+                    // 让合成器停帧、CDP 截图与输入失效；下面 ensure_remote_active 登记远程空闲回收。
                     let open_args = BrowserActionArgs {
                         action: "open".to_owned(),
                         tab_id: Some(tab_id.clone()),
                         url: args.url.clone(),
-                        x: Some(0.0),
-                        y: Some(0.0),
-                        width: Some(args.width.unwrap_or(960.0).max(320.0)),
-                        height: Some(args.height.unwrap_or(680.0).max(320.0)),
+                        width: Some(req_w),
+                        height: Some(req_h),
                         visible: Some(false),
                         ..Default::default()
                     };
-                    let _ = open_tab(&app, &open_args)?;
+                    let _ = open_tab(&app, &open_args, true)?;
                     get_child_webview(&app, &tab_id)?
                 }
                 Err(e) => return Err(e),
             };
+            ensure_remote_active(&app, &webview, &tab_id, req_w, req_h);
             let quality = args.quality.unwrap_or(72).clamp(35, 95);
             let res = cdp_call(
                 &webview,
@@ -670,6 +789,7 @@ where
         "mouse" => {
             let tab_id = require_tab_id(&args)?;
             let webview = get_child_webview(&app, &tab_id)?;
+            ensure_remote_active(&app, &webview, &tab_id, 960.0, 680.0);
             let x = args.x.unwrap_or(0.0).max(0.0);
             let y = args.y.unwrap_or(0.0).max(0.0);
             let kind = args.kind.as_deref().unwrap_or("click");
@@ -737,6 +857,7 @@ where
         "input" => {
             let tab_id = require_tab_id(&args)?;
             let webview = get_child_webview(&app, &tab_id)?;
+            ensure_remote_active(&app, &webview, &tab_id, 960.0, 680.0);
             let timeout = args.timeout_ms.unwrap_or(4_000);
             if let Some(text) = args.text.as_deref().filter(|s| !s.is_empty()) {
                 cdp_call(
@@ -790,9 +911,11 @@ where
     }
 }
 
+/// `offscreen`：远程端创建桌面不可见的 Tab，放到屏幕外保持映射（不 hide）。
 fn open_tab<R: tauri::Runtime>(
     app: &AppHandle<R>,
     args: &BrowserActionArgs,
+    offscreen: bool,
 ) -> Result<Value, AppCommandError> {
     let tab_id = require_tab_id(args)?;
     let url = normalize_url(args.url.as_deref().unwrap_or_default())?;
@@ -817,7 +940,8 @@ fn open_tab<R: tauri::Runtime>(
             let _ = existing.set_bounds(make_bounds(x, y, width, height));
             let _ = existing.show();
             set_tab_bounds_meta(&tab_id, width, height);
-        } else {
+            raise_browser_overlays(app);
+        } else if tab_visible(&tab_id) {
             let _ = existing.hide();
         }
         set_tab_visible(&tab_id, visible);
@@ -835,9 +959,14 @@ fn open_tab<R: tauri::Runtime>(
     let new_win_app = app.clone();
     let blocked_origin = app_origin(app);
 
+    let bounds = if offscreen {
+        make_offscreen_bounds(width, height)
+    } else {
+        make_bounds(x, y, width, height)
+    };
     let builder = WebviewBuilder::new(&label, WebviewUrl::External(url.clone()))
-        .position(LogicalPosition::new(x.max(0.0), y.max(0.0)))
-        .size(LogicalSize::new(width.max(1.0), height.max(1.0)))
+        .position(bounds.position)
+        .size(bounds.size)
         .initialization_script(CONSOLE_INIT_SCRIPT)
         .on_navigation(move |next_url| {
             if blocked_origin.as_deref() == Some(next_url.origin().ascii_serialization().as_str()) {
@@ -878,7 +1007,9 @@ fn open_tab<R: tauri::Runtime>(
         .add_child(builder)
         .map_err(|e| AppCommandError::task_execution_failed(format!("failed to create browser webview: {e}")))?;
 
-    if !visible {
+    if visible {
+        raise_browser_overlays(app);
+    } else if !offscreen {
         let _ = webview.hide();
     }
 
@@ -893,6 +1024,7 @@ fn open_tab<R: tauri::Runtime>(
                 visible,
                 width: width.max(1.0),
                 height: height.max(1.0),
+                remote_seen: None,
             },
         );
     }

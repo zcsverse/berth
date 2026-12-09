@@ -25,7 +25,18 @@ const STAGING_DIR: &str = ".plugin-staging";
 const STORAGE_FILE: &str = "storage.json";
 
 /// 官方插件仓库：根下每个子目录一个插件（由 `scripts/publish-plugins` 从 `plugins/` 同步）。
-pub const OFFICIAL_REPO: &str = "https://github.com/zqverse0/berth-plugins";
+pub const OFFICIAL_REPO: &str = "https://github.com/zcsverse/berth-plugins";
+/// GitHub 账号改名前的官方仓库地址：旧版装的插件 `source` 记的是它，读取时换成 [`OFFICIAL_REPO`]。
+const LEGACY_OFFICIAL_REPO: &str = "https://github.com/zqverse0/berth-plugins";
+
+/// 读 `plugins.json` 里记录的安装来源，旧官方地址换成现地址（更新后由 `record_source` 写回新地址）。
+fn stored_source(entry: Option<&Value>) -> Option<String> {
+    let source = entry?.get("source")?.as_str()?;
+    Some(match source.strip_prefix(LEGACY_OFFICIAL_REPO) {
+        Some(rest) => format!("{OFFICIAL_REPO}{rest}"),
+        None => source.to_owned(),
+    })
+}
 /// 内置官方仓库的固定 id。
 pub const OFFICIAL_REPO_ID: &str = "official";
 
@@ -333,10 +344,7 @@ pub fn plugin_record(id: &str) -> PluginRecord {
             .and_then(|v| v.get("enabled"))
             .and_then(Value::as_bool)
             .unwrap_or(true),
-        source: entry
-            .and_then(|v| v.get("source"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        source: stored_source(entry),
         rev: entry
             .and_then(|v| v.get("rev"))
             .and_then(Value::as_str)
@@ -1025,10 +1033,8 @@ pub fn install(source: &str) -> Result<Installed, ToolCoreError> {
 /// 按记录的来源重装（手工拷入、没有来源的按官方仓库 `#<id>`）；新包无效或就位失败时保留旧包。
 pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
     let target = require_installed(id)?;
-    let source = read_state()?
-        .pointer(&format!("/plugins/{id}/source"))
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("{OFFICIAL_REPO}#{id}"), str::to_string);
+    let source = stored_source(read_state()?.pointer(&format!("/plugins/{id}")))
+        .unwrap_or_else(|| format!("{OFFICIAL_REPO}#{id}"));
     let (dir, staged_id, rev) = stage(&source)?;
     if staged_id != id {
         let _ = std::fs::remove_dir_all(&dir);
@@ -1064,6 +1070,21 @@ pub fn remove(id: &str) -> Result<(), ToolCoreError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_source_maps_legacy_official_repo() {
+        let legacy = serde_json::json!({ "source": "https://github.com/zqverse0/berth-plugins#pi" });
+        assert_eq!(
+            super::stored_source(Some(&legacy)).as_deref(),
+            Some("https://github.com/zcsverse/berth-plugins#pi")
+        );
+        let custom = serde_json::json!({ "source": "https://example.com/repo#x" });
+        assert_eq!(
+            super::stored_source(Some(&custom)).as_deref(),
+            Some("https://example.com/repo#x")
+        );
+        assert_eq!(super::stored_source(None), None);
+    }
+
     use super::*;
     use crate::paths::TEST_ENV_LOCK;
 

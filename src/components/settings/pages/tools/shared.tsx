@@ -14,7 +14,7 @@ import {
 } from "@/stores/tools-settings-store"
 
 /** 官方插件仓库 URL，用于区分来源标签。 */
-export const OFFICIAL_REPO_URL = "https://github.com/zqverse0/berth-plugins"
+export const OFFICIAL_REPO_URL = "https://github.com/zcsverse/berth-plugins"
 
 export function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)

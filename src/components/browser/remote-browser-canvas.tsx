@@ -23,6 +23,47 @@ const ACTION_REFRESH_MS = 320
 /** 判定为轻触点击而非拖动滚动的最大位移（像素）。 */
 const TAP_SLOP_PX = 8
 
+/**
+ * 将 `object-contain` 图像内的屏幕指针坐标映射到宿主 CEF 逻辑视口坐标。
+ * 当容器与截图宽高比不一致时，先扣除上下或左右留白区域，再按实际绘制矩形换算。
+ */
+export function mapContainPoint(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  frameWidth: number,
+  frameHeight: number
+): { x: number; y: number } | null {
+  if (
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    frameWidth <= 0 ||
+    frameHeight <= 0
+  ) {
+    return null
+  }
+  const boxRatio = rect.width / rect.height
+  const imgRatio = frameWidth / frameHeight
+  let renderWidth = rect.width
+  let renderHeight = rect.height
+  let offsetX = 0
+  let offsetY = 0
+  if (boxRatio > imgRatio) {
+    renderWidth = rect.height * imgRatio
+    offsetX = (rect.width - renderWidth) / 2
+  } else if (boxRatio < imgRatio) {
+    renderHeight = rect.width / imgRatio
+    offsetY = (rect.height - renderHeight) / 2
+  }
+  const rx = (clientX - rect.left - offsetX) / renderWidth
+  const ry = (clientY - rect.top - offsetY) / renderHeight
+  if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null
+  return {
+    x: Math.round(rx * frameWidth),
+    y: Math.round(ry * frameHeight),
+  }
+}
+
 interface RemoteBrowserCanvasProps {
   tabId: string
   url: string
@@ -167,20 +208,18 @@ export function RemoteBrowserCanvas({
     }
   }, [])
 
-  /** 将屏幕指针坐标映射为宿主 CEF 视口逻辑坐标。 */
+  /** 将屏幕指针坐标映射为宿主 CEF 视口逻辑坐标（扣除 object-contain 留白）。 */
   const mapPoint = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
       const img = imgRef.current
       if (!img || !frame) return null
-      const rect = img.getBoundingClientRect()
-      if (rect.width <= 0 || rect.height <= 0) return null
-      const rx = (clientX - rect.left) / rect.width
-      const ry = (clientY - rect.top) / rect.height
-      if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null
-      return {
-        x: Math.round(rx * frame.width),
-        y: Math.round(ry * frame.height),
-      }
+      return mapContainPoint(
+        clientX,
+        clientY,
+        img.getBoundingClientRect(),
+        frame.width,
+        frame.height
+      )
     },
     [frame]
   )

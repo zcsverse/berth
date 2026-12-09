@@ -72,6 +72,8 @@ export function BrowserWorkspaceView({
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const mountedNativeRef = useRef(false)
   const initialUrlRef = useRef(tab.url)
+  const boundsRafRef = useRef<number | null>(null)
+  const lastBoundsKeyRef = useRef<string | null>(null)
 
   // 地址栏与原生导航保持同步（编辑中不强覆盖）
   const editingRef = useRef(false)
@@ -99,10 +101,12 @@ export function BrowserWorkspaceView({
   const shouldShowNative =
     !remote && visible && active && !settingsActive && !overlayBlocked
 
-  const syncBounds = useCallback(() => {
+  const syncBoundsNow = useCallback(() => {
     if (remote || !mountedNativeRef.current) return
     const el = viewportRef.current
     if (!el || !shouldShowNative) {
+      if (lastBoundsKeyRef.current === "hidden") return
+      lastBoundsKeyRef.current = "hidden"
       void browserAction({
         action: "set_visible",
         tabId: tab.id,
@@ -111,16 +115,32 @@ export function BrowserWorkspaceView({
       return
     }
     const rect = el.getBoundingClientRect()
+    const x = Math.round(rect.left)
+    const y = Math.round(rect.top)
+    const width = Math.round(rect.width)
+    const height = Math.round(rect.height)
+    const nextVisible = width >= 4 && height >= 4
+    const key = nextVisible ? `${x},${y},${width},${height}` : "hidden"
+    if (lastBoundsKeyRef.current === key) return
+    lastBoundsKeyRef.current = key
     void browserAction({
       action: "bounds",
       tabId: tab.id,
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
-      visible: rect.width >= 4 && rect.height >= 4,
+      x,
+      y,
+      width,
+      height,
+      visible: nextVisible,
     }).catch(() => undefined)
   }, [remote, shouldShowNative, tab.id])
+
+  const scheduleSyncBounds = useCallback(() => {
+    if (boundsRafRef.current !== null) return
+    boundsRafRef.current = window.requestAnimationFrame(() => {
+      boundsRafRef.current = null
+      syncBoundsNow()
+    })
+  }, [syncBoundsNow])
 
   // 桌面端挂载原生 CEF Child WebView（已存在则复用，地址不变不重新导航）
   useEffect(() => {
@@ -128,6 +148,7 @@ export function BrowserWorkspaceView({
     const el = viewportRef.current
     const rect = el?.getBoundingClientRect()
     mountedNativeRef.current = true
+    lastBoundsKeyRef.current = null
     void browserAction({
       action: "open",
       tabId: tab.id,
@@ -143,6 +164,11 @@ export function BrowserWorkspaceView({
 
     return () => {
       mountedNativeRef.current = false
+      lastBoundsKeyRef.current = null
+      if (boundsRafRef.current !== null) {
+        window.cancelAnimationFrame(boundsRafRef.current)
+        boundsRafRef.current = null
+      }
       void browserAction({
         action: "set_visible",
         tabId: tab.id,
@@ -154,17 +180,21 @@ export function BrowserWorkspaceView({
   // 视口尺寸、Tab 切换、浮层状态变化时同步原生 WebView bounds / 显隐
   useEffect(() => {
     if (remote) return
-    syncBounds()
+    syncBoundsNow()
     const el = viewportRef.current
     if (!el) return
-    const ro = new ResizeObserver(() => syncBounds())
+    const ro = new ResizeObserver(() => scheduleSyncBounds())
     ro.observe(el)
-    window.addEventListener("resize", syncBounds)
+    window.addEventListener("resize", scheduleSyncBounds)
     return () => {
       ro.disconnect()
-      window.removeEventListener("resize", syncBounds)
+      window.removeEventListener("resize", scheduleSyncBounds)
+      if (boundsRafRef.current !== null) {
+        window.cancelAnimationFrame(boundsRafRef.current)
+        boundsRafRef.current = null
+      }
     }
-  }, [remote, syncBounds])
+  }, [remote, scheduleSyncBounds, syncBoundsNow])
 
   const navigateTo = useCallback(
     (raw: string) => {

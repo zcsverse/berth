@@ -139,6 +139,24 @@ pub async fn dispatch(
                 return Ok(json!({ "ok": true, "message": null, "reasonCode": null, "node": null }));
             };
             let id = id as i32;
+            // 节点常驻连接已在线时直接复用其连通状态，不再另起一次一次性 ssh 探测（避免并发握手超时误判离线）；
+            // 补一次 retry 心跳探活：休眠唤醒后半开的连接会被尽快重建，而不是一直显示在线。
+            let online_node = {
+                let nodes = NODES.lock().expect("nodes lock");
+                nodes
+                    .get(&id)
+                    .filter(|node| node.data.status().borrow().is_online())
+                    .cloned()
+            };
+            if let Some(node) = online_node.filter(|_| stored_berth(mount_root, id).is_some()) {
+                node.data.retry();
+                return Ok(json!({
+                    "ok": true,
+                    "message": null,
+                    "reasonCode": null,
+                    "node": node_json(mount_root, id),
+                }));
+            }
             // 对方可能刚装上 / 升级挪了位置：每次上线重新探测，记下的路径仍可用就沿用。
             // 探测本身就测了连通：一次 ssh 握手，不再先跑 `ssh true`。
             let stored = stored_berth(mount_root, id);
@@ -520,14 +538,15 @@ async fn device_stats(
         let _ = local_probe(mount_root).record_net_sample(stats.net.rx, stats.net.tx);
         return serde_json::to_value(stats).map_err(|error| error.to_string());
     }
-    let online = {
+    let active_node = {
         let nodes = NODES.lock().expect("nodes lock");
-        nodes
-            .get(&id)
-            .cloned()
-            .filter(|node| node.data.status().borrow().is_online())
+        nodes.get(&id).cloned().filter(|node| {
+            let status = node.data.status();
+            let current = status.borrow();
+            current.is_online() || matches!(*current, client::Status::Connecting { .. })
+        })
     };
-    if let Some(node) = online {
+    if let Some(node) = active_node {
         return match node
             .data
             .request(&Request::Stats, &[], CHECK_DEADLINE)

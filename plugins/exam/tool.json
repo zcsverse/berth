@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "exam",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "engines": {
     "berth": ">=0.39.1"
   },

@@ -446,6 +446,7 @@ mod tauri_app {
                 #[cfg(target_os = "linux")]
                 if let tauri::WindowEvent::Focused(true) = event {
                     crate::cef_focus::focus_browser(window);
+                    crate::cef_focus::raise_overlay_webviews(window);
                 }
 
                 let label = window.label().to_string();

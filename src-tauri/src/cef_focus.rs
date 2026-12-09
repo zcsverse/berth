@@ -69,6 +69,105 @@ pub fn focus_browser<R: tauri::Runtime>(window: &tauri::Window<R>) {
     }
 }
 
+/// 将 `cef_host` 中所有可见的叠加子 WebView（如内置浏览器 Tab）重新提到 `main` 主视图之上。
+///
+/// Linux X11 下 `tauri-runtime-cef` 未像 Windows 那样固定同级子窗口 Z-order，且 `show()` 只调
+/// `XMapWindow` 不调 `XRaiseWindow`。点击工具栏刷新、拖动改尺寸或主窗口重新获得焦点时，
+/// `main` 可能被提到前面盖住同级浏览器子窗口；这里显式把非主视图的可见子窗口 raise 到顶层。
+pub fn raise_overlay_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let Some(toplevel) = x11_toplevel_window(window) else {
+        return;
+    };
+    let Ok(xlib) = xlib::Xlib::open() else {
+        return;
+    };
+    unsafe {
+        let display = (xlib.XOpenDisplay)(std::ptr::null());
+        if display.is_null() {
+            return;
+        }
+        if let Some(cef_host) = largest_viewable_child(&xlib, display, toplevel) {
+            let (mut root, mut parent) = (0, 0);
+            let mut children: *mut xlib::Window = std::ptr::null_mut();
+            let mut count = 0;
+            if (xlib.XQueryTree)(
+                display,
+                cef_host,
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut count,
+            ) != 0
+                && !children.is_null()
+            {
+                let mut viewable: Vec<(xlib::Window, i64)> = Vec::new();
+                for &child in std::slice::from_raw_parts(children, count as usize) {
+                    let mut attrs: xlib::XWindowAttributes = std::mem::zeroed();
+                    if (xlib.XGetWindowAttributes)(display, child, &mut attrs) != 0
+                        && attrs.map_state == xlib::IsViewable
+                    {
+                        let area = i64::from(attrs.width) * i64::from(attrs.height);
+                        viewable.push((child, area));
+                    }
+                }
+                (xlib.XFree)(children.cast());
+                if viewable.len() > 1 {
+                    let main_child = viewable
+                        .iter()
+                        .max_by_key(|(_, area)| *area)
+                        .map(|(win, _)| *win);
+                    for (child, _) in viewable {
+                        if Some(child) != main_child {
+                            (xlib.XRaiseWindow)(display, child);
+                        }
+                    }
+                    (xlib.XFlush)(display);
+                }
+            }
+        }
+        (xlib.XCloseDisplay)(display);
+    }
+}
+
+unsafe fn largest_viewable_child(
+    xlib: &xlib::Xlib,
+    display: *mut xlib::Display,
+    parent_win: xlib::Window,
+) -> Option<xlib::Window> {
+    let (mut root, mut parent) = (0, 0);
+    let mut children: *mut xlib::Window = std::ptr::null_mut();
+    let mut count = 0;
+    if (xlib.XQueryTree)(
+        display,
+        parent_win,
+        &mut root,
+        &mut parent,
+        &mut children,
+        &mut count,
+    ) == 0
+        || children.is_null()
+    {
+        return None;
+    }
+    let mut best = None;
+    let mut best_area = 0i64;
+    for &child in std::slice::from_raw_parts(children, count as usize) {
+        let mut attrs: xlib::XWindowAttributes = std::mem::zeroed();
+        if (xlib.XGetWindowAttributes)(display, child, &mut attrs) == 0
+            || attrs.map_state != xlib::IsViewable
+        {
+            continue;
+        }
+        let area = i64::from(attrs.width) * i64::from(attrs.height);
+        if area > best_area {
+            best = Some(child);
+            best_area = area;
+        }
+    }
+    (xlib.XFree)(children.cast());
+    best
+}
+
 /// 每层取面积最大的已映射子窗口往下走（顶层里还有 winit 的 1x1 辅助窗口），返回路径上最深的
 /// 订阅了 KeyPress 的窗口：渲染窗口下面还会冒出 GPU 进程的绘制窗口，它不收按键，不能给它焦点。
 unsafe fn innermost_child(

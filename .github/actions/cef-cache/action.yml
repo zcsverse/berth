@@ -6,6 +6,10 @@ inputs:
     description: Target triple or architecture qualifier for the cache key (prevents macOS x64/arm64 collisions).
     required: false
     default: ""
+  cache_dir:
+    description: Relative directory under HOME/USERPROFILE for CEF cache (defaults to .cache/tauri-cef).
+    required: false
+    default: ".cache/tauri-cef"
 
 runs:
   using: composite
@@ -29,10 +33,10 @@ runs:
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
         # Windows 下用 USERPROFILE 保持原生路径格式给 cargo，bash 的 $HOME 是 MSYS 路径。
-        echo "CEF_PATH=${USERPROFILE:-$HOME}/.cache/tauri-cef" >> "$GITHUB_ENV"
+        echo "CEF_PATH=${USERPROFILE:-$HOME}/${{ inputs.cache_dir }}" >> "$GITHUB_ENV"
 
     - name: Cache CEF
       uses: actions/cache@v4
       with:
-        path: ~/.cache/tauri-cef
+        path: ~/${{ inputs.cache_dir }}
         key: cef-${{ runner.os }}-${{ inputs.target || runner.arch }}-${{ steps.cef-version.outputs.version }}

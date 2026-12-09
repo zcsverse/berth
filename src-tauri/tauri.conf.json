@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "berth",
-  "version": "0.40.3",
+  "version": "0.40.4",
   "mainBinaryName": "berth-gui",
   "identifier": "app.berth",
   "build": {
     "beforeDevCommand": "pnpm tauri:before-dev",
     "devUrl": "http://localhost:3000",
-    "beforeBuildCommand": "pnpm tauri:before-build",
+    "beforeBuildCommand": "node scripts/tauri-before-build.mjs",
     "frontendDist": "../out"
   },
   "app": {
@@ -373,7 +373,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ5MkNCQzUwMEMyQjEwNzAKUldSd0VDc01VTHdzU2ZzL0lSMzBEKzNLTTIxRG8wSFlCeXZSbjJWZVZ3VVhCS0FsbWNnTmlISzQK",
       "endpoints": [
-        "https://github.com/zqverse0/berth/releases/latest/download/latest.json"
+        "https://github.com/zcsverse/berth/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

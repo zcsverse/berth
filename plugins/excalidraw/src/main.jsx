@@ -27,8 +27,16 @@ import {
   pickLibraryItems,
 } from "./shape-library.js"
 import { describeSelection } from "./history-panel.jsx"
+import {
+  VIEWPORT_STORAGE_KEY,
+  applySavedViewport,
+  normalizeViewport,
+  sameViewport,
+  updateViewportMap,
+} from "./viewport.js"
 
 const SAVE_DEBOUNCE_MS = 300
+const VIEWPORT_SAVE_DEBOUNCE_MS = 400
 
 const MIME_BY_EXT = {
   png: "image/png",
@@ -94,10 +102,55 @@ function assertLibraryElements(elements) {
 }
 
 /** `historyPath`：画板绝对路径，改图记录按它存；不在项目里为 null。 */
-function Editor({ context, initialContent, initialTheme, historyPath }) {
+function Editor({
+  context,
+  initialContent,
+  initialTheme,
+  historyPath,
+  initialViewport,
+}) {
   const [theme, setTheme] = useState(initialTheme)
   useEffect(() => berth.ui.onTheme(setTheme), [])
   const [api, setApi] = useState(null)
+  const viewportKey = historyPath ?? context.path
+  const viewportRef = useRef(normalizeViewport(initialViewport))
+  const viewportTimer = useRef(undefined)
+  const persistViewport = useCallback(
+    (nextViewport) => {
+      if (!viewportKey || !nextViewport) return
+      void berth.storage
+        .get(VIEWPORT_STORAGE_KEY)
+        .catch(() => null)
+        .then((stored) =>
+          berth.storage.set(
+            VIEWPORT_STORAGE_KEY,
+            updateViewportMap(stored, viewportKey, nextViewport)
+          )
+        )
+        .catch(() => {})
+    },
+    [viewportKey]
+  )
+  const scheduleViewportSave = useCallback(
+    (nextViewport) => {
+      clearTimeout(viewportTimer.current)
+      viewportTimer.current = setTimeout(() => {
+        viewportTimer.current = undefined
+        persistViewport(nextViewport)
+      }, VIEWPORT_SAVE_DEBOUNCE_MS)
+    },
+    [persistViewport]
+  )
+  useEffect(
+    () => () => {
+      if (viewportTimer.current !== undefined) {
+        clearTimeout(viewportTimer.current)
+        viewportTimer.current = undefined
+        persistViewport(viewportRef.current)
+      }
+    },
+    [persistViewport]
+  )
   const library = useRef({
     items: [],
     revision: 0,
@@ -410,6 +463,12 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
     () => parse(context.path, content),
     [context.path, content]
   )
+  // generation 变化（外部改写重建）时也带上当前内存里最新的视口，避免缩放重置
+  const initialData = useMemo(
+    () =>
+      parsed.ok ? applySavedViewport(parsed.scene, viewportRef.current) : null,
+    [parsed, generation]
+  )
 
   const embeddedFiles = parsed.ok ? parsed.embeddedFiles : null
   useEffect(() => {
@@ -485,7 +544,7 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
     <Excalidraw
       key={generation}
       excalidrawAPI={setApi}
-      initialData={parsed.scene}
+      initialData={initialData}
       theme={theme}
       langCode={berth.ui.locale}
       viewModeEnabled={context.readOnly}
@@ -496,6 +555,11 @@ function Editor({ context, initialContent, initialTheme, historyPath }) {
         context.notify()
       }}
       onChange={(elements, appState, files) => {
+        const nextViewport = normalizeViewport(appState)
+        if (nextViewport && !sameViewport(viewportRef.current, nextViewport)) {
+          viewportRef.current = nextViewport
+          scheduleViewportSave(nextViewport)
+        }
         if (context.readOnly) return
         const version = `${getSceneVersion(elements)}:${Object.keys(files).join()}`
         if (version === lastVersion.current) return
@@ -606,20 +670,27 @@ void (async () => {
     return
   }
   // 取最新内容：页面脚本运行前宿主可能已推过外部改写
-  const [theme, content, project] = await Promise.all([
+  const [theme, content, project, savedViewports] = await Promise.all([
     berth.ui.theme(),
     context.load(),
     berth.env.project().catch(() => null),
+    berth.storage.get(VIEWPORT_STORAGE_KEY).catch(() => null),
   ])
   const historyPath = project
     ? `${project.root.replace(/\/+$/, "")}/${context.path}`
     : null
+  const viewportKey = historyPath ?? context.path
+  const initialViewport =
+    savedViewports && typeof savedViewports === "object"
+      ? (savedViewports[viewportKey] ?? null)
+      : null
   createRoot(document.getElementById("root")).render(
     <Editor
       context={context}
       initialContent={content}
       initialTheme={theme}
       historyPath={historyPath}
+      initialViewport={initialViewport}
     />
   )
 })()

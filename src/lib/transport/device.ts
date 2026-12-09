@@ -231,10 +231,28 @@ async function deviceFetch(
   }
   init.signal?.addEventListener("abort", cancel, { once: true })
   try {
-    const body = init.body ? new Uint8Array(init.body as ArrayBufferLike) : []
+    const body =
+      typeof init.body === "string"
+        ? new TextEncoder().encode(init.body)
+        : init.body
+          ? new Uint8Array(init.body as ArrayBufferLike)
+          : new Uint8Array()
+    // Tauri 原始字节 invoke 会把 Content-Type 覆写为 application/octet-stream，
+    // 用自定义头保留原始类型，由 Rust 端还原后再发给对方 GUI。
+    const forwardHeaders: Record<string, string> = {}
+    let contentType: string | undefined
+    if (init.headers) {
+      for (const [k, v] of Object.entries(
+        init.headers as Record<string, string>
+      )) {
+        if (k.toLowerCase() === "content-type") contentType = v
+        else forwardHeaders[k] = v
+      }
+    }
+    if (contentType) forwardHeaders["berth-content-type"] = contentType
     const raw = await invoke<ArrayBuffer>("device_fetch", body, {
       headers: {
-        ...(init.headers as Record<string, string>),
+        ...forwardHeaders,
         "berth-device": String(deviceId),
         "berth-path": path,
         "berth-method": init.method ?? "GET",

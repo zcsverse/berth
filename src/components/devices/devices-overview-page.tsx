@@ -449,9 +449,8 @@ export function DevicesOverviewPage() {
       : selectedDevice
         ? statusOf(selectedDevice)
         : { state: "offline" as const, message: null, keyMissing: false }
-  const selectedOffline =
-    selected !== 0 &&
-    (selectedState.state === "offline" || Boolean(selectedMetric?.error))
+  // 在线状态以统一设备状态机（statusOf）为唯一权威，不因单次监控拉取失败误判整机离线。
+  const selectedOffline = selected !== 0 && selectedState.state === "offline"
   const selectedHealth = useMemo(
     () => evaluateDeviceHealth(selectedMetric?.stats, selectedOffline),
     [selectedMetric?.stats, selectedOffline]
@@ -467,9 +466,7 @@ export function DevicesOverviewPage() {
       const isLocal = id === 0
       const dev = isLocal ? null : (devices.find((d) => d.id === id) ?? null)
       const offline =
-        !isLocal &&
-        ((dev ? statusOf(dev).state === "offline" : true) ||
-          Boolean(metrics[id]?.error))
+        !isLocal && (dev ? statusOf(dev).state === "offline" : true)
       const health = evaluateDeviceHealth(metrics[id]?.stats, offline)
       if (health.level === "strained" || health.level === "critical") {
         alertCount += 1
@@ -1188,8 +1185,7 @@ export function DevicesOverviewPage() {
                     : statusOf(dev!)
                   const m = metrics[id]
                   const s = m?.stats
-                  const isOffline =
-                    !isLocal && (st.state === "offline" || Boolean(m?.error))
+                  const isOffline = !isLocal && st.state === "offline"
                   const health = evaluateDeviceHealth(s, isOffline)
                   const cpuPct = s?.cpu.percent ?? null
                   const memPct = s ? health.memPct : null

@@ -90,11 +90,23 @@ describe("device routing", () => {
   })
 })
 
+const invokeMock = vi.hoisted(() => vi.fn())
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+}))
+
 const sessions = vi.hoisted(
-  () => [] as { onEvent: (name: string, payload: unknown) => void }[]
+  () =>
+    [] as {
+      base: () => Promise<string>
+      request: (path: string, init: RequestInit) => Promise<Response>
+      onEvent: (name: string, payload: unknown) => void
+    }[]
 )
 vi.mock("./remote-line", () => ({
   createRemoteSession: (options: {
+    base: () => Promise<string>
+    request: (path: string, init: RequestInit) => Promise<Response>
     onEvent: (name: string, payload: unknown) => void
   }) => {
     sessions.push(options)
@@ -116,5 +128,53 @@ describe("device broadcasts", () => {
     offScoped()
     sessions.at(-1)!.onEvent("agent://changed", null)
     expect(wake).toHaveBeenCalledTimes(1)
+  })
+
+  it("preserves content-type via berth-content-type across Tauri raw invoke", async () => {
+    const head = new TextEncoder().encode(
+      JSON.stringify({
+        status: 200,
+        headers: [["content-type", "application/json"]],
+      })
+    )
+    const payload = new TextEncoder().encode("{}")
+    const raw = new Uint8Array(4 + head.length + payload.length)
+    new DataView(raw.buffer).setUint32(0, head.length)
+    raw.set(head, 4)
+    raw.set(payload, 4 + head.length)
+    invokeMock.mockResolvedValueOnce(raw.buffer)
+
+    deviceSession(8, async () => 48008)
+    const session = sessions.at(-1)!
+    await session.base()
+    const body = new TextEncoder().encode('{"folderId":1}')
+    const res = await session.request("/__berth/invoke/get_file_tree", {
+      method: "POST",
+      body,
+      headers: {
+        "content-type": "application/json",
+        "berth-call": "p:1",
+      },
+    })
+
+    expect(res.status).toBe(200)
+    expect(invokeMock).toHaveBeenCalledWith(
+      "device_fetch",
+      expect.any(Uint8Array),
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          "berth-device": "8",
+          "berth-path": "/__berth/invoke/get_file_tree",
+          "berth-method": "POST",
+          "berth-content-type": "application/json",
+          "berth-call": "p:1",
+        }),
+      })
+    )
+    const passedHeaders = invokeMock.mock.calls.at(-1)?.[2]?.headers as Record<
+      string,
+      string
+    >
+    expect(passedHeaders["content-type"]).toBeUndefined()
   })
 })

@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "sounding",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "engines": {
     "berth": ">=0.39"
   },
@@ -18,7 +18,7 @@
       "roles": [],
       "tags": ["analysis", "sessions"],
       "description": "Analyze one agent session with your own questions. Whole-session questions (yes/no, number, text, choices, findings, keyword search) use the scanner engine of inspect_scout; per-item judging (every user message or tool call) uses Jev, and its hits can point the whole-session question at the right places. Questions and results stay in Berth, not in the project.",
-      "homepage": "https://github.com/zqverse0/sounding"
+      "homepage": "https://github.com/zcsverse/sounding"
     },
     "install": {
       "bin": "sounding",

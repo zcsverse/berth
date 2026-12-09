@@ -401,7 +401,6 @@ function MobileFolderTitleBar() {
 function MobileFolderWorkspaceShell() {
   useSettingsViewSync()
   const inlineChrome = useInlineMobileChrome()
-  const remoteLite = useRemoteLiteMode()
   const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
   const sidebarRestored = useAppUiStore((state) => state.sidebarRestored)
   const toggleSidebar = useAppUiStore((state) => state.toggleSidebar)
@@ -409,7 +408,7 @@ function MobileFolderWorkspaceShell() {
   const auxRestored = useAppUiStore((state) => state.auxPanelRestored)
   const toggleAux = useAppUiStore((state) => state.toggleAuxPanel)
   const keyboardOpen = useAppUiStore((state) => state.softKeyboardOpen)
-  const hideBottomBar = keyboardOpen || remoteLite
+  const hideBottomBar = keyboardOpen
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden">

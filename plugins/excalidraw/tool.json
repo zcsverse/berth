@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "excalidraw",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "engines": {
     "berth": ">=0.38.5"
   },

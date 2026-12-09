@@ -4,8 +4,8 @@
 
 | remote | 仓库 | 用途 |
 |---|---|---|
-| `origin` | `zqverse0/berth-private`（私有） | 完整开发历史，日常 push 都到这里 |
-| `public` | `zqverse0/berth`（公开） | 只有发布快照；push 地址故意设为 `DISABLED-use-snapshot-publish`，只读 |
+| `origin` | `zcsverse/berth-private`（私有） | 完整开发历史，日常 push 都到这里 |
+| `public` | `zcsverse/berth`（公开） | 只有发布快照；push 地址故意设为 `DISABLED-use-snapshot-publish`，只读 |
 
 代码里的仓库地址（`tauri.conf.json` 更新器、`Cargo.toml`、README、设置页）都指向公开仓库，不要改成私有仓库。
 
@@ -39,13 +39,13 @@ scripts/release --no-wait <版本>  # 同上，但不等公开 Test，直接打 
 git merge dev && git push       # → origin/main（私有，不对外）
 scripts/publish-public          # 去掉内部资料后作为一个快照提交推到公开 main → 触发公开 Test
 scripts/publish-public --tag    # 同上，再推 v<package.json 版本> tag → 触发 Release 构建全平台安装包
-scripts/publish-plugins         # 把 plugins/ 同步到公开插件仓库 zqverse0/berth-plugins（设置页「插件仓库」从这里取），没有变化时什么都不做
+scripts/publish-plugins         # 把 plugins/ 同步到公开插件仓库 zcsverse/berth-plugins（设置页「插件仓库」从这里取），没有变化时什么都不做
 ```
 
 ## 注意
 
 - **私有仓库不跑 CI**：私有仓库的 Actions 已关闭，只存代码；push 到 `origin` 没有任何检查，问题要到 `publish-public` 后才在公开仓库的 Test 暴露。发布前本地先过一遍要改动的 crate 的 clippy 和相关测试（规则见 `docs/verification.md`）。
-- **Windows clippy 更严**：公开 Test 在 windows-latest 跑 `cargo clippy`，曾因 Linux 本地没报的 lint 失败；看 `gh run list -R zqverse0/berth` 确认是绿的。
+- **Windows clippy 更严**：公开 Test 在 windows-latest 跑 `cargo clippy`，曾因 Linux 本地没报的 lint 失败；看 `gh run list -R zcsverse/berth` 确认是绿的。
 - **什么时候构建安装包**：只有 `--tag`（推版本 tag）才触发 Release，6 个平台约 35 分钟；不带 `--tag` 只更新公开代码、跑 Test，不出安装包。
 - **先改版本再 `--tag`**：版本取自 `package.json`（`scripts/set-version.mjs`），重复版本会撞已有 tag。
 - **Release 失败**：公开仓库会留下一个 draft release，修好后重推 tag 或手动删掉 draft，不要留着。
@@ -59,6 +59,6 @@ scripts/publish-plugins         # 把 plugins/ 同步到公开插件仓库 zqver
   ```
   待上游发布包含该修复的更高版本 npm CLI 后改回 `pnpm tauri`。
 - **签名密钥**：updater 私钥在本机 `~/.tauri/berth.key`，密码在 `~/.tauri/berth.key.password`，公钥写在 `tauri.conf.json`；对应的 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)` 只配在公开仓库的 Actions secrets。丢了私钥，已安装的用户就收不到自动更新，要另外备份。macOS 签名见 `macos-signing.md`。
-- **设置 secret 不要用对话框的 `!`**：它不是交互终端，`gh secret set` 会存进空值。用文件喂：`gh secret set NAME -R zqverse0/berth < 文件`。
+- **设置 secret 不要用对话框的 `!`**：它不是交互终端，`gh secret set` 会存进空值。用文件喂：`gh secret set NAME -R zcsverse/berth < 文件`。
 - **归档不删**：暂时不用但不确定能删的文件移到本机的 `REMOVE/` 并 `git rm --cached`；该目录被 `.gitignore` 忽略，不进 git。
 - **README 截图**：放在 `docs/screenshots/`（会发布到公开仓库），截图前确认画面里没有私有项目名、会话内容和本机路径。

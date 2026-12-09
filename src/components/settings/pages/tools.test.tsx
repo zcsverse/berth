@@ -317,10 +317,10 @@ describe("ToolsSettingsPage", () => {
       if (request.type === "catalog") {
         return Promise.resolve({
           type: "catalog",
-          repository: "https://github.com/zqverse0/berth-plugins",
+          repository: "https://github.com/zcsverse/berth-plugins",
           plugins: [
             {
-              source: "https://github.com/zqverse0/berth-plugins#pi",
+              source: "https://github.com/zcsverse/berth-plugins#pi",
               id: "pi",
               name: "Pi",
               description: "Pi coding agent",
@@ -351,7 +351,7 @@ describe("ToolsSettingsPage", () => {
     await user.click(screen.getByRole("button", { name: "Install" }))
     expect(toolAssets).toHaveBeenCalledWith({
       type: "install",
-      source: "https://github.com/zqverse0/berth-plugins#pi",
+      source: "https://github.com/zcsverse/berth-plugins#pi",
     })
     expect(
       await screen.findByRole("button", { name: "Installed" })
@@ -363,10 +363,10 @@ describe("ToolsSettingsPage", () => {
       if (request.type === "catalog") {
         return Promise.resolve({
           type: "catalog",
-          repository: "https://github.com/zqverse0/berth-plugins",
+          repository: "https://github.com/zcsverse/berth-plugins",
           plugins: [
             {
-              source: "https://github.com/zqverse0/berth-plugins#pi",
+              source: "https://github.com/zcsverse/berth-plugins#pi",
               id: "pi",
               name: "Pi",
               description: "Pi coding agent",
@@ -420,7 +420,7 @@ describe("ToolsSettingsPage", () => {
       {
         id: "official",
         name: "Berth Official",
-        url: "https://github.com/zqverse0/berth-plugins",
+        url: "https://github.com/zcsverse/berth-plugins",
         enabled: true,
         builtin: true,
         pluginCount: 1,
@@ -455,7 +455,7 @@ describe("ToolsSettingsPage", () => {
         if (request.type === "catalog") {
           const plugins = [
             {
-              source: "https://github.com/zqverse0/berth-plugins#pi",
+              source: "https://github.com/zcsverse/berth-plugins#pi",
               repositoryId: "official",
               repositoryName: "Berth Official",
               id: "pi",
@@ -603,7 +603,7 @@ describe("ToolsSettingsPage", () => {
       version: "0.1.2",
       enginesBerth: ">=0.38.5",
       permissions: ["network", "project.files"],
-      source: "https://github.com/zqverse0/berth-plugins#smart-search",
+      source: "https://github.com/zcsverse/berth-plugins#smart-search",
       rev: "abcdef1234567890",
       contributes: ["view", "settings"],
       enabled: true,

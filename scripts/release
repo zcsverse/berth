@@ -41,21 +41,23 @@ local_checks() {
     grep 'error TS' | grep -vE '\.test\.tsx?\(' || true)
   [ -z "$types" ] || die "TypeScript 类型错误（next build 会失败）：
 $types"
+  (cd "$dev" && pnpm test) || die "前端单元测试（vitest）没过"
+  (cd "$dev" && scripts/publish-plugins --check dev) || die "插件版本号校验未通过"
 }
 
 # 等公开仓库 main 当前快照的 Test 跑完；不绿就停，不打 tag
 wait_public_test() {
   local sha run=""
-  sha=$(gh api repos/zqverse0/berth/commits/main -q .sha)
+  sha=$(gh api repos/zcsverse/berth/commits/main -q .sha)
   for _ in $(seq 1 30); do
-    run=$(gh run list -R zqverse0/berth --workflow test.yml --commit "$sha" --limit 1 --json databaseId -q '.[0].databaseId')
+    run=$(gh run list -R zcsverse/berth --workflow test.yml --commit "$sha" --limit 1 --json databaseId -q '.[0].databaseId')
     [ -n "$run" ] && break
     sleep 10
   done
   [ -n "$run" ] || die "没找到公开快照 ${sha:0:7} 的 Test"
-  echo "release: 等公开 Test（gh run view $run -R zqverse0/berth）…"
-  gh run watch "$run" -R zqverse0/berth --exit-status >/dev/null ||
-    die "公开 Test 没过，没有打 tag：gh run view $run -R zqverse0/berth --log-failed；在 dev 修好后用同一版本号重跑 scripts/release $version"
+  echo "release: 等公开 Test（gh run view $run -R zcsverse/berth）…"
+  gh run watch "$run" -R zcsverse/berth --exit-status >/dev/null ||
+    die "公开 Test 没过，没有打 tag：gh run view $run -R zcsverse/berth --log-failed；在 dev 修好后用同一版本号重跑 scripts/release $version"
 }
 
 wait_test=true
@@ -110,4 +112,4 @@ else
 fi
 (cd "$main" && scripts/publish-plugins)
 
-echo "release: $version 已发布，构建进度：gh run list -R zqverse0/berth"
+echo "release: $version 已发布，构建进度：gh run list -R zcsverse/berth"

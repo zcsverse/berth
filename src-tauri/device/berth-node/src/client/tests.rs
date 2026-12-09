@@ -365,3 +365,36 @@ fn classify_error_covers_all_root_causes() {
         ErrorReason::HostNotRunning
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn wake_probe_reconnects_before_dead_after_on_stalled_link() {
+    let mode = Arc::new(Mutex::new(Mode::Normal));
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (client, _) = Client::start(node(mode.clone(), seen.clone()));
+
+    let mut status = client.status();
+    status.wait_for(|s| s.is_online()).await.unwrap();
+    assert_eq!(seen.lock().unwrap().links, 1);
+
+    // 正常连接时触发 retry()：探活收到 Pong，保持原连接不断开。
+    client.retry();
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(seen.lock().unwrap().links, 1);
+    assert!(status.borrow().is_online());
+
+    // 模拟休眠唤醒后底层 TCP 半开无响应：retry() 应在 WAKE_PROBE_DEADLINE 内主动换新流，不等 12 秒 DEAD_AFTER。
+    *mode.lock().unwrap() = Mode::Stall;
+    client.retry();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(WAKE_PROBE_DEADLINE + Duration::from_millis(200)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        seen.lock().unwrap().links >= 2,
+        "expected immediate reconnect after wake probe timeout"
+    );
+}

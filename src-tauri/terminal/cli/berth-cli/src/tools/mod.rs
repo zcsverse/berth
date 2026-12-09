@@ -44,7 +44,7 @@ pub(crate) enum ToolsCommand {
     /// 从 git 仓库（URL 或本地仓库路径）安装插件；校验失败不留残留。
     Install {
         /// git 来源；仓库里有多个插件时加 `#<子目录>`，如 `<berth 仓库>#plugins/claude`；
-        /// 只写插件 id（如 `claude`）则从官方插件仓库 zqverse0/berth-plugins 安装。
+        /// 只写插件 id（如 `claude`）则从官方插件仓库 zcsverse/berth-plugins 安装。
         source: String,
         /// 输出一个机器可读的 JSON 对象。
         #[arg(long)]

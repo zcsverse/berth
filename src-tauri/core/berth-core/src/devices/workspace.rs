@@ -137,8 +137,9 @@ static FETCHES: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
     LazyLock::new(Mutex::default);
 
 /// 把页面的一个请求发给对方 GUI（`src/lib/transport/device.ts` 的 `request`）。请求：原始字节体，
-/// `berth-device` / `berth-path` / `berth-method` / `berth-token` 说明发到哪，其余 `berth-*`、
-/// `content-type`、`if-none-match`、`last-event-id` 原样转发。响应 `[u32 头长][{status, headers}][体]`。
+/// `berth-device` / `berth-path` / `berth-method` / `berth-token` 说明发到哪；`berth-content-type`
+/// 还原成 `content-type`（没有时转发原 `content-type`），其余 `berth-*`、`if-none-match`、
+/// `last-event-id` 原样转发。响应 `[u32 头长][{status, headers}][体]`。
 pub async fn fetch(
     headers: &hyper::HeaderMap,
     body: Vec<u8>,
@@ -164,15 +165,26 @@ pub async fn fetch(
         return Err(AppCommandError::task_execution_failed("device.notConnected"));
     };
     let mut forward = http.request(method, format!("http://127.0.0.1:{port}{path}"));
+    // 前端经 Tauri 原始字节 invoke 发送时 Content-Type 会被覆写为 application/octet-stream，
+    // 优先还原 berth-content-type，兼容旧客户端直接传 content-type 的情况。
+    let content_type = text("berth-content-type");
+    if !content_type.is_empty() {
+        forward = forward.header("content-type", content_type);
+    }
     for (name, value) in headers {
         let name = name.as_str();
         let routing = matches!(
             name,
-            "berth-device" | "berth-path" | "berth-method" | "berth-token"
+            "berth-device"
+                | "berth-path"
+                | "berth-method"
+                | "berth-token"
+                | "berth-content-type"
         );
         if !routing
             && (name.starts_with("berth-")
-                || matches!(name, "content-type" | "if-none-match" | "last-event-id"))
+                || (name == "content-type" && content_type.is_empty())
+                || matches!(name, "if-none-match" | "last-event-id"))
         {
             forward = forward.header(name, value.as_bytes());
         }

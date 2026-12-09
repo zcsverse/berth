@@ -163,42 +163,11 @@ jobs:
             core.setOutput("release_url", release.html_url);
             core.setOutput("release_body", releaseBody);
 
-  build-tauri:
-    needs: create-draft-release
-    name: Build ${{ matrix.name }}
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: "macOS x64"
-            runner: "macos-latest"
-            target: "x86_64-apple-darwin"
-          - name: "macOS arm64"
-            runner: "macos-latest"
-            target: "aarch64-apple-darwin"
-          - name: "Linux x64"
-            runner: "ubuntu-24.04"
-            target: "x86_64-unknown-linux-gnu"
-          - name: "Linux arm64"
-            runner: "ubuntu-24.04-arm"
-            target: "aarch64-unknown-linux-gnu"
-          - name: "Windows x64"
-            runner: "windows-2022"
-            target: "x86_64-pc-windows-msvc"
-          - name: "Windows arm64"
-            runner: "windows-latest"
-            target: "aarch64-pc-windows-msvc"
-    runs-on: ${{ matrix.runner }}
-    env:
-      # 没配 Apple 证书时 macOS 出 ad-hoc 签名的包（不公证，用户首次打开需手动放行）；
-      # 配上 APPLE_* Secret 后自动改为 Developer ID 签名 + 公证。
-      APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
+  build-frontend:
+    name: Build frontend (shared static dist)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -211,13 +180,79 @@ jobs:
           node-version: 24
           cache: "pnpm"
 
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build static frontend
+        run: pnpm build
+
+      - name: Upload static frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: out
+          retention-days: 1
+
+  build-tauri:
+    needs:
+      - create-draft-release
+      - build-frontend
+    name: Build ${{ matrix.name }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "macOS"
+            runner: "macos-latest"
+            target: "aarch64-apple-darwin"
+            secondary_target: "x86_64-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - name: "Linux x64"
+            runner: "ubuntu-24.04"
+            target: "x86_64-unknown-linux-gnu"
+            rust_targets: "x86_64-unknown-linux-gnu"
+          - name: "Linux arm64"
+            runner: "ubuntu-24.04-arm"
+            target: "aarch64-unknown-linux-gnu"
+            rust_targets: "aarch64-unknown-linux-gnu"
+          - name: "Windows x64"
+            runner: "windows-2022"
+            target: "x86_64-pc-windows-msvc"
+            rust_targets: "x86_64-pc-windows-msvc"
+          - name: "Windows arm64"
+            runner: "windows-latest"
+            target: "aarch64-pc-windows-msvc"
+            rust_targets: "aarch64-pc-windows-msvc"
+    runs-on: ${{ matrix.runner }}
+    env:
+      # 没配 Apple 证书时 macOS 出 ad-hoc 签名的包（不公证，用户首次打开需手动放行）；
+      # 配上 APPLE_* Secret 后自动改为 Developer ID 签名 + 公证。
+      APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download prebuilt static frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: out
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       # 钉住与本地一致的版本：1.100 起 cargo 的 build 目录改为 build/<包>/<hash>，tauri-build 2.6
       # 按旧布局推算 target 目录，复制 sidecar 时撞上 build/berth-cli 目录而失败（v0.38.2 Linux 构建）。
       - name: Install Rust 1.96.1
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -231,8 +266,9 @@ jobs:
           target: ${{ matrix.target }}
 
       # npm 版 @tauri-apps/cli@3.0.0-alpha.6 缺少 CEF libEGL 修复（tauri#16338）；
-      # 临时从 Cargo.toml 锁定的同一上游 rev 安装 tauri-cli，上游发布更高 npm 版本后撤除。
-      - name: Install Tauri CLI (matching Cargo.toml rev)
+      # 临时从 Cargo.toml 锁定的同一上游 rev 安装并缓存 tauri-cli，上游发布更高 npm 版本后撤除。
+      - id: tauri-rev
+        name: Resolve Tauri CLI rev
         shell: bash
         run: |
           set -euo pipefail
@@ -241,8 +277,22 @@ jobs:
             echo "::error::Could not resolve tauri rev from src-tauri/Cargo.toml [patch.crates-io]"
             exit 1
           fi
-          echo "Installing tauri-cli from rev $rev"
-          cargo install tauri-cli --git https://github.com/tauri-apps/tauri --rev "$rev" --locked
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - id: tauri-cli-cache
+        name: Cache Tauri CLI binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: tauri-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.tauri-rev.outputs.rev }}
+
+      - name: Install Tauri CLI (matching Cargo.toml rev)
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Installing tauri-cli from rev ${{ steps.tauri-rev.outputs.rev }}"
+          cargo install tauri-cli --git https://github.com/tauri-apps/tauri --rev "${{ steps.tauri-rev.outputs.rev }}" --locked
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -255,16 +305,13 @@ jobs:
             xvfb \
             dbus-x11
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
       # Build and stage Berth's companion CLI (with embedded terminal daemon).
       # `tauri-action` bundles the entries from `bundle.externalBin` next to
       # the main executable; the terminal adapter locates berth-cli via
       # that companion path at runtime.
       - name: Stage Berth companion sidecars for Tauri bundle
         shell: bash
-        run: pnpm tauri:prepare-sidecars --target ${{ matrix.target }}
+        run: node src-tauri/scripts/prepare-sidecars.mjs --target ${{ matrix.target }}
 
       - name: Verify Berth companion sidecars landed
         shell: bash
@@ -391,9 +438,8 @@ jobs:
         if: runner.os == 'Linux'
         uses: tauri-apps/tauri-action@v0.6.2
         env:
-          # The matrix-target sidecar is already staged and verified above.
-          # Skip the duplicate beforeBuildCommand sidecar pass so cross builds
-          # do not fall back to the runner host triple.
+          # The shared static frontend and matrix-target sidecar are already staged above.
+          BERTH_SKIP_FRONTEND: "1"
           BERTH_SKIP_SIDECAR: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -424,9 +470,8 @@ jobs:
         if: contains(matrix.target, 'windows')
         uses: tauri-apps/tauri-action@v0.6.2
         env:
-          # The matrix-target sidecar is already staged and verified above.
-          # Skip the duplicate beforeBuildCommand sidecar pass so cross builds
-          # do not fall back to the runner host triple.
+          # The shared static frontend and matrix-target sidecar are already staged above.
+          BERTH_SKIP_FRONTEND: "1"
           BERTH_SKIP_SIDECAR: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -454,9 +499,8 @@ jobs:
         if: contains(matrix.target, 'apple-darwin')
         uses: tauri-apps/tauri-action@v0.6.2
         env:
-          # The matrix-target sidecar is already staged and verified above.
-          # Skip the duplicate beforeBuildCommand sidecar pass so cross builds
-          # do not fall back to the runner host triple.
+          # The shared static frontend and matrix-target sidecar are already staged above.
+          BERTH_SKIP_FRONTEND: "1"
           BERTH_SKIP_SIDECAR: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -471,6 +515,49 @@ jobs:
           prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
           tauriScript: cargo tauri
           args: --target ${{ matrix.target }}
+          includeUpdaterJson: true
+          retryAttempts: 2
+
+      - name: Cache CEF (macOS secondary target)
+        if: matrix.secondary_target != ''
+        uses: ./.github/actions/cef-cache
+        with:
+          target: ${{ matrix.secondary_target }}
+          cache_dir: .cache/tauri-cef-secondary
+
+      - name: Stage Berth companion sidecars (macOS secondary target)
+        if: matrix.secondary_target != ''
+        shell: bash
+        run: node src-tauri/scripts/prepare-sidecars.mjs --target ${{ matrix.secondary_target }}
+
+      - name: Verify Berth companion sidecars landed (macOS secondary target)
+        if: matrix.secondary_target != ''
+        shell: bash
+        run: |
+          file="src-tauri/binaries/berth-cli-${{ matrix.secondary_target }}"
+          if [ ! -s "$file" ]; then
+            echo "FATAL: sidecar $file missing or empty after prepare-sidecars"
+            exit 1
+          fi
+          ls -la "$file"
+
+      - name: Build, sign, and upload to draft release (macOS secondary target)
+        if: matrix.secondary_target != ''
+        uses: tauri-apps/tauri-action@v0.6.2
+        env:
+          BERTH_SKIP_FRONTEND: "1"
+          BERTH_SKIP_SIDECAR: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
+          tagName: ${{ github.ref_name }}
+          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
+          releaseDraft: true
+          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
+          tauriScript: cargo tauri
+          args: --target ${{ matrix.secondary_target }}
           includeUpdaterJson: true
           retryAttempts: 2
 

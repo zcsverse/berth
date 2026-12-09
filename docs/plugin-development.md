@@ -298,7 +298,7 @@ berth tools run <id> private/x.js [参数]                 # 单独跑包内脚�
   设置 → 工具 → 某插件「打包」生成 `<id>-<version>.zip`（条目都在 `<id>/` 下，保留文件权限，跳过 `.git`），
   对方解压进插件目录（页头「打开插件目录」）即可。
 - 官方插件：源码在 berth 仓库 `plugins/<id>/`，`scripts/publish-plugins` 同步到公开的插件仓库
-  zqverse0/berth-plugins（根下每个子目录一个插件）。Berth 不自带插件，用户在设置 → 工具「插件仓库」点选，
+  zcsverse/berth-plugins（根下每个子目录一个插件）。Berth 不自带插件，用户在设置 → 工具「插件仓库」点选，
   或 `berth tools install <id>`（= `<插件仓库>#<id>`；`#<子目录>` 适用于任何一个仓库放多个插件的情况）。
   改了 `plugins/` 并发布 Berth 后要再跑一次 `scripts/publish-plugins`；页面插件由它先构建，发布 `page/`、去掉 `src/`。
 - 第三方：插件目录放进一个 git 仓库，用户 `berth tools install <git 地址>`；`berth tools update` / `remove` /

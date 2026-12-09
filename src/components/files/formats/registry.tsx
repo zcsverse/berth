@@ -188,7 +188,15 @@ function PluginEditorTextViewer({
       runAgent,
     ]
   )
-  if (!visible || !editor || !host) return null
+  // 外层 WorkspacePaneContent 已按 recentHostIds 用 hidden 隐藏保活；一旦挂载过就不再在
+  // 切走 Tab 时卸载 iframe，保留画板/插件内部状态（缩放、视口、撤销栈），避免来回重载。
+  const [mountedTabId, setMountedTabId] = useState<string | null>(() =>
+    visible ? tab.id : null
+  )
+  if (visible && mountedTabId !== tab.id) {
+    setMountedTabId(tab.id)
+  }
+  if ((!visible && mountedTabId !== tab.id) || !editor || !host) return null
   if (!contentReady) return <ViewerLoading />
   return (
     <div className="flex h-full min-h-0 flex-col">

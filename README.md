@@ -1,205 +1,217 @@
-<!--
-  TODO：「快速开始」里补启动流程 GIF；定稿后出英文版并把这份改名为 README.zh-CN.md
--->
-
 <div align="center">
 
 # Berth
 
-**你已经在用的 Agent CLI，原样跑在真实终端里。Berth 把项目、会话、多 Agent 协作和产出都收拢到一个桌面窗口。**
+**Run the AI coding agent CLIs you already use inside real terminals. Berth brings your projects, sessions, multi-agent collaboration, built-in editors, browser, and remote devices into one local-first desktop workspace.**
 
-[![Release](https://img.shields.io/github/v/release/zqverse0/berth?include_prereleases)](https://github.com/zqverse0/berth/releases)
+**English** | [简体中文](README.zh-CN.md)
+
+[![Release](https://img.shields.io/github/v/release/zcsverse/berth?include_prereleases)](https://github.com/zcsverse/berth/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Headless-lightgrey)](https://github.com/zcsverse/berth/releases)
 
-[下载](https://github.com/zqverse0/berth/releases) · [快速开始](#快速开始) · [功能](#功能一览) · [插件](#插件) · [接入新的 Agent](#接入新的-agent)
+[Download](https://github.com/zcsverse/berth/releases) · [Quick Start](#quick-start) · [Features](#feature-overview) · [CLI & MCP](#berth-cli--mcp-server) · [Plugins](#plugins) · [Add Any Agent](#add-any-agent)
 
-![Berth 项目首页：任务、最近变更、知识图谱，右侧是正在工作的 Claude Code](docs/screenshots/home.png)
+![Berth project home: tasks, recent changes, knowledge graph, and Claude Code running side by side](docs/screenshots/home.png)
 
 </div>
 
 ---
 
-Claude Code、Codex、Pi 这些编码 Agent 越来越强，但用多了会遇到同样的麻烦：终端开了一堆，分不清哪个 Agent 在哪个项目里；上周那次好用的会话找不回来；想让两个 Agent 分工，只能自己来回复制粘贴；Agent 生成的报告、PDF、diff，要切到别的窗口才能看。
+AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cline** are getting stronger every week—but using several of them daily quickly gets messy: dozens of terminal tabs with no idea which agent is in which repo, lost sessions from last week, copy-pasting between agents to review each other's work, and jumping across separate apps just to inspect a PDF, DOCX, diff, or local web preview.
 
-**Berth 不做又一个 Agent，也不把 Agent 重新包装成聊天界面。** 它让原生 CLI 照常运行，只负责它们周围的事：在哪个项目里启动、带什么配置启动、跑过哪些会话、彼此怎么协作，以及产出落回项目的哪里。
+**Berth is not another AI agent, and it never wraps your CLI into a crippled chat UI.** It runs native agent CLIs untouched in real PTY terminals while managing everything around them: project context, launch profiles, session history, multi-agent coordination, built-in review & editing tools, and cross-device access.
 
-## 为什么用 Berth
+## Why Berth
 
-**🖥️ 原生 CLI，零适配延迟**
-Agent 跑在真实的 PTY 终端里，你看到的就是 CLI 本来的样子。Agent 今天发布新功能，在 Berth 里今天就能用，不用等任何客户端适配。
+- **🖥️ Native Agent CLIs, Zero Adaptation Lag**
+  Every agent runs inside a real PTY terminal exactly as its authors built it. When Claude Code or Codex ships a new feature today, it works in Berth today—no client updates required.
 
-**🤝 一个项目群，指挥多个 Agent**
-带着「专家」身份启动的 Agent 会自动进入项目群。你在群里点名一个或几个 Agent 发任务，消息在它空闲时送达，回复自动贴回群里，每一轮改了哪些文件、增删多少行一目了然。让 Claude 写、Codex 审，只需要「转给」一下。群里还有一位内置成员 **Berth**：直接用你配置的模型服务商回答，帮你装插件、配专家、整理任务和知识库，不用另开终端。
+- **🤝 Multi-Agent Project Group**
+  Agents launched with an **Expert** persona join the project group automatically. Mention one or more agents to delegate tasks; messages are delivered when an agent is idle, replies post back to the thread, and every turn shows exact changed files and line diffs. Hand off work from Claude to Codex in one click. A built-in **Berth** assistant in the group also answers directly using your configured model provider to install plugins, set up experts, or organize tasks and notes.
 
-**🧠 记忆跟着项目，不跟着 Agent**
-所有 Agent 的历史会话按项目归类，随时恢复。知识库和任务存在项目自己的 `.berth/` 目录里，是普通的 Markdown 文件，可以进 Git、随仓库走，换 Agent、换电脑都不丢。
+- **🔌 Native MCP Server & Agent-Controlled Workspace**
+  Berth ships a standard stdio MCP server (`berth mcp serve`) plus the `berth` CLI. Agents running in your terminals can open files at exact line numbers in your viewer, read another terminal's output, message another agent in the group, search your knowledge base, save/restore lightweight **Git Checkpoints** (`refs/berth/checkpoints`), hand off structured context across agents, or control the built-in browser—no more playing human copy-paste relay.
 
-**🔁 Agent 能反过来操作工作台**
-在 Berth 打开的终端里，Agent 可以用 `berth` 命令在你面前打开它写好的报告、读另一个终端的输出、给群里的另一个 Agent 发消息、查项目知识库。协作不再靠你当传话筒。
+- **🌐 Built-In CEF Browser & Remote Localhost Proxy**
+  Open HTTP(S) links and local dev servers directly in a native Chromium (CEF) tab inside the workspace. When connecting remotely from a phone or another machine, Berth proxies host `localhost` services and streams interactive CDP screenshots/input so you can inspect and test local web apps from anywhere.
 
-**💪 关掉窗口，Agent 照样在跑**
-终端由独立的守护进程管理，关闭 Berth 窗口不会中断正在工作的 Agent，重新打开就接上。出门在外，手机浏览器打开同一个工作台，或者用 SSH 直接接入项目终端。
+- **📝 Built-In Review, Office Editors, Notes & Tasks**
+  Inspect and edit everything beside your agents without switching windows: code, Markdown, sandboxed HTML, PDF (select, highlight, annotate), **OOXML Office documents (`.docx`, `.pptx`, `.xlsx`)**, interactive notebooks, Excalidraw boards (plugin), Git diffs/commits/branches/stashes, and lightweight Git Checkpoints. Double-linked Markdown knowledge bases and tasks live right inside each repo's `.berth/` folder—plain files that travel with Git.
 
-**🌐 多台设备，一个工作台**
-添加一台装了 Berth 的电脑（经 SSH），它的全部项目、终端、会话、任务、知识库就出现在你的侧栏里，Agent 在对方机器上跑。弱网下终端输入优先、断线自动续上；把文件拖到对方项目里即可断点续传上传。不挂载、不经中心服务器。
+- **💪 Persistent Terminals, Mobile Remote-Lite & Headless Server**
+  Terminals are owned by an independent daemon, so closing the Berth window never kills running agents. Reopen and pick up right where you left off. Access the same workspace from your phone's browser with **Remote-Lite** mobile mode, or run **`berth-host`** as a single-binary headless server on a Linux box without a display.
 
-**🔌 任何 Agent，一个插件包接入**
-Berth 的代码里没有一行按 Agent 品牌写的分支。每个 Agent 是一个插件包（`tool.json` + `launch.js`），官方已经提供 Claude Code、Codex CLI、Pi、Grok、Cline CLI、Antigravity CLI；插件也能给 Berth 加页面和编辑器，比如 Excalidraw 画板、GitHub 发现页。
+- **🛰️ Multi-Device Workspace & VPS Probe Monitoring**
+  Connect other machines running Berth over SSH to browse their projects, terminals, sessions, tasks, and knowledge bases directly in your sidebar—no mounts, no central relay server. Monitor host/VPS health, TCP latency charts, and system resources from a unified **Devices** dashboard (including zero-horizontal-scroll mobile layout).
 
-**🪶 原生后端 + 统一渲染**
-Tauri 3 + Rust 原生后端，三平台统一内置 Chromium（CEF）渲染，不依赖系统 WebView 差异。
+- **📊 Unified Model Providers, OTLP Token Usage & Quota Alerts**
+  Configure model providers once and reuse them across all agents with keys stored in your OS keyring. Track per-provider token & tool usage via OTLP/proxy telemetry, manage subscription expiry & reset cards, and receive quota alerts before hitting limits.
 
-## 功能一览
+- **🧩 Plugin-Driven Architecture, Zero Vendor Lock-In**
+  Berth has zero brand-specific branches in Rust or React. Every agent is a self-contained plugin (`tool.json` + `launch.js`) powered by an embedded JS runtime—no external Node or Python required.
+
+- **🪶 Native Rust Backend + Unified Chromium Rendering**
+  Built with Tauri 3 + Rust and unified embedded Chromium (CEF) across Linux, macOS, and Windows for consistent rendering without OS WebView quirks.
+
+## Feature Overview
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/sessions.png" alt="会话：Claude Code、Pi、Grok、Cline 的历史会话按项目归在一起"><br><sub><b>会话</b>：各家 Agent 的历史会话按项目归在一起，随时恢复</sub></td>
-<td width="50%"><img src="docs/screenshots/group.png" alt="项目群：成员是带专家身份启动的 Agent"><br><sub><b>项目群</b>：带专家身份启动的 Agent 自动入群，点名派活</sub></td>
+<td width="50%"><img src="docs/screenshots/sessions.png" alt="Sessions: unified history across Claude Code, Pi, Grok, and Cline grouped by project"><br><sub><b>Sessions</b>: local history from every agent grouped by project, ready to resume</sub></td>
+<td width="50%"><img src="docs/screenshots/group.png" alt="Project Group: multi-agent collaboration with expert personas"><br><sub><b>Project Group</b>: agents with expert personas join automatically for structured delegation</sub></td>
 </tr>
 <tr>
-<td colspan="2"><img src="docs/screenshots/tasks.png" alt="任务：进行中与规划中的任务，存在项目 .berth/ 里"><br><sub><b>任务</b>：任务和步骤存在项目自己的 <code>.berth/</code> 里，随仓库走</sub></td>
+<td colspan="2"><img src="docs/screenshots/tasks.png" alt="Tasks: in-progress and planned tasks stored inside .berth/"><br><sub><b>Tasks</b>: step-by-step tasks stored in <code>.berth/</code> right inside your repository</sub></td>
 </tr>
 </table>
 
-| | |
+| Area | Highlights |
 |---|---|
-| **首页** | 项目脉搏、「需要你处理」清单、进行中的任务、按提交分组的最近变更（行内 diff）、知识图谱 |
-| **启动** | 选 Agent、模型服务商、专家包，一键在项目目录启动；模型服务商配置一次，各 Agent 通用，密钥存系统 keyring |
-| **会话** | 读取各 Agent 本地的历史会话，按项目归类、可恢复；部分 Agent 显示账户用量和额度重置时间 |
-| **终端** | 独立守护进程、分栏、标签组；右键「复制终端 ID」交给 Agent 精准定位 |
-| **项目群** | 点名发送、空闲送达、回复回贴、转给另一个 Agent、每轮改动文件；成员卡片列出各自会话；手机上也能对话 |
-| **审阅** | Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、图片、Office 文档、Excalidraw 画板（插件）、代码编辑；Git 改动、提交、分支、贮藏、提交记录 |
-| **沉淀** | 双链 Markdown 知识库（搜索、反向链接、待维护提示）；任务带步骤、可绑定分支 / worktree、可定时运行 |
-| **多设备** | 经 SSH 接入另一台 Berth：远端项目、终端、会话、任务、知识库；先出缓存再刷新，离线可读；拖拽上传、断点续传 |
-| **远程** | 其他设备的浏览器凭密码访问，可添加到主屏幕全屏使用，手机上可原生选中终端文字；`berth terminal attach` 经 SSH 接入 |
-| **其他** | GitHub 星标 / 趋势仓库浏览与一键克隆（gh 插件）、划词翻译、中英文界面、深浅色主题 |
+| **Project Home** | Project pulse, "Needs Your Attention" queue, active tasks, commit-grouped recent changes with inline diffs, knowledge graph |
+| **Launch & Providers** | One-click launch with Agent + Model Provider + Expert package; OS keyring storage; OTLP token usage, subscription tracking, reset cards & quota alerts |
+| **Sessions** | Unified local session discovery & resume across agents; live account quota & reset countdowns for supported CLIs |
+| **Terminals** | Persistent daemon, split panes, tab groups, right-click "Copy Terminal ID" for precise agent targeting |
+| **Project Group** | `@mention` routing, idle delivery, automatic reply posting, one-click handoff between agents, per-turn file diff summary, mobile-friendly chat |
+| **Review & Edit** | Code, Markdown, sandboxed HTML, PDF (highlight/annotate), images, **built-in `.docx`/`.pptx`/`.xlsx` editors**, built-in notebooks & todos, Excalidraw (plugin), **built-in CEF browser**, Git changes/commits/branches/stashes/checkpoints, OS file associations |
+| **Knowledge & Tasks** | Bi-directional Markdown knowledge base (search, backlinks, maintenance hints); tasks with steps, branch/worktree binding, and scheduled routines |
+| **Multi-Device & VPS** | SSH-connected remote Berth hosts (projects, terminals, sessions, tasks, knowledge), offline-readable cache, resumable drag-and-drop upload, VPS probe latency & health charts |
+| **Remote & Headless** | Password-protected HTTPS browser access, PWA full-screen mode, **Remote-Lite** mobile UI, native mobile terminal text selection, `berth-host` headless server mode |
+| **Extensibility** | Built-in `berth mcp serve` stdio MCP server, plugin marketplace (`berth-plugins`), GitHub Stars/Trending browser (`gh`), smart search, selection translation, EN/ZH UI, dark/light themes |
 
-## 快速开始
+## Quick Start
 
-1. **安装 Berth**：从 [Releases](https://github.com/zqverse0/berth/releases) 下载对应平台的安装包。
-2. **安装 Agent 插件**（Berth 不自带插件，按需装你在用的）：在「设置 → 插件 → 插件仓库」里点选，
-   或在终端运行（从 [berth-plugins](https://github.com/zqverse0/berth-plugins) 仓库安装，需要本机有 `git`）：
+1. **Install Berth**: Download the installer for your platform from [GitHub Releases](https://github.com/zcsverse/berth/releases).
+2. **Install Agent Plugins** (Berth ships clean—install only the agents you use): pick them in **Settings → Plugins → Plugin Store**, or run in your terminal (pulls from [berth-plugins](https://github.com/zcsverse/berth-plugins), requires `git`):
    ```bash
    berth tools install claude
    berth tools install codex
    ```
-   也可以把 [`plugins/`](plugins/) 下的目录直接拷进 `~/.berth/tools/`，再到「设置 → 插件」里刷新。
-3. **打开项目**：选一个本地文件夹，或者从 GitHub 星标里克隆。
-4. **启动 Agent**：点辅助面板 tab 条右端的「+」，选 Agent 启动，它会在项目目录的终端里运行。
-5. **让 Agent 协作**：带专家启动的 Agent 会出现在项目群里，在群里点名它们发任务。
+   You can also copy any directory from [`plugins/`](plugins/) into `~/.berth/tools/` and refresh in **Settings → Plugins**.
+3. **Open a Project**: Pick a local folder or clone directly from GitHub Stars / Trending.
+4. **Launch an Agent**: Click `+` on the right side of the auxiliary panel tab bar and choose an agent to start it in your project directory.
+5. **Collaborate in Project Group**: Launch agents with an Expert persona and mention them in the project group to coordinate work.
 
-前提：你已经自己安装并登录了要用的 Agent CLI（例如 `claude`、`codex`、`pi`）。Berth 本身不需要另装 Node 或 Python，插件脚本由内嵌的 JS 引擎执行。
+> **Prerequisite**: Install and log into your preferred agent CLIs (e.g. `claude`, `codex`, `pi`) as usual. Berth itself does not require Node.js or Python—plugin scripts run inside its embedded JS engine.
 
-## `berth` 命令
+## `berth` CLI & MCP Server
 
-在 Berth 打开的终端里，Agent 和你都可以用：
+Both you and your agents can drive the workspace from any terminal opened in Berth, or connect over standard **MCP (Model Context Protocol)**:
 
 ```bash
-berth open docs/report.html:12              # 在 Berth 里打开文件，跳到第 12 行
-berth project current-file                  # 读取你正在看的文件
-berth terminal ls                           # 列出终端
-berth terminal capture -t myproj:3          # 读另一个终端的输出
-berth project . group post main --to <成员> --text "…"   # 给群里的某个 Agent 发消息
-berth project . task create "标题"          # 建任务
-berth project . knowledge search <关键词>   # 查项目知识库
-berth guide                                 # 给 Agent 看的完整说明
+berth open docs/report.html:12                            # Open a file in Berth and jump to line 12
+berth project current-file                                # Read the file you are currently viewing
+berth terminal ls                                         # List active terminals
+berth terminal capture -t myproj:3                        # Capture output from another terminal
+berth project . group post main --to <member> --text "…"  # Post a message to an agent in the group
+berth project . task create "Title"                       # Create a project task
+berth project . knowledge search <query>                  # Search the project knowledge base
+berth mcp serve                                           # Start the built-in stdio MCP server
+berth guide                                               # Print the full agent usage guide
 ```
 
-`berth --help` 列出全部命令。
+Run `berth --help` to see all available commands.
 
-## 适合谁
+## Who It's For
 
-- 同时用两个以上 Agent CLI，想在一个地方管理的人
-- 想让几个 Agent 在同一个项目里分工、互相审阅的人
-- 项目多，想按项目找回以前的 Agent 会话的人
-- 想在 Agent 旁边直接审阅产出，不来回切窗口的人
+- Developers using **two or more AI agent CLIs** who want one coherent workspace instead of scattered terminal windows
+- Teams or solo builders who want **multiple agents collaborating and reviewing each other** inside the same repository
+- Anyone juggling multiple projects who wants **per-project session history, notes, tasks, and Git Checkpoints** that stay with the repo
+- Developers who want to **review diffs, PDFs, Office docs, and local web previews right next to their agents**—and check in from mobile or another machine
 
-如果你只用一个 Agent、习惯在 IDE 插件里对话，或者主要想**同时开很多 worktree 并行开发**，专门的工具可能更合适；Berth 的重点是**在一个项目里长期和多个 Agent 协作，并把产出留在项目里**。
+If you only use a single IDE-embedded chat assistant, or your primary workflow is spinning up dozens of parallel worktrees at once, a dedicated single-purpose tool may fit better. Berth focuses on **long-term, multi-agent collaboration inside a project where all context and outputs stay local and version-controlled**.
 
-## 安装说明
+## Installation & Platforms
 
-| 平台 | 安装包 | 测试情况 |
+| Platform | Package | Status |
 |---|---|---|
-| Linux x64 / arm64 | `.deb` / `.rpm` | x64 `.deb` 作者日常使用；最低 Ubuntu 24.04 / Debian 13 |
-| macOS Apple Silicon / Intel | `.dmg` | 测试较少 |
-| Windows x64 / arm64 | `.exe` | 测试较少 |
+| Linux x64 / arm64 | `.deb` / `.rpm` | x64 `.deb` daily-driven by the author; requires Ubuntu 24.04 / Debian 13+ (GTK ≥ 4.14) |
+| macOS Apple Silicon / Intel | `.dmg` | Less tested |
+| Windows x64 / arm64 | `.exe` (NSIS) | Less tested |
+| Linux Server (Headless) | `berth-host` | Single-binary headless host via `pnpm build:headless` |
 
-安装包暂时没有经过 Apple / Microsoft 的签名认证，首次打开时需要手动放行一次：
+Installers are not yet notarized / code-signed with Apple or Microsoft certificates, so the first launch requires one-time OS approval:
 
-- **macOS**：打开时提示无法验证开发者，到「系统设置 → 隐私与安全性」点「仍要打开」；或者在终端执行 `xattr -dr com.apple.quarantine /Applications/berth.app`
-- **Windows**：SmartScreen 拦截时点「更多信息 → 仍要运行」
+- **macOS**: If blocked as an unidentified developer, open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/berth.app`.
+- **Windows**: Click **More info → Run anyway** on the SmartScreen prompt.
 
-## 在手机上使用
+## Remote & Mobile Access
 
-在「设置 → 通用 → 远程访问」里设一个访问密码，填上 HTTPS 证书与私钥文件，再填写本机要监听的地址（局域网、网线直连或你自己组的虚拟网络里这台电脑的地址），页面会列出可以打开的地址。其他设备的浏览器打开后先输入密码，就是同一个工作台；手机上添加到主屏幕后全屏显示。没设密码、证书或地址时不监听。
+Enable remote access under **Settings → General → Remote Access** by setting a password, providing a browser-trusted HTTPS certificate and private key, and selecting the local interface address to listen on (LAN, direct Ethernet, or private mesh network). Berth will list the reachable URLs; open one in a mobile or desktop browser, enter the password, and optionally add it to your home screen for full-screen PWA use. Mobile browsers automatically enable **Remote-Lite** mode for low-latency, low-bandwidth responsiveness (switchable to full mode anytime).
 
-证书要是浏览器认的（自签证书手机上打不开）。用 Tailscale 的话，在这台电脑上执行 `tailscale cert <机器名>.<tailnet>.ts.net`，把生成的 `.crt`、`.key` 两个文件路径填进去；续期后重新执行同一条命令即可，Berth 下次连接时换上新证书。页面列出的地址用证书里的主机名，按 IP 打开会提示证书不符。
+If you use Tailscale, generate a trusted certificate on your host with:
 
-> ⚠️ 远程访问只有一个访问密码：只监听你信任的网络（自己的局域网、网线直连、私有虚拟网络），不要监听公网地址。
+```bash
+tailscale cert <machine>.<tailnet>.ts.net
+```
 
-## 在另一台电脑上使用
+Then configure the resulting `.crt` and `.key` paths in Berth. Open the URL using the certificate's hostname (opening by raw IP will fail TLS verification).
 
-在「设备」里添加一台能 SSH 登录、并且装了 Berth 桌面版的电脑，侧栏就会列出它的全部项目；对方的 Berth 打开着时，才能使用这些项目。打开后终端、Agent、文件、会话、任务、知识库都在对方机器上运行，本机只是操作界面；对方的模型服务商和密钥留在对方，本机的不外传。对方没装 Berth 时只能开 SSH 终端，装好并打开后右键设备点「重新检测」即可。配合 [Tailscale 插件](https://github.com/zqverse0/berth-plugins/tree/main/tailscale)，不在同一局域网的设备也能互通。
+> ⚠️ Remote access is protected by a single password. Only listen on trusted networks (LAN, direct cable, or private VPN/Tailnet)—never expose it directly to the public internet.
 
-## 插件
+## Multi-Device & VPS Monitoring
 
-Berth 不自带插件，按需从官方插件仓库 **[zqverse0/berth-plugins](https://github.com/zqverse0/berth-plugins)** 安装（「设置 → 插件 → 插件仓库」点选，或 `berth tools install <id>`）：
+Add any SSH-accessible machine running Berth in the **Devices** panel to see its projects in your sidebar. Terminals, agents, files, sessions, tasks, and knowledge bases execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
 
-| 插件 | 作用 |
+## Plugins
+
+Berth does not bundle plugins by default. Install what you need from **[zcsverse/berth-plugins](https://github.com/zcsverse/berth-plugins)** via **Settings → Plugins → Plugin Store** or `berth tools install <id>`:
+
+| Plugin | Purpose |
 |---|---|
-| `claude` · `codex` · `pi` · `grok` · `cline` · `agy` | 各家 Agent CLI：启动选项、历史会话、账户用量 |
-| `gh` | Git 与 GitHub CLI：推送账户、GitHub 发现页（星标 / 趋势），Agent 用它开 PR、看 CI |
-| `officecli` | `.docx` / `.xlsx` / `.pptx` 预览，预览里选中的元素可直接交给 Agent 修改 |
-| `excalidraw` | 在标签页里编辑 `.excalidraw` 和 Obsidian `.excalidraw.md` 画板，Markdown 里的 `![[画板]]` 显示为图片 |
-| `tailscale` | 设备间私有网络：Agent 查看在线设备、操作另一台设备上的 Berth、传文件 |
+| `claude` · `codex` · `pi` · `grok` · `cline` · `agy` · `hermes` | Native Agent CLI integrations: launch options, local session discovery, account quota |
+| `gh` | Git & GitHub CLI: account switching, GitHub Stars/Trending discovery, PR & CI workflows |
+| `officecli` | Extended Office document actions and agent handoff for `.docx` / `.xlsx` / `.pptx` |
+| `excalidraw` | Edit `.excalidraw` and Obsidian `.excalidraw.md` diagrams in-tab; render `![[board]]` in Markdown |
+| `smart-search` | Web search with Chromium fallback for agents and workspace queries |
+| `tailscale` | Private mesh networking: inspect online peers, interact with remote Berth hosts, transfer files |
+| `latex` · `exam` · `sounding` | Specialized authoring, study, and workflow extensions |
 
-插件除了接入 Agent，也能给 Berth 加页面、编辑器和预览器，写法见下一节。
+## Add Any Agent
 
-## 接入新的 Agent
-
-每个 Agent 是 `~/.berth/tools/<id>/` 下的一个插件包：
+Every agent is a folder under `~/.berth/tools/<id>/`:
 
 ```text
 ~/.berth/tools/<id>/
-├── tool.json         # 身份、能力、资源位置
-├── launchbar.json    # 启动时的选项
-├── launch.js         # 怎么启动（内嵌 JS 引擎执行，改了下次启动就生效）
-└── sessions.json     # 可选：去哪里读历史会话
+├── tool.json         # Identity, capabilities, resource paths
+├── launchbar.json    # Static launch bar controls
+├── launch.js         # Launch logic (runs in embedded JS engine, takes effect on next launch)
+└── sessions.json     # Optional: where to read local session history
 ```
 
-格式说明见 [`docs/agent-contracts.md`](docs/agent-contracts.md)，开发指南见 [`docs/plugin-development.md`](docs/plugin-development.md)。
+See [`docs/agent-contracts.md`](docs/agent-contracts.md) and [`docs/plugin-development.md`](docs/plugin-development.md) for the full contract and plugin development guide.
 
-## 数据与隐私
+## Data & Privacy
 
-- `~/.berth/`：插件、专家包、提示词、skills，可以手动编辑
-- `~/.local/share/app.berth/`（Linux）：数据库、日志、缓存
-- 项目里的 `.berth/`：知识库、任务；其中 `.berth/local/` 是本机运行状态，不进 Git
-- 密钥：系统 keyring
+- `~/.berth/` — plugins, expert packages, prompts, and skills (human-editable)
+- `~/.local/share/app.berth/` (Linux) — SQLite database, logs, and caches
+- `<project>/.berth/` — project knowledge base and tasks (`.berth/local/` holds machine-local state and stays untracked)
+- Secrets — stored in your OS keyring
 
-**Berth 没有遥测，不上传你的代码或会话。** 会主动联网的只有：打开「设置 → 高级」时检查新版本；浏览 GitHub 星标 / 趋势仓库；插件查询 Agent 账户用量；划词翻译调用公开翻译服务（Google、DeepL、火山翻译）；以及你配置的模型服务商，由 Agent 自己调用。
+**Berth collects zero telemetry and never uploads your code or sessions.** Outbound requests only happen when you explicitly trigger them: checking for updates in Settings, browsing GitHub Stars/Trending, querying agent account quotas, running selection translation (Google / DeepL / Volcengine), or calling your configured model providers.
 
-## 项目状态
+## Project Status
 
-早期版本（0.x），作者每天用它开发 Berth 本身。界面、配置格式（`tool.json` 等）和 `berth` CLI 还可能有不兼容的变更；主要在 Linux 上开发，其他平台测试不足；开发文档目前主要是中文。欢迎提 issue。
+Early `0.x` software, used daily by the author to build Berth itself. UI, plugin contracts (`tool.json`), and `berth` CLI flags may still evolve; primary development happens on Linux, while macOS and Windows receive less day-to-day testing. Issues and feedback are welcome.
 
-## 从源码构建
+## Build from Source
 
-需要 Node.js 22+、pnpm、Rust stable，以及 [Tauri 2 的平台依赖](https://tauri.app/start/prerequisites/)。
+Requires **Node.js 22+**, **pnpm**, **Rust 1.96.1**, and platform dependencies for Tauri + CEF (Ubuntu 24.04+: `libgtk-4-dev`, `libdbus-1-dev`).
 
 ```bash
 pnpm install
-pnpm tauri dev          # 开发模式
-pnpm release:deb        # Linux：打 .deb 包
+pnpm tauri dev          # Development mode
+pnpm release:deb        # Linux: build .deb package
+pnpm build:headless     # Linux: build single-binary headless server (berth-host)
 ```
 
-架构说明见 [`docs/architecture.md`](docs/architecture.md)。仓库根目录的 `AGENTS.md` 是写给编码 Agent 的开发规则，人类贡献者也建议读一遍。
+See [`docs/architecture.md`](docs/architecture.md) for the system architecture and [`AGENTS.md`](AGENTS.md) for coding guidelines.
 
-## 致谢与许可
+## License & Acknowledgments
 
-Berth 在 Apache-2.0 许可下发布，见 [LICENSE](LICENSE)。部分代码来自以下项目，详见 [NOTICE](NOTICE)：
+Licensed under the **Apache-2.0 License**—see [LICENSE](LICENSE). Portions of the codebase derive from the following projects (see [NOTICE](NOTICE)):
 
-- [Codeg](https://github.com/xintaofei/codeg)（Apache-2.0）：应用框架
-- [RMUX](https://github.com/helvesec/rmux)（MIT / Apache-2.0）：终端运行时
+- [Codeg](https://github.com/xintaofei/codeg) (Apache-2.0) — application framework
+- [RMUX](https://github.com/helvesec/rmux) (MIT / Apache-2.0) — terminal runtime
 
-Berth 是独立维护的项目，与上述项目的作者没有隶属关系。
+Berth is an independent project and is not affiliated with the authors of the projects above.

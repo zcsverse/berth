@@ -4,7 +4,7 @@
  * 设备的共用部件：设备列表与在线状态、错误文案、打开设备面板（官方 `devices` 插件）。
  * 侧栏项目列表按设备分组显示；设备管理在插件面板里。
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import { toErrorMessage } from "@/lib/app-error"
@@ -92,6 +92,8 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
   const [nodeStatus, setNodeStatus] = useState<
     Record<number, NodeChannelStatus>
   >({})
+  // nodeStatus 的同步副本，供探测 effect 读取（由下方推送回调写入）
+  const nodeStatusRef = useRef<Record<number, NodeChannelStatus>>({})
   useEffect(() => {
     let disposed = false
     let unsubscribe: (() => void) | null = null
@@ -100,7 +102,11 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
       status: NodeChannelStatus
     }>("device://node-status", (payload) => {
       if (disposed) return
-      setNodeStatus((prev) => ({ ...prev, [payload.deviceId]: payload.status }))
+      nodeStatusRef.current = {
+        ...nodeStatusRef.current,
+        [payload.deviceId]: payload.status,
+      }
+      setNodeStatus(nodeStatusRef.current)
     })
       .then((off) => {
         if (disposed) off()
@@ -135,8 +141,14 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
     [onChanged]
   )
 
+  // 只在设备列表变化时探测；节点状态经 ref 读取，推送更新不重跑探测。
   useEffect(() => {
-    devices.forEach((device) => void probe(device))
+    devices.forEach((device) => {
+      // 常驻节点通道已在线时不再重复发一次性 device.check（如勾选项目触发列表刷新时）。
+      const node = nodeStatusRef.current[device.id] ?? device.node?.status
+      if (device.node && nodeOnline(node) === "online") return
+      void probe(device)
+    })
   }, [devices, probe])
 
   const recheck = useCallback(
@@ -155,8 +167,9 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
     (device: Device): DeviceState => {
       const checked = status[device.id]
       const node = nodeStatus[device.id] ?? device.node?.status
+      const nodeLive = nodeOnline(node) === "online"
       const current =
-        device.node && node && checked?.state !== "offline"
+        device.node && node && (nodeLive || checked?.state !== "offline")
           ? {
               state: nodeOnline(node),
               message: "error" in node ? node.error : null,

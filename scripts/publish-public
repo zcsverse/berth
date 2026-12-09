@@ -6,7 +6,7 @@
 #   scripts/publish-public [--tag] [<ref>，默认 main]
 set -euo pipefail
 
-PUBLIC=git@github.com:zqverse0/berth.git
+PUBLIC=git@github.com:zcsverse/berth.git
 # 不公开的内部资料；.trellis 只保留 spec/（AGENTS.md 引用的开发规范）
 EXCLUDE=(.berth .claude .agents perf outputs docs/REMOVED.md docs/design)
 
@@ -17,7 +17,8 @@ repo=$(git rev-parse --show-toplevel)
 version=$(git -C "$repo" show "$ref:package.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+msg_file=$(mktemp)
+trap 'rm -rf "$work" "$msg_file"' EXIT
 git clone -q "$PUBLIC" "$work"
 find "$work" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 git -C "$repo" archive "$ref" | tar -x -C "$work"
@@ -35,8 +36,13 @@ git add -A
 if git diff --cached --quiet; then
   echo "publish-public: 与公开仓库没有差异"
 else
+  node "$repo/scripts/release-notes.mjs" "$ref" >"$msg_file"
+  if grep -nIE "$HOME/|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[po]_[A-Za-z0-9]{30,}" "$msg_file"; then
+    echo "publish-public: 发布说明包含不能公开的内容，已中止" >&2
+    exit 1
+  fi
   git -c user.name="$(git -C "$repo" config user.name)" -c user.email="$(git -C "$repo" config user.email)" \
-    commit -q -m "Berth $version"
+    commit -q -F "$msg_file"
   git push -q origin HEAD:main
   echo "publish-public: 已发布 Berth $version（$(git rev-parse --short HEAD)）"
 fi

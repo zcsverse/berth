@@ -248,7 +248,7 @@ export function AdvancedSettings() {
                   <Button
                     variant="ghost"
                     className="size-5 rounded-full"
-                    onClick={() => openUrl("https://github.com/zqverse0/berth")}
+                    onClick={() => openUrl("https://github.com/zcsverse/berth")}
                   >
                     <GithubMarkIcon className="size-5" />
                   </Button>

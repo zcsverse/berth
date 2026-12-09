@@ -26,6 +26,9 @@ use crate::{Decoder, Event, Outgoing, Session, SessionId};
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// 这么久没收到任何帧就当字节流断了（保证 15 秒内发现断线）。
 const DEAD_AFTER: Duration = Duration::from_secs(12);
+/// 休眠唤醒或切网时主动探活的截止时间：超时直接重建连接，不等常规 12 秒判死。
+/// 页面每次切回前台都会触发，留足余量，不误断蜂窝网络 / 跨境 / 大上传中的慢链路。
+const WAKE_PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// 建一条字节流（含 ssh 登录）的上限。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 写不出去这么久就当字节流断了。
@@ -335,6 +338,8 @@ impl Drop for CancelOnDrop {
 enum End {
     /// 断了，退避后重连。
     Lost(String),
+    /// 唤醒探活超时：旧流已半开失效，跳过退避立即重建。
+    ReconnectNow,
     /// 对方拒绝，不自动重连。
     Rejected(String),
     /// 已通过 SSH 引导成功升级为 QUIC 字节流，无缝切换不进入离线态。
@@ -386,6 +391,11 @@ impl Actor {
                 End::Closed => return,
                 End::Upgraded(link) => {
                     pending_quic = Some(link);
+                    continue;
+                }
+                End::ReconnectNow => {
+                    self.attempt = 0;
+                    self.pending_ping = None;
                     continue;
                 }
                 End::Lost(error) => {
@@ -474,6 +484,7 @@ impl Actor {
         let started = now();
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wake_probe_deadline: Option<std::time::Instant> = None;
         let end = loop {
             if let Some(end) = self.flush(&mut writer).await {
                 break end;
@@ -489,16 +500,29 @@ impl Actor {
                         if let Some(end) = self.on_frames(&mut decoder) {
                             break end;
                         }
+                        // 收到有效帧即证明底层字节流仍存活，解除唤醒探活截止。
+                        wake_probe_deadline = None;
                     }
                     Err(error) => break lost(&error.to_string()),
                 },
                 cmd = self.rx.recv() => match cmd {
                     None => break End::Closed,
-                    Some(Cmd::Retry) => {}
+                    Some(Cmd::Retry) => {
+                        // 休眠唤醒 / 切网 / 手动重连：立即发一次心跳探活，WAKE_PROBE_DEADLINE 内无任何帧直接换新流。
+                        let token = random_u64();
+                        self.pending_ping = Some((token, now()));
+                        self.session.ping(token);
+                        if wake_probe_deadline.is_none() {
+                            wake_probe_deadline = Some(now() + WAKE_PROBE_DEADLINE);
+                        }
+                    }
                     Some(Cmd::UpgradeLink(quic_link)) => break End::Upgraded(quic_link),
                     Some(cmd) => self.on_cmd(cmd),
                 },
                 _ = sleep_until(self.session.next_timeout()) => self.on_timeout(),
+                _ = sleep_until(wake_probe_deadline) => {
+                    break End::ReconnectNow;
+                }
                 _ = ping.tick() => {
                     let heard = self.session.last_heard().unwrap_or(started).max(started);
                     if now().duration_since(heard) > DEAD_AFTER {

@@ -22,11 +22,11 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.40.3"
+version = "0.40.4"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/zqverse0/berth"
+repository = "https://github.com/zcsverse/berth"
 
 [package]
 name = "berth-gui"
@@ -238,8 +238,8 @@ opt-level = 3
 # 保留默认 unwind（不设 panic = "abort"）：隔离后台/守护进程线程级异常，避免单线程 panic 直接拖垮整棵进程。
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 
 # `tauri dev` / dev-trial 编 sidecar（berth-cli）用：发布 profile 的 fat LTO 与
