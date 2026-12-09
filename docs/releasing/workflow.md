@@ -46,7 +46,8 @@ scripts/publish-plugins         # 把 plugins/ 同步到公开插件仓库 zcsve
 
 - **私有仓库不跑 CI**：私有仓库的 Actions 已关闭，只存代码；push 到 `origin` 没有任何检查，问题要到 `publish-public` 后才在公开仓库的 Test 暴露。发布前本地先过一遍要改动的 crate 的 clippy 和相关测试（规则见 `docs/verification.md`）。
 - **Windows clippy 更严**：公开 Test 在 windows-latest 跑 `cargo clippy`，曾因 Linux 本地没报的 lint 失败；看 `gh run list -R zcsverse/berth` 确认是绿的。
-- **什么时候构建安装包**：只有 `--tag`（推版本 tag）才触发 Release，6 个平台约 35 分钟；不带 `--tag` 只更新公开代码、跑 Test，不出安装包。
+- **什么时候构建安装包**：只有 `--tag`（推版本 tag）才触发 Release，出 6 个平台的安装包；不带 `--tag` 只更新公开代码、跑 Test，不出安装包。
+- **Release 缓存只在 main 上存**：GitHub 缓存按 ref 隔离，tag 读不到别的 tag 存的缓存。所以推 main（`publish-public`）时 Release 以预热模式只编译不打包，存下 Rust / CEF / Tauri CLI 缓存供之后的 tag 用；缓存失效（升级 Rust、tauri rev、CEF）后可手动预热：`gh workflow run release.yml -R zcsverse/berth --ref main`。
 - **先改版本再 `--tag`**：版本取自 `package.json`（`scripts/set-version.mjs`），重复版本会撞已有 tag。
 - **Release 失败**：公开仓库会留下一个 draft release，修好后重推 tag 或手动删掉 draft，不要留着。
 - **不公开的内容**：`scripts/publish-public` 的 `EXCLUDE` 决定哪些路径不进公开仓库，新增内部资料目录时加进去；脚本还会拦截本机路径和密钥。

@@ -2012,10 +2012,16 @@ impl MeshHost {
                         .map_err(|e| internal(e.to_string()))?,
                     Err(_) => Vec::new(),
                 };
-                let socket = self.data_dir.join(crate::remote::DEVICE_SOCKET);
+                // 回答的就是宿主本身：设备 socket 在即 GUI 远程访问可用（只有 unix 有设备 socket）。
+                #[cfg(unix)]
+                let window = {
+                    let socket = self.data_dir.join(crate::remote::DEVICE_SOCKET);
+                    socket.exists().then(|| socket.to_string_lossy().into_owned())
+                };
+                #[cfg(not(unix))]
+                let window: Option<String> = None;
                 value(json!({
-                    // 回答的就是宿主本身：设备 socket 在即 GUI 远程访问可用。
-                    "window": socket.exists().then(|| socket.to_string_lossy().into_owned()),
+                    "window": window,
                     "hostable": false,
                     "host": sysinfo::System::host_name().unwrap_or_else(|_| default_mesh_device_name()),
                     "os": std::env::consts::OS,
@@ -2095,19 +2101,18 @@ impl berth_node::server::Handler for MeshHost {
     fn connect_host(
         &self,
     ) -> berth_node::server::BoxFuture<Option<Box<dyn berth_node::server::Duplex>>> {
-        let socket = self.data_dir.join(crate::remote::DEVICE_SOCKET);
-        Box::pin(async move {
-            #[cfg(unix)]
-            {
+        #[cfg(unix)]
+        {
+            let socket = self.data_dir.join(crate::remote::DEVICE_SOCKET);
+            Box::pin(async move {
                 let conn = tokio::net::UnixStream::connect(&socket).await.ok()?;
                 Some(Box::new(conn) as Box<dyn berth_node::server::Duplex>)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = socket;
-                None
-            }
-        })
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Box::pin(async { None })
+        }
     }
 }
 

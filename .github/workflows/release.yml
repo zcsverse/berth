@@ -1,9 +1,15 @@
 name: Release
 
+# tag：正式构建并发布。main：只编译不打包，为 tag 构建预热缓存——GitHub 缓存按 ref 隔离，
+# tag 读不到别的 tag 存的缓存，只能读默认分支的；不预热时每次发版都从零编译（约 1 小时）。
 on:
   push:
     tags:
       - "v*.*.*"
+    branches:
+      - main
+  # 手动在 main 上预热：gh workflow run release.yml -R zcsverse/berth --ref main
+  workflow_dispatch:
 
 env:
   RUST_BACKTRACE: short
@@ -15,6 +21,7 @@ concurrency:
 
 jobs:
   create-draft-release:
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -197,6 +204,8 @@ jobs:
     needs:
       - create-draft-release
       - build-frontend
+    # main 上 create-draft-release 被跳过，本 job 照常跑（预热）
+    if: ${{ !failure() && !cancelled() }}
     name: Build ${{ matrix.name }}
     permissions:
       contents: write
@@ -204,11 +213,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: "macOS"
+          # 两个架构分成并行的两个 job（原先同一 job 串行，macOS 因此最慢）
+          - name: "macOS arm64"
             runner: "macos-latest"
             target: "aarch64-apple-darwin"
-            secondary_target: "x86_64-apple-darwin"
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            rust_targets: "aarch64-apple-darwin"
+          - name: "macOS x64"
+            runner: "macos-latest"
+            target: "x86_64-apple-darwin"
+            rust_targets: "x86_64-apple-darwin"
           - name: "Linux x64"
             runner: "ubuntu-24.04"
             target: "x86_64-unknown-linux-gnu"
@@ -230,6 +243,8 @@ jobs:
       # 没配 Apple 证书时 macOS 出 ad-hoc 签名的包（不公证，用户首次打开需手动放行）；
       # 配上 APPLE_* Secret 后自动改为 Developer ID 签名 + 公证。
       APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
+      # false：main 上的缓存预热，只编译、不签名不上传
+      RELEASE: ${{ startsWith(github.ref, 'refs/tags/') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -259,6 +274,8 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
           shared-key: ${{ matrix.target }}
+          # tag 上存的缓存别的 tag 读不到，只在 main 存
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache CEF
         uses: ./.github/actions/cef-cache
@@ -330,7 +347,7 @@ jobs:
           done
 
       - name: Import Apple Developer ID certificate
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true'
+        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true' && env.RELEASE == 'true'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -411,7 +428,7 @@ jobs:
           security find-identity -v -p codesigning "$keychain_path"
 
       - name: Resolve Apple Developer ID identity
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true'
+        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true' && env.RELEASE == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -434,8 +451,17 @@ jobs:
 
       # CEF 嵌入式 AppImage 依赖 quick-sharun 的 STRACE_MODE 在无显示器 CI 下采样动态库，
       # 暂只出 deb/rpm（待上游 AppImage 打包稳定后再恢复 AppImage 与 Linux updater JSON）。
+      - name: Compile only (cache warm-up on main)
+        if: env.RELEASE != 'true'
+        shell: bash
+        env:
+          BERTH_SKIP_FRONTEND: "1"
+          BERTH_SKIP_SIDECAR: "1"
+        # 与 tauri-action 同一编译（同目录、同 target、同 feature），只是不打包
+        run: cargo tauri build --target ${{ matrix.target }} --no-bundle
+
       - name: Build and upload to draft release (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.RELEASE == 'true'
         uses: tauri-apps/tauri-action@v0.6.2
         env:
           # The shared static frontend and matrix-target sidecar are already staged above.
@@ -458,7 +484,7 @@ jobs:
       # 真实安装刚打出的 .deb 并在 xvfb 下拉起正式版 berth-gui，验证未卡启动页且无 CSP / 致命 JS 错；
       # 失败会阻断 publish-release，防止残次正式包公开。
       - name: Smoke test packaged Linux app
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.RELEASE == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -467,7 +493,7 @@ jobs:
           bash scripts/smoke-release-linux.sh "$deb"
 
       - name: Build and upload to draft release (Windows)
-        if: contains(matrix.target, 'windows')
+        if: contains(matrix.target, 'windows') && env.RELEASE == 'true'
         uses: tauri-apps/tauri-action@v0.6.2
         env:
           # The shared static frontend and matrix-target sidecar are already staged above.
@@ -491,12 +517,12 @@ jobs:
           retryAttempts: 2
 
       - name: Use ad-hoc signing (macOS, no Apple certificate)
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING != 'true'
+        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING != 'true' && env.RELEASE == 'true'
         shell: bash
         run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
 
       - name: Build, sign, and upload to draft release (macOS)
-        if: contains(matrix.target, 'apple-darwin')
+        if: contains(matrix.target, 'apple-darwin') && env.RELEASE == 'true'
         uses: tauri-apps/tauri-action@v0.6.2
         env:
           # The shared static frontend and matrix-target sidecar are already staged above.
@@ -515,49 +541,6 @@ jobs:
           prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
           tauriScript: cargo tauri
           args: --target ${{ matrix.target }}
-          includeUpdaterJson: true
-          retryAttempts: 2
-
-      - name: Cache CEF (macOS secondary target)
-        if: matrix.secondary_target != ''
-        uses: ./.github/actions/cef-cache
-        with:
-          target: ${{ matrix.secondary_target }}
-          cache_dir: .cache/tauri-cef-secondary
-
-      - name: Stage Berth companion sidecars (macOS secondary target)
-        if: matrix.secondary_target != ''
-        shell: bash
-        run: node src-tauri/scripts/prepare-sidecars.mjs --target ${{ matrix.secondary_target }}
-
-      - name: Verify Berth companion sidecars landed (macOS secondary target)
-        if: matrix.secondary_target != ''
-        shell: bash
-        run: |
-          file="src-tauri/binaries/berth-cli-${{ matrix.secondary_target }}"
-          if [ ! -s "$file" ]; then
-            echo "FATAL: sidecar $file missing or empty after prepare-sidecars"
-            exit 1
-          fi
-          ls -la "$file"
-
-      - name: Build, sign, and upload to draft release (macOS secondary target)
-        if: matrix.secondary_target != ''
-        uses: tauri-apps/tauri-action@v0.6.2
-        env:
-          BERTH_SKIP_FRONTEND: "1"
-          BERTH_SKIP_SIDECAR: "1"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
-          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
-          tauriScript: cargo tauri
-          args: --target ${{ matrix.secondary_target }}
           includeUpdaterJson: true
           retryAttempts: 2
 
@@ -599,7 +582,7 @@ jobs:
     needs:
       - create-draft-release
       - build-tauri
-    if: ${{ needs.build-tauri.result == 'success' }}
+    if: ${{ startsWith(github.ref, 'refs/tags/') && needs.build-tauri.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
