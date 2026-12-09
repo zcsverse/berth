@@ -46,17 +46,18 @@ mod tauri_app {
 
     static APP_QUITTING: AtomicBool = AtomicBool::new(false);
 
-    /// 将 CEF 渲染进程中的错误级控制台消息（含 CSP 拦截、未捕获异常、资源加载失败）写入
-    /// `berth.*.log`。正式版 CEF 默认 `log_severity = WARNING`，Chromium 不会把 JS 报错落进
-    /// `cef.log`，缺少这层转发时白屏/卡启动页完全不可见。
+    /// 将 CEF 渲染进程中的错误、警告级控制台消息（含 CSP 拦截、未捕获异常、资源加载失败、
+    /// 前端模块 `console.warn` 的降级/放弃记录）写入 `berth.*.log`。正式版 CEF 默认
+    /// `log_severity = WARNING`，Chromium 不会把 JS 报错落进 `cef.log`，缺少这层转发时
+    /// 白屏/卡启动页、长时间运行后的状态漂移都无从取证。
     fn log_webview_console_message(msg: tauri_runtime_cef::ConsoleMessage) {
         let is_error = matches!(
             msg.level,
             ConsoleMessageLevel::Error | ConsoleMessageLevel::Fatal
         );
-        let is_csp_warning = matches!(msg.level, ConsoleMessageLevel::Warning)
-            && msg.message.contains("Content Security Policy");
-        if !is_error && !is_csp_warning {
+        let is_warning = matches!(msg.level, ConsoleMessageLevel::Warning);
+        let is_csp_warning = is_warning && msg.message.contains("Content Security Policy");
+        if !is_error && !is_warning {
             return;
         }
         const MAX_LEN: usize = 2048;
@@ -69,12 +70,16 @@ mod tauri_app {
         } else {
             msg.message
         };
+        // 页面重载时旧页面发起的 invoke 回调找不到接收方，属预期。
         let is_benign_noise = text.contains("ResizeObserver loop")
+            || text.contains("Couldn't find callback id")
             || msg.source.contains("data-tauri-cef-internal");
         if is_benign_noise {
             tracing::debug!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
-        } else {
+        } else if is_error || is_csp_warning {
             tracing::error!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
+        } else {
+            tracing::warn!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
         }
     }
 
@@ -281,6 +286,11 @@ mod tauri_app {
                 } else {
                     crate::host_lock::take_over(&effective_data_dir);
                 }
+
+                // 若本机已加入守望节点星型组网，启动入站守护（30s 心跳 + 白名单同步 + IrohNodeListener）。
+                tauri::async_runtime::spawn(berth_core::devices::keep_mesh_inbound_running(
+                    effective_data_dir.clone(),
+                ));
 
                 // 内置专家「Berth 助手」：缺失补上，用户没改过的随版本更新，改过的不动。
                 match berth_tool_core::builtin::ensure() {

@@ -9,8 +9,9 @@
 // - 项目 id 取负：`-(设备 id × 1e6 + 对方 id)`，与本机 id 永不相同。
 // 调用参数里出现这些身份就发给那台设备（换回对方的值），结果里对方的路径、终端与项目 id 换成本机身份。
 //
-// 隧道分道：命令与事件走普通道，终端专线 `/__berth/term` 走交互道（终端输出、按键，不排在文件等
-// 大响应后面）。
+// 隧道分道：终端专线 `/__berth/term` 以及 `terminal_attach_channel` / `terminal_resize_attached`
+// 走高优交互道（`berth-lane: interactive`），不排在文件树、转录、大文件下载等普通响应后面；
+// 历史分页 `terminal_capture_history` 走后台低优道（`berth-lane: bulk`）。
 
 import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"

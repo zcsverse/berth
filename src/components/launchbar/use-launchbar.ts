@@ -36,6 +36,31 @@ import { parseDeviceFolderId } from "@/lib/transport/device"
 
 export const LAUNCHBAR_VALUES_STORAGE_PREFIX = "berth:launchbar-values:"
 export const LAUNCHBAR_MODEL_PREF_STORAGE_PREFIX = "berth:launchbar-model-pref:"
+/** 窗口 focus 触发 launchbar 刷新的冷却窗口（毫秒），防止切换目录后紧接着聚焦产生重复 RPC。 */
+export const LAUNCHBAR_FOCUS_COOLDOWN_MS = 3_000
+
+// 缓存：launchbar 配置加载在途请求去重表（按设备 + Agent 去重）。
+// 派生来源：loadLaunchbarFile({ type: "load", agent }, device) 发起的在途 Promise。
+// 失效方：对应请求 settle（resolve 或 reject）后立即从 Map 中移除。
+const inflightLaunchbarLoads = new Map<
+  string,
+  Promise<Awaited<ReturnType<typeof loadLaunchbarFile>>>
+>()
+
+function loadLaunchbarDeduped(agent: string, device?: number) {
+  const key = `${device ?? ""}\u0000${agent}`
+  const existing = inflightLaunchbarLoads.get(key)
+  if (existing) return existing
+  const pending = loadLaunchbarFile({ type: "load", agent }, device).finally(
+    () => {
+      if (inflightLaunchbarLoads.get(key) === pending) {
+        inflightLaunchbarLoads.delete(key)
+      }
+    }
+  )
+  inflightLaunchbarLoads.set(key, pending)
+  return pending
+}
 
 export function getLaunchbarStorageKey(agentId: string): string {
   return `${LAUNCHBAR_VALUES_STORAGE_PREFIX}${agentId}`
@@ -265,6 +290,10 @@ export function useLaunchbar({
   >({})
   const [launchbarDiagnostics, setLaunchbarDiagnostics] = useState<string[]>([])
   const launchbarLoadSequence = useRef(0)
+  const lastLaunchbarRefreshRef = useRef<{ key: string; at: number } | null>(
+    null
+  )
+  const inFlightRefreshKeyRef = useRef<string | null>(null)
 
   // 窗格模型偏好持久化（按 Agent 全局记忆）：
   // 仅在前端通过 localStorage 记忆，不写数据库 agent_setting。
@@ -525,109 +554,143 @@ export function useLaunchbar({
     }
   }
 
-  const refreshLaunchbar = useCallback(async () => {
-    const sequence = ++launchbarLoadSequence.current
-    void refreshProfiles()
-    loginModelCache.clear()
-    if (!launchAgentId) {
-      setLaunchbarItems(null)
-      setLaunchbarValues({})
-      setLaunchbarDiagnostics([])
-      return
-    }
-    try {
-      const response = await loadLaunchbarFile(
-        { type: "load", agent: launchAgentId },
-        device
-      )
-      if (sequence !== launchbarLoadSequence.current) return
-      if (response.type !== "file") {
-        throw new Error("unexpected launchbar response")
+  const refreshLaunchbar = useCallback(
+    async (options?: {
+      reason?: "effect" | "focus" | "file-saved" | "manual"
+    }) => {
+      const reason = options?.reason ?? "manual"
+      const requestKey = `${device ?? ""}\u0000${launchAgentId ?? ""}\u0000${expert ?? ""}`
+      if (reason === "focus") {
+        if (inFlightRefreshKeyRef.current === requestKey) return
+        const last = lastLaunchbarRefreshRef.current
+        if (
+          last &&
+          last.key === requestKey &&
+          Date.now() - last.at < LAUNCHBAR_FOCUS_COOLDOWN_MS
+        ) {
+          return
+        }
       }
-      const config = response.file.config as LaunchbarConfig | null
-      if (!config || !Array.isArray(config.items)) {
+      const sequence = ++launchbarLoadSequence.current
+      inFlightRefreshKeyRef.current = requestKey
+      void refreshProfiles()
+      loginModelCache.clear()
+      if (!launchAgentId) {
         setLaunchbarItems(null)
         setLaunchbarValues({})
-        setLaunchbarDiagnostics(
-          response.file.diagnostics
-            .filter((item) => item.severity === "error")
-            .map((item) => item.message)
-        )
+        setLaunchbarDiagnostics([])
+        if (inFlightRefreshKeyRef.current === requestKey) {
+          inFlightRefreshKeyRef.current = null
+        }
         return
       }
-      const { items, diagnostics } = validateLaunchbarConfig(config)
-      setLaunchbarItems(items)
-      setLaunchbarDiagnostics(
-        diagnostics.map((item) => `${item.itemId}: ${item.message}`)
-      )
-
-      const stored = launchAgentId ? loadStoredLaunchbarValues(storeKey) : {}
-      const initial: Record<string, string> = {}
-      for (const item of items) {
-        let val = ""
-        if (item.component === "select") {
-          val = item.defaultValue ?? ""
-        } else if (item.defaultValue != null) {
-          val = item.defaultValue
-        } else if (item.component === "switch") {
-          val = "false"
+      try {
+        const response = await loadLaunchbarDeduped(launchAgentId, device)
+        if (sequence !== launchbarLoadSequence.current) return
+        if (response.type !== "file") {
+          throw new Error("unexpected launchbar response")
         }
-
-        const savedVal = stored[item.id]
-        if (savedVal !== undefined && item.optionsFrom !== "projectSessions") {
-          if (item.component === "select") {
-            const staticOptions = item.options ?? []
-            // 专家列表在加载时已填好（launchbar.rs），同静态选项一样核对：
-            // 记住的专家被删 / 改名后不再提交，否则启动报 `expert …: missing`。
-            if (
-              savedVal === "" ||
-              (item.optionsFrom != null && item.optionsFrom !== "experts") ||
-              staticOptions.some((opt) => opt.value === savedVal)
-            ) {
-              val = savedVal
-            }
-          } else if (item.component === "switch") {
-            if (savedVal === "true" || savedVal === "false") {
-              val = savedVal
-            }
-          } else {
-            val = savedVal
-          }
+        lastLaunchbarRefreshRef.current = {
+          key: requestKey,
+          at: Date.now(),
         }
-        if (expert && item.optionsFrom === "experts") val = expert
-        initial[item.id] = val
-      }
-      setLaunchbarValues((current) => {
-        const next = { ...initial }
+        const config = response.file.config as LaunchbarConfig | null
+        if (!config || !Array.isArray(config.items)) {
+          setLaunchbarItems(null)
+          setLaunchbarValues({})
+          setLaunchbarDiagnostics(
+            response.file.diagnostics
+              .filter((item) => item.severity === "error")
+              .map((item) => item.message)
+          )
+          return
+        }
+        const { items, diagnostics } = validateLaunchbarConfig(config)
+        setLaunchbarItems(items)
+        setLaunchbarDiagnostics(
+          diagnostics.map((item) => `${item.itemId}: ${item.message}`)
+        )
+
+        const stored = launchAgentId ? loadStoredLaunchbarValues(storeKey) : {}
+        const initial: Record<string, string> = {}
         for (const item of items) {
-          if (
-            item.optionsFrom === "projectSessions" &&
-            current[item.id] &&
-            current[item.id] !== ""
-          ) {
-            next[item.id] = current[item.id]
+          let val = ""
+          if (item.component === "select") {
+            val = item.defaultValue ?? ""
+          } else if (item.defaultValue != null) {
+            val = item.defaultValue
+          } else if (item.component === "switch") {
+            val = "false"
           }
+
+          const savedVal = stored[item.id]
+          if (
+            savedVal !== undefined &&
+            item.optionsFrom !== "projectSessions"
+          ) {
+            if (item.component === "select") {
+              const staticOptions = item.options ?? []
+              // 专家列表在加载时已填好（launchbar.rs），同静态选项一样核对：
+              // 记住的专家被删 / 改名后不再提交，否则启动报 `expert …: missing`。
+              if (
+                savedVal === "" ||
+                (item.optionsFrom != null && item.optionsFrom !== "experts") ||
+                staticOptions.some((opt) => opt.value === savedVal)
+              ) {
+                val = savedVal
+              }
+            } else if (item.component === "switch") {
+              if (savedVal === "true" || savedVal === "false") {
+                val = savedVal
+              }
+            } else {
+              val = savedVal
+            }
+          }
+          if (expert && item.optionsFrom === "experts") val = expert
+          initial[item.id] = val
         }
-        return next
-      })
-    } catch (cause: unknown) {
-      if (sequence !== launchbarLoadSequence.current) return
-      setLaunchbarItems(null)
-      setLaunchbarDiagnostics([toErrorMessage(cause)])
-    }
-  }, [launchAgentId, device, storeKey, refreshProfiles, expert])
+        setLaunchbarValues((current) => {
+          const next = { ...initial }
+          for (const item of items) {
+            if (
+              item.optionsFrom === "projectSessions" &&
+              current[item.id] &&
+              current[item.id] !== ""
+            ) {
+              next[item.id] = current[item.id]
+            }
+          }
+          return next
+        })
+      } catch (cause: unknown) {
+        if (sequence !== launchbarLoadSequence.current) return
+        setLaunchbarItems(null)
+        setLaunchbarDiagnostics([toErrorMessage(cause)])
+      } finally {
+        if (
+          sequence === launchbarLoadSequence.current &&
+          inFlightRefreshKeyRef.current === requestKey
+        ) {
+          inFlightRefreshKeyRef.current = null
+        }
+      }
+    },
+    [launchAgentId, device, storeKey, refreshProfiles, expert]
+  )
 
   useEffect(() => {
-    void refreshLaunchbar()
+    void refreshLaunchbar({ reason: "effect" })
   }, [refreshLaunchbar])
 
   useEffect(() => {
-    const refresh = () => void refreshLaunchbar()
-    window.addEventListener("focus", refresh)
-    window.addEventListener(WORKSPACE_FILE_SAVED_EVENT, refresh)
+    const onFocus = () => void refreshLaunchbar({ reason: "focus" })
+    const onFileSaved = () => void refreshLaunchbar({ reason: "file-saved" })
+    window.addEventListener("focus", onFocus)
+    window.addEventListener(WORKSPACE_FILE_SAVED_EVENT, onFileSaved)
     return () => {
-      window.removeEventListener("focus", refresh)
-      window.removeEventListener(WORKSPACE_FILE_SAVED_EVENT, refresh)
+      window.removeEventListener("focus", onFocus)
+      window.removeEventListener(WORKSPACE_FILE_SAVED_EVENT, onFileSaved)
     }
   }, [refreshLaunchbar])
 

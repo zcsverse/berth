@@ -61,6 +61,8 @@ pub(super) struct AttachActorContext {
     pub(super) resolved: ResolvedTerminal,
     pub(super) pane: Pane,
     pub(super) stream: PaneOutputStream,
+    /// `since_seq` 续传探测阶段已提前拉出的连续输出块，需先于后续实时流推送。
+    pub(super) initial_chunks: Vec<PaneOutputChunk>,
     pub(super) cutoff: u64,
     pub(super) accepted_input_sequence: u64,
     pub(super) pace: AttachPace,
@@ -81,6 +83,7 @@ pub(super) async fn run_attach_actor(ctx: AttachActorContext) {
         resolved,
         pane,
         mut stream,
+        initial_chunks,
         cutoff,
         mut accepted_input_sequence,
         pace,
@@ -95,6 +98,16 @@ pub(super) async fn run_attach_actor(ctx: AttachActorContext) {
     let (chunk_tx, mut chunk_rx) = mpsc::channel(STREAM_CHUNK_CHANNEL_CAPACITY);
     let reader_stop = stop.clone();
     tokio::spawn(async move {
+        for chunk in initial_chunks {
+            let sent = tokio::select! {
+                biased;
+                _ = reader_stop.cancelled() => false,
+                res = chunk_tx.send(Ok(Some(chunk))) => res.is_ok(),
+            };
+            if !sent {
+                return;
+            }
+        }
         loop {
             let chunk = tokio::select! {
                 biased;
@@ -735,5 +748,8 @@ fn resize_ack_snapshot(
         exit_code: None,
         exited_at: None,
         last_known_cwd: None,
+        history_total_lines: None,
+        history_included_lines: None,
+        resumed_from_seq: None,
     }
 }

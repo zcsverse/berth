@@ -106,7 +106,7 @@ function HomeGroup({ folderId }: { folderId: number }) {
  * 没有打开的 tab（或点了 tab 条的「空间」tab）时，中间工作区显示的空间首页。
  * 首页属于项目：选中哪个成员都显示主成员的首页，当前成员只在港湾里标出。
  */
-export function ProjectHome() {
+export function ProjectHome({ visible = true }: { visible?: boolean }) {
   const { activeFolder } = useActiveFolder()
   const main = useAppWorkspaceStore((s) =>
     activeFolder
@@ -120,6 +120,7 @@ export function ProjectHome() {
       key={folder.id}
       folder={folder}
       activeId={activeFolder.id}
+      visible={visible}
     />
   )
 }
@@ -321,10 +322,13 @@ function GitProbe({
 function ProjectHomeBody({
   folder,
   activeId,
+  visible,
 }: {
   folder: NonNullable<ReturnType<typeof useActiveFolder>["activeFolder"]>
   /** 当前选中的成员（港湾里标「当前」）。 */
   activeId: number
+  /** 首页当前是否处于可见态；隐藏时暂停后台知识库监听。 */
+  visible: boolean
 }) {
   const t = useTranslations("ProjectHome")
   const gitHeads = useAppWorkspaceStore((s) => s.gitHeads)
@@ -345,7 +349,7 @@ function ProjectHomeBody({
   )
   const [overviewOpen, setOverviewOpen] = useState(false)
 
-  const { snapshot, refresh } = useKnowledgeSnapshot(folder.id, true)
+  const { snapshot, refresh } = useKnowledgeSnapshot(folder.id, visible)
 
   // 星图是活的：知识库一有变化就重读（监听不递归，按目录登记）
   const watchDirs = useMemo(() => knowledgeWatchDirs(snapshot), [snapshot])
@@ -355,7 +359,7 @@ function ProjectHomeBody({
   }, [refresh, reload])
   useKnowledgePathRefresh({
     dirs: watchDirs,
-    active: true,
+    active: visible,
     onRefresh: refreshAll,
   })
 

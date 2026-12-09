@@ -10,20 +10,29 @@
 const FRAME_TERMINAL = 1
 const FRAME_TERMINAL_DEFLATE = 3
 const FRAME_INPUT = 4
+// 高优交互命令与后台低优命令：由 `devices::workspace` 分流至独立隧道流，避免与大文件下载互相阻塞。
+const INTERACTIVE_COMMANDS = new Set([
+  "terminal_attach_channel",
+  "terminal_resize_attached",
+])
+const BULK_COMMANDS = new Set(["terminal_capture_history"])
 // attach / resize 的快照：`[u32 长度][JSON][ANSI 原始字节]`。
 const SNAPSHOT_MIME = "application/x-berth-snapshot"
 // 同一命令同一小请求体的上次结果：宿主算出结果未变只回 304（轮询省带宽）。
 const ETAG_MAX_BODY = 2048
-// 上次结果留在页面堆里：单条超过上限（图片、壁纸等 base64 正文）不留，总量超过时丢最久未用的。
-const ETAG_MAX_RESULT = 1024 * 1024
-const ETAG_CACHE_BYTES = 8 * 1024 * 1024
+// 上次结果留在页面堆里：单条超过上限不留，总量超过时按 LRU 淘汰最久未用的。
+// 派生来源：服务端响应头 `ETag` 与响应体；失效方：每次请求以服务端 `304` / `200` 为唯一权威，
+// 超出 ETAG_CACHE_BYTES 预算按 LRU 淘汰，或会话 `dispose()` 时清空。
+const ETAG_MAX_RESULT = 4 * 1024 * 1024
+const ETAG_CACHE_BYTES = 16 * 1024 * 1024
 // 超过 ETAG_STORE_MIN 的结果（插图、插件读的音频等）存进 Cache Storage：刷新页面后照样带 ETag 问，
 // 内容没变宿主只回 304。单条超过上限不存。按大小分两档各自计数、先存的先删：一堆小图挤不掉大文件，
 // 最坏占用 8 × 64MB + 64 × 1MB。
 const ETAG_STORE_MIN = 64 * 1024
+const ETAG_STORE_LARGE = 1024 * 1024
 const ETAG_STORE_MAX = 64 * 1024 * 1024
 const ETAG_STORE_TIERS = [
-  { name: "berth-results", above: ETAG_MAX_RESULT, entries: 8 },
+  { name: "berth-results", above: ETAG_STORE_LARGE, entries: 8 },
   { name: "berth-results-small", above: ETAG_STORE_MIN, entries: 64 },
 ]
 // 超过这么久的命令记到宿主日志（总耗时 vs 宿主执行耗时），用来定位远程卡顿。
@@ -60,6 +69,8 @@ const LOG_OUTAGE_MS = 3000
 // 主线程卡顿的采样间隔，以及晚到多少才记一次。
 const LAG_TICK_MS = 250
 const LAG_RECORD_MS = 200
+// 若静默期间主线程阻塞超过该阈值，给予一次宽限探测再决定是否判死，避免主线程卡顿引发假断线重连雪崩。
+const LAG_GRACE_THRESHOLD_MS = DEAD_MS / 2
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -481,9 +492,11 @@ export function createRemoteSession(options) {
   let up = false
   let lastContact = performance.now()
   let lostAt = null
+  let commandLagGraceUsed = false
   const waiters = []
   function contact() {
     lastContact = performance.now()
+    commandLagGraceUsed = false
     if (up) return
     up = true
     const outage = lostAt === null ? 0 : Math.round(performance.now() - lostAt)
@@ -627,6 +640,8 @@ export function createRemoteSession(options) {
       "berth-call": `${page}:${call.id}`,
     }
     if (call.term) head["berth-term"] = page
+    if (INTERACTIVE_COMMANDS.has(call.cmd)) head["berth-lane"] = "interactive"
+    else if (BULK_COMMANDS.has(call.cmd)) head["berth-lane"] = "bulk"
     for (const [name, value] of Object.entries(call.headers))
       head[`berth-h-${name}`] = value
     for (;;) {
@@ -1089,6 +1104,7 @@ export function createRemoteSession(options) {
     let idleTimer = null
     let lostAt = null
     let lastReceivedAt = performance.now()
+    let lagGraceUsed = false
     // 在途 ping 的发出时间；收到 pong 清空。
     let pingAt = null
     let attempts = 0
@@ -1118,7 +1134,22 @@ export function createRemoteSession(options) {
     }
     function watchdog(ws, ms, reason) {
       clearTimeout(idleTimer)
-      idleTimer = setTimeout(() => drop(ws, reason), ms)
+      idleTimer = setTimeout(() => {
+        if (
+          reason === "silent" &&
+          socket === ws &&
+          line.open &&
+          !lagGraceUsed &&
+          worstLag(lastReceivedAt) >= LAG_GRACE_THRESHOLD_MS
+        ) {
+          lagGraceUsed = true
+          pingAt = null
+          ping()
+          if (socket === ws) watchdog(ws, PROBE_MS, "probe")
+          return
+        }
+        drop(ws, reason)
+      }, ms)
     }
     function connect() {
       clearTimeout(retryTimer)
@@ -1149,6 +1180,7 @@ export function createRemoteSession(options) {
         if (socket !== ws) return
         line.open = true
         lastReceivedAt = performance.now()
+        lagGraceUsed = false
         pingAt = null
         retryDelay = 0
         watchdog(ws, foreground() ? DEAD_MS : IDLE_MS, "silent")
@@ -1156,6 +1188,7 @@ export function createRemoteSession(options) {
       ws.onmessage = (event) => {
         if (socket !== ws) return
         lastReceivedAt = performance.now()
+        lagGraceUsed = false
         watchdog(ws, foreground() ? DEAD_MS : IDLE_MS, "silent")
         if (typeof event.data !== "string") {
           received += 1
@@ -1216,7 +1249,22 @@ export function createRemoteSession(options) {
     function ping() {
       if (!line.open) return
       if (pingAt !== null) {
-        if (performance.now() - pingAt > DEAD_MS) drop(socket, "no pong")
+        if (performance.now() - pingAt > DEAD_MS) {
+          if (
+            !lagGraceUsed &&
+            worstLag(lastReceivedAt) >= LAG_GRACE_THRESHOLD_MS
+          ) {
+            lagGraceUsed = true
+            pingAt = performance.now()
+            try {
+              socket.send("ping")
+            } catch {
+              drop(socket, "ping failed")
+            }
+            return
+          }
+          drop(socket, "no pong")
+        }
         return
       }
       pingAt = performance.now()
@@ -1252,15 +1300,31 @@ export function createRemoteSession(options) {
   openEvents()
 
   // 前台探测命令线：DEAD_MS 没回音判死（没通时由 `probe` 退避探测）。
+  // 若期间主线程发生明显卡顿，给予一次宽限探测避免假断线重连雪崩。
   intervals.push(
     setInterval(() => {
       if (!foreground()) return
       terminalLine.ping()
       if (pinging || !up) return
       pinging = true
+      const startedAt = performance.now()
       void ping(DEAD_MS).then((ok) => {
+        if (ok || !up || disposed) {
+          pinging = false
+          return
+        }
+        const lag = worstLag(Math.min(lastContact, startedAt))
+        if (!commandLagGraceUsed && lag >= LAG_GRACE_THRESHOLD_MS) {
+          commandLagGraceUsed = true
+          log(`commands lag grace lag=${lag}ms`)
+          void ping(PROBE_MS).then((graceOk) => {
+            pinging = false
+            if (!graceOk && up && !disposed) dead("no pong")
+          })
+          return
+        }
         pinging = false
-        if (!ok && up) dead("no pong")
+        dead("no pong")
       })
     }, PING_MS)
   )

@@ -29,6 +29,39 @@ pub struct TerminalSnapshot {
     pub exit_code: Option<i32>,
     pub exited_at: Option<DateTime<Utc>>,
     pub last_known_cwd: Option<String>,
+    /// daemon 当前保留的总历史行数（不含可见视口）；老版本宿主不返回此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_total_lines: Option<u64>,
+    /// 本次快照已包含的历史行数；小于 `history_total_lines` 时前端可按页懒加载更早历史。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_included_lines: Option<u64>,
+    /// 命中 `since_seq` 断点续传时设为客户端传入的水位；此时 `ansi` 为空，仅回放增量字节流。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_seq: Option<u64>,
+}
+
+/// `terminal_attach_channel` 的向后兼容附加选项：老客户端不传时保持完整快照行为。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalAttachOptions {
+    /// 首屏优先模式：仅下发当前可见视口与 1 屏上下文，历史 scrollback 按需分页加载。
+    pub viewport_only: bool,
+    /// 断点续传水位：仍在服务端输出环内时仅补发缺失字节流，溢出则自动回退快照。
+    pub since_seq: Option<u64>,
+    /// 客户端上次附着的 `backend_instance_id`，用于校验未发生宿主重启。
+    pub since_backend_instance_id: Option<String>,
+}
+
+/// 历史 scrollback 按页查询结果（`terminal_capture_history`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalHistoryPage {
+    pub terminal_id: String,
+    #[serde(rename = "ansiBase64", with = "base64_bytes")]
+    pub ansi: Vec<u8>,
+    pub lines_returned: u64,
+    pub total_history_lines: u64,
+    pub next_before_offset: u64,
+    pub has_more: bool,
 }
 
 mod base64_bytes {
@@ -191,6 +224,9 @@ mod tests {
             exit_code: None,
             exited_at: None,
             last_known_cwd: Some("/tmp".into()),
+            history_total_lines: None,
+            history_included_lines: None,
+            resumed_from_seq: None,
         };
 
         let value = serde_json::to_value(&snapshot).expect("serialize snapshot");

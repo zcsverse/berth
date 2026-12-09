@@ -43,6 +43,7 @@ pub mod client;
 pub mod frame;
 pub mod probe;
 pub mod quic;
+pub mod server;
 mod sched;
 pub mod session;
 pub mod sim;

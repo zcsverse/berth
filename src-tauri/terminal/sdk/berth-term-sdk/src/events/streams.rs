@@ -103,6 +103,8 @@ pub enum PaneOutputStart {
     /// Start at the oldest retained output event, replaying the daemon's
     /// retained backlog before delivering newly produced bytes.
     Oldest,
+    /// 从指定输出序号开始续传；若已滑出服务端输出环，首次 poll 返回 Lag。
+    FromSequence(u64),
 }
 
 impl PaneOutputStart {
@@ -110,6 +112,7 @@ impl PaneOutputStart {
         match self {
             Self::Now => PaneOutputSubscriptionStart::Now,
             Self::Oldest => PaneOutputSubscriptionStart::Oldest,
+            Self::FromSequence(sequence) => PaneOutputSubscriptionStart::FromSequence(sequence),
         }
     }
 }
@@ -221,6 +224,8 @@ pub struct PaneOutputStream {
     poll_delay: Duration,
     /// daemon 是否支持 cursor 等待；首次 `next()` 时协商，旧 daemon 退回退避轮询。
     cursor_wait: Option<bool>,
+    /// 订阅建立时服务端游标报告的初始缺口数（如 `FromSequence` 超前于服务端水位时非 0）。
+    initial_missed_events: u64,
 }
 
 /// Opaque live stream of rendered pane output lines.
@@ -285,8 +290,10 @@ impl PaneOutputStream {
             }
         };
 
-        let subscription_id = match response {
-            Response::SubscribePaneOutput(response) => response.subscription_id,
+        let (subscription_id, initial_missed_events) = match response {
+            Response::SubscribePaneOutput(response) => {
+                (response.subscription_id, response.cursor.missed_events)
+            }
             response => return Err(unexpected_response("subscribe-pane-output", response)),
         };
 
@@ -304,7 +311,14 @@ impl PaneOutputStream {
             pending: VecDeque::new(),
             poll_delay: POLL_INITIAL_DELAY,
             cursor_wait: None,
+            initial_missed_events,
         })
+    }
+
+    /// 订阅建立时服务端游标报告的初始缺口数；非 0 表示请求的起始序号无效或已不可连续恢复。
+    #[must_use]
+    pub const fn initial_missed_events(&self) -> u64 {
+        self.initial_missed_events
     }
 
     /// Returns the next chunk, awaiting daemon output if necessary.

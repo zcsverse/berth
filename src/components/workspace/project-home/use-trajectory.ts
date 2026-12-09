@@ -5,6 +5,10 @@ import {
   listProjectSessionOverview,
   resolveProjectAgentSession,
 } from "@/lib/api"
+import {
+  boundedDeviceReplica,
+  replicaScopeFromFolderId,
+} from "@/lib/replica/bounded-device-replica"
 import type {
   DbConversationDetail,
   MessageTurn,
@@ -12,8 +16,10 @@ import type {
 } from "@/lib/types"
 import {
   exchangesOf,
+  isLiveTranscriptWatched,
   loadTranscript,
   retainLiveTranscript,
+  transcriptDetailOf,
 } from "@/sessions/transcript-view-store"
 import {
   retainConversationDetail,
@@ -112,38 +118,88 @@ function summarize(detail: DbConversationDetail): TrajectoryTurn[] {
   return turns
 }
 
-/** 会话（工具 id + 会话 id）→ 本地 conversation id；跨挂载复用，null = 解析不到。 */
+/**
+ * 缓存：会话（工具 id + 会话 id）→ 本地 conversation id；跨挂载复用，null = 解析不到。
+ * 派生来源：listProjectSessionOverview 或 resolveProjectAgentSession 返回的会话映射。
+ * 失效方：进程生命周期内随外部会话 id 稳定映射；收到新的非空 conversationId 时覆盖更新。
+ */
 const resolved = new Map<string, number | null>()
+
+/**
+ * 从每设备有界本地镜像读取项目轨迹会话概览（0ms 呈现，重启后可跨会话复用）。
+ * 派生来源：listProjectSessionOverview 响应；
+ * 失效方：远端刷新覆盖（原地 UPSERT）、30 天时间窗过期或单设备 100 MB LRU 淘汰。
+ */
+function readOverviewReplica(folderId: number): ProjectSessionOverviewItem[] {
+  return (
+    boundedDeviceReplica.get<ProjectSessionOverviewItem[]>(
+      replicaScopeFromFolderId(folderId),
+      "session_overview",
+      String(folderId)
+    )?.value ?? []
+  )
+}
+
+function writeOverviewReplica(
+  folderId: number,
+  items: ProjectSessionOverviewItem[]
+): void {
+  boundedDeviceReplica.upsert(
+    replicaScopeFromFolderId(folderId),
+    "session_overview",
+    String(folderId),
+    items
+  )
+}
+
+/** 清空轨迹概览与会话解析缓存（供单测隔离使用）。 */
+export function clearTrajectoryCache(): void {
+  boundedDeviceReplica.clearAll()
+  resolved.clear()
+}
 
 /**
  * 轨迹：项目（含各 worktree）今天活动过、`accept` 认下的会话，每个会话今天的每一问。
  * 转录走会话阅读的共享 store（加载合并、按源文件变化自动重读），只订阅在跑的会话。
- * `refreshKey` 变了（Agent 起停、换状态）就重读会话列表。
+ * `refreshKey` 变了（Agent 起停、换状态）就重读会话列表；`enabled=false`（页面隐藏）时不发起网络请求。
  */
 export function useTrajectory(
   folderId: number,
   family: { id: number; path: string }[],
   refreshKey: string,
-  accept: (item: ProjectSessionOverviewItem) => boolean
+  accept: (item: ProjectSessionOverviewItem) => boolean,
+  enabled = true
 ): TrajectoryLane[] {
   useAgentProfiles()
-  const [items, setItems] = useState<ProjectSessionOverviewItem[]>([])
+  const [items, setItems] = useState<ProjectSessionOverviewItem[]>(() =>
+    readOverviewReplica(folderId)
+  )
   const [ids, setIds] = useState<Record<string, number | null>>({})
 
   useEffect(() => {
+    setItems(readOverviewReplica(folderId))
+    return boundedDeviceReplica.onHydrated(() => {
+      const hydrated = readOverviewReplica(folderId)
+      if (hydrated.length > 0) {
+        setItems((prev) => (prev.length > 0 ? prev : hydrated))
+      }
+    })
+  }, [folderId])
+
+  useEffect(() => {
+    if (!enabled) return
     let disposed = false
     const since = startOfToday()
     listProjectSessionOverview(folderId, 30, since)
       .then((overview) => {
         if (disposed) return
-        setItems(
-          overview.items
-            .filter(
-              (item) =>
-                item.sessionId && item.updatedAt >= since && accept(item)
-            )
-            .slice(0, LANE_LIMIT)
-        )
+        const nextItems = overview.items
+          .filter(
+            (item) => item.sessionId && item.updatedAt >= since && accept(item)
+          )
+          .slice(0, LANE_LIMIT)
+        writeOverviewReplica(folderId, nextItems)
+        setItems(nextItems)
       })
       .catch(() => {})
     return () => {
@@ -151,7 +207,7 @@ export function useTrajectory(
     }
     // accept 每次渲染新建，按 refreshKey 重读
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [folderId, refreshKey])
+  }, [folderId, refreshKey, enabled])
 
   // 只认已打开的目录：解析别的目录会顺手打开 worktree，首页只读不该有这种副作用
   const folderOf = (item: ProjectSessionOverviewItem) =>
@@ -159,6 +215,7 @@ export function useTrajectory(
   const familyKey = family.map((folder) => folder.path).join("\n")
 
   useEffect(() => {
+    if (!enabled) return
     let disposed = false
     for (const item of items) {
       const key = `${item.agent}:${item.sessionId}`
@@ -198,7 +255,7 @@ export function useTrajectory(
     }
     // folderOf 只依赖 family 的路径
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, familyKey])
+  }, [items, familyKey, enabled])
 
   const now = Date.now()
   const lanes = items.flatMap((item) => {
@@ -221,18 +278,25 @@ export function useTrajectory(
     .map((lane) => (lane.live ? lane.conversationId : null))
     .join(",")
   useEffect(() => {
+    if (!enabled) return
     const stops: (() => void)[] = []
     for (const lane of lanes) {
       if (lane.conversationId == null) continue
       stops.push(retainConversationDetail(lane.conversationId))
-      // 在跑的会话第一次也强制重读：缓存里可能是之前打开时的旧内容
-      void loadTranscript(lane.conversationId, lane.live)
+      const hasCachedDetail = Boolean(transcriptDetailOf(lane.conversationId))
+      // 本地已有详情且已由 retainLiveTranscript 监听源文件变化时，不再强制全量重读，直接展示缓存。
+      const shouldForce =
+        lane.live &&
+        (!hasCachedDetail || !isLiveTranscriptWatched(lane.conversationId))
+      if (!hasCachedDetail || shouldForce) {
+        void loadTranscript(lane.conversationId, shouldForce)
+      }
       if (lane.live) stops.push(retainLiveTranscript(lane.conversationId))
     }
     return () => stops.forEach((stop) => stop())
-    // 只在会话集合或在跑状态变时重订
+    // 只在会话集合、在跑状态或可见态变时重订
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationIds.join(","), liveKey])
+  }, [conversationIds.join(","), liveKey, enabled])
 
   const details = useConversationRuntimeStore(
     useShallow((state) =>

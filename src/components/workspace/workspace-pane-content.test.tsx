@@ -158,3 +158,27 @@ it("keeps a summoned home over the file while other panes render", async () => {
   expect(await screen.findByTestId("project-home")).toBeInTheDocument()
   expect(useAppUiStore.getState().projectHomeOver).toBe("file:a")
 })
+
+it("AC-011/AC-012: 满载时优先淘汰最旧本机文件宿主、保留 berth-device:// 远程文件宿主", () => {
+  useWorkspaceFileStore.setState({
+    fileTabs: [
+      { id: "r1", path: "berth-device://1/repo/a.ts" },
+      { id: "l1", path: "/local/b.ts" },
+      { id: "l2", path: "/local/c.ts" },
+      { id: "l3", path: "/local/d.ts" },
+    ] as never,
+  })
+  const hosts = () =>
+    screen
+      .getAllByTestId("file-host")
+      .map((host) => `${host.dataset.tabId}:${host.dataset.visible}`)
+
+  layout([file("r1")], [], { files: file("r1"), conversation: null }, "r1")
+  const view = render(<WorkspacePaneContent pane="files" />)
+  for (const id of ["l1", "l2", "l3"]) {
+    layout([file(id)], [], { files: file(id), conversation: null }, id)
+    view.rerender(<WorkspacePaneContent pane="files" />)
+  }
+  // r1 最早打开但是远程文件，应被保留；最旧本机文件 l1 被淘汰
+  expect(hosts()).toEqual(["l2:false", "l3:true", "r1:false"])
+})

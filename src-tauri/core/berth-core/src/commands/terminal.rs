@@ -509,6 +509,17 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             )
             .await
         };
+        terminal_capture_history(
+            core,
+            terminal_id: String,
+            before_offset: u64,
+            limit: Option<u32>,
+        ) => async move {
+            core.terminals
+                .capture_history_page(&terminal_id, before_offset, limit)
+                .await
+                .map_err(AppCommandError::from)
+        };
     }
     // `terminal_write_attached_raw` 入参是原始字节 + 请求头。
     crate::router::register(table, "terminal_write_attached_raw", |core, _caller, body, headers| {

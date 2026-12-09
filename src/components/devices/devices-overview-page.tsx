@@ -15,6 +15,7 @@ import {
   KeyRound,
   LayoutGrid,
   List,
+  Network,
   Plus,
   RefreshCw,
   RotateCw,
@@ -74,6 +75,10 @@ import {
   getDeviceProbeConfig,
   importDeviceInventory,
   installDeviceBerth,
+  meshJoin,
+  meshLeave,
+  meshStatus,
+  meshSync,
   notifyDevicesChanged,
   reconnectDevice,
   removeDevice,
@@ -86,6 +91,7 @@ import {
   type Device,
   type DeviceInventoryItem,
   type DeviceProbeConfig,
+  type MeshStatus,
   type NodeOverview,
   type ProbeHistorySnapshot,
   type ProbeMonitorTarget,
@@ -165,6 +171,12 @@ export function DevicesOverviewPage() {
   const [now, setNow] = useState(() => Date.now())
   const [overview, setOverview] = useState<NodeOverview | null>(null)
   const [addingDevice, setAddingDevice] = useState(false)
+  const [meshPanelOpen, setMeshPanelOpen] = useState(false)
+  const [meshInfo, setMeshInfo] = useState<MeshStatus | null>(null)
+  const [meshHubUrl, setMeshHubUrl] = useState("")
+  const [meshToken, setMeshToken] = useState("")
+  const [meshName, setMeshName] = useState("")
+  const [meshBusy, setMeshBusy] = useState(false)
   const [newName, setNewName] = useState("")
   const [newTarget, setNewTarget] = useState("")
   const [newPassword, setNewPassword] = useState("")
@@ -522,6 +534,84 @@ export function DevicesOverviewPage() {
     })
   }, [overview, projectQuery, shownOnly, selectedDevice])
 
+  useEffect(() => {
+    if (!meshPanelOpen) return
+    let cancelled = false
+    void meshStatus()
+      .then((info) => {
+        if (!cancelled) setMeshInfo(info)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [meshPanelOpen])
+
+  const handleMeshJoin = useCallback(async () => {
+    const hub = meshHubUrl.trim()
+    const tok = meshToken.trim()
+    if (!hub || !tok || meshBusy) return
+    setMeshBusy(true)
+    try {
+      const joined = await meshJoin(hub, tok, meshName.trim() || undefined)
+      setMeshInfo({
+        joined: true,
+        nodeId: joined.nodeId,
+        deviceName: joined.deviceName,
+        hubUrl: joined.hubUrl,
+        relayUrl: joined.relayUrl,
+        peers: joined.peers,
+      })
+      setMeshToken("")
+      notifyDevicesChanged()
+    } catch (error) {
+      toast.error(t("opFailed", { message: toErrorMessage(error) }))
+    } finally {
+      setMeshBusy(false)
+    }
+  }, [meshHubUrl, meshToken, meshName, meshBusy, t])
+
+  const handleMeshSync = useCallback(async () => {
+    if (meshBusy) return
+    setMeshBusy(true)
+    try {
+      const synced = await meshSync()
+      setMeshInfo((prev) =>
+        prev ? { ...prev, peers: synced.peers, hubError: undefined } : prev
+      )
+      notifyDevicesChanged()
+    } catch (error) {
+      toast.error(t("opFailed", { message: toErrorMessage(error) }))
+    } finally {
+      setMeshBusy(false)
+    }
+  }, [meshBusy, t])
+
+  const handleMeshLeave = useCallback(async () => {
+    if (meshBusy) return
+    setMeshBusy(true)
+    try {
+      await meshLeave()
+      setMeshInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              joined: false,
+              hubUrl: null,
+              relayUrl: null,
+              deviceName: null,
+              peers: [],
+            }
+          : null
+      )
+      notifyDevicesChanged()
+    } catch (error) {
+      toast.error(t("opFailed", { message: toErrorMessage(error) }))
+    } finally {
+      setMeshBusy(false)
+    }
+  }, [meshBusy, t])
+
   const handleAddDevice = useCallback(async () => {
     const trimmedTarget = newTarget.trim()
     const trimmedName = newName.trim() || trimmedTarget
@@ -810,7 +900,24 @@ export function DevicesOverviewPage() {
           />
           <button
             type="button"
-            onClick={() => setAddingDevice((v) => !v)}
+            onClick={() => {
+              setMeshPanelOpen((v) => !v)
+              setAddingDevice(false)
+            }}
+            className={cn(
+              "flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent",
+              meshInfo?.joined && "border-emerald-500/50 text-foreground"
+            )}
+          >
+            <Network className="h-3.5 w-3.5" />
+            {t("mesh")}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAddingDevice((v) => !v)
+              setMeshPanelOpen(false)
+            }}
             className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -847,6 +954,100 @@ export function DevicesOverviewPage() {
           </button>
         </div>
       </div>
+
+      {/* 星型组网入网与状态栏 */}
+      {meshPanelOpen && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border/60 bg-muted/20 px-3 py-2 sm:px-4">
+          {meshInfo?.joined ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 font-mono text-xs text-foreground">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                {meshInfo.hubUrl}
+              </span>
+              {meshInfo.nodeId && (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {meshInfo.nodeId.slice(0, 12)}
+                </span>
+              )}
+              <div className="ml-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={meshBusy}
+                  onClick={() => void handleMeshSync()}
+                  className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent disabled:opacity-40"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  {t("meshSync")}
+                </button>
+                <button
+                  type="button"
+                  disabled={meshBusy}
+                  onClick={() => void handleMeshLeave()}
+                  className="flex h-7 items-center gap-1 rounded border border-destructive/40 bg-background px-2.5 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-40"
+                >
+                  {t("meshLeave")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMeshPanelOpen(false)}
+                  className="flex h-7 items-center rounded px-2 text-xs text-muted-foreground hover:bg-accent"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleMeshJoin()
+              }}
+              className="flex w-full flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                value={meshHubUrl}
+                onChange={(e) => setMeshHubUrl(e.target.value)}
+                placeholder={t("meshHubPlaceholder")}
+                disabled={meshBusy}
+                className="h-7 min-w-[200px] flex-1 rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-ring"
+              />
+              <input
+                type="password"
+                autoComplete="off"
+                value={meshToken}
+                onChange={(e) => setMeshToken(e.target.value)}
+                placeholder={t("meshTokenPlaceholder")}
+                disabled={meshBusy}
+                className="h-7 w-44 rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-ring"
+              />
+              <input
+                type="text"
+                value={meshName}
+                onChange={(e) => setMeshName(e.target.value)}
+                placeholder={t("namePlaceholder")}
+                disabled={meshBusy}
+                className="h-7 w-32 rounded border border-input bg-background px-2 text-xs outline-none focus:border-ring"
+              />
+              <button
+                type="submit"
+                disabled={meshBusy || !meshHubUrl.trim() || !meshToken.trim()}
+                className="flex h-7 items-center gap-1 rounded bg-primary px-3 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {t("meshJoin")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMeshPanelOpen(false)}
+                className="flex h-7 items-center rounded px-2 text-xs text-muted-foreground hover:bg-accent"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          )}
+        </div>
+      )}
 
       {/* 添加设备表单 */}
       {addingDevice && (

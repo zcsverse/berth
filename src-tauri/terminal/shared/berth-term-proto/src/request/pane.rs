@@ -540,6 +540,8 @@ pub enum PaneOutputSubscriptionStart {
     Now,
     /// Start at the oldest retained output event.
     Oldest,
+    /// 从指定输出序号开始（断线续传；若已滑出输出环，首次 poll 返回 Lag）。
+    FromSequence(u64),
 }
 
 /// Request payload for subscribing to live pane-output events.

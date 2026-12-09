@@ -126,7 +126,8 @@ async fn exited_pane_subscription_stays_alive_after_eof_until_cleanup() {
         PaneId::new(7),
     );
     let sender = pane_output_channel_with_limits(8, 1024);
-    let receiver = sender.subscribe_from_oldest();
+    let receiver =
+        sender.subscribe_for_start(berth_term_proto::PaneOutputSubscriptionStart::Oldest, false);
 
     let subscription_id = {
         let mut subscriptions = handler
@@ -223,7 +224,8 @@ async fn empty_server_shutdown_waits_for_exited_pane_subscription_drain() {
         PaneId::new(17),
     );
     let sender = pane_output_channel_with_limits(8, 1024);
-    let receiver = sender.subscribe_from_oldest();
+    let receiver =
+        sender.subscribe_for_start(berth_term_proto::PaneOutputSubscriptionStart::Oldest, false);
 
     let subscription_id = {
         let mut subscriptions = handler
@@ -327,7 +329,8 @@ async fn exited_pane_subscription_auto_cleans_after_drain_timeout() {
         PaneId::new(9),
     );
     let sender = pane_output_channel_with_limits(8, 1024);
-    let receiver = sender.subscribe_from_oldest();
+    let receiver =
+        sender.subscribe_for_start(berth_term_proto::PaneOutputSubscriptionStart::Oldest, false);
     let subscription_id = {
         let mut subscriptions = handler
             .subscriptions
@@ -737,4 +740,77 @@ async fn cursor_wait_does_not_block_other_subscriptions() {
     assert_eq!(cursor.events[0].bytes, b"other");
     assert!(!waiter.is_finished());
     waiter.abort();
+}
+
+#[tokio::test]
+async fn from_sequence_replays_only_missing_bytes_within_ring_window() {
+    let handler = RequestHandler::new();
+    let sender = pane_output_channel_with_limits(8, 4096);
+    sender.send(b"old-0".to_vec());
+    sender.send(b"old-1".to_vec());
+    sender.send(b"missed-2".to_vec());
+    sender.send(b"missed-3".to_vec());
+
+    // 客户端上次已收到 sequence 1（即下一个期望 2），只应补发 2 和 3。
+    let receiver = sender.subscribe_for_start(PaneOutputSubscriptionStart::FromSequence(2), false);
+    assert_eq!(receiver.cursor().missed_events(), 0);
+    let id = handler.insert_test_output_subscription(1, test_pane(1), receiver);
+
+    let response = handler
+        .handle_pane_output_cursor(
+            1,
+            PaneOutputCursorRequest {
+                subscription_id: id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    let Response::PaneOutputCursor(cursor) = response else {
+        panic!("expected cursor batch, got {response:?}");
+    };
+    let payloads: Vec<(u64, Vec<u8>)> = cursor
+        .events
+        .into_iter()
+        .map(|ev| (ev.sequence, ev.bytes))
+        .collect();
+    assert_eq!(
+        payloads,
+        vec![(2, b"missed-2".to_vec()), (3, b"missed-3".to_vec())]
+    );
+}
+
+#[tokio::test]
+async fn from_sequence_reports_lag_when_evicted_from_ring() {
+    let handler = RequestHandler::new();
+    let sender = pane_output_channel_with_limits(2, 1024);
+    sender.send(b"evicted-0".to_vec());
+    sender.send(b"evicted-1".to_vec());
+    sender.send(b"kept-2".to_vec());
+    sender.send(b"kept-3".to_vec());
+
+    let receiver = sender.subscribe_for_start(PaneOutputSubscriptionStart::FromSequence(1), false);
+    let id = handler.insert_test_output_subscription(1, test_pane(1), receiver);
+
+    let response = handler
+        .handle_pane_output_cursor(
+            1,
+            PaneOutputCursorRequest {
+                subscription_id: id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    assert!(
+        matches!(response, Response::PaneOutputLag(_)),
+        "evicted since_seq must report lag, got {response:?}"
+    );
+}
+
+#[test]
+fn from_sequence_marks_gap_when_ahead_of_server_watermark() {
+    let sender = pane_output_channel_with_limits(8, 1024);
+    sender.send(b"only-0".to_vec());
+    let receiver = sender.subscribe_for_start(PaneOutputSubscriptionStart::FromSequence(99), false);
+    assert!(receiver.cursor().missed_events() > 0);
+    assert_eq!(receiver.cursor().next_sequence(), 1);
 }

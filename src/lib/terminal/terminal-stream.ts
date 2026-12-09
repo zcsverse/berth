@@ -31,6 +31,22 @@ export interface TerminalSnapshot {
   exitCode: number | null
   exitedAt: string | null
   lastKnownCwd: string | null
+  /** 服务端当前保留的总历史行数（不含可见视口）；老版本宿主不返回。 */
+  historyTotalLines?: number | null
+  /** 本次快照已包含的历史行数；小于 `historyTotalLines` 时可向上滚动按页懒加载。 */
+  historyIncludedLines?: number | null
+  /** 命中 `sinceSeq` 断点续传时由服务端回传该水位；此时 `ansi` 为空，仅回放增量字节流。 */
+  resumedFromSeq?: number | null
+}
+
+/** 历史 scrollback 按页查询结果（`terminal_capture_history`）。 */
+export interface TerminalHistoryPage {
+  terminalId: string
+  ansi: Uint8Array
+  linesReturned: number
+  totalHistoryLines: number
+  nextBeforeOffset: number
+  hasMore: boolean
 }
 
 export type TerminalStreamEvent =
@@ -92,6 +108,11 @@ export interface TerminalAttachment {
   outputApplied?(sequence: number): void
   /** 告诉宿主这个终端是否在显示：隐藏时宿主放慢发包，转为可见立即补发。 */
   setVisible?(visible: boolean): void
+  /** 首屏优先附着后，向上滚动按页拉取更早的历史 scrollback。 */
+  captureHistory?(
+    beforeOffset: number,
+    limit?: number
+  ): Promise<TerminalHistoryPage>
   detach(): Promise<void>
 }
 
@@ -100,6 +121,12 @@ export interface TerminalStream {
     terminalId: string
     clientId: string
     clientLabel: string
+    /** 首屏优先模式：仅下发可见视口与少量上下文，历史按需分页加载。 */
+    viewportOnly?: boolean
+    /** 断线/切回时客户端已应用的最后序号，命中输出环时走增量续传。 */
+    sinceSeq?: number
+    /** 上次附着的宿主实例 id，用于校验未发生重启。 */
+    sinceBackendInstanceId?: string
   }): Promise<TerminalAttachment>
 }
 
@@ -143,6 +170,9 @@ export function snapshotFromWire(raw: {
   exitCode?: number | null
   exitedAt?: string | null
   lastKnownCwd?: string | null
+  historyTotalLines?: number | null
+  historyIncludedLines?: number | null
+  resumedFromSeq?: number | null
 }): TerminalSnapshot {
   return {
     terminalId: raw.terminalId,
@@ -156,6 +186,15 @@ export function snapshotFromWire(raw: {
     exitCode: raw.exitCode ?? null,
     exitedAt: raw.exitedAt ?? null,
     lastKnownCwd: raw.lastKnownCwd ?? null,
+    ...(raw.historyTotalLines != null
+      ? { historyTotalLines: raw.historyTotalLines }
+      : {}),
+    ...(raw.historyIncludedLines != null
+      ? { historyIncludedLines: raw.historyIncludedLines }
+      : {}),
+    ...(raw.resumedFromSeq != null
+      ? { resumedFromSeq: raw.resumedFromSeq }
+      : {}),
   }
 }
 

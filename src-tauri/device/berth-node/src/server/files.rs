@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use berth_node::api::ApiError;
+use crate::api::{self, ApiError, Request};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -19,12 +19,13 @@ fn io_error(path: &Path, error: std::io::Error) -> ApiError {
 }
 
 /// 已注册项目根（规范化后）。
-pub(crate) struct Scope {
+pub struct Scope {
     roots: Vec<PathBuf>,
 }
 
 impl Scope {
-    pub(crate) fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+    /// 以这些项目根建范围（解析不了的根忽略）。
+    pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             roots: roots
                 .into_iter()
@@ -34,7 +35,7 @@ impl Scope {
     }
 
     /// 解析路径并确认在某个项目根之内；`may_create` 时允许最后一级还不存在。
-    pub(crate) fn resolve(&self, path: &str, may_create: bool) -> Result<PathBuf, ApiError> {
+    pub fn resolve(&self, path: &str, may_create: bool) -> Result<PathBuf, ApiError> {
         let path = Path::new(path);
         if !path.is_absolute() {
             return Err(ApiError::new("invalid", "path must be absolute"));
@@ -99,7 +100,7 @@ fn part_len(part: &Path) -> u64 {
 }
 
 /// 返回已收到的字节数（断点）。目标已存在时拒绝：不静默覆盖对方的文件。
-pub(crate) fn put_begin(scope: &Scope, path: &str, size: u64, sha256: &str) -> Result<u64, ApiError> {
+pub fn put_begin(scope: &Scope, path: &str, size: u64, sha256: &str) -> Result<u64, ApiError> {
     let dest = scope.resolve(path, true)?;
     if dest.exists() {
         return Err(ApiError::new("conflict", format!("{} already exists", dest.display())));
@@ -114,7 +115,7 @@ pub(crate) fn put_begin(scope: &Scope, path: &str, size: u64, sha256: &str) -> R
 }
 
 /// 追加一块；`offset` 必须等于已收到的字节数（重复的块按已收到处理，不重写）。
-pub(crate) fn put_chunk(
+pub fn put_chunk(
     scope: &Scope,
     path: &str,
     sha256: &str,
@@ -143,7 +144,7 @@ pub(crate) fn put_chunk(
 }
 
 /// 校验哈希后改名为目标；哈希不对删掉重来。
-pub(crate) fn put_finish(scope: &Scope, path: &str, sha256: &str) -> Result<Value, ApiError> {
+pub fn put_finish(scope: &Scope, path: &str, sha256: &str) -> Result<Value, ApiError> {
     let dest = scope.resolve(path, true)?;
     let part = part_path(&dest, sha256)?;
     let actual = sha256_file(&part)?;
@@ -160,7 +161,7 @@ pub(crate) fn put_finish(scope: &Scope, path: &str, sha256: &str) -> Result<Valu
 }
 
 /// 下载开始：文件的大小与哈希。
-pub(crate) fn get_begin(scope: &Scope, path: &str) -> Result<Value, ApiError> {
+pub fn get_begin(scope: &Scope, path: &str) -> Result<Value, ApiError> {
     let source = scope.resolve(path, false)?;
     let meta = fs::metadata(&source).map_err(|error| io_error(&source, error))?;
     if !meta.is_file() {
@@ -170,7 +171,7 @@ pub(crate) fn get_begin(scope: &Scope, path: &str) -> Result<Value, ApiError> {
 }
 
 /// 读一块，到文件尾为空。
-pub(crate) fn get_chunk(scope: &Scope, path: &str, offset: u64, len: u64) -> Result<Vec<u8>, ApiError> {
+pub fn get_chunk(scope: &Scope, path: &str, offset: u64, len: u64) -> Result<Vec<u8>, ApiError> {
     let source = scope.resolve(path, false)?;
     let mut file = fs::File::open(&source).map_err(|error| io_error(&source, error))?;
     file.seek(SeekFrom::Start(offset)).map_err(|error| io_error(&source, error))?;
@@ -179,6 +180,64 @@ pub(crate) fn get_chunk(scope: &Scope, path: &str, offset: u64, len: u64) -> Res
         .read_to_end(&mut bytes)
         .map_err(|error| io_error(&source, error))?;
     Ok(bytes)
+}
+
+/// 文件传输请求（`Put*` / `Get*`）；其它请求回 `invalid`。
+pub fn request(scope: &Scope, request: Request, body: &[u8]) -> Result<(Value, Vec<u8>), ApiError> {
+    let value = |result: Result<Value, ApiError>| result.map(|value| (value, Vec::new()));
+    match request {
+        Request::PutBegin { path, size, sha256 } => value(
+            put_begin(scope, &path, size, &sha256).map(|offset| json!({ "offset": offset })),
+        ),
+        Request::PutChunk {
+            path,
+            sha256,
+            offset,
+        } => {
+            if body.len() > api::MAX_PUT_CHUNK {
+                return Err(ApiError::new("invalid", "chunk too large"));
+            }
+            value(
+                put_chunk(scope, &path, &sha256, offset, body)
+                    .map(|offset| json!({ "offset": offset })),
+            )
+        }
+        Request::PutFinish { path, sha256 } => value(put_finish(scope, &path, &sha256)),
+        Request::GetBegin { path } => value(get_begin(scope, &path)),
+        Request::GetChunk { path, offset, len } => {
+            let len = len.min(api::MAX_PUT_CHUNK as u64);
+            Ok((Value::Null, get_chunk(scope, &path, offset, len)?))
+        }
+        other => Err(ApiError::new(
+            "invalid",
+            format!("unexpected request {other:?}"),
+        )),
+    }
+}
+
+/// 添加项目时浏览目录：只列子目录名，限家目录之内。
+pub fn dirs(path: Option<&str>) -> Result<Value, ApiError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| fs::canonicalize(home).ok())
+        .ok_or_else(|| ApiError::new("unavailable", "HOME is not set"))?;
+    let dir = match path {
+        Some(path) => fs::canonicalize(path)
+            .map_err(|error| ApiError::new("not_found", format!("{path}: {error}")))?,
+        None => home.clone(),
+    };
+    if !dir.starts_with(&home) {
+        return Err(ApiError::new("forbidden", "only directories under home can be browsed"));
+    }
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map_err(|error| ApiError::new("forbidden", format!("{}: {error}", dir.display())))?
+        .filter_map(Result::ok)
+        .filter(|item| item.path().is_dir())
+        .map(|item| item.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    Ok(json!({ "path": dir, "home": home, "dirs": names }))
 }
 
 #[cfg(test)]

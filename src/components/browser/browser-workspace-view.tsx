@@ -23,6 +23,7 @@ import {
 } from "@/components/files/file-viewer-runtime"
 import {
   browserAction,
+  nextPlacementSeq,
   normalizeBrowserUrl,
   updateBrowserTabMeta,
   type BrowserConsoleEntry,
@@ -104,25 +105,16 @@ export function BrowserWorkspaceView({
   const syncBoundsNow = useCallback(() => {
     if (remote || !mountedNativeRef.current) return
     const el = viewportRef.current
-    if (!el || !shouldShowNative) {
-      if (lastBoundsKeyRef.current === "hidden") return
-      lastBoundsKeyRef.current = "hidden"
-      void browserAction({
-        action: "set_visible",
-        tabId: tab.id,
-        visible: false,
-      }).catch(() => undefined)
-      return
-    }
-    const rect = el.getBoundingClientRect()
-    const x = Math.round(rect.left)
-    const y = Math.round(rect.top)
-    const width = Math.round(rect.width)
-    const height = Math.round(rect.height)
+    const rect = el && shouldShowNative ? el.getBoundingClientRect() : null
+    const x = Math.round(rect?.left ?? 0)
+    const y = Math.round(rect?.top ?? 0)
+    const width = Math.round(rect?.width ?? 0)
+    const height = Math.round(rect?.height ?? 0)
     const nextVisible = width >= 4 && height >= 4
     const key = nextVisible ? `${x},${y},${width},${height}` : "hidden"
     if (lastBoundsKeyRef.current === key) return
     lastBoundsKeyRef.current = key
+    // 每次发完整的期望摆放；没送到就清掉去重记录，下次同步重发
     void browserAction({
       action: "bounds",
       tabId: tab.id,
@@ -131,7 +123,11 @@ export function BrowserWorkspaceView({
       width,
       height,
       visible: nextVisible,
-    }).catch(() => undefined)
+      seq: nextPlacementSeq(),
+    }).catch((error) => {
+      console.warn("[BrowserView] bounds failed", tab.id, error)
+      if (lastBoundsKeyRef.current === key) lastBoundsKeyRef.current = null
+    })
   }, [remote, shouldShowNative, tab.id])
 
   const scheduleSyncBounds = useCallback(() => {
@@ -158,6 +154,7 @@ export function BrowserWorkspaceView({
       width: rect?.width ?? 800,
       height: rect?.height ?? 600,
       visible: Boolean(rect && rect.width >= 4 && rect.height >= 4),
+      seq: nextPlacementSeq(),
     }).catch((error) => {
       toast.error(String((error as Error)?.message ?? error))
     })
@@ -170,9 +167,10 @@ export function BrowserWorkspaceView({
         boundsRafRef.current = null
       }
       void browserAction({
-        action: "set_visible",
+        action: "bounds",
         tabId: tab.id,
         visible: false,
+        seq: nextPlacementSeq(),
       }).catch(() => undefined)
     }
   }, [remote, tab.id])
@@ -185,10 +183,19 @@ export function BrowserWorkspaceView({
     if (!el) return
     const ro = new ResizeObserver(() => scheduleSyncBounds())
     ro.observe(el)
+    // 兜底核对：窗口重新获得焦点 / 页面重新可见时不信去重记录，整份重发（后端相同就不动原生视图）
+    const resync = () => {
+      lastBoundsKeyRef.current = null
+      scheduleSyncBounds()
+    }
     window.addEventListener("resize", scheduleSyncBounds)
+    window.addEventListener("focus", resync)
+    document.addEventListener("visibilitychange", resync)
     return () => {
       ro.disconnect()
       window.removeEventListener("resize", scheduleSyncBounds)
+      window.removeEventListener("focus", resync)
+      document.removeEventListener("visibilitychange", resync)
       if (boundsRafRef.current !== null) {
         window.cancelAnimationFrame(boundsRafRef.current)
         boundsRafRef.current = null

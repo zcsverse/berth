@@ -40,11 +40,48 @@ type Sinks = Arc<Mutex<HashMap<u64, UnboundedSender<Piece>>>>;
 
 /// 一台设备的本机端口。新连接走当前节点（`current`）：对方换了 berth 路径、节点会话重建后，
 /// 端口不变，后来的连接改走新会话。
+/// 内部另开两条仅本机 Rust 使用的随机回环端口（交互高优道与后台低优道），
+/// 与普通命令 h2c 物理分流到不同 `berth-node` 隧道流，消除队头阻塞。
 struct Proxy {
     port: u16,
+    interactive_port: u16,
+    bulk_port: u16,
     current: Arc<Mutex<(Arc<Node>, Sinks)>>,
-    /// 到对方 GUI 的 h2c 客户端（经本端口）：节点会话换了，旧连接随隧道流关闭，下一个请求重连。
+    /// 到对方 GUI 的普通道 h2c 客户端（经 `port`）：节点会话换了，旧连接随隧道流关闭，下一个请求重连。
     http: reqwest::Client,
+    /// 到对方 GUI 的高优交互道 h2c 客户端（经 `interactive_port`，`Lane::Interactive`）。
+    interactive_http: reqwest::Client,
+    /// 到对方 GUI 的后台低优道 h2c 客户端（经 `bulk_port`，`Lane::Bulk`）。
+    bulk_http: reqwest::Client,
+}
+
+fn build_h2c_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .no_proxy()
+        // 隧道无声断掉时由 PING 发现，关掉连接让请求出错、下一个请求重连。
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn spawn_listener(
+    listener: TcpListener,
+    current: Arc<Mutex<(Arc<Node>, Sinks)>>,
+    forced_lane: Option<Lane>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                continue;
+            };
+            let _ = socket.set_nodelay(true);
+            let (node, sinks) = current.lock().expect("proxy lock").clone();
+            tokio::spawn(stream(socket, node, sinks, forced_lane));
+        }
+    });
 }
 
 static PROXIES: LazyLock<Mutex<HashMap<i32, Proxy>>> = LazyLock::new(Mutex::default);
@@ -85,31 +122,42 @@ pub(super) async fn port(device: i32, node: &Arc<Node>) -> Result<u16, String> {
     let v6 = TcpListener::bind(("::1", port)).await.ok();
     let current = Arc::new(Mutex::new(attach(node)?));
     for listener in std::iter::once(v4).chain(v6) {
-        let current = current.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    continue;
-                };
-                let _ = socket.set_nodelay(true);
-                let (node, sinks) = current.lock().expect("proxy lock").clone();
-                tokio::spawn(stream(socket, node, sinks));
-            }
-        });
+        spawn_listener(listener, current.clone(), None);
     }
-    let http = reqwest::Client::builder()
-        .http2_prior_knowledge()
-        .no_proxy()
-        // 隧道无声断掉时由 PING 发现，关掉连接让请求出错、下一个请求重连。
-        .http2_keep_alive_interval(Duration::from_secs(15))
-        .http2_keep_alive_timeout(Duration::from_secs(20))
-        .http2_keep_alive_while_idle(true)
-        .build()
-        .map_err(|error| error.to_string())?;
-    PROXIES
-        .lock()
-        .expect("proxies lock")
-        .insert(device, Proxy { port, current, http });
+    // 高优交互道与后台低优道使用仅本机 Rust 可见的随机回环端口，零协议改动实现 TCP / h2c 物理分流。
+    let interactive_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| format!("127.0.0.1:0 (interactive): {error}"))?;
+    let interactive_port = interactive_listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
+    spawn_listener(interactive_listener, current.clone(), Some(Lane::Interactive));
+
+    let bulk_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| format!("127.0.0.1:0 (bulk): {error}"))?;
+    let bulk_port = bulk_listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
+    spawn_listener(bulk_listener, current.clone(), Some(Lane::Bulk));
+
+    let http = build_h2c_client()?;
+    let interactive_http = build_h2c_client()?;
+    let bulk_http = build_h2c_client()?;
+    PROXIES.lock().expect("proxies lock").insert(
+        device,
+        Proxy {
+            port,
+            interactive_port,
+            bulk_port,
+            current,
+            http,
+            interactive_http,
+            bulk_http,
+        },
+    );
     Ok(port)
 }
 
@@ -130,6 +178,56 @@ pub fn device_http(device: i32) -> Option<reqwest::Client> {
         .expect("proxies lock")
         .get(&device)
         .map(|proxy| proxy.http.clone())
+}
+
+/// 按通道优先级选取对应端口与 h2c 客户端；`device.connect` 之前为 `None`。
+fn device_lane_endpoint(device: i32, lane: Lane) -> Option<(u16, reqwest::Client)> {
+    PROXIES
+        .lock()
+        .expect("proxies lock")
+        .get(&device)
+        .map(|proxy| match lane {
+            Lane::Interactive => (proxy.interactive_port, proxy.interactive_http.clone()),
+            Lane::Bulk => (proxy.bulk_port, proxy.bulk_http.clone()),
+            Lane::Normal => (proxy.port, proxy.http.clone()),
+        })
+}
+
+/// 根据显式 `berth-lane` 头与命令路径决定隧道优先级。
+/// 终端 attach / resize 提升至 `Lane::Interactive` 避免被大文件/大快照队头阻塞；
+/// 历史分页拉取归入 `Lane::Bulk` 仅使用空闲带宽。
+fn resolve_fetch_lane(path: &str, lane_header: &str) -> Lane {
+    match lane_header.trim().to_ascii_lowercase().as_str() {
+        "interactive" => return Lane::Interactive,
+        "bulk" => return Lane::Bulk,
+        "normal" => return Lane::Normal,
+        _ => {}
+    }
+    let bare = path.split('?').next().unwrap_or(path);
+    if matches!(
+        bare,
+        "/__berth/invoke/terminal_attach_channel" | "/__berth/invoke/terminal_resize_attached"
+    ) {
+        Lane::Interactive
+    } else if bare == "/__berth/invoke/terminal_capture_history" {
+        Lane::Bulk
+    } else {
+        Lane::Normal
+    }
+}
+
+/// 判定本机连接应进入的隧道分道：若 listener 指定了固定分道则优先采用，否则按首包请求行分道。
+fn classify_stream_lane(head: &[u8], forced_lane: Option<Lane>) -> Lane {
+    if let Some(lane) = forced_lane {
+        return lane;
+    }
+    if head.starts_with(b"GET /__berth/term") {
+        Lane::Interactive
+    } else if head.starts_with(b"PRI * HTTP/2.0") || head.starts_with(b"GET /__berth/events") {
+        Lane::Normal
+    } else {
+        Lane::Bulk
+    }
 }
 
 /// 进行中的 [`fetch`]：页面中止时按令牌取消（丢掉请求即重置这条 h2 流）。
@@ -160,8 +258,8 @@ pub async fn fetch(
     }
     let method = reqwest::Method::from_bytes(text("berth-method").as_bytes())
         .unwrap_or(reqwest::Method::GET);
-    let port = proxy_port(device);
-    let (Some(port), Some(http)) = (port, device_http(device)) else {
+    let lane = resolve_fetch_lane(&path, text("berth-lane"));
+    let Some((port, http)) = device_lane_endpoint(device, lane) else {
         return Err(AppCommandError::task_execution_failed("device.notConnected"));
     };
     let mut forward = http.request(method, format!("http://127.0.0.1:{port}{path}"));
@@ -180,6 +278,7 @@ pub async fn fetch(
                 | "berth-method"
                 | "berth-token"
                 | "berth-content-type"
+                | "berth-lane"
         );
         if !routing
             && (name.starts_with("berth-")
@@ -248,22 +347,16 @@ fn fire(node: &Node, request: Request, body: &[u8]) {
 }
 
 /// 一条本机连接 ↔ 一条隧道流。
-async fn stream(socket: TcpStream, node: Arc<Node>, sinks: Sinks) {
+async fn stream(socket: TcpStream, node: Arc<Node>, sinks: Sinks, forced_lane: Option<Lane>) {
     let (mut reader, mut writer) = socket.into_split();
     let mut buf = vec![0; CHUNK];
     let n = match reader.read(&mut buf).await {
         Ok(0) | Err(_) => return,
         Ok(n) => n,
     };
-    // 按请求行分道：终端专线 / 命令（h2c）与事件流 / 其余（插件页）。
+    // 按请求行或专用端口分道：终端专线与高优终端控制 / 命令（h2c）与事件流 / 其余（插件页与后台拉取）。
     let head = &buf[..n];
-    let lane = if head.starts_with(b"GET /__berth/term") {
-        Lane::Interactive
-    } else if head.starts_with(b"PRI * HTTP/2.0") || head.starts_with(b"GET /__berth/events") {
-        Lane::Normal
-    } else {
-        Lane::Bulk
-    };
+    let lane = classify_stream_lane(head, forced_lane);
     let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
     let (sink, mut pieces) = unbounded_channel();
     sinks.lock().expect("sinks lock").insert(id, sink);
@@ -321,4 +414,67 @@ async fn stream(socket: TcpStream, node: Arc<Node>, sinks: Sinks) {
     down.abort();
     fire(&node, Request::Shut { stream: id }, &[]);
     sinks.lock().expect("sinks lock").remove(&id);
+}
+
+#[cfg(test)]
+mod tests {
+    use berth_node::api::Lane;
+
+    use super::{classify_stream_lane, resolve_fetch_lane};
+
+    #[test]
+    fn resolve_fetch_lane_prioritizes_terminal_attach_and_resize() {
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/terminal_attach_channel", ""),
+            Lane::Interactive
+        );
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/terminal_resize_attached", ""),
+            Lane::Interactive
+        );
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/terminal_capture_history", ""),
+            Lane::Bulk
+        );
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/read_file", ""),
+            Lane::Normal
+        );
+    }
+
+    #[test]
+    fn resolve_fetch_lane_respects_explicit_header() {
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/custom", "interactive"),
+            Lane::Interactive
+        );
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/custom", "bulk"),
+            Lane::Bulk
+        );
+        assert_eq!(
+            resolve_fetch_lane("/__berth/invoke/terminal_attach_channel", "normal"),
+            Lane::Normal
+        );
+    }
+
+    #[test]
+    fn classify_stream_lane_honors_forced_lane_over_h2_preface() {
+        assert_eq!(
+            classify_stream_lane(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Some(Lane::Interactive)),
+            Lane::Interactive
+        );
+        assert_eq!(
+            classify_stream_lane(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Some(Lane::Bulk)),
+            Lane::Bulk
+        );
+        assert_eq!(
+            classify_stream_lane(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", None),
+            Lane::Normal
+        );
+        assert_eq!(
+            classify_stream_lane(b"GET /__berth/term?client=abc HTTP/1.1\r\n", None),
+            Lane::Interactive
+        );
+    }
 }

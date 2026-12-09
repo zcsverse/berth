@@ -28,6 +28,7 @@ use crate::sessions::{
     ParseError,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub async fn list_all_conversations_core(
     conn: &sea_orm::DatabaseConnection,
@@ -1287,6 +1288,7 @@ pub async fn get_folder_conversation_core(
 
     let group_link = group_link_of(conn, &summary).await;
 
+    let source_epoch = Some(turns_prefix_hash(&turns));
     let detail = DbConversationDetail {
         summary,
         turns,
@@ -1296,6 +1298,9 @@ pub async fn get_folder_conversation_core(
         transcript_watermark,
         in_flight_user_turn_id: None,
         source_revision,
+        source_epoch,
+        full: None,
+        after_turn_index: None,
         group_link,
     };
     // 会话读取基线（S0）：另序列化一次量响应大小与耗时，只在 debug 级别做
@@ -1587,10 +1592,68 @@ pub async fn read_folder_conversation_core(
     Ok(result)
 }
 
+/// 计算会话前 N 轮内容的确定性指纹（SHA-256 前 16 字节十六进制）。
+/// 任何前序轮次内容变化、删除或重写都会改变指纹，确保增量同步不产生脏数据。
+pub(crate) fn turns_prefix_hash(turns: &[MessageTurn]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((turns.len() as u64).to_le_bytes());
+    for turn in turns {
+        let bytes = serde_json::to_vec(turn).unwrap_or_default();
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// 根据客户端携带的 `(after_turn_index, source_epoch)` 将全量 `detail` 裁切为增量响应。
+/// - 未传 `after_turn_index`：保持老客户端全量行为（`full` / `after_turn_index` 均省略）。
+/// - 前 `after_turn_index` 轮指纹与 `source_epoch` 一致：仅保留新增后缀轮次并置 `full = Some(false)`。
+/// - 源文件截断、重写或前序轮次变动：保留全量并置 `full = Some(true)` 通知客户端整份替换。
+pub(crate) fn apply_conversation_detail_delta(
+    detail: &mut DbConversationDetail,
+    after_turn_index: Option<usize>,
+    source_epoch: Option<&str>,
+) {
+    let full_epoch = detail
+        .source_epoch
+        .clone()
+        .unwrap_or_else(|| turns_prefix_hash(&detail.turns));
+    detail.source_epoch = Some(full_epoch);
+
+    let Some(after) = after_turn_index else {
+        detail.full = None;
+        detail.after_turn_index = None;
+        return;
+    };
+
+    let matched = source_epoch.is_some_and(|expected| {
+        after <= detail.turns.len() && turns_prefix_hash(&detail.turns[..after]) == expected
+    });
+
+    if matched {
+        detail.turns = detail.turns.split_off(after);
+        // 增量响应无需重复下发启动上下文，客户端合并时沿用本地已有 context。
+        detail.context.clear();
+        detail.full = Some(false);
+        detail.after_turn_index = Some(after);
+    } else {
+        detail.full = Some(true);
+        detail.after_turn_index = None;
+    }
+}
+
 pub async fn get_folder_conversation(
     core: &crate::Core,
     conversation_id: i32,
     read: Option<ConversationRead>,
+    after_turn_index: Option<usize>,
+    source_epoch: Option<String>,
 ) -> Result<ConversationReadResult, AppCommandError> {
     let db = &core.db;
     let emitter = core.emitter.clone();
@@ -1599,7 +1662,14 @@ pub async fn get_folder_conversation(
     }
     let result = get_folder_conversation_with_live_core(&db.conn, &emitter, conversation_id)
         .await
-        .map(|detail| ConversationReadResult::Detail(Box::new(detail)));
+        .map(|mut detail| {
+            apply_conversation_detail_delta(
+                &mut detail,
+                after_turn_index,
+                source_epoch.as_deref(),
+            );
+            ConversationReadResult::Detail(Box::new(detail))
+        });
     // 大会话解析和序列化的峰值用完后 glibc 不还给系统；等响应发出后归还空闲页
     // （实测每次 6–37 MB，耗时 1–10 ms）。
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2239,7 +2309,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         scan_importable_sessions(core) => scan_importable_sessions(&core);
         import_selected_sessions(core, selections: Vec<SelectedSessionKey>) => import_selected_sessions(&core, selections);
         get_conversation_source_revision(core, conversation_id: i32) => get_conversation_source_revision(&core, conversation_id);
-        get_folder_conversation(core, conversation_id: i32, read: Option<ConversationRead>) => get_folder_conversation(&core, conversation_id, read);
+        get_folder_conversation(core, conversation_id: i32, read: Option<ConversationRead>, after_turn_index: Option<usize>, source_epoch: Option<String>) => get_folder_conversation(&core, conversation_id, read, after_turn_index, source_epoch);
         create_conversation(core, folder_id: i32, agent_type: AgentType, title: Option<String>) => create_conversation(&core, folder_id, agent_type, title);
         create_chat_conversation(core, agent_type: AgentType, title: Option<String>, existing_dir: Option<String>) => create_chat_conversation(&core, agent_type, title, existing_dir);
         create_chat_dir(core) => create_chat_dir(&core);
@@ -4365,5 +4435,131 @@ mod tests {
                 .is_err(),
             "a row FK violation must propagate through the strict importer"
         );
+    }
+
+    fn make_large_detail(turn_count: usize) -> DbConversationDetail {
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let turns = (0..turn_count)
+            .map(|i| MessageTurn {
+                id: format!("turn-{i}"),
+                role: if i % 2 == 0 {
+                    TurnRole::User
+                } else {
+                    TurnRole::Assistant
+                },
+                blocks: vec![ContentBlock::Text {
+                    text: format!(
+                        "Turn #{i}: {}",
+                        "long-transcript-payload-segment-".repeat(40)
+                    ),
+                }],
+                timestamp: now,
+                usage: None,
+                duration_ms: None,
+                model: None,
+                fields: BTreeMap::new(),
+                completed_at: None,
+            })
+            .collect::<Vec<_>>();
+        let source_epoch = Some(turns_prefix_hash(&turns));
+        DbConversationDetail {
+            summary: DbConversationSummary {
+                id: 42,
+                folder_id: 1,
+                title: Some("Long Session".to_string()),
+                agent_type: AgentType::new("claude_code"),
+                created_at: now,
+                updated_at: now,
+                message_count: turn_count as u32,
+                model: None,
+                git_branch: None,
+                external_id: Some("ext-long".to_string()),
+                parent_id: None,
+                kind: berth_project_core::entities::conversation::ConversationKind::Regular,
+                title_locked: false,
+                pinned_at: None,
+                child_count: 0,
+                parent_tool_use_id: None,
+                delegation_call_id: None,
+            },
+            turns,
+            context: vec![ContextSource {
+                source: "system".to_string(),
+                name: Some("AGENTS.md".to_string()),
+                path: None,
+                tokens: 500,
+                text: "context-padding-".repeat(200),
+            }],
+            session_fields: BTreeMap::new(),
+            session_stats: None,
+            transcript_watermark: Some(turn_count as u64),
+            in_flight_user_turn_id: None,
+            source_revision: Some("rev-1".to_string()),
+            source_epoch,
+            full: None,
+            after_turn_index: None,
+            group_link: None,
+        }
+    }
+
+    #[test]
+    fn conversation_detail_delta_returns_only_new_turns_and_shrinks_payload() {
+        let base_200 = make_large_detail(200);
+        let epoch_200 = base_200.source_epoch.clone().unwrap();
+
+        let full_201 = make_large_detail(201);
+        let full_bytes = serde_json::to_vec(&full_201).unwrap().len();
+
+        let mut delta = full_201.clone();
+        apply_conversation_detail_delta(&mut delta, Some(200), Some(&epoch_200));
+
+        assert_eq!(delta.full, Some(false));
+        assert_eq!(delta.after_turn_index, Some(200));
+        assert_eq!(delta.turns.len(), 1);
+        assert_eq!(delta.turns[0].id, "turn-200");
+        assert!(delta.context.is_empty());
+        assert_eq!(delta.source_epoch, full_201.source_epoch);
+
+        let delta_bytes = serde_json::to_vec(&delta).unwrap().len();
+        assert!(
+            delta_bytes <= 15 * 1024,
+            "AC-B06: delta payload should be <= 15 KB, got {delta_bytes} bytes"
+        );
+        assert!(
+            delta_bytes * 20 <= full_bytes,
+            "AC-B06: delta payload ({delta_bytes}) should reduce full ({full_bytes}) by >= 95%"
+        );
+    }
+
+    #[test]
+    fn conversation_detail_delta_falls_back_to_full_on_truncate_or_rewrite() {
+        let base_20 = make_large_detail(20);
+        let epoch_20 = base_20.source_epoch.clone().unwrap();
+
+        // 1) 源文件被截断为 5 轮 → 自动回退全量
+        let mut truncated = make_large_detail(5);
+        apply_conversation_detail_delta(&mut truncated, Some(20), Some(&epoch_20));
+        assert_eq!(truncated.full, Some(true));
+        assert_eq!(truncated.after_turn_index, None);
+        assert_eq!(truncated.turns.len(), 5);
+        assert!(!truncated.context.is_empty());
+
+        // 2) 前序轮次被改写 → 自动回退全量
+        let mut rewritten = make_large_detail(21);
+        rewritten.turns[3].blocks = vec![ContentBlock::Text {
+            text: "mutated-history".to_string(),
+        }];
+        rewritten.source_epoch = None;
+        apply_conversation_detail_delta(&mut rewritten, Some(20), Some(&epoch_20));
+        assert_eq!(rewritten.full, Some(true));
+        assert_eq!(rewritten.after_turn_index, None);
+        assert_eq!(rewritten.turns.len(), 21);
+
+        // 3) 老客户端不传 after_turn_index → 保持全量且省略 full / after_turn_index
+        let mut legacy = make_large_detail(10);
+        apply_conversation_detail_delta(&mut legacy, None, None);
+        assert_eq!(legacy.full, None);
+        assert_eq!(legacy.after_turn_index, None);
+        assert_eq!(legacy.turns.len(), 10);
     }
 }

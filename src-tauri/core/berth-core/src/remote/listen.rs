@@ -595,7 +595,7 @@ fn acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor, String> {
         PrivateKeyDer::from_pem_file(key).map_err(|error| format!("{}: {error}", key.display()))?;
     // 依赖树里 ring 与 aws-lc 两个 provider 都在，不指定时 rustls 无法自选。
     let mut config =
-        ServerConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|error| error.to_string())?
             .with_no_client_auth()

@@ -41,6 +41,8 @@ const ERROR_KEYS = {
   "device.timeout": "errors.timeout",
   "device.authRequired": "errors.authRequired",
   "device.authFailed": "errors.authFailed",
+  "device.meshParamsRequired": "errors.meshParamsRequired",
+  "device.meshNotJoined": "errors.meshNotJoined",
 } as const
 
 export function useDeviceErrorText() {

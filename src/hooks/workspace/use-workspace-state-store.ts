@@ -5,9 +5,14 @@ import {
   getWorkspaceSnapshot,
   startWorkspaceStateStream,
   stopWorkspaceStateStream,
+  type WorkspaceColdStartHashes,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { subscribe } from "@/lib/platform"
+import {
+  boundedDeviceReplica,
+  replicaScopeFromPath,
+} from "@/lib/replica/bounded-device-replica"
 import type {
   FileTreeNode,
   WorkspaceDelta,
@@ -65,7 +70,9 @@ export interface WorkspaceStateResult extends WorkspaceStateView {
 // 2：事件可带 tree_patch / git_patch；宿主据此决定重拉快照时能否回放补丁。
 const WORKSPACE_PROTOCOL_VERSION = 2
 const STORE_EVICT_DELAY_MS = 120_000
-const STORE_SHUTDOWN_GRACE_MS = 600
+// Warm 保活池配置：无订阅者后继续维持后端流连接，切回时直接复用 seq 增量追平，避免重复冷扫全量快照。
+export const MAX_WARM_STORES = 3
+export const WARM_KEEP_ALIVE_MS = 180_000
 
 const EMPTY_STATE: WorkspaceStateView = {
   rootPath: "",
@@ -248,6 +255,14 @@ function applyDeltaEnvelope(
   }
 }
 
+interface WorkspaceDigestReplica {
+  tree: FileTreeNode[]
+  git: WorkspaceGitEntry[]
+  treeHash: string | null
+  gitHash: string | null
+  isGitRepo: boolean
+}
+
 function applySnapshot(
   state: WorkspaceStateView,
   snapshot: WorkspaceSnapshotResponse
@@ -261,8 +276,10 @@ function applySnapshot(
       seq: snapshot.seq,
       version: snapshot.version,
       health: "healthy",
-      tree: snapshot.tree_snapshot ?? [],
-      git: snapshot.git_snapshot ?? [],
+      tree: snapshot.tree_unchanged
+        ? state.tree
+        : (snapshot.tree_snapshot ?? []),
+      git: snapshot.git_unchanged ? state.git : (snapshot.git_snapshot ?? []),
       error: null,
       degraded: snapshot.degraded,
       isGitRepo: snapshot.is_git_repo,
@@ -317,13 +334,71 @@ class WorkspaceStateStore {
   private evictionTimer: ReturnType<typeof setTimeout> | null = null
   private shutdownTimer: ReturnType<typeof setTimeout> | null = null
   private hasBaselineSnapshot = false
+  // 缓存：最近一次服务端确认的目录树与 Git 状态摘要（用于冷启动摘要握手）。
+  // 派生来源：服务端 WorkspaceSnapshotResponse.tree_hash / git_hash 或本地有界镜像 workspace_digest。
+  // 失效方：服务端下发新快照哈希时覆写；收到增量 delta 后本地树变更时清空旧哈希，避免下次冷启动误命中。
+  private treeHash: string | null = null
+  private gitHash: string | null = null
 
   constructor(rootPath: string) {
     this.rootPath = rootPath
     this.normalizedRootPath = normalizeComparePath(rootPath)
+    const cached = boundedDeviceReplica.get<WorkspaceDigestReplica>(
+      replicaScopeFromPath(rootPath),
+      "workspace_digest",
+      this.normalizedRootPath
+    )?.value
+    this.treeHash = cached?.treeHash ?? null
+    this.gitHash = cached?.gitHash ?? null
     this.state = {
       ...EMPTY_STATE,
       rootPath,
+      ...(cached
+        ? {
+            tree: cached.tree,
+            git: cached.git,
+            isGitRepo: cached.isGitRepo,
+          }
+        : {}),
+    }
+  }
+
+  private buildColdStartHashes(
+    wantsTreeGit: boolean
+  ): WorkspaceColdStartHashes | undefined {
+    if (!wantsTreeGit) return undefined
+    if (!this.treeHash && !this.gitHash) return undefined
+    return {
+      ...(this.treeHash ? { treeHash: this.treeHash } : {}),
+      ...(this.gitHash ? { gitHash: this.gitHash } : {}),
+    }
+  }
+
+  private recordSnapshotHashes(
+    snapshot: WorkspaceSnapshotResponse,
+    wantsTreeGit: boolean
+  ): void {
+    if (!wantsTreeGit) return
+    if (snapshot.tree_hash !== undefined) {
+      this.treeHash = snapshot.tree_hash ?? null
+    }
+    if (snapshot.git_hash !== undefined) {
+      this.gitHash = snapshot.git_hash ?? null
+    }
+    if (this.treeHash || this.gitHash) {
+      boundedDeviceReplica.upsert<WorkspaceDigestReplica>(
+        replicaScopeFromPath(this.rootPath),
+        "workspace_digest",
+        this.normalizedRootPath,
+        {
+          tree: this.state.tree,
+          git: this.state.git,
+          treeHash: this.treeHash,
+          gitHash: this.gitHash,
+          isGitRepo: this.state.isGitRepo,
+        },
+        { cursor: this.treeHash ?? this.gitHash }
+      )
     }
   }
 
@@ -355,6 +430,7 @@ class WorkspaceStateStore {
   acquire = (mode: WorkspaceWatchMode = "full"): WorkspaceWatchToken => {
     const token: WorkspaceWatchToken = { mode }
     const wasShutdownPending = this.shutdownTimer !== null
+    leaveWarmPool(this)
     this.cancelPendingShutdown()
     this.cancelEviction()
     const isFirstToken = this.tokenCount === 0
@@ -411,6 +487,7 @@ class WorkspaceStateStore {
     if (this.tokenCount === 0) {
       const lifecycleId = this.lifecycleId
       this.scheduleShutdown(lifecycleId)
+      enterWarmPool(this)
       return
     }
     if (token.mode === "full" && this.fullTokens.size === 0) {
@@ -439,15 +516,16 @@ class WorkspaceStateStore {
         if (desired === this.backendWantsTreeGit) return
         const previous = this.backendWantsTreeGit
         try {
-          const snapshot = await startWorkspaceStateStream(
-            this.rootPath,
-            desired
-          )
+          const hashes = this.buildColdStartHashes(desired)
+          const snapshot = hashes
+            ? await startWorkspaceStateStream(this.rootPath, desired, hashes)
+            : await startWorkspaceStateStream(this.rootPath, desired)
           this.backendWantsTreeGit = desired
           // An upgrade returns a freshly-scanned full snapshot (the
           // backend refreshes tree/git for the first full subscriber);
           // a downgrade returns the cached one — applying is harmless.
           this.patchState((prev) => applySnapshot(prev, snapshot))
+          this.recordSnapshotHashes(snapshot, desired)
           if (snapshot.full) {
             this.hasBaselineSnapshot = true
           }
@@ -527,6 +605,7 @@ class WorkspaceStateStore {
 
     const run = async () => {
       const prevLifecycleId = this.lifecycleId
+      leaveWarmPool(this)
       this.cancelPendingShutdown()
       this.cancelEviction()
 
@@ -578,10 +657,10 @@ class WorkspaceStateStore {
         // while the call is in flight are reconciled by the syncBackendMode
         // pass at the end of the start sequence.
         const wantsTreeGit = this.wantsTreeGit
-        const initialSnapshot = await startWorkspaceStateStream(
-          this.rootPath,
-          wantsTreeGit
-        )
+        const hashes = this.buildColdStartHashes(wantsTreeGit)
+        const initialSnapshot = hashes
+          ? await startWorkspaceStateStream(this.rootPath, wantsTreeGit, hashes)
+          : await startWorkspaceStateStream(this.rootPath, wantsTreeGit)
         this.backendWantsTreeGit = wantsTreeGit
         if (!this.isLifecycleActive(lifecycleId)) {
           await stopWorkspaceStateStream(this.rootPath, wantsTreeGit).catch(
@@ -601,6 +680,7 @@ class WorkspaceStateStore {
         this.patchState((prev) =>
           applySnapshot({ ...prev, seq: 0 }, initialSnapshot)
         )
+        this.recordSnapshotHashes(initialSnapshot, wantsTreeGit)
         this.hasBaselineSnapshot = true
 
         const unlisten = await subscribe<WorkspaceStateEvent>(
@@ -675,6 +755,7 @@ class WorkspaceStateStore {
   ): Promise<WorkspaceSnapshotResponse> => {
     try {
       this.patchState((prev) => applySnapshot(prev, snapshot))
+      this.recordSnapshotHashes(snapshot, this.backendWantsTreeGit)
       return snapshot
     } catch {
       const full = await getWorkspaceSnapshot(
@@ -683,6 +764,7 @@ class WorkspaceStateStore {
         WORKSPACE_PROTOCOL_VERSION
       )
       this.patchState((prev) => applySnapshot(prev, full))
+      this.recordSnapshotHashes(full, this.backendWantsTreeGit)
       return full
     }
   }
@@ -706,6 +788,52 @@ class WorkspaceStateStore {
     ).catch(() => {})
   }
 
+  /** 返回规范化根路径，供 Warm 池索引使用。 */
+  getNormalizedRootPath = (): string => this.normalizedRootPath
+
+  /** 从 Warm 保活池中被 LRU 淘汰或显式驱逐时立即关闭后端流。 */
+  evictFromWarmPool = (): Promise<void> => {
+    leaveWarmPool(this)
+    this.cancelPendingShutdown()
+    if (this.tokenCount !== 0) return Promise.resolve()
+    return this.beginShutdown(this.lifecycleId)
+  }
+
+  /** 显式销毁无活跃订阅者的 store（例如项目被移除时），立即关闭流并释放内存。 */
+  dispose = async (): Promise<void> => {
+    leaveWarmPool(this)
+    this.cancelPendingShutdown()
+    this.cancelEviction()
+    if (this.tokenCount !== 0) return
+    await this.beginShutdown(this.lifecycleId)
+    if (
+      this.tokenCount === 0 &&
+      !this.started &&
+      !this.starting &&
+      !this.stopping &&
+      !this.unlisten
+    ) {
+      deleteStore(this.normalizedRootPath, this)
+    }
+  }
+
+  private beginShutdown = (lifecycleId: number): Promise<void> => {
+    if (this.stopping) return this.stopping
+    const dispose = async () => {
+      await this.shutdown(lifecycleId)
+    }
+    const stopping = dispose().finally(() => {
+      if (this.stopping === stopping) {
+        this.stopping = null
+      }
+      if (this.tokenCount === 0) {
+        this.scheduleEviction()
+      }
+    })
+    this.stopping = stopping
+    return stopping
+  }
+
   private cancelPendingShutdown = () => {
     if (!this.shutdownTimer) return
     clearTimeout(this.shutdownTimer)
@@ -716,21 +844,10 @@ class WorkspaceStateStore {
     this.cancelPendingShutdown()
     this.shutdownTimer = setTimeout(() => {
       this.shutdownTimer = null
+      leaveWarmPool(this)
       if (this.tokenCount !== 0) return
-      const dispose = async () => {
-        await this.shutdown(lifecycleId)
-      }
-      const stopping = dispose().finally(() => {
-        if (this.stopping === stopping) {
-          this.stopping = null
-        }
-        if (this.tokenCount === 0) {
-          this.scheduleEviction()
-        }
-      })
-      this.stopping = stopping
-      void stopping
-    }, STORE_SHUTDOWN_GRACE_MS)
+      void this.beginShutdown(lifecycleId)
+    }, WARM_KEEP_ALIVE_MS)
   }
 
   private cancelEviction = () => {
@@ -770,7 +887,14 @@ class WorkspaceStateStore {
     }
 
     let next = this.state
+    let treeMutated = false
+    let gitMutated = false
     for (const delta of event.payload) {
+      if (delta.kind === "tree_replace" || delta.kind === "tree_patch") {
+        treeMutated = true
+      } else if (delta.kind === "git_replace" || delta.kind === "git_patch") {
+        gitMutated = true
+      }
       const applied = applyDeltaToState(next, delta)
       if (!applied) {
         void this.requestResync("delta_not_applicable")
@@ -778,6 +902,8 @@ class WorkspaceStateStore {
       }
       next = applied
     }
+    if (treeMutated) this.treeHash = null
+    if (gitMutated) this.gitHash = null
 
     this.patchState(() => ({
       ...next,
@@ -830,13 +956,52 @@ class WorkspaceStateStore {
   }
 }
 
+// 缓存：每个工作区根路径对应的状态流 store 单例。
+// 派生来源：远端 WorkspaceStateCore 推送的快照与增量事件。
+// 失效方：无活跃订阅者进入 Warm 池后，超出 MAX_WARM_STORES、空闲超过 WARM_KEEP_ALIVE_MS、
+// 或调用 evictWorkspaceStateStore / store.dispose 时关闭流并按 STORE_EVICT_DELAY_MS 回收。
 const stores = new Map<string, WorkspaceStateStore>()
 
+// 缓存：当前处于 Warm 态（无活跃订阅者但仍保活后端流）的 store LRU 队列（队头最旧、队尾最新）。
+// 派生来源：由 WorkspaceStateStore.release 在 tokenCount 归零时迁入。
+// 失效方：store.acquire 切回 Active、超出 MAX_WARM_STORES 触发 LRU 淘汰、
+// WARM_KEEP_ALIVE_MS 到期关闭，或显式 evictWorkspaceStateStore。
+const warmStores = new Map<string, WorkspaceStateStore>()
+
+function enterWarmPool(store: WorkspaceStateStore) {
+  const key = store.getNormalizedRootPath()
+  warmStores.delete(key)
+  warmStores.set(key, store)
+  while (warmStores.size > MAX_WARM_STORES) {
+    const oldest = warmStores.entries().next().value
+    if (!oldest) break
+    const [oldestKey, oldestStore] = oldest
+    warmStores.delete(oldestKey)
+    void oldestStore.evictFromWarmPool()
+  }
+}
+
+function leaveWarmPool(store: WorkspaceStateStore) {
+  const key = store.getNormalizedRootPath()
+  if (warmStores.get(key) === store) {
+    warmStores.delete(key)
+  }
+}
+
 function deleteStore(normalizedRootPath: string, store: WorkspaceStateStore) {
+  leaveWarmPool(store)
   const current = stores.get(normalizedRootPath)
   if (current === store) {
     stores.delete(normalizedRootPath)
   }
+}
+
+/** 显式驱逐指定工作区的无订阅 store，立即关闭后端流并释放缓存。 */
+export function evictWorkspaceStateStore(rootPath: string): Promise<void> {
+  const normalized = normalizeComparePath(rootPath)
+  const existing = stores.get(normalized)
+  if (!existing) return Promise.resolve()
+  return existing.dispose()
 }
 
 function getStore(rootPath: string): WorkspaceStateStore {

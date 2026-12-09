@@ -24,7 +24,7 @@ async fn start() -> (tempfile::TempDir, std::path::PathBuf) {
     let path = dir.path().join("node.sock");
     let ctx = Ctx::new(dir.path());
     let serve_path = path.clone();
-    tokio::spawn(async move { serve_at(&serve_path, ctx, Duration::from_secs(60), None).await });
+    tokio::spawn(async move { serve_at(&serve_path, ctx, Duration::from_secs(60), None, None).await });
     for _ in 0..100 {
         if UnixStream::connect(&path).await.is_ok() {
             break;
@@ -50,6 +50,7 @@ async fn replaced_executable_stops_active_server_and_allows_restart() {
             Ctx::new(&probe_dir),
             Duration::from_secs(60),
             Some(executable),
+            None,
         )
         .await
     });
@@ -87,6 +88,7 @@ async fn replaced_executable_stops_active_server_and_allows_restart() {
             &server_path,
             Ctx::new(&probe_dir),
             Duration::from_secs(60),
+            None,
             None,
         )
         .await

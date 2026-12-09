@@ -442,10 +442,25 @@ export async function renameWorktree(
   return getTransport().call("rename_worktree", { folderId, name })
 }
 
+export interface ConversationDeltaCursor {
+  afterTurnIndex: number
+  sourceEpoch: string
+}
+
 export async function getFolderConversation(
-  conversationId: number
+  conversationId: number,
+  delta?: ConversationDeltaCursor
 ): Promise<DbConversationDetail> {
-  return getTransport().call("get_folder_conversation", { conversationId })
+  return getTransport().call(
+    "get_folder_conversation",
+    delta
+      ? {
+          conversationId,
+          afterTurnIndex: delta.afterTurnIndex,
+          sourceEpoch: delta.sourceEpoch,
+        }
+      : { conversationId }
+  )
 }
 
 /** 阅读器的目录；带上手上的 `generation` 与 `from` 时只回第 `from` 段起的变化。 */
@@ -1252,13 +1267,21 @@ export async function resolveWorkspaceReference(
   return getTransport().call("resolve_workspace_reference", { root, text })
 }
 
+export interface WorkspaceColdStartHashes {
+  treeHash?: string | null
+  gitHash?: string | null
+}
+
 export async function startWorkspaceStateStream(
   rootPath: string,
-  wantsTreeGit = true
+  wantsTreeGit = true,
+  hashes?: WorkspaceColdStartHashes
 ): Promise<WorkspaceSnapshotResponse> {
   return getTransport().call("start_workspace_state_stream", {
     rootPath,
     wantsTreeGit,
+    ...(hashes?.treeHash ? { treeHash: hashes.treeHash } : {}),
+    ...(hashes?.gitHash ? { gitHash: hashes.gitHash } : {}),
   })
 }
 

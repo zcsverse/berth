@@ -5,6 +5,10 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { create } from "zustand"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { subscribe } from "@/lib/platform"
+import {
+  boundedDeviceReplica,
+  replicaScopeFromDeviceId,
+} from "@/lib/replica/bounded-device-replica"
 import { forgetDevice } from "@/lib/transport/device"
 import { useDeviceMetricsStore } from "@/stores/device-metrics-store"
 import type { FolderDetail } from "@/lib/types"
@@ -308,6 +312,7 @@ export const showDeviceProject = (
 export const removeDevice = async (id: number) => {
   await call<null>("device.remove", { id })
   forgetDevice(id)
+  boundedDeviceReplica.clearDevice(replicaScopeFromDeviceId(id))
   useDeviceMetricsStore.getState().remove(id)
 }
 /** `~/.ssh/config` 里尚未添加的 Host 别名。 */
@@ -377,6 +382,65 @@ export const importDeviceInventory = (
         : {}),
     }
   )
+
+/** 守望节点星型组网中的单台同网设备信息。 */
+export interface MeshPeerInfo {
+  node_id: string
+  name: string
+  os: string
+  arch: string
+  version: string
+  online: boolean
+  last_seen: number
+  relay_url: string
+}
+
+/** 本机星型组网状态。 */
+export interface MeshStatus {
+  joined: boolean
+  nodeId: string | null
+  deviceName: string | null
+  hubUrl: string | null
+  relayUrl: string | null
+  hubError?: string
+  peers: MeshPeerInfo[]
+}
+
+/** 入网返回结果。 */
+export interface MeshJoinResult {
+  joined: true
+  nodeId: string
+  deviceName: string
+  hubUrl: string
+  relayUrl: string
+  added: number
+  updated: number
+  peers: MeshPeerInfo[]
+}
+
+/** 同步同网设备结果。 */
+export interface MeshSyncResult {
+  added: number
+  updated: number
+  peers: MeshPeerInfo[]
+}
+
+/** 查询本机守望节点组网状态与同网设备。 */
+export const meshStatus = () => call<MeshStatus>("device.meshStatus")
+
+/** 凭入网令牌加入守望节点组网并自动同步同网设备。 */
+export const meshJoin = (hubUrl: string, token: string, name?: string) =>
+  call<MeshJoinResult>("device.meshJoin", {
+    hubUrl,
+    token,
+    ...(name?.trim() ? { name: name.trim() } : {}),
+  })
+
+/** 退出当前组网并断开 mesh:// 连接。 */
+export const meshLeave = () => call<{ joined: false }>("device.meshLeave")
+
+/** 手动触发一次心跳并同步同网设备到设备列表。 */
+export const meshSync = () => call<MeshSyncResult>("device.meshSync")
 /** 节点协议的请求（`berth_node::api::Request`），只列前端用到的：浏览对方目录、在对方添加项目。 */
 export type NodeRequest =
   | { op: "project_add"; path: string }
@@ -419,17 +483,45 @@ export function deviceRequest<T>(
   })
 }
 
-/** 设备概览：先出缓存，后端取到最新的经 `device://node` 推来。 */
+/** 设备概览：先 0ms 呈现本地有界镜像，后端取到最新的经 `device://node` 推来并原地 UPSERT。 */
 export function useDeviceOverview(deviceId: number) {
-  const [overview, setOverview] = useState<NodeOverview | null>(null)
+  const scope = replicaScopeFromDeviceId(deviceId)
+  const [entry, setEntry] = useState<{
+    deviceId: number
+    overview: NodeOverview | null
+  }>(() => ({
+    deviceId,
+    overview:
+      boundedDeviceReplica.get<NodeOverview>(scope, "folders", "overview")
+        ?.value ?? null,
+  }))
   useEffect(() => {
     let disposed = false
     let unsubscribe: (() => void) | null = null
+    const adopt = (next: NodeOverview, preferExisting = false) => {
+      boundedDeviceReplica.upsert(scope, "folders", "overview", next)
+      setEntry((prev) => ({
+        deviceId,
+        overview:
+          preferExisting && prev.deviceId === deviceId
+            ? (prev.overview ?? next)
+            : next,
+      }))
+    }
+    const unhydrate = boundedDeviceReplica.onHydrated(() => {
+      if (disposed) return
+      const hydrated = boundedDeviceReplica.get<NodeOverview>(
+        scope,
+        "folders",
+        "overview"
+      )?.value
+      if (hydrated) adopt(hydrated, true)
+    })
     void subscribe<{ deviceId: number; overview?: NodeOverview }>(
       "device://node",
       (payload) => {
         if (!disposed && payload.deviceId === deviceId && payload.overview)
-          setOverview(payload.overview)
+          adopt(payload.overview)
       }
     )
       .then((off) => {
@@ -439,16 +531,19 @@ export function useDeviceOverview(deviceId: number) {
       .catch(() => {})
     void deviceNode(deviceId)
       .then((node) => {
-        if (!disposed && node.overview)
-          setOverview((prev) => prev ?? node.overview)
+        if (!disposed && node.overview) adopt(node.overview, true)
       })
       .catch(() => {})
     return () => {
       disposed = true
+      unhydrate()
       unsubscribe?.()
     }
-  }, [deviceId])
-  return overview
+  }, [deviceId, scope])
+  return entry.deviceId === deviceId
+    ? entry.overview
+    : (boundedDeviceReplica.get<NodeOverview>(scope, "folders", "overview")
+        ?.value ?? null)
 }
 
 /** 一次跨设备传输的进度（`device://transfer`）。 */

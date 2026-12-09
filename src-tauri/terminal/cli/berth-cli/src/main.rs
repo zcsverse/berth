@@ -15,9 +15,11 @@ mod group;
 mod gui_client;
 mod gui_launch;
 mod guide;
+mod hub;
 mod knowledge;
 mod mcp;
 mod member;
+mod mesh;
 #[cfg(unix)]
 mod node;
 mod project;
@@ -135,6 +137,18 @@ enum Command {
     Service {
         #[command(subcommand)]
         command: service::ServiceCommand,
+    },
+
+    /// 守望节点 Hub：运行星型控制面与受白名单保护的 iroh-relay 中继服务。
+    Hub {
+        #[command(subcommand)]
+        command: hub::HubCommand,
+    },
+
+    /// 客户端组网：一键加入 / 退出守望节点星型网络并查看同网设备状态。
+    Mesh {
+        #[command(subcommand)]
+        command: mesh::MeshCommand,
     },
 
     /// 平滑升级单二进制 `berth`（校验 SHA256，重启 `berth serve` 不杀 `berth-termd`）。
@@ -941,6 +955,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Service { command } = cli.command {
         return service::run(command);
     }
+    if let Command::Hub { command } = cli.command {
+        return hub::run(command);
+    }
+    if let Command::Mesh { command } = cli.command {
+        return mesh::run(command);
+    }
     if let Command::SelfUpdate(args) = cli.command {
         return self_update::run(args);
     }
@@ -1451,6 +1471,8 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         | Command::Mcp { .. }
         | Command::Browser { .. }
         | Command::Service { .. }
+        | Command::Hub { .. }
+        | Command::Mesh { .. }
         | Command::SelfUpdate(_) => {
             unreachable!("tools, node, mcp, browser, service and self-update commands are handled before connecting to the daemon")
         }

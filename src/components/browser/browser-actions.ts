@@ -16,7 +16,6 @@ export interface BrowserActionRequest {
     | "open"
     | "navigate"
     | "bounds"
-    | "set_visible"
     | "back"
     | "forward"
     | "reload"
@@ -38,6 +37,8 @@ export interface BrowserActionRequest {
   width?: number
   height?: number
   visible?: boolean
+  /** 桌面摆放序号（`open` / `bounds`），用 `nextPlacementSeq()` 生成。 */
+  seq?: number
   js?: string
   selector?: string
   text?: string
@@ -100,6 +101,17 @@ export function looksLikeBrowserUrl(raw: string): boolean {
     /^:\d{2,5}(\/.*)?$/.test(trimmed) ||
     /^(localhost|127\.0\.0\.1):\d{2,5}(\/.*)?$/i.test(trimmed)
   )
+}
+
+let lastPlacementSeq = 0
+
+/**
+ * 桌面摆放序号：后端只接受比已记录更新的摆放，命令并发、乱序到达时以最后一次为准。
+ * 以毫秒时间为底，界面重载后也不会小于后端已记录的值。
+ */
+export function nextPlacementSeq(): number {
+  lastPlacementSeq = Math.max(Date.now() * 1000, lastPlacementSeq + 1)
+  return lastPlacementSeq
 }
 
 export async function browserAction<T = unknown>(

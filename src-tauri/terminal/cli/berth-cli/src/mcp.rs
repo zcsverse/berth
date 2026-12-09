@@ -71,9 +71,7 @@ pub(crate) async fn handle_message(raw: &str) -> Option<String> {
     };
 
     // 无 id 属于 JSON-RPC Notification（如 notifications/initialized），不回包。
-    let Some(id) = id else {
-        return None;
-    };
+    let id = id?;
 
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     match method {

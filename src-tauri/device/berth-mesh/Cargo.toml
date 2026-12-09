@@ -1,0 +1,54 @@
+[package]
+name = "berth-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Berth 组网传输层：基于 iroh 的端到端加密节点连接、持久化身份、白名单监听与守望节点 Hub。"
+
+[features]
+default = ["hub"]
+# 守望节点 Hub：包含星型控制面 HTTP/HTTPS 服务与受白名单保护的内嵌 iroh-relay。
+# 纯客户端（如 berth-core）可设 `default-features = false` 避免编入中继服务端依赖。
+hub = [
+    "dep:base64",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:iroh-relay",
+    "dep:ring",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:sha2",
+    "dep:tokio-rustls",
+]
+
+[dependencies]
+berth-node = { path = "../berth-node" }
+# 裁剪 iroh 默认特性：关闭 metrics 等非必要特性，固定使用 tls-ring 复用 workspace 现有 ring/rustls 栈；
+# 运行时仅使用 presets::Minimal（禁用 n0.computer 公共中继与公共 DHT/DNS 发现），严格锁定在自建守望节点或直连模式。
+iroh = { version = "1.6", default-features = false, features = ["tls-ring", "portmapper"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "io-util", "net", "sync", "time", "macros"] }
+tracing = "0.1"
+
+# 以下依赖仅在启用 `hub` feature 时编译。
+base64 = { version = "0.22", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["server", "client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"], optional = true }
+iroh-relay = { version = "1.6", default-features = false, features = ["server", "tls-ring"], optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"], optional = true }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "net", "sync", "time", "macros"] }

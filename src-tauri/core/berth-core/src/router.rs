@@ -242,6 +242,7 @@ mod tests {
             "terminal_set_attached_visible",
             "terminal_terminate",
             "terminal_remove_record",
+            "terminal_capture_history",
             "terminal_write_attached_raw",
             // file_io（文本 + Raw 二进制）
             "save_text_file",

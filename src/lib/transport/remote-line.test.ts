@@ -170,7 +170,7 @@ describe("remote line", () => {
   it("a result over the size cap is not kept for 304", async () => {
     const http = fakeRequest()
     const remote = session(http)
-    const big = "x".repeat(1024 * 1024 + 1)
+    const big = "x".repeat(4 * 1024 * 1024 + 1)
     const first = remote.call("read_file_base64", { path: "/a.png" })
     await flush()
     http.calls()[0].resolve(json(big, { headers: { etag: '"big"' } }))
@@ -179,6 +179,23 @@ describe("remote line", () => {
     void remote.call("read_file_base64", { path: "/a.png" })
     await flush()
     expect(header(http.calls()[1], "if-none-match")).toBeUndefined()
+  })
+
+  it("AC-013: 2 MB JSON 响应命中内存 ETag 缓存并在二次请求携带 if-none-match 命中 304", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    const twoMb = "a".repeat(2 * 1024 * 1024)
+    const first = remote.call("get_workspace_snapshot", { path: "/repo" })
+    await flush()
+    http.calls()[0].resolve(json(twoMb, { headers: { etag: '"2mb"' } }))
+    await expect(first).resolves.toBe(twoMb)
+
+    const second = remote.call("get_workspace_snapshot", { path: "/repo" })
+    await flush()
+    const again = http.calls()[1]
+    expect(header(again, "if-none-match")).toBe('"2mb"')
+    again.resolve(new Response(null, { status: 304 }))
+    await expect(second).resolves.toBe(twoMb)
   })
 
   /** 按名字分开的 Cache Storage 替身。 */
@@ -532,5 +549,118 @@ describe("remote line", () => {
     await vi.advanceTimersByTimeAsync(1100)
     FakeEventSource.all[2].hello(false)
     expect(onReset).toHaveBeenCalledTimes(1)
+  })
+
+  it("AC-014: 主线程发生明显卡顿时心跳超时给予一次宽限探测，不立即判死中止在途请求", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    })
+    let fakeNow = 1000
+    const nowSpy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => fakeNow)
+    try {
+      const http = fakeRequest()
+      const onState = vi.fn()
+      const remote = session(http, { onState })
+      await vi.advanceTimersByTimeAsync(0)
+      FakeEventSource.all[0].hello(false)
+      expect(onState).toHaveBeenLastCalledWith(true, null)
+
+      const pending = remote.call("get_git_head", {})
+      await vi.advanceTimersByTimeAsync(0)
+      const inflightCall = http.calls()[0]
+
+      // 推进 2s 触发命令线 ping(15_000ms)
+      fakeNow += 2000
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(http.pings().length).toBeGreaterThanOrEqual(1)
+
+      // 模拟主线程卡顿 10 秒（> DEAD_MS / 2 = 7500ms），触发一次 LAG_TICK_MS 采样记下 10s 卡顿
+      fakeNow += 10_000
+      await vi.advanceTimersByTimeAsync(250)
+
+      // 补齐剩余时间让首轮 ping(15_000ms) 超时
+      fakeNow += 5000
+      await vi.advanceTimersByTimeAsync(15_000)
+
+      // 因检测到主线程严重卡顿，应给予一次宽限探测而非立即判死中止在途请求
+      expect(inflightCall.init.signal?.aborted).toBe(false)
+      expect(onState).not.toHaveBeenCalledWith(false, "no pong")
+
+      // 宽限探测发出新的 ping，回复 204 后连接保持畅通，原在途请求正常完成
+      http
+        .pings()
+        .at(-1)!
+        .resolve(new Response(null, { status: 204 }))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(inflightCall.init.signal?.aborted).toBe(false)
+
+      inflightCall.resolve(json("main"))
+      await expect(pending).resolves.toBe("main")
+      remote.dispose()
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it("AC-B01: terminal_attach_channel 与 terminal_resize_attached 携带高优交互道头，历史拉取携带低优道头", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http)
+    await vi.advanceTimersByTimeAsync(0)
+    FakeEventSource.all[0].hello(false)
+
+    const attachPromise = remote.call("terminal_attach_channel", {
+      terminalId: "t1",
+      clientId: "c1",
+      onOutput: "__CHANNEL__:9",
+      viewportOnly: true,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const attachReq = http.calls()[0]
+    expect(
+      (attachReq.init.headers as Record<string, string>)["berth-lane"]
+    ).toBe("interactive")
+    attachReq.resolve(json({ terminalId: "t1", sequence: 1 }))
+    await attachPromise
+
+    const resizePromise = remote.call("terminal_resize_attached", {
+      terminalId: "t1",
+      clientId: "c1",
+      rows: 24,
+      cols: 80,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const resizeReq = http.calls()[1]
+    expect(
+      (resizeReq.init.headers as Record<string, string>)["berth-lane"]
+    ).toBe("interactive")
+    resizeReq.resolve(json({ terminalId: "t1", sequence: 2 }))
+    await resizePromise
+
+    const historyPromise = remote.call("terminal_capture_history", {
+      terminalId: "t1",
+      beforeOffset: 24,
+      limit: 500,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const historyReq = http.calls()[2]
+    expect(
+      (historyReq.init.headers as Record<string, string>)["berth-lane"]
+    ).toBe("bulk")
+    historyReq.resolve(json({ ansiBase64: "", linesReturned: 0 }))
+    await historyPromise
+
+    const normalPromise = remote.call("read_file", { path: "/tmp/a" })
+    await vi.advanceTimersByTimeAsync(0)
+    const normalReq = http.calls()[3]
+    expect(
+      (normalReq.init.headers as Record<string, string>)["berth-lane"]
+    ).toBeUndefined()
+    normalReq.resolve(json("ok"))
+    await normalPromise
+
+    remote.dispose()
   })
 })

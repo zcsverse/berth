@@ -288,6 +288,8 @@ export function createTerminalWebglController(
       syncWakeWatch()
       initFailed = true
       initFailures++
+      if (initFailures >= MAX_INIT_FAILURES)
+        console.warn("[TerminalWebgl] all terminals switched to DOM renderer")
       try {
         next?.dispose()
       } catch {
@@ -300,6 +302,10 @@ export function createTerminalWebglController(
 
   function onContextLoss() {
     contextLosses++
+    console.warn(
+      `[TerminalWebgl] context lost (${contextLosses}/${MAX_CONTEXT_LOSSES})` +
+        (contextLosses >= MAX_CONTEXT_LOSSES ? ", staying on DOM renderer" : "")
+    )
     release()
     if (retryTimer !== null) clearTimeout(retryTimer)
     retryTimer = setTimeout(() => {

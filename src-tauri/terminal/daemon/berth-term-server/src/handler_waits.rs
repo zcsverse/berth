@@ -267,14 +267,7 @@ impl RequestHandler {
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
 
-            if matches!(target_ref, PaneTargetRef::GuardedId { .. }) {
-                output.subscribe_guarded(start == PaneOutputSubscriptionStart::Oldest)
-            } else {
-                match start {
-                    PaneOutputSubscriptionStart::Now => output.subscribe(),
-                    PaneOutputSubscriptionStart::Oldest => output.subscribe_from_oldest(),
-                }
-            }
+            output.subscribe_for_start(start, matches!(target_ref, PaneTargetRef::GuardedId { .. }))
         };
 
         let cancel_receiver = {

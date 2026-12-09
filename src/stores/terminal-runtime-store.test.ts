@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type {
-  TerminalAttachment,
-  TerminalSnapshot,
-  TerminalStream,
-  TerminalStreamEvent,
+import {
+  EventQueue,
+  type TerminalAttachment,
+  type TerminalSnapshot,
+  type TerminalStream,
+  type TerminalStreamEvent,
 } from "@/lib/terminal/terminal-stream"
 import {
   __setTerminalStreamForTests,
@@ -927,5 +928,142 @@ describe("terminal-runtime-store personal console", () => {
 
     expect(fake.attachments[0]?.detachCalls).toBe(1)
     expect(useTerminalRuntimeStore.getState().sessions.t1).toBeUndefined()
+  })
+
+  it("AC-B02: 远程设备终端自动启用 viewportOnly 并记录历史总行数与已加载行数", async () => {
+    const attachInputs: Array<Parameters<TerminalStream["attach"]>[0]> = []
+    const stream: TerminalStream = {
+      attach: vi.fn(async (input) => {
+        attachInputs.push(input)
+        return {
+          snapshot: {
+            ...snapshot(input.terminalId),
+            sequence: 100,
+            historyTotalLines: 5000,
+            historyIncludedLines: 24,
+          },
+          events: new EventQueue(),
+          write: vi.fn(async () => {}),
+          resize: vi.fn(async () => snapshot(input.terminalId)),
+          captureHistory: vi.fn(async (beforeOffset, limit) => ({
+            terminalId: input.terminalId,
+            ansi: bytes("older-page"),
+            linesReturned: limit ?? 500,
+            totalHistoryLines: 5000,
+            nextBeforeOffset: beforeOffset + (limit ?? 500),
+            hasMore: true,
+          })),
+          detach: vi.fn(async () => {}),
+        }
+      }),
+    }
+    __setTerminalStreamForTests(stream)
+    const actions = useTerminalRuntimeStore.getState()
+
+    await actions.attachTerminal("berth-device://2#term-5k")
+    expect(attachInputs[0]?.viewportOnly).toBe(true)
+
+    const session =
+      useTerminalRuntimeStore.getState().sessions["berth-device://2#term-5k"]
+    expect(session?.historyTotalLines).toBe(5000)
+    expect(session?.historyLoadedLines).toBe(24)
+
+    const page = await actions.captureHistoryPage(
+      "berth-device://2#term-5k",
+      500
+    )
+    expect(page?.linesReturned).toBe(500)
+    expect(
+      useTerminalRuntimeStore.getState().sessions["berth-device://2#term-5k"]
+        ?.historyLoadedLines
+    ).toBe(524)
+  })
+
+  it("AC-B05: 断线重连携带 sinceSeq 命中增量续传时不重绘屏幕并直接追加缺失输出", async () => {
+    const attachInputs: Array<Parameters<TerminalStream["attach"]>[0]> = []
+    const queues: Array<EventQueue<TerminalStreamEvent>> = []
+    let callCount = 0
+    const stream: TerminalStream = {
+      attach: vi.fn(async (input) => {
+        attachInputs.push(input)
+        const queue = new EventQueue<TerminalStreamEvent>()
+        queues.push(queue)
+        callCount += 1
+        if (callCount === 1) {
+          return {
+            snapshot: {
+              ...snapshot(input.terminalId),
+              backendInstanceId: "inst-A",
+              sequence: 10,
+            },
+            events: queue,
+            write: vi.fn(async () => {}),
+            resize: vi.fn(async () => snapshot(input.terminalId)),
+            detach: vi.fn(async () => {}),
+          }
+        }
+        // 第二次重连命中 sinceSeq=11 续传：返回空 ansi + resumedFromSeq=11
+        return {
+          snapshot: {
+            ...snapshot(input.terminalId),
+            backendInstanceId: "inst-A",
+            sequence: 11,
+            ansi: new Uint8Array(),
+            resumedFromSeq: 11,
+          },
+          events: queue,
+          write: vi.fn(async () => {}),
+          resize: vi.fn(async () => snapshot(input.terminalId)),
+          detach: vi.fn(async () => {}),
+        }
+      }),
+    }
+    __setTerminalStreamForTests(stream)
+    const actions = useTerminalRuntimeStore.getState()
+
+    await actions.attachTerminal("berth-device://1#t1")
+    const painted: string[] = []
+    actions.setOutputSink("berth-device://1#t1", (data, applied) => {
+      painted.push(new TextDecoder().decode(data))
+      applied()
+    })
+    actions.activateOutputSink("berth-device://1#t1")
+
+    // 断线前收到 sequence 11
+    queues[0]!.push({
+      type: "output",
+      terminalId: "berth-device://1#t1",
+      sequenceStart: 11,
+      sequence: 11,
+      data: bytes("before-disconnect"),
+    })
+    await tick()
+    const revBefore =
+      useTerminalRuntimeStore.getState().sessions["berth-device://1#t1"]
+        ?.snapshotRevision
+
+    // 模拟断网并重连
+    actions.markTransportDisconnected()
+    await actions.reattachAfterReconnect()
+
+    expect(attachInputs[1]?.sinceSeq).toBe(11)
+    expect(attachInputs[1]?.sinceBackendInstanceId).toBe("inst-A")
+    // 命中续传：snapshotRevision 未递增（不触发 xterm 清屏重绘）
+    expect(
+      useTerminalRuntimeStore.getState().sessions["berth-device://1#t1"]
+        ?.snapshotRevision
+    ).toBe(revBefore)
+
+    // 服务端紧随补发断线期间缺失的 2 KB 输出（sequence 12），直接写入当前屏幕
+    const missedPayload = "x".repeat(2048)
+    queues[1]!.push({
+      type: "output",
+      terminalId: "berth-device://1#t1",
+      sequenceStart: 12,
+      sequence: 12,
+      data: bytes(missedPayload),
+    })
+    await tick()
+    expect(painted).toEqual(["before-disconnect", missedPayload])
   })
 })

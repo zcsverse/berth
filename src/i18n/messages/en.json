@@ -974,7 +974,9 @@
           "targetInvalid": "Invalid SSH target",
           "timeout": "Connection timed out (10s). Check that the device is online and reachable",
           "authRequired": "SSH password required",
-          "authFailed": "SSH authentication failed"
+          "authFailed": "SSH authentication failed",
+          "meshParamsRequired": "Hub URL and join token are required",
+          "meshNotJoined": "This machine has not joined a mesh hub"
         },
         "remote": {
           "windowUnavailable": "Berth isn't running on this device; it connects once Berth is open",
@@ -1432,6 +1434,12 @@
       "title": "Devices",
       "overview": "Fleet Monitor",
       "addDevice": "Add device",
+      "mesh": "Mesh",
+      "meshHubPlaceholder": "https://hub.example.com:7443",
+      "meshTokenPlaceholder": "Join token",
+      "meshJoin": "Join",
+      "meshSync": "Sync",
+      "meshLeave": "Leave",
       "openMonitor": "Open fleet monitor",
       "refresh": "Refresh",
       "local": "This machine",

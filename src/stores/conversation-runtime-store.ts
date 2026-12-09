@@ -1,8 +1,43 @@
 import { create } from "zustand"
-import { getFolderConversation } from "@/lib/api"
+import { getFolderConversation, type ConversationDeltaCursor } from "@/lib/api"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import type { DbConversationDetail, MessageTurn } from "@/lib/types"
 import { toErrorMessage } from "@/lib/app-error"
+
+/**
+ * 合并服务端返回的会话详情（全量或增量）：
+ * - 当 `incoming.full === false` 且起始下标与本地 `prev.turns.length` 对齐时，原地追加增量 turns，
+ *   保留本地已有的启动上下文 `context`，并采用最新元数据；
+ * - 其他情况（首次全量或服务端因截断/重写回退 `full: true`）整份替换；
+ * - 返回对象剥离传输协议标记 `full` / `after_turn_index`，确保与全量拉取字段完全一致。
+ */
+export function mergeConversationDetail(
+  prev: DbConversationDetail | null | undefined,
+  incoming: DbConversationDetail
+): DbConversationDetail {
+  const { full, after_turn_index: afterTurnIndex, ...rest } = incoming
+  if (full === false && prev && afterTurnIndex === prev.turns.length) {
+    const mergedContext =
+      rest.context && rest.context.length > 0 ? rest.context : prev.context
+    return {
+      ...rest,
+      turns: [...prev.turns, ...rest.turns],
+      ...(mergedContext !== undefined ? { context: mergedContext } : {}),
+    }
+  }
+  return rest
+}
+
+/** 从已有详情提取增量游标；无 `source_epoch` 时返回 undefined（走全量拉取）。 */
+export function buildConversationDeltaCursor(
+  detail: DbConversationDetail | null | undefined
+): ConversationDeltaCursor | undefined {
+  if (!detail?.source_epoch) return undefined
+  return {
+    afterTurnIndex: detail.turns.length,
+    sourceEpoch: detail.source_epoch,
+  }
+}
 
 /**
  * 会话 detail 的共享缓存：按会话 id 拉取 transcript 解析结果并给消息列表出时间线。
@@ -213,11 +248,17 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       if (cancelled) return
       if (!get().byConversationId.has(conversationId)) return cancel()
       const generation = bumpFetchGeneration(conversationId)
-      getFolderConversation(conversationId)
-        .then((detail) => {
+      const prevDetail = get().byConversationId.get(conversationId)?.detail
+      const cursor = buildConversationDeltaCursor(prevDetail)
+      const request = cursor
+        ? getFolderConversation(conversationId, cursor)
+        : getFolderConversation(conversationId)
+      request
+        .then((incoming) => {
           if (cancelled) return
           const prev = get().byConversationId.get(conversationId)
           if (!prev) return cancel()
+          const detail = mergeConversationDetail(prev.detail, incoming)
           const lastTurn = detail.turns[detail.turns.length - 1]
           const replyPending =
             detail.in_flight_user_turn_id != null || lastTurn?.role === "user"

@@ -11,12 +11,13 @@ import type { Transport } from "@/lib/transport/types"
 import { isRemoteBrowser } from "@/lib/transport/detect"
 import type {
   TerminalAttachment,
+  TerminalHistoryPage,
   TerminalSnapshot,
   TerminalStatus,
   TerminalStream,
   TerminalStreamEvent,
 } from "./terminal-stream"
-import { EventQueue, snapshotFromWire } from "./terminal-stream"
+import { decodeBase64, EventQueue, snapshotFromWire } from "./terminal-stream"
 import { recordTerminalDroppedBytes } from "./terminal-performance-metrics"
 import {
   decodeTauriTerminalPacket,
@@ -35,6 +36,18 @@ interface WireSnapshot {
   exitCode?: number | null
   exitedAt?: string | null
   lastKnownCwd?: string | null
+  historyTotalLines?: number | null
+  historyIncludedLines?: number | null
+  resumedFromSeq?: number | null
+}
+
+interface WireHistoryPage {
+  terminalId: string
+  ansiBase64: string
+  linesReturned: number
+  totalHistoryLines: number
+  nextBeforeOffset: number
+  hasMore: boolean
 }
 
 interface TerminalEventPayload {
@@ -55,6 +68,9 @@ export class TauriTerminalStream implements TerminalStream {
     terminalId: string
     clientId: string
     clientLabel: string
+    viewportOnly?: boolean
+    sinceSeq?: number
+    sinceBackendInstanceId?: string
   }): Promise<TerminalAttachment> {
     void input.clientLabel
     const transport = this.transport
@@ -196,14 +212,22 @@ export class TauriTerminalStream implements TerminalStream {
 
     let snapshot: TerminalSnapshot
     try {
+      const attachArgs: Record<string, unknown> = {
+        terminalId: input.terminalId,
+        clientId: input.clientId,
+        onOutput: outputChannel,
+        frameVersion: SUPPORTED_FRAME_VERSION,
+      }
+      if (input.viewportOnly) attachArgs.viewportOnly = true
+      if (typeof input.sinceSeq === "number") {
+        attachArgs.sinceSeq = input.sinceSeq
+        if (input.sinceBackendInstanceId) {
+          attachArgs.sinceBackendInstanceId = input.sinceBackendInstanceId
+        }
+      }
       const wire = await this.transport.call<WireSnapshot>(
         "terminal_attach_channel",
-        {
-          terminalId: input.terminalId,
-          clientId: input.clientId,
-          onOutput: outputChannel,
-          frameVersion: SUPPORTED_FRAME_VERSION,
-        }
+        attachArgs
       )
       snapshot = snapshotFromWire(wire)
     } catch (err) {
@@ -279,6 +303,27 @@ export class TauriTerminalStream implements TerminalStream {
             visible,
           })
           .catch(() => {})
+      },
+      captureHistory: async (
+        beforeOffset: number,
+        limit = 500
+      ): Promise<TerminalHistoryPage> => {
+        const wire = await transport.call<WireHistoryPage>(
+          "terminal_capture_history",
+          {
+            terminalId: input.terminalId,
+            beforeOffset,
+            limit,
+          }
+        )
+        return {
+          terminalId: wire.terminalId,
+          ansi: decodeBase64(wire.ansiBase64),
+          linesReturned: wire.linesReturned,
+          totalHistoryLines: wire.totalHistoryLines,
+          nextBeforeOffset: wire.nextBeforeOffset,
+          hasMore: wire.hasMore,
+        }
       },
       detach: async (): Promise<void> => {
         if (detached) return

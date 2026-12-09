@@ -18,6 +18,7 @@ import { isLocalDesktop } from "@/lib/platform"
 import { getTransport, isRemoteBrowser } from "@/lib/transport"
 import type {
   TerminalAttachment,
+  TerminalHistoryPage,
   TerminalSnapshot,
   TerminalStatus as StreamTerminalStatus,
   TerminalStream,
@@ -89,6 +90,10 @@ export interface TerminalRuntimeSession {
    */
   attachmentGeneration: number
   historyTruncated: boolean
+  /** 服务端当前保留的总历史行数（不含可见视口）；来自最新快照或历史分页响应。 */
+  historyTotalLines: number
+  /** 客户端当前已加载的历史行数（首屏上下文 + 已按页拉取的历史）。 */
+  historyLoadedLines: number
   exitCode: number | null
   exitedAt: string | null
   lastKnownCwd: string | null
@@ -131,6 +136,11 @@ export interface TerminalRuntimeState {
   retrySnapshot: (terminalId: string, reason?: string) => Promise<void>
   /** 终端视图是否在显示；转给宿主调节发包节奏，重新 attach 后自动补报。 */
   setVisible: (terminalId: string, visible: boolean) => void
+  /** 按页向上加载更早的历史 scrollback（首屏优先附着后使用）。 */
+  captureHistoryPage: (
+    terminalId: string,
+    limit?: number
+  ) => Promise<TerminalHistoryPage | null>
   acknowledgeOutput: (
     terminalId: string,
     sequence: number,
@@ -193,6 +203,12 @@ interface SessionHandles {
    * terminal surface without changing anything the UI needs to paint.
    */
   streamSequence: number
+  /**
+   * 跨断线保留的最后已应用输出水位与宿主实例 id（供 `sinceSeq` 增量续传）。
+   * 派生来源：已应用的快照与连续输出块；失效方：`freshSnapshot` 全量重挂、新快照覆盖、`detachTerminal` 或 `reset`。
+   */
+  lastResumeSequence: number
+  lastResumeBackendInstanceId: string | null
   eventLoopAbort: AbortController | null
   attachGeneration: number
   outputSink: TerminalOutputSink | null
@@ -252,6 +268,8 @@ function emptySession(terminalId: string): TerminalRuntimeSession {
     snapshotRevision: 0,
     attachmentGeneration: 0,
     historyTruncated: false,
+    historyTotalLines: 0,
+    historyLoadedLines: 0,
     exitCode: null,
     exitedAt: null,
     lastKnownCwd: null,
@@ -286,6 +304,8 @@ function ensureHandles(terminalId: string): SessionHandles {
       writeQueue: null,
       inputSequence: 0,
       streamSequence: 0,
+      lastResumeSequence: 0,
+      lastResumeBackendInstanceId: null,
       eventLoopAbort: null,
       attachGeneration: allocateAttachmentGeneration(),
       outputSink: null,
@@ -748,12 +768,19 @@ function applySnapshot(
   get: () => TerminalRuntimeState
 ): void {
   const h = handles.get(terminalId)
-  if (h) h.streamSequence = snapshot.sequence
+  if (h) {
+    h.streamSequence = snapshot.sequence
+    h.lastResumeSequence = snapshot.sequence
+    h.lastResumeBackendInstanceId = snapshot.backendInstanceId
+  }
   const prev = getSession(get, terminalId)
   const statusFromSnap: TerminalRuntimeStatus =
     snapshot.status === "exited" || snapshot.status === "failed"
       ? "exited"
       : "connected"
+  const historyTotalLines = snapshot.historyTotalLines ?? 0
+  const historyLoadedLines =
+    snapshot.historyIncludedLines ?? snapshot.historyTotalLines ?? 0
 
   patchSession(set, terminalId, {
     status: statusFromSnap,
@@ -762,12 +789,58 @@ function applySnapshot(
     snapshotRevision: (prev?.snapshotRevision ?? 0) + 1,
     attachmentGeneration: handles.get(terminalId)?.attachGeneration ?? 0,
     historyTruncated: snapshot.historyTruncated,
+    historyTotalLines,
+    historyLoadedLines,
     exitCode: snapshot.exitCode,
     exitedAt: snapshot.exitedAt,
     lastKnownCwd: snapshot.lastKnownCwd,
     backendInstanceId: snapshot.backendInstanceId,
     backendLabel: resolveBackendLabel(),
     errorMessage: null,
+  })
+}
+
+/**
+ * 命中 `sinceSeq` 断点续传：不递增 `snapshotRevision`（不触发 xterm 清屏重绘），
+ * 直接打开输出闸门承接服务端紧随补发的缺失字节流。
+ */
+function applyResumedSnapshot(
+  terminalId: string,
+  snapshot: TerminalSnapshot,
+  set: (
+    partial:
+      | Partial<TerminalRuntimeState>
+      | ((s: TerminalRuntimeState) => Partial<TerminalRuntimeState>)
+  ) => void
+): void {
+  const h = handles.get(terminalId)
+  if (h) {
+    h.streamSequence = snapshot.sequence
+    h.lastResumeSequence = snapshot.sequence
+    h.lastResumeBackendInstanceId = snapshot.backendInstanceId
+    h.outputSinkReady = true
+    if (h.outputSink && h.pendingOutput.length > 0) {
+      const queued = h.pendingOutput.splice(0)
+      h.pendingOutputBytes = 0
+      for (const chunk of queued) {
+        h.outputSink(chunk, () => {})
+      }
+    }
+  }
+  const statusFromSnap: TerminalRuntimeStatus =
+    snapshot.status === "exited" || snapshot.status === "failed"
+      ? "exited"
+      : "connected"
+  patchSession(set, terminalId, {
+    status: statusFromSnap,
+    sequence: snapshot.sequence,
+    attachmentGeneration: h?.attachGeneration ?? 0,
+    exitCode: snapshot.exitCode,
+    exitedAt: snapshot.exitedAt,
+    lastKnownCwd: snapshot.lastKnownCwd,
+    backendInstanceId: snapshot.backendInstanceId,
+    errorMessage: null,
+    lastResyncReason: null,
   })
 }
 
@@ -808,7 +881,10 @@ function applyEvent(
       void actions.retrySnapshot(terminalId, "sequence_gap")
       return
     }
-    if (h) h.streamSequence = event.sequence
+    if (h) {
+      h.streamSequence = event.sequence
+      h.lastResumeSequence = event.sequence
+    }
     const sink = h?.outputSink
     const eventGeneration = h?.attachGeneration
     const waitsForOutputAck = typeof h?.attachment?.outputApplied === "function"
@@ -1068,10 +1144,29 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
           }
 
           const { clientId, clientLabel } = get()
+          // 远程终端（跨设备代理或远程浏览器）默认启用首屏优先模式，避免大历史阻塞 attaching。
+          const isRemoteTerminal =
+            terminalId.startsWith("berth-device://") || isRemoteBrowser()
+          // 非新建视图重挂且当前屏幕完好时携带上次水位尝试增量续传；`sequence_gap` 强制回退快照修复。
+          const canResume =
+            !options?.freshSnapshot &&
+            latest?.lastResyncReason !== "sequence_gap" &&
+            h.outputSink != null &&
+            h.lastResumeSequence > 0 &&
+            Boolean(h.lastResumeBackendInstanceId)
+          const requestedSinceSeq = canResume ? h.lastResumeSequence : undefined
           const attachment = await stream.attach({
             terminalId,
             clientId,
             clientLabel,
+            ...(isRemoteTerminal ? { viewportOnly: true } : {}),
+            ...(requestedSinceSeq !== undefined
+              ? {
+                  sinceSeq: requestedSinceSeq,
+                  sinceBackendInstanceId:
+                    h.lastResumeBackendInstanceId ?? undefined,
+                }
+              : {}),
           })
           if (h.attachGeneration !== generation) {
             void attachment.detach().catch(() => {})
@@ -1089,7 +1184,14 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
           if (hiddenTerminals.has(terminalId)) attachment.setVisible?.(false)
           // Drop any write queue from the previous attachment; rebuild on demand.
           disposeWriteQueue(h)
-          applySnapshot(terminalId, attachment.snapshot, set, get)
+          if (
+            requestedSinceSeq !== undefined &&
+            attachment.snapshot.resumedFromSeq === requestedSinceSeq
+          ) {
+            applyResumedSnapshot(terminalId, attachment.snapshot, set)
+          } else {
+            applySnapshot(terminalId, attachment.snapshot, set, get)
+          }
 
           // If the process is already exited, stay on the final snapshot.
           if (
@@ -1267,6 +1369,29 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
         else hiddenTerminals.add(terminalId)
         handles.get(terminalId)?.attachment?.setVisible?.(visible)
       },
+
+      captureHistoryPage: async (terminalId: string, limit = 500) => {
+        const h = handles.get(terminalId)
+        const session = getSession(get, terminalId)
+        if (!h?.attachment?.captureHistory || !session) return null
+        if (session.historyLoadedLines >= session.historyTotalLines) return null
+        const generation = h.attachGeneration
+        const page = await h.attachment.captureHistory(
+          session.historyLoadedLines,
+          limit
+        )
+        if (
+          handles.get(terminalId) !== h ||
+          h.attachGeneration !== generation
+        ) {
+          return null
+        }
+        patchSession(set, terminalId, {
+          historyTotalLines: page.totalHistoryLines,
+          historyLoadedLines: page.nextBeforeOffset,
+        })
+        return page
+      },
       retrySnapshot: (terminalId: string, reason?: string) =>
         actions.retrySnapshot(terminalId, reason),
 
@@ -1440,6 +1565,7 @@ export function getTerminalRuntimeActions(): Pick<
   | "showCleared"
   | "markTransportDisconnected"
   | "reattachAfterReconnect"
+  | "captureHistoryPage"
   | "reset"
 > {
   const s = useTerminalRuntimeStore.getState()
@@ -1459,6 +1585,7 @@ export function getTerminalRuntimeActions(): Pick<
     showCleared: s.showCleared,
     markTransportDisconnected: s.markTransportDisconnected,
     reattachAfterReconnect: s.reattachAfterReconnect,
+    captureHistoryPage: s.captureHistoryPage,
     reset: s.reset,
   }
 }

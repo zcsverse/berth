@@ -308,3 +308,89 @@ async fn alternate_screen_off_keeps_program_output_on_main_screen() {
     assert!(output.contains("ALTLINE"), "{output:?}");
     assert!(output.contains("MAINLINE"), "{output:?}");
 }
+
+#[tokio::test]
+async fn viewport_first_and_history_page_capture_5000_colored_lines_accurately() {
+    let handler = RequestHandler::new();
+    let target = PaneTarget::with_window(session_name("viewport5k"), 0, 0);
+
+    // 先把全局 history-limit 调大，确保新建 pane 完整保留 5000 行彩色输出。
+    let _ = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::SessionGlobal,
+            name: "history-limit".to_owned(),
+            value: Some("6000".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    create_session_with_size(&handler, "viewport5k", TerminalSize { cols: 80, rows: 24 }).await;
+
+    let mut payload = Vec::new();
+    for line in 1..=5000 {
+        payload.extend_from_slice(format!("\x1b[32mline-{line:04}\x1b[0m\r\n").as_bytes());
+    }
+    append_to_transcript(&handler, &target, &payload).await;
+
+    // 1. 首屏优先（当前可见视口 + 1 屏上方上下文：start = -24, end = None）
+    let mut viewport_req = capture_pane_request(target.clone(), Some(-24), None, true, None);
+    viewport_req.escape_ansi = true;
+    viewport_req.join_wrapped = true;
+    let viewport_res = handler
+        .handle(Request::CapturePane(Box::new(viewport_req)))
+        .await;
+    let viewport_bytes = viewport_res
+        .command_output()
+        .expect("viewport capture returns stdout")
+        .stdout()
+        .to_vec();
+    let viewport_text = String::from_utf8_lossy(&viewport_bytes);
+    assert!(viewport_text.contains("line-5000"), "首屏必须包含最新输出");
+    assert!(
+        !viewport_text.contains("line-0001"),
+        "首屏不应包含最早的历史行"
+    );
+    assert!(
+        viewport_bytes.len() < 10 * 1024,
+        "首屏未压缩载荷也应远小于 10 KB，实际 {}B",
+        viewport_bytes.len()
+    );
+
+    // 2. 分页向前拉取 500 行历史（[-524 ..= -25]）
+    let mut page_req = capture_pane_request(target, Some(-524), Some(-25), true, None);
+    page_req.escape_ansi = true;
+    page_req.join_wrapped = true;
+    let page_res = handler
+        .handle(Request::CapturePane(Box::new(page_req)))
+        .await;
+    let page_bytes = page_res
+        .command_output()
+        .expect("history page capture returns stdout")
+        .stdout()
+        .to_vec();
+    let page_text = String::from_utf8_lossy(&page_bytes);
+    let lines: Vec<&str> = page_text.lines().collect();
+    assert_eq!(lines.len(), 500, "单页应精确返回 500 行历史");
+    assert!(
+        !page_text.contains("line-5000"),
+        "历史页不应与可见区最新行重叠"
+    );
+    // 验证页内顺序单调递增、无颠倒
+    let first_num = lines
+        .first()
+        .and_then(|l| l.split("line-").nth(1))
+        .and_then(|s| s.get(..4))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("parse first line number");
+    let last_num = lines
+        .last()
+        .and_then(|l| l.split("line-").nth(1))
+        .and_then(|s| s.get(..4))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("parse last line number");
+    assert_eq!(last_num - first_num + 1, 500);
+}

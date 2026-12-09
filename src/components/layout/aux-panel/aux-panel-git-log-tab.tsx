@@ -70,6 +70,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import {
   invalidateGitFolderCache,
   loadCachedGitLog,
+  peekCachedGitLog,
 } from "@/lib/git/git-folder-cache"
 import {
   getGitBranch,
@@ -902,7 +903,7 @@ function LogHeader({
   )
 }
 
-export function GitLogTab() {
+export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
   const t = useTranslations("Folder.gitLogTab")
   const tCommon = useTranslations("Folder.common")
   const isMobile = useIsMobile()
@@ -1143,9 +1144,9 @@ export function GitLogTab() {
   // check in `git_list_all_branches` would short-circuit on non-git folders
   // anyway, but skipping the call saves an unnecessary round trip.
   useEffect(() => {
-    if (!isGitRepo || notAGitRepo) return
+    if (!visible || !isGitRepo || notAGitRepo) return
     void refreshBranches()
-  }, [isGitRepo, notAGitRepo, refreshBranches])
+  }, [visible, isGitRepo, notAGitRepo, refreshBranches])
 
   // Resolve the current user for the "me" quick-pick on mount / git-presence
   // flip (cheap; the git-events effect below also refreshes it).
@@ -1154,8 +1155,9 @@ export function GitLogTab() {
       setMeName(null)
       return
     }
+    if (!visible) return
     void refreshCurrentUser()
-  }, [isGitRepo, notAGitRepo, refreshCurrentUser])
+  }, [visible, isGitRepo, notAGitRepo, refreshCurrentUser])
 
   // Load the per-folder recently-filtered authors when the folder changes.
   useEffect(() => {
@@ -1163,11 +1165,37 @@ export function GitLogTab() {
   }, [folder?.path])
 
   const fetchLog = useCallback(
-    async (options?: { inline?: boolean; branch?: string | null }) => {
+    async (options?: {
+      inline?: boolean
+      branch?: string | null
+      force?: boolean
+    }) => {
       const inline = options?.inline ?? false
+      const force = options?.force ?? false
       const branch = options?.branch ?? selectedBranch
       if (!folder?.path) return
-      if (inline) {
+      const queryArgs = {
+        limit: PAGE_SIZE,
+        branch: branch ?? undefined,
+        skip: 0,
+        author: selectedAuthor ?? undefined,
+        allBranches: branch === null,
+        withFiles: false,
+      }
+      // 切回已缓存项目时优先同步展示旧快照（SWR），避免切回先清屏闪烁骨架屏。
+      const cached = !force
+        ? peekCachedGitLog(folder.path, queryArgs)
+        : undefined
+      if (cached) {
+        setEntries(cached.entries)
+        entriesRef.current = cached.entries
+        const cachedMore = cached.has_more ?? cached.entries.length >= PAGE_SIZE
+        setHasMore(cachedMore)
+        hasMoreRef.current = cachedMore
+        setLoading(false)
+      }
+      const useInline = inline || Boolean(cached)
+      if (useInline) {
         setRefreshing(true)
       } else {
         setLoading(true)
@@ -1185,13 +1213,8 @@ export function GitLogTab() {
         // selectedBranch === null → the default "all branches" view. Always
         // skip file stats (withFiles=false) for speed; a commit's files load
         // in the center overview it opens.
-        const result = await loadCachedGitLog(folder.path, {
-          limit: PAGE_SIZE,
-          branch: branch ?? undefined,
-          skip: 0,
-          author: selectedAuthor ?? undefined,
-          allBranches: branch === null,
-          withFiles: false,
+        const result = await loadCachedGitLog(folder.path, queryArgs, {
+          force,
         })
         if (gen !== logGenRef.current) return
         setEntries(result.entries)
@@ -1231,9 +1254,10 @@ export function GitLogTab() {
   }, [folder?.path])
 
   const handleRefresh = useCallback(() => {
-    void fetchLog({ inline: true })
+    if (folder?.path) invalidateGitFolderCache(folder.path)
+    void fetchLog({ inline: true, force: true })
     void refreshCurrentUser()
-  }, [fetchLog, refreshCurrentUser])
+  }, [fetchLog, folder?.path, refreshCurrentUser])
 
   // Append the next page (older commits) via the backend `skip` offset. Reads
   // live length/flags from refs; a generation mismatch means a page-0 reload
@@ -1424,8 +1448,21 @@ export function GitLogTab() {
       setLoading(false)
       return
     }
+    // 面板不可见时不发起网络请求，切回可见后再按 SWR 校验。
+    if (!visible) return
     void fetchLog()
-  }, [folder?.path, isGitRepo, fetchLog])
+  }, [folder?.path, isGitRepo, fetchLog, visible])
+
+  // 订阅 workspace-state 增量信封：收到 Git 变更事件时主动失效缓存，确保下次加载拿到最新提交。
+  const subscribeWorkspaceEnvelopes = workspaceState.subscribeEnvelopes
+  useEffect(() => {
+    const path = folder?.path
+    if (!path || !subscribeWorkspaceEnvelopes) return
+    return subscribeWorkspaceEnvelopes(({ kind }) => {
+      if (kind !== "git_delta" && kind !== "resync_hint") return
+      invalidateGitFolderCache(path)
+    })
+  }, [folder?.path, subscribeWorkspaceEnvelopes])
 
   // What to run when a git event for the active folder arrives. Held in a ref so
   // the subscription effect below can depend only on `folder` — NOT on fetchLog /
@@ -1437,11 +1474,13 @@ export function GitLogTab() {
   const onGitEventRef = useRef<() => void>(() => {})
   useEffect(() => {
     onGitEventRef.current = () => {
+      if (folder?.path) invalidateGitFolderCache(folder.path)
+      if (!visible) return
       void refreshBranches()
       void refreshCurrentUser()
       void fetchLog({ inline: true })
     }
-  }, [refreshBranches, refreshCurrentUser, fetchLog])
+  }, [folder?.path, visible, refreshBranches, refreshCurrentUser, fetchLog])
 
   // Refresh branches & log on branch change, commit, or push. Keyed on the
   // numeric folder id (not the folder object) so a same-id object replacement

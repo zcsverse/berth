@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   applyDeltaToState,
+  evictWorkspaceStateStore,
   getWorkspaceStateStore,
+  MAX_WARM_STORES,
+  WARM_KEEP_ALIVE_MS,
   type WorkspaceStateView,
 } from "@/hooks/workspace/use-workspace-state-store"
 import * as api from "@/lib/api"
 import * as platform from "@/lib/platform"
+import { boundedDeviceReplica } from "@/lib/replica/bounded-device-replica"
 import type {
   FileTreeNode,
   WorkspaceDelta,
@@ -52,6 +56,7 @@ const drain = () => vi.advanceTimersByTimeAsync(0)
 
 beforeEach(() => {
   vi.useFakeTimers()
+  boundedDeviceReplica.clearAll()
   mockedApi.startWorkspaceStateStream.mockReset()
   mockedApi.stopWorkspaceStateStream.mockReset()
   mockedApi.getWorkspaceSnapshot.mockReset()
@@ -81,7 +86,7 @@ describe("workspace state store full/paths token machine", () => {
     )
 
     store.release(token)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
     expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledWith(
       "/machine/t1",
       false
@@ -119,7 +124,7 @@ describe("workspace state store full/paths token machine", () => {
 
     store.release(fullToken)
     store.release(pathsToken)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   })
 
   it("downgrades full→paths on last full release, keeping the stream alive", async () => {
@@ -148,11 +153,11 @@ describe("workspace state store full/paths token machine", () => {
     )
 
     // The stream survives: no shutdown while the paths token remains.
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
     expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledTimes(1)
 
     store.release(pathsToken)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
     expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledTimes(2)
     expect(mockedApi.stopWorkspaceStateStream).toHaveBeenLastCalledWith(
       "/machine/t3",
@@ -169,14 +174,14 @@ describe("workspace state store full/paths token machine", () => {
     store.release(first)
     store.release(first)
     store.release(first)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
 
     // `second` still holds the stream — the duplicate releases must not
     // have driven the token count to zero.
     expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
 
     store.release(second)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
     expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledTimes(1)
   })
 
@@ -204,7 +209,7 @@ describe("workspace state store full/paths token machine", () => {
     )
 
     store.release(token2)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   })
 
   it("reconciles a full token acquired while the initial paths start is in flight", async () => {
@@ -234,7 +239,7 @@ describe("workspace state store full/paths token machine", () => {
 
     store.release(fullToken)
     store.release(pathsToken)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   })
 })
 
@@ -252,10 +257,84 @@ it("does not resync a directory whose stream failed to start", async () => {
     expect(mockedApi.getWorkspaceSnapshot).not.toHaveBeenCalled()
     expect(store.getSnapshot().health).toBe("degraded")
     store.release(token)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   } finally {
     errorLog.mockRestore()
   }
+})
+
+describe("workspace state store warm keep-alive pool", () => {
+  it("AC-001: 切走 10 秒后切回复用 Warm 流，不触发 stop 或二次 start", async () => {
+    const store = getWorkspaceStateStore("/warm/ac001")
+    const token = store.acquire("full")
+    await drain()
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenCalledTimes(1)
+
+    store.release(token)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+
+    const token2 = store.acquire("full")
+    await drain()
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenCalledTimes(1)
+
+    store.release(token2)
+    await evictWorkspaceStateStore("/warm/ac001")
+  })
+
+  it("AC-002: 连续切走超过 MAX_WARM_STORES 个项目时立即按 LRU 淘汰最早的 Warm 流", async () => {
+    expect(MAX_WARM_STORES).toBe(3)
+    const roots = ["/warm/p1", "/warm/p2", "/warm/p3", "/warm/p4"]
+    const stores = roots.map((r) => getWorkspaceStateStore(r))
+    const tokens = stores.map((s) => s.acquire("full"))
+    await drain()
+
+    // 依次释放前 3 个项目，均保持 Warm，不触发关闭
+    for (let i = 0; i < MAX_WARM_STORES; i += 1) {
+      stores[i].release(tokens[i])
+    }
+    await drain()
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+
+    // 释放第 4 个项目，超出 MAX_WARM_STORES，立即淘汰最早的 /warm/p1
+    stores[3].release(tokens[3])
+    await drain()
+    expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledTimes(1)
+    expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledWith(
+      "/warm/p1",
+      true
+    )
+
+    for (const root of roots) {
+      await evictWorkspaceStateStore(root)
+    }
+  })
+
+  it("AC-003: 空闲超过 WARM_KEEP_ALIVE_MS 后自动关闭流并在后续回收 store 实例", async () => {
+    const store = getWorkspaceStateStore("/warm/ac003")
+    const token = store.acquire("full")
+    await drain()
+
+    store.release(token)
+    // 未到期前保持存活
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS - 1_000)
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+
+    // 超过 WARM_KEEP_ALIVE_MS 后关闭流
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledTimes(1)
+    expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledWith(
+      "/warm/ac003",
+      true
+    )
+
+    // 超过 STORE_EVICT_DELAY_MS（120s）后从内存缓存回收
+    await vi.advanceTimersByTimeAsync(125_000)
+    const recreated = getWorkspaceStateStore("/warm/ac003")
+    expect(recreated).not.toBe(store)
+    await evictWorkspaceStateStore("/warm/ac003")
+  })
 })
 
 const file = (path: string): FileTreeNode => ({
@@ -418,7 +497,7 @@ describe("workspace state events that cannot be applied", () => {
     expect(mockedApi.getWorkspaceSnapshot).toHaveBeenCalledTimes(1)
     expect(store.getSnapshot().health).toBe("healthy")
     store.release(token)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   })
 
   it("falls back to a full snapshot when a replayed patch does not fit", async () => {
@@ -450,6 +529,77 @@ describe("workspace state events that cannot be applied", () => {
     expect(store.getSnapshot().tree).toEqual([file("fresh")])
     expect(store.getSnapshot().health).toBe("healthy")
     store.release(token)
-    await vi.advanceTimersByTimeAsync(700)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
+  })
+
+  it("AC-B10: 冷启动携带本地镜像 treeHash/gitHash，命中 unchanged 时保留本地文件树", async () => {
+    const root = "/remote/digest-handshake"
+    const cachedTree = [file("README.md"), file("src/main.ts")]
+    const cachedGit = [
+      { path: "src/main.ts", status: "M", additions: 3, deletions: 1 },
+    ]
+
+    mockedApi.startWorkspaceStateStream.mockResolvedValueOnce({
+      ...fullSnapshot(root, 1),
+      tree_snapshot: cachedTree,
+      git_snapshot: cachedGit,
+      tree_hash: "tree-hash-v1",
+      git_hash: "git-hash-v1",
+    })
+    mockedApi.getWorkspaceSnapshot.mockResolvedValueOnce({
+      ...fullSnapshot(root, 1),
+      full: false,
+      tree_snapshot: null,
+      git_snapshot: null,
+      deltas: [],
+    })
+
+    const store1 = getWorkspaceStateStore(root)
+    const token1 = store1.acquire("full")
+    await drain()
+    expect(store1.getSnapshot().tree).toEqual(cachedTree)
+    expect(store1.getSnapshot().git).toEqual(cachedGit)
+
+    // 模拟 Warm 池淘汰 / 客户端重启（驱逐内存 store）
+    store1.release(token1)
+    await evictWorkspaceStateStore(root)
+
+    // 重开后：从本地有界镜像 0ms 还原文件树与 git，并携带 treeHash/gitHash 握手
+    mockedApi.startWorkspaceStateStream.mockResolvedValueOnce({
+      ...fullSnapshot(root, 0),
+      tree_snapshot: null,
+      git_snapshot: null,
+      tree_hash: "tree-hash-v1",
+      git_hash: "git-hash-v1",
+      tree_unchanged: true,
+      git_unchanged: true,
+    })
+    mockedApi.getWorkspaceSnapshot.mockResolvedValueOnce({
+      ...fullSnapshot(root, 0),
+      full: false,
+      tree_snapshot: null,
+      git_snapshot: null,
+      deltas: [],
+    })
+
+    const store2 = getWorkspaceStateStore(root)
+    // 0ms 即呈现本地镜像中的文件树与 git 状态
+    expect(store2.getSnapshot().tree).toEqual(cachedTree)
+    expect(store2.getSnapshot().git).toEqual(cachedGit)
+
+    const token2 = store2.acquire("full")
+    await drain()
+
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenLastCalledWith(
+      root,
+      true,
+      { treeHash: "tree-hash-v1", gitHash: "git-hash-v1" }
+    )
+    // 远端返回 tree_unchanged/git_unchanged 且正文为 null 时，完整保留本地树与 git
+    expect(store2.getSnapshot().tree).toEqual(cachedTree)
+    expect(store2.getSnapshot().git).toEqual(cachedGit)
+
+    store2.release(token2)
+    await evictWorkspaceStateStore(root)
   })
 })

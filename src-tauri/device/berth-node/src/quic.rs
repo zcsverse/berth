@@ -50,7 +50,7 @@ impl QuicListener {
         let (cert, key, cert_sha256) = generate_ephemeral_cert()?;
         let token = generate_token()?;
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| io::Error::other(e.to_string()))?
@@ -151,7 +151,7 @@ pub async fn connect_quic(
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedCertVerifier {
         expected_sha256,
         provider: provider.clone(),

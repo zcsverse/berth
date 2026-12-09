@@ -16,13 +16,14 @@ members = [
     "terminal/sdk/berth-term-sdk",
     "terminal/cli/berth-cli",
     "device/berth-node",
+    "device/berth-mesh",
     "core/berth-core",
 ]
 default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.40.5"
+version = "0.40.6"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"

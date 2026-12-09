@@ -489,50 +489,56 @@ impl PaneOutputSender {
         self.receiver(cursor, passthrough_floor_sequence, None)
     }
 
-    pub(crate) fn subscribe_from_oldest(&self) -> PaneOutputReceiver {
-        let (cursor, passthrough_floor_sequence) = {
+    pub(crate) fn subscribe_for_start(
+        &self,
+        start: berth_term_proto::PaneOutputSubscriptionStart,
+        guarded: bool,
+    ) -> PaneOutputReceiver {
+        let (cursor, floor) = {
             let state = self
                 .inner
                 .state
                 .lock()
                 .expect("pane output state mutex must not be poisoned");
-            (state.cursor_from_oldest(), state.next_sequence())
-        };
-        self.receiver(cursor, passthrough_floor_sequence, None)
-    }
-
-    pub(crate) fn subscribe_guarded(&self, oldest: bool) -> PaneOutputReceiver {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .expect("pane output state mutex must not be poisoned");
-        let (cursor, floor) = if oldest {
-            (state.cursor_from_oldest(), state.next_sequence())
-        } else {
-            let cursor = state.cursor_from_now();
-            let floor = cursor.next_sequence();
-            (cursor, floor)
+            match start {
+                berth_term_proto::PaneOutputSubscriptionStart::Now => {
+                    let cursor = state.cursor_from_now();
+                    let floor = cursor.next_sequence();
+                    (cursor, floor)
+                }
+                berth_term_proto::PaneOutputSubscriptionStart::Oldest => {
+                    (state.cursor_from_oldest(), state.next_sequence())
+                }
+                berth_term_proto::PaneOutputSubscriptionStart::FromSequence(seq) => (
+                    state.ring.cursor_from_sequence_for_resume(seq),
+                    state.next_sequence(),
+                ),
+            }
         };
         let mut receiver = self.receiver(cursor, floor, None);
-        receiver.expected_generation = Some(self.current_generation());
+        if guarded {
+            receiver.expected_generation = Some(self.current_generation());
+        }
         receiver
     }
 
     #[allow(dead_code)]
+    pub(crate) fn subscribe_guarded(&self, oldest: bool) -> PaneOutputReceiver {
+        self.subscribe_for_start(
+            if oldest {
+                berth_term_proto::PaneOutputSubscriptionStart::Oldest
+            } else {
+                berth_term_proto::PaneOutputSubscriptionStart::Now
+            },
+            true,
+        )
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn subscribe_from_sequence(&self, sequence: u64) -> PaneOutputReceiver {
-        let passthrough_floor_sequence = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .expect("pane output state mutex must not be poisoned");
-            state.next_sequence()
-        };
-        self.receiver(
-            OutputRing::cursor_from_sequence(sequence),
-            passthrough_floor_sequence,
-            None,
+        self.subscribe_for_start(
+            berth_term_proto::PaneOutputSubscriptionStart::FromSequence(sequence),
+            false,
         )
     }
 
@@ -997,7 +1003,8 @@ mod tests {
             );
         }
 
-        let mut receiver = sender.subscribe_from_oldest();
+        let mut receiver = sender
+            .subscribe_for_start(berth_term_proto::PaneOutputSubscriptionStart::Oldest, false);
         let Some(OutputCursorItem::Event(event)) = receiver.try_recv() else {
             panic!("oldest subscriptions should still replay retained detached events");
         };
@@ -1030,7 +1037,8 @@ mod tests {
             b"historic-image".to_vec(),
             vec![TerminalPassthrough::kitty_graphics(0, 0, b"Gf=100;AAAA")],
         );
-        let mut receiver = sender.subscribe_from_oldest();
+        let mut receiver = sender
+            .subscribe_for_start(berth_term_proto::PaneOutputSubscriptionStart::Oldest, false);
 
         let Some(OutputCursorItem::Event(event)) = receiver.try_recv() else {
             panic!("receiver should replay retained bytes");
@@ -1086,7 +1094,8 @@ mod tests {
         assert_eq!(sender.inner.receiver_count.load(Ordering::Relaxed), 1);
         assert_eq!(sender.inner.fast_receiver_count.load(Ordering::Relaxed), 0);
         {
-            let _second = sender.subscribe_from_oldest();
+            let _second = sender
+                .subscribe_for_start(berth_term_proto::PaneOutputSubscriptionStart::Oldest, false);
             assert_eq!(sender.inner.receiver_count.load(Ordering::Relaxed), 2);
             assert_eq!(sender.inner.fast_receiver_count.load(Ordering::Relaxed), 0);
             let _live = sender.subscribe_live_from_sequence(0);

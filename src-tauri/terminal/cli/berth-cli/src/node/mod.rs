@@ -9,38 +9,27 @@
 //! 请求直接调与 `berth project / terminal / session / task / knowledge` 相同的领域代码，不经 GUI、
 //! 不起 `berth` 子进程。终端输入、尺寸、接入按发出顺序在每会话一个的工作者里执行，其余请求并发。
 
-mod files;
-mod tunnel;
 mod views;
 
-use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use berth_node::api::{self, ApiError, Push, Reply, Request};
-use berth_node::{Decoder, Event, Frame, Outgoing, Priority, Session, SessionId};
+use berth_node::api::{ApiError, Request};
+use berth_node::server::{files, Answer, BoxFuture, Duplex, Handler, Hub};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::{CliError, EXIT_DAEMON_UNAVAILABLE, EXIT_TARGET_NOT_FOUND, EXIT_USER_ERROR};
 
 /// 没有连接的会话保留多久；没有会话的服务保留多久。
 const LINGER: Duration = Duration::from_secs(600);
-/// 新连接必须在这之内发来 Hello。
-const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
-/// 已握手连接这么久没有收到字节就当断线。
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// 写不出去这么久就当连接断了。
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 请求处理的共用环境。
 pub(crate) struct Ctx {
@@ -58,15 +47,48 @@ impl Ctx {
         }
     }
 
-    /// 文件访问范围：对方库里全部项目的根目录。
-    async fn scope(&self) -> Result<files::Scope, ApiError> {
-        let roots: Vec<PathBuf> = views::catalog()
-            .await?
-            .into_iter()
-            .map(|entry| PathBuf::from(entry.path))
-            .collect();
-        Ok(files::Scope::new(roots))
+}
+
+impl Handler for Ctx {
+    fn handle(&self, request: Request, body: Vec<u8>) -> BoxFuture<Answer> {
+        Box::pin(handle(self.probe.clone(), request, body))
     }
+
+    fn connect_host(&self) -> BoxFuture<Option<Box<dyn Duplex>>> {
+        Box::pin(async {
+            let conn = connect_host(&data_dir().join("remote.sock")).await?;
+            Some(Box::new(conn) as Box<dyn Duplex>)
+        })
+    }
+}
+
+/// 文件访问范围：对方库里全部项目的根目录。
+async fn scope() -> Result<files::Scope, ApiError> {
+    let roots: Vec<PathBuf> = views::catalog()
+        .await?
+        .into_iter()
+        .map(|entry| PathBuf::from(entry.path))
+        .collect();
+    Ok(files::Scope::new(roots))
+}
+
+/// 连设备 socket；宿主没在运行而这里能起无头宿主（无显示器）时直接拉起 `berth serve`，等它监听。
+async fn connect_host(socket: &Path) -> Option<UnixStream> {
+    if let Ok(conn) = UnixStream::connect(socket).await {
+        return Some(conn);
+    }
+    if !crate::gui_launch::can_launch_host() {
+        return None;
+    }
+    // 两条线同时到时各拉一次，多出的那个无头宿主拿不到锁会自行退出。
+    let _ = tokio::task::spawn_blocking(crate::gui_launch::spawn_headless_host).await;
+    for _ in 0..50 {
+        if let Ok(conn) = UnixStream::connect(socket).await {
+            return Some(conn);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
 }
 
 fn api_error(error: CliError) -> ApiError {
@@ -193,9 +215,10 @@ pub(crate) fn serve() -> Result<(), CliError> {
     let executable = std::env::current_exe()
         .ok()
         .and_then(|path| Executable::new(path).ok());
-    let ctx = Ctx::new(&data_dir());
+    let data = data_dir();
+    let ctx = Ctx::new(&data);
     runtime()?
-        .block_on(serve_at(&path, ctx, LINGER, executable))
+        .block_on(serve_at(&path, ctx, LINGER, executable, Some(data)))
         .map_err(CliError::from_runtime)
 }
 
@@ -241,17 +264,17 @@ async fn serve_at(
     ctx: Ctx,
     linger: Duration,
     executable: Option<Executable>,
+    mesh: Option<PathBuf>,
 ) -> io::Result<()> {
     let Some(listener) = bind(path)? else {
         return Ok(());
     };
     ctx.probe.start_background();
-    let hub = Arc::new(Hub {
-        sessions: Mutex::new(HashMap::new()),
-        epoch: AtomicU64::new(0),
-        ctx: Arc::new(ctx),
-        linger,
-    });
+    let hub = Hub::new(Arc::new(ctx), linger);
+    let mesh_held = Arc::new(AtomicBool::new(false));
+    if let Some(data) = mesh {
+        tokio::spawn(mesh_fallback(data, hub.clone(), mesh_held.clone()));
+    }
     let mut idle_since = Some(Instant::now());
     let socket = std::fs::metadata(path)?;
     let mut check = tokio::time::interval(Duration::from_secs(5).min(linger));
@@ -270,7 +293,7 @@ async fn serve_at(
             remove_socket(path, &socket);
             return Ok(());
         }
-        if hub.sessions.lock().expect("hub lock").is_empty() {
+        if !mesh_held.load(Ordering::Relaxed) && hub.is_idle() {
             let since = *idle_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= linger {
                 remove_socket(path, &socket);
@@ -282,6 +305,48 @@ async fn serve_at(
     }
 }
 
+/// 已入网时 mesh 身份归宿主：宿主没在跑就拉起无头宿主；拉不起（只装了 CLI，或有显示器而 GUI 没开）
+/// 由节点兜底持有身份（`held` 期间不因空闲退出），宿主出现后让出（宿主每 5 秒重试接手）。
+async fn mesh_fallback(data: PathBuf, hub: Arc<Hub>, held: Arc<AtomicBool>) {
+    let socket = data.join("remote.sock");
+    let mut daemon: Option<berth_mesh::MeshInboundHandle> = None;
+    loop {
+        let joined = matches!(berth_mesh::MeshMembership::load(&data), Ok(Some(_)));
+        if !joined || connect_host(&socket).await.is_some() {
+            if let Some(daemon) = daemon.take() {
+                daemon.shutdown().await;
+            }
+        } else if daemon.is_none() {
+            let hub = hub.clone();
+            daemon = berth_mesh::MeshInboundDaemon::start(
+                &data,
+                env!("CARGO_PKG_VERSION"),
+                move |accepted| {
+                    let hub = hub.clone();
+                    async move {
+                        let berth_node::client::Link {
+                            reader,
+                            writer,
+                            guard,
+                            ..
+                        } = accepted.into_link();
+                        hub.serve(reader, writer).await;
+                        drop(guard);
+                    }
+                },
+            )
+            .await
+            .ok()
+            .flatten();
+        }
+        held.store(daemon.is_some(), Ordering::Relaxed);
+        if !joined {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
 fn remove_socket(path: &Path, original: &std::fs::Metadata) {
     if std::fs::metadata(path)
         .is_ok_and(|current| (current.dev(), current.ino()) == (original.dev(), original.ino()))
@@ -290,339 +355,10 @@ fn remove_socket(path: &Path, original: &std::fs::Metadata) {
     }
 }
 
-struct Hub {
-    sessions: Mutex<HashMap<SessionId, UnboundedSender<Cmd>>>,
-    epoch: AtomicU64,
-    ctx: Arc<Ctx>,
-    linger: Duration,
-}
-
-impl Hub {
-    fn route(self: &Arc<Self>, id: SessionId) -> UnboundedSender<Cmd> {
-        let mut sessions = self.sessions.lock().expect("hub lock");
-        if let Some(tx) = sessions.get(&id).filter(|tx| !tx.is_closed()) {
-            return tx.clone();
-        }
-        let (tx, rx) = unbounded_channel();
-        sessions.insert(id, tx.clone());
-        let actor = Actor::new(
-            self.ctx.clone(),
-            Arc::downgrade(self),
-            tx.clone(),
-            rx,
-            self.linger,
-        );
-        let hub = self.clone();
-        tokio::spawn(async move {
-            actor.run().await;
-            hub.sessions.lock().expect("hub lock").remove(&id);
-        });
-        tx
-    }
-}
-
-type NodeWriter = Box<dyn AsyncWrite + Send + Unpin>;
-
-async fn read_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    decoder: &mut Decoder,
-    buf: &mut [u8],
-) -> io::Result<Frame> {
-    loop {
-        match decoder.next_frame() {
-            Ok(Some(frame)) => return Ok(frame),
-            Ok(None) => {}
-            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
-        }
-        let n = tokio::time::timeout(READ_TIMEOUT, reader.read(buf))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        decoder.push(&buf[..n]);
-    }
-}
-
-/// 一条字节流：读到 Hello 后交给对应会话，之后把收到的帧转过去。
+/// 一条字节流：交给会话中枢。
 async fn connection(hub: Arc<Hub>, stream: UnixStream) {
     let (reader, writer) = stream.into_split();
-    connection_io(hub, reader, Box::new(writer)).await;
-}
-
-/// 通用字节流入口：Unix socket（SSH 管道）与 QUIC 双向流共用同一逻辑，按 `SessionId` 无缝接管续传。
-async fn connection_io<R: AsyncRead + Unpin>(hub: Arc<Hub>, mut reader: R, writer: NodeWriter) {
-    let mut decoder = Decoder::synced();
-    let mut buf = vec![0; 64 * 1024];
-    let hello = tokio::time::timeout(
-        HELLO_TIMEOUT,
-        read_frame(&mut reader, &mut decoder, &mut buf),
-    )
-    .await;
-    let Ok(Ok(hello @ Frame::Hello { .. })) = hello else {
-        return;
-    };
-    let Frame::Hello { session, .. } = &hello else {
-        unreachable!("matched above")
-    };
-    let epoch = hub.epoch.fetch_add(1, Ordering::Relaxed);
-    let tx = hub.route(*session);
-    if tx
-        .send(Cmd::Transport {
-            epoch,
-            writer,
-            hello,
-        })
-        .is_err()
-    {
-        return;
-    }
-    loop {
-        let message = match read_frame(&mut reader, &mut decoder, &mut buf).await {
-            Ok(frame) => Cmd::Frame { epoch, frame },
-            Err(_) => Cmd::Lost { epoch },
-        };
-        let lost = matches!(message, Cmd::Lost { .. });
-        if tx.send(message).is_err() || lost {
-            return;
-        }
-    }
-}
-
-/// 会话收到的输入。
-pub(crate) enum Cmd {
-    /// 新字节流。
-    Transport {
-        epoch: u64,
-        writer: NodeWriter,
-        hello: Frame,
-    },
-    /// 字节流上的一帧。
-    Frame { epoch: u64, frame: Frame },
-    /// 字节流断了。
-    Lost { epoch: u64 },
-    /// 请求处理完。
-    Reply {
-        id: u64,
-        priority: Priority,
-        payload: Vec<u8>,
-    },
-    /// 推送给客户端。
-    Push(Push, Vec<u8>),
-}
-
-/// 一个会话：持有 [`Session`] 与当前字节流，派发请求、写出帧。
-struct Actor {
-    ctx: Arc<Ctx>,
-    hub: std::sync::Weak<Hub>,
-    session: Session,
-    writer: Option<(u64, NodeWriter)>,
-    tx: UnboundedSender<Cmd>,
-    rx: UnboundedReceiver<Cmd>,
-    tasks: HashMap<u64, AbortHandle>,
-    next_push: u64,
-    tunnels: tunnel::Tunnels,
-    idle_since: Option<Instant>,
-    linger: Duration,
-}
-
-impl Actor {
-    fn new(
-        ctx: Arc<Ctx>,
-        hub: std::sync::Weak<Hub>,
-        tx: UnboundedSender<Cmd>,
-        rx: UnboundedReceiver<Cmd>,
-        linger: Duration,
-    ) -> Self {
-        Self {
-            ctx,
-            hub,
-            session: Session::server(),
-            writer: None,
-            tx,
-            rx,
-            tasks: HashMap::new(),
-            next_push: 1,
-            tunnels: tunnel::Tunnels::default(),
-            idle_since: Some(Instant::now()),
-            linger,
-        }
-    }
-
-    async fn run(mut self) {
-        loop {
-            self.flush().await;
-            let session = &self.session;
-            self.tunnels
-                .backlog(|priority| session.queued_bytes(priority));
-            if self.drain_events() {
-                continue;
-            }
-            let wake = self.session.next_timeout().map(Instant::from_std);
-            let expire = self.idle_since.map(|since| since + self.linger);
-            tokio::select! {
-                cmd = self.rx.recv() => match cmd {
-                    Some(cmd) => self.on_cmd(cmd),
-                    None => break,
-                },
-                _ = sleep_until(wake) => self.session.handle_timeout(std::time::Instant::now()),
-                _ = sleep_until(expire) => break,
-            }
-        }
-        for task in self.tasks.values() {
-            task.abort();
-        }
-    }
-
-    fn lost(&mut self) {
-        self.writer = None;
-        self.session.disconnected();
-        self.idle_since = Some(Instant::now());
-    }
-
-    async fn flush(&mut self) {
-        let now = std::time::Instant::now();
-        while let Some(bytes) = self.session.poll_transmit(now) {
-            let Some((_, writer)) = self.writer.as_mut() else {
-                return;
-            };
-            let written = tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(&bytes)).await;
-            if !matches!(written, Ok(Ok(()))) {
-                self.lost();
-                return;
-            }
-        }
-    }
-
-    /// 处理会话事件；返回是否有事件（可能产生了要写出的帧）。
-    fn drain_events(&mut self) -> bool {
-        let mut any = false;
-        while let Some(event) = self.session.poll_event() {
-            any = true;
-            match event {
-                Event::Message(message) if !message.reply => {
-                    self.dispatch(message.id, &message.payload)
-                }
-                Event::Cancelled { id, reply: false } => {
-                    if let Some(task) = self.tasks.remove(&id) {
-                        task.abort();
-                    }
-                }
-                _ => {}
-            }
-        }
-        any
-    }
-
-    fn reply(&mut self, id: u64, priority: Priority, result: Result<(Value, Vec<u8>), ApiError>) {
-        let payload = match result {
-            Ok((value, body)) => api::encode(&Reply::Ok(value), &body),
-            Err(error) => api::encode(&Reply::Err(error), &[]),
-        };
-        self.session.send(Outgoing::reply(id, priority, payload));
-    }
-
-    fn dispatch(&mut self, id: u64, payload: &[u8]) {
-        let (request, body) = match api::decode::<Request>(payload) {
-            Ok(decoded) => decoded,
-            Err(error) => return self.reply(id, Priority::Normal, Err(error)),
-        };
-        let body = body.to_vec();
-        if request.tunnel() {
-            let priority = request.priority();
-            match request {
-                Request::Connect { stream, lane } => {
-                    self.tunnels.connect(stream, lane, self.tx.clone())
-                }
-                Request::Send { stream, offset, .. } => self.tunnels.send(stream, offset, body),
-                Request::Shut { stream } => self.tunnels.shut(stream),
-                _ => {}
-            }
-            return self.reply(id, priority, Ok((Value::Null, Vec::new())));
-        }
-        if matches!(request, Request::QuicBootstrap) {
-            let result = match self.hub.upgrade() {
-                Some(hub) => start_quic_bootstrap(hub),
-                None => Err(ApiError::new("unavailable", "node hub closed")),
-            };
-            return self.reply(id, Priority::Normal, result);
-        }
-        let (ctx, tx) = (self.ctx.clone(), self.tx.clone());
-        let priority = request.priority();
-        let task = tokio::spawn(async move {
-            let payload = match handle(&ctx, request, body).await {
-                Ok((value, body)) => api::encode(&Reply::Ok(value), &body),
-                Err(error) => api::encode(&Reply::Err(error), &[]),
-            };
-            let _ = tx.send(Cmd::Reply {
-                id,
-                priority,
-                payload,
-            });
-        });
-        self.tasks.insert(id, task.abort_handle());
-    }
-
-    fn on_cmd(&mut self, cmd: Cmd) {
-        let now = std::time::Instant::now();
-        let current = |epoch: u64, writer: &Option<(u64, NodeWriter)>| {
-            writer.as_ref().is_some_and(|(e, _)| *e == epoch)
-        };
-        match cmd {
-            Cmd::Transport {
-                epoch,
-                writer,
-                hello,
-            } => {
-                // 旧字节流（若还在）随之关闭。
-                self.writer = Some((epoch, writer));
-                self.idle_since = None;
-                if self.session.handle(now, hello).is_err() {
-                    // 版本不一致：Reject 已排队，写出后断开。
-                    let (tx, epoch) = (self.tx.clone(), epoch);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        let _ = tx.send(Cmd::Lost { epoch });
-                    });
-                }
-            }
-            Cmd::Frame { epoch, frame } if current(epoch, &self.writer) => {
-                if self.session.handle(now, frame).is_err() {
-                    self.lost();
-                }
-            }
-            Cmd::Lost { epoch } if current(epoch, &self.writer) => self.lost(),
-            Cmd::Frame { .. } | Cmd::Lost { .. } => {}
-            Cmd::Reply {
-                id,
-                priority,
-                payload,
-            } => {
-                self.tasks.remove(&id);
-                self.session.send(Outgoing::reply(id, priority, payload));
-            }
-            Cmd::Push(event, body) => self.push(event, body),
-        }
-    }
-
-    fn push(&mut self, event: Push, body: Vec<u8>) {
-        let priority = match &event {
-            Push::Data { stream, .. } | Push::Closed { stream, .. } => {
-                self.tunnels.lane(*stream).into()
-            }
-        };
-        let id = self.next_push;
-        self.next_push += 1;
-        let payload = api::encode(&event, &body);
-        self.session.send(Outgoing::request(id, priority, payload));
-    }
-}
-
-async fn sleep_until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
+    hub.serve(reader, Box::new(writer)).await;
 }
 
 async fn blocking<T: Send + 'static>(
@@ -635,33 +371,17 @@ fn value(result: Result<impl serde::Serialize, ApiError>) -> Result<(Value, Vec<
     Ok((serde_json::to_value(result?).map_err(internal)?, Vec::new()))
 }
 
-/// 启动一次性 QUIC UDP 监听（随机端口、一次性 Ed25519 自签证书指纹、一次性令牌），
-/// 等待客户端在 10 秒内接入并校验令牌后，无缝接入 `connection_io` 接管会话。
-fn start_quic_bootstrap(hub: Arc<Hub>) -> Result<(Value, Vec<u8>), ApiError> {
-    let bind_addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
-    let listener = berth_node::quic::QuicListener::bind(bind_addr).map_err(internal)?;
-    let info = listener.info().clone();
-    tokio::spawn(async move {
-        if let Ok((recv, send, _conn)) = listener
-            .accept_authenticated(Duration::from_secs(10))
-            .await
-        {
-            connection_io(hub, recv, Box::new(send)).await;
-            drop(_conn);
-            drop(listener);
-        }
-    });
-    value(Ok::<_, ApiError>(info))
-}
-
 /// 请求（隧道之外）。
-async fn handle(ctx: &Ctx, request: Request, body: Vec<u8>) -> Result<(Value, Vec<u8>), ApiError> {
+async fn handle(
+    probe: Arc<berth_node::probe::ProbeRuntime>,
+    request: Request,
+    body: Vec<u8>,
+) -> Answer {
     match request {
         Request::Device => value(views::device().await),
         Request::ProjectAdd { path } => value(blocking(move || views::project_add(&path)).await),
-        Request::Dirs { path } => value(blocking(move || views::dirs(path.as_deref())).await),
+        Request::Dirs { path } => value(blocking(move || files::dirs(path.as_deref())).await),
         Request::Stats => {
-            let probe = Arc::clone(&ctx.probe);
             value(
                 blocking(move || {
                     let stats = berth_node::stats::collect()
@@ -673,56 +393,19 @@ async fn handle(ctx: &Ctx, request: Request, body: Vec<u8>) -> Result<(Value, Ve
             )
         }
         Request::ProbeSync { config } => {
-            ctx.probe.sync(config);
+            probe.sync(config);
             value(Ok::<_, ApiError>(json!({ "ok": true })))
         }
         Request::ProbeSnapshot => {
-            let probe = Arc::clone(&ctx.probe);
             value(blocking(move || Ok(probe.snapshot())).await)
         }
         Request::ProbeHistory { hours } => {
-            let probe = Arc::clone(&ctx.probe);
             value(blocking(move || Ok(probe.history(hours))).await)
         }
         request => {
-            let scope = ctx.scope().await?;
-            blocking(move || file_request(&scope, request, &body)).await
+            let scope = scope().await?;
+            blocking(move || files::request(&scope, request, &body)).await
         }
-    }
-}
-
-fn file_request(
-    scope: &files::Scope,
-    request: Request,
-    body: &[u8],
-) -> Result<(Value, Vec<u8>), ApiError> {
-    match request {
-        Request::PutBegin { path, size, sha256 } => value(
-            files::put_begin(scope, &path, size, &sha256).map(|offset| json!({ "offset": offset })),
-        ),
-        Request::PutChunk {
-            path,
-            sha256,
-            offset,
-        } => {
-            if body.len() > api::MAX_PUT_CHUNK {
-                return Err(ApiError::new("invalid", "chunk too large"));
-            }
-            value(
-                files::put_chunk(scope, &path, &sha256, offset, body)
-                    .map(|offset| json!({ "offset": offset })),
-            )
-        }
-        Request::PutFinish { path, sha256 } => value(files::put_finish(scope, &path, &sha256)),
-        Request::GetBegin { path } => value(files::get_begin(scope, &path)),
-        Request::GetChunk { path, offset, len } => {
-            let len = len.min(api::MAX_PUT_CHUNK as u64);
-            Ok((Value::Null, files::get_chunk(scope, &path, offset, len)?))
-        }
-        other => Err(ApiError::new(
-            "invalid",
-            format!("unexpected request {other:?}"),
-        )),
     }
 }
 

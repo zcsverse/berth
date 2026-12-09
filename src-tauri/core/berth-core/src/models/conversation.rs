@@ -219,6 +219,16 @@ pub struct DbConversationDetail {
     /// 读取前的源文件变化标记，见 `get_conversation_source_revision`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// 全量 `turns` 的内容指纹（用于下次增量拉取校验前 N 轮未被截断或改写）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_epoch: Option<String>,
+    /// 增量拉取结果标记：`Some(false)` 表示本次仅返回 `after_turn_index` 之后的增量 turns；
+    /// `Some(true)` 表示因源内容截断/改写已回退全量；未请求增量时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<bool>,
+    /// 增量响应对应的起始轮次下标（仅 `full == Some(false)` 时出现）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_turn_index: Option<usize>,
     /// 会话在项目群里的归属；项目没有群或会话不在任何群目录下时为空。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_link: Option<SessionGroupLink>,

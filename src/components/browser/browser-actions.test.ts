@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   looksLikeBrowserUrl,
+  nextPlacementSeq,
   normalizeBrowserUrl,
   openBrowserTab,
   updateBrowserTabMeta,
@@ -8,6 +9,15 @@ import {
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 
 describe("browser actions", () => {
+  it("摆放序号严格递增，且不小于毫秒时间底（界面重载后仍比后端记录的新）", () => {
+    const before = Date.now() * 1000
+    const first = nextPlacementSeq()
+    const second = nextPlacementSeq()
+    expect(first).toBeGreaterThanOrEqual(before)
+    expect(second).toBeGreaterThan(first)
+    expect(Number.isSafeInteger(second)).toBe(true)
+  })
+
   it("normalizes urls, local ports, domains, and search queries", () => {
     expect(normalizeBrowserUrl(":3000")).toBe("http://localhost:3000")
     expect(normalizeBrowserUrl("localhost:5173/app")).toBe(

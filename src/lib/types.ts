@@ -748,6 +748,12 @@ export interface DbConversationDetail {
   in_flight_user_turn_id?: string | null
   /** 读取前的源文件变化标记；与 `getConversationSourceRevision` 不同即有新内容。 */
   source_revision?: string | null
+  /** 全量 `turns` 的内容指纹（下次增量拉取用于校验前缀未被截断或改写）。 */
+  source_epoch?: string | null
+  /** 增量拉取标记：`false` 为增量片段，`true` 为已回退全量；未请求增量时缺省。 */
+  full?: boolean
+  /** 增量响应的起始轮次下标（仅 `full === false` 时存在）。 */
+  after_turn_index?: number
   /** 会话在项目群里的归属；项目没有群或会话不在群目录下时缺省。 */
   group_link?: {
     /** 群的内部名（读写群账本用）。 */
@@ -1674,6 +1680,14 @@ export interface WorkspaceSnapshotResponse {
   deltas: WorkspaceDeltaEnvelope[]
   degraded: boolean
   is_git_repo: boolean
+  /** 目录树快照内容摘要（供冷启动握手）。 */
+  tree_hash?: string | null
+  /** Git 状态快照内容摘要（供冷启动握手）。 */
+  git_hash?: string | null
+  /** 握手命中：远端目录树未变，省略 `tree_snapshot`。 */
+  tree_unchanged?: boolean
+  /** 握手命中：远端 Git 状态未变，省略 `git_snapshot`。 */
+  git_unchanged?: boolean
 }
 
 export interface GitLogResult {

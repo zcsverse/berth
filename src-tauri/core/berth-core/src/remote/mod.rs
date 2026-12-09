@@ -2012,6 +2012,12 @@ async fn attach_terminal(
         terminal_id: String,
         client_id: String,
         on_output: String,
+        #[serde(default)]
+        viewport_only: bool,
+        #[serde(default)]
+        since_seq: Option<u64>,
+        #[serde(default)]
+        since_backend_instance_id: Option<String>,
     }
     let InvokeBody::Json(value) = body else {
         return failure("terminal_attach_channel expects JSON".into());
@@ -2038,8 +2044,13 @@ async fn attach_terminal(
             .then(|| flate2::Compress::new(flate2::Compression::fast(), false)),
     };
     let manager = remote.core.terminals.clone();
+    let options = crate::terminal::protocol::TerminalAttachOptions {
+        viewport_only: args.viewport_only,
+        since_seq: args.since_seq,
+        since_backend_instance_id: args.since_backend_instance_id,
+    };
     match manager
-        .attach_to_sink(args.terminal_id, args.client_id, sink)
+        .attach_to_sink_with_options(args.terminal_id, args.client_id, sink, options)
         .await
         .map_err(AppCommandError::from)
     {

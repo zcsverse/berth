@@ -487,7 +487,7 @@ impl TerminalSessionManager {
         let terminal = self.connect_terminal(false, Some(terminal_id)).await?;
         let snapshot = async {
             let pane = pane_for_binding(&terminal, &resolved).await?;
-            snapshot_for_pane(&pane, terminal_id.to_string(), backend).await
+            snapshot_for_pane(&pane, terminal_id.to_string(), backend, true).await
         }
         .await
         .map_err(|error| terminal_error_from_sdk(error, Some(terminal_id)))?;

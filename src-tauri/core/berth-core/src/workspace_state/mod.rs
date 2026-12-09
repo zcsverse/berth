@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -135,6 +136,34 @@ pub struct WorkspaceStateEvent {
     pub changed_paths: Vec<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// 计算目录树快照的确定性摘要（SHA-256 前 16 字节十六进制）。
+fn compute_tree_hash(nodes: &[FileTreeNode]) -> String {
+    let bytes = serde_json::to_vec(nodes).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// 计算 Git 状态快照的确定性摘要（SHA-256 前 16 字节十六进制）。
+fn compute_git_hash(entries: &[WorkspaceGitEntry]) -> String {
+    let bytes = serde_json::to_vec(entries).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceSnapshotResponse {
     pub root_path: String,
@@ -146,6 +175,18 @@ pub struct WorkspaceSnapshotResponse {
     pub deltas: Vec<WorkspaceDeltaEnvelope>,
     pub degraded: bool,
     pub is_git_repo: bool,
+    /// 当前目录树快照的确定性内容摘要（派生自 `tree_snapshot`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_hash: Option<String>,
+    /// 当前 Git 状态快照的确定性内容摘要（派生自 `git_snapshot`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_hash: Option<String>,
+    /// 冷启动摘要握手命中：客户端已持有相同 `tree_hash`，响应省略 `tree_snapshot`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tree_unchanged: bool,
+    /// 冷启动摘要握手命中：客户端已持有相同 `git_hash`，响应省略 `git_snapshot`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub git_unchanged: bool,
 }
 
 struct WorkspaceStateCore {
@@ -153,6 +194,10 @@ struct WorkspaceStateCore {
     seq: u64,
     tree_snapshot: Vec<FileTreeNode>,
     git_snapshot: Vec<WorkspaceGitEntry>,
+    /// 缓存自 `tree_snapshot` 派生；每次 `apply_payload` 变更 `tree_snapshot` 时同步失效重算。
+    tree_hash: String,
+    /// 缓存自 `git_snapshot` 派生；每次 `apply_payload` 变更 `git_snapshot` 时同步失效重算。
+    git_hash: String,
     recent_events: VecDeque<Arc<WorkspaceDeltaEnvelope>>,
     recent_capacity: usize,
     degraded: bool,
@@ -166,11 +211,15 @@ impl WorkspaceStateCore {
         git_snapshot: Vec<WorkspaceGitEntry>,
         is_git_repo: bool,
     ) -> Self {
+        let tree_hash = compute_tree_hash(&tree_snapshot);
+        let git_hash = compute_git_hash(&git_snapshot);
         Self {
             root_path,
             seq: 0,
             tree_snapshot,
             git_snapshot,
+            tree_hash,
+            git_hash,
             recent_events: VecDeque::new(),
             recent_capacity: RECENT_EVENT_CAPACITY,
             degraded: false,
@@ -231,6 +280,10 @@ impl WorkspaceStateCore {
                     deltas,
                     degraded: self.degraded,
                     is_git_repo: self.is_git_repo,
+                    tree_hash: Some(self.tree_hash.clone()),
+                    git_hash: Some(self.git_hash.clone()),
+                    tree_unchanged: false,
+                    git_unchanged: false,
                 };
             }
         }
@@ -245,17 +298,25 @@ impl WorkspaceStateCore {
             deltas: Vec::new(),
             degraded: self.degraded,
             is_git_repo: self.is_git_repo,
+            tree_hash: Some(self.tree_hash.clone()),
+            git_hash: Some(self.git_hash.clone()),
+            tree_unchanged: false,
+            git_unchanged: false,
         }
     }
 
     fn apply_payload(&mut self, payload: &[WorkspaceDelta]) {
+        let mut tree_dirty = false;
+        let mut git_dirty = false;
         for delta in payload {
             match delta {
                 WorkspaceDelta::TreeReplace { nodes } => {
                     self.tree_snapshot = nodes.clone();
+                    tree_dirty = true;
                 }
                 WorkspaceDelta::GitReplace { entries } => {
                     self.git_snapshot = entries.clone();
+                    git_dirty = true;
                 }
                 WorkspaceDelta::TreePatch { upserts, removals } => {
                     if !patch::apply_tree_patch(&mut self.tree_snapshot, upserts, removals) {
@@ -264,6 +325,7 @@ impl WorkspaceStateCore {
                             self.root_path
                         );
                     }
+                    tree_dirty = true;
                 }
                 WorkspaceDelta::GitPatch { upserts, removals } => {
                     if !patch::apply_git_patch(&mut self.git_snapshot, upserts, removals) {
@@ -272,9 +334,16 @@ impl WorkspaceStateCore {
                             self.root_path
                         );
                     }
+                    git_dirty = true;
                 }
                 WorkspaceDelta::Meta { .. } => {}
             }
+        }
+        if tree_dirty {
+            self.tree_hash = compute_tree_hash(&self.tree_snapshot);
+        }
+        if git_dirty {
+            self.git_hash = compute_git_hash(&self.git_snapshot);
         }
     }
 
@@ -1905,6 +1974,44 @@ async fn refresh_tree_git_snapshots(
     emit_event(emitter, "folder://workspace-state-event", event);
 }
 
+/// 按客户端携带的 `tree_hash` / `git_hash` 做冷启动摘要握手：
+/// 若远端快照摘要与客户端一致，省略整树 / Git 列表正文，仅返回标记与最新 `seq`。
+pub(crate) fn apply_cold_start_digest_handshake(
+    snapshot: &mut WorkspaceSnapshotResponse,
+    wants_tree_git: bool,
+    known_tree_hash: Option<&str>,
+    known_git_hash: Option<&str>,
+) {
+    if !wants_tree_git || !snapshot.full {
+        return;
+    }
+    if known_tree_hash.is_some_and(|h| snapshot.tree_hash.as_deref() == Some(h)) {
+        snapshot.tree_snapshot = None;
+        snapshot.tree_unchanged = true;
+    }
+    if known_git_hash.is_some_and(|h| snapshot.git_hash.as_deref() == Some(h)) {
+        snapshot.git_snapshot = None;
+        snapshot.git_unchanged = true;
+    }
+}
+
+pub async fn start_workspace_state_stream_with_hashes_core(
+    emitter: EventEmitter,
+    root_path: String,
+    wants_tree_git: bool,
+    tree_hash: Option<String>,
+    git_hash: Option<String>,
+) -> Result<WorkspaceSnapshotResponse, AppCommandError> {
+    let mut snapshot = start_workspace_state_stream_core(emitter, root_path, wants_tree_git).await?;
+    apply_cold_start_digest_handshake(
+        &mut snapshot,
+        wants_tree_git,
+        tree_hash.as_deref(),
+        git_hash.as_deref(),
+    );
+    Ok(snapshot)
+}
+
 pub async fn start_workspace_state_stream_core(
     emitter: EventEmitter,
     root_path: String,
@@ -3409,5 +3516,83 @@ mod tests {
             );
             assert_eq!(pool.route_count(), 0, "Drop must remove the route");
         }
+    }
+
+    #[tokio::test]
+    async fn cold_start_digest_handshake_skips_unchanged_tree_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..80 {
+            let sub = dir.path().join(format!("pkg_{i:02}"));
+            std::fs::create_dir_all(&sub).expect("mkdir");
+            std::fs::write(sub.join("index.ts"), format!("export const v = {i}\n")).expect("write");
+        }
+        let root = dir.path().to_string_lossy().to_string();
+
+        // 首次冷启动（不带哈希）：拿到完整目录树与摘要
+        let first = start_workspace_state_stream_with_hashes_core(
+            test_emitter(),
+            root.clone(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("first cold start");
+        assert!(first.full);
+        assert!(!first.tree_unchanged);
+        assert!(first.tree_snapshot.as_ref().is_some_and(|n| !n.is_empty()));
+        let tree_hash = first.tree_hash.clone().expect("tree_hash");
+        let git_hash = first.git_hash.clone().expect("git_hash");
+        let full_bytes = serde_json::to_vec(&first).unwrap().len();
+        assert!(full_bytes > 4_000, "full tree should be large enough to test savings");
+
+        // 停止流模拟 Warm 池淘汰 / 客户端重启
+        stop_workspace_state_stream_core(root.clone(), true)
+            .await
+            .expect("stop");
+
+        // 再次冷启动携带相同摘要：跳过整棵文件树正文，响应体积 < 2 KB（AC-B10）
+        let handshake = start_workspace_state_stream_with_hashes_core(
+            test_emitter(),
+            root.clone(),
+            true,
+            Some(tree_hash.clone()),
+            Some(git_hash.clone()),
+        )
+        .await
+        .expect("second cold start with matching hashes");
+        assert!(handshake.full);
+        assert!(handshake.tree_unchanged);
+        assert!(handshake.git_unchanged);
+        assert!(handshake.tree_snapshot.is_none());
+        assert!(handshake.git_snapshot.is_none());
+        assert_eq!(handshake.tree_hash.as_deref(), Some(tree_hash.as_str()));
+        let handshake_bytes = serde_json::to_vec(&handshake).unwrap().len();
+        assert!(
+            handshake_bytes < 2 * 1024,
+            "AC-B10: cold-start handshake response should be < 2 KB, got {handshake_bytes} bytes"
+        );
+
+        stop_workspace_state_stream_core(root.clone(), true)
+            .await
+            .expect("stop 2");
+
+        // 目录变更后，旧摘要失效并自动下发新整树
+        std::fs::write(dir.path().join("newly_added.rs"), "fn main() {}\n").expect("add file");
+        let changed = start_workspace_state_stream_with_hashes_core(
+            test_emitter(),
+            root.clone(),
+            true,
+            Some(tree_hash),
+            Some(git_hash),
+        )
+        .await
+        .expect("cold start after change");
+        assert!(!changed.tree_unchanged);
+        assert!(changed.tree_snapshot.is_some());
+
+        stop_workspace_state_stream_core(root, true)
+            .await
+            .expect("stop 3");
     }
 }

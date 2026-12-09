@@ -177,14 +177,7 @@ impl RequestHandler {
                 Ok(source) => source,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
-            let receiver = if state_guard.is_some() {
-                output.subscribe_guarded(start == PaneOutputSubscriptionStart::Oldest)
-            } else {
-                match start {
-                    PaneOutputSubscriptionStart::Now => output.subscribe(),
-                    PaneOutputSubscriptionStart::Oldest => output.subscribe_from_oldest(),
-                }
-            };
+            let receiver = output.subscribe_for_start(start, state_guard.is_some());
 
             let mut subscriptions = self
                 .subscriptions

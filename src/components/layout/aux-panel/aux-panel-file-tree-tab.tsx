@@ -143,6 +143,7 @@ import {
   parentDir,
   prefixFileTreeNodePaths,
 } from "@/components/layout/file-tree/path-utils"
+import { fileTreeStateCache } from "@/components/layout/file-tree/file-tree-state-cache"
 import {
   DropDirContext,
   compactDragImagePng,
@@ -455,6 +456,7 @@ export function FileTreeTab({
   >(null)
   const expandedPathsRef = useRef<Set<string>>(new Set())
   const workspaceTreeRef = useRef<FileTreeNode[]>([])
+  const activeFolderPathRef = useRef<string | null>(null)
   // The node currently being dragged (set on dragstart, cleared on drop/cancel).
   // Held in a ref so drop targets can validate a hover during `dragover`, where
   // the drag's dataTransfer payload is not readable.
@@ -478,12 +480,50 @@ export function FileTreeTab({
   }, [folder?.path])
 
   useEffect(() => {
-    setExpandedPaths(new Set())
-    previousExpandedPathsRef.current = new Set()
-    lazyLoadedChildrenByPathRef.current.clear()
+    const prevPath = activeFolderPathRef.current
+    const nextPath = folder?.path ?? null
+    if (prevPath && prevPath !== nextPath) {
+      fileTreeStateCache.save(prevPath, {
+        expandedPaths: expandedPathsRef.current,
+        lazyLoadedChildrenByPath: lazyLoadedChildrenByPathRef.current,
+      })
+    }
+    activeFolderPathRef.current = nextPath
     lazyLoadingDirPathsRef.current.clear()
     pendingLazyReloadPathsRef.current.clear()
+
+    const cached = nextPath ? fileTreeStateCache.get(nextPath) : undefined
+    if (cached) {
+      expandedPathsRef.current = cached.expandedPaths
+      previousExpandedPathsRef.current = new Set(cached.expandedPaths)
+      lazyLoadedChildrenByPathRef.current = cached.lazyLoadedChildrenByPath
+      setExpandedPaths(cached.expandedPaths)
+      setNodes(
+        applyLazyTreeOverrides(
+          workspaceTreeRef.current,
+          lazyLoadedChildrenByPathRef.current
+        )
+      )
+    } else {
+      const empty = new Set<string>()
+      expandedPathsRef.current = empty
+      previousExpandedPathsRef.current = new Set()
+      lazyLoadedChildrenByPathRef.current = new Map()
+      setExpandedPaths(empty)
+    }
   }, [folder?.path])
+
+  // 组件卸载时保存当前工作区的展开态与懒加载缓存，切回文件树面板时可直接恢复。
+  useEffect(() => {
+    return () => {
+      const currentPath = activeFolderPathRef.current
+      if (!currentPath) return
+      fileTreeStateCache.save(currentPath, {
+        expandedPaths: expandedPathsRef.current,
+        lazyLoadedChildrenByPath: lazyLoadedChildrenByPathRef.current,
+      })
+    }
+  }, [])
 
   // Derive the tree's focus from the externally-active file: opening a file from
   // another surface (search, a file tab) — or clicking one here, which opens it —
@@ -534,6 +574,7 @@ export function FileTreeTab({
     // downstream memoization is not invalidated on every tree interaction.
     const pathsToReload = Array.from(expandedPathsRef.current)
     lazyLoadedChildrenByPathRef.current.clear()
+    fileTreeStateCache.invalidateLazyChildren(folder.path)
     await workspaceState.requestResync("manual_refresh")
     // Re-hydrate children for directories beyond WORKSPACE_TREE_MAX_DEPTH
     // that are still expanded — the backend snapshot does not include them.
@@ -635,6 +676,8 @@ export function FileTreeTab({
           joinFsPath(rootPath, normalizedDirPath),
           1
         )
+        // 请求在途期间若已切换到其他工作区，丢弃过期结果避免串台。
+        if (activeFolderPathRef.current !== rootPath) return
         const prefixed = prefixFileTreeNodePaths(subtree, normalizedDirPath)
         lazyLoadedChildrenByPathRef.current.set(normalizedDirPath, prefixed)
         setNodes((prev) =>
@@ -643,15 +686,17 @@ export function FileTreeTab({
       } catch {
         // Ignore lazy load failures and keep current collapsed/empty state.
       } finally {
-        lazyLoadingDirPathsRef.current.delete(normalizedDirPath)
-        if (
-          pendingLazyReloadPathsRef.current.delete(normalizedDirPath) &&
-          expandedPathsRef.current.has(normalizedDirPath)
-        ) {
-          queueMicrotask(() => {
-            lazyLoadedChildrenByPathRef.current.delete(normalizedDirPath)
-            void loadDirectoryChildren(normalizedDirPath)
-          })
+        if (activeFolderPathRef.current === rootPath) {
+          lazyLoadingDirPathsRef.current.delete(normalizedDirPath)
+          if (
+            pendingLazyReloadPathsRef.current.delete(normalizedDirPath) &&
+            expandedPathsRef.current.has(normalizedDirPath)
+          ) {
+            queueMicrotask(() => {
+              lazyLoadedChildrenByPathRef.current.delete(normalizedDirPath)
+              void loadDirectoryChildren(normalizedDirPath)
+            })
+          }
         }
       }
     },

@@ -17,6 +17,7 @@ import {
   workspaceTabKey,
   type WorkspacePane,
 } from "@/lib/workspace/workspace-tab-placement"
+import { isRemoteResourceId } from "@/lib/terminal/warm-terminals"
 import { useAppUiStore } from "@/stores/app-ui-store"
 
 const LazyProjectHome = lazy(() =>
@@ -26,6 +27,43 @@ const LazyProjectHome = lazy(() =>
 )
 
 const MAX_HOSTS = 3
+
+/**
+ * 维护最近显示过的文件宿主列表（队头最新、队尾最旧），超出上限时优先淘汰最旧的本机宿主，
+ * 尽量保留远程（`berth-device://`）文件宿主，避免本机切文件把远程编辑器挤掉重拉。
+ */
+export function nextRecentHostIds(
+  prev: readonly string[],
+  activeFileTabId: string,
+  isRemoteTab: (id: string) => boolean,
+  maxHosts: number = MAX_HOSTS
+): string[] {
+  const merged = [
+    activeFileTabId,
+    ...prev.filter((id) => id !== activeFileTabId),
+  ]
+  if (merged.length <= maxHosts) return merged
+
+  let toDrop = merged.length - maxHosts
+  const dropped = new Set<string>()
+  // 第一轮：从最旧（队尾）往前优先淘汰本机非当前激活宿主。
+  for (let i = merged.length - 1; i >= 1 && toDrop > 0; i -= 1) {
+    const id = merged[i]
+    if (!isRemoteTab(id)) {
+      dropped.add(id)
+      toDrop -= 1
+    }
+  }
+  // 第二轮：若仍超限（剩余候选均为远程宿主），从最旧往前淘汰远程宿主。
+  for (let i = merged.length - 1; i >= 1 && toDrop > 0; i -= 1) {
+    const id = merged[i]
+    if (!dropped.has(id)) {
+      dropped.add(id)
+      toDrop -= 1
+    }
+  }
+  return merged.filter((id) => !dropped.has(id))
+}
 
 /**
  * Content host for one tab group: shows whatever tab is active in `pane`,
@@ -80,14 +118,16 @@ export function WorkspacePaneContent({
 
   // 最近在本组显示过的文件保持挂载（隐藏）：终端 / 设置临时盖住时不丢状态，
   // 切项目再切回来也不用重建编辑器。
-  // ponytail: 固定留 MAX_HOSTS 个，内存吃紧再按文档大小淘汰
+  // 超出 MAX_HOSTS 时优先淘汰最旧的本机宿主、保留远程（berth-device://）宿主。
   const [recentHostIds, setRecentHostIds] = useState<string[]>([])
   if (activeFileTabId && recentHostIds[0] !== activeFileTabId) {
+    const tabs = useWorkspaceFileStore.getState().fileTabs
+    const isRemoteTab = (id: string) => {
+      const tab = tabs.find((item) => item.id === id)
+      return Boolean(tab?.path && isRemoteResourceId(tab.path))
+    }
     setRecentHostIds(
-      [
-        activeFileTabId,
-        ...recentHostIds.filter((id) => id !== activeFileTabId),
-      ].slice(0, MAX_HOSTS)
+      nextRecentHostIds(recentHostIds, activeFileTabId, isRemoteTab, MAX_HOSTS)
     )
   }
   const inPane = new Set(paneFileTabIds.split("\n"))
@@ -154,7 +194,7 @@ export function WorkspacePaneContent({
           inert={!showHome || undefined}
         >
           <Suspense fallback={null}>
-            <LazyProjectHome />
+            <LazyProjectHome visible={showHome} />
           </Suspense>
         </div>
       )}

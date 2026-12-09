@@ -1,5 +1,5 @@
 //! 设备窗口的连接隧道：把对方页面的每条连接（HTTP / WebSocket）接到本机 GUI 的设备 socket
-//! （`remote::DEVICE_SOCKET`），字节经节点会话传输，享有会话的优先级与基于时延的拥塞控制。
+//! （[`Handler::connect_host`](super::Handler::connect_host)），字节经节点会话传输，享有会话的优先级与基于时延的拥塞控制。
 //!
 //! 流控：会话里这条流所在优先级还没发出的字节超过 [`BACKLOG`] 就不再从 socket 读。读的节奏于是跟着
 //! 链路走；读不动时 GUI 的写阻塞在 socket 上，它自己的分块轮转（大响应与小响应、事件交替）才起作用，
@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use berth_node::api::{Lane, Push};
-use berth_node::Priority;
+use crate::api::{Lane, Push};
+use crate::Priority;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
-use super::Cmd;
+use super::{BoxFuture, Cmd, Duplex};
 
 /// 每个优先级在会话里排队未发的上限（约一块）。
 const BACKLOG: usize = 16 * 1024;
@@ -72,16 +72,21 @@ impl Tunnels {
     }
 
     /// 打开流：连接设备 socket，读到的字节以 [`Push::Data`] 推回，结束推 [`Push::Closed`]。
-    pub(super) fn connect(&mut self, stream: u64, lane: Lane, tx: UnboundedSender<Cmd>) {
+    pub(super) fn connect(
+        &mut self,
+        stream: u64,
+        lane: Lane,
+        host: BoxFuture<Option<Box<dyn Duplex>>>,
+        tx: UnboundedSender<Cmd>,
+    ) {
         let (writes, mut queue) = unbounded_channel::<(u64, Vec<u8>)>();
         let backlog = self.backlog.clone();
         let task = tokio::spawn(async move {
-            let socket = super::data_dir().join("remote.sock");
-            let Some(conn) = connect_host(&socket).await else {
+            let Some(conn) = host.await else {
                 let _ = tx.send(Cmd::Push(Push::Closed { stream, offset: 0 }, Vec::new()));
                 return;
             };
-            let (mut reader, mut writer) = conn.into_split();
+            let (mut reader, mut writer) = tokio::io::split(conn);
             // 写：按偏移排序后依次写入（同优先级的大小消息可能交错到达）。
             tokio::spawn(async move {
                 let (mut next, mut pending) = (0u64, BTreeMap::new());
@@ -146,23 +151,3 @@ impl Drop for Tunnels {
         }
     }
 }
-
-/// 连设备 socket；宿主没在运行而这里能起无头宿主（无显示器）时直接拉起 `berth serve`，等它监听。
-async fn connect_host(socket: &std::path::Path) -> Option<tokio::net::UnixStream> {
-    if let Ok(conn) = tokio::net::UnixStream::connect(socket).await {
-        return Some(conn);
-    }
-    if !crate::gui_launch::can_launch_host() {
-        return None;
-    }
-    // 两条线同时到时各拉一次，多出的那个无头宿主拿不到锁会自行退出。
-    let _ = tokio::task::spawn_blocking(crate::gui_launch::spawn_headless_host).await;
-    for _ in 0..50 {
-        if let Ok(conn) = tokio::net::UnixStream::connect(socket).await {
-            return Some(conn);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    None
-}
-

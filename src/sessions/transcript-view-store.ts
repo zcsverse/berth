@@ -7,11 +7,19 @@ import { toErrorMessage } from "@/lib/app-error"
 import type { DbConversationDetail } from "@/lib/types"
 import { formatConversationTitle } from "@/lib/agent/conversation-title"
 import { buildTranscriptTabId } from "@/lib/files/file-workspace-tab"
+import {
+  boundedDeviceReplica,
+  replicaScopeFromFolderId,
+} from "@/lib/replica/bounded-device-replica"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import {
+  buildConversationDeltaCursor,
+  mergeConversationDetail,
   retainConversationDetail,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
+
+export { mergeConversationDetail }
 import {
   buildExchanges,
   type ExchangeDetail,
@@ -114,8 +122,17 @@ export function useTranscriptDetailValue(
   )
 }
 
-function setDetail(id: number, detail: DbConversationDetail) {
+function setDetail(id: number, detail: DbConversationDetail, persist = true) {
   useConversationRuntimeStore.getState().actions.storeDetail(id, detail)
+  if (persist) {
+    boundedDeviceReplica.upsert(
+      replicaScopeFromFolderId(detail.summary?.folder_id ?? 0),
+      "transcript",
+      String(id),
+      detail,
+      { cursor: detail.source_epoch ?? detail.source_revision ?? null }
+    )
+  }
   useTranscriptViewStore.setState((state) => {
     if (!(id in state.errors)) return state
     const errors = { ...state.errors }
@@ -143,16 +160,35 @@ function setError(id: number, error: string) {
   }))
 }
 
-/** 加载详情；同一会话的并发请求合并。`force` 忽略已有缓存。 */
+/** 加载详情；同一会话的并发请求合并。`force` 忽略已有缓存；已有 `source_epoch` 或本地镜像时自动走增量拉取。 */
 export function loadTranscript(id: number, force = false): Promise<void> {
-  if (!force && transcriptDetailOf(id)) {
+  let existing = transcriptDetailOf(id)
+  if (!force && existing) {
     return Promise.resolve()
+  }
+  if (!existing) {
+    const replicated = boundedDeviceReplica.findByKey<DbConversationDetail>(
+      "transcript",
+      String(id)
+    )?.value
+    if (replicated) {
+      // 重启/冷开场景：先 0ms 呈现本地有界镜像，再以镜像游标向远端增量追平。
+      setDetail(id, replicated, false)
+      existing = replicated
+    }
   }
   const pending = requests.get(id)
   if (pending) return pending
-  const request = getFolderConversation(id)
+  const cursor = buildConversationDeltaCursor(existing)
+  const request = (
+    cursor ? getFolderConversation(id, cursor) : getFolderConversation(id)
+  )
     .then(
-      (detail) => setDetail(id, detail),
+      (incoming) =>
+        setDetail(
+          id,
+          mergeConversationDetail(transcriptDetailOf(id), incoming)
+        ),
       (reason) => setError(id, toErrorMessage(reason))
     )
     .finally(() => requests.delete(id))
@@ -261,6 +297,12 @@ export function watchSourceRevision(
       revisionWatchers.delete(id)
     }
   }
+}
+
+/** 查询指定会话当前是否已有活跃的源文件版本轮询订阅（`retainLiveTranscript`）。 */
+export function isLiveTranscriptWatched(conversationId: number): boolean {
+  const watcher = revisionWatchers.get(conversationId)
+  return Boolean(watcher && watcher.listeners.size > 0)
 }
 
 /** 订阅会话源文件的新写入（自动重读），返回退订；多处订阅同一会话只轮询一次。 */

@@ -53,13 +53,15 @@ export function MemberTrajectory({
   folderId,
   refreshKey,
   accept,
+  visible = true,
 }: {
   folderId: number
   refreshKey: string
   accept: (item: ProjectSessionOverviewItem) => boolean
+  visible?: boolean
 }) {
   const family = useProjectMembers({ id: folderId, project: null })
-  const lanes = useTrajectory(folderId, family, refreshKey, accept)
+  const lanes = useTrajectory(folderId, family, refreshKey, accept, visible)
   if (lanes.length === 0) return null
   return (
     <div

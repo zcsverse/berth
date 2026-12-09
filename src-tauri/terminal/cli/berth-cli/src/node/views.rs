@@ -1,6 +1,4 @@
-//! 节点的视图：设备概览、启动栏、浏览目录、添加项目（对方 GUI 不运行时也要用的）。
-
-use std::path::PathBuf;
+//! 节点的视图：设备概览、添加项目（对方 GUI 不运行时也要用的）。
 
 use berth_control_proto::ProjectScope;
 use berth_node::api::ApiError;
@@ -88,31 +86,6 @@ async fn active_terminal_count() -> usize {
 
 fn internal(error: impl ToString) -> ApiError {
     ApiError::new("internal", error.to_string())
-}
-
-/// 添加项目时浏览对方目录：只列子目录名，限家目录之内。
-pub(crate) fn dirs(path: Option<&str>) -> Result<Value, ApiError> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| std::fs::canonicalize(home).ok())
-        .ok_or_else(|| ApiError::new("unavailable", "HOME is not set"))?;
-    let dir = match path {
-        Some(path) => std::fs::canonicalize(path)
-            .map_err(|error| ApiError::new("not_found", format!("{path}: {error}")))?,
-        None => home.clone(),
-    };
-    if !dir.starts_with(&home) {
-        return Err(ApiError::new("forbidden", "only directories under home can be browsed"));
-    }
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map_err(|error| ApiError::new("forbidden", format!("{}: {error}", dir.display())))?
-        .filter_map(Result::ok)
-        .filter(|item| item.path().is_dir())
-        .map(|item| item.file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.starts_with('.'))
-        .collect();
-    names.sort();
-    Ok(json!({ "path": dir, "home": home, "dirs": names }))
 }
 
 /// 在对方库里登记项目（直接写库，不经对方 GUI）。

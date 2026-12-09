@@ -953,7 +953,9 @@
           "targetInvalid": "SSH 目标格式无效",
           "timeout": "连接超时（10 秒），请确认设备在线、网络可达",
           "authRequired": "需要输入 SSH 密码以配置免密登录",
-          "authFailed": "SSH 密码认证失败"
+          "authFailed": "SSH 密码认证失败",
+          "meshParamsRequired": "请填写守望节点地址与入网令牌",
+          "meshNotJoined": "本机尚未加入组网"
         },
         "remote": {
           "windowUnavailable": "对方 Berth 没在运行，打开后自动连上",
@@ -1411,6 +1413,12 @@
       "title": "设备",
       "overview": "多机状态",
       "addDevice": "添加设备",
+      "mesh": "组网",
+      "meshHubPlaceholder": "https://hub.example.com:7443",
+      "meshTokenPlaceholder": "入网令牌",
+      "meshJoin": "入网",
+      "meshSync": "同步",
+      "meshLeave": "退出",
       "openMonitor": "打开多机总览",
       "refresh": "刷新",
       "local": "本机",

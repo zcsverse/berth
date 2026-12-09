@@ -139,6 +139,36 @@ pub async fn dispatch(
                 return Ok(json!({ "ok": true, "message": null, "reasonCode": null, "node": null }));
             };
             let id = id as i32;
+            // Mesh 目标（`mesh://<node_id>`）直接走 iroh 通道，不跑 SSH 探测。
+            if berth_mesh::parse_mesh_target(&target).is_some() {
+                let data_dir = data_dir_from_mount(mount_root);
+                let joined = berth_mesh::MeshMembership::load(&data_dir)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !joined {
+                    return Ok(json!({
+                        "ok": false,
+                        "message": "device.meshNotJoined",
+                        "reasonCode": "network_unreachable",
+                        "node": null,
+                    }));
+                }
+                store_berth(mount_root, id, Some("mesh"));
+                let row = device::Entity::find_by_id(id)
+                    .one(conn)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(node) = row.and_then(|row| node(emitter, mount_root, &row)) {
+                    node.data.retry();
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "message": null,
+                    "reasonCode": null,
+                    "node": node_json(mount_root, id),
+                }));
+            }
             // 节点常驻连接已在线时直接复用其连通状态，不再另起一次一次性 ssh 探测（避免并发握手超时误判离线）；
             // 补一次 retry 心跳探活：休眠唤醒后半开的连接会被尽快重建，而不是一直显示在线。
             let online_node = {
@@ -430,6 +460,10 @@ pub async fn dispatch(
         "device.installBerth" => device_install_berth(conn, emitter, mount_root, params).await,
         "device.export" => device_export(conn, mount_root).await,
         "device.import" => device_import(conn, mount_root, params).await,
+        "device.meshStatus" => device_mesh_status(mount_root).await,
+        "device.meshJoin" => device_mesh_join(conn, mount_root, params).await,
+        "device.meshLeave" => device_mesh_leave(conn, mount_root).await,
+        "device.meshSync" => device_mesh_sync(conn, mount_root).await,
         _ => Err(format!("unsupported device operation: {method}")),
     }
 }
@@ -727,23 +761,34 @@ async fn probe(target: &str, stored: Option<&str>) -> Result<Option<String>, Str
 /// 节点设备的连接：已建立的直接用；探测过但还没连的现在建立。不是节点设备返回 `None`。
 fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Option<Arc<Node>> {
     let (id, target) = (row.id, row.ssh_target.as_str());
-    let berth = stored_berth(mount_root, id)?;
+    let mesh_target = berth_mesh::parse_mesh_target(target);
+    let berth = match (&mesh_target, stored_berth(mount_root, id)) {
+        (Some(_), existing) => existing.unwrap_or_else(|| "mesh".to_owned()),
+        (None, Some(berth)) => berth,
+        (None, None) => return None,
+    };
     let mut nodes = NODES.lock().expect("nodes lock");
     if let Some(node) = nodes.get(&id) {
         return Some(node.clone());
     }
-    let (data, pushes) =
-        Client::start(client::ssh(target.to_owned(), client::node_command(&berth)));
+    let connector = if let Some(target_node_id) = mesh_target {
+        mesh_lazy_connector(data_dir_from_mount(mount_root), target_node_id)
+    } else {
+        client::ssh(target.to_owned(), client::node_command(&berth))
+    };
+    let (data, pushes) = Client::start(connector);
     let node = Arc::new(Node {
         berth,
         data,
         pushes: Mutex::new(Some(pushes)),
-        cache: Cache::new(node_dir(mount_root, id).join("cache"), CACHE_CAP),
+        cache: Cache::new(node_dir(mount_root, id).join("cache"), CACHE_CAP)
+            .with_max_age(berth_node::cache::DEFAULT_MAX_AGE),
     });
     let mut status = node.data.status();
     let events = emitter.clone();
     let weak_node = Arc::downgrade(&node);
     let ssh_target = target.to_owned();
+    let is_mesh = mesh_target.is_some();
     let probe_mount_root = mount_root.to_path_buf();
     tokio::spawn(async move {
         let mut quic_attempted_for_online = false;
@@ -770,7 +815,7 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
                 client::Status::Online {
                     transport: client::TransportKind::Ssh,
                     ..
-                } if !quic_attempted_for_online => {
+                } if !is_mesh && !quic_attempted_for_online => {
                     quic_attempted_for_online = true;
                     let weak = weak_node.clone();
                     let target_for_quic = ssh_target.clone();
@@ -834,6 +879,9 @@ fn valid_target(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err("device.targetInvalid".into());
+    }
+    if let Some(node_id) = berth_mesh::parse_mesh_target(trimmed) {
+        return Ok(berth_mesh::format_mesh_target(&node_id));
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1831,6 +1879,520 @@ async fn device_probe_apply_template(
     Ok(json!({ "updated": updated }))
 }
 
+/// 由 `mount_root`（`<data_dir>/remote`）推导实例数据根目录。
+fn data_dir_from_mount(mount_root: &Path) -> PathBuf {
+    mount_root.parent().unwrap_or(mount_root).to_path_buf()
+}
+
+/// 本机已入网的共享 Mesh 守护句柄缓存（同时服务于入站监听、30 秒心跳保活与出站拨号）。
+///
+/// 缓存派生关系：按 `data_dir` 索引，由 `<data_dir>/mesh_membership.json` 与 `mesh_identity.key` 派生；
+/// 当调用 `device.meshJoin`（重建）或 `device.meshLeave` / [`stop_mesh_inbound`] 时显式失效并关闭旧句柄。
+static MESH_INBOUND: LazyLock<
+    tokio::sync::Mutex<HashMap<PathBuf, Arc<berth_mesh::MeshInboundHandle>>>,
+> = LazyLock::new(Default::default);
+
+/// 确保指定数据目录的入站 Mesh 守护处于运行状态（若尚未入网则静默返回 `false`）。
+///
+/// 由 [`keep_mesh_inbound_running`] 与 `device.meshJoin` 调用。
+async fn ensure_mesh_inbound_running(data_dir: PathBuf) -> bool {
+    get_or_start_mesh_handle(&data_dir).await.is_ok()
+}
+
+/// 宿主启动时调用（GUI / 无头宿主，`host_lock` 保证每个数据目录唯一）：已入网就拉起入站守护。
+/// 起不来就每 5 秒重试、退网即止：只装 CLI 时兜底的 `berth node serve` 可能还持有身份（发现宿主后
+/// 30 秒内让出），或网络尚未就绪。
+pub async fn keep_mesh_inbound_running(data_dir: PathBuf) {
+    while !ensure_mesh_inbound_running(data_dir.clone()).await
+        && matches!(berth_mesh::MeshMembership::load(&data_dir), Ok(Some(_)))
+    {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// 停止指定数据目录的入站 Mesh 守护并关闭底层 `MeshEndpoint`。
+pub async fn stop_mesh_inbound(data_dir: &Path) {
+    let removed = {
+        let mut cache = MESH_INBOUND.lock().await;
+        cache.remove(data_dir)
+    };
+    // 不论是否还有别处持有句柄都关闭端点：否则旧端点与随后重建的端点会以同一身份同时在线。
+    if let Some(handle) = removed {
+        handle.shutdown().await;
+    }
+}
+
+async fn get_or_start_mesh_handle(
+    data_dir: &Path,
+) -> Result<Arc<berth_mesh::MeshInboundHandle>, String> {
+    let key = data_dir.to_path_buf();
+    {
+        let cache = MESH_INBOUND.lock().await;
+        if let Some(handle) = cache.get(&key) {
+            return Ok(handle.clone());
+        }
+    }
+
+    let host = MeshHost {
+        data_dir: key.clone(),
+        conn: Arc::default(),
+    };
+    let hub = berth_node::server::Hub::new(Arc::new(host), MESH_SESSION_LINGER);
+    let started = berth_mesh::MeshInboundDaemon::start(
+        &key,
+        env!("CARGO_PKG_VERSION"),
+        move |accepted| {
+            let hub = hub.clone();
+            async move {
+                let berth_node::client::Link {
+                    reader,
+                    writer,
+                    guard,
+                    ..
+                } = accepted.into_link();
+                hub.serve(reader, writer).await;
+                drop(guard);
+            }
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "device.meshNotJoined".to_owned())?;
+
+    let handle = Arc::new(started);
+    let mut cache = MESH_INBOUND.lock().await;
+    if let Some(existing) = cache.get(&key) {
+        let existing = existing.clone();
+        drop(cache);
+        handle.shutdown().await;
+        return Ok(existing);
+    }
+    cache.insert(key, handle.clone());
+    Ok(handle)
+}
+
+/// mesh 入站会话没有连接后保留多久（与 `berth node serve` 一致）。
+const MESH_SESSION_LINGER: Duration = Duration::from_secs(600);
+
+/// 宿主的 mesh 入站：会话、续传、隧道用 `berth_node::server`（与 `berth node serve` 同一份），
+/// 这里只回答领域请求；项目读写用宿主自己的库（首次用到时打开）。
+#[derive(Clone)]
+struct MeshHost {
+    data_dir: PathBuf,
+    conn: Arc<tokio::sync::OnceCell<sea_orm::DatabaseConnection>>,
+}
+
+impl MeshHost {
+    async fn conn(&self) -> Result<&sea_orm::DatabaseConnection, ApiError> {
+        self.conn
+            .get_or_try_init(|| async {
+                let instance = berth_project_core::instance::DataInstance::existing_only(
+                    &self.data_dir,
+                    crate::db::database_file_name(),
+                );
+                let (conn, state) = berth_project_core::open::open_or_upgrade(&instance).await;
+                conn.ok_or_else(|| ApiError::new("unavailable", state.message()))
+            })
+            .await
+    }
+
+    async fn answer(&self, request: Request, body: Vec<u8>) -> berth_node::server::Answer {
+        use berth_node::server::files;
+        use berth_project_core::service::catalog::{list_catalog, CatalogScope};
+        use berth_project_core::service::folder_service;
+
+        let internal = |error: String| ApiError::new("internal", error);
+        let value = |value: Value| Ok((value, Vec::new()));
+        match request {
+            Request::Device => {
+                // 与 CLI 节点一致：还没有库时项目为空，概览照常回答。
+                let projects = match self.conn().await {
+                    Ok(conn) => folder_service::list_open_folder_details(conn)
+                        .await
+                        .map_err(|e| internal(e.to_string()))?,
+                    Err(_) => Vec::new(),
+                };
+                let socket = self.data_dir.join(crate::remote::DEVICE_SOCKET);
+                value(json!({
+                    // 回答的就是宿主本身：设备 socket 在即 GUI 远程访问可用。
+                    "window": socket.exists().then(|| socket.to_string_lossy().into_owned()),
+                    "hostable": false,
+                    "host": sysinfo::System::host_name().unwrap_or_else(|_| default_mesh_device_name()),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "protocol": berth_node::PROTOCOL_VERSION,
+                    "remote": berth_node::REMOTE_PROTOCOL,
+                    "home": std::env::var("HOME").unwrap_or_default(),
+                    "activeTerminals": active_terminal_count().await,
+                    "projects": projects,
+                }))
+            }
+            Request::Dirs { path } => {
+                blocking_answer(move || files::dirs(path.as_deref()).map(|v| (v, Vec::new()))).await
+            }
+            Request::ProjectAdd { path } => {
+                if !Path::new(&path).is_absolute() || !Path::new(&path).is_dir() {
+                    return Err(ApiError::new("invalid", format!("{path} is not an existing absolute directory")));
+                }
+                let detail = folder_service::open_project(self.conn().await?, &path)
+                    .await
+                    .map_err(|e| internal(e.to_string()))?;
+                value(json!(berth_control_proto::ProjectEntry {
+                    id: i64::from(detail.id),
+                    path: detail.path,
+                    name: detail.name,
+                    is_open: true,
+                }))
+            }
+            Request::Stats => {
+                let probe = local_probe(&self.data_dir.join("remote"));
+                blocking_answer(move || {
+                    let stats = berth_node::stats::collect().map_err(internal)?;
+                    let _ = probe.record_net_sample(stats.net.rx, stats.net.tx);
+                    Ok((json!(stats), Vec::new()))
+                })
+                .await
+            }
+            Request::ProbeSync { config } => {
+                local_probe(&self.data_dir.join("remote")).sync(config);
+                value(json!({ "ok": true }))
+            }
+            Request::ProbeSnapshot => {
+                let probe = local_probe(&self.data_dir.join("remote"));
+                blocking_answer(move || Ok((json!(probe.snapshot()), Vec::new()))).await
+            }
+            Request::ProbeHistory { hours } => {
+                let probe = local_probe(&self.data_dir.join("remote"));
+                blocking_answer(move || Ok((json!(probe.history(hours)), Vec::new()))).await
+            }
+            request => {
+                let roots: Vec<PathBuf> = list_catalog(self.conn().await?, CatalogScope::All)
+                    .await
+                    .map_err(|e| internal(e.to_string()))?
+                    .into_iter()
+                    .map(|entry| PathBuf::from(entry.path))
+                    .collect();
+                blocking_answer(move || {
+                    files::request(&files::Scope::new(roots), request, &body)
+                })
+                .await
+            }
+        }
+    }
+}
+
+impl berth_node::server::Handler for MeshHost {
+    fn handle(
+        &self,
+        request: Request,
+        body: Vec<u8>,
+    ) -> berth_node::server::BoxFuture<berth_node::server::Answer> {
+        let host = self.clone();
+        Box::pin(async move { host.answer(request, body).await })
+    }
+
+    fn connect_host(
+        &self,
+    ) -> berth_node::server::BoxFuture<Option<Box<dyn berth_node::server::Duplex>>> {
+        let socket = self.data_dir.join(crate::remote::DEVICE_SOCKET);
+        Box::pin(async move {
+            #[cfg(unix)]
+            {
+                let conn = tokio::net::UnixStream::connect(&socket).await.ok()?;
+                Some(Box::new(conn) as Box<dyn berth_node::server::Duplex>)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = socket;
+                None
+            }
+        })
+    }
+}
+
+async fn blocking_answer(
+    work: impl FnOnce() -> berth_node::server::Answer + Send + 'static,
+) -> berth_node::server::Answer {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ApiError::new("internal", e.to_string()))?
+}
+
+/// 本机终端数（设备概览展示用）；终端服务连不上为 0。
+async fn active_terminal_count() -> usize {
+    let timeout = Duration::from_millis(400);
+    let Ok(Ok(client)) = tokio::time::timeout(
+        timeout,
+        berth_term_sdk::Terminal::connect(berth_term_sdk::TerminalEndpoint::Default),
+    )
+    .await
+    else {
+        return 0;
+    };
+    match tokio::time::timeout(timeout, client.list_sessions()).await {
+        Ok(Ok(sessions)) => sessions.len(),
+        _ => 0,
+    }
+}
+
+/// 构造懒加载的 `iroh` 连接器：复用共享 [`MeshInboundHandle`] 中的 `MeshEndpoint` 发起出站连接。
+fn mesh_lazy_connector(data_dir: PathBuf, target_node_id: berth_mesh::NodeId) -> client::Connector {
+    Box::new(move || {
+        let data_dir = data_dir.clone();
+        Box::pin(async move {
+            let handle = get_or_start_mesh_handle(&data_dir)
+                .await
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::NotConnected, err))?;
+            let mut inner = berth_mesh::iroh_connector_with_relay(
+                handle.endpoint().endpoint().clone(),
+                target_node_id,
+                handle.relay_url().cloned(),
+            );
+            (inner)().await
+        })
+    })
+}
+
+fn default_mesh_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "berth-node".to_owned())
+}
+
+async fn device_mesh_status(mount_root: &Path) -> Result<Value, String> {
+    let data_dir = data_dir_from_mount(mount_root);
+    let membership = berth_mesh::MeshMembership::load(&data_dir).map_err(|e| e.to_string())?;
+    let Some(membership) = membership else {
+        let node_id =
+            berth_mesh::NodeIdentity::load(berth_mesh::MeshMembership::identity_path(&data_dir))
+                .ok()
+                .map(|id| id.node_id().to_string());
+        return Ok(json!({
+            "joined": false,
+            "nodeId": node_id,
+            "deviceName": null,
+            "hubUrl": null,
+            "relayUrl": null,
+            "peers": [],
+        }));
+    };
+
+    let client = berth_mesh::HubClient::new(&membership.hub_url).map_err(|e| e.to_string())?;
+    match client.peers(&membership.device_credential).await {
+        Ok(resp) => Ok(json!({
+            "joined": true,
+            "nodeId": membership.node_id,
+            "deviceName": membership.device_name,
+            "hubUrl": membership.hub_url,
+            "relayUrl": resp.relay_url,
+            "peers": resp.peers,
+        })),
+        Err(err) => Ok(json!({
+            "joined": true,
+            "nodeId": membership.node_id,
+            "deviceName": membership.device_name,
+            "hubUrl": membership.hub_url,
+            "relayUrl": membership.relay_url,
+            "hubError": err.to_string(),
+            "peers": [],
+        })),
+    }
+}
+
+async fn device_mesh_join(
+    conn: &sea_orm::DatabaseConnection,
+    mount_root: &Path,
+    params: &Value,
+) -> Result<Value, String> {
+    let hub_url = params["hubUrl"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let token = params["token"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if hub_url.is_empty() || token.is_empty() {
+        return Err("device.meshParamsRequired".into());
+    }
+    let name = params["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(default_mesh_device_name);
+
+    let data_dir = data_dir_from_mount(mount_root);
+    let (_, membership) =
+        berth_mesh::join_hub(&data_dir, &hub_url, &token, &name, env!("CARGO_PKG_VERSION"))
+            .await
+            .map_err(|e| e.to_string())?;
+    stop_mesh_inbound(&data_dir).await;
+    // 入网后立即拉起入站 Mesh 守护（心跳保活 + 白名单同步 + IrohNodeListener）。
+    let _ = ensure_mesh_inbound_running(data_dir).await;
+
+    let sync = sync_mesh_peers_into_db(conn, mount_root, &membership).await?;
+    Ok(json!({
+        "joined": true,
+        "nodeId": membership.node_id,
+        "deviceName": membership.device_name,
+        "hubUrl": membership.hub_url,
+        "relayUrl": membership.relay_url,
+        "added": sync.added,
+        "updated": sync.updated,
+        "peers": sync.peers,
+    }))
+}
+
+async fn device_mesh_leave(
+    conn: &sea_orm::DatabaseConnection,
+    mount_root: &Path,
+) -> Result<Value, String> {
+    let data_dir = data_dir_from_mount(mount_root);
+    berth_mesh::MeshMembership::remove(&data_dir).map_err(|e| e.to_string())?;
+    stop_mesh_inbound(&data_dir).await;
+
+    // 断开所有 mesh:// 设备的活跃节点连接（不删除用户设备记录，保留自主选择权）。
+    let rows = device::Entity::find()
+        .all(conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut nodes = NODES.lock().expect("nodes lock");
+    for row in rows {
+        if berth_mesh::parse_mesh_target(&row.ssh_target).is_some() {
+            nodes.remove(&row.id);
+        }
+    }
+    Ok(json!({ "joined": false }))
+}
+
+async fn device_mesh_sync(
+    conn: &sea_orm::DatabaseConnection,
+    mount_root: &Path,
+) -> Result<Value, String> {
+    let data_dir = data_dir_from_mount(mount_root);
+    let membership = berth_mesh::MeshMembership::load(&data_dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "device.meshNotJoined".to_owned())?;
+    let sync = sync_mesh_peers_into_db(conn, mount_root, &membership).await?;
+    Ok(json!({
+        "added": sync.added,
+        "updated": sync.updated,
+        "peers": sync.peers,
+    }))
+}
+
+struct MeshSyncSummary {
+    added: usize,
+    updated: usize,
+    peers: Vec<berth_mesh::protocol::PeerInfo>,
+}
+
+/// 将 `/hub/peers` 中的同网设备同步到本地 `device` 表：
+/// 仅新增或更新 `mesh://<node_id>` 记录，绝不覆盖用户手工添加的 SSH 设备。
+async fn sync_mesh_peers_into_db(
+    conn: &sea_orm::DatabaseConnection,
+    mount_root: &Path,
+    membership: &berth_mesh::MeshMembership,
+) -> Result<MeshSyncSummary, String> {
+    let client = berth_mesh::HubClient::new(&membership.hub_url).map_err(|e| e.to_string())?;
+    let _ = client
+        .heartbeat(
+            &membership.device_credential,
+            &berth_mesh::protocol::HeartbeatRequest {
+                node_id: Some(membership.node_id.clone()),
+                name: Some(membership.device_name.clone()),
+                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            },
+        )
+        .await;
+
+    let resp = client
+        .peers(&membership.device_credential)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let existing = device::Entity::find()
+        .all(conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut by_target: HashMap<String, device::Model> = existing
+        .iter()
+        .cloned()
+        .map(|row| (row.ssh_target.clone(), row))
+        .collect();
+    let mut used_names: std::collections::HashSet<String> =
+        existing.iter().map(|row| row.name.clone()).collect();
+
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    for peer in &resp.peers {
+        if peer.node_id == membership.node_id {
+            continue;
+        }
+        let Ok(parsed_id) = peer.node_id.parse::<berth_mesh::NodeId>() else {
+            continue;
+        };
+        let target = berth_mesh::format_mesh_target(&parsed_id);
+        let desired_name = peer.name.trim();
+        let base_name = if desired_name.is_empty() {
+            parsed_id.fmt_short().to_string()
+        } else {
+            desired_name.to_owned()
+        };
+
+        if let Some(row) = by_target.get(&target) {
+            store_berth(mount_root, row.id, Some("mesh"));
+            if row.name != base_name && !used_names.contains(&base_name) {
+                let mut active: device::ActiveModel = row.clone().into();
+                active.name = Set(base_name.clone());
+                active.updated_at = Set(Utc::now());
+                active.update(conn).await.map_err(|e| e.to_string())?;
+                used_names.remove(&row.name);
+                used_names.insert(base_name);
+                updated += 1;
+            }
+            continue;
+        }
+
+        // 若名称与现有 SSH 设备冲突，追加短 NodeId 后缀，绝不覆盖已有 SSH 设备。
+        let unique_name = if used_names.contains(&base_name) {
+            format!("{base_name} ({})", parsed_id.fmt_short())
+        } else {
+            base_name
+        };
+
+        let now = Utc::now();
+        let inserted = device::ActiveModel {
+            id: NotSet,
+            name: Set(unique_name.clone()),
+            ssh_target: Set(target.clone()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(conn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        store_berth(mount_root, inserted.id, Some("mesh"));
+        used_names.insert(unique_name);
+        by_target.insert(target, inserted);
+        added += 1;
+    }
+
+    Ok(MeshSyncSummary {
+        added,
+        updated,
+        peers: resp.peers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2197,5 +2759,295 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(load_probe_templates(&dst_mount).len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mesh_join_sync_and_connect_without_ssh() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hub_dir = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+
+        let bind_any = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let hub = berth_mesh::hub::HubServer::start(berth_mesh::hub::HubConfig::new(
+            bind_any,
+            bind_any,
+            hub_dir.path().to_path_buf(),
+        ))
+        .await
+        .expect("start local hub");
+        let hub_url = format!("http://{}", hub.api_addr());
+        let join_token = hub
+            .store()
+            .create_token(Some("ac-m07".into()), Some(600))
+            .expect("create token")
+            .token;
+
+        // 1. 远端实例 B 入网并启动 IrohNodeListener（响应 Request::Device 返回设备概览与项目列表）。
+        let (remote_id, remote_membership) = berth_mesh::join_hub(
+            remote_dir.path(),
+            &hub_url,
+            &join_token,
+            "shared-box",
+            "0.40.5",
+        )
+        .await
+        .expect("remote join");
+        let remote_ep = berth_mesh::MeshEndpoint::bind(
+            berth_mesh::MeshEndpointConfig::new(remote_id)
+                .with_relay_url(remote_membership.parsed_relay_url().ok()),
+        )
+        .await
+        .expect("bind remote endpoint");
+        tokio::time::timeout(Duration::from_secs(10), remote_ep.endpoint().online())
+            .await
+            .expect("remote online on relay");
+
+        let allowlist = berth_mesh::PeerAllowlist::new();
+        let listener = berth_mesh::IrohNodeListener::new(
+            remote_ep.endpoint().clone(),
+            allowlist.clone(),
+        );
+        let remote_server = tokio::spawn(async move {
+            if let Ok(Some(accepted)) = listener.accept().await {
+                let berth_node::client::Link {
+                    mut reader,
+                    mut writer,
+                    guard: _guard,
+                    ..
+                } = accepted.into_link();
+                let mut session = berth_node::Session::server();
+                let mut decoder = berth_node::Decoder::synced();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    while let Some(event) = session.poll_event() {
+                        let berth_node::Event::Message(msg) = event else {
+                            continue;
+                        };
+                        if msg.reply {
+                            continue;
+                        }
+                        if let Ok((Request::Device, _)) =
+                            berth_node::api::decode::<Request>(&msg.payload)
+                        {
+                            let payload = berth_node::api::encode(
+                                &berth_node::api::Reply::Ok(json!({
+                                    "host": "shared-box",
+                                    "os": "linux",
+                                    "arch": "x86_64",
+                                    "version": "0.40.5",
+                                    "projects": [{ "id": 1, "name": "berth-dev", "path": "/srv/berth-dev" }],
+                                })),
+                                &[],
+                            );
+                            session.send(berth_node::Outgoing::reply(
+                                msg.id,
+                                msg.priority,
+                                payload,
+                            ));
+                        }
+                    }
+                    while let Some(bytes) = session.poll_transmit(std::time::Instant::now()) {
+                        if writer.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                    if writer.flush().await.is_err() {
+                        return;
+                    }
+                    match reader.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            decoder.push(&buf[..n]);
+                            while let Ok(Some(frame)) = decoder.next_frame() {
+                                if session.handle(std::time::Instant::now(), frame).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. 本地实例 A 已有手工 SSH 设备 `shared-box`，验证 mesh 同步不会覆盖它。
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let mount_root = local_dir.path().join("remote");
+        let emitter = EventEmitter::host(|_, _| {});
+        let now = Utc::now();
+        let manual_ssh = device::ActiveModel {
+            id: NotSet,
+            name: Set("shared-box".into()),
+            ssh_target: Set("ops@ssh-box.example.com".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+
+        let joined = dispatch(
+            &db,
+            &emitter,
+            &mount_root,
+            "device.meshJoin",
+            &json!({
+                "hubUrl": hub_url,
+                "token": join_token,
+                "name": "local-mac",
+            }),
+        )
+        .await
+        .expect("local meshJoin");
+        assert_eq!(joined["joined"], true);
+        assert_eq!(joined["added"], 1);
+        let local_node_id: berth_mesh::NodeId =
+            joined["nodeId"].as_str().unwrap().parse().unwrap();
+        allowlist.allow(local_node_id);
+
+        // 校验手工 SSH 设备原样保留，同时新增了一条 mesh:// 设备。
+        let all_devices = device::Entity::find().all(&db.conn).await.unwrap();
+        assert_eq!(all_devices.len(), 2);
+        assert!(all_devices
+            .iter()
+            .any(|d| d.id == manual_ssh.id && d.ssh_target == "ops@ssh-box.example.com"));
+        let mesh_dev = all_devices
+            .iter()
+            .find(|d| d.ssh_target.starts_with("mesh://"))
+            .expect("mesh device inserted");
+        assert_ne!(mesh_dev.name, "shared-box");
+
+        // 3. 无需 SSH，直接经 devices::dispatch 触发建连并拉取设备概览与项目列表。
+        let _ = dispatch(
+            &db,
+            &emitter,
+            &mount_root,
+            "device.node",
+            &json!({ "deviceId": mesh_dev.id }),
+        )
+        .await
+        .expect("device.node over mesh");
+
+        let reply = dispatch(
+            &db,
+            &emitter,
+            &mount_root,
+            "device.request",
+            &json!({
+                "deviceId": mesh_dev.id,
+                "request": { "op": "device" },
+            }),
+        )
+        .await
+        .expect("device.request over mesh");
+        assert_eq!(reply["result"]["host"], "shared-box");
+        assert_eq!(reply["result"]["projects"][0]["name"], "berth-dev");
+
+        // 清理连接与服务。
+        let _ = dispatch(&db, &emitter, &mount_root, "device.meshLeave", &json!({})).await;
+        remote_ep.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), remote_server).await;
+        hub.shutdown().await.expect("shutdown hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mesh_join_auto_starts_inbound_daemon_and_leave_stops_it() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let hub_dir = tempfile::tempdir().unwrap();
+        let desktop_dir = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+
+        let bind_any = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let hub = berth_mesh::hub::HubServer::start(berth_mesh::hub::HubConfig::new(
+            bind_any,
+            bind_any,
+            hub_dir.path().to_path_buf(),
+        ))
+        .await
+        .expect("start hub");
+        let hub_url = format!("http://{}", hub.api_addr());
+        let join_token = hub
+            .store()
+            .create_token(Some("inbound-test".into()), Some(600))
+            .expect("create token")
+            .token;
+
+        // 1. 对端设备先入网，使桌面端入网时就能在首次白名单同步中将其纳入授权列表。
+        let (peer_id, peer_membership) =
+            berth_mesh::join_hub(peer_dir.path(), &hub_url, &join_token, "peer-box", "0.40.5")
+                .await
+                .expect("peer join");
+
+        // 2. 桌面端仅调用 `device.meshJoin`（不手动启动任何 IrohNodeListener）。
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let mount_root = desktop_dir.path().join("remote");
+        let emitter = EventEmitter::host(|_, _| {});
+        let joined = dispatch(
+            &db,
+            &emitter,
+            &mount_root,
+            "device.meshJoin",
+            &json!({
+                "hubUrl": hub_url,
+                "token": join_token,
+                "name": "desktop-gui",
+            }),
+        )
+        .await
+        .expect("desktop meshJoin");
+        let desktop_node_id: berth_mesh::NodeId =
+            joined["nodeId"].as_str().unwrap().parse().unwrap();
+
+        // 3. 对端直接经自建中继连入桌面端，验证能收到 Request::Device 与 Request::Stats 回复。
+        let peer_ep = berth_mesh::MeshEndpoint::bind(
+            berth_mesh::MeshEndpointConfig::new(peer_id)
+                .with_relay_url(peer_membership.parsed_relay_url().ok())
+                .with_relay_only(true),
+        )
+        .await
+        .expect("bind peer endpoint");
+        tokio::time::timeout(Duration::from_secs(10), peer_ep.endpoint().online())
+            .await
+            .expect("peer online");
+
+        let connector = berth_mesh::iroh_connector_with_relay(
+            peer_ep.endpoint().clone(),
+            desktop_node_id,
+            peer_membership.parsed_relay_url().ok(),
+        );
+        let (client, _pushes) = Client::start(connector);
+        let (device_val, _) = client
+            .request(&Request::Device, &[], Duration::from_secs(10))
+            .await
+            .expect("peer should reach desktop inbound daemon");
+        assert_eq!(device_val["version"], env!("CARGO_PKG_VERSION"));
+        // 客户端按 `remote` 判定对方是否需要升级：宿主必须与 `berth node serve` 报同一份字段。
+        assert_eq!(device_val["remote"], berth_node::REMOTE_PROTOCOL);
+        // 探针与目录浏览与 CLI 节点同等可用（不回 unsupported）。
+        client
+            .request(&Request::ProbeSnapshot, &[], Duration::from_secs(10))
+            .await
+            .expect("probe snapshot over mesh");
+        client
+            .request(&Request::Dirs { path: None }, &[], Duration::from_secs(10))
+            .await
+            .expect("dirs over mesh");
+
+        // 4. 调用 `device.meshLeave` 后，共享入站守护必须被移除并关闭。
+        let left = dispatch(&db, &emitter, &mount_root, "device.meshLeave", &json!({}))
+            .await
+            .expect("desktop meshLeave");
+        assert_eq!(left["joined"], false);
+        assert!(
+            !MESH_INBOUND.lock().await.contains_key(desktop_dir.path()),
+            "meshLeave 后必须停止并清理入站守护"
+        );
+
+        drop(client);
+        peer_ep.close().await;
+        hub.shutdown().await.expect("shutdown hub");
     }
 }

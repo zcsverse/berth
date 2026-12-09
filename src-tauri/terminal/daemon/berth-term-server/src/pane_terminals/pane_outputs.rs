@@ -255,7 +255,12 @@ impl HandlerState {
         self.pane_outputs
             .get(runtime_session_name)
             .and_then(|panes| panes.get(&pane_id))
-            .map(PaneOutputSender::subscribe_from_oldest)
+            .map(|output| {
+                output.subscribe_for_start(
+                    berth_term_proto::PaneOutputSubscriptionStart::Oldest,
+                    false,
+                )
+            })
     }
 
     pub(crate) fn runtime_pane_output_drain_handles(

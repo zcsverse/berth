@@ -350,6 +350,7 @@ async fn open_output_stream(
     let proto_start = match start {
         PaneOutputStart::Now => PaneOutputSubscriptionStart::Now,
         PaneOutputStart::Oldest => PaneOutputSubscriptionStart::Oldest,
+        PaneOutputStart::FromSequence(seq) => PaneOutputSubscriptionStart::FromSequence(seq),
     };
     let subscribe = tokio::spawn({
         let target = target.clone();

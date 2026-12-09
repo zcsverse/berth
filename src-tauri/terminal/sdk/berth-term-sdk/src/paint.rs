@@ -19,6 +19,27 @@ pub struct PanePaint {
     pub output_sequence: u64,
     /// 画面尺寸（结构化快照给出时以它为准）。
     pub size: TerminalSizeSpec,
+    /// daemon 当前保留的总历史行数（不含可见区）。
+    pub history_total_lines: u64,
+    /// 本次快照已包含的历史行数；小于 `history_total_lines` 时可按页懒加载更早历史。
+    pub history_included_lines: u64,
+}
+
+/// 按页捕获的历史 scrollback 片段（用于首屏优先附着后的向上滚动懒加载）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneHistoryPage {
+    /// 已规范化换行且带 `\x1b[0m` 样式重置前缀的 ANSI 历史行（不含末尾多余换行）。
+    pub ansi: Vec<u8>,
+    /// 捕获时的 daemon 输出环水位。
+    pub output_sequence: u64,
+    /// 本页实际返回的历史行数。
+    pub lines_returned: u64,
+    /// daemon 当前保留的总历史行数。
+    pub total_history_lines: u64,
+    /// 下一页向上拉取应传入的 `before_offset`。
+    pub next_before_offset: u64,
+    /// 是否仍有更早的历史行未加载。
+    pub has_more: bool,
 }
 
 impl Pane {
@@ -43,6 +64,44 @@ impl Pane {
             ansi,
             output_sequence: screen.output_sequence,
             size,
+            history_total_lines: screen.history_total_lines,
+            history_included_lines: screen.history_included_lines,
+        })
+    }
+
+    /// 按页向前捕获历史 scrollback：`before_offset` 为距离可见区顶部已加载的历史行数，
+    /// `limit` 为本次最多拉取的行数。返回的 ANSI 带 `\x1b[0m` 重置前缀，保证拼接不串色。
+    pub async fn capture_history_page(
+        &self,
+        before_offset: u64,
+        limit: u32,
+    ) -> Result<PaneHistoryPage, TerminalError> {
+        let modes = query_terminal_modes(self).await?;
+        let history_size = modes.history_size;
+        let Some((start_line, end_line, take)) =
+            compute_history_page_range(history_size, before_offset, limit)
+        else {
+            return Ok(PaneHistoryPage {
+                ansi: Vec::new(),
+                output_sequence: 0,
+                lines_returned: 0,
+                total_history_lines: history_size,
+                next_before_offset: before_offset.min(history_size),
+                has_more: false,
+            });
+        };
+        let capture = styled_capture(self.capture_pane().start(start_line).end(end_line))
+            .join_wrapped(true)
+            .await?;
+        let ansi = format_history_page_ansi(capture.stdout);
+        let next_before_offset = before_offset.saturating_add(take).min(history_size);
+        Ok(PaneHistoryPage {
+            ansi,
+            output_sequence: capture.output_sequence,
+            lines_returned: take,
+            total_history_lines: history_size,
+            next_before_offset,
+            has_more: next_before_offset < history_size,
         })
     }
 
@@ -53,6 +112,8 @@ impl Pane {
             ansi: normalize_snapshot_line_endings_for_xterm(capture.stdout),
             output_sequence: capture.output_sequence,
             size,
+            history_total_lines: 0,
+            history_included_lines: 0,
         })
     }
 }
@@ -72,7 +133,8 @@ async fn capture_pane_for_snapshot(
         // atomically with `output_sequence`.
         capture = capture.start_absolute(0).end_absolute(0);
     } else {
-        capture = capture.start(-(i64::from(size.rows.max(1)))).end(0);
+        // 首屏优先模式：只捕获当前可见视口 + 上方至多 1 屏历史上下文，不设 end 以覆盖完整可见区。
+        capture = capture.start(-(i64::from(size.rows.max(1))));
     }
     // 软换行按逻辑行回传：xterm 已切到快照列宽，会以同一宽度重新折行并标 isWrapped，
     // 之后改宽度才能正确重排；硬换行会把长行永久切碎。
@@ -127,6 +189,8 @@ async fn capture_with_cursor_witness(
 struct ScreenCapture {
     ansi: Vec<u8>,
     output_sequence: u64,
+    history_total_lines: u64,
+    history_included_lines: u64,
 }
 
 /// Terminal state that `capture-pane` text does not carry: without it a
@@ -213,9 +277,16 @@ async fn capture_screen(
     // the capture format, not terminal output that belongs in the paint.
     strip_final_snapshot_line_separator(&mut ansi);
     ansi.extend_from_slice(&modes.restore);
+    let history_included_lines = if history {
+        modes.history_size
+    } else {
+        modes.history_size.min(u64::from(size.rows.max(1)))
+    };
     Ok(ScreenCapture {
         ansi,
         output_sequence: capture.output_sequence,
+        history_total_lines: modes.history_size,
+        history_included_lines,
     })
 }
 
@@ -267,6 +338,8 @@ async fn capture_alternate_screen(
     Ok(Some(ScreenCapture {
         ansi,
         output_sequence: visible.output_sequence,
+        history_total_lines: modes.history_size,
+        history_included_lines: if history { modes.history_size } else { 0 },
     }))
 }
 
@@ -336,6 +409,38 @@ pub fn normalize_snapshot_line_endings_for_xterm(bytes: Vec<u8>) -> Vec<u8> {
     normalized
 }
 
+/// 计算历史分页对应的 tmux `capture-pane` 相对行号区间 `(start, end, take)`。
+/// `before_offset` 为已加载的距可见区顶部的历史行数；区间为空时返回 `None`。
+fn compute_history_page_range(
+    history_size: u64,
+    before_offset: u64,
+    limit: u32,
+) -> Option<(i64, i64, u64)> {
+    if limit == 0 || before_offset >= history_size {
+        return None;
+    }
+    let available = history_size - before_offset;
+    let take = available.min(u64::from(limit));
+    let end_abs = before_offset.checked_add(1)?;
+    let start_abs = before_offset.checked_add(take)?;
+    let end_line = -i64::try_from(end_abs).ok()?;
+    let start_line = -i64::try_from(start_abs).ok()?;
+    Some((start_line, end_line, take))
+}
+
+/// 规范化历史页 ANSI：转换 CRLF、去掉末尾分隔符，并在非空内容前加 `\x1b[0m` 避免样式串色。
+fn format_history_page_ansi(raw: Vec<u8>) -> Vec<u8> {
+    let mut ansi = normalize_snapshot_line_endings_for_xterm(raw);
+    strip_final_snapshot_line_separator(&mut ansi);
+    if ansi.is_empty() {
+        return ansi;
+    }
+    let mut prefixed = Vec::with_capacity(4 + ansi.len());
+    prefixed.extend_from_slice(b"\x1b[0m");
+    prefixed.extend_from_slice(&ansi);
+    prefixed
+}
+
 /// Removes the row separator emitted after the final line of a painted
 /// `capture-pane` snapshot.
 fn strip_final_snapshot_line_separator(bytes: &mut Vec<u8>) {
@@ -348,7 +453,10 @@ fn strip_final_snapshot_line_separator(bytes: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_cursor_restore, parse_terminal_modes, strip_final_snapshot_line_separator};
+    use super::{
+        append_cursor_restore, compute_history_page_range, format_history_page_ansi,
+        parse_terminal_modes, strip_final_snapshot_line_separator,
+    };
     use crate::snapshot::{PaneCursor, PaneSnapshot};
 
     fn snapshot(rows: u16, cols: u16, cursor: PaneCursor) -> PaneSnapshot {
@@ -420,5 +528,25 @@ mod tests {
         );
 
         assert_eq!(bytes, b"\x1b[0m\x1b[2;3H\x1b[?25h");
+    }
+
+    #[test]
+    fn history_page_range_paginates_backwards_from_viewport() {
+        // 共 5000 行历史，首屏已包含最近 24 行，向前拉 500 行应为 [-524 ..= -25]
+        assert_eq!(compute_history_page_range(5000, 24, 500), Some((-524, -25, 500)));
+        // 最后一页不足 500 行时按实际剩余截断
+        assert_eq!(compute_history_page_range(100, 80, 500), Some((-100, -81, 20)));
+        // 已到顶或 limit 为 0 返回 None
+        assert_eq!(compute_history_page_range(100, 100, 500), None);
+        assert_eq!(compute_history_page_range(100, 0, 0), None);
+    }
+
+    #[test]
+    fn history_page_ansi_normalizes_crlf_and_prefixes_sgr_reset() {
+        assert_eq!(
+            format_history_page_ansi(b"\x1b[31mred\nnext\n".to_vec()),
+            b"\x1b[0m\x1b[31mred\r\nnext"
+        );
+        assert!(format_history_page_ansi(Vec::new()).is_empty());
     }
 }

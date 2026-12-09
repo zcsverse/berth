@@ -286,6 +286,17 @@ impl OutputRing {
         OutputCursor::new(sequence)
     }
 
+    /// 供断点续传使用：若客户端序号超前于服务端当前水位（如进程重启后回绕），
+    /// 立即记录缺口并定位至当前水位，促使调用方回退快照。
+    #[must_use]
+    pub fn cursor_from_sequence_for_resume(&self, sequence: u64) -> OutputCursor {
+        let mut cursor = OutputCursor::new(sequence);
+        if sequence > self.next_sequence {
+            cursor.record_gap(sequence - self.next_sequence, self.next_sequence);
+        }
+        cursor
+    }
+
     /// Polls one item for `cursor`, reporting gaps before retained events.
     pub fn poll_cursor(&self, cursor: &mut OutputCursor) -> Option<OutputCursorItem> {
         let next = cursor.next_sequence();

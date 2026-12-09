@@ -55,7 +55,7 @@ tar = "0.4"
 thiserror = "2"
 toml = "0.8"
 tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt", "net", "rt-multi-thread", "time", "fs"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
@@ -68,6 +68,7 @@ uuid = { version = "1", features = ["v4"] }
 which = "7"
 berth-control-proto = { path = "../../control/berth-control-proto" }
 berth-group = { path = "../../project/berth-group" }
+berth-mesh = { path = "../../device/berth-mesh", default-features = false }
 berth-node = { path = "../../device/berth-node" }
 berth-plugin-api = { path = "../../tool/berth-plugin-api" }
 berth-provider-proxy = { path = "../../provider/berth-provider-proxy" }
@@ -84,6 +85,7 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+berth-mesh = { path = "../../device/berth-mesh", features = ["hub"] }
 temp-env = { version = "0.3", features = ["async_closure"] }
 tokio = { version = "1", features = ["test-util", "macros", "rt", "sync", "time"] }
 berth-term-proto = { path = "../../terminal/shared/berth-term-proto" }

@@ -272,6 +272,8 @@ async fn serve(data_dir: PathBuf) {
     };
     let core = Arc::new(Core::new(db, data_dir.clone(), emitter, terminals));
     berth_core::services::start(&core);
+    // 已入网时 mesh 身份归宿主：与桌面同样拉起入站守护。
+    tokio::spawn(berth_core::devices::keep_mesh_inbound_running(data_dir.clone()));
     // 常驻无头守护持续采集周期流量与 24h TCPing 历史，与 `berth node` 共享数据目录。
     let probe_runtime = Arc::new(berth_node::probe::ProbeRuntime::in_dir(data_dir.clone()));
     probe_runtime.start_background();

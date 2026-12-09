@@ -42,6 +42,7 @@ import {
   createTerminalSnapshotPainter,
   type TerminalSnapshotPainter,
 } from "@/lib/terminal/terminal-snapshot-painter"
+import { createTerminalHistoryLoader } from "@/lib/terminal/terminal-history-loader"
 import { ZED_TERMINAL_THEMES } from "@/lib/visual-tokens"
 import {
   createTerminalResizeCoordinator,
@@ -648,14 +649,33 @@ export function TerminalView({
       const outputWriter = createTerminalWriteAdapter({
         write: (data, callback) => term.write(data, callback),
       })
+      const historyLoader = createTerminalHistoryLoader({
+        term,
+        fetchPage: (limit) => actions.captureHistoryPage(terminalId, limit),
+        hasMoreHistory: () => {
+          const s = useTerminalRuntimeStore.getState().sessions[terminalId]
+          return Boolean(s && s.historyLoadedLines < s.historyTotalLines)
+        },
+        onBeforeRepaint: () => actions.beginSnapshotPaint(terminalId),
+        onAfterRepaint: () => actions.activateOutputSink(terminalId),
+      })
+      const onScrollDisposable = term.onScroll(() => {
+        historyLoader.handleScroll()
+      })
       const snapshotPainter = createTerminalSnapshotPainter(
         term,
         outputWriter,
         {
           onSnapshotStart: (sourceGeneration) =>
             snapshotHooks.onSnapshotStart?.(sourceGeneration),
-          onSnapshotReady: (snapshot, sourceGeneration) =>
-            snapshotHooks.onSnapshotReady?.(snapshot, sourceGeneration),
+          onSnapshotReady: (snapshot, sourceGeneration) => {
+            const handled = snapshotHooks.onSnapshotReady?.(
+              snapshot,
+              sourceGeneration
+            )
+            historyLoader.onSnapshotPainted(snapshot)
+            return handled
+          },
           onLiveOverflow: (sourceGeneration) =>
             snapshotHooks.onLiveOverflow?.(sourceGeneration),
           onHiddenLiveOverflow: (sourceGeneration, droppedBytes) =>
@@ -849,6 +869,11 @@ export function TerminalView({
             )
             if (cancelled || !snapshot) {
               resizeAwaitingSnapshot = true
+              if (!cancelled && resizeRetries >= 3)
+                console.warn(
+                  `[TerminalView] PTY resize to ${cols}x${rows} gave up, local grid ${term.cols}x${term.rows}`,
+                  terminalId
+                )
               if (
                 !cancelled &&
                 resizeRetryTimer === null &&
@@ -1082,6 +1107,7 @@ export function TerminalView({
           } catch (error) {
             console.error("[TerminalView] write metrics failed", error)
           }
+          historyLoader.recordLiveOutput(data)
           writeLiveOutput(data, () => {
             // Metrics are diagnostic only. Keep the transport ACK on its own
             // guarded path so a metrics regression cannot stall output.
@@ -1198,6 +1224,8 @@ export function TerminalView({
         disposeOutputSink?.()
         disposeOutputSink = undefined
         disposeSurfacePasteAdapter()
+        onScrollDisposable.dispose()
+        historyLoader.dispose()
         snapshotPainter.dispose()
         outputWriter.dispose()
         paintSnapshotRef.current = null
@@ -1233,6 +1261,8 @@ export function TerminalView({
         disposeOutputSink?.()
         disposeOutputSink = undefined
         disposeSurfacePasteAdapter()
+        onScrollDisposable.dispose()
+        historyLoader.dispose()
         snapshotPainter.dispose()
         outputWriter.dispose()
         paintSnapshotRef.current = null
