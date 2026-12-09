@@ -165,9 +165,14 @@ impl Window {
         self.min_rtt.iter().map(|(_, rtt)| *rtt).min()
     }
 
-    /// 估计带宽（字节 / 秒）。
+    /// 估计带宽（字节 / 秒），不低于每个往返 [`MIN_CWND`]：与窗口下限一致，估计再偏也不会把
+    /// 非交互流量的节拍拖到几分钟一块（心跳不受节拍限制，那时会一直显示在线却什么都发不出去）。
     fn bandwidth(&self) -> Option<f64> {
-        self.bw.iter().map(|(_, b)| *b).reduce(f64::max)
+        let estimate = self.bw.iter().map(|(_, b)| *b).reduce(f64::max)?;
+        let floor = self
+            .base_rtt()
+            .map_or(0.0, |rtt| MIN_CWND as f64 / rtt.as_secs_f64());
+        Some(estimate.max(floor))
     }
 
     fn gain(&self, now: Instant) -> f64 {
@@ -237,6 +242,12 @@ impl Window {
 
     /// `app_limited`：发完这块就没有后续可发（或正在让路），这段时间测到的速率不代表带宽。
     pub fn on_sent(&mut self, now: Instant, bytes: usize, app_limited: bool) -> Stamp {
+        // 从空闲开始发（在途为 0）：送达计时与忙时测速都从现在算，否则空闲时长被算进间隔，
+        // 间歇的小流量（GUI 轮询）测出的速率远低于带宽，节拍被压到每秒几 KB。
+        if self.inflight == 0 {
+            self.delivered_at = Some(now);
+            self.train = None;
+        }
         self.inflight += bytes;
         if let Some(bw) = self.bandwidth() {
             let start = self.next_send.map_or(now, |t| t.max(now));
@@ -285,7 +296,10 @@ impl Window {
             let (t0, d0) = *self.train.get_or_insert((now, self.delivered));
             if now - t0 >= TRAIN_MIN {
                 let rate = (self.delivered - d0) as f64 / (now - t0).as_secs_f64();
-                self.bw.push_back((now, rate));
+                // 与普通样本同规则：零星流量时往返偏高多半是抖动，不是排队，只有更高才记。
+                if !stamp.app_limited || self.bandwidth().is_none_or(|bw| rate > bw) {
+                    self.bw.push_back((now, rate));
+                }
                 let pace = self.bandwidth().map(|bw| bw * self.gain(now));
                 // 送达明显慢于发送：已到瓶颈（只是抖动时送达速率跟得上发送速率）。
                 if self.mode == Mode::Startup && pace.is_none_or(|p| rate < 0.8 * p) {
@@ -337,5 +351,32 @@ fn push_slot(
                 slots.pop_front();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空闲几分钟后同时来两条消息：空闲时长不能算进送达间隔，否则带宽估计塌到每秒几字节，
+    /// 节拍把非交互流量挡几分钟，而心跳照常往返（显示在线、不重连）。
+    #[test]
+    fn burst_after_long_idle_does_not_stall_pacing() {
+        let rtt = Duration::from_millis(150);
+        let mut now = Instant::now();
+        let mut w = Window::new();
+        for _ in 0..20 {
+            let stamp = w.on_sent(now, 1000, true);
+            now += rtt;
+            w.on_acked(now, 1000, Some((stamp, rtt)));
+        }
+        now += Duration::from_secs(300);
+        let first = w.on_sent(now, 1000, false);
+        w.on_sent(now, 1000, true);
+        now += rtt;
+        w.on_acked(now, 1000, Some((first, rtt)));
+        w.on_sent(now, 1000, false);
+        let wait = w.wake_at(now).map_or(Duration::ZERO, |t| t - now);
+        assert!(wait < Duration::from_secs(1), "paced out for {wait:?}");
     }
 }

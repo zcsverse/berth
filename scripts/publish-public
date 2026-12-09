@@ -36,7 +36,8 @@ git add -A
 if git diff --cached --quiet; then
   echo "publish-public: 与公开仓库没有差异"
 else
-  node "$repo/scripts/release-notes.mjs" "$ref" >"$msg_file"
+  # 在源仓库里生成：当前目录是公开仓库的克隆，在这里跑会读到上一版快照的版本号与历史
+  (cd "$repo" && node scripts/release-notes.mjs "$ref") >"$msg_file"
   if grep -nIE "$HOME/|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[po]_[A-Za-z0-9]{30,}" "$msg_file"; then
     echo "publish-public: 发布说明包含不能公开的内容，已中止" >&2
     exit 1

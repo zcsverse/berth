@@ -284,10 +284,14 @@ export function DevicesOverviewPage() {
   useEffect(() => {
     if (overviewView !== "cards") return
     let cancelled = false
+    // 上一次还没回来的设备这轮跳过：弱网下一次要十几秒，定时器照发会越堆越多
+    const inFlight = new Set<number>()
 
     const pullAllSnapshots = () => {
       if (document.hidden) return
       for (const id of allIds) {
+        if (inFlight.has(id)) continue
+        inFlight.add(id)
         void fetchDeviceProbeSnapshot(id)
           .then((snap) => {
             if (!cancelled) {
@@ -295,6 +299,7 @@ export function DevicesOverviewPage() {
             }
           })
           .catch(() => {})
+          .finally(() => inFlight.delete(id))
       }
     }
 
