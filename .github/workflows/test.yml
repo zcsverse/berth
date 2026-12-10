@@ -93,6 +93,11 @@ jobs:
         with:
           target: ${{ matrix.os }}
 
+      # berth-remote-env 用 winfsp 的 system feature：构建时从注册表找 WinFsp 头文件与导入库，运行时据此加载已安装的 DLL。
+      - name: Install WinFsp
+        if: matrix.os == 'windows-latest'
+        run: choco install winfsp -y --no-progress
+
       - name: Install Linux desktop dependencies
         # CEF runtime links GTK 4 (>= 4.14, shipped on Ubuntu 24.04); keyring / ksni link libdbus.
         if: matrix.os == 'ubuntu-24.04'

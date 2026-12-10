@@ -1092,7 +1092,8 @@ function ProviderDetailForm({
     providerDefaultApis(provider)
   )
   // 档位选项来自各 Agent 的 tool.json providerInjection.slots（并集），不认 Agent 名字。
-  const { agents } = useAgentProfiles()
+  // 设置页管理本机的服务商，Agent 按本机认。
+  const { agents } = useAgentProfiles(0)
   const modelDetails = useMemo(
     () => ({
       slotOptions: [

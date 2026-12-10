@@ -140,6 +140,10 @@ if (data.mode === "inspect") {
     ),
     provider,
     providers,
+    // 透明远程工作环境上下文（只读对象）；本机启动时省略（undefined）。
+    ...(data.remoteEnv
+      ? { remoteEnv: Object.freeze({ ...data.remoteEnv }) }
+      : {}),
     // 本机 OTLP 遥测配置（只含 127.0.0.1 地址、本机令牌与服务商标签，不含上游密钥）。
     telemetry: data.telemetry ? Object.freeze({ ...data.telemetry }) : null,
     // 启动目录所在项目的成员（各检出）或 null；怎么用由插件决定。

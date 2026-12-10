@@ -9,6 +9,8 @@
 //! 请求直接调与 `berth project / terminal / session / task / knowledge` 相同的领域代码，不经 GUI、
 //! 不起 `berth` 子进程。终端输入、尺寸、接入按发出顺序在每会话一个的工作者里执行，其余请求并发。
 
+mod exec;
+mod vfs;
 mod views;
 
 use std::io;
@@ -18,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use berth_node::api::{ApiError, Request};
+use berth_node::api::{ApiError, RemoteExecSpec, Request};
 use berth_node::server::{files, Answer, BoxFuture, Duplex, Handler, Hub};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,6 +35,8 @@ const LINGER: Duration = Duration::from_secs(600);
 
 /// 请求处理的共用环境。
 pub(crate) struct Ctx {
+    /// 实例数据目录（用于审计日志等落盘路径）。
+    data_dir: PathBuf,
     /// 节点探针运行时（周期流量累计 + 异步 TCPing 环形探测）。
     probe: Arc<berth_node::probe::ProbeRuntime>,
 }
@@ -41,12 +45,12 @@ impl Ctx {
     /// 按数据目录初始化节点环境，流量账本落盘于 `<data_dir>/probe-traffic.json`。
     pub(crate) fn new(data_dir: &Path) -> Self {
         Self {
+            data_dir: data_dir.to_path_buf(),
             probe: Arc::new(berth_node::probe::ProbeRuntime::new(
                 data_dir.join("probe-traffic.json"),
             )),
         }
     }
-
 }
 
 impl Handler for Ctx {
@@ -60,6 +64,10 @@ impl Handler for Ctx {
             Some(Box::new(conn) as Box<dyn Duplex>)
         })
     }
+
+    fn open_exec(&self, spec: RemoteExecSpec) -> BoxFuture<Result<Box<dyn Duplex>, ApiError>> {
+        Box::pin(exec::open_exec(self.data_dir.clone(), spec))
+    }
 }
 
 /// 文件访问范围：对方库里全部项目的根目录。
@@ -72,12 +80,23 @@ async fn scope() -> Result<files::Scope, ApiError> {
     Ok(files::Scope::new(roots))
 }
 
+/// 拉起无头宿主后仍连不上，这段时间内不再拉起、不再空等。
+const HOST_LAUNCH_BACKOFF: Duration = Duration::from_secs(60);
+/// 上次拉起宿主失败的时刻。
+static HOST_LAUNCH_FAILED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
 /// 连设备 socket；宿主没在运行而这里能起无头宿主（无显示器）时直接拉起 `berth serve`，等它监听。
+/// 拉起失败后 [`HOST_LAUNCH_BACKOFF`] 内只试连一次：对方页面每几秒探测一次，不能每次都起进程、空等 5 秒。
 async fn connect_host(socket: &Path) -> Option<UnixStream> {
     if let Ok(conn) = UnixStream::connect(socket).await {
         return Some(conn);
     }
     if !crate::gui_launch::can_launch_host() {
+        return None;
+    }
+    let failed = *HOST_LAUNCH_FAILED.lock().expect("host launch lock");
+    if failed.is_some_and(|at| at.elapsed() < HOST_LAUNCH_BACKOFF) {
         return None;
     }
     // 两条线同时到时各拉一次，多出的那个无头宿主拿不到锁会自行退出。
@@ -88,6 +107,7 @@ async fn connect_host(socket: &Path) -> Option<UnixStream> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    *HOST_LAUNCH_FAILED.lock().expect("host launch lock") = Some(std::time::Instant::now());
     None
 }
 
@@ -401,6 +421,10 @@ async fn handle(
         }
         Request::ProbeHistory { hours } => {
             value(blocking(move || Ok(probe.history(hours))).await)
+        }
+        request if vfs::is_vfs_request(&request) => {
+            let scope = scope().await?;
+            blocking(move || vfs::request(&scope, request, &body)).await
         }
         request => {
             let scope = scope().await?;

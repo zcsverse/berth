@@ -53,7 +53,8 @@ function withDeviceRouting(base: Transport): Transport {
   return {
     async call(command, args, options) {
       const routed = routeArgs(args)
-      const target = options?.device ?? routed?.deviceId
+      // 设备 0 是本机：设备级调用传 0 与不传一样，按参数路由。
+      const target = options?.device || routed?.deviceId
       if (target == null) return base.call(command, args, options)
       if (routed && routed.deviceId !== target)
         throw new Error("a call cannot span two devices")

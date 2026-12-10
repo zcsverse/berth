@@ -6,7 +6,7 @@
 // 对方的东西在本机的身份：
 // - 路径 `berth-device://<设备 id><对方绝对路径>`；
 // - 终端 id `berth-device://<设备 id>#<对方终端 id>`；
-// - 项目 id 取负：`-(设备 id × 1e6 + 对方 id)`，与本机 id 永不相同。
+// - 项目 id 取负：`-(设备 id × 1e6 + 对方 id)`，与本机 id 永不相同；会话 id 同样取负。
 // 调用参数里出现这些身份就发给那台设备（换回对方的值），结果里对方的路径、终端与项目 id 换成本机身份。
 //
 // 隧道分道：终端专线 `/__berth/term` 以及 `terminal_attach_channel` / `terminal_resize_attached`
@@ -68,6 +68,18 @@ export function deviceFolderId(deviceId: number, folderId: number): number {
   return -(deviceId * ID_SPAN + folderId)
 }
 
+/**
+ * 本机身份的项目 id / 路径 / 终端 id 在哪台设备上：对方的给出设备 id，本机（含空值）为 0。
+ * 设备级数据（工具、专家、启动清单）按它取，与 `routeArgs` 认对方身份的规则一致。
+ */
+export function deviceOf(ref: number | string | null | undefined): number {
+  if (typeof ref === "number") return parseDeviceFolderId(ref)?.deviceId ?? 0
+  return ref ? (parseDeviceRef(ref)?.deviceId ?? 0) : 0
+}
+
+/** 对方会话在本机的 id：编码同项目 id。 */
+export const deviceConversationId = deviceFolderId
+
 /** 本机 id 是不是对方项目的；是则给出设备与对方 id。 */
 export function parseDeviceFolderId(
   id: number
@@ -92,8 +104,11 @@ export function parseDeviceRef(
   }
 }
 
-const FOLDER_ID_KEY =
-  /^(folderId|folder_id|parent_id|parentId|folderIds|folder_ids)$/
+// 会话 id 与项目 id 同样取负（`deviceConversationId`）。按键名认是通用兜底（参数、事件、结果都适用）；
+// 结果里键名不是这些的 id（如实体主键 `id`）认不出，必须登记在 `RESULT_IDS`。
+// ponytail: 对方 id 须小于 ID_SPAN（1e6）；超过要改编码。
+const NEGATED_ID_KEY =
+  /^(folderId|folder_id|parent_id|parentId|folderIds|folder_ids|conversationId|conversation_id)$/
 const TERMINAL_ID_KEY = /^(terminalId|terminal_id)$/
 
 /**
@@ -108,7 +123,7 @@ function mapValue(
 ): unknown {
   if (typeof value === "string") return onString(value, key)
   if (typeof value === "number")
-    return FOLDER_ID_KEY.test(key) ? onFolderId(value) : value
+    return NEGATED_ID_KEY.test(key) ? onFolderId(value) : value
   if (Array.isArray(value))
     return value.map((item) => mapValue(item, onString, onFolderId, key))
   if (
@@ -432,6 +447,53 @@ export function forgetDevice(deviceId: number): void {
   device.session.dispose()
 }
 
+/**
+ * 结果里按键名认不出的设备身份，按命令登记（路径以 `.` 分隔，数组逐项）：
+ * - `"id"`：取负换成本机身份（项目、会话同一编码）；
+ * - `"drop"`：置 `null`。`project_id` 不换身份：对方项目的成员由设备项目列表单独管
+ *   （`device-projects.tsx` 同样置空），留着对方的值会与本机同号项目混在一起。
+ * 新增返回带主键实体的命令时登记在这里，`device.test.ts` 的守护清单会提醒。
+ */
+const FOLDER_DETAIL = {
+  id: "id",
+  project_id: "drop",
+  "project.main_folder_id": "id",
+} as const
+export const RESULT_IDS: Record<string, Record<string, "id" | "drop">> = {
+  resolve_project_agent_session: { "conversation.id": "id" },
+  get_folder_conversation: { "summary.id": "id" },
+  get_folder: FOLDER_DETAIL,
+  open_folder: FOLDER_DETAIL,
+  open_folder_by_id: FOLDER_DETAIL,
+  open_folder_in_workspace: FOLDER_DETAIL,
+  open_worktree_folder: FOLDER_DETAIL,
+  update_folder_alias: FOLDER_DETAIL,
+  rename_worktree: FOLDER_DETAIL,
+}
+
+/** 按 `RESULT_IDS` 换一个结果（原地改，结果已是 `localize` 的深拷贝）。 */
+function applyResultIds(command: string, deviceId: number, value: unknown) {
+  const paths = RESULT_IDS[command]
+  if (!paths) return value
+  for (const [path, kind] of Object.entries(paths)) {
+    const keys = path.split(".")
+    const visit = (node: unknown, depth: number): void => {
+      if (Array.isArray(node)) return node.forEach((item) => visit(item, depth))
+      if (!node || typeof node !== "object") return
+      const record = node as Record<string, unknown>
+      const key = keys[depth]
+      if (depth < keys.length - 1) return visit(record[key], depth + 1)
+      if (kind === "drop") {
+        if (key in record) record[key] = null
+      } else if (typeof record[key] === "number" && record[key] > 0) {
+        record[key] = deviceFolderId(deviceId, record[key])
+      }
+    }
+    visit(value, 0)
+  }
+  return value
+}
+
 /** 发给这台设备的调用（参数已换成对方的值），结果换回本机身份。 */
 export async function deviceCall<T>(
   device: Device,
@@ -447,7 +509,7 @@ export async function deviceCall<T>(
     headers,
     signal
   )
-  return localize(deviceId, value).value as T
+  return applyResultIds(command, deviceId, localize(deviceId, value).value) as T
 }
 
 /** 按对方终端 id 订的事件（如 `terminal://exit/<id>`）：只在那台设备上订，全收。 */

@@ -25,6 +25,12 @@ describe("file-tab-id build↔parse round-trip", () => {
       path: null,
     },
     { kind: "diff-commit", folderId: 2, commit: "abc1234def", path: null },
+    {
+      kind: "diff-commit",
+      folderId: -8000003,
+      commit: "abc1234def",
+      path: null,
+    },
     { kind: "diff-commit", folderId: 2, commit: "abc1234def", path: "x/y.go" },
     {
       kind: "diff-session",

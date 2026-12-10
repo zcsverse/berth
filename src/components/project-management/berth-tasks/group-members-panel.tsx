@@ -13,7 +13,8 @@ import {
 import { toast } from "@/lib/notify"
 import { showProjectHome } from "@/lib/workspace/project-home"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
-import { useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { findAgentProfile, useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { deviceOf } from "@/lib/transport/device"
 import { useTaskGroup } from "../group/use-task-group"
 import {
   activeDelegations,
@@ -30,6 +31,7 @@ import {
 import { GroupList, useChatGroups } from "../group/group-switcher"
 import { useExperts } from "../group/expert-editor"
 import { usePaneActions } from "../group/pane-actions"
+import { GroupDeviceContext } from "../group/group-timeline"
 import { handoffAcpMember } from "../group/acp-handoff"
 import { MemberRoutineDialog } from "../group/member-routine"
 import { RemoteDeviceVersionNotice } from "@/components/devices/remote-device-version-notice"
@@ -68,9 +70,11 @@ function Experts({ folderId, live }: { folderId: number; live: boolean }) {
   )
   const panes = useAllAgentPanes()
   const seen = useAgentPaneStore((state) => state.seen)
-  const actions = usePaneActions()
-  const { agents } = useAgentProfiles()
-  const { catalog } = useExperts()
+  // 群在对方项目里：成员的 Agent、专家都是那台设备的。
+  const device = deviceOf(folderId)
+  const actions = usePaneActions(device)
+  const { agents } = useAgentProfiles(device)
+  const { catalog } = useExperts(device)
   const configs = useExpertConfigList(folderId)
   const memberList = useMemo(
     () => memberRows(group.members, group.events, panes, seen),
@@ -95,8 +99,7 @@ function Experts({ folderId, live }: { folderId: number; live: boolean }) {
     memberLabel(
       rows.find((row) => row.member.name === name)?.member ?? { name }
     )
-  const agentName = (id: string) =>
-    agents.find((agent) => agent.id === id)?.name ?? id
+  const agentName = (id: string) => findAgentProfile(agents, id)?.name ?? id
   // 点专家 / 群聊行：首页切到与它单聊 / 群聊。
   const select = (name: string | null) => {
     if (!group.name) return
@@ -291,10 +294,12 @@ export function GroupMembersPanel({
   active?: boolean
 }) {
   return (
-    <div className="h-full min-h-0 space-y-3 overflow-auto px-2 py-2">
-      <RemoteDeviceVersionNotice folderId={folderId} />
-      <GroupList key={`groups-${folderId}`} folderId={folderId} />
-      <Experts key={folderId} folderId={folderId} live={active} />
-    </div>
+    <GroupDeviceContext.Provider value={deviceOf(folderId)}>
+      <div className="h-full min-h-0 space-y-3 overflow-auto px-2 py-2">
+        <RemoteDeviceVersionNotice folderId={folderId} />
+        <GroupList key={`groups-${folderId}`} folderId={folderId} />
+        <Experts key={folderId} folderId={folderId} live={active} />
+      </div>
+    </GroupDeviceContext.Provider>
   )
 }

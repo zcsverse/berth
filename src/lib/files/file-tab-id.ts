@@ -86,10 +86,10 @@ export function buildFileTabId(parts: FileTabIdParts): string {
   }
 }
 
-// Strict numeric-only folder segment: rejects "", "1x", "-1" so a malformed
-// or legacy id can never silently parse into the wrong folder.
+// Strict integer folder segment: rejects "", "1x" so a malformed or legacy id
+// can never silently parse into the wrong folder. 负数是对方设备上的项目（`deviceFolderId`）。
 function parseFolderIdSegment(segment: string | undefined): number | null {
-  if (!segment || !/^\d+$/.test(segment)) return null
+  if (!segment || !/^-?\d+$/.test(segment)) return null
   return Number(segment)
 }
 

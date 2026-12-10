@@ -13,6 +13,7 @@ import {
   ChevronDown,
   Cpu,
   Eye,
+  Globe,
   Lock,
   MessagesSquare,
   Search,
@@ -34,6 +35,7 @@ import { useScrollbarSafeDismiss } from "@/hooks/use-scrollbar-safe-dismiss"
 import { cn } from "@/lib/utils"
 import { isLaunchbarOptionSource, sanitizeLaunchbarProtocols } from "./format"
 import type { LaunchbarConfig, LaunchbarItem } from "./types"
+import { REMOTE_ENV_ITEM_ID } from "./use-remote-env-options"
 
 /** 注册表分发给每个组件的统一 props：item 即文件里的配置项。 */
 export interface LaunchbarComponentProps {
@@ -62,6 +64,9 @@ export const LAUNCHBAR_COMPONENTS: Record<
 
 function renderLaunchbarItemIcon(item: LaunchbarItem) {
   const className = "size-3.5 shrink-0 text-muted-foreground"
+  if (item.id === REMOTE_ENV_ITEM_ID) {
+    return <Globe className={className} />
+  }
   if (item.optionsFrom === "providerVendor" || item.id === "provider") {
     return <Server className={className} />
   }
@@ -153,10 +158,13 @@ export function LaunchbarSelect({
 
   const displayLabel = useMemo(() => {
     if (selectedOption) {
+      if (item.id === REMOTE_ENV_ITEM_ID) {
+        return selectedOption.label
+      }
       return parseOptionLabel(selectedOption.label).primary
     }
     return item.label
-  }, [selectedOption, item.label, parseOptionLabel])
+  }, [selectedOption, item.id, item.label, parseOptionLabel])
 
   const handleOpenChange = (next: boolean) => {
     setOpen(next)

@@ -2,7 +2,7 @@ import { memo, useId } from "react"
 import { Bot } from "lucide-react"
 
 import { AgentProfileIcon } from "@/components/agents/profile/agent-profile-icon"
-import { useAgentProfilesStore } from "@/hooks/use-agent-profiles"
+import { useAgentProfile } from "@/hooks/use-agent-profiles"
 import type { AgentType } from "@/lib/types"
 import { AGENT_COLORS } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -411,33 +411,33 @@ const MONO_ICONS: Partial<Record<AgentType, AnyIcon>> = {
 const AGENT_TEXT_COLORS: Partial<Record<AgentType, string>> = {}
 
 /**
- * 按 agentType 渲染 agent 图标。优先级：
- * 1. `tools/<command>/icon.svg|icon.png`（经 profile projectType 反查
- *    目录，文件是唯一真相源）；
- * 2. 前端内置品牌表（历史消费方只有 agentType 字符串时的 fallback）。
+ * 按 Agent（工具 id 或 projectType）渲染图标。优先级：
+ * 1. 会话所在设备上 `tools/<id>/icon.svg|icon.png`（经那台设备的 profile 找到目录，文件是唯一真相源）；
+ * 2. 前端内置品牌表（按 projectType；profile 还没读到、对方没装或读不到图标时）。
+ * `device`：会话 / 项目在哪台设备上（本机为 0），Agent 就从哪台认。
  */
-export function AgentIcon({ agentType, className }: AgentIconProps) {
-  // 全局 profile store：projectType 或 id → agent 目录名（同步订阅，列表刷新
-  // 后自动重渲染）。store 为空（测试/首帧）时走品牌表。
-  const profileId = useAgentProfilesStore(
-    (state) =>
-      state.agents.find(
-        (agent) => agent.projectType === agentType || agent.id === agentType
-      )?.id
+export function AgentIcon({
+  agentType,
+  device,
+  className,
+}: AgentIconProps & { device: number }) {
+  const profile = useAgentProfile(device, agentType)
+  const brand = (
+    <BrandAgentIcon
+      agentType={profile?.projectType ?? agentType}
+      className={className}
+    />
   )
-  if (profileId) {
-    return (
-      <AgentProfileIcon
-        agentId={profileId}
-        name={agentType}
-        className={className}
-        fallback={
-          <BrandAgentIcon agentType={agentType} className={className} />
-        }
-      />
-    )
-  }
-  return <BrandAgentIcon agentType={agentType} className={className} />
+  if (!profile) return brand
+  return (
+    <AgentProfileIcon
+      agentId={profile.id}
+      device={device}
+      name={profile.name}
+      className={className}
+      fallback={brand}
+    />
+  )
 }
 
 /** 前端内置品牌图标表（AgentIcon 的 fallback，不是 agent 准入门槛）。 */

@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/popover"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { type GroupEvent, setExpertConfig } from "@/lib/agent/berth-group"
+import { deviceOf } from "@/lib/transport/device"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useExpertConfigList, useExpertConfigs } from "./group-experts"
 import type { MemberRow } from "./group-model"
@@ -101,7 +102,7 @@ export function ChatSettings({
 }) {
   const t = useTranslations("BerthTasks.group.members.sessions")
   const [open, setOpen] = useState(false)
-  const { agents } = useAgentProfiles()
+  const { agents } = useAgentProfiles(deviceOf(folderId))
   const addable = useMemo(() => agents.filter((agent) => agent.acp), [agents])
   const configs = useExpertConfigList(folderId)
   const root = useAppWorkspaceStore(

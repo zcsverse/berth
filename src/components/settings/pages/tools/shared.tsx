@@ -125,6 +125,7 @@ export function PluginIcon({
     <span className={box}>
       <AgentProfileIcon
         agentId={id}
+        device={0}
         name={name}
         className={img}
         fallback={

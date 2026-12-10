@@ -7,7 +7,8 @@ import { cronOf, parseCron } from "@/lib/automation-cron"
 import { saveAutomation } from "@/lib/automations"
 import { TaskSchedule } from "./task-schedule"
 
-vi.mock("@/hooks/use-agent-profiles", () => ({
+vi.mock("@/hooks/use-agent-profiles", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   useAgentProfiles: () => ({ agents: [{ id: "claude", name: "Claude" }] }),
 }))
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({

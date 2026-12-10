@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from "react"
 import { useNow, useTranslations } from "next-intl"
 import { Loader2 } from "lucide-react"
 import { BusyRing } from "@/components/ui/status-dot"
-import { agentTypeForTool } from "@/hooks/use-agent-profiles"
+import { agentTypeForTool, useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { deviceOf } from "@/lib/transport/device"
 import { resolveProjectAgentSession } from "@/lib/api"
 import type { GroupEvent, GroupLogLine } from "@/lib/agent/berth-group"
 import type { MessageTurn } from "@/lib/types"
@@ -152,9 +153,12 @@ function useConversationId(session: LiveSession | null): number | null {
       session.folderId
     )
   })
+  // 工具 id → projectType 按会话所在设备的 profile 认；读到之前不解析。
+  const device = deviceOf(session?.folderId)
+  const profilesReady = useAgentProfiles(device).fresh
   useEffect(() => {
-    if (!session || folderId == null) return
-    const agentType = agentTypeForTool(session.agent)
+    if (!session || folderId == null || !profilesReady) return
+    const agentType = agentTypeForTool(session.agent, device)
     if (!agentType) return
     let live = true
     resolveProjectAgentSession({
@@ -173,7 +177,7 @@ function useConversationId(session: LiveSession | null): number | null {
     }
     // session 每次渲染是新对象：按 key 与目录重解析。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, folderId])
+  }, [key, folderId, profilesReady, device])
   return resolved?.key === key ? resolved.id : null
 }
 

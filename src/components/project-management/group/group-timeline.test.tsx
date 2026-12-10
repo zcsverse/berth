@@ -364,16 +364,22 @@ describe("MemberAvatar", () => {
       issues: [],
     })
     useExpertCatalog.setState({
-      catalog: {
-        home: "/h",
-        experts: [
-          entry("dev", { shape: "drop", color: "chart-5" }),
-          entry("odd", { shape: "drop", color: "violet" }),
-        ],
-        skills: [],
-        mcp: [],
-        plugins: [],
-        invalid: { skills: [], mcp: [], plugins: [] },
+      byDevice: {
+        0: {
+          loading: false,
+          error: null,
+          catalog: {
+            home: "/h",
+            experts: [
+              entry("dev", { shape: "drop", color: "chart-5" }),
+              entry("odd", { shape: "drop", color: "violet" }),
+            ],
+            skills: [],
+            mcp: [],
+            plugins: [],
+            invalid: { skills: [], mcp: [], plugins: [] },
+          },
+        },
       },
     })
     const view = render(

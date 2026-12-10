@@ -49,8 +49,9 @@ $types"
 wait_public_test() {
   local sha run=""
   sha=$(gh api repos/zcsverse/berth/commits/main -q .sha)
-  for _ in $(seq 1 30); do
-    run=$(gh run list -R zcsverse/berth --workflow test.yml --commit "$sha" --limit 1 --json databaseId -q '.[0].databaseId')
+  # GitHub 排队时 run 可能几分钟后才出现；网络抖动的单次失败不算
+  for _ in $(seq 1 90); do
+    run=$(gh run list -R zcsverse/berth --workflow test.yml --commit "$sha" --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)
     [ -n "$run" ] && break
     sleep 10
   done

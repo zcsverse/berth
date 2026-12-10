@@ -652,9 +652,31 @@ describe("remote line", () => {
     historyReq.resolve(json({ ansiBase64: "", linesReturned: 0 }))
     await historyPromise
 
+    const contextPromise = remote.call("set_current_document_context", {
+      request: { conversationId: 1, kind: "diff", content: "x" },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const contextReq = http.calls()[3]
+    expect(
+      (contextReq.init.headers as Record<string, string>)["berth-lane"]
+    ).toBe("bulk")
+    contextReq.resolve(json(null))
+    await contextPromise
+
+    const viewsPromise = remote.call("runtime_bridge_operation", {
+      args: { method: "task.views", folderId: 1, params: {} },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const viewsReq = http.calls()[4]
+    expect(
+      (viewsReq.init.headers as Record<string, string>)["berth-lane"]
+    ).toBe("bulk")
+    viewsReq.resolve(json({ ok: true, result: { tasks: [] } }))
+    await viewsPromise
+
     const normalPromise = remote.call("read_file", { path: "/tmp/a" })
     await vi.advanceTimersByTimeAsync(0)
-    const normalReq = http.calls()[3]
+    const normalReq = http.calls()[5]
     expect(
       (normalReq.init.headers as Record<string, string>)["berth-lane"]
     ).toBeUndefined()

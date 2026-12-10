@@ -11,6 +11,7 @@ import {
 import { useTranslations } from "next-intl"
 import { openUrl } from "@/lib/platform"
 import { isRemoteBrowser } from "@/lib/transport/detect"
+import { subscribeNativeOcclusion } from "@/lib/native-occlusion"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { BrowserWorkspaceTab } from "@/lib/files/file-workspace-tab"
@@ -27,28 +28,14 @@ import {
   normalizeBrowserUrl,
   updateBrowserTabMeta,
   type BrowserConsoleEntry,
+  type BrowserScreenshotResult,
   type BrowserSnapshot,
 } from "./browser-actions"
 import { RemoteBrowserCanvas } from "./remote-browser-canvas"
 
-// 会被原生 WebView 盖住的 DOM 浮层；不含 tooltip（悬停即出现，隐藏 WebView 会闪）。
-const OVERLAY_SELECTOR = [
-  "[role='dialog']",
-  "[role='alertdialog']",
-  "[role='menu']",
-  "[role='listbox']",
-  "[data-slot='popover-content']",
-  "dialog[open]",
-].join(",")
-
-function hasActiveOverlay(): boolean {
-  if (typeof document === "undefined") return false
-  return document.querySelector(OVERLAY_SELECTOR) !== null
-}
-
 /**
  * 通用浏览器 Tab 内容区：
- * - 桌面端（Tauri 3 CEF）：挂载原生 Chromium 子 WebView，共享全局登录态，弹窗/切 Tab 时自动隐藏避免遮挡。
+ * - 桌面端（Tauri 3 CEF）：挂载原生 Chromium 子 WebView，共享全局登录态，弹窗/拖动/切 Tab 时自动隐藏避免遮挡（何时让位见 `native-occlusion`），让位期间用截图垫住网页区。
  * - 手机/远程端：通过宿主 CEF CDP 画面流展示真实页面并转发点击、滚动与输入，另可在系统浏览器打开。
  * 视图卸载只隐藏原生 WebView；Tab 关闭时由 `installBrowserEvents` 销毁。
  */
@@ -69,7 +56,9 @@ export function BrowserWorkspaceView({
   const [address, setAddress] = useState(tab.url)
   const [remoteRefresh, setRemoteRefresh] = useState(0)
   const [sendingToAgent, setSendingToAgent] = useState(false)
-  const [overlayBlocked, setOverlayBlocked] = useState(false)
+  const [occluded, setOccluded] = useState(false)
+  // 让位期间垫在网页区的最后一帧（原生 WebView 隐藏后这里否则是空白）
+  const [frozenFrame, setFrozenFrame] = useState<string | null>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const mountedNativeRef = useRef(false)
   const initialUrlRef = useRef(tab.url)
@@ -84,23 +73,47 @@ export function BrowserWorkspaceView({
     }
   }, [tab.url])
 
-  // 监测主界面浮层（命令面板、下拉菜单、设置弹窗等），避免原生 CEF 子窗口遮挡 DOM 浮层
+  const nativeEligible = !remote && visible && active && !settingsActive
+  const nativeEligibleRef = useRef(nativeEligible)
+  useEffect(() => {
+    nativeEligibleRef.current = nativeEligible
+  }, [nativeEligible])
+
+  // 主界面有浮层或正在拖动时让位：先截一帧垫底再隐藏原生 WebView
   useEffect(() => {
     if (remote) return
-    const check = () => setOverlayBlocked(hasActiveOverlay())
-    check()
-    const observer = new MutationObserver(check)
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["open", "data-state"],
+    let seq = 0
+    const unsubscribe = subscribeNativeOcclusion((next) => {
+      const mySeq = ++seq
+      if (!next) {
+        setOccluded(false)
+        return
+      }
+      // 只截正在显示的 WebView（隐藏的去截会被后端当远程端挪到屏幕外）
+      const frame = nativeEligibleRef.current
+        ? browserAction<BrowserScreenshotResult>({
+            action: "screenshot",
+            tabId: tab.id,
+            quality: 85,
+            timeoutMs: 500,
+          }).then(
+            (shot) => shot.dataUrl,
+            () => null
+          )
+        : Promise.resolve(null)
+      void frame.then((dataUrl) => {
+        if (mySeq !== seq) return
+        setFrozenFrame(dataUrl)
+        setOccluded(true)
+      })
     })
-    return () => observer.disconnect()
-  }, [remote])
+    return () => {
+      seq += 1
+      unsubscribe()
+    }
+  }, [remote, tab.id])
 
-  const shouldShowNative =
-    !remote && visible && active && !settingsActive && !overlayBlocked
+  const shouldShowNative = nativeEligible && !occluded
 
   const syncBoundsNow = useCallback(() => {
     if (remote || !mountedNativeRef.current) return
@@ -383,6 +396,14 @@ export function BrowserWorkspaceView({
             url={tab.url}
             active={visible && active && !settingsActive}
             refreshSignal={remoteRefresh}
+          />
+        ) : occluded && frozenFrame ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={frozenFrame}
+            alt=""
+            draggable={false}
+            className="pointer-events-none absolute inset-0 size-full select-none"
           />
         ) : null}
       </div>

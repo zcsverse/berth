@@ -11,8 +11,8 @@ pub(crate) const QUEUE_TARGET: Duration = Duration::from_millis(50);
 const CHUNK_TIME: Duration = Duration::from_millis(20);
 pub(crate) const MIN_CHUNK: usize = 512;
 const MAX_CHUNK: usize = 64 * 1024;
-const MIN_CWND: usize = 4 * 1024;
-const INITIAL_CWND: usize = 8 * 1024;
+const MIN_CWND: usize = 16 * 1024;
+const INITIAL_CWND: usize = 64 * 1024;
 const MAX_CWND: usize = 16 * 1024 * 1024;
 /// 基准往返取最近几分钟的最小值：换路由后旧的最小值会过期。
 const BASE_RTT_SLOT: Duration = Duration::from_secs(60);
@@ -175,9 +175,9 @@ impl Window {
         Some(estimate.max(floor))
     }
 
-    fn gain(&self, now: Instant) -> f64 {
-        if self.yielding(now) {
-            // 有交互：半速排空队列，不探测。
+    fn gain(&self, now: Instant, priority: Priority) -> f64 {
+        if priority == Priority::Bulk && self.yielding(now) {
+            // 有交互时仅让后台 Bulk 流量半速排空队列，不拖慢 Normal（打开文件/命令）。
             return 0.5;
         }
         match self.mode {
@@ -241,7 +241,13 @@ impl Window {
     }
 
     /// `app_limited`：发完这块就没有后续可发（或正在让路），这段时间测到的速率不代表带宽。
-    pub fn on_sent(&mut self, now: Instant, bytes: usize, app_limited: bool) -> Stamp {
+    pub fn on_sent(
+        &mut self,
+        now: Instant,
+        priority: Priority,
+        bytes: usize,
+        app_limited: bool,
+    ) -> Stamp {
         // 从空闲开始发（在途为 0）：送达计时与忙时测速都从现在算，否则空闲时长被算进间隔，
         // 间歇的小流量（GUI 轮询）测出的速率远低于带宽，节拍被压到每秒几 KB。
         if self.inflight == 0 {
@@ -251,13 +257,14 @@ impl Window {
         self.inflight += bytes;
         if let Some(bw) = self.bandwidth() {
             let start = self.next_send.map_or(now, |t| t.max(now));
-            let gap = bytes as f64 / (bw * self.gain(now));
+            let gap = bytes as f64 / (bw * self.gain(now, priority));
             self.next_send = Some(start + Duration::from_secs_f64(gap));
         }
+        let bulk_yielding = priority == Priority::Bulk && self.yielding(now);
         Stamp {
             delivered: self.delivered,
             delivered_at: self.delivered_at.unwrap_or(now),
-            app_limited: app_limited || self.yielding(now),
+            app_limited: app_limited || bulk_yielding,
             paced: self.bandwidth().is_some(),
         }
     }
@@ -300,7 +307,9 @@ impl Window {
                 if !stamp.app_limited || self.bandwidth().is_none_or(|bw| rate > bw) {
                     self.bw.push_back((now, rate));
                 }
-                let pace = self.bandwidth().map(|bw| bw * self.gain(now));
+                let pace = self
+                    .bandwidth()
+                    .map(|bw| bw * self.gain(now, Priority::Normal));
                 // 送达明显慢于发送：已到瓶颈（只是抖动时送达速率跟得上发送速率）。
                 if self.mode == Mode::Startup && pace.is_none_or(|p| rate < 0.8 * p) {
                     self.enter_steady(now);
@@ -366,16 +375,16 @@ mod tests {
         let mut now = Instant::now();
         let mut w = Window::new();
         for _ in 0..20 {
-            let stamp = w.on_sent(now, 1000, true);
+            let stamp = w.on_sent(now, Priority::Normal, 1000, true);
             now += rtt;
             w.on_acked(now, 1000, Some((stamp, rtt)));
         }
         now += Duration::from_secs(300);
-        let first = w.on_sent(now, 1000, false);
-        w.on_sent(now, 1000, true);
+        let first = w.on_sent(now, Priority::Normal, 1000, false);
+        w.on_sent(now, Priority::Normal, 1000, true);
         now += rtt;
         w.on_acked(now, 1000, Some((first, rtt)));
-        w.on_sent(now, 1000, false);
+        w.on_sent(now, Priority::Normal, 1000, false);
         let wait = w.wake_at(now).map_or(Duration::ZERO, |t| t - now);
         assert!(wait < Duration::from_secs(1), "paced out for {wait:?}");
     }

@@ -1,5 +1,5 @@
 import { toast } from "@/lib/notify"
-import { parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import {
   createTerminalSession,
   getRuntimeCapabilities,
@@ -8,7 +8,12 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import type { TerminalTab } from "@/lib/workspace/primary-tabs"
 import { readableTerminalTitle } from "@/lib/terminal/readable-terminal-title"
-import type { AgentType, JsonValue, TerminalDescriptor } from "@/lib/types"
+import type {
+  AgentType,
+  JsonValue,
+  RemoteEnvTarget,
+  TerminalDescriptor,
+} from "@/lib/types"
 import { useTabStore } from "@/stores/tab-store"
 import { refreshTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
 
@@ -38,6 +43,8 @@ export type CreateAndOpenPrimaryTerminalInput = {
   modelId?: string | null
   /** 启动栏选中的分组 id（同一模型在多个分组里时），后端据此选 Key。 */
   providerGroup?: string | null
+  /** 透明远程工作环境目标；存在时本机 Agent 透明操作远端节点目录。 */
+  remoteEnv?: RemoteEnvTarget | null
   launchSource?:
     | { kind: "shell" }
     | { kind: "managed-command"; commandId: number }
@@ -181,7 +188,7 @@ export async function createAndOpenPrimaryTerminalDetailed(
 
   let shell = input.shell ?? null
   // 本机的默认 shell 设置不套到别的设备上：对方项目的终端用对方自己的默认。
-  if ((shell == null || shell === "") && !parseDeviceRef(cwd)) {
+  if ((shell == null || shell === "") && !deviceOf(cwd)) {
     try {
       const settings = await getSystemTerminalSettings()
       shell = settings.default_shell
@@ -213,6 +220,7 @@ export async function createAndOpenPrimaryTerminalDetailed(
           providerGroup: input.providerGroup ?? null,
         }
       : {}),
+    remoteEnv: input.remoteEnv ?? null,
     folderId: input.folderId ?? null,
     rows: input.rows ?? 24,
     cols: input.cols ?? 80,

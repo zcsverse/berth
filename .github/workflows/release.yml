@@ -1,14 +1,15 @@
 name: Release
 
-# tag：正式构建并发布。main：只编译不打包，为 tag 构建预热缓存——GitHub 缓存按 ref 隔离，
-# tag 读不到别的 tag 存的缓存，只能读默认分支的；不预热时每次发版都从零编译（约 1 小时）。
+# 只编译一次：推 main（发版脚本 publish-public 的快照，与 Test 并行）时完整构建、签名、打包，
+# 安装包存成 artifact；推 tag 时不再编译，取同一提交在 main 上的构建产物挂到 Release。
+# 缓存也只在 main 上存（GitHub 缓存按 ref 隔离，tag 读不到别的 tag 存的缓存）。
 on:
   push:
     tags:
       - "v*.*.*"
     branches:
       - main
-  # 手动在 main 上预热：gh workflow run release.yml -R zcsverse/berth --ref main
+  # 手动重建 main 的安装包：gh workflow run release.yml -R zcsverse/berth --ref main
   workflow_dispatch:
 
 env:
@@ -30,6 +31,7 @@ jobs:
       release_url: ${{ steps.release.outputs.release_url }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       release_body: ${{ steps.release.outputs.release_body }}
+      commit_sha: ${{ steps.release.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -169,8 +171,10 @@ jobs:
             core.setOutput("release_id", String(release.id));
             core.setOutput("release_url", release.html_url);
             core.setOutput("release_body", releaseBody);
+            core.setOutput("commit_sha", commitSha);
 
   build-frontend:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     name: Build frontend (shared static dist)
     runs-on: ubuntu-24.04
     steps:
@@ -201,14 +205,10 @@ jobs:
           retention-days: 1
 
   build-tauri:
-    needs:
-      - create-draft-release
-      - build-frontend
-    # main 上 create-draft-release 被跳过，本 job 照常跑（预热）
-    if: ${{ !failure() && !cancelled() }}
+    needs: build-frontend
     name: Build ${{ matrix.name }}
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -218,33 +218,41 @@ jobs:
             runner: "macos-latest"
             target: "aarch64-apple-darwin"
             rust_targets: "aarch64-apple-darwin"
+            bundle_args: ""
           - name: "macOS x64"
             runner: "macos-latest"
             target: "x86_64-apple-darwin"
             rust_targets: "x86_64-apple-darwin"
+            bundle_args: ""
           - name: "Linux x64"
             runner: "ubuntu-24.04"
             target: "x86_64-unknown-linux-gnu"
             rust_targets: "x86_64-unknown-linux-gnu"
+            # CEF 嵌入式 AppImage 依赖 quick-sharun 的 STRACE_MODE 在无显示器 CI 下采样动态库，
+            # 暂只出 deb/rpm（待上游 AppImage 打包稳定后再恢复 AppImage 与 Linux updater JSON）。
+            bundle_args: "--bundles deb,rpm"
           - name: "Linux arm64"
             runner: "ubuntu-24.04-arm"
             target: "aarch64-unknown-linux-gnu"
             rust_targets: "aarch64-unknown-linux-gnu"
+            bundle_args: "--bundles deb,rpm"
           - name: "Windows x64"
             runner: "windows-2022"
             target: "x86_64-pc-windows-msvc"
             rust_targets: "x86_64-pc-windows-msvc"
+            # 不出 MSI：tauri-apps/tauri#14681，配了 externalBin 时 light.exe 失败；NSIS + updater 覆盖同一渠道
+            bundle_args: "--bundles nsis,updater"
           - name: "Windows arm64"
             runner: "windows-latest"
             target: "aarch64-pc-windows-msvc"
             rust_targets: "aarch64-pc-windows-msvc"
+            # 不出 MSI：tauri-apps/tauri#14681，配了 externalBin 时 light.exe 失败；NSIS + updater 覆盖同一渠道
+            bundle_args: "--bundles nsis,updater"
     runs-on: ${{ matrix.runner }}
     env:
       # 没配 Apple 证书时 macOS 出 ad-hoc 签名的包（不公证，用户首次打开需手动放行）；
       # 配上 APPLE_* Secret 后自动改为 Developer ID 签名 + 公证。
       APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
-      # false：main 上的缓存预热，只编译、不签名不上传
-      RELEASE: ${{ startsWith(github.ref, 'refs/tags/') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -274,7 +282,7 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
           shared-key: ${{ matrix.target }}
-          # tag 上存的缓存别的 tag 读不到，只在 main 存
+          # 只在 main 存（手动在其它分支触发时不存）
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache CEF
@@ -310,6 +318,11 @@ jobs:
           set -euo pipefail
           echo "Installing tauri-cli from rev ${{ steps.tauri-rev.outputs.rev }}"
           cargo install tauri-cli --git https://github.com/tauri-apps/tauri --rev "${{ steps.tauri-rev.outputs.rev }}" --locked
+
+      # berth-remote-env 用 winfsp 的 system feature：构建时从注册表找 WinFsp 头文件与导入库，运行时据此加载已安装的 DLL。
+      - name: Install WinFsp
+        if: runner.os == 'Windows'
+        run: choco install winfsp -y --no-progress
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -347,7 +360,7 @@ jobs:
           done
 
       - name: Import Apple Developer ID certificate
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true' && env.RELEASE == 'true'
+        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -428,7 +441,7 @@ jobs:
           security find-identity -v -p codesigning "$keychain_path"
 
       - name: Resolve Apple Developer ID identity
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true' && env.RELEASE == 'true'
+        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -451,40 +464,33 @@ jobs:
 
       # CEF 嵌入式 AppImage 依赖 quick-sharun 的 STRACE_MODE 在无显示器 CI 下采样动态库，
       # 暂只出 deb/rpm（待上游 AppImage 打包稳定后再恢复 AppImage 与 Linux updater JSON）。
-      - name: Compile only (cache warm-up on main)
-        if: env.RELEASE != 'true'
+      - name: Use ad-hoc signing (macOS, no Apple certificate)
+        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING != 'true'
         shell: bash
-        env:
-          BERTH_SKIP_FRONTEND: "1"
-          BERTH_SKIP_SIDECAR: "1"
-        # 与 tauri-action 同一编译（同目录、同 target、同 feature），只是不打包
-        run: cargo tauri build --target ${{ matrix.target }} --no-bundle
+        run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
 
-      - name: Build and upload to draft release (Linux)
-        if: runner.os == 'Linux' && env.RELEASE == 'true'
-        uses: tauri-apps/tauri-action@v0.6.2
+      # 与 tauri-action 同一条构建命令；APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID 由导入证书那一步写进
+      # GITHUB_ENV，ad-hoc 签名时不设置，Tauri 就不会公证。失败重试两次（公证偶发超时）。
+      - name: Build and sign bundles
+        shell: bash
         env:
           # The shared static frontend and matrix-target sidecar are already staged above.
           BERTH_SKIP_FRONTEND: "1"
           BERTH_SKIP_SIDECAR: "1"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
-          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
-          tauriScript: cargo tauri
-          args: --target ${{ matrix.target }} --bundles deb,rpm
-          includeUpdaterJson: false
-          retryAttempts: 2
+        run: |
+          for attempt in 1 2 3; do
+            cargo tauri build --target ${{ matrix.target }} ${{ matrix.bundle_args }} && exit 0
+            echo "::warning::tauri build attempt $attempt failed"
+          done
+          exit 1
 
       # 真实安装刚打出的 .deb 并在 xvfb 下拉起正式版 berth-gui，验证未卡启动页且无 CSP / 致命 JS 错；
-      # 失败会阻断 publish-release，防止残次正式包公开。
+      # 失败则没有产物，tag 发布找不到构建而中止，防止残次正式包公开。
       - name: Smoke test packaged Linux app
-        if: runner.os == 'Linux' && env.RELEASE == 'true'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -492,57 +498,18 @@ jobs:
           [ -n "$deb" ] || { echo "::error::No .deb bundle found"; exit 1; }
           bash scripts/smoke-release-linux.sh "$deb"
 
-      - name: Build and upload to draft release (Windows)
-        if: contains(matrix.target, 'windows') && env.RELEASE == 'true'
-        uses: tauri-apps/tauri-action@v0.6.2
-        env:
-          # The shared static frontend and matrix-target sidecar are already staged above.
-          BERTH_SKIP_FRONTEND: "1"
-          BERTH_SKIP_SIDECAR: "1"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # tag 发布时 tauri-action 从这里取安装包与签名。不传中间目录：.app（上传的是 .app.tar.gz）
+      # 与 deb 的解包目录（数百 MB 的 CEF 库）。
+      - name: Upload bundles
+        uses: actions/upload-artifact@v4
         with:
-          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
-          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
-          tauriScript: cargo tauri
-          # Skip MSI bundling on Windows: tauri-apps/tauri#14681 — light.exe
-          # fails when externalBin is configured. NSIS installer + updater
-          # artifacts cover the same distribution channel.
-          args: --target ${{ matrix.target }} --bundles nsis,updater
-          includeUpdaterJson: true
-          retryAttempts: 2
-
-      - name: Use ad-hoc signing (macOS, no Apple certificate)
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING != 'true' && env.RELEASE == 'true'
-        shell: bash
-        run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-
-      - name: Build, sign, and upload to draft release (macOS)
-        if: contains(matrix.target, 'apple-darwin') && env.RELEASE == 'true'
-        uses: tauri-apps/tauri-action@v0.6.2
-        env:
-          # The shared static frontend and matrix-target sidecar are already staged above.
-          BERTH_SKIP_FRONTEND: "1"
-          BERTH_SKIP_SIDECAR: "1"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID 由导入证书那一步写进 GITHUB_ENV；
-          # ad-hoc 签名时不设置，Tauri 就不会公证。
-        with:
-          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
-          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
-          tauriScript: cargo tauri
-          args: --target ${{ matrix.target }}
-          includeUpdaterJson: true
-          retryAttempts: 2
+          name: bundle-${{ matrix.target }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle
+            !src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app/**
+            !src-tauri/target/${{ matrix.target }}/release/bundle/deb/*/**
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Delete Apple signing keychain
         if: always() && contains(matrix.target, 'apple-darwin')
@@ -578,11 +545,228 @@ jobs:
             fi
           done
 
+  # 无头 Linux 单二进制（Ubuntu 22.04 / GLIBC 2.35 编译，兼容 Debian 12 / Ubuntu 22.04+ / RHEL 9+）
+  build-headless:
+    needs: build-frontend
+    name: Build headless ${{ matrix.name }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Linux x64"
+            runner: "ubuntu-22.04"
+            target: "x86_64-unknown-linux-gnu"
+          - name: "Linux arm64"
+            runner: "ubuntu-22.04-arm"
+            target: "aarch64-unknown-linux-gnu"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.96.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: headless-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Download shared frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: out
+
+      - name: Build headless berth-cli (embed-frontend)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --release --locked \
+            --target "${{ matrix.target }}" \
+            -p berth-cli --bin berth --features embed-frontend
+
+          ver=$(jq -r '.version' package.json)
+          asset="berth-headless-${ver}-${{ matrix.target }}"
+          mkdir -p dist-headless
+          cp "src-tauri/target/${{ matrix.target }}/release/berth" "dist-headless/${asset}"
+          chmod 0755 "dist-headless/${asset}"
+          (cd dist-headless && sha256sum "${asset}" > "${asset}.sha256")
+          ls -lh dist-headless/
+
+      - name: Upload headless artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-${{ matrix.target }}
+          path: dist-headless/
+          retention-days: 7
+          if-no-files-found: error
+
+  # tag：等同一提交在 main 上的构建完成，取它的产物
+  find-build:
+    needs: create-draft-release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.create-draft-release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # 最多等 2 小时（发版脚本在 Test 绿后打 tag，构建通常还在跑）
+          for _ in $(seq 1 120); do
+            line=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch main --commit "$SHA" \
+              --limit 1 --json databaseId,status,conclusion -q '.[0] | "\(.databaseId) \(.status) \(.conclusion)"' || true)
+            read -r id status conclusion <<< "${line:-}"
+            if [ "${status:-}" = completed ]; then
+              if [ "$conclusion" = success ]; then
+                echo "run_id=$id" >> "$GITHUB_OUTPUT"
+                echo "Using main build run $id for $SHA"
+                exit 0
+              fi
+              echo "::error::main 上 $SHA 的构建（run $id）结论为 $conclusion：在 main 上重跑成功后重推 tag"
+              exit 1
+            fi
+            echo "waiting for main build of $SHA (${line:-not found yet})"
+            sleep 60
+          done
+          echo "::error::没有等到 main 上 $SHA 的构建：gh workflow run release.yml --ref main"
+          exit 1
+
+  publish-bundles:
+    needs:
+      - create-draft-release
+      - find-build
+    name: Publish ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    strategy:
+      # 逐个上传：tauri-action 读改写 latest.json，并行会互相覆盖平台条目
+      max-parallel: 1
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            updater_json: true
+          - target: x86_64-apple-darwin
+            updater_json: true
+          - target: x86_64-pc-windows-msvc
+            updater_json: true
+          - target: aarch64-pc-windows-msvc
+            updater_json: true
+          - target: x86_64-unknown-linux-gnu
+            updater_json: false
+          - target: aarch64-unknown-linux-gnu
+            updater_json: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download bundles from main build
+        uses: actions/download-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      # tauri-action 只执行一次 `<tauriScript> build <args>`，再按固定路径取产物（平台按 --target 判断）：
+      # 构建命令换成空操作，就只做上传与 latest.json。
+      - name: Upload to draft release
+        uses: tauri-apps/tauri-action@v0.6.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
+          tagName: ${{ github.ref_name }}
+          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
+          releaseDraft: true
+          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
+          tauriScript: node -e 0
+          args: --target ${{ matrix.target }}
+          includeUpdaterJson: ${{ matrix.updater_json }}
+
+  publish-headless:
+    needs:
+      - create-draft-release
+      - find-build
+    name: Publish headless Linux binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download headless x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: headless-x86_64-unknown-linux-gnu
+          path: dist-headless
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download headless arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: headless-aarch64-unknown-linux-gnu
+          path: dist-headless
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Upload headless binaries to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh dist-headless/
+          gh release upload "$GITHUB_REF_NAME" dist-headless/* \
+            -R "$GITHUB_REPOSITORY" --clobber
+
+  # tauri-action 找不到产物时静默跳过：发布前核对平台齐全
+  verify-release:
+    needs:
+      - create-draft-release
+      - publish-bundles
+      - publish-headless
+    runs-on: ubuntu-24.04
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p latest.json -D "$dir"
+          for key in darwin-aarch64 darwin-x86_64 windows-x86_64 windows-aarch64; do
+            jq -e --arg k "$key" '.platforms[$k].signature | length > 0' "$dir/latest.json" > /dev/null ||
+              { echo "::error::latest.json 缺少 $key"; exit 1; }
+          done
+          assets=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          echo "$assets"
+          [ "$(grep -c '\.deb$' <<< "$assets")" -eq 2 ] || { echo "::error::deb 不是 2 个"; exit 1; }
+          [ "$(grep -c '\.rpm$' <<< "$assets")" -eq 2 ] || { echo "::error::rpm 不是 2 个"; exit 1; }
+          [ "$(grep -c '^berth-headless-.*\.sha256$' <<< "$assets")" -eq 2 ] || { echo "::error::headless sha256 不是 2 个"; exit 1; }
+
   publish-release:
     needs:
       - create-draft-release
-      - build-tauri
-    if: ${{ startsWith(github.ref, 'refs/tags/') && needs.build-tauri.result == 'success' }}
+      - verify-release
     runs-on: ubuntu-24.04
     permissions:
       contents: write

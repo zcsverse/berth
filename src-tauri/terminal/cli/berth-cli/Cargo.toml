@@ -41,7 +41,8 @@ berth-plugin-api = { path = "../../../tool/berth-plugin-api" }
 berth-provider-proxy = { path = "../../../provider/berth-provider-proxy" }
 berth-node = { path = "../../../device/berth-node" }
 berth-mesh = { path = "../../../device/berth-mesh" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "io-std", "macros", "signal", "sync", "time"] }
+berth-remote-env = { path = "../../../device/berth-remote-env" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "io-std", "macros", "process", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 which = "7"
 

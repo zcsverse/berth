@@ -4,7 +4,7 @@ import {
   type AgentPaneRow,
   type SeenAttention,
 } from "@/lib/terminal/agent-panes"
-import { parseDeviceFolderId } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import type { TerminalDescriptor } from "@/lib/types"
 import type { RowSession } from "./sidebar-rows"
 
@@ -51,11 +51,6 @@ export function sessionTitle(
     lastSegment(descriptor?.cwd || descriptor?.initialCwd) ||
     "Terminal"
   )
-}
-
-/** 项目所在设备：对方项目的 id 是负数（`transport/device.ts`），本机为 0。 */
-function deviceOf(folderId: number | null): number {
-  return folderId == null ? 0 : (parseDeviceFolderId(folderId)?.deviceId ?? 0)
 }
 
 /**

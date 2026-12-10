@@ -1,4 +1,5 @@
 import { controlAcpMember } from "@/lib/agent/berth-group"
+import { deviceOf } from "@/lib/transport/device"
 import { launchbar } from "@/lib/transport/launchbar"
 import { createAndOpenPrimaryTerminalDetailed } from "@/lib/terminal/create-and-open-primary-terminal"
 
@@ -16,7 +17,11 @@ export async function handoffAcpMember(
   const response = await controlAcpMember(folderId, group, member, "handoff")
   if (!response.ok) return { message: response.error.message }
   const handed = response.result
-  const config = await launchbar({ type: "load", agent: handed.agent })
+  // 成员跑在群所在项目的设备上：启动栏声明读那台的。
+  const config = await launchbar(
+    { type: "load", agent: handed.agent },
+    deviceOf(folderId)
+  )
   const sessionItem =
     config.type === "file"
       ? (config.file.config?.items ?? []).find(

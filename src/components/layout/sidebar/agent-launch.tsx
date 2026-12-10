@@ -11,7 +11,6 @@ import {
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { AgentIcon } from "@/components/agent-icon"
-import { AgentProfileIcon } from "@/components/agents/profile/agent-profile-icon"
 import { LAUNCHBAR_COMPONENTS } from "@/components/launchbar/registry"
 import {
   useLaunchbar,
@@ -29,7 +28,7 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { useOpenWorkbenchPanel } from "@/hooks/workspace/use-open-workbench-panel"
 import { createAndOpenFolderTerminal } from "@/lib/terminal/create-and-open-primary-terminal"
-import { parseDeviceFolderId } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import type { UsageState } from "@/lib/transport/usage"
 import { cn } from "@/lib/utils"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
@@ -72,12 +71,15 @@ export function AgentLaunchShelfContent({
     selectedName,
     binding,
     renderedItems,
+    remoteEnvItem,
+    remoteEnvValue,
     launchbarValues,
     launchbarDiagnostics,
     launchingCli,
     busy,
     showLaunchButton,
     handleValueChange,
+    handleRemoteEnvChange,
     handleVendorChange,
     handleModelChange,
     handleInspectSession,
@@ -172,6 +174,21 @@ export function AgentLaunchShelfContent({
               </div>
             )
           })}
+        {remoteEnvItem ? (
+          <div key={remoteEnvItem.id} className="flex min-w-0 flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground select-none">
+              {remoteEnvItem.label}
+            </span>
+            <div className="w-full [&_button[role=combobox]]:w-full [&_button[role=combobox]]:max-w-full [&_button[role=combobox]]:h-8 [&_button[role=combobox]]:justify-between [&_label]:w-full [&_label]:justify-between [&_label_input]:h-8 [&_span[class*='border-border']]:w-full [&_span[class*='border-border']]:h-8 [&_span[class*='border-border']]:justify-between">
+              <LAUNCHBAR_COMPONENTS.select
+                item={remoteEnvItem}
+                inline
+                value={remoteEnvValue}
+                onChange={handleRemoteEnvChange}
+              />
+            </div>
+          </div>
+        ) : null}
         {launchbarDiagnostics.map((message) => (
           <p
             key={message}
@@ -340,9 +357,7 @@ export function AgentLaunchForm({
   return (
     <div data-agent-launch-view className="flex flex-col gap-3">
       {/* ponytail: 程序检测 / 安装只看本机；对方项目不提示，要时给 tools-settings 加设备。 */}
-      {folderId != null && parseDeviceFolderId(folderId) ? null : (
-        <AgentProgramNotice agentId={agentId} />
-      )}
+      {deviceOf(folderId) ? null : <AgentProgramNotice agentId={agentId} />}
       <AgentLaunchShelfContent
         agentId={agentId}
         workingDirectory={workingDirectory}
@@ -374,9 +389,8 @@ export function AgentLaunchMenu() {
   // 启动目录跟随侧栏选中的成员（空间里的各个项目目录）；预选里带了目录时以预选为准。
   const target = activeFolder
   // 对方项目：列对方的工具，启动栏、服务商也是对方的（`useLaunchbar` 按项目所属设备取）。
-  const { agents } = useAgentProfiles(
-    activeFolder ? parseDeviceFolderId(activeFolder.id)?.deviceId : undefined
-  )
+  const device = deviceOf(activeFolder?.id)
+  const { agents } = useAgentProfiles(device)
 
   return (
     <Popover
@@ -404,6 +418,7 @@ export function AgentLaunchMenu() {
             <div className="flex items-center gap-2">
               <AgentLaunchHeader
                 agentId={agentId}
+                device={device}
                 name={agents.find((a) => a.id === agentId)?.name ?? agentId}
                 usageState={usage}
                 onBack={() => setActiveLaunchAgentId(null)}
@@ -422,6 +437,7 @@ export function AgentLaunchMenu() {
           <AgentLaunchChooser
             label={t("launch")}
             agents={agents}
+            device={device}
             onPick={setActiveLaunchAgentId}
             onTerminal={
               target
@@ -447,11 +463,14 @@ export function AgentLaunchMenu() {
 /** 启动表单顶部：返回 Agent 列表、Agent 图标与名称、用量。 */
 export function AgentLaunchHeader({
   agentId,
+  device,
   name,
   usageState,
   onBack,
 }: {
   agentId: string
+  /** 项目所在设备：Agent 图标从那台取。 */
+  device: number
   name: string
   usageState?: UsageState | null
   onBack: () => void
@@ -472,12 +491,7 @@ export function AgentLaunchHeader({
         <ChevronLeft className="size-3.5" />
       </button>
       <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-secondary/50">
-        <AgentProfileIcon
-          agentId={agentId}
-          name={name}
-          className="size-3.5"
-          fallback={<AgentIcon agentType={agentId} className="size-3.5" />}
-        />
+        <AgentIcon agentType={agentId} device={device} className="size-3.5" />
       </span>
       <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold">
         {name}
@@ -506,11 +520,13 @@ export function AgentLaunchHeader({
 function AgentLaunchChooser({
   label,
   agents,
+  device,
   onPick,
   onTerminal,
 }: {
   label: string
   agents: { id: string; name: string }[]
+  device: number
   onPick: (agentId: string) => void
   onTerminal: (() => void) | null
 }) {
@@ -528,12 +544,7 @@ function AgentLaunchChooser({
           className={itemClass}
           onClick={() => onPick(agent.id)}
         >
-          <AgentProfileIcon
-            agentId={agent.id}
-            name={agent.name}
-            className="size-4"
-            fallback={<AgentIcon agentType={agent.id} className="size-4" />}
-          />
+          <AgentIcon agentType={agent.id} device={device} className="size-4" />
           <span className="min-w-0 flex-1 truncate">{agent.name}</span>
         </button>
       ))}

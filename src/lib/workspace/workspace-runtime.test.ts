@@ -424,6 +424,8 @@ describe("workspace runtime", () => {
       activeFolderId: 1,
     })
     vi.spyOn(api, "gitDiff").mockResolvedValue("diff --git a/a.ts b/a.ts")
+    // HEAD 里没有这个文件：后端回空串
+    vi.spyOn(api, "gitShowFile").mockResolvedValue("")
     const runtime = createWorkspaceRuntime()
 
     await runtime.openWorkingTreeDiff("src/a.ts", undefined, deps)
@@ -433,6 +435,21 @@ describe("workspace runtime", () => {
     expect(tab && "originalContent" in tab ? tab.originalContent : null).toBe(
       ""
     )
+  })
+
+  it("shows a git read failure instead of an empty diff", async () => {
+    useAppWorkspaceStore.setState({
+      allFolders: folders as never,
+      activeFolderId: 1,
+    })
+    vi.spyOn(api, "gitShowFile").mockRejectedValue(new Error("bad object"))
+    const runtime = createWorkspaceRuntime()
+
+    await runtime.openWorkingTreeDiff("src/a.ts", undefined, deps)
+
+    const tab = useWorkspaceFileStore.getState().fileTabs[0]
+    expect(tab?.saveState).toBe("error")
+    expect(tab?.saveError).toContain("bad object")
   })
 
   it("keeps conflict queue ownership in the file store", () => {

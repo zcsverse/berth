@@ -2,16 +2,16 @@
 
 import { memo } from "react"
 import { useTranslations } from "next-intl"
-import { AgentIcon } from "@/components/agent-icon"
 import { StatusDot } from "@/components/ui/status-dot"
+import { SessionIcon } from "./session-row"
 import type { SidebarSession } from "./sidebar-sessions"
 
-/** 行尾最多显示几个 Agent，其余折成「+n」。 */
+/** 行尾最多显示几个会话，其余折成「+n」。 */
 const MAX_ICONS = 4
 
 /**
- * 成员行 / 折叠项目行行尾的 Agent 图标：工作中带慢闪绿点，需关注带黄点；点图标打开它的终端。
- * 只列 Agent，普通终端不进侧栏。
+ * 成员行 / 折叠项目行行尾的会话图标：工作中带慢闪绿点，需关注带黄点；点图标打开它的终端。
+ * Agent 排前，普通终端排后（超出上限先折掉终端）。
  */
 export const AgentIcons = memo(function AgentIcons({
   sessions,
@@ -21,9 +21,12 @@ export const AgentIcons = memo(function AgentIcons({
   onOpen: (session: SidebarSession) => void
 }) {
   const t = useTranslations("SidebarSessions")
-  const agents = sessions.filter((session) => session.agentType != null)
-  if (agents.length === 0) return null
-  const shown = agents.slice(0, MAX_ICONS)
+  if (sessions.length === 0) return null
+  const ordered = [
+    ...sessions.filter((session) => session.agentType != null),
+    ...sessions.filter((session) => session.agentType == null),
+  ]
+  const shown = ordered.slice(0, MAX_ICONS)
   return (
     <span className="flex shrink-0 items-center gap-0.5 pl-1">
       {shown.map((session) => {
@@ -49,16 +52,20 @@ export const AgentIcons = memo(function AgentIcons({
             aria-label={label}
             className="relative flex size-5 items-center justify-center rounded hover:bg-accent"
           >
-            <AgentIcon agentType={session.agentType!} className="size-3.5" />
+            <SessionIcon
+              agentType={session.agentType}
+              device={session.device}
+              className="size-3.5"
+            />
             {session.dot ? (
               <StatusDot kind={session.dot} className="-right-0.5 -top-0.5" />
             ) : null}
           </button>
         )
       })}
-      {agents.length > shown.length ? (
+      {ordered.length > shown.length ? (
         <span className="text-[0.6875rem] text-muted-foreground tabular-nums">
-          +{agents.length - shown.length}
+          +{ordered.length - shown.length}
         </span>
       ) : null}
     </span>

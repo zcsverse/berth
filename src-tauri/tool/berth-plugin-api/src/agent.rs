@@ -20,6 +20,8 @@ use crate::script::js_string;
 const BOOTSTRAP: &str = include_str!("agent.js");
 /// 启动清单文件路径的环境变量：交给 Agent，也是 `write_manifest` 的落点。
 pub const LAUNCH_MANIFEST_ENV: &str = "BERTH_LAUNCH_MANIFEST";
+/// 一次性远程工作环境上下文参数名（读完即删）。
+pub const REMOTE_ENV_ARG: &str = "--berth-remote-env";
 /// 只保留最近这么多份启动清单。
 const MANIFEST_KEEP: usize = 200;
 
@@ -89,6 +91,11 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
         .as_deref()
         .map(read_provider_file)
         .transpose()?;
+    let remote_env = request
+        .remote_env_file
+        .as_deref()
+        .map(read_remote_env_file)
+        .transpose()?;
     validate_inputs(&request.inputs, &package)?;
     let expert = request
         .expert_id
@@ -107,6 +114,7 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
     data["passthrough"] = json!(request.passthrough);
     data["expert"] = expert.unwrap_or(Value::Null);
     data["provider"] = provider.unwrap_or(Value::Null);
+    data["remoteEnv"] = remote_env.unwrap_or(Value::Null);
     data["telemetry"] = match (
         request.telemetry_endpoint,
         request.telemetry_token,
@@ -205,6 +213,7 @@ struct LaunchRequest {
     inputs: Map<String, Value>,
     passthrough: Vec<String>,
     provider_file: Option<PathBuf>,
+    remote_env_file: Option<PathBuf>,
     telemetry_endpoint: Option<String>,
     telemetry_token: Option<String>,
     telemetry_provider: Option<String>,
@@ -217,6 +226,7 @@ fn parse_argv(argv: &[String]) -> Result<LaunchRequest, String> {
         inputs: Map::new(),
         passthrough: Vec::new(),
         provider_file: None,
+        remote_env_file: None,
         telemetry_endpoint: None,
         telemetry_token: None,
         telemetry_provider: None,
@@ -239,6 +249,13 @@ fn parse_argv(argv: &[String]) -> Result<LaunchRequest, String> {
                     .filter(|_| request.provider_file.is_none())
                     .ok_or("--berth-provider requires one file")?;
                 request.provider_file = Some(PathBuf::from(file));
+            }
+            flag if flag == REMOTE_ENV_ARG => {
+                let file = args
+                    .next()
+                    .filter(|_| request.remote_env_file.is_none())
+                    .ok_or("--berth-remote-env requires one file")?;
+                request.remote_env_file = Some(PathBuf::from(file));
             }
             "--acp" => request.acp = true,
             "--berth-expert" => {
@@ -573,6 +590,24 @@ fn read_provider_file(path: &Path) -> Result<Value, String> {
     let mut provider = provider_value(&profile);
     provider["providers"] = Value::Array(profile.providers.iter().map(provider_value).collect());
     Ok(provider)
+}
+
+/// 读一次性远程工作环境上下文文件并立即删除 → `ctx.remoteEnv` 只读对象。
+fn read_remote_env_file(path: &Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path);
+    let _ = std::fs::remove_file(path);
+    let raw = raw.map_err(|_| {
+        format!(
+            "远程工作环境上下文文件 {} 已失效（每次启动只能用一次），请从 Berth 启动栏重新启动",
+            path.display()
+        )
+    })?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("远程工作环境上下文文件格式非法: {err}"))?;
+    if !value.is_object() {
+        return Err("远程工作环境上下文文件必须是 JSON 对象".to_owned());
+    }
+    Ok(value)
 }
 
 /// 一份档案 → `Provider` 数据：模型规范化、选中的排最前，端点去尾斜杠。

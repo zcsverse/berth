@@ -1,7 +1,7 @@
 //! 本机资源快照。探针与监控面板共用这一份；速率由调用方用相邻样本自己算。
 
-use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, Networks, System};
@@ -78,18 +78,65 @@ struct Sampler {
     primed: bool,
 }
 
-// ponytail: 全局一把锁，首次补采会挡住并发 collect 约 200ms；监控 3 秒一轮，不必按调用方拆锁。
-static SAMPLER: LazyLock<Mutex<Option<Sampler>>> = LazyLock::new(|| Mutex::new(None));
+/// 采集状态：同一时刻只有一个采集线程，调用方共享它的结果。
+#[derive(Default)]
+struct Shared {
+    /// 空闲的采样器；采集线程拿走、做完放回。
+    sampler: Option<Sampler>,
+    /// 有采集线程在跑。
+    busy: bool,
+    /// 已完成的采集次数。
+    done: u64,
+    /// 最近一次采集的结果。
+    last: Option<Result<Stats, String>>,
+}
+
+static STATE: LazyLock<(Mutex<Shared>, Condvar)> = LazyLock::new(Default::default);
+
+/// 等一次采集的上限。`statvfs` 碰到挂死的网络盘 / FUSE 会永久阻塞：调用方超时返回，
+/// 不跟着卡在阻塞线程池里（2026-12 一个挂死的 FUSE 挂载让宿主 512 个阻塞线程全部卡死）。
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 采一次。`System` / `Networks` / `Disks` 常驻；第一次补采一次才有 CPU%。
+/// 采集在独立线程里做，并发调用共享同一次结果；超过 [`SAMPLE_TIMEOUT`] 返回错误。
+// ponytail: 采集卡死时那个线程连同采样器一起丢掉，之后每次都超时，直到它自己返回；不会多卡第二个线程。
 pub fn collect() -> Result<Stats, String> {
-    let mut guard = SAMPLER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.is_none() {
-        *guard = Some(Sampler::open()?);
+    let (lock, ready) = &*STATE;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let target = state.done + 1;
+    if !state.busy {
+        let sampler = state.sampler.take();
+        std::thread::Builder::new()
+            .name("berth-stats".into())
+            .spawn(move || sample_into_state(sampler))
+            .map_err(|error| error.to_string())?;
+        state.busy = true;
     }
-    guard.as_mut().expect("sampler").sample()
+    let (state, wait) = ready
+        .wait_timeout_while(state, SAMPLE_TIMEOUT, |state| state.done < target)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if wait.timed_out() {
+        return Err("stats sampling timed out".into());
+    }
+    state.last.clone().expect("sample finished")
+}
+
+/// 采集线程：采一次，结果与采样器放回共享状态并唤醒等待者。
+fn sample_into_state(sampler: Option<Sampler>) {
+    let (sampler, result) = match sampler.map_or_else(Sampler::open, Ok) {
+        Ok(mut sampler) => {
+            let result = sampler.sample();
+            (Some(sampler), result)
+        }
+        Err(error) => (None, Err(error)),
+    };
+    let (lock, ready) = &*STATE;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.sampler = sampler;
+    state.last = Some(result);
+    state.done += 1;
+    state.busy = false;
+    ready.notify_all();
 }
 
 /// 仅采集当前网卡累计收发字节（与 [`collect`] 使用同一过滤规则，无 CPU 采样等待）。
@@ -264,6 +311,15 @@ mod tests {
     use super::*;
     use crate::api::Request;
     use crate::frame::Priority;
+
+    #[test]
+    fn stats_concurrent_collects_share_one_sample() {
+        let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(collect)).collect();
+        for thread in threads {
+            let stats = thread.join().unwrap().expect("collect");
+            assert!(stats.cpu.cores > 0);
+        }
+    }
 
     #[test]
     fn stats_nic_filter_drops_loopback_and_virtual() {

@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest"
 import type { TerminalTab } from "@/lib/workspace/primary-tabs"
 import type { TerminalDescriptor } from "@/lib/types"
 import { projectTerminalInventory } from "@/stores/tab-store"
-import { useAgentProfilesStore } from "@/hooks/use-agent-profiles"
+import {
+  agentTypeForTool,
+  useAgentProfilesStore,
+} from "@/hooks/use-agent-profiles"
+import { deviceTerminalId } from "@/lib/transport/device"
+
+const profiles = { directory: null, fresh: true, loading: false, error: null }
 
 function descriptor(
   terminalId: string,
@@ -145,9 +151,14 @@ describe("projectTerminalInventory", () => {
   it("heals generic process title when preference has agentType", () => {
     // 展示名来自插件 identity.name（按 projectType 匹配），不是前端名字表。
     useAgentProfilesStore.setState({
-      agents: [
-        { id: "claude", name: "Claude Code", projectType: "claude_code" },
-      ] as never,
+      byDevice: {
+        0: {
+          ...profiles,
+          agents: [
+            { id: "claude", name: "Claude Code", projectType: "claude_code" },
+          ],
+        },
+      },
     })
     const result = projectTerminalInventory(
       [descriptor("term-1", { title: "python3 · repo" })],
@@ -163,7 +174,34 @@ describe("projectTerminalInventory", () => {
     expect(result).toHaveLength(1)
     expect(result[0].agentType).toBe("claude_code")
     expect(result[0].title).toBe("Claude Code · repo")
-    useAgentProfilesStore.setState({ agents: [] })
+    useAgentProfilesStore.setState({ byDevice: {} })
+  })
+
+  it("names a remote terminal's agent from that device's plugins, and renames once they load", () => {
+    const remote = descriptor(deviceTerminalId(3, "term-r"), {
+      title: "zsh · app",
+      agentId: "kiro",
+    })
+    // 那台设备的插件还没读到：先用工具 id。
+    const first = projectTerminalInventory([remote], [], [])
+    expect(first[0].agentType).toBe("kiro")
+    expect(first[0].title).toBe("kiro · app")
+
+    // 本机没装、只有那台设备装了：按那台的插件认。
+    useAgentProfilesStore.setState({
+      byDevice: {
+        0: { ...profiles, agents: [] },
+        3: {
+          ...profiles,
+          agents: [{ id: "kiro", name: "Kiro", projectType: "kiro_cli" }],
+        },
+      },
+    })
+    const second = projectTerminalInventory([remote], [], first)
+    expect(second[0].title).toBe("Kiro · app")
+    expect(agentTypeForTool("kiro", 3)).toBe("kiro_cli")
+    expect(agentTypeForTool("kiro", 0)).toBe("kiro")
+    useAgentProfilesStore.setState({ byDevice: {} })
   })
 
   it("preserves agentType and preference title against generic running descriptor title", () => {

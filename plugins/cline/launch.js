@@ -143,6 +143,12 @@ async function prepareConfigDir(
     await fs.writeText(`${configDir}/rules/berth.md`, ctx.brief + "\n")
   if (memory?.text)
     await fs.writeText(`${configDir}/rules/berth-memory.md`, memory.text + "\n")
+  if (ctx.remoteEnv) {
+    await fs.writeText(
+      `${configDir}/rules/berth-remote-env.md`,
+      `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})\n`
+    )
+  }
   const expert = ctx.expert
   if (!expert) return
   if (skills.length) {

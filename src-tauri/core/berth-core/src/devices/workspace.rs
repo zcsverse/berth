@@ -8,7 +8,7 @@
 //! 端口。会话自带优先级与基于时延的拥塞控制：终端专线插队，命令与事件普通，其余只用空闲带宽
 //! （S3 实测，见任务 11-01-device-window）；有按键时文件传输再让路一会儿。隧道自带 zstd，这条线上不再 gzip。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use std::time::Duration;
 use berth_node::api::{Lane, Push, Request};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::unbounded_channel;
 
 use super::Node;
 
@@ -27,16 +27,11 @@ fn port_base() -> u16 {
 /// 隧道请求的截止时间：断线期间排队，续上后发出；超过视为这条流坏了。
 const REQUEST_DEADLINE: Duration = Duration::from_secs(300);
 const CHUNK: usize = 16 * 1024;
-/// 终端专线上有按键后，文件传输让路这么久（与终端共用上行）。
-const TRANSFER_YIELD: Duration = Duration::from_secs(3);
+/// 终端专线上有按键后，后台 Bulk 传输让路这么久（不拖慢 Normal 打开文件/命令）。
+const TRANSFER_YIELD: Duration = Duration::from_secs(2);
 
-/// 流收到的东西：数据块（偏移、字节）或结束（总字节数）。
-enum Piece {
-    Data(u64, Vec<u8>),
-    Closed(u64),
-}
-
-type Sinks = Arc<Mutex<HashMap<u64, UnboundedSender<Piece>>>>;
+/// 当前 `Proxy` 在活跃 [`Node`] 上占用的隧道流编号集合（切换会话时批量注销）。
+type Sinks = Arc<Mutex<HashSet<u64>>>;
 
 /// 一台设备的本机端口。新连接走当前节点（`current`）：对方换了 berth 路径、节点会话重建后，
 /// 端口不变，后来的连接改走新会话。
@@ -87,17 +82,9 @@ fn spawn_listener(
 static PROXIES: LazyLock<Mutex<HashMap<i32, Proxy>>> = LazyLock::new(Mutex::default);
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 
-/// 接上节点的推送：按流分给各连接。每个节点会话只能接一次。
+/// 绑定节点会话与本代理的活跃流集合（推送路由已在 [`Node`] 内按流号共享分发）。
 fn attach(node: &Arc<Node>) -> Result<(Arc<Node>, Sinks), String> {
-    let pushes = node
-        .pushes
-        .lock()
-        .expect("node pushes lock")
-        .take()
-        .ok_or("device tunnel already started")?;
-    let sinks: Sinks = Arc::default();
-    tokio::spawn(route(pushes, sinks.clone()));
-    Ok((node.clone(), sinks))
+    Ok((node.clone(), Arc::default()))
 }
 
 /// 确保这台设备的本机端口在监听，并让它走 `node` 这个节点会话；返回端口。
@@ -109,7 +96,14 @@ pub(super) async fn port(device: i32, node: &Arc<Node>) -> Result<u16, String> {
         let mut current = proxy.current.lock().expect("proxy lock");
         if !Arc::ptr_eq(&current.0, node) {
             // 旧会话上的连接一律关掉：前端随即重连，走新会话（否则老连接仍连着旧的对方）。
-            current.1.lock().expect("sinks lock").clear();
+            let stale: Vec<u64> = current.1.lock().expect("sinks lock").drain().collect();
+            tracing::warn!(
+                "[device] 设备 {device} 节点会话已换新，关闭旧会话上的 {} 条隧道流",
+                stale.len()
+            );
+            for stream_id in stale {
+                current.0.unregister_push_sink(stream_id);
+            }
             *current = attach(node)?;
         }
         return Ok(proxy.port);
@@ -193,26 +187,13 @@ fn device_lane_endpoint(device: i32, lane: Lane) -> Option<(u16, reqwest::Client
         })
 }
 
-/// 根据显式 `berth-lane` 头与命令路径决定隧道优先级。
-/// 终端 attach / resize 提升至 `Lane::Interactive` 避免被大文件/大快照队头阻塞；
-/// 历史分页拉取归入 `Lane::Bulk` 仅使用空闲带宽。
-fn resolve_fetch_lane(path: &str, lane_header: &str) -> Lane {
+/// 隧道优先级只认页面给的 `berth-lane` 头（`remote-line.js` 的 `INTERACTIVE_COMMANDS` /
+/// `BULK_COMMANDS` 是唯一定义），没有就是普通道。
+fn resolve_fetch_lane(lane_header: &str) -> Lane {
     match lane_header.trim().to_ascii_lowercase().as_str() {
-        "interactive" => return Lane::Interactive,
-        "bulk" => return Lane::Bulk,
-        "normal" => return Lane::Normal,
-        _ => {}
-    }
-    let bare = path.split('?').next().unwrap_or(path);
-    if matches!(
-        bare,
-        "/__berth/invoke/terminal_attach_channel" | "/__berth/invoke/terminal_resize_attached"
-    ) {
-        Lane::Interactive
-    } else if bare == "/__berth/invoke/terminal_capture_history" {
-        Lane::Bulk
-    } else {
-        Lane::Normal
+        "interactive" => Lane::Interactive,
+        "bulk" => Lane::Bulk,
+        _ => Lane::Normal,
     }
 }
 
@@ -229,6 +210,9 @@ fn classify_stream_lane(head: &[u8], forced_lane: Option<Lane>) -> Lane {
         Lane::Bulk
     }
 }
+
+/// 各设备最近一次 [`fetch`] 传输错误（只记变化）。
+static FETCH_FAILURES: LazyLock<Mutex<HashMap<i32, String>>> = LazyLock::new(Mutex::default);
 
 /// 进行中的 [`fetch`]：页面中止时按令牌取消（丢掉请求即重置这条 h2 流）。
 static FETCHES: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
@@ -258,7 +242,7 @@ pub async fn fetch(
     }
     let method = reqwest::Method::from_bytes(text("berth-method").as_bytes())
         .unwrap_or(reqwest::Method::GET);
-    let lane = resolve_fetch_lane(&path, text("berth-lane"));
+    let lane = resolve_fetch_lane(text("berth-lane"));
     let Some((port, http)) = device_lane_endpoint(device, lane) else {
         return Err(AppCommandError::task_execution_failed("device.notConnected"));
     };
@@ -288,6 +272,7 @@ pub async fn fetch(
             forward = forward.header(name, value.as_bytes());
         }
     }
+    let started = std::time::Instant::now();
     let task = tokio::spawn(async move {
         let response = forward.body(body).send().await?;
         let status = response.status().as_u16();
@@ -309,9 +294,26 @@ pub async fn fetch(
     FETCHES.lock().expect("device fetches").remove(&token);
     let (status, headers, body) = match result {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => return Err(AppCommandError::task_execution_failed(error.to_string())),
+        Ok(Err(error)) => {
+            // 传输层错误（隧道流断、连接被关），不是对方命令报错：页面会据此判断线路断开。
+            // 断线期间探测每几秒失败一次：同一设备错误没变就不重复记，成功后清掉。
+            // 错误文本里带 URL（每个路径不同），按去掉 URL 的文本判断是否变化。
+            let message = error.without_url().to_string();
+            let mut last = FETCH_FAILURES.lock().expect("fetch failures");
+            if last.get(&device) != Some(&message) {
+                tracing::warn!(
+                    "[device] 设备 {device} 请求 {path} 传输失败（{lane:?}，{}ms）：{message}",
+                    started.elapsed().as_millis()
+                );
+                last.insert(device, message.clone());
+            }
+            return Err(AppCommandError::task_execution_failed(message));
+        }
         Err(_) => return Err(AppCommandError::task_execution_failed("aborted")),
     };
+    if FETCH_FAILURES.lock().expect("fetch failures").remove(&device).is_some() {
+        tracing::info!("[device] 设备 {device} 请求恢复");
+    }
     let head = serde_json::to_vec(&serde_json::json!({ "status": status, "headers": headers }))
         .unwrap_or_default();
     let mut out = Vec::with_capacity(4 + head.len() + body.len());
@@ -325,19 +327,6 @@ pub async fn fetch(
 pub fn fetch_cancel(token: String) {
     if let Some(task) = FETCHES.lock().expect("device fetches").remove(&token) {
         task.abort();
-    }
-}
-
-/// 节点推来的字节按流分给各连接。
-async fn route(mut pushes: UnboundedReceiver<(Push, Vec<u8>)>, sinks: Sinks) {
-    while let Some((push, body)) = pushes.recv().await {
-        let (stream, piece) = match push {
-            Push::Data { stream, offset } => (stream, Piece::Data(offset, body)),
-            Push::Closed { stream, offset } => (stream, Piece::Closed(offset)),
-        };
-        if let Some(sink) = sinks.lock().expect("sinks lock").get(&stream) {
-            let _ = sink.send(piece);
-        }
     }
 }
 
@@ -359,19 +348,20 @@ async fn stream(socket: TcpStream, node: Arc<Node>, sinks: Sinks, forced_lane: O
     let lane = classify_stream_lane(head, forced_lane);
     let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
     let (sink, mut pieces) = unbounded_channel();
-    sinks.lock().expect("sinks lock").insert(id, sink);
+    node.register_push_sink(id, sink);
+    sinks.lock().expect("sinks lock").insert(id);
     fire(&node, Request::Connect { stream: id, lane }, &[]);
 
     // 下行：按偏移排序写给本机连接。
     let down = {
         tokio::spawn(async move {
             let (mut next, mut pending, mut end) = (0u64, BTreeMap::new(), None);
-            while let Some(piece) = pieces.recv().await {
-                match piece {
-                    Piece::Data(offset, bytes) => {
+            while let Some((push, bytes)) = pieces.recv().await {
+                match push {
+                    Push::Data { offset, .. } => {
                         pending.insert(offset, bytes);
                     }
-                    Piece::Closed(total) => end = Some(total),
+                    Push::Closed { offset, .. } => end = Some(offset),
                 }
                 while let Some(bytes) = pending.remove(&next) {
                     next += bytes.len() as u64;
@@ -413,6 +403,7 @@ async fn stream(socket: TcpStream, node: Arc<Node>, sinks: Sinks, forced_lane: O
     // 浏览器关了连接（不会半关）：节点那边一起关。
     down.abort();
     fire(&node, Request::Shut { stream: id }, &[]);
+    node.unregister_push_sink(id);
     sinks.lock().expect("sinks lock").remove(&id);
 }
 
@@ -423,39 +414,11 @@ mod tests {
     use super::{classify_stream_lane, resolve_fetch_lane};
 
     #[test]
-    fn resolve_fetch_lane_prioritizes_terminal_attach_and_resize() {
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/terminal_attach_channel", ""),
-            Lane::Interactive
-        );
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/terminal_resize_attached", ""),
-            Lane::Interactive
-        );
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/terminal_capture_history", ""),
-            Lane::Bulk
-        );
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/read_file", ""),
-            Lane::Normal
-        );
-    }
-
-    #[test]
-    fn resolve_fetch_lane_respects_explicit_header() {
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/custom", "interactive"),
-            Lane::Interactive
-        );
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/custom", "bulk"),
-            Lane::Bulk
-        );
-        assert_eq!(
-            resolve_fetch_lane("/__berth/invoke/terminal_attach_channel", "normal"),
-            Lane::Normal
-        );
+    fn resolve_fetch_lane_only_trusts_the_header() {
+        assert_eq!(resolve_fetch_lane("interactive"), Lane::Interactive);
+        assert_eq!(resolve_fetch_lane(" Bulk "), Lane::Bulk);
+        assert_eq!(resolve_fetch_lane("normal"), Lane::Normal);
+        assert_eq!(resolve_fetch_lane(""), Lane::Normal);
     }
 
     #[test]

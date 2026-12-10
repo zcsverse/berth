@@ -24,7 +24,7 @@ import {
 import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-terminal"
 import { useTerminalInventorySnapshot } from "@/lib/terminal/terminal-inventory-query"
 import { useAgentPaneStore, useAllAgentPanes } from "@/lib/terminal/agent-panes"
-import { parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import { useDeviceSnapshotStore, useDeviceTransfers } from "@/lib/devices"
 import { updateFolderAlias } from "@/lib/api"
 import { revealItemInDir } from "@/lib/platform"
@@ -244,7 +244,7 @@ export function SidebarProjectList({
       seen,
       // 不属于项目的终端：对方 GUI 的终端属于没勾选显示的项目，不列出；从设备开的 SSH 终端按起始目录认
       detachedDevice: (descriptor) =>
-        parseDeviceRef(descriptor.terminalId)
+        deviceOf(descriptor.terminalId)
           ? null
           : (deviceByDir.get(descriptor.initialCwd) ?? 0),
     })
@@ -329,7 +329,9 @@ export function SidebarProjectList({
         openTerminalTab(
           session.folderId == null
             ? tabFromDescriptor(descriptor, {
-                agentType: agentTypeForTool(descriptor.agentId) ?? undefined,
+                agentType:
+                  agentTypeForTool(descriptor.agentId, session.device) ??
+                  undefined,
                 title: session.title,
                 folderId: null,
                 detachedFolderPath: descriptor.initialCwd,
@@ -596,6 +598,7 @@ export function SidebarProjectList({
       title={session.title}
       notification={session.notification}
       agentType={session.agentType}
+      device={session.device}
       dot={session.dot}
       active={session.tabId != null && session.tabId === activeTabId}
       indent={indent}

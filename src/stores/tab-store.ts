@@ -1,6 +1,6 @@
 import { create } from "zustand"
 import { useShallow } from "zustand/react/shallow"
-import { parseDeviceFolderId, parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import { projectIdOf, useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { sameProject } from "@/lib/workspace/tab-scope"
 import { useAppUiStore } from "@/stores/app-ui-store"
@@ -19,10 +19,7 @@ import {
 } from "@/lib/workspace/primary-tabs"
 import { extractAppCommandError } from "@/lib/app-error"
 import type { WorkspacePane } from "@/lib/workspace/workspace-tab-registry"
-import {
-  agentTypeForTool,
-  useAgentProfilesStore,
-} from "@/hooks/use-agent-profiles"
+import { agentProfileOn, agentTypeForTool } from "@/hooks/use-agent-profiles"
 import { refreshTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
 import { formatConversationTitle } from "@/lib/agent/conversation-title"
 import {
@@ -431,8 +428,8 @@ function isPersistableTab(
 ): tab is PersistableTabItemInternal {
   // 对方设备项目的标签只在内存里：`primary_tab.folder_id` 外键指向本机 folder，存不下对方的项目
   // （`transport/device.ts` 的负 id）；重启后从侧栏重新打开。
-  if (tab.folderId != null && parseDeviceFolderId(tab.folderId)) return false
-  if (isTerminalTab(tab) && parseDeviceRef(tab.terminalId)) return false
+  if (deviceOf(tab.folderId)) return false
+  if (isTerminalTab(tab) && deviceOf(tab.terminalId)) return false
   return (
     isTerminalTab(tab) || (isConversationTab(tab) && tab.conversationId != null)
   )
@@ -465,15 +462,9 @@ function isGenericProcessTitle(title?: string | null): boolean {
   )
 }
 
-/** 展示名取插件 `identity.name`（按 projectType 或 id 匹配）；插件未加载时用 id。 */
-function agentDisplayLabel(agentType: AgentType): string {
-  return (
-    useAgentProfilesStore
-      .getState()
-      .agents.find(
-        (agent) => agent.projectType === agentType || agent.id === agentType
-      )?.name ?? agentType
-  )
+/** 展示名取终端所在设备上插件的 `identity.name`（按工具 id 或 projectType 匹配）；插件未加载时用 id。 */
+function agentDisplayLabel(agentType: AgentType, device: number): string {
+  return agentProfileOn(device, agentType)?.name ?? agentType
 }
 
 export function projectTerminalInventory(
@@ -545,25 +536,36 @@ export function projectTerminalInventory(
       existing?.detachedFolderPath ??
       (displayFolderId == null ? descriptor.initialCwd : null)
 
+    // 终端在哪台设备上，它的 Agent 就按哪台的插件认。
+    const device = deviceOf(descriptor.terminalId)
     // 启动时记下的 AgentType 优先；否则按 termd 识别的 Agent（启动 argv 或前台进程）。
     const candidateAgentType =
       preference?.agentType ??
       existing?.agentType ??
-      agentTypeForTool(descriptor.agentId)
+      agentTypeForTool(descriptor.agentId, device)
+    // 插件还没读到时起的标题只是 Agent 原始 id（「claude · 目录」）：插件到了要换成插件名，不当成定名。
+    const unresolvedLabel = (title: string) =>
+      candidateAgentType != null &&
+      (title === candidateAgentType ||
+        title.startsWith(`${candidateAgentType} · `))
 
     let effectiveTitle: string
     if (preference?.title && !isGenericProcessTitle(preference.title)) {
       effectiveTitle = preference.title
     } else if (descriptor.title && !isGenericProcessTitle(descriptor.title)) {
       effectiveTitle = descriptor.title
-    } else if (existing?.title && !isGenericProcessTitle(existing.title)) {
+    } else if (
+      existing?.title &&
+      !isGenericProcessTitle(existing.title) &&
+      !unresolvedLabel(existing.title)
+    ) {
       effectiveTitle = existing.title
     } else if (candidateAgentType) {
       const rawTitle =
         preference?.title || descriptor.title || existing?.title || ""
       const dotIndex = rawTitle.indexOf(" · ")
       const dirSuffix = dotIndex >= 0 ? rawTitle.slice(dotIndex) : ""
-      effectiveTitle = `${agentDisplayLabel(candidateAgentType)}${dirSuffix}`
+      effectiveTitle = `${agentDisplayLabel(candidateAgentType, device)}${dirSuffix}`
     } else {
       effectiveTitle = preference?.title || existing?.title || descriptor.title
     }

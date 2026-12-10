@@ -65,8 +65,9 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
 
+pub mod remote_env;
 mod workspace;
 pub use workspace::{device_http, fetch, fetch_cancel, proxy_port};
 
@@ -680,16 +681,90 @@ fn connected(params: &Value) -> Result<Arc<Node>, String> {
         .ok_or_else(|| "device.notNode".to_owned())
 }
 
+/// 节点推送按流编号路由到的接收端。
+type PushSinks = Arc<Mutex<HashMap<u64, UnboundedSender<(Push, Vec<u8>)>>>>;
+
 /// 一台节点设备：唯一的节点连接与设备概览的磁盘缓存。
-struct Node {
+pub(crate) struct Node {
     berth: String,
-    data: Client,
-    /// 节点推送（隧道流的字节）：到对方 GUI 的隧道第一次建立时取走（[`workspace`]）。
-    pushes: Mutex<Option<NodePushes>>,
+    pub(crate) data: Arc<Client>,
+    /// 节点推送（隧道流与远端命令执行流的字节）按流编号共享路由表。
+    /// - 派生来源：`workspace`（流号从 1 开始）与 `remote_env`（流号从 `1 << 32` 开始）各自按流号注册；
+    /// - 失效方：对应流关闭或接收端释放时注销。
+    push_sinks: PushSinks,
     cache: Cache,
 }
 
-type NodePushes = UnboundedReceiver<(Push, Vec<u8>)>;
+impl Node {
+    /// 为指定流编号注册节点推送接收通道。
+    pub(crate) fn register_push_sink(
+        &self,
+        stream_id: u64,
+        tx: UnboundedSender<(Push, Vec<u8>)>,
+    ) {
+        self.push_sinks
+            .lock()
+            .expect("node push sinks lock")
+            .insert(stream_id, tx);
+    }
+
+    /// 移除指定流编号的节点推送接收通道。
+    pub(crate) fn unregister_push_sink(&self, stream_id: u64) {
+        self.push_sinks
+            .lock()
+            .expect("node push sinks lock")
+            .remove(&stream_id);
+    }
+}
+
+/// 供 `remote_env` 复用的目标设备解析结果（含在线节点连接与目标系统信息）。
+pub(crate) struct ResolvedRemoteDevice {
+    pub device_id: i32,
+    pub device_name: String,
+    pub node: Arc<Node>,
+    pub target_os: String,
+    pub target_arch: String,
+}
+
+/// 解析目标设备并获取在线 [`Node`] 连接及远端系统元信息。
+pub(crate) async fn resolve_remote_device(
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+    mount_root: &Path,
+    device_id: i32,
+) -> Result<ResolvedRemoteDevice, String> {
+    let row = device::Entity::find_by_id(device_id)
+        .one(&db.conn)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "device not found".to_owned())?;
+    let node = node(emitter, mount_root, &row).ok_or_else(|| "device.notNode".to_owned())?;
+    let (overview, _) = node
+        .data
+        .request(&Request::Device, &[], OVERVIEW_DEADLINE)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Ok(bytes) = serde_json::to_vec(&overview) {
+        let _ = node.cache.put("device", &bytes);
+    }
+    let target_os = overview["os"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("linux")
+        .to_owned();
+    let target_arch = overview["arch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    Ok(ResolvedRemoteDevice {
+        device_id: row.id,
+        device_name: row.name,
+        node,
+        target_os,
+        target_arch,
+    })
+}
 
 /// 已建立的节点连接，按设备 id。
 static NODES: LazyLock<Mutex<HashMap<i32, Arc<Node>>>> = LazyLock::new(Default::default);
@@ -776,11 +851,33 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
     } else {
         client::ssh(target.to_owned(), client::node_command(&berth))
     };
-    let (data, pushes) = Client::start(connector);
+    let (data, mut pushes) = Client::start(connector);
+    let push_sinks: PushSinks = Arc::new(Mutex::new(HashMap::new()));
+    let sinks_for_router = push_sinks.clone();
+    tokio::spawn(async move {
+        while let Some((push, body)) = pushes.recv().await {
+            let stream_id = match push {
+                Push::Data { stream, .. } | Push::Closed { stream, .. } => stream,
+            };
+            let tx = sinks_for_router
+                .lock()
+                .expect("node push sinks lock")
+                .get(&stream_id)
+                .cloned();
+            if let Some(tx) = tx {
+                if tx.send((push, body)).is_err() {
+                    sinks_for_router
+                        .lock()
+                        .expect("node push sinks lock")
+                        .remove(&stream_id);
+                }
+            }
+        }
+    });
     let node = Arc::new(Node {
         berth,
-        data,
-        pushes: Mutex::new(Some(pushes)),
+        data: Arc::new(data),
+        push_sinks,
         cache: Cache::new(node_dir(mount_root, id).join("cache"), CACHE_CAP)
             .with_max_age(berth_node::cache::DEFAULT_MAX_AGE),
     });
@@ -793,8 +890,22 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
     tokio::spawn(async move {
         let mut quic_attempted_for_online = false;
         let mut probe_synced_for_online = false;
+        let mut last_state = None;
         loop {
             let current = status.borrow_and_update().clone();
+            // 只在状态种类变化时记（在线时 RTT 每次心跳都变，不记）。
+            let state = std::mem::discriminant(&current);
+            if last_state != Some(state) {
+                last_state = Some(state);
+                match &current {
+                    client::Status::Offline { .. }
+                    | client::Status::Failed { .. }
+                    | client::Status::Degraded { .. } => {
+                        tracing::warn!("[device] 设备 {id} 节点连接：{current:?}")
+                    }
+                    _ => tracing::info!("[device] 设备 {id} 节点连接：{current:?}"),
+                }
+            }
             emit_event(
                 &events,
                 "device://node-status",
@@ -1283,7 +1394,7 @@ async fn device_install_berth(
         .as_str()
         .map(str::trim)
         .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')))
-        .unwrap_or("berth-dev/berth");
+        .unwrap_or("zcsverse/berth");
     let script = format!(
         "curl -fsSL https://raw.githubusercontent.com/{repo}/main/scripts/install.sh | sh && \
          \"$HOME/.local/bin/berth\" service install"
@@ -2116,12 +2227,40 @@ impl berth_node::server::Handler for MeshHost {
     }
 }
 
+/// mesh 入站阻塞请求（目录、文件、资源采集）同时最多占几个阻塞线程。远端请求碰到挂死的
+/// 网络盘 / FUSE 会永久阻塞：有上限时最多卡住这么多个，不会耗尽整个阻塞线程池
+/// （2026-12 一次挂死让宿主 512 个阻塞线程全部卡住，本机与远端命令一起无限排队）。
+const BLOCKING_LIMIT: usize = 16;
+/// 等一个阻塞请求的上限；超时后线程仍在跑，名额等它真正结束才还。
+const BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
+static BLOCKING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BLOCKING_LIMIT);
+
 async fn blocking_answer(
     work: impl FnOnce() -> berth_node::server::Answer + Send + 'static,
 ) -> berth_node::server::Answer {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| ApiError::new("internal", e.to_string()))?
+    blocking_answer_in(&BLOCKING_SLOTS, BLOCKING_TIMEOUT, work).await
+}
+
+/// 名额满了直接回 `busy`，不排队；名额随任务进阻塞线程，任务结束才释放。
+async fn blocking_answer_in(
+    slots: &'static tokio::sync::Semaphore,
+    timeout: Duration,
+    work: impl FnOnce() -> berth_node::server::Answer + Send + 'static,
+) -> berth_node::server::Answer {
+    let permit = slots
+        .try_acquire()
+        .map_err(|_| ApiError::new("busy", "host is busy with other device requests"))?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(joined) => joined.map_err(|e| ApiError::new("internal", e.to_string()))?,
+        Err(_) => {
+            tracing::warn!("[device] 阻塞请求超过 {}s 未返回，先回超时", timeout.as_secs());
+            Err(ApiError::new("timeout", "host request timed out"))
+        }
+    }
 }
 
 /// 本机终端数（设备概览展示用）；终端服务连不上为 0。
@@ -2401,6 +2540,31 @@ async fn sync_mesh_peers_into_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocking_answer_stuck_task_times_out_and_does_not_queue_others() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let timeout = Duration::from_millis(50);
+        let first = blocking_answer_in(&SLOTS, timeout, move || {
+            let _ = stuck.recv();
+            Ok((Value::Null, Vec::new()))
+        })
+        .await;
+        assert_eq!(first.unwrap_err().kind, "timeout");
+        // 卡住的任务仍占着名额：后来的直接 busy，不排队等它。
+        let second = blocking_answer_in(&SLOTS, timeout, || Ok((Value::Null, Vec::new()))).await;
+        assert_eq!(second.unwrap_err().kind, "busy");
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            if SLOTS.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let third = blocking_answer_in(&SLOTS, timeout, || Ok((json!(1), Vec::new()))).await;
+        assert_eq!(third.unwrap().0, json!(1));
+    }
 
     #[test]
     fn ssh_config_hosts_skips_patterns_and_comments() {

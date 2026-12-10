@@ -417,28 +417,34 @@ describe("GroupPanel", () => {
 
   it("chats with an expert in its own ledger, not in the group", async () => {
     useExpertCatalog.setState({
-      catalog: {
-        home: "/home",
-        experts: [
-          {
-            id: "dev",
-            expert: {
-              name: "Dev",
-              prompt: "",
-              skills: [],
-              mcp: [],
-              plugins: [],
-            },
-            promptText: null,
-            modified: null,
-            error: null,
-            issues: [],
+      byDevice: {
+        0: {
+          loading: false,
+          error: null,
+          catalog: {
+            home: "/home",
+            experts: [
+              {
+                id: "dev",
+                expert: {
+                  name: "Dev",
+                  prompt: "",
+                  skills: [],
+                  mcp: [],
+                  plugins: [],
+                },
+                promptText: null,
+                modified: null,
+                error: null,
+                issues: [],
+              },
+            ],
+            skills: [],
+            mcp: [],
+            plugins: [],
+            invalid: { skills: [], mcp: [], plugins: [] },
           },
-        ],
-        skills: [],
-        mcp: [],
-        plugins: [],
-        invalid: { skills: [], mcp: [], plugins: [] },
+        },
       },
     })
     readTaskGroup.mockImplementation((_folder, _after, _page, name) =>
@@ -473,7 +479,9 @@ describe("GroupPanel", () => {
         undefined
       )
     )
-    useExpertCatalog.setState({ catalog: null })
+    useExpertCatalog.setState({
+      byDevice: { 0: { loading: false, error: null, catalog: null } },
+    })
   })
 
   it("opens a focused member on its messages with its member actions", async () => {

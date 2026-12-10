@@ -70,6 +70,7 @@ berth-control-proto = { path = "../../control/berth-control-proto" }
 berth-group = { path = "../../project/berth-group" }
 berth-mesh = { path = "../../device/berth-mesh", default-features = false }
 berth-node = { path = "../../device/berth-node" }
+berth-remote-env = { path = "../../device/berth-remote-env" }
 berth-plugin-api = { path = "../../tool/berth-plugin-api" }
 berth-provider-proxy = { path = "../../provider/berth-provider-proxy" }
 berth-project-core = { path = "../../project/berth-project-core" }

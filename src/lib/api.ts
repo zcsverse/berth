@@ -1605,6 +1605,7 @@ export async function createTerminalSession(
     providerId: request.providerId ?? null,
     modelId: request.modelId ?? null,
     providerGroup: request.providerGroup ?? null,
+    remoteEnv: request.remoteEnv ?? null,
     folderId: request.folderId ?? null,
     rows: request.rows,
     cols: request.cols,
@@ -1663,7 +1664,7 @@ export async function listModelProviders(
 ): Promise<ModelProviderInfo[]> {
   return getTransport().call(
     "list_model_providers",
-    { includeSecrets: device == null && includeSecrets },
+    { includeSecrets: !device && includeSecrets },
     { device }
   )
 }

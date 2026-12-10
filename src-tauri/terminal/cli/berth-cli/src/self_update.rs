@@ -10,14 +10,14 @@ use sha2::{Digest, Sha256};
 
 use crate::CliError;
 
-const DEFAULT_REPO: &str = "berth-dev/berth";
+const DEFAULT_REPO: &str = "zcsverse/berth";
 
 #[derive(Args, Debug)]
 pub(crate) struct SelfUpdateArgs {
     /// 指定目标版本号（如 `0.41.0`，默认取最新 Release）。
     #[arg(long)]
     pub version: Option<String>,
-    /// 自定义 GitHub 仓库（默认读取 `BERTH_REPO` 或 `berth-dev/berth`）。
+    /// 自定义 GitHub 仓库（默认读取 `BERTH_REPO` 或 `zcsverse/berth`）。
     #[arg(long)]
     pub repo: Option<String>,
     /// 自定义单二进制下载直链（用于内网/镜像源）。

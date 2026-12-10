@@ -78,7 +78,7 @@ pub(crate) enum ToolsCommand {
     Launch {
         /// `<tools>/<id>/launch.js`。
         script: std::path::PathBuf,
-        /// `--berth-launch-inputs <json>`、`--berth-provider <文件>` 与透传给 Agent 的参数。
+        /// `--berth-launch-inputs <json>`、`--berth-provider <文件>`、`--berth-remote-env <文件>` 与透传给 Agent 的参数。
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },

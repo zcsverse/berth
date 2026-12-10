@@ -93,8 +93,12 @@ interface MemoryEntry {
   body: string
 }
 
-async function call<T>(method: string, params: Record<string, unknown> = {}) {
-  const response = await runtimeBridgeOperation<T>({ method, params })
+async function call<T>(
+  method: string,
+  params: Record<string, unknown> = {},
+  device = 0
+) {
+  const response = await runtimeBridgeOperation<T>({ method, params, device })
   if (!response.ok) throw new Error(response.error.message)
   return response.result
 }
@@ -106,45 +110,71 @@ function draftOf(entry: ExpertEntry): Draft {
   }
 }
 
-/**
- * 专家目录（`expert.catalog`，来自 `$BERTH_HOME/experts/` 与资产目录）：侧栏专家页和首页编辑器共用这一份。
- * 只在首次使用和本页的新建 / 保存 / 删除后重读；在别处（文件、CLI）改了专家要等下次重读。
- */
-export const useExpertCatalog = create<{
+/** 一台设备的专家目录。 */
+interface DeviceCatalog {
   catalog: Catalog | null
   loading: boolean
   error: string | null
-  reload: () => Promise<void>
-}>((set) => ({
+}
+
+const EMPTY_CATALOG: DeviceCatalog = {
   catalog: null,
   loading: false,
   error: null,
-  reload: async () => {
-    set({ loading: true, error: null })
+}
+
+/**
+ * 专家目录（`expert.catalog`，来自那台设备的 `$BERTH_HOME/experts/` 与资产目录），设备 id → 目录（本机为 0）。
+ * 对方项目的群组用对方的专家；侧栏专家页编辑的是本机的。
+ * 只在首次使用和本页的新建 / 保存 / 删除后重读；在别处（文件、CLI）改了专家要等下次重读。
+ */
+export const useExpertCatalog = create<{
+  byDevice: Record<number, DeviceCatalog>
+  reload: (device: number) => Promise<void>
+}>((set) => ({
+  byDevice: {},
+  reload: async (device) => {
+    const update = (patch: Partial<DeviceCatalog>) =>
+      set((state) => ({
+        byDevice: {
+          ...state.byDevice,
+          [device]: {
+            ...(state.byDevice[device] ?? EMPTY_CATALOG),
+            ...patch,
+          },
+        },
+      }))
+    update({ loading: true, error: null })
     try {
-      set({ catalog: await call<Catalog>("expert.catalog") })
+      update({
+        catalog: await call<Catalog>("expert.catalog", {}, device),
+        loading: false,
+      })
     } catch (cause) {
-      set({ error: toErrorMessage(cause) })
-    } finally {
-      set({ loading: false })
+      update({ error: toErrorMessage(cause), loading: false })
     }
   },
 }))
 
-/** 读专家目录；还没读过时读一次。 */
-export function useExperts() {
-  const state = useExpertCatalog()
+/** 这台设备的专家目录（本机为 0，对方项目用 `deviceOf(folderId)`）；还没读过时读一次。 */
+export function useExperts(device: number) {
+  const state = useExpertCatalog(
+    (store) => store.byDevice[device] ?? EMPTY_CATALOG
+  )
+  const reloadOn = useExpertCatalog((store) => store.reload)
+  const reload = useCallback(() => reloadOn(device), [reloadOn, device])
   useEffect(() => {
     const store = useExpertCatalog.getState()
-    if (!store.catalog && !store.loading) void store.reload()
-  }, [])
-  return state
+    const current = store.byDevice[device]
+    if (!current?.catalog && !current?.loading) void store.reload(device)
+  }, [device])
+  return { ...state, reload }
 }
 
 /** 新建专家（id 即文件名，名字先同 id）；成功返回 id。 */
 export async function createExpert(id: string) {
   await call("expert.create", { id, name: id })
-  await useExpertCatalog.getState().reload()
+  await useExpertCatalog.getState().reload(0)
   return id
 }
 
@@ -203,7 +233,8 @@ export function ExpertEditor({
   onDeleted: () => void
 }) {
   const t = useTranslations("ExpertsSettings")
-  const { catalog, loading, error, reload } = useExperts()
+  // 侧栏专家页编辑本机的专家。
+  const { catalog, loading, error, reload } = useExperts(0)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [kind, setKind] = useState<AssetKind | "memory">("skills")
   const [saving, setSaving] = useState(false)

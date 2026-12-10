@@ -13,7 +13,7 @@ import {
   removeFolderFromWorkspace as apiRemoveFolderFromWorkspace,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
-import { parseDeviceFolderId } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import type {
   AgentStats,
   AgentType,
@@ -757,7 +757,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
 
     syncDeviceFolders: (deviceId, details) => {
       const others = get().allFolders.filter(
-        (folder) => parseDeviceFolderId(folder.id)?.deviceId !== deviceId
+        (folder) => deviceOf(folder.id) !== deviceId
       )
       set({
         allFolders: reuseFolderDetails(get().allFolders, [
@@ -929,9 +929,11 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       // 现读可能新增 folder（群组 worktree 登记），结果以全量重拉为准。整批一条命令（后端限并发）：
       // 远程浏览器上逐个发要排很多轮往返；读失败的项目缺席，保留原标记。
       const { allFolders } = get()
+      // 对方设备的项目成员由设备项目列表管，这里只读本机的（对方的 project_id 未换身份）。
       const projectIds = [
         ...new Set(
           folderIds
+            .filter((id) => deviceOf(id) === 0)
             .map((id) => allFolders.find((f) => f.id === id)?.project_id)
             .filter((id): id is number => id != null)
         ),

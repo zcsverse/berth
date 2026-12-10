@@ -3,14 +3,14 @@
 # 用法：
 #   curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/install.sh | sh
 # 环境变量（可选）：
-#   BERTH_REPO          GitHub 仓库（默认：berth-dev/berth）
+#   BERTH_REPO          GitHub 仓库（默认：zcsverse/berth）
 #   BERTH_VERSION       指定版本号（如 0.40.2，默认取 latest）
 #   BERTH_INSTALL_DIR   安装目录（默认：$HOME/.local/bin）
 #   BERTH_DOWNLOAD_URL  自定义直链（镜像/内网分发）
 
 set -eu
 
-REPO="${BERTH_REPO:-berth-dev/berth}"
+REPO="${BERTH_REPO:-zcsverse/berth}"
 INSTALL_DIR="${BERTH_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${BERTH_VERSION:-latest}"
 

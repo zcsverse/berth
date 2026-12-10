@@ -2,8 +2,6 @@
 
 import { useState } from "react"
 import { useTranslations } from "next-intl"
-import { AgentIcon } from "@/components/agent-icon"
-import { ColorTerminalIcon } from "@/components/layout/status-bar/status-bar-terminal"
 import {
   CommandDialog,
   CommandEmpty,
@@ -11,6 +9,7 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command"
+import { SessionIcon } from "./session-row"
 import type { SidebarSession } from "./sidebar-sessions"
 
 export interface SwitcherEntry {
@@ -72,14 +71,10 @@ export function SessionSwitcher({
             }}
             className="flex items-center gap-2"
           >
-            {session.agentType ? (
-              <AgentIcon
-                agentType={session.agentType}
-                className="size-3.5 shrink-0"
-              />
-            ) : (
-              <ColorTerminalIcon size={14} className="size-3.5 shrink-0" />
-            )}
+            <SessionIcon
+              agentType={session.agentType}
+              device={session.device}
+            />
             <span className="min-w-0 flex-1 truncate">{session.title}</span>
             {session.dot === "attention" ? (
               <span className="shrink-0 text-xs text-amber-600 dark:text-amber-400">

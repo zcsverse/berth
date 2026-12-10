@@ -30,6 +30,7 @@ import { mainFolderId, memberLabel } from "@/lib/workspace/projects"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 import { useSelectedGroup } from "./use-task-group"
+import { deviceOf } from "@/lib/transport/device"
 import { useExperts } from "./expert-editor"
 import { GroupSection } from "./group-members"
 
@@ -137,7 +138,7 @@ export function GroupList({ folderId }: { folderId: number }) {
   // 在和某位专家单聊时，高亮的是那位专家，不是群。
   const focused = useGroupWorkspaceStore((state) => state.focusedMember)
   const dirs = useProjectDirs(folderId)
-  const { catalog } = useExperts()
+  const { catalog } = useExperts(deviceOf(folderId))
   // 成员名：专家显示它的名字，其余（worker 等）显示成员名。
   const nameOf = (member: string) =>
     catalog?.experts.find((entry) => entry.id === member)?.expert.name || member

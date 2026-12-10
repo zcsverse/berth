@@ -14,7 +14,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import { useAgentProfilesStore } from "@/hooks/use-agent-profiles"
+import { profilesOn, useAgentProfilesStore } from "@/hooks/use-agent-profiles"
 import {
   readAccountUsage,
   subscribeProviderUsageChanged,
@@ -179,7 +179,10 @@ function SubjectIcon({
   if (state.providerId != null || state.subject.startsWith("provider:")) {
     return <Server className={className} />
   }
-  return <AgentIcon agentType={state.subject} className={className} />
+  // 用量是本机账号的（`read_account_usage`），Agent 按本机认。
+  return (
+    <AgentIcon agentType={state.subject} device={0} className={className} />
+  )
 }
 
 /** 状态栏迷你条:48×6 轨道 + 按用量宽度的填充。 */
@@ -261,7 +264,7 @@ export function StatusBarUsage({
   className,
 }: StatusBarUsageProps = {}) {
   const t = useTranslations("Folder.statusBar.usage")
-  const agents = useAgentProfilesStore((state) => state.agents)
+  const agents = useAgentProfilesStore((state) => profilesOn(state, 0).agents)
   // 刷新页面直接从本地快照秒显，不闪白消失
   const [states, setStates] = useState<UsageState[] | null>(() =>
     readStoredUsageStates()

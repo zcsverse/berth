@@ -6,6 +6,7 @@ import { useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { useWorkspaceRuntimeDependencies } from "@/hooks/workspace/use-workspace-runtime"
 import { resolveProjectAgentSession } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { deviceOf } from "@/lib/transport/device"
 import { workspaceRuntime } from "@/lib/workspace/workspace-runtime"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore } from "@/stores/tab-store"
@@ -33,7 +34,8 @@ export async function folderIdFor(path: string, sourceFolderId: number) {
  */
 export function useOpenProjectSession(sourceFolderId: number) {
   const t = useTranslations("Folder.sessionsView")
-  const { agents } = useAgentProfiles()
+  // 会话是那台设备上的 Agent 写的：工具 id → projectType 按那台的 profile 认。
+  const { agents } = useAgentProfiles(deviceOf(sourceFolderId))
   const workspaceDeps = useWorkspaceRuntimeDependencies()
   return async (
     session: {

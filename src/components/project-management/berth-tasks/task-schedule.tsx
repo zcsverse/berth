@@ -39,7 +39,7 @@ import {
   type AutomationRun,
 } from "@/lib/automations"
 import { getTerminalSession } from "@/lib/api"
-import { useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { findAgentProfile, useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-terminal"
 import { useTabActions } from "@/stores/tab-store"
@@ -47,6 +47,7 @@ import { cn } from "@/lib/utils"
 import { cronOf, parseCron, type Frequency } from "@/lib/automation-cron"
 import { showExpert } from "@/components/plugins/agent-run"
 import { useExperts } from "../group/expert-editor"
+import { deviceOf } from "@/lib/transport/device"
 import { useExpertConfigList } from "../group/group-experts"
 
 /** 运行记录只看最近几次；更早的结果在 `.berth/runs/<任务>/` 里。 */
@@ -100,8 +101,9 @@ export function TaskSchedule({
   defaultAgent?: string
 }) {
   const t = useTranslations("BerthTasks.automations")
-  const { agents } = useAgentProfiles()
-  const { catalog } = useExperts()
+  const device = deviceOf(folderId)
+  const { agents } = useAgentProfiles(device)
+  const { catalog } = useExperts(device)
   const configs = useExpertConfigList(folderId)
   const experts = Object.keys(configs).filter((id) => configs[id])
   const expertName = (id: string) =>
@@ -237,8 +239,7 @@ export function TaskSchedule({
         ? t("runStatus.submitted")
         : t(`runStatus.${run.status}`)
 
-  const agentName = (id: string) =>
-    agents.find((agent) => agent.id === id)?.name ?? id
+  const agentName = (id: string) => findAgentProfile(agents, id)?.name ?? id
 
   return (
     <section className="shrink-0 border-b border-border/60 px-6 py-2 text-xs">

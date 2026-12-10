@@ -29,7 +29,7 @@ git push                        # → origin/dev，私有备份，不对外
 
 # 发版（任意目录）：dev 的工作区要干净（.berth/ 除外）
 scripts/release <版本>            # 推 dev → 合并进 main → 改版本号 → 推 main → 版本号带回 dev → 等公开 Test 绿 → 打 tag → 发插件
-scripts/release --no-wait <版本>  # 同上，但不等公开 Test，直接打 tag 与 Test 并行构建安装包
+scripts/release --no-wait <版本>  # 同上，但不等公开 Test 就打 tag（tag 发布仍会等 main 上的安装包构建完成）
 ```
 
 `scripts/release` 组合下面的命令，只有不走完整发版时才单独用（例如 dev 有未发布的工作、要从 main 发紧急修复）：
@@ -46,8 +46,9 @@ scripts/publish-plugins         # 把 plugins/ 同步到公开插件仓库 zcsve
 
 - **私有仓库不跑 CI**：私有仓库的 Actions 已关闭，只存代码；push 到 `origin` 没有任何检查，问题要到 `publish-public` 后才在公开仓库的 Test 暴露。发布前本地先过一遍要改动的 crate 的 clippy 和相关测试（规则见 `docs/verification.md`）。
 - **Windows clippy 更严**：公开 Test 在 windows-latest 跑 `cargo clippy`，曾因 Linux 本地没报的 lint 失败；看 `gh run list -R zcsverse/berth` 确认是绿的。
-- **什么时候构建安装包**：只有 `--tag`（推版本 tag）才触发 Release，出 6 个平台的安装包；不带 `--tag` 只更新公开代码、跑 Test，不出安装包。
-- **Release 缓存只在 main 上存**：GitHub 缓存按 ref 隔离，tag 读不到别的 tag 存的缓存。所以推 main（`publish-public`）时 Release 以预热模式只编译不打包，存下 Rust / CEF / Tauri CLI 缓存供之后的 tag 用；缓存失效（升级 Rust、tauri rev、CEF）后可手动预热：`gh workflow run release.yml -R zcsverse/berth --ref main`。
+- **什么时候构建安装包**：安装包在推 main（`publish-public`）时就构建，与公开 Test 并行：Release 工作流完整构建、签名、打包，安装包存成 artifact（保留 14 天）。`--tag` 只是把同一提交在 main 上的构建产物挂到 Release（不再编译）；main 构建还在跑时 tag 发布会等它，失败则中止。发布前核对 `latest.json` 平台与 deb/rpm 数量，不齐不发布。
+- **重建 main 的安装包**（构建失败、artifact 过期）：`gh workflow run release.yml -R zcsverse/berth --ref main`，成功后重推 tag（或在失败的 tag run 上 `gh run rerun --failed`）。
+- **缓存只在 main 上存**：GitHub 缓存按 ref 隔离，tag 读不到别的 tag 存的缓存。
 - **先改版本再 `--tag`**：版本取自 `package.json`（`scripts/set-version.mjs`），重复版本会撞已有 tag。
 - **Release 失败**：公开仓库会留下一个 draft release，修好后重推 tag 或手动删掉 draft，不要留着。
 - **不公开的内容**：`scripts/publish-public` 的 `EXCLUDE` 决定哪些路径不进公开仓库，新增内部资料目录时加进去；脚本还会拦截本机路径和密钥。

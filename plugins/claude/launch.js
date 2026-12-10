@@ -242,6 +242,10 @@ async function assemble(
   /** @type {string | null} */ model
 ) {
   const env = providerEnv(ctx.provider)
+  // 透明远程工作环境：指定带 bash 名称的远程执行包装器，由宿主代理转发至目标节点。
+  if (ctx.remoteEnv) {
+    env.CLAUDE_CODE_SHELL = ctx.remoteEnv.remoteShellBin
+  }
   // 会话级本机 OTLP 日志遥测：只收纯指标统计，显式关闭 prompt 上报，不改用户全局配置。
   if (ctx.telemetry?.endpoint && ctx.telemetry?.token) {
     env.CLAUDE_CODE_ENABLE_TELEMETRY = "1"
@@ -283,7 +287,10 @@ async function assemble(
   }
   // 专家提示词 + Berth 能力索引合成一份：每个经 Berth 启动的会话都知道可用的 berth 命令。
   const memory = await memoryIndex(ctx)
-  const prompt = [expert?.prompt, memory?.text, ctx.brief]
+  const remoteEnvFact = ctx.remoteEnv
+    ? `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
+    : null
+  const prompt = [expert?.prompt, memory?.text, ctx.brief, remoteEnvFact]
     .filter(Boolean)
     .join("\n\n")
   ctx.plan({

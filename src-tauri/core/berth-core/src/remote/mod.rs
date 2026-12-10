@@ -36,7 +36,7 @@
 //!   一个 raw deflate 上下文（sync flush），解出 `[u32 长度][终端包]` 序列，序号由页面按到达顺序自数
 //!   （TUI 重绘高度重复，共享上下文约省 90%）；`[4][u32 channel][u64 偏移]`：该偏移之前的输入已写进终端。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -1030,9 +1030,10 @@ async fn handle(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo
             };
             if path == "/__berth/log" {
                 // 浏览器页面的未捕获错误、慢命令：远端（如 iPad/iPhone Safari）没有开发者工具可看。
-                // 手机切后台导致的静默断线（visible=false）属正常生命周期，降级为 debug 避免刷屏。
+                // 手机切后台导致的断线（`… drop … visible=false`）属正常生命周期，降级为 debug 避免刷屏。
                 let text = String::from_utf8_lossy(&body);
-                if text.contains("visible=false") && text.contains("drop silent") {
+                let backgrounded_drop = text.contains(" drop ") && text.contains("visible=false");
+                if backgrounded_drop || crate::logging::is_benign_page_message(&text) {
                     tracing::debug!("[remote] page: {}", text);
                 } else {
                     tracing::warn!("[remote] page: {}", text);
@@ -1172,15 +1173,23 @@ async fn execute(
 ) -> Reply {
     let started = Instant::now();
     let response = invoke(&remote, term.as_ref(), &cmd, json, headers, body).await;
-    if let InvokeResponse::Err(InvokeError(error)) = &response {
+    {
         // 轮询命令（如 termd 未启动时的 terminal_list_sessions）每 2 秒同样失败一次：
-        // 只在失败内容变化时记，连续重复不刷屏。
-        static LAST_FAILURE: Mutex<String> = Mutex::new(String::new());
-        let line = format!("{cmd} failed: {error}");
+        // 按命令记上次失败，内容变了才记，成功后清掉；各命令互不打断去重。
+        static LAST_FAILURE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
         let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != line {
-            tracing::warn!("[remote] {line}");
-            *last = line;
+        if let InvokeResponse::Err(InvokeError(error)) = &response {
+            let message = error.to_string();
+            if last.get(&cmd) != Some(&message) {
+                tracing::warn!("[remote] {cmd} failed: {message}");
+                // 命令名来自请求：超量就清空，不让它无界增长
+                if last.len() >= 64 {
+                    last.clear();
+                }
+                last.insert(cmd.clone(), message);
+            }
+        } else {
+            last.remove(&cmd);
         }
     }
     let snapshot = cmd == "terminal_attach_channel" || cmd == "terminal_resize_attached";

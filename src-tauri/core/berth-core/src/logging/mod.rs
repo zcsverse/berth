@@ -19,6 +19,22 @@ pub mod throttle;
 
 use serde::{Deserialize, Serialize};
 
+/// 前端页面上报的消息（主窗口控制台转发、远程页面 `/__berth/log`）里已知无害的，调用方降为 debug。
+/// 两个入口共用这一份规则。
+pub fn is_benign_page_message(text: &str) -> bool {
+    const BENIGN: &[&str] = &[
+        // 浏览器的良性提示，不是错误
+        "ResizeObserver loop",
+        // 页面重载时旧页面发起的 invoke 回调找不到接收方
+        "Couldn't find callback id",
+        // 页面重载打断在途 IPC，Tauri 自动改用 postMessage
+        "IPC custom protocol failed",
+        // 开发期热更新；真正的错误另有一条
+        "[Fast Refresh]",
+    ];
+    BENIGN.iter().any(|needle| text.contains(needle))
+}
+
 /// `app_metadata` KV key under which the persisted [`LogSettings`] live.
 pub const LOGGING_LEVEL_KEY: &str = "logging.level";
 

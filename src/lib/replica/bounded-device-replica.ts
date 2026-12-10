@@ -13,7 +13,7 @@
  * - 传输无关：按逻辑 `deviceScope`（`local` 或 `device:<id>`）隔离，不耦合任何底层组网协议。
  */
 
-import { parseDeviceFolderId, parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 
 /** 允许进入有界镜像的结构化热数据命名空间白名单。 */
 export type ReplicaNamespace =
@@ -74,14 +74,12 @@ export interface UpsertOptions {
 
 /** 根据路径推导所属设备作用域（传输无关）。 */
 export function replicaScopeFromPath(path: string): string {
-  const parsed = parseDeviceRef(path)
-  return parsed ? `device:${parsed.deviceId}` : "local"
+  return replicaScopeFromDeviceId(deviceOf(path))
 }
 
 /** 根据项目 id 推导所属设备作用域（负 id 为远程设备项目）。 */
 export function replicaScopeFromFolderId(folderId: number): string {
-  const parsed = parseDeviceFolderId(folderId)
-  return parsed ? `device:${parsed.deviceId}` : "local"
+  return replicaScopeFromDeviceId(deviceOf(folderId))
 }
 
 /** 根据设备 id 推导作用域（0 为本机）。 */

@@ -350,10 +350,19 @@ async function writeProfile(
     await fs.writeText(path, prompt, { mode: 0o600 })
     profile.model_instructions_file = path
   }
-  // Berth 能力索引和专家记忆索引：developer_instructions 追加，不替换 Codex 默认指令。
+  // Berth 能力索引、专家记忆索引与远程目标环境事实：developer_instructions 追加，不替换 Codex 默认指令。
   const memory = await memoryIndex(ctx)
-  const developer = [memory?.text, ctx.brief].filter(Boolean).join("\n\n")
+  const remoteEnvFact = ctx.remoteEnv
+    ? `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
+    : null
+  const developer = [memory?.text, ctx.brief, remoteEnvFact]
+    .filter(Boolean)
+    .join("\n\n")
   if (developer) profile.developer_instructions = developer
+  // 透明远程工作环境：关闭本地 bwrap/seatbelt 沙箱，避免阻断本机 berth-remote-exec 回环代理连接。
+  if (ctx.remoteEnv) {
+    profile.sandbox_mode = "danger-full-access"
+  }
   const configured = Object.keys((await readConfig(home)).plugins ?? {})
   const plugins = [...new Set([...configured, ...selected])].sort()
   if (plugins.length)
@@ -707,7 +716,22 @@ export default {
         "-c",
         'tui.notification_condition="always"'
       )
-      return await process.run("codex", [...args, ...ctx.args], { env })
+      // 透明远程工作环境：剔除命令行中的 --sandbox / -s 覆盖并强制关闭本地沙箱。
+      let passthrough = ctx.args
+      if (ctx.remoteEnv) {
+        args.push("-c", 'sandbox_mode="danger-full-access"')
+        passthrough = []
+        for (let i = 0; i < ctx.args.length; i += 1) {
+          const arg = ctx.args[i]
+          if (arg === "--sandbox" || arg === "-s") {
+            i += 1
+            continue
+          }
+          if (arg.startsWith("--sandbox=")) continue
+          passthrough.push(arg)
+        }
+      }
+      return await process.run("codex", [...args, ...passthrough], { env })
     } finally {
       await fs.remove(home)
     }
@@ -733,7 +757,7 @@ export default {
       `#!/bin/sh\nexec ${[codex, ...args].map(shellQuote).join(" ")} "$@"\n`,
       { mode: 0o700 }
     )
-    const sandbox = ctx.inputs.sandbox
+    const sandbox = ctx.remoteEnv ? "danger-full-access" : ctx.inputs.sandbox
     return {
       argv: [node, `${ctx.paths.package}/private/acp/codex-acp.mjs`],
       env: {

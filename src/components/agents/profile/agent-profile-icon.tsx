@@ -16,23 +16,31 @@ export function clearAgentIconCache(): void {
   pendingIcons.clear()
 }
 
-export function fetchAgentIcon(agentId: string): Promise<string | null> {
-  if (iconCache.has(agentId)) {
-    return Promise.resolve(iconCache.get(agentId) ?? null)
+/** `device`：读那台设备 `tools/` 里的图标（本机为 0）；缓存按设备分开。 */
+export function fetchAgentIcon(
+  agentId: string,
+  device: number
+): Promise<string | null> {
+  const key = `${device}:${agentId}`
+  if (iconCache.has(key)) {
+    return Promise.resolve(iconCache.get(key) ?? null)
   }
-  let pending = pendingIcons.get(agentId)
+  let pending = pendingIcons.get(key)
   if (!pending) {
     pending = (async () => {
       try {
-        const response = await launchbar({ type: "load_icon", agent: agentId })
+        const response = await launchbar(
+          { type: "load_icon", agent: agentId },
+          device
+        )
         const dataUrl = response.type === "icon" ? response.dataUrl : null
-        iconCache.set(agentId, dataUrl)
+        iconCache.set(key, dataUrl)
         return dataUrl
       } catch {
         return null
       }
-    })().finally(() => pendingIcons.delete(agentId))
-    pendingIcons.set(agentId, pending)
+    })().finally(() => pendingIcons.delete(key))
+    pendingIcons.set(key, pending)
   }
   return pending
 }
@@ -45,29 +53,32 @@ export function fetchAgentIcon(agentId: string): Promise<string | null> {
  */
 export const AgentProfileIcon = memo(function AgentProfileIcon({
   agentId,
+  device,
   name,
   className,
   fallback,
 }: {
   agentId: string
+  /** 图标所在设备（本机为 0）。 */
+  device: number
   name: string
   className?: string
   /** 无图标文件时的回退（如 AgentIcon 传内置品牌表）。 */
   fallback?: ReactNode
 }) {
   const [dataUrl, setDataUrl] = useState<string | null>(
-    iconCache.get(agentId) ?? null
+    iconCache.get(`${device}:${agentId}`) ?? null
   )
 
   useEffect(() => {
     let cancelled = false
-    void fetchAgentIcon(agentId).then((url) => {
+    void fetchAgentIcon(agentId, device).then((url) => {
       if (!cancelled) setDataUrl(url)
     })
     return () => {
       cancelled = true
     }
-  }, [agentId])
+  }, [agentId, device])
 
   if (dataUrl) {
     return (

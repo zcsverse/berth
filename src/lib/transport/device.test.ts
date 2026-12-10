@@ -1,6 +1,11 @@
+import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
 import {
+  RESULT_IDS,
+  deviceCall,
+  deviceConversationId,
   deviceFolderId,
+  deviceOf,
   deviceSession,
   devicePath,
   deviceTerminalId,
@@ -28,6 +33,24 @@ describe("device routing", () => {
       deviceId: 4,
       args: { rootPath: "/srv/app", path: "src/main.ts", folderId: 12 },
     })
+  })
+
+  it("a device conversation id routes the call to that device", () => {
+    expect(
+      routeArgs({ conversationId: deviceConversationId(4, 31), read: {} })
+    ).toEqual({ deviceId: 4, args: { conversationId: 31, read: {} } })
+    expect(routeArgs({ conversationId: 31 })).toBeNull()
+  })
+
+  it("deviceOf reads the device from a folder id, path or terminal id", () => {
+    expect(deviceOf(deviceFolderId(4, 12))).toBe(4)
+    expect(deviceOf(devicePath(5, "/srv/app"))).toBe(5)
+    expect(deviceOf(deviceTerminalId(6, "t-1"))).toBe(6)
+    expect(deviceOf(12)).toBe(0)
+    expect(deviceOf("/home/a")).toBe(0)
+    expect(deviceOf("t-1")).toBe(0)
+    expect(deviceOf(null)).toBe(0)
+    expect(deviceOf(undefined)).toBe(0)
   })
 
   it("ids round-trip and never collide with local ids", () => {
@@ -176,5 +199,67 @@ describe("device broadcasts", () => {
       string
     >
     expect(passedHeaders["content-type"]).toBeUndefined()
+  })
+})
+
+describe("device result identities", () => {
+  const callWith = (command: string, value: unknown) =>
+    deviceCall(
+      { session: { call: async () => value } } as unknown as Parameters<
+        typeof deviceCall
+      >[0],
+      4,
+      command,
+      {}
+    )
+
+  it("registered result paths come back with local identities", async () => {
+    const resolved = await callWith("resolve_project_agent_session", {
+      conversation: { id: 31, folder_id: 12 },
+      deleted: false,
+    })
+    expect(resolved).toEqual({
+      conversation: {
+        id: deviceConversationId(4, 31),
+        folder_id: deviceFolderId(4, 12),
+      },
+      deleted: false,
+    })
+    const folder = await callWith("update_folder_alias", {
+      id: 12,
+      project_id: 3,
+      project: { main_folder_id: 12, name: "p" },
+    })
+    expect(folder).toEqual({
+      id: deviceFolderId(4, 12),
+      project_id: null,
+      project: { main_folder_id: deviceFolderId(4, 12), name: "p" },
+    })
+  })
+
+  // 守护：api.ts 里返回带主键实体的命令，要么登记换身份，要么写明为什么不用。
+  it("every command returning an id-keyed entity is registered or exempt", () => {
+    const exempt: Record<string, string> = {
+      list_all_conversations: "无设备参数，只查本机",
+      list_open_folder_details: "无设备参数，只查本机",
+      list_all_folder_details: "无设备参数，只查本机",
+    }
+    const api = readFileSync("src/lib/api.ts", "utf8")
+    const entity =
+      /FolderDetail|DbConversationSummary|DbConversationDetail|ResolveProjectAgentSessionResult/
+    const commands = [
+      ...api.matchAll(
+        /export (?:async )?function \w+\([^)]*?\)\s*:\s*Promise<([^{]*?)>\s*\{([\s\S]*?)\n\}/g
+      ),
+    ]
+      .filter(([, ret]) => entity.test(ret))
+      .flatMap(([, , body]) =>
+        [...body.matchAll(/call(?:<[^>]*>)?\(\s*"([a-z_]+)"/g)].map((m) => m[1])
+      )
+    expect(commands.length).toBeGreaterThan(5)
+    const missing = commands.filter(
+      (command) => !(command in RESULT_IDS) && !(command in exempt)
+    )
+    expect(missing).toEqual([])
   })
 })

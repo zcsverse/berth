@@ -12,10 +12,14 @@ vi.mock("@/lib/transport/usage", () => ({
   subscribeProviderUsageChanged: subscribeChangedMock,
 }))
 
-vi.mock("@/hooks/use-agent-profiles", () => ({
+vi.mock("@/hooks/use-agent-profiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/use-agent-profiles")>()),
   useAgentProfilesStore: (
-    selector: (state: { agents: unknown[] }) => unknown
-  ) => selector({ agents: [] }),
+    selector: (state: {
+      byDevice: Record<number, { agents: unknown[] }>
+    }) => unknown
+  ) => selector({ byDevice: { 0: { agents: [] } } }),
+  useAgentProfile: () => undefined,
 }))
 
 import { StatusBarUsage } from "@/components/layout/status-bar/status-bar-usage"

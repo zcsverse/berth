@@ -1759,6 +1759,12 @@ export interface TerminalAgentSignal {
   progress: number
 }
 
+/** 透明远程工作环境目标：目标节点设备 ID 与远端项目目录路径。 */
+export interface RemoteEnvTarget {
+  deviceId: number
+  remoteCwd: string
+}
+
 export interface CreateTerminalSessionRequest {
   terminalId?: string | null
   cwd: string
@@ -1784,6 +1790,8 @@ export interface CreateTerminalSessionRequest {
   modelId?: string | null
   /** 当次启动选中的分组 id（同一模型在多个分组里时）；缺省按模型匹配分组。 */
   providerGroup?: string | null
+  /** 透明远程工作环境目标；存在时宿主挂载远端目录并注入本机执行代理环境。 */
+  remoteEnv?: RemoteEnvTarget | null
   folderId?: number | null
   rows: number
   cols: number

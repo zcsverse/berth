@@ -235,6 +235,18 @@ declare module "berth" {
     readonly brief: string
     /** 无人值守（定时任务）：没人能点确认框。 */
     readonly unattended: boolean
+    /** 透明远程工作环境上下文；本机启动时为 undefined。 */
+    readonly remoteEnv?: {
+      readonly deviceId: number
+      readonly deviceName: string
+      readonly remoteCwd: string
+      readonly mountPath: string
+      readonly execShimDir: string
+      readonly remoteShellBin: string
+      readonly targetOs: "linux" | "macos" | "windows"
+      readonly targetArch: string
+      readonly targetShell: string
+    }
     readonly paths: {
       /** 插件包目录（只读）。 */
       readonly package: string

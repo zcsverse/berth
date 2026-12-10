@@ -87,6 +87,8 @@ const BERTH_DIR_NAME: &str = ".berth";
 const UPLOADS_DIR_NAME: &str = "uploads";
 const LOGS_DIR_NAME: &str = "logs";
 const BACKGROUNDS_DIR_NAME: &str = "backgrounds";
+const REMOTE_MOUNTS_DIR_NAME: &str = "mounts";
+const REMOTE_SHIMS_DIR_NAME: &str = "remote-shims";
 
 /// `$BERTH_HOME` if set (and non-empty), else `~/.berth/`.
 ///
@@ -220,6 +222,16 @@ pub fn berth_logs_root() -> PathBuf {
 /// 决策模型（Jev）调用记录目录，跟数据库放一起：dev 实例与正式版各记各的。
 pub fn berth_decisions_root() -> PathBuf {
     berth_app_data_subdir("decisions")
+}
+
+/// 透明远程工作环境虚拟挂载根目录（dev 实例落在 `~/.berth-dev/mounts`，正式版落在 `~/.berth/mounts`）。
+pub fn remote_mounts_dir() -> PathBuf {
+    berth_app_data_subdir(REMOTE_MOUNTS_DIR_NAME)
+}
+
+/// 透明远程工作环境会话级 `PATH` shim 目录根（dev 实例落在 `~/.berth-dev/remote-shims`，正式版落在 `~/.berth/remote-shims`）。
+pub fn remote_shims_dir() -> PathBuf {
+    berth_app_data_subdir(REMOTE_SHIMS_DIR_NAME)
 }
 
 /// Single source of truth for "where does the database live, and where

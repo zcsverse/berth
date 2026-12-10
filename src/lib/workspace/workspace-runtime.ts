@@ -1022,7 +1022,7 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       if (rich) {
         const [original, modified] = await withTimeout(
           Promise.all([
-            gitShowFile(target.path, path as string).catch(() => ""),
+            gitShowFile(target.path, path as string),
             readFilePreview(target.path, path as string).catch(() => ({
               content: "",
             })),
@@ -1081,9 +1081,7 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       if (rich) {
         const [original, modified] = await withTimeout(
           Promise.all([
-            gitShowFile(target.path, path as string, targetBranch).catch(
-              () => ""
-            ),
+            gitShowFile(target.path, path as string, targetBranch),
             readFilePreview(target.path, path as string).catch(() => ({
               content: "",
             })),
@@ -1143,8 +1141,8 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       if (path) {
         const [original, modified] = await withTimeout(
           Promise.all([
-            gitShowFile(target.path, path, `${commit}~1`).catch(() => ""),
-            gitShowFile(target.path, path, commit).catch(() => ""),
+            gitShowFile(target.path, path, `${commit}~1`),
+            gitShowFile(target.path, path, commit),
           ]),
           20_000,
           deps.translate("commitDiffRequestTimedOut")

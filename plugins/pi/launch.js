@@ -473,6 +473,12 @@ async function assemble(
   const memory = await memoryIndex(ctx)
   if (memory?.text) args.push("--append-system-prompt", memory.text)
   if (ctx.brief) args.push("--append-system-prompt", ctx.brief)
+  if (ctx.remoteEnv) {
+    args.push(
+      "--append-system-prompt",
+      `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
+    )
+  }
   for (const skill of skills) args.push("--skill", skill.path)
   for (const extension of [...extensions, ...packages])
     args.push("--extension", extension)

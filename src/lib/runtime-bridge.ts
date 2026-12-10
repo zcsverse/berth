@@ -31,6 +31,8 @@ export async function runtimeBridgeOperation<T = unknown>(args: {
   params?: Record<string, unknown>
   folderId?: number
   timeoutMs?: number
+  /** 设备级方法（专家目录、启动清单）发给哪台设备；0 / 不填为本机，带对方 `folderId` 的自动路由。 */
+  device?: number
 }): Promise<RuntimeBridgeResponse<T>> {
   let raw: unknown
   try {
@@ -43,7 +45,8 @@ export async function runtimeBridgeOperation<T = unknown>(args: {
           folderId: args.folderId ?? null,
           timeoutMs: args.timeoutMs ?? null,
         },
-      }
+      },
+      { device: args.device }
     )
   } catch (cause) {
     // 命令本身失败（如项目刚被删除，`folderId` 已不存在）：同样以 `ok: false` 返回，

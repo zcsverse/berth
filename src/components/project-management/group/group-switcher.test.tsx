@@ -53,9 +53,15 @@ describe("GroupList", () => {
   beforeEach(() => {
     useChatGroups.setState({ byFolder: {} })
     useExpertCatalog.setState({
-      catalog: {
-        experts: [{ id: "a", expert: { name: "Writer" } }],
-      } as never,
+      byDevice: {
+        0: {
+          loading: false,
+          error: null,
+          catalog: {
+            experts: [{ id: "a", expert: { name: "Writer" } }],
+          } as never,
+        },
+      },
     })
     useGroupWorkspaceStore.setState({ folderId: 7, group: "main" })
     mocks.list.mockResolvedValue({

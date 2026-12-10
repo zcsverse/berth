@@ -49,7 +49,7 @@ vi.mock("@/components/layout/sidebar/agent-launch", () => ({
 vi.mock("../group/expert-editor", () => ({
   useExperts: () => ({ catalog: { experts: mocks.experts } }),
   useExpertCatalog: (select: (state: unknown) => unknown) =>
-    select({ catalog: { experts: mocks.experts } }),
+    select({ byDevice: { 0: { catalog: { experts: mocks.experts } } } }),
   ExpertCreateForm: () => null,
 }))
 // 群页另有测试；这里只要群列表。

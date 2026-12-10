@@ -1,8 +1,10 @@
 "use client"
 
 import {
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -30,7 +32,6 @@ import {
   FilePlus,
 } from "lucide-react"
 import { AgentIcon } from "@/components/agent-icon"
-import { AgentProfileIcon } from "@/components/agents/profile/agent-profile-icon"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { Button } from "@/components/ui/button"
 import {
@@ -106,6 +107,12 @@ export function memberAccent(name: string): string {
   return ACCENTS[Math.abs(hash) % ACCENTS.length]
 }
 
+/**
+ * 群组界面所在项目的设备（本机为 0）：成员的 Agent 图标、专家头像都从那台读。
+ * 群组入口（`GroupPanel`、`GroupMembersPanel`）按 `deviceOf(folderId)` 提供。
+ */
+export const GroupDeviceContext = createContext(0)
+
 export function MemberAvatar({
   agent,
   name,
@@ -115,9 +122,13 @@ export function MemberAvatar({
   name: string
   className?: string
 }) {
+  const device = useContext(GroupDeviceContext)
   // 成员名是专家 id：专家设了头像就用它，不再显示 Agent 图标。
   const expert = useExpertCatalog(
-    (state) => state.catalog?.experts.find((entry) => entry.id === name)?.expert
+    (state) =>
+      state.byDevice[device]?.catalog?.experts.find(
+        (entry) => entry.id === name
+      )?.expert
   )
   if (expert && isExpertAvatar(expert.avatar))
     return (
@@ -140,12 +151,7 @@ export function MemberAvatar({
       )}
     >
       {agent ? (
-        <AgentProfileIcon
-          agentId={agent}
-          name={name}
-          className="size-4"
-          fallback={<AgentIcon agentType={agent} className="size-4" />}
-        />
+        <AgentIcon agentType={agent} device={device} className="size-4" />
       ) : (
         <span className="text-[11px] font-semibold uppercase text-muted-foreground">
           {name.slice(0, 1)}

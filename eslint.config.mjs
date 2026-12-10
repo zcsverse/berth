@@ -29,6 +29,11 @@ const eslintConfig = defineConfig([
     "plugins/pi/private/acp/**",
     "plugins/codex/private/acp/**",
     "plugins/claude/private/acp/**",
+    // 本地构建产物（.gitignore 已忽略，CI 里不存在）；不排除时本地全量 lint 会扫 21M 打包 JS 后崩溃
+    "plugins/*/page/**",
+    "public/docx-editor/**",
+    "public/pptx-editor/**",
+    "src-tauri/gen/**",
   ]),
   eslintConfigPrettier,
   eslintPluginPrettierRecommended,

@@ -1301,8 +1301,11 @@ pub async fn git_show_file(
         .map_err(AppCommandError::io)?;
 
     if !output.status.success() {
-        // File doesn't exist at this ref (e.g. new/untracked file) — return empty
-        return Ok(String::new());
+        // 这个 ref 下没有该文件（新文件 / 首个提交没有 `~1` / 空仓库）当空内容；其余是真错误，抛出去显示原因。
+        if missing_at_ref(&output.stderr) {
+            return Ok(String::new());
+        }
+        return Err(git_command_error("show", &output.stderr));
     }
 
     let bytes = &output.stdout;
@@ -1313,6 +1316,18 @@ pub async fn git_show_file(
     }
 
     Ok(String::from_utf8_lossy(bytes).to_string())
+}
+
+/// `git show <ref>:<path>` 的失败是不是「该 ref 下没有这个路径 / 没有这个 ref」（子进程已固定 C 语言环境）。
+fn missing_at_ref(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    [
+        "does not exist in",
+        "exists on disk, but not in",
+        "invalid object name",
+    ]
+    .iter()
+    .any(|pattern| text.contains(pattern))
 }
 
 pub async fn git_commit(
@@ -2690,6 +2705,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn git_show_file_empty_only_when_missing_at_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "1"]);
+        std::fs::write(dir.path().join("b.txt"), "y\n").unwrap();
+
+        let show =
+            |file: &str, rev: &str| git_show_file(path.clone(), file.into(), Some(rev.into()));
+        assert_eq!(show("a.txt", "HEAD").await.unwrap(), "x\n");
+        // 未提交的新文件、不存在的路径、首个提交的父提交：都当空内容
+        assert_eq!(show("b.txt", "HEAD").await.unwrap(), "");
+        assert_eq!(show("c.txt", "HEAD").await.unwrap(), "");
+        assert_eq!(show("a.txt", "HEAD~1").await.unwrap(), "");
+        // 其余失败要报错（如损坏的对象库），不能吞成空白
+        assert!(!missing_at_ref(b"fatal: unable to read 0123abc"));
+    }
 
     #[test]
     fn git_author_match_pattern_anchors_and_escapes() {

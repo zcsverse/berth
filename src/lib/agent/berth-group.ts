@@ -317,11 +317,15 @@ export interface LaunchManifest {
   plan: Record<string, unknown> | null
 }
 
-/** 这个终端最近一次启动的清单；不是 Berth 启动的 Agent 为 null。 */
-export async function readLaunchManifest(target: string) {
+/**
+ * 这个终端最近一次启动的清单；不是 Berth 启动的 Agent 为 null。
+ * `device`：终端所在设备，清单记在那台的 `$BERTH_HOME` 里。
+ */
+export async function readLaunchManifest(target: string, device: number) {
   const response = await runtimeBridgeOperation<LaunchManifest | null>({
     method: "expert.launch",
     params: { target },
+    device,
   })
   if (!response.ok) throw new Error(response.error.message)
   return response.result
@@ -333,11 +337,12 @@ export interface LaunchInspection {
   items: LaunchManifest["report"]
 }
 
-/** 对这个终端最近一次启动运行 inspect 钩子，核对声明与实际。 */
-export async function inspectLaunch(target: string) {
+/** 对这个终端最近一次启动运行 inspect 钩子（在终端所在设备上），核对声明与实际。 */
+export async function inspectLaunch(target: string, device: number) {
   const response = await runtimeBridgeOperation<LaunchInspection>({
     method: "expert.inspect",
     params: { target },
+    device,
   })
   if (!response.ok) throw new Error(response.error.message)
   return response.result

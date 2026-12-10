@@ -11,7 +11,9 @@ import {
 import type { ReactNode } from "react"
 
 import { AgentIcon } from "@/components/agent-icon"
+import { deviceOf } from "@/lib/transport/device"
 import { type AgentType } from "@/lib/types"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { cn } from "@/lib/utils"
 
 import type { ReferenceAttrs } from "../types"
@@ -31,6 +33,9 @@ export function ReferenceIcon({
   variant?: "badge" | "option"
 }) {
   const meta = data.meta
+  // 引用只带 agentType、不带设备；它显示在当前项目的工作区里（对话 / 转录 tab 按项目归属），
+  // Agent 按当前项目所在设备认。
+  const device = useAppWorkspaceStore((state) => deviceOf(state.activeFolderId))
   let icon: ReactNode = null
   switch (data.refType) {
     case "file":
@@ -44,7 +49,11 @@ export function ReferenceIcon({
     case "agent": {
       const agentType = meta?.agentType ?? (data.id as AgentType)
       icon = agentType ? (
-        <AgentIcon agentType={agentType} className={ICON_CLASS} />
+        <AgentIcon
+          agentType={agentType}
+          device={device}
+          className={ICON_CLASS}
+        />
       ) : (
         <Bot className={ICON_CLASS} />
       )
@@ -60,7 +69,11 @@ export function ReferenceIcon({
       icon =
         variant === "option" ? (
           meta?.agentType ? (
-            <AgentIcon agentType={meta.agentType} className={ICON_CLASS} />
+            <AgentIcon
+              agentType={meta.agentType}
+              device={device}
+              className={ICON_CLASS}
+            />
           ) : (
             <Hash className={ICON_CLASS} />
           )

@@ -65,13 +65,13 @@ describe("openPdfSource", () => {
         begin: 0,
         end: 4,
       },
-      { device: undefined, signal: expect.any(AbortSignal) }
+      { device: 0, signal: expect.any(AbortSignal) }
     )
     expect(call).toHaveBeenNthCalledWith(
       3,
       "close_local_pdf_source",
       { sourceId: "src-1" },
-      { device: undefined }
+      { device: 0 }
     )
   })
 

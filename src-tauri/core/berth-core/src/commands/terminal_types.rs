@@ -5,6 +5,14 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// 透明远程工作环境目标：目标节点设备 ID 与远端项目目录路径。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEnvTarget {
+    pub device_id: i32,
+    pub remote_cwd: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePersonalTerminalRequest {
@@ -38,6 +46,12 @@ pub struct CreatePersonalTerminalRequest {
     /// 不能混进会被丢掉的 `agent_extra_args`。仅宿主内部填写。
     #[serde(default, skip_deserializing)]
     pub provider_injection_args: Vec<String>,
+    /// 透明远程工作环境目标；存在时宿主挂载远端目录并注入本机执行代理环境。
+    #[serde(default)]
+    pub remote_env: Option<RemoteEnvTarget>,
+    /// 远程工作环境上下文参数（`--berth-remote-env <文件>`），仅宿主内部填写。
+    #[serde(default, skip_deserializing)]
+    pub remote_env_injection_args: Vec<String>,
     pub folder_id: Option<i32>,
     pub rows: u16,
     pub cols: u16,

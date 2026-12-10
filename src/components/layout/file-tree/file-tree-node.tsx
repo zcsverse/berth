@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/context-menu"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { readPasteEntries } from "@/hooks/workspace/use-paste-file-tree-entry"
-import { parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import type { FileTreeClipboardEntry } from "@/stores/file-tree-clipboard-store"
 import { parentDir } from "@/components/layout/file-tree/path-utils"
 import {
@@ -181,7 +181,7 @@ export function RenderNode({
   const dropDir = useContext(DropDirContext)
   const isGitignoreIgnored = ancestorGitignoreIgnored || node.ignored === true
   // 对方项目的路径在本机的文件管理器里打不开。
-  const isDeviceProject = parseDeviceRef(workspacePath) !== null
+  const isDeviceProject = deviceOf(workspacePath) !== 0
 
   const systemExplorerLabel =
     typeof navigator === "undefined"

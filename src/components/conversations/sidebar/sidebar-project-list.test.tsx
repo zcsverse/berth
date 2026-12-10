@@ -704,7 +704,7 @@ describe("SidebarProjectList — sessions", () => {
     store.activeFolder = folders[0]
   })
 
-  it("shows agents as icons on the project row, not plain terminals", async () => {
+  it("shows agents and plain terminals as icons on the project row, agents first", async () => {
     terminalApi.listTerminalSessions.mockResolvedValue([
       terminal("idle-paper", 3),
       {
@@ -724,11 +724,14 @@ describe("SidebarProjectList — sessions", () => {
 
     expect(document.querySelector('[data-project-id="1"]')).not.toBeNull()
     expect(document.querySelector('[data-project-id="3"]')).not.toBeNull()
-    // 普通终端不进侧栏；Agent 是行尾图标，带状态。
-    expect(screen.queryByLabelText(/idle-paper/)).toBeNull()
+    // Agent 与普通终端都是行尾图标，Agent 排前；Agent 带状态。
     const busy = await screen.findByLabelText(
       `busy-paper · ${enMessages.SidebarSessions.attention}`
     )
+    const idle = screen.getByLabelText("idle-paper")
+    expect(
+      busy.compareDocumentPosition(idle) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
     expect(busy.querySelector("[data-status-dot=attention]")).not.toBeNull()
 
     fireEvent.click(busy)

@@ -12,16 +12,16 @@ use std::sync::Arc;
 use crate::api::{Lane, Push};
 use crate::Priority;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use super::{BoxFuture, Cmd, Duplex};
 
-/// 每个优先级在会话里排队未发的上限（约一块）。
-const BACKLOG: usize = 16 * 1024;
+/// 每个优先级在会话里排队未发的上限，避免小缓冲频繁阻塞 `remote.sock` 读取导致 h2c 请求挂起。
+const BACKLOG: usize = 128 * 1024;
 /// 一次从 socket 读多少。
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = 32 * 1024;
 const LANES: [Lane; 3] = [Lane::Interactive, Lane::Normal, Lane::Bulk];
 
 /// 各优先级在会话里排队未发的字节数（由会话循环每次写出后更新）。
@@ -79,47 +79,36 @@ impl Tunnels {
         host: BoxFuture<Option<Box<dyn Duplex>>>,
         tx: UnboundedSender<Cmd>,
     ) {
-        let (writes, mut queue) = unbounded_channel::<(u64, Vec<u8>)>();
+        let (writes, queue) = unbounded_channel::<(u64, Vec<u8>)>();
         let backlog = self.backlog.clone();
         let task = tokio::spawn(async move {
             let Some(conn) = host.await else {
                 let _ = tx.send(Cmd::Push(Push::Closed { stream, offset: 0 }, Vec::new()));
                 return;
             };
-            let (mut reader, mut writer) = tokio::io::split(conn);
-            // 写：按偏移排序后依次写入（同优先级的大小消息可能交错到达）。
-            tokio::spawn(async move {
-                let (mut next, mut pending) = (0u64, BTreeMap::new());
-                while let Some((offset, bytes)) = queue.recv().await {
-                    pending.insert(offset, bytes);
-                    while let Some(bytes) = pending.remove(&next) {
-                        next += bytes.len() as u64;
-                        if writer.write_all(&bytes).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                let _ = writer.shutdown().await;
-            });
-            let mut offset = 0u64;
-            let mut buf = vec![0; CHUNK];
-            loop {
-                backlog.wait(lane).await;
-                let n = match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                let push = Push::Data { stream, offset };
-                offset += n as u64;
-                // 先记上再交给会话循环：它处理完这条推送、写出后会用实际排队量覆盖并唤醒。
-                // 反过来会在它覆盖之后才加上，计数卡在上限而再没有唤醒。
-                backlog.queued[lane as usize].fetch_add(n, Ordering::Relaxed);
-                if tx.send(Cmd::Push(push, buf[..n].to_vec())).is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send(Cmd::Push(Push::Closed { stream, offset }, Vec::new()));
+            pump_duplex(stream, lane, conn, queue, backlog, tx).await;
         });
+        self.streams.insert(
+            stream,
+            Stream {
+                lane,
+                writes,
+                task: task.abort_handle(),
+            },
+        );
+    }
+
+    /// 挂接一条已打开的双向流（如 `ExecOpen`），直接复用隧道的双向字节转发与流控。
+    pub(super) fn attach(
+        &mut self,
+        stream: u64,
+        lane: Lane,
+        conn: Box<dyn Duplex>,
+        tx: UnboundedSender<Cmd>,
+    ) {
+        let (writes, queue) = unbounded_channel::<(u64, Vec<u8>)>();
+        let backlog = self.backlog.clone();
+        let task = tokio::spawn(pump_duplex(stream, lane, conn, queue, backlog, tx));
         self.streams.insert(
             stream,
             Stream {
@@ -150,4 +139,48 @@ impl Drop for Tunnels {
             s.task.abort();
         }
     }
+}
+
+/// 驱动一条双向流：上行按偏移有序写入 `conn`，下行受流控读取并以 [`Push::Data`] / [`Push::Closed`] 推回。
+async fn pump_duplex(
+    stream: u64,
+    lane: Lane,
+    conn: Box<dyn Duplex>,
+    mut queue: UnboundedReceiver<(u64, Vec<u8>)>,
+    backlog: Arc<Backlog>,
+    tx: UnboundedSender<Cmd>,
+) {
+    let (mut reader, mut writer) = tokio::io::split(conn);
+    // 写：按偏移排序后依次写入（同优先级的大小消息可能交错到达）。
+    tokio::spawn(async move {
+        let (mut next, mut pending) = (0u64, BTreeMap::new());
+        while let Some((offset, bytes)) = queue.recv().await {
+            pending.insert(offset, bytes);
+            while let Some(bytes) = pending.remove(&next) {
+                next += bytes.len() as u64;
+                if writer.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+    let mut offset = 0u64;
+    let mut buf = vec![0; CHUNK];
+    loop {
+        backlog.wait(lane).await;
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let push = Push::Data { stream, offset };
+        offset += n as u64;
+        // 先记上再交给会话循环：它处理完这条推送、写出后会用实际排队量覆盖并唤醒。
+        // 反过来会在它覆盖之后才加上，计数卡在上限而再没有唤醒。
+        backlog.queued[lane as usize].fetch_add(n, Ordering::Relaxed);
+        if tx.send(Cmd::Push(push, buf[..n].to_vec())).is_err() {
+            return;
+        }
+    }
+    let _ = tx.send(Cmd::Push(Push::Closed { stream, offset }, Vec::new()));
 }

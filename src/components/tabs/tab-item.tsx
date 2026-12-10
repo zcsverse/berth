@@ -7,6 +7,7 @@ import { toast } from "@/lib/notify"
 import { AgentIcon } from "@/components/agent-icon"
 import { ColorTerminalIcon } from "@/components/layout/status-bar/status-bar-terminal"
 import { agentTypeForTool } from "@/hooks/use-agent-profiles"
+import { deviceOf } from "@/lib/transport/device"
 import { paneDot, useAgentPaneStore } from "@/lib/terminal/agent-panes"
 import { pickStatusDot } from "@/components/ui/status-dot"
 import {
@@ -92,9 +93,11 @@ export const TabItem = memo(function TabItem({
     )
     return row?.descriptor.agentId ? paneDot(row, state.seen) : null
   })
+  // 终端看它自己的设备（未归属的远程终端也算），对话看它所属项目的设备。
+  const device = deviceOf(isTerminalTab(tab) ? tab.terminalId : tab.folderId)
   const resolvedAgentType =
     liveAgentId !== undefined
-      ? agentTypeForTool(liveAgentId)
+      ? agentTypeForTool(liveAgentId, device)
       : ("agentType" in tab && tab.agentType) || null
   const isAgentTab = isConversationTab(tab) || Boolean(resolvedAgentType)
   const isIconOnlyTab = isAgentTab || isTerminalTab(tab)
@@ -125,7 +128,11 @@ export const TabItem = memo(function TabItem({
   }, [tab, tTerminal])
 
   const icon = resolvedAgentType ? (
-    <AgentIcon agentType={resolvedAgentType} className="size-5 shrink-0" />
+    <AgentIcon
+      agentType={resolvedAgentType}
+      device={device}
+      className="size-5 shrink-0"
+    />
   ) : isTerminalTab(tab) ? (
     <ColorTerminalIcon className="size-5 shrink-0" size={20} />
   ) : (

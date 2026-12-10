@@ -12,7 +12,10 @@ import {
 } from "@/components/project-management/group/group-model"
 import { GroupLiveStatus } from "@/components/project-management/group/group-live-status"
 import { GroupPermissions } from "@/components/project-management/group/group-permissions"
-import { GroupTimeline } from "@/components/project-management/group/group-timeline"
+import {
+  GroupDeviceContext,
+  GroupTimeline,
+} from "@/components/project-management/group/group-timeline"
 import { usePaneActions } from "@/components/project-management/group/pane-actions"
 import {
   useExpertDm,
@@ -34,6 +37,7 @@ import { handoffAcpMember } from "@/components/project-management/group/acp-hand
 import { useExperts } from "@/components/project-management/group/expert-editor"
 import { ChatSettings } from "@/components/project-management/group/expert-settings"
 import { useExpertConfigList } from "@/components/project-management/group/group-experts"
+import { deviceOf } from "@/lib/transport/device"
 
 /**
  * 当前选中群（侧栏顶栏切换，缺省 `main`）的对话主体，嵌在空间首页下部：时间线（往上翻再读）、实时状态、审批卡片、输入框。
@@ -51,7 +55,8 @@ export function GroupPanel({ folderId }: { folderId: number }) {
       : null
   )
   // 专家都能私聊 / @：还不在群里的，发消息时后端按它的配置入群。
-  const { catalog } = useExperts()
+  const device = deviceOf(folderId)
+  const { catalog } = useExperts(device)
   const configs = useExpertConfigList(folderId)
   const experts = useMemo(
     () =>
@@ -78,7 +83,7 @@ export function GroupPanel({ folderId }: { folderId: number }) {
   const panes = useAllAgentPanes()
   const seen = useAgentPaneStore((state) => state.seen)
   // 时间线是 memo 组件：跳转回调保持引用稳定，读最新的 pane 列表。
-  const { jump } = usePaneActions()
+  const { jump } = usePaneActions(device)
   const latest = useRef({ panes, jump })
   useEffect(() => {
     latest.current = { panes, jump }
@@ -358,187 +363,192 @@ export function GroupPanel({ folderId }: { folderId: number }) {
   }
 
   return (
-    <div
-      data-group-panel={name ?? ""}
-      className="flex h-full min-h-0 flex-col bg-background ws-transparent-bg text-sm"
-    >
-      <div className="flex min-h-0 flex-1">
-        <main className="flex min-w-0 flex-1 flex-col">
-          {group.error ? (
-            <p role="alert" className="px-5 py-2 text-destructive">
-              {group.error}
-            </p>
-          ) : null}
-          {focus ? (
-            <div
-              data-acp-actions={acpRow?.member.name}
-              className="flex shrink-0 items-center gap-1 border-b px-5 py-1 text-xs"
-            >
-              <span className="truncate font-medium">
-                {t("focus.with", { name: labelOf(focus) })}
-              </span>
-              <button
-                type="button"
-                data-group-back
-                className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                onClick={() => setFocus(null)}
+    <GroupDeviceContext.Provider value={device}>
+      <div
+        data-group-panel={name ?? ""}
+        className="flex h-full min-h-0 flex-col bg-background ws-transparent-bg text-sm"
+      >
+        <div className="flex min-h-0 flex-1">
+          <main className="flex min-w-0 flex-1 flex-col">
+            {group.error ? (
+              <p role="alert" className="px-5 py-2 text-destructive">
+                {group.error}
+              </p>
+            ) : null}
+            {focus ? (
+              <div
+                data-acp-actions={acpRow?.member.name}
+                className="flex shrink-0 items-center gap-1 border-b px-5 py-1 text-xs"
               >
-                {t("focus.back")}
-              </button>
-              <ChatSettings
-                folderId={folderId}
-                expert={dmExpert}
-                row={acpRow}
-                events={group.events}
-                onSaved={group.refresh}
-              />
-              {acpRow ? (
-                <>
-                  {acpRow.member.handedTo != null ? (
-                    <>
-                      <span className="px-2 text-muted-foreground">
-                        {t("acp.inTerminal")}
-                      </span>
-                      {acpRow.pane ? (
+                <span className="truncate font-medium">
+                  {t("focus.with", { name: labelOf(focus) })}
+                </span>
+                <button
+                  type="button"
+                  data-group-back
+                  className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => setFocus(null)}
+                >
+                  {t("focus.back")}
+                </button>
+                <ChatSettings
+                  folderId={folderId}
+                  expert={dmExpert}
+                  row={acpRow}
+                  events={group.events}
+                  onSaved={group.refresh}
+                />
+                {acpRow ? (
+                  <>
+                    {acpRow.member.handedTo != null ? (
+                      <>
+                        <span className="px-2 text-muted-foreground">
+                          {t("acp.inTerminal")}
+                        </span>
+                        {acpRow.pane ? (
+                          <button
+                            type="button"
+                            data-acp-action="jump"
+                            className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                            onClick={() => openMemberTerminal(acpRow)}
+                          >
+                            {t("acp.jump")}
+                          </button>
+                        ) : null}
                         <button
                           type="button"
-                          data-acp-action="jump"
+                          data-acp-action="return"
+                          title={t("acp.returnHint")}
                           className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                          onClick={() => openMemberTerminal(acpRow)}
+                          onClick={() => void returnMember(acpRow)}
                         >
-                          {t("acp.jump")}
+                          {t("acp.return")}
                         </button>
-                      ) : null}
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        data-acp-action="return"
-                        title={t("acp.returnHint")}
-                        className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                        onClick={() => void returnMember(acpRow)}
+                        data-acp-action="handoff"
+                        title={t("acp.handoffHint")}
+                        disabled={
+                          acpRow.member.busy ||
+                          !acpRow.member.bodies.some((body) => body.sessionId)
+                        }
+                        className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+                        onClick={() =>
+                          void handoffMember().catch((cause: unknown) =>
+                            toast.error(String(cause))
+                          )
+                        }
                       >
-                        {t("acp.return")}
+                        {t("acp.handoff")}
                       </button>
-                    </>
-                  ) : (
+                    )}
+                    {acpRow.member.busy ? (
+                      <button
+                        type="button"
+                        data-acp-action="stop"
+                        className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        onClick={() => void controlMember("stop")}
+                      >
+                        {t("acp.stop")}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
-                      data-acp-action="handoff"
-                      title={t("acp.handoffHint")}
-                      disabled={
-                        acpRow.member.busy ||
-                        !acpRow.member.bodies.some((body) => body.sessionId)
-                      }
+                      data-acp-action="new"
+                      disabled={acpRow.member.handedTo != null}
+                      title={t("acp.newHint")}
                       className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-                      onClick={() =>
-                        void handoffMember().catch((cause: unknown) =>
-                          toast.error(String(cause))
-                        )
-                      }
+                      onClick={() => void controlMember("new")}
                     >
-                      {t("acp.handoff")}
+                      {t("acp.new")}
                     </button>
-                  )}
-                  {acpRow.member.busy ? (
                     <button
                       type="button"
-                      data-acp-action="stop"
-                      className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                      onClick={() => void controlMember("stop")}
+                      data-acp-action="leave"
+                      title={t("acp.leaveHint")}
+                      className="ml-auto rounded px-2 py-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      onClick={() => void controlMember("leave")}
                     >
-                      {t("acp.stop")}
+                      {t("acp.leave")}
                     </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    data-acp-action="new"
-                    disabled={acpRow.member.handedTo != null}
-                    title={t("acp.newHint")}
-                    className="rounded px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-                    onClick={() => void controlMember("new")}
-                  >
-                    {t("acp.new")}
-                  </button>
-                  <button
-                    type="button"
-                    data-acp-action="leave"
-                    title={t("acp.leaveHint")}
-                    className="ml-auto rounded px-2 py-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                    onClick={() => void controlMember("leave")}
-                  >
-                    {t("acp.leave")}
-                  </button>
-                </>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+            {group.more ? (
+              <button
+                type="button"
+                data-group-older
+                className="shrink-0 py-1 text-xs text-muted-foreground hover:text-foreground"
+                onClick={group.loadOlder}
+              >
+                {t("older")}
+              </button>
+            ) : null}
+            <>
+              <GroupTimeline
+                events={timelineEvents}
+                allEvents={group.events}
+                scopeKey={focus ? `member:${focus}` : "all"}
+                context={dmExpert ? null : context}
+                // 私聊没有群上下文可跳。
+                onContext={dmExpert ? undefined : openTimelineContext}
+                onReply={posting ? undefined : replyTo}
+                delivery={group.delivery}
+                agentOf={agentOf}
+                labelOf={labelOf}
+                onOpenCommit={openCommit}
+                onOpenTerminal={openTerminal}
+                forwardTo={forwardTo}
+                onForward={posting ? undefined : forward}
+                empty={
+                  dmExpert
+                    ? t("noDmEvents", { name: labelOf(dmExpert) })
+                    : group.name
+                      ? t("noEvents")
+                      : t("noGroup")
+                }
+                liveSessionOf={liveSessionOf}
+                liveLogOf={liveLogOf}
+                processOf={processOf}
+                onOpenFile={openFile}
+              />
+              <GroupLiveStatus
+                rows={rows}
+                onOpenTerminal={openMemberTerminal}
+              />
+              {name ? (
+                <GroupPermissions
+                  folderId={folderId}
+                  group={name}
+                  events={group.events}
+                  members={group.members}
+                  onAnswered={group.refresh}
+                />
               ) : null}
-            </div>
-          ) : null}
-          {group.more ? (
-            <button
-              type="button"
-              data-group-older
-              className="shrink-0 py-1 text-xs text-muted-foreground hover:text-foreground"
-              onClick={group.loadOlder}
-            >
-              {t("older")}
-            </button>
-          ) : null}
-          <>
-            <GroupTimeline
-              events={timelineEvents}
-              allEvents={group.events}
-              scopeKey={focus ? `member:${focus}` : "all"}
-              context={dmExpert ? null : context}
-              // 私聊没有群上下文可跳。
-              onContext={dmExpert ? undefined : openTimelineContext}
-              onReply={posting ? undefined : replyTo}
-              delivery={group.delivery}
-              agentOf={agentOf}
-              labelOf={labelOf}
-              onOpenCommit={openCommit}
-              onOpenTerminal={openTerminal}
-              forwardTo={forwardTo}
-              onForward={posting ? undefined : forward}
-              empty={
-                dmExpert
-                  ? t("noDmEvents", { name: labelOf(dmExpert) })
-                  : group.name
-                    ? t("noEvents")
-                    : t("noGroup")
-              }
-              liveSessionOf={liveSessionOf}
-              liveLogOf={liveLogOf}
-              processOf={processOf}
-              onOpenFile={openFile}
-            />
-            <GroupLiveStatus rows={rows} onOpenTerminal={openMemberTerminal} />
-            {name ? (
-              <GroupPermissions
+            </>
+            {group.name ? (
+              <GroupComposer
+                rows={rows}
+                reply={reply}
+                onReplyChange={setReply}
+                targets={targets}
+                // 私聊里只有它：@ 别的专家会把它拉进这份私聊。
+                experts={
+                  dmExpert
+                    ? experts.filter((expert) => expert.id === dmExpert)
+                    : experts
+                }
+                onSend={send}
                 folderId={folderId}
-                group={name}
-                events={group.events}
-                members={group.members}
-                onAnswered={group.refresh}
+                inGroup={targets.length === 0}
               />
             ) : null}
-          </>
-          {group.name ? (
-            <GroupComposer
-              rows={rows}
-              reply={reply}
-              onReplyChange={setReply}
-              targets={targets}
-              // 私聊里只有它：@ 别的专家会把它拉进这份私聊。
-              experts={
-                dmExpert
-                  ? experts.filter((expert) => expert.id === dmExpert)
-                  : experts
-              }
-              onSend={send}
-              folderId={folderId}
-              inGroup={targets.length === 0}
-            />
-          ) : null}
-        </main>
+          </main>
+        </div>
       </div>
-    </div>
+    </GroupDeviceContext.Provider>
   )
 }

@@ -38,6 +38,69 @@ export type LucideIconComponent = ComponentType<
   SVGProps<SVGSVGElement> & { className?: string; size?: number | string }
 >
 
+/**
+ * Office 文件的品牌风格图标：品牌色圆角方块（取 currentColor，颜色由 colorClass 决定）+ 白色字母。
+ * lucide 没有 Office 品牌图标，字母用描边路径画，不依赖字体。
+ */
+function officeLetterIcon(
+  letter: string,
+  displayName: string
+): LucideIconComponent {
+  function OfficeLetterIcon({
+    size = 24,
+    ...props
+  }: SVGProps<SVGSVGElement> & { size?: number | string }) {
+    return (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        {...props}
+      >
+        <rect x="3" y="3" width="18" height="18" rx="3.5" fill="currentColor" />
+        <path
+          d={letter}
+          fill="none"
+          stroke="#fff"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    )
+  }
+  OfficeLetterIcon.displayName = displayName
+  return OfficeLetterIcon
+}
+
+export const WordFileIcon = officeLetterIcon(
+  "M7 8l2.2 8L12 10l2.8 6L17 8",
+  "WordFileIcon"
+)
+export const ExcelFileIcon = officeLetterIcon(
+  "M8.5 8l7 8M15.5 8l-7 8",
+  "ExcelFileIcon"
+)
+export const PowerPointFileIcon = officeLetterIcon(
+  "M9.5 17V7h3.5a3 3 0 0 1 0 6H9.5",
+  "PowerPointFileIcon"
+)
+
+const WORD_ICON_CONFIG: IconStyleConfig = {
+  icon: WordFileIcon,
+  colorClass: "text-[#185abd] dark:text-[#4f8fea]",
+}
+const EXCEL_ICON_CONFIG: IconStyleConfig = {
+  icon: ExcelFileIcon,
+  colorClass: "text-[#107c41] dark:text-[#3fae6f]",
+}
+const POWERPOINT_ICON_CONFIG: IconStyleConfig = {
+  icon: PowerPointFileIcon,
+  colorClass: "text-[#c43e1c] dark:text-[#e8673f]",
+}
+
 export interface IconStyleConfig {
   icon: LucideIconComponent
   openIcon?: LucideIconComponent
@@ -365,26 +428,16 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
     icon: FileText,
     colorClass: "text-rose-600 dark:text-rose-400",
   },
-  doc: {
-    icon: FileText,
-    colorClass: "text-blue-700 dark:text-blue-400",
-  },
-  docx: {
-    icon: FileText,
-    colorClass: "text-blue-700 dark:text-blue-400",
-  },
+  doc: WORD_ICON_CONFIG,
+  docx: WORD_ICON_CONFIG,
   csv: {
     icon: FileSpreadsheet,
     colorClass: "text-emerald-600 dark:text-emerald-400",
   },
-  xlsx: {
-    icon: FileSpreadsheet,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
-  },
-  xls: {
-    icon: FileSpreadsheet,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
-  },
+  xlsx: EXCEL_ICON_CONFIG,
+  xls: EXCEL_ICON_CONFIG,
+  pptx: POWERPOINT_ICON_CONFIG,
+  ppt: POWERPOINT_ICON_CONFIG,
   sql: {
     icon: Database,
     colorClass: "text-[#00758f] dark:text-[#388bfd]",

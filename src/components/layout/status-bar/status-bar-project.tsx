@@ -14,7 +14,7 @@ import {
   useProjectPanelStore,
   useSidebarViewStore,
 } from "@/components/layout/sidebar/views"
-import { parseDeviceFolderId } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { isMainMember, projectName } from "@/lib/workspace/projects"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -42,7 +42,7 @@ export function StatusBarProject() {
   const name = activeFolder ? projectName(activeFolder) : t("noProject")
   const member =
     activeFolder && !isMainMember(activeFolder) ? activeFolder.name : branch
-  const remote = activeFolder ? parseDeviceFolderId(activeFolder.id) : null
+  const remote = deviceOf(activeFolder?.id) !== 0
   const shown = sidebarOpen && view === "projects" && (!collapsed || maximized)
   const action = shown ? t("collapse") : t("expand")
 

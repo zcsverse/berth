@@ -127,7 +127,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { joinFsPath } from "@/lib/files/path-utils"
 import { pullDeviceFile, transferInto } from "@/lib/devices"
-import { parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf, parseDeviceRef } from "@/lib/transport/device"
 import {
   invalidateGitFolderCache,
   loadCachedGitStatus,
@@ -476,7 +476,7 @@ export function FileTreeTab({
   const osDragRef = useRef(false)
   const deviceRootRef = useRef(false)
   useEffect(() => {
-    deviceRootRef.current = Boolean(folder?.path && parseDeviceRef(folder.path))
+    deviceRootRef.current = deviceOf(folder?.path) !== 0
   }, [folder?.path])
 
   useEffect(() => {

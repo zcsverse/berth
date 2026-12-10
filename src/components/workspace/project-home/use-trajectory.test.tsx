@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock("@/hooks/use-agent-profiles", () => ({
-  useAgentProfiles: () => {},
+  useAgentProfiles: () => ({ fresh: true }),
   agentTypeForTool: () => "claude_code",
 }))
 

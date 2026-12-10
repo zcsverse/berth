@@ -10,6 +10,11 @@ import type {
   LaunchbarConfig,
   LaunchbarItem,
 } from "@/components/launchbar/types"
+import {
+  decodeRemoteEnvValue,
+  REMOTE_ENV_ITEM_ID,
+  useRemoteEnvOptions,
+} from "@/components/launchbar/use-remote-env-options"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { toErrorMessage } from "@/lib/app-error"
 import { listModelProviders, resolveProjectAgentSession } from "@/lib/api"
@@ -32,7 +37,7 @@ import { reportAgentLaunchAlert } from "@/lib/terminal/report-agent-launch-alert
 import { launchbar as loadLaunchbarFile } from "@/lib/transport/launchbar"
 import type { AgentType, ModelProviderInfo } from "@/lib/types"
 import { WORKSPACE_FILE_SAVED_EVENT } from "@/lib/workspace/workspace-file-events"
-import { parseDeviceFolderId } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 
 export const LAUNCHBAR_VALUES_STORAGE_PREFIX = "berth:launchbar-values:"
 export const LAUNCHBAR_MODEL_PREF_STORAGE_PREFIX = "berth:launchbar-model-pref:"
@@ -47,8 +52,8 @@ const inflightLaunchbarLoads = new Map<
   Promise<Awaited<ReturnType<typeof loadLaunchbarFile>>>
 >()
 
-function loadLaunchbarDeduped(agent: string, device?: number) {
-  const key = `${device ?? ""}\u0000${agent}`
+function loadLaunchbarDeduped(agent: string, device: number) {
+  const key = `${device}\u0000${agent}`
   const existing = inflightLaunchbarLoads.get(key)
   if (existing) return existing
   const pending = loadLaunchbarFile({ type: "load", agent }, device).finally(
@@ -199,9 +204,9 @@ const loginModelCache = new Map<string, Promise<ProviderModel[]>>()
 function loadLoginModels(
   agentId: string,
   loginId: string,
-  device?: number
+  device: number
 ): Promise<ProviderModel[]> {
-  const key = `${device ?? ""}\u0000${agentId}\u0000${loginId}`
+  const key = `${device}\u0000${agentId}\u0000${loginId}`
   let pending = loginModelCache.get(key)
   if (!pending) {
     pending = fetchLoginModels(agentId, loginId, device).then(
@@ -258,13 +263,44 @@ export function useLaunchbar({
   const tProjectSessions = useTranslations("Folder.projectSessions")
   const { openTranscriptTab } = useWorkspaceRuntimeActions()
   // 对方项目：工具、启动栏、服务商、登录凭证都读那台设备的，记住的取值也按设备分开。
-  const device =
-    folderId == null ? undefined : parseDeviceFolderId(folderId)?.deviceId
+  const device = deviceOf(folderId)
   const { agents: profileAgents, refresh: refreshProfiles } =
     useAgentProfiles(device)
 
   const [launchingCli, setLaunchingCli] = useState(false)
   const [launchingTerminal, setLaunchingTerminal] = useState(false)
+
+  // 透明远程工作环境选择：仅在本机项目且非群组成员添加模式下启用，不写 localStorage。
+  const remoteEnvOptions = useRemoteEnvOptions(device === 0 && !launch)
+  const remoteEnvScopeKey = `${device}\u0000${folderId ?? ""}`
+  const [remoteEnvSelection, setRemoteEnvSelection] = useState<{
+    scopeKey: string
+    value: string
+  }>({ scopeKey: "", value: "" })
+  const remoteEnvValue =
+    remoteEnvSelection.scopeKey === remoteEnvScopeKey &&
+    remoteEnvOptions.some((option) => option.value === remoteEnvSelection.value)
+      ? remoteEnvSelection.value
+      : ""
+  const remoteEnvItem = useMemo<LaunchbarItem | null>(() => {
+    if (device !== 0 || launch || remoteEnvOptions.length === 0) return null
+    return {
+      id: REMOTE_ENV_ITEM_ID,
+      component: "select",
+      label: tProjectSessions("remoteEnvLabel"),
+      options: [
+        { value: "", label: tProjectSessions("remoteEnvLocal") },
+        ...remoteEnvOptions,
+      ],
+    }
+  }, [device, launch, remoteEnvOptions, tProjectSessions])
+
+  const handleRemoteEnvChange = useCallback(
+    (value: string) => {
+      setRemoteEnvSelection({ scopeKey: remoteEnvScopeKey, value })
+    },
+    [remoteEnvScopeKey]
+  )
 
   const selectedProfile = useMemo(
     () => profileAgents.find((agent) => agent.id === agentId) ?? null,
@@ -274,7 +310,7 @@ export function useLaunchbar({
   const launchAgentId = selectedProfile?.id ?? null
   // 只在 launchAgentId 有值时使用。
   const storeKey =
-    device == null
+    device === 0
       ? (launchAgentId ?? "")
       : `${launchAgentId ?? ""}@device:${device}`
   const effectiveAgentType =
@@ -559,7 +595,7 @@ export function useLaunchbar({
       reason?: "effect" | "focus" | "file-saved" | "manual"
     }) => {
       const reason = options?.reason ?? "manual"
-      const requestKey = `${device ?? ""}\u0000${launchAgentId ?? ""}\u0000${expert ?? ""}`
+      const requestKey = `${device}\u0000${launchAgentId ?? ""}\u0000${expert ?? ""}`
       if (reason === "focus") {
         if (inFlightRefreshKeyRef.current === requestKey) return
         const last = lastLaunchbarRefreshRef.current
@@ -814,6 +850,8 @@ export function useLaunchbar({
         onLaunched?.()
         return
       }
+      const remoteEnv =
+        device === 0 ? decodeRemoteEnvValue(remoteEnvValue) : null
       const result = await createAndOpenPrimaryTerminalDetailed({
         cwd: workingDirectory,
         folderId,
@@ -824,15 +862,22 @@ export function useLaunchbar({
         providerId: paneProviderId,
         modelId: model || null,
         providerGroup: group,
+        ...(remoteEnv ? { remoteEnv } : {}),
       })
       if (!result.terminalId) {
         throw new Error(tTerminal("createFailed"))
       }
       onLaunched?.()
     } catch (error) {
+      const rawDetail = toErrorMessage(error)
+      const detail = rawDetail.includes("remoteEnv.winfspMissing")
+        ? tTerminal("remoteEnvWinfspMissing")
+        : rawDetail.includes("device.berthOutdated")
+          ? tTerminal("remoteEnvBerthOutdated")
+          : rawDetail
       reportAgentLaunchAlert(
         tTerminal("launchFailedNamed", { name: selectedName }),
-        toErrorMessage(error)
+        detail
       )
     } finally {
       setLaunchingCli(false)
@@ -911,6 +956,8 @@ export function useLaunchbar({
     providers,
     providerModels,
     renderedItems,
+    remoteEnvItem,
+    remoteEnvValue,
     launchbarValues,
     launchbarDiagnostics,
     launchingCli,
@@ -918,6 +965,7 @@ export function useLaunchbar({
     busy: launchingCli || launchingTerminal,
     showLaunchButton: Boolean(launchAgentId && selectedName),
     handleValueChange: handleLaunchValueChange,
+    handleRemoteEnvChange,
     handleVendorChange,
     handleModelChange,
     handleInspectSession,

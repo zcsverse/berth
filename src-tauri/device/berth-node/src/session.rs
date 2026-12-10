@@ -406,7 +406,7 @@ impl Session {
             return None;
         }
         let app_limited = !self.sched.has(Priority::Normal) && !self.sched.has(Priority::Bulk);
-        Some(self.window.on_sent(now, len, app_limited))
+        Some(self.window.on_sent(now, frame.priority, len, app_limited))
     }
 
     /// 处理收到的一帧。返回错误时字节流应关闭；`Version` / `Rejected` 表示会话不可再用。

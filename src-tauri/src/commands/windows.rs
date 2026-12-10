@@ -361,11 +361,19 @@ pub fn can_hide_to_tray() -> bool {
 ///   * macOS dock-icon reopen
 #[cfg(feature = "tauri-runtime")]
 pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        let _ = main.show();
-        let _ = main.set_focus();
-    }
+    // 诊断：macOS 关闭后点 Dock 唤不回窗口，记录主窗口是否还在、show 是否报错、调用后是否可见。
+    let Some(main) = app.get_webview_window("main") else {
+        tracing::warn!("[Window] show_main_window: main window not found");
+        return;
+    };
+    let _ = main.unminimize();
+    let shown = main.show();
+    let _ = main.set_focus();
+    tracing::info!(
+        "[Window] show_main_window show={:?} visible={:?}",
+        shown,
+        main.is_visible()
+    );
 }
 
 /// 主窗口收到后检查未保存的编辑，确认后自行调用 process exit。

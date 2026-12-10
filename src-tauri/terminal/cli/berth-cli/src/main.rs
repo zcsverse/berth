@@ -28,6 +28,7 @@ mod provider_proxy;
 mod provider_run;
 #[cfg(feature = "serve")]
 mod remote;
+mod remote_exec;
 mod self_update;
 #[cfg(feature = "serve")]
 mod serve;
@@ -121,6 +122,10 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+
+    /// 透明远程工作环境命令桥接（由会话 PATH shim 调用，透传 stdin/stdout/stderr 与信号）。
+    #[command(hide = true, name = "remote-exec")]
+    RemoteExec(remote_exec::RemoteExecArgs),
 
     /// 无头宿主：在无显示器环境（服务器 / Docker）提供远程访问与设备接入，零图形依赖。
     #[cfg(feature = "serve")]
@@ -944,6 +949,9 @@ fn print_node_stats() -> Result<(), CliError> {
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
+    if let Command::RemoteExec(args) = cli.command {
+        return remote_exec::run(args);
+    }
     #[cfg(feature = "serve")]
     if let Command::Serve = cli.command {
         return serve::run();
@@ -1468,6 +1476,7 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         }
         Command::Tools { .. }
         | Command::Node { .. }
+        | Command::RemoteExec(_)
         | Command::Mcp { .. }
         | Command::Browser { .. }
         | Command::Service { .. }

@@ -42,7 +42,9 @@ mod tauri_app {
         platform::{paths, process},
     };
     use tauri::Manager;
-    use tauri_runtime_cef::{ConsoleMessageLevel, WebviewWindowBuilderCefExt};
+    use tauri_runtime_cef::{
+        AsCefWebviewDispatcher, ConsoleMessageLevel, WebviewCefExt, WebviewWindowBuilderCefExt,
+    };
 
     static APP_QUITTING: AtomicBool = AtomicBool::new(false);
 
@@ -70,9 +72,7 @@ mod tauri_app {
         } else {
             msg.message
         };
-        // 页面重载时旧页面发起的 invoke 回调找不到接收方，属预期。
-        let is_benign_noise = text.contains("ResizeObserver loop")
-            || text.contains("Couldn't find callback id")
+        let is_benign_noise = berth_core::logging::is_benign_page_message(&text)
             || msg.source.contains("data-tauri-cef-internal");
         if is_benign_noise {
             tracing::debug!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
@@ -80,6 +80,38 @@ mod tauri_app {
             tracing::error!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
         } else {
             tracing::warn!("[webview:main] {} ({}:{})", text, msg.source, msg.line);
+        }
+    }
+
+    /// 主窗口页面直连本机回环端口（对方设备的事件流与终端专线，`src/lib/transport/device.ts`）。
+    /// 正式版页面来源 `http://tauri.localhost` 在 Chromium 看来不是本机，访问回环要 loopback-network
+    /// 权限；桌面没有提示 UI，被拒后以 BLOCK 存进 profile，之后事件流一直被拦（macOS 实测）。
+    /// 每次页面加载给应用自己的来源显式写 ALLOW（覆盖已存的 BLOCK）；dev 的 `localhost` 本就不受限，
+    /// 写了也无影响。内置浏览器标签页是别的 webview，不经过这里。
+    fn allow_app_loopback<R: tauri::Runtime>(webview: &tauri::WebviewWindow<R>, url: &tauri::Url)
+    where
+        R::WebviewDispatcher: AsCefWebviewDispatcher,
+    {
+        if !matches!(url.host_str(), Some("tauri.localhost" | "localhost" | "127.0.0.1")) {
+            return;
+        }
+        let origin = url.origin().ascii_serialization();
+        let applied = webview.with_cef_webview(move |view| {
+            use cef::{ImplBrowser, ImplBrowserHost, ImplRequestContext};
+            let Some(context) = view.browser().host().and_then(|host| host.request_context())
+            else {
+                return;
+            };
+            let origin = cef::CefString::from(origin.as_str());
+            context.set_content_setting(
+                Some(&origin),
+                Some(&origin),
+                cef::ContentSettingTypes::LOOPBACK_NETWORK,
+                cef::ContentSettingValues::ALLOW,
+            );
+        });
+        if let Err(error) = applied {
+            tracing::warn!("[webview:main] loopback permission not applied: {error}");
         }
     }
 
@@ -422,7 +454,12 @@ mod tauri_app {
                         .title("Berth")
                         .inner_size(1260.0, 860.0)
                         .min_inner_size(400.0, 600.0)
-                        .on_console_message(log_webview_console_message);
+                        .on_console_message(log_webview_console_message)
+                        .on_page_load(|webview, payload| {
+                            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                                allow_app_loopback(&webview, payload.url());
+                            }
+                        });
                     let builder = windows::apply_platform_window_style(builder);
                     // The workspace title bar is taller than the shared default
                     // (it hosts the tab strips), so nudge the native macOS
@@ -482,7 +519,8 @@ mod tauri_app {
                         if !APP_QUITTING.load(Ordering::Relaxed) {
                             api.prevent_close();
                             if windows::can_hide_to_tray() {
-                                let _ = window.hide();
+                                let hidden = window.hide();
+                                tracing::info!("[Window] close button hides main window: {hidden:?}");
                                 if let Some(core) = window.app_handle().try_state::<std::sync::Arc<berth_core::Core>>() {
                                     core.current_terminal.clear();
                                     core.current_document.clear_workspace();
@@ -556,7 +594,8 @@ mod tauri_app {
                     windows::show_main_window(app);
                 }
                 #[cfg(target_os = "macos")]
-                tauri::RunEvent::Reopen { .. } => {
+                tauri::RunEvent::Reopen { has_visible_windows, .. } => {
+                    tracing::info!("[Window] dock reopen has_visible_windows={has_visible_windows}");
                     // Dock-icon click: bring the workspace forward
                     // unconditionally. `has_visible_windows` is true
                     // whenever any auxiliary window (commit, merge, stash…)

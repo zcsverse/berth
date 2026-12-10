@@ -154,6 +154,7 @@ function buildAgentMd(
   /** @type {string | null} */ prompt,
   /** @type {string | null} */ memoryText,
   /** @type {string} */ brief,
+  /** @type {string | null} */ remoteEnvFact,
   /** @type {{plugins: string[], rules: string[], skills: string[]}} */ lists
 ) {
   const lines = [
@@ -172,7 +173,9 @@ function buildAgentMd(
     `# ${title}`,
     "",
   ]
-  const body = [prompt, memoryText, brief].filter(Boolean).join("\n\n")
+  const body = [prompt, memoryText, brief, remoteEnvFact]
+    .filter(Boolean)
+    .join("\n\n")
   if (body) lines.push(body)
   return lines.join("\n")
 }
@@ -295,6 +298,9 @@ async function writeAgent(
     await writeSessionPlugin(plugins[0], expert)
   }
   const memory = await memoryIndex(ctx)
+  const remoteEnvFact = ctx.remoteEnv
+    ? `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
+    : null
   await fs.writeText(
     `${agentDir}/agent.md`,
     buildAgentMd(
@@ -303,6 +309,7 @@ async function writeAgent(
       expert ? expert.prompt : null,
       memory?.text ?? null,
       ctx.brief,
+      remoteEnvFact,
       { plugins, rules, skills }
     )
   )

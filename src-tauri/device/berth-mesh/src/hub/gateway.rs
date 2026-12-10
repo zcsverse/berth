@@ -130,7 +130,7 @@ impl PeerTunnelClient {
             let _ = bridge_write.shutdown().await;
         });
 
-        // 上行桥接：从本地 duplex 读端读取字节并通过 Request::Send 发往目标设备，结束时发 Request::Shut。
+        // 上行桥接：从本地 duplex 读端读取字节并按序入队流水发往目标设备（不等每块 RTT 回复），结束时发 Request::Shut。
         let client = self.client.clone();
         let streams = self.streams.clone();
         tokio::spawn(async move {
@@ -140,27 +140,22 @@ impl PeerTunnelClient {
                 match bridge_read.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let res = client
-                            .request(
-                                &Request::Send {
-                                    stream: stream_id,
-                                    lane,
-                                    offset,
-                                },
-                                &buf[..n],
-                                TUNNEL_TIMEOUT,
-                            )
-                            .await;
-                        if res.is_err() {
-                            break;
-                        }
+                        let req = client.request(
+                            &Request::Send {
+                                stream: stream_id,
+                                lane,
+                                offset,
+                            },
+                            &buf[..n],
+                            TUNNEL_TIMEOUT,
+                        );
+                        tokio::spawn(req);
                         offset += n as u64;
                     }
                 }
             }
-            let _ = client
-                .request(&Request::Shut { stream: stream_id }, &[], TUNNEL_TIMEOUT)
-                .await;
+            let shut = client.request(&Request::Shut { stream: stream_id }, &[], TUNNEL_TIMEOUT);
+            tokio::spawn(shut);
             streams
                 .lock()
                 .expect("tunnel streams lock")

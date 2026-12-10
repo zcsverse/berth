@@ -40,6 +40,7 @@
 pub mod api;
 pub mod cache;
 pub mod client;
+pub mod exec_frame;
 pub mod frame;
 pub mod probe;
 pub mod quic;

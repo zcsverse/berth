@@ -15,7 +15,13 @@ const INTERACTIVE_COMMANDS = new Set([
   "terminal_attach_channel",
   "terminal_resize_attached",
 ])
-const BULK_COMMANDS = new Set(["terminal_capture_history"])
+// 当前文档上报会带整份 diff / 未保存缓冲区（实测 589KB）、任务视图约 380KB，晚到无妨：走后台道，
+// 不挡打开文件与终端。`runtime_bridge_operation` 按「命令:方法」登记。
+const BULK_COMMANDS = new Set([
+  "terminal_capture_history",
+  "set_current_document_context",
+  "runtime_bridge_operation:task.views",
+])
 // attach / resize 的快照：`[u32 长度][JSON][ANSI 原始字节]`。
 const SNAPSHOT_MIME = "application/x-berth-snapshot"
 // 同一命令同一小请求体的上次结果：宿主算出结果未变只回 304（轮询省带宽）。
@@ -641,7 +647,8 @@ export function createRemoteSession(options) {
     }
     if (call.term) head["berth-term"] = page
     if (INTERACTIVE_COMMANDS.has(call.cmd)) head["berth-lane"] = "interactive"
-    else if (BULK_COMMANDS.has(call.cmd)) head["berth-lane"] = "bulk"
+    else if (BULK_COMMANDS.has(call.cmd) || BULK_COMMANDS.has(call.label))
+      head["berth-lane"] = "bulk"
     for (const [name, value] of Object.entries(call.headers))
       head[`berth-h-${name}`] = value
     for (;;) {

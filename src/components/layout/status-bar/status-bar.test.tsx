@@ -34,15 +34,24 @@ vi.mock("@/hooks/workspace/use-open-folder-picker", () => ({
   }),
 }))
 
-vi.mock("@/hooks/use-agent-profiles", () => ({
-  useAgentProfilesStore: (
-    selector: (state: { agents: typeof demoProfiles }) => unknown
-  ) => selector({ agents: demoProfiles }),
-  useAgentProfiles: () => ({
-    agents: demoProfiles,
-    refresh: vi.fn(),
-  }),
-}))
+vi.mock("@/hooks/use-agent-profiles", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/use-agent-profiles")>()
+  return {
+    ...actual,
+    useAgentProfilesStore: (
+      selector: (state: {
+        byDevice: Record<number, { agents: typeof demoProfiles }>
+      }) => unknown
+    ) => selector({ byDevice: { 0: { agents: demoProfiles } } }),
+    useAgentProfile: (_device: number, key: string) =>
+      actual.findAgentProfile(demoProfiles, key),
+    useAgentProfiles: () => ({
+      agents: demoProfiles,
+      refresh: vi.fn(),
+    }),
+  }
+})
 
 vi.mock("@/lib/transport/usage", () => ({
   readAccountUsage: vi.fn().mockResolvedValue([

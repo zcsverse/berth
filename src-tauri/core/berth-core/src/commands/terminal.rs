@@ -14,8 +14,8 @@ use serde_json::Value;
 #[path = "terminal_types.rs"]
 mod terminal_types;
 pub use terminal_types::{
-    CreatePersonalTerminalRequest, ResizeAttachedTerminalRequest, TerminalClientRequest,
-    TerminalIdRequest,
+    CreatePersonalTerminalRequest, RemoteEnvTarget, ResizeAttachedTerminalRequest,
+    TerminalClientRequest, TerminalIdRequest,
 };
 
 pub const MAX_TERMINAL_INPUT_BYTES: usize = 1024 * 1024;
@@ -59,8 +59,9 @@ fn resolve_agent_launch(
         "--berth-launch-inputs".to_string(),
         payload.clone(),
     ]);
-    // 服务商覆盖是宿主通道（env 或 `-c`），不是 launchbar 选项。
+    // 服务商覆盖与远程工作环境上下文均走宿主独立参数通道，不混入 launchbar 选项。
     crate::tool::profile::append_extra_args(&mut argv, &request.provider_injection_args)?;
+    crate::tool::profile::append_extra_args(&mut argv, &request.remote_env_injection_args)?;
     let mut env = HashMap::new();
     env.insert("BERTH_LAUNCH_INPUTS".to_string(), payload);
     Ok((Some(executable), argv, env))
@@ -225,10 +226,12 @@ pub async fn terminate_terminal_core(
     manager: &TerminalSessionManager,
     request: TerminalIdRequest,
 ) -> Result<(), AppCommandError> {
-    manager
+    let result = manager
         .terminate(&request.terminal_id)
         .await
-        .map_err(AppCommandError::from)
+        .map_err(AppCommandError::from);
+    crate::devices::remote_env::release_for_terminal(&request.terminal_id);
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -301,6 +304,7 @@ pub async fn apply_worktree_terminal_decision_core(
                         .terminate(&terminal.terminal_id)
                         .await
                         .map_err(AppCommandError::from)?;
+                    crate::devices::remote_env::release_for_terminal(&terminal.terminal_id);
                 }
             }
             Ok(preflight_worktree_delete_core(manager, path).await)
@@ -344,6 +348,7 @@ pub async fn remove_terminal_record_core(
             "terminal-record-remove".to_string(),
         );
     }
+    crate::devices::remote_env::release_for_terminal(&request.terminal_id);
     manager
         .remove_record(&request.terminal_id)
         .map_err(AppCommandError::from)
@@ -415,6 +420,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             provider_id: Option<i32>,
             model_id: Option<String>,
             provider_group: Option<String>,
+            remote_env: Option<RemoteEnvTarget>,
             terminal_id: Option<String>,
             folder_id: Option<i32>,
             rows: u16,
@@ -435,27 +441,115 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
                 agent_capability_values: agent_capability_values.unwrap_or_default(),
                 agent_launch_inputs,
                 provider_injection_args: Vec::new(),
+                remote_env,
+                remote_env_injection_args: Vec::new(),
                 folder_id,
                 rows,
                 cols,
                 client_id: client_id.or(Some(caller.window)),
             };
-            let extra_env = prepare_credential_env(&core.data_dir);
+            let mut extra_env = prepare_credential_env(&core.data_dir).unwrap_or_default();
+            let mut acquired_terminal_id: Option<String> = None;
+
+            if let Some(target) = request.remote_env.clone() {
+                let bound_terminal_id = request
+                    .terminal_id
+                    .clone()
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                request.terminal_id = Some(bound_terminal_id.clone());
+                let mount_root = core.data_dir.join("remote");
+                let acquired = crate::devices::remote_env::acquire_for_terminal(
+                    &core.db,
+                    &core.emitter,
+                    &mount_root,
+                    &bound_terminal_id,
+                    &target,
+                )
+                .await
+                .map_err(AppCommandError::invalid_input)?;
+                acquired_terminal_id = Some(bound_terminal_id.clone());
+
+                request.cwd = acquired.mount_path.to_string_lossy().into_owned();
+                let custom_path = request.env.remove("PATH");
+                request.env.remove("SHELL");
+                extra_env.insert(
+                    "BERTH_REMOTE_ENV_ADDR".to_owned(),
+                    acquired.ipc_addr.clone(),
+                );
+                extra_env.insert(
+                    "BERTH_REMOTE_ENV_TOKEN".to_owned(),
+                    acquired.ipc_token.clone(),
+                );
+                extra_env.insert(
+                    "BERTH_REMOTE_ENV_LEASE".to_owned(),
+                    acquired.lease_id.clone(),
+                );
+                extra_env.insert(
+                    "SHELL".to_owned(),
+                    acquired.remote_shell_bin.to_string_lossy().into_owned(),
+                );
+                extra_env.insert(
+                    "PATH".to_owned(),
+                    crate::devices::remote_env::prepend_shim_to_path(
+                        &acquired.exec_shim_dir,
+                        custom_path.as_deref(),
+                    ),
+                );
+                if request.agent_id.is_some() {
+                    match crate::devices::remote_env::write_launch_context_file(&acquired) {
+                        Ok(args) => request.remote_env_injection_args = args,
+                        Err(err) => {
+                            crate::devices::remote_env::release_for_terminal(&bound_terminal_id);
+                            return Err(AppCommandError::configuration_invalid(err));
+                        }
+                    }
+                }
+            }
+
             // Agent 启动：选中档案写成一次性启动档案，`--berth-provider <文件>` 走独立 argv
             // 通道（不混入 agent_extra_args，有 typed inputs 时那条会被丢掉）。不经 pane 环境：
             // termd 会把会话首个 pane 的环境当后续窗口的基底。任一环缺失则不注入。
             if let Some(agent_id) = request.agent_id.as_deref() {
-                request.provider_injection_args =
-                    crate::model_provider::injection::resolve_for_launch(
-                        &core.db.conn,
-                        agent_id,
-                        provider_id,
-                        model_id.as_deref(),
-                        provider_group.as_deref(),
-                    )
-                    .await?;
+                match crate::model_provider::injection::resolve_for_launch(
+                    &core.db.conn,
+                    agent_id,
+                    provider_id,
+                    model_id.as_deref(),
+                    provider_group.as_deref(),
+                )
+                .await
+                {
+                    Ok(args) => request.provider_injection_args = args,
+                    Err(err) => {
+                        if let Some(tid) = acquired_terminal_id.as_deref() {
+                            crate::devices::remote_env::release_for_terminal(tid);
+                        }
+                        return Err(err);
+                    }
+                }
             }
-            create_terminal_core(&core.terminals, core.emitter.clone(), request, extra_env).await
+            let extra_env = if extra_env.is_empty() {
+                None
+            } else {
+                Some(extra_env)
+            };
+            match create_terminal_core(&core.terminals, core.emitter.clone(), request, extra_env).await {
+                Ok(descriptor) => {
+                    if let Some(tid) = acquired_terminal_id.as_deref() {
+                        if descriptor.terminal_id != tid {
+                            crate::devices::remote_env::release_for_terminal(tid);
+                        }
+                    }
+                    Ok(descriptor)
+                }
+                Err(err) => {
+                    if let Some(tid) = acquired_terminal_id.as_deref() {
+                        crate::devices::remote_env::release_for_terminal(tid);
+                    }
+                    Err(err)
+                }
+            }
         };
         terminal_list_sessions(core) => async move {
             list_terminals_core(&core.terminals).await
@@ -708,6 +802,8 @@ mod tool_asset_launch_tests {
             agent_capability_values: Default::default(),
             agent_launch_inputs: launch_inputs,
             provider_injection_args: Vec::new(),
+            remote_env: None,
+            remote_env_injection_args: Vec::new(),
             folder_id: None,
             rows: 24,
             cols: 80,

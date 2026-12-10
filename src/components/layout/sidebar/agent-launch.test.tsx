@@ -18,6 +18,12 @@ import {
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useToolsSettingsStore } from "@/stores/tools-settings-store"
+import { useDeviceSnapshotStore, type NodeOverview } from "@/lib/devices"
+import {
+  boundedDeviceReplica,
+  replicaScopeFromDeviceId,
+} from "@/lib/replica/bounded-device-replica"
+import { deviceFolderId } from "@/lib/transport/device"
 
 const mocks = vi.hoisted(() => ({
   createTerminal: vi.fn(),
@@ -259,7 +265,7 @@ describe("AgentLaunchForm", () => {
       }
     )
     await waitFor(() => expect(result.current.binding.loginId).toBe("official"))
-    expect(mocks.listModelProviders).toHaveBeenCalledWith(false, undefined)
+    expect(mocks.listModelProviders).toHaveBeenCalledWith(false, 0)
     expect(result.current.providers).toEqual([])
     expect(mocks.reportAgentLaunchAlert).toHaveBeenCalledWith(
       "Failed to load providers.",
@@ -325,6 +331,7 @@ describe("AgentLaunchForm", () => {
       <NextIntlClientProvider locale="en" messages={en}>
         <AgentLaunchHeader
           agentId="claude"
+          device={0}
           name="Claude Code"
           onBack={vi.fn()}
           usageState={{
@@ -365,7 +372,12 @@ describe("AgentLaunchForm", () => {
     const onBack = vi.fn()
     render(
       <NextIntlClientProvider locale="en" messages={en}>
-        <AgentLaunchHeader agentId="claude" name="Claude" onBack={onBack} />
+        <AgentLaunchHeader
+          agentId="claude"
+          device={0}
+          name="Claude"
+          onBack={onBack}
+        />
       </NextIntlClientProvider>
     )
     await userEvent
@@ -577,5 +589,157 @@ describe("AgentLaunchMenu", () => {
       expect.any(Function)
     )
     expect(useStatusBarLaunchStore.getState().launchOpen).toBe(false)
+  })
+})
+
+describe("AgentLaunchForm remoteEnv", () => {
+  beforeEach(() => {
+    useDeviceSnapshotStore.setState({ devices: [] })
+    boundedDeviceReplica.clearAll()
+    mocks.createTerminal.mockReset()
+    mocks.reportAgentLaunchAlert.mockReset()
+    mocks.loadLaunchbar.mockImplementation((request: { type: string }) =>
+      Promise.resolve(
+        request.type === "list_agents"
+          ? { type: "agents", agents: [demoProfile], directory: "/tools" }
+          : {
+              type: "file",
+              file: {
+                agent: "claude",
+                config: { version: 1, items: [] },
+                diagnostics: [],
+              },
+            }
+      )
+    )
+  })
+
+  it("hides environment selector when no remote node projects are available", async () => {
+    renderShelf()
+    await screen.findByRole("button", { name: /^Start / })
+    expect(screen.queryByRole("combobox", { name: "Environment" })).toBeNull()
+  })
+
+  it("hides environment selector when launching inside a remote device folder", async () => {
+    useDeviceSnapshotStore.setState({
+      devices: [
+        {
+          id: 3,
+          name: "linux-box",
+          target: "dev@linux-box",
+          localDir: "/tmp/linux-box",
+          node: { berth: "/usr/local/bin/berth", status: { state: "online" } },
+          shown: ["/srv/app"],
+        },
+      ],
+    })
+    renderShelf({
+      folderId: deviceFolderId(3, 1),
+      workingDirectory: "berth-device://3/srv/app",
+    })
+    await screen.findByRole("button", { name: /^Start / })
+    expect(screen.queryByRole("combobox", { name: "Environment" })).toBeNull()
+  })
+
+  it("passes selected remoteEnv to terminal creation and defaults to Local", async () => {
+    const user = userEvent.setup()
+    const overview: NodeOverview = {
+      host: "linux-box",
+      os: "linux",
+      projects: [
+        {
+          id: 11,
+          name: "api-server",
+          path: "/srv/api-server",
+          git_branch: null,
+          parent_id: null,
+          is_open: true,
+          opened_at: "2026-01-01T00:00:00Z",
+          sort_order: 0,
+        },
+      ],
+    }
+    boundedDeviceReplica.upsert(
+      replicaScopeFromDeviceId(3),
+      "folders",
+      "overview",
+      overview
+    )
+    useDeviceSnapshotStore.setState({
+      devices: [
+        {
+          id: 3,
+          name: "linux-box",
+          target: "dev@linux-box",
+          localDir: "/tmp/linux-box",
+          node: { berth: "/usr/local/bin/berth", status: { state: "online" } },
+          shown: ["/srv/api-server"],
+        },
+      ],
+    })
+    mocks.createTerminal.mockResolvedValue({ terminalId: "term-remote-1" })
+
+    renderShelf()
+    const envCombobox = await screen.findByRole("combobox", {
+      name: "Environment",
+    })
+    expect(envCombobox.textContent).toContain("Local")
+
+    await user.click(envCombobox)
+    const remoteOption = await screen.findByRole("option", {
+      name: /linux-box.*api-server/,
+    })
+    await user.click(remoteOption)
+    expect(envCombobox.textContent).toContain("linux-box · api-server")
+
+    await user.click(screen.getByRole("button", { name: /^Start / }))
+
+    await waitFor(() => {
+      expect(mocks.createTerminal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: "/test/project",
+          folderId: 42,
+          agentContractId: "claude",
+          remoteEnv: {
+            deviceId: 3,
+            remoteCwd: "/srv/api-server",
+          },
+        })
+      )
+    })
+  })
+
+  it("maps remoteEnv.winfspMissing error to localized alert detail", async () => {
+    const user = userEvent.setup()
+    useDeviceSnapshotStore.setState({
+      devices: [
+        {
+          id: 3,
+          name: "linux-box",
+          target: "dev@linux-box",
+          localDir: "/tmp/linux-box",
+          node: { berth: "/usr/local/bin/berth", status: { state: "online" } },
+          shown: ["/srv/app"],
+        },
+      ],
+    })
+    mocks.createTerminal.mockRejectedValue(new Error("remoteEnv.winfspMissing"))
+
+    renderShelf()
+    const envCombobox = await screen.findByRole("combobox", {
+      name: "Environment",
+    })
+    await user.click(envCombobox)
+    await user.click(
+      await screen.findByRole("option", { name: /linux-box.*app/ })
+    )
+    await user.click(screen.getByRole("button", { name: /^Start / }))
+
+    await waitFor(() => {
+      expect(mocks.reportAgentLaunchAlert).toHaveBeenCalledWith(
+        "Failed to launch Claude Code",
+        en.Folder.terminal.remoteEnvWinfspMissing
+      )
+    })
   })
 })

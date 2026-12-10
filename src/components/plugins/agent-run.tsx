@@ -17,6 +17,7 @@ import { showProjectHome } from "@/lib/workspace/project-home"
 import { cn } from "@/lib/utils"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 import { useExperts } from "@/components/project-management/group/expert-editor"
+import { deviceOf } from "@/lib/transport/device"
 import { useExpertConfigList } from "@/components/project-management/group/group-experts"
 import { delegationProgress } from "@/components/project-management/group/group-model"
 import { GroupPermissions } from "@/components/project-management/group/group-permissions"
@@ -130,7 +131,7 @@ export function AgentRunStrip({
 function RunStatus({ run }: { run: AgentRun }) {
   const t = useTranslations("AgentRun")
   const group = useTaskGroup(run.folderId, true, run.group)
-  const { catalog } = useExperts()
+  const { catalog } = useExperts(deviceOf(run.folderId))
   const configs = useExpertConfigList(run.folderId)
   const progress = delegationProgress(group.events, group.delivery)(run.seq)
   const state = progress?.state ?? "queued"

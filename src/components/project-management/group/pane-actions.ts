@@ -2,7 +2,7 @@
 
 import { toast } from "@/lib/notify"
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
-import { useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { findAgentProfile, useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { getTerminalSession, sendTerminalKey } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import {
@@ -17,9 +17,12 @@ import { useAppUiStore } from "@/stores/app-ui-store"
 
 const TAIL_LINES = 200
 
-/** 群成员的终端动作：跳转到它的终端 tab、打断、读最近输出。 */
-export function usePaneActions() {
-  const { agents } = useAgentProfiles()
+/**
+ * 群成员的终端动作：跳转到它的终端 tab、打断、读最近输出。
+ * `device`：群所在项目的设备，成员的 Agent（打断键、名字）从那台认。
+ */
+export function usePaneActions(device: number) {
+  const { agents } = useAgentProfiles(device)
   const { openTerminalTab, switchTab } = useTabActions()
 
   const jump = ({ descriptor }: AgentPaneRow, displayFolderId?: number) => {
@@ -78,7 +81,7 @@ export function usePaneActions() {
   }
 
   const agentName = (row: AgentPaneRow) =>
-    agents.find((agent) => agent.id === row.descriptor.agentId)?.name ??
+    findAgentProfile(agents, row.descriptor.agentId)?.name ??
     row.descriptor.title
 
   return { jump, interrupt, readTail, agentName }

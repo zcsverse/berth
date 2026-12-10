@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { getFileIconConfig, getFolderIconConfig } from "./file-tree-icons"
+import {
+  ExcelFileIcon,
+  getFileIconConfig,
+  getFolderIconConfig,
+  PowerPointFileIcon,
+  WordFileIcon,
+} from "./file-tree-icons"
 import {
   BookOpen,
   Code2,
@@ -27,6 +33,14 @@ import {
 } from "lucide-react"
 
 describe("getFileIconConfig", () => {
+  it("gives Office files brand icons", () => {
+    expect(getFileIconConfig("report.docx").icon).toBe(WordFileIcon)
+    expect(getFileIconConfig("old.DOC").icon).toBe(WordFileIcon)
+    expect(getFileIconConfig("data.xlsx").icon).toBe(ExcelFileIcon)
+    expect(getFileIconConfig("deck.pptx").icon).toBe(PowerPointFileIcon)
+    expect(getFileIconConfig("deck.ppt").icon).toBe(PowerPointFileIcon)
+  })
+
   it("resolves exact file names correctly", () => {
     expect(getFileIconConfig("package.json").icon).toBe(Package)
     expect(getFileIconConfig("Cargo.toml").icon).toBe(Package)

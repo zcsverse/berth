@@ -677,7 +677,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "berth-cli"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "berth-control-proto",
@@ -688,6 +688,7 @@ dependencies = [
  "berth-plugin-api",
  "berth-project-core",
  "berth-provider-proxy",
+ "berth-remote-env",
  "berth-term-ipc",
  "berth-term-os",
  "berth-term-proto",
@@ -713,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "berth-control-proto"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -722,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "berth-core"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -735,6 +736,7 @@ dependencies = [
  "berth-plugin-api",
  "berth-project-core",
  "berth-provider-proxy",
+ "berth-remote-env",
  "berth-term-ipc",
  "berth-term-os",
  "berth-term-proto",
@@ -791,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "berth-group"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "agent-client-protocol",
  "berth-project-core",
@@ -805,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "berth-gui"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -823,6 +825,7 @@ dependencies = [
  "berth-term-proto",
  "berth-term-sdk",
  "berth-tool-core",
+ "cef",
  "chrono",
  "chrono-tz",
  "cron",
@@ -884,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "berth-mesh"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "base64 0.22.1",
  "berth-node",
@@ -909,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "berth-node"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "base64 0.22.1",
  "quinn",
@@ -928,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "berth-plugin-api"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "base64 0.22.1",
  "berth-tool-core",
@@ -944,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "berth-project-core"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "async-trait",
  "berth-tool-core",
@@ -969,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "berth-provider-proxy"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "bytes",
  "http",
@@ -985,8 +988,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "berth-remote-env"
+version = "0.41.0"
+dependencies = [
+ "async-trait",
+ "berth-node",
+ "fuser",
+ "libc",
+ "nfsserve",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+ "winfsp",
+]
+
+[[package]]
 name = "berth-term-engine"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "berth-term-proto",
  "chrono",
@@ -997,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-ipc"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "berth-term-os",
  "libc",
@@ -1009,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-os"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "berth-term-types",
  "libc",
@@ -1019,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-proto"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "berth-term-types",
  "bincode",
@@ -1030,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-pty"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "berth-term-os",
  "berth-term-types",
@@ -1043,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-sdk"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "berth-term-ipc",
  "berth-term-os",
@@ -1061,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-server"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "async-recursion",
  "berth-control-proto",
@@ -1080,14 +1102,14 @@ dependencies = [
 
 [[package]]
 name = "berth-term-types"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "berth-tool-core"
-version = "0.40.6"
+version = "0.41.0"
 dependencies = [
  "dirs 6.0.0",
  "rusqlite",
@@ -1144,6 +1166,26 @@ dependencies = [
  "shlex 1.3.0",
  "syn 2.0.119",
  "which 4.4.2",
+]
+
+[[package]]
+name = "bindgen"
+version = "0.72.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+dependencies = [
+ "bitflags 2.13.1",
+ "cexpr",
+ "clang-sys",
+ "itertools",
+ "log",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.3",
+ "shlex 1.3.0",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2235,7 +2277,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -2979,6 +3021,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76ee7a02da4d231650c7cea31349b889be2f45ddb3ef3032d2ec8185f6313fd2"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "fuser"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94a147f6d231dc1eddfe6e2ad35d6c3676a5bd6776d3975c8703ea4679f90cc3"
+dependencies = [
+ "bitflags 2.13.1",
+ "libc",
+ "log",
+ "memchr",
+ "nix 0.31.4",
+ "num_enum",
+ "page_size",
+ "parking_lot",
+ "pkg-config",
+ "ref-cast",
+ "smallvec",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4818,7 +4880,7 @@ version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3879339076ac4da142cc852d91693462927cbc99773b5ea422e4834e68c4ff2"
 dependencies = [
- "bindgen",
+ "bindgen 0.69.5",
  "nix 0.27.1",
  "tokio",
  "tracing",
@@ -5479,6 +5541,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nfsserve"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1424b6d88c60a091931392970999ea3ceab132d968e6a5545c770fad5b97d7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "byteorder",
+ "filetime",
+ "num-derive",
+ "num-traits",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nix"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5494,6 +5572,19 @@ name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
+dependencies = [
+ "bitflags 2.13.1",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
@@ -5662,6 +5753,17 @@ name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "num-integer"
@@ -6104,6 +6206,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "page_size"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "pango"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6200,6 +6312,12 @@ dependencies = [
  "rand_core 0.6.4",
  "subtle",
 ]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pastey"
@@ -9418,7 +9536,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -11244,6 +11362,32 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+
+[[package]]
+name = "winfsp"
+version = "0.13.2+winfsp-2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e16efc519e33f1455ad9b2f3f73ba4d153f6f28f52eafc4c02e88ab928c5d9ba"
+dependencies = [
+ "bytemuck",
+ "parking_lot",
+ "paste",
+ "static_assertions",
+ "thiserror 2.0.20",
+ "widestring",
+ "windows 0.61.3",
+ "winfsp-sys",
+]
+
+[[package]]
+name = "winfsp-sys"
+version = "0.12.1+winfsp-2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d42acc30c105f8d33507f556398237c738b681271c775a3b94eefd29d2b8c77e"
+dependencies = [
+ "bindgen 0.72.1",
+ "windows-registry 0.6.1",
+]
 
 [[package]]
 name = "winit-android"

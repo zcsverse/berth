@@ -1,6 +1,7 @@
 import type { PointerEvent as ReactPointerEvent } from "react"
 import { paneAtPoint } from "@/hooks/workspace/workspace-tab-drag-hit-test"
 import { readWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
+import { NATIVE_OCCLUDER_ATTR } from "@/lib/native-occlusion"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 import {
   insertionIndex,
@@ -169,6 +170,8 @@ function createGhost(element: HTMLElement, rect: DOMRect): HTMLElement {
     for (const name of GHOST_STRIPPED_ATTRIBUTES) node.removeAttribute(name)
   }
   ghost.setAttribute("data-tab-drag-ghost", "")
+  // 拖过浏览器 Tab 时让原生 WebView 让位，否则 ghost 和落点提示被盖住
+  ghost.setAttribute(NATIVE_OCCLUDER_ATTR, "")
   ghost.setAttribute("aria-hidden", "true")
   ghost.setAttribute("data-active", "true")
   Object.assign(ghost.style, {

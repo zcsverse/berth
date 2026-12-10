@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { agentTypeForTool, useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { deviceOf } from "@/lib/transport/device"
 import {
   listProjectSessionOverview,
   resolveProjectAgentSession,
@@ -170,7 +171,9 @@ export function useTrajectory(
   accept: (item: ProjectSessionOverviewItem) => boolean,
   enabled = true
 ): TrajectoryLane[] {
-  useAgentProfiles()
+  // 工具 id → projectType 按项目所在设备的 profile 认；读到之前不解析，免得拿工具 id 去解析、把失败记住。
+  const device = deviceOf(folderId)
+  const profilesReady = useAgentProfiles(device).fresh
   const [items, setItems] = useState<ProjectSessionOverviewItem[]>(() =>
     readOverviewReplica(folderId)
   )
@@ -215,7 +218,7 @@ export function useTrajectory(
   const familyKey = family.map((folder) => folder.path).join("\n")
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || !profilesReady) return
     let disposed = false
     for (const item of items) {
       const key = `${item.agent}:${item.sessionId}`
@@ -233,7 +236,7 @@ export function useTrajectory(
         continue
       }
       const folder = folderOf(item)
-      const agentType = agentTypeForTool(item.agent)
+      const agentType = agentTypeForTool(item.agent, device)
       if (!folder || !agentType || !item.sessionId) continue
       resolveProjectAgentSession({
         folderId: folder.id,
@@ -255,7 +258,7 @@ export function useTrajectory(
     }
     // folderOf 只依赖 family 的路径
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, familyKey, enabled])
+  }, [items, familyKey, enabled, profilesReady, device])
 
   const now = Date.now()
   const lanes = items.flatMap((item) => {

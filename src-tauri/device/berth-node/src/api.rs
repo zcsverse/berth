@@ -113,6 +113,188 @@ pub enum Request {
         #[serde(default)]
         hours: Option<u16>,
     },
+    /// 查询远端项目内路径的元数据。
+    VfsStat {
+        /// 远端节点上的绝对路径。
+        path: String,
+    },
+    /// 列出远端项目内目录的直接子条目。
+    VfsReaddir {
+        /// 远端节点上的目录绝对路径。
+        path: String,
+    },
+    /// 采集远端项目目录树元数据快照（用于挂载预热）。
+    VfsTreeSnapshot {
+        /// 远端节点上的根目录绝对路径。
+        root: String,
+        /// 跳过的目录名（为空时使用默认忽略列表）。
+        #[serde(default)]
+        ignores: Vec<String>,
+        /// 最大条目数上限，防止超大目录撑爆内存（默认 50_000）。
+        #[serde(default)]
+        max_entries: Option<usize>,
+    },
+    /// 分块读取远端文件原始内容（结果放在回复原始字节 `body` 中）。
+    VfsRead {
+        /// 远端节点上的文件绝对路径。
+        path: String,
+        /// 读取起始字节偏移。
+        offset: u64,
+        /// 单次读取上限（受 [`MAX_PUT_CHUNK`] 约束）。
+        len: u32,
+    },
+    /// 写入远端文件原始内容（写入字节放在请求原始字节 `body` 中）。
+    VfsWrite {
+        /// 远端节点上的文件绝对路径。
+        path: String,
+        /// 写入起始字节偏移。
+        offset: u64,
+        /// 是否在写入前截断文件。
+        #[serde(default)]
+        truncate: bool,
+    },
+    /// 执行远端文件系统变更操作（创建、建目录、删除、重命名、改权限、截断）。
+    VfsMutate {
+        /// 具体变更操作（线上 JSON 键名为 `mutate`，避免与枚举内联标签 `op` 冲突）。
+        #[serde(rename = "mutate")]
+        op: VfsMutateOp,
+    },
+    /// 打开一条远端流式命令执行隧道（复用 `Send` / `Shut` / `Push::Data` / `Push::Closed`，走交互优先级）。
+    ExecOpen {
+        /// 流编号（由客户端分配）。
+        stream: u64,
+        /// 远端命令执行规格。
+        spec: RemoteExecSpec,
+    },
+}
+
+/// 远端虚拟文件系统条目类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsEntryKind {
+    /// 常规文件。
+    File,
+    /// 目录。
+    Dir,
+    /// 符号链接。
+    Symlink,
+}
+
+/// 远端虚拟文件系统条目元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsStatInfo {
+    /// 条目类型。
+    pub kind: VfsEntryKind,
+    /// 文件大小（字节）。
+    pub size: u64,
+    /// POSIX 权限位（Windows 节点映射为 `0o644` / `0o755`）。
+    pub mode: u32,
+    /// 最后修改时间（相对 Unix 纪元的纳秒数）。
+    pub mtime_ns: i64,
+    /// 节点上稳定的虚拟 inode。
+    pub inode: u64,
+    /// 轻量版本戳（如 `"{size}:{mtime_ns}"`），用于内容缓存快速校验。
+    pub etag: String,
+    /// 若为符号链接，返回目标路径（指向项目外绝对路径时置为 `None` 防止越界）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+}
+
+/// 远端目录子条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsDirEntry {
+    /// 条目文件名。
+    pub name: String,
+    /// 条目元数据。
+    pub stat: VfsStatInfo,
+}
+
+/// 远端文件系统变更操作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VfsMutateOp {
+    /// 创建文件。
+    Create {
+        /// 目标绝对路径。
+        path: String,
+        /// POSIX 权限位。
+        mode: u32,
+        /// 为 `true` 时若文件已存在则报错。
+        exclusive: bool,
+    },
+    /// 创建目录。
+    Mkdir {
+        /// 目标绝对路径。
+        path: String,
+        /// POSIX 权限位。
+        mode: u32,
+    },
+    /// 删除文件或符号链接。
+    Unlink {
+        /// 目标绝对路径。
+        path: String,
+    },
+    /// 删除空目录。
+    Rmdir {
+        /// 目标绝对路径。
+        path: String,
+    },
+    /// 重命名或移动条目。
+    Rename {
+        /// 源绝对路径。
+        from: String,
+        /// 目标绝对路径。
+        to: String,
+        /// 为 `false` 且目标已存在时拒绝覆盖。
+        replace: bool,
+    },
+    /// 修改权限位。
+    Chmod {
+        /// 目标绝对路径。
+        path: String,
+        /// 新的 POSIX 权限位。
+        mode: u32,
+    },
+    /// 截断或扩展文件长度。
+    Truncate {
+        /// 目标绝对路径。
+        path: String,
+        /// 目标长度（字节）。
+        size: u64,
+    },
+}
+
+/// 远端流式命令执行规格。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteExecSpec {
+    /// 远端节点上的真实工作目录。
+    pub cwd: String,
+    /// 完整命令参数（`argv[0]` 为可执行文件或 shell 名）。
+    pub argv: Vec<String>,
+    /// 增量环境变量（已过滤掉调用方本地私密/路径变量）。
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// 若分配 PTY 则传行列数；普通管道命令为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_size: Option<(u16, u16)>,
+    /// 远端节点追踪变更文件的根目录（通常等于远端项目根）。
+    pub watch_root: String,
+}
+
+/// 远端命令退出状态与文件变更摘要（用于 `ExecFrame::Exit` JSON 载荷）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteExecExit {
+    /// 进程退出码。
+    pub exit_code: i32,
+    /// 若被信号终止，记录对应信号编号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// 命令执行期间 `watch_root` 下发生新增、修改或删除的相对路径列表。
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    /// 变更文件数超过阈值（1000）时置为 `true`，此时 `changed_paths` 为空。
+    #[serde(default)]
+    pub truncated_changes: bool,
 }
 
 /// 隧道流的优先级（线上形式）。
@@ -142,6 +324,7 @@ impl Request {
     pub fn priority(&self) -> Priority {
         match self {
             Request::Connect { lane, .. } | Request::Send { lane, .. } => (*lane).into(),
+            Request::ExecOpen { .. } => Priority::Interactive,
             Request::PutBegin { .. }
             | Request::PutChunk { .. }
             | Request::PutFinish { .. }
@@ -155,7 +338,10 @@ impl Request {
     pub fn tunnel(&self) -> bool {
         matches!(
             self,
-            Request::Connect { .. } | Request::Send { .. } | Request::Shut { .. }
+            Request::Connect { .. }
+                | Request::Send { .. }
+                | Request::Shut { .. }
+                | Request::ExecOpen { .. }
         )
     }
 }
@@ -295,5 +481,75 @@ mod tests {
         let hist_json = serde_json::to_value(&hist).unwrap();
         assert_eq!(hist_json["op"], "probe_history");
         assert_eq!(serde_json::from_value::<Request>(hist_json).unwrap(), hist);
+    }
+
+    #[test]
+    fn vfs_and_exec_requests_roundtrip_and_route_priorities() {
+        let vfs_stat = Request::VfsStat {
+            path: "/srv/app/Cargo.toml".into(),
+        };
+        assert_eq!(vfs_stat.priority(), Priority::Normal);
+        assert!(!vfs_stat.tunnel());
+        let stat_json = serde_json::to_value(&vfs_stat).unwrap();
+        assert_eq!(stat_json["op"], "vfs_stat");
+        assert_eq!(
+            serde_json::from_value::<Request>(stat_json).unwrap(),
+            vfs_stat
+        );
+
+        let vfs_snap = Request::VfsTreeSnapshot {
+            root: "/srv/app".into(),
+            ignores: vec![".git".into()],
+            max_entries: Some(1000),
+        };
+        assert_eq!(vfs_snap.priority(), Priority::Normal);
+        assert_eq!(
+            serde_json::from_value::<Request>(serde_json::to_value(&vfs_snap).unwrap()).unwrap(),
+            vfs_snap
+        );
+
+        let vfs_write = Request::VfsWrite {
+            path: "/srv/app/a.bin".into(),
+            offset: 4,
+            truncate: true,
+        };
+        let encoded = encode(&vfs_write, b"\x00\x01\xff");
+        let (decoded, body) = decode::<Request>(&encoded).unwrap();
+        assert_eq!(decoded, vfs_write);
+        assert_eq!(body, b"\x00\x01\xff");
+
+        let vfs_mutate = Request::VfsMutate {
+            op: VfsMutateOp::Rename {
+                from: "/srv/app/a".into(),
+                to: "/srv/app/b".into(),
+                replace: true,
+            },
+        };
+        let mutate_json = serde_json::to_value(&vfs_mutate).unwrap();
+        assert_eq!(mutate_json["op"], "vfs_mutate");
+        assert_eq!(mutate_json["mutate"]["kind"], "rename");
+        assert_eq!(
+            serde_json::from_value::<Request>(mutate_json).unwrap(),
+            vfs_mutate
+        );
+
+        let exec_open = Request::ExecOpen {
+            stream: 42,
+            spec: RemoteExecSpec {
+                cwd: "/srv/app".into(),
+                argv: vec!["cargo".into(), "test".into()],
+                env: vec![("RUST_LOG".into(), "debug".into())],
+                pty_size: Some((120, 40)),
+                watch_root: "/srv/app".into(),
+            },
+        };
+        assert_eq!(exec_open.priority(), Priority::Interactive);
+        assert!(exec_open.tunnel());
+        let exec_json = serde_json::to_value(&exec_open).unwrap();
+        assert_eq!(exec_json["op"], "exec_open");
+        assert_eq!(
+            serde_json::from_value::<Request>(exec_json).unwrap(),
+            exec_open
+        );
     }
 }

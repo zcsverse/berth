@@ -398,7 +398,8 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
       () => false
     )
     if (!tracked) return undefined
-    return gitShowFile(owning.rootPath, owning.relPath).catch(() => "")
+    // 该版本里没有这个文件时后端回空串；读不到（真错误）就不给基线，不当成整篇新增。
+    return gitShowFile(owning.rootPath, owning.relPath).catch(() => undefined)
   }
 
   const inspectExternalChange = async (

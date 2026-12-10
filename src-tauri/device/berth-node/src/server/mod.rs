@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::api::{self, ApiError, Push, Reply, Request};
+use crate::api::{self, ApiError, Lane, Push, RemoteExecSpec, Reply, Request};
 use crate::{Decoder, Event, Frame, Outgoing, Priority, Session, SessionId};
 
 /// 新连接必须在这之内发来 Hello。
@@ -44,10 +44,14 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 
 /// 领域请求的回答方：CLI 与宿主各一份。
 pub trait Handler: Send + Sync + 'static {
-    /// 隧道（`Connect` / `Send` / `Shut`）与 `QuicBootstrap` 之外的请求。
+    /// 隧道（`Connect` / `Send` / `Shut` / `ExecOpen`）与 `QuicBootstrap` 之外的请求。
     fn handle(&self, request: Request, body: Vec<u8>) -> BoxFuture<Answer>;
     /// 隧道要连的本机设备 socket（GUI 远程访问）；连不上为 `None`。
     fn connect_host(&self) -> BoxFuture<Option<Box<dyn Duplex>>>;
+    /// 打开远端流式命令执行隧道；默认返回 `unsupported`，保持对旧实现的兼容。
+    fn open_exec(&self, _spec: RemoteExecSpec) -> BoxFuture<Result<Box<dyn Duplex>, ApiError>> {
+        Box::pin(async { Err(ApiError::new("unsupported", "remote exec not supported")) })
+    }
 }
 
 /// 全部会话。
@@ -177,6 +181,12 @@ enum Cmd {
     },
     /// 推送给客户端。
     Push(Push, Vec<u8>),
+    /// 远端命令执行隧道已打开或失败。
+    ExecOpened {
+        id: u64,
+        stream: u64,
+        result: Result<Box<dyn Duplex>, ApiError>,
+    },
 }
 
 /// 一个会话：持有 [`Session`] 与当前字节流，派发请求、写出帧。
@@ -297,6 +307,16 @@ impl Actor {
         };
         let body = body.to_vec();
         if request.tunnel() {
+            if let Request::ExecOpen { stream, spec } = request {
+                let tx = self.tx.clone();
+                let open = self.handler.open_exec(spec);
+                let task = tokio::spawn(async move {
+                    let result = open.await;
+                    let _ = tx.send(Cmd::ExecOpened { id, stream, result });
+                });
+                self.tasks.insert(id, task.abort_handle());
+                return;
+            }
             let priority = request.priority();
             match request {
                 Request::Connect { stream, lane } => self.tunnels.connect(
@@ -374,6 +394,23 @@ impl Actor {
                 self.session.send(Outgoing::reply(id, priority, payload));
             }
             Cmd::Push(event, body) => self.push(event, body),
+            Cmd::ExecOpened { id, stream, result } => {
+                self.tasks.remove(&id);
+                match result {
+                    Ok(conn) => {
+                        self.tunnels
+                            .attach(stream, Lane::Interactive, conn, self.tx.clone());
+                        self.reply(
+                            id,
+                            Priority::Interactive,
+                            Ok((serde_json::json!({}), Vec::new())),
+                        );
+                    }
+                    Err(error) => {
+                        self.reply(id, Priority::Interactive, Err(error));
+                    }
+                }
+            }
         }
     }
 
@@ -417,4 +454,225 @@ fn start_quic_bootstrap(hub: Arc<Hub>) -> Answer {
     let value =
         serde_json::to_value(info).map_err(|error| ApiError::new("internal", error.to_string()))?;
     Ok((value, Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::RemoteExecExit;
+    use crate::client::{Client, Link};
+    use crate::exec_frame::{self, ExecFrame, ExecFrameDecoder};
+
+    struct UnsupportedHandler;
+
+    impl Handler for UnsupportedHandler {
+        fn handle(&self, _request: Request, _body: Vec<u8>) -> BoxFuture<Answer> {
+            Box::pin(async { Err(ApiError::new("unsupported", "not implemented")) })
+        }
+
+        fn connect_host(&self) -> BoxFuture<Option<Box<dyn Duplex>>> {
+            Box::pin(async { None })
+        }
+    }
+
+    struct EchoExecHandler;
+
+    impl Handler for EchoExecHandler {
+        fn handle(&self, _request: Request, _body: Vec<u8>) -> BoxFuture<Answer> {
+            Box::pin(async { Ok((Value::Null, Vec::new())) })
+        }
+
+        fn connect_host(&self) -> BoxFuture<Option<Box<dyn Duplex>>> {
+            Box::pin(async { None })
+        }
+
+        fn open_exec(&self, spec: RemoteExecSpec) -> BoxFuture<Result<Box<dyn Duplex>, ApiError>> {
+            Box::pin(async move {
+                if spec.argv.is_empty() {
+                    return Err(ApiError::new("invalid", "argv is empty"));
+                }
+                let (tunnel_side, mut exec_side) = tokio::io::duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let mut stdin_all = Vec::new();
+                    while let Ok(Some(frame)) = exec_frame::read_frame(&mut exec_side).await {
+                        match frame {
+                            ExecFrame::Stdin(bytes) => stdin_all.extend_from_slice(&bytes),
+                            ExecFrame::StdinEof => break,
+                            _ => {}
+                        }
+                    }
+                    let out = format!("argv={};stdin={}", spec.argv.join(" "), String::from_utf8_lossy(&stdin_all));
+                    let _ = exec_frame::write_frame(&mut exec_side, &ExecFrame::Stdout(out.into_bytes())).await;
+                    let _ = exec_frame::write_frame(&mut exec_side, &ExecFrame::Stderr(b"warn\n".to_vec())).await;
+                    let _ = exec_frame::write_frame(
+                        &mut exec_side,
+                        &ExecFrame::Exit(RemoteExecExit {
+                            exit_code: 0,
+                            signal: None,
+                            changed_paths: vec!["a.txt".into()],
+                            truncated_changes: false,
+                        }),
+                    )
+                    .await;
+                    let _ = exec_side.shutdown().await;
+                });
+                Ok(Box::new(tunnel_side) as Box<dyn Duplex>)
+            })
+        }
+    }
+
+    fn connect_pair(hub: Arc<Hub>) -> (Client, UnboundedReceiver<(Push, Vec<u8>)>) {
+        let connector: crate::client::Connector = Box::new(move || {
+            let hub = hub.clone();
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (sr, sw) = tokio::io::split(server_io);
+                tokio::spawn(async move {
+                    hub.serve(sr, Box::new(sw)).await;
+                });
+                let (cr, cw) = tokio::io::split(client_io);
+                Ok(Link {
+                    reader: Box::new(cr),
+                    writer: Box::new(cw),
+                    reason: None,
+                    guard: None,
+                })
+            })
+        });
+        Client::start(connector)
+    }
+
+    #[tokio::test]
+    async fn exec_open_returns_unsupported_by_default() {
+        let hub = Hub::new(Arc::new(UnsupportedHandler), Duration::from_secs(10));
+        let (client, _pushes) = connect_pair(hub);
+        let err = client
+            .request(
+                &Request::ExecOpen {
+                    stream: 1,
+                    spec: RemoteExecSpec {
+                        cwd: "/srv/app".into(),
+                        argv: vec!["echo".into(), "hi".into()],
+                        env: vec![],
+                        pty_size: None,
+                        watch_root: "/srv/app".into(),
+                    },
+                },
+                &[],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "unsupported");
+    }
+
+    #[tokio::test]
+    async fn exec_open_streams_frames_between_client_and_server() {
+        let hub = Hub::new(Arc::new(EchoExecHandler), Duration::from_secs(10));
+        let (client, mut pushes) = connect_pair(hub);
+
+        // 非法参数返回 Reply::Err
+        let err = client
+            .request(
+                &Request::ExecOpen {
+                    stream: 1,
+                    spec: RemoteExecSpec {
+                        cwd: "/srv/app".into(),
+                        argv: vec![],
+                        env: vec![],
+                        pty_size: None,
+                        watch_root: "/srv/app".into(),
+                    },
+                },
+                &[],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "invalid");
+
+        // 合法请求打开流，收发 ExecFrame
+        let (val, _) = client
+            .request(
+                &Request::ExecOpen {
+                    stream: 7,
+                    spec: RemoteExecSpec {
+                        cwd: "/srv/app".into(),
+                        argv: vec!["cat".into()],
+                        env: vec![],
+                        pty_size: None,
+                        watch_root: "/srv/app".into(),
+                    },
+                },
+                &[],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val, serde_json::json!({}));
+
+        let chunk1 = ExecFrame::Stdin(b"ping-pong".to_vec()).encode().unwrap();
+        let chunk2 = ExecFrame::StdinEof.encode().unwrap();
+        client
+            .request(
+                &Request::Send {
+                    stream: 7,
+                    lane: Lane::Interactive,
+                    offset: 0,
+                },
+                &chunk1,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        client
+            .request(
+                &Request::Send {
+                    stream: 7,
+                    lane: Lane::Interactive,
+                    offset: chunk1.len() as u64,
+                },
+                &chunk2,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        let mut decoder = ExecFrameDecoder::new();
+        let mut received = Vec::new();
+        let mut closed = false;
+        let deadline = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some((push, body)) = pushes.recv().await {
+                match push {
+                    Push::Data { stream: 7, .. } => {
+                        decoder.push(&body);
+                        while let Some(frame) = decoder.next_frame().unwrap() {
+                            received.push(frame);
+                        }
+                    }
+                    Push::Closed { stream: 7, .. } => {
+                        closed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(deadline.is_ok(), "timed out waiting for exec stream");
+        assert!(closed);
+        assert_eq!(
+            received,
+            vec![
+                ExecFrame::Stdout(b"argv=cat;stdin=ping-pong".to_vec()),
+                ExecFrame::Stderr(b"warn\n".to_vec()),
+                ExecFrame::Exit(RemoteExecExit {
+                    exit_code: 0,
+                    signal: None,
+                    changed_paths: vec!["a.txt".into()],
+                    truncated_changes: false,
+                }),
+            ]
+        );
+    }
 }

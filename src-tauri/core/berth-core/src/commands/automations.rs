@@ -173,6 +173,8 @@ async fn dispatch(
                 agent_capability_values: BTreeMap::new(),
                 agent_launch_inputs: launch.inputs,
                 provider_injection_args: Vec::new(),
+                remote_env: None,
+                remote_env_injection_args: Vec::new(),
                 folder_id: Some(folder_id),
                 rows: 30,
                 cols: 120,

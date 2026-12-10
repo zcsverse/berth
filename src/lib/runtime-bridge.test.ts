@@ -43,14 +43,18 @@ describe("runtime bridge", () => {
       timeoutMs: 30_000,
     })
 
-    expect(call).toHaveBeenCalledWith("runtime_bridge_operation", {
-      args: {
-        method: "knowledge.snapshot",
-        params: { includeTasks: true },
-        folderId: 3,
-        timeoutMs: 30_000,
+    expect(call).toHaveBeenCalledWith(
+      "runtime_bridge_operation",
+      {
+        args: {
+          method: "knowledge.snapshot",
+          params: { includeTasks: true },
+          folderId: 3,
+          timeoutMs: 30_000,
+        },
       },
-    })
+      { device: undefined }
+    )
   })
 
   it("routes task list through folderId", async () => {
@@ -58,13 +62,17 @@ describe("runtime bridge", () => {
 
     await listBerthTasks(42)
 
-    expect(call).toHaveBeenCalledWith("runtime_bridge_operation", {
-      args: {
-        method: "task.list",
-        params: {},
-        folderId: 42,
-        timeoutMs: null,
+    expect(call).toHaveBeenCalledWith(
+      "runtime_bridge_operation",
+      {
+        args: {
+          method: "task.list",
+          params: {},
+          folderId: 42,
+          timeoutMs: null,
+        },
       },
-    })
+      { device: undefined }
+    )
   })
 })

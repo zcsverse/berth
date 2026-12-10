@@ -1,12 +1,13 @@
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
 import type { LaunchManifest } from "@/lib/agent/berth-group"
 import { LaunchManifestView, manifestRows } from "./launch-manifest"
 
+const { openFilePreview } = vi.hoisted(() => ({ openFilePreview: vi.fn() }))
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
-  useWorkspaceRuntimeActions: () => ({ openFilePreview: vi.fn() }),
+  useWorkspaceRuntimeActions: () => ({ openFilePreview }),
 }))
 
 const manifest: LaunchManifest = {
@@ -45,7 +46,7 @@ describe("LaunchManifestView", () => {
   it("renders any asset kind generically, with unknown statuses as-is", () => {
     const { container } = render(
       <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
-        <LaunchManifestView manifest={manifest} />
+        <LaunchManifestView manifest={manifest} device={0} />
       </NextIntlClientProvider>
     )
     expect(screen.getByText("demo/a")).toBeTruthy()
@@ -60,6 +61,7 @@ describe("LaunchManifestView", () => {
     const { rerender, container } = render(
       <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
         <LaunchManifestView
+          device={0}
           manifest={{ ...manifest, report: [], unhandled: [] }}
           inspection={{
             state: "done",
@@ -72,6 +74,7 @@ describe("LaunchManifestView", () => {
     rerender(
       <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
         <LaunchManifestView
+          device={0}
           manifest={{ ...manifest, report: [], unhandled: [] }}
           inspection={{
             state: "done",
@@ -94,6 +97,7 @@ describe("LaunchManifestView", () => {
     render(
       <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
         <LaunchManifestView
+          device={0}
           manifest={{
             ...manifest,
             report: [],
@@ -105,5 +109,24 @@ describe("LaunchManifestView", () => {
       </NextIntlClientProvider>
     )
     expect(screen.getByText(en.LaunchManifest.noAssets)).toBeTruthy()
+  })
+
+  it("opens a remote terminal's files on that device", () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+        <LaunchManifestView manifest={manifest} device={3} />
+      </NextIntlClientProvider>
+    )
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: en.LaunchManifest.open.replace(
+          "{path}",
+          "berth-device://3/h/prompts/dev.md"
+        ),
+      })
+    )
+    expect(openFilePreview).toHaveBeenCalledWith(
+      "berth-device://3/h/prompts/dev.md"
+    )
   })
 })

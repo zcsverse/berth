@@ -4,7 +4,7 @@ import { useEffect, useState } from "react"
 import { AlertTriangle } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { useDeviceOverview, useDeviceSnapshotStore } from "@/lib/devices"
-import { parseDeviceFolderId } from "@/lib/transport/device"
+import { deviceOf } from "@/lib/transport/device"
 import { getCurrentAppVersion } from "@/lib/updater"
 import { cn } from "@/lib/utils"
 
@@ -90,12 +90,9 @@ export function RemoteDeviceVersionNotice({
   folderId?: number | null
   className?: string
 }) {
-  const parsed = folderId != null ? parseDeviceFolderId(folderId) : null
-  if (!parsed) return null
+  const deviceId = deviceOf(folderId)
+  if (!deviceId) return null
   return (
-    <RemoteDeviceVersionNoticeInner
-      deviceId={parsed.deviceId}
-      className={className}
-    />
+    <RemoteDeviceVersionNoticeInner deviceId={deviceId} className={className} />
   )
 }

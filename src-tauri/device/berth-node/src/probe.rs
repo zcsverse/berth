@@ -572,16 +572,34 @@ fn merge_samples(
 }
 
 /// 执行一次 TCP 握手延迟探测，成功返回耗时毫秒数，超时或失败返回 `None`。
+/// 先完成 DNS 解析再开始计时，避免慢 DNS 污染纯 TCP 线路延迟。
 pub async fn tcping_once(host: &str, port: u16, timeout: Duration) -> Option<u32> {
-    let start = Instant::now();
-    match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
-        Ok(Ok(stream)) => {
+    let deadline = Instant::now() + timeout;
+    let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.collect(),
+        _ => return None,
+    };
+    if addrs.is_empty() {
+        return None;
+    }
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let start = Instant::now();
+        if let Ok(Ok(stream)) = tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
             drop(stream);
             let ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
-            Some(ms)
+            return Some(ms);
         }
-        _ => None,
     }
+    None
 }
 
 /// 历史持久化文件结构（`<dir>/probe-history.json`）。

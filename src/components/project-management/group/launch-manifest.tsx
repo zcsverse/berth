@@ -19,6 +19,7 @@ import {
 } from "@/lib/agent/berth-group"
 import { getTerminalSession } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { deviceOf, devicePath } from "@/lib/transport/device"
 import { cn } from "@/lib/utils"
 
 /** 启动计划的一项：字符串数组显示成标签，其余原样显示。 */
@@ -119,9 +120,18 @@ function Meta({
   )
 }
 
-function OpenButton({ path }: { path: string }) {
+/** 清单里的路径是终端所在设备上的绝对路径：对方设备的换成本机身份（项目外的也换）再打开。 */
+function OpenButton({
+  path: rawPath,
+  device,
+}: {
+  path: string
+  device: number
+}) {
   const t = useTranslations("LaunchManifest")
   const { openFilePreview } = useWorkspaceRuntimeActions()
+  const path =
+    device && !deviceOf(rawPath) ? devicePath(device, rawPath) : rawPath
   return (
     <button
       type="button"
@@ -136,7 +146,13 @@ function OpenButton({ path }: { path: string }) {
 }
 
 /** 通用的结果行：只看 kind / id / status / reason。 */
-function ManifestRows({ rows }: { rows: ManifestRow[] }) {
+function ManifestRows({
+  rows,
+  device,
+}: {
+  rows: ManifestRow[]
+  device: number
+}) {
   const t = useTranslations("LaunchManifest")
   // 插件可以报告新状态：认识的翻译，不认识的原样显示。
   const statusLabel = (status: string) =>
@@ -165,7 +181,7 @@ function ManifestRows({ rows }: { rows: ManifestRow[] }) {
               <span className="ml-2 text-muted-foreground">{row.reason}</span>
             ) : null}
           </span>
-          {row.source ? <OpenButton path={row.source} /> : null}
+          {row.source ? <OpenButton path={row.source} device={device} /> : null}
         </li>
       ))}
     </ul>
@@ -179,7 +195,13 @@ export type InspectionState =
   | { state: "done"; result: LaunchInspection }
 
 /** 插件实际核对的结果；插件没实现钩子就是「未验证」。 */
-function InspectionSection({ inspection }: { inspection: InspectionState }) {
+function InspectionSection({
+  inspection,
+  device,
+}: {
+  inspection: InspectionState
+  device: number
+}) {
   const t = useTranslations("LaunchManifest")
   return (
     <section className="space-y-1">
@@ -200,7 +222,10 @@ function InspectionSection({ inspection }: { inspection: InspectionState }) {
       ) : inspection.result.items.length === 0 ? (
         <p className="text-xs text-muted-foreground">{t("nothingToVerify")}</p>
       ) : (
-        <ManifestRows rows={differencesFirst(inspection.result.items)} />
+        <ManifestRows
+          rows={differencesFirst(inspection.result.items)}
+          device={device}
+        />
       )}
     </section>
   )
@@ -210,9 +235,12 @@ function InspectionSection({ inspection }: { inspection: InspectionState }) {
 export function LaunchManifestView({
   manifest,
   inspection,
+  device,
 }: {
   manifest: LaunchManifest
   inspection?: InspectionState
+  /** 终端所在设备（本机为 0）。 */
+  device: number
 }) {
   const t = useTranslations("LaunchManifest")
   const format = useFormatter()
@@ -250,11 +278,13 @@ export function LaunchManifestView({
         {rows.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t("noAssets")}</p>
         ) : (
-          <ManifestRows rows={rows} />
+          <ManifestRows rows={rows} device={device} />
         )}
       </section>
 
-      {inspection ? <InspectionSection inspection={inspection} /> : null}
+      {inspection ? (
+        <InspectionSection inspection={inspection} device={device} />
+      ) : null}
 
       {plan.length > 0 ? (
         <section className="space-y-1">
@@ -277,7 +307,7 @@ export function LaunchManifestView({
               {manifest.prompt.hash?.slice(0, 19)}
             </span>
             {manifest.prompt.file ? (
-              <OpenButton path={manifest.prompt.file} />
+              <OpenButton path={manifest.prompt.file} device={device} />
             ) : null}
           </summary>
           <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/30 p-3 text-[11px]">
@@ -309,11 +339,15 @@ export function LaunchManifestDialog({
     let live = true
     void (async () => {
       const { targetRef } = await getTerminalSession(terminalId)
-      const manifest = targetRef ? await readLaunchManifest(targetRef) : null
+      // 终端在对方设备上：清单与核对都在那台做（targetRef 本身不带设备）。
+      const device = deviceOf(terminalId)
+      const manifest = targetRef
+        ? await readLaunchManifest(targetRef, device)
+        : null
       if (live) setState({ manifest, error: null })
       if (!targetRef || !manifest) return
       // 清单先显示；核对可能要几秒（插件会实际问一次 Agent）。
-      void inspectLaunch(targetRef).then(
+      void inspectLaunch(targetRef, device).then(
         (result) => live && setInspection({ state: "done", result }),
         (cause: unknown) =>
           live &&
@@ -345,6 +379,7 @@ export function LaunchManifestDialog({
           <LaunchManifestView
             manifest={state.manifest}
             inspection={inspection}
+            device={deviceOf(terminalId)}
           />
         ) : (
           <p className="text-xs text-muted-foreground">{t("none")}</p>
