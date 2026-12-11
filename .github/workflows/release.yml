@@ -317,7 +317,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "Installing tauri-cli from rev ${{ steps.tauri-rev.outputs.rev }}"
-          cargo install tauri-cli --git https://github.com/tauri-apps/tauri --rev "${{ steps.tauri-rev.outputs.rev }}" --locked
+          # --force：rust-cache 会连同 ~/.cargo/bin 一起恢复旧的 cargo-tauri，CLI 缓存未命中时不加会报 already exists
+          cargo install tauri-cli --git https://github.com/tauri-apps/tauri --rev "${{ steps.tauri-rev.outputs.rev }}" --locked --force
 
       # berth-remote-env 用 winfsp 的 system feature：构建时从注册表找 WinFsp 头文件与导入库，运行时据此加载已安装的 DLL。
       - name: Install WinFsp
