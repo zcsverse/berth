@@ -396,7 +396,7 @@ impl FileSystemContext for WinFspFs {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        if let Ok(mut lock) = context.dir_buffer.acquire(marker.is_none(), None) {
+        if let Ok(lock) = context.dir_buffer.acquire(marker.is_none(), None) {
             let entries = self
                 .rt
                 .block_on(self.vfs.readdir(&context.remote_abs))
@@ -470,7 +470,8 @@ impl WinFspMount {
             .file_info_timeout(1000);
 
         let fs = WinFspFs::new(vfs, rt);
-        let mut host = FileSystemHost::new(volume_params, fs)
+        // 与 `host` 字段同为默认的 FineGuard：表达式里默认类型参数不参与推断，不标注时 `start()` 有歧义。
+        let mut host: FileSystemHost<WinFspFs> = FileSystemHost::new(volume_params, fs)
             .map_err(|err| RemoteEnvError::Io(std::io::Error::other(format!("WinFsp create failed: {err}"))))?;
         host.mount(&spec.local_mount_path)
             .map_err(|err| RemoteEnvError::Io(std::io::Error::other(format!("WinFsp mount failed: {err}"))))?;
