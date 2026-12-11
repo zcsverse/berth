@@ -45,20 +45,36 @@ $types"
   (cd "$dev" && scripts/publish-plugins --check dev) || die "插件版本号校验未通过"
 }
 
-# 等公开仓库 main 当前快照的 Test 跑完；不绿就停，不打 tag
-wait_public_test() {
-  local sha run=""
+# 等公开仓库 main 当前快照上某个工作流跑完；不绿就停，不打 tag。
+# test.yml 是测试；release.yml 在 main 上构建签名安装包，tag 只挂它的产物，所以构建也要在打 tag 前确认成功——
+# 失败时 tag 还没打，在 dev 修好后用同一版本号重跑即可，不用升版本。
+wait_public_run() {
+  local workflow=$1 label=$2 sha run=""
   sha=$(gh api repos/zcsverse/berth/commits/main -q .sha)
   # GitHub 排队时 run 可能几分钟后才出现；网络抖动的单次失败不算
   for _ in $(seq 1 90); do
-    run=$(gh run list -R zcsverse/berth --workflow test.yml --commit "$sha" --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)
+    run=$(gh run list -R zcsverse/berth --workflow "$workflow" --branch main --commit "$sha" --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)
     [ -n "$run" ] && break
     sleep 10
   done
-  [ -n "$run" ] || die "没找到公开快照 ${sha:0:7} 的 Test"
-  echo "release: 等公开 Test（gh run view $run -R zcsverse/berth）…"
+  [ -n "$run" ] || die "没找到公开快照 ${sha:0:7} 的$label"
+  echo "release: 等公开$label（gh run view $run -R zcsverse/berth）…"
   gh run watch "$run" -R zcsverse/berth --exit-status >/dev/null ||
-    die "公开 Test 没过，没有打 tag：gh run view $run -R zcsverse/berth --log-failed；在 dev 修好后用同一版本号重跑 scripts/release $version"
+    die "公开$label没过，没有打 tag：gh run view $run -R zcsverse/berth --log-failed；在 dev 修好后用同一版本号重跑 scripts/release $version"
+}
+
+# 同一版本号重跑：公开仓库已有 v<版本> 但没正式发布（只有草稿 release 或没有 release，用户看不到）时，
+# 删掉草稿与 tag 再重打；已正式发布的版本不动，只能换版本号。
+reclaim_unpublished_tag() {
+  git ls-remote --exit-code --tags public "v$version" >/dev/null || return 0
+  local draft
+  draft=$(gh release view "v$version" -R zcsverse/berth --json isDraft -q .isDraft 2>/dev/null || echo none)
+  case "$draft" in
+    false) die "v$version 已正式发布，换一个版本号" ;;
+    true) gh release delete "v$version" -R zcsverse/berth --cleanup-tag --yes ;;
+    *) gh api -X DELETE "repos/zcsverse/berth/git/refs/tags/v$version" >/dev/null ;;
+  esac
+  echo "release: 收回未发布的 v$version，稍后重打"
 }
 
 wait_test=true
@@ -83,8 +99,8 @@ main=$(worktree_of main)
 # 对外的操作都在检查之后
 require_clean "$dev"
 require_clean "$main"
-if git ls-remote --exit-code --tags public "v$version" >/dev/null; then
-  die "公开仓库已有 v$version，换一个版本号"
+if [ "$(gh release view "v$version" -R zcsverse/berth --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+  die "v$version 已正式发布，换一个版本号"
 fi
 local_checks
 
@@ -104,13 +120,13 @@ git -C "$main" push origin main
 git -C "$dev" merge -q --ff-only main
 git -C "$dev" push origin dev
 
+(cd "$main" && scripts/publish-public)
 if $wait_test; then
-  (cd "$main" && scripts/publish-public)
-  wait_public_test
-  (cd "$main" && scripts/publish-public --tag)
-else
-  (cd "$main" && scripts/publish-public --tag)
+  wait_public_run test.yml " Test"
+  wait_public_run release.yml "安装包构建"
 fi
+reclaim_unpublished_tag
+(cd "$main" && scripts/publish-public --tag)
 (cd "$main" && scripts/publish-plugins)
 
 echo "release: $version 已发布，构建进度：gh run list -R zcsverse/berth"

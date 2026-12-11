@@ -28,8 +28,8 @@
 git push                        # → origin/dev，私有备份，不对外
 
 # 发版（任意目录）：dev 的工作区要干净（.berth/ 除外）
-scripts/release <版本>            # 推 dev → 合并进 main → 改版本号 → 推 main → 版本号带回 dev → 等公开 Test 绿 → 打 tag → 发插件
-scripts/release --no-wait <版本>  # 同上，但不等公开 Test 就打 tag（tag 发布仍会等 main 上的安装包构建完成）
+scripts/release <版本>            # 推 dev → 合并进 main → 改版本号 → 推 main → 版本号带回 dev → 等公开 Test 与安装包构建都绿 → 打 tag → 发插件
+scripts/release --no-wait <版本>  # 同上，但不等公开 Test 与构建就打 tag（tag 发布仍会等 main 上的安装包构建完成）
 ```
 
 `scripts/release` 组合下面的命令，只有不走完整发版时才单独用（例如 dev 有未发布的工作、要从 main 发紧急修复）：
@@ -50,7 +50,7 @@ scripts/publish-plugins         # 把 plugins/ 同步到公开插件仓库 zcsve
 - **重建 main 的安装包**（构建失败、artifact 过期）：`gh workflow run release.yml -R zcsverse/berth --ref main`，成功后重推 tag（或在失败的 tag run 上 `gh run rerun --failed`）。
 - **缓存只在 main 上存**：GitHub 缓存按 ref 隔离，tag 读不到别的 tag 存的缓存。
 - **先改版本再 `--tag`**：版本取自 `package.json`（`scripts/set-version.mjs`），重复版本会撞已有 tag。
-- **Release 失败**：公开仓库会留下一个 draft release，修好后重推 tag 或手动删掉 draft，不要留着。
+- **失败了用同一版本号重跑**：Test 或 main 构建失败时还没打 tag，在 dev 修好后 `scripts/release <同一版本>` 即可。打 tag 之后（挂产物、校验）失败会留下 draft release，重跑同一版本时脚本会删掉 draft 与 tag 再重打；只有已正式发布的版本才必须换版本号。
 - **不公开的内容**：`scripts/publish-public` 的 `EXCLUDE` 决定哪些路径不进公开仓库，新增内部资料目录时加进去；脚本还会拦截本机路径和密钥。
 - **首次 CEF 版本的发布说明要点**：发版提交正文（也是 GitHub Release 正文）需注明两件事：① Linux 最低要求提升至 Ubuntu 24.04 / Debian 13（GTK ≥ 4.14）；② 切换 CEF 后浏览器存储源变化，界面布局、Agent 排序、标签页状态、克隆目录等 `localStorage` 会重置一次（数据库与项目文件不受影响）。
 - **本地打包用 `cargo tauri build`（不要用 `pnpm tauri build`）**：npm 版 `@tauri-apps/cli@3.0.0-alpha.6` 缺少 CEF 154 的 `libEGL` 修复（tauri#16338），在 Linux 上打包必然失败。安装与 `src-tauri/Cargo.toml` 同一 rev 的 CLI 后再打包（`pnpm release:deb` 已同步切到 `cargo tauri`）：

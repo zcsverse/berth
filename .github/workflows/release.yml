@@ -508,7 +508,8 @@ jobs:
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle
             !src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app/**
-            !src-tauri/target/${{ matrix.target }}/release/bundle/deb/*/**
+            # 只排除 deb 打包的暂存目录（deb/<包名>/…）；写成 deb/*/** 时结尾 ** 可匹配零层，会把 .deb 本身也排除
+            !src-tauri/target/${{ matrix.target }}/release/bundle/deb/*/*/**
           if-no-files-found: error
           retention-days: 14
 
@@ -746,6 +747,9 @@ jobs:
       - publish-bundles
       - publish-headless
     runs-on: ubuntu-24.04
+    # 草稿 release 只有可写 token 看得见，只读时 gh release download 报 release not found
+    permissions:
+      contents: write
     steps:
       - shell: bash
         env:
