@@ -13,9 +13,9 @@ use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::{ApiError, RemoteExecExit, RemoteExecSpec};
-use crate::exec_frame::{
-    self, ExecFrame, SIGNAL_SIGINT, SIGNAL_SIGKILL, SIGNAL_SIGTERM,
-};
+use crate::exec_frame::{self, ExecFrame};
+#[cfg(unix)]
+use crate::exec_frame::{SIGNAL_SIGINT, SIGNAL_SIGKILL, SIGNAL_SIGTERM};
 use super::files::Scope;
 use super::Duplex;
 use serde_json::json;

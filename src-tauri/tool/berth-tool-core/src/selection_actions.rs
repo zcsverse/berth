@@ -70,11 +70,11 @@ pub fn parse(raw: &Value) -> (Vec<SelectionAction>, Vec<AssetDiagnostic>) {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if !text.trim().is_empty() => {
                 // 允许宿主内置图标名（不含 `/` 与 `.`）或包内相对路径。
-                if text.contains('/') || text.contains('.') {
-                    if package_path(item.get("icon")).is_none() {
-                        fail("icon must be a built-in icon name or a path inside the package");
-                        continue;
-                    }
+                if (text.contains('/') || text.contains('.'))
+                    && package_path(item.get("icon")).is_none()
+                {
+                    fail("icon must be a built-in icon name or a path inside the package");
+                    continue;
                 }
                 Some(text.trim().to_owned())
             }

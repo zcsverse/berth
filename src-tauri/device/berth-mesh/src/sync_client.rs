@@ -912,13 +912,13 @@ impl HubSyncEngine {
                                     updated_by: item.updated_by.clone(),
                                     deleted: item.deleted,
                                 };
-                                if state.apply_header(header) && !item.deleted {
-                                    state.body_cache.put(item.clone());
-                                } else if !item.deleted
-                                    && state
-                                        .catalog
-                                        .get(&key)
-                                        .is_some_and(|h| !h.deleted && h.revision == item.revision)
+                                let applied = state.apply_header(header);
+                                if !item.deleted
+                                    && (applied
+                                        || state
+                                            .catalog
+                                            .get(&key)
+                                            .is_some_and(|h| !h.deleted && h.revision == item.revision))
                                 {
                                     state.body_cache.put(item.clone());
                                 }
