@@ -33,7 +33,7 @@ import { connectDevice } from "@/lib/transport"
 import { refreshTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
 import { refreshAgentPanes } from "@/lib/terminal/agent-panes"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { isMainMember, mainFolderId } from "@/lib/workspace/projects"
+import { mainFolderId } from "@/lib/workspace/projects"
 import type { FolderDetail } from "@/lib/types"
 import {
   deviceFolderId,
@@ -247,10 +247,12 @@ export function shownDeviceFolders(
   shown: readonly string[]
 ): FolderDetail[] {
   if (!overview || shown.length === 0) return []
+  // O02：用户首次直接点开远端 worktree 时，`shown` 中记录的是该 worktree 路径；
+  // 需反查所属主项目 ID，连同主项目及该 worktree 成员一并加载到侧栏，避免一直等不到目标成员。
   const mains = new Set(
     overview.projects
-      .filter((item) => isMainMember(item) && shown.includes(item.path))
-      .map((item) => item.id)
+      .filter((item) => shown.includes(item.path))
+      .map((item) => mainFolderId(item))
   )
   return overview.projects
     .filter((item) => mains.has(mainFolderId(item)))

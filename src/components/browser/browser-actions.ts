@@ -19,6 +19,12 @@ export interface BrowserActionRequest {
     | "back"
     | "forward"
     | "reload"
+    | "stop"
+    | "nav_state"
+    | "devtools"
+    | "find"
+    | "stop_find"
+    | "zoom"
     | "close"
     | "list"
     | "eval"
@@ -30,6 +36,7 @@ export interface BrowserActionRequest {
     | "screenshot"
     | "mouse"
     | "input"
+    | "theme_selection"
   tabId?: string
   url?: string
   x?: number
@@ -48,6 +55,58 @@ export interface BrowserActionRequest {
   deltaY?: number
   key?: string
   quality?: number
+  mode?: "toggle" | "open" | "close" | "in" | "out" | "reset" | "get"
+  query?: string
+  forward?: boolean
+  matchCase?: boolean
+  findNext?: boolean
+  percent?: number
+  color?: string
+}
+
+export interface BrowserSelectionEvent {
+  tabId: string
+  text: string
+  rect: {
+    left: number
+    top: number
+    right: number
+    bottom: number
+  }
+  url?: string
+  title?: string
+}
+
+export interface BrowserContextMenuEvent {
+  tabId: string
+  x: number
+  y: number
+  selectionText?: string
+  linkUrl?: string | null
+  srcUrl?: string | null
+  isEditable?: boolean
+  url?: string
+  title?: string
+}
+
+export interface BrowserNavState {
+  canGoBack: boolean
+  canGoForward: boolean
+  isLoading: boolean
+}
+
+export interface BrowserNavStateEvent extends BrowserNavState {
+  tabId: string
+}
+
+export type BrowserDownloadState = "started" | "completed" | "failed"
+
+export interface BrowserDownloadEvent {
+  tabId: string
+  id: string
+  fileName: string
+  path?: string | null
+  state: BrowserDownloadState
 }
 
 export interface BrowserScreenshotResult {
@@ -162,6 +221,28 @@ export function openBrowserTab(
     type: "browser",
   })
   return id
+}
+
+/** 将后端推送的 `browser://download` 事件归并到当前 Tab 的最近下载记录。 */
+export function reduceBrowserDownloadEvent(
+  current: BrowserDownloadEvent | null,
+  event: BrowserDownloadEvent,
+  tabId: string
+): BrowserDownloadEvent | null {
+  if (event.tabId !== tabId) return current
+  const fileName =
+    event.fileName?.trim() ||
+    (current && current.id === event.id ? current.fileName : "") ||
+    "download"
+  const path =
+    event.path ?? (current && current.id === event.id ? current.path : null)
+  return {
+    tabId: event.tabId,
+    id: event.id,
+    fileName,
+    path,
+    state: event.state,
+  }
 }
 
 /** 根据原生 WebView 导航/标题事件更新对应 Browser Tab 的元数据。 */

@@ -23,6 +23,7 @@ pub fn call(host: &Host, name: &str, params: &Value) -> Option<ApiResult> {
     match name {
         "fetch" => Some(fetch(params, &host.cancel)),
         "fetchAll" => Some(fetch_all(params, &host.cancel)),
+        "fetchFirst" => Some(fetch_first(params, &host.cancel)),
         _ => None,
     }
 }
@@ -53,6 +54,67 @@ fn fetch_all(params: &Value, cancel: &AtomicBool) -> ApiResult {
         }
     }
     Ok(Value::Array(results))
+}
+
+/// 并发发出一组请求，返回第一个 2xx 响应 `{ index, status, headers, text }`；
+/// 其余未完成的请求结果丢弃。全部失败或非 2xx 时返回最后一条错误。
+fn fetch_first(params: &Value, cancel: &AtomicBool) -> ApiResult {
+    let Value::Array(requests) = &params["requests"] else {
+        return Err(ApiError::invalid("requests must be an array"));
+    };
+    if requests.is_empty() {
+        return Err(ApiError::invalid("requests must not be empty"));
+    }
+    let specs: Vec<Spec> = requests
+        .iter()
+        .map(Spec::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let total = specs.len();
+    let (sender, receiver) = mpsc::channel();
+    for (index, spec) in specs.into_iter().enumerate() {
+        let tx = sender.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((index, perform(&spec)));
+        });
+    }
+    drop(sender);
+
+    let mut remaining = total;
+    let mut last_error: Option<ApiError> = None;
+    while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ApiError::new(Reason::Cancelled, "cancelled"));
+        }
+        match receiver.recv_timeout(CANCEL_POLL) {
+            Ok((index, Ok(mut reply))) => {
+                remaining -= 1;
+                let status = reply["status"].as_u64().unwrap_or(0);
+                if (200..300).contains(&status) {
+                    if let Some(obj) = reply.as_object_mut() {
+                        obj.insert("index".into(), json!(index));
+                    }
+                    return Ok(reply);
+                }
+                let snippet: String = reply["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(180)
+                    .collect();
+                last_error = Some(ApiError::new(
+                    Reason::Internal,
+                    format!("HTTP {status}: {snippet}"),
+                ));
+            }
+            Ok((_, Err(error))) => {
+                remaining -= 1;
+                last_error = Some(error);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err(last_error.unwrap_or_else(|| ApiError::new(Reason::Internal, "all requests failed")))
 }
 
 /// 一个请求的参数（`fetch` 的 `{url, method, headers, body, timeoutMs, retry}`）。
@@ -298,5 +360,22 @@ mod tests {
         let error = fetch(&json!({ "url": url }), &cancel).unwrap_err();
         assert_eq!(error.reason, Reason::Cancelled);
         assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn http_fetch_first_returns_fastest_2xx_without_waiting_slow() {
+        let slow = serve(|_| (3_000, 200));
+        let fast = serve(|_| (30, 200));
+        let fail = serve(|_| (0, 502));
+        let started = Instant::now();
+        let reply = fetch_first(
+            &json!({ "requests": [{ "url": slow }, { "url": fail }, { "url": fast }] }),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(reply["index"], 2);
+        assert_eq!(reply["status"], 200);
+        assert_eq!(reply["text"], "ok");
     }
 }

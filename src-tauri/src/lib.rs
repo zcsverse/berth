@@ -8,7 +8,7 @@ pub(crate) static HEADLESS: std::sync::LazyLock<bool> =
 pub use berth_core::{
     app_error, backgrounds, berth_agents, berth_tasks, control, data_watch, devices, git, knowledge,
     logging, model_provider, models, platform, preview_watch, remote, sessions, system_resources,
-    terminal, tool, translate, versioned_file_responder, workspace_state,
+    terminal, tool, versioned_file_responder, workspace_state,
 };
 pub mod commands;
 #[cfg(feature = "tauri-runtime")]
@@ -412,8 +412,6 @@ mod tauri_app {
                     }
                 }
                 let db = app.state::<db::AppDatabase>();
-                // 远程访问页：按设置页填写的监听地址绑定；没填或没设密码不监听。
-                tauri::async_runtime::spawn(crate::core_bridge::host_remote(app.handle().clone()));
 
                 // Load saved appearance settings before any window is created.
                 tauri::async_runtime::block_on(windows::load_saved_zoom(&db.conn));
@@ -472,6 +470,10 @@ mod tauri_app {
                         windows::post_window_setup(&w);
                     }
                 }
+
+                // 远程访问页：放在主窗口创建之后再监听，避免窗口尚未就绪时远程重连立即落入
+                // `TauriShell::invoke` 触发瞬态失败或占位页竞态；没填地址或没设密码时不监听。
+                tauri::async_runtime::spawn(crate::core_bridge::host_remote(app.handle().clone()));
 
                 Ok(())
             })

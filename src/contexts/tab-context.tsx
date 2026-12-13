@@ -99,9 +99,12 @@ export function TabProvider({ children }: TabProviderProps) {
   const inventoryDescriptors = terminalInventory.descriptors
   const inventoryHasSnapshot = terminalInventory.hasSuccessfulSnapshot
   const inventoryStatus = terminalInventory.status
+  const inventoryDevices = terminalInventory.authoritativeDevices
   useEffect(() => {
     if (inventoryStatus === "ready" && inventoryHasSnapshot) {
-      useTabStore.getState().applyTerminalInventory(inventoryDescriptors)
+      useTabStore
+        .getState()
+        .applyTerminalInventory(inventoryDescriptors, inventoryDevices)
       // 清单读成功说明 termd 可达：先前因 termd 不可用断开的终端重新 attach，
       // 终端确实没了时 attach 收到 terminal_not_found 再按原路径清理。
       const runtime = useTerminalRuntimeStore.getState()
@@ -113,7 +116,12 @@ export function TabProvider({ children }: TabProviderProps) {
     } else if (inventoryStatus === "error") {
       useTabStore.getState().markTerminalInventoryUnavailable()
     }
-  }, [inventoryDescriptors, inventoryHasSnapshot, inventoryStatus])
+  }, [
+    inventoryDescriptors,
+    inventoryDevices,
+    inventoryHasSnapshot,
+    inventoryStatus,
+  ])
 
   // One app-level lifecycle subscriber set for known running terminals.
   // terminal://exit events are an immediate acceleration signal, not the

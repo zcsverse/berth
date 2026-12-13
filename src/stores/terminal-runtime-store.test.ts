@@ -12,6 +12,7 @@ import {
   useTerminalRuntimeStore,
 } from "./terminal-runtime-store"
 import { useTabStore } from "./tab-store"
+import { deviceTerminalId } from "@/lib/transport/device"
 
 const bytes = (text: string) => new TextEncoder().encode(text)
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -740,6 +741,31 @@ describe("terminal-runtime-store personal console", () => {
     expect(disconnectedGeneration).toBeGreaterThan(firstGeneration)
     expect(reattachedGeneration).toBeGreaterThan(disconnectedGeneration)
     expect(fake.attachments).toHaveLength(2)
+  })
+
+  it("disconnects and reattaches only the given device's terminals", async () => {
+    const fake = fakeStream()
+    const attached: string[] = []
+    __setTerminalStreamForTests({
+      attach(input) {
+        attached.push(input.terminalId)
+        return fake.stream.attach(input)
+      },
+    })
+    const on8 = deviceTerminalId(8, "a")
+    const on9 = deviceTerminalId(9, "b")
+    const actions = useTerminalRuntimeStore.getState()
+    await actions.attachTerminal(on8)
+    await actions.attachTerminal(on9)
+    attached.length = 0
+
+    actions.markTransportDisconnected(8)
+    const { sessions } = useTerminalRuntimeStore.getState()
+    expect(sessions[on8]?.status).toBe("disconnected")
+    expect(sessions[on9]?.status).not.toBe("disconnected")
+
+    await actions.reattachAfterReconnect(8)
+    expect(attached).toEqual([on8])
   })
 
   it("does not return an in-flight resize from an old attachment", async () => {

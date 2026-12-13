@@ -684,6 +684,9 @@ fn connected(params: &Value) -> Result<Arc<Node>, String> {
 /// 节点推送按流编号路由到的接收端。
 type PushSinks = Arc<Mutex<HashMap<u64, UnboundedSender<(Push, Vec<u8>)>>>>;
 
+/// 节点断开多久才记 warn：更短的断开会自己连上，不值得看。
+const DOWN_REPORT_AFTER: Duration = Duration::from_secs(10);
+
 /// 一台节点设备：唯一的节点连接与设备概览的磁盘缓存。
 pub(crate) struct Node {
     berth: String,
@@ -846,12 +849,14 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
     if let Some(node) = nodes.get(&id) {
         return Some(node.clone());
     }
-    let connector = if let Some(target_node_id) = mesh_target {
-        mesh_lazy_connector(data_dir_from_mount(mount_root), target_node_id)
+    let (connector, transport) = if let Some(target_node_id) = mesh_target {
+        let connector = mesh_lazy_connector(data_dir_from_mount(mount_root), target_node_id);
+        (connector, client::TransportKind::Mesh)
     } else {
-        client::ssh(target.to_owned(), client::node_command(&berth))
+        let connector = client::ssh(target.to_owned(), client::node_command(&berth));
+        (connector, client::TransportKind::Ssh)
     };
-    let (data, mut pushes) = Client::start(connector);
+    let (data, mut pushes) = Client::start_as(connector, transport);
     let push_sinks: PushSinks = Arc::new(Mutex::new(HashMap::new()));
     let sinks_for_router = push_sinks.clone();
     tokio::spawn(async move {
@@ -891,20 +896,45 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
         let mut quic_attempted_for_online = false;
         let mut probe_synced_for_online = false;
         let mut last_state = None;
+        // 断开起始时刻，以及是否已报过这次断开。
+        let mut down_since: Option<std::time::Instant> = None;
+        let mut down_reported = false;
         loop {
             let current = status.borrow_and_update().clone();
-            // 只在状态种类变化时记（在线时 RTT 每次心跳都变，不记）。
+            // 状态种类变化记 info（在线时 RTT 每次心跳都变，不记）；降级界面上看得到，不升 warn。
             let state = std::mem::discriminant(&current);
             if last_state != Some(state) {
                 last_state = Some(state);
-                match &current {
-                    client::Status::Offline { .. }
-                    | client::Status::Failed { .. }
-                    | client::Status::Degraded { .. } => {
-                        tracing::warn!("[device] 设备 {id} 节点连接：{current:?}")
+                tracing::info!("[device] 设备 {id} 节点连接：{current:?}");
+            }
+            // warn 只报真断开：断开超过 DOWN_REPORT_AFTER 才报（重启时旧进程一两秒后才放开 mesh 身份、
+            // 偶发丢一次心跳都会很快连上）；每次重连失败都会更新状态，届时再判。报过的断开恢复时再报一条，带断了多久。
+            match &current {
+                client::Status::Offline { error, reason_code, .. } => {
+                    let since = *down_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= DOWN_REPORT_AFTER && !down_reported {
+                        down_reported = true;
+                        tracing::warn!("[device] 设备 {id} 断开：{error}（{reason_code:?}），自动重连中");
                     }
-                    _ => tracing::info!("[device] 设备 {id} 节点连接：{current:?}"),
                 }
+                client::Status::Failed { error, reason_code } => {
+                    down_since.get_or_insert_with(std::time::Instant::now);
+                    if !down_reported {
+                        down_reported = true;
+                        tracing::warn!("[device] 设备 {id} 断开：{error}（{reason_code:?}），不再自动重连");
+                    }
+                }
+                client::Status::Online { .. } | client::Status::Degraded { .. } => {
+                    if let Some(since) = down_since.take() {
+                        if std::mem::take(&mut down_reported) {
+                            tracing::warn!(
+                                "[device] 设备 {id} 已恢复，断开 {} 秒",
+                                since.elapsed().as_secs()
+                            );
+                        }
+                    }
+                }
+                client::Status::Connecting { .. } => {}
             }
             emit_event(
                 &events,
@@ -1325,6 +1355,33 @@ async fn load_device_row(
         .ok_or_else(|| "device not found".to_owned())
 }
 
+/// 已在线的节点连接：运维请求优先走它（组网设备没有 ssh 地址，只能走这里）。
+fn online_node(id: i32) -> Option<Arc<Node>> {
+    NODES
+        .lock()
+        .expect("nodes lock")
+        .get(&id)
+        .cloned()
+        .filter(|node| node.data.status().borrow().is_online())
+}
+
+/// 运维请求经节点通道；对方不认识这个请求报 `device.berthOutdated`。
+async fn node_maintain(node: &Node, request: &Request, deadline: Duration) -> Result<Value, String> {
+    node.data
+        .request(request, &[], deadline)
+        .await
+        .map(|(value, _)| value)
+        .map_err(|error| stats_node_error(&error))
+}
+
+/// 没有在线节点时的 ssh 路径；组网设备没有 ssh 地址，直接报离线。
+fn ssh_fallback_target(row: &device::Model) -> Result<&str, String> {
+    if berth_mesh::parse_mesh_target(&row.ssh_target).is_some() {
+        return Err("device.offline".into());
+    }
+    Ok(&row.ssh_target)
+}
+
 /// 平滑重启远端 `berth serve`（不动 `berth-termd`）。
 async fn device_restart_serve(
     conn: &sea_orm::DatabaseConnection,
@@ -1332,9 +1389,12 @@ async fn device_restart_serve(
     params: &Value,
 ) -> Result<Value, String> {
     let row = load_device_row(conn, params).await?;
+    if let Some(node) = online_node(row.id) {
+        return node_maintain(&node, &Request::ServiceRestart, CHECK_DEADLINE).await;
+    }
     let berth = stored_berth(mount_root, row.id).unwrap_or_else(|| "berth".into());
     let cmd = format!("{} service restart", sh_quote(&berth));
-    let out = ssh_exec_remote(&row.ssh_target, &cmd, Duration::from_secs(30)).await?;
+    let out = ssh_exec_remote(ssh_fallback_target(&row)?, &cmd, Duration::from_secs(30)).await?;
     Ok(json!({ "ok": true, "output": out.trim() }))
 }
 
@@ -1346,13 +1406,17 @@ async fn device_logs(
 ) -> Result<Value, String> {
     let row = load_device_row(conn, params).await?;
     let lines = params["lines"].as_u64().unwrap_or(200).clamp(10, 2000);
+    if let Some(node) = online_node(row.id) {
+        let request = Request::ServiceLogs { lines: lines as u32 };
+        return node_maintain(&node, &request, Duration::from_secs(25)).await;
+    }
     let berth = stored_berth(mount_root, row.id).unwrap_or_else(|| "berth".into());
     let script = format!(
         "{} service logs -n {lines} 2>&1 || tail -n {lines} \"$HOME\"/.berth/logs/*.log 2>&1 || true",
         sh_quote(&berth)
     );
     let cmd = format!("sh -c {}", sh_quote(&script));
-    let logs = ssh_exec_remote(&row.ssh_target, &cmd, Duration::from_secs(20)).await?;
+    let logs = ssh_exec_remote(ssh_fallback_target(&row)?, &cmd, Duration::from_secs(20)).await?;
     Ok(json!({ "logs": logs }))
 }
 
@@ -1364,16 +1428,27 @@ async fn device_self_update(
     params: &Value,
 ) -> Result<Value, String> {
     let row = load_device_row(conn, params).await?;
-    let berth = stored_berth(mount_root, row.id).unwrap_or_else(|| "berth".into());
-    let version_arg = params["version"]
+    let version = params["version"]
         .as_str()
         .map(str::trim)
         .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
-        .map(|v| format!(" --version {}", sh_quote(v)))
+        .map(str::to_owned);
+    if let Some(node) = online_node(row.id) {
+        // 节点回复后自己在后台重启 serve，连接随之断开重连，不必这里 retry。
+        let request = Request::SelfUpdate { version };
+        return node_maintain(&node, &request, Duration::from_secs(130)).await;
+    }
+    let target = ssh_fallback_target(&row)?;
+    let berth = stored_berth(mount_root, row.id).unwrap_or_else(|| "berth".into());
+    if berth_node::server::maintain::is_desktop_cli(&berth) {
+        return Err("device.desktopInstall".into());
+    }
+    let version_arg = version
+        .map(|v| format!(" --version {}", sh_quote(&v)))
         .unwrap_or_default();
     let cmd = format!("{} self-update{version_arg}", sh_quote(&berth));
-    let out = ssh_exec_remote(&row.ssh_target, &cmd, Duration::from_secs(120)).await?;
-    if let Ok(found) = probe(&row.ssh_target, Some(&berth)).await {
+    let out = ssh_exec_remote(target, &cmd, Duration::from_secs(120)).await?;
+    if let Ok(found) = probe(target, Some(&berth)).await {
         store_berth(mount_root, row.id, found.as_deref());
     }
     if let Some(n) = node(emitter, mount_root, &row) {
@@ -2049,26 +2124,10 @@ async fn get_or_start_mesh_handle(
         conn: Arc::default(),
     };
     let hub = berth_node::server::Hub::new(Arc::new(host), MESH_SESSION_LINGER);
-    let started = berth_mesh::MeshInboundDaemon::start(
-        &key,
-        env!("CARGO_PKG_VERSION"),
-        move |accepted| {
-            let hub = hub.clone();
-            async move {
-                let berth_node::client::Link {
-                    reader,
-                    writer,
-                    guard,
-                    ..
-                } = accepted.into_link();
-                hub.serve(reader, writer).await;
-                drop(guard);
-            }
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?
-    .ok_or_else(|| "device.meshNotJoined".to_owned())?;
+    let started = berth_mesh::MeshInboundDaemon::start_hub(&key, env!("CARGO_PKG_VERSION"), hub)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "device.meshNotJoined".to_owned())?;
 
     let handle = Arc::new(started);
     let mut cache = MESH_INBOUND.lock().await;
@@ -2107,8 +2166,19 @@ impl MeshHost {
             .await
     }
 
+    /// 文件访问范围：宿主库里全部项目的根目录（与 CLI 节点同口径）。
+    async fn scope(&self) -> Result<berth_node::server::files::Scope, ApiError> {
+        use berth_project_core::service::catalog::{list_catalog, CatalogScope};
+        let roots: Vec<PathBuf> = list_catalog(self.conn().await?, CatalogScope::All)
+            .await
+            .map_err(|e| ApiError::new("internal", e.to_string()))?
+            .into_iter()
+            .map(|entry| PathBuf::from(entry.path))
+            .collect();
+        Ok(berth_node::server::files::Scope::new(roots))
+    }
+
     async fn answer(&self, request: Request, body: Vec<u8>) -> berth_node::server::Answer {
-        use berth_node::server::files;
         use berth_project_core::service::catalog::{list_catalog, CatalogScope};
         use berth_project_core::service::folder_service;
 
@@ -2117,11 +2187,12 @@ impl MeshHost {
         match request {
             Request::Device => {
                 // 与 CLI 节点一致：还没有库时项目为空，概览照常回答。
-                let projects = match self.conn().await {
-                    Ok(conn) => folder_service::list_open_folder_details(conn)
+                let conn = self.conn().await.ok();
+                let projects = match conn {
+                    Some(conn) => folder_service::list_open_folder_details(conn)
                         .await
                         .map_err(|e| internal(e.to_string()))?,
-                    Err(_) => Vec::new(),
+                    None => Vec::new(),
                 };
                 // 回答的就是宿主本身：设备 socket 在即 GUI 远程访问可用（只有 unix 有设备 socket）。
                 #[cfg(unix)]
@@ -2131,26 +2202,45 @@ impl MeshHost {
                 };
                 #[cfg(not(unix))]
                 let window: Option<String> = None;
-                value(json!({
-                    "window": window,
-                    "hostable": false,
-                    "host": sysinfo::System::host_name().unwrap_or_else(|_| default_mesh_device_name()),
-                    "os": std::env::consts::OS,
-                    "arch": std::env::consts::ARCH,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "protocol": berth_node::PROTOCOL_VERSION,
-                    "remote": berth_node::REMOTE_PROTOCOL,
-                    "home": std::env::var("HOME").unwrap_or_default(),
-                    "activeTerminals": active_terminal_count().await,
-                    "projects": projects,
-                }))
-            }
-            Request::Dirs { path } => {
-                blocking_answer(move || files::dirs(path.as_deref()).map(|v| (v, Vec::new()))).await
+                let active_terminals =
+                    berth_term_sdk::Terminal::count_sessions(Duration::from_millis(400)).await;
+                // 终端按全部项目归属，与宿主 GUI 的 `terminal_list_sessions` 同一份扫描。
+                let catalog = match conn {
+                    Some(conn) => list_catalog(conn, CatalogScope::All)
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let namespace = berth_project_core::instance::DataInstance::existing_only(
+                    &self.data_dir,
+                    crate::db::database_file_name(),
+                )
+                .namespace_key()
+                .unwrap_or_default();
+                let terminals = crate::terminal::manager::overview_terminals(
+                    &namespace,
+                    &catalog,
+                    Duration::from_millis(400),
+                )
+                .await;
+                value(berth_node::server::device_overview(
+                    window,
+                    false,
+                    projects,
+                    active_terminals,
+                    terminals,
+                ))
             }
             Request::ProjectAdd { path } => {
-                if !Path::new(&path).is_absolute() || !Path::new(&path).is_dir() {
-                    return Err(ApiError::new("invalid", format!("{path} is not an existing absolute directory")));
+                // 与 CLI 节点（`project::add_entry`）同口径：相对路径 `invalid`，目录不存在 `not_found`。
+                if !Path::new(&path).is_absolute() {
+                    return Err(ApiError::new("invalid", "project path must be absolute"));
+                }
+                if !Path::new(&path).is_dir() {
+                    return Err(ApiError::new(
+                        "not_found",
+                        format!("project path '{path}' is not an existing directory"),
+                    ));
                 }
                 let detail = folder_service::open_project(self.conn().await?, &path)
                     .await
@@ -2162,38 +2252,9 @@ impl MeshHost {
                     is_open: true,
                 }))
             }
-            Request::Stats => {
-                let probe = local_probe(&self.data_dir.join("remote"));
-                blocking_answer(move || {
-                    let stats = berth_node::stats::collect().map_err(internal)?;
-                    let _ = probe.record_net_sample(stats.net.rx, stats.net.tx);
-                    Ok((json!(stats), Vec::new()))
-                })
-                .await
-            }
-            Request::ProbeSync { config } => {
-                local_probe(&self.data_dir.join("remote")).sync(config);
-                value(json!({ "ok": true }))
-            }
-            Request::ProbeSnapshot => {
-                let probe = local_probe(&self.data_dir.join("remote"));
-                blocking_answer(move || Ok((json!(probe.snapshot()), Vec::new()))).await
-            }
-            Request::ProbeHistory { hours } => {
-                let probe = local_probe(&self.data_dir.join("remote"));
-                blocking_answer(move || Ok((json!(probe.history(hours)), Vec::new()))).await
-            }
             request => {
-                let roots: Vec<PathBuf> = list_catalog(self.conn().await?, CatalogScope::All)
-                    .await
-                    .map_err(|e| internal(e.to_string()))?
-                    .into_iter()
-                    .map(|entry| PathBuf::from(entry.path))
-                    .collect();
-                blocking_answer(move || {
-                    files::request(&files::Scope::new(roots), request, &body)
-                })
-                .await
+                let probe = local_probe(&self.data_dir.join("remote"));
+                berth_node::server::common_request(probe, self.scope(), request, body).await
             }
         }
     }
@@ -2225,58 +2286,16 @@ impl berth_node::server::Handler for MeshHost {
             Box::pin(async { None })
         }
     }
-}
 
-/// mesh 入站阻塞请求（目录、文件、资源采集）同时最多占几个阻塞线程。远端请求碰到挂死的
-/// 网络盘 / FUSE 会永久阻塞：有上限时最多卡住这么多个，不会耗尽整个阻塞线程池
-/// （2026-12 一次挂死让宿主 512 个阻塞线程全部卡住，本机与远端命令一起无限排队）。
-const BLOCKING_LIMIT: usize = 16;
-/// 等一个阻塞请求的上限；超时后线程仍在跑，名额等它真正结束才还。
-const BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
-static BLOCKING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BLOCKING_LIMIT);
-
-async fn blocking_answer(
-    work: impl FnOnce() -> berth_node::server::Answer + Send + 'static,
-) -> berth_node::server::Answer {
-    blocking_answer_in(&BLOCKING_SLOTS, BLOCKING_TIMEOUT, work).await
-}
-
-/// 名额满了直接回 `busy`，不排队；名额随任务进阻塞线程，任务结束才释放。
-async fn blocking_answer_in(
-    slots: &'static tokio::sync::Semaphore,
-    timeout: Duration,
-    work: impl FnOnce() -> berth_node::server::Answer + Send + 'static,
-) -> berth_node::server::Answer {
-    let permit = slots
-        .try_acquire()
-        .map_err(|_| ApiError::new("busy", "host is busy with other device requests"))?;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        work()
-    });
-    match tokio::time::timeout(timeout, task).await {
-        Ok(joined) => joined.map_err(|e| ApiError::new("internal", e.to_string()))?,
-        Err(_) => {
-            tracing::warn!("[device] 阻塞请求超过 {}s 未返回，先回超时", timeout.as_secs());
-            Err(ApiError::new("timeout", "host request timed out"))
-        }
-    }
-}
-
-/// 本机终端数（设备概览展示用）；终端服务连不上为 0。
-async fn active_terminal_count() -> usize {
-    let timeout = Duration::from_millis(400);
-    let Ok(Ok(client)) = tokio::time::timeout(
-        timeout,
-        berth_term_sdk::Terminal::connect(berth_term_sdk::TerminalEndpoint::Default),
-    )
-    .await
-    else {
-        return 0;
-    };
-    match tokio::time::timeout(timeout, client.list_sessions()).await {
-        Ok(Ok(sessions)) => sessions.len(),
-        _ => 0,
+    fn open_exec(
+        &self,
+        spec: berth_node::api::RemoteExecSpec,
+    ) -> berth_node::server::BoxFuture<Result<Box<dyn berth_node::server::Duplex>, ApiError>> {
+        let host = self.clone();
+        Box::pin(async move {
+            let scope = host.scope().await?;
+            berth_node::server::exec::open_exec(&scope, host.data_dir, spec).await
+        })
     }
 }
 
@@ -2332,6 +2351,8 @@ async fn device_mesh_status(mount_root: &Path) -> Result<Value, String> {
             "deviceName": membership.device_name,
             "hubUrl": membership.hub_url,
             "relayUrl": resp.relay_url,
+            // 本机是否管理端（只有管理端能操作同网其他设备）；旧版守望节点不报角色时为 null
+            "controller": resp.peers.iter().find(|p| p.node_id == membership.node_id).and_then(|p| p.controller),
             "peers": resp.peers,
         })),
         Err(err) => Ok(json!({
@@ -2540,31 +2561,6 @@ async fn sync_mesh_peers_into_db(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn blocking_answer_stuck_task_times_out_and_does_not_queue_others() {
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let (release, stuck) = std::sync::mpsc::channel::<()>();
-        let timeout = Duration::from_millis(50);
-        let first = blocking_answer_in(&SLOTS, timeout, move || {
-            let _ = stuck.recv();
-            Ok((Value::Null, Vec::new()))
-        })
-        .await;
-        assert_eq!(first.unwrap_err().kind, "timeout");
-        // 卡住的任务仍占着名额：后来的直接 busy，不排队等它。
-        let second = blocking_answer_in(&SLOTS, timeout, || Ok((Value::Null, Vec::new()))).await;
-        assert_eq!(second.unwrap_err().kind, "busy");
-        release.send(()).unwrap();
-        for _ in 0..100 {
-            if SLOTS.available_permits() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let third = blocking_answer_in(&SLOTS, timeout, || Ok((json!(1), Vec::new()))).await;
-        assert_eq!(third.unwrap().0, json!(1));
-    }
 
     #[test]
     fn ssh_config_hosts_skips_patterns_and_comments() {

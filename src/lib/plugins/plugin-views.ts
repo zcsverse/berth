@@ -42,6 +42,17 @@ export type PluginEditor = {
   permissions: string[]
 }
 
+/** 启用插件声明的一个划词菜单动作（§4）：选中文本时在胶囊菜单展示，点击运行脚本并渲染结果面板。 */
+export type PluginSelectionAction = {
+  plugin: string
+  id: string
+  title: string | Record<string, string>
+  /** 宿主固定图标名（如 `languages`），或 data URL。 */
+  icon?: string | null
+  script: string
+  hasSettings: boolean
+}
+
 /** 宿主的固定图标名（§4.1，只增不改）；图标组件在视图面板里对应。 */
 export const VIEW_ICONS = [
   "star",
@@ -143,7 +154,12 @@ type Request =
     }
 
 type Response =
-  | { type: "list"; views: PluginView[]; editors?: PluginEditor[] }
+  | {
+      type: "list"
+      views: PluginView[]
+      editors?: PluginEditor[]
+      selectionActions?: PluginSelectionAction[]
+    }
   | { type: "rendered"; view: unknown }
   | { type: "done"; result: unknown }
 
@@ -365,16 +381,18 @@ export const pluginSidebarViewId = (view: { plugin: string; id: string }) =>
 
 const NO_SUFFIXES: string[] = []
 
-/** 启用插件的视图与编辑器；进入应用与离开设置（可能刚启停插件）时刷新。 */
+/** 启用插件的视图、编辑器与划词动作；进入应用与离开设置（可能刚启停插件）时刷新。 */
 export const usePluginViewsStore = create<{
   views: PluginView[]
   editors: PluginEditor[]
+  selectionActions: PluginSelectionAction[]
   /** 所有编辑器的后缀（同一引用直到列表变化），给文件分类用。 */
   editorSuffixes: string[]
   load: () => Promise<void>
 }>((set) => ({
   views: [],
   editors: [],
+  selectionActions: [],
   editorSuffixes: NO_SUFFIXES,
   load: async () => {
     try {
@@ -384,11 +402,17 @@ export const usePluginViewsStore = create<{
       set({
         views: response.views,
         editors,
+        selectionActions: response.selectionActions ?? [],
         editorSuffixes: editors.flatMap((editor) => editor.suffixes),
       })
     } catch {
       // 非桌面环境或命令不可用：没有插件视图。
-      set({ views: [], editors: [], editorSuffixes: NO_SUFFIXES })
+      set({
+        views: [],
+        editors: [],
+        selectionActions: [],
+        editorSuffixes: NO_SUFFIXES,
+      })
     }
   },
 }))

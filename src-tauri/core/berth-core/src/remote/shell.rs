@@ -2,9 +2,79 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 pub use hyper::HeaderMap;
+use serde::Deserialize;
 use serde_json::Value;
+
+/// 远程浏览器投屏的一帧原始图像（JPEG/WebP 字节，未经 Base64）。
+#[derive(Debug)]
+pub struct BrowserStreamFrame {
+    pub bytes: Vec<u8>,
+    pub width: f64,
+    pub height: f64,
+    pub url: String,
+    pub title: String,
+    pub mime: &'static str,
+}
+
+/// 远程浏览器经 WebSocket 发往宿主的交互与控制指令。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum BrowserStreamControl {
+    Resize {
+        width: f64,
+        height: f64,
+        #[serde(default = "default_dpr")]
+        dpr: f64,
+    },
+    Mouse {
+        kind: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        buttons: Option<i64>,
+        #[serde(rename = "clickCount", default)]
+        click_count: Option<i64>,
+        #[serde(rename = "deltaX", default)]
+        delta_x: Option<f64>,
+        #[serde(rename = "deltaY", default)]
+        delta_y: Option<f64>,
+        #[serde(default)]
+        modifiers: Option<i64>,
+    },
+    Key {
+        kind: String,
+        key: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        modifiers: Option<i64>,
+        #[serde(default)]
+        vk: Option<i64>,
+    },
+    InsertText {
+        text: String,
+    },
+    Refresh,
+}
+
+fn default_dpr() -> f64 {
+    1.0
+}
+
+/// 宿主返回的浏览器投屏会话句柄：
+/// - `frames` 使用 `watch` 通道，天然只保留最新帧、慢连接自动跳帧不积压；
+/// - `control` 被 drop 时表示 WebSocket 已关闭，宿主据此减少订阅计数并停止 Screencast。
+pub struct BrowserStreamSession {
+    pub frames: tokio::sync::watch::Receiver<Option<Arc<BrowserStreamFrame>>>,
+    pub control: tokio::sync::mpsc::UnboundedSender<BrowserStreamControl>,
+}
 
 /// 命令入参：JSON 参数对象或原始字节（终端输入等）。
 pub enum InvokeBody {
@@ -44,5 +114,16 @@ pub trait Shell: Send + Sync + 'static {
     /// 当前宿主是否为无头模式（`berth-host` 或 `berth-gui --headless`）。
     fn headless(&self) -> bool {
         false
+    }
+    /// 启动指定浏览器 Tab 的实时投屏会话（CDP Screencast）；不支持时返回 `None`。
+    fn start_browser_stream(
+        &self,
+        _tab_id: String,
+        _url: Option<String>,
+        _width: f64,
+        _height: f64,
+        _dpr: f64,
+    ) -> Option<BrowserStreamSession> {
+        None
     }
 }

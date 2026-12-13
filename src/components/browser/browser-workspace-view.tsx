@@ -2,16 +2,27 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Download,
   ExternalLink,
+  Link2,
+  Loader2,
   RefreshCw,
   Send,
+  X,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
-import { openUrl } from "@/lib/platform"
+import { openUrl, revealItemInDir, subscribe } from "@/lib/platform"
 import { isRemoteBrowser } from "@/lib/transport/detect"
-import { subscribeNativeOcclusion } from "@/lib/native-occlusion"
+import {
+  NATIVE_OCCLUDER_ATTR,
+  subscribeNativeOcclusion,
+} from "@/lib/native-occlusion"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { BrowserWorkspaceTab } from "@/lib/files/file-workspace-tab"
@@ -23,15 +34,63 @@ import {
   FileViewerToolbar,
 } from "@/components/files/file-viewer-runtime"
 import {
+  copyPlainToClipboard,
+  useOptionalPointer,
+  type PointerMenuExtraAction,
+  type PointerSelection,
+} from "@/pointer"
+import {
   browserAction,
   nextPlacementSeq,
   normalizeBrowserUrl,
+  openBrowserTab,
+  reduceBrowserDownloadEvent,
   updateBrowserTabMeta,
   type BrowserConsoleEntry,
+  type BrowserContextMenuEvent,
+  type BrowserDownloadEvent,
+  type BrowserNavState,
+  type BrowserNavStateEvent,
   type BrowserScreenshotResult,
+  type BrowserSelectionEvent,
   type BrowserSnapshot,
 } from "./browser-actions"
+import {
+  recordBrowserHistory,
+  searchBrowserHistory,
+  type BrowserHistoryEntry,
+} from "./browser-history"
 import { RemoteBrowserCanvas } from "./remote-browser-canvas"
+
+function isHttpUrl(raw?: string | null): raw is string {
+  return Boolean(raw && /^https?:\/\//i.test(raw.trim()))
+}
+
+/** 读取 Berth 当前主题的 `--selection` 颜色并转为标准 rgb/rgba，避免部分网页不识别 oklch。 */
+function resolveThemeSelectionColor(): string {
+  if (typeof window === "undefined") return ""
+  const raw = getComputedStyle(document.documentElement)
+    .getPropertyValue("--selection")
+    .trim()
+  if (!raw) return ""
+  try {
+    const canvas = document.createElement("canvas")
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })
+    if (!ctx) return raw
+    ctx.fillStyle = "rgb(1, 2, 3)"
+    const sentinel = ctx.fillStyle
+    ctx.fillStyle = raw
+    if (ctx.fillStyle === sentinel) return raw
+    ctx.fillRect(0, 0, 1, 1)
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data
+    if (a === 0) return raw
+    return a === 255
+      ? `rgb(${r}, ${g}, ${b})`
+      : `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`
+  } catch {
+    return raw
+  }
+}
 
 /**
  * 通用浏览器 Tab 内容区：
@@ -49,29 +108,62 @@ export function BrowserWorkspaceView({
   active: boolean
 }) {
   const t = useTranslations("Browser")
+  const tPointer = useTranslations("Pointer")
   const remote = isRemoteBrowser()
   const { isActive: settingsActive } = useSettingsWorkspace()
   const { send: sendToAgent } = useSendToAgent()
+  const pointer = useOptionalPointer()
+  const pointerRef = useRef(pointer)
+  const sendToAgentRef = useRef(sendToAgent)
+  const browserMenuOwnedRef = useRef(false)
+  useEffect(() => {
+    pointerRef.current = pointer
+    if (!pointer?.isMenuOpen) {
+      browserMenuOwnedRef.current = false
+    }
+  }, [pointer])
+  useEffect(() => {
+    sendToAgentRef.current = sendToAgent
+  }, [sendToAgent])
 
   const [address, setAddress] = useState(tab.url)
+  const [addressFocused, setAddressFocused] = useState(false)
+  const [historyMatches, setHistoryMatches] = useState<BrowserHistoryEntry[]>(
+    []
+  )
+  const [activeHistoryIndex, setActiveHistoryIndex] = useState(-1)
   const [remoteRefresh, setRemoteRefresh] = useState(0)
   const [sendingToAgent, setSendingToAgent] = useState(false)
   const [occluded, setOccluded] = useState(false)
+  const [navState, setNavState] = useState<BrowserNavState>({
+    canGoBack: false,
+    canGoForward: false,
+    isLoading: false,
+  })
+  const [devtoolsOpen, setDevtoolsOpen] = useState(false)
+  const [zoomPercent, setZoomPercent] = useState(100)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState("")
+  const [latestDownload, setLatestDownload] =
+    useState<BrowserDownloadEvent | null>(null)
   // 让位期间垫在网页区的最后一帧（原生 WebView 隐藏后这里否则是空白）
   const [frozenFrame, setFrozenFrame] = useState<string | null>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const addressInputRef = useRef<HTMLInputElement | null>(null)
+  const findInputRef = useRef<HTMLInputElement | null>(null)
   const mountedNativeRef = useRef(false)
   const initialUrlRef = useRef(tab.url)
   const boundsRafRef = useRef<number | null>(null)
   const lastBoundsKeyRef = useRef<string | null>(null)
 
-  // 地址栏与原生导航保持同步（编辑中不强覆盖）
+  // 地址栏与原生导航保持同步（编辑中不强覆盖），同时写入本地访问历史
   const editingRef = useRef(false)
   useEffect(() => {
     if (!editingRef.current) {
       setAddress(tab.url)
     }
-  }, [tab.url])
+    recordBrowserHistory(tab.url, tab.title)
+  }, [tab.url, tab.title])
 
   const nativeEligible = !remote && visible && active && !settingsActive
   const nativeEligibleRef = useRef(nativeEligible)
@@ -79,34 +171,95 @@ export function BrowserWorkspaceView({
     nativeEligibleRef.current = nativeEligible
   }, [nativeEligible])
 
-  // 主界面有浮层或正在拖动时让位：先截一帧垫底再隐藏原生 WebView
+  const navStateRef = useRef(navState)
+  useEffect(() => {
+    navStateRef.current = navState
+  }, [navState])
+  const tabMetaRef = useRef({ url: tab.url, title: tab.title })
+  useEffect(() => {
+    tabMetaRef.current = { url: tab.url, title: tab.title }
+  }, [tab.url, tab.title])
+
+  // 订阅当前 Tab 的原生导航栈与加载态
+  useEffect(() => {
+    if (remote) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void subscribe<BrowserNavStateEvent>("browser://nav-state", (payload) => {
+      if (disposed || payload.tabId !== tab.id) return
+      setNavState({
+        canGoBack: Boolean(payload.canGoBack),
+        canGoForward: Boolean(payload.canGoForward),
+        isLoading: Boolean(payload.isLoading),
+      })
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [remote, tab.id])
+
+  // 订阅当前 Tab 的原生下载状态事件
+  useEffect(() => {
+    if (remote) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void subscribe<BrowserDownloadEvent>("browser://download", (payload) => {
+      if (disposed) return
+      setLatestDownload((current) =>
+        reduceBrowserDownloadEvent(current, payload, tab.id)
+      )
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [remote, tab.id])
+
+  // 主界面有浮层覆盖视口或正在拖动时让位：先截一帧垫底再隐藏原生 WebView
   useEffect(() => {
     if (remote) return
     let seq = 0
-    const unsubscribe = subscribeNativeOcclusion((next) => {
-      const mySeq = ++seq
-      if (!next) {
-        setOccluded(false)
-        return
+    const unsubscribe = subscribeNativeOcclusion(
+      (next) => {
+        const mySeq = ++seq
+        if (!next) {
+          setOccluded(false)
+          return
+        }
+        // 只截正在显示的 WebView（隐藏的去截会被后端当远程端挪到屏幕外）
+        const frame = nativeEligibleRef.current
+          ? browserAction<BrowserScreenshotResult>({
+              action: "screenshot",
+              tabId: tab.id,
+              quality: 85,
+              timeoutMs: 500,
+            }).then(
+              (shot) => shot.dataUrl,
+              () => null
+            )
+          : Promise.resolve(null)
+        void frame.then((dataUrl) => {
+          if (mySeq !== seq) return
+          setFrozenFrame(dataUrl)
+          setOccluded(true)
+        })
+      },
+      {
+        getTargetRect: () =>
+          viewportRef.current?.getBoundingClientRect() ?? null,
       }
-      // 只截正在显示的 WebView（隐藏的去截会被后端当远程端挪到屏幕外）
-      const frame = nativeEligibleRef.current
-        ? browserAction<BrowserScreenshotResult>({
-            action: "screenshot",
-            tabId: tab.id,
-            quality: 85,
-            timeoutMs: 500,
-          }).then(
-            (shot) => shot.dataUrl,
-            () => null
-          )
-        : Promise.resolve(null)
-      void frame.then((dataUrl) => {
-        if (mySeq !== seq) return
-        setFrozenFrame(dataUrl)
-        setOccluded(true)
-      })
-    })
+    )
     return () => {
       seq += 1
       unsubscribe()
@@ -168,9 +321,42 @@ export function BrowserWorkspaceView({
       height: rect?.height ?? 600,
       visible: Boolean(rect && rect.width >= 4 && rect.height >= 4),
       seq: nextPlacementSeq(),
-    }).catch((error) => {
-      toast.error(String((error as Error)?.message ?? error))
     })
+      .then(() =>
+        Promise.all([
+          browserAction<BrowserNavState>({
+            action: "nav_state",
+            tabId: tab.id,
+          }).then((state) => {
+            if (!mountedNativeRef.current) return
+            setNavState({
+              canGoBack: Boolean(state.canGoBack),
+              canGoForward: Boolean(state.canGoForward),
+              isLoading: Boolean(state.isLoading),
+            })
+          }),
+          browserAction<{ percent: number }>({
+            action: "zoom",
+            tabId: tab.id,
+            mode: "get",
+          })
+            .then((res) => {
+              if (!mountedNativeRef.current) return
+              if (typeof res?.percent === "number") {
+                setZoomPercent(res.percent)
+              }
+            })
+            .catch(() => undefined),
+          browserAction({
+            action: "theme_selection",
+            tabId: tab.id,
+            color: resolveThemeSelectionColor(),
+          }).catch(() => undefined),
+        ])
+      )
+      .catch((error) => {
+        toast.error(String((error as Error)?.message ?? error))
+      })
 
     return () => {
       mountedNativeRef.current = false
@@ -188,7 +374,277 @@ export function BrowserWorkspaceView({
     }
   }, [remote, tab.id])
 
+  // 桌面端主题切换时同步 `--selection` 颜色到子 WebView 默认 `::selection`
+  useEffect(() => {
+    if (remote || typeof document === "undefined") return
+    let lastColor = ""
+    const syncColor = () => {
+      if (!mountedNativeRef.current) return
+      const next = resolveThemeSelectionColor()
+      if (!next || next === lastColor) return
+      lastColor = next
+      void browserAction({
+        action: "theme_selection",
+        tabId: tab.id,
+        color: next,
+      }).catch(() => undefined)
+    }
+    const observer = new MutationObserver(syncColor)
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-theme"],
+    })
+    return () => observer.disconnect()
+  }, [remote, tab.id])
+
+  // 订阅 CEF 子 WebView 的非编辑区划词事件与右键上下文事件，统一桥接至 PointerProvider
+  useEffect(() => {
+    if (remote) return
+    let disposed = false
+    let unlistenSelection: (() => void) | null = null
+    let unlistenContextMenu: (() => void) | null = null
+
+    void subscribe<BrowserSelectionEvent>("browser://selection", (payload) => {
+      if (disposed || payload.tabId !== tab.id) return
+      const activePointer = pointerRef.current
+      if (!activePointer) return
+      const text = (payload.text ?? "").trim()
+      if (!text) {
+        if (browserMenuOwnedRef.current) {
+          browserMenuOwnedRef.current = false
+          activePointer.closeMenu()
+        }
+        return
+      }
+      if (!nativeEligibleRef.current) return
+      const vpRect = viewportRef.current?.getBoundingClientRect()
+      if (!vpRect || vpRect.width <= 0 || vpRect.height <= 0) return
+
+      const anchorX = Math.max(
+        vpRect.left + 12,
+        Math.min(
+          vpRect.right - 12,
+          vpRect.left + (payload.rect.left + payload.rect.right) / 2
+        )
+      )
+      const anchorY = Math.max(
+        vpRect.top + 8,
+        Math.min(vpRect.bottom - 8, vpRect.top + payload.rect.top)
+      )
+      const pageUrl = payload.url || tabMetaRef.current.url
+      const pageTitle = payload.title || tabMetaRef.current.title
+      const selection: PointerSelection = {
+        excerpt: text,
+        editable: false,
+        source: {
+          identity: {
+            type: "url",
+            url: pageUrl,
+            ...(pageTitle ? { title: pageTitle } : {}),
+          },
+          excerpt: text,
+        },
+      }
+      browserMenuOwnedRef.current = true
+      activePointer.showMenu(
+        selection,
+        { x: anchorX, y: anchorY },
+        { mode: "browser", minTop: vpRect.top + 8 }
+      )
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlistenSelection = fn
+      })
+      .catch(() => undefined)
+
+    void subscribe<BrowserContextMenuEvent>(
+      "browser://contextmenu",
+      (payload) => {
+        if (disposed || payload.tabId !== tab.id) return
+        if (!nativeEligibleRef.current) return
+        const activePointer = pointerRef.current
+        const vpRect = viewportRef.current?.getBoundingClientRect()
+        if (
+          !activePointer ||
+          !vpRect ||
+          vpRect.width <= 0 ||
+          vpRect.height <= 0
+        ) {
+          return
+        }
+
+        const selectionText = (payload.selectionText ?? "").trim()
+        const linkUrl = isHttpUrl(payload.linkUrl)
+          ? payload.linkUrl.trim()
+          : null
+        const pageUrl = payload.url || tabMetaRef.current.url
+        const pageTitle = payload.title || tabMetaRef.current.title
+        const selection: PointerSelection = selectionText
+          ? {
+              excerpt: selectionText,
+              editable: Boolean(payload.isEditable),
+              source: {
+                identity: {
+                  type: "url",
+                  url: pageUrl,
+                  ...(pageTitle ? { title: pageTitle } : {}),
+                },
+                excerpt: selectionText,
+              },
+            }
+          : {
+              excerpt: "",
+              editable: Boolean(payload.isEditable),
+              source: null,
+            }
+
+        const extraActions: PointerMenuExtraAction[] = []
+        if (linkUrl) {
+          extraActions.push(
+            {
+              id: "browser-open-in-new-tab",
+              label: t("openInNewTab"),
+              icon: (
+                <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              ),
+              onSelect: () => {
+                openBrowserTab(linkUrl)
+              },
+            },
+            {
+              id: "browser-copy-link",
+              label: t("copyLink"),
+              icon: (
+                <Link2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              ),
+              onSelect: () => {
+                void copyPlainToClipboard(linkUrl).then((ok) => {
+                  if (!ok) toast.error(tPointer("copyFailed"))
+                })
+              },
+            }
+          )
+        }
+        if (selectionText) {
+          extraActions.push({
+            id: "browser-send-selection-to-agent",
+            label: t("sendSelectionToAgent"),
+            icon: (
+              <Send className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            ),
+            onSelect: () => {
+              const header = t("agentPage", {
+                title: pageTitle || pageUrl,
+                url: pageUrl,
+              })
+              void sendToAgentRef
+                .current(`${header}\n\n${selectionText}`)
+                .catch((error) => {
+                  toast.error(String((error as Error)?.message ?? error))
+                })
+            },
+          })
+        }
+        if (!linkUrl && !selectionText) {
+          const currentNav = navStateRef.current
+          extraActions.push(
+            {
+              id: "browser-back",
+              label: t("back"),
+              icon: (
+                <ArrowLeft className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              ),
+              disabled: !currentNav.canGoBack,
+              onSelect: () => {
+                void browserAction({ action: "back", tabId: tab.id }).catch(
+                  () => undefined
+                )
+              },
+            },
+            {
+              id: "browser-forward",
+              label: t("forward"),
+              icon: (
+                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              ),
+              disabled: !currentNav.canGoForward,
+              onSelect: () => {
+                void browserAction({ action: "forward", tabId: tab.id }).catch(
+                  () => undefined
+                )
+              },
+            },
+            {
+              id: "browser-reload",
+              label: t("reload"),
+              icon: (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              ),
+              onSelect: () => {
+                void browserAction({ action: "reload", tabId: tab.id }).catch(
+                  () => undefined
+                )
+              },
+            }
+          )
+        }
+        extraActions.push({
+          id: "browser-inspect",
+          label: t("inspectElement"),
+          icon: (
+            <Code2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          ),
+          onSelect: () => {
+            void browserAction<{ open: boolean }>({
+              action: "devtools",
+              tabId: tab.id,
+              mode: "open",
+            })
+              .then((res) => {
+                setDevtoolsOpen(Boolean(res?.open ?? true))
+              })
+              .catch((error) => {
+                toast.error(String((error as Error)?.message ?? error))
+              })
+          },
+        })
+
+        const anchorX = Math.max(
+          vpRect.left + 8,
+          Math.min(vpRect.right - 8, vpRect.left + payload.x)
+        )
+        const anchorY = Math.max(
+          vpRect.top + 8,
+          Math.min(vpRect.bottom - 8, vpRect.top + payload.y)
+        )
+        browserMenuOwnedRef.current = true
+        activePointer.showMenu(
+          selection,
+          { x: anchorX, y: anchorY },
+          {
+            mode: "browser",
+            minTop: vpRect.top + 8,
+            extraActions,
+          }
+        )
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn()
+        else unlistenContextMenu = fn
+      })
+      .catch(() => undefined)
+
+    return () => {
+      disposed = true
+      unlistenSelection?.()
+      unlistenContextMenu?.()
+    }
+  }, [remote, t, tPointer, tab.id])
+
   // 视口尺寸、Tab 切换、浮层状态变化时同步原生 WebView bounds / 显隐
+  const hasDownloadBar = !remote && active && latestDownload !== null
   useEffect(() => {
     if (remote) return
     syncBoundsNow()
@@ -214,7 +670,7 @@ export function BrowserWorkspaceView({
         boundsRafRef.current = null
       }
     }
-  }, [remote, scheduleSyncBounds, syncBoundsNow])
+  }, [hasDownloadBar, remote, scheduleSyncBounds, syncBoundsNow])
 
   const navigateTo = useCallback(
     (raw: string) => {
@@ -257,7 +713,7 @@ export function BrowserWorkspaceView({
       .catch(() => undefined)
   }
 
-  const handleReload = () => {
+  const handleReload = useCallback(() => {
     void browserAction({ action: "reload", tabId: tab.id })
       .then(() => {
         if (remote) setRemoteRefresh((n) => n + 1)
@@ -265,7 +721,138 @@ export function BrowserWorkspaceView({
       .catch(() => {
         if (remote) setRemoteRefresh((n) => n + 1)
       })
-  }
+  }, [remote, tab.id])
+
+  const handleStop = useCallback(() => {
+    void browserAction({ action: "stop", tabId: tab.id }).catch(() => undefined)
+  }, [tab.id])
+
+  const handleToggleDevtools = useCallback(() => {
+    void browserAction<{ open: boolean }>({
+      action: "devtools",
+      tabId: tab.id,
+      mode: "toggle",
+    })
+      .then((res) => {
+        setDevtoolsOpen(Boolean(res?.open))
+      })
+      .catch((error) => {
+        toast.error(String((error as Error)?.message ?? error))
+      })
+  }, [tab.id])
+
+  const handleZoom = useCallback(
+    (mode: "in" | "out" | "reset") => {
+      if (remote) return
+      void browserAction<{ percent: number }>({
+        action: "zoom",
+        tabId: tab.id,
+        mode,
+      })
+        .then((res) => {
+          if (typeof res?.percent === "number") {
+            setZoomPercent(res.percent)
+          }
+        })
+        .catch(() => undefined)
+    },
+    [remote, tab.id]
+  )
+
+  const runFind = useCallback(
+    (
+      query: string,
+      options: { forward?: boolean; findNext?: boolean } = {}
+    ) => {
+      if (remote) return
+      if (!query) {
+        void browserAction({ action: "stop_find", tabId: tab.id }).catch(
+          () => undefined
+        )
+        return
+      }
+      void browserAction({
+        action: "find",
+        tabId: tab.id,
+        query,
+        forward: options.forward ?? true,
+        matchCase: false,
+        findNext: options.findNext ?? false,
+      }).catch(() => undefined)
+    },
+    [remote, tab.id]
+  )
+
+  const openFindBar = useCallback(() => {
+    if (remote) return
+    setFindOpen(true)
+    window.requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }, [remote])
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false)
+    if (!remote) {
+      void browserAction({ action: "stop_find", tabId: tab.id }).catch(
+        () => undefined
+      )
+    }
+  }, [remote, tab.id])
+
+  // 桌面端快捷键：查找、聚焦地址栏、刷新、缩放、DevTools
+  useEffect(() => {
+    if (remote || !visible || !active || settingsActive) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey
+      if (event.key === "F12") {
+        event.preventDefault()
+        handleToggleDevtools()
+        return
+      }
+      if (event.key === "Escape" && findOpen) {
+        event.preventDefault()
+        closeFindBar()
+        return
+      }
+      if (!mod || event.altKey) return
+      const key = event.key.toLowerCase()
+      if (key === "f") {
+        event.preventDefault()
+        openFindBar()
+      } else if (key === "l") {
+        event.preventDefault()
+        addressInputRef.current?.focus()
+        addressInputRef.current?.select()
+      } else if (key === "r") {
+        event.preventDefault()
+        handleReload()
+      } else if (event.key === "=" || event.key === "+") {
+        event.preventDefault()
+        handleZoom("in")
+      } else if (event.key === "-") {
+        event.preventDefault()
+        handleZoom("out")
+      } else if (event.key === "0") {
+        event.preventDefault()
+        handleZoom("reset")
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [
+    active,
+    closeFindBar,
+    findOpen,
+    handleReload,
+    handleToggleDevtools,
+    handleZoom,
+    openFindBar,
+    remote,
+    settingsActive,
+    visible,
+  ])
 
   const handleOpenExternal = () => {
     if (remote) {
@@ -274,6 +861,14 @@ export function BrowserWorkspaceView({
       void openUrl(tab.url, { external: true })
     }
   }
+
+  const handleRevealDownload = useCallback(() => {
+    const path = latestDownload?.path
+    if (!path || latestDownload?.state !== "completed") return
+    void revealItemInDir(path).catch((error) => {
+      toast.error(String((error as Error)?.message ?? error))
+    })
+  }, [latestDownload])
 
   const handleSendToAgent = async () => {
     if (sendingToAgent) return
@@ -319,14 +914,18 @@ export function BrowserWorkspaceView({
   )
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col bg-background">
+    <div
+      data-pointer-mode="browser"
+      className="flex h-full min-h-0 w-full flex-col bg-background"
+    >
       {active && (
         <>
           <FileViewerToolbar>
-            <div className="flex h-full min-w-0 items-center gap-1 px-2">
+            <div className="relative flex h-full min-w-0 items-center gap-1 px-2">
               <button
                 type="button"
                 className={btnClass}
+                disabled={!remote && !navState.canGoBack}
                 title={t("back")}
                 aria-label={t("back")}
                 onClick={handleBack}
@@ -336,47 +935,225 @@ export function BrowserWorkspaceView({
               <button
                 type="button"
                 className={btnClass}
+                disabled={!remote && !navState.canGoForward}
                 title={t("forward")}
                 aria-label={t("forward")}
                 onClick={handleForward}
               >
                 <ArrowRight className="size-3.5" />
               </button>
-              <button
-                type="button"
-                className={btnClass}
-                title={t("reload")}
-                aria-label={t("reload")}
-                onClick={handleReload}
-              >
-                <RefreshCw className="size-3.5" />
-              </button>
+              {!remote && navState.isLoading ? (
+                <button
+                  type="button"
+                  className={btnClass}
+                  title={t("stop")}
+                  aria-label={t("stop")}
+                  onClick={handleStop}
+                >
+                  <X className="size-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={btnClass}
+                  title={t("reload")}
+                  aria-label={t("reload")}
+                  onClick={handleReload}
+                >
+                  <RefreshCw className="size-3.5" />
+                </button>
+              )}
               <form
-                className="min-w-0 flex-1"
+                className="relative min-w-0 flex-1"
                 onSubmit={(event) => {
                   event.preventDefault()
+                  const picked =
+                    activeHistoryIndex >= 0
+                      ? historyMatches[activeHistoryIndex]
+                      : null
                   editingRef.current = false
-                  navigateTo(address)
+                  setAddressFocused(false)
+                  setActiveHistoryIndex(-1)
+                  addressInputRef.current?.blur()
+                  navigateTo(picked ? picked.url : address)
                 }}
               >
                 <input
+                  ref={addressInputRef}
                   type="text"
                   value={address}
                   onFocus={(event) => {
                     editingRef.current = true
+                    setAddressFocused(true)
+                    setHistoryMatches(searchBrowserHistory("", 8))
+                    setActiveHistoryIndex(-1)
                     event.currentTarget.select()
                   }}
                   onBlur={() => {
                     editingRef.current = false
+                    setAddressFocused(false)
+                    setActiveHistoryIndex(-1)
                   }}
-                  onChange={(event) => setAddress(event.target.value)}
+                  onChange={(event) => {
+                    const nextVal = event.target.value
+                    setAddress(nextVal)
+                    setHistoryMatches(searchBrowserHistory(nextVal, 8))
+                    setActiveHistoryIndex(-1)
+                  }}
+                  onKeyDown={(event) => {
+                    if (!addressFocused || historyMatches.length === 0) return
+                    if (event.key === "ArrowDown") {
+                      event.preventDefault()
+                      setActiveHistoryIndex((idx) =>
+                        idx + 1 >= historyMatches.length ? 0 : idx + 1
+                      )
+                    } else if (event.key === "ArrowUp") {
+                      event.preventDefault()
+                      setActiveHistoryIndex((idx) =>
+                        idx <= 0 ? historyMatches.length - 1 : idx - 1
+                      )
+                    } else if (event.key === "Escape") {
+                      event.preventDefault()
+                      setAddressFocused(false)
+                      setActiveHistoryIndex(-1)
+                      editingRef.current = false
+                      setAddress(tab.url)
+                      addressInputRef.current?.blur()
+                    }
+                  }}
                   placeholder={t("addressPlaceholder")}
                   aria-label={t("addressPlaceholder")}
                   className="h-7 w-full rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground outline-none focus:border-primary/60 focus:bg-background"
                 />
+                {addressFocused && historyMatches.length > 0 && (
+                  <div
+                    role="listbox"
+                    {...{ [NATIVE_OCCLUDER_ATTR]: "" }}
+                    className="absolute inset-x-0 top-full z-50 mt-1 max-h-64 overflow-y-auto rounded-md border border-border bg-popover py-1 text-popover-foreground shadow-md"
+                  >
+                    {historyMatches.map((entry, idx) => (
+                      <button
+                        key={entry.url}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === activeHistoryIndex}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          editingRef.current = false
+                          setAddressFocused(false)
+                          setActiveHistoryIndex(-1)
+                          addressInputRef.current?.blur()
+                          navigateTo(entry.url)
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors",
+                          idx === activeHistoryIndex
+                            ? "bg-accent text-accent-foreground"
+                            : "hover:bg-accent/60"
+                        )}
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium">
+                          {entry.title}
+                        </span>
+                        <span className="max-w-[50%] shrink-0 truncate text-[11px] text-muted-foreground">
+                          {entry.url}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </form>
+              {!remote && zoomPercent !== 100 && (
+                <button
+                  type="button"
+                  onClick={() => handleZoom("reset")}
+                  title={t("zoomReset")}
+                  aria-label={t("zoomReset")}
+                  className="h-7 shrink-0 rounded px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-primary/8 hover:text-foreground"
+                >
+                  {zoomPercent}%
+                </button>
+              )}
+              {!remote && findOpen && (
+                <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-background pl-2 pr-0.5">
+                  <input
+                    ref={findInputRef}
+                    type="text"
+                    value={findQuery}
+                    onChange={(event) => {
+                      const nextVal = event.target.value
+                      setFindQuery(nextVal)
+                      runFind(nextVal, { forward: true, findNext: false })
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault()
+                        runFind(findQuery, {
+                          forward: !event.shiftKey,
+                          findNext: true,
+                        })
+                      } else if (event.key === "Escape") {
+                        event.preventDefault()
+                        closeFindBar()
+                      }
+                    }}
+                    placeholder={t("findPlaceholder")}
+                    aria-label={t("findPlaceholder")}
+                    className="h-6 w-36 bg-transparent text-xs text-foreground outline-none"
+                  />
+                  <button
+                    type="button"
+                    className={cn(btnClass, "h-6 w-6")}
+                    disabled={!findQuery}
+                    title={t("findPrev")}
+                    aria-label={t("findPrev")}
+                    onClick={() =>
+                      runFind(findQuery, { forward: false, findNext: true })
+                    }
+                  >
+                    <ChevronUp className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    className={cn(btnClass, "h-6 w-6")}
+                    disabled={!findQuery}
+                    title={t("findNext")}
+                    aria-label={t("findNext")}
+                    onClick={() =>
+                      runFind(findQuery, { forward: true, findNext: true })
+                    }
+                  >
+                    <ChevronDown className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    className={cn(btnClass, "h-6 w-6")}
+                    title={t("findClose")}
+                    aria-label={t("findClose")}
+                    onClick={closeFindBar}
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              )}
+              {!remote && navState.isLoading && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-primary/15"
+                >
+                  <div className="h-full w-1/3 animate-pulse bg-primary" />
+                </div>
+              )}
             </div>
           </FileViewerToolbar>
+          {!remote && (
+            <FileTabButton
+              icon={Code2}
+              label={t("devtools")}
+              pressed={devtoolsOpen}
+              onClick={handleToggleDevtools}
+            />
+          )}
           <FileTabButton
             icon={Send}
             label={t("sendToAgent")}
@@ -389,7 +1166,59 @@ export function BrowserWorkspaceView({
           />
         </>
       )}
-      <div ref={viewportRef} className="relative min-h-0 flex-1 bg-background">
+      {!remote && active && latestDownload && (
+        <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 text-xs">
+          {latestDownload.state === "completed" && latestDownload.path ? (
+            <button
+              type="button"
+              title={t("revealDownload")}
+              aria-label={t("revealDownload")}
+              onClick={handleRevealDownload}
+              className="flex min-w-0 items-center gap-1.5 text-left text-foreground transition-colors hover:underline"
+            >
+              <Download className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">{latestDownload.fileName}</span>
+            </button>
+          ) : (
+            <div
+              className={cn(
+                "flex min-w-0 items-center gap-1.5",
+                latestDownload.state === "failed"
+                  ? "text-destructive"
+                  : "text-muted-foreground"
+              )}
+            >
+              {latestDownload.state === "started" ? (
+                <Loader2 className="size-3.5 shrink-0 animate-spin" />
+              ) : latestDownload.state === "failed" ? (
+                <AlertCircle className="size-3.5 shrink-0" />
+              ) : (
+                <Download className="size-3.5 shrink-0" />
+              )}
+              <span className="truncate">{latestDownload.fileName}</span>
+              {latestDownload.state === "failed" && (
+                <span className="shrink-0 font-medium">
+                  {t("downloadFailed")}
+                </span>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            className={cn(btnClass, "h-5 w-5 shrink-0")}
+            title={t("dismissDownload")}
+            aria-label={t("dismissDownload")}
+            onClick={() => setLatestDownload(null)}
+          >
+            <X className="size-3" />
+          </button>
+        </div>
+      )}
+      <div
+        ref={viewportRef}
+        data-pointer-mode="browser"
+        className="relative min-h-0 flex-1 bg-background"
+      >
         {remote ? (
           <RemoteBrowserCanvas
             tabId={tab.id}

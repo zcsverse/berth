@@ -46,7 +46,6 @@ vi.mock("./remote-access-settings", () => ({
 vi.mock("./system-runtime-settings", () => ({
   SystemRuntimeSettings: () => null,
 }))
-vi.mock("./translate-settings", () => ({ TranslateSettings: () => null }))
 
 import { AdvancedSettings } from "./advanced-settings"
 import { UpdateProvider } from "@/components/providers/update-provider"

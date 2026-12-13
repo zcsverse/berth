@@ -3,14 +3,12 @@ import { describe, expect, it } from "vitest"
 import { pointerMenuItems } from "./menu"
 
 describe("pointerMenuItems", () => {
-  it("empty excerpt hides copy and translate", () => {
+  it("empty excerpt hides copy", () => {
     expect(
       pointerMenuItems({ excerpt: "  ", source: null, editable: false })
     ).toEqual({
       copyContent: false,
       copySource: false,
-      translate: false,
-      editor: false,
     })
   })
 
@@ -20,8 +18,6 @@ describe("pointerMenuItems", () => {
     ).toEqual({
       copyContent: true,
       copySource: false,
-      translate: true,
-      editor: false,
     })
   })
 
@@ -38,12 +34,10 @@ describe("pointerMenuItems", () => {
     ).toEqual({
       copyContent: true,
       copySource: true,
-      translate: true,
-      editor: false,
     })
   })
 
-  it("terminal identity can copy content, source, and translate", () => {
+  it("terminal identity can copy content and source", () => {
     expect(
       pointerMenuItems({
         excerpt: "npm test",
@@ -61,19 +55,15 @@ describe("pointerMenuItems", () => {
     ).toEqual({
       copyContent: true,
       copySource: true,
-      translate: true,
-      editor: false,
     })
   })
 
-  it("editable composer has editor items and no source", () => {
+  it("editable selection without source only copies content", () => {
     expect(
       pointerMenuItems({ excerpt: "hi", source: null, editable: true })
     ).toEqual({
       copyContent: true,
       copySource: false,
-      translate: true,
-      editor: true,
     })
   })
 })

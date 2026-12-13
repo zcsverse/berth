@@ -1,10 +1,12 @@
 //! 节点的视图：设备概览、添加项目（对方 GUI 不运行时也要用的）。
 
+use std::time::Duration;
+
 use berth_control_proto::ProjectScope;
 use berth_node::api::ApiError;
 use berth_project_core::instance::{DataInstance, InstanceState};
 use berth_project_core::service::catalog::CatalogEntry;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::api_error;
 
@@ -48,40 +50,32 @@ pub(crate) async fn device() -> Result<Value, ApiError> {
         .then(|| socket.display().to_string());
     // GUI 没在运行、但这里能起无界面宿主：本机 Berth 照样连，打开项目时由隧道拉起（只读概览不拉起）。
     let hostable = window.is_none() && crate::gui_launch::can_launch_host();
-    let active_terminals = active_terminal_count().await;
-    Ok(json!({
-        "window": window,
-        "hostable": hostable,
-        "host": rustix::system::uname().nodename().to_string_lossy(),
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "version": env!("CARGO_PKG_VERSION"),
-        "protocol": berth_node::PROTOCOL_VERSION,
-        "remote": berth_node::REMOTE_PROTOCOL,
-        "home": std::env::var("HOME").unwrap_or_default(),
-        "activeTerminals": active_terminals,
-        "projects": projects,
-    }))
+    let active_terminals = berth_term_sdk::Terminal::count_sessions(Duration::from_millis(400)).await;
+    Ok(berth_node::server::device_overview(
+        window,
+        hostable,
+        projects,
+        active_terminals,
+        terminals().await,
+    ))
 }
 
-async fn active_terminal_count() -> usize {
-    let Ok(Ok(client)) = tokio::time::timeout(
-        std::time::Duration::from_millis(400),
-        berth_term_sdk::Terminal::connect(berth_term_sdk::TerminalEndpoint::Default),
-    )
-    .await
-    else {
-        return 0;
-    };
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(400),
-        client.list_sessions(),
-    )
-    .await
-    {
-        Ok(Ok(sessions)) => sessions.len(),
-        _ => 0,
-    }
+/// 终端列表与对方 GUI 的 `terminal_list_sessions` 同一份扫描（berth-core）。
+#[cfg(feature = "serve")]
+async fn terminals() -> Option<Vec<berth_core::terminal::manager::OverviewTerminal>> {
+    let namespace = crate::project::resolve_instance(true)
+        .ok()
+        .and_then(|instance| instance.namespace_key().ok())
+        .unwrap_or_default();
+    let catalog = catalog().await.unwrap_or_default();
+    let timeout = Duration::from_millis(400);
+    berth_core::terminal::manager::overview_terminals(&namespace, &catalog, timeout).await
+}
+
+/// 纯 CLI 构建不含 berth-core 的终端扫描：只报 `activeTerminals`，列表为 null（不权威）。
+#[cfg(not(feature = "serve"))]
+async fn terminals() -> Option<Vec<Value>> {
+    None
 }
 
 fn internal(error: impl ToString) -> ApiError {

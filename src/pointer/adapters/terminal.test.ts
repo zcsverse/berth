@@ -124,6 +124,8 @@ describe("bindTerminalPointer", () => {
     })
 
     expect(host.getAttribute("data-pointer-surface")).toBe("")
+    expect(host.getAttribute("data-pointer-mode")).toBe("terminal")
+    expect(host.getAttribute("data-terminal-mouse-tracking")).toBeNull()
     expect(reports[0]).toMatchObject({ excerpt: "ls" })
     selection = "npm test"
     listeners[0]?.()
@@ -134,6 +136,141 @@ describe("bindTerminalPointer", () => {
     expect(reports[reports.length - 1]).toMatchObject({ excerpt: "npm test" })
     dispose()
     expect(reports[reports.length - 1]).toBeNull()
+    host.remove()
+  })
+
+  it("passes plain right-click through to TUI when mouse tracking is enabled", () => {
+    const host = document.createElement("div")
+    const xtermScreen = document.createElement("div")
+    host.appendChild(xtermScreen)
+    document.body.appendChild(host)
+
+    let selection = ""
+    const listeners: Array<() => void> = []
+    const reports: unknown[] = []
+    let childPointerDowns = 0
+    let childMouseDowns = 0
+    xtermScreen.addEventListener("pointerdown", () => {
+      childPointerDowns += 1
+    })
+    xtermScreen.addEventListener("mousedown", () => {
+      childMouseDowns += 1
+    })
+
+    const dispose = bindTerminalPointer({
+      host,
+      term: {
+        getSelection: () => selection,
+        onSelectionChange: (listener) => {
+          listeners.push(listener)
+          return { dispose: () => undefined }
+        },
+      },
+      getIdentity: () => ({
+        type: "terminal",
+        backendInstanceId: "backend-a",
+        terminalId: "term-1",
+        pane: { session: "7", window: "term-1", index: 0 },
+      }),
+      getPointer: () => ({
+        reportSelection: (value) => {
+          reports.push(value)
+        },
+      }),
+      isMouseTracking: () => true,
+    })
+
+    expect(host.getAttribute("data-pointer-mode")).toBe("terminal")
+    expect(host.getAttribute("data-terminal-mouse-tracking")).toBe("true")
+    expect(reports).toHaveLength(0)
+
+    // 鼠标追踪模式下无真实选区的 onSelectionChange 不触发额外上报
+    listeners[0]?.()
+    expect(reports).toHaveLength(0)
+
+    // 普通右键直接放行给 xterm / TUI，不拦截也不强制上报
+    selection = "tui line"
+    xtermScreen.dispatchEvent(
+      new PointerEvent("pointerdown", { button: 2, bubbles: true })
+    )
+    xtermScreen.dispatchEvent(
+      new MouseEvent("mousedown", { button: 2, bubbles: true })
+    )
+    expect(childPointerDowns).toBe(1)
+    expect(childMouseDowns).toBe(1)
+    expect(reports).toHaveLength(0)
+
+    dispose()
+    expect(host.getAttribute("data-terminal-mouse-tracking")).toBeNull()
+    host.remove()
+  })
+
+  it("forces selection report and blocks xterm propagation on Shift+right-click during mouse tracking", () => {
+    const host = document.createElement("div")
+    const xtermScreen = document.createElement("div")
+    host.appendChild(xtermScreen)
+    document.body.appendChild(host)
+
+    let tracking = false
+    let selection = "forced excerpt"
+    const reports: unknown[] = []
+    let childPointerDowns = 0
+    let childMouseDowns = 0
+    xtermScreen.addEventListener("pointerdown", () => {
+      childPointerDowns += 1
+    })
+    xtermScreen.addEventListener("mousedown", () => {
+      childMouseDowns += 1
+    })
+
+    const dispose = bindTerminalPointer({
+      host,
+      term: {
+        getSelection: () => selection,
+        onSelectionChange: () => ({ dispose: () => undefined }),
+      },
+      getIdentity: () => ({
+        type: "terminal",
+        backendInstanceId: "backend-a",
+        terminalId: "term-1",
+        pane: { session: "7", window: "term-1", index: 0 },
+      }),
+      getPointer: () => ({
+        reportSelection: (value) => {
+          reports.push(value)
+        },
+      }),
+      isMouseTracking: () => tracking,
+    })
+
+    expect(host.getAttribute("data-terminal-mouse-tracking")).toBeNull()
+
+    // 动态切到全屏 TUI 鼠标追踪模式
+    tracking = true
+    selection = "copied from tui"
+    xtermScreen.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        button: 2,
+        shiftKey: true,
+        bubbles: true,
+      })
+    )
+    xtermScreen.dispatchEvent(
+      new MouseEvent("mousedown", {
+        button: 2,
+        shiftKey: true,
+        bubbles: true,
+      })
+    )
+
+    expect(host.getAttribute("data-terminal-mouse-tracking")).toBe("true")
+    expect(childPointerDowns).toBe(0)
+    expect(childMouseDowns).toBe(0)
+    expect(reports[reports.length - 1]).toMatchObject({
+      excerpt: "copied from tui",
+    })
+
+    dispose()
     host.remove()
   })
 })

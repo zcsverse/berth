@@ -20,7 +20,10 @@ import {
 import { extractAppCommandError } from "@/lib/app-error"
 import type { WorkspacePane } from "@/lib/workspace/workspace-tab-registry"
 import { agentProfileOn, agentTypeForTool } from "@/hooks/use-agent-profiles"
-import { refreshTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
+import {
+  getTerminalInventoryQueryState,
+  refreshTerminalInventory,
+} from "@/lib/terminal/terminal-inventory-query"
 import { formatConversationTitle } from "@/lib/agent/conversation-title"
 import {
   pickTabInFolder,
@@ -145,7 +148,11 @@ export interface TabStoreState {
   handleChildConversationChange: (change: ConversationChange) => void
   handleTabsChanged: (change: PrimaryTabsChanged) => void
   refetchTabs: () => Promise<void>
-  applyTerminalInventory: (descriptors: TerminalDescriptor[]) => void
+  /** `authoritativeDevices`：清单作准的对方设备（见 `terminal-inventory-query.ts`），缺省为都不作准。 */
+  applyTerminalInventory: (
+    descriptors: TerminalDescriptor[],
+    authoritativeDevices?: readonly number[]
+  ) => void
   markTerminalInventoryUnavailable: () => void
   recoverActiveContext: () => void
   syncActiveFolderId: () => void
@@ -281,6 +288,7 @@ let seedEpoch = 0
 let recoveryRan = false
 let persistedTerminalPreferences: TerminalTabItemInternal[] = []
 let latestTerminalInventory: TerminalDescriptor[] = []
+let latestTerminalAuthority: readonly number[] = []
 // Tracks the last `conversations` reference recomputeTabs derived against, so
 // the module-level app-workspace subscription recomputes only when it changes.
 let lastConversations: ReturnType<
@@ -427,9 +435,9 @@ function isPersistableTab(
   tab: TabItemInternal
 ): tab is PersistableTabItemInternal {
   // 对方设备项目的标签只在内存里：`primary_tab.folder_id` 外键指向本机 folder，存不下对方的项目
-  // （`transport/device.ts` 的负 id）；重启后从侧栏重新打开。
+  // （`transport/device.ts` 的负 id）；重启后从侧栏重新打开。不属于项目的对方终端照常保存
+  // （`terminal_id` 没有外键）。
   if (deviceOf(tab.folderId)) return false
-  if (isTerminalTab(tab) && deviceOf(tab.terminalId)) return false
   return (
     isTerminalTab(tab) || (isConversationTab(tab) && tab.conversationId != null)
   )
@@ -467,16 +475,29 @@ function agentDisplayLabel(agentType: AgentType, device: number): string {
   return agentProfileOn(device, agentType)?.name ?? agentType
 }
 
+/** 清单里没有就当已关闭：本机终端，或清单作准的设备上的终端。 */
+function inventoryCovers(
+  terminalId: string,
+  authoritativeDevices: readonly number[]
+): boolean {
+  const device = deviceOf(terminalId)
+  return device === 0 || authoritativeDevices.includes(device)
+}
+
 export function projectTerminalInventory(
   descriptors: readonly TerminalDescriptor[],
   preferences: readonly TerminalTabItemInternal[],
-  existingTabs: readonly TabItemInternal[]
+  existingTabs: readonly TabItemInternal[],
+  authoritativeDevices: readonly number[] = []
 ): TerminalTabItemInternal[] {
   const running = descriptors.filter(
     (descriptor) => descriptor.status === "running"
   )
   const descriptorsByIdentity = new Map(
     running.map((descriptor) => [terminalIdentity(descriptor), descriptor])
+  )
+  const descriptorsByTerminalId = new Set(
+    running.map((descriptor) => descriptor.terminalId)
   )
   const preferencesByIdentity = new Map(
     preferences.map((terminal) => [terminalIdentity(terminal), terminal])
@@ -504,6 +525,7 @@ export function projectTerminalInventory(
   const orderedIdentities = [
     ...preferences.map(terminalIdentity),
     ...running.map(terminalIdentity),
+    ...existingByIdentity.keys(),
   ]
   const seen = new Set<string>()
   const projected: TerminalTabItemInternal[] = []
@@ -512,13 +534,28 @@ export function projectTerminalInventory(
     if (seen.has(identity)) continue
     seen.add(identity)
     const descriptor = descriptorsByIdentity.get(identity)
-    if (!descriptor) continue
+    if (!descriptor) {
+      // 清单不作准的设备（离线、没取到）：它的终端 tab 原样保留，不当已关闭。
+      const kept =
+        existingByIdentity.get(identity) ?? preferencesByIdentity.get(identity)
+      if (
+        kept &&
+        !inventoryCovers(kept.terminalId, authoritativeDevices) &&
+        !descriptorsByTerminalId.has(kept.terminalId) &&
+        !projected.some((tab) => tab.terminalId === kept.terminalId)
+      )
+        projected.push(kept)
+      continue
+    }
     const preference =
       preferencesByIdentity.get(identity) ??
       preferencesByTerminalId.get(descriptor.terminalId)
     const existing =
       existingByIdentity.get(identity) ??
       existingByTerminalId.get(descriptor.terminalId)
+    // 对方设备的清单含对方自己开的终端：只保留本机已打开的 tab，不按清单新建（本机终端照旧）。
+    if (deviceOf(descriptor.terminalId) !== 0 && !preference && !existing)
+      continue
 
     // TerminalTab.folderId 是 UI display scope，不是 daemon 归属的第二份副本。
     // 之前已 detached/stale 的投影在 inventory 刷新后仍须保持 detached；
@@ -956,7 +993,10 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
         if (!cancelled) {
           set({ tabsHydrated: true })
           if (get().terminalInventoryHasSnapshot) {
-            get().applyTerminalInventory(latestTerminalInventory)
+            get().applyTerminalInventory(
+              latestTerminalInventory,
+              latestTerminalAuthority
+            )
           }
           // Apply a remote change that raced ahead of hydration. Call
           // applyRemoteSnapshot directly (not handleTabsChanged): `pending` is
@@ -1254,8 +1294,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     }
   },
 
-  applyTerminalInventory: (descriptors) => {
+  applyTerminalInventory: (descriptors, authoritativeDevices = []) => {
     latestTerminalInventory = descriptors
+    latestTerminalAuthority = authoritativeDevices
     const st = get()
     if (!st.tabsHydrated) {
       set({
@@ -1268,7 +1309,8 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const projected = projectTerminalInventory(
       descriptors,
       persistedTerminalPreferences,
-      st.rawTabs
+      st.rawTabs,
+      authoritativeDevices
     )
 
     // Semantic stability: compare the projected persist items with the current
@@ -1501,6 +1543,7 @@ export function resetTabStore() {
   recoveryRan = false
   persistedTerminalPreferences = []
   latestTerminalInventory = []
+  latestTerminalAuthority = []
   runtime = defaultRuntime()
   lastConversations = useAppWorkspaceStore.getState().conversations
   folderWorkspaceResume.clear()
@@ -1540,7 +1583,8 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
     ? projectTerminalInventory(
         latestTerminalInventory,
         remoteTerminalPreferences,
-        prev.rawTabs
+        prev.rawTabs,
+        latestTerminalAuthority
       )
     : []
   if (prev.terminalInventoryHasSnapshot) {
@@ -1570,7 +1614,11 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   // 会无限互相保存——而是重读终端真相，再按它投影（需要时保存一次）。
   const inventoryDiverges =
     prev.terminalInventoryHasSnapshot &&
-    !sameTerminalIds(remoteTerminalPreferences, latestTerminalInventory)
+    !sameTerminalIds(
+      remoteTerminalPreferences,
+      latestTerminalInventory,
+      latestTerminalAuthority
+    )
   // Exact remote terminal preferences need no echo. If inventory discovered
   // additional live terminals (or rejected dead ones), allow the save effect to
   // converge the shared preference set to runtime truth.
@@ -1580,7 +1628,12 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   if (inventoryDiverges) {
     void refreshTerminalInventory()
       .then((descriptors) =>
-        useTabStore.getState().applyTerminalInventory(descriptors)
+        useTabStore
+          .getState()
+          .applyTerminalInventory(
+            descriptors,
+            getTerminalInventoryQueryState().authoritativeDevices
+          )
       )
       .catch(() => {})
   }
@@ -1588,14 +1641,20 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
 
 function sameTerminalIds(
   preferences: readonly TerminalTabItemInternal[],
-  inventory: readonly TerminalDescriptor[]
+  inventory: readonly TerminalDescriptor[],
+  authoritativeDevices: readonly number[]
 ): boolean {
   const running = new Set(
     inventory
       .filter((descriptor) => descriptor.status === "running")
       .map((descriptor) => descriptor.terminalId)
   )
-  const preferred = new Set(preferences.map((tab) => tab.terminalId))
+  // 清单不作准的设备上的终端不比：它们本来就不在清单里。
+  const preferred = new Set(
+    preferences
+      .map((tab) => tab.terminalId)
+      .filter((terminalId) => inventoryCovers(terminalId, authoritativeDevices))
+  )
   return (
     running.size === preferred.size &&
     [...running].every((terminalId) => preferred.has(terminalId))

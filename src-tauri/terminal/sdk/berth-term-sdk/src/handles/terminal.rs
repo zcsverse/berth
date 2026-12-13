@@ -274,6 +274,22 @@ impl Terminal {
         super::session::list_session_names(&client).await
     }
 
+    /// Counts sessions on the default daemon, giving up after `timeout` per step.
+    ///
+    /// Returns 0 when no daemon answers in time; meant for overview displays
+    /// that must not block on a missing daemon.
+    pub async fn count_sessions(timeout: Duration) -> usize {
+        let Ok(Ok(client)) =
+            tokio::time::timeout(timeout, Self::connect(TerminalEndpoint::Default)).await
+        else {
+            return 0;
+        };
+        match tokio::time::timeout(timeout, client.list_sessions()).await {
+            Ok(Ok(sessions)) => sessions.len(),
+            _ => 0,
+        }
+    }
+
     /// Returns the daemon capabilities negotiated through the SDK handshake.
     pub async fn capabilities(&self) -> Result<Vec<String>> {
         let client = self

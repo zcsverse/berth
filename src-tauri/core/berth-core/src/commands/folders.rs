@@ -514,7 +514,9 @@ pub async fn remove_folder_from_history(
     path: String,
 ) -> Result<(), AppCommandError> {
     let db = &core.db;
-    remove_folder_from_history_core(db, path).await
+    remove_folder_from_history_core(db, path).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(())
 }
 
 pub async fn list_open_folder_details(
@@ -536,7 +538,9 @@ pub async fn open_folder(
     path: String,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    open_folder_core(db, path).await
+    let folder = open_folder_core(db, path).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(folder)
 }
 
 pub async fn open_worktree_folder(
@@ -545,7 +549,9 @@ pub async fn open_worktree_folder(
     source_folder_id: i32,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    open_worktree_folder_core(db, path, source_folder_id).await
+    let folder = open_worktree_folder_core(db, path, source_folder_id).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(folder)
 }
 
 pub async fn open_folder_in_workspace(
@@ -554,7 +560,9 @@ pub async fn open_folder_in_workspace(
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
     let emitter = core.emitter.clone();
-    open_folder_in_workspace_core(&emitter, db, path).await
+    let folder = open_folder_in_workspace_core(&emitter, db, path).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(folder)
 }
 
 pub async fn open_folder_by_id(
@@ -577,7 +585,9 @@ pub async fn remove_folder_from_workspace(
         remove_worktree_directory_core(db, manager, folder_id, force.unwrap_or(false)).await?;
     }
     remove_folder_from_workspace_core(&core.emitter.clone(), db, folder_id, Some(manager))
-        .await
+        .await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(())
 }
 
 pub async fn rename_worktree(
@@ -587,7 +597,9 @@ pub async fn rename_worktree(
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
     let manager = &core.terminals;
-    rename_worktree_core(db, manager, folder_id, &name).await
+    let folder = rename_worktree_core(db, manager, folder_id, &name).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(folder)
 }
 
 /// 一批项目的成员（侧栏展开、当前项目的 worktree 指纹变化时现读），项目 id → 成员；登记群组
@@ -643,7 +655,9 @@ pub async fn update_folder_alias(
     pinned: Option<bool>,
 ) -> Result<FolderDetail, AppCommandError> {
     let db = &core.db;
-    update_folder_alias_core(db, folder_id, alias, update_alias, pinned).await
+    let folder = update_folder_alias_core(db, folder_id, alias, update_alias, pinned).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(folder)
 }
 
 pub async fn update_folder_default_agent(
@@ -736,7 +750,11 @@ pub async fn resolve_worktree_folder(
     branch: String,
 ) -> Result<WorktreeResolution, AppCommandError> {
     let db = &core.db;
-    resolve_worktree_folder_core(db, repo_path, branch).await
+    let resolved = resolve_worktree_folder_core(db, repo_path, branch).await?;
+    if resolved.folder_id.is_some() {
+        crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    }
+    Ok(resolved)
 }
 
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。

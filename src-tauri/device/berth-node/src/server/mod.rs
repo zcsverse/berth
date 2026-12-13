@@ -4,8 +4,11 @@
 //! 各自回答领域请求（设备概览、项目、文件……）。字节流断了，会话、排队的回复都还在，对方换一条连接
 //! 重新握手就从确认点续上。没有连接的会话 `linger` 后清理。
 
+pub mod exec;
 pub mod files;
+pub mod maintain;
 mod tunnel;
+mod vfs;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,6 +38,108 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// 请求处理结果：JSON 值 + 附带的二进制体。
 pub type Answer = Result<(Value, Vec<u8>), ApiError>;
+/// 阻塞请求（目录、文件、资源采集）同时最多占几个阻塞线程。远端请求碰到挂死的网络盘 / FUSE 会永久
+/// 阻塞：有上限时最多卡住这么多个，不会耗尽整个阻塞线程池（2026-12 一次挂死让宿主 512 个阻塞线程
+/// 全部卡住，本机与远端命令一起无限排队）。
+const BLOCKING_LIMIT: usize = 16;
+/// 等一个阻塞请求的上限；超时后线程仍在跑，名额等它真正结束才还。
+const BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
+static BLOCKING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BLOCKING_LIMIT);
+
+/// 在阻塞线程里回答请求，受 [`BLOCKING_LIMIT`] 与 [`BLOCKING_TIMEOUT`] 约束。
+pub async fn blocking(work: impl FnOnce() -> Answer + Send + 'static) -> Answer {
+    blocking_in(&BLOCKING_SLOTS, BLOCKING_TIMEOUT, work).await
+}
+
+/// 名额满了直接回 `busy`，不排队；名额随任务进阻塞线程，任务结束才释放。
+async fn blocking_in(
+    slots: &'static tokio::sync::Semaphore,
+    timeout: Duration,
+    work: impl FnOnce() -> Answer + Send + 'static,
+) -> Answer {
+    let permit = slots
+        .try_acquire()
+        .map_err(|_| ApiError::new("busy", "node is busy with other requests"))?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(joined) => joined.map_err(|e| ApiError::new("internal", e.to_string()))?,
+        Err(_) => Err(ApiError::new("timeout", "node request timed out")),
+    }
+}
+
+/// 结果序列化成回答（无二进制体）。
+pub fn answer(result: Result<impl serde::Serialize, ApiError>) -> Answer {
+    let value = serde_json::to_value(result?).map_err(|e| ApiError::new("internal", e.to_string()))?;
+    Ok((value, Vec::new()))
+}
+
+/// `Request::Device` 的回答：CLI 节点与宿主 mesh 入站共用，字段只在这里登记。
+///
+/// - `window`：GUI 远程访问的设备 socket，GUI 没在运行为 `None`；
+/// - `hostable`：GUI 没在运行但能起无界面宿主；
+/// - `projects`：打开的项目，与对方侧栏同一份数据；
+/// - `terminals`：对方的终端列表（id 与对方 GUI 相同），取不到为空；`activeTerminals` 留给旧前端。
+pub fn device_overview(
+    window: Option<String>,
+    hostable: bool,
+    projects: impl serde::Serialize,
+    active_terminals: usize,
+    terminals: impl serde::Serialize,
+) -> Value {
+    serde_json::json!({
+        "window": window,
+        "hostable": hostable,
+        "host": sysinfo::System::host_name().unwrap_or_default(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": crate::PROTOCOL_VERSION,
+        "remote": crate::REMOTE_PROTOCOL,
+        "home": dirs::home_dir().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default(),
+        "activeTerminals": active_terminals,
+        "terminals": terminals,
+        "projects": projects,
+    })
+}
+
+/// 与设备领域无关的请求：资源采集、探针、运维、目录浏览与项目文件。CLI 节点与宿主 mesh 入站共用；
+/// `scope` 只在文件类请求时才求值。
+pub async fn common_request(
+    probe: Arc<crate::probe::ProbeRuntime>,
+    scope: impl Future<Output = Result<files::Scope, ApiError>>,
+    request: Request,
+    body: Vec<u8>,
+) -> Answer {
+    match request {
+        Request::Dirs { path } => blocking(move || answer(files::dirs(path.as_deref()))).await,
+        Request::Stats => {
+            blocking(move || {
+                let stats = crate::stats::collect()
+                    .map_err(|message| ApiError::new("internal", message))?;
+                let _ = probe.record_net_sample(stats.net.rx, stats.net.tx);
+                answer(Ok(stats))
+            })
+            .await
+        }
+        Request::ProbeSync { config } => {
+            probe.sync(config);
+            answer(Ok(serde_json::json!({ "ok": true })))
+        }
+        Request::ProbeSnapshot => blocking(move || answer(Ok(probe.snapshot()))).await,
+        Request::ProbeHistory { hours } => blocking(move || answer(Ok(probe.history(hours)))).await,
+        Request::ServiceLogs { lines } => maintain::logs(lines).await,
+        Request::ServiceRestart => maintain::restart().await,
+        Request::SelfUpdate { version } => maintain::self_update(version).await,
+        request => {
+            let scope = scope.await?;
+            blocking(move || files::request(&scope, request, &body)).await
+        }
+    }
+}
+
 /// 字节流写端。
 pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -54,9 +159,34 @@ pub trait Handler: Send + Sync + 'static {
     }
 }
 
+/// 连接另一端是谁、能否执行操作类请求（[`Request::read_only`] 之外的）。
+///
+/// 每个请求都实时问一次 `may_operate`：对方被降级或吊销后，下一个请求就被拒，不必另外断开。
+#[derive(Clone)]
+pub struct Peer {
+    /// 会话按 (对方, 会话号) 区分，别的设备拿到会话号也接管不了。
+    id: String,
+    may_operate: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Peer {
+    /// 完全信任：本机 socket、经 ssh 起的节点（凭的是对方机器的 ssh 登录）。
+    pub fn trusted() -> Self {
+        Self::new(String::new(), || true)
+    }
+
+    /// 组网设备等：`id` 区分会话，`may_operate` 每个操作请求前实时求值。
+    pub fn new(id: String, may_operate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            id,
+            may_operate: Arc::new(may_operate),
+        }
+    }
+}
+
 /// 全部会话。
 pub struct Hub {
-    sessions: Mutex<HashMap<SessionId, UnboundedSender<Cmd>>>,
+    sessions: Mutex<HashMap<(String, SessionId), UnboundedSender<Cmd>>>,
     epoch: AtomicU64,
     handler: Arc<dyn Handler>,
     linger: Duration,
@@ -79,7 +209,17 @@ impl Hub {
     }
 
     /// 一条字节流：读到 Hello 后交给对应会话（按 `SessionId` 接管续传），之后把收到的帧转过去。
-    pub async fn serve<R: AsyncRead + Unpin>(self: &Arc<Self>, mut reader: R, writer: Writer) {
+    pub async fn serve<R: AsyncRead + Unpin>(self: &Arc<Self>, reader: R, writer: Writer) {
+        self.serve_as(reader, writer, Peer::trusted()).await
+    }
+
+    /// 同 [`Self::serve`]，按 `peer` 的权限处理请求。
+    pub async fn serve_as<R: AsyncRead + Unpin>(
+        self: &Arc<Self>,
+        mut reader: R,
+        writer: Writer,
+        peer: Peer,
+    ) {
         let mut decoder = Decoder::synced();
         let mut buf = vec![0; 64 * 1024];
         let hello = tokio::time::timeout(
@@ -94,12 +234,13 @@ impl Hub {
             unreachable!("matched above")
         };
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
-        let tx = self.route(*session);
+        let tx = self.route((peer.id.clone(), *session));
         if tx
             .send(Cmd::Transport {
                 epoch,
                 writer,
                 hello,
+                peer,
             })
             .is_err()
         {
@@ -117,13 +258,13 @@ impl Hub {
         }
     }
 
-    fn route(self: &Arc<Self>, id: SessionId) -> UnboundedSender<Cmd> {
+    fn route(self: &Arc<Self>, id: (String, SessionId)) -> UnboundedSender<Cmd> {
         let mut sessions = self.sessions.lock().expect("hub lock");
         if let Some(tx) = sessions.get(&id).filter(|tx| !tx.is_closed()) {
             return tx.clone();
         }
         let (tx, rx) = unbounded_channel();
-        sessions.insert(id, tx.clone());
+        sessions.insert(id.clone(), tx.clone());
         let actor = Actor::new(
             self.handler.clone(),
             Arc::downgrade(self),
@@ -168,6 +309,7 @@ enum Cmd {
         epoch: u64,
         writer: Writer,
         hello: Frame,
+        peer: Peer,
     },
     /// 字节流上的一帧。
     Frame { epoch: u64, frame: Frame },
@@ -195,6 +337,8 @@ struct Actor {
     hub: std::sync::Weak<Hub>,
     session: Session,
     writer: Option<(u64, Writer)>,
+    /// 当前字节流另一端的权限。
+    may_operate: Arc<dyn Fn() -> bool + Send + Sync>,
     tx: UnboundedSender<Cmd>,
     rx: UnboundedReceiver<Cmd>,
     tasks: HashMap<u64, AbortHandle>,
@@ -217,6 +361,7 @@ impl Actor {
             hub,
             session: Session::server(),
             writer: None,
+            may_operate: Arc::new(|| false),
             tx,
             rx,
             tasks: HashMap::new(),
@@ -306,6 +451,13 @@ impl Actor {
             Err(error) => return self.reply(id, Priority::Normal, Err(error)),
         };
         let body = body.to_vec();
+        if !request.read_only() && !(self.may_operate)() {
+            return self.reply(
+                id,
+                request.priority(),
+                Err(ApiError::new("forbidden", "device.notController")),
+            );
+        }
         if request.tunnel() {
             if let Request::ExecOpen { stream, spec } = request {
                 let tx = self.tx.clone();
@@ -365,9 +517,15 @@ impl Actor {
                 epoch,
                 writer,
                 hello,
+                peer,
             } => {
                 // 旧字节流（若还在）随之关闭。
                 self.writer = Some((epoch, writer));
+                // 续上的会话里还开着之前的隧道（终端等）：没有操作权限就全部关掉，不再收到它们的输出。
+                if !(peer.may_operate)() {
+                    self.tunnels = tunnel::Tunnels::default();
+                }
+                self.may_operate = peer.may_operate;
                 self.idle_since = None;
                 if self.session.handle(now, hello).is_err() {
                     // 版本不一致：Reject 已排队，写出后断开。
@@ -463,6 +621,40 @@ mod tests {
     use crate::client::{Client, Link};
     use crate::exec_frame::{self, ExecFrame, ExecFrameDecoder};
 
+    #[test]
+    fn device_overview_unknown_terminals_is_null() {
+        // 取不到终端列表是 null（不权威），不能是空数组（会被当成对方没有终端）。
+        let unknown = device_overview(None, false, Vec::<Value>::new(), 0, None::<Vec<Value>>);
+        assert_eq!(unknown["terminals"], Value::Null);
+        let empty = device_overview(None, false, Vec::<Value>::new(), 0, Some(Vec::<Value>::new()));
+        assert_eq!(empty["terminals"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn blocking_stuck_task_times_out_and_does_not_queue_others() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let timeout = Duration::from_millis(50);
+        let first = blocking_in(&SLOTS, timeout, move || {
+            let _ = stuck.recv();
+            Ok((Value::Null, Vec::new()))
+        })
+        .await;
+        assert_eq!(first.unwrap_err().kind, "timeout");
+        // 卡住的任务仍占着名额：后来的直接 busy，不排队等它。
+        let second = blocking_in(&SLOTS, timeout, || Ok((Value::Null, Vec::new()))).await;
+        assert_eq!(second.unwrap_err().kind, "busy");
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            if SLOTS.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let third = blocking_in(&SLOTS, timeout, || answer(Ok(1))).await;
+        assert_eq!(third.unwrap().0, serde_json::json!(1));
+    }
+
     struct UnsupportedHandler;
 
     impl Handler for UnsupportedHandler {
@@ -522,13 +714,20 @@ mod tests {
     }
 
     fn connect_pair(hub: Arc<Hub>) -> (Client, UnboundedReceiver<(Push, Vec<u8>)>) {
+        connect_pair_as(hub, Peer::trusted())
+    }
+
+    fn connect_pair_as(
+        hub: Arc<Hub>,
+        peer: Peer,
+    ) -> (Client, UnboundedReceiver<(Push, Vec<u8>)>) {
         let connector: crate::client::Connector = Box::new(move || {
-            let hub = hub.clone();
+            let (hub, peer) = (hub.clone(), peer.clone());
             Box::pin(async move {
                 let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                 let (sr, sw) = tokio::io::split(server_io);
                 tokio::spawn(async move {
-                    hub.serve(sr, Box::new(sw)).await;
+                    hub.serve_as(sr, Box::new(sw), peer).await;
                 });
                 let (cr, cw) = tokio::io::split(client_io);
                 Ok(Link {
@@ -540,6 +739,31 @@ mod tests {
             })
         });
         Client::start(connector)
+    }
+
+    #[tokio::test]
+    async fn non_controller_peer_only_gets_read_only_requests_and_is_checked_live() {
+        let hub = Hub::new(Arc::new(UnsupportedHandler), Duration::from_secs(10));
+        let controller = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = controller.clone();
+        let peer = Peer::new("peer-a".into(), move || flag.load(Ordering::Relaxed));
+        let (client, _pushes) = connect_pair_as(hub, peer);
+        let kind = |request: Request| {
+            let client = &client;
+            async move {
+                client
+                    .request(&request, &[], Duration::from_secs(5))
+                    .await
+                    .unwrap_err()
+                    .kind
+            }
+        };
+        // 只读请求放行到处理方（这里处理方一律回 unsupported）；操作请求在入口被拒。
+        assert_eq!(kind(Request::Stats).await, "unsupported");
+        assert_eq!(kind(Request::Dirs { path: None }).await, "forbidden");
+        // 升成管理端后，同一条连接上的下一个请求就放行。
+        controller.store(true, Ordering::Relaxed);
+        assert_eq!(kind(Request::Dirs { path: None }).await, "unsupported");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! 节点 B 侧虚拟文件系统（VFS）服务端实现。
 //!
-//! 严格复用 [`berth_node::server::files::Scope`] 做项目白名单边界校验：
+//! 严格复用 [`Scope`] 做项目白名单边界校验：
 //! 任何试图越界读取、写入或经符号链接逃逸项目目录的请求均拒绝返回 `forbidden`。
 
 use std::collections::{HashSet, VecDeque};
@@ -9,91 +9,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use berth_node::api::{
-    self, ApiError, Request, VfsDirEntry, VfsEntryKind, VfsMutateOp, VfsStatInfo,
-};
-use berth_node::server::files::Scope;
+use crate::api::{self, ApiError, VfsDirEntry, VfsEntryKind, VfsMutateOp, VfsStatInfo};
+use super::files::{io_error, Scope};
 use serde_json::{json, Value};
 
 /// `VfsTreeSnapshot` 默认跳过的重型目录名。
 pub(crate) const DEFAULT_IGNORES: &[&str] = &[".git", "node_modules", "target", ".venv", "dist"];
 /// `VfsTreeSnapshot` 默认条目上限，防止超大仓库撑爆节点 A 内存缓存。
 const DEFAULT_MAX_ENTRIES: usize = 50_000;
-
-/// 判断请求是否属于 VFS 原语。
-pub(crate) fn is_vfs_request(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::VfsStat { .. }
-            | Request::VfsReaddir { .. }
-            | Request::VfsTreeSnapshot { .. }
-            | Request::VfsRead { .. }
-            | Request::VfsWrite { .. }
-            | Request::VfsMutate { .. }
-    )
-}
-
-/// 分发 VFS 请求（需在 `spawn_blocking` 中调用）。
-pub(crate) fn request(
-    scope: &Scope,
-    request: Request,
-    body: &[u8],
-) -> Result<(Value, Vec<u8>), ApiError> {
-    match request {
-        Request::VfsStat { path } => {
-            let stat = vfs_stat(scope, &path)?;
-            to_json_answer(stat)
-        }
-        Request::VfsReaddir { path } => {
-            let entries = vfs_readdir(scope, &path)?;
-            to_json_answer(entries)
-        }
-        Request::VfsTreeSnapshot {
-            root,
-            ignores,
-            max_entries,
-        } => {
-            let snap = vfs_tree_snapshot(scope, &root, &ignores, max_entries)?;
-            Ok((snap, Vec::new()))
-        }
-        Request::VfsRead { path, offset, len } => {
-            let bytes = vfs_read(scope, &path, offset, len)?;
-            Ok((Value::Null, bytes))
-        }
-        Request::VfsWrite {
-            path,
-            offset,
-            truncate,
-        } => {
-            let stat = vfs_write(scope, &path, offset, truncate, body)?;
-            to_json_answer(stat)
-        }
-        Request::VfsMutate { op } => {
-            let val = vfs_mutate(scope, op)?;
-            Ok((val, Vec::new()))
-        }
-        other => Err(ApiError::new(
-            "invalid",
-            format!("unexpected non-vfs request: {other:?}"),
-        )),
-    }
-}
-
-fn to_json_answer(value: impl serde::Serialize) -> Result<(Value, Vec<u8>), ApiError> {
-    let v = serde_json::to_value(value).map_err(|e| ApiError::new("internal", e.to_string()))?;
-    Ok((v, Vec::new()))
-}
-
-fn io_error(path: &Path, error: std::io::Error) -> ApiError {
-    let kind = match error.kind() {
-        std::io::ErrorKind::NotFound => "not_found",
-        std::io::ErrorKind::PermissionDenied => "forbidden",
-        std::io::ErrorKind::AlreadyExists => "conflict",
-        std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotADirectory => "invalid",
-        _ => "internal",
-    };
-    ApiError::new(kind, format!("{}: {error}", path.display()))
-}
 
 /// 校验路径位于 `scope` 内，但不跟随最后一级符号链接（用于 `VfsStat`、`Unlink`、`Rename` 源路径）。
 fn resolve_no_follow(scope: &Scope, raw: &str) -> Result<PathBuf, ApiError> {
@@ -109,11 +32,6 @@ fn resolve_no_follow(scope: &Scope, raw: &str) -> Result<PathBuf, ApiError> {
     }
     // 处理路径本身就是已注册项目根（父目录不在 scope 内）的情况。
     scope.resolve(raw, false)
-}
-
-/// 校验路径的父目录在 `scope` 内且目标可不存在（用于 `Create`、`Mkdir`、`Rename` 目标、`VfsWrite`）。
-fn resolve_may_create(scope: &Scope, raw: &str) -> Result<PathBuf, ApiError> {
-    scope.resolve(raw, true)
 }
 
 /// 计算确定性 64 位 FNV-1a 哈希，用作跨进程稳定的虚拟 inode。
@@ -143,7 +61,7 @@ fn stable_inode(path: &Path, meta: &Metadata) -> u64 {
     }
 }
 
-fn mtime_ns(meta: &Metadata) -> i64 {
+pub(super) fn mtime_ns(meta: &Metadata) -> i64 {
     let Ok(modified) = meta.modified() else {
         return 0;
     };
@@ -216,11 +134,20 @@ fn build_stat_info(scope: &Scope, path: &Path, meta: &Metadata) -> VfsStatInfo {
     }
 }
 
+/// 已解析路径的元数据（不跟随符号链接）。
+fn stat_at(scope: &Scope, path: &Path) -> Result<VfsStatInfo, ApiError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
+    Ok(build_stat_info(scope, path, &meta))
+}
+
+fn stat_json(scope: &Scope, path: &Path) -> Result<Value, ApiError> {
+    serde_json::to_value(stat_at(scope, path)?).map_err(|e| ApiError::new("internal", e.to_string()))
+}
+
 /// `VfsStat`：获取路径元数据（不跟随最后一级符号链接）。
 pub(crate) fn vfs_stat(scope: &Scope, path: &str) -> Result<VfsStatInfo, ApiError> {
     let resolved = resolve_no_follow(scope, path)?;
-    let meta = fs::symlink_metadata(&resolved).map_err(|e| io_error(&resolved, e))?;
-    Ok(build_stat_info(scope, &resolved, &meta))
+    stat_at(scope, &resolved)
 }
 
 /// `VfsReaddir`：列出目录直接子条目并按名称排序。
@@ -241,6 +168,44 @@ pub(crate) fn vfs_readdir(scope: &Scope, path: &str) -> Result<Vec<VfsDirEntry>,
     Ok(entries)
 }
 
+/// 广度优先遍历 `root`（同层按名排序），跳过 `ignores` 里的目录；`visit` 收到相对路径，返回 `false` 时停止。
+pub(super) fn walk(
+    root: &Path,
+    ignores: &HashSet<&str>,
+    mut visit: impl FnMut(&str, &Path, &Metadata) -> bool,
+) {
+    let mut queue = VecDeque::from([(root.to_path_buf(), String::new())]);
+    while let Some((dir, prefix)) = queue.pop_front() {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read_dir.filter_map(Result::ok).collect();
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            let name = child.file_name().to_string_lossy().into_owned();
+            let path = child.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let is_dir = meta.file_type().is_dir();
+            if is_dir && ignores.contains(name.as_str()) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if !visit(&rel, &path, &meta) {
+                return;
+            }
+            if is_dir {
+                queue.push_back((path, rel));
+            }
+        }
+    }
+}
+
 /// `VfsTreeSnapshot`：广度优先扫描项目目录树，跳过忽略目录并在达到 `max_entries` 时截断。
 pub(crate) fn vfs_tree_snapshot(
     scope: &Scope,
@@ -258,45 +223,14 @@ pub(crate) fn vfs_tree_snapshot(
 
     let mut entries = Vec::new();
     let mut truncated = false;
-    let mut queue = VecDeque::new();
-    queue.push_back((root_path.clone(), String::new()));
-
-    'bfs: while let Some((dir_path, rel_prefix)) = queue.pop_front() {
-        let Ok(read_dir) = fs::read_dir(&dir_path) else {
-            continue;
-        };
-        let mut children: Vec<_> = read_dir.filter_map(Result::ok).collect();
-        children.sort_by_key(|e| e.file_name());
-
-        for child in children {
-            let name = child.file_name().to_string_lossy().into_owned();
-            let child_path = child.path();
-            let Ok(meta) = fs::symlink_metadata(&child_path) else {
-                continue;
-            };
-            let is_dir = meta.file_type().is_dir();
-            if is_dir && ignore_set.contains(name.as_str()) {
-                continue;
-            }
-            if entries.len() >= limit {
-                truncated = true;
-                break 'bfs;
-            }
-            let rel = if rel_prefix.is_empty() {
-                name
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            let stat = build_stat_info(scope, &child_path, &meta);
-            entries.push(json!({
-                "path": rel,
-                "stat": stat,
-            }));
-            if is_dir {
-                queue.push_back((child_path, rel));
-            }
+    walk(&root_path, &ignore_set, |rel, path, meta| {
+        if entries.len() >= limit {
+            truncated = true;
+            return false;
         }
-    }
+        entries.push(json!({ "path": rel, "stat": build_stat_info(scope, path, meta) }));
+        true
+    });
 
     Ok(json!({
         "root": root_path.to_string_lossy(),
@@ -332,7 +266,7 @@ pub(crate) fn vfs_write(
     truncate: bool,
     body: &[u8],
 ) -> Result<VfsStatInfo, ApiError> {
-    let file_path = resolve_may_create(scope, path)?;
+    let file_path = scope.resolve(path, true)?;
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -343,8 +277,7 @@ pub(crate) fn vfs_write(
         .map_err(|e| io_error(&file_path, e))?;
     file.write_all(body).map_err(|e| io_error(&file_path, e))?;
     file.flush().map_err(|e| io_error(&file_path, e))?;
-    let meta = fs::symlink_metadata(&file_path).map_err(|e| io_error(&file_path, e))?;
-    Ok(build_stat_info(scope, &file_path, &meta))
+    stat_at(scope, &file_path)
 }
 
 /// `VfsMutate`：执行创建、建目录、删除、重命名、改权限、截断等变更。
@@ -355,7 +288,7 @@ pub(crate) fn vfs_mutate(scope: &Scope, op: VfsMutateOp) -> Result<Value, ApiErr
             mode,
             exclusive,
         } => {
-            let target = resolve_may_create(scope, &path)?;
+            let target = scope.resolve(&path, true)?;
             let mut opts = OpenOptions::new();
             opts.write(true);
             if exclusive {
@@ -371,12 +304,10 @@ pub(crate) fn vfs_mutate(scope: &Scope, op: VfsMutateOp) -> Result<Value, ApiErr
             #[cfg(not(unix))]
             let _ = mode;
             opts.open(&target).map_err(|e| io_error(&target, e))?;
-            let meta = fs::symlink_metadata(&target).map_err(|e| io_error(&target, e))?;
-            serde_json::to_value(build_stat_info(scope, &target, &meta))
-                .map_err(|e| ApiError::new("internal", e.to_string()))
+            stat_json(scope, &target)
         }
         VfsMutateOp::Mkdir { path, mode } => {
-            let target = resolve_may_create(scope, &path)?;
+            let target = scope.resolve(&path, true)?;
             fs::create_dir(&target).map_err(|e| io_error(&target, e))?;
             #[cfg(unix)]
             {
@@ -385,9 +316,7 @@ pub(crate) fn vfs_mutate(scope: &Scope, op: VfsMutateOp) -> Result<Value, ApiErr
             }
             #[cfg(not(unix))]
             let _ = mode;
-            let meta = fs::symlink_metadata(&target).map_err(|e| io_error(&target, e))?;
-            serde_json::to_value(build_stat_info(scope, &target, &meta))
-                .map_err(|e| ApiError::new("internal", e.to_string()))
+            stat_json(scope, &target)
         }
         VfsMutateOp::Unlink { path } => {
             let target = resolve_no_follow(scope, &path)?;
@@ -401,7 +330,7 @@ pub(crate) fn vfs_mutate(scope: &Scope, op: VfsMutateOp) -> Result<Value, ApiErr
         }
         VfsMutateOp::Rename { from, to, replace } => {
             let from_path = resolve_no_follow(scope, &from)?;
-            let to_path = resolve_may_create(scope, &to)?;
+            let to_path = scope.resolve(&to, true)?;
             if !replace && fs::symlink_metadata(&to_path).is_ok() {
                 return Err(ApiError::new(
                     "conflict",
@@ -421,9 +350,7 @@ pub(crate) fn vfs_mutate(scope: &Scope, op: VfsMutateOp) -> Result<Value, ApiErr
             }
             #[cfg(not(unix))]
             let _ = mode;
-            let meta = fs::symlink_metadata(&target).map_err(|e| io_error(&target, e))?;
-            serde_json::to_value(build_stat_info(scope, &target, &meta))
-                .map_err(|e| ApiError::new("internal", e.to_string()))
+            stat_json(scope, &target)
         }
         VfsMutateOp::Truncate { path, size } => {
             let target = scope.resolve(&path, false)?;
@@ -432,9 +359,7 @@ pub(crate) fn vfs_mutate(scope: &Scope, op: VfsMutateOp) -> Result<Value, ApiErr
                 .open(&target)
                 .map_err(|e| io_error(&target, e))?;
             file.set_len(size).map_err(|e| io_error(&target, e))?;
-            let meta = fs::symlink_metadata(&target).map_err(|e| io_error(&target, e))?;
-            serde_json::to_value(build_stat_info(scope, &target, &meta))
-                .map_err(|e| ApiError::new("internal", e.to_string()))
+            stat_json(scope, &target)
         }
     }
 }

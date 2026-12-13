@@ -36,6 +36,10 @@ const IDLE_RUN: InstallRun = { running: false, log: null, error: null }
 export const useToolsSettingsStore = create<{
   selectedToolId: string | null
   selectTool: (id: string | null) => void
+  /** 外部请求直达某插件详情页的指定标签（如划词面板点「设置」→ `config`），消费后清空。 */
+  desiredTab: "overview" | "config" | null
+  openToolConfig: (id: string) => void
+  consumeDesiredTab: () => "overview" | "config" | null
   programs: Record<string, ProgramEntry>
   setProgram: (id: string, entry: ProgramEntry) => void
   /** 本地检测（跑一次 `--version`），刷新时重跑。 */
@@ -50,6 +54,13 @@ export const useToolsSettingsStore = create<{
 }>((set, get) => ({
   selectedToolId: null,
   selectTool: (id) => set({ selectedToolId: id }),
+  desiredTab: null,
+  openToolConfig: (id) => set({ selectedToolId: id, desiredTab: "config" }),
+  consumeDesiredTab: () => {
+    const tab = get().desiredTab
+    if (tab !== null) set({ desiredTab: null })
+    return tab
+  },
   programs: {},
   setProgram: (id, entry) =>
     set((state) => ({ programs: { ...state.programs, [id]: entry } })),

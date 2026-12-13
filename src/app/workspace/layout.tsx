@@ -226,10 +226,10 @@ function MainGroupColumn({
   )
 }
 
-// 中间左栏的内容：激活 tab 的内容；设置激活时盖在上面（设置是模式，不占 tab 条）。桌面与手机共用。
+// 中间左栏的内容：激活 tab 的内容；设置激活时盖在上面（设置 tab 固定在「空间」tab 旁）。桌面与手机共用。
 function FilesPaneContent() {
   const { activeFolder } = useActiveFolder()
-  const { isOpen: settingsOpen, selectSettings } = useSettingsWorkspace()
+  const { isActive: settingsActive, selectSettings } = useSettingsWorkspace()
   const activeFilesTab = useWorkspaceLayoutProjection(
     ({ activeTabByPane }) => activeTabByPane.files ?? null
   )
@@ -239,7 +239,7 @@ function FilesPaneContent() {
       activeTabByPane.files?.kind === "global" &&
       activeTabByPane.files.id === SETTINGS_GLOBAL_TAB_ID
   )
-  const isSettingsActive = settingsOpen && settingsInFiles
+  const isSettingsActive = settingsActive && settingsInFiles
   const paneResetKey = `${activeFolder?.id ?? ""}:${activeFilesTab ? `${activeFilesTab.kind}:${activeFilesTab.id}` : "home"}`
   return (
     <>

@@ -363,6 +363,12 @@ export const CodeEditor = forwardRef<EditorHandle, CodeEditorProps>(
       }
     }, [onCompositionChange])
 
-    return <div ref={hostRef} className={className ?? "h-full min-h-0"} />
+    return (
+      <div
+        ref={hostRef}
+        data-pointer-mode="editor"
+        className={className ?? "h-full min-h-0"}
+      />
+    )
   }
 )

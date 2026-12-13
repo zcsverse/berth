@@ -70,7 +70,10 @@ use crate::Core;
 
 pub mod assets;
 mod shell;
-pub use shell::{HeaderMap, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell};
+pub use shell::{
+    BrowserStreamControl, BrowserStreamFrame, BrowserStreamSession, HeaderMap, InvokeBody,
+    InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell,
+};
 
 pub mod listen;
 
@@ -932,6 +935,11 @@ fn check_origin(request: &Request<Incoming>, path: &str, trusted: bool) {
     if origin_allowed(origin, host, &listen::cert_hostnames()) {
         return;
     }
+    // 沙箱 iframe 内的插件页属于不透明源（`Origin: null`），取 `/__berth/plugin/<token>/...`
+    // 资源本身由 URL 令牌鉴权，属正常行为，不记告警。
+    if path.starts_with("/__berth/plugin/") && origin == Some("null") {
+        return;
+    }
     // 插件页地址里带令牌，不进日志。
     let path = if path.starts_with("/__berth/plugin/") {
         "/__berth/plugin/*"
@@ -1006,6 +1014,9 @@ async fn handle(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo
     match path.as_str() {
         "/__berth/events" => return events(remote, &request, &query, trusted, session_id),
         "/__berth/events-ws" => return events_ws(remote, request, trusted, session_id),
+        "/__berth/browser-stream" => {
+            return browser_stream_ws(remote, request, &query, session_id);
+        }
         "/__berth/term" => {
             return match query.get("client") {
                 Some(client) => upgrade(
@@ -1180,7 +1191,23 @@ async fn execute(
         let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
         if let InvokeResponse::Err(InvokeError(error)) = &response {
             let message = error.to_string();
-            if last.get(&cmd) != Some(&message) {
+            let code = error["code"].as_str().unwrap_or_default();
+            // 预期业务态（非系统故障）不打 warn，避免刷屏：
+            // - 关一个已经不在的终端：要的结果已经达成；
+            // - `terminal_list_sessions` 在按需启动的 termd 尚未拉起时探测；
+            // - 非 Git 目录查 git 状态/日志、对端设备离线、普通文件不存在/已存在校验、工作区流未启动探测。
+            let expected_non_error = (code == "terminal_not_found"
+                && matches!(
+                    cmd.as_str(),
+                    "terminal_detach" | "terminal_terminate" | "terminal_remove_record"
+                ))
+                || (code == "terminal_runtime_unavailable" && cmd == "terminal_list_sessions")
+                || (code == "not_a_git_repository" && matches!(cmd.as_str(), "git_status" | "git_log"))
+                || (code == "not_found"
+                    && matches!(cmd.as_str(), "read_file_for_edit" | "get_workspace_snapshot"))
+                || (code == "already_exists" && cmd == "create_file_tree_entry")
+                || (cmd == "device_fetch" && error["message"] == "device.notConnected");
+            if !expected_non_error && last.get(&cmd) != Some(&message) {
                 tracing::warn!("[remote] {cmd} failed: {message}");
                 // 命令名来自请求：超量就清空，不让它无界增长
                 if last.len() >= 64 {
@@ -1355,7 +1382,8 @@ async fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
     match format!("/{path}").as_str() {
-        "/__berth/term" => device_terminal(request, port, &query),
+        "/__berth/term" => device_ws(request, port, "/__berth/term", &query),
+        "/__berth/browser-stream" => device_ws(request, port, "/__berth/browser-stream", &query),
         "/__berth/events" => {
             let Some(http) = crate::devices::device_http(device) else {
                 return plain(StatusCode::NOT_FOUND, "device is not connected");
@@ -1384,8 +1412,8 @@ async fn device_line(request: Request<Incoming>, rest: &str) -> Response<Body> {
     }
 }
 
-/// 终端专线：先回浏览器的升级，再向回环端口发一条同样的升级请求，两边字节原样对拷。
-fn device_terminal(request: Request<Incoming>, port: u16, query: &str) -> Response<Body> {
+/// 设备 WebSocket 专线（终端 / 浏览器投屏）：先回浏览器的升级，再向回环端口发一条同样的升级请求，两边字节原样对拷。
+fn device_ws(request: Request<Incoming>, port: u16, path: &str, query: &str) -> Response<Body> {
     let Some(key) = request
         .headers()
         .get(header::SEC_WEBSOCKET_KEY)
@@ -1396,7 +1424,7 @@ fn device_terminal(request: Request<Incoming>, port: u16, query: &str) -> Respon
     };
     let accept = derive_accept_key(key.as_bytes());
     let head = format!(
-        "GET /__berth/term{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
+        "GET {path}{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
     );
     tokio::spawn(async move {
@@ -1438,6 +1466,163 @@ fn switching_protocols(accept: String) -> Response<Body> {
         .header(header::SEC_WEBSOCKET_ACCEPT, accept)
         .body(empty())
         .unwrap_or_default()
+}
+
+/// 解码 `URLSearchParams` 编码的 query 参数值（`+` → 空格 + 百分号解码）。
+fn decode_query_value(raw: &str) -> String {
+    let plus_as_space = raw.replace('+', " ");
+    urlencoding::decode(&plus_as_space)
+        .map(|v| v.into_owned())
+        .unwrap_or(plus_as_space)
+}
+
+/// `GET /__berth/browser-stream?tab=<tabId>&w=<宽>&h=<高>&dpr=<像素比>[&url=<初始地址>]`：
+/// 浏览器实时投屏 WebSocket（CDP Screencast 二进制推帧 + 低延迟双向鼠标/键盘/缩放控制）。
+fn browser_stream_ws(
+    remote: &Arc<Remote>,
+    request: Request<Incoming>,
+    query: &HashMap<String, String>,
+    session_id: Option<String>,
+) -> Response<Body> {
+    let Some(key) = request.headers().get(header::SEC_WEBSOCKET_KEY) else {
+        return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
+    };
+    let Some(tab_id) = query
+        .get("tab")
+        .map(|s| decode_query_value(s))
+        .filter(|s| !s.is_empty())
+    else {
+        return plain(StatusCode::BAD_REQUEST, "tab is required");
+    };
+    let url = query
+        .get("url")
+        .map(|s| decode_query_value(s))
+        .filter(|s| !s.is_empty());
+    let width = query
+        .get("w")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1280.0);
+    let height = query
+        .get("h")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(800.0);
+    let dpr = query
+        .get("dpr")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let Some(session) = remote
+        .shell
+        .start_browser_stream(tab_id, url, width, height, dpr)
+    else {
+        return plain(StatusCode::NOT_IMPLEMENTED, "browser stream unavailable");
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    let remote = remote.clone();
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BODY_BYTES))
+            .max_frame_size(Some(MAX_BODY_BYTES));
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        serve_browser_stream_ws(&remote, session_id, session, socket).await;
+    });
+    switching_protocols(accept)
+}
+
+/// 打包单帧二进制消息：`[u32 BE header_len][UTF-8 JSON header][原始图像字节]`。
+fn encode_browser_stream_frame(frame: &BrowserStreamFrame) -> Vec<u8> {
+    let header = serde_json::json!({
+        "w": frame.width,
+        "h": frame.height,
+        "url": frame.url,
+        "title": frame.title,
+        "mime": frame.mime,
+    })
+    .to_string();
+    let header_bytes = header.as_bytes();
+    let mut out = Vec::with_capacity(4 + header_bytes.len() + frame.bytes.len());
+    out.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(header_bytes);
+    out.extend_from_slice(&frame.bytes);
+    out
+}
+
+async fn serve_browser_stream_ws(
+    remote: &Arc<Remote>,
+    session_id: Option<String>,
+    mut session: BrowserStreamSession,
+    mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+) {
+    let revoker = remote.register_ws_revoker(session_id);
+    let revoked = revoker.notified();
+    tokio::pin!(revoked);
+    revoked.as_mut().enable();
+
+    // 若订阅时已有最新帧，立刻推送首帧，减少首屏等待。
+    let initial = session.frames.borrow_and_update().clone();
+    if let Some(frame) = initial {
+        let packet = encode_browser_stream_frame(&frame);
+        if socket.send(Message::Binary(packet.into())).await.is_err() {
+            return;
+        }
+    }
+
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut revoked => {
+                let _ = socket.close(None).await;
+                break;
+            }
+            changed = session.frames.changed() => {
+                if changed.is_err() {
+                    let _ = socket.close(None).await;
+                    break;
+                }
+                let frame = session.frames.borrow_and_update().clone();
+                if let Some(frame) = frame {
+                    let packet = encode_browser_stream_frame(&frame);
+                    if socket.send(Message::Binary(packet.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(ctrl) = serde_json::from_str::<BrowserStreamControl>(&text) {
+                            if session.control.send(ctrl).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
 }
 
 /// `GET /__berth/events-ws`：单条 WebSocket 聚合事件通道。

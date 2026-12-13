@@ -1,5 +1,5 @@
 //! `berth self-update`：单二进制原子升级并校验 SHA256。
-//! 升级完成后若已安装 `berth service`，仅平滑重启 `berth serve`，严禁杀掉独立的 `berth-termd` 守护进程，
+//! 升级完成后若已安装 `berth-serve` 或 `berth-hub` 系统服务，平滑重启对应服务，严禁杀掉独立的 `berth-termd` 守护进程，
 //! 确保运行中的终端与 Agent 会话不断开。
 
 use std::path::Path;
@@ -120,40 +120,50 @@ pub(crate) fn run(args: SelfUpdateArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// 仅在 `berth-serve` 系统服务处于活动状态时平滑重启它；绝不触碰 `berth-termd`。
+/// 仅在 `berth-serve` / `berth-hub` 系统服务处于活动状态时平滑重启它；绝不触碰 `berth-termd`。
 fn restart_serve_only_if_active() {
     #[cfg(target_os = "linux")]
     {
-        let active = Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "berth-serve.service"])
-            .stdin(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if active {
-            let status = Command::new("systemctl")
-                .args(["--user", "restart", "berth-serve.service"])
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                println!("Restarted berth-serve.service (berth-termd left untouched).");
+        for (scope_args, unit) in [
+            (&["--user"][..], "berth-serve.service"),
+            (&["--user"][..], "berth-hub.service"),
+            (&[][..], "berth-hub.service"),
+        ] {
+            let active = Command::new("systemctl")
+                .args(scope_args)
+                .args(["is-active", "--quiet", unit])
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if active {
+                let status = Command::new("systemctl")
+                    .args(scope_args)
+                    .args(["restart", unit])
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    println!("Restarted {unit} (berth-termd left untouched).");
+                }
             }
         }
     }
     #[cfg(target_os = "macos")]
     {
         let uid = unsafe { libc::getuid() };
-        let target = format!("gui/{uid}/com.berth.serve");
-        let active = Command::new("launchctl")
-            .args(["print", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if active {
-            let _ = Command::new("launchctl")
-                .args(["kickstart", "-k", &target])
-                .status();
-            println!("Restarted com.berth.serve (berth-termd left untouched).");
+        for label in ["com.berth.serve", "com.berth.hub"] {
+            let target = format!("gui/{uid}/{label}");
+            let active = Command::new("launchctl")
+                .args(["print", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if active {
+                let _ = Command::new("launchctl")
+                    .args(["kickstart", "-k", &target])
+                    .status();
+                println!("Restarted {label} (berth-termd left untouched).");
+            }
         }
     }
 }

@@ -121,7 +121,8 @@ export function buildSidebarSessions(input: {
       tab.folderId != null && known.has(tab.folderId) ? tab.folderId : null
     sessions.push({
       id: tab.id,
-      device: deviceOf(folderId),
+      // 清单里暂时没有的对方终端 tab（设备离线时保留的）按终端所在设备列
+      device: deviceOf(folderId ?? tab.terminalId),
       folderId,
       dot: null,
       title:

@@ -1,0 +1,741 @@
+//! 守望节点 Hub 轻量同步权威存储（SQLite）。
+//!
+//! 负责持久化 4 类公共资源（`device_project` / `task` / `knowledge` / `provider`）：
+//! - 数据权威文件为 `<data_dir>/hub_sync.db`（Unix 下权限严格为 `0600`）；
+//! - 每次有效写入或软删除在单个 ACID 事务内同时递增条目 `revision` 与 Hub 全局 `seq`；
+//! - 严格校验 `base_rev` 乐观锁（新建必须为 `0`），版本冲突返回 [`SyncConflict`]，绝不静默覆盖；
+//! - [`HubSyncStore::sync_changes`] 查询路径不读取 `body` 列；[`HubSyncStore::get_item`] 命中 `if_none_match_rev` 时亦不读取 `body` 列。
+
+use std::fs;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+
+use crate::protocol::{
+    GetItemOutcome, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader, SyncKind,
+    WriteItemOutcome, DEFAULT_SYNC_CHANGES_LIMIT, MAX_SYNC_CHANGES_LIMIT, MAX_SYNC_META_BYTES,
+};
+use crate::MeshError;
+
+/// Hub 同步数据库文件名（位于 Hub 数据目录内）。
+pub const HUB_SYNC_DB_FILE: &str = "hub_sync.db";
+
+/// 单个资源 `id` 最大字节长度。
+const MAX_SYNC_ID_LEN: usize = 256;
+
+/// 同步存储校验失败错误（可映射为 HTTP 400）。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncValidationError {
+    /// 资源 ID 非法（为空、超长或包含非法字符）。
+    #[error("非法同步资源 id: {0}")]
+    InvalidId(String),
+    /// `meta` 体积超出轻量元数据限制。
+    #[error("meta 体积超限（实际 {actual} 字节，上限 {max} 字节）")]
+    MetaTooLarge {
+        /// 实际序列化字节数。
+        actual: usize,
+        /// 允许的最大字节数。
+        max: usize,
+    },
+}
+
+/// Hub 轻量同步存储操作错误。
+#[derive(Debug, thiserror::Error)]
+pub enum SyncStoreError {
+    /// 参数校验失败（调用方应返回 HTTP 400）。
+    #[error("{0}")]
+    Validation(#[from] SyncValidationError),
+    /// 底层存储或序列化错误（调用方应返回 HTTP 500）。
+    #[error("{0}")]
+    Internal(#[from] MeshError),
+}
+
+/// Hub 轻量同步权威存储句柄（线程安全、SQLite 持久化）。
+#[derive(Clone)]
+pub struct HubSyncStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for HubSyncStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubSyncStore").finish_non_exhaustive()
+    }
+}
+
+impl HubSyncStore {
+    /// 打开或初始化位于 `data_dir` 的 Hub 轻量同步数据库。
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, MeshError> {
+        let data_dir = data_dir.as_ref();
+        fs::create_dir_all(data_dir)?;
+        let db_path = data_dir.join(HUB_SYNC_DB_FILE);
+
+        let conn = Connection::open(&db_path)
+            .map_err(|err| MeshError::Hub(format!("打开 hub_sync.db 失败: {err}")))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key TEXT PRIMARY KEY NOT NULL,
+                value INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('global_seq', 0);
+
+            CREATE TABLE IF NOT EXISTS sync_items (
+                kind TEXT NOT NULL,
+                id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                meta TEXT NOT NULL,
+                body TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                updated_by TEXT NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (kind, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_items_seq ON sync_items (seq);
+            CREATE INDEX IF NOT EXISTS idx_sync_items_kind_seq ON sync_items (kind, seq);
+            ",
+        )
+        .map_err(|err| MeshError::Hub(format!("初始化 hub_sync.db 表结构失败: {err}")))?;
+
+        enforce_owner_only_permissions(&db_path)?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// 增量拉取轻量目录与状态（绝不读取或返回 `body`）。
+    ///
+    /// - `since_seq == 0`：返回当前所有未删除的有效快照（按 `seq` 升序）及最新 `latest_seq`；
+    /// - `since_seq > 0`：返回 `seq > since_seq` 的所有变更（含 `deleted = true` 墓碑）及最新 `latest_seq`。
+    pub fn sync_changes(
+        &self,
+        since_seq: u64,
+        kind: Option<SyncKind>,
+        limit: Option<usize>,
+    ) -> Result<SyncChangesResponse, MeshError> {
+        let effective_limit = limit
+            .unwrap_or(DEFAULT_SYNC_CHANGES_LIMIT)
+            .clamp(1, MAX_SYNC_CHANGES_LIMIT);
+        let fetch_limit = (effective_limit + 1) as i64;
+
+        let mut conn = self.conn.lock().expect("hub sync store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sqlite_err("开启同步读事务"))?;
+
+        let latest_seq = read_global_seq(&tx)?;
+        let mut items = Vec::new();
+
+        match (since_seq == 0, kind) {
+            (true, None) => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT kind, id, revision, seq, meta, updated_at, updated_by, deleted
+                         FROM sync_items
+                         WHERE deleted = 0
+                         ORDER BY seq ASC
+                         LIMIT ?1",
+                    )
+                    .map_err(sqlite_err("准备快照查询"))?;
+                let rows = stmt
+                    .query_map(params![fetch_limit], row_to_header)
+                    .map_err(sqlite_err("执行快照查询"))?;
+                for row in rows {
+                    items.push(row.map_err(sqlite_err("读取快照行"))??);
+                }
+            }
+            (true, Some(k)) => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT kind, id, revision, seq, meta, updated_at, updated_by, deleted
+                         FROM sync_items
+                         WHERE deleted = 0 AND kind = ?1
+                         ORDER BY seq ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err("准备按类型快照查询"))?;
+                let rows = stmt
+                    .query_map(params![k.as_str(), fetch_limit], row_to_header)
+                    .map_err(sqlite_err("执行按类型快照查询"))?;
+                for row in rows {
+                    items.push(row.map_err(sqlite_err("读取按类型快照行"))??);
+                }
+            }
+            (false, None) => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT kind, id, revision, seq, meta, updated_at, updated_by, deleted
+                         FROM sync_items
+                         WHERE seq > ?1
+                         ORDER BY seq ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err("准备增量查询"))?;
+                let rows = stmt
+                    .query_map(params![since_seq as i64, fetch_limit], row_to_header)
+                    .map_err(sqlite_err("执行增量查询"))?;
+                for row in rows {
+                    items.push(row.map_err(sqlite_err("读取增量行"))??);
+                }
+            }
+            (false, Some(k)) => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT kind, id, revision, seq, meta, updated_at, updated_by, deleted
+                         FROM sync_items
+                         WHERE kind = ?1 AND seq > ?2
+                         ORDER BY seq ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(sqlite_err("准备按类型增量查询"))?;
+                let rows = stmt
+                    .query_map(
+                        params![k.as_str(), since_seq as i64, fetch_limit],
+                        row_to_header,
+                    )
+                    .map_err(sqlite_err("执行按类型增量查询"))?;
+                for row in rows {
+                    items.push(row.map_err(sqlite_err("读取按类型增量行"))??);
+                }
+            }
+        }
+
+        let has_more = items.len() > effective_limit;
+        if has_more {
+            items.truncate(effective_limit);
+        }
+
+        Ok(SyncChangesResponse {
+            items,
+            latest_seq,
+            has_more,
+        })
+    }
+
+    /// 按需读取单条资源完整内容；若 `if_none_match_rev` 与当前 `revision` 一致则返回 [`GetItemOutcome::NotModified`]。
+    pub fn get_item(
+        &self,
+        kind: SyncKind,
+        id: &str,
+        if_none_match_rev: Option<u64>,
+    ) -> Result<GetItemOutcome, SyncStoreError> {
+        validate_sync_id(id)?;
+
+        let mut conn = self.conn.lock().expect("hub sync store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sqlite_err("开启按需读事务"))?;
+
+        if let Some(expected_rev) = if_none_match_rev {
+            let current_rev: Option<i64> = tx
+                .query_row(
+                    "SELECT revision FROM sync_items WHERE kind = ?1 AND id = ?2",
+                    params![kind.as_str(), id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err("查询资源版本号"))?;
+            match current_rev {
+                None => return Ok(GetItemOutcome::NotFound),
+                Some(rev) if rev as u64 == expected_rev => return Ok(GetItemOutcome::NotModified),
+                Some(_) => {}
+            }
+        }
+
+        let item = tx
+            .query_row(
+                "SELECT kind, id, revision, seq, meta, body, updated_at, updated_by, deleted
+                 FROM sync_items
+                 WHERE kind = ?1 AND id = ?2",
+                params![kind.as_str(), id],
+                row_to_item,
+            )
+            .optional()
+            .map_err(sqlite_err("读取完整资源"))?;
+
+        match item {
+            Some(Ok(parsed)) => Ok(GetItemOutcome::Item(parsed)),
+            Some(Err(err)) => Err(SyncStoreError::Internal(err)),
+            None => Ok(GetItemOutcome::NotFound),
+        }
+    }
+
+    /// 乐观锁写入（新建或更新）单条资源；同事务更新记录并递增 `revision` 与全局 `seq`。
+    pub fn put_item(
+        &self,
+        kind: SyncKind,
+        id: &str,
+        base_rev: u64,
+        meta: Value,
+        body: Value,
+        updated_by: &str,
+    ) -> Result<WriteItemOutcome, SyncStoreError> {
+        validate_sync_id(id)?;
+        let meta_raw = serde_json::to_string(&meta)
+            .map_err(|err| MeshError::Hub(format!("序列化 sync meta 失败: {err}")))?;
+        if meta_raw.len() > MAX_SYNC_META_BYTES {
+            return Err(SyncValidationError::MetaTooLarge {
+                actual: meta_raw.len(),
+                max: MAX_SYNC_META_BYTES,
+            }
+            .into());
+        }
+        let body_raw = serde_json::to_string(&body)
+            .map_err(|err| MeshError::Hub(format!("序列化 sync body 失败: {err}")))?;
+
+        let mut conn = self.conn.lock().expect("hub sync store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err("开启写入事务"))?;
+
+        let existing: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT revision, meta, deleted FROM sync_items WHERE kind = ?1 AND id = ?2",
+                params![kind.as_str(), id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err("检查乐观锁版本"))?;
+
+        let current_rev = match existing {
+            Some((rev, current_meta_raw, deleted)) => {
+                let rev_u64 = rev as u64;
+                if base_rev != rev_u64 {
+                    let current_meta =
+                        serde_json::from_str(&current_meta_raw).unwrap_or(Value::Null);
+                    return Ok(WriteItemOutcome::Conflict(SyncConflict {
+                        current_rev: rev_u64,
+                        current_meta,
+                        deleted: deleted != 0,
+                    }));
+                }
+                rev_u64
+            }
+            None => {
+                if base_rev != 0 {
+                    return Ok(WriteItemOutcome::Conflict(SyncConflict {
+                        current_rev: 0,
+                        current_meta: Value::Null,
+                        deleted: false,
+                    }));
+                }
+                0
+            }
+        };
+
+        let new_seq = next_global_seq(&tx)?;
+        let new_rev = current_rev.saturating_add(1);
+        let updated_at = unix_now_millis();
+
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_items
+                (kind, id, revision, seq, meta, body, updated_at, updated_by, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            params![
+                kind.as_str(),
+                id,
+                new_rev as i64,
+                new_seq as i64,
+                meta_raw,
+                body_raw,
+                updated_at,
+                updated_by,
+            ],
+        )
+        .map_err(sqlite_err("写入同步记录"))?;
+
+        tx.commit().map_err(sqlite_err("提交写入事务"))?;
+
+        Ok(WriteItemOutcome::Applied(SyncItemHeader {
+            kind,
+            id: id.to_owned(),
+            revision: new_rev,
+            seq: new_seq,
+            meta,
+            updated_at,
+            updated_by: updated_by.to_owned(),
+            deleted: false,
+        }))
+    }
+
+    /// 乐观锁软删除单条资源（写入墓碑标记，清空正文并递增 `revision` 与全局 `seq`）。
+    pub fn delete_item(
+        &self,
+        kind: SyncKind,
+        id: &str,
+        base_rev: u64,
+        updated_by: &str,
+    ) -> Result<WriteItemOutcome, SyncStoreError> {
+        validate_sync_id(id)?;
+
+        let mut conn = self.conn.lock().expect("hub sync store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err("开启软删除事务"))?;
+
+        let existing: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT revision, meta, deleted FROM sync_items WHERE kind = ?1 AND id = ?2",
+                params![kind.as_str(), id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err("查询待删除记录"))?;
+
+        let Some((rev, current_meta_raw, deleted)) = existing else {
+            return Ok(WriteItemOutcome::Conflict(SyncConflict {
+                current_rev: 0,
+                current_meta: Value::Null,
+                deleted: false,
+            }));
+        };
+
+        let current_rev = rev as u64;
+        let current_meta: Value = serde_json::from_str(&current_meta_raw).unwrap_or(Value::Null);
+        if base_rev != current_rev {
+            return Ok(WriteItemOutcome::Conflict(SyncConflict {
+                current_rev,
+                current_meta,
+                deleted: deleted != 0,
+            }));
+        }
+
+        let new_seq = next_global_seq(&tx)?;
+        let new_rev = current_rev.saturating_add(1);
+        let updated_at = unix_now_millis();
+
+        tx.execute(
+            "UPDATE sync_items
+             SET revision = ?3, seq = ?4, body = 'null', updated_at = ?5, updated_by = ?6, deleted = 1
+             WHERE kind = ?1 AND id = ?2",
+            params![
+                kind.as_str(),
+                id,
+                new_rev as i64,
+                new_seq as i64,
+                updated_at,
+                updated_by,
+            ],
+        )
+        .map_err(sqlite_err("更新软删除墓碑"))?;
+
+        tx.commit().map_err(sqlite_err("提交软删除事务"))?;
+
+        Ok(WriteItemOutcome::Applied(SyncItemHeader {
+            kind,
+            id: id.to_owned(),
+            revision: new_rev,
+            seq: new_seq,
+            meta: current_meta,
+            updated_at,
+            updated_by: updated_by.to_owned(),
+            deleted: true,
+        }))
+    }
+}
+
+fn validate_sync_id(id: &str) -> Result<(), SyncValidationError> {
+    if id.is_empty() {
+        return Err(SyncValidationError::InvalidId("不能为空".into()));
+    }
+    if id.len() > MAX_SYNC_ID_LEN {
+        return Err(SyncValidationError::InvalidId(format!(
+            "长度超过上限 {MAX_SYNC_ID_LEN}"
+        )));
+    }
+    if id.contains('/') || id.chars().any(|c| c.is_control()) {
+        return Err(SyncValidationError::InvalidId(
+            "不能包含 `/` 或控制字符".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_global_seq(tx: &rusqlite::Transaction<'_>) -> Result<u64, MeshError> {
+    let seq: i64 = tx
+        .query_row(
+            "SELECT value FROM sync_meta WHERE key = 'global_seq'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err("读取 global_seq"))?;
+    Ok(seq.max(0) as u64)
+}
+
+fn next_global_seq(tx: &rusqlite::Transaction<'_>) -> Result<u64, MeshError> {
+    tx.execute(
+        "UPDATE sync_meta SET value = value + 1 WHERE key = 'global_seq'",
+        [],
+    )
+    .map_err(sqlite_err("递增 global_seq"))?;
+    read_global_seq(tx)
+}
+
+fn row_to_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SyncItemHeader, MeshError>> {
+    let kind_raw: String = row.get(0)?;
+    let id: String = row.get(1)?;
+    let revision: i64 = row.get(2)?;
+    let seq: i64 = row.get(3)?;
+    let meta_raw: String = row.get(4)?;
+    let updated_at: i64 = row.get(5)?;
+    let updated_by: String = row.get(6)?;
+    let deleted: i64 = row.get(7)?;
+
+    let parsed = (|| {
+        let kind = SyncKind::from_str(&kind_raw).map_err(MeshError::Hub)?;
+        let meta: Value = serde_json::from_str(&meta_raw)
+            .map_err(|err| MeshError::Hub(format!("解析 sync meta JSON 失败: {err}")))?;
+        Ok(SyncItemHeader {
+            kind,
+            id,
+            revision: revision.max(0) as u64,
+            seq: seq.max(0) as u64,
+            meta,
+            updated_at,
+            updated_by,
+            deleted: deleted != 0,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SyncItem, MeshError>> {
+    let kind_raw: String = row.get(0)?;
+    let id: String = row.get(1)?;
+    let revision: i64 = row.get(2)?;
+    let seq: i64 = row.get(3)?;
+    let meta_raw: String = row.get(4)?;
+    let body_raw: String = row.get(5)?;
+    let updated_at: i64 = row.get(6)?;
+    let updated_by: String = row.get(7)?;
+    let deleted: i64 = row.get(8)?;
+
+    let parsed = (|| {
+        let kind = SyncKind::from_str(&kind_raw).map_err(MeshError::Hub)?;
+        let meta: Value = serde_json::from_str(&meta_raw)
+            .map_err(|err| MeshError::Hub(format!("解析 sync meta JSON 失败: {err}")))?;
+        let body: Value = serde_json::from_str(&body_raw)
+            .map_err(|err| MeshError::Hub(format!("解析 sync body JSON 失败: {err}")))?;
+        Ok(SyncItem {
+            kind,
+            id,
+            revision: revision.max(0) as u64,
+            seq: seq.max(0) as u64,
+            meta,
+            body,
+            updated_at,
+            updated_by,
+            deleted: deleted != 0,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn sqlite_err(context: &'static str) -> impl FnOnce(rusqlite::Error) -> MeshError {
+    move |err| MeshError::Hub(format!("{context}失败: {err}"))
+}
+
+fn enforce_owner_only_permissions(path: &Path) -> Result<(), MeshError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// 返回当前 Unix 时间戳（毫秒）。
+pub fn unix_now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn put_get_not_modified_conflict_and_tombstone_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HubSyncStore::open(dir.path()).expect("open sync store");
+
+        // 新建：base_rev != 0 必须冲突拒绝。
+        let rejected = store
+            .put_item(
+                SyncKind::Task,
+                "task-1",
+                1,
+                json!({"title": "bad"}),
+                json!({"markdown": "body"}),
+                "node-a",
+            )
+            .expect("put conflict");
+        assert_eq!(
+            rejected,
+            WriteItemOutcome::Conflict(SyncConflict {
+                current_rev: 0,
+                current_meta: Value::Null,
+                deleted: false,
+            })
+        );
+
+        // 正常新建（base_rev = 0）。
+        let created = match store
+            .put_item(
+                SyncKind::Task,
+                "task-1",
+                0,
+                json!({"title": "初始任务", "status": "open"}),
+                json!({"detail": "长正文内容"}),
+                "node-a",
+            )
+            .expect("create")
+        {
+            WriteItemOutcome::Applied(h) => h,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(created.revision, 1);
+        assert_eq!(created.seq, 1);
+        assert_eq!(created.updated_by, "node-a");
+        assert!(!created.deleted);
+
+        // 按需读取命中正文；携带匹配 revision 返回 NotModified。
+        let fetched = store
+            .get_item(SyncKind::Task, "task-1", None)
+            .expect("get item");
+        match fetched {
+            GetItemOutcome::Item(item) => {
+                assert_eq!(item.revision, 1);
+                assert_eq!(item.body, json!({"detail": "长正文内容"}));
+            }
+            other => panic!("expected Item, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .get_item(SyncKind::Task, "task-1", Some(1))
+                .expect("get not modified"),
+            GetItemOutcome::NotModified
+        );
+
+        // 并发更新：基于过期版本 0 写入必须返回 Conflict，不覆盖版本 1。
+        let conflict = store
+            .put_item(
+                SyncKind::Task,
+                "task-1",
+                0,
+                json!({"title": "覆盖失败"}),
+                json!({"detail": "nope"}),
+                "node-b",
+            )
+            .expect("put stale");
+        assert_eq!(
+            conflict,
+            WriteItemOutcome::Conflict(SyncConflict {
+                current_rev: 1,
+                current_meta: json!({"title": "初始任务", "status": "open"}),
+                deleted: false,
+            })
+        );
+
+        // 正常更新到 revision=2, seq=2。
+        let updated = match store
+            .put_item(
+                SyncKind::Task,
+                "task-1",
+                1,
+                json!({"title": "更新后任务", "status": "done"}),
+                json!({"detail": "新正文"}),
+                "node-b",
+            )
+            .expect("update")
+        {
+            WriteItemOutcome::Applied(h) => h,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.seq, 2);
+        assert_eq!(updated.updated_by, "node-b");
+
+        // 写入另一类资源验证全局 seq 递增与 kind 过滤。
+        let note = match store
+            .put_item(
+                SyncKind::Knowledge,
+                "note-1",
+                0,
+                json!({"title": "共享笔记"}),
+                json!({"content": "hello"}),
+                "node-a",
+            )
+            .expect("create note")
+        {
+            WriteItemOutcome::Applied(h) => h,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(note.seq, 3);
+
+        let only_notes = store
+            .sync_changes(0, Some(SyncKind::Knowledge), None)
+            .expect("sync knowledge");
+        assert_eq!(only_notes.latest_seq, 3);
+        assert_eq!(only_notes.items.len(), 1);
+        assert_eq!(only_notes.items[0].id, "note-1");
+
+        // 软删除墓碑：错误 base_rev 拒绝，正确 base_rev 置 deleted=true 且递增 revision/seq。
+        let del_conflict = store
+            .delete_item(SyncKind::Task, "task-1", 1, "node-a")
+            .expect("delete conflict");
+        assert!(matches!(del_conflict, WriteItemOutcome::Conflict(_)));
+
+        let deleted = match store
+            .delete_item(SyncKind::Task, "task-1", 2, "node-a")
+            .expect("delete")
+        {
+            WriteItemOutcome::Applied(h) => h,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(deleted.revision, 3);
+        assert_eq!(deleted.seq, 4);
+        assert!(deleted.deleted);
+
+        // since_seq=0 快照不包含已删除项；since_seq=2 增量流包含墓碑。
+        let snapshot = store.sync_changes(0, None, None).expect("snapshot");
+        assert_eq!(snapshot.latest_seq, 4);
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].id, "note-1");
+
+        let delta = store.sync_changes(2, None, None).expect("delta");
+        assert_eq!(delta.latest_seq, 4);
+        assert_eq!(delta.items.len(), 2);
+        assert_eq!(delta.items[0].id, "note-1");
+        assert_eq!(delta.items[1].id, "task-1");
+        assert!(delta.items[1].deleted);
+
+        // 重启后重新打开数据库，seq 与记录完整保留。
+        drop(store);
+        let reopened = HubSyncStore::open(dir.path()).expect("reopen");
+        let after_reopen = reopened.sync_changes(0, None, None).expect("after reopen");
+        assert_eq!(after_reopen.latest_seq, 4);
+        assert_eq!(after_reopen.items.len(), 1);
+    }
+}

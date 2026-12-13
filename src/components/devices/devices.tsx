@@ -13,6 +13,7 @@ import {
   checkDevice,
   listDevices,
   localDevice,
+  meshStatus,
   needsKeySetup,
   nodeOnline,
   useDeviceSnapshotStore,
@@ -23,6 +24,7 @@ import {
   type NodeChannelStatus,
 } from "@/lib/devices"
 import { openDevicesOverviewTab } from "@/components/devices/device-actions"
+import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 
 export type DeviceStatus = DeviceState["state"]
 
@@ -43,6 +45,10 @@ const ERROR_KEYS = {
   "device.authFailed": "errors.authFailed",
   "device.meshParamsRequired": "errors.meshParamsRequired",
   "device.meshNotJoined": "errors.meshNotJoined",
+  "device.offline": "errors.offline",
+  "device.berthOutdated": "errors.berthOutdated",
+  "device.desktopInstall": "errors.desktopInstall",
+  "device.notController": "errors.notController",
 } as const
 
 export function useDeviceErrorText() {
@@ -96,6 +102,8 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
   >({})
   // nodeStatus 的同步副本，供探测 effect 读取（由下方推送回调写入）
   const nodeStatusRef = useRef<Record<number, NodeChannelStatus>>({})
+  // 各设备上一次确定的在线 / 离线（不含 checking），判断掉线与恢复用
+  const settledRef = useRef<Record<number, "online" | "offline">>({})
   useEffect(() => {
     let disposed = false
     let unsubscribe: (() => void) | null = null
@@ -104,6 +112,18 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
       status: NodeChannelStatus
     }>("device://node-status", (payload) => {
       if (disposed) return
+      // 设备掉线 / 恢复：那台设备上的终端显示断开 / 自动重连。按上一次在线 / 离线比（中间的 checking
+      // 跳过）；首次就在线没断过，不重连。
+      const now = nodeOnline(payload.status)
+      if (now !== "checking") {
+        const before = settledRef.current[payload.deviceId]
+        settledRef.current[payload.deviceId] = now
+        const runtime = useTerminalRuntimeStore.getState()
+        if (before === "online" && now === "offline")
+          runtime.markTransportDisconnected(payload.deviceId)
+        else if (before === "offline" && now === "online")
+          void runtime.reattachAfterReconnect(payload.deviceId)
+      }
       nodeStatusRef.current = {
         ...nodeStatusRef.current,
         [payload.deviceId]: payload.status,
@@ -218,16 +238,21 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
       .then((local) => useDeviceSnapshotStore.setState({ local }))
       .catch(() => {})
   }, [])
+  // 管理端身份随设备列表一起刷新（授予 / 取消后点刷新或下次重读列表即生效）
+  useEffect(() => {
+    void meshStatus()
+      .then((status) =>
+        useDeviceSnapshotStore.setState({
+          meshController: status.controller ?? null,
+        })
+      )
+      .catch(() => {})
+  }, [devices])
   return children
 }
 
 export function useDevices() {
   return useDeviceSnapshotStore()
-}
-
-/** 设备面板现已内置于核心，始终可用。 */
-export function useDevicesPanelView() {
-  return true
 }
 
 /** 打开中心区多机设备面板并选中 `deviceId`。 */

@@ -474,6 +474,7 @@ export function TerminalView({
         term,
         getIdentity: () => readTerminalSourceIdentity(terminalId),
         getPointer: () => pointerRef.current,
+        isMouseTracking: () => term.modes.mouseTrackingMode !== "none",
       })
       const focusWhenReady = () => {
         requestAnimationFrame(() => {
@@ -1428,6 +1429,7 @@ export function TerminalView({
       >
         <div
           ref={containerRef}
+          data-pointer-mode="terminal"
           className="absolute inset-0 h-full min-h-0 w-full min-w-0"
         />
         <TerminalBackgroundOverlay visible={isVisible} />

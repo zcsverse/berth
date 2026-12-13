@@ -28,29 +28,14 @@
   "Pointer": {
     "copyContent": "复制内容",
     "copyContentAndSource": "复制内容和来源",
-    "cut": "剪切",
-    "paste": "粘贴",
-    "selectAll": "全选",
-    "copySuccess": "已复制",
     "copyFailed": "复制失败",
-    "translate": "翻译",
-    "translateTitle": "翻译",
-    "translating": "翻译中…",
-    "translateFailed": "翻译失败",
-    "copyTranslation": "复制译文",
-    "translateOpenSettings": "设置",
-    "backToMenu": "返回",
-    "dismissMenu": "关闭菜单",
+    "runningAction": "处理中…",
+    "actionFailed": "执行失败",
+    "copyResult": "复制结果",
+    "pluginActionSettings": "设置",
     "openFile": "打开文件",
     "openLink": "打开链接",
-    "openFailed": "无法打开",
-    "fileSearch": {
-      "title": "打开文件",
-      "placeholder": "在当前项目中搜索文件…",
-      "loading": "加载文件中…",
-      "noResults": "未找到文件。",
-      "results": "文件"
-    }
+    "openFailed": "无法打开"
   },
   "SettingsShell": {
     "title": "设置",
@@ -68,7 +53,6 @@
       "git": "Git",
       "runtime": "系统运行时",
       "backup": "备份",
-      "translate": "翻译",
       "logs": "运行日志"
     },
     "nav": {
@@ -183,44 +167,10 @@
       "restartRequired": "请完全重启 Tauri 应用以加载更新后的语言包后端。"
     }
   },
-  "TranslateSettings": {
-    "title": "翻译",
-    "description": "设置划词翻译的默认引擎、目标语言，以及商用接口密钥。",
-    "loading": "加载中…",
-    "loadFailed": "无法加载翻译设置",
-    "saveFailed": "保存失败",
-    "saved": "已保存",
-    "defaultsTitle": "默认引擎",
-    "providerLabel": "翻译引擎",
-    "providerHint": "「自动」会并行请求免费引擎，用最先成功的结果。商用引擎需先在下方填写密钥。",
-    "targetLangLabel": "目标语言",
-    "targetLang": {
-      "auto": "自动（英译中 / 中译英）",
-      "zhCN": "简体中文",
-      "en": "英语"
-    },
-    "apiTitle": "商用接口",
-    "apiDescription": "密钥保存在系统钥匙串，不会写入配置明文。保存时若密钥栏仍是掩码，将保留原密钥。",
-    "apiKey": "API Key",
-    "apiKeyPlaceholder": "粘贴密钥",
-    "baseUrl": "接口地址",
-    "model": "模型",
-    "openDocs": "获取密钥",
-    "saveProvider": "保存此接口",
-    "providers": {
-      "auto": "自动（免费竞速）",
-      "tencenttransmart": "腾讯交互翻译",
-      "huoshanweb": "火山翻译",
-      "googleapi": "Google（googleapis）",
-      "google": "Google Translate",
-      "deepl": "DeepL",
-      "openaiCompatible": "OpenAI 兼容"
-    }
-  },
   "SystemSettings": {
     "loading": "加载中...",
     "sectionTitle": "高级",
-    "sectionDescription": "应用更新、远程访问、终端 shell、备份、翻译与诊断日志。",
+    "sectionDescription": "应用更新、远程访问、终端 shell、备份与诊断日志。",
     "remote": {
       "title": "远程访问",
       "liteMode": "轻量模式",
@@ -955,7 +905,11 @@
           "authRequired": "需要输入 SSH 密码以配置免密登录",
           "authFailed": "SSH 密码认证失败",
           "meshParamsRequired": "请填写守望节点地址与入网令牌",
-          "meshNotJoined": "本机尚未加入组网"
+          "meshNotJoined": "本机尚未加入组网",
+          "offline": "设备离线",
+          "berthOutdated": "这台设备上的 Berth 版本过旧，请先在它上面执行 berth self-update",
+          "desktopInstall": "这台设备是桌面版安装，请在它的 App 里更新",
+          "notController": "只有组网管理端能操作这台设备"
         },
         "remote": {
           "windowUnavailable": "对方 Berth 没在运行，打开后自动连上",
@@ -1442,6 +1396,8 @@
       "logs": "日志",
       "logsClose": "关闭",
       "selfUpdate": "升级",
+      "upgradeAll": "全部升级",
+      "upToDate": "已是最新",
       "installBerth": "安装 Berth",
       "exportList": "导出",
       "importList": "导入",
@@ -3448,6 +3404,7 @@
       "extract": "让 Agent 读取 {exts} 文件里的文本",
       "view": "在 Berth 界面中提供 {count} 个自定义视图",
       "editor": "接管 {exts} 文件的编辑与渲染",
+      "selectionAction": "在划词菜单中添加快捷操作",
       "settings": "提供可视化插件配置表单或设置页",
       "guide": "向 Agent 提供工具使用说明"
     },
@@ -4474,7 +4431,6 @@
     "working": "工作中",
     "attentionCount": "{count} 需关注",
     "workingCount": "{count} 运行",
-    "unassigned": "未归属会话",
     "offlineReason": "离线 · 查看原因",
     "nextAttention": "跳到下一个需关注的会话",
     "noAttention": "没有需关注的会话",
@@ -4571,9 +4527,23 @@
     "back": "后退",
     "forward": "前进",
     "reload": "刷新",
+    "stop": "停止",
+    "devtools": "开发者工具",
+    "zoomReset": "重置缩放",
+    "findPlaceholder": "页内查找…",
+    "findPrev": "上一个匹配项",
+    "findNext": "下一个匹配项",
+    "findClose": "关闭查找",
     "addressPlaceholder": "输入网址、:3000 或搜索词…",
     "sendToAgent": "发送当前页给 Agent",
     "openExternal": "在系统浏览器打开",
+    "openInNewTab": "在新标签打开",
+    "copyLink": "复制链接",
+    "sendSelectionToAgent": "发给 Agent",
+    "inspectElement": "检查元素",
+    "revealDownload": "在文件管理器中显示",
+    "downloadFailed": "失败",
+    "dismissDownload": "关闭下载提示",
     "agentPage": "当前浏览器页面：{title} ({url})",
     "agentConsole": "Console 日志：",
     "agentExcerpt": "页面正文摘录：",
@@ -4597,6 +4567,47 @@
       "corrupted": "无法打开此 Office 文档，文件可能已损坏。",
       "tooLarge": "此 Office 文档超过安全大小限制。",
       "conflict": "文件在磁盘已被外部修改，请先重新加载再保存。"
+    }
+  },
+  "HubSync": {
+    "offline": "离线",
+    "readonly": "只读",
+    "online": "在线",
+    "refresh": "刷新",
+    "reload": "重拉",
+    "save": "保存",
+    "create": "新建",
+    "delete": "删除",
+    "cancel": "取消",
+    "open": "打开",
+    "publish": "发布",
+    "apply": "应用",
+    "conflict": "版本冲突（v{rev}）",
+    "stale": "远端已更新",
+    "deletedRemotely": "远端已删除",
+    "workStage": "工作阶段",
+    "projects": "关联项目",
+    "sharedProviders": "Hub 服务商",
+    "selectLocalProvider": "本机服务商",
+    "passphrase": "共享口令",
+    "titlePlaceholder": "标题",
+    "folderPlaceholder": "分组",
+    "tagsPlaceholder": "标签（逗号分隔）",
+    "searchPlaceholder": "筛选",
+    "markdownPlaceholder": "Markdown",
+    "shareProject": "共享到 Hub",
+    "unshareProject": "取消共享到 Hub",
+    "localSource": "本机",
+    "hubSource": "Hub 共享",
+    "sharedTab": "共享",
+    "stages": {
+      "idea": "想法",
+      "planning": "计划",
+      "active": "进行中",
+      "blocked": "阻塞",
+      "review": "评审",
+      "done": "已完成",
+      "cancelled": "已取消"
     }
   }
 }

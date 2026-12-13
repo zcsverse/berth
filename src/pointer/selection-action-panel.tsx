@@ -5,24 +5,32 @@ import { useTranslations } from "next-intl"
 
 import { Button } from "@/components/ui/button"
 
-export type TranslatePanelState =
+export type SelectionActionPanelState =
   | { status: "loading" }
-  | { status: "done"; result: string; provider?: string }
+  | {
+      status: "done"
+      text: string
+      copyText: string
+      meta?: string | null
+      openSettings?: boolean
+    }
   | { status: "error"; message: string }
 
-export function TranslatePanel({
+export function SelectionActionPanel({
   state,
-  providerLabel,
+  hasSettings,
   onCopy,
   onOpenSettings,
 }: {
-  state: TranslatePanelState
-  providerLabel?: string | null
+  state: SelectionActionPanelState
+  hasSettings: boolean
   onCopy: () => void
   onOpenSettings: () => void
 }) {
   const t = useTranslations("Pointer")
-  const showResult = state.status === "done" && state.result.trim().length > 0
+  const showResult = state.status === "done" && state.text.trim().length > 0
+  const showSettings =
+    hasSettings && (state.status !== "done" || state.openSettings !== false)
 
   return (
     <div className="flex w-80 max-w-full flex-col px-3 pt-2.5 pb-2">
@@ -33,12 +41,12 @@ export function TranslatePanel({
         {state.status === "loading" ? (
           <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
             <Loader2 className="size-3.5 animate-spin text-primary" />
-            <span>{t("translating")}</span>
+            <span>{t("runningAction")}</span>
           </div>
         ) : null}
         {showResult && state.status === "done" ? (
           <p className="whitespace-pre-wrap break-words text-popover-foreground">
-            {state.result}
+            {state.text}
           </p>
         ) : null}
         {state.status === "error" ? (
@@ -49,36 +57,38 @@ export function TranslatePanel({
       </div>
 
       <div className="mt-2 flex items-center justify-between border-t border-border/50 pt-2 text-xs">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
           {state.status === "done" ? (
             <Button
               type="button"
               variant="secondary"
               size="xs"
-              className="h-6 cursor-pointer gap-1 px-2 text-xs font-medium"
+              className="h-6 cursor-pointer gap-1 px-2 text-xs font-medium shrink-0"
               onClick={onCopy}
             >
               <Copy className="size-3" />
-              {t("copyTranslation")}
+              {t("copyResult")}
             </Button>
           ) : null}
-          {providerLabel ? (
+          {state.status === "done" && state.meta ? (
             <span className="text-muted-foreground/80 truncate text-[11px]">
-              {providerLabel}
+              {state.meta}
             </span>
           ) : null}
         </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          className="h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-          onClick={onOpenSettings}
-          title={t("translateOpenSettings")}
-        >
-          <Settings2 className="size-3" />
-          <span>{t("translateOpenSettings")}</span>
-        </Button>
+        {showSettings ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground shrink-0"
+            onClick={onOpenSettings}
+            title={t("pluginActionSettings")}
+          >
+            <Settings2 className="size-3" />
+            <span>{t("pluginActionSettings")}</span>
+          </Button>
+        ) : null}
       </div>
     </div>
   )

@@ -14,26 +14,40 @@ import {
   type ReactNode,
 } from "react"
 import { toast } from "@/lib/notify"
-import { useTranslations } from "next-intl"
+import { useLocale, useTranslations } from "next-intl"
 import {
+  BookOpen,
   Copy,
   Sparkles,
   Languages,
   ExternalLink,
   FileCode2,
   FolderOpen,
+  Link2,
+  Search,
 } from "lucide-react"
 
+import { NATIVE_OCCLUDER_ATTR } from "@/lib/native-occlusion"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import { toErrorMessage } from "@/lib/app-error"
-import { isTranslateProviderId, translateText } from "@/lib/translate"
+import {
+  cancelPluginAction,
+  localizedTitle,
+  runPluginAction,
+  usePluginViewsStore,
+  type PluginSelectionAction,
+} from "@/lib/plugins/plugin-views"
 import { normalizeWebReaderUrl } from "@/lib/web-document"
-import { cn } from "@/lib/utils"
+import { cn, randomUUID } from "@/lib/utils"
+import { useToolsSettingsStore } from "@/stores/tools-settings-store"
 
 import {
+  isEditableTarget,
   isPointerOwnedTarget,
+  isTerminalMouseTrackingTarget,
   readDomExcerpt,
   resolveContextMenuSelection,
+  resolvePointerMode,
   selectionTouchesTarget,
   shouldInterceptContextMenu,
 } from "./capture"
@@ -49,11 +63,16 @@ import {
   type MenuPosition,
 } from "./position"
 import { normalizeSourceRef } from "./serialize"
-import { TranslatePanel, type TranslatePanelState } from "./translate-panel"
+import {
+  SelectionActionPanel,
+  type SelectionActionPanelState,
+} from "./selection-action-panel"
 import type {
+  PointerMenuExtraAction,
   PointerSelection,
   PointerSelectionAction,
   PointerSelectionActionContext,
+  PointerSurfaceMode,
   SourceRef,
 } from "./types"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
@@ -65,23 +84,99 @@ import { openUrl } from "@/lib/platform"
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect
 
+type PluginSelectionPanelRun = {
+  key: string
+  plugin: string
+  hasSettings: boolean
+  state: SelectionActionPanelState
+}
+
 type PointerMenuState = {
   anchor: MenuAnchor
   selection: PointerSelection
-  translate: TranslatePanelState | null
+  pluginAction: PluginSelectionPanelRun | null
   forcePlacement?: "above" | "below"
   minTop?: number
+  mode?: PointerSurfaceMode
+  extraActions?: PointerMenuExtraAction[]
+}
+
+function estimateMenuSize(hasPluginAction: boolean, hasActionPanel: boolean) {
+  if (hasPluginAction) return { width: 340, height: 200 }
+  if (hasActionPanel) return { width: 280, height: 60 }
+  return { width: 360, height: 36 }
+}
+
+function renderPluginActionIcon(icon?: string | null) {
+  if (!icon) {
+    return <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+  }
+  if (icon.startsWith("data:")) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img src={icon} alt="" className="h-3.5 w-3.5 shrink-0 rounded-[2px]" />
+    )
+  }
+  switch (icon) {
+    case "languages":
+      return <Languages className="h-3.5 w-3.5 shrink-0 text-primary" />
+    case "search":
+      return <Search className="h-3.5 w-3.5 shrink-0 text-primary" />
+    case "book":
+      return <BookOpen className="h-3.5 w-3.5 shrink-0 text-primary" />
+    case "link":
+      return <Link2 className="h-3.5 w-3.5 shrink-0 text-primary" />
+    default:
+      return <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+  }
+}
+
+function parsePluginSelectionResult(raw: unknown): {
+  text: string
+  copyText: string
+  meta?: string | null
+  openSettings?: boolean
+} {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim()
+    if (!trimmed) throw new Error("Empty result")
+    return { text: trimmed, copyText: trimmed }
+  }
+  if (raw && typeof raw === "object") {
+    const record = raw as Record<string, unknown>
+    const text = typeof record.text === "string" ? record.text.trim() : ""
+    if (!text) throw new Error("Empty result")
+    const copyText =
+      typeof record.copyText === "string" && record.copyText.trim()
+        ? record.copyText
+        : text
+    const meta =
+      typeof record.meta === "string" && record.meta.trim()
+        ? record.meta.trim()
+        : null
+    const openSettings =
+      typeof record.openSettings === "boolean" ? record.openSettings : undefined
+    return { text, copyText, meta, openSettings }
+  }
+  throw new Error("Invalid plugin action result")
 }
 
 interface PointerContextValue {
   reportSelection: (selection: PointerSelection | null) => void
   copySource: (ref: SourceRef) => Promise<boolean>
-  /** 在父页面弹出菜单（给没有 DOM 右键的原生 WebView 用）。 */
+  /** 在父页面弹出菜单（给没有 DOM 右键的原生 WebView / CEF 浏览器桥接用）。 */
   showMenu: (
     selection: PointerSelection,
     position: { x: number; y: number },
-    options?: { forcePlacement?: "above" | "below"; minTop?: number }
+    options?: {
+      forcePlacement?: "above" | "below"
+      minTop?: number
+      mode?: PointerSurfaceMode
+      extraActions?: PointerMenuExtraAction[]
+    }
   ) => void
+  /** 关闭当前浮动菜单（供外部桥接在选区清空或滚动时主动收起）。 */
+  closeMenu: () => void
   /** 注册通用选区动作（如 PDF 高亮）；返回注销函数。 */
   registerSelectionAction: (action: PointerSelectionAction) => () => void
   /** 原生 WebView 菜单打开时需要锁住子视图命中。 */
@@ -92,13 +187,6 @@ const PointerContext = createContext<PointerContextValue | null>(null)
 
 function isInsideComposer(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest(".berth-composer"))
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  const tag = target.tagName
-  return tag === "INPUT" || tag === "TEXTAREA"
 }
 
 /**
@@ -131,9 +219,12 @@ function PanelBody({
 
 export function PointerProvider({ children }: { children: ReactNode }) {
   const t = useTranslations("Pointer")
-  const tProvider = useTranslations("TranslateSettings.providers")
+  const locale = useLocale()
   const { openSettings } = useSettingsWorkspace()
   const { openFilePreview } = useWorkspaceRuntimeActions()
+  const pluginSelectionActions = usePluginViewsStore(
+    (state) => state.selectionActions
+  )
 
   const activeFolderId = useAppWorkspaceStore((s) => s.activeFolderId)
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
@@ -143,7 +234,10 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   )
 
   const reportedRef = useRef<PointerSelection | null>(null)
-  const translateGenRef = useRef(0)
+  const pluginActionRunRef = useRef<{ gen: number; runId: string | null }>({
+    gen: 0,
+    runId: null,
+  })
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [menu, setMenu] = useState<PointerMenuState | null>(null)
   const [pos, setPos] = useState<MenuPosition | null>(null)
@@ -267,9 +361,16 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     (
       selection: PointerSelection,
       position: { x: number; y: number },
-      options?: { forcePlacement?: "above" | "below"; minTop?: number }
+      options?: {
+        forcePlacement?: "above" | "below"
+        minTop?: number
+        mode?: PointerSurfaceMode
+        extraActions?: PointerMenuExtraAction[]
+      }
     ) => {
-      if (!shouldInterceptContextMenu(selection)) return
+      const hasExtra = Boolean(options?.extraActions?.length)
+      if (!shouldInterceptContextMenu(selection) && !hasExtra) return
+      setActionPanel(null)
       setMenu({
         anchor: {
           left: position.x,
@@ -278,22 +379,33 @@ export function PointerProvider({ children }: { children: ReactNode }) {
           bottom: position.y,
         },
         selection,
-        translate: null,
+        pluginAction: null,
         forcePlacement: options?.forcePlacement,
         minTop: options?.minTop,
+        mode: options?.mode,
+        extraActions: options?.extraActions,
       })
     },
     []
   )
 
+  const cancelRunningPluginAction = useCallback(() => {
+    pluginActionRunRef.current.gen += 1
+    const runId = pluginActionRunRef.current.runId
+    pluginActionRunRef.current.runId = null
+    if (runId) {
+      void cancelPluginAction(runId).catch(() => {})
+    }
+  }, [])
+
   const closeMenu = useCallback(() => {
-    translateGenRef.current += 1
+    cancelRunningPluginAction()
     setActionPanel(null)
     setMenu(null)
     setPos(null)
     // 菜单关闭即清空解析目标，避免下次选区短暂复用旧结果。
     setResolvedOpenTarget(null)
-  }, [])
+  }, [cancelRunningPluginAction])
 
   const isPointerDownRef = useRef(false)
 
@@ -338,14 +450,30 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         const rect = range.getBoundingClientRect()
         if (rect.width === 0 || rect.height === 0) return
 
-        const checkTarget =
-          target instanceof Element
-            ? target
-            : range.commonAncestorContainer instanceof Element
-              ? range.commonAncestorContainer
-              : range.commonAncestorContainer.parentElement
+        const rangeTarget =
+          range.commonAncestorContainer instanceof Element
+            ? range.commonAncestorContainer
+            : range.commonAncestorContainer.parentElement
+        const checkTarget = target instanceof Element ? target : rangeTarget
 
-        if (isInsideComposer(checkTarget) || isEditableTarget(checkTarget)) {
+        if (
+          isInsideComposer(checkTarget) ||
+          isInsideComposer(rangeTarget) ||
+          isEditableTarget(checkTarget) ||
+          isEditableTarget(rangeTarget)
+        ) {
+          return
+        }
+
+        // editor 与 terminal 模式禁止左键划选自动弹浮条，避免打断编码或终端操作。
+        const targetMode = resolvePointerMode(checkTarget)
+        const rangeMode = resolvePointerMode(rangeTarget)
+        if (
+          targetMode === "editor" ||
+          targetMode === "terminal" ||
+          rangeMode === "editor" ||
+          rangeMode === "terminal"
+        ) {
           return
         }
 
@@ -368,7 +496,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
             bottom: rect.bottom,
           },
           selection: resolved,
-          translate: null,
+          pluginAction: null,
+          mode: targetMode,
         })
       } catch {
         // ignore getBoundingClientRect errors
@@ -405,6 +534,16 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       if (event.defaultPrevented) return
       if (isInsideComposer(event.target)) return
 
+      const mode = resolvePointerMode(event.target)
+      // 终端处于鼠标追踪模式（全屏 TUI）时，普通右键直通 TUI；按住 Shift 才归宿主拦截。
+      if (
+        mode === "terminal" &&
+        isTerminalMouseTrackingTarget(event.target) &&
+        !event.shiftKey
+      ) {
+        return
+      }
+
       const selection = resolveContextMenuSelection({
         liveExcerpt: readDomExcerpt(),
         liveTouchesTarget: selectionTouchesTarget(event.target),
@@ -413,7 +552,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       })
       if (!shouldInterceptContextMenu(selection)) return
       if (!selection) return
-      if (selection && isEditableTarget(event.target)) {
+      if (mode === "editor" || isEditableTarget(event.target)) {
         selection.editable = true
       }
 
@@ -427,7 +566,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
           bottom: event.clientY,
         },
         selection,
-        translate: null,
+        pluginAction: null,
+        mode,
       })
     }
 
@@ -509,70 +649,123 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     closeMenu()
   }, [menu, copySource, closeMenu])
 
-  const handleTranslate = useCallback(() => {
-    if (!menu) return
-    const text = menu.selection.excerpt
-    const gen = translateGenRef.current + 1
-    translateGenRef.current = gen
-    setMenu((prev) =>
-      prev ? { ...prev, translate: { status: "loading" } } : prev
-    )
-    void translateText({ text })
-      .then((result) => {
-        if (translateGenRef.current !== gen) return
-        setMenu((prev) =>
-          prev
-            ? {
-                ...prev,
-                translate: {
-                  status: "done",
-                  result: result.text,
-                  provider: result.provider,
-                },
-              }
-            : prev
-        )
+  const handleRunPluginAction = useCallback(
+    (action: PluginSelectionAction) => {
+      if (!menu) return
+      const text = menu.selection.excerpt
+      const key = `${action.plugin}/${action.id}`
+      cancelRunningPluginAction()
+      const gen = pluginActionRunRef.current.gen
+      const runId = randomUUID()
+      pluginActionRunRef.current.runId = runId
+      setMenu((prev) =>
+        prev
+          ? {
+              ...prev,
+              pluginAction: {
+                key,
+                plugin: action.plugin,
+                hasSettings: action.hasSettings,
+                state: { status: "loading" },
+              },
+            }
+          : prev
+      )
+      const project = activeFolder
+        ? {
+            id: String(activeFolder.id),
+            name: activeFolder.name,
+            root: activeFolder.path,
+          }
+        : null
+      void runPluginAction({
+        plugin: action.plugin,
+        script: action.script,
+        input: { text, locale },
+        project,
+        runId,
       })
-      .catch((error) => {
-        if (translateGenRef.current !== gen) return
-        const message = toErrorMessage(error) || t("translateFailed")
-        setMenu((prev) =>
-          prev ? { ...prev, translate: { status: "error", message } } : prev
-        )
-      })
-  }, [menu, t])
+        .then((raw) => {
+          if (pluginActionRunRef.current.gen !== gen) return
+          pluginActionRunRef.current.runId = null
+          const parsed = parsePluginSelectionResult(raw)
+          setMenu((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pluginAction: {
+                    key,
+                    plugin: action.plugin,
+                    hasSettings: action.hasSettings,
+                    state: {
+                      status: "done",
+                      text: parsed.text,
+                      copyText: parsed.copyText,
+                      meta: parsed.meta,
+                      openSettings: parsed.openSettings,
+                    },
+                  },
+                }
+              : prev
+          )
+        })
+        .catch((error) => {
+          if (pluginActionRunRef.current.gen !== gen) return
+          pluginActionRunRef.current.runId = null
+          const message = toErrorMessage(error) || t("actionFailed")
+          setMenu((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pluginAction: {
+                    key,
+                    plugin: action.plugin,
+                    hasSettings: action.hasSettings,
+                    state: { status: "error", message },
+                  },
+                }
+              : prev
+          )
+        })
+    },
+    [activeFolder, cancelRunningPluginAction, locale, menu, t]
+  )
 
-  const handleCopyTranslation = useCallback(() => {
-    if (menu?.translate?.status !== "done") return
-    const text = menu.translate.result
+  const handleCopyPluginActionResult = useCallback(() => {
+    if (menu?.pluginAction?.state.status !== "done") return
+    const text = menu.pluginAction.state.copyText
     void copyPlainToClipboard(text).then((ok) => {
       if (!ok) toast.error(t("copyFailed"))
     })
     closeMenu()
   }, [menu, t, closeMenu])
 
-  const handleOpenTranslateSettings = useCallback(() => {
+  const handleOpenPluginActionSettings = useCallback(() => {
+    const pluginId = menu?.pluginAction?.plugin
     closeMenu()
-    openSettings("advanced")
-  }, [closeMenu, openSettings])
-
-  const translateProviderLabel = (() => {
-    if (menu?.translate?.status !== "done" || !menu.translate.provider) {
-      return null
+    if (pluginId) {
+      useToolsSettingsStore.getState().openToolConfig(pluginId)
     }
-    const id = menu.translate.provider
-    return isTranslateProviderId(id) ? tProvider(id) : id
-  })()
+    openSettings("tools")
+  }, [closeMenu, menu, openSettings])
 
   const value = useMemo(
     () => ({
       reportSelection,
       copySource,
       showMenu,
+      closeMenu,
       registerSelectionAction,
       isMenuOpen: Boolean(menu),
     }),
-    [copySource, menu, registerSelectionAction, reportSelection, showMenu]
+    [
+      closeMenu,
+      copySource,
+      menu,
+      registerSelectionAction,
+      reportSelection,
+      showMenu,
+    ]
   )
 
   const items = menu ? pointerMenuItems(menu.selection) : null
@@ -603,10 +796,12 @@ export function PointerProvider({ children }: { children: ReactNode }) {
 
     const reposition = () => {
       const el = menuRef.current
-      const width =
-        el?.offsetWidth || (menu.translate ? 340 : activeAction ? 280 : 360)
-      const height =
-        el?.offsetHeight || (menu.translate ? 200 : activeAction ? 60 : 36)
+      const fallback = estimateMenuSize(
+        Boolean(menu.pluginAction),
+        Boolean(activeAction)
+      )
+      const width = el?.offsetWidth || fallback.width
+      const height = el?.offsetHeight || fallback.height
 
       const calculated = computeMenuPosition(
         menu.anchor,
@@ -632,10 +827,11 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     menu?.anchor.bottom,
     menu?.forcePlacement,
     menu?.minTop,
-    menu?.translate,
+    menu?.pluginAction,
+    menu?.extraActions?.length,
     actionPanel,
     items?.copySource,
-    items?.translate,
+    pluginSelectionActions.length,
     openTarget,
     activeAction,
   ])
@@ -643,11 +839,9 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   const effectivePos = useMemo(() => {
     if (!menu || typeof window === "undefined") return null
     if (pos) return pos
-    const estimatedWidth = menu.translate ? 340 : activeAction ? 280 : 360
-    const estimatedHeight = menu.translate ? 200 : activeAction ? 60 : 36
     return computeMenuPosition(
       menu.anchor,
-      { width: estimatedWidth, height: estimatedHeight },
+      estimateMenuSize(Boolean(menu.pluginAction), Boolean(activeAction)),
       { width: window.innerWidth, height: window.innerHeight },
       {
         forcePlacement: menu.forcePlacement,
@@ -683,24 +877,35 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   }, [closeMenu, openFilePreview, openTarget, t])
 
   const isPanelOpen = Boolean(
-    menu?.translate || (activeAction && activeAction.panel)
+    menu?.pluginAction || (activeAction && activeAction.panel)
   )
 
-  const renderToolbarPills = () => (
-    <>
-      <button
-        type="button"
-        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium text-popover-foreground transition-colors hover:bg-accent hover:text-accent-foreground cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        onClick={handleCopyContent}
-        title={t("copyContent")}
-      >
-        <Copy className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        <span className="shrink-0 whitespace-nowrap">{t("copyContent")}</span>
-      </button>
+  const renderToolbarPills = () => {
+    const pills: Array<{ key: string; node: ReactNode }> = []
 
-      {items?.copySource ? (
-        <>
-          <span className="h-3 w-px shrink-0 bg-border/60 mx-0.5" aria-hidden />
+    if (items?.copyContent) {
+      pills.push({
+        key: "copy-content",
+        node: (
+          <button
+            type="button"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium text-popover-foreground transition-colors hover:bg-accent hover:text-accent-foreground cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={handleCopyContent}
+            title={t("copyContent")}
+          >
+            <Copy className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="shrink-0 whitespace-nowrap">
+              {t("copyContent")}
+            </span>
+          </button>
+        ),
+      })
+    }
+
+    if (items?.copySource) {
+      pills.push({
+        key: "copy-source",
+        node: (
           <button
             type="button"
             className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium text-popover-foreground transition-colors hover:bg-accent hover:text-accent-foreground cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -712,40 +917,51 @@ export function PointerProvider({ children }: { children: ReactNode }) {
               {t("copyContentAndSource")}
             </span>
           </button>
-        </>
-      ) : null}
+        ),
+      })
+    }
 
-      {items?.translate ? (
-        <>
-          <span className="h-3 w-px shrink-0 bg-border/60 mx-0.5" aria-hidden />
-          <button
-            type="button"
-            className={cn(
-              "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              menu?.translate
-                ? "bg-primary/15 text-primary font-semibold"
-                : "text-popover-foreground hover:bg-accent hover:text-accent-foreground"
-            )}
-            onClick={() => {
-              if (menu?.translate) {
-                translateGenRef.current += 1
-                setMenu((prev) => (prev ? { ...prev, translate: null } : prev))
-              } else {
-                setActionPanel(null)
-                handleTranslate()
-              }
-            }}
-            title={t("translate")}
-          >
-            <Languages className="h-3.5 w-3.5 shrink-0 text-primary" />
-            <span className="shrink-0 whitespace-nowrap">{t("translate")}</span>
-          </button>
-        </>
-      ) : null}
+    if (items?.copyContent) {
+      for (const action of pluginSelectionActions) {
+        const key = `${action.plugin}/${action.id}`
+        const label = localizedTitle(action.title, locale)
+        const isActive = menu?.pluginAction?.key === key
+        pills.push({
+          key: `plugin:${key}`,
+          node: (
+            <button
+              type="button"
+              className={cn(
+                "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                isActive
+                  ? "bg-primary/15 text-primary font-semibold"
+                  : "text-popover-foreground hover:bg-accent hover:text-accent-foreground"
+              )}
+              onClick={() => {
+                if (isActive) {
+                  cancelRunningPluginAction()
+                  setMenu((prev) =>
+                    prev ? { ...prev, pluginAction: null } : prev
+                  )
+                } else {
+                  setActionPanel(null)
+                  handleRunPluginAction(action)
+                }
+              }}
+              title={label}
+            >
+              {renderPluginActionIcon(action.icon)}
+              <span className="shrink-0 whitespace-nowrap">{label}</span>
+            </button>
+          ),
+        })
+      }
+    }
 
-      {openTarget ? (
-        <>
-          <span className="h-3 w-px shrink-0 bg-border/60 mx-0.5" aria-hidden />
+    if (openTarget) {
+      pills.push({
+        key: "open-target",
+        node: (
           <button
             type="button"
             className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium text-popover-foreground transition-colors hover:bg-accent hover:text-accent-foreground cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -763,55 +979,88 @@ export function PointerProvider({ children }: { children: ReactNode }) {
               {openTarget.kind === "url" ? t("openLink") : t("openFile")}
             </span>
           </button>
-        </>
-      ) : null}
+        ),
+      })
+    }
 
-      {matchedActions.map((action) => {
-        const isActive = actionPanel === action.id
-        return (
-          <Fragment key={action.id}>
-            <span
-              className="h-3 w-px shrink-0 bg-border/60 mx-0.5"
-              aria-hidden
-            />
-            <button
-              type="button"
-              className={cn(
-                "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                isActive
-                  ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 font-semibold"
-                  : "text-popover-foreground hover:bg-accent hover:text-accent-foreground"
-              )}
-              onClick={() => {
-                if (action.panel) {
-                  if (isActive) {
-                    setActionPanel(null)
-                  } else {
-                    translateGenRef.current += 1
-                    setMenu((prev) =>
-                      prev ? { ...prev, translate: null } : prev
-                    )
-                    setActionPanel(action.id)
-                  }
+    for (const action of matchedActions) {
+      const isActive = actionPanel === action.id
+      pills.push({
+        key: `action:${action.id}`,
+        node: (
+          <button
+            type="button"
+            className={cn(
+              "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              isActive
+                ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 font-semibold"
+                : "text-popover-foreground hover:bg-accent hover:text-accent-foreground"
+            )}
+            onClick={() => {
+              if (action.panel) {
+                if (isActive) {
+                  setActionPanel(null)
                 } else {
-                  action.onActivate?.({
-                    selection: menu!.selection,
-                    openPanel: () => setActionPanel(action.id),
-                    closeMenu,
-                    backToMenu: () => setActionPanel(null),
-                  })
+                  cancelRunningPluginAction()
+                  setMenu((prev) =>
+                    prev ? { ...prev, pluginAction: null } : prev
+                  )
+                  setActionPanel(action.id)
                 }
-              }}
-              title={action.label}
-            >
-              {action.icon}
-              <span className="shrink-0 whitespace-nowrap">{action.label}</span>
-            </button>
-          </Fragment>
-        )
-      })}
-    </>
-  )
+              } else {
+                action.onActivate?.({
+                  selection: menu!.selection,
+                  openPanel: () => setActionPanel(action.id),
+                  closeMenu,
+                  backToMenu: () => setActionPanel(null),
+                })
+              }
+            }}
+            title={action.label}
+          >
+            {action.icon}
+            <span className="shrink-0 whitespace-nowrap">{action.label}</span>
+          </button>
+        ),
+      })
+    }
+
+    for (const extra of menu?.extraActions ?? []) {
+      pills.push({
+        key: `extra:${extra.id}`,
+        node: (
+          <button
+            type="button"
+            disabled={extra.disabled}
+            className={cn(
+              "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              extra.disabled
+                ? "text-muted-foreground/50 cursor-not-allowed"
+                : "text-popover-foreground hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            )}
+            onClick={() => {
+              if (extra.disabled) return
+              closeMenu()
+              extra.onSelect()
+            }}
+            title={extra.label}
+          >
+            {extra.icon}
+            <span className="shrink-0 whitespace-nowrap">{extra.label}</span>
+          </button>
+        ),
+      })
+    }
+
+    return pills.map((pill, idx) => (
+      <Fragment key={pill.key}>
+        {idx > 0 ? (
+          <span className="h-3 w-px shrink-0 bg-border/60 mx-0.5" aria-hidden />
+        ) : null}
+        {pill.node}
+      </Fragment>
+    ))
+  }
 
   return (
     <PointerContext.Provider value={value}>
@@ -819,6 +1068,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       {menu ? (
         <div
           ref={menuRef}
+          {...{ [NATIVE_OCCLUDER_ATTR]: "" }}
           className="fixed z-[85] flex flex-col items-center gap-0 max-w-[calc(100vw-24px)] select-none animate-in fade-in-0 zoom-in-95 duration-100"
           style={{
             left: effectivePos?.left ?? 0,
@@ -851,12 +1101,12 @@ export function PointerProvider({ children }: { children: ReactNode }) {
               aria-label="Selection Actions and Details"
               className="flex flex-col shrink-0 rounded-xl border border-border/80 bg-popover/95 backdrop-blur-xl text-popover-foreground shadow-2xl ring-1 ring-black/5 dark:ring-white/10 select-none max-w-full overflow-hidden -mt-px"
             >
-              {menu.translate ? (
-                <TranslatePanel
-                  state={menu.translate}
-                  providerLabel={translateProviderLabel}
-                  onCopy={handleCopyTranslation}
-                  onOpenSettings={handleOpenTranslateSettings}
+              {menu.pluginAction ? (
+                <SelectionActionPanel
+                  state={menu.pluginAction.state}
+                  hasSettings={menu.pluginAction.hasSettings}
+                  onCopy={handleCopyPluginActionResult}
+                  onOpenSettings={handleOpenPluginActionSettings}
                 />
               ) : activeAction && activeAction.panel ? (
                 <PanelBody

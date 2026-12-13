@@ -67,6 +67,7 @@ pub enum PluginViewsResponse {
     List {
         views: Vec<PluginView>,
         editors: Vec<PluginEditor>,
+        selection_actions: Vec<PluginSelectionAction>,
     },
     Rendered {
         view: Value,
@@ -115,6 +116,19 @@ pub struct PluginEditor {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSelectionAction {
+    pub plugin: String,
+    pub id: String,
+    pub title: Value,
+    /// 宿主固定图标名（如 `languages`），或包内图标 / 插件图标的 data URL。
+    pub icon: Option<String>,
+    pub script: String,
+    /// 该插件是否声明了 `contributes.settings`（供面板右下角展示设置入口）。
+    pub has_settings: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PluginNewFile {
     pub title: Value,
     pub name: String,
@@ -145,8 +159,12 @@ fn handle(request: PluginViewsRequest) -> Result<PluginViewsResponse, AppCommand
     });
     match request {
         PluginViewsRequest::List => {
-            let (views, editors) = list();
-            Ok(PluginViewsResponse::List { views, editors })
+            let (views, editors, selection_actions) = list();
+            Ok(PluginViewsResponse::List {
+                views,
+                editors,
+                selection_actions,
+            })
         }
         PluginViewsRequest::Render {
             plugin,
@@ -268,9 +286,10 @@ fn call(
     .map_err(AppCommandError::task_execution_failed)
 }
 
-fn list() -> (Vec<PluginView>, Vec<PluginEditor>) {
+fn list() -> (Vec<PluginView>, Vec<PluginEditor>, Vec<PluginSelectionAction>) {
     let mut all_views = Vec::new();
     let mut all_editors = Vec::new();
+    let mut all_selection_actions = Vec::new();
     for plugin in crate::tool::asset_repository::list_tool_asset_ids() {
         let Some(asset) = crate::tool::asset_repository::load_tool_asset(&plugin)
             .ok()
@@ -307,6 +326,33 @@ fn list() -> (Vec<PluginView>, Vec<PluginEditor>) {
                         .collect(),
                     embed: editor.embed,
                     permissions: permissions.clone(),
+                }),
+        );
+        let has_settings = berth_tool_core::settings::parse(asset.raw()).0.is_some();
+        all_selection_actions.extend(
+            berth_tool_core::selection_actions::parse(asset.raw())
+                .0
+                .into_iter()
+                .map(|action| {
+                    let icon = match action.icon.as_deref() {
+                        Some(raw) if raw.contains('/') || raw.contains('.') => {
+                            crate::commands::launchbar::image_data_url(&dir.join(raw))
+                                .ok()
+                                .flatten()
+                        }
+                        Some(name) => Some(name.to_owned()),
+                        None => crate::commands::launchbar::icon_data_url(&dir)
+                            .ok()
+                            .flatten(),
+                    };
+                    PluginSelectionAction {
+                        plugin: plugin.clone(),
+                        id: action.id,
+                        title: action.title,
+                        icon,
+                        script: action.script,
+                        has_settings,
+                    }
                 }),
         );
         let views = berth_tool_core::views::parse(asset.raw()).0;
@@ -347,7 +393,7 @@ fn list() -> (Vec<PluginView>, Vec<PluginEditor>) {
             }
         }));
     }
-    (all_views, all_editors)
+    (all_views, all_editors, all_selection_actions)
 }
 
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { mapContainPoint } from "./remote-browser-canvas"
+import {
+  mapContainPoint,
+  parseBrowserStreamFrame,
+} from "./remote-browser-canvas"
 
 describe("mapContainPoint", () => {
   it("maps coordinates accurately when letterboxed vertically (portrait container, landscape frame)", () => {
@@ -35,5 +38,40 @@ describe("mapContainPoint", () => {
       x: 500,
       y: 1000,
     })
+  })
+})
+
+describe("parseBrowserStreamFrame", () => {
+  it("parses header length, JSON metadata, and raw image payload", () => {
+    const header = new TextEncoder().encode(
+      JSON.stringify({
+        w: 1440,
+        h: 900,
+        url: "https://example.com",
+        title: "Example",
+        mime: "image/jpeg",
+      })
+    )
+    const image = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    const buf = new ArrayBuffer(4 + header.byteLength + image.byteLength)
+    new DataView(buf).setUint32(0, header.byteLength, false)
+    new Uint8Array(buf, 4, header.byteLength).set(header)
+    new Uint8Array(buf, 4 + header.byteLength).set(image)
+
+    const parsed = parseBrowserStreamFrame(buf)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.width).toBe(1440)
+    expect(parsed?.height).toBe(900)
+    expect(parsed?.url).toBe("https://example.com")
+    expect(parsed?.title).toBe("Example")
+    expect(parsed?.mime).toBe("image/jpeg")
+    expect(Array.from(parsed?.bytes ?? [])).toEqual(Array.from(image))
+  })
+
+  it("rejects truncated or malformed frames", () => {
+    expect(parseBrowserStreamFrame(new ArrayBuffer(2))).toBeNull()
+    const badLen = new ArrayBuffer(8)
+    new DataView(badLen).setUint32(0, 999, false)
+    expect(parseBrowserStreamFrame(badLen)).toBeNull()
   })
 })

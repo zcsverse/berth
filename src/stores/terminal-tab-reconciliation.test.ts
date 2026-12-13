@@ -182,8 +182,14 @@ describe("projectTerminalInventory", () => {
       title: "zsh · app",
       agentId: "kiro",
     })
+    // 本机已打开的对方终端 tab（对方终端不按清单新建 tab）。
+    const opened = {
+      ...preference(remote.terminalId),
+      agentType: null,
+      title: "",
+    }
     // 那台设备的插件还没读到：先用工具 id。
-    const first = projectTerminalInventory([remote], [], [])
+    const first = projectTerminalInventory([remote], [], [opened])
     expect(first[0].agentType).toBe("kiro")
     expect(first[0].title).toBe("kiro · app")
 
@@ -242,5 +248,38 @@ describe("projectTerminalInventory", () => {
     expect(result).toHaveLength(1)
     expect(result[0].agentType).toBe("codex")
     expect(result[0].title).toBe("Codex CLI")
+  })
+
+  it("does not open tabs for a device's own terminals; local terminals still get one", () => {
+    const remote = descriptor(deviceTerminalId(3, "theirs"), { folderId: null })
+    const result = projectTerminalInventory(
+      [descriptor("local"), remote],
+      [],
+      [],
+      [3]
+    )
+    expect(result.map((tab) => tab.terminalId)).toEqual(["local"])
+  })
+
+  it("keeps tabs of devices whose inventory is not authoritative; local and authoritative ones still close", () => {
+    const offline = deviceTerminalId(3, "t-off")
+    const checked = deviceTerminalId(4, "t-gone")
+    const result = projectTerminalInventory(
+      [descriptor("live")],
+      [
+        preference("live"),
+        preference("closed"),
+        preference(offline, { folderId: null }),
+        preference(checked, { folderId: null }),
+      ],
+      [],
+      [4]
+    )
+    expect(result.map((tab) => tab.terminalId)).toEqual(["live", offline])
+    // 保留的 tab 原样不动。
+    expect(result[1]).toMatchObject({
+      title: `saved-${offline}`,
+      folderId: null,
+    })
   })
 })

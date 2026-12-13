@@ -9,6 +9,7 @@ pub mod editor_language_packs;
 pub mod file_io;
 pub mod folder_commands;
 pub mod folders;
+pub mod hub_sync;
 pub mod launchbar;
 pub mod logging;
 pub mod model_provider;
@@ -24,7 +25,6 @@ pub mod system_settings;
 pub mod terminal;
 pub mod tool_assets;
 pub mod usage;
-pub mod translate;
 pub mod workspace_files;
 pub mod workspace_state;
 
@@ -41,6 +41,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
     file_io::routes(table);
     folder_commands::routes(table);
     folders::routes(table);
+    hub_sync::routes(table);
     launchbar::routes(table);
     logging::routes(table);
     model_provider::routes(table);
@@ -54,7 +55,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
     system_settings::routes(table);
     terminal::routes(table);
     tool_assets::routes(table);
-    translate::routes(table);
     usage::routes(table);
     workspace_files::routes(table);
     workspace_state::routes(table);

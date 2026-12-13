@@ -1,7 +1,7 @@
 //! `berth service`：将 `berth serve` 注册为系统常驻用户服务（Linux `systemd --user` / macOS `launchd`）。
 //! 自动捕获用户 login shell 的 `PATH` 等基础环境，并检测 Linux `loginctl linger` 状态与单宿主锁冲突。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::Subcommand;
@@ -417,10 +417,90 @@ fn uninstall() -> Result<(), CliError> {
     install()
 }
 
+/// `berth doctor` 的部署检查：只列出有问题的项。
+pub(crate) fn deployment_check() -> Vec<String> {
+    let mut problems: Vec<String> = std::env::current_exe()
+        .ok()
+        .and_then(|exe| loader_problem(&exe))
+        .into_iter()
+        .collect();
+    #[cfg(target_os = "linux")]
+    problems.extend(node_serve_units());
+    problems
+}
+
+/// 经动态加载器启动（`ld-linux-*.so berth …`）时 `current_exe` 是加载器：拉起宿主、找内嵌 termd 都落到加载器上。
+fn loader_problem(exe: &Path) -> Option<String> {
+    let name = exe.file_name()?.to_str()?;
+    name.starts_with("ld-").then(|| {
+        format!(
+            "berth runs through the dynamic loader {}: `berth serve` and the terminal daemon cannot be \
+             launched; install a berth binary built for this system's glibc (the berth-headless release asset)",
+            exe.display()
+        )
+    })
+}
+
+/// 常驻的 `berth node serve` 空闲 10 分钟后正常退出，服务管理器重启它时连带杀掉它拉起的宿主与终端；
+/// 常驻的应是 `berth serve`（`berth service install`）。
+#[cfg(target_os = "linux")]
+fn node_serve_units() -> Vec<String> {
+    let mut dirs = vec![PathBuf::from("/etc/systemd/system")];
+    if let Ok(home) = home_dir() {
+        dirs.push(home.join(".config/systemd/user"));
+    }
+    let mut units: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "service"))
+        .filter(|path| std::fs::read_to_string(path).is_ok_and(|unit| runs_node_serve(&unit)))
+        .collect();
+    units.sort();
+    units
+        .into_iter()
+        .map(|path| {
+            format!(
+                "{} keeps `berth node serve` running: it exits after 10 idle minutes and the restart kills \
+                 the host and its terminals; run `berth serve` instead (`berth service install`)",
+                path.display()
+            )
+        })
+        .collect()
+}
+
+fn runs_node_serve(unit: &str) -> bool {
+    unit.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("ExecStart=")
+            && line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w == ["node", "serve"])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+
+    #[test]
+    fn flags_loader_launch_and_resident_node_serve() {
+        assert!(
+            loader_problem(Path::new("/opt/berth-node/runtime/ld-linux-x86-64.so.2")).is_some()
+        );
+        assert!(loader_problem(Path::new("/usr/local/bin/berth")).is_none());
+        assert!(runs_node_serve(
+            "[Service]\nExecStart=/usr/local/bin/berth-cli node serve\n"
+        ));
+        assert!(!runs_node_serve(
+            "[Service]\nExecStart=\"/usr/local/bin/berth\" serve\n"
+        ));
+        assert!(!runs_node_serve("# ExecStart=berth node serve\n"));
+    }
 
     #[test]
     fn renders_systemd_unit_with_path() {

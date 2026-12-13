@@ -28,29 +28,14 @@
   "Pointer": {
     "copyContent": "Copy content",
     "copyContentAndSource": "Copy content and source",
-    "cut": "Cut",
-    "paste": "Paste",
-    "selectAll": "Select all",
-    "copySuccess": "Copied",
     "copyFailed": "Could not copy",
-    "translate": "Translate",
-    "translateTitle": "Translate",
-    "translating": "Translating…",
-    "translateFailed": "Translation failed",
-    "copyTranslation": "Copy translation",
-    "translateOpenSettings": "Settings",
-    "backToMenu": "Back",
-    "dismissMenu": "Dismiss menu",
+    "runningAction": "Running…",
+    "actionFailed": "Action failed",
+    "copyResult": "Copy",
+    "pluginActionSettings": "Settings",
     "openFile": "Open file",
     "openLink": "Open link",
-    "openFailed": "Could not open",
-    "fileSearch": {
-      "title": "Open file",
-      "placeholder": "Search files in current project…",
-      "loading": "Loading files…",
-      "noResults": "No files found.",
-      "results": "Files"
-    }
+    "openFailed": "Could not open"
   },
   "SettingsShell": {
     "title": "Settings",
@@ -68,7 +53,6 @@
       "git": "Git",
       "runtime": "System runtime",
       "backup": "Backup",
-      "translate": "Translate",
       "logs": "Runtime logs"
     },
     "nav": {
@@ -183,44 +167,10 @@
       "restartRequired": "Restart the Tauri application to load the updated language-package backend."
     }
   },
-  "TranslateSettings": {
-    "title": "Translate",
-    "description": "Choose the default engine, target language, and commercial API keys for selection translate.",
-    "loading": "Loading…",
-    "loadFailed": "Could not load translate settings",
-    "saveFailed": "Save failed",
-    "saved": "Saved",
-    "defaultsTitle": "Default engine",
-    "providerLabel": "Engine",
-    "providerHint": "Auto races free engines and uses the first success. Commercial engines need a key below.",
-    "targetLangLabel": "Target language",
-    "targetLang": {
-      "auto": "Auto (EN↔ZH)",
-      "zhCN": "Simplified Chinese",
-      "en": "English"
-    },
-    "apiTitle": "Commercial APIs",
-    "apiDescription": "Keys are stored in the OS keyring, not in plain settings. Saving a masked key keeps the current secret.",
-    "apiKey": "API key",
-    "apiKeyPlaceholder": "Paste key",
-    "baseUrl": "Endpoint",
-    "model": "Model",
-    "openDocs": "Get a key",
-    "saveProvider": "Save this API",
-    "providers": {
-      "auto": "Auto (free race)",
-      "tencenttransmart": "Tencent Transmart",
-      "huoshanweb": "Volcengine",
-      "googleapi": "Google (googleapis)",
-      "google": "Google Translate",
-      "deepl": "DeepL",
-      "openaiCompatible": "OpenAI-compatible"
-    }
-  },
   "SystemSettings": {
     "loading": "Loading...",
     "sectionTitle": "Advanced",
-    "sectionDescription": "App updates, remote access, terminal shell, backup, translation and diagnostic logs.",
+    "sectionDescription": "App updates, remote access, terminal shell, backup and diagnostic logs.",
     "remote": {
       "title": "Remote access",
       "liteMode": "Lite mode",
@@ -976,7 +926,11 @@
           "authRequired": "SSH password required",
           "authFailed": "SSH authentication failed",
           "meshParamsRequired": "Hub URL and join token are required",
-          "meshNotJoined": "This machine has not joined a mesh hub"
+          "meshNotJoined": "This machine has not joined a mesh hub",
+          "offline": "The device is offline",
+          "berthOutdated": "Berth on this device is too old; run berth self-update on it first",
+          "desktopInstall": "Berth on this device is a desktop install; update it from the app",
+          "notController": "Only the mesh controller can operate this device"
         },
         "remote": {
           "windowUnavailable": "Berth isn't running on this device; it connects once Berth is open",
@@ -1463,6 +1417,8 @@
       "logs": "Logs",
       "logsClose": "Close",
       "selfUpdate": "Upgrade",
+      "upgradeAll": "Upgrade all",
+      "upToDate": "up to date",
       "installBerth": "Install Berth",
       "exportList": "Export",
       "importList": "Import",
@@ -3469,6 +3425,7 @@
       "extract": "Lets agents read the text of {exts} files",
       "view": "Provides {count, plural, one {# custom view} other {# custom views}} in Berth",
       "editor": "Handles editing and rendering for {exts} files",
+      "selectionAction": "Adds quick actions to the text selection menu",
       "settings": "Provides structured settings form or custom settings page",
       "guide": "Provides usage instructions for agents"
     },
@@ -4474,7 +4431,6 @@
     "working": "Working",
     "attentionCount": "{count} need you",
     "workingCount": "{count} running",
-    "unassigned": "Unassigned sessions",
     "offlineReason": "Offline · see why",
     "nextAttention": "Jump to the next session that needs you",
     "noAttention": "No sessions need you right now",
@@ -4571,9 +4527,23 @@
     "back": "Back",
     "forward": "Forward",
     "reload": "Reload",
+    "stop": "Stop",
+    "devtools": "DevTools",
+    "zoomReset": "Reset zoom",
+    "findPlaceholder": "Find in page…",
+    "findPrev": "Previous match",
+    "findNext": "Next match",
+    "findClose": "Close find",
     "addressPlaceholder": "Enter URL, :3000, or search…",
     "sendToAgent": "Send page to Agent",
     "openExternal": "Open in system browser",
+    "openInNewTab": "Open in new tab",
+    "copyLink": "Copy link",
+    "sendSelectionToAgent": "Send to Agent",
+    "inspectElement": "Inspect element",
+    "revealDownload": "Show in file manager",
+    "downloadFailed": "Failed",
+    "dismissDownload": "Dismiss download",
     "agentPage": "Current browser page: {title} ({url})",
     "agentConsole": "Console log:",
     "agentExcerpt": "Page text excerpt:",
@@ -4597,6 +4567,47 @@
       "corrupted": "Unable to open this Office document. The file may be corrupted.",
       "tooLarge": "This Office document exceeds the safe size limit.",
       "conflict": "This document changed on disk. Reload before saving."
+    }
+  },
+  "HubSync": {
+    "offline": "Offline",
+    "readonly": "Read-only",
+    "online": "Online",
+    "refresh": "Refresh",
+    "reload": "Reload",
+    "save": "Save",
+    "create": "New",
+    "delete": "Delete",
+    "cancel": "Cancel",
+    "open": "Open",
+    "publish": "Publish",
+    "apply": "Apply",
+    "conflict": "Version conflict (v{rev})",
+    "stale": "Updated remotely",
+    "deletedRemotely": "Deleted remotely",
+    "workStage": "Work stage",
+    "projects": "Projects",
+    "sharedProviders": "Hub Providers",
+    "selectLocalProvider": "Local provider",
+    "passphrase": "Sync passphrase",
+    "titlePlaceholder": "Title",
+    "folderPlaceholder": "Folder",
+    "tagsPlaceholder": "Tags (comma separated)",
+    "searchPlaceholder": "Filter",
+    "markdownPlaceholder": "Markdown",
+    "shareProject": "Share to Hub",
+    "unshareProject": "Stop sharing to Hub",
+    "localSource": "Local",
+    "hubSource": "Hub Shared",
+    "sharedTab": "Shared",
+    "stages": {
+      "idea": "Idea",
+      "planning": "Planning",
+      "active": "Active",
+      "blocked": "Blocked",
+      "review": "Review",
+      "done": "Done",
+      "cancelled": "Cancelled"
     }
   }
 }

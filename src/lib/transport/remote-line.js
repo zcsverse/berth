@@ -694,10 +694,12 @@ export function createRemoteSession(options) {
       response.headers.get("server-timing") || ""
     )
     const total = Math.round(performance.now() - call.started)
-    if (total > SLOW_IPC_MS && hiddenAt < call.started) {
+    const lag = worstLag(call.started)
+    // 耗时大半是本页被冻住（锁屏、后台节流不一定触发 visibilitychange）不算线路慢，不记
+    if (total > SLOW_IPC_MS && hiddenAt < call.started && lag * 2 < total) {
       log(
         // up / down：请求体、响应体字节；lag：期间页面主线程最长卡顿——区分线路排队与本页卡住
-        `slow ${call.label} total=${total}ms host=${timing ? timing[1] : "?"}ms up=${call.body.byteLength}B down=${bytes.byteLength}B lag=${worstLag(call.started)}ms reconnects=${call.reconnects}`
+        `slow ${call.label} total=${total}ms host=${timing ? timing[1] : "?"}ms up=${call.body.byteLength}B down=${bytes.byteLength}B lag=${lag}ms reconnects=${call.reconnects}`
       )
     }
     if (response.status === 304 && cached?.stored) {
@@ -903,7 +905,9 @@ export function createRemoteSession(options) {
     source = null
     clearTimeout(eventsTimer)
     if (disposed) return
-    if (reason !== "events closed") log(`events restart: ${reason}`)
+    // 只记一连串重试里的第一次（上次连上后 eventsDelay 归零），否则断着时每次退避都刷一行
+    if (reason !== "events closed" && eventsDelay === 0)
+      log(`events restart: ${reason}`)
     eventsTimer = setTimeout(openEvents, eventsDelay)
     eventsDelay = Math.min(
       Math.max(eventsDelay * 2, RETRY_MIN_MS),

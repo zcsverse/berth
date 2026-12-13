@@ -1,14 +1,18 @@
 //! `berth hub`：公网守望节点子命令（星型控制面 + 白名单中继管理）。
 //! - `berth hub start`：启动星型控制面 API 与受白名单保护的内嵌 `iroh-relay`
 //! - `berth hub token create | list | revoke`：管理入网令牌
-//! - `berth hub devices`：查看已入网设备与在线状态
+//! - `berth hub devices`：查看已入网设备、在线状态与管理端
+//! - `berth hub controller <设备> [--off]`：授予 / 取消管理端（只有管理端能操作同网其他设备）
+//! - `berth hub revoke <设备>`：把设备移出组网（同网设备下次同步时断开它）
 //! - `berth hub status`：查看 Hub 数据目录、设备与令牌摘要
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use berth_mesh::hub::{HubConfig, HubServer, HubStore};
-use berth_mesh::{PeerAllowlist, RelayUrl};
+use berth_mesh::{
+    import_local_light_assets, HubSyncCacheConfig, HubSyncEngine, PeerAllowlist, RelayUrl,
+};
 use berth_project_core::instance::{default_data_dir, BuildInstance};
 use clap::Subcommand;
 
@@ -59,12 +63,46 @@ pub(crate) enum HubCommand {
         #[arg(long)]
         json: bool,
     },
+    /// 授予（或用 `--off` 取消）管理端：只有管理端能操作同网其他设备（终端、命令、文件、运维）。
+    Controller {
+        /// 设备名、完整 NodeId 或其唯一前缀。
+        device: String,
+        /// 取消管理端。
+        #[arg(long)]
+        off: bool,
+        /// Hub 数据目录。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 把设备移出组网；之后要重新用入网令牌加入，且回到普通设备。
+    Revoke {
+        /// 设备名、完整 NodeId 或其唯一前缀。
+        device: String,
+        /// Hub 数据目录。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// 查看守望节点 Hub 状态摘要。
     Status {
         /// Hub 数据目录。
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// 以 JSON 格式输出。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 盘点或幂等导入本机轻资产（knowledge/、memory/、experts/）到已加入的 Hub（绝不删改原文件）。
+    ImportLocal {
+        /// 仅盘点并输出报告，不执行任何 Hub 写入。
+        #[arg(long)]
+        dry_run: bool,
+        /// 本机 Berth 数据目录（默认使用当前实例数据目录，含入网凭据与轻资产子目录）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 可选：指定要扫描的轻资产根目录（省略时使用 `--data-dir`）。
+        #[arg(long)]
+        source_dir: Option<PathBuf>,
+        /// 以 JSON 格式输出完整报告。
         #[arg(long)]
         json: bool,
     },
@@ -202,6 +240,7 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
                             "arch": d.arch,
                             "version": d.version,
                             "online": store.is_online(d.last_seen),
+                            "controller": d.controller,
                             "joined_at": d.joined_at,
                             "last_seen": d.last_seen,
                         })
@@ -220,12 +259,36 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
                     } else {
                         "offline"
                     };
+                    let role = if d.controller { "controller" } else { "member" };
                     println!(
-                        "{}\t{}\t{}\t{}/{}\tv{}",
-                        d.node_id, d.name, state, d.os, d.arch, d.version
+                        "{}\t{}\t{}\t{}\t{}/{}\tv{}",
+                        d.node_id, d.name, state, role, d.os, d.arch, d.version
                     );
                 }
             }
+            Ok(())
+        }
+        HubCommand::Controller {
+            device,
+            off,
+            data_dir,
+        } => {
+            let store = open_store(&resolve_hub_data_dir(data_dir)?)?;
+            let (node_id, name) = find_device(&store, &device)?;
+            store
+                .set_controller(&node_id, !off)
+                .map_err(|e| CliError::user(format!("set controller: {e}")))?;
+            let role = if off { "member" } else { "controller" };
+            println!("{name} ({node_id}) is now {role}; devices pick it up within 30s");
+            Ok(())
+        }
+        HubCommand::Revoke { device, data_dir } => {
+            let store = open_store(&resolve_hub_data_dir(data_dir)?)?;
+            let (node_id, name) = find_device(&store, &device)?;
+            store
+                .revoke_device(&node_id)
+                .map_err(|e| CliError::user(format!("revoke device: {e}")))?;
+            println!("revoked {name} ({node_id}); devices drop it within 30s");
             Ok(())
         }
         HubCommand::Status { data_dir, json } => {
@@ -260,6 +323,55 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
                 println!("active_tokens:  {}", active_tokens);
             }
             Ok(())
+        }
+        HubCommand::ImportLocal {
+            dry_run,
+            data_dir,
+            source_dir,
+            json,
+        } => {
+            let client_data_dir = resolve_client_data_dir(data_dir)?;
+            let scan_dir = source_dir.unwrap_or_else(|| client_data_dir.clone());
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::user(format!("tokio runtime: {e}")))?;
+
+            runtime.block_on(async move {
+                let engine = HubSyncEngine::open(&client_data_dir, HubSyncCacheConfig::default())
+                    .map_err(|e| CliError::user(format!("open hub sync engine: {e}")))?;
+                // 先按现有游标追平远端目录，确保幂等比对基于最新状态；未配置时仅在 dry-run 下盘点。
+                if engine.status().configured {
+                    let _ = engine.sync_once().await;
+                }
+                let report = import_local_light_assets(&scan_dir, &engine, dry_run)
+                    .await
+                    .map_err(|e| CliError::user(format!("import local assets: {e}")))?;
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).expect("serialize import report")
+                    );
+                } else {
+                    let mode = if report.dry_run { "dry-run" } else { "applied" };
+                    println!("mode:        {mode}");
+                    println!("source_dir:  {}", report.source_dir);
+                    println!("total_files: {}", report.total_files);
+                    println!("total_bytes: {}", report.total_bytes);
+                    println!(
+                        "summary:     created={} updated={} skipped={} excluded={}",
+                        report.created, report.updated, report.skipped, report.excluded
+                    );
+                    for (kind, stat) in &report.by_kind {
+                        println!(
+                            "  {kind}: files={} bytes={} created={} updated={} skipped={}",
+                            stat.files, stat.bytes, stat.created, stat.updated, stat.skipped
+                        );
+                    }
+                }
+                Ok(())
+            })
         }
     }
 }
@@ -338,9 +450,65 @@ fn run_token_command(command: TokenCommand) -> Result<(), CliError> {
     }
 }
 
+/// 按设备名、完整 NodeId 或唯一前缀找已入网设备，返回 (NodeId, 名称)。
+fn find_device(store: &HubStore, query: &str) -> Result<(String, String), CliError> {
+    let devices = store
+        .list_devices()
+        .map_err(|e| CliError::user(format!("list devices: {e}")))?;
+    let exact = devices
+        .iter()
+        .filter(|d| d.node_id == query || d.name == query)
+        .collect::<Vec<_>>();
+    let found = if exact.is_empty() {
+        devices
+            .iter()
+            .filter(|d| d.node_id.starts_with(query))
+            .collect()
+    } else {
+        exact
+    };
+    match found.as_slice() {
+        [d] => Ok((d.node_id.clone(), d.name.clone())),
+        [] => Err(CliError::user(format!(
+            "no device matches `{query}`; see `berth hub devices`"
+        ))),
+        _ => Err(CliError::user(format!(
+            "`{query}` matches several devices; use the full NodeId from `berth hub devices`"
+        ))),
+    }
+}
+
 fn open_store(data_dir: &std::path::Path) -> Result<HubStore, CliError> {
     HubStore::open(data_dir, PeerAllowlist::new())
         .map_err(|e| CliError::user(format!("open hub store: {e}")))
+}
+
+fn resolve_client_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    #[cfg(feature = "serve")]
+    {
+        use berth_core::platform::paths;
+        if let Err(error) = paths::reject_known_legacy_operator_envs() {
+            return Err(CliError::user(error));
+        }
+        let instance = match paths::env_var("INSTANCE").as_deref() {
+            Some("dev") => BuildInstance::Dev,
+            _ => BuildInstance::Release,
+        };
+        Ok(paths::resolve_effective_data_dir(&default_data_dir(
+            instance,
+        )))
+    }
+    #[cfg(not(feature = "serve"))]
+    {
+        let instance = match std::env::var("BERTH_INSTANCE").as_deref() {
+            Ok("dev") => BuildInstance::Dev,
+            _ => BuildInstance::Release,
+        };
+        Ok(default_data_dir(instance))
+    }
 }
 
 fn resolve_hub_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
@@ -461,6 +629,23 @@ mod tests {
             devices.command,
             Command::Hub {
                 command: HubCommand::Devices { json: true, .. }
+            }
+        ));
+
+        let controller = Cli::try_parse_from(["berth", "hub", "controller", "macmini", "--off"])
+            .expect("parse hub controller");
+        assert!(matches!(
+            controller.command,
+            Command::Hub {
+                command: HubCommand::Controller { off: true, .. }
+            }
+        ));
+        let revoke =
+            Cli::try_parse_from(["berth", "hub", "revoke", "macmini"]).expect("parse hub revoke");
+        assert!(matches!(
+            revoke.command,
+            Command::Hub {
+                command: HubCommand::Revoke { .. }
             }
         ));
 

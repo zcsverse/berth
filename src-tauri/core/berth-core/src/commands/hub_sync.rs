@@ -1,0 +1,1824 @@
+//! Hub 轻量同步核心命令桥：将 `berth_mesh::HubSyncEngine` 暴露给桌面 IPC 与远程访问。
+//!
+//! 所有命令均经 `berth-core` 核心路由表派发：
+//! - `hub_sync_status`：查询同步状态（`configured` / `online` / `readonly` / `lastSeq` / 缓存统计）；
+//! - `hub_sync_list`：列出本地已同步的轻量目录（不含正文，离线可用）；
+//! - `hub_sync_get_item`：按需读取单条完整资源（在线走 `304 Not Modified`，离线回退本地 LRU）；
+//! - `hub_sync_put_item` / `hub_sync_delete_item`：乐观锁直写 Hub，透传 `Conflict`，离线返回只读错误；
+//! - `hub_sync_refresh`：立即重读入网凭据并执行一次增量追平。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::Argon2;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use berth_mesh::protocol::{SyncItemHeader, SyncKind};
+use berth_mesh::{
+    import_local_light_assets, HubSyncClientError, HubSyncEngine, HubSyncEngineEvent,
+    HubSyncReadResult, HubSyncStatus, HubSyncWriteResult, LocalImportReport, MeshMembership,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::commands::model_provider::{create_model_provider_core, update_model_provider_core};
+use crate::db::service::model_provider_service;
+use crate::db::AppDatabase;
+use crate::event_bridge::{emit_event, EventEmitter};
+
+/// 单条轻量变更事件名（payload: [`SyncItemHeader`]，绝不含 `body`）。
+pub const EVENT_HUB_SYNC_CHANGE: &str = "hub-sync://change";
+
+/// 增量追平或快照同步完成事件名（payload: `{ latestSeq, count }`）。
+pub const EVENT_HUB_SYNC_CATALOG_SYNCED: &str = "hub-sync://catalog-synced";
+
+/// 同步连接状态变化事件名（payload: [`HubSyncStatus`]）。
+pub const EVENT_HUB_SYNC_STATUS: &str = "hub-sync://status";
+
+/// 本机显式勾选共享到 Hub 的目录 ID 白名单文件名（位于 `data_dir` 下）。
+const HUB_SHARED_FOLDERS_FILE: &str = "hub_shared_folders.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SharedFoldersConfig {
+    #[serde(default)]
+    folder_ids: Vec<i32>,
+}
+
+/// 读取本机显式勾选共享到 Hub 的 `folder_id` 集合；文件不存在或损坏时安全回退为空集。
+pub fn load_shared_folder_ids(data_dir: &Path) -> BTreeSet<i32> {
+    let path = data_dir.join(HUB_SHARED_FOLDERS_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeSet::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<SharedFoldersConfig>(&raw) else {
+        return BTreeSet::new();
+    };
+    parsed.folder_ids.into_iter().filter(|id| *id > 0).collect()
+}
+
+/// 原子持久化本机显式勾选共享到 Hub 的 `folder_id` 集合。
+pub fn save_shared_folder_ids(data_dir: &Path, ids: &BTreeSet<i32>) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|err| format!("创建数据目录失败: {err}"))?;
+    let target = data_dir.join(HUB_SHARED_FOLDERS_FILE);
+    let tmp = data_dir.join(format!("{HUB_SHARED_FOLDERS_FILE}.tmp"));
+    let cfg = SharedFoldersConfig {
+        folder_ids: ids.iter().copied().filter(|id| *id > 0).collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&cfg).map_err(|err| format!("序列化共享项目列表失败: {err}"))?;
+    std::fs::write(&tmp, bytes).map_err(|err| format!("写入共享项目临时文件失败: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &target).map_err(|err| format!("替换共享项目配置文件失败: {err}"))?;
+    Ok(())
+}
+
+/// 返回给前端的结构化错误载荷（含机器可读 `code` 与可读 `message`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSyncCommandError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl From<HubSyncClientError> for HubSyncCommandError {
+    fn from(err: HubSyncClientError) -> Self {
+        Self {
+            code: err.code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+/// 启动后台 Hub 同步循环并将轻量事件桥接到 [`EventEmitter`]；
+/// 目录追平或重连上线时自动在后台对齐本机项目到 Hub 地址簿。
+///
+/// 未加入 Hub 的单机实例会静默保持未配置态，不产生错误或网络请求。
+pub fn start_background_bridge(
+    conn: sea_orm::DatabaseConnection,
+    data_dir: PathBuf,
+    engine: Arc<HubSyncEngine>,
+    emitter: EventEmitter,
+) {
+    let mut rx = engine.subscribe();
+    crate::rt::spawn(async move {
+        // 在 Tokio runtime 上下文内启动后台同步循环，并随进程生命周期常驻持有句柄。
+        let _keep_loop_alive = engine.spawn_background_loop();
+        let mut was_online = engine.status().online;
+        loop {
+            match rx.recv().await {
+                Ok(HubSyncEngineEvent::Change(header)) => {
+                    emit_event(&emitter, EVENT_HUB_SYNC_CHANGE, &header);
+                }
+                Ok(HubSyncEngineEvent::CatalogSynced { latest_seq, count }) => {
+                    emit_event(
+                        &emitter,
+                        EVENT_HUB_SYNC_CATALOG_SYNCED,
+                        &json!({ "latestSeq": latest_seq, "count": count }),
+                    );
+                    spawn_reconcile_task(conn.clone(), data_dir.clone(), engine.clone());
+                }
+                Ok(HubSyncEngineEvent::Status(status)) => {
+                    let became_online = !was_online && status.configured && status.online;
+                    was_online = status.online;
+                    emit_event(&emitter, EVENT_HUB_SYNC_STATUS, &status);
+                    if became_online {
+                        spawn_reconcile_task(conn.clone(), data_dir.clone(), engine.clone());
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let status = engine.status();
+                    emit_event(
+                        &emitter,
+                        EVENT_HUB_SYNC_CATALOG_SYNCED,
+                        &json!({ "latestSeq": status.last_seq, "count": status.catalog_count }),
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// 异步触发一次本机项目自动对齐到 Hub（不阻塞调用方，离线或未配置时静默跳过）。
+pub fn schedule_local_device_projects_reconcile(core: &crate::Core) {
+    let status = core.hub_sync.status();
+    if !status.configured || !status.online {
+        return;
+    }
+    spawn_reconcile_task(
+        core.db.conn.clone(),
+        core.data_dir.clone(),
+        core.hub_sync.clone(),
+    );
+}
+
+fn spawn_reconcile_task(
+    conn: sea_orm::DatabaseConnection,
+    data_dir: PathBuf,
+    engine: Arc<HubSyncEngine>,
+) {
+    crate::rt::spawn(async move {
+        if let Err(err) = reconcile_local_device_projects(&conn, &data_dir, &engine).await {
+            tracing::debug!("[hub_sync] 本机项目自动对齐跳过或失败: {err}");
+        }
+    });
+}
+
+/// 本机项目自动对齐结果统计（用于诊断与幂等性验证）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileSummary {
+    /// 新增或元数据变化且实际 `Applied` 写入 Hub 的条目数。
+    pub upserted: usize,
+    /// 本机取消共享或移除且实际 `Applied` 软删除的条目数。
+    pub deleted: usize,
+    /// 元数据无变化而跳过（0 网络请求）的条目数。
+    pub skipped: usize,
+    /// 写入或删除返回乐观锁 `Conflict` 的条目数（绝不计入成功）。
+    pub conflicts: usize,
+}
+
+/// 将本机**显式勾选共享**的项目（`folder.id > 0` 且在 `hub_shared_folders.json` 白名单内）幂等对齐到 Hub `device_project` 目录：
+/// - 仅在已配置且在线时运行；
+/// - 未勾选的本机项目与历史目录绝不自动上传；
+/// - 仅对新增或 `name` / `deviceName` / `gitRemote` 发生变化的条目调用 `put_item`（未变化 0 带宽）；
+/// - 取消勾选或本机已删除但 Hub 仍存在的本节点条目自动调用 `delete_item` 清理墓碑（绝不删除本机目录文件）。
+pub async fn reconcile_local_device_projects(
+    conn: &sea_orm::DatabaseConnection,
+    data_dir: &Path,
+    engine: &HubSyncEngine,
+) -> Result<ReconcileSummary, HubSyncClientError> {
+    let status = engine.status();
+    if !status.configured || !status.online {
+        return Ok(ReconcileSummary::default());
+    }
+
+    let Some(membership) = MeshMembership::load(data_dir)? else {
+        return Ok(ReconcileSummary::default());
+    };
+
+    let shared_folder_ids = load_shared_folder_ids(data_dir);
+    let folders = berth_project_core::service::folder_service::list_all_folder_details(conn)
+        .await
+        .map_err(|err| HubSyncClientError::Mesh(berth_mesh::MeshError::Hub(err.to_string())))?;
+
+    let mut desired: HashMap<String, (DeviceProjectMeta, DeviceProjectBody)> = HashMap::new();
+    // O01：显式勾选共享但当前磁盘暂不可访问（如外接盘卸载）的目录，跳过上传但绝不误判为取消共享而发删除。
+    let mut temporarily_unavailable: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for folder in folders {
+        if folder.id <= 0
+            || folder.kind == berth_project_core::entities::folder::FolderKind::Chat
+            || !shared_folder_ids.contains(&folder.id)
+        {
+            continue;
+        }
+        let project_path = Path::new(&folder.path);
+        if !project_path.is_dir() {
+            temporarily_unavailable.insert(device_project_item_id(
+                &membership.node_id,
+                &folder.path,
+            ));
+            continue;
+        }
+        let canonical_path = project_path
+            .canonicalize()
+            .unwrap_or_else(|_| project_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let item_id = device_project_item_id(&membership.node_id, &canonical_path);
+        let display_name = folder
+            .project
+            .as_ref()
+            .map(|p| p.name.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&folder.name)
+            .to_owned();
+        let space_name = folder
+            .project
+            .as_ref()
+            .map(|p| p.name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let is_main = Some(folder.is_main());
+        let pinned = Some(
+            folder
+                .project
+                .as_ref()
+                .is_some_and(|p| p.pinned_at.is_some()),
+        );
+        let meta = DeviceProjectMeta {
+            name: display_name,
+            node_id: membership.node_id.clone(),
+            device_name: membership.device_name.clone(),
+            git_remote: read_sanitized_git_remote(project_path),
+            space_name,
+            is_main,
+            pinned,
+            updated_at: unix_now_millis(),
+        };
+        let body = DeviceProjectBody {
+            path: canonical_path,
+            folder_id: Some(folder.id),
+            project_id: folder.project_id,
+            branch: folder.git_branch,
+        };
+        desired.insert(item_id, (meta, body));
+    }
+
+    let own_prefix = format!("{}:", membership.node_id);
+    let existing: HashMap<String, SyncItemHeader> = engine
+        .list_catalog(Some(SyncKind::DeviceProject))
+        .into_iter()
+        .filter(|h| {
+            !h.deleted
+                && (h.id.starts_with(&own_prefix)
+                    || h.meta
+                        .get("nodeId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n == membership.node_id))
+        })
+        .map(|h| (h.id.clone(), h))
+        .collect();
+
+    let mut summary = ReconcileSummary::default();
+
+    for (item_id, (meta, body)) in &desired {
+        if let Some(prev) = existing.get(item_id) {
+            if let Ok(prev_meta) = serde_json::from_value::<DeviceProjectMeta>(prev.meta.clone()) {
+                if prev_meta.name == meta.name
+                    && prev_meta.device_name == meta.device_name
+                    && prev_meta.git_remote == meta.git_remote
+                    && prev_meta.space_name == meta.space_name
+                    && prev_meta.is_main == meta.is_main
+                    && prev_meta.pinned == meta.pinned
+                {
+                    summary.skipped += 1;
+                    continue;
+                }
+            }
+            let meta_val = serde_json::to_value(meta).unwrap_or(Value::Null);
+            let body_val = serde_json::to_value(body).unwrap_or(Value::Null);
+            match engine
+                .put_item(
+                    SyncKind::DeviceProject,
+                    item_id,
+                    prev.revision,
+                    meta_val,
+                    body_val,
+                )
+                .await?
+            {
+                HubSyncWriteResult::Applied { .. } => summary.upserted += 1,
+                HubSyncWriteResult::Conflict { conflict } => {
+                    tracing::warn!(
+                        item_id,
+                        expected_rev = prev.revision,
+                        current_rev = conflict.current_rev,
+                        "[hub_sync] 更新共享项目元数据发生版本冲突"
+                    );
+                    summary.conflicts += 1;
+                }
+            }
+        } else {
+            // R14：本地目录中若保留了之前软删除的墓碑，显式重新注册时携带其准确 revision，避免传 0 持续 409。
+            let base_rev = engine
+                .catalog_header(SyncKind::DeviceProject, item_id)
+                .map(|h| h.revision)
+                .unwrap_or(0);
+            let meta_val = serde_json::to_value(meta).unwrap_or(Value::Null);
+            let body_val = serde_json::to_value(body).unwrap_or(Value::Null);
+            match engine
+                .put_item(
+                    SyncKind::DeviceProject,
+                    item_id,
+                    base_rev,
+                    meta_val,
+                    body_val,
+                )
+                .await?
+            {
+                HubSyncWriteResult::Applied { .. } => summary.upserted += 1,
+                HubSyncWriteResult::Conflict { conflict } => {
+                    tracing::warn!(
+                        item_id,
+                        expected_rev = base_rev,
+                        current_rev = conflict.current_rev,
+                        "[hub_sync] 注册共享项目发生版本冲突"
+                    );
+                    summary.conflicts += 1;
+                }
+            }
+        }
+    }
+
+    for (item_id, prev) in &existing {
+        if !desired.contains_key(item_id) && !temporarily_unavailable.contains(item_id) {
+            match engine
+                .delete_item(SyncKind::DeviceProject, item_id, prev.revision)
+                .await?
+            {
+                HubSyncWriteResult::Applied { .. } => summary.deleted += 1,
+                HubSyncWriteResult::Conflict { conflict } => {
+                    tracing::warn!(
+                        item_id,
+                        expected_rev = prev.revision,
+                        current_rev = conflict.current_rev,
+                        "[hub_sync] 软删除共享项目发生版本冲突"
+                    );
+                    summary.conflicts += 1;
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+async fn status_core(engine: &HubSyncEngine) -> Result<HubSyncStatus, HubSyncCommandError> {
+    Ok(engine.status())
+}
+
+async fn list_core(
+    engine: &HubSyncEngine,
+    kind: Option<SyncKind>,
+) -> Result<Vec<SyncItemHeader>, HubSyncCommandError> {
+    Ok(engine.list_catalog(kind))
+}
+
+async fn get_item_core(
+    engine: &HubSyncEngine,
+    kind: SyncKind,
+    id: String,
+) -> Result<HubSyncReadResult, HubSyncCommandError> {
+    engine.get_item(kind, &id).await.map_err(Into::into)
+}
+
+async fn put_item_core(
+    engine: &HubSyncEngine,
+    kind: SyncKind,
+    id: String,
+    base_rev: u64,
+    meta: Value,
+    body: Value,
+) -> Result<HubSyncWriteResult, HubSyncCommandError> {
+    engine
+        .put_item(kind, &id, base_rev, meta, body)
+        .await
+        .map_err(Into::into)
+}
+
+async fn delete_item_core(
+    engine: &HubSyncEngine,
+    kind: SyncKind,
+    id: String,
+    base_rev: u64,
+) -> Result<HubSyncWriteResult, HubSyncCommandError> {
+    engine
+        .delete_item(kind, &id, base_rev)
+        .await
+        .map_err(Into::into)
+}
+
+async fn refresh_core(engine: &HubSyncEngine) -> Result<HubSyncStatus, HubSyncCommandError> {
+    let status = engine.sync_once().await?;
+    engine.notify_refresh();
+    Ok(status)
+}
+
+/// `device_project` 轻量目录元数据（随增量流推送，绝不含源码、文件树或终端内容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceProjectMeta {
+    /// 项目展示名。
+    pub name: String,
+    /// 所属设备 `NodeId`。
+    pub node_id: String,
+    /// 所属设备显示名。
+    pub device_name: String,
+    /// 可选脱敏后的 Git remote 标识（仅作同名 checkout 区分提示，不用于自动合并）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_remote: Option<String>,
+    /// 可选所属空间/项目组名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_name: Option<String>,
+    /// 可选是否所属空间主目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_main: Option<bool>,
+    /// 可选所属空间是否置顶。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// 发布/更新时间戳（Unix 毫秒）。
+    pub updated_at: i64,
+}
+
+/// `device_project` 按需读取的正文载荷（仅打开时拉取，不随目录流下发）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceProjectBody {
+    /// 节点内稳定绝对目录路径引用。
+    pub path: String,
+    /// 所属节点本地 `folder.id`（仅作辅助元信息，不作跨端主键）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<i32>,
+    /// 所属节点本地 `project.id`（可选工作区元信息）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<i32>,
+    /// 可选当前分支名提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// 为 `device_project` 生成稳定且不碰撞的跨端唯一 ID：`<node_id>:<sha256(canonical_path)[..16]>`。
+///
+/// 同一节点同一目录重复发布始终映射到相同 ID，实现幂等更新；不同节点或不同路径的同名 checkout 永不碰撞。
+pub fn device_project_item_id(node_id: &str, canonical_path: &str) -> String {
+    let digest = Sha256::digest(canonical_path.as_bytes());
+    let hex = format!("{digest:x}");
+    format!("{node_id}:{}", &hex[..32])
+}
+
+/// 对 Git remote URL 做脱敏归一化（剥离凭据、协议头与 `.git` 后缀），仅保留 `host/org/repo` 形式。
+pub fn sanitize_git_remote(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 兼容 SCP 风格 `git@github.com:org/repo.git` 与标准 URL `https://token@github.com/org/repo.git`。
+    let normalized = if let Some((_, rest)) = trimmed.split_once("://") {
+        let without_auth = rest.rsplit_once('@').map_or(rest, |(_, host_path)| host_path);
+        without_auth.to_owned()
+    } else {
+        let without_user = trimmed.rsplit_once('@').map_or(trimmed, |(_, host_path)| host_path);
+        without_user.replacen(':', "/", 1)
+    };
+    let cleaned = normalized
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+/// 从项目目录只读解析 `origin` remote（纯文本读 `.git/config`，不启动子进程，避免额外开销）。
+fn read_sanitized_git_remote(project_dir: &Path) -> Option<String> {
+    let git_entry = project_dir.join(".git");
+    let config_path = if git_entry.is_dir() {
+        git_entry.join("config")
+    } else if git_entry.is_file() {
+        // worktree 的 `.git` 是指向主仓库 gitdir 的文本文件。
+        let content = std::fs::read_to_string(&git_entry).ok()?;
+        let gitdir = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        let resolved = if Path::new(gitdir).is_absolute() {
+            Path::new(gitdir).to_path_buf()
+        } else {
+            project_dir.join(gitdir)
+        };
+        let common_cfg = resolved.join("commondir");
+        if let Ok(rel_common) = std::fs::read_to_string(common_cfg) {
+            resolved.join(rel_common.trim()).join("config")
+        } else {
+            resolved.join("config")
+        }
+    } else {
+        return None;
+    };
+
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_origin = trimmed == "[remote \"origin\"]";
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == "url" {
+                    return sanitize_git_remote(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn unix_now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ─── provider 加密同步契约（信任设备端到端加密，各设备直连模型厂商） ────
+
+const PROVIDER_ENVELOPE_VERSION: u8 = 1;
+const PROVIDER_ENVELOPE_ALG: &str = "aes-256-gcm";
+const PROVIDER_ENVELOPE_KDF: &str = "argon2id";
+
+/// `provider` 轻量目录元数据（随增量流推送，严禁包含任何密钥、token 或认证头）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedProviderMeta {
+    /// 服务商显示名。
+    pub name: String,
+    /// 服务商类型（如 `openai` / `anthropic` / `custom`）。
+    pub provider_type: String,
+    /// 仅公开端点 URL（已剥离任何内嵌凭据与 query 参数）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// 可用模型列表。
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 更新时间戳（Unix 毫秒）。
+    pub updated_at: i64,
+}
+
+/// `provider` 加密信封内部明文载荷（仅存在 AEAD 密文中，绝不以明文进入目录流、Hub 正文或日志）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedProviderSecretPayload {
+    /// 服务商显示名。
+    pub name: String,
+    /// 服务商类型。
+    pub provider_type: String,
+    /// 完整直连端点 URL（各设备直连模型厂商，Hub 不转发模型请求流量）。
+    pub base_url: String,
+    /// 服务商 API Key（同步到本地后经 `keyring_store` 存储）。
+    pub api_key: String,
+    /// 可用模型列表。
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// 可选自定义认证头（仅存在密文中）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_headers: Option<BTreeMap<String, String>>,
+    /// 可选官网地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    /// 可选 Agent 类型归属（空串表示全局档案）。
+    #[serde(default)]
+    pub agent_type: String,
+    /// 是否启用。
+    pub enabled: bool,
+}
+
+/// 存入 Hub `provider` `body` 的 AEAD 加密信封。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedProviderEnvelope {
+    /// 信封协议版本（当前为 `1`）。
+    pub v: u8,
+    /// 对称认证加密算法（`aes-256-gcm`）。
+    pub alg: String,
+    /// 密钥派生算法（`argon2id`）。
+    pub kdf: String,
+    /// 每条独立的 16 字节随机盐（Base64）。
+    pub salt: String,
+    /// 每条独立的 12 字节随机 Nonce（Base64）。
+    pub nonce: String,
+    /// AES-256-GCM 密文与认证标签（Base64）。
+    pub ciphertext: String,
+}
+
+/// 同步并解密应用到本机后的脱敏回执（绝不返回明文 `apiKey`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedSharedProvider {
+    /// 本机落库的服务商档案 ID。
+    pub local_provider_id: i32,
+    /// Hub 共享服务商 ID。
+    pub shared_id: String,
+    /// 服务商显示名。
+    pub name: String,
+    /// 脱敏公开端点 URL。
+    pub base_url: Option<String>,
+    /// 是否命中本地有界缓存。
+    pub from_cache: bool,
+    /// 是否命中服务端 `304 Not Modified`。
+    pub not_modified: bool,
+}
+
+/// 清洗服务商公开端点 URL：剥离内嵌 `user:pass@` 凭据与 `?query` 参数，仅保留公开基址。
+pub fn sanitize_provider_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return None;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+    let clean_host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .trim();
+    if clean_host.is_empty() {
+        return None;
+    }
+    let clean_path = path.trim_end_matches('/');
+    Some(format!(
+        "{}://{}{}",
+        scheme.to_ascii_lowercase(),
+        clean_host,
+        clean_path
+    ))
+}
+
+fn provider_aad(shared_id: &str) -> Vec<u8> {
+    format!("berth:hub-sync:provider:{shared_id}").into_bytes()
+}
+
+fn derive_provider_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    if passphrase.trim().is_empty() {
+        return Err("共享同步口令不能为空".into());
+    }
+    let mut key = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|err| format!("派生服务商加密密钥失败: {err}"))?;
+    Ok(key)
+}
+
+/// 使用共享口令将服务商敏感载荷加密为 AEAD 信封（绑定 `shared_id` 作为 AAD 防跨条重放与篡改）。
+pub fn encrypt_provider_payload(
+    shared_id: &str,
+    passphrase: &str,
+    payload: &SharedProviderSecretPayload,
+) -> Result<EncryptedProviderEnvelope, String> {
+    let plaintext = serde_json::to_vec(payload).map_err(|err| format!("序列化服务商载荷失败: {err}"))?;
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    let mut rng = rand::thread_rng();
+    rng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut nonce_bytes);
+
+    let key = derive_provider_key(passphrase, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|err| format!("初始化 AES-256-GCM 失败: {err}"))?;
+    let aad = provider_aad(shared_id);
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "加密服务商载荷失败".to_string())?;
+
+    Ok(EncryptedProviderEnvelope {
+        v: PROVIDER_ENVELOPE_VERSION,
+        alg: PROVIDER_ENVELOPE_ALG.to_owned(),
+        kdf: PROVIDER_ENVELOPE_KDF.to_owned(),
+        salt: BASE64_STANDARD.encode(salt),
+        nonce: BASE64_STANDARD.encode(nonce_bytes),
+        ciphertext: BASE64_STANDARD.encode(ciphertext),
+    })
+}
+
+/// 校验并解密服务商 AEAD 信封；错误口令、密文篡改或 `shared_id` 不匹配均立即拒绝。
+pub fn decrypt_provider_payload(
+    shared_id: &str,
+    passphrase: &str,
+    envelope: &EncryptedProviderEnvelope,
+) -> Result<SharedProviderSecretPayload, String> {
+    if envelope.v != PROVIDER_ENVELOPE_VERSION
+        || envelope.alg != PROVIDER_ENVELOPE_ALG
+        || envelope.kdf != PROVIDER_ENVELOPE_KDF
+    {
+        return Err("不支持的服务商加密信封版本或算法".into());
+    }
+    let salt = BASE64_STANDARD
+        .decode(&envelope.salt)
+        .map_err(|_| "服务商加密信封 salt 解码失败".to_string())?;
+    let nonce_bytes = BASE64_STANDARD
+        .decode(&envelope.nonce)
+        .map_err(|_| "服务商加密信封 nonce 解码失败".to_string())?;
+    if nonce_bytes.len() != 12 {
+        return Err("服务商加密信封 nonce 长度非法".into());
+    }
+    let ciphertext = BASE64_STANDARD
+        .decode(&envelope.ciphertext)
+        .map_err(|_| "服务商加密信封 ciphertext 解码失败".to_string())?;
+
+    let key = derive_provider_key(passphrase, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|err| format!("初始化 AES-256-GCM 失败: {err}"))?;
+    let aad = provider_aad(shared_id);
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "服务商配置解密失败（口令错误或密文已损坏）".to_string())?;
+
+    serde_json::from_slice(&plaintext).map_err(|err| format!("解析解密后的服务商配置失败: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_provider_core(
+    db: &AppDatabase,
+    engine: &HubSyncEngine,
+    provider_id: i32,
+    passphrase: String,
+    shared_id: Option<String>,
+    base_rev: Option<u64>,
+    provider_type: Option<String>,
+    models: Option<Vec<String>>,
+    enabled: Option<bool>,
+) -> Result<HubSyncWriteResult, HubSyncCommandError> {
+    let row = model_provider_service::get_by_id(&db.conn, provider_id)
+        .await
+        .map_err(|err| HubSyncCommandError {
+            code: "hub_error",
+            message: format!("读取本机服务商失败: {err}"),
+        })?
+        .ok_or_else(|| HubSyncCommandError {
+            code: "hub_error",
+            message: format!("未找到本机服务商 ID={provider_id}"),
+        })?;
+
+    let api_key = crate::model_provider::secrets::load_api_key(&db.conn, &row)
+        .await
+        .map_err(|err| HubSyncCommandError {
+            code: "hub_error",
+            message: format!("读取本机服务商凭据失败: {err}"),
+        })?;
+
+    // 首次发布生成全局唯一 UUID 共享 ID 且固定 base_rev=0，绝不用本机自增行号避免跨设备覆盖；
+    // 显式更新已有共享条目时必须传入调用方看到的 base_rev，绝不偷偷读取目录最新版本覆盖。
+    let explicit_shared_id = shared_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (item_id, resolved_base_rev) = match explicit_shared_id {
+        Some(id) => {
+            let rev = base_rev.ok_or_else(|| HubSyncCommandError {
+                code: "hub_error",
+                message: "更新已有共享服务商时必须显式提供 baseRev".into(),
+            })?;
+            (id, rev)
+        }
+        None => (format!("provider_{}", uuid::Uuid::new_v4()), 0),
+    };
+    let resolved_type = provider_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| row.kind.clone());
+    let resolved_models = models.unwrap_or_else(|| {
+        row.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| vec![m.to_owned()])
+            .unwrap_or_default()
+    });
+    let resolved_enabled = enabled.unwrap_or(true);
+
+    let meta = SharedProviderMeta {
+        name: row.name.clone(),
+        provider_type: resolved_type.clone(),
+        base_url: sanitize_provider_base_url(&row.api_url),
+        models: resolved_models.clone(),
+        enabled: resolved_enabled,
+        updated_at: unix_now_millis(),
+    };
+    let secret_payload = SharedProviderSecretPayload {
+        name: row.name,
+        provider_type: resolved_type,
+        base_url: row.api_url,
+        api_key,
+        models: resolved_models,
+        custom_headers: None,
+        website: row.website,
+        agent_type: row.agent_type,
+        enabled: resolved_enabled,
+    };
+
+    let envelope = encrypt_provider_payload(&item_id, &passphrase, &secret_payload).map_err(
+        |message| HubSyncCommandError {
+            code: "hub_error",
+            message,
+        },
+    )?;
+
+    let meta_val = serde_json::to_value(&meta).map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("序列化 provider meta 失败: {err}"),
+    })?;
+    let body_val = serde_json::to_value(&envelope).map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("序列化 provider 加密信封失败: {err}"),
+    })?;
+
+    engine
+        .put_item(
+            SyncKind::Provider,
+            &item_id,
+            resolved_base_rev,
+            meta_val,
+            body_val,
+        )
+        .await
+        .map_err(Into::into)
+}
+
+async fn apply_provider_core(
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+    engine: &HubSyncEngine,
+    id: String,
+    passphrase: String,
+    local_provider_id: Option<i32>,
+) -> Result<AppliedSharedProvider, HubSyncCommandError> {
+    let read = engine.get_item(SyncKind::Provider, &id).await?;
+    let Some(item) = read.item.filter(|i| !i.deleted) else {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("Hub 上不存在服务商配置 `{id}`"),
+        });
+    };
+
+    let envelope: EncryptedProviderEnvelope =
+        serde_json::from_value(item.body).map_err(|err| HubSyncCommandError {
+            code: "hub_error",
+            message: format!("解析服务商加密信封失败: {err}"),
+        })?;
+    let payload =
+        decrypt_provider_payload(&id, &passphrase, &envelope).map_err(|message| {
+            HubSyncCommandError {
+                code: "hub_error",
+                message,
+            }
+        })?;
+
+    let primary_model = payload.models.first().cloned();
+    let saved = if let Some(existing_id) = local_provider_id {
+        update_model_provider_core(
+            db,
+            existing_id,
+            Some(payload.name.clone()),
+            Some(payload.base_url.clone()),
+            Some(payload.api_key),
+            Some(payload.agent_type),
+            primary_model,
+            payload.website,
+            None,
+            None,
+            Some("custom".to_owned()),
+            None,
+            emitter,
+        )
+        .await
+    } else {
+        create_model_provider_core(
+            db,
+            payload.name.clone(),
+            payload.base_url.clone(),
+            payload.api_key,
+            payload.agent_type,
+            primary_model,
+            payload.website,
+            None,
+            Some("custom".to_owned()),
+            None,
+            None,
+        )
+        .await
+    }
+    .map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("写入本机服务商配置失败: {}", err.message),
+    })?;
+
+    Ok(AppliedSharedProvider {
+        local_provider_id: saved.id,
+        shared_id: id,
+        name: saved.name,
+        base_url: sanitize_provider_base_url(&saved.api_url),
+        from_cache: read.from_cache,
+        not_modified: read.not_modified,
+    })
+}
+
+async fn delete_provider_core(
+    engine: &HubSyncEngine,
+    id: String,
+    base_rev: Option<u64>,
+) -> Result<HubSyncWriteResult, HubSyncCommandError> {
+    let resolved_rev = base_rev.unwrap_or_else(|| {
+        engine
+            .list_catalog(Some(SyncKind::Provider))
+            .into_iter()
+            .find(|h| h.id == id)
+            .map(|h| h.revision)
+            .unwrap_or(0)
+    });
+    // 仅软删除 Hub 共享记录，绝不删除本机已导入的服务商档案或密钥。
+    engine
+        .delete_item(SyncKind::Provider, &id, resolved_rev)
+        .await
+        .map_err(Into::into)
+}
+
+/// 盘点或幂等导入本机轻资产目录（`knowledge/`、`memory/`、`experts/`）到 Hub。
+/// 绝不修改或删除任何本地原文件，`dry_run = true` 时零写入。
+pub async fn import_local_assets_core(
+    default_data_dir: &Path,
+    engine: &HubSyncEngine,
+    dry_run: bool,
+    source_dir: Option<String>,
+) -> Result<LocalImportReport, HubSyncCommandError> {
+    let resolved_dir = source_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_data_dir.to_path_buf());
+    import_local_light_assets(&resolved_dir, engine, dry_run)
+        .await
+        .map_err(Into::into)
+}
+
+async fn list_shared_folders_core(data_dir: &Path) -> Result<Vec<i32>, HubSyncCommandError> {
+    Ok(load_shared_folder_ids(data_dir).into_iter().collect())
+}
+
+async fn set_folder_shared_core(
+    db: &AppDatabase,
+    data_dir: &Path,
+    engine: &HubSyncEngine,
+    folder_id: i32,
+    shared: bool,
+) -> Result<Vec<i32>, HubSyncCommandError> {
+    if folder_id <= 0 {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: "无效的本机项目 ID".into(),
+        });
+    }
+    let mut ids = load_shared_folder_ids(data_dir);
+    if shared {
+        ids.insert(folder_id);
+    } else {
+        ids.remove(&folder_id);
+    }
+    save_shared_folder_ids(data_dir, &ids).map_err(|message| HubSyncCommandError {
+        code: "hub_error",
+        message,
+    })?;
+    // 在线时立即对齐 Hub 目录（勾选即注册、取消即远端软删除，绝不删除本地目录）。
+    if let Err(err) = reconcile_local_device_projects(&db.conn, data_dir, engine).await {
+        tracing::warn!(error = %err, folder_id, shared, "切换本机项目共享状态后对齐 Hub 失败");
+    }
+    Ok(ids.into_iter().collect())
+}
+
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::routes!(table;
+        hub_sync_status(core) => status_core(&core.hub_sync);
+        hub_sync_list(core, kind: Option<SyncKind>) => list_core(&core.hub_sync, kind);
+        hub_sync_get_item(core, kind: SyncKind, id: String) => get_item_core(&core.hub_sync, kind, id);
+        hub_sync_put_item(
+            core,
+            kind: SyncKind,
+            id: String,
+            base_rev: u64,
+            meta: Value,
+            body: Value,
+        ) => put_item_core(&core.hub_sync, kind, id, base_rev, meta, body);
+        hub_sync_delete_item(
+            core,
+            kind: SyncKind,
+            id: String,
+            base_rev: u64,
+        ) => delete_item_core(&core.hub_sync, kind, id, base_rev);
+        hub_sync_refresh(core) => refresh_core(&core.hub_sync);
+        hub_sync_list_shared_folders(core) => list_shared_folders_core(&core.data_dir);
+        hub_sync_set_folder_shared(core, folder_id: i32, shared: bool) =>
+            set_folder_shared_core(&core.db, &core.data_dir, &core.hub_sync, folder_id, shared);
+        hub_sync_publish_provider(
+            core,
+            provider_id: i32,
+            passphrase: String,
+            shared_id: Option<String>,
+            base_rev: Option<u64>,
+            provider_type: Option<String>,
+            models: Option<Vec<String>>,
+            enabled: Option<bool>,
+        ) => publish_provider_core(
+            &core.db,
+            &core.hub_sync,
+            provider_id,
+            passphrase,
+            shared_id,
+            base_rev,
+            provider_type,
+            models,
+            enabled,
+        );
+        hub_sync_apply_provider(
+            core,
+            id: String,
+            passphrase: String,
+            local_provider_id: Option<i32>,
+        ) => apply_provider_core(
+            &core.db,
+            &core.emitter,
+            &core.hub_sync,
+            id,
+            passphrase,
+            local_provider_id,
+        );
+        hub_sync_delete_provider(core, id: String, base_rev: Option<u64>) =>
+            delete_provider_core(&core.hub_sync, id, base_rev);
+        hub_sync_import_local_assets(
+            core,
+            dry_run: Option<bool>,
+            source_dir: Option<String>,
+        ) => import_local_assets_core(
+            &core.data_dir,
+            &core.hub_sync,
+            dry_run.unwrap_or(false),
+            source_dir,
+        );
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_project_id_is_deterministic_and_collision_free() {
+        let id1 = device_project_item_id("node-a", "/work/berth");
+        let id1_again = device_project_item_id("node-a", "/work/berth");
+        let id_other_node = device_project_item_id("node-b", "/work/berth");
+        let id_other_checkout = device_project_item_id("node-a", "/work/berth-wt2");
+
+        assert_eq!(id1, id1_again);
+        assert_ne!(id1, id_other_node);
+        assert_ne!(id1, id_other_checkout);
+        assert!(id1.starts_with("node-a:"));
+        assert!(!id1.contains('/'));
+    }
+
+    #[test]
+    fn sanitize_git_remote_strips_credentials_and_suffix() {
+        assert_eq!(
+            sanitize_git_remote("https://ghp_secret_token@github.com/zcsverse/berth.git"),
+            Some("github.com/zcsverse/berth".into())
+        );
+        assert_eq!(
+            sanitize_git_remote("git@github.com:zcsverse/berth.git"),
+            Some("github.com/zcsverse/berth".into())
+        );
+        assert_eq!(sanitize_git_remote("   "), None);
+    }
+
+    #[test]
+    fn read_sanitized_git_remote_parses_origin_from_git_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).expect("mkdir .git");
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://user:pass@gitlab.example.com/team/repo.git\n",
+        )
+        .expect("write config");
+
+        assert_eq!(
+            read_sanitized_git_remote(dir.path()),
+            Some("gitlab.example.com/team/repo".into())
+        );
+    }
+
+    #[test]
+    fn provider_envelope_encrypts_decrypts_rejects_wrong_key_and_tampering_without_plaintext_leak() {
+        let secret_api_key = "sk-live-SUPER_SECRET_PROVIDER_KEY_999888777";
+        let secret_header_val = "Bearer CUSTOM_HEADER_SECRET_112233";
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_owned(), secret_header_val.to_owned());
+
+        let meta = SharedProviderMeta {
+            name: "OpenAI Prod".into(),
+            provider_type: "openai".into(),
+            base_url: sanitize_provider_base_url(
+                "https://user:secret_pass@api.openai.com/v1?api_key=leak",
+            ),
+            models: vec!["gpt-4.1".into()],
+            enabled: true,
+            updated_at: 1_700_000_000_000,
+        };
+        assert_eq!(meta.base_url.as_deref(), Some("https://api.openai.com/v1"));
+
+        let payload = SharedProviderSecretPayload {
+            name: "OpenAI Prod".into(),
+            provider_type: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: secret_api_key.into(),
+            models: vec!["gpt-4.1".into()],
+            custom_headers: Some(headers),
+            website: Some("https://platform.openai.com".into()),
+            agent_type: String::new(),
+            enabled: true,
+        };
+
+        let envelope =
+            encrypt_provider_payload("provider_1", "shared-mesh-passphrase", &payload)
+                .expect("encrypt provider");
+
+        // 1. 序列化后的 meta 与 body 信封中绝不能出现任何明文密钥或认证头。
+        let meta_json = serde_json::to_string(&meta).expect("serialize meta");
+        let body_json = serde_json::to_string(&envelope).expect("serialize body");
+        for serialized in [&meta_json, &body_json] {
+            assert!(!serialized.contains(secret_api_key));
+            assert!(!serialized.contains(secret_header_val));
+            assert!(!serialized.contains("secret_pass"));
+            assert!(!serialized.contains("api_key=leak"));
+        }
+
+        // 2. 正确口令与匹配 shared_id 可完整还原。
+        let decrypted =
+            decrypt_provider_payload("provider_1", "shared-mesh-passphrase", &envelope)
+                .expect("decrypt provider");
+        assert_eq!(decrypted, payload);
+
+        // 3. 错误口令解密必须失败。
+        assert!(decrypt_provider_payload("provider_1", "wrong-passphrase", &envelope).is_err());
+
+        // 4. 跨条目重放（AAD shared_id 不一致）必须失败。
+        assert!(
+            decrypt_provider_payload("provider_other", "shared-mesh-passphrase", &envelope)
+                .is_err()
+        );
+
+        // 5. 篡改密文任意字节必须失败。
+        let mut tampered_bytes = BASE64_STANDARD
+            .decode(&envelope.ciphertext)
+            .expect("decode ciphertext");
+        tampered_bytes[0] ^= 0xff;
+        let mut tampered = envelope.clone();
+        tampered.ciphertext = BASE64_STANDARD.encode(tampered_bytes);
+        assert!(decrypt_provider_payload("provider_1", "shared-mesh-passphrase", &tampered).is_err());
+    }
+
+    #[tokio::test]
+    async fn reconcile_local_device_projects_is_idempotent_and_cleans_removed_entries() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use berth_mesh::hub::{HubConfig, HubServer};
+        use berth_mesh::{join_hub, HubSyncCacheConfig};
+        use berth_project_core::service::folder_service;
+
+        let hub_dir = tempfile::tempdir().expect("hub dir");
+        let dev_dir = tempfile::tempdir().expect("dev dir");
+        let proj_a = tempfile::tempdir().expect("proj a");
+        let proj_b = tempfile::tempdir().expect("proj b");
+
+        let hub = HubServer::start(HubConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            hub_dir.path().to_path_buf(),
+        ))
+        .await
+        .expect("start hub");
+        let token = hub
+            .store()
+            .create_token(Some("reconcile-test".into()), Some(3600))
+            .expect("create token")
+            .token;
+        let hub_url = format!("http://{}", hub.api_addr());
+        join_hub(dev_dir.path(), &hub_url, &token, "dev-local", "0.42.0")
+            .await
+            .expect("join hub");
+
+        let engine = HubSyncEngine::open(dev_dir.path(), HubSyncCacheConfig::default())
+            .expect("open engine");
+        engine.sync_once().await.expect("initial sync");
+
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let path_a = proj_a.path().to_string_lossy().into_owned();
+        let path_b = proj_b.path().to_string_lossy().into_owned();
+        let row_a = folder_service::add_folder(&db.conn, &path_a)
+            .await
+            .expect("add a");
+        let row_b = folder_service::add_folder(&db.conn, &path_b)
+            .await
+            .expect("add b");
+
+        // 0. R12：默认未勾选任何项目时绝不自动上传历史/私有目录。
+        let unshared = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("unshared reconcile");
+        assert_eq!(
+            unshared,
+            ReconcileSummary {
+                upserted: 0,
+                deleted: 0,
+                skipped: 0,
+                conflicts: 0,
+            }
+        );
+        assert_eq!(engine.status().last_seq, 0);
+
+        // 显式仅勾选 A：只有 A 同步上 Hub，B 保持私有。
+        save_shared_folder_ids(dev_dir.path(), &BTreeSet::from([row_a.id]))
+            .expect("share only a");
+        let only_a = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("only a reconcile");
+        assert_eq!(
+            only_a,
+            ReconcileSummary {
+                upserted: 1,
+                deleted: 0,
+                skipped: 0,
+                conflicts: 0,
+            }
+        );
+
+        // 再显式勾选 B：补充写入 B，A 跳过。
+        save_shared_folder_ids(dev_dir.path(), &BTreeSet::from([row_a.id, row_b.id]))
+            .expect("share a and b");
+        let first = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("first reconcile");
+        assert_eq!(
+            first,
+            ReconcileSummary {
+                upserted: 1,
+                deleted: 0,
+                skipped: 1,
+                conflicts: 0,
+            }
+        );
+        let seq_after_first = engine.status().last_seq;
+        assert_eq!(seq_after_first, 2);
+
+        // 2. 二次对齐（无任何变化）：全部跳过，0 网络请求，Hub seq 不增长。
+        let second = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("second reconcile");
+        assert_eq!(
+            second,
+            ReconcileSummary {
+                upserted: 0,
+                deleted: 0,
+                skipped: 2,
+                conflicts: 0,
+            }
+        );
+        assert_eq!(engine.status().last_seq, seq_after_first);
+
+        // 3. 修改项目别名与置顶状态后对齐：仅更新变更的 1 条，另一条跳过，且元数据字段完整同步。
+        folder_service::update_folder_alias(
+            &db.conn,
+            row_a.id,
+            Some("Renamed A".into()),
+            true,
+            Some(true),
+        )
+        .await
+        .expect("rename and pin a");
+        let after_rename = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("reconcile after rename");
+        assert_eq!(
+            after_rename,
+            ReconcileSummary {
+                upserted: 1,
+                deleted: 0,
+                skipped: 1,
+                conflicts: 0,
+            }
+        );
+        let synced_a = engine
+            .list_catalog(Some(SyncKind::DeviceProject))
+            .into_iter()
+            .find(|h| h.meta["name"] == json!("Renamed A"))
+            .expect("find renamed a");
+        assert_eq!(synced_a.meta["spaceName"], json!("Renamed A"));
+        assert_eq!(synced_a.meta["isMain"], json!(true));
+        assert_eq!(synced_a.meta["pinned"], json!(true));
+
+        // 3b. 再次无变更对齐：仍为 0 写回。
+        let after_rename_idle = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("idle after rename");
+        assert_eq!(
+            after_rename_idle,
+            ReconcileSummary {
+                upserted: 0,
+                deleted: 0,
+                skipped: 2,
+                conflicts: 0,
+            }
+        );
+
+        // 4. 删除本地项目记录后对齐：自动软删除 Hub 墓碑，且本地磁盘目录完好保留。
+        folder_service::remove_folder(&db.conn, &row_b.path)
+            .await
+            .expect("remove b");
+        let after_remove = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
+            .await
+            .expect("reconcile after remove");
+        assert_eq!(
+            after_remove,
+            ReconcileSummary {
+                upserted: 0,
+                deleted: 1,
+                skipped: 1,
+                conflicts: 0,
+            }
+        );
+        assert!(proj_b.path().is_dir(), "软删除 Hub 条目绝不能删除本机目录");
+        assert_eq!(engine.list_catalog(Some(SyncKind::DeviceProject)).len(), 1);
+
+        // 5. R14：重启引擎后，同路径显式重新添加并勾选共享：携带墓碑 revision 成功重新注册，不冲突。
+        let restarted_engine =
+            HubSyncEngine::open(dev_dir.path(), HubSyncCacheConfig::default()).expect("reopen");
+        restarted_engine.sync_once().await.expect("resync");
+        let row_b_readded = folder_service::add_folder(&db.conn, &path_b)
+            .await
+            .expect("readd b");
+        save_shared_folder_ids(
+            dev_dir.path(),
+            &BTreeSet::from([row_a.id, row_b_readded.id]),
+        )
+        .expect("reshare b");
+        let after_readd =
+            reconcile_local_device_projects(&db.conn, dev_dir.path(), &restarted_engine)
+                .await
+                .expect("reconcile after readd");
+        assert_eq!(
+            after_readd,
+            ReconcileSummary {
+                upserted: 1,
+                deleted: 0,
+                skipped: 1,
+                conflicts: 0,
+            }
+        );
+        assert_eq!(
+            restarted_engine
+                .list_catalog(Some(SyncKind::DeviceProject))
+                .len(),
+            2
+        );
+
+        // 6. O01：模拟已共享目录暂时不可访问（如外接盘卸载）：绝不误删 Hub 记录，恢复后原 ID 不变。
+        let backup_b = proj_b.path().with_extension("unmounted");
+        std::fs::rename(proj_b.path(), &backup_b).expect("simulate unmount");
+        let during_unmount =
+            reconcile_local_device_projects(&db.conn, dev_dir.path(), &restarted_engine)
+                .await
+                .expect("reconcile during unmount");
+        assert_eq!(
+            during_unmount,
+            ReconcileSummary {
+                upserted: 0,
+                deleted: 0,
+                skipped: 1,
+                conflicts: 0,
+            }
+        );
+        assert_eq!(
+            restarted_engine
+                .list_catalog(Some(SyncKind::DeviceProject))
+                .len(),
+            2
+        );
+        std::fs::rename(&backup_b, proj_b.path()).expect("simulate remount");
+        let after_remount =
+            reconcile_local_device_projects(&db.conn, dev_dir.path(), &restarted_engine)
+                .await
+                .expect("reconcile after remount");
+        assert_eq!(
+            after_remount,
+            ReconcileSummary {
+                upserted: 0,
+                deleted: 0,
+                skipped: 2,
+                conflicts: 0,
+            }
+        );
+
+        hub.shutdown().await.expect("shutdown hub");
+    }
+
+    #[tokio::test]
+    async fn publish_provider_generates_unique_id_and_rejects_stale_base_rev() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use berth_mesh::hub::{HubConfig, HubServer};
+        use berth_mesh::{join_hub, HubSyncCacheConfig};
+
+        let hub_dir = tempfile::tempdir().expect("hub dir");
+        let dev_a_dir = tempfile::tempdir().expect("dev a dir");
+        let dev_b_dir = tempfile::tempdir().expect("dev b dir");
+
+        let hub = HubServer::start(HubConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            hub_dir.path().to_path_buf(),
+        ))
+        .await
+        .expect("start hub");
+        let token = hub
+            .store()
+            .create_token(Some("r02-test".into()), Some(3600))
+            .expect("create token")
+            .token;
+        let hub_url = format!("http://{}", hub.api_addr());
+        join_hub(dev_a_dir.path(), &hub_url, &token, "dev-a", "0.42.0")
+            .await
+            .expect("join a");
+        join_hub(dev_b_dir.path(), &hub_url, &token, "dev-b", "0.42.0")
+            .await
+            .expect("join b");
+
+        let engine_a = HubSyncEngine::open(dev_a_dir.path(), HubSyncCacheConfig::default())
+            .expect("open a");
+        let engine_b = HubSyncEngine::open(dev_b_dir.path(), HubSyncCacheConfig::default())
+            .expect("open b");
+        engine_a.sync_once().await.expect("sync a");
+        engine_b.sync_once().await.expect("sync b");
+
+        // 两台设备的本地数据库均只有行号为 1 的不同服务商。
+        let db_a = crate::db::test_helpers::fresh_in_memory_db().await;
+        let db_b = crate::db::test_helpers::fresh_in_memory_db().await;
+        let row_a = model_provider_service::create_with_kind(
+            &db_a.conn,
+            "Provider A".into(),
+            "https://api-a.example.com/v1".into(),
+            String::new(),
+            String::new(),
+            Some("model-a".into()),
+            None,
+            "custom".into(),
+        )
+        .await
+        .expect("create provider a");
+        let row_b = model_provider_service::create_with_kind(
+            &db_b.conn,
+            "Provider B".into(),
+            "https://api-b.example.com/v1".into(),
+            String::new(),
+            String::new(),
+            Some("model-b".into()),
+            None,
+            "custom".into(),
+        )
+        .await
+        .expect("create provider b");
+        assert_eq!(row_a.id, 1);
+        assert_eq!(row_b.id, 1);
+
+        // 1. 设备 A 首次发布：生成全局唯一 ID（不是 provider_1）。
+        let pub_a = match publish_provider_core(
+            &db_a,
+            &engine_a,
+            row_a.id,
+            "shared-pass".into(),
+            None,
+            None,
+            Some("openai".into()),
+            None,
+            Some(true),
+        )
+        .await
+        .expect("publish a")
+        {
+            HubSyncWriteResult::Applied { header } => header,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_ne!(pub_a.id, "provider_1");
+        assert_eq!(pub_a.revision, 1);
+
+        // 2. 设备 B 先同步目录再发布本地 id=1 的服务商：绝不覆盖 A，两者并存。
+        engine_b.sync_once().await.expect("b sync after a");
+        let pub_b = match publish_provider_core(
+            &db_b,
+            &engine_b,
+            row_b.id,
+            "shared-pass".into(),
+            None,
+            None,
+            Some("anthropic".into()),
+            None,
+            Some(true),
+        )
+        .await
+        .expect("publish b")
+        {
+            HubSyncWriteResult::Applied { header } => header,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_ne!(pub_b.id, pub_a.id);
+        assert_eq!(engine_b.list_catalog(Some(SyncKind::Provider)).len(), 2);
+
+        // 3. 显式更新已有共享条目时：缺省 base_rev 被拒；旧 base_rev=0 返回 Conflict；正确 base_rev=1 成功升至 2。
+        assert!(publish_provider_core(
+            &db_a,
+            &engine_a,
+            row_a.id,
+            "shared-pass".into(),
+            Some(pub_a.id.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+        let conflict = publish_provider_core(
+            &db_a,
+            &engine_a,
+            row_a.id,
+            "shared-pass".into(),
+            Some(pub_a.id.clone()),
+            Some(0),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("stale update");
+        assert!(matches!(
+            conflict,
+            HubSyncWriteResult::Conflict { conflict } if conflict.current_rev == 1
+        ));
+
+        let updated = publish_provider_core(
+            &db_a,
+            &engine_a,
+            row_a.id,
+            "shared-pass".into(),
+            Some(pub_a.id.clone()),
+            Some(1),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("valid update");
+        assert!(matches!(
+            updated,
+            HubSyncWriteResult::Applied { header } if header.revision == 2
+        ));
+
+        hub.shutdown().await.expect("shutdown hub");
+    }
+
+    #[tokio::test]
+    async fn import_local_assets_supports_dry_run_idempotency_exclusions_and_preserves_files() {
+        use berth_mesh::hub::{HubConfig, HubServer};
+        use berth_mesh::{join_hub, HubSyncCacheConfig, LocalImportAction};
+
+        let hub_dir = tempfile::tempdir().expect("hub dir");
+        let dev_dir = tempfile::tempdir().expect("dev dir");
+        let source_dir = tempfile::tempdir().expect("source dir");
+
+        // 构造合法轻资产：knowledge/、memory/、experts/
+        std::fs::create_dir_all(source_dir.path().join("knowledge/architecture")).unwrap();
+        std::fs::create_dir_all(source_dir.path().join("memory")).unwrap();
+        std::fs::create_dir_all(source_dir.path().join("experts/reviewer")).unwrap();
+
+        let k_path = source_dir.path().join("knowledge/architecture/sync.md");
+        let m_path = source_dir.path().join("memory/preferences.md");
+        let e_path = source_dir.path().join("experts/reviewer/profile.json");
+        std::fs::write(&k_path, "# Sync Architecture\nThree-layer light sync.").unwrap();
+        std::fs::write(&m_path, "# Memory\nPrefer concise Chinese comments.").unwrap();
+        std::fs::write(&e_path, r#"{"name":"Reviewer","role":"audit"}"#).unwrap();
+
+        // 构造应被严格排除的目录、隐藏/密钥/二进制/超大文件。
+        for excluded_dir in [
+            "spaces/repo",
+            "skills/demo",
+            "plugins/foo",
+            "state",
+            "backups",
+            "logs",
+            "run",
+            "credentials",
+        ] {
+            let p = source_dir.path().join(excluded_dir);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("note.md"), "should never be imported").unwrap();
+        }
+        std::fs::write(source_dir.path().join("knowledge/.env"), "API_KEY=secret").unwrap();
+        std::fs::write(
+            source_dir.path().join("knowledge/api_secret_token.txt"),
+            "sk-live-secret",
+        )
+        .unwrap();
+        std::fs::write(
+            source_dir.path().join("experts/reviewer/binary.bin"),
+            [0_u8, 1, 2, 3, 255],
+        )
+        .unwrap();
+        std::fs::write(
+            source_dir.path().join("knowledge/huge.md"),
+            "x".repeat((berth_mesh::MAX_LOCAL_IMPORT_FILE_BYTES + 16) as usize),
+        )
+        .unwrap();
+
+        let api_bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let relay_bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let hub = HubServer::start(HubConfig::new(
+            api_bind,
+            relay_bind,
+            hub_dir.path().to_path_buf(),
+        ))
+        .await
+        .expect("start hub");
+        let token = hub
+            .store()
+            .create_token(Some("import-test".into()), None)
+            .unwrap()
+            .token;
+        let hub_url = format!("http://{}", hub.api_addr());
+
+        join_hub(dev_dir.path(), &hub_url, &token, "dev-import", "0.42.0")
+            .await
+            .expect("join hub");
+        let engine = HubSyncEngine::open(dev_dir.path(), HubSyncCacheConfig::default()).unwrap();
+        engine.sync_once().await.expect("initial sync");
+
+        // 1. dry-run：准确盘点 3 条待新建轻资产、排除非法文件，且对 Hub 零写入。
+        let dry = import_local_assets_core(
+            source_dir.path(),
+            &engine,
+            true,
+            None,
+        )
+        .await
+        .expect("dry run");
+        assert!(dry.dry_run);
+        assert_eq!(dry.total_files, 3);
+        assert_eq!(dry.created, 3);
+        assert_eq!(dry.updated, 0);
+        assert_eq!(dry.skipped, 0);
+        assert!(dry.excluded >= 4);
+        assert!(engine.list_catalog(None).is_empty(), "dry-run 绝不能写入 Hub");
+
+        // 2. 正式导入：写入 3 条记录（knowledge / memory / expert）。
+        let first = import_local_assets_core(
+            source_dir.path(),
+            &engine,
+            false,
+            None,
+        )
+        .await
+        .expect("first import");
+        assert!(!first.dry_run);
+        assert_eq!(first.created, 3);
+        assert_eq!(first.updated, 0);
+        assert_eq!(first.skipped, 0);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Memory)).len(), 1);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Expert)).len(), 1);
+
+        // 3. 再次执行导入：完全幂等，全部 skipped，0 重复条目。
+        let second = import_local_assets_core(
+            source_dir.path(),
+            &engine,
+            false,
+            None,
+        )
+        .await
+        .expect("second import");
+        assert_eq!(second.created, 0);
+        assert_eq!(second.updated, 0);
+        assert_eq!(second.skipped, 3);
+        assert!(second
+            .entries
+            .iter()
+            .all(|e| e.action == LocalImportAction::Skip));
+        assert_eq!(engine.list_catalog(None).len(), 3);
+
+        // 4. 修改其中一个本地文件后重跑：仅该条目更新，其余跳过。
+        std::fs::write(&m_path, "# Memory\nUpdated preference v2.").unwrap();
+        let third = import_local_assets_core(
+            source_dir.path(),
+            &engine,
+            false,
+            None,
+        )
+        .await
+        .expect("third import");
+        assert_eq!(third.created, 0);
+        assert_eq!(third.updated, 1);
+        assert_eq!(third.skipped, 2);
+
+        // 5. 校验所有本地原文件完好无损。
+        assert_eq!(
+            std::fs::read_to_string(&k_path).unwrap(),
+            "# Sync Architecture\nThree-layer light sync."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&m_path).unwrap(),
+            "# Memory\nUpdated preference v2."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&e_path).unwrap(),
+            r#"{"name":"Reviewer","role":"audit"}"#
+        );
+
+        hub.shutdown().await.expect("shutdown hub");
+    }
+
+    #[test]
+    fn r12_shared_folder_ids_default_empty_and_persist_explicit_selection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 默认空集：不会自动共享任何历史或未勾选项目。
+        assert!(load_shared_folder_ids(dir.path()).is_empty());
+
+        // 仅显式加入的项目 A（ID=10）持久化，私有项目 B（ID=20）与非法 ID 不在其中。
+        let mut set = BTreeSet::new();
+        set.insert(10);
+        set.insert(0);
+        set.insert(-3);
+        save_shared_folder_ids(dir.path(), &set).expect("save shared folders");
+
+        let loaded = load_shared_folder_ids(dir.path());
+        assert_eq!(loaded, BTreeSet::from([10]));
+        assert!(!loaded.contains(&20));
+
+        // 取消勾选后恢复空集。
+        save_shared_folder_ids(dir.path(), &BTreeSet::new()).expect("clear shared folders");
+        assert!(load_shared_folder_ids(dir.path()).is_empty());
+
+        // 配置文件损坏时安全回退为空集，不阻塞启动。
+        std::fs::write(dir.path().join(HUB_SHARED_FOLDERS_FILE), "{broken json").unwrap();
+        assert!(load_shared_folder_ids(dir.path()).is_empty());
+    }
+}

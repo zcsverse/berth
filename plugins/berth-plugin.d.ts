@@ -85,6 +85,23 @@ declare module "berth" {
     run(params: Readonly<Record<string, string>>): void | Promise<void>
   }
 
+  /** `contributes.selectionAction` 的脚本入参。 */
+  export interface SelectionActionInput {
+    readonly text: string
+    readonly locale: string
+  }
+
+  /** `contributes.selectionAction` 的脚本返回：宿主用原生面板渲染。 */
+  export interface SelectionActionResult {
+    text: string
+    /** 点「复制」按钮复制的文本；缺省同 `text`。 */
+    copyText?: string
+    /** 面板底部状态文字（如引擎名）。 */
+    meta?: string
+    /** 是否在面板右下角显示「设置」按钮（仅在插件声明 `contributes.settings` 时生效，默认 true）。 */
+    openSettings?: boolean
+  }
+
   /** `contributes.view` 第 1 层 `script` 的默认导出：返回视图数据，宿主用原生组件渲染。 */
   export interface ViewHooks {
     render(req: ViewRequest): ViewResult | Promise<ViewResult>
@@ -654,6 +671,10 @@ declare module "berth" {
     ): Promise<
       Array<HttpResponse | { error: { reason: ErrorReason; message: string } }>
     >
+    /** 并发发出、返回第一个 2xx 响应 `{ index, status, headers, text }`；全部失败或非 2xx 时 reject。 */
+    fetchFirst(
+      requests: Array<HttpRequestOptions & { url: string }>
+    ): Promise<HttpResponse & { index: number }>
   }
 
   /**

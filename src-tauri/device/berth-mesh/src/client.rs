@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, PeersResponse,
+    GetItemOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, PeersResponse,
+    PutSyncItemRequest, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader, SyncKind,
+    WriteItemOutcome,
 };
 use crate::{MeshError, NodeId, NodeIdentity};
 
@@ -126,6 +128,7 @@ impl MeshMembership {
 pub struct HubClient {
     base_url: String,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
 }
 
 impl HubClient {
@@ -141,7 +144,15 @@ impl HubClient {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|err| MeshError::Hub(format!("初始化 HTTP 客户端失败: {err}")))?;
-        Ok(Self { base_url, http })
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|err| MeshError::Hub(format!("初始化 SSE 客户端失败: {err}")))?;
+        Ok(Self {
+            base_url,
+            http,
+            stream_http,
+        })
     }
 
     /// 返回归一化后的 Hub 基地址。
@@ -222,6 +233,333 @@ impl HubClient {
             .await
             .map_err(|err| MeshError::Hub(format!("解析 /hub/peers 响应失败: {err}")))
     }
+
+    /// 调用 `GET /hub/sync/changes` 增量拉取轻量目录与状态（绝不返回 `body`）。
+    pub async fn sync_changes(
+        &self,
+        credential: &str,
+        since_seq: u64,
+        kind: Option<SyncKind>,
+        limit: Option<usize>,
+    ) -> Result<SyncChangesResponse, MeshError> {
+        let mut url = format!("{}/hub/sync/changes?since_seq={since_seq}", self.base_url);
+        if let Some(ref k) = kind {
+            url.push_str("&kind=");
+            url.push_str(k.as_str());
+        }
+        if let Some(l) = limit {
+            url.push_str(&format!("&limit={l}"));
+        }
+
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(credential)
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("拉取同步目录失败: {err}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(classify_hub_http_error(
+                status,
+                "拉取同步目录被拒绝",
+                &text,
+            ));
+        }
+        resp.json::<SyncChangesResponse>()
+            .await
+            .map_err(|err| MeshError::Hub(format!("解析 /hub/sync/changes 响应失败: {err}")))
+    }
+
+    /// 调用 `GET /hub/sync/items/{kind}/{id}` 按需读取单条完整资源；版本一致时返回 [`GetItemOutcome::NotModified`]。
+    pub async fn get_item(
+        &self,
+        credential: &str,
+        kind: SyncKind,
+        id: &str,
+        if_none_match_rev: Option<u64>,
+    ) -> Result<GetItemOutcome, MeshError> {
+        let encoded_id = percent_encode_segment(id);
+        let mut url = format!(
+            "{}/hub/sync/items/{}/{}",
+            self.base_url,
+            kind.as_str(),
+            encoded_id
+        );
+        if let Some(rev) = if_none_match_rev {
+            url.push_str(&format!("?if_none_match_rev={rev}"));
+        }
+
+        let mut req = self.http.get(&url).bearer_auth(credential);
+        if let Some(rev) = if_none_match_rev {
+            req = req.header("If-None-Match", format!("\"{rev}\""));
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("按需读取同步条目失败: {err}")))?;
+        match resp.status() {
+            reqwest::StatusCode::OK => {
+                let item = resp
+                    .json::<SyncItem>()
+                    .await
+                    .map_err(|err| MeshError::Hub(format!("解析同步条目响应失败: {err}")))?;
+                Ok(GetItemOutcome::Item(item))
+            }
+            reqwest::StatusCode::NOT_MODIFIED => Ok(GetItemOutcome::NotModified),
+            reqwest::StatusCode::NOT_FOUND => Ok(GetItemOutcome::NotFound),
+            status => {
+                let text = resp.text().await.unwrap_or_default();
+                Err(classify_hub_http_error(
+                    status,
+                    "按需读取同步条目被拒绝",
+                    &text,
+                ))
+            }
+        }
+    }
+
+    /// 调用 `PUT /hub/sync/items/{kind}/{id}` 乐观锁新建或更新单条资源。
+    pub async fn put_item(
+        &self,
+        credential: &str,
+        kind: SyncKind,
+        id: &str,
+        base_rev: u64,
+        meta: serde_json::Value,
+        body: serde_json::Value,
+    ) -> Result<WriteItemOutcome, MeshError> {
+        let encoded_id = percent_encode_segment(id);
+        let url = format!(
+            "{}/hub/sync/items/{}/{}",
+            self.base_url,
+            kind.as_str(),
+            encoded_id
+        );
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(credential)
+            .json(&PutSyncItemRequest {
+                base_rev,
+                meta,
+                body,
+            })
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("写入同步条目失败: {err}")))?;
+        match resp.status() {
+            reqwest::StatusCode::OK => {
+                let header = resp
+                    .json::<SyncItemHeader>()
+                    .await
+                    .map_err(|err| MeshError::Hub(format!("解析写入响应失败: {err}")))?;
+                Ok(WriteItemOutcome::Applied(header))
+            }
+            reqwest::StatusCode::CONFLICT => {
+                let conflict = resp
+                    .json::<SyncConflict>()
+                    .await
+                    .map_err(|err| MeshError::Hub(format!("解析冲突响应失败: {err}")))?;
+                Ok(WriteItemOutcome::Conflict(conflict))
+            }
+            status => {
+                let text = resp.text().await.unwrap_or_default();
+                Err(classify_hub_http_error(
+                    status,
+                    "写入同步条目被拒绝",
+                    &text,
+                ))
+            }
+        }
+    }
+
+    /// 调用 `DELETE /hub/sync/items/{kind}/{id}` 乐观锁软删除单条资源。
+    pub async fn delete_item(
+        &self,
+        credential: &str,
+        kind: SyncKind,
+        id: &str,
+        base_rev: u64,
+    ) -> Result<WriteItemOutcome, MeshError> {
+        let encoded_id = percent_encode_segment(id);
+        let url = format!(
+            "{}/hub/sync/items/{}/{}?base_rev={base_rev}",
+            self.base_url,
+            kind.as_str(),
+            encoded_id
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(credential)
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("删除同步条目失败: {err}")))?;
+        match resp.status() {
+            reqwest::StatusCode::OK => {
+                let header = resp
+                    .json::<SyncItemHeader>()
+                    .await
+                    .map_err(|err| MeshError::Hub(format!("解析删除响应失败: {err}")))?;
+                Ok(WriteItemOutcome::Applied(header))
+            }
+            reqwest::StatusCode::CONFLICT => {
+                let conflict = resp
+                    .json::<SyncConflict>()
+                    .await
+                    .map_err(|err| MeshError::Hub(format!("解析删除冲突响应失败: {err}")))?;
+                Ok(WriteItemOutcome::Conflict(conflict))
+            }
+            status => {
+                let text = resp.text().await.unwrap_or_default();
+                Err(classify_hub_http_error(
+                    status,
+                    "删除同步条目被拒绝",
+                    &text,
+                ))
+            }
+        }
+    }
+
+    /// 订阅 `GET /hub/sync/events` SSE 轻量变更推送流（仅推送轻量头，不含 `body`）。
+    pub async fn subscribe_sync_events(
+        &self,
+        credential: &str,
+    ) -> Result<SyncEventStream, MeshError> {
+        let url = format!("{}/hub/sync/events", self.base_url);
+        let resp = self
+            .stream_http
+            .get(&url)
+            .bearer_auth(credential)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("连接同步推送流失败: {err}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(classify_hub_http_error(
+                status,
+                "订阅同步推送流被拒绝",
+                &text,
+            ));
+        }
+        Ok(SyncEventStream {
+            resp,
+            buf: String::new(),
+        })
+    }
+}
+
+/// Hub 实时推送流事件。
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncStreamEvent {
+    /// 单条轻量变更通知（绝不含 `body`）。
+    Change(SyncItemHeader),
+    /// 服务端广播缓冲溢出，客户端应按本地 `last_seq` 主动调用 `sync_changes` 补齐。
+    Lagged {
+        /// 被跳过的事件数量。
+        skipped: u64,
+    },
+}
+
+/// `GET /hub/sync/events` SSE 实时变更订阅流句柄。
+pub struct SyncEventStream {
+    resp: reqwest::Response,
+    buf: String,
+}
+
+impl std::fmt::Debug for SyncEventStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncEventStream").finish_non_exhaustive()
+    }
+}
+
+impl SyncEventStream {
+    /// 读取下一条同步推送事件；连接正常结束返回 `Ok(None)`。
+    pub async fn next(&mut self) -> Result<Option<SyncStreamEvent>, MeshError> {
+        loop {
+            if let Some(event) = self.try_take_buffered_event()? {
+                return Ok(Some(event));
+            }
+            match self
+                .resp
+                .chunk()
+                .await
+                .map_err(|err| MeshError::Hub(format!("读取同步推送流失败: {err}")))?
+            {
+                Some(chunk) => {
+                    let text = std::str::from_utf8(&chunk).map_err(|err| {
+                        MeshError::Hub(format!("同步推送流包含非法 UTF-8 字节: {err}"))
+                    })?;
+                    self.buf.push_str(&text.replace("\r\n", "\n"));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    fn try_take_buffered_event(&mut self) -> Result<Option<SyncStreamEvent>, MeshError> {
+        while let Some(sep) = self.buf.find("\n\n") {
+            let frame = self.buf[..sep].to_owned();
+            self.buf.drain(..sep + 2);
+
+            let mut event_name: Option<String> = None;
+            let mut data_lines: Vec<&str> = Vec::new();
+            for line in frame.lines() {
+                if line.is_empty() || line.starts_with(':') {
+                    continue;
+                }
+                if let Some(ev) = line.strip_prefix("event:") {
+                    event_name = Some(ev.trim().to_owned());
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    data_lines.push(data.strip_prefix(' ').unwrap_or(data));
+                }
+            }
+
+            if data_lines.is_empty() {
+                continue;
+            }
+            let payload = data_lines.join("\n");
+            match event_name.as_deref() {
+                None | Some("change") => {
+                    let header: SyncItemHeader =
+                        serde_json::from_str(&payload).map_err(|err| {
+                            MeshError::Hub(format!("解析同步推送变更事件失败: {err}"))
+                        })?;
+                    return Ok(Some(SyncStreamEvent::Change(header)));
+                }
+                Some("lagged") => {
+                    let skipped = serde_json::from_str::<serde_json::Value>(&payload)
+                        .ok()
+                        .and_then(|v| v["skipped"].as_u64())
+                        .unwrap_or(0);
+                    return Ok(Some(SyncStreamEvent::Lagged { skipped }));
+                }
+                Some(_) => continue,
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn percent_encode_segment(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// 一键入网：加载/创建本机 [`NodeIdentity`]、调用 `POST /hub/join` 并持久化 [`MeshMembership`]。
@@ -263,6 +601,15 @@ pub async fn join_hub(
     };
     membership.save(data_dir)?;
     Ok((identity, membership))
+}
+
+fn classify_hub_http_error(status: reqwest::StatusCode, action: &str, body: &str) -> MeshError {
+    let msg = format!("{action}（HTTP {status}）: {}", extract_error_message(body));
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        MeshError::Unauthorized(msg)
+    } else {
+        MeshError::Hub(msg)
+    }
 }
 
 fn extract_error_message(body: &str) -> String {

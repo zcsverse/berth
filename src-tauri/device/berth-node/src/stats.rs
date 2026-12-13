@@ -31,6 +31,9 @@ pub struct Stats {
     pub disks: Vec<DiskStat>,
     /// 网卡累计字节（已过滤回环与虚拟网卡）。
     pub net: Net,
+    /// 网卡地址（同一过滤规则；IPv4 在前，不含回环与链路本地）。旧版节点不报。
+    #[serde(default)]
+    pub addrs: Vec<String>,
 }
 
 /// CPU 占用与逻辑核数。
@@ -179,12 +182,14 @@ impl Sampler {
         let swap_total = self.system.total_swap();
         let mut rx = 0u64;
         let mut tx = 0u64;
+        let mut ips = Vec::new();
         for (name, data) in self.networks.iter() {
             if !keep_nic(&name.to_string_lossy()) {
                 continue;
             }
             rx = rx.saturating_add(data.total_received());
             tx = tx.saturating_add(data.total_transmitted());
+            ips.extend(data.ip_networks().iter().map(|network| network.addr));
         }
         let disks = self
             .disks
@@ -235,8 +240,25 @@ impl Sampler {
             },
             disks: dedupe_disks(disks),
             net: Net { rx, tx },
+            addrs: display_addrs(ips),
         })
     }
+}
+
+/// 给人看的地址：去掉回环、链路本地，去重，IPv4 在前。
+fn display_addrs(mut ips: Vec<std::net::IpAddr>) -> Vec<String> {
+    use std::net::IpAddr;
+    ips.retain(|ip| match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
+        // fe80::/10
+        IpAddr::V6(v6) => {
+            !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    });
+    // IpAddr 的顺序就是 V4 在 V6 前；排序后去重才完整。
+    ips.sort();
+    ips.dedup();
+    ips.into_iter().map(|ip| ip.to_string()).collect()
 }
 
 fn round1(value: f32) -> f32 {
@@ -338,6 +360,15 @@ mod tests {
         assert!(keep_nic("eth0"));
         assert!(keep_nic("en0"));
         assert!(keep_nic("wlan0"));
+    }
+
+    #[test]
+    fn display_addrs_drops_loopback_and_link_local_and_puts_ipv4_first() {
+        let ips = ["fe80::1", "2001:db8::1", "127.0.0.1", "169.254.1.1", "192.168.1.5", "::1"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        assert_eq!(display_addrs(ips), ["192.168.1.5", "2001:db8::1"]);
     }
 
     #[test]

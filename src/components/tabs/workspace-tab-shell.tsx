@@ -101,8 +101,8 @@ export function WorkspaceTabShell({
         // button never covers the title).
         "browser-tab-content w-full min-w-0 overflow-hidden rounded-t-lg px-2 pb-1.5",
         compact && "!px-0",
-        // 不可关：不给关闭按钮预留右侧（globals.css 激活 tab 的 padding-right）。
-        fit && "!pr-3",
+        // 宽度随内容：不可关的不给关闭按钮留右侧（globals.css 激活 tab 的 padding-right），可关的固定留出。
+        fit && (onClose ? "!pr-7" : "!pr-3"),
         active
           ? "bg-background ws-transparent-bg text-foreground"
           : "isolate browser-tab-hover text-muted-foreground hover:text-foreground ws-strip-line"

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { AgentPaneRow } from "@/lib/terminal/agent-panes"
-import { deviceFolderId } from "@/lib/transport/device"
+import { deviceFolderId, deviceTerminalId } from "@/lib/transport/device"
 import type { TerminalDescriptor } from "@/lib/types"
 import {
   buildSidebarSessions,
@@ -119,6 +119,25 @@ describe("buildSidebarSessions", () => {
     expect([stale.folderId, stale.device]).toEqual([null, 0])
     expect([home.folderId, home.device]).toEqual([null, 4])
     expect(home.descriptor?.terminalId).toBe("ssh")
+  })
+
+  it("a kept device terminal tab missing from the inventory is listed under its device", () => {
+    const [kept] = buildSidebarSessions({
+      tabs: [
+        {
+          id: "tab-off",
+          kind: "terminal",
+          folderId: null,
+          terminalId: deviceTerminalId(3, "t-off"),
+        },
+      ],
+      panes: [],
+      inventory: [],
+      folders,
+      seen: {},
+      detachedDevice: () => 0,
+    })
+    expect([kept.device, kept.folderId]).toEqual([3, null])
   })
 })
 

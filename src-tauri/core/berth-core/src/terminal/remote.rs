@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use berth_project_core::runtime::{classify_session, project_session_key, SessionOwnership};
-use berth_project_core::service::catalog::{list_catalog, CatalogScope};
+use berth_project_core::service::catalog::{list_catalog, CatalogEntry, CatalogScope};
 use berth_term_sdk::berth::{
     CreateTerminal, PaneAgentSignal, PaneId, PaneProcessState, ProcessSpec, ProtocolError,
     RuntimeBinding, SessionName, Terminal, TerminalSizeSpec,
@@ -123,28 +124,29 @@ pub(super) async fn create_remote_terminal(
     Ok((target, descriptor, created.binding))
 }
 
-pub(super) async fn scan_live_terminals_remote(
+/// 一个 Berth 终端窗口的扫描结果：身份、归属与 pane 详情。GUI 列表与设备概览共用。
+pub(super) struct ScannedTerminal {
+    pub(super) terminal_id: String,
+    pub(super) folder_id: Option<i32>,
+    pub(super) ownership: TerminalOwnership,
+    pub(super) target: TerminalTarget,
+    pub(super) remote: RemoteDescriptor,
+}
+
+/// 扫描 daemon 上属于本实例的终端：项目 session 按 catalog 归属，独立终端只收
+/// `berth-terminal-` 前缀，Foreign 跳过。终端 id = 窗口名（空则 `window-<id>`）。
+pub(super) async fn scan_terminals(
     terminal: &Terminal,
-    inner: &Arc<TerminalSessionManagerInner>,
-) -> Result<Vec<LiveTerminal>, berth_term_sdk::berth::TerminalError> {
+    namespace: &str,
+    projects: &[CatalogEntry],
+) -> Result<Vec<ScannedTerminal>, berth_term_sdk::berth::TerminalError> {
     let mut result = Vec::new();
-    let (namespace, projects) = match inner.project_database.get() {
-        Some((namespace, conn, _)) => (
-            namespace.as_str(),
-            list_catalog(conn, CatalogScope::All)
-                .await
-                .map_err(|error| project_catalog_error(error.to_string()))?,
-        ),
-        None => ("", Vec::new()),
-    };
-    // 实例身份（epoch）来自已缓存的握手能力协商：整个扫描只读一次，零额外往返。
-    let daemon_instance = terminal.daemon_instance().await?;
     // Agent 工具 id（= 命令名）；只在有 pane 需要按前台进程识别时读一次 tool.json。
     // ponytail: 每次扫描重读，tool.json 多或轮询更密时再按目录 mtime 缓存。
     let mut agent_ids: Option<HashSet<String>> = None;
     for session_name in terminal.list_sessions().await? {
         let (folder_id, ownership) =
-            match classify_session(session_name.as_str(), namespace, &projects) {
+            match classify_session(session_name.as_str(), namespace, projects) {
                 SessionOwnership::Project(project) => {
                     (Some(project.id), TerminalOwnership::Project)
                 }
@@ -184,7 +186,13 @@ pub(super) async fn scan_live_terminals_remote(
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| format!("window-{}", entry.id.as_u32()));
             let mut remote =
-                describe_remote_target(terminal, &target, &terminal_id, window_pane.id).await?;
+                match describe_remote_target(terminal, &target, &terminal_id, window_pane.id).await
+                {
+                    Ok(remote) => remote,
+                    // 列出后、读详情前 pane 已退出：跳过它，不让一个消失的 pane 拖垮整次扫描。
+                    Err(berth_term_sdk::berth::TerminalError::PaneNotFound { .. }) => continue,
+                    Err(error) => return Err(error),
+                };
             if remote.agent_id.is_none() {
                 if let Some(command) = remote.foreground_command.as_deref() {
                     remote.agent_id = agent_ids
@@ -193,48 +201,132 @@ pub(super) async fn scan_live_terminals_remote(
                         .then(|| command.to_owned());
                 }
             }
-            let created_at = inner
-                .sessions
-                .lock()
-                .expect("terminal index lock")
-                .get(&terminal_id)
-                .map(|record| record.descriptor.created_at)
-                .unwrap_or_else(Utc::now);
-            let binding = RuntimeBinding::new(
-                daemon_instance.clone(),
-                target.session.clone(),
-                remote.pane_id,
-                remote.generation,
-            );
-            result.push(LiveTerminal {
-                descriptor: TerminalDescriptor {
-                    terminal_id,
-                    backend_instance_id: inner.backend_instance_id.clone(),
-                    folder_id,
-                    ownership,
-                    title: remote.title,
-                    initial_cwd: remote.initial_cwd,
-                    shell: remote.shell,
-                    status: remote.status,
-                    process_id: remote.process_id,
-                    created_at,
-                    exited_at: remote.exited_at,
-                    agent_id: remote.agent_id,
-                    agent_signal: remote.agent_signal,
-                    foreground_command: remote.foreground_command,
-                    launch_inputs: remote.launch_inputs,
-                    cwd: remote.cwd,
-                    tail: None,
-                    target_ref: super::model::encode_target_ref(&binding),
-                },
+            result.push(ScannedTerminal {
+                terminal_id,
+                folder_id,
+                ownership,
                 target,
-                binding,
-                sequence: remote.sequence,
-                session_id: remote.session_id,
+                remote,
             });
         }
     }
     Ok(result)
+}
+
+pub(super) async fn scan_live_terminals_remote(
+    terminal: &Terminal,
+    inner: &Arc<TerminalSessionManagerInner>,
+) -> Result<Vec<LiveTerminal>, berth_term_sdk::berth::TerminalError> {
+    let (namespace, projects) = match inner.project_database.get() {
+        Some((namespace, conn, _)) => (
+            namespace.as_str(),
+            list_catalog(conn, CatalogScope::All)
+                .await
+                .map_err(|error| project_catalog_error(error.to_string()))?,
+        ),
+        None => ("", Vec::new()),
+    };
+    // 实例身份（epoch）来自已缓存的握手能力协商：整个扫描只读一次，零额外往返。
+    let daemon_instance = terminal.daemon_instance().await?;
+    let scanned = scan_terminals(terminal, namespace, &projects).await?;
+    let mut result = Vec::with_capacity(scanned.len());
+    for ScannedTerminal {
+        terminal_id,
+        folder_id,
+        ownership,
+        target,
+        remote,
+    } in scanned
+    {
+        let created_at = inner
+            .sessions
+            .lock()
+            .expect("terminal index lock")
+            .get(&terminal_id)
+            .map(|record| record.descriptor.created_at)
+            .unwrap_or_else(Utc::now);
+        let binding = RuntimeBinding::new(
+            daemon_instance.clone(),
+            target.session.clone(),
+            remote.pane_id,
+            remote.generation,
+        );
+        result.push(LiveTerminal {
+            descriptor: TerminalDescriptor {
+                terminal_id,
+                backend_instance_id: inner.backend_instance_id.clone(),
+                folder_id,
+                ownership,
+                title: remote.title,
+                initial_cwd: remote.initial_cwd,
+                shell: remote.shell,
+                status: remote.status,
+                process_id: remote.process_id,
+                created_at,
+                exited_at: remote.exited_at,
+                agent_id: remote.agent_id,
+                agent_signal: remote.agent_signal,
+                foreground_command: remote.foreground_command,
+                launch_inputs: remote.launch_inputs,
+                cwd: remote.cwd,
+                tail: None,
+                target_ref: super::model::encode_target_ref(&binding),
+            },
+            target,
+            binding,
+            sequence: remote.sequence,
+            session_id: remote.session_id,
+        });
+    }
+    Ok(result)
+}
+
+/// 设备概览里的一条终端；`terminalId` 与本机 `terminal_list_sessions` 相同，
+/// `folderId` 是本机项目 id。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverviewTerminal {
+    pub terminal_id: String,
+    pub folder_id: Option<i32>,
+    pub ownership: TerminalOwnership,
+    pub title: String,
+    pub initial_cwd: Option<String>,
+    pub cwd: Option<String>,
+    pub agent_id: Option<String>,
+    pub status: TerminalStatus,
+}
+
+impl From<ScannedTerminal> for OverviewTerminal {
+    fn from(scanned: ScannedTerminal) -> Self {
+        let remote = scanned.remote;
+        Self {
+            terminal_id: scanned.terminal_id,
+            folder_id: scanned.folder_id,
+            ownership: scanned.ownership,
+            title: remote.title,
+            initial_cwd: Some(remote.initial_cwd).filter(|cwd| !cwd.is_empty()),
+            cwd: remote.cwd,
+            agent_id: remote.agent_id,
+            status: remote.status,
+        }
+    }
+}
+
+/// 设备概览用：连默认 daemon（不拉起）扫描终端，连接与扫描各限 `timeout`。
+/// daemon 没在跑、超时或出错给 `None`（清单不权威，前端不能据此删 tab）；
+/// 扫描成功才给 `Some`，空列表即确实没有终端。
+pub async fn overview_terminals(
+    namespace: &str,
+    projects: &[CatalogEntry],
+    timeout: Duration,
+) -> Option<Vec<OverviewTerminal>> {
+    let connect = Terminal::connect(berth_term_sdk::TerminalEndpoint::Default);
+    let terminal = tokio::time::timeout(timeout, connect).await.ok()?.ok()?;
+    let scanned = tokio::time::timeout(timeout, scan_terminals(&terminal, namespace, projects))
+        .await
+        .ok()?
+        .ok()?;
+    Some(scanned.into_iter().map(OverviewTerminal::from).collect())
 }
 
 async fn describe_remote_target(
@@ -497,4 +589,54 @@ fn terminal_session_name(terminal_id: &str) -> Result<SessionName, String> {
         })
         .collect::<String>();
     SessionName::new(format!("berth-terminal-{component}")).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    #[test]
+    fn overview_terminal_matches_device_contract() {
+        let scanned = ScannedTerminal {
+            terminal_id: "berth-terminal-a".into(),
+            folder_id: Some(3),
+            ownership: TerminalOwnership::Project,
+            target: TerminalTarget {
+                session: SessionName::new("berth-terminal-a").expect("session"),
+                window_index: 0,
+                pane_index: 0,
+            },
+            remote: RemoteDescriptor {
+                title: "zsh".into(),
+                initial_cwd: String::new(),
+                shell: "zsh".into(),
+                status: TerminalStatus::Exited,
+                process_id: None,
+                exited_at: None,
+                sequence: 0,
+                pane_id: PaneId::new(1),
+                generation: 1,
+                agent_id: Some("codex".into()),
+                session_id: None,
+                launch_inputs: None,
+                agent_signal: None,
+                foreground_command: None,
+                cwd: Some("/tmp".into()),
+            },
+        };
+        let json = serde_json::to_value(OverviewTerminal::from(scanned)).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "terminalId": "berth-terminal-a",
+                "folderId": 3,
+                "ownership": "project",
+                "title": "zsh",
+                "initialCwd": null,
+                "cwd": "/tmp",
+                "agentId": "codex",
+                "status": "exited",
+            })
+        );
+    }
 }

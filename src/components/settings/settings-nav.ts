@@ -1,21 +1,19 @@
-import { Cable, SlidersHorizontal, Wrench, type LucideIcon } from "lucide-react"
 import { create } from "zustand"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { isLocalDesktop } from "@/lib/platform"
 import { isRemoteLiteMode, useRemoteLiteMode } from "@/lib/transport"
 import type { SettingsPageId } from "@/lib/workspace/settings-tab"
 
-/** 活动栏里设置的页面：「通用」合并外观与高级，侧栏列出它们的分节。 */
+/** 设置的页面（侧栏顶部页签）：「通用」合并外观与高级，侧栏列出它们的分节。 */
 export type SettingsNavId = "model-providers" | "tools" | "general"
 
 export const SETTINGS_NAV: {
   id: SettingsNavId
-  icon: LucideIcon
   labelKey: "modelProviders" | "tools" | "general"
 }[] = [
-  { id: "model-providers", icon: Cable, labelKey: "modelProviders" },
-  { id: "tools", icon: Wrench, labelKey: "tools" },
-  { id: "general", icon: SlidersHorizontal, labelKey: "general" },
+  { id: "model-providers", labelKey: "modelProviders" },
+  { id: "tools", labelKey: "tools" },
+  { id: "general", labelKey: "general" },
 ]
 
 /** 「通用」的分节：每页一组，侧栏点一节，中间只显示这一节。 */
@@ -28,15 +26,7 @@ export const GENERAL_SECTIONS = {
     "editorLanguages",
     "background",
   ],
-  advanced: [
-    "version",
-    "remote",
-    "git",
-    "runtime",
-    "backup",
-    "translate",
-    "logs",
-  ],
+  advanced: ["version", "remote", "git", "runtime", "backup", "logs"],
 } as const
 
 export type GeneralPage = keyof typeof GENERAL_SECTIONS

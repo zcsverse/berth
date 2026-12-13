@@ -398,3 +398,14 @@ async fn wake_probe_reconnects_before_dead_after_on_stalled_link() {
         "expected immediate reconnect after wake probe timeout"
     );
 }
+
+#[test]
+fn single_rtt_spike_does_not_degrade() {
+    // 实测中继链路：平时 ~200ms，偶有单次 1.7s 尖峰
+    let streak = [200, 1735, 190, 766, 1380, 200]
+        .into_iter()
+        .fold(0, high_rtt_streak);
+    assert_eq!(streak, 0);
+    let streak = [600, 700, 800].into_iter().fold(0, high_rtt_streak);
+    assert!(streak >= DEGRADED_STREAK, "持续高时延才降级");
+}

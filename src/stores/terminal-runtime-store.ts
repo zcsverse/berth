@@ -26,6 +26,7 @@ import type {
 } from "@/lib/terminal/terminal-stream"
 import { createWriteQueue, type WriteQueue } from "@/lib/terminal/write-queue"
 import { randomUUID } from "@/lib/utils"
+import { deviceOf } from "@/lib/transport/device"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import { useTabStore } from "@/stores/tab-store"
 import { sanitizeTerminalPaste } from "@/lib/content-reference/serialize"
@@ -175,10 +176,10 @@ export interface TerminalRuntimeState {
   showInstanceExpired: (terminalId: string) => void
   showCleared: (terminalId: string) => void
 
-  /** Transport-level disconnect overlay (keeps last screen). */
-  markTransportDisconnected: () => void
-  /** Reattach every active session after transport recovery. */
-  reattachAfterReconnect: () => Promise<void>
+  /** Transport-level disconnect overlay (keeps last screen). 给了 `deviceId` 只处理那台设备的终端。 */
+  markTransportDisconnected: (deviceId?: number) => void
+  /** Reattach every active session after transport recovery. 给了 `deviceId` 只重连那台设备的终端。 */
+  reattachAfterReconnect: (deviceId?: number) => Promise<void>
 
   reset: () => void
 }
@@ -1484,11 +1485,12 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
         clearStaleTerminal(terminalId, set)
       },
 
-      markTransportDisconnected: () => {
+      markTransportDisconnected: (deviceId) => {
         const { sessions } = get()
         const next: Record<string, TerminalRuntimeSession> = {}
         for (const [id, session] of Object.entries(sessions)) {
           if (
+            (deviceId !== undefined && deviceOf(id) !== deviceId) ||
             session.status === "exited" ||
             session.status === "expired" ||
             session.status === "cleared"
@@ -1516,11 +1518,12 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
         set({ sessions: next })
       },
 
-      reattachAfterReconnect: async () => {
+      reattachAfterReconnect: async (deviceId) => {
         const ids = Object.keys(get().sessions).filter((id) => {
           const s = get().sessions[id]
           return (
             s &&
+            (deviceId === undefined || deviceOf(id) === deviceId) &&
             s.status !== "exited" &&
             s.status !== "expired" &&
             s.status !== "cleared"

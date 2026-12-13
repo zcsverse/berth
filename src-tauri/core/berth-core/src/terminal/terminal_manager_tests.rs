@@ -208,6 +208,51 @@ fn missing_session_is_a_stale_terminal_target() {
     assert!(matches!(error, TerminalError::NotFound(id) if id == "synthetic-terminal"));
 }
 
+/// 创建 / 扫描时 pane 已消失（进程秒退）是「已退出」，不是「运行时不可达」；
+/// 只有 Transport 错误才表示 daemon 连不上。
+#[test]
+fn missing_pane_without_id_is_exited_not_runtime_unavailable() {
+    let pane_gone = || {
+        berth_term_sdk::berth::TerminalError::from(
+            berth_term_proto::TerminalError::PaneNotFound {
+                session_name: berth_term_proto::SessionName::new("berth-terminal-gone")
+                    .expect("valid session"),
+                pane_id: berth_term_proto::PaneId::new(7),
+            },
+        )
+    };
+    assert!(matches!(
+        super::terminal_error_from_sdk(pane_gone(), None),
+        TerminalError::Exited(_)
+    ));
+    assert!(matches!(
+        super::terminal_error_from_sdk(pane_gone(), Some("synthetic-terminal")),
+        TerminalError::NotFound(id) if id == "synthetic-terminal"
+    ));
+}
+
+/// 进程秒退时创建路径读详情会撞上绑定失效，应报「已退出」而非「实例过期」；
+/// daemon 换实例仍是过期。
+#[test]
+fn create_reports_immediate_exit_instead_of_expired_instance() {
+    let invalid = |reason| {
+        berth_term_sdk::berth::TerminalError::protocol(
+            berth_term_sdk::berth::ProtocolError::PaneBindingInvalid { reason },
+        )
+    };
+    use berth_term_sdk::berth::PaneBindingFailure;
+    for reason in [PaneBindingFailure::StalePane, PaneBindingFailure::StaleGeneration] {
+        assert!(matches!(
+            super::create_error_from_sdk(invalid(reason)),
+            TerminalError::Exited(_)
+        ));
+    }
+    assert!(matches!(
+        super::create_error_from_sdk(invalid(PaneBindingFailure::StaleDaemon)),
+        TerminalError::InstanceExpired(_)
+    ));
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn current_binding_distinguishes_missing_daemon_from_missing_target() {

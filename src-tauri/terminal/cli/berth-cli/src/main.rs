@@ -1328,6 +1328,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
             for line in guide::check() {
                 println!("guide: {line}");
             }
+            for line in service::deployment_check() {
+                println!("deploy: {line}");
+            }
             return Ok(());
         }
         _ => {}

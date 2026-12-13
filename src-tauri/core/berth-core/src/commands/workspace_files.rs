@@ -482,6 +482,40 @@ fn ancestor_gitignores(root: &Path) -> HashMap<PathBuf, Gitignore> {
     rules
 }
 
+/// `root` 下这些相对路径是否被忽略，与文件树同一套规则；被忽略目录之下的路径也算忽略。
+/// 每次现读规则文件，不缓存：`.gitignore` 改了下一批就生效。
+pub(crate) fn gitignored(root: &Path, relative_paths: &[String]) -> Vec<bool> {
+    let mut rules = ancestor_gitignores(root);
+    let mut loaded = HashSet::new();
+    relative_paths
+        .iter()
+        .map(|relative| {
+            let path = root.join(relative);
+            for dir in path.ancestors().skip(1) {
+                if !dir.starts_with(root) {
+                    break;
+                }
+                if loaded.insert(dir.to_path_buf()) {
+                    if let Some(rule) = dir_gitignore(dir) {
+                        rules.insert(dir.to_path_buf(), rule);
+                    }
+                }
+            }
+            // 同 `gitignore_match`：最近一级目录的规则先判，`!` 取反即不忽略。
+            let is_dir = path.is_dir();
+            for dir in path.ancestors().skip(1) {
+                let Some(rule) = rules.get(dir) else { continue };
+                match rule.matched_path_or_any_parents(&path, is_dir) {
+                    Match::Ignore(_) => return true,
+                    Match::Whitelist(_) => return false,
+                    Match::None => {}
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 pub async fn get_file_tree(
     path: String,
     max_depth: Option<usize>,
@@ -2171,6 +2205,20 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gitignored_follows_nearest_rule_and_ignored_parents() {
+        let root = tempfile::tempdir().expect("root");
+        let root = root.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::write(root.join("docs/.gitignore"), "!keep.log\n").unwrap();
+        let paths = ["target/debug/x", "a.log", "docs/keep.log", "docs/other.log", "src/a.rs"]
+            .map(String::from);
+        assert_eq!(gitignored(root, &paths), [true, true, false, true, false]);
+    }
 
     #[test]
     fn apply_text_patch_checks_bounds_boundaries_and_hash() {

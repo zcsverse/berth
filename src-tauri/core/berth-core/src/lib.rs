@@ -33,7 +33,6 @@ pub mod sessions;
 pub mod system_resources;
 pub mod terminal;
 pub mod tool;
-pub mod translate;
 pub mod versioned_file_responder;
 pub mod workspace_state;
 
@@ -54,6 +53,8 @@ pub struct Core {
     /// 主窗口当前的文档 / 终端（CLI `berth` 经控制面查询）。
     pub current_document: Arc<workspace_state::current_document::CurrentDocumentContextStore>,
     pub current_terminal: control::CurrentTerminalSelection,
+    /// Hub 轻量同步引擎（单机未配置 Hub 时静默保持未启用只读态）。
+    pub hub_sync: Arc<berth_mesh::HubSyncEngine>,
     /// 远程访问的监听状态，[`remote::host`] 启动后填入。
     remote: OnceLock<Arc<remote::listen::Listeners>>,
 }
@@ -71,6 +72,10 @@ impl Core {
                 resources.clone(),
             ),
         );
+        let hub_sync = Arc::new(berth_mesh::HubSyncEngine::open_resilient(
+            &data_dir,
+            berth_mesh::HubSyncCacheConfig::default(),
+        ));
         Self {
             db,
             data_dir,
@@ -82,6 +87,7 @@ impl Core {
                 workspace_state::current_document::CurrentDocumentContextStore::new(),
             ),
             current_terminal: Default::default(),
+            hub_sync,
             remote: OnceLock::new(),
         }
     }

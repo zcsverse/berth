@@ -10,6 +10,13 @@ pub fn start(core: &Arc<Core>) {
     // 插件 / 空间数据目录的变更通知（界面跟着重读）。
     crate::data_watch::init(core.emitter.clone());
     core.terminals.start_lifecycle_watcher(core.emitter.clone());
+    // Hub 轻量同步后台桥（未入网的单机实例静默保持未启用状态）。
+    crate::commands::hub_sync::start_background_bridge(
+        core.db.conn.clone(),
+        core.data_dir.clone(),
+        core.hub_sync.clone(),
+        core.emitter.clone(),
+    );
     start_automation_scheduler(core);
     // 服务商凭据代理与用量遥测（OTLP）：端口被占（CLI 代理在跑）则跳过。
     crate::rt::spawn(crate::model_provider::proxy::host(core.db.conn.clone()));

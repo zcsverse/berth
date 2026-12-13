@@ -57,6 +57,7 @@ import {
 } from "@/components/model-provider/endpoint-list"
 import { LoginCardDetail } from "@/components/model-provider/login-card-detail"
 import { ProviderSubscriptionSection } from "@/components/model-provider/provider-subscription-section"
+import { HubSharedProvidersSection } from "@/components/hub-sync/hub-shared-providers-section"
 import { ProviderTokenUsage } from "@/components/model-provider/provider-token-usage"
 import {
   createModelProvider,
@@ -855,6 +856,10 @@ export function ModelProviderSettings() {
           </div>
         )}
       </SettingsSplit>
+      <HubSharedProvidersSection
+        localProviders={providers}
+        onApplied={loadProviders}
+      />
     </div>
   )
 }

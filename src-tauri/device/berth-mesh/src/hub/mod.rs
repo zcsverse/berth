@@ -4,6 +4,7 @@ mod api;
 mod gateway;
 mod relay;
 mod store;
+mod sync_store;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,6 +21,9 @@ pub use relay::HubRelay;
 pub use store::{
     unix_now_secs, CreatedJoinToken, DeviceRegistration, HubDeviceRecord, HubStore,
     JoinTokenRecord, DEFAULT_ONLINE_TTL_SECS, HUB_STATE_FILE,
+};
+pub use sync_store::{
+    unix_now_millis, HubSyncStore, SyncStoreError, SyncValidationError, HUB_SYNC_DB_FILE,
 };
 
 use crate::hub::gateway::GatewayPool;
@@ -69,6 +73,7 @@ pub struct HubServer {
     gateway: Arc<GatewayPool>,
     hub_node_id: NodeId,
     store: HubStore,
+    sync_store: HubSyncStore,
     allowlist: PeerAllowlist,
 }
 
@@ -97,6 +102,7 @@ impl HubServer {
 
         let allowlist = PeerAllowlist::new();
         let store = HubStore::open(&config.data_dir, allowlist.clone())?;
+        let sync_store = HubSyncStore::open(&config.data_dir)?;
         if let Some(password) = config.gateway_password.as_deref() {
             store.set_gateway_password(password)?;
         }
@@ -128,6 +134,7 @@ impl HubServer {
         let api = match api::spawn_api_server(
             config.api_bind,
             store.clone(),
+            sync_store.clone(),
             gateway.clone(),
             hub_node_id,
             relay_url.to_string(),
@@ -148,6 +155,7 @@ impl HubServer {
             gateway,
             hub_node_id,
             store,
+            sync_store,
             allowlist,
         })
     }
@@ -177,14 +185,21 @@ impl HubServer {
         &self.store
     }
 
+    /// 返回 Hub 轻量同步权威存储句柄。
+    pub fn sync_store(&self) -> &HubSyncStore {
+        &self.sync_store
+    }
+
     /// 返回共享的已注册节点白名单句柄。
     pub fn allowlist(&self) -> &PeerAllowlist {
         &self.allowlist
     }
 
-    /// 吊销指定设备并立即踢断其在中继与网关连接池上的活跃连接。
+    /// 吊销指定设备并立即踢断其在中继、网关连接池与 SSE 同步流上的活跃连接。
     pub fn revoke_device(&self, node_id: NodeId) -> Result<bool, MeshError> {
-        let removed = self.store.revoke_device(&node_id.to_string())?;
+        let node_id_str = node_id.to_string();
+        let removed = self.store.revoke_device(&node_id_str)?;
+        self.api.notify_device_revoked(&node_id_str);
         self.gateway.evict(&node_id);
         self.relay.disconnect_peer(node_id);
         Ok(removed)

@@ -9,7 +9,6 @@ import {
   ChevronRight,
   Plus,
   Search,
-  Server,
   X,
 } from "lucide-react"
 import { createAndOpenFolderTerminal } from "@/lib/terminal/create-and-open-primary-terminal"
@@ -25,7 +24,21 @@ import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-termin
 import { useTerminalInventorySnapshot } from "@/lib/terminal/terminal-inventory-query"
 import { useAgentPaneStore, useAllAgentPanes } from "@/lib/terminal/agent-panes"
 import { deviceOf } from "@/lib/transport/device"
-import { useDeviceSnapshotStore, useDeviceTransfers } from "@/lib/devices"
+import {
+  canOperateDevice,
+  useDeviceSnapshotStore,
+  useDeviceTransfers,
+} from "@/lib/devices"
+import {
+  hubSyncListSharedFolders,
+  hubSyncSetFolderShared,
+} from "@/lib/transport"
+import {
+  computeDeviceProjectItemId,
+  filterUnshownHubRemoteProjects,
+  useSharedDeviceProjects,
+  type SharedDeviceProject,
+} from "@/lib/hub-device-projects"
 import { updateFolderAlias } from "@/lib/api"
 import { revealItemInDir } from "@/lib/platform"
 import { toErrorMessage } from "@/lib/app-error"
@@ -61,10 +74,8 @@ import {
 } from "./device-projects"
 import {
   STATUS_DOT,
-  openDevicesPanel,
   useDeviceErrorText,
   useDevices,
-  useDevicesPanelView,
 } from "@/components/devices/devices"
 import { SessionRow } from "./session-row"
 import {
@@ -177,7 +188,13 @@ export function SidebarProjectList({
   }, [hasProjects, visible])
 
   // ── Devices ────────────────────────────────────────────────────────────────
-  const { devices, statusOf } = useDevices()
+  const { devices: allDevices, statusOf, meshController } = useDevices()
+  // 组网里不是管理端时，别的组网设备的项目、终端都打不开（对方入站会拒），侧栏不列它们
+  const devices = useMemo(
+    () =>
+      allDevices.filter((device) => canOperateDevice(device, meshController)),
+    [allDevices, meshController]
+  )
   const errorText = useDeviceErrorText()
   useOsFileDropToDevices()
   // 拖到设备的文件：进度显示在所在设备的分组下
@@ -210,7 +227,6 @@ export function SidebarProjectList({
     [devices, statusOf]
   )
   // 设备面板（`devices` 插件）：概览、检查清单（离线时写明哪一步不通）、挑选显示的项目；没装插件不给入口
-  const devicesPanel = useDevicesPanelView()
 
   // ── Projects of every device, one list ─────────────────────────────────────
   // 对方项目用概览（离线时为缓存）：id 换成本机身份（负数），路径保留对方的原样（工作区归属按它记）。
@@ -242,11 +258,13 @@ export function SidebarProjectList({
       inventory: terminalInventory,
       folders: listFolders,
       seen,
-      // 不属于项目的终端：对方 GUI 的终端属于没勾选显示的项目，不列出；从设备开的 SSH 终端按起始目录认
-      detachedDevice: (descriptor) =>
-        deviceOf(descriptor.terminalId)
-          ? null
-          : (deviceByDir.get(descriptor.initialCwd) ?? 0),
+      // 不属于项目的终端：对方终端没有项目的列在那台设备下，属于没勾选显示的项目的不列出；
+      // 从设备开的 SSH 终端按起始目录认
+      detachedDevice: (descriptor) => {
+        const device = deviceOf(descriptor.terminalId)
+        if (device) return descriptor.folderId == null ? device : null
+        return deviceByDir.get(descriptor.initialCwd) ?? 0
+      },
     })
   }, [allPrimaryTabs, devices, listFolders, panes, seen, terminalInventory])
 
@@ -267,6 +285,213 @@ export function SidebarProjectList({
 
   // 项目列表按设备分组：本机在前，与其他设备一样可折叠、可打开设备面板
   const local = useDeviceSnapshotStore((state) => state.local)
+  const {
+    status: hubSyncStatus,
+    projects: sharedHubProjects,
+    openProject: openSharedProject,
+  } = useSharedDeviceProjects()
+  const [sharedFolderIds, setSharedFolderIds] = useState<Set<number>>(
+    () => new Set()
+  )
+  const hubConfigured = Boolean(hubSyncStatus?.configured)
+
+  useEffect(() => {
+    if (!hubConfigured) return
+    let active = true
+    void hubSyncListSharedFolders()
+      .then((ids) => {
+        if (active) setSharedFolderIds(new Set(ids))
+      })
+      .catch(() => {
+        // 单机或非桌面环境忽略。
+      })
+    return () => {
+      active = false
+    }
+  }, [hubConfigured])
+
+  const handleToggleShareToHub = useCallback(
+    (folderId: number, shared: boolean) => {
+      void hubSyncSetFolderShared(folderId, shared)
+        .then((ids) => {
+          setSharedFolderIds(new Set(ids))
+        })
+        .catch((err) => {
+          toast.error(toErrorMessage(err))
+        })
+    },
+    []
+  )
+  const [openingSharedId, setOpeningSharedId] = useState<string | null>(null)
+  const pendingRemoteFocusRef = useRef<{
+    deviceId: number
+    path: string
+    expiresAt: number
+  } | null>(null)
+  const [shownInstanceIds, setShownInstanceIds] = useState<Set<string>>(
+    () => new Set()
+  )
+
+  // R15：按 `<node_id>:<sha256(path)[..16B]>` 精确计算已在侧栏展示的远端实例 ID，绝不按名称排重。
+  useEffect(() => {
+    const nodeByDevice = new Map<number, string>()
+    for (const dev of devices) {
+      const target = dev.target.trim()
+      if (target.startsWith("mesh://")) {
+        const nodeId = target.slice("mesh://".length).split("/")[0]?.trim()
+        if (nodeId) nodeByDevice.set(dev.id, nodeId)
+      }
+    }
+    const remoteFolders = listFolders.filter((f) => f.device !== 0)
+    if (remoteFolders.length === 0) return
+    let active = true
+    void Promise.all(
+      remoteFolders.map(async (folder) => {
+        const nodeId = nodeByDevice.get(folder.device)
+        if (!nodeId || !folder.path) return null
+        return computeDeviceProjectItemId(nodeId, folder.path)
+      })
+    ).then((ids) => {
+      if (!active) return
+      const next = new Set<string>()
+      for (const id of ids) {
+        if (id) next.add(id)
+      }
+      setShownInstanceIds(next)
+    })
+    return () => {
+      active = false
+    }
+  }, [devices, listFolders])
+
+  const effectiveShownInstanceIds = useMemo(() => {
+    const hasRemote = listFolders.some((f) => f.device !== 0)
+    return hasRemote ? shownInstanceIds : new Set<string>()
+  }, [listFolders, shownInstanceIds])
+
+  const hubRemoteProjects = useMemo(
+    () =>
+      filterUnshownHubRemoteProjects(
+        sharedHubProjects,
+        effectiveShownInstanceIds
+      ),
+    [effectiveShownInstanceIds, sharedHubProjects]
+  )
+
+  const orphanHubDeviceGroups = useMemo(() => {
+    const byNode = new Map<
+      string,
+      { nodeId: string; deviceName: string; items: SharedDeviceProject[] }
+    >()
+    for (const project of hubRemoteProjects) {
+      if (project.deviceId !== null) continue
+      let group = byNode.get(project.nodeId)
+      if (!group) {
+        group = {
+          nodeId: project.nodeId,
+          deviceName: project.deviceName,
+          items: [],
+        }
+        byNode.set(project.nodeId, group)
+      }
+      group.items.push(project)
+    }
+    return Array.from(byNode.values())
+  }, [hubRemoteProjects])
+
+  const handleOpenSharedProject = useCallback(
+    (project: SharedDeviceProject) => {
+      if (!project.canOpen || openingSharedId !== null) return
+      setOpeningSharedId(project.id)
+      void openSharedProject(project, {
+        onActivate: ({ deviceId, path }) => {
+          if (deviceId === null) return
+          const matched = listFolders.find(
+            (f) => f.device === deviceId && f.path === path
+          )
+          if (matched) {
+            pendingRemoteFocusRef.current = null
+            activateFolderWorkspace(matched.id)
+          } else {
+            // 首次加入 shown：等待 DeviceFeed 返回目标设备精确目录后立刻切换焦点（15s 超时自动放弃）。
+            pendingRemoteFocusRef.current = {
+              deviceId,
+              path,
+              expiresAt: Date.now() + 15_000,
+            }
+          }
+        },
+      })
+        .catch((error) => {
+          toast.error(toErrorMessage(error))
+        })
+        .finally(() => {
+          setOpeningSharedId(null)
+        })
+    },
+    [activateFolderWorkspace, listFolders, openSharedProject, openingSharedId]
+  )
+
+  useEffect(() => {
+    const pending = pendingRemoteFocusRef.current
+    if (!pending) return
+    if (Date.now() > pending.expiresAt) {
+      pendingRemoteFocusRef.current = null
+      return
+    }
+    const snap = useDeviceSnapshotStore.getState()
+    const targetDev = snap.devices.find((d) => d.id === pending.deviceId)
+    const devState = targetDev ? snap.statusOf(targetDev).state : null
+    if (devState === "offline") {
+      pendingRemoteFocusRef.current = null
+      return
+    }
+    const matched = listFolders.find(
+      (f) => f.device === pending.deviceId && f.path === pending.path
+    )
+    if (!matched) return
+    pendingRemoteFocusRef.current = null
+    activateFolderWorkspace(matched.id)
+  }, [activateFolderWorkspace, listFolders])
+
+  // 用户主动切到其他项目时取消尚未落地的远端焦点定位，防止迟到数据抢走焦点（O02）。
+  useEffect(() => {
+    const pending = pendingRemoteFocusRef.current
+    if (!pending || !activeFolder) return
+    const current = listFolders.find((f) => f.id === activeFolder.id)
+    if (
+      current?.device !== pending.deviceId ||
+      current?.path !== pending.path
+    ) {
+      pendingRemoteFocusRef.current = null
+    }
+  }, [activeFolder, listFolders])
+
+  const renderSharedRemoteRow = (project: SharedDeviceProject) => (
+    <button
+      key={project.id}
+      type="button"
+      disabled={!project.canOpen || openingSharedId === project.id}
+      onClick={() => handleOpenSharedProject(project)}
+      title={
+        project.gitRemote
+          ? `${project.name} · ${project.deviceName} (${project.gitRemote})`
+          : `${project.name} · ${project.deviceName}`
+      }
+      className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-foreground/85 hover:bg-sidebar-accent/60 disabled:cursor-not-allowed disabled:opacity-45"
+    >
+      <FolderOpenDot
+        aria-hidden
+        className="size-3.5 shrink-0 text-muted-foreground"
+      />
+      <span className="min-w-0 flex-1 truncate">{project.name}</span>
+      {project.hasDuplicateName && project.gitRemote ? (
+        <span className="max-w-[96px] shrink-0 truncate font-mono text-[10px] text-muted-foreground">
+          {project.gitRemote}
+        </span>
+      ) : null}
+    </button>
+  )
   const deviceGroups = useMemo(
     () => [
       {
@@ -578,11 +803,11 @@ export function SidebarProjectList({
     ? switcherOrder(listedSessions, switcherRecent, activeTabId).map(
         (session) => ({
           session,
+          // 没有项目的会话归在所在设备下：显示设备名
           project:
             projectLabel(session.folderId) ??
-            (session.device === 0
-              ? tSessions("unassigned")
-              : (rowDevices.get(session.device)?.name ?? "")),
+            deviceGroups.find((group) => group.id === session.device)?.name ??
+            "",
         })
       )
     : []
@@ -664,6 +889,12 @@ export function SidebarProjectList({
           onRemoveFromWorkspace={handleRemoveFromWorkspace}
           onRename={handleRenameProject}
           onSetPinned={handleSetFolderPinned}
+          sharedToHub={hubConfigured && sharedFolderIds.has(head.id)}
+          onToggleShareToHub={
+            row.device === 0 && hubConfigured
+              ? handleToggleShareToHub
+              : undefined
+          }
         />
         {expanded ? (
           <ProjectMembers
@@ -689,7 +920,8 @@ export function SidebarProjectList({
   if (
     listFolders.length === 0 &&
     sessions.length === 0 &&
-    devices.length === 0
+    devices.length === 0 &&
+    hubRemoteProjects.length === 0
   ) {
     body = (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 px-3 text-xs text-muted-foreground">
@@ -698,11 +930,19 @@ export function SidebarProjectList({
       </div>
     )
   } else if (q) {
+    const sharedHits = hubRemoteProjects.filter(
+      (project) =>
+        (project.name ?? "").toLowerCase().includes(q) ||
+        (project.spaceName ?? "").toLowerCase().includes(q) ||
+        (project.deviceName ?? "").toLowerCase().includes(q) ||
+        (project.gitRemote ?? "").toLowerCase().includes(q)
+    )
     // 搜索：跨工作区平铺匹配的项目与会话，点结果后收起
     body = (
       <ScrollArea className="min-h-0 flex-1 px-1.5 pb-1.5">
         <div className="flex flex-col pt-1">
           {searchHits.map((row) => renderRow(row, pickSearchedFolder))}
+          {sharedHits.map((project) => renderSharedRemoteRow(project))}
           {sessionHits.map((session) =>
             renderSession(
               session,
@@ -711,7 +951,7 @@ export function SidebarProjectList({
               closeSearch
             )
           )}
-          {searchHits.length + sessionHits.length === 0 ? (
+          {searchHits.length + sharedHits.length + sessionHits.length === 0 ? (
             <div className="px-3 py-3 text-center text-xs text-muted-foreground">
               {t("noProjectsFound")}
             </div>
@@ -729,6 +969,12 @@ export function SidebarProjectList({
             const sessionsHere = unassigned.filter(
               (session) => session.device === group.id
             )
+            const sharedHere =
+              group.id === 0
+                ? []
+                : hubRemoteProjects.filter(
+                    (project) => project.deviceId === group.id
+                  )
             return (
               <section key={group.id} aria-label={group.name}>
                 <div className="group mt-1 flex h-7 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground hover:bg-sidebar-accent/50">
@@ -749,17 +995,6 @@ export function SidebarProjectList({
                     />
                     <span className="truncate">{group.name}</span>
                   </button>
-                  {devicesPanel ? (
-                    <button
-                      type="button"
-                      onClick={() => openDevicesPanel(group.id)}
-                      title={tDevices("openPage")}
-                      aria-label={tDevices("openPage")}
-                      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground/75 hover:text-sidebar-foreground"
-                    >
-                      <Server className="size-3.5" />
-                    </button>
-                  ) : null}
                 </div>
                 <DeviceTransfers
                   transfers={transfers.filter(
@@ -772,12 +1007,10 @@ export function SidebarProjectList({
                     {rows
                       .filter((row) => row.device === group.id)
                       .map((row) => renderRow(row))}
-                    {/* 本机的未归属终端单列一小节；对方的直接列在设备下 */}
-                    {group.id === 0 && sessionsHere.length > 0 ? (
-                      <div className="mt-1 flex h-7 items-center px-1.5 text-xs font-medium text-muted-foreground">
-                        {tSessions("unassigned")}
-                      </div>
-                    ) : null}
+                    {sharedHere.map((project) =>
+                      renderSharedRemoteRow(project)
+                    )}
+                    {/* 没有项目的会话直接列在所在设备下 */}
                     {sessionsHere.map((session) =>
                       renderSession(session, runningIndent)
                     )}
@@ -786,6 +1019,21 @@ export function SidebarProjectList({
               </section>
             )
           })}
+          {orphanHubDeviceGroups.map((group) => (
+            <section key={`hub:${group.nodeId}`} aria-label={group.deviceName}>
+              <div className="mt-1 flex h-7 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    STATUS_DOT.offline
+                  )}
+                />
+                <span className="truncate">{group.deviceName}</span>
+              </div>
+              {group.items.map((project) => renderSharedRemoteRow(project))}
+            </section>
+          ))}
         </div>
       </ScrollArea>
     )
@@ -847,11 +1095,6 @@ export function SidebarProjectList({
           icon={Search}
           label={t("searchProjectsPlaceholder")}
           onClick={searching ? closeSearch : openSearch}
-        />
-        <SidebarHeaderButton
-          icon={Server}
-          label={tDevices("openPage")}
-          onClick={() => openDevicesPanel(0)}
         />
         <SidebarHeaderButton
           icon={Plus}

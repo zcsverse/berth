@@ -2,6 +2,7 @@
 
 import { useTranslations } from "next-intl"
 import { SettingsListTarget } from "@/components/settings/settings-split"
+import { SidebarHeaderTabs } from "@/components/layout/sidebar/sidebar-header"
 import {
   GENERAL_SECTIONS,
   SETTINGS_NAV,
@@ -20,7 +21,7 @@ function useSettingsPage(): SettingsPageId {
     "model-providers") as SettingsPageId
 }
 
-/** 侧栏标题：当前设置页的名字（页面在活动栏切换）。 */
+/** 侧栏标题：当前设置页的名字（页签挂上之前显示）。 */
 export function useSettingsTitle(): string {
   const t = useTranslations("Workbench.panels")
   const nav = settingsNavOf(useSettingsPage())
@@ -33,9 +34,33 @@ export function useSettingsTitle(): string {
  */
 export function SettingsSidebar({ open }: { open: boolean }) {
   const page = useSettingsPage()
-  if (isGeneralPage(page)) return <GeneralSections page={page} />
-  // 侧栏收起时不提供落点，列表回到页内，免得藏在看不见的侧栏里。
-  return open ? <SettingsListTarget /> : null
+  return (
+    <>
+      <SettingsPageTabs page={page} />
+      {isGeneralPage(page) ? (
+        <GeneralSections page={page} />
+      ) : // 侧栏收起时不提供落点，列表回到页内，免得藏在看不见的侧栏里。
+      open ? (
+        <SettingsListTarget />
+      ) : null}
+    </>
+  )
+}
+
+/** 侧栏顶部页签：模型供应商 / 工具 / 通用。 */
+function SettingsPageTabs({ page }: { page: SettingsPageId }) {
+  const t = useTranslations("Workbench.panels")
+  const { openSettings } = useOpenWorkbenchPanel()
+  return (
+    <SidebarHeaderTabs
+      tabs={SETTINGS_NAV.map((item) => ({
+        id: item.id,
+        label: t(item.labelKey),
+      }))}
+      value={settingsNavOf(page)}
+      onChange={(id) => openSettings(id === "general" ? "appearance" : id)}
+    />
+  )
 }
 
 function GeneralSections({ page }: { page: keyof typeof GENERAL_SECTIONS }) {

@@ -37,6 +37,18 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// 往返时延超过该阈值时状态标记为 `degraded`。
 const DEGRADED_RTT_MS: u64 = 500;
+/// 连续这么多次心跳都超过阈值才算降级：中继链路常有单次尖峰（平时 200ms，偶尔一次 1.7s），
+/// 按单次判会在线 / 降级来回翻，日志与状态点跟着刷。
+const DEGRADED_STREAK: u32 = 3;
+
+/// 本次心跳后连续超阈值的次数：超了加一，没超清零。
+fn high_rtt_streak(streak: u32, rtt_ms: u64) -> u32 {
+    if rtt_ms > DEGRADED_RTT_MS {
+        streak.saturating_add(1)
+    } else {
+        0
+    }
+}
 
 /// 一条字节流。
 pub struct Link {
@@ -135,6 +147,8 @@ pub enum TransportKind {
     Ssh,
     /// QUIC 多路复用通道（经 SSH 引导升级）。
     Quic,
+    /// 星型组网（iroh：能打洞就直连，否则经守望节点中继）。
+    Mesh,
 }
 
 /// 连接状态。
@@ -211,8 +225,16 @@ pub struct Client {
 }
 
 impl Client {
-    /// 开始连接；返回句柄与对方推送（隧道字节）的接收端。
+    /// 开始连接；返回句柄与对方推送（隧道字节）的接收端。`connector` 建的是 ssh 字节流。
     pub fn start(connector: Connector) -> (Self, UnboundedReceiver<(Push, Vec<u8>)>) {
+        Self::start_as(connector, TransportKind::Ssh)
+    }
+
+    /// 同 [`Self::start`]；`transport` 是 `connector` 建出的字节流类型，状态里如实上报。
+    pub fn start_as(
+        connector: Connector,
+        transport: TransportKind,
+    ) -> (Self, UnboundedReceiver<(Push, Vec<u8>)>) {
         let (tx, rx) = unbounded_channel();
         let (pushes, pushes_rx) = unbounded_channel();
         let (status_tx, status) = watch::channel(Status::Connecting { attempt: 0 });
@@ -229,7 +251,9 @@ impl Client {
             attempt: 0,
             pending_ping: None,
             rtt_ms: None,
-            transport: TransportKind::Ssh,
+            high_rtt: 0,
+            connector_transport: transport,
+            transport,
         };
         tokio::spawn(actor.run());
         let client = Self {
@@ -359,6 +383,10 @@ struct Actor {
     /// 最近发出的心跳 `(token, 发送时刻)`，用于收到 Pong 时计算实时 RTT。
     pending_ping: Option<(u64, std::time::Instant)>,
     rtt_ms: Option<u64>,
+    /// 连续超过 [`DEGRADED_RTT_MS`] 的心跳次数。
+    high_rtt: u32,
+    /// `connector` 建出的字节流类型；升级 QUIC 断开后回到它。
+    connector_transport: TransportKind,
     transport: TransportKind,
 }
 
@@ -381,7 +409,7 @@ impl Actor {
                 self.transport = TransportKind::Quic;
                 self.serve(link).await
             } else {
-                self.transport = TransportKind::Ssh;
+                self.transport = self.connector_transport;
                 let _ = self.status.send(Status::Connecting {
                     attempt: self.attempt,
                 });
@@ -555,7 +583,8 @@ impl Actor {
                             let rtt = pong_at.saturating_duration_since(sent_at).as_millis() as u64;
                             self.rtt_ms = Some(rtt);
                             if self.session.is_open() {
-                                let next = if rtt > DEGRADED_RTT_MS {
+                                self.high_rtt = high_rtt_streak(self.high_rtt, rtt);
+                                let next = if self.high_rtt >= DEGRADED_STREAK {
                                     Status::Degraded {
                                         rtt_ms: rtt,
                                         transport: self.transport,
@@ -683,7 +712,7 @@ fn sh_quote(value: &str) -> String {
 }
 
 /// 对方 berth 可能在的位置：非交互 ssh 的 PATH 里通常没有它。按顺序取第一个可执行的。
-const BERTH_CANDIDATES: &[&str] = &[
+pub(crate) const BERTH_CANDIDATES: &[&str] = &[
     "$HOME/.local/bin/berth",
     "/Applications/berth.app/Contents/MacOS/berth-cli",
     "/Applications/Berth.app/Contents/MacOS/berth-cli",

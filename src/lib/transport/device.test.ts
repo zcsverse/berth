@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
 import {
   RESULT_IDS,
+  adoptNodeTerminals,
   deviceCall,
   deviceConversationId,
   deviceFolderId,
@@ -9,6 +10,8 @@ import {
   deviceSession,
   devicePath,
   deviceTerminalId,
+  forgetDevice,
+  listDeviceTerminals,
   parseDeviceFolderId,
   parseDeviceRef,
   routeArgs,
@@ -261,5 +264,69 @@ describe("device result identities", () => {
       (command) => !(command in RESULT_IDS) && !(command in exempt)
     )
     expect(missing).toEqual([])
+  })
+})
+
+describe("device terminal inventory", () => {
+  it("adopts node terminals in local identity, authoritative only while online", async () => {
+    adoptNodeTerminals(97, [
+      {
+        terminalId: "t1",
+        folderId: 2,
+        ownership: "project",
+        title: "zsh",
+        initialCwd: "/home/u/app",
+        cwd: "/home/u/app/src",
+        agentId: "claude",
+        status: "running",
+      },
+      {
+        terminalId: "t2",
+        folderId: null,
+        ownership: "independent",
+        title: "bash",
+        initialCwd: null,
+        cwd: "/tmp",
+        agentId: null,
+        status: "running",
+      },
+    ])
+
+    // 离线：清单不作准，也不出现在合成清单里。
+    expect(await listDeviceTerminals(() => false)).toEqual({
+      descriptors: [],
+      authoritative: [],
+    })
+
+    const online = await listDeviceTerminals((id) => id === 97)
+    expect(online.authoritative).toEqual([97])
+    expect(online.descriptors).toMatchObject([
+      {
+        terminalId: deviceTerminalId(97, "t1"),
+        folderId: deviceFolderId(97, 2),
+        initialCwd: "/home/u/app",
+        agentId: "claude",
+        status: "running",
+      },
+      {
+        terminalId: deviceTerminalId(97, "t2"),
+        folderId: null,
+        initialCwd: "/tmp",
+      },
+    ])
+
+    forgetDevice(97)
+    expect((await listDeviceTerminals(() => true)).authoritative).toEqual([])
+  })
+
+  it("an empty node list is authoritative; null is not", async () => {
+    adoptNodeTerminals(98, [])
+    expect(await listDeviceTerminals(() => true)).toEqual({
+      descriptors: [],
+      authoritative: [98],
+    })
+
+    adoptNodeTerminals(98, null)
+    expect((await listDeviceTerminals(() => true)).authoritative).toEqual([])
   })
 })

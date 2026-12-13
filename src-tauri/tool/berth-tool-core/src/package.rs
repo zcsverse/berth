@@ -57,6 +57,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     crate::file_tools::OFFICE_ACTIONS,
     crate::views::VIEW,
     crate::editors::EDITOR,
+    crate::selection_actions::SELECTION_ACTION,
     crate::settings::SETTINGS,
 ];
 
@@ -100,6 +101,9 @@ pub fn contributions(dir: &Path, raw: &Value) -> Vec<String> {
     }
     if !crate::editors::parse(raw).0.is_empty() {
         points.push("editor".to_string());
+    }
+    if !crate::selection_actions::parse(raw).0.is_empty() {
+        points.push("selectionAction".to_string());
     }
     if crate::settings::parse(raw).0.is_some() {
         points.push("settings".to_string());
@@ -168,6 +172,7 @@ fn declared_package_paths(raw: &Value) -> Vec<&str> {
         )
         .chain(crate::views::package_paths(raw))
         .chain(crate::editors::package_paths(raw))
+        .chain(crate::selection_actions::package_paths(raw))
         .chain(crate::settings::package_paths(raw))
         .chain(crate::file_tools::office_action_package_paths(raw))
         .collect()
@@ -233,6 +238,7 @@ pub fn check_package(dir: &Path, raw: &Value) -> Vec<AssetDiagnostic> {
     findings.extend(unknown_contributions(raw));
     findings.extend(crate::views::parse(raw).1);
     findings.extend(crate::editors::parse(raw).1);
+    findings.extend(crate::selection_actions::parse(raw).1);
     findings.extend(crate::settings::parse(raw).1);
     findings.extend(crate::file_tools::parse_office_actions("", dir, raw).1);
     findings.extend(

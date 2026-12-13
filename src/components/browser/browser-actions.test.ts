@@ -4,7 +4,9 @@ import {
   nextPlacementSeq,
   normalizeBrowserUrl,
   openBrowserTab,
+  reduceBrowserDownloadEvent,
   updateBrowserTabMeta,
+  type BrowserDownloadEvent,
 } from "./browser-actions"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 
@@ -67,5 +69,69 @@ describe("browser actions", () => {
       .getState()
       .fileTabs.filter((tab) => tab.id === id)
     expect(matches).toHaveLength(1)
+  })
+
+  it("reduces browser://download events per tab and preserves path/fileName", () => {
+    const started: BrowserDownloadEvent = {
+      tabId: "browser:tab-1",
+      id: "dl-1",
+      fileName: "report.pdf",
+      path: "/tmp/Downloads/report.pdf",
+      state: "started",
+    }
+    const afterStart = reduceBrowserDownloadEvent(
+      null,
+      started,
+      "browser:tab-1"
+    )
+    expect(afterStart).toEqual(started)
+
+    // 其他 Tab 的下载事件不影响当前 Tab
+    const ignored = reduceBrowserDownloadEvent(
+      afterStart,
+      {
+        tabId: "browser:tab-2",
+        id: "dl-2",
+        fileName: "other.zip",
+        path: "/tmp/Downloads/other.zip",
+        state: "completed",
+      },
+      "browser:tab-1"
+    )
+    expect(ignored).toBe(afterStart)
+
+    // Finished 事件缺少 path 时保留同 id 的 started 路径
+    const completed = reduceBrowserDownloadEvent(
+      afterStart,
+      {
+        tabId: "browser:tab-1",
+        id: "dl-1",
+        fileName: "report.pdf",
+        path: null,
+        state: "completed",
+      },
+      "browser:tab-1"
+    )
+    expect(completed).toEqual({
+      tabId: "browser:tab-1",
+      id: "dl-1",
+      fileName: "report.pdf",
+      path: "/tmp/Downloads/report.pdf",
+      state: "completed",
+    })
+
+    const failed = reduceBrowserDownloadEvent(
+      completed,
+      {
+        tabId: "browser:tab-1",
+        id: "dl-3",
+        fileName: "   ",
+        path: null,
+        state: "failed",
+      },
+      "browser:tab-1"
+    )
+    expect(failed?.fileName).toBe("download")
+    expect(failed?.state).toBe("failed")
   })
 })

@@ -113,6 +113,19 @@ pub enum Request {
         #[serde(default)]
         hours: Option<u16>,
     },
+    /// 取节点本机 `berth service logs` 最近 N 行（没有常驻服务时退回 `~/.berth/logs`）。
+    ServiceLogs {
+        /// 行数。
+        lines: u32,
+    },
+    /// 平滑重启节点本机 `berth serve`（先回复，稍后在后台执行；不动 `berth-termd`）。
+    ServiceRestart,
+    /// 节点本机执行 `berth self-update`，回复其输出后在后台重启 `berth serve`。
+    SelfUpdate {
+        /// 目标版本；缺省为最新。
+        #[serde(default)]
+        version: Option<String>,
+    },
     /// 查询远端项目内路径的元数据。
     VfsStat {
         /// 远端节点上的绝对路径。
@@ -331,6 +344,39 @@ impl Request {
             | Request::GetBegin { .. }
             | Request::GetChunk { .. } => Priority::Bulk,
             _ => Priority::Normal,
+        }
+    }
+
+    /// 只读请求：设备概览、资源与探针数据。组网里非管理端的设备只能发这些；其余（隧道、命令、文件、
+    /// 运维）都算操作。新增请求必须在这里归类（穷举，漏了编译不过）。
+    pub fn read_only(&self) -> bool {
+        match self {
+            Request::Device
+            | Request::Stats
+            | Request::ProbeSnapshot
+            | Request::ProbeHistory { .. } => true,
+            Request::ProjectAdd { .. }
+            | Request::Dirs { .. }
+            | Request::PutBegin { .. }
+            | Request::PutChunk { .. }
+            | Request::PutFinish { .. }
+            | Request::GetBegin { .. }
+            | Request::GetChunk { .. }
+            | Request::Connect { .. }
+            | Request::Send { .. }
+            | Request::Shut { .. }
+            | Request::QuicBootstrap
+            | Request::ProbeSync { .. }
+            | Request::ServiceLogs { .. }
+            | Request::ServiceRestart
+            | Request::SelfUpdate { .. }
+            | Request::VfsStat { .. }
+            | Request::VfsReaddir { .. }
+            | Request::VfsTreeSnapshot { .. }
+            | Request::VfsRead { .. }
+            | Request::VfsWrite { .. }
+            | Request::VfsMutate { .. }
+            | Request::ExecOpen { .. } => false,
         }
     }
 

@@ -5,23 +5,22 @@ import {
   useEffect,
   useRef,
   useState,
+  type ClipboardEvent,
+  type CompositionEvent,
+  type KeyboardEvent,
   type PointerEvent,
   type WheelEvent,
 } from "react"
-import { CornerDownLeft, Delete } from "lucide-react"
+import { CornerDownLeft, Delete, Keyboard, X } from "lucide-react"
 import { useTranslations } from "next-intl"
-import {
-  browserAction,
-  updateBrowserTabMeta,
-  type BrowserScreenshotResult,
-} from "./browser-actions"
+import { updateBrowserTabMeta } from "./browser-actions"
 
-/** 静止时的低频刷新间隔（弱网省流）。 */
-const IDLE_POLL_MS = 1800
-/** 发生点击/滚动/导航后的快速补帧延迟。 */
-const ACTION_REFRESH_MS = 320
 /** 判定为轻触点击而非拖动滚动的最大位移（像素）。 */
 const TAP_SLOP_PX = 8
+/** 鼠标移动事件节流间隔（ms），约 30Hz，兼顾 hover/拖拽流畅度与带宽。 */
+const MOVE_THROTTLE_MS = 32
+/** 容器尺寸变化防抖（ms），避免拖动窗口时高频重启 Screencast。 */
+const RESIZE_DEBOUNCE_MS = 160
 
 /**
  * 将 `object-contain` 图像内的屏幕指针坐标映射到宿主 CEF 逻辑视口坐标。
@@ -64,6 +63,96 @@ export function mapContainPoint(
   }
 }
 
+export interface ParsedBrowserStreamFrame {
+  width: number
+  height: number
+  url: string
+  title: string
+  mime: string
+  bytes: Uint8Array
+}
+
+/**
+ * 解包服务端二进制帧：`[u32 BE header_len][UTF-8 JSON header][原始图像字节]`。
+ */
+export function parseBrowserStreamFrame(
+  buffer: ArrayBuffer
+): ParsedBrowserStreamFrame | null {
+  if (buffer.byteLength < 5) return null
+  const view = new DataView(buffer)
+  const headerLen = view.getUint32(0, false)
+  if (headerLen === 0 || 4 + headerLen > buffer.byteLength) return null
+  try {
+    const headerBytes = new Uint8Array(buffer, 4, headerLen)
+    const header = JSON.parse(new TextDecoder().decode(headerBytes)) as {
+      w?: number
+      h?: number
+      url?: string
+      title?: string
+      mime?: string
+    }
+    const bytes = new Uint8Array(buffer, 4 + headerLen)
+    if (bytes.byteLength === 0) return null
+    return {
+      width: typeof header.w === "number" && header.w > 0 ? header.w : 1280,
+      height: typeof header.h === "number" && header.h > 0 ? header.h : 800,
+      url: typeof header.url === "string" ? header.url : "",
+      title: typeof header.title === "string" ? header.title : "",
+      mime: typeof header.mime === "string" ? header.mime : "image/jpeg",
+      bytes,
+    }
+  } catch {
+    return null
+  }
+}
+
+function cdpModifiers(e: {
+  altKey: boolean
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+}): number {
+  return (
+    (e.altKey ? 1 : 0) |
+    (e.ctrlKey ? 2 : 0) |
+    (e.metaKey ? 4 : 0) |
+    (e.shiftKey ? 8 : 0)
+  )
+}
+
+function cdpMouseButton(button: number): string {
+  switch (button) {
+    case 0:
+      return "left"
+    case 1:
+      return "middle"
+    case 2:
+      return "right"
+    default:
+      return "none"
+  }
+}
+
+function buildStreamWsUrl(
+  tabId: string,
+  url: string,
+  width: number,
+  height: number,
+  dpr: number
+): string {
+  const origin = window.location.origin.replace(/^http/, "ws")
+  const params = new URLSearchParams({
+    tab: tabId,
+    w: String(Math.max(320, Math.round(width))),
+    h: String(Math.max(240, Math.round(height))),
+    dpr: String(Math.min(2, Math.max(1, Number(dpr.toFixed(2))))),
+  })
+  if (url) {
+    params.set("url", url)
+  }
+  return `${origin}/__berth/browser-stream?${params.toString()}`
+}
+
 interface RemoteBrowserCanvasProps {
   tabId: string
   url: string
@@ -73,9 +162,10 @@ interface RemoteBrowserCanvasProps {
 }
 
 /**
- * 远程浏览器画面视图：
- * - 拉取宿主 CEF 渲染的真实画面（不受 X-Frame-Options 限制，复用宿主网络与登录态）；
- * - 支持触摸/点击精确坐标映射、单指拖动/滚轮滚动、底部文本与回车输入。
+ * 远程浏览器实时投屏视图：
+ * - 通过 `/__berth/browser-stream` 专用 WebSocket 接收宿主 CDP Screencast 二进制帧；
+ * - 动态将远程容器逻辑尺寸与 DPR 同步给宿主，消除留白与模糊；
+ * - 电脑端直接透传鼠标/滚轮/键盘/中文 IME；触屏端提供按需唤起的软键盘悬浮入口。
  */
 export function RemoteBrowserCanvas({
   tabId,
@@ -84,307 +174,630 @@ export function RemoteBrowserCanvas({
   refreshSignal,
 }: RemoteBrowserCanvasProps) {
   const t = useTranslations("Browser")
-  const [frame, setFrame] = useState<BrowserScreenshotResult | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [inputText, setInputText] = useState("")
+  const [isTouchDevice, setIsTouchDevice] = useState(false)
+  const [touchInputOpen, setTouchInputOpen] = useState(false)
+  const [touchInputText, setTouchInputText] = useState("")
 
-  const imgRef = useRef<HTMLImageElement | null>(null)
-  const inFlightRef = useRef(false)
-  const timerRef = useRef<number | null>(null)
-  const disposedRef = useRef(false)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const imeInputRef = useRef<HTMLInputElement | null>(null)
+  const touchInputRef = useRef<HTMLInputElement | null>(null)
+
+  const wsRef = useRef<WebSocket | null>(null)
+  const reconnectTimerRef = useRef<number | null>(null)
+  const resizeTimerRef = useRef<number | null>(null)
   const urlRef = useRef(url)
   urlRef.current = url
 
-  // 触摸/指针手势状态：区分轻触点击与拖动滚动
-  const pointerRef = useRef<{
+  // 最新一帧的逻辑尺寸（用于坐标映射与绘制）
+  const frameSizeRef = useRef<{ width: number; height: number } | null>(null)
+  const lastBitmapRef = useRef<ImageBitmap | null>(null)
+  const pendingFrameRef = useRef<ParsedBrowserStreamFrame | null>(null)
+  const decodingRef = useRef(false)
+  const lastMetaRef = useRef<{ url: string; title: string }>({
+    url: "",
+    title: "",
+  })
+
+  // 输入交互状态
+  const composingRef = useRef(false)
+  const lastMoveAtRef = useRef(0)
+  const touchGestureRef = useRef<{
     id: number
     startX: number
     startY: number
+    lastX: number
     lastY: number
     moved: boolean
   } | null>(null)
-  const wheelPendingRef = useRef<{
-    x: number
-    y: number
-    dx: number
-    dy: number
-  } | null>(null)
-  const wheelTimerRef = useRef<number | null>(null)
 
-  const clearScheduled = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current)
-      timerRef.current = null
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return
+    const mq = window.matchMedia("(pointer: coarse)")
+    const sync = () => setIsTouchDevice(mq.matches)
+    sync()
+    mq.addEventListener?.("change", sync)
+    return () => mq.removeEventListener?.("change", sync)
+  }, [])
+
+  const sendControl = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    try {
+      ws.send(JSON.stringify(payload))
+    } catch {
+      // 断线中忽略，重连后自动恢复
     }
   }, [])
 
-  const captureFrame = useCallback(async () => {
-    if (
-      disposedRef.current ||
-      !active ||
-      document.hidden ||
-      inFlightRef.current
-    ) {
-      return
+  /** 按容器实际尺寸与 DPR 把最新 ImageBitmap 居中绘制到 Canvas。 */
+  const drawBitmap = useCallback((bitmap: ImageBitmap) => {
+    const canvas = canvasRef.current
+    const container = containerRef.current
+    if (!canvas || !container) return
+    const rect = container.getBoundingClientRect()
+    if (rect.width < 2 || rect.height < 2) return
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const pixelW = Math.max(1, Math.round(rect.width * dpr))
+    const pixelH = Math.max(1, Math.round(rect.height * dpr))
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW
+      canvas.height = pixelH
     }
-    inFlightRef.current = true
-    try {
-      const res = await browserAction<BrowserScreenshotResult>({
-        action: "screenshot",
-        tabId,
-        url: urlRef.current,
-        width: 960,
-        height: 680,
-        quality: 70,
-      })
-      if (disposedRef.current) return
-      setFrame(res)
-      setError(null)
-      if (res.url || res.title) {
-        updateBrowserTabMeta(tabId, {
-          url: res.url || undefined,
-          title: res.title || undefined,
-        })
-      }
-    } catch (err) {
-      if (!disposedRef.current) {
-        setError(String((err as Error)?.message ?? err))
-      }
-    } finally {
-      inFlightRef.current = false
-      if (!disposedRef.current && active && !document.hidden) {
-        clearScheduled()
-        timerRef.current = window.setTimeout(() => {
-          void captureFrame()
-        }, IDLE_POLL_MS)
-      }
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+    ctx.clearRect(0, 0, pixelW, pixelH)
+
+    const boxRatio = pixelW / pixelH
+    const imgRatio = bitmap.width / bitmap.height
+    let drawW = pixelW
+    let drawH = pixelH
+    let offsetX = 0
+    let offsetY = 0
+    if (boxRatio > imgRatio) {
+      drawW = Math.round(pixelH * imgRatio)
+      offsetX = Math.round((pixelW - drawW) / 2)
+    } else if (boxRatio < imgRatio) {
+      drawH = Math.round(pixelW / imgRatio)
+      offsetY = Math.round((pixelH - drawH) / 2)
     }
-  }, [active, clearScheduled, tabId])
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = "high"
+    ctx.drawImage(bitmap, offsetX, offsetY, drawW, drawH)
+  }, [])
 
-  const scheduleQuickRefresh = useCallback(
-    (delay = ACTION_REFRESH_MS) => {
-      if (!active || document.hidden) return
-      clearScheduled()
-      timerRef.current = window.setTimeout(() => {
-        void captureFrame()
-      }, delay)
-    },
-    [active, captureFrame, clearScheduled]
-  )
+  /** 串行解码最新帧：解码期间若收到更新帧直接跳帧，杜绝卡顿积压。 */
+  const pumpFrameDecode = useCallback(() => {
+    if (decodingRef.current) return
+    decodingRef.current = true
+    void (async () => {
+      try {
+        while (pendingFrameRef.current) {
+          const next = pendingFrameRef.current
+          pendingFrameRef.current = null
+          const blobBytes = new Uint8Array(next.bytes.byteLength)
+          blobBytes.set(next.bytes)
+          const blob = new Blob([blobBytes], { type: next.mime })
+          try {
+            const bitmap = await createImageBitmap(blob)
+            const prev = lastBitmapRef.current
+            lastBitmapRef.current = bitmap
+            frameSizeRef.current = { width: next.width, height: next.height }
+            drawBitmap(bitmap)
+            prev?.close()
+          } catch {
+            // 忽略单帧解码异常，继续处理下一帧
+          }
+        }
+      } finally {
+        decodingRef.current = false
+      }
+    })()
+  }, [drawBitmap])
 
+  // WebSocket 生命周期：活跃且前台时建连，后台或失活断开，断线自动重连
   useEffect(() => {
-    disposedRef.current = false
-    if (active) {
-      void captureFrame()
-    } else {
-      clearScheduled()
+    if (!active) return
+    let disposed = false
+    let attempt = 0
+
+    const closeSocket = () => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current)
+        reconnectTimerRef.current = null
+      }
+      const ws = wsRef.current
+      wsRef.current = null
+      if (ws) {
+        ws.onopen = null
+        ws.onmessage = null
+        ws.onerror = null
+        ws.onclose = null
+        if (
+          ws.readyState === WebSocket.OPEN ||
+          ws.readyState === WebSocket.CONNECTING
+        ) {
+          ws.close()
+        }
+      }
     }
+
+    const connect = () => {
+      if (disposed || document.hidden) return
+      closeSocket()
+      const rect = containerRef.current?.getBoundingClientRect()
+      const w = rect && rect.width >= 320 ? rect.width : window.innerWidth
+      const h =
+        rect && rect.height >= 240 ? rect.height : window.innerHeight - 96
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const wsUrl = buildStreamWsUrl(tabId, urlRef.current, w, h, dpr)
+      const ws = new WebSocket(wsUrl)
+      ws.binaryType = "arraybuffer"
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        if (disposed) {
+          ws.close()
+          return
+        }
+        attempt = 0
+        setError(null)
+      }
+
+      ws.onmessage = (event) => {
+        if (disposed || !(event.data instanceof ArrayBuffer)) return
+        const parsed = parseBrowserStreamFrame(event.data)
+        if (!parsed) return
+        setError(null)
+        if (
+          (parsed.url && parsed.url !== lastMetaRef.current.url) ||
+          (parsed.title && parsed.title !== lastMetaRef.current.title)
+        ) {
+          lastMetaRef.current = { url: parsed.url, title: parsed.title }
+          updateBrowserTabMeta(tabId, {
+            url: parsed.url || undefined,
+            title: parsed.title || undefined,
+          })
+        }
+        pendingFrameRef.current = parsed
+        pumpFrameDecode()
+      }
+
+      ws.onerror = () => {
+        if (!disposed && !frameSizeRef.current) {
+          setError("browser stream disconnected")
+        }
+      }
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null
+        }
+        if (disposed || document.hidden) return
+        const delay = Math.min(4000, 400 * 2 ** Math.min(attempt, 4))
+        attempt += 1
+        reconnectTimerRef.current = window.setTimeout(connect, delay)
+      }
+    }
+
+    connect()
+
     const onVisibility = () => {
       if (document.hidden) {
-        clearScheduled()
-      } else if (active) {
-        void captureFrame()
+        closeSocket()
+      } else {
+        attempt = 0
+        connect()
       }
     }
     document.addEventListener("visibilitychange", onVisibility)
+
     return () => {
-      disposedRef.current = true
-      clearScheduled()
+      disposed = true
       document.removeEventListener("visibilitychange", onVisibility)
+      closeSocket()
     }
-  }, [active, captureFrame, clearScheduled])
+  }, [active, pumpFrameDecode, tabId])
 
-  useEffect(() => {
-    if (refreshSignal > 0 && active) {
-      scheduleQuickRefresh(250)
-    }
-  }, [refreshSignal, active, scheduleQuickRefresh])
-
+  // 组件卸载时释放缓存的 ImageBitmap
   useEffect(() => {
     return () => {
-      if (wheelTimerRef.current !== null) {
-        window.clearTimeout(wheelTimerRef.current)
+      lastBitmapRef.current?.close()
+      lastBitmapRef.current = null
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current)
       }
     }
   }, [])
 
-  /** 将屏幕指针坐标映射为宿主 CEF 视口逻辑坐标（扣除 object-contain 留白）。 */
+  // 监听容器尺寸变化：即时重绘当前帧 + 防抖通知宿主同步视口与 Screencast 分辨率
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (!entry) return
+      const { width, height } = entry.contentRect
+      if (width < 4 || height < 4) return
+      if (lastBitmapRef.current) {
+        drawBitmap(lastBitmapRef.current)
+      }
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current)
+      }
+      resizeTimerRef.current = window.setTimeout(() => {
+        resizeTimerRef.current = null
+        const dpr = Math.min(window.devicePixelRatio || 1, 2)
+        sendControl({
+          type: "resize",
+          width: Math.round(width),
+          height: Math.round(height),
+          dpr,
+        })
+      }, RESIZE_DEBOUNCE_MS)
+    })
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [drawBitmap, sendControl])
+
+  useEffect(() => {
+    if (refreshSignal > 0 && active) {
+      sendControl({ type: "refresh" })
+    }
+  }, [active, refreshSignal, sendControl])
+
+  /** 将屏幕指针坐标映射为宿主 CEF 逻辑视口坐标。 */
   const mapPoint = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
-      const img = imgRef.current
-      if (!img || !frame) return null
+      const canvas = canvasRef.current
+      const size = frameSizeRef.current
+      if (!canvas || !size) return null
       return mapContainPoint(
         clientX,
         clientY,
-        img.getBoundingClientRect(),
-        frame.width,
-        frame.height
+        canvas.getBoundingClientRect(),
+        size.width,
+        size.height
       )
     },
-    [frame]
+    []
   )
 
-  const flushWheel = useCallback(() => {
-    wheelTimerRef.current = null
-    const pending = wheelPendingRef.current
-    if (!pending) return
-    wheelPendingRef.current = null
-    void browserAction({
-      action: "mouse",
-      tabId,
-      kind: "wheel",
-      x: pending.x,
-      y: pending.y,
-      deltaX: pending.dx,
-      deltaY: pending.dy,
-    })
-      .then(() => scheduleQuickRefresh(180))
-      .catch(() => undefined)
-  }, [scheduleQuickRefresh, tabId])
+  const focusKeyboardBridge = useCallback(() => {
+    if (!isTouchDevice) {
+      imeInputRef.current?.focus({ preventScroll: true })
+    }
+  }, [isTouchDevice])
 
-  const queueWheel = useCallback(
-    (x: number, y: number, dx: number, dy: number) => {
-      const prev = wheelPendingRef.current
-      wheelPendingRef.current = prev
-        ? { x, y, dx: prev.dx + dx, dy: prev.dy + dy }
-        : { x, y, dx, dy }
-      if (wheelTimerRef.current === null) {
-        wheelTimerRef.current = window.setTimeout(flushWheel, 90)
+  const handlePointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
+    focusKeyboardBridge()
+    if (e.pointerType !== "mouse") {
+      e.currentTarget.setPointerCapture(e.pointerId)
+      touchGestureRef.current = {
+        id: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        moved: false,
       }
-    },
-    [flushWheel]
-  )
-
-  const handlePointerDown = (e: PointerEvent<HTMLImageElement>) => {
-    if (e.button !== 0 && e.pointerType === "mouse") return
-    e.currentTarget.setPointerCapture(e.pointerId)
-    pointerRef.current = {
-      id: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      lastY: e.clientY,
-      moved: false,
+      return
     }
-  }
-
-  const handlePointerMove = (e: PointerEvent<HTMLImageElement>) => {
-    const p = pointerRef.current
-    if (!p || p.id !== e.pointerId) return
-    const dist = Math.hypot(e.clientX - p.startX, e.clientY - p.startY)
-    if (dist >= TAP_SLOP_PX) {
-      p.moved = true
-    }
-    if (p.moved && e.pointerType !== "mouse") {
-      const dy = (p.lastY - e.clientY) * 2.2
-      p.lastY = e.clientY
-      const pt = mapPoint(e.clientX, e.clientY)
-      if (pt && Math.abs(dy) >= 2) {
-        queueWheel(pt.x, pt.y, 0, dy)
-      }
-    }
-  }
-
-  const handlePointerUp = (e: PointerEvent<HTMLImageElement>) => {
-    const p = pointerRef.current
-    if (!p || p.id !== e.pointerId) return
-    pointerRef.current = null
-    if (p.moved) return
     const pt = mapPoint(e.clientX, e.clientY)
     if (!pt) return
-    void browserAction({
-      action: "mouse",
-      tabId,
-      kind: "click",
+    e.currentTarget.setPointerCapture(e.pointerId)
+    sendControl({
+      type: "mouse",
+      kind: "down",
       x: pt.x,
       y: pt.y,
+      button: cdpMouseButton(e.button),
+      buttons: e.buttons,
+      clickCount: Math.max(1, e.detail || 1),
+      modifiers: cdpModifiers(e),
     })
-      .then(() => scheduleQuickRefresh(260))
-      .catch(() => undefined)
   }
 
-  const handleWheel = (e: WheelEvent<HTMLImageElement>) => {
+  const handlePointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType !== "mouse") {
+      const g = touchGestureRef.current
+      if (!g || g.id !== e.pointerId) return
+      const dist = Math.hypot(e.clientX - g.startX, e.clientY - g.startY)
+      if (dist >= TAP_SLOP_PX) g.moved = true
+      if (g.moved) {
+        const dx = (g.lastX - e.clientX) * 1.8
+        const dy = (g.lastY - e.clientY) * 1.8
+        g.lastX = e.clientX
+        g.lastY = e.clientY
+        const pt = mapPoint(e.clientX, e.clientY)
+        if (pt && (Math.abs(dx) >= 1 || Math.abs(dy) >= 1)) {
+          sendControl({
+            type: "mouse",
+            kind: "wheel",
+            x: pt.x,
+            y: pt.y,
+            deltaX: dx,
+            deltaY: dy,
+          })
+        }
+      }
+      return
+    }
+    const now = performance.now()
+    if (now - lastMoveAtRef.current < MOVE_THROTTLE_MS && e.buttons === 0) {
+      return
+    }
+    lastMoveAtRef.current = now
+    const pt = mapPoint(e.clientX, e.clientY)
+    if (!pt) return
+    sendControl({
+      type: "mouse",
+      kind: "move",
+      x: pt.x,
+      y: pt.y,
+      button: e.buttons > 0 ? "left" : "none",
+      buttons: e.buttons,
+      modifiers: cdpModifiers(e),
+    })
+  }
+
+  const handlePointerUp = (e: PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType !== "mouse") {
+      const g = touchGestureRef.current
+      if (!g || g.id !== e.pointerId) return
+      touchGestureRef.current = null
+      if (g.moved) return
+      const pt = mapPoint(e.clientX, e.clientY)
+      if (!pt) return
+      sendControl({
+        type: "mouse",
+        kind: "click",
+        x: pt.x,
+        y: pt.y,
+        button: "left",
+        clickCount: 1,
+      })
+      return
+    }
+    const pt = mapPoint(e.clientX, e.clientY)
+    if (!pt) return
+    sendControl({
+      type: "mouse",
+      kind: "up",
+      x: pt.x,
+      y: pt.y,
+      button: cdpMouseButton(e.button),
+      buttons: e.buttons,
+      clickCount: Math.max(1, e.detail || 1),
+      modifiers: cdpModifiers(e),
+    })
+  }
+
+  const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
     const pt = mapPoint(e.clientX, e.clientY)
     if (!pt) return
     e.preventDefault()
-    queueWheel(pt.x, pt.y, e.deltaX, e.deltaY)
+    sendControl({
+      type: "mouse",
+      kind: "wheel",
+      x: pt.x,
+      y: pt.y,
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+      modifiers: cdpModifiers(e),
+    })
   }
 
-  const sendInput = useCallback(
-    (payload: { text?: string; key?: string }) => {
-      void browserAction({
-        action: "input",
-        tabId,
-        ...payload,
-      })
-        .then(() => scheduleQuickRefresh(220))
-        .catch(() => undefined)
-    },
-    [scheduleQuickRefresh, tabId]
-  )
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    // 组合输入法（中文/日文选词）交由 compositionend 统一 insertText
+    if (
+      composingRef.current ||
+      e.nativeEvent.isComposing ||
+      e.key === "Process"
+    ) {
+      return
+    }
+    // 粘贴交由 onPaste 读取剪贴板文本
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
+      return
+    }
+    e.preventDefault()
+    const printable = e.key.length === 1 ? e.key : undefined
+    sendControl({
+      type: "key",
+      kind: "down",
+      key: e.key,
+      code: e.code,
+      text: printable,
+      modifiers: cdpModifiers(e),
+      vk: e.keyCode || 0,
+    })
+  }
+
+  const handleKeyUp = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (
+      composingRef.current ||
+      e.nativeEvent.isComposing ||
+      e.key === "Process"
+    ) {
+      return
+    }
+    e.preventDefault()
+    sendControl({
+      type: "key",
+      kind: "up",
+      key: e.key,
+      code: e.code,
+      modifiers: cdpModifiers(e),
+      vk: e.keyCode || 0,
+    })
+  }
+
+  const handleCompositionStart = () => {
+    composingRef.current = true
+  }
+
+  const handleCompositionEnd = (e: CompositionEvent<HTMLInputElement>) => {
+    composingRef.current = false
+    const text = e.data || e.currentTarget.value
+    e.currentTarget.value = ""
+    if (text) {
+      sendControl({ type: "insertText", text })
+    }
+  }
+
+  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData.getData("text")
+    if (text) {
+      e.preventDefault()
+      sendControl({ type: "insertText", text })
+    }
+  }
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col bg-background">
-      {/* 宿主 CEF 真实画面 */}
-      <div className="relative flex min-h-0 flex-1 items-start justify-center overflow-auto bg-muted/20">
-        {frame ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            ref={imgRef}
-            src={frame.dataUrl}
-            alt={frame.title || url}
-            draggable={false}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={() => {
-              pointerRef.current = null
-            }}
-            onWheel={handleWheel}
-            className="max-h-full w-full cursor-pointer select-none object-contain touch-none"
-          />
-        ) : error ? (
-          <div className="m-4 rounded border border-destructive/30 bg-destructive/5 px-3 py-2 font-mono text-xs text-destructive">
-            {error}
-          </div>
-        ) : null}
-      </div>
-
-      {/* 底部轻量文本/回车输入条 */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault()
-          const text = inputText
-          setInputText("")
-          sendInput({ text: text || undefined, key: "Enter" })
+    <div
+      ref={containerRef}
+      className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-background"
+    >
+      {/* 透明键盘/IME 代理输入框：桌面端点击画布后无感知接管键盘与中文输入法 */}
+      <input
+        ref={imeInputRef}
+        type="text"
+        tabIndex={-1}
+        aria-hidden="true"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+        onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd}
+        onPaste={handlePaste}
+        onChange={(e) => {
+          if (!composingRef.current && e.currentTarget.value) {
+            e.currentTarget.value = ""
+          }
         }}
-        className="flex items-center gap-1.5 border-t border-border/60 bg-background px-2 py-1.5"
-      >
-        <input
-          type="text"
-          value={inputText}
-          onChange={(e) => setInputText(e.target.value)}
-          placeholder={t("remoteInputPlaceholder")}
-          aria-label={t("remoteInputPlaceholder")}
-          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground outline-none focus:border-primary/60 focus:bg-background"
-        />
+        className="pointer-events-none fixed left-0 top-0 h-0 w-0 opacity-0"
+      />
+
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={() => {
+          touchGestureRef.current = null
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+        onWheel={handleWheel}
+        className="h-full w-full select-none touch-none"
+      />
+
+      {error && !frameSizeRef.current && (
+        <div className="pointer-events-none absolute rounded border border-destructive/30 bg-background/95 px-3 py-2 font-mono text-xs text-destructive shadow-sm">
+          {error}
+        </div>
+      )}
+
+      {/* 仅触屏设备提供按需唤起的软键盘悬浮入口，桌面端不占空间 */}
+      {isTouchDevice && !touchInputOpen && (
         <button
           type="button"
-          title={t("remoteBackspace")}
-          aria-label={t("remoteBackspace")}
-          onClick={() => sendInput({ key: "Backspace" })}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+          title={t("remoteInputPlaceholder")}
+          aria-label={t("remoteInputPlaceholder")}
+          onClick={() => {
+            setTouchInputOpen(true)
+            window.requestAnimationFrame(() => {
+              touchInputRef.current?.focus()
+            })
+          }}
+          className="absolute bottom-3 right-3 flex h-9 w-9 items-center justify-center rounded-full border border-border/80 bg-background/85 text-foreground shadow-md backdrop-blur-sm active:scale-95"
         >
-          <Delete className="size-3.5" />
+          <Keyboard className="size-4" />
         </button>
-        <button
-          type="submit"
-          title={t("remoteSendEnter")}
-          aria-label={t("remoteSendEnter")}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-primary-foreground hover:bg-primary/90"
+      )}
+
+      {isTouchDevice && touchInputOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            const text = touchInputText
+            setTouchInputText("")
+            if (text) {
+              sendControl({ type: "insertText", text })
+            }
+            sendControl({
+              type: "key",
+              kind: "down",
+              key: "Enter",
+              code: "Enter",
+              text: "\r",
+              vk: 13,
+            })
+            sendControl({
+              type: "key",
+              kind: "up",
+              key: "Enter",
+              code: "Enter",
+              vk: 13,
+            })
+          }}
+          className="absolute inset-x-2 bottom-2 flex items-center gap-1.5 rounded-lg border border-border bg-background/95 p-1.5 shadow-lg backdrop-blur-sm"
         >
-          <CornerDownLeft className="size-3.5" />
-        </button>
-      </form>
+          <input
+            ref={touchInputRef}
+            type="text"
+            value={touchInputText}
+            onChange={(e) => setTouchInputText(e.target.value)}
+            placeholder={t("remoteInputPlaceholder")}
+            aria-label={t("remoteInputPlaceholder")}
+            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-muted/40 px-2.5 text-sm text-foreground outline-none focus:border-primary/60 focus:bg-background"
+          />
+          <button
+            type="button"
+            title={t("remoteBackspace")}
+            aria-label={t("remoteBackspace")}
+            onClick={() => {
+              sendControl({
+                type: "key",
+                kind: "down",
+                key: "Backspace",
+                code: "Backspace",
+                vk: 8,
+              })
+              sendControl({
+                type: "key",
+                kind: "up",
+                key: "Backspace",
+                code: "Backspace",
+                vk: 8,
+              })
+            }}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <Delete className="size-4" />
+          </button>
+          <button
+            type="submit"
+            title={t("remoteSendEnter")}
+            aria-label={t("remoteSendEnter")}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded bg-primary text-primary-foreground hover:bg-primary/90"
+          >
+            <CornerDownLeft className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label="Close"
+            onClick={() => setTouchInputOpen(false)}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <X className="size-4" />
+          </button>
+        </form>
+      )}
     </div>
   )
 }

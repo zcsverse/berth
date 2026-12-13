@@ -1,0 +1,215 @@
+{
+  "$schema": "urn:berth:tool-asset:1",
+  "protocol": "berth.tool/1",
+  "id": "translate",
+  "version": "0.1.0",
+  "engines": {
+    "berth": ">=0.38"
+  },
+  "requires": {
+    "http": 1,
+    "storage": 1
+  },
+  "permissions": ["network"],
+  "contributes": {
+    "identity": {
+      "name": "翻译",
+      "roles": [],
+      "tags": ["translate", "selection"],
+      "description": "划词翻译插件：支持免费引擎并发竞速（腾讯交互翻译、火山翻译、Google）以及 DeepL 与 OpenAI 兼容商用接口。"
+    },
+    "selectionAction": [
+      {
+        "id": "translate",
+        "title": {
+          "en": "Translate",
+          "zh-CN": "翻译"
+        },
+        "icon": "languages",
+        "script": "scripts/translate.js"
+      }
+    ],
+    "settings": {
+      "storageKey": "settings",
+      "fields": [
+        {
+          "key": "provider",
+          "label": {
+            "en": "Engine",
+            "zh-CN": "翻译引擎"
+          },
+          "description": {
+            "en": "Auto races free engines and uses the first success. Commercial engines need an API key below.",
+            "zh-CN": "「自动」会并行请求免费引擎，用最先成功的结果。商用引擎需先在下方填写密钥。"
+          },
+          "group": {
+            "en": "Default Engine",
+            "zh-CN": "默认引擎"
+          },
+          "type": "select",
+          "default": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "en": "Auto (free race)",
+                "zh-CN": "自动（免费竞速）"
+              }
+            },
+            {
+              "value": "tencenttransmart",
+              "label": {
+                "en": "Tencent Transmart",
+                "zh-CN": "腾讯交互翻译"
+              }
+            },
+            {
+              "value": "huoshanweb",
+              "label": {
+                "en": "Volcengine",
+                "zh-CN": "火山翻译"
+              }
+            },
+            {
+              "value": "googleapi",
+              "label": {
+                "en": "Google (googleapis)",
+                "zh-CN": "Google（googleapis）"
+              }
+            },
+            {
+              "value": "google",
+              "label": {
+                "en": "Google Translate",
+                "zh-CN": "Google Translate"
+              }
+            },
+            {
+              "value": "deepl",
+              "label": {
+                "en": "DeepL",
+                "zh-CN": "DeepL"
+              }
+            },
+            {
+              "value": "openaiCompatible",
+              "label": {
+                "en": "OpenAI-compatible",
+                "zh-CN": "OpenAI 兼容"
+              }
+            }
+          ]
+        },
+        {
+          "key": "targetLang",
+          "label": {
+            "en": "Target language",
+            "zh-CN": "目标语言"
+          },
+          "group": {
+            "en": "Default Engine",
+            "zh-CN": "默认引擎"
+          },
+          "type": "select",
+          "default": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "en": "Auto (EN↔ZH)",
+                "zh-CN": "自动（英译中 / 中译英）"
+              }
+            },
+            {
+              "value": "zh-CN",
+              "label": {
+                "en": "Simplified Chinese",
+                "zh-CN": "简体中文"
+              }
+            },
+            {
+              "value": "en",
+              "label": {
+                "en": "English",
+                "zh-CN": "英语"
+              }
+            }
+          ]
+        },
+        {
+          "key": "deeplApiKey",
+          "label": {
+            "en": "API Key",
+            "zh-CN": "API Key"
+          },
+          "group": {
+            "en": "DeepL",
+            "zh-CN": "DeepL"
+          },
+          "type": "secret",
+          "placeholder": {
+            "en": "Paste DeepL API key",
+            "zh-CN": "粘贴 DeepL 密钥"
+          }
+        },
+        {
+          "key": "deeplBaseUrl",
+          "label": {
+            "en": "Endpoint",
+            "zh-CN": "接口地址"
+          },
+          "group": {
+            "en": "DeepL",
+            "zh-CN": "DeepL"
+          },
+          "type": "url",
+          "default": "https://api-free.deepl.com",
+          "placeholder": "https://api-free.deepl.com"
+        },
+        {
+          "key": "openaiApiKey",
+          "label": {
+            "en": "API Key",
+            "zh-CN": "API Key"
+          },
+          "group": {
+            "en": "OpenAI-Compatible",
+            "zh-CN": "OpenAI 兼容"
+          },
+          "type": "secret",
+          "placeholder": {
+            "en": "Paste API key",
+            "zh-CN": "粘贴密钥"
+          }
+        },
+        {
+          "key": "openaiBaseUrl",
+          "label": {
+            "en": "Endpoint",
+            "zh-CN": "接口地址"
+          },
+          "group": {
+            "en": "OpenAI-Compatible",
+            "zh-CN": "OpenAI 兼容"
+          },
+          "type": "url",
+          "default": "https://api.openai.com/v1",
+          "placeholder": "https://api.openai.com/v1"
+        },
+        {
+          "key": "openaiModel",
+          "label": {
+            "en": "Model",
+            "zh-CN": "模型"
+          },
+          "group": {
+            "en": "OpenAI-Compatible",
+            "zh-CN": "OpenAI 兼容"
+          },
+          "type": "string",
+          "placeholder": "gpt-4o-mini"
+        }
+      ]
+    }
+  }
+}

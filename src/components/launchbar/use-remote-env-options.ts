@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react"
 import type { LaunchbarOption } from "@/components/launchbar/types"
 import {
+  canOperateDevice,
   deviceNode,
   useDeviceSnapshotStore,
   type Device,
@@ -110,9 +111,17 @@ function readCachedOverviews(
  */
 export function useRemoteEnvOptions(enabled: boolean): LaunchbarOption[] {
   const devices = useDeviceSnapshotStore((state) => state.devices)
+  const meshController = useDeviceSnapshotStore((state) => state.meshController)
+  // 只列本机能操作的设备：组网里不是管理端时，别的组网设备启动不了
   const nodeDevices = useMemo(
-    () => (enabled ? devices.filter((item) => Boolean(item.node)) : []),
-    [devices, enabled]
+    () =>
+      enabled
+        ? devices.filter(
+            (item) =>
+              Boolean(item.node) && canOperateDevice(item, meshController)
+          )
+        : [],
+    [devices, enabled, meshController]
   )
   const nodeDeviceIdsKey = useMemo(
     () => nodeDevices.map((item) => item.id).join(","),

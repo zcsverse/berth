@@ -125,7 +125,7 @@
 | `ui` | 页面 | 无 | 主题、通知、标签标题、打开本插件的其他页面 |
 | `env` | 两者 | 无 | 平台、Berth 版本、当前项目、调用方 Agent（`agent()`） |
 | `data` | 脚本 | 无 | TOML 解析 / 生成（JSON 用内置 `JSON`） |
-| `http` | 脚本 | `network` | 发 HTTP 请求（`fetch`、并发 `fetchAll`，可选宿主退避重试 `retry`），拿状态、响应头与文本 |
+| `http` | 脚本 | `network` | 发 HTTP 请求（`fetch`、并发 `fetchAll`、竞速 `fetchFirst`，可选宿主退避重试 `retry`），拿状态、响应头与文本 |
 | `devices` | 页面 | `devices` | 设备管理：列、增删、检测（`inspect` 只给原始结果，检查清单由插件得出）、挑选显示在侧栏的对方项目、在对方建项目、开 SSH 终端、配置免密、资源快照（`stats(id)`，id 0 为本机；对方太旧 `device.berthOutdated`，没装 `device.noBerth`）；通知 `devices.changed` / `devices.select`。宿主按契约认面板：有 `devices` 权限的侧栏 `view.page`，不认插件 id。本机是 id 0 的设备（概览、项目、`addProject` 弹目录选择框、开终端）。连接与对方项目 / 终端并入本机由宿主负责 |
 | `editor` | 两者 | 无（`render` 要 `fs`） | `render`：请 Berth 窗口用本插件 `embed` 编辑器页面把文件渲染成图片写盘（只在 `tools run/call`，要求窗口开着） |
 
@@ -138,6 +138,7 @@
 | `command` | 标题、脚本 | `command.run` | 命令面板 |
 | `view` | 标题、图标、位置；`script`（第 1 层）或 `page`（第 2 层）二选一 | `view.render`（第 1 层） | 侧栏 / 标签页入口、加载与错误态、刷新、执行动作（§4.1） |
 | `editor` | 后缀、页面、可选「新建」项与 `embed` | `editor.externalChange`、`editor.drop`、`editor.render` | 读写文件、保存、脏标记、外部修改、新建菜单、Markdown 嵌入（§4.2） |
+| `selectionAction` | `id`、标题、图标、脚本 | 默认导出函数收 `{ text, locale }` | 划词胶囊菜单按钮、原生结果面板、复制、跳转插件设置与取消中断 |
 | `preview` | 后缀、程序参数、协议 `watch/1` | — | 只读预览、元素拾取 |
 | `extract` | 后缀、程序参数 | — | 文档文本进 Agent 上下文 |
 | `install` | 程序名、路径、版本参数、更新来源；包内安装脚本 | — | 一键安装 / 更新 |
@@ -293,6 +294,7 @@
 | 2026-11-26 | agent@1 页面加 `run({ prompt, label? })`：交给后台专家（私聊账本），返回 `{ seq }`；默认专家本机记住，状态条里可换 |
 | 2026-11-26 | `devices@1` 加 `stats(id)`：资源快照，错误码 `device.berthOutdated` / `device.noBerth` / `device.timeout` |
 | 2026-10-30 | 界面两层（§2.5）；`view` 接入点定义第 1 层声明式视图（§4.1，`list` / `detail`，动作 `open-url` / `open-view` / `script` / `copy`；`req.locale` / `refresh` / `dropdown`；`list.dropdown` / `note`；图标名与 `inline` 动作；动作 `clone` / `send-to-agent`）；新增 `http@1` |
+| 2026-12-12 | 新增 `selectionAction` 接入点（划词菜单动作，脚本返回 `{ text, copyText?, meta?, openSettings? }` 由宿主原生面板渲染）；`http@1` 加 `fetchFirst`（并发发出、首个 2xx 立即返回）；内置划词翻译提取为 `translate` 插件 |
 
 ## 8. 与现状的迁移
 

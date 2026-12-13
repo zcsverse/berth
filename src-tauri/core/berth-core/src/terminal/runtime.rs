@@ -238,10 +238,13 @@ fn resolve_companion_binary_from(
         }
     }
 
+    // 统一 CLI 常以 `berth` 安装（无头宿主、发布的 headless 资产）：它自己就是 `berth-cli`。
     if current
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem == binary_name)
+        .is_some_and(|stem| {
+            stem == binary_name || (binary_name == "berth-cli" && stem == "berth")
+        })
     {
         return Some(current.to_path_buf());
     }
@@ -396,6 +399,18 @@ mod tests {
         assert!(!is_terminal_daemon_command(
             "/usr/bin/berth-cli project demo group watch"
         ));
+    }
+
+    #[test]
+    fn headless_berth_binary_is_its_own_cli() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let berth = dir.path().join("usr/local/bin").join(exe_name("berth"));
+        write_executable(&berth);
+
+        assert_eq!(
+            resolve_companion_binary_from("berth-cli", None, &berth),
+            Some(berth)
+        );
     }
 
     #[test]

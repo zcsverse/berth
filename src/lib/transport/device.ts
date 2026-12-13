@@ -17,6 +17,8 @@ import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
 import { isRemoteBrowser } from "./detect"
 import { randomUUID } from "@/lib/utils"
+import type { NodeTerminal } from "@/lib/devices"
+import type { TerminalDescriptor } from "@/lib/types"
 
 /** `device.stats` 的快照。字节为单位；`at` 毫秒；`load` 没有时为 null。 */
 export interface DeviceStats {
@@ -31,6 +33,8 @@ export interface DeviceStats {
   swap: { used: number; total: number }
   disks: { mount: string; used: number; total: number }[]
   net: { rx: number; tx: number }
+  /** 网卡地址，IPv4 在前；旧版节点不报 */
+  addrs?: string[]
 }
 
 /** 一台设备的资源快照。id 0 是本机。失败抛 `device.*` 错误码。 */
@@ -440,6 +444,7 @@ export function deviceSession(
 
 /** 设备已删除：关掉它的会话（定时器、连接、重连探测），排队的调用以 AbortError 结束。 */
 export function forgetDevice(deviceId: number): void {
+  terminalLists.delete(deviceId)
   const device = devices.get(deviceId)
   if (!device) return
   devices.delete(deviceId)
@@ -563,25 +568,89 @@ export function setDeviceRoots(deviceId: number, paths: string[]) {
   roots.set(deviceId, paths)
 }
 
-/** 对方终端清单等对方卡住时也不能挂住本机：超时按「没有」处理。 */
+/** 对方终端清单等对方卡住时也不能挂住本机：超时按「这一轮没取到」处理。 */
 const LIST_TIMEOUT_MS = 5000
 
 /**
- * 已连上的各设备 GUI 的终端（本机身份），与本机终端合成同一份清单
- * （`terminal-inventory-query.ts`）。没通着或超时的设备这一轮跳过，断线期间不积压。
+ * 各设备终端清单（本机身份），每台设备一份：节点概览带来的 `terminals`（`adoptNodeTerminals`）与
+ * 对方 GUI 隧道的 `terminal_list_sessions`（`listDeviceTerminals`）谁后到用谁。
+ * 没有记录 = 还不知道这台设备有哪些终端（刚启动、旧版节点且隧道没通）。`forgetDevice` 清掉。
  */
-export async function listDeviceTerminals<T>(): Promise<T[]> {
-  const lists = await Promise.all(
+const terminalLists = new Map<number, TerminalDescriptor[]>()
+
+/**
+ * 节点概览里的终端（对方本机的值）换成本机身份存进清单；概览缺的字段沿用隧道取到过的，否则给空值。
+ * `null`：新版节点这次没取到（对方 termd 没运行、超时等），清掉这台的清单——不作准，tab 一律保留。
+ */
+export function adoptNodeTerminals(
+  deviceId: number,
+  terminals: NodeTerminal[] | null
+): void {
+  if (!terminals) {
+    terminalLists.delete(deviceId)
+    return
+  }
+  const known = new Map(
+    (terminalLists.get(deviceId) ?? []).map((item) => [item.terminalId, item])
+  )
+  const local = localize(deviceId, terminals).value as NodeTerminal[]
+  terminalLists.set(
+    deviceId,
+    local.map((item) => ({
+      backendInstanceId: "",
+      shell: "",
+      processId: null,
+      createdAt: "",
+      exitedAt: null,
+      ...known.get(item.terminalId),
+      terminalId: item.terminalId,
+      folderId: item.folderId,
+      ownership: item.ownership,
+      title: item.title,
+      initialCwd: item.initialCwd ?? item.cwd ?? "",
+      cwd: item.cwd,
+      agentId: item.agentId,
+      status: item.status,
+    }))
+  )
+}
+
+/**
+ * 各设备的终端（本机身份），与本机终端合成同一份清单（`terminal-inventory-query.ts`）。
+ * 隧道通着的设备先现取一次覆盖清单；`authoritative` 是清单可作准的设备：这一轮隧道取到了，
+ * 或有清单且 `online(设备 id)`。不作准的设备不出清单，它的终端 tab 由调用方保留、不当已关闭。
+ */
+export async function listDeviceTerminals(
+  online: (deviceId: number) => boolean
+): Promise<{ descriptors: TerminalDescriptor[]; authoritative: number[] }> {
+  const fetched = new Set<number>()
+  await Promise.all(
     [...devices]
       .filter(([, device]) => device.session.open)
-      .map(([deviceId, device]) =>
-        Promise.race([
-          deviceCall<T[]>(device, deviceId, "terminal_list_sessions", {}),
-          new Promise<T[]>((resolve) =>
-            setTimeout(() => resolve([]), LIST_TIMEOUT_MS)
+      .map(async ([deviceId, device]) => {
+        const list = await Promise.race([
+          deviceCall<TerminalDescriptor[]>(
+            device,
+            deviceId,
+            "terminal_list_sessions",
+            {}
           ),
-        ]).catch(() => [] as T[])
-      )
+          new Promise<null>((resolve) =>
+            setTimeout(() => resolve(null), LIST_TIMEOUT_MS)
+          ),
+        ]).catch(() => null)
+        if (!list) return
+        terminalLists.set(deviceId, list)
+        fetched.add(deviceId)
+      })
   )
-  return lists.flat()
+  const authoritative = [...terminalLists.keys()]
+    .filter((deviceId) => fetched.has(deviceId) || online(deviceId))
+    .sort((a, b) => a - b)
+  return {
+    descriptors: authoritative.flatMap(
+      (deviceId) => terminalLists.get(deviceId) ?? []
+    ),
+    authoritative,
+  }
 }

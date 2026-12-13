@@ -6,15 +6,18 @@
 //!   供前端工具栏、Agent MCP 与智能搜索复用。
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use berth_core::remote::{BrowserStreamControl, BrowserStreamFrame, BrowserStreamSession};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{
-    webview::NewWindowResponse, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager,
-    WebviewBuilder, WebviewUrl,
+    webview::{DownloadEvent, NewWindowResponse},
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl,
 };
 use tauri_runtime_cef::{
     allocate_devtools_message_id, AsCefWebviewDispatcher, DevToolsProtocol, WebviewCefExt,
@@ -26,39 +29,237 @@ const MAIN_WINDOW: &str = "main";
 const DEFAULT_EVAL_TIMEOUT_MS: u64 = 10_000;
 const MAX_FETCH_TIMEOUT_MS: u64 = 30_000;
 const LABEL_PREFIX: &str = "browser-tab-";
+const BRIDGE_BINDING_NAME: &str = "__berthBridge";
+const MAX_BRIDGE_PAYLOAD_BYTES: usize = 65_536;
+const MAX_BRIDGE_TEXT_CHARS: usize = 8_000;
 
-/// 注入到每个浏览器 Tab 的极轻量脚本：捕获 console.error / console.warn / 未捕获异常。
+/// 注入到每个浏览器 Tab 的极轻量脚本：
+/// 1. 捕获 console.error / console.warn / 未捕获异常；
+/// 2. 同步 Berth 主题 `--selection` 默认选区色（不加 `!important`，不覆盖网页自定义样式）；
+/// 3. 非编辑区划词 ~100ms 防抖后通过 CDP `Runtime.addBinding` 安全回传选区与坐标；
+/// 4. 冒泡阶段拦截未被网页消费的 `contextmenu`，屏蔽原生菜单并回传右键上下文。
 const CONSOLE_INIT_SCRIPT: &str = r#"
 (() => {
-  if (window.__berthConsoleHooked) return;
-  window.__berthConsoleHooked = true;
-  const logs = [];
-  const MAX = 100;
-  const push = (level, args) => {
+  if (!window.__berthConsoleHooked) {
+    window.__berthConsoleHooked = true;
+    const logs = [];
+    const MAX = 100;
+    const push = (level, args) => {
+      try {
+        const text = Array.from(args).map((item) => {
+          if (typeof item === "string") return item;
+          if (item instanceof Error) return item.stack || item.message;
+          try { return JSON.stringify(item); } catch { return String(item); }
+        }).join(" ");
+        logs.push({ level, text: text.slice(0, 2000), at: Date.now() });
+        if (logs.length > MAX) logs.shift();
+      } catch {}
+    };
+    for (const level of ["error", "warn"]) {
+      const orig = console[level];
+      console[level] = function (...args) {
+        push(level, args);
+        return orig ? orig.apply(this, args) : undefined;
+      };
+    }
+    window.addEventListener("error", (e) => {
+      push("error", [e.message || "Script error", e.filename ? `${e.filename}:${e.lineno}` : ""]);
+    });
+    window.addEventListener("unhandledrejection", (e) => {
+      push("error", ["Unhandled rejection:", e.reason]);
+    });
+    window.__berthReadConsole = () => logs.slice();
+  }
+
+  if (window.__berthPointerBridgeHooked) return;
+  window.__berthPointerBridgeHooked = true;
+
+  // 1. 选区默认主题色同步（不加 !important，保留网页自定义 ::selection）
+  let pendingSelectionColor = null;
+  const applySelectionColor = (color) => {
     try {
-      const text = Array.from(args).map((item) => {
-        if (typeof item === "string") return item;
-        if (item instanceof Error) return item.stack || item.message;
-        try { return JSON.stringify(item); } catch { return String(item); }
-      }).join(" ");
-      logs.push({ level, text: text.slice(0, 2000), at: Date.now() });
-      if (logs.length > MAX) logs.shift();
+      const safe = typeof color === "string" ? color.trim() : "";
+      if (safe && (safe.length > 128 || /[{};<>]/.test(safe))) return;
+      pendingSelectionColor = safe;
+      const mount = document.head || document.documentElement;
+      if (!mount) return;
+      let style = document.getElementById("__berth-selection-style");
+      if (!style) {
+        style = document.createElement("style");
+        style.id = "__berth-selection-style";
+        mount.appendChild(style);
+      }
+      style.textContent = safe ? `::selection { background-color: ${safe}; }` : "";
     } catch {}
   };
-  for (const level of ["error", "warn"]) {
-    const orig = console[level];
-    console[level] = function (...args) {
-      push(level, args);
-      return orig ? orig.apply(this, args) : undefined;
-    };
-  }
-  window.addEventListener("error", (e) => {
-    push("error", [e.message || "Script error", e.filename ? `${e.filename}:${e.lineno}` : ""]);
+  window.__berthSetSelectionColor = applySelectionColor;
+  document.addEventListener("DOMContentLoaded", () => {
+    if (pendingSelectionColor !== null) applySelectionColor(pendingSelectionColor);
   });
-  window.addEventListener("unhandledrejection", (e) => {
-    push("error", ["Unhandled rejection:", e.reason]);
+
+  // 2. 安全桥接：只向 CDP Runtime.addBinding 发送纯 JSON，不接触任何特权 IPC
+  const emitBridge = (payload) => {
+    try {
+      if (typeof window.__berthBridge !== "function") return;
+      window.__berthBridge(JSON.stringify(payload));
+    } catch {}
+  };
+
+  const toElement = (node) => {
+    if (!node) return null;
+    if (node.nodeType === 1) return node;
+    return node.parentElement || null;
+  };
+
+  const isEditable = (node) => {
+    let el = toElement(node);
+    while (el) {
+      if (el.isContentEditable) return true;
+      const tag = el.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      el = el.parentElement;
+    }
+    return false;
+  };
+
+  let pointerDown = false;
+  let selectionTimer = null;
+  let hasActiveSelection = false;
+
+  const clearRemoteSelection = () => {
+    if (!hasActiveSelection) return;
+    hasActiveSelection = false;
+    emitBridge({
+      kind: "selection",
+      text: "",
+      rect: { left: 0, top: 0, right: 0, bottom: 0 },
+      url: location.href,
+      title: document.title || "",
+    });
+  };
+
+  const syncSelectionNow = () => {
+    selectionTimer = null;
+    if (pointerDown) return;
+    try {
+      if (isEditable(document.activeElement)) {
+        clearRemoteSelection();
+        return;
+      }
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        clearRemoteSelection();
+        return;
+      }
+      const text = sel.toString().trim();
+      if (!text) {
+        clearRemoteSelection();
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      if (
+        isEditable(sel.anchorNode) ||
+        isEditable(sel.focusNode) ||
+        isEditable(range.commonAncestorContainer)
+      ) {
+        clearRemoteSelection();
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        clearRemoteSelection();
+        return;
+      }
+      hasActiveSelection = true;
+      emitBridge({
+        kind: "selection",
+        text: text.slice(0, 8000),
+        rect: {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+        },
+        url: location.href,
+        title: document.title || "",
+      });
+    } catch {}
+  };
+
+  const scheduleSelectionSync = (delayMs) => {
+    if (selectionTimer !== null) clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(syncSelectionNow, delayMs);
+  };
+
+  document.addEventListener("pointerdown", (event) => {
+    pointerDown = true;
+    if (event.button === 0) clearRemoteSelection();
+  }, true);
+
+  document.addEventListener("pointerup", (event) => {
+    pointerDown = false;
+    if (event.button === 0) scheduleSelectionSync(100);
+  }, true);
+
+  document.addEventListener("mouseup", (event) => {
+    pointerDown = false;
+    if (event.button === 0) scheduleSelectionSync(100);
+  }, true);
+
+  document.addEventListener("selectionchange", () => {
+    if (!pointerDown) scheduleSelectionSync(100);
   });
-  window.__berthReadConsole = () => logs.slice();
+
+  window.addEventListener("scroll", () => {
+    if (selectionTimer !== null) {
+      clearTimeout(selectionTimer);
+      selectionTimer = null;
+    }
+    clearRemoteSelection();
+  }, true);
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") clearRemoteSelection();
+  }, true);
+
+  // 3. 冒泡阶段右键拦截：尊重网页自身 defaultPrevented（如 Figma / 在线表格）
+  document.addEventListener("contextmenu", (event) => {
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    if (selectionTimer !== null) {
+      clearTimeout(selectionTimer);
+      selectionTimer = null;
+    }
+    try {
+      const target = toElement(event.target);
+      const linkEl = target && typeof target.closest === "function" ? target.closest("a[href]") : null;
+      const mediaEl = target && typeof target.closest === "function"
+        ? target.closest("img[src], video[src], audio[src]")
+        : null;
+      const editable = isEditable(target);
+      let selectionText = "";
+      if (editable && target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        const start = typeof target.selectionStart === "number" ? target.selectionStart : 0;
+        const end = typeof target.selectionEnd === "number" ? target.selectionEnd : 0;
+        if (end > start && typeof target.value === "string") {
+          selectionText = target.value.slice(start, end).trim();
+        }
+      } else {
+        selectionText = (window.getSelection()?.toString() || "").trim();
+      }
+      emitBridge({
+        kind: "contextmenu",
+        x: event.clientX,
+        y: event.clientY,
+        selectionText: selectionText.slice(0, 8000),
+        linkUrl: linkEl && typeof linkEl.href === "string" ? linkEl.href : "",
+        srcUrl: mediaEl ? (mediaEl.currentSrc || mediaEl.getAttribute("src") || "") : "",
+        isEditable: editable,
+        url: location.href,
+        title: document.title || "",
+      });
+    } catch {}
+  }, false);
 })();
 "#;
 
@@ -109,7 +310,27 @@ static TABS: OnceLock<Mutex<HashMap<String, BrowserTabMeta>>> = OnceLock::new();
 // ponytail: Tab 关闭后才迟到的摆放会留下一条几十字节的记录，按 Tab 数量计，不回收。
 static PLACEMENTS: OnceLock<Mutex<HashMap<String, DesktopPlacement>>> = OnceLock::new();
 static CDP_OBSERVERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static CDP_BRIDGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static CDP_PENDING: OnceLock<CdpPendingMap> = OnceLock::new();
+static SELECTION_COLOR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_DOWNLOADS: OnceLock<Mutex<Vec<ActiveDownload>>> = OnceLock::new();
+static SCREENCASTS: OnceLock<Mutex<HashMap<String, ScreencastEntry>>> = OnceLock::new();
+
+struct ScreencastEntry {
+    tx: tokio::sync::watch::Sender<Option<Arc<BrowserStreamFrame>>>,
+    subscribers: usize,
+    has_frame: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDownload {
+    id: String,
+    tab_id: String,
+    url: String,
+    file_name: String,
+    path: PathBuf,
+}
 
 fn tabs_map() -> &'static Mutex<HashMap<String, BrowserTabMeta>> {
     TABS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -123,8 +344,170 @@ fn cdp_observers() -> &'static Mutex<HashSet<String>> {
     CDP_OBSERVERS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn cdp_bridged() -> &'static Mutex<HashSet<String>> {
+    CDP_BRIDGED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn cdp_pending() -> &'static CdpPendingMap {
     CDP_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn selection_color_store() -> &'static Mutex<Option<String>> {
+    SELECTION_COLOR.get_or_init(|| Mutex::new(None))
+}
+
+fn active_downloads() -> &'static Mutex<Vec<ActiveDownload>> {
+    ACTIVE_DOWNLOADS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn screencasts() -> &'static Mutex<HashMap<String, ScreencastEntry>> {
+    SCREENCASTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const MAX_ACTIVE_DOWNLOADS: usize = 256;
+const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
+
+/// 从单个路径片段清洗出安全的纯文件名，剔除路径穿越、分隔符及跨平台非法字符。
+fn clean_file_name_segment(raw: &str) -> Option<String> {
+    let last_part = raw
+        .split(['/', '\\'])
+        .rev()
+        .map(str::trim)
+        .find(|seg| !seg.is_empty() && *seg != "." && *seg != "..")?;
+    let mut cleaned = String::with_capacity(last_part.len());
+    for ch in last_part.chars() {
+        if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let cleaned = cleaned.replace("..", "_");
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_DOWNLOAD_FILENAME_CHARS {
+        return Some(trimmed.to_owned());
+    }
+    // 过长时尽量保留扩展名，避免超出文件系统文件名长度上限。
+    let path = Path::new(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.chars().count() <= 16);
+    if let Some(ext) = ext {
+        let stem_budget = MAX_DOWNLOAD_FILENAME_CHARS.saturating_sub(ext.chars().count() + 1);
+        let stem: String = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download")
+            .chars()
+            .take(stem_budget.max(1))
+            .collect();
+        Some(format!("{stem}.{ext}"))
+    } else {
+        Some(trimmed.chars().take(MAX_DOWNLOAD_FILENAME_CHARS).collect())
+    }
+}
+
+/// 从 CEF 建议文件名或下载 URL 中安全提取纯文件名，空或非法时兜底为 `"download"`。
+fn sanitize_download_file_name(suggested: &Path, url: &tauri::Url) -> String {
+    let suggested_str = suggested.to_string_lossy();
+    if let Some(name) = clean_file_name_segment(&suggested_str) {
+        return name;
+    }
+    if let Some(segments) = url.path_segments() {
+        if let Some(seg) = segments.rev().find(|s| !s.is_empty()) {
+            let decoded = urlencoding::decode(seg)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| seg.to_owned());
+            if let Some(name) = clean_file_name_segment(&decoded) {
+                return name;
+            }
+        }
+    }
+    "download".to_owned()
+}
+
+/// 解析系统下载目录并确保目录存在：优先系统 Downloads，兜底 `~/Downloads`，再兜底系统临时目录。
+fn resolve_download_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> PathBuf {
+    let candidates = [
+        app.path().download_dir().ok(),
+        app.path().home_dir().ok().map(|home| home.join("Downloads")),
+        Some(std::env::temp_dir()),
+    ];
+    for dir in candidates.into_iter().flatten() {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// 在目标目录下分配不与已有文件冲突的落盘路径（如 `report (1).pdf`）。
+fn allocate_unique_download_path(dir: &Path, file_name: &str) -> (String, PathBuf) {
+    let direct = dir.join(file_name);
+    if !direct.exists() {
+        return (file_name.to_owned(), direct);
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_name);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    for index in 1..=9_999u32 {
+        let candidate_name = match ext {
+            Some(ext) => format!("{stem} ({index}).{ext}"),
+            None => format!("{stem} ({index})"),
+        };
+        let candidate_path = dir.join(&candidate_name);
+        if !candidate_path.exists() {
+            return (candidate_name, candidate_path);
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let fallback_name = match ext {
+        Some(ext) => format!("{stem}-{ts}.{ext}"),
+        None => format!("{stem}-{ts}"),
+    };
+    let fallback_path = dir.join(&fallback_name);
+    (fallback_name, fallback_path)
+}
+
+fn record_active_download(entry: ActiveDownload) {
+    if let Ok(mut list) = active_downloads().lock() {
+        if list.len() >= MAX_ACTIVE_DOWNLOADS {
+            let overflow = list.len() + 1 - MAX_ACTIVE_DOWNLOADS;
+            list.drain(0..overflow);
+        }
+        list.push(entry);
+    }
+}
+
+fn take_active_download(tab_id: &str, url: &str, path: Option<&Path>) -> Option<ActiveDownload> {
+    let mut list = active_downloads().lock().ok()?;
+    if let Some(target_path) = path {
+        if let Some(pos) = list
+            .iter()
+            .position(|item| item.tab_id == tab_id && item.path == target_path)
+        {
+            return Some(list.remove(pos));
+        }
+    }
+    list.iter()
+        .position(|item| item.tab_id == tab_id && item.url == url)
+        .map(|pos| list.remove(pos))
 }
 
 /// 记录桌面期望摆放；`seq` 不比已记录的新就丢弃并返回 false。不带 `seq`（Agent 隐藏创建）总是接受。
@@ -227,8 +610,158 @@ fn apply_native_state<R: tauri::Runtime>(app: &AppHandle<R>, tab_id: &str) {
     });
 }
 
-/// 为指定 WebView 注册一次性的 CDP 结果分发监听（重复调用幂等）。
+fn sanitize_selection_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed.contains(['{', '}', ';', '<', '>']) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn apply_selection_color_to_webview<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    color: Option<&str>,
+) {
+    let encoded = serde_json::to_string(color.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_owned());
+    let script = format!(
+        "window.__berthSetSelectionColor && window.__berthSetSelectionColor({encoded});"
+    );
+    let _ = webview.eval(&script);
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+fn finite_f64(value: Option<&Value>) -> f64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// 处理来自外部网页 CDP `Runtime.bindingCalled` 的受限纯数据事件，转发到主窗口。
+fn handle_cdp_binding_event<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    tab_id: &str,
+    params: &[u8],
+) {
+    if params.len() > MAX_BRIDGE_PAYLOAD_BYTES * 2 {
+        return;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(params) else {
+        return;
+    };
+    if parsed.get("name").and_then(Value::as_str) != Some(BRIDGE_BINDING_NAME) {
+        return;
+    }
+    let Some(payload_str) = parsed.get("payload").and_then(Value::as_str) else {
+        return;
+    };
+    if payload_str.len() > MAX_BRIDGE_PAYLOAD_BYTES {
+        return;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(payload_str) else {
+        return;
+    };
+    let (fallback_url, fallback_title) = tabs_map()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(tab_id)
+                .map(|meta| (meta.url.clone(), meta.title.clone()))
+        })
+        .unwrap_or_default();
+    let url = msg
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or(fallback_url);
+    let title = msg
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or(fallback_title);
+
+    match msg.get("kind").and_then(Value::as_str) {
+        Some("selection") => {
+            let text = truncate_chars(
+                msg.get("text").and_then(Value::as_str).unwrap_or_default(),
+                MAX_BRIDGE_TEXT_CHARS,
+            );
+            let rect = msg.get("rect");
+            let left = finite_f64(rect.and_then(|r| r.get("left")));
+            let top = finite_f64(rect.and_then(|r| r.get("top")));
+            let right = finite_f64(rect.and_then(|r| r.get("right")));
+            let bottom = finite_f64(rect.and_then(|r| r.get("bottom")));
+            let _ = app.emit(
+                "browser://selection",
+                json!({
+                    "tabId": tab_id,
+                    "text": text,
+                    "rect": {
+                        "left": left,
+                        "top": top,
+                        "right": right,
+                        "bottom": bottom,
+                    },
+                    "url": url,
+                    "title": title,
+                }),
+            );
+        }
+        Some("contextmenu") => {
+            let x = finite_f64(msg.get("x"));
+            let y = finite_f64(msg.get("y"));
+            let selection_text = truncate_chars(
+                msg.get("selectionText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                MAX_BRIDGE_TEXT_CHARS,
+            );
+            let link_url = msg
+                .get("linkUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, 4_096));
+            let src_url = msg
+                .get("srcUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, 4_096));
+            let is_editable = msg
+                .get("isEditable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let _ = app.emit(
+                "browser://contextmenu",
+                json!({
+                    "tabId": tab_id,
+                    "x": x,
+                    "y": y,
+                    "selectionText": selection_text,
+                    "linkUrl": link_url,
+                    "srcUrl": src_url,
+                    "isEditable": is_editable,
+                    "url": url,
+                    "title": title,
+                }),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// 为指定 WebView 注册一次性的 CDP 结果与事件分发监听（重复调用幂等）。
 fn ensure_cdp_observer<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     webview: &tauri::Webview<R>,
     tab_id: &str,
 ) -> Result<(), AppCommandError>
@@ -242,14 +775,15 @@ where
     if already {
         return Ok(());
     }
+    let event_app = app.clone();
+    let event_tab_id = tab_id.to_owned();
     webview
-        .on_dev_tools_protocol(|protocol| {
-            if let DevToolsProtocol::MethodResult {
+        .on_dev_tools_protocol(move |protocol| match protocol {
+            DevToolsProtocol::MethodResult {
                 message_id,
                 success,
                 result,
-            } = protocol
-            {
+            } => {
                 let tx = cdp_pending()
                     .lock()
                     .ok()
@@ -269,6 +803,14 @@ where
                     }
                 }
             }
+            DevToolsProtocol::Event { method, params } => {
+                if method == "Runtime.bindingCalled" {
+                    handle_cdp_binding_event(&event_app, &event_tab_id, &params);
+                } else if method == "Page.screencastFrame" {
+                    handle_screencast_frame_event(&event_app, &event_tab_id, &params);
+                }
+            }
+            DevToolsProtocol::Message(_) => {}
         })
         .map_err(|e| AppCommandError::task_execution_failed(format!("cdp observer failed: {e}")))?;
     if let Ok(mut set) = cdp_observers().lock() {
@@ -277,8 +819,52 @@ where
     Ok(())
 }
 
+/// 为指定 WebView 安装 CDP `Runtime.addBinding` 安全数据通道（幂等，跨导航持久生效）。
+fn ensure_cdp_bridge<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview: &tauri::Webview<R>,
+    tab_id: &str,
+) where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    if ensure_cdp_observer(app, webview, tab_id).is_err() {
+        return;
+    }
+    let already = cdp_bridged()
+        .lock()
+        .map(|set| set.contains(tab_id))
+        .unwrap_or(false);
+    if already {
+        return;
+    }
+    let send_method = |method: &str, params: Value| -> bool {
+        let Ok(message_id) = allocate_devtools_message_id() else {
+            return false;
+        };
+        let Ok(bytes) = serde_json::to_vec(&json!({
+            "id": message_id,
+            "method": method,
+            "params": params,
+        })) else {
+            return false;
+        };
+        webview.send_dev_tools_message(&bytes).is_ok()
+    };
+    let ok_enable = send_method("Runtime.enable", json!({}));
+    let ok_binding = send_method(
+        "Runtime.addBinding",
+        json!({ "name": BRIDGE_BINDING_NAME }),
+    );
+    if ok_enable && ok_binding {
+        if let Ok(mut set) = cdp_bridged().lock() {
+            set.insert(tab_id.to_owned());
+        }
+    }
+}
+
 /// 发送单条 CDP 方法调用并异步等待返回结果。
 async fn cdp_call<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     webview: &tauri::Webview<R>,
     tab_id: &str,
     method: &str,
@@ -288,7 +874,7 @@ async fn cdp_call<R: tauri::Runtime>(
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
 {
-    ensure_cdp_observer(webview, tab_id)?;
+    ensure_cdp_observer(app, webview, tab_id)?;
     let message_id = allocate_devtools_message_id()
         .map_err(|e| AppCommandError::task_execution_failed(format!("cdp id failed: {e}")))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -354,12 +940,14 @@ fn raise_browser_overlays<R: tauri::Runtime>(app: &AppHandle<R>) {
 
 /// Berth 主界面的源（dev 是 devUrl，正式版是应用协议）。浏览器 Tab 载入它会被 Tauri 当成本地页面、
 /// 拿到 IPC 权限，所以 Tab 里一律不许打开。
+/// 复用 `core_bridge::app_local_url` 作为单一权威来源，避免同步调用 `webview.url()` 阻塞主线程
+/// 或在 CEF 启动占位页期间返回 `"null"` 导致漏拦。
 fn app_origin<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
-    app.get_webview(MAIN_WINDOW)
-        .and_then(|webview| webview.url().ok())
-        .map(|url| url.origin().ascii_serialization())
-        // 自定义协议是 opaque 源（"null"），外部网页本来就到不了，不必拦，也免得误伤 about:blank。
-        .filter(|origin| origin != "null")
+    let origin = crate::core_bridge::app_local_url(app)
+        .origin()
+        .ascii_serialization();
+    // 自定义协议（如 MockRuntime 的 tauri://）是 opaque 源（"null"），外部网页本来就到不了，不必拦，也免得误伤 about:blank。
+    (origin != "null").then_some(origin)
 }
 
 fn ensure_not_app_origin<R: tauri::Runtime>(
@@ -455,6 +1043,20 @@ pub struct BrowserActionArgs {
     pub key: Option<String>,
     #[serde(default)]
     pub quality: Option<u8>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub forward: Option<bool>,
+    #[serde(default)]
+    pub match_case: Option<bool>,
+    #[serde(default)]
+    pub find_next: Option<bool>,
+    #[serde(default)]
+    pub percent: Option<u32>,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 fn require_tab_id(args: &BrowserActionArgs) -> Result<String, AppCommandError> {
@@ -565,7 +1167,7 @@ fn ensure_remote_active<R: tauri::Runtime>(
                 let Some(seen) = meta.remote_seen else {
                     return;
                 };
-                if seen.elapsed() < REMOTE_IDLE {
+                if seen.elapsed() < REMOTE_IDLE || has_active_screencast(&tab_id) {
                     continue;
                 }
                 meta.remote_seen = None;
@@ -576,6 +1178,684 @@ fn ensure_remote_active<R: tauri::Runtime>(
     });
 }
 
+fn has_active_screencast(tab_id: &str) -> bool {
+    screencasts()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(tab_id).map(|entry| entry.subscribers > 0))
+        .unwrap_or(false)
+}
+
+/// 无需等待返回值的轻量 CDP 调用（用于 Screencast Ack、实时鼠标/键盘输入等低延迟路径）。
+fn send_cdp_fire_and_forget<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    method: &str,
+    params: Value,
+) -> bool
+where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    let Ok(message_id) = allocate_devtools_message_id() else {
+        return false;
+    };
+    let Ok(bytes) = serde_json::to_vec(&json!({
+        "id": message_id,
+        "method": method,
+        "params": params,
+    })) else {
+        return false;
+    };
+    webview.send_dev_tools_message(&bytes).is_ok()
+}
+
+/// 将远程容器逻辑尺寸与 DPR 折算为 `Page.startScreencast` 的物理像素上限。
+fn compute_screencast_bounds(width: f64, height: f64, dpr: f64) -> (u32, u32) {
+    let scale = dpr.clamp(1.0, 2.0);
+    let max_w = (width.clamp(320.0, 2560.0) * scale)
+        .round()
+        .clamp(320.0, 2560.0) as u32;
+    let max_h = (height.clamp(240.0, 2000.0) * scale)
+        .round()
+        .clamp(240.0, 2560.0) as u32;
+    (max_w, max_h)
+}
+
+/// 当 Tab 未在桌面屏幕上显示时，将其屏幕外视口尺寸同步为远程容器尺寸，消除留白与拉伸模糊。
+fn sync_remote_viewport<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    tab_id: &str,
+    width: f64,
+    height: f64,
+) {
+    if tab_visible(tab_id) {
+        return;
+    }
+    let target_w = width.clamp(320.0, 2560.0).round();
+    let target_h = height.clamp(240.0, 2000.0).round();
+    let changed = {
+        let Ok(mut map) = tabs_map().lock() else {
+            return;
+        };
+        let Some(meta) = map.get_mut(tab_id) else {
+            return;
+        };
+        meta.remote_seen = Some(Instant::now());
+        if (meta.width - target_w).abs() >= 2.0 || (meta.height - target_h).abs() >= 2.0 {
+            meta.width = target_w;
+            meta.height = target_h;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        apply_native_state(app, tab_id);
+    }
+}
+
+/// 处理 CDP `Page.screencastFrame` 事件：
+/// 注意本回调运行在 CEF UI（主）线程上，**严禁**在此线程同步调用 `webview.send_dev_tools_message`
+/// （后者会向主线程投递消息并 `rx.recv()` 等待回复，导致主线程自死锁）。
+/// 因此把 Ack 与 Base64 解码全部丢给 `spawn_blocking` 异步执行。
+fn handle_screencast_frame_event<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    tab_id: &str,
+    params: &[u8],
+) where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    let app = app.clone();
+    let tab_id = tab_id.to_owned();
+    let raw = params.to_vec();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(payload) = serde_json::from_slice::<Value>(&raw) else {
+            return;
+        };
+        if let Some(session_id) = payload.get("sessionId").and_then(Value::as_i64) {
+            if let Ok(webview) = get_child_webview(&app, &tab_id) {
+                let _ = send_cdp_fire_and_forget(
+                    &webview,
+                    "Page.screencastFrameAck",
+                    json!({ "sessionId": session_id }),
+                );
+            }
+        }
+        let Some(data_b64) = payload.get("data").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
+            return;
+        };
+        let meta_obj = payload.get("metadata");
+        let meta_w = meta_obj
+            .and_then(|m| m.get("deviceWidth"))
+            .and_then(Value::as_f64);
+        let meta_h = meta_obj
+            .and_then(|m| m.get("deviceHeight"))
+            .and_then(Value::as_f64);
+
+        let (fallback_w, fallback_h, url, title) = tabs_map()
+            .lock()
+            .ok()
+            .and_then(|mut map| {
+                let meta = map.get_mut(&tab_id)?;
+                meta.remote_seen = Some(Instant::now());
+                Some((meta.width, meta.height, meta.url.clone(), meta.title.clone()))
+            })
+            .unwrap_or((1280.0, 800.0, String::new(), String::new()));
+
+        let width = meta_w.filter(|v| *v > 0.0).unwrap_or(fallback_w);
+        let height = meta_h.filter(|v| *v > 0.0).unwrap_or(fallback_h);
+
+        let frame = Arc::new(BrowserStreamFrame {
+            bytes,
+            width,
+            height,
+            url,
+            title,
+            mime: "image/jpeg",
+        });
+
+        if let Ok(mut map) = screencasts().lock() {
+            if let Some(entry) = map.get_mut(&tab_id) {
+                entry.has_frame = true;
+                let _ = entry.tx.send(Some(frame));
+            }
+        }
+    });
+}
+
+/// 补截一帧静态画面（用于首帧保底或手动刷新，防止完全静止页面在 Screencast 启动后长时间无帧）。
+async fn push_snapshot_frame<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview: &tauri::Webview<R>,
+    tab_id: &str,
+) where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    let Ok(res) = cdp_call(
+        app,
+        webview,
+        tab_id,
+        "Page.captureScreenshot",
+        json!({
+            "format": "jpeg",
+            "quality": 85,
+            "fromSurface": true,
+        }),
+        6_000,
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(data_b64) = res.get("data").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
+        return;
+    };
+    let (width, height, url, title) = tabs_map()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            let meta = map.get(tab_id)?;
+            Some((meta.width, meta.height, meta.url.clone(), meta.title.clone()))
+        })
+        .unwrap_or((1280.0, 800.0, String::new(), String::new()));
+    let frame = Arc::new(BrowserStreamFrame {
+        bytes,
+        width,
+        height,
+        url,
+        title,
+        mime: "image/jpeg",
+    });
+    if let Ok(mut map) = screencasts().lock() {
+        if let Some(entry) = map.get_mut(tab_id) {
+            entry.has_frame = true;
+            let _ = entry.tx.send(Some(frame));
+        }
+    }
+}
+
+/// 将 WebSocket 传来的鼠标/键盘控制事件直接经 CDP 派发给宿主 CEF WebView。
+fn dispatch_stream_control<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview: &tauri::Webview<R>,
+    tab_id: &str,
+    ctrl: BrowserStreamControl,
+) where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    match ctrl {
+        BrowserStreamControl::Resize { width, height, dpr } => {
+            sync_remote_viewport(app, tab_id, width, height);
+            let (max_w, max_h) = compute_screencast_bounds(width, height, dpr);
+            let _ = send_cdp_fire_and_forget(
+                webview,
+                "Page.startScreencast",
+                json!({
+                    "format": "jpeg",
+                    "quality": 85,
+                    "maxWidth": max_w,
+                    "maxHeight": max_h,
+                    "everyNthFrame": 1,
+                }),
+            );
+        }
+        BrowserStreamControl::Mouse {
+            kind,
+            x,
+            y,
+            button,
+            buttons,
+            click_count,
+            delta_x,
+            delta_y,
+            modifiers,
+        } => {
+            let x = x.max(0.0);
+            let y = y.max(0.0);
+            let modifiers = modifiers.unwrap_or(0);
+            match kind.as_str() {
+                "wheel" => {
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": delta_x.unwrap_or(0.0),
+                            "deltaY": delta_y.unwrap_or(0.0),
+                            "modifiers": modifiers,
+                        }),
+                    );
+                }
+                "move" => {
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "button": button.unwrap_or_else(|| "none".to_owned()),
+                            "buttons": buttons.unwrap_or(0),
+                            "modifiers": modifiers,
+                        }),
+                    );
+                }
+                "down" => {
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": button.unwrap_or_else(|| "left".to_owned()),
+                            "buttons": buttons.unwrap_or(1),
+                            "clickCount": click_count.unwrap_or(1),
+                            "modifiers": modifiers,
+                        }),
+                    );
+                }
+                "up" => {
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseReleased",
+                            "x": x,
+                            "y": y,
+                            "button": button.unwrap_or_else(|| "left".to_owned()),
+                            "buttons": buttons.unwrap_or(0),
+                            "clickCount": click_count.unwrap_or(1),
+                            "modifiers": modifiers,
+                        }),
+                    );
+                }
+                "dblclick" => {
+                    let btn = button.unwrap_or_else(|| "left".to_owned());
+                    for count in [1_i64, 2_i64] {
+                        let _ = send_cdp_fire_and_forget(
+                            webview,
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": "mousePressed",
+                                "x": x,
+                                "y": y,
+                                "button": btn,
+                                "buttons": 1,
+                                "clickCount": count,
+                                "modifiers": modifiers,
+                            }),
+                        );
+                        let _ = send_cdp_fire_and_forget(
+                            webview,
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": "mouseReleased",
+                                "x": x,
+                                "y": y,
+                                "button": btn,
+                                "buttons": 0,
+                                "clickCount": count,
+                                "modifiers": modifiers,
+                            }),
+                        );
+                    }
+                }
+                _ => {
+                    let btn = button.unwrap_or_else(|| "left".to_owned());
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers }),
+                    );
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": btn,
+                            "buttons": 1,
+                            "clickCount": click_count.unwrap_or(1),
+                            "modifiers": modifiers,
+                        }),
+                    );
+                    let _ = send_cdp_fire_and_forget(
+                        webview,
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseReleased",
+                            "x": x,
+                            "y": y,
+                            "button": btn,
+                            "buttons": 0,
+                            "clickCount": click_count.unwrap_or(1),
+                            "modifiers": modifiers,
+                        }),
+                    );
+                }
+            }
+        }
+        BrowserStreamControl::Key {
+            kind,
+            key,
+            code,
+            text,
+            modifiers,
+            vk,
+        } => {
+            let cdp_type = if kind == "up" { "keyUp" } else { "rawKeyDown" };
+            let modifiers = modifiers.unwrap_or(0);
+            let mut payload = json!({
+                "type": cdp_type,
+                "key": key,
+                "modifiers": modifiers,
+            });
+            if let Some(code) = code.filter(|s| !s.is_empty()) {
+                payload["code"] = Value::String(code);
+            }
+            if let Some(vk) = vk.filter(|v| *v > 0) {
+                payload["windowsVirtualKeyCode"] = json!(vk);
+                payload["nativeVirtualKeyCode"] = json!(vk);
+            }
+            if cdp_type == "rawKeyDown" {
+                if let Some(t) = text.filter(|s| !s.is_empty()) {
+                    // 带可打印字符且无 Ctrl/Alt/Meta 修饰键时，用 keyDown 让 Chromium 同时触发 char 事件。
+                    if modifiers & (2 | 1 | 4) == 0 {
+                        payload["type"] = Value::String("keyDown".to_owned());
+                        payload["text"] = Value::String(t.clone());
+                        payload["unmodifiedText"] = Value::String(t);
+                    }
+                }
+            }
+            let _ = send_cdp_fire_and_forget(webview, "Input.dispatchKeyEvent", payload);
+        }
+        BrowserStreamControl::InsertText { text } => {
+            if !text.is_empty() {
+                let _ = send_cdp_fire_and_forget(
+                    webview,
+                    "Input.insertText",
+                    json!({ "text": text }),
+                );
+            }
+        }
+        BrowserStreamControl::Refresh => {
+            let app = app.clone();
+            let webview = webview.clone();
+            let tab_id = tab_id.to_owned();
+            tauri::async_runtime::spawn(async move {
+                push_snapshot_frame(&app, &webview, &tab_id).await;
+            });
+        }
+    }
+}
+
+/// 为远程 WebSocket 客户端启动 CDP Screencast 实时投屏会话。
+pub fn start_browser_stream<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    tab_id: String,
+    url: Option<String>,
+    width: f64,
+    height: f64,
+    dpr: f64,
+) -> Option<BrowserStreamSession>
+where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    if *crate::HEADLESS {
+        return None;
+    }
+
+    let rx = {
+        let mut map = screencasts().lock().ok()?;
+        let entry = map.entry(tab_id.clone()).or_insert_with(|| {
+            let (tx, _) = tokio::sync::watch::channel(None);
+            ScreencastEntry {
+                tx,
+                subscribers: 0,
+                has_frame: false,
+            }
+        });
+        entry.subscribers += 1;
+        entry.tx.subscribe()
+    };
+
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    tauri::async_runtime::spawn(async move {
+        let req_w = width.clamp(320.0, 2560.0).round();
+        let req_h = height.clamp(240.0, 2000.0).round();
+
+        // open_tab / ensure_cdp_observer / send_dev_tools_message 内部会同步等主线程，放到 blocking 池。
+        let init_app = app.clone();
+        let init_tab_id = tab_id.clone();
+        let init_url = url.clone();
+        let webview = match tauri::async_runtime::spawn_blocking(move || {
+            let webview = match get_child_webview(&init_app, &init_tab_id) {
+                Ok(w) => w,
+                Err(_) => {
+                    let open_args = BrowserActionArgs {
+                        action: "open".to_owned(),
+                        tab_id: Some(init_tab_id.clone()),
+                        url: init_url,
+                        width: Some(req_w),
+                        height: Some(req_h),
+                        visible: Some(false),
+                        ..Default::default()
+                    };
+                    open_tab(&init_app, &open_args, true)?;
+                    get_child_webview(&init_app, &init_tab_id)?
+                }
+            };
+            ensure_remote_active(&init_app, &init_tab_id, req_w, req_h);
+            sync_remote_viewport(&init_app, &init_tab_id, req_w, req_h);
+            ensure_cdp_observer(&init_app, &webview, &init_tab_id)?;
+            let (max_w, max_h) = compute_screencast_bounds(req_w, req_h, dpr);
+            let _ = send_cdp_fire_and_forget(
+                &webview,
+                "Page.startScreencast",
+                json!({
+                    "format": "jpeg",
+                    "quality": 85,
+                    "maxWidth": max_w,
+                    "maxHeight": max_h,
+                    "everyNthFrame": 1,
+                }),
+            );
+            Ok::<_, AppCommandError>(webview)
+        })
+        .await
+        {
+            Ok(Ok(w)) => w,
+            Ok(Err(err)) => {
+                tracing::warn!("[browser-stream] init failed for `{tab_id}`: {}", err.message);
+                decrement_screencast(&app, &tab_id);
+                return;
+            }
+            Err(err) => {
+                tracing::warn!("[browser-stream] init join failed for `{tab_id}`: {err}");
+                decrement_screencast(&app, &tab_id);
+                return;
+            }
+        };
+
+        // 首帧保底：新开 Tab 或完全静止页面在 200ms / 800ms 内未产生 Screencast 帧时主动补截一帧。
+        {
+            let snap_app = app.clone();
+            let snap_webview = webview.clone();
+            let snap_tab_id = tab_id.clone();
+            tauri::async_runtime::spawn(async move {
+                for delay_ms in [200_u64, 600_u64] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let needs_snapshot = screencasts()
+                        .lock()
+                        .ok()
+                        .and_then(|map| {
+                            map.get(&snap_tab_id)
+                                .map(|e| e.subscribers > 0 && !e.has_frame)
+                        })
+                        .unwrap_or(false);
+                    if !needs_snapshot {
+                        break;
+                    }
+                    push_snapshot_frame(&snap_app, &snap_webview, &snap_tab_id).await;
+                }
+            });
+        }
+
+        while let Some(ctrl) = control_rx.recv().await {
+            let ctrl_app = app.clone();
+            let ctrl_webview = webview.clone();
+            let ctrl_tab_id = tab_id.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                dispatch_stream_control(&ctrl_app, &ctrl_webview, &ctrl_tab_id, ctrl);
+            })
+            .await;
+        }
+
+        let stop_app = app.clone();
+        let stop_tab_id = tab_id.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            decrement_screencast(&stop_app, &stop_tab_id);
+        })
+        .await;
+    });
+
+    Some(BrowserStreamSession {
+        frames: rx,
+        control: control_tx,
+    })
+}
+
+fn decrement_screencast<R: tauri::Runtime>(app: &AppHandle<R>, tab_id: &str)
+where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    let should_stop = {
+        let Ok(mut map) = screencasts().lock() else {
+            return;
+        };
+        let Some(entry) = map.get_mut(tab_id) else {
+            return;
+        };
+        entry.subscribers = entry.subscribers.saturating_sub(1);
+        if entry.subscribers == 0 {
+            map.remove(tab_id);
+            true
+        } else {
+            false
+        }
+    };
+    if should_stop {
+        if let Ok(webview) = get_child_webview(app, tab_id) {
+            let _ = send_cdp_fire_and_forget(&webview, "Page.stopScreencast", json!({}));
+        }
+    }
+}
+
+/// 浏览器页面缩放离散档位（百分比，范围 50%–200%）。
+const ZOOM_STEPS: &[u32] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+/// 将缩放百分比转换为 Chromium/CEF 的 `zoom_level`（`factor = 1.2^zoom_level`）。
+fn percent_to_zoom_level(percent: u32) -> f64 {
+    let clamped = percent.clamp(50, 200);
+    if clamped == 100 {
+        0.0
+    } else {
+        (f64::from(clamped) / 100.0).ln() / 1.2_f64.ln()
+    }
+}
+
+/// 将 CEF `zoom_level` 还原为 50–200 范围内的百分比整数。
+fn zoom_level_to_percent(level: f64) -> u32 {
+    if !level.is_finite() {
+        return 100;
+    }
+    let raw = (1.2_f64.powf(level) * 100.0).round() as i64;
+    raw.clamp(50, 200) as u32
+}
+
+/// 按离散缩放档位计算下一个百分比。
+fn next_zoom_percent(current: u32, mode: &str) -> u32 {
+    match mode {
+        "in" => ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > current)
+            .unwrap_or(200),
+        "out" => ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < current)
+            .unwrap_or(50),
+        "reset" => 100,
+        _ => current.clamp(50, 200),
+    }
+}
+
+/// 向前端推送指定 Tab 的原生导航栈与加载态。
+fn emit_nav_state<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview: &tauri::Webview<R>,
+    tab_id: &str,
+    is_loading_override: Option<bool>,
+) where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    let app = app.clone();
+    let tab_id = tab_id.to_owned();
+    let _ = webview.with_cef_webview(move |view| {
+        use cef::ImplBrowser;
+        let browser = view.browser();
+        let can_go_back = browser.can_go_back() != 0;
+        let can_go_forward = browser.can_go_forward() != 0;
+        let is_loading = is_loading_override.unwrap_or_else(|| browser.is_loading() != 0);
+        let _ = app.emit(
+            "browser://nav-state",
+            json!({
+                "tabId": tab_id,
+                "canGoBack": can_go_back,
+                "canGoForward": can_go_forward,
+                "isLoading": is_loading,
+            }),
+        );
+    });
+}
+
+/// 异步查询指定 Tab 当前的 CEF 原生导航栈与加载态。
+async fn query_nav_state<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+) -> Result<Value, AppCommandError>
+where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    webview
+        .with_cef_webview(move |view| {
+            use cef::ImplBrowser;
+            let browser = view.browser();
+            let _ = tx.send(json!({
+                "canGoBack": browser.can_go_back() != 0,
+                "canGoForward": browser.can_go_forward() != 0,
+                "isLoading": browser.is_loading() != 0,
+            }));
+        })
+        .map_err(|e| AppCommandError::task_execution_failed(format!("nav_state failed: {e}")))?;
+    tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .map_err(|_| AppCommandError::task_execution_failed("nav_state timed out"))?
+        .map_err(|_| AppCommandError::task_execution_failed("nav_state channel closed"))
+}
+
 /// Agent 经控制面可用的操作；`eval` / `bounds` 只给界面用。
 const CONTROL_ACTIONS: &[&str] = &[
     "open",
@@ -584,6 +1864,7 @@ const CONTROL_ACTIONS: &[&str] = &[
     "back",
     "forward",
     "reload",
+    "stop",
     "snapshot",
     "console",
     "click",
@@ -690,14 +1971,187 @@ where
         "back" => {
             let tab_id = require_tab_id(&args)?;
             let webview = get_child_webview(&app, &tab_id)?;
-            let _ = webview.eval("window.history.back()");
+            webview
+                .with_cef_webview(|view| {
+                    use cef::ImplBrowser;
+                    let browser = view.browser();
+                    if browser.can_go_back() != 0 {
+                        browser.go_back();
+                    }
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!("browser back failed: {e}"))
+                })?;
+            emit_nav_state(&app, &webview, &tab_id, None);
             Ok(json!({ "ok": true }))
         }
         "forward" => {
             let tab_id = require_tab_id(&args)?;
             let webview = get_child_webview(&app, &tab_id)?;
-            let _ = webview.eval("window.history.forward()");
+            webview
+                .with_cef_webview(|view| {
+                    use cef::ImplBrowser;
+                    let browser = view.browser();
+                    if browser.can_go_forward() != 0 {
+                        browser.go_forward();
+                    }
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!("browser forward failed: {e}"))
+                })?;
+            emit_nav_state(&app, &webview, &tab_id, None);
             Ok(json!({ "ok": true }))
+        }
+        "stop" => {
+            let tab_id = require_tab_id(&args)?;
+            let webview = get_child_webview(&app, &tab_id)?;
+            webview
+                .with_cef_webview(|view| {
+                    use cef::ImplBrowser;
+                    view.browser().stop_load();
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!("browser stop failed: {e}"))
+                })?;
+            emit_nav_state(&app, &webview, &tab_id, Some(false));
+            Ok(json!({ "ok": true }))
+        }
+        "nav_state" => {
+            let tab_id = require_tab_id(&args)?;
+            let webview = get_child_webview(&app, &tab_id)?;
+            query_nav_state(&webview).await
+        }
+        "devtools" => {
+            let tab_id = require_tab_id(&args)?;
+            let webview = get_child_webview(&app, &tab_id)?;
+            let mode = args.mode.as_deref().unwrap_or("toggle").to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            webview
+                .with_cef_webview(move |view| {
+                    use cef::{ImplBrowser, ImplBrowserHost};
+                    let open = if let Some(host) = view.browser().host() {
+                        let currently_open = host.has_dev_tools() != 0;
+                        match mode.as_str() {
+                            "open" => {
+                                if !currently_open {
+                                    host.show_dev_tools(None, None, None, None);
+                                }
+                                true
+                            }
+                            "close" => {
+                                if currently_open {
+                                    host.close_dev_tools();
+                                }
+                                false
+                            }
+                            _ => {
+                                if currently_open {
+                                    host.close_dev_tools();
+                                    false
+                                } else {
+                                    host.show_dev_tools(None, None, None, None);
+                                    true
+                                }
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let _ = tx.send(open);
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!("browser devtools failed: {e}"))
+                })?;
+            let open = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .unwrap_or(false);
+            Ok(json!({ "open": open }))
+        }
+        "find" => {
+            let tab_id = require_tab_id(&args)?;
+            let webview = get_child_webview(&app, &tab_id)?;
+            let query = args.query.clone().unwrap_or_default();
+            let forward = i32::from(args.forward.unwrap_or(true));
+            let match_case = i32::from(args.match_case.unwrap_or(false));
+            let find_next = i32::from(args.find_next.unwrap_or(false));
+            webview
+                .with_cef_webview(move |view| {
+                    use cef::{ImplBrowser, ImplBrowserHost};
+                    let Some(host) = view.browser().host() else {
+                        return;
+                    };
+                    if query.is_empty() {
+                        host.stop_finding(1);
+                    } else {
+                        let search_text = cef::CefString::from(query.as_str());
+                        host.find(Some(&search_text), forward, match_case, find_next);
+                    }
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!("browser find failed: {e}"))
+                })?;
+            Ok(json!({ "ok": true }))
+        }
+        "stop_find" => {
+            let tab_id = require_tab_id(&args)?;
+            let webview = get_child_webview(&app, &tab_id)?;
+            webview
+                .with_cef_webview(|view| {
+                    use cef::{ImplBrowser, ImplBrowserHost};
+                    if let Some(host) = view.browser().host() {
+                        host.stop_finding(1);
+                    }
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!(
+                        "browser stop_find failed: {e}"
+                    ))
+                })?;
+            Ok(json!({ "ok": true }))
+        }
+        "zoom" => {
+            let tab_id = require_tab_id(&args)?;
+            let webview = get_child_webview(&app, &tab_id)?;
+            let mode = args.mode.clone();
+            let explicit_percent = args.percent;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            webview
+                .with_cef_webview(move |view| {
+                    use cef::{ImplBrowser, ImplBrowserHost};
+                    let percent = if let Some(host) = view.browser().host() {
+                        let current = zoom_level_to_percent(host.zoom_level());
+                        if let Some(p) = explicit_percent {
+                            let target = p.clamp(50, 200);
+                            host.set_zoom_level(percent_to_zoom_level(target));
+                            target
+                        } else if let Some(m) = mode.as_deref() {
+                            match m {
+                                "in" | "out" | "reset" => {
+                                    let target = next_zoom_percent(current, m);
+                                    host.set_zoom_level(percent_to_zoom_level(target));
+                                    target
+                                }
+                                _ => current,
+                            }
+                        } else {
+                            current
+                        }
+                    } else {
+                        100
+                    };
+                    let _ = tx.send(percent);
+                })
+                .map_err(|e| {
+                    AppCommandError::task_execution_failed(format!("browser zoom failed: {e}"))
+                })?;
+            let percent = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .unwrap_or(100);
+            Ok(json!({ "percent": percent }))
         }
         "reload" => {
             let tab_id = require_tab_id(&args)?;
@@ -713,6 +2167,15 @@ where
         "close" => {
             let tab_id = require_tab_id(&args)?;
             if let Ok(webview) = get_child_webview(&app, &tab_id) {
+                // 关闭 Tab 时一并关闭关联的 DevTools 窗口，避免残留孤儿调试窗口。
+                let _ = webview.with_cef_webview(|view| {
+                    use cef::{ImplBrowser, ImplBrowserHost};
+                    if let Some(host) = view.browser().host() {
+                        if host.has_dev_tools() != 0 {
+                            host.close_dev_tools();
+                        }
+                    }
+                });
                 let _ = webview.close();
             }
             if let Ok(mut map) = tabs_map().lock() {
@@ -723,6 +2186,15 @@ where
             }
             if let Ok(mut set) = cdp_observers().lock() {
                 set.remove(&tab_id);
+            }
+            if let Ok(mut set) = cdp_bridged().lock() {
+                set.remove(&tab_id);
+            }
+            if let Ok(mut list) = active_downloads().lock() {
+                list.retain(|item| item.tab_id != tab_id);
+            }
+            if let Ok(mut map) = screencasts().lock() {
+                map.remove(&tab_id);
             }
             Ok(json!({ "closed": tab_id }))
         }
@@ -768,14 +2240,23 @@ where
                 .as_deref()
                 .ok_or_else(|| AppCommandError::invalid_input("selector is required"))?;
             let webview = get_child_webview(&app, &tab_id)?;
-            let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+            let resolved_sel = resolve_browser_selector(selector);
+            let sel_json = serde_json::to_string(&resolved_sel).unwrap_or_else(|_| "\"\"".into());
             let script = format!(
                 r#"(() => {{
                   const el = document.querySelector({sel_json});
-                  if (!el) return {{ ok: false, error: "element not found" }};
+                  if (!el) return {{ ok: false, error: "element not found (hint: re-run snapshot to refresh @eN refs)" }};
+                  if (el.disabled || el.getAttribute("aria-disabled") === "true") {{
+                    return {{ ok: false, error: "element is disabled" }};
+                  }}
+                  const rect = el.getBoundingClientRect();
+                  const style = window.getComputedStyle(el);
+                  if (style.display === "none" || style.visibility === "hidden" || (rect.width === 0 && rect.height === 0)) {{
+                    return {{ ok: false, error: "element is not visible" }};
+                  }}
                   el.scrollIntoView({{ block: "center" }});
                   el.click();
-                  return {{ ok: true, tag: el.tagName, text: (el.innerText || "").slice(0, 120) }};
+                  return {{ ok: true, tag: el.tagName, text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 120) }};
                 }})()"#
             );
             eval_json(&webview, &script, args.timeout_ms.unwrap_or(5_000)).await
@@ -788,15 +2269,25 @@ where
                 .ok_or_else(|| AppCommandError::invalid_input("selector is required"))?;
             let text = args.text.as_deref().unwrap_or_default();
             let webview = get_child_webview(&app, &tab_id)?;
-            let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+            let resolved_sel = resolve_browser_selector(selector);
+            let sel_json = serde_json::to_string(&resolved_sel).unwrap_or_else(|_| "\"\"".into());
             let txt_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
             let script = format!(
                 r#"(() => {{
                   const el = document.querySelector({sel_json});
-                  if (!el) return {{ ok: false, error: "element not found" }};
+                  if (!el) return {{ ok: false, error: "element not found (hint: re-run snapshot to refresh @eN refs)" }};
+                  if (el.disabled) return {{ ok: false, error: "element is disabled" }};
+                  el.scrollIntoView({{ block: "center" }});
                   el.focus();
                   if ("value" in el) {{
-                    el.value = {txt_json};
+                    const proto = el.tagName === "TEXTAREA"
+                      ? HTMLTextAreaElement.prototype
+                      : el.tagName === "SELECT"
+                        ? HTMLSelectElement.prototype
+                        : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                    if (setter) setter.call(el, {txt_json});
+                    else el.value = {txt_json};
                     el.dispatchEvent(new Event("input", {{ bubbles: true }}));
                     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
                   }} else if (el.isContentEditable) {{
@@ -834,6 +2325,7 @@ where
             ensure_remote_active(&app, &tab_id, req_w, req_h);
             let quality = args.quality.unwrap_or(72).clamp(35, 95);
             let res = cdp_call(
+                &app,
                 &webview,
                 &tab_id,
                 "Page.captureScreenshot",
@@ -878,6 +2370,7 @@ where
                     let dx = args.delta_x.unwrap_or(0.0);
                     let dy = args.delta_y.unwrap_or(0.0);
                     cdp_call(
+                        &app,
                         &webview,
                         &tab_id,
                         "Input.dispatchMouseEvent",
@@ -894,6 +2387,7 @@ where
                 }
                 _ => {
                     let _ = cdp_call(
+                        &app,
                         &webview,
                         &tab_id,
                         "Input.dispatchMouseEvent",
@@ -902,6 +2396,7 @@ where
                     )
                     .await;
                     cdp_call(
+                        &app,
                         &webview,
                         &tab_id,
                         "Input.dispatchMouseEvent",
@@ -916,6 +2411,7 @@ where
                     )
                     .await?;
                     cdp_call(
+                        &app,
                         &webview,
                         &tab_id,
                         "Input.dispatchMouseEvent",
@@ -940,6 +2436,7 @@ where
             let timeout = args.timeout_ms.unwrap_or(4_000);
             if let Some(text) = args.text.as_deref().filter(|s| !s.is_empty()) {
                 cdp_call(
+                    &app,
                     &webview,
                     &tab_id,
                     "Input.insertText",
@@ -966,8 +2463,9 @@ where
                     down["text"] = Value::String(t.to_owned());
                     down["unmodifiedText"] = Value::String(t.to_owned());
                 }
-                cdp_call(&webview, &tab_id, "Input.dispatchKeyEvent", down, timeout).await?;
+                cdp_call(&app, &webview, &tab_id, "Input.dispatchKeyEvent", down, timeout).await?;
                 cdp_call(
+                    &app,
                     &webview,
                     &tab_id,
                     "Input.dispatchKeyEvent",
@@ -983,6 +2481,33 @@ where
             }
             Ok(json!({ "ok": true }))
         }
+        "theme_selection" => {
+            let color = args.color.as_deref().and_then(sanitize_selection_color);
+            if let Ok(mut guard) = selection_color_store().lock() {
+                *guard = color.clone();
+            }
+            if let Some(tab_id) = args
+                .tab_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(webview) = get_child_webview(&app, tab_id) {
+                    apply_selection_color_to_webview(&webview, color.as_deref());
+                }
+            } else {
+                let ids: Vec<String> = tabs_map()
+                    .lock()
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    if let Ok(webview) = get_child_webview(&app, &id) {
+                        apply_selection_color_to_webview(&webview, color.as_deref());
+                    }
+                }
+            }
+            Ok(json!({ "ok": true }))
+        }
         "fetch_rendered" => fetch_rendered(&app, &args).await,
         other => Err(AppCommandError::invalid_input(format!(
             "unsupported browser action: {other}"
@@ -995,7 +2520,10 @@ fn open_tab<R: tauri::Runtime>(
     app: &AppHandle<R>,
     args: &BrowserActionArgs,
     offscreen: bool,
-) -> Result<Value, AppCommandError> {
+) -> Result<Value, AppCommandError>
+where
+    R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
     let tab_id = require_tab_id(args)?;
     let url = normalize_url(args.url.as_deref().unwrap_or_default())?;
     ensure_not_app_origin(app, &url)?;
@@ -1029,10 +2557,16 @@ fn open_tab<R: tauri::Runtime>(
 
     let nav_app = app.clone();
     let nav_tab_id = tab_id.clone();
+    let load_app = app.clone();
+    let load_tab_id = tab_id.clone();
     let title_app = app.clone();
     let title_tab_id = tab_id.clone();
     let new_win_app = app.clone();
+    let download_app = app.clone();
+    let download_tab_id = tab_id.clone();
     let blocked_origin = app_origin(app);
+    let new_win_blocked_origin = blocked_origin.clone();
+    let download_blocked_origin = blocked_origin.clone();
 
     // 先建在屏幕外，再由 apply_native_state 摆到期望位置：建好之前到达的摆放也不丢，隐藏创建也不闪
     let bounds = match desktop_rect(&tab_id) {
@@ -1057,7 +2591,24 @@ fn open_tab<R: tauri::Runtime>(
                 "browser://navigated",
                 json!({ "tabId": nav_tab_id, "url": next_str }),
             );
+            if let Ok(webview) = get_child_webview(&nav_app, &nav_tab_id) {
+                emit_nav_state(&nav_app, &webview, &nav_tab_id, None);
+            }
             true
+        })
+        .on_page_load(move |webview, payload| {
+            let is_loading = matches!(payload.event(), tauri::webview::PageLoadEvent::Started);
+            emit_nav_state(&load_app, &webview, &load_tab_id, Some(is_loading));
+            ensure_cdp_bridge(&load_app, &webview, &load_tab_id);
+            if !is_loading {
+                let color = selection_color_store()
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if color.is_some() {
+                    apply_selection_color_to_webview(&webview, color.as_deref());
+                }
+            }
         })
         .on_document_title_changed(move |_webview, title| {
             if let Ok(mut map) = tabs_map().lock() {
@@ -1070,17 +2621,100 @@ fn open_tab<R: tauri::Runtime>(
                 json!({ "tabId": title_tab_id, "title": title }),
             );
         })
-        .on_new_window(move |target_url, _features| {
+        .on_new_window(move |target_url, features| {
+            // 安全红线：绝不允许外部网页或弹窗导航至 Berth App Origin。
+            if new_win_blocked_origin.as_deref()
+                == Some(target_url.origin().ascii_serialization().as_str())
+            {
+                return NewWindowResponse::Deny;
+            }
+            // 带显式尺寸或位置特征的弹窗（典型如 OAuth 授权窗口）放行原生弹窗，保留 window.opener。
+            if features.size().is_some() || features.position().is_some() {
+                return NewWindowResponse::Allow;
+            }
             let _ = new_win_app.emit(
                 "browser://open-tab",
                 json!({ "url": target_url.to_string() }),
             );
             NewWindowResponse::Deny
+        })
+        .on_download(move |_webview, event| {
+            match event {
+                DownloadEvent::Requested { url, destination } => {
+                    // 安全红线：禁止下载 Berth App Origin 资源。
+                    if download_blocked_origin.as_deref()
+                        == Some(url.origin().ascii_serialization().as_str())
+                    {
+                        return false;
+                    }
+                    let safe_name = sanitize_download_file_name(destination.as_path(), &url);
+                    let download_dir = resolve_download_dir(&download_app);
+                    let (final_name, final_path) =
+                        allocate_unique_download_path(&download_dir, &safe_name);
+                    *destination = final_path.clone();
+
+                    let id = format!("dl-{}", NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed));
+                    record_active_download(ActiveDownload {
+                        id: id.clone(),
+                        tab_id: download_tab_id.clone(),
+                        url: url.to_string(),
+                        file_name: final_name.clone(),
+                        path: final_path.clone(),
+                    });
+                    let _ = download_app.emit(
+                        "browser://download",
+                        json!({
+                            "tabId": download_tab_id,
+                            "id": id,
+                            "fileName": final_name,
+                            "path": final_path.to_string_lossy().to_string(),
+                            "state": "started",
+                        }),
+                    );
+                    true
+                }
+                DownloadEvent::Finished { url, path, success } => {
+                    if download_blocked_origin.as_deref()
+                        == Some(url.origin().ascii_serialization().as_str())
+                    {
+                        return true;
+                    }
+                    let url_str = url.to_string();
+                    let matched = take_active_download(&download_tab_id, &url_str, path.as_deref());
+                    let final_path = path
+                        .or_else(|| matched.as_ref().map(|entry| entry.path.clone()));
+                    let file_name = final_path
+                        .as_deref()
+                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| matched.as_ref().map(|entry| entry.file_name.clone()))
+                        .unwrap_or_else(|| sanitize_download_file_name(Path::new(""), &url));
+                    let id = matched
+                        .map(|entry| entry.id)
+                        .unwrap_or_else(|| {
+                            format!("dl-{}", NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed))
+                        });
+                    let _ = download_app.emit(
+                        "browser://download",
+                        json!({
+                            "tabId": download_tab_id,
+                            "id": id,
+                            "fileName": file_name,
+                            "path": final_path.map(|p| p.to_string_lossy().to_string()),
+                            "state": if success { "completed" } else { "failed" },
+                        }),
+                    );
+                    true
+                }
+                _ => true,
+            }
         });
 
-    window.add_child(builder).map_err(|e| {
+    let webview = window.add_child(builder).map_err(|e| {
         AppCommandError::task_execution_failed(format!("failed to create browser webview: {e}"))
     })?;
+    ensure_cdp_bridge(app, &webview, &tab_id);
 
     if let Ok(mut map) = tabs_map().lock() {
         map.insert(
@@ -1158,6 +2792,22 @@ async fn fetch_rendered<R: tauri::Runtime>(
     snapshot
 }
 
+/// 把 `@e12` / `ref=e12` 短编号解析为 `[data-berth-ref="e12"]`，其余原样作为 CSS selector。
+fn resolve_browser_selector(selector: &str) -> String {
+    let trimmed = selector.trim();
+    let ref_id = trimmed
+        .strip_prefix('@')
+        .or_else(|| trimmed.strip_prefix("ref="));
+    if let Some(id) = ref_id {
+        if let Some(rest) = id.strip_prefix('e') {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return format!(r#"[data-berth-ref="{id}"]"#);
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
 const SNAPSHOT_SCRIPT: &str = r#"(() => {
   const title = document.title || "";
   const url = location.href;
@@ -1179,5 +2829,60 @@ const SNAPSHOT_SCRIPT: &str = r#"(() => {
       placeholder: el.getAttribute("placeholder") || "",
       ariaLabel: el.getAttribute("aria-label") || "",
     }));
-  return { url, title, text, links, inputs };
+
+  // 清除旧短编号，为当前可见的可交互元素分配确定性 @eN 引用（参考 agent-browser / Playwright MCP）。
+  for (const prev of document.querySelectorAll("[data-berth-ref]")) {
+    prev.removeAttribute("data-berth-ref");
+  }
+  const INTERACTIVE_SEL = [
+    "a[href]",
+    "button",
+    "input:not([type='hidden'])",
+    "textarea",
+    "select",
+    "[role='button']",
+    "[role='link']",
+    "[role='tab']",
+    "[role='checkbox']",
+    "[role='menuitem']",
+    "[contenteditable='true']"
+  ].join(",");
+  const elements = [];
+  let seq = 1;
+  for (const el of document.querySelectorAll(INTERACTIVE_SEL)) {
+    if (elements.length >= 80) break;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+
+    const tag = el.tagName.toLowerCase();
+    const roleAttr = el.getAttribute("role") || "";
+    const role = roleAttr || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
+    const label = (
+      el.getAttribute("aria-label") ||
+      el.innerText ||
+      el.getAttribute("title") ||
+      el.getAttribute("placeholder") ||
+      el.getAttribute("name") ||
+      ""
+    ).replace(/\s+/g, " ").trim().slice(0, 100);
+    const href = tag === "a" && el.href && el.href.startsWith("http") ? el.href : "";
+    if (!label && !href && tag !== "input" && tag !== "textarea" && tag !== "select") continue;
+
+    const refId = `e${seq++}`;
+    el.setAttribute("data-berth-ref", refId);
+    const item = { ref: refId, role };
+    if (label) item.text = label;
+    if (href) item.href = href;
+    const ph = el.getAttribute("placeholder");
+    if (ph && ph !== label) item.placeholder = ph.slice(0, 80);
+    if ((tag === "input" || tag === "textarea" || tag === "select") && "value" in el && el.value) {
+      const t = (el.getAttribute("type") || "").toLowerCase();
+      item.value = t === "password" ? "***" : String(el.value).slice(0, 60);
+    }
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
+    elements.push(item);
+  }
+  return { url, title, text, links, inputs, elements };
 })()"#;

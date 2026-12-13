@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { TerminalDescriptor } from "@/lib/types"
 
 const api = vi.hoisted(() => ({
@@ -6,6 +6,24 @@ const api = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/api", () => api)
+
+// 记下订阅的事件回调，测试里手动触发
+const events = vi.hoisted(() => new Map<string, () => void>())
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: vi.fn(async (event: string, handler: () => void) => {
+    events.set(event, handler)
+    return () => {}
+  }),
+}))
+
+const transport = vi.hoisted(() => ({
+  listDeviceTerminals: vi.fn(),
+}))
+vi.mock("@/lib/transport/device", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport/device")>()),
+  ...transport,
+}))
 
 import {
   _resetTerminalInventoryQuery,
@@ -29,6 +47,13 @@ function descriptor(id: string): TerminalDescriptor {
     shell: "bash",
   } as unknown as TerminalDescriptor
 }
+
+beforeEach(() => {
+  transport.listDeviceTerminals.mockResolvedValue({
+    descriptors: [],
+    authoritative: [],
+  })
+})
 
 afterEach(() => {
   api.listTerminalSessions.mockReset()
@@ -176,5 +201,65 @@ describe("shared terminal inventory snapshot", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("device inventory authority", () => {
+  it("republishes when only a device's authority changes", async () => {
+    api.listTerminalSessions.mockResolvedValue([descriptor("t1")])
+    await refreshTerminalInventory()
+    const before = getTerminalInventoryQueryState()
+    expect(before.authoritativeDevices).toEqual([])
+
+    transport.listDeviceTerminals.mockResolvedValueOnce({
+      descriptors: [],
+      authoritative: [3],
+    })
+    await refreshTerminalInventory()
+    const after = getTerminalInventoryQueryState()
+    expect(after.descriptors).toBe(before.descriptors)
+    expect(after.authoritativeDevices).toEqual([3])
+  })
+
+  it("a failing device list does not fail the local inventory", async () => {
+    api.listTerminalSessions.mockResolvedValue([descriptor("t1")])
+    transport.listDeviceTerminals.mockRejectedValueOnce(new Error("tunnel"))
+    await expect(refreshTerminalInventory()).resolves.toHaveLength(1)
+    expect(getTerminalInventoryQueryState()).toMatchObject({
+      status: "ready",
+      authoritativeDevices: [],
+    })
+  })
+})
+
+describe("terminal://inventory-changed", () => {
+  it("rereads after a change, again when a read was already in flight", async () => {
+    api.listTerminalSessions.mockResolvedValue([descriptor("t1")])
+    await refreshTerminalInventory()
+    const changed = events.get("terminal://inventory-changed")
+    expect(changed).toBeDefined()
+
+    // 关闭 t1：清单变化推送后侧栏立即看到
+    api.listTerminalSessions.mockResolvedValue([])
+    changed!()
+    await vi.waitFor(() => expect(getTerminalInventorySnapshot()).toEqual([]))
+
+    // 推送到达时正在读的一轮早于这次变化：读完再读一轮，拿到 t2
+    let resolveStale!: (value: TerminalDescriptor[]) => void
+    api.listTerminalSessions.mockReturnValueOnce(
+      new Promise<TerminalDescriptor[]>((resolve) => {
+        resolveStale = resolve
+      })
+    )
+    const stale = refreshTerminalInventory()
+    api.listTerminalSessions.mockResolvedValue([descriptor("t2")])
+    changed!()
+    resolveStale([])
+    await stale
+    await vi.waitFor(() =>
+      expect(getTerminalInventorySnapshot().map((d) => d.terminalId)).toEqual([
+        "t2",
+      ])
+    )
   })
 })

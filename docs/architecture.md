@@ -110,6 +110,10 @@ src-tauri/terminal/cli/berth-cli/src/main.rs
 - 通过 `RemoteAccessStatus.isHeadless` 与注入 `window.__BERTH_HOST_HEADLESS__` 向前端报告无头状态，前端（`isHeadlessHost()`）直接隐藏桌面自更新、托盘与窗口专属调用；
 - 无显示器环境下 `berth-cli/src/gui_launch.rs` 与 `node/tunnel.rs` 直接通过 `std::env::current_exe()` 拉起 `berth serve`。
 
+服务器部署（`berth doctor` 的 `deploy:` 行检查后两条）：
+- 二进制用发布的 `berth-headless-<版本>-<target>`（ubuntu-22.04 构建，glibc ≥ 2.35 可用）；更旧的系统在同版本 glibc 的容器里编。不要拷贝高版本 glibc 编出的二进制再用 `ld-linux` 加载器包装：`current_exe()` 变成加载器，宿主与内嵌 termd 都拉不起。
+- 常驻进程是 `berth serve`，用 `berth service install`（root 需 `loginctl enable-linger root`）。不要让服务管理器常驻 `berth node serve`：它空闲 10 分钟正常退出，重启时连带杀掉它拉起的宿主与全部终端。
+
 ### 路径
 
 | 数据 | 根目录 | 解析入口 |

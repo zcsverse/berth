@@ -2,16 +2,20 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use berth_node::api::Lane;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::client::conn::http1 as client_http1;
 use hyper::header::{
-    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_TYPE, COOKIE, LOCATION,
-    SET_COOKIE, UPGRADE,
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE,
+    COOKIE, ETAG, IF_NONE_MATCH, LOCATION, SET_COOKIE, UPGRADE,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -22,15 +26,20 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::hub::gateway::GatewayPool;
 use crate::hub::store::{DeviceRegistration, HubStore};
+use crate::hub::sync_store::{HubSyncStore, SyncStoreError};
 pub use crate::protocol::{
     HeartbeatRequest, HeartbeatResponse, HubStatusResponse, JoinRequest, JoinResponse, PeerInfo,
     PeersResponse,
+};
+use crate::protocol::{
+    DeleteSyncItemRequest, GetItemOutcome, PutSyncItemRequest, SyncItemHeader, SyncKind,
+    WriteItemOutcome, MAX_SYNC_BODY_BYTES,
 };
 use crate::{MeshError, NodeId};
 
@@ -55,9 +64,22 @@ struct LoginRequest {
     password: String,
 }
 
+/// SSE 实时推送广播通道容量。
+const SYNC_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// SSE 保活心跳间隔（秒）。
+const SSE_KEEPALIVE_SECS: u64 = 25;
+
+/// SSE 定时复验设备凭据间隔（秒），确保独立 CLI 进程写磁盘撤权后远早于 30s 断开旧流。
+const SSE_AUTH_RECHECK_SECS: u64 = 5;
+
 #[derive(Clone)]
 struct ApiState {
     store: HubStore,
+    sync_store: HubSyncStore,
+    sync_events: broadcast::Sender<SyncItemHeader>,
+    revoked_nodes: broadcast::Sender<String>,
+    shutdown_watch: watch::Receiver<bool>,
     gateway: Arc<GatewayPool>,
     hub_node_id: NodeId,
     api_addr: SocketAddr,
@@ -68,12 +90,20 @@ struct ApiState {
 /// 控制面与网关 HTTP/HTTPS 服务运行句柄。
 pub(crate) struct HubApiHandle {
     pub(crate) local_addr: SocketAddr,
+    revoked_nodes: broadcast::Sender<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_watch_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl HubApiHandle {
+    /// 通知全部活跃 SSE 订阅流：指定设备已被吊销，立即断开其推送连接。
+    pub(crate) fn notify_device_revoked(&self, node_id: &str) {
+        let _ = self.revoked_nodes.send(node_id.to_owned());
+    }
+
     pub(crate) async fn shutdown(mut self) {
+        let _ = self.shutdown_watch_tx.send(true);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -85,6 +115,7 @@ impl HubApiHandle {
 pub(crate) async fn spawn_api_server(
     bind_addr: SocketAddr,
     store: HubStore,
+    sync_store: HubSyncStore,
     gateway: Arc<GatewayPool>,
     hub_node_id: NodeId,
     relay_url: String,
@@ -98,8 +129,15 @@ pub(crate) async fn spawn_api_server(
 
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let (sync_events, _) = broadcast::channel(SYNC_EVENT_CHANNEL_CAPACITY);
+    let (revoked_nodes, _) = broadcast::channel(128);
+    let (shutdown_watch_tx, shutdown_watch) = watch::channel(false);
     let state = Arc::new(ApiState {
         store,
+        sync_store,
+        sync_events,
+        revoked_nodes: revoked_nodes.clone(),
+        shutdown_watch,
         gateway,
         hub_node_id,
         api_addr: local_addr,
@@ -152,7 +190,9 @@ pub(crate) async fn spawn_api_server(
 
     Ok(HubApiHandle {
         local_addr,
+        revoked_nodes,
         shutdown_tx: Some(shutdown_tx),
+        shutdown_watch_tx,
         task,
     })
 }
@@ -189,6 +229,9 @@ async fn handle_request(state: Arc<ApiState>, req: Request<Incoming>) -> Respons
         (&Method::POST, "/hub/heartbeat") => handle_heartbeat(state, req).await,
         (&Method::GET, "/hub/peers") => handle_peers(state, req).await,
         (&Method::GET, "/hub/status") => handle_status(state),
+        (&Method::GET, "/hub/sync/changes") => handle_sync_changes(state, req),
+        (&Method::GET, "/hub/sync/events") => handle_sync_events(state, req),
+        _ if path.starts_with("/hub/sync/items/") => handle_sync_item(state, req, &path).await,
         (&Method::POST, "/hub/login") => handle_gateway_login(state, req).await,
         (&Method::POST, "/hub/logout") => handle_gateway_logout(state, req),
         (&Method::GET, "/") => handle_gateway_index(state, &req, false),
@@ -316,6 +359,7 @@ async fn handle_peers(state: Arc<ApiState>, req: Request<Incoming>) -> Response<
             version: dev.version,
             last_seen: dev.last_seen,
             relay_url: state.relay_url.clone(),
+            controller: Some(dev.controller),
         })
         .collect();
 
@@ -353,6 +397,404 @@ fn handle_status(state: Arc<ApiState>) -> Response<RespBody> {
             active_tokens,
         },
     )
+}
+
+// ─── Hub 轻量同步 API 与 SSE 实时推送 ───────────────────────────────────
+
+/// 校验长期设备凭据并返回认证主体的 `node_id`；未认证或已吊销返回 401。
+fn authenticate_sync_request(
+    state: &ApiState,
+    req: &Request<Incoming>,
+) -> Result<String, Response<RespBody>> {
+    let Some(credential) = extract_bearer_token(req) else {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "missing device credential",
+        ));
+    };
+    match state.store.authenticate_device(&credential) {
+        Ok(Some(node_id)) => Ok(node_id),
+        Ok(None) => Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid device credential",
+        )),
+        Err(err) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+        )),
+    }
+}
+
+fn handle_sync_changes(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+    if let Err(resp) = authenticate_sync_request(&state, &req) {
+        return resp;
+    }
+
+    let query = req.uri().query().unwrap_or_default();
+    let mut since_seq = 0u64;
+    let mut kind: Option<SyncKind> = None;
+    let mut limit: Option<usize> = None;
+
+    for (k, v) in parse_query_pairs(query) {
+        match k.as_str() {
+            "since_seq" => match v.parse::<u64>() {
+                Ok(parsed) => since_seq = parsed,
+                Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid since_seq"),
+            },
+            "kind" => {
+                if !v.is_empty() {
+                    match SyncKind::from_str(&v) {
+                        Ok(parsed) => kind = Some(parsed),
+                        Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
+                    }
+                }
+            }
+            "limit" => match v.parse::<usize>() {
+                Ok(parsed) if parsed > 0 => limit = Some(parsed),
+                _ => return json_error(StatusCode::BAD_REQUEST, "invalid limit"),
+            },
+            _ => {}
+        }
+    }
+
+    match state.sync_store.sync_changes(since_seq, kind, limit) {
+        Ok(resp) => json_ok(StatusCode::OK, &resp),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+fn handle_sync_events(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+    let Some(credential) = extract_bearer_token(&req) else {
+        return json_error(StatusCode::UNAUTHORIZED, "missing device credential");
+    };
+    let caller_node_id = match state.store.authenticate_device(&credential) {
+        Ok(Some(id)) => id,
+        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, "invalid device credential"),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+
+    let store = state.store.clone();
+    let mut rx = state.sync_events.subscribe();
+    let mut revoked_rx = state.revoked_nodes.subscribe();
+    let mut shutdown_rx = state.shutdown_watch.clone();
+    let (tx, body_rx) = mpsc::channel::<Bytes>(128);
+
+    // 立即写入首条注释帧，使客户端在首个事件到来前就能收到 200 OK 响应头。
+    let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
+
+    tokio::spawn(async move {
+        let mut keepalive = tokio::time::interval(Duration::from_secs(SSE_KEEPALIVE_SECS));
+        keepalive.tick().await;
+        let mut auth_recheck = tokio::time::interval(Duration::from_secs(SSE_AUTH_RECHECK_SECS));
+        auth_recheck.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                revoked = revoked_rx.recv() => {
+                    match revoked {
+                        Ok(revoked_node_id) if revoked_node_id == caller_node_id => {
+                            // 设备已被吊销：立即关闭该 SSE 连接，禁止继续接收实时变更。
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // 广播通道溢出时主动复验凭据，避免漏掉吊销通知。
+                            if matches!(store.authenticate_device(&credential), Ok(None)) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = auth_recheck.tick() => {
+                    // 定时通过磁盘 mtime 感知独立 CLI 进程的撤权操作，无需依赖进程内通知。
+                    if matches!(store.authenticate_device(&credential), Ok(None)) {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                        break;
+                    }
+                }
+                event = rx.recv() => {
+                    // 推送任意新变更前复验凭据，避免独立 CLI 撤权后的窗口期继续泄漏新事件。
+                    if matches!(store.authenticate_device(&credential), Ok(None)) {
+                        break;
+                    }
+                    match event {
+                        Ok(header) => {
+                            let Ok(json) = serde_json::to_string(&header) else {
+                                continue;
+                            };
+                            let frame = format!("id: {}\nevent: change\ndata: {json}\n\n", header.seq);
+                            if tx.send(Bytes::from(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let frame = format!("event: lagged\ndata: {{\"skipped\":{skipped}}}\n\n");
+                            if tx.send(Bytes::from(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(CACHE_CONTROL, "no-cache")
+        .body(ChannelBody { rx: body_rx }.boxed())
+        .expect("build sse response")
+}
+
+async fn handle_sync_item(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    path: &str,
+) -> Response<RespBody> {
+    let caller_node_id = match authenticate_sync_request(&state, &req) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let (kind, id) = match parse_sync_item_path(path) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+
+    match *req.method() {
+        Method::GET => handle_sync_get_item(state, req, kind, &id),
+        Method::PUT => handle_sync_put_item(state, req, kind, &id, &caller_node_id).await,
+        Method::DELETE => handle_sync_delete_item(state, req, kind, &id, &caller_node_id).await,
+        _ => json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+fn handle_sync_get_item(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    kind: SyncKind,
+    id: &str,
+) -> Response<RespBody> {
+    let mut if_none_match_rev: Option<u64> = None;
+
+    if let Some(query) = req.uri().query() {
+        for (k, v) in parse_query_pairs(query) {
+            if k == "if_none_match_rev" && !v.is_empty() {
+                match v.parse::<u64>() {
+                    Ok(rev) => if_none_match_rev = Some(rev),
+                    Err(_) => {
+                        return json_error(StatusCode::BAD_REQUEST, "invalid if_none_match_rev")
+                    }
+                }
+            }
+        }
+    }
+
+    if if_none_match_rev.is_none() {
+        if let Some(raw) = req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+            let trimmed = raw.trim().trim_start_matches("W/").trim_matches('"');
+            if let Ok(rev) = trimmed.parse::<u64>() {
+                if_none_match_rev = Some(rev);
+            }
+        }
+    }
+
+    match state.sync_store.get_item(kind, id, if_none_match_rev) {
+        Ok(GetItemOutcome::Item(item)) => {
+            let etag = format!("\"{}\"", item.revision);
+            let mut resp = json_ok(StatusCode::OK, &item);
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(ETAG, val);
+            }
+            resp
+        }
+        Ok(GetItemOutcome::NotModified) => Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(full_body(Bytes::new()))
+            .expect("build 304 response"),
+        Ok(GetItemOutcome::NotFound) => json_error(StatusCode::NOT_FOUND, "sync item not found"),
+        Err(SyncStoreError::Validation(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(SyncStoreError::Internal(err)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
+    }
+}
+
+async fn handle_sync_put_item(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    kind: SyncKind,
+    id: &str,
+    caller_node_id: &str,
+) -> Response<RespBody> {
+    let body = match read_body_with_limit(req, MAX_SYNC_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    let payload: PutSyncItemRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json: {err}")),
+    };
+
+    match state.sync_store.put_item(
+        kind,
+        id,
+        payload.base_rev,
+        payload.meta,
+        payload.body,
+        caller_node_id,
+    ) {
+        Ok(WriteItemOutcome::Applied(header)) => {
+            let _ = state.sync_events.send(header.clone());
+            json_ok(StatusCode::OK, &header)
+        }
+        Ok(WriteItemOutcome::Conflict(conflict)) => json_ok(StatusCode::CONFLICT, &conflict),
+        Err(SyncStoreError::Validation(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(SyncStoreError::Internal(err)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
+    }
+}
+
+async fn handle_sync_delete_item(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    kind: SyncKind,
+    id: &str,
+    caller_node_id: &str,
+) -> Response<RespBody> {
+    let mut query_base_rev: Option<u64> = None;
+    if let Some(query) = req.uri().query() {
+        for (k, v) in parse_query_pairs(query) {
+            if k == "base_rev" && !v.is_empty() {
+                match v.parse::<u64>() {
+                    Ok(rev) => query_base_rev = Some(rev),
+                    Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid base_rev"),
+                }
+            }
+        }
+    }
+
+    let base_rev = if let Some(rev) = query_base_rev {
+        rev
+    } else {
+        let body = match read_body_limited(req).await {
+            Ok(bytes) => bytes,
+            Err(resp) => return resp,
+        };
+        if body.is_empty() {
+            return json_error(StatusCode::BAD_REQUEST, "missing base_rev");
+        }
+        match serde_json::from_slice::<DeleteSyncItemRequest>(&body) {
+            Ok(p) => p.base_rev,
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json: {err}")),
+        }
+    };
+
+    match state
+        .sync_store
+        .delete_item(kind, id, base_rev, caller_node_id)
+    {
+        Ok(WriteItemOutcome::Applied(header)) => {
+            let _ = state.sync_events.send(header.clone());
+            json_ok(StatusCode::OK, &header)
+        }
+        Ok(WriteItemOutcome::Conflict(conflict)) => json_ok(StatusCode::CONFLICT, &conflict),
+        Err(SyncStoreError::Validation(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(SyncStoreError::Internal(err)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
+    }
+}
+
+fn parse_sync_item_path(path: &str) -> Result<(SyncKind, String), Response<RespBody>> {
+    let rest = path
+        .strip_prefix("/hub/sync/items/")
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "not found"))?;
+    let Some((kind_raw, id_raw)) = rest.split_once('/') else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "expected /hub/sync/items/<kind>/<id>",
+        ));
+    };
+    if id_raw.contains('/') || id_raw.is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "invalid sync item id"));
+    }
+    let kind = SyncKind::from_str(kind_raw)
+        .map_err(|err| json_error(StatusCode::BAD_REQUEST, &err))?;
+    let id = percent_decode(id_raw)
+        .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "invalid percent-encoded id"))?;
+    Ok((kind, id))
+}
+
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (
+                percent_decode(k).unwrap_or_else(|| k.to_owned()),
+                percent_decode(v).unwrap_or_else(|| v.to_owned()),
+            ),
+            None => (
+                percent_decode(part).unwrap_or_else(|| part.to_owned()),
+                String::new(),
+            ),
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 // ─── 手机免 VPN HTTPS 网关 ──────────────────────────────────────────────
@@ -882,6 +1324,13 @@ fn extract_bearer_token(req: &Request<Incoming>) -> Option<String> {
 }
 
 async fn read_body_limited(req: Request<Incoming>) -> Result<Bytes, Response<RespBody>> {
+    read_body_with_limit(req, MAX_BODY_BYTES).await
+}
+
+async fn read_body_with_limit(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<Bytes, Response<RespBody>> {
     let mut body = req.into_body();
     let mut buf = Vec::new();
     while let Some(frame) = body.frame().await {
@@ -892,7 +1341,7 @@ async fn read_body_limited(req: Request<Incoming>) -> Result<Bytes, Response<Res
             )
         })?;
         if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "request body too large",

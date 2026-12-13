@@ -87,6 +87,9 @@ pub struct HubDeviceRecord {
     /// 是否已吊销。
     #[serde(default)]
     pub revoked: bool,
+    /// 管理端：能操作同网其他设备（终端、命令、文件、运维）。默认不是，由 `berth hub device controller` 授予。
+    #[serde(default)]
+    pub controller: bool,
 }
 
 /// 入网请求所需的设备元信息。
@@ -298,6 +301,8 @@ impl HubStore {
             existing.credential_hash = credential_hash;
             existing.last_seen = now;
             existing.revoked = false;
+            // 重新入网（含被吊销后拿令牌回来）一律回到普通设备，管理端要重新授予。
+            existing.controller = false;
         } else {
             inner.state.devices.push(HubDeviceRecord {
                 node_id: node_id_str,
@@ -309,6 +314,7 @@ impl HubStore {
                 joined_at: now,
                 last_seen: now,
                 revoked: false,
+                controller: false,
             });
         }
 
@@ -388,6 +394,24 @@ impl HubStore {
         if let Ok(parsed) = node_id.parse::<NodeId>() {
             self.allowlist.revoke(&parsed);
         }
+        Ok(true)
+    }
+
+    /// 设置（或取消）管理端；设备不存在或已吊销返回 `Ok(false)`。
+    pub fn set_controller(&self, node_id: &str, controller: bool) -> Result<bool, MeshError> {
+        let mut inner = self.inner.lock().expect("hub store lock");
+        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let Some(dev) = inner
+            .state
+            .devices
+            .iter_mut()
+            .find(|dev| dev.node_id == node_id && !dev.revoked)
+        else {
+            return Ok(false);
+        };
+        dev.controller = controller;
+        save_state_file(&inner.state_path, &inner.state)?;
+        inner.last_mtime = file_mtime(&inner.state_path);
         Ok(true)
     }
 
@@ -721,5 +745,40 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn controller_is_granted_explicitly_and_lost_on_rejoin_or_revoke() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HubStore::open(dir.path(), PeerAllowlist::new()).expect("open store");
+        let token = store.create_token(None, None).expect("token").token;
+        let id = NodeIdentity::generate().node_id();
+        let join = || {
+            store
+                .join_device(
+                    &token,
+                    DeviceRegistration {
+                        node_id: id,
+                        name: "mac".into(),
+                        os: "macos".into(),
+                        arch: "aarch64".into(),
+                        version: "0.42.0".into(),
+                    },
+                )
+                .expect("join")
+                .expect("valid token")
+        };
+        let controller = || store.list_devices().expect("devices").iter().any(|d| d.controller);
+
+        join();
+        assert!(!controller(), "新入网默认不是管理端");
+        assert!(store.set_controller(&id.to_string(), true).expect("grant"));
+        assert!(controller());
+        join();
+        assert!(!controller(), "重新入网要重新授予");
+
+        assert!(store.set_controller(&id.to_string(), true).expect("grant"));
+        assert!(store.revoke_device(&id.to_string()).expect("revoke"));
+        assert!(!store.set_controller(&id.to_string(), true).expect("grant revoked"));
     }
 }

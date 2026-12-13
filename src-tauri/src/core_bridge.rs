@@ -3,7 +3,8 @@
 use std::sync::{Arc, OnceLock};
 
 use berth_core::remote::{
-    InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell,
+    BrowserStreamSession, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody, Pending,
+    Shell,
 };
 use berth_core::Core;
 use tauri::http::HeaderMap;
@@ -81,8 +82,48 @@ pub fn invoke_handler<R: tauri::Runtime>(
     }
 }
 
+/// 从 Tauri 配置读取静态确定的应用源（与 `tauri::Manager::get_app_url` 对齐）：
+/// dev 模式取 `build.dev_url`，正式版若配置了远程 `frontendDist` 则取其 URL。
+fn configured_app_url<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<tauri::Url> {
+    if tauri::is_dev() {
+        return app.config().build.dev_url.clone();
+    }
+    match app.config().build.frontend_dist.as_ref() {
+        Some(tauri::utils::config::FrontendDist::Url(url)) => Some(url.clone()),
+        _ => None,
+    }
+}
+
+/// 判断 URL 是否属于 Tauri 内嵌资源的应用协议源（CEF 为 `http(s)://tauri.localhost`，
+/// MockRuntime / WKWebView 为 `tauri://localhost`）。
+/// CEF 窗口刚创建时的 `data:` / `about:blank` 占位页必须返回 `false`，防止污染缓存。
+fn is_app_protocol_url(url: &tauri::Url) -> bool {
+    url.scheme() == "tauri"
+        || (matches!(url.scheme(), "http" | "https")
+            && url.host_str() == Some("tauri.localhost"))
+}
+
+/// 当前运行时对应的内嵌资源应用协议回退源：
+/// `MockRuntime`（`--headless`）使用 `tauri://localhost`，CEF 三平台一致使用 `http://tauri.localhost/`。
+fn fallback_app_protocol_url() -> tauri::Url {
+    let raw = if *crate::HEADLESS {
+        "tauri://localhost"
+    } else {
+        "http://tauri.localhost/"
+    };
+    tauri::Url::parse(raw).expect("static app protocol url is valid")
+}
+
+/// 应用主界面的本地源 URL（单一权威来源，供 `TauriShell` 鉴权与浏览器 Tab 防自嵌套共用）。
+pub fn app_local_url<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Url {
+    configured_app_url(app).unwrap_or_else(fallback_app_protocol_url)
+}
+
 /// 启动远程访问服务（核心）。
-pub async fn host_remote<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+pub async fn host_remote<R: tauri::Runtime>(app: tauri::AppHandle<R>)
+where
+    R::WebviewDispatcher: tauri_runtime_cef::AsCefWebviewDispatcher,
+{
     let core = app.state::<Arc<Core>>().inner().clone();
     let shell = Arc::new(TauriShell {
         app,
@@ -93,9 +134,29 @@ pub async fn host_remote<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 
 struct TauriShell<R: tauri::Runtime> {
     app: tauri::AppHandle<R>,
-    /// 主窗口 URL，只用来让 IPC 按本地来源鉴权，来源不变就取一次。`webview.url()` 在 Linux 上
-    /// 同步等主线程回话：每条命令都取的话，主线程一忙，命令就跟着停住。
+    /// 主窗口本地应用源，只用来让 IPC 按本地来源鉴权，确定后只取一次。`webview.url()` 在 Linux 上
+    /// 同步等主线程回话：每条命令都取的话，主线程一忙，命令就跟着停住；且 CEF 启动初期可能是
+    /// `data:` / `about:blank` 占位页，占位页不得写入缓存。
     main_url: OnceLock<tauri::Url>,
+}
+
+impl<R: tauri::Runtime> TauriShell<R> {
+    fn resolve_main_url(&self, webview: &tauri::Webview<R>) -> tauri::Url {
+        if let Some(url) = self.main_url.get() {
+            return url.clone();
+        }
+        // dev 模式或配置了远程 frontendDist 时，直接以 Tauri 配置为准，不触碰 webview.url()。
+        if let Some(url) = configured_app_url(&self.app) {
+            return self.main_url.get_or_init(|| url).clone();
+        }
+        // 正式版内嵌资源：只有 webview 已切到真实应用协议源时才缓存，避免缓存 CEF 初始占位页。
+        if let Ok(url) = webview.url() {
+            if is_app_protocol_url(&url) {
+                return self.main_url.get_or_init(|| url).clone();
+            }
+        }
+        fallback_app_protocol_url()
+    }
 }
 
 fn failure(message: String) -> InvokeResponse {
@@ -103,7 +164,10 @@ fn failure(message: String) -> InvokeResponse {
 }
 
 #[async_trait::async_trait]
-impl<R: tauri::Runtime> Shell for TauriShell<R> {
+impl<R: tauri::Runtime> Shell for TauriShell<R>
+where
+    R::WebviewDispatcher: tauri_runtime_cef::AsCefWebviewDispatcher,
+{
     /// 交给主窗口 webview 的 `on_message`：与 webview 自己的 IPC 一样在主线程分发，走 Tauri 的
     /// 命令分发与 ACL，同步命令的线程语义不变。
     fn invoke(&self, cmd: &str, body: InvokeBody, headers: HeaderMap) -> Pending {
@@ -113,13 +177,7 @@ impl<R: tauri::Runtime> Shell for TauriShell<R> {
                 "The Berth desktop main window is not open on the host.".into(),
             ));
         };
-        let url = match self.main_url.get() {
-            Some(url) => url.clone(),
-            None => match webview.url() {
-                Ok(url) => self.main_url.get_or_init(|| url).clone(),
-                Err(error) => return ready(failure(error.to_string())),
-            },
-        };
+        let url = self.resolve_main_url(&webview);
         let request = InvokeRequest {
             cmd: cmd.to_owned(),
             callback: CallbackFn(0),
@@ -198,6 +256,24 @@ impl<R: tauri::Runtime> Shell for TauriShell<R> {
     fn headless(&self) -> bool {
         *crate::HEADLESS
     }
+
+    fn start_browser_stream(
+        &self,
+        tab_id: String,
+        url: Option<String>,
+        width: f64,
+        height: f64,
+        dpr: f64,
+    ) -> Option<BrowserStreamSession> {
+        crate::commands::browser::start_browser_stream(
+            self.app.clone(),
+            tab_id,
+            url,
+            width,
+            height,
+            dpr,
+        )
+    }
 }
 
 /// 把页面的一个请求发给对方 GUI（`src/lib/transport/device.ts`）：原始字节体，路由信息在头里。
@@ -247,7 +323,7 @@ pub fn page_protocol(request: tauri::http::Request<Vec<u8>>, responder: tauri::U
 
 #[cfg(test)]
 mod tests {
-    use super::is_trusted_window;
+    use super::{is_app_protocol_url, is_trusted_window};
 
     #[test]
     fn trusted_window_allowlist_matches_capabilities() {
@@ -264,5 +340,20 @@ mod tests {
         assert!(!is_trusted_window("plugin-frame"));
         assert!(!is_trusted_window("main-evil"));
         assert!(!is_trusted_window(""));
+    }
+
+    #[test]
+    fn app_protocol_url_rejects_placeholders_and_remote_origins() {
+        let ok = |raw: &str| is_app_protocol_url(&tauri::Url::parse(raw).unwrap());
+
+        assert!(ok("http://tauri.localhost/workspace"));
+        assert!(ok("https://tauri.localhost/workspace"));
+        assert!(ok("tauri://localhost/workspace"));
+
+        assert!(!ok("about:blank"));
+        assert!(!ok("data:text/html;charset=utf-8,<html></html>"));
+        assert!(!ok("http://localhost:3000/workspace"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://tauri.localhost.evil.com/"));
     }
 }

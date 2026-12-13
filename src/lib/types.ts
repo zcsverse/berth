@@ -1461,41 +1461,6 @@ export type SetCurrentDocumentContextRequest = (
   clearSelection?: boolean
 }
 
-/** Mirrors Rust `TranslateTextRequest` (camelCase over the wire). */
-export interface TranslateTextRequest {
-  text: string
-  sourceLang?: string | null
-  targetLang?: string | null
-  provider?: string | null
-  apiKey?: string | null
-  baseUrl?: string | null
-  region?: string | null
-  model?: string | null
-}
-
-/** Mirrors Rust `TranslateTextResult`. */
-export interface TranslateTextResult {
-  text: string
-  provider: string
-  targetLang: string
-}
-
-/** Mirrors Rust `TranslateProviderConfig` (get 不回传明文 key). */
-export interface TranslateProviderConfig {
-  baseUrl: string
-  region: string
-  model: string
-  apiKey?: string | null
-  hasKey: boolean
-}
-
-/** Mirrors Rust `TranslateSettings`. */
-export interface TranslateSettings {
-  provider: string
-  targetLang: string
-  providerConfigs: Record<string, TranslateProviderConfig>
-}
-
 export interface GitPushResult {
   pushed_commits: number
   upstream_set: boolean

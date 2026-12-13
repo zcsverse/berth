@@ -5,25 +5,25 @@
 //! - 执行前后对 `watch_root` 采集轻量快照，对比得出 `changed_paths`（超过 1000 条截断）；
 //! - 每次执行结束后追加结构化审计记录到 `<data_dir>/logs/remote-exec-audit.jsonl`。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use berth_node::api::{ApiError, RemoteExecExit, RemoteExecSpec};
-use berth_node::exec_frame::{
+use crate::api::{ApiError, RemoteExecExit, RemoteExecSpec};
+use crate::exec_frame::{
     self, ExecFrame, SIGNAL_SIGINT, SIGNAL_SIGKILL, SIGNAL_SIGTERM,
 };
-use berth_node::server::files::Scope;
-use berth_node::server::Duplex;
+use super::files::Scope;
+use super::Duplex;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use super::vfs::DEFAULT_IGNORES;
+use super::vfs::{mtime_ns, walk, DEFAULT_IGNORES};
 
 /// 变更路径列表上限：超过该数量时置 `truncated_changes = true` 并清空列表，交由节点 A 全量失效缓存。
 const MAX_CHANGED_PATHS: usize = 1000;
@@ -32,17 +32,8 @@ const DUPLEX_BUF_SIZE: usize = 64 * 1024;
 /// 子进程输出单次读取块大小。
 const OUTPUT_CHUNK_SIZE: usize = 16 * 1024;
 
-/// 打开一条远端命令执行流（先加载已注册项目范围再校验并启动子进程）。
-pub(crate) async fn open_exec(
-    data_dir: PathBuf,
-    spec: RemoteExecSpec,
-) -> Result<Box<dyn Duplex>, ApiError> {
-    let scope = super::scope().await?;
-    open_exec_with_scope(&scope, data_dir, spec).await
-}
-
-/// 在指定 `scope` 下校验并启动远端命令执行流。
-pub(crate) async fn open_exec_with_scope(
+/// 在 `scope` 下校验并启动远端命令执行流；审计日志写在 `data_dir/logs` 下。
+pub async fn open_exec(
     scope: &Scope,
     data_dir: PathBuf,
     spec: RemoteExecSpec,
@@ -145,51 +136,8 @@ async fn run_exec_session(
         let _ = frame_writer.shutdown().await;
     });
 
-    // 读取子进程 stdout。
-    let stdout_tx = out_tx.clone();
-    let stdout_task = tokio::spawn(async move {
-        let Some(mut stdout) = child_stdout else {
-            return;
-        };
-        let mut buf = vec![0u8; OUTPUT_CHUNK_SIZE];
-        loop {
-            match stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if stdout_tx
-                        .send(ExecFrame::Stdout(buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    // 读取子进程 stderr。
-    let stderr_tx = out_tx.clone();
-    let stderr_task = tokio::spawn(async move {
-        let Some(mut stderr) = child_stderr else {
-            return;
-        };
-        let mut buf = vec![0u8; OUTPUT_CHUNK_SIZE];
-        loop {
-            match stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if stderr_tx
-                        .send(ExecFrame::Stderr(buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    let stdout_task = tokio::spawn(pump(child_stdout, out_tx.clone(), ExecFrame::Stdout));
+    let stderr_task = tokio::spawn(pump(child_stderr, out_tx.clone(), ExecFrame::Stderr));
 
     // 读取客户端上行 ExecFrame（Stdin / StdinEof / Signal / Resize）。
     let reader_task = tokio::spawn(async move {
@@ -285,6 +233,23 @@ async fn run_exec_session(
     let _ = writer_task.await;
 }
 
+/// 把子进程的一路输出逐块转成帧，读完或对端不收时结束。
+async fn pump(
+    output: Option<impl tokio::io::AsyncRead + Unpin>,
+    tx: mpsc::Sender<ExecFrame>,
+    frame: fn(Vec<u8>) -> ExecFrame,
+) {
+    let Some(mut output) = output else {
+        return;
+    };
+    let mut buf = vec![0u8; OUTPUT_CHUNK_SIZE];
+    while let Ok(n @ 1..) = output.read(&mut buf).await {
+        if tx.send(frame(buf[..n].to_vec())).await.is_err() {
+            break;
+        }
+    }
+}
+
 /// 向子进程组（Unix）或子进程（Windows）发送信号。
 fn send_signal_to_child(child_pid: Option<u32>, sig: u8, kill_tx: &mpsc::Sender<()>) {
     #[cfg(unix)]
@@ -313,39 +278,12 @@ fn send_signal_to_child(child_pid: Option<u32>, sig: u8, kill_tx: &mpsc::Sender<
 
 /// 对 `watch_root` 采集轻量元数据快照（相对路径 -> `(size, mtime_ns)`），跳过重型忽略目录。
 fn snapshot_watch_root(root: &Path) -> HashMap<String, (u64, i64)> {
-    let ignore_set: HashSet<&str> = DEFAULT_IGNORES.iter().copied().collect();
+    let ignores: HashSet<&str> = DEFAULT_IGNORES.iter().copied().collect();
     let mut map = HashMap::new();
-    let mut queue = VecDeque::new();
-    queue.push_back((root.to_path_buf(), String::new()));
-
-    while let Some((dir, prefix)) = queue.pop_front() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for item in rd.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            let path = item.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let is_dir = meta.file_type().is_dir();
-            if is_dir && ignore_set.contains(name.as_str()) {
-                continue;
-            }
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-            map.insert(rel.clone(), (meta.len(), mtime));
-            if is_dir {
-                queue.push_back((path, rel));
-            }
-        }
-    }
+    walk(root, &ignores, |rel, _, meta| {
+        map.insert(rel.to_owned(), (meta.len(), mtime_ns(meta)));
+        true
+    });
     map
 }
 
@@ -431,7 +369,7 @@ mod tests {
             watch_root: proj_str.clone(),
         };
 
-        let mut duplex = open_exec_with_scope(&scope, data.clone(), spec)
+        let mut duplex = open_exec(&scope, data.clone(), spec)
             .await
             .unwrap();
         exec_frame::write_frame(&mut duplex, &ExecFrame::Stdin(b"hello-world\n".to_vec()))
@@ -487,7 +425,7 @@ mod tests {
             .to_string();
 
         // 越界 cwd 被拒绝
-        let err = open_exec_with_scope(
+        let err = open_exec(
             &scope,
             data.clone(),
             RemoteExecSpec {
@@ -504,7 +442,7 @@ mod tests {
         assert_eq!(err.kind, "forbidden");
 
         // 发送 Signal 帧中止长时间运行的子进程
-        let mut duplex = open_exec_with_scope(
+        let mut duplex = open_exec(
             &scope,
             data,
             RemoteExecSpec {

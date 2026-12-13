@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   AlertTriangle,
   Check,
@@ -33,6 +33,7 @@ import { openPath, openUrl } from "@/lib/platform"
 import type { ToolAssetDetail } from "@/lib/transport/tool-assets"
 import type { SettingsPageId } from "@/lib/workspace/settings-tab"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
+import { useToolsSettingsStore } from "@/stores/tools-settings-store"
 import { PluginConfigTab } from "./plugin-config-tab"
 import {
   asRecord,
@@ -55,6 +56,7 @@ const POINT_LABEL_KEYS = {
   extract: "extract",
   view: "view",
   editor: "editor",
+  selectionAction: "selectionAction",
   settings: "settings",
   guide: "guide",
 } as const
@@ -75,6 +77,7 @@ const EXTENSION_POINTS = [
   "extract",
   "view",
   "editor",
+  "selectionAction",
   "settings",
   "guide",
 ] as const
@@ -130,6 +133,13 @@ export function PluginDetailView({
   const t = useTranslations("ToolsSettings")
   const locale = useLocale()
   const [activeTab, setActiveTab] = useState("overview")
+  const desiredTab = useToolsSettingsStore((state) => state.desiredTab)
+  useEffect(() => {
+    if (!desiredTab) return
+    const next = useToolsSettingsStore.getState().consumeDesiredTab()
+    if (!next) return
+    queueMicrotask(() => setActiveTab(next))
+  }, [desiredTab, detail.summary.id])
   const openLaunchShelf = useStatusBarLaunchStore(
     (state) => state.openLaunchShelf
   )

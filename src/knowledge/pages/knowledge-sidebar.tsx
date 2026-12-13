@@ -8,7 +8,10 @@ import { Input } from "@/components/ui/input"
 import {
   SidebarHeaderActions,
   SidebarHeaderButton,
+  SidebarHeaderTabs,
 } from "@/components/layout/sidebar/sidebar-header"
+import { HubSharedKnowledgeView } from "@/components/hub-sync/hub-shared-knowledge-view"
+import { hubSyncStatus, subscribeHubSyncStatus } from "@/lib/transport"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { readFileForEdit } from "@/lib/api"
@@ -55,6 +58,10 @@ export function KnowledgeSidebar({
   active: boolean
 }) {
   const t = useTranslations("Knowledge")
+  const tHub = useTranslations("HubSync")
+  const [hubConfigured, setHubConfigured] = useState(false)
+  const [source, setSource] = useState<"local" | "hub">("local")
+  const activeSource: "local" | "hub" = hubConfigured ? source : "local"
   const workspace = useWorkspaceRuntimeActions()
   const { snapshot, loading, error, refresh } = useKnowledgeSnapshot(
     folderId,
@@ -89,6 +96,32 @@ export function KnowledgeSidebar({
   const revision = snapshot?.revision
   const watchDirs = useMemo(() => knowledgeWatchDirs(snapshot), [snapshot])
   useKnowledgePathRefresh({ dirs: watchDirs, active, onRefresh: refreshAll })
+
+  useEffect(() => {
+    let mounted = true
+    let unsub: (() => void) | null = null
+    void (async () => {
+      try {
+        const status = await hubSyncStatus()
+        if (mounted) setHubConfigured(status.configured)
+        const off = await subscribeHubSyncStatus((next) => {
+          if (!mounted) return
+          setHubConfigured(next.configured)
+        })
+        if (mounted) {
+          unsub = off
+        } else {
+          off()
+        }
+      } catch {
+        // 单机或测试环境忽略。
+      }
+    })()
+    return () => {
+      mounted = false
+      unsub?.()
+    }
+  }, [])
 
   // 过期判断要跑 git：只在面板可见且 vault 变化时计算一次。
   const needsStale = active && revision !== undefined
@@ -180,91 +213,109 @@ export function KnowledgeSidebar({
 
   return (
     <section className="flex h-full min-h-0 flex-col">
-      <SidebarHeaderActions>
-        <SidebarHeaderButton
-          icon={search ? X : Search}
-          label={search ? t("closeSearch") : t("search")}
-          onClick={() =>
-            search ? closeSearch() : setSearch({ query: "", results: null })
-          }
+      {hubConfigured ? (
+        <SidebarHeaderTabs<"local" | "hub">
+          tabs={[
+            { id: "local", label: tHub("localSource") },
+            { id: "hub", label: tHub("hubSource") },
+          ]}
+          value={activeSource}
+          onChange={setSource}
         />
-        <SidebarHeaderButton
-          icon={RefreshCw}
-          label={t("refresh")}
-          disabled={loading}
-          onClick={() => void refreshAll()}
-        />
-      </SidebarHeaderActions>
-      {search ? (
-        <div className="border-b px-2.5 py-2">
-          <Input
-            autoFocus
-            value={search.query}
-            onChange={(event) => {
-              setSearch({ ...search, query: event.target.value })
-              setQuery(event.target.value)
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing)
-                void runSearch(search.query)
-              if (event.key === "Escape") closeSearch()
-            }}
-            placeholder={t("searchPlaceholder")}
-            aria-label={t("search")}
-            className="h-8"
-          />
-        </div>
       ) : null}
-      <div className="min-h-0 flex-1 overflow-auto py-1">
-        {error || actionError ? (
-          <p className="m-1.5 rounded border border-destructive/30 p-2 text-xs text-destructive">
-            {actionError ?? error}
-          </p>
-        ) : null}
-        {snapshot && !search?.results ? (
-          <InboxList
-            items={snapshot.inbox}
-            onOpen={(item) => openPath(inVault(item.path))}
-          />
-        ) : null}
-        {!snapshot || !health ? null : search?.results ? (
-          <NoteRows
-            documents={search.results}
-            empty={t("noResults")}
-            onOpen={selectDocument}
-          />
-        ) : snapshot.documents.length === 0 ? (
-          <VaultEmpty
-            busy={busy}
-            onAskAgent={() =>
-              void run(async () => {
-                await sendToAgent(t("empty.agentRequest"))
-              })
+      {activeSource === "hub" ? null : (
+        <SidebarHeaderActions>
+          <SidebarHeaderButton
+            icon={search ? X : Search}
+            label={search ? t("closeSearch") : t("search")}
+            onClick={() =>
+              search ? closeSearch() : setSearch({ query: "", results: null })
             }
           />
-        ) : (
-          <VaultTree
-            documents={snapshot.documents}
-            homeContent={homeContent}
-            health={health}
-            mentions={mentions}
-            activePath={selectedDocument?.path ?? activeNotePath}
-            onOpen={selectDocument}
+          <SidebarHeaderButton
+            icon={RefreshCw}
+            label={t("refresh")}
+            disabled={loading}
+            onClick={() => void refreshAll()}
           />
-        )}
-      </div>
-      {snapshot && selectedDocument ? (
-        <div className="max-h-[55%] shrink-0 overflow-auto border-t px-3 py-2.5">
-          <NoteDetail
-            document={selectedDocument}
-            documents={snapshot.documents}
-            edges={snapshot.edges}
-            onSelect={select}
-            onOpenNote={(path) => openPath(inVault(path))}
-            onOpenCode={(code) => openCodePath(folderPath, code, openPath)}
-          />
-        </div>
-      ) : null}
+        </SidebarHeaderActions>
+      )}
+      {activeSource === "hub" ? (
+        <HubSharedKnowledgeView />
+      ) : (
+        <>
+          {search ? (
+            <div className="border-b px-2.5 py-2">
+              <Input
+                autoFocus
+                value={search.query}
+                onChange={(event) => {
+                  setSearch({ ...search, query: event.target.value })
+                  setQuery(event.target.value)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                    void runSearch(search.query)
+                  if (event.key === "Escape") closeSearch()
+                }}
+                placeholder={t("searchPlaceholder")}
+                aria-label={t("search")}
+                className="h-8"
+              />
+            </div>
+          ) : null}
+          <div className="min-h-0 flex-1 overflow-auto py-1">
+            {error || actionError ? (
+              <p className="m-1.5 rounded border border-destructive/30 p-2 text-xs text-destructive">
+                {actionError ?? error}
+              </p>
+            ) : null}
+            {snapshot && !search?.results ? (
+              <InboxList
+                items={snapshot.inbox}
+                onOpen={(item) => openPath(inVault(item.path))}
+              />
+            ) : null}
+            {!snapshot || !health ? null : search?.results ? (
+              <NoteRows
+                documents={search.results}
+                empty={t("noResults")}
+                onOpen={selectDocument}
+              />
+            ) : snapshot.documents.length === 0 ? (
+              <VaultEmpty
+                busy={busy}
+                onAskAgent={() =>
+                  void run(async () => {
+                    await sendToAgent(t("empty.agentRequest"))
+                  })
+                }
+              />
+            ) : (
+              <VaultTree
+                documents={snapshot.documents}
+                homeContent={homeContent}
+                health={health}
+                mentions={mentions}
+                activePath={selectedDocument?.path ?? activeNotePath}
+                onOpen={selectDocument}
+              />
+            )}
+          </div>
+          {snapshot && selectedDocument ? (
+            <div className="max-h-[55%] shrink-0 overflow-auto border-t px-3 py-2.5">
+              <NoteDetail
+                document={selectedDocument}
+                documents={snapshot.documents}
+                edges={snapshot.edges}
+                onSelect={select}
+                onOpenNote={(path) => openPath(inVault(path))}
+                onOpenCode={(code) => openCodePath(folderPath, code, openPath)}
+              />
+            </div>
+          ) : null}
+        </>
+      )}
     </section>
   )
 }

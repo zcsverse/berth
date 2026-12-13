@@ -1,7 +1,7 @@
 "use client"
 
 import { memo, useMemo, useRef, useState, type ReactNode } from "react"
-import { Plus } from "lucide-react"
+import { Plus, Settings } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
@@ -52,23 +52,26 @@ import {
 } from "@/components/layout/chrome/folder-title-bar"
 import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 
-// Desktop main-workspace tab strip. Settings is a mode entered from the
-// activity bar, not a tab here.
+// Desktop main-workspace tab strip. Settings, once opened, shows as a fixed tab
+// next to the home tab so it can be switched back to.
 export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
   const activeKey = useWorkspaceLayoutProjection(({ activeTabByPane }) =>
     activeTabByPane.files ? workspaceTabKey(activeTabByPane.files) : ""
   )
-  const { isActive: settingsActive, closeSettings } = useSettingsWorkspace()
+  const {
+    isOpen: settingsOpen,
+    isActive: settingsActive,
+    openSettings,
+    closeSettings,
+  } = useSettingsWorkspace()
   const inlineChrome = useInlineMobileChrome()
   const tHome = useTranslations("ProjectHome")
+  const tSettings = useTranslations("SettingsShell")
+  const tTabs = useTranslations("Folder.tabs")
   const homeOver = useAppUiStore((state) => state.projectHomeOver)
-  const homeShown =
-    !settingsActive && (activeKey === "" || homeOver === activeKey)
-  // 「空间」tab（软件图标）：固定在条首、不可关闭，点它切到空间首页（群对话）；在设置里点它先退出设置。
-  const showHome = () => {
-    if (settingsActive) closeSettings()
-    showProjectHome()
-  }
+  const homeShown = activeKey === "" || homeOver === activeKey
+  // 「空间」tab（软件图标）：固定在条首、不可关闭，点它切到空间首页（群对话）；设置激活时首页盖在设置上，设置 tab 留着。
+  const showHome = showProjectHome
   // 与 Agent tab 同一外壳的图标 tab，固定在条首；尾部带全部标签菜单。新建文件跟在最后一个 tab 后面。
   const homeTab = (tabListMenu: ReactNode) => (
     <div role="tablist" className="flex shrink-0 items-stretch pl-2 pt-1.5">
@@ -99,6 +102,20 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
         label={null}
         actions={tabListMenu}
       />
+      {settingsOpen && (
+        <WorkspaceTabShell
+          dataAttributes={{ "data-settings-tab": "" }}
+          fit
+          active={settingsActive}
+          title={tSettings("title")}
+          ariaLabel={tSettings("title")}
+          closeLabel={tTabs("close")}
+          onSelect={() => openSettings()}
+          onClose={closeSettings}
+          icon={<Settings className="size-4" />}
+          label={tSettings("title")}
+        />
+      )}
     </div>
   )
 

@@ -147,7 +147,7 @@ export type NodeErrorReason =
   | "host_not_running"
   | "unknown"
 
-export type NodeTransportKind = "ssh" | "quic"
+export type NodeTransportKind = "ssh" | "quic" | "mesh"
 
 /** 一条节点连接的状态（`berth_node::client::Status`）。 */
 export type NodeChannelStatus =
@@ -187,6 +187,23 @@ export interface NodeOverview {
   /** 远端活跃终端数 */
   activeTerminals?: number
   projects: NodeProject[]
+  /**
+   * 对方的终端（对方本机的值）：数组（可为空）作准；`null` 为这次没取到，不作准；
+   * 旧版不报（字段缺失），退回隧道现取
+   */
+  terminals?: NodeTerminal[] | null
+}
+
+/** 节点概览里的一个终端：id 与项目 id 是对方本机的，本机身份见 `transport/device.ts`。 */
+export interface NodeTerminal {
+  terminalId: string
+  folderId: number | null
+  ownership: "project" | "legacy_unresolved" | "independent"
+  title: string
+  initialCwd: string | null
+  cwd: string | null
+  agentId: string | null
+  status: "running" | "exited"
 }
 
 export interface DeviceCheck {
@@ -232,9 +249,12 @@ export const useDeviceSnapshotStore = create<{
   /** 重新检测并返回结果（状态同时写进 store）。 */
   recheck: (device: Device) => Promise<DeviceCheck>
   reload: () => void
+  /** 本机是否组网管理端；未知（未入网、连不上守望节点）为 null，此时界面不拦，由对方设备把关 */
+  meshController: boolean | null
 }>()(() => ({
   local: null,
   devices: [],
+  meshController: null,
   statusOf: () => ({ state: "checking", message: null, keyMissing: false }),
   recheck: async () => ({ ok: false, message: null }),
   reload: () => {},
@@ -393,6 +413,8 @@ export interface MeshPeerInfo {
   online: boolean
   last_seen: number
   relay_url: string
+  /** 管理端：只有它能操作同网其他设备；旧版守望节点不报 */
+  controller?: boolean
 }
 
 /** 本机星型组网状态。 */
@@ -403,6 +425,8 @@ export interface MeshStatus {
   hubUrl: string | null
   relayUrl: string | null
   hubError?: string
+  /** 本机是否管理端；未入网、连不上守望节点或守望节点是旧版时为空 */
+  controller?: boolean | null
   peers: MeshPeerInfo[]
 }
 
@@ -675,4 +699,17 @@ export function nodeOnline(
 /** 连接失败是否因为还没配免密登录（服务器要密码）。 */
 export function needsKeySetup(message: string | null | undefined): boolean {
   return /permission denied|publickey|password/i.test(message ?? "")
+}
+
+/** 组网设备（`mesh://<NodeId>`）：没有 ssh 地址，ssh 类操作（免密登录、ssh 回退）用不了。 */
+export function isMeshTarget(target: string): boolean {
+  return target.startsWith("mesh://")
+}
+
+/** 本机能否操作这台设备：组网设备只有管理端能操作（对方入站同样把关），ssh 设备凭 ssh 登录。 */
+export function canOperateDevice(
+  device: Device,
+  meshController: boolean | null
+): boolean {
+  return !isMeshTarget(device.target) || meshController !== false
 }

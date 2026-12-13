@@ -24,6 +24,47 @@ export {
   useRemoteLiteMode,
   useRemoteLiteStore,
 } from "./remote-lite"
+export {
+  HUB_SYNC_CATALOG_SYNCED_EVENT,
+  HUB_SYNC_CHANGE_EVENT,
+  HUB_SYNC_STATUS_EVENT,
+  canWriteHubSync,
+  getHubSessionKey,
+  hubSyncApplyProvider,
+  hubSyncDeleteItem,
+  hubSyncDeleteProvider,
+  hubSyncGetItem,
+  hubSyncList,
+  hubSyncListSharedFolders,
+  hubSyncPublishProvider,
+  hubSyncPutItem,
+  hubSyncRefresh,
+  hubSyncSetFolderShared,
+  hubSyncStatus,
+  isHubSyncConflict,
+  isHubSyncNotConfiguredError,
+  isHubSyncOfflineError,
+  mergeCatalogSnapshotMonotonic,
+  mergeSyncHeaderMonotonic,
+  parseHubSyncError,
+  subscribeHubSyncCatalogSynced,
+  subscribeHubSyncChanges,
+  subscribeHubSyncStatus,
+  type AppliedSharedProvider,
+  type DeviceProjectBody,
+  type DeviceProjectMeta,
+  type HubSyncCatalogSyncedPayload,
+  type HubSyncErrorCode,
+  type HubSyncReadResult,
+  type HubSyncStatus,
+  type HubSyncWriteResult,
+  type ParsedHubSyncError,
+  type SharedProviderMeta,
+  type SyncConflict,
+  type SyncItem,
+  type SyncItemHeader,
+  type SyncKind,
+} from "./hub-sync"
 
 let _shellTransport: Transport | null = null
 
@@ -48,10 +89,17 @@ export function connectDevice(deviceId: number): void {
   device(deviceId)
 }
 
+/**
+ * 本机界面自身的状态：参数里虽然带着对方的身份（如对方终端的 tab），也只在本机读写，不按参数路由。
+ */
+const LOCAL_STATE_COMMANDS = new Set(["list_primary_tabs", "save_primary_tabs"])
+
 /** 指向对方的调用发给那台设备（见 `./device`），其余照旧走本机。 */
 function withDeviceRouting(base: Transport): Transport {
   return {
     async call(command, args, options) {
+      if (LOCAL_STATE_COMMANDS.has(command))
+        return base.call(command, args, options)
       const routed = routeArgs(args)
       // 设备 0 是本机：设备级调用传 0 与不传一样，按参数路由。
       const target = options?.device || routed?.deviceId

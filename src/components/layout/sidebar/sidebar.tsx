@@ -13,7 +13,7 @@ import { isDesktop } from "@/lib/platform"
 import { leftChromeReserve } from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
 import {
-  SettingsPageNav,
+  FooterNav,
   SidebarViewNav,
 } from "@/components/layout/sidebar/activity-bar"
 import {
@@ -242,7 +242,7 @@ export const Sidebar = memo(function Sidebar() {
         {isMobile ? (
           <div className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-border/50 py-2">
             <SidebarViewNav />
-            <SettingsPageNav />
+            <FooterNav />
           </div>
         ) : null}
 

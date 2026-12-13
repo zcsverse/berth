@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowUpCircle,
+  Loader2,
   Check,
   ChevronDown,
   ChevronUp,
@@ -33,6 +34,7 @@ import {
   listRemoteDirs,
   openDeviceTerminal,
   setupDeviceSshKey,
+  upgradeDevice,
 } from "@/components/devices/device-actions"
 import {
   CPU_THRESHOLDS,
@@ -70,6 +72,8 @@ import {
   deviceNode,
   exportDeviceInventory,
   fetchDeviceLogs,
+  canOperateDevice,
+  isMeshTarget,
   fetchDeviceProbeHistory,
   fetchDeviceProbeSnapshot,
   getDeviceProbeConfig,
@@ -83,7 +87,6 @@ import {
   reconnectDevice,
   removeDevice,
   restartDeviceServe,
-  selfUpdateDevice,
   setDeviceProbeConfig,
   showDeviceProject,
   useDevicesPanelStore,
@@ -160,9 +163,21 @@ export function DevicesOverviewPage() {
   const statusOf = useDeviceSnapshotStore((s) => s.statusOf)
   const recheck = useDeviceSnapshotStore((s) => s.recheck)
   const reload = useDeviceSnapshotStore((s) => s.reload)
+  const meshController = useDeviceSnapshotStore((s) => s.meshController)
   const localFolders = useAppWorkspaceStore((s) => s.folders)
   const selected = useDevicesPanelStore((s) => s.selected) ?? 0
   const metrics = useDeviceMetricsStore((s) => s.byId)
+
+  // 本机能否操作这台设备（组网里只有管理端能）；不能的设备不显示操作入口
+  const canOperate = (id: number) => {
+    if (id === 0) return true
+    const device = devices.find((item) => item.id === id)
+    return device != null && canOperateDevice(device, meshController)
+  }
+  const openTerminal = (id: number) =>
+    openDeviceTerminal(id).catch((error) =>
+      toast.error(t("opFailed", { message: toErrorMessage(error) }))
+    )
 
   const [detailTab, setDetailTab] = useState<DetailTab>("monitor")
   const [overviewView, setOverviewView] = useState<"cards" | "table">("cards")
@@ -189,6 +204,8 @@ export function DevicesOverviewPage() {
     deviceId: number
     text: string
   } | null>(null)
+  // 「全部升级」逐台的结果
+  const [upgradeLog, setUpgradeLog] = useState<string | null>(null)
   const importInputRef = useRef<HTMLInputElement | null>(null)
 
   // 项目筛选状态
@@ -811,16 +828,55 @@ export function DevicesOverviewPage() {
       try {
         await work()
       } catch (error) {
-        toast.error(t("opFailed", { message: toErrorMessage(error) }))
+        toast.error(
+          t("opFailed", { message: errorText(toErrorMessage(error)) })
+        )
       } finally {
         setOpBusy(null)
       }
     },
-    [opBusy, t]
+    [opBusy, t, errorText]
   )
+
+  // 逐台升级在线的远端设备，结果写进 upgradeLog；本机走自己的更新入口，不在这里重启自己。
+  // ponytail: 无头端不比版本，已是最新也会重下一次；要省就先比对方版本与最新 Release。
+  const handleUpgradeAll = () =>
+    void runDeviceOp("upgradeAll", async () => {
+      const targets = devices.filter(
+        (device) =>
+          statusOf(device).state === "online" &&
+          canOperateDevice(device, meshController)
+      )
+      const lines: string[] = []
+      for (const device of targets) {
+        setUpgradeLog([...lines, `${device.name} …`].join("\n"))
+        const result = await upgradeDevice(device.id).then(
+          (text) => text ?? t("upToDate"),
+          (error) => errorText(toErrorMessage(error))
+        )
+        lines.push(`${device.name}: ${result}`)
+      }
+      setUpgradeLog(lines.length > 0 ? lines.join("\n") : null)
+      reload()
+      pollerRef.current?.triggerNow()
+    })
 
   const totalProjectsForSelected =
     selected === 0 ? localFolders.length : (overview?.projects.length ?? 0)
+
+  // 主机名 · 地址；组网设备的 target 是一串 NodeId，不显示，放进 title。
+  const selectedStats = selectedMetric?.stats
+  const selectedName = selected === 0 ? local?.host : selectedDevice?.name
+  const selectedAddress =
+    [
+      selectedStats?.host !== selectedName ? selectedStats?.host : null,
+      ...(selectedStats?.addrs ?? []).slice(0, 2),
+    ]
+      .filter(Boolean)
+      .join(" · ") ||
+    (selectedDevice && !isMeshTarget(selectedDevice.target)
+      ? selectedDevice.target
+      : "")
 
   const selectedDotClass =
     selectedState.state === "checking"
@@ -941,6 +997,23 @@ export function DevicesOverviewPage() {
           >
             <Upload className="h-3.5 w-3.5" />
           </button>
+          {devices.some((device) =>
+            canOperateDevice(device, meshController)
+          ) && (
+            <button
+              type="button"
+              disabled={opBusy !== null}
+              onClick={handleUpgradeAll}
+              className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent disabled:opacity-40"
+            >
+              {opBusy === "upgradeAll" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+              )}
+              {t("upgradeAll")}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -954,6 +1027,27 @@ export function DevicesOverviewPage() {
           </button>
         </div>
       </div>
+
+      {upgradeLog && (
+        <div className="border-b border-border/60 bg-muted/20">
+          <div className="flex items-center justify-between px-3 py-1.5 text-xs sm:px-4">
+            <span className="font-medium text-muted-foreground">
+              {t("upgradeAll")}
+            </span>
+            <button
+              type="button"
+              disabled={opBusy === "upgradeAll"}
+              onClick={() => setUpgradeLog(null)}
+              className="text-muted-foreground hover:text-foreground disabled:opacity-40"
+            >
+              {t("logsClose")}
+            </button>
+          </div>
+          <pre className="max-h-48 overflow-auto px-3 pb-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all sm:px-4">
+            {upgradeLog}
+          </pre>
+        </div>
+      )}
 
       {/* 星型组网入网与状态栏 */}
       {meshPanelOpen && (
@@ -1277,17 +1371,19 @@ export function DevicesOverviewPage() {
                           level={health.level}
                           label={t(`health.${health.level}`)}
                         />
-                        <button
-                          type="button"
-                          title={t("terminal")}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void openDeviceTerminal(id)
-                          }}
-                          className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                        >
-                          <Terminal className="h-3.5 w-3.5" />
-                        </button>
+                        {canOperate(id) && (
+                          <button
+                            type="button"
+                            title={t("terminal")}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void openTerminal(id)
+                            }}
+                            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <Terminal className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 font-mono text-[11px] text-muted-foreground">
@@ -1571,14 +1667,16 @@ export function DevicesOverviewPage() {
                         className="px-2 py-2 text-right"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <button
-                          type="button"
-                          title={t("terminal")}
-                          onClick={() => void openDeviceTerminal(id)}
-                          className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                        >
-                          <Terminal className="h-3.5 w-3.5" />
-                        </button>
+                        {canOperate(id) && (
+                          <button
+                            type="button"
+                            title={t("terminal")}
+                            onClick={() => void openTerminal(id)}
+                            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <Terminal className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   )
@@ -1618,7 +1716,7 @@ export function DevicesOverviewPage() {
                       {selectedFlag}
                     </span>
                   )}
-                  <span className="truncate text-sm font-semibold">
+                  <span className="shrink-0 text-sm font-semibold">
                     {selected === 0
                       ? local?.host || t("local")
                       : (selectedDevice?.name ?? "")}
@@ -1629,9 +1727,12 @@ export function DevicesOverviewPage() {
                       {t("probe.watcher")}
                     </span>
                   )}
-                  {selectedDevice && (
-                    <span className="truncate font-mono text-xs text-muted-foreground">
-                      {selectedDevice.target}
+                  {selectedAddress && (
+                    <span
+                      className="min-w-0 truncate font-mono text-xs text-muted-foreground"
+                      title={selectedDevice?.target}
+                    >
+                      {selectedAddress}
                     </span>
                   )}
                   {overview?.version && (
@@ -1643,7 +1744,7 @@ export function DevicesOverviewPage() {
                     <span
                       className={cn(
                         "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] uppercase",
-                        selectedState.transport === "quic"
+                        selectedState.transport !== "ssh"
                           ? "bg-emerald-500/15 text-emerald-500"
                           : "bg-muted text-muted-foreground"
                       )}
@@ -1734,41 +1835,51 @@ export function DevicesOverviewPage() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setProbeDialogDeviceId(selected)}
-                  className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  {t("probe.config")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void openDeviceTerminal(selected)}
-                  className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent"
-                >
-                  <Terminal className="h-3.5 w-3.5" />
-                  {t("terminal")}
-                </button>
-                {selectedDevice && (
+                {canOperate(selected) && (
                   <>
                     <button
                       type="button"
-                      onClick={() =>
-                        void setupDeviceSshKey(
-                          selectedDevice.target,
-                          selectedDevice.name
-                        )
-                      }
+                      onClick={() => setProbeDialogDeviceId(selected)}
                       className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent"
                     >
-                      <KeyRound className="h-3.5 w-3.5" />
-                      {t("setupKey")}
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      {t("probe.config")}
                     </button>
                     <button
                       type="button"
+                      onClick={() => void openTerminal(selected)}
+                      className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent"
+                    >
+                      <Terminal className="h-3.5 w-3.5" />
+                      {t("terminal")}
+                    </button>
+                  </>
+                )}
+                {selectedDevice && (
+                  <>
+                    {!isMeshTarget(selectedDevice.target) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void setupDeviceSshKey(
+                            selectedDevice.target,
+                            selectedDevice.name
+                          )
+                        }
+                        className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        {t("setupKey")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
                       onClick={() => {
-                        void reconnectDevice(selectedDevice.id).catch(() => {})
+                        void reconnectDevice(selectedDevice.id).catch((error) =>
+                          toast.error(
+                            t("opFailed", { message: toErrorMessage(error) })
+                          )
+                        )
                         void recheck(selectedDevice)
                         pollerRef.current?.triggerNow(selectedDevice.id)
                       }}
@@ -1777,14 +1888,23 @@ export function DevicesOverviewPage() {
                       <RefreshCw className="h-3.5 w-3.5" />
                       {t("reconnect")}
                     </button>
-                    {selectedDevice.node ? (
+                    {!canOperate(
+                      selectedDevice.id
+                    ) ? null : selectedDevice.node ? (
                       <>
                         <button
                           type="button"
                           disabled={opBusy !== null}
                           onClick={() =>
                             void runDeviceOp("restart", async () => {
-                              await restartDeviceServe(selectedDevice.id)
+                              const res = await restartDeviceServe(
+                                selectedDevice.id
+                              )
+                              if (res.output)
+                                setRemoteLogs({
+                                  deviceId: selectedDevice.id,
+                                  text: res.output,
+                                })
                               pollerRef.current?.triggerNow(selectedDevice.id)
                             })
                           }
@@ -1818,7 +1938,11 @@ export function DevicesOverviewPage() {
                           disabled={opBusy !== null}
                           onClick={() =>
                             void runDeviceOp("upgrade", async () => {
-                              await selfUpdateDevice(selectedDevice.id)
+                              const res = await upgradeDevice(selectedDevice.id)
+                              setRemoteLogs({
+                                deviceId: selectedDevice.id,
+                                text: res || t("upToDate"),
+                              })
                               reload()
                               pollerRef.current?.triggerNow(selectedDevice.id)
                             })
@@ -2122,7 +2246,8 @@ export function DevicesOverviewPage() {
                         {t("addProject")}
                       </button>
                     ) : (
-                      selectedDevice?.node && (
+                      selectedDevice?.node &&
+                      canOperate(selected) && (
                         <button
                           type="button"
                           disabled={busy}
@@ -2247,18 +2372,20 @@ export function DevicesOverviewPage() {
                               className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/40"
                             >
                               <div className="flex min-w-0 items-center gap-2">
-                                <input
-                                  type="checkbox"
-                                  checked={isShown}
-                                  onChange={(e) =>
-                                    void handleToggleProject(
-                                      selected,
-                                      proj.path,
-                                      e.target.checked
-                                    )
-                                  }
-                                  className="h-3.5 w-3.5 shrink-0 accent-primary"
-                                />
+                                {canOperate(selected) && (
+                                  <input
+                                    type="checkbox"
+                                    checked={isShown}
+                                    onChange={(e) =>
+                                      void handleToggleProject(
+                                        selected,
+                                        proj.path,
+                                        e.target.checked
+                                      )
+                                    }
+                                    className="h-3.5 w-3.5 shrink-0 accent-primary"
+                                  />
+                                )}
                                 <span className="truncate font-medium text-foreground">
                                   {proj.name}
                                 </span>

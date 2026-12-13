@@ -9,8 +9,6 @@
 //! 请求直接调与 `berth project / terminal / session / task / knowledge` 相同的领域代码，不经 GUI、
 //! 不起 `berth` 子进程。终端输入、尺寸、接入按发出顺序在每会话一个的工作者里执行，其余请求并发。
 
-mod exec;
-mod vfs;
 mod views;
 
 use std::io;
@@ -21,8 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use berth_node::api::{ApiError, RemoteExecSpec, Request};
-use berth_node::server::{files, Answer, BoxFuture, Duplex, Handler, Hub};
-use serde_json::{json, Value};
+use berth_node::server::{self, exec, files, Answer, BoxFuture, Duplex, Handler, Hub};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -66,7 +63,8 @@ impl Handler for Ctx {
     }
 
     fn open_exec(&self, spec: RemoteExecSpec) -> BoxFuture<Result<Box<dyn Duplex>, ApiError>> {
-        Box::pin(exec::open_exec(self.data_dir.clone(), spec))
+        let data_dir = self.data_dir.clone();
+        Box::pin(async move { exec::open_exec(&scope().await?, data_dir, spec).await })
     }
 }
 
@@ -123,10 +121,6 @@ fn api_error(error: CliError) -> ApiError {
         _ => "internal",
     };
     ApiError::new(kind, error.message)
-}
-
-fn internal(error: impl ToString) -> ApiError {
-    ApiError::new("internal", error.to_string())
 }
 
 /// 节点服务的 socket：按数据目录区分实例（正式版与 dev 各一个）。
@@ -337,23 +331,10 @@ async fn mesh_fallback(data: PathBuf, hub: Arc<Hub>, held: Arc<AtomicBool>) {
                 daemon.shutdown().await;
             }
         } else if daemon.is_none() {
-            let hub = hub.clone();
-            daemon = berth_mesh::MeshInboundDaemon::start(
+            daemon = berth_mesh::MeshInboundDaemon::start_hub(
                 &data,
                 env!("CARGO_PKG_VERSION"),
-                move |accepted| {
-                    let hub = hub.clone();
-                    async move {
-                        let berth_node::client::Link {
-                            reader,
-                            writer,
-                            guard,
-                            ..
-                        } = accepted.into_link();
-                        hub.serve(reader, writer).await;
-                        drop(guard);
-                    }
-                },
+                hub.clone(),
             )
             .await
             .ok()
@@ -381,16 +362,6 @@ async fn connection(hub: Arc<Hub>, stream: UnixStream) {
     hub.serve(reader, Box::new(writer)).await;
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work).await.map_err(internal)?
-}
-
-fn value(result: Result<impl serde::Serialize, ApiError>) -> Result<(Value, Vec<u8>), ApiError> {
-    Ok((serde_json::to_value(result?).map_err(internal)?, Vec::new()))
-}
-
 /// 请求（隧道之外）。
 async fn handle(
     probe: Arc<berth_node::probe::ProbeRuntime>,
@@ -398,38 +369,11 @@ async fn handle(
     body: Vec<u8>,
 ) -> Answer {
     match request {
-        Request::Device => value(views::device().await),
-        Request::ProjectAdd { path } => value(blocking(move || views::project_add(&path)).await),
-        Request::Dirs { path } => value(blocking(move || files::dirs(path.as_deref())).await),
-        Request::Stats => {
-            value(
-                blocking(move || {
-                    let stats = berth_node::stats::collect()
-                        .map_err(|message| ApiError::new("internal", message))?;
-                    let _ = probe.record_net_sample(stats.net.rx, stats.net.tx);
-                    Ok(stats)
-                })
-                .await,
-            )
+        Request::Device => server::answer(views::device().await),
+        Request::ProjectAdd { path } => {
+            server::blocking(move || server::answer(views::project_add(&path))).await
         }
-        Request::ProbeSync { config } => {
-            probe.sync(config);
-            value(Ok::<_, ApiError>(json!({ "ok": true })))
-        }
-        Request::ProbeSnapshot => {
-            value(blocking(move || Ok(probe.snapshot())).await)
-        }
-        Request::ProbeHistory { hours } => {
-            value(blocking(move || Ok(probe.history(hours))).await)
-        }
-        request if vfs::is_vfs_request(&request) => {
-            let scope = scope().await?;
-            blocking(move || vfs::request(&scope, request, &body)).await
-        }
-        request => {
-            let scope = scope().await?;
-            blocking(move || files::request(&scope, request, &body)).await
-        }
+        request => server::common_request(probe, scope(), request, body).await,
     }
 }
 

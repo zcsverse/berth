@@ -78,40 +78,109 @@ export function selectionFromTerminal(input: {
 }
 
 /**
- * 把 xterm 选区报到 pointer。右键菜单仍由 PointerProvider 统一弹出。
+ * 把 xterm 选区报到 pointer，并按终端鼠标追踪状态分层管理右键所有权。
+ * 右键菜单仍由 PointerProvider 统一弹出。
  */
 export function bindTerminalPointer(options: {
   host: HTMLElement
   term: TerminalSelectionApi
   getIdentity: () => TerminalIdentity | null
   getPointer: () => TerminalPointerApi | null
+  /** 终端当前是否处于鼠标追踪模式（如全屏 Agent TUI / vim / htop）。 */
+  isMouseTracking?: () => boolean
 }): () => void {
-  const { host, term, getIdentity, getPointer } = options
+  const { host, term, getIdentity, getPointer, isMouseTracking } = options
   host.setAttribute("data-pointer-surface", "")
+  host.setAttribute("data-pointer-mode", "terminal")
+
+  let hasReportedSelection = false
+
+  const syncMouseTrackingAttr = () => {
+    const tracking = Boolean(isMouseTracking?.())
+    if (tracking) {
+      host.setAttribute("data-terminal-mouse-tracking", "true")
+    } else {
+      host.removeAttribute("data-terminal-mouse-tracking")
+    }
+    return tracking
+  }
+
+  const readSelection = () =>
+    selectionFromTerminal({
+      excerpt: term.getSelection(),
+      identity: getIdentity(),
+    })
 
   const report = () => {
     const pointer = getPointer()
     if (!pointer) return
-    pointer.reportSelection(
-      selectionFromTerminal({
-        excerpt: term.getSelection(),
-        identity: getIdentity(),
-      })
-    )
+    const selection = readSelection()
+    hasReportedSelection = Boolean(selection)
+    pointer.reportSelection(selection)
+  }
+
+  const onSelectionChange = () => {
+    const tracking = syncMouseTrackingAttr()
+    const pointer = getPointer()
+    if (!pointer) return
+    const selection = readSelection()
+    // 鼠标追踪模式下若未产生真实宿主选区，不触发额外上报打扰 PointerProvider。
+    if (tracking && !selection && !hasReportedSelection) return
+    hasReportedSelection = Boolean(selection)
+    pointer.reportSelection(selection)
   }
 
   const onPointerDown = (event: PointerEvent) => {
+    const tracking = syncMouseTrackingAttr()
     if (event.button !== 2) return
+    if (tracking && !event.shiftKey) return
     report()
+    if (tracking && event.shiftKey) {
+      // Shift + 右键强制归宿主：阻止事件继续下传给 xterm 被 TUI 吞掉。
+      event.stopPropagation()
+    }
   }
 
-  const change = term.onSelectionChange(report)
+  const onMouseDown = (event: MouseEvent) => {
+    const tracking = syncMouseTrackingAttr()
+    if (event.button !== 2) return
+    if (tracking && event.shiftKey) {
+      report()
+      event.stopPropagation()
+    }
+  }
+
+  const onMouseUp = (event: MouseEvent) => {
+    const tracking = syncMouseTrackingAttr()
+    if (event.button === 2 && tracking && event.shiftKey) {
+      event.stopPropagation()
+    }
+  }
+
+  const onContextMenu = (event: MouseEvent) => {
+    const tracking = syncMouseTrackingAttr()
+    if (tracking && event.shiftKey) {
+      report()
+    }
+  }
+
+  const change = term.onSelectionChange(onSelectionChange)
   host.addEventListener("pointerdown", onPointerDown, true)
-  report()
+  host.addEventListener("mousedown", onMouseDown, true)
+  host.addEventListener("mouseup", onMouseUp, true)
+  host.addEventListener("contextmenu", onContextMenu, true)
+  if (!syncMouseTrackingAttr() || term.getSelection().trim()) {
+    report()
+  }
 
   return () => {
     change.dispose()
     host.removeEventListener("pointerdown", onPointerDown, true)
+    host.removeEventListener("mousedown", onMouseDown, true)
+    host.removeEventListener("mouseup", onMouseUp, true)
+    host.removeEventListener("contextmenu", onContextMenu, true)
+    host.removeAttribute("data-terminal-mouse-tracking")
+    hasReportedSelection = false
     getPointer()?.reportSelection(null)
   }
 }

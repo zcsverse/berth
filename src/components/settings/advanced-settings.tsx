@@ -17,7 +17,6 @@ import { BackupSettings } from "@/components/settings/backup-settings"
 import { LogsSettings } from "@/components/settings/logs-settings"
 import { RemoteAccessSettingsSection } from "@/components/settings/remote-access-settings"
 import { SystemRuntimeSettings } from "@/components/settings/system-runtime-settings"
-import { TranslateSettings } from "@/components/settings/translate-settings"
 import { GitSettingsSection } from "@/components/settings/git-settings"
 import { useGeneralSectionShown } from "@/components/settings/settings-nav"
 import { MobileGeneralSettingsShell } from "@/components/settings/mobile-general-settings-shell"
@@ -56,7 +55,7 @@ function formatBytes(bytes: number): string {
 
 type UpdateAction = "check" | "install"
 
-/** Settings → 高级：版本更新、远程访问、终端 shell、备份、翻译、日志。 */
+/** Settings → 高级：版本更新、远程访问、终端 shell、备份、日志。 */
 export function AdvancedSettings() {
   const t = useTranslations("SystemSettings")
   const locale = useLocale()
@@ -416,7 +415,6 @@ export function AdvancedSettings() {
           {shown("git") && <GitSettingsSection />}
           {shown("runtime") && <SystemRuntimeSettings />}
           {shown("backup") && <BackupSettings />}
-          {shown("translate") && <TranslateSettings />}
           {shown("logs") && <LogsSettings />}
         </div>
       </ScrollArea>

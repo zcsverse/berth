@@ -32,7 +32,7 @@ export function WorkspaceCurrentSelection() {
   const isMobile = useIsMobile()
   const conversationShown = useConversationPaneShown()
   const auxPanelOpen = useAppUiStore((state) => state.auxPanelOpen)
-  const { isOpen: settingsOpen } = useSettingsWorkspace()
+  const { isActive: settingsActive } = useSettingsWorkspace()
   const primaryTabs = useTabStore((state) => state.tabs)
   const activeFileTabId = useWorkspaceFileStore(
     (state) => state.activeFileTabId
@@ -81,7 +81,7 @@ export function WorkspaceCurrentSelection() {
       workspaceTabRefEqual(tab, selected)
     )
   const isSettingsActive =
-    settingsOpen &&
+    settingsActive &&
     projection.globalTabs.some((tab) => tab.id === SETTINGS_GLOBAL_TAB_ID) &&
     projection.activeTabByPane.files?.kind === "global" &&
     projection.activeTabByPane.files.id === SETTINGS_GLOBAL_TAB_ID

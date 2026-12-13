@@ -1,4 +1,4 @@
-import type { PointerSelection, SourceRef } from "./types"
+import type { PointerSelection, PointerSurfaceMode, SourceRef } from "./types"
 
 export function readDomExcerpt(container?: ParentNode | null): string {
   if (typeof window === "undefined") return ""
@@ -90,6 +90,53 @@ export function isPointerOwnedTarget(target: EventTarget | null): boolean {
     target instanceof Element &&
     Boolean(target.closest("[data-pointer-surface]"))
   )
+}
+
+function toElement(target: EventTarget | null): Element | null {
+  if (target instanceof Element) return target
+  if (target instanceof Node) return target.parentElement
+  return null
+}
+
+/** 目标是否落在可编辑控件（input / textarea / contenteditable）内。 */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  const element = toElement(target)
+  if (!(element instanceof HTMLElement)) return false
+  if (element.isContentEditable) return true
+  const tag = element.tagName
+  return tag === "INPUT" || tag === "TEXTAREA"
+}
+
+/**
+ * 解析目标所处的指针交互模式。
+ * 向上查找最近 `[data-pointer-mode]`，默认 `"reading"`；
+ * 除显式 `terminal` / `editor` 容器外，可编辑控件自动识别为 `"editor"`。
+ */
+export function resolvePointerMode(
+  target: EventTarget | null
+): PointerSurfaceMode {
+  const element = toElement(target)
+  const rawMode = element
+    ?.closest<HTMLElement>("[data-pointer-mode]")
+    ?.getAttribute("data-pointer-mode")
+  if (rawMode === "terminal" || rawMode === "editor") {
+    return rawMode
+  }
+  if (isEditableTarget(element)) {
+    return "editor"
+  }
+  if (rawMode === "browser" || rawMode === "reading") {
+    return rawMode
+  }
+  return "reading"
+}
+
+/** 目标是否位于开启了鼠标追踪（全屏 TUI）的终端容器内。 */
+export function isTerminalMouseTrackingTarget(
+  target: EventTarget | null
+): boolean {
+  const element = toElement(target)
+  return Boolean(element?.closest('[data-terminal-mouse-tracking="true"]'))
 }
 
 /** 右键点中的节点是否落在当前 DOM 选区内。 */

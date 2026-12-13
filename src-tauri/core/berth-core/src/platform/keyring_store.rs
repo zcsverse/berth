@@ -12,10 +12,6 @@ fn token_key(account_id: &str) -> String {
     format!("github-token:{}", account_id)
 }
 
-fn translate_token_key(provider: &str) -> String {
-    format!("translate:{provider}")
-}
-
 // 账户名与 CLI 只读路径共用（berth-project-core）。
 use berth_project_core::service::model_provider_launch::{
     api_key_account as model_provider_key, secrets_account as model_provider_secrets_key,
@@ -64,22 +60,6 @@ pub async fn delete_token(account_id: &str) -> Result<(), String> {
     run_keyring_blocking(move || delete_token_blocking(&account_id)).await
 }
 
-pub async fn get_translate_api_key(provider: &str) -> Result<Option<String>, String> {
-    let provider = provider.to_string();
-    run_keyring_blocking(move || get_translate_api_key_blocking(&provider)).await
-}
-
-pub async fn set_translate_api_key(provider: &str, api_key: &str) -> Result<(), String> {
-    let provider = provider.to_string();
-    let api_key = api_key.to_string();
-    run_keyring_blocking(move || set_translate_api_key_blocking(&provider, &api_key)).await
-}
-
-pub async fn delete_translate_api_key(provider: &str) -> Result<(), String> {
-    let provider = provider.to_string();
-    run_keyring_blocking(move || delete_translate_api_key_blocking(&provider)).await
-}
-
 pub async fn get_channel_token(channel_id: i32) -> Result<Option<String>, String> {
     run_keyring_blocking(move || get_channel_token_blocking(channel_id)).await
 }
@@ -118,18 +98,6 @@ fn get_channel_token_blocking(channel_id: i32) -> Result<Option<String>, String>
 
 fn delete_channel_token_blocking(channel_id: i32) -> Result<(), String> {
     delete_secret(&channel_token_key(channel_id))
-}
-
-fn set_translate_api_key_blocking(provider: &str, api_key: &str) -> Result<(), String> {
-    write_secret(&translate_token_key(provider), api_key)
-}
-
-fn get_translate_api_key_blocking(provider: &str) -> Result<Option<String>, String> {
-    read_secret(&translate_token_key(provider))
-}
-
-fn delete_translate_api_key_blocking(provider: &str) -> Result<(), String> {
-    delete_secret(&translate_token_key(provider))
 }
 
 // ── 存储：系统钥匙串；用不了（无头服务器没有 Secret Service）时退回数据目录下 0600 的 tokens.json ──

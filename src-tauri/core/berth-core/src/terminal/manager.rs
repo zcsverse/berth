@@ -31,5 +31,6 @@ pub use model::{
     CreateTerminalRequest, TerminalAgentSignal, TerminalDescriptor, TerminalLimits,
     TerminalOperationError, TerminalOwnership,
 };
+pub use remote::{overview_terminals, OverviewTerminal};
 pub use terminal_manager::*;
 pub use validation::resolve_shell;

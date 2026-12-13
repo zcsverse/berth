@@ -62,7 +62,9 @@ function isAgentPlugin(tool: ToolAssetSummary): boolean {
 function isExtensionPlugin(tool: ToolAssetSummary): boolean {
   return (
     !isAgentPlugin(tool) &&
-    (tool.contributes.includes("view") || tool.contributes.includes("editor"))
+    (tool.contributes.includes("view") ||
+      tool.contributes.includes("editor") ||
+      tool.contributes.includes("selectionAction"))
   )
 }
 
@@ -75,6 +77,7 @@ export function ToolsSettingsPage() {
   const [repositories, setRepositories] = useState<PluginRepository[]>([])
   const selectedId = useToolsSettingsStore((state) => state.selectedToolId)
   const setSelectedId = useToolsSettingsStore((state) => state.selectTool)
+  const desiredTab = useToolsSettingsStore((state) => state.desiredTab)
   const [detail, setDetail] = useState<ToolAssetDetail | null>(null)
   const [detailVersion, setDetailVersion] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -84,6 +87,9 @@ export function ToolsSettingsPage() {
   const [error, setError] = useState<string | null>(null)
   // 右侧显示插件仓库还是选中插件的详情；没装任何插件时默认进仓库。
   const [showCatalog, setShowCatalog] = useState(false)
+  useEffect(() => {
+    if (desiredTab) setShowCatalog(false)
+  }, [desiredTab])
   const [showDirDialog, setShowDirDialog] = useState(false)
   const [removing, setRemoving] = useState<ToolAssetSummary | null>(null)
 

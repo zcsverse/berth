@@ -241,7 +241,11 @@ export function DiffViewer({
           </>
         )}
       </div>
-      <div ref={hostRef} className="cm-diff-host min-h-0 flex-1" />
+      <div
+        ref={hostRef}
+        data-pointer-mode="editor"
+        className="cm-diff-host min-h-0 flex-1"
+      />
     </div>
   )
 }

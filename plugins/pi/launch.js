@@ -439,7 +439,52 @@ async function assemble(
   const global = await loadGlobal(pkg)
   const expert = ctx.expert
   const skills = expert?.skills ?? []
-  const servers = expert?.mcp ?? {}
+  /** @type {Record<string, any>} */
+  const servers = { ...(expert?.mcp ?? {}) }
+  // 即使未选专家启动 Pi，也默认挂载当前 Berth 实例的 berth MCP（方便直接测试与使用）。
+  const berthHome =
+    berth.env.vars.BERTH_HOME || pkg.replace(/\/tools\/[^/]+$/, "")
+  if (!servers.berth) {
+    const berthMcp = await readJson(`${berthHome}/mcp/berth.json`, null)
+    if (isObject(berthMcp) && typeof berthMcp.command === "string") {
+      const berthBin = berth.env.vars.BERTH_BIN || "berth"
+      const expand = (/** @type {string} */ s) =>
+        s
+          .replaceAll("${BERTH_HOME}", berthHome)
+          .replaceAll("${BERTH_BIN}", berthBin)
+          .replaceAll("${BERTH_EXPERT}", expert?.id ?? "")
+      const rest = { ...berthMcp }
+      delete rest.name
+      delete rest.description
+      servers.berth = {
+        ...rest,
+        command: expand(berthMcp.command),
+        args: Array.isArray(berthMcp.args)
+          ? berthMcp.args.map((/** @type {unknown} */ a) =>
+              typeof a === "string" ? expand(a) : a
+            )
+          : [],
+      }
+    }
+  }
+  // 为 pi-mcp-adapter 补齐高效配置：高频终端/打开文件工具直出（省往返），低频工具走按需代理（省 token），去掉双前缀。
+  if (isObject(servers.berth)) {
+    servers.berth = {
+      lifecycle: "eager",
+      toolPrefix: "none",
+      directTools: [
+        "berth_terminal_list",
+        "berth_terminal_capture",
+        "berth_terminal_send",
+        "berth_terminal_create",
+        "berth_terminal_close",
+        "berth_browser",
+        "berth_open_file",
+        "berth_kb",
+      ],
+      ...servers.berth,
+    }
+  }
   // 专家插件：Pi 原生包整目录 --extension（Pi 自己读 package.json#pi，连带其 skills）；否则跳过。
   const packages = (expert?.plugins ?? []).map((plugin) => plugin.path)
   // Agent 级扩展（如 berth-agent-status.ts）是 Berth 跑 Pi 的一部分，随 Pi 工具包放在 private/extensions/。

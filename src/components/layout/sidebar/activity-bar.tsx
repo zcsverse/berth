@@ -1,11 +1,14 @@
 "use client"
 
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
-import { PanelLeft, Puzzle, Settings } from "lucide-react"
+import { PanelLeft, Puzzle, Server, Settings } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
+import { openDevicesPanel } from "@/components/devices/devices"
+import { DEVICES_TAB_ID } from "@/lib/files/file-workspace-tab"
+import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { listBerthTasks } from "@/lib/agent/berth-tasks"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -14,9 +17,6 @@ import { usePlatform } from "@/hooks/use-platform"
 import { useRemoteLiteMode } from "@/lib/transport"
 import { hasNativeWindowChrome } from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
-import type { SettingsPageId } from "@/lib/workspace/settings-tab"
-import { useWorkbenchLayout } from "@/hooks/workspace/use-workbench-layout"
-import { SETTINGS_NAV, settingsNavOf } from "@/components/settings/settings-nav"
 import { commandHint } from "@/components/layout/commands/commands"
 import {
   pluginSidebarViewId,
@@ -46,7 +46,7 @@ export function SidebarViewNav({ className }: { className?: string }) {
   const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
   const toggleSidebar = useAppUiStore((state) => state.toggleSidebar)
   const getLabel = useSidebarViewLabel()
-  const { isActive: settingsActive, closeSettings } = useSettingsWorkspace()
+  const { isActive: settingsActive, leaveSettings } = useSettingsWorkspace()
   const loadPluginViews = usePluginViewsStore((state) => state.load)
   const pluginViews = usePluginViewsStore((state) => state.views)
   // 离开设置时重读：可能刚在「工具」里启停了插件。
@@ -89,8 +89,8 @@ export function SidebarViewNav({ className }: { className?: string }) {
             onClick={() => {
               if (!sidebarOpen || view === item.id) toggleSidebar()
               setView(item.id)
-              // 设置是模式：切到别的视图就退出设置。
-              if (settingsActive) closeSettings()
+              // 切到别的视图就离开设置（tab 留着，可点回）。
+              if (settingsActive) leaveSettings()
             }}
             title={label}
             aria-label={label}
@@ -179,12 +179,9 @@ function RunningTasksBadge() {
   )
 }
 
-/**
- * 设置是模式：激活时侧栏切到设置视图（列出当前设置页的条目），离开设置时回到原视图。
- * 桌面由活动栏挂，手机（没有活动栏）由外壳挂。
- */
+/** 设置激活时侧栏切到设置视图，离开时回到之前的视图。 */
 export function useSettingsViewSync() {
-  const { isActive, closeSettings } = useSettingsWorkspace()
+  const { isActive } = useSettingsWorkspace()
   const previous = useRef<SidebarView>("projects")
   useEffect(() => {
     const { view, setView } = useSidebarViewStore.getState()
@@ -194,74 +191,60 @@ export function useSettingsViewSync() {
       const ui = useAppUiStore.getState()
       if (!ui.sidebarOpen) ui.toggleSidebar()
     } else if (view === "settings") {
-      // 点了中间的 tab：设置不留在后台。
-      closeSettings()
       setView(previous.current)
     }
-  }, [isActive, closeSettings])
+  }, [isActive])
 }
 
-/**
- * 设置的页面图标与齿轮，常驻在视图图标下方（桌面在活动栏底部，手机在侧栏图标列底部）；
- * 齿轮打开「通用」（外观 + 高级），不再单列。点当前页（含齿轮）退出设置。
- */
-export function SettingsPageNav() {
-  const t = useTranslations("Workbench.panels")
-  const tShell = useTranslations("SettingsShell")
+/** 底部入口：设备面板与设置，常驻在视图图标下方（桌面在活动栏底部，手机在侧栏图标列底部）。 */
+export function FooterNav() {
   const tTitleBar = useTranslations("Folder.folderTitleBar")
-  const { selected } = useWorkbenchLayout()
-  const { isActive, openSettings, closeSettings } = useSettingsWorkspace()
-  const current = settingsNavOf(
-    (selected.settings ?? "model-providers") as SettingsPageId
+  const tDevices = useTranslations("Folder.sidebar.devices")
+  const { isActive: settingsActive, openSettings } = useSettingsWorkspace()
+  const homeOver = useAppUiStore((state) => state.projectHomeOver)
+  const devicesActive = useWorkspaceLayoutProjection(
+    ({ activeWorkspaceTab }) =>
+      activeWorkspaceTab?.kind === "file" &&
+      activeWorkspaceTab.id === DEVICES_TAB_ID
   )
+  const settingsLabel = tTitleBar("openSettings")
+  const devicesLabel = tDevices("openPage")
+  const devicesShown = devicesActive && homeOver !== `file:${DEVICES_TAB_ID}`
   return (
-    <nav
-      aria-label={tShell("title")}
-      className="flex flex-col items-center gap-1.5"
-    >
-      {[
-        ...SETTINGS_NAV.filter((item) => item.id !== "general"),
-        {
-          id: "general" as const,
-          icon: Settings,
-          label: tTitleBar("openSettings"),
-          title: tTitleBar("withShortcut", {
-            label: tTitleBar("openSettings"),
-            shortcut: commandHint("open_settings"),
-          }),
-        },
-      ].map((item) => {
-        const Icon = item.icon
-        const active = isActive && current === item.id
-        const label = "label" in item ? item.label : t(item.labelKey)
-        return (
-          <Button
-            key={item.id}
-            variant="ghost"
-            size="icon"
-            className={cn(ICON_BUTTON, active && ACTIVE_ICON_BUTTON)}
-            onClick={() =>
-              active
-                ? closeSettings()
-                : openSettings(item.id === "general" ? "appearance" : item.id)
-            }
-            title={"title" in item ? item.title : label}
-            aria-label={label}
-            aria-pressed={active}
-          >
-            <Icon className="size-[1.125rem]" />
-          </Button>
-        )
-      })}
+    <nav className="flex flex-col items-center gap-1.5">
+      <Button
+        variant="ghost"
+        size="icon"
+        className={cn(ICON_BUTTON, devicesShown && ACTIVE_ICON_BUTTON)}
+        onClick={() => openDevicesPanel()}
+        title={devicesLabel}
+        aria-label={devicesLabel}
+        aria-pressed={devicesShown}
+      >
+        <Server className="size-[1.125rem]" />
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
+        className={cn(ICON_BUTTON, settingsActive && ACTIVE_ICON_BUTTON)}
+        onClick={() => openSettings()}
+        title={tTitleBar("withShortcut", {
+          label: settingsLabel,
+          shortcut: commandHint("open_settings"),
+        })}
+        aria-label={settingsLabel}
+        aria-pressed={settingsActive}
+      >
+        <Settings className="size-[1.125rem]" />
+      </Button>
     </nav>
   )
 }
 
 /**
  * Desktop activity bar: a fixed column left of the sidebar that stays visible
- * when the sidebar collapses. Top: sidebar toggle and views; bottom: settings pages, then
- * the gear, which opens General (appearance + advanced). Adding a project lives in the
- * project list header.
+ * when the sidebar collapses. Top: sidebar toggle and views; bottom: the devices
+ * panel and the settings gear. Adding a project lives in the project list header.
  */
 export const ActivityBar = memo(function ActivityBar() {
   useSettingsViewSync()
@@ -305,7 +288,7 @@ export const ActivityBar = memo(function ActivityBar() {
         <SidebarViewNav />
       </div>
       <div className="flex w-full shrink-0 flex-col items-center gap-1.5 pb-2">
-        <SettingsPageNav />
+        <FooterNav />
       </div>
     </div>
   )

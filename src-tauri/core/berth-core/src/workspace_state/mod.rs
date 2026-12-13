@@ -4,9 +4,7 @@ pub mod resource;
 pub mod transfer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -869,166 +867,30 @@ fn is_berth_edit_temp_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn git_check_ignored_paths(
-    repo_path: &str,
-    paths: &[String],
-) -> Result<HashSet<String>, AppCommandError> {
-    if paths.is_empty() {
-        return Ok(HashSet::new());
-    }
-
-    let mut child = crate::platform::process::std_command("git")
-        .arg("--no-optional-locks")
-        .args(["check-ignore", "--stdin", "-z"])
-        .current_dir(repo_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(AppCommandError::io)?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        for path in paths {
-            stdin
-                .write_all(path.as_bytes())
-                .map_err(AppCommandError::io)?;
-            stdin.write_all(&[0]).map_err(AppCommandError::io)?;
-        }
-    }
-
-    let output = child.wait_with_output().map_err(AppCommandError::io)?;
-
-    // Exit code 1 means "no matches", which is expected.
-    if !output.status.success() && output.status.code() != Some(1) {
-        return Err(AppCommandError::external_command(
-            "git check-ignore failed",
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
-    }
-
-    let mut ignored = HashSet::new();
-    for raw in output.stdout.split(|byte| *byte == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        ignored.insert(String::from_utf8_lossy(raw).to_string());
-    }
-    Ok(ignored)
-}
-
-#[derive(Clone, Copy)]
-struct GitignoreCacheEntry {
-    ignored: bool,
-    expires_at: Instant,
-}
-
-const GITIGNORE_CACHE_TTL: Duration = Duration::from_secs(30);
-const GITIGNORE_CACHE_MAX_ENTRIES: usize = 4_096;
-
-static GITIGNORE_CACHE: LazyLock<Mutex<HashMap<(String, String), GitignoreCacheEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn gitignore_cache_lookup(root: &str, path: &str) -> Option<bool> {
-    let mut cache = GITIGNORE_CACHE.lock().ok()?;
-    let key = (root.to_string(), path.to_string());
-    let entry = *cache.get(&key)?;
-    if entry.expires_at <= Instant::now() {
-        cache.remove(&key);
-        return None;
-    }
-    Some(entry.ignored)
-}
-
-fn gitignore_cache_put_batch(root: &str, results: impl IntoIterator<Item = (String, bool)>) {
-    let Ok(mut cache) = GITIGNORE_CACHE.lock() else {
-        return;
-    };
-
-    if cache.len() >= GITIGNORE_CACHE_MAX_ENTRIES {
-        let mut sorted: Vec<_> = cache
-            .iter()
-            .map(|(k, v)| (k.clone(), v.expires_at))
-            .collect();
-        sorted.sort_by_key(|(_, exp)| *exp);
-        let drop_count = cache.len() / 4;
-        for (k, _) in sorted.into_iter().take(drop_count) {
-            cache.remove(&k);
-        }
-    }
-
-    let expires_at = Instant::now() + GITIGNORE_CACHE_TTL;
-    for (path, ignored) in results {
-        cache.insert(
-            (root.to_string(), path),
-            GitignoreCacheEntry {
-                ignored,
-                expires_at,
-            },
-        );
-    }
-}
-
-fn gitignore_cache_invalidate_root(root: &str) {
-    let Ok(mut cache) = GITIGNORE_CACHE.lock() else {
-        return;
-    };
-    cache.retain(|(r, _), _| r != root);
-}
-
 async fn should_refresh_git_status_for_paths(root_display: &str, changed_paths: &[String]) -> bool {
     if changed_paths.is_empty() {
         return true;
     }
 
-    let mut candidates: Vec<String> = Vec::new();
-    for path in changed_paths {
-        if is_git_metadata_rel_path(path) || is_gitignore_rel_path(path) {
-            // `.gitignore` or `.git/*` changed — our ignore cache is likely
-            // stale; drop it before returning.
-            gitignore_cache_invalidate_root(root_display);
-            return true;
-        }
-        candidates.push(path.clone());
+    // `.gitignore` 或 `.git/*` 变了，忽略规则本身可能变了：直接刷新。
+    if changed_paths
+        .iter()
+        .any(|path| is_git_metadata_rel_path(path) || is_gitignore_rel_path(path))
+    {
+        return true;
     }
 
-    if candidates.is_empty() {
-        return false;
-    }
-
-    let mut missing: Vec<String> = Vec::new();
-    for path in &candidates {
-        match gitignore_cache_lookup(root_display, path) {
-            Some(false) => return true, // cached non-ignored → must refresh
-            Some(true) => {}
-            None => missing.push(path.clone()),
-        }
-    }
-
-    if missing.is_empty() {
-        // All candidates were cached as ignored — nothing to refresh.
-        return false;
-    }
-
-    let repo_path = root_display.to_string();
-    let missing_for_check = missing.clone();
-    let ignored = match tokio::task::spawn_blocking(move || {
-        git_check_ignored_paths(&repo_path, &missing_for_check)
+    // 全是被忽略的路径时 `git status` 不会变，跳过刷新。
+    let root = PathBuf::from(root_display);
+    let paths = changed_paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        workspace_files::gitignored(&root, &paths)
+            .into_iter()
+            .any(|ignored| !ignored)
     })
     .await
-    {
-        Ok(Ok(ignored)) => ignored,
-        // Fail safe: if detection fails, keep current behavior and refresh status.
-        _ => return true,
-    };
-
-    let results: Vec<(String, bool)> = missing
-        .iter()
-        .map(|path| (path.clone(), ignored.contains(path.as_str())))
-        .collect();
-    let should_refresh = results.iter().any(|(_, is_ignored)| !is_ignored);
-    gitignore_cache_put_batch(root_display, results);
-
-    should_refresh
+    // 判断失败时宁可多刷新一次。
+    .unwrap_or(true)
 }
 
 fn is_allowed_git_watch_path(relative: &Path) -> bool {

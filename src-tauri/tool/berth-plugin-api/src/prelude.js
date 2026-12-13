@@ -112,6 +112,7 @@
     http: Object.freeze({
       fetch: (url, options) => call("http.fetch", { url, ...options }),
       fetchAll: (requests) => call("http.fetchAll", { requests }),
+      fetchFirst: (requests) => call("http.fetchFirst", { requests }),
     }),
     editor: Object.freeze({
       render: (path, options) => call("editor.render", { path, ...options }),

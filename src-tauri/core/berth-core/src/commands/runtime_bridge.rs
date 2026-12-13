@@ -122,7 +122,21 @@ pub async fn runtime_bridge_operation(
                     .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
             } else {
                 let mount_root = core.data_dir.join("remote");
-                crate::devices::dispatch(db, &core.emitter, &mount_root, &method, &params).await
+                let res =
+                    crate::devices::dispatch(db, &core.emitter, &mount_root, &method, &params)
+                        .await;
+                // 入网 / 退网 / 同步同网设备后先同步刷新会话代次（立即取消旧流并清理旧域缓存），
+                // 再唤醒单一后台循环串行追平，避免并发竞态。
+                if res.is_ok()
+                    && matches!(
+                        method.as_str(),
+                        "device.meshJoin" | "device.meshLeave" | "device.meshSync"
+                    )
+                {
+                    let _ = core.hub_sync.reload_membership();
+                    core.hub_sync.notify_refresh();
+                }
+                res
             };
             return Ok(match outcome {
                 Ok(result) => json!({
@@ -150,6 +164,10 @@ pub async fn runtime_bridge_operation(
                 .ok_or_else(|| AppCommandError::invalid_input("folderId is required"))?;
             let started = Instant::now();
             let outcome = project_member(db, folder_id, action, &params).await;
+            // 空间成员加入、移动或切换主目录成功后，异步幂等同步到 Hub 空间地址簿。
+            if outcome.is_ok() && matches!(action, "join" | "move" | "main") {
+                crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+            }
             return Ok(match outcome {
                 Ok(result) => json!({
                     "ok": true,

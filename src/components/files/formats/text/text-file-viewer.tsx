@@ -315,6 +315,7 @@ export function TextFileViewer({
               <div
                 className="h-full min-h-0 min-w-0 max-w-full overflow-hidden"
                 data-pointer-surface=""
+                data-pointer-mode="editor"
               >
                 <Suspense fallback={viewerFallback}>
                   <LazyCodeEditor

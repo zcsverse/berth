@@ -267,7 +267,7 @@ impl TerminalSessionManager {
             .await
         }
         .await
-        .map_err(|error| terminal_error_from_sdk(error, None))?;
+        .map_err(create_error_from_sdk)?;
 
         let (target, descriptor, binding) = target_and_descriptor;
         let sequence = descriptor.sequence;
@@ -626,6 +626,22 @@ pub(super) fn operation_error_for_terminal(error: TerminalError) -> TerminalOper
     }
 }
 
+/// 创建路径的错误映射：pane 建好后读详情时绑定已失效（pane 没了或进程换代），
+/// 是进程一启动就退出，不是 daemon 实例过期。
+fn create_error_from_sdk(error: berth_term_sdk::berth::TerminalError) -> TerminalError {
+    use berth_term_sdk::berth::{PaneBindingFailure, ProtocolError};
+    match error {
+        berth_term_sdk::berth::TerminalError::Protocol {
+            source:
+                ProtocolError::PaneBindingInvalid {
+                    reason: PaneBindingFailure::StalePane | PaneBindingFailure::StaleGeneration,
+                },
+            ..
+        } => TerminalError::Exited("terminal process exited right after start".to_string()),
+        error => terminal_error_from_sdk(error, None),
+    }
+}
+
 pub(super) fn terminal_error_from_sdk(
     error: berth_term_sdk::berth::TerminalError,
     terminal_id: Option<&str>,
@@ -639,9 +655,9 @@ pub(super) fn terminal_error_from_sdk(
         }
         berth_term_sdk::berth::TerminalError::PaneNotFound { .. } => match terminal_id {
             Some(terminal_id) => TerminalError::NotFound(terminal_id.to_string()),
-            None => TerminalError::RuntimeUnavailable(
-                "berth-termd runtime is not reachable".to_string(),
-            ),
+            // 没有 id 的调用点（创建、扫描）里 pane 找不到说明进程已退出、pane 已回收，
+            // daemon 本身是通的，不能报成「运行时不可达」。
+            None => TerminalError::Exited("terminal pane is gone (process exited)".to_string()),
         },
         berth_term_sdk::berth::TerminalError::Protocol {
             source: berth_term_sdk::berth::ProtocolError::SessionNotFound(session),

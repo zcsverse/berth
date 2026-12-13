@@ -9,10 +9,12 @@ use crate::api::{self, ApiError, Request};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn io_error(path: &Path, error: std::io::Error) -> ApiError {
+pub(super) fn io_error(path: &Path, error: std::io::Error) -> ApiError {
     let kind = match error.kind() {
         std::io::ErrorKind::NotFound => "not_found",
         std::io::ErrorKind::PermissionDenied => "forbidden",
+        std::io::ErrorKind::AlreadyExists => "conflict",
+        std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotADirectory => "invalid",
         _ => "internal",
     };
     ApiError::new(kind, format!("{}: {error}", path.display()))
@@ -182,11 +184,29 @@ pub fn get_chunk(scope: &Scope, path: &str, offset: u64, len: u64) -> Result<Vec
     Ok(bytes)
 }
 
-/// 文件传输请求（`Put*` / `Get*`）；其它请求回 `invalid`。
+/// 项目文件请求：传输（`Put*` / `Get*`）与 VFS 原语（`Vfs*`）；其它请求回 `invalid`。
+///
+/// CLI 节点与宿主 mesh 入站都把领域请求之外的落到这里，新增文件类请求只在此登记。
 pub fn request(scope: &Scope, request: Request, body: &[u8]) -> Result<(Value, Vec<u8>), ApiError> {
-    let value = |result: Result<Value, ApiError>| result.map(|value| (value, Vec::new()));
+    use super::{answer, vfs};
     match request {
-        Request::PutBegin { path, size, sha256 } => value(
+        Request::VfsStat { path } => answer(vfs::vfs_stat(scope, &path)),
+        Request::VfsReaddir { path } => answer(vfs::vfs_readdir(scope, &path)),
+        Request::VfsTreeSnapshot {
+            root,
+            ignores,
+            max_entries,
+        } => answer(vfs::vfs_tree_snapshot(scope, &root, &ignores, max_entries)),
+        Request::VfsRead { path, offset, len } => {
+            Ok((Value::Null, vfs::vfs_read(scope, &path, offset, len)?))
+        }
+        Request::VfsWrite {
+            path,
+            offset,
+            truncate,
+        } => answer(vfs::vfs_write(scope, &path, offset, truncate, body)),
+        Request::VfsMutate { op } => answer(vfs::vfs_mutate(scope, op)),
+        Request::PutBegin { path, size, sha256 } => answer(
             put_begin(scope, &path, size, &sha256).map(|offset| json!({ "offset": offset })),
         ),
         Request::PutChunk {
@@ -197,13 +217,13 @@ pub fn request(scope: &Scope, request: Request, body: &[u8]) -> Result<(Value, V
             if body.len() > api::MAX_PUT_CHUNK {
                 return Err(ApiError::new("invalid", "chunk too large"));
             }
-            value(
+            answer(
                 put_chunk(scope, &path, &sha256, offset, body)
                     .map(|offset| json!({ "offset": offset })),
             )
         }
-        Request::PutFinish { path, sha256 } => value(put_finish(scope, &path, &sha256)),
-        Request::GetBegin { path } => value(get_begin(scope, &path)),
+        Request::PutFinish { path, sha256 } => answer(put_finish(scope, &path, &sha256)),
+        Request::GetBegin { path } => answer(get_begin(scope, &path)),
         Request::GetChunk { path, offset, len } => {
             let len = len.min(api::MAX_PUT_CHUNK as u64);
             Ok((Value::Null, get_chunk(scope, &path, offset, len)?))
@@ -217,8 +237,8 @@ pub fn request(scope: &Scope, request: Request, body: &[u8]) -> Result<(Value, V
 
 /// 添加项目时浏览目录：只列子目录名，限家目录之内。
 pub fn dirs(path: Option<&str>) -> Result<Value, ApiError> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
+    // 无 HOME 的服务进程（如 systemd 系统服务）回退到账户表里的家目录。
+    let home = dirs::home_dir()
         .and_then(|home| fs::canonicalize(home).ok())
         .ok_or_else(|| ApiError::new("unavailable", "HOME is not set"))?;
     let dir = match path {
@@ -267,6 +287,14 @@ mod tests {
             assert_eq!(scope.resolve(&format!("{root}/link"), false).unwrap_err().kind, "forbidden");
         }
         assert_eq!(scope.resolve("relative", false).unwrap_err().kind, "invalid");
+    }
+
+    /// 宿主 mesh 入站只经 `request` 兜底：VFS 请求必须在这里被接住，不能回 `invalid`。
+    #[test]
+    fn request_routes_vfs_primitives() {
+        let (_dir, scope, root) = scope();
+        let (stat, _) = request(&scope, Request::VfsStat { path: root }, &[]).unwrap();
+        assert_eq!(stat["kind"], "dir");
     }
 
     #[test]

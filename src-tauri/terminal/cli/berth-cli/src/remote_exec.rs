@@ -39,7 +39,11 @@ pub(crate) fn run(args: RemoteExecArgs) -> Result<(), CliError> {
         .enable_all()
         .build()
         .map_err(|err| CliError::user(format!("failed to start async runtime: {err}")))?;
-    runtime.block_on(run_async(args))
+    let result = runtime.block_on(run_async(args));
+    // tokio stdin 在阻塞线程里读，abort 取消不掉；交互终端下没有输入时 drop 运行时会一直等它，
+    // 远端已退出也不返回（SIGTERM 又被转发接管，杀不掉）。不等后台任务直接收尾。
+    runtime.shutdown_background();
+    result
 }
 
 async fn run_async(args: RemoteExecArgs) -> Result<(), CliError> {
