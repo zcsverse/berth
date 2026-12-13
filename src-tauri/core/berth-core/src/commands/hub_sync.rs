@@ -122,7 +122,7 @@ pub fn start_background_bridge(
                     emit_event(
                         &emitter,
                         EVENT_HUB_SYNC_CATALOG_SYNCED,
-                        &json!({ "latestSeq": latest_seq, "count": count }),
+                        json!({ "latestSeq": latest_seq, "count": count }),
                     );
                     spawn_reconcile_task(conn.clone(), data_dir.clone(), engine.clone());
                 }
@@ -139,7 +139,7 @@ pub fn start_background_bridge(
                     emit_event(
                         &emitter,
                         EVENT_HUB_SYNC_CATALOG_SYNCED,
-                        &json!({ "latestSeq": status.last_seq, "count": status.catalog_count }),
+                        json!({ "latestSeq": status.last_seq, "count": status.catalog_count }),
                     );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -656,9 +656,7 @@ pub fn sanitize_provider_base_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return None;
-    };
+    let (scheme, rest) = trimmed.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
