@@ -308,6 +308,7 @@ pub struct SyncConflict {
 
 /// `get_item` 调用结果。
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum GetItemOutcome {
     /// 命中内容更新（或未传 `if_none_match_rev`），返回完整资源记录。
     Item(SyncItem),
