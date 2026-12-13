@@ -59,9 +59,10 @@ describe("ActivityBar settings mode", () => {
     await user.click(screen.getByRole("button", { name: "To-dos" }))
     expect(settingsOpen()).toBe(true)
     expect(useSidebarViewStore.getState().view).toBe("tasks")
-    // 文件、Git 只在下方面板，活动栏没有入口
+    // 文件、Git、设备监控不在活动栏单独占位（设备监控已合并到项目列表视图）
     expect(screen.queryByRole("button", { name: "Git" })).toBeNull()
     expect(screen.queryByRole("button", { name: "Files" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Devices" })).toBeNull()
   })
 })
 

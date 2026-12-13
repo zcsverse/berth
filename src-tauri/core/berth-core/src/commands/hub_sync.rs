@@ -1037,6 +1037,686 @@ async fn set_folder_shared_core(
     Ok(ids.into_iter().collect())
 }
 
+// ── 专家 / 提示词 / Skills 轻量共享资产 ──────────────────────────────────────
+
+/// 单个 Skill 文件大小上限（256 KiB）与整个 Skill 文本包上限（1 MiB）。
+const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
+const MAX_SKILL_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_SKILL_FILES: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalExpertAsset {
+    pub id: String,
+    pub name: String,
+    pub prompt: Option<String>,
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPromptAsset {
+    pub id: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSkillAsset {
+    pub id: String,
+    pub description: Option<String>,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHubAssetsSnapshot {
+    pub experts: Vec<LocalExpertAsset>,
+    pub prompts: Vec<LocalPromptAsset>,
+    pub skills: Vec<LocalSkillAsset>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishHubAssetResult {
+    pub write_result: HubSyncWriteResult,
+    pub bundled_skills_published: Vec<String>,
+    pub bundled_skills_skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyHubAssetResult {
+    pub asset_kind: String,
+    pub id: String,
+    pub written_files: Vec<String>,
+    pub applied_skills: Vec<String>,
+    pub skipped_skills: Vec<String>,
+}
+
+fn validate_asset_id(id: &str) -> Result<&str, HubSyncCommandError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("无效的资产 ID: {id}"),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_relative_skill_path(rel: &str) -> Result<PathBuf, HubSyncCommandError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("非法的 Skill 相对路径: {rel}"),
+        });
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => clean.push(part),
+            _ => {
+                return Err(HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("非法的 Skill 相对路径: {rel}"),
+                });
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: "Skill 文件路径不能为空".into(),
+        });
+    }
+    Ok(clean)
+}
+
+fn extract_skill_description(skill_md: &str) -> Option<String> {
+    let trimmed = skill_md.trim_start();
+    if !trimmed.starts_with("---") {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("---")?.trim_start_matches(['\r', '\n']);
+    let end = rest.find("\n---")?;
+    let front = &rest[..end];
+    for line in front.lines() {
+        if let Some(val) = line.trim().strip_prefix("description:") {
+            let desc = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !desc.is_empty() {
+                return Some(desc.chars().take(160).collect());
+            }
+        }
+    }
+    None
+}
+
+fn collect_skill_text_files(
+    skill_dir: &Path,
+) -> Result<(BTreeMap<String, String>, usize), String> {
+    let mut files = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    let mut stack = vec![skill_dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|err| format!("读取 Skill 目录失败: {err}"))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // 跳过软链接，防止越界读取宿主机任意文件。
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".git" || name_str == "node_modules" || name_str == ".DS_Store" {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len() as usize;
+            if size > MAX_SKILL_FILE_BYTES {
+                return Err(format!("文件过大（超过 256 KiB）: {name_str}"));
+            }
+            if files.len() >= MAX_SKILL_FILES {
+                return Err(format!("Skill 文件数量超过上限（{MAX_SKILL_FILES}）"));
+            }
+            let raw = std::fs::read(&path)
+                .map_err(|err| format!("读取 Skill 文件失败: {err}"))?;
+            // 仅收录纯 UTF-8 文本文件，拒绝二进制。
+            if raw.contains(&0) {
+                return Err(format!("包含二进制文件，跳过轻量同步: {name_str}"));
+            }
+            let Ok(text) = String::from_utf8(raw) else {
+                return Err(format!("包含非 UTF-8 文件，跳过轻量同步: {name_str}"));
+            };
+            total_bytes = total_bytes.saturating_add(text.len());
+            if total_bytes > MAX_SKILL_TOTAL_BYTES {
+                return Err("Skill 总大小超过 1 MiB 上限".into());
+            }
+            let Ok(rel) = path.strip_prefix(skill_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            files.insert(rel_str, text);
+        }
+    }
+
+    if files.is_empty() {
+        return Err("Skill 目录为空或无有效文本文件".into());
+    }
+    Ok((files, total_bytes))
+}
+
+fn sync_kind_for_asset(asset_kind: &str) -> Result<SyncKind, HubSyncCommandError> {
+    match asset_kind {
+        "expert" => Ok(SyncKind::Expert),
+        "prompt" => Ok(SyncKind::Custom("prompt".into())),
+        "skill" => Ok(SyncKind::Custom("skill".into())),
+        other => Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("不支持的资产类型: {other}"),
+        }),
+    }
+}
+
+fn resolve_base_rev(engine: &HubSyncEngine, kind: &SyncKind, id: &str, explicit: Option<u64>) -> u64 {
+    if let Some(rev) = explicit {
+        return rev;
+    }
+    engine
+        .list_catalog(Some(kind.clone()))
+        .into_iter()
+        .find(|item| item.id == id)
+        .map(|item| item.revision)
+        .unwrap_or(0)
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), HubSyncCommandError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| HubSyncCommandError {
+            code: "hub_error",
+            message: format!("创建目录失败: {err}"),
+        })?;
+    }
+    let tmp = path.with_extension("berth-hub-tmp");
+    std::fs::write(&tmp, content).map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("写入临时文件失败: {err}"),
+    })?;
+    std::fs::rename(&tmp, path).map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("替换目标文件失败: {err}"),
+    })?;
+    Ok(())
+}
+
+/// 扫描本机 `<data_dir>` 下的专家、提示词与 Skills 轻量摘要（不读大正文）。
+pub async fn list_local_assets_core(
+    data_dir: &Path,
+) -> Result<LocalHubAssetsSnapshot, HubSyncCommandError> {
+    let base = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut snapshot = LocalHubAssetsSnapshot::default();
+
+        // 1. 专家：experts/*.json
+        let experts_dir = base.join("experts");
+        if let Ok(entries) = std::fs::read_dir(&experts_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let name = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(stem)
+                    .to_string();
+                let prompt = val
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let skills = val
+                    .get("skills")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                snapshot.experts.push(LocalExpertAsset {
+                    id: stem.to_string(),
+                    name,
+                    prompt,
+                    skills,
+                });
+            }
+            snapshot.experts.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+
+        // 2. 提示词：prompts/*.md
+        let prompts_dir = base.join("prompts");
+        if let Ok(entries) = std::fs::read_dir(&prompts_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                snapshot.prompts.push(LocalPromptAsset {
+                    id: stem.to_string(),
+                    size_bytes,
+                });
+            }
+            snapshot.prompts.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+
+        // 3. Skills：skills/*/
+        let skills_dir = base.join("skills");
+        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().to_string();
+                if id.starts_with('.') {
+                    continue;
+                }
+                let skill_md_path = path.join("SKILL.md");
+                let description = std::fs::read_to_string(&skill_md_path)
+                    .ok()
+                    .and_then(|content| extract_skill_description(&content));
+                let file_count = std::fs::read_dir(&path)
+                    .map(|iter| iter.flatten().count())
+                    .unwrap_or(0);
+                snapshot.skills.push(LocalSkillAsset {
+                    id,
+                    description,
+                    file_count,
+                });
+            }
+            snapshot.skills.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+
+        snapshot
+    })
+    .await
+    .map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("扫描本机轻资产失败: {err}"),
+    })
+}
+
+async fn publish_single_skill_to_hub(
+    data_dir: &Path,
+    engine: &HubSyncEngine,
+    skill_id: &str,
+    explicit_base_rev: Option<u64>,
+) -> Result<HubSyncWriteResult, HubSyncCommandError> {
+    let id = validate_asset_id(skill_id)?;
+    let skill_dir = data_dir.join("skills").join(id);
+    if !skill_dir.is_dir() {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("本机未找到 Skill: {id}"),
+        });
+    }
+    let (files, total_bytes) = collect_skill_text_files(&skill_dir).map_err(|message| {
+        HubSyncCommandError {
+            code: "hub_error",
+            message,
+        }
+    })?;
+    let description = files
+        .get("SKILL.md")
+        .and_then(|content| extract_skill_description(content));
+    let kind = SyncKind::Custom("skill".into());
+    let base_rev = resolve_base_rev(engine, &kind, id, explicit_base_rev);
+    let meta = json!({
+        "name": id,
+        "description": description,
+        "fileCount": files.len(),
+        "totalBytes": total_bytes,
+    });
+    let body = json!({
+        "files": files,
+    });
+    engine
+        .put_item(kind, id, base_rev, meta, body)
+        .await
+        .map_err(Into::into)
+}
+
+/// 将本机专家（含其提示词及可选关联 Skills）、独立提示词或指定 Skill 发布到 Hub。
+pub async fn publish_asset_core(
+    data_dir: &Path,
+    engine: &HubSyncEngine,
+    asset_kind: String,
+    id: String,
+    base_rev: Option<u64>,
+    include_skills: bool,
+) -> Result<PublishHubAssetResult, HubSyncCommandError> {
+    let clean_id = validate_asset_id(&id)?.to_string();
+    let kind = sync_kind_for_asset(&asset_kind)?;
+
+    match asset_kind.as_str() {
+        "expert" => {
+            let expert_path = data_dir.join("experts").join(format!("{clean_id}.json"));
+            let raw = std::fs::read_to_string(&expert_path).map_err(|err| HubSyncCommandError {
+                code: "hub_error",
+                message: format!("读取本机专家配置失败: {err}"),
+            })?;
+            let config: Value = serde_json::from_str(&raw).map_err(|err| HubSyncCommandError {
+                code: "hub_error",
+                message: format!("解析本机专家配置失败: {err}"),
+            })?;
+            let name = config
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&clean_id)
+                .to_string();
+            let prompt_name = config
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let prompt_markdown = match prompt_name.as_deref() {
+                Some(pname) if validate_asset_id(pname).is_ok() => {
+                    let ppath = data_dir.join("prompts").join(format!("{pname}.md"));
+                    std::fs::read_to_string(&ppath).ok()
+                }
+                _ => None,
+            };
+            let skills: Vec<String> = config
+                .get("skills")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut bundled_published = Vec::new();
+            let mut bundled_skipped = Vec::new();
+            if include_skills {
+                for skill_id in &skills {
+                    match publish_single_skill_to_hub(data_dir, engine, skill_id, None).await {
+                        Ok(HubSyncWriteResult::Applied { .. }) => {
+                            bundled_published.push(skill_id.clone());
+                        }
+                        Ok(HubSyncWriteResult::Conflict { .. }) | Err(_) => {
+                            bundled_skipped.push(skill_id.clone());
+                        }
+                    }
+                }
+            }
+
+            let resolved_rev = resolve_base_rev(engine, &kind, &clean_id, base_rev);
+            let meta = json!({
+                "name": name,
+                "prompt": prompt_name,
+                "hasPrompt": prompt_markdown.is_some(),
+                "skills": skills,
+            });
+            let body = json!({
+                "config": config,
+                "promptName": prompt_name,
+                "promptMarkdown": prompt_markdown,
+            });
+            let write_result = engine
+                .put_item(kind, &clean_id, resolved_rev, meta, body)
+                .await?;
+            Ok(PublishHubAssetResult {
+                write_result,
+                bundled_skills_published: bundled_published,
+                bundled_skills_skipped: bundled_skipped,
+            })
+        }
+        "prompt" => {
+            let prompt_path = data_dir.join("prompts").join(format!("{clean_id}.md"));
+            let markdown =
+                std::fs::read_to_string(&prompt_path).map_err(|err| HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("读取本机提示词失败: {err}"),
+                })?;
+            let resolved_rev = resolve_base_rev(engine, &kind, &clean_id, base_rev);
+            let meta = json!({
+                "name": clean_id,
+                "sizeBytes": markdown.len(),
+            });
+            let body = json!({
+                "markdown": markdown,
+            });
+            let write_result = engine
+                .put_item(kind, &clean_id, resolved_rev, meta, body)
+                .await?;
+            Ok(PublishHubAssetResult {
+                write_result,
+                bundled_skills_published: Vec::new(),
+                bundled_skills_skipped: Vec::new(),
+            })
+        }
+        "skill" => {
+            let write_result =
+                publish_single_skill_to_hub(data_dir, engine, &clean_id, base_rev).await?;
+            Ok(PublishHubAssetResult {
+                write_result,
+                bundled_skills_published: Vec::new(),
+                bundled_skills_skipped: Vec::new(),
+            })
+        }
+        _ => Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("不支持的资产类型: {asset_kind}"),
+        }),
+    }
+}
+
+async fn apply_single_skill_from_hub(
+    data_dir: &Path,
+    engine: &HubSyncEngine,
+    skill_id: &str,
+) -> Result<Vec<String>, HubSyncCommandError> {
+    let clean_id = validate_asset_id(skill_id)?;
+    let kind = SyncKind::Custom("skill".into());
+    let read = engine.get_item(kind, clean_id).await?;
+    let Some(item) = read.item else {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("Hub 上未找到 Skill: {clean_id}"),
+        });
+    };
+    let Some(files) = item.body.get("files").and_then(Value::as_object) else {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("Hub Skill 数据格式无效: {clean_id}"),
+        });
+    };
+    let skill_dir = data_dir.join("skills").join(clean_id);
+    let mut written = Vec::new();
+    for (rel_path, content_val) in files {
+        let safe_rel = validate_relative_skill_path(rel_path)?;
+        let Some(text) = content_val.as_str() else {
+            continue;
+        };
+        let target = skill_dir.join(&safe_rel);
+        write_file_atomic(&target, text.as_bytes())?;
+        written.push(format!("skills/{clean_id}/{rel_path}"));
+    }
+    Ok(written)
+}
+
+/// 从 Hub 拉取共享专家（含提示词及可选关联 Skills）、提示词或 Skill 并安全落盘到本机。
+pub async fn apply_asset_core(
+    data_dir: &Path,
+    engine: &HubSyncEngine,
+    asset_kind: String,
+    id: String,
+    include_skills: bool,
+) -> Result<ApplyHubAssetResult, HubSyncCommandError> {
+    let clean_id = validate_asset_id(&id)?.to_string();
+    let kind = sync_kind_for_asset(&asset_kind)?;
+
+    match asset_kind.as_str() {
+        "expert" => {
+            let read = engine.get_item(kind, &clean_id).await?;
+            let Some(item) = read.item else {
+                return Err(HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("Hub 上未找到专家: {clean_id}"),
+                });
+            };
+            let Some(config) = item.body.get("config") else {
+                return Err(HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("Hub 专家数据缺少 config 字段: {clean_id}"),
+                });
+            };
+            let expert_json =
+                serde_json::to_vec_pretty(config).map_err(|err| HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("序列化专家配置失败: {err}"),
+                })?;
+            let expert_path = data_dir.join("experts").join(format!("{clean_id}.json"));
+            write_file_atomic(&expert_path, &expert_json)?;
+            let mut written_files = vec![format!("experts/{clean_id}.json")];
+
+            if let (Some(pname), Some(markdown)) = (
+                item.body.get("promptName").and_then(Value::as_str),
+                item.body.get("promptMarkdown").and_then(Value::as_str),
+            ) {
+                if let Ok(safe_prompt) = validate_asset_id(pname) {
+                    let prompt_path = data_dir.join("prompts").join(format!("{safe_prompt}.md"));
+                    write_file_atomic(&prompt_path, markdown.as_bytes())?;
+                    written_files.push(format!("prompts/{safe_prompt}.md"));
+                }
+            }
+
+            let mut applied_skills = Vec::new();
+            let mut skipped_skills = Vec::new();
+            if include_skills {
+                let skill_ids: Vec<String> = config
+                    .get("skills")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for skill_id in skill_ids {
+                    match apply_single_skill_from_hub(data_dir, engine, &skill_id).await {
+                        Ok(mut paths) => {
+                            written_files.append(&mut paths);
+                            applied_skills.push(skill_id);
+                        }
+                        Err(_) => {
+                            skipped_skills.push(skill_id);
+                        }
+                    }
+                }
+            }
+
+            Ok(ApplyHubAssetResult {
+                asset_kind,
+                id: clean_id,
+                written_files,
+                applied_skills,
+                skipped_skills,
+            })
+        }
+        "prompt" => {
+            let read = engine.get_item(kind, &clean_id).await?;
+            let Some(item) = read.item else {
+                return Err(HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("Hub 上未找到提示词: {clean_id}"),
+                });
+            };
+            let Some(markdown) = item.body.get("markdown").and_then(Value::as_str) else {
+                return Err(HubSyncCommandError {
+                    code: "hub_error",
+                    message: format!("Hub 提示词数据格式无效: {clean_id}"),
+                });
+            };
+            let prompt_path = data_dir.join("prompts").join(format!("{clean_id}.md"));
+            write_file_atomic(&prompt_path, markdown.as_bytes())?;
+            Ok(ApplyHubAssetResult {
+                asset_kind,
+                id: clean_id.clone(),
+                written_files: vec![format!("prompts/{clean_id}.md")],
+                applied_skills: Vec::new(),
+                skipped_skills: Vec::new(),
+            })
+        }
+        "skill" => {
+            let written_files = apply_single_skill_from_hub(data_dir, engine, &clean_id).await?;
+            Ok(ApplyHubAssetResult {
+                asset_kind,
+                id: clean_id,
+                written_files,
+                applied_skills: Vec::new(),
+                skipped_skills: Vec::new(),
+            })
+        }
+        _ => Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("不支持的资产类型: {asset_kind}"),
+        }),
+    }
+}
+
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes!(table;
         hub_sync_status(core) => status_core(&core.hub_sync);
@@ -1104,6 +1784,33 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             &core.hub_sync,
             dry_run.unwrap_or(false),
             source_dir,
+        );
+        hub_sync_list_local_assets(core) => list_local_assets_core(&core.data_dir);
+        hub_sync_publish_asset(
+            core,
+            asset_kind: String,
+            id: String,
+            base_rev: Option<u64>,
+            include_skills: Option<bool>,
+        ) => publish_asset_core(
+            &core.data_dir,
+            &core.hub_sync,
+            asset_kind,
+            id,
+            base_rev,
+            include_skills.unwrap_or(true),
+        );
+        hub_sync_apply_asset(
+            core,
+            asset_kind: String,
+            id: String,
+            include_skills: Option<bool>,
+        ) => apply_asset_core(
+            &core.data_dir,
+            &core.hub_sync,
+            asset_kind,
+            id,
+            include_skills.unwrap_or(true),
         );
     );
 }

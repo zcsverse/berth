@@ -320,7 +320,7 @@ async fn serve_at(
 }
 
 /// 已入网时 mesh 身份归宿主：宿主没在跑就拉起无头宿主；拉不起（只装了 CLI，或有显示器而 GUI 没开）
-/// 由节点兜底持有身份（`held` 期间不因空闲退出），宿主出现后让出（宿主每 5 秒重试接手）。
+/// 由节点兜底持有身份（`held` 期间不因空闲退出），宿主出现后 2 秒内让出（宿主每 1 秒重试接手）。
 async fn mesh_fallback(data: PathBuf, hub: Arc<Hub>, held: Arc<AtomicBool>) {
     let socket = data.join("remote.sock");
     let mut daemon: Option<berth_mesh::MeshInboundHandle> = None;
@@ -344,7 +344,13 @@ async fn mesh_fallback(data: PathBuf, hub: Arc<Hub>, held: Arc<AtomicBool>) {
         if !joined {
             return;
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        // 兜底持有身份期间每 2 秒探测本地宿主 socket，GUI 一启动即可秒级让位；未持有时每 10 秒轮询。
+        let interval = if daemon.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(10)
+        };
+        tokio::time::sleep(interval).await;
     }
 }
 

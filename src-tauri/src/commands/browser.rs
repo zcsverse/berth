@@ -2591,24 +2591,37 @@ where
                 "browser://navigated",
                 json!({ "tabId": nav_tab_id, "url": next_str }),
             );
-            if let Ok(webview) = get_child_webview(&nav_app, &nav_tab_id) {
-                emit_nav_state(&nav_app, &webview, &nav_tab_id, None);
-            }
+            // 本回调运行在 CEF UI（主）线程上，避免同步重入主线程消息队列。
+            let app_clone = nav_app.clone();
+            let tab_id_clone = nav_tab_id.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(webview) = get_child_webview(&app_clone, &tab_id_clone) {
+                    emit_nav_state(&app_clone, &webview, &tab_id_clone, None);
+                }
+            });
             true
         })
         .on_page_load(move |webview, payload| {
             let is_loading = matches!(payload.event(), tauri::webview::PageLoadEvent::Started);
-            emit_nav_state(&load_app, &webview, &load_tab_id, Some(is_loading));
-            ensure_cdp_bridge(&load_app, &webview, &load_tab_id);
-            if !is_loading {
-                let color = selection_color_store()
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone());
-                if color.is_some() {
-                    apply_selection_color_to_webview(&webview, color.as_deref());
+            // 注意：`on_page_load` 运行在 CEF UI（主）线程上，严禁同步调用
+            // `ensure_cdp_bridge`（内部 `on_dev_tools_protocol` / `send_dev_tools_message`
+            // 会向主线程投递消息并 `rx.recv()` 等待回复，在 macOS 上必然触发主线程自死锁）。
+            let app_clone = load_app.clone();
+            let tab_id_clone = load_tab_id.clone();
+            let webview_clone = webview.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                emit_nav_state(&app_clone, &webview_clone, &tab_id_clone, Some(is_loading));
+                ensure_cdp_bridge(&app_clone, &webview_clone, &tab_id_clone);
+                if !is_loading {
+                    let color = selection_color_store()
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    if color.is_some() {
+                        apply_selection_color_to_webview(&webview_clone, color.as_deref());
+                    }
                 }
-            }
+            });
         })
         .on_document_title_changed(move |_webview, title| {
             if let Ok(mut map) = tabs_map().lock() {

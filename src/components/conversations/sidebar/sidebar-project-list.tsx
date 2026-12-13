@@ -4,11 +4,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import {
+  Activity,
   FolderOpenDot,
   ChevronDown,
   ChevronRight,
   Plus,
   Search,
+  Server,
   X,
 } from "lucide-react"
 import { createAndOpenFolderTerminal } from "@/lib/terminal/create-and-open-primary-terminal"
@@ -73,10 +75,13 @@ import {
   type DeviceFeedState,
 } from "./device-projects"
 import {
+  openDevicesPanel,
   STATUS_DOT,
   useDeviceErrorText,
   useDevices,
 } from "@/components/devices/devices"
+import { DEVICES_TAB_ID } from "@/lib/files/file-workspace-tab"
+import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { SessionRow } from "./session-row"
 import {
   buildSidebarSessions,
@@ -189,6 +194,13 @@ export function SidebarProjectList({
 
   // ── Devices ────────────────────────────────────────────────────────────────
   const { devices: allDevices, statusOf, meshController } = useDevices()
+  const homeOver = useAppUiStore((state) => state.projectHomeOver)
+  const devicesActive = useWorkspaceLayoutProjection(
+    ({ activeWorkspaceTab }) =>
+      activeWorkspaceTab?.kind === "file" &&
+      activeWorkspaceTab.id === DEVICES_TAB_ID
+  )
+  const devicesShown = devicesActive && homeOver !== `file:${DEVICES_TAB_ID}`
   // 组网里不是管理端时，别的组网设备的项目、终端都打不开（对方入站会拒），侧栏不列它们
   const devices = useMemo(
     () =>
@@ -995,6 +1007,15 @@ export function SidebarProjectList({
                     />
                     <span className="truncate">{group.name}</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => openDevicesPanel(group.id)}
+                    title={tDevices("openPage")}
+                    aria-label={`${tDevices("openPage")}: ${group.name}`}
+                    className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                  >
+                    <Activity aria-hidden className="size-3.5" />
+                  </button>
                 </div>
                 <DeviceTransfers
                   transfers={transfers.filter(
@@ -1091,6 +1112,12 @@ export function SidebarProjectList({
             {tSessions("attentionCount", { count: attention.length })}
           </button>
         ) : null}
+        <SidebarHeaderButton
+          icon={Server}
+          label={tDevices("openPage")}
+          active={devicesShown}
+          onClick={() => openDevicesPanel()}
+        />
         <SidebarHeaderButton
           icon={Search}
           label={t("searchProjectsPlaceholder")}

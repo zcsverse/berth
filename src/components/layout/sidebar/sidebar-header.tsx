@@ -146,6 +146,7 @@ export function SidebarHeaderButton({
   onClick,
   disabled,
   spinning,
+  active,
 }: {
   icon: LucideIcon
   label: string
@@ -153,16 +154,22 @@ export function SidebarHeaderButton({
   disabled?: boolean
   /** 进行中：图标转圈 */
   spinning?: boolean
+  /** 当前入口对应面板处于激活态 */
+  active?: boolean
 }) {
   return (
     <Button
       variant="ghost"
       size="icon"
-      className="h-6 w-6 shrink-0 text-muted-foreground"
+      className={cn(
+        "h-6 w-6 shrink-0 text-muted-foreground",
+        active && "bg-accent text-accent-foreground"
+      )}
       onClick={onClick}
       disabled={disabled}
       title={label}
       aria-label={label}
+      aria-pressed={active}
     >
       <Icon
         aria-hidden="true"

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import {
   AlertTriangle,
+  Cloud,
   Download,
   FolderCog,
   FolderOpen,
@@ -48,6 +49,8 @@ import {
   programReady,
   useToolsSettingsStore,
 } from "@/stores/tools-settings-store"
+import { HubSharedAssetsSection } from "@/components/hub-sync/hub-shared-assets-section"
+import { hubSyncStatus, subscribeHubSyncStatus } from "@/lib/transport"
 import { CatalogView } from "./tools/catalog-view"
 import { DirectoryConfigDialog } from "./tools/directory-dialog"
 import { PluginDetailView } from "./tools/plugin-detail"
@@ -70,7 +73,10 @@ function isExtensionPlugin(tool: ToolAssetSummary): boolean {
 
 export function ToolsSettingsPage() {
   const t = useTranslations("ToolsSettings")
+  const tHub = useTranslations("HubSync")
   const [tools, setTools] = useState<ToolAssetSummary[]>([])
+  const [hubConfigured, setHubConfigured] = useState(false)
+  const [showHubAssets, setShowHubAssets] = useState(false)
   const [root, setRoot] = useState("")
   const [defaultRoot, setDefaultRoot] = useState("")
   const [isCustomDir, setIsCustomDir] = useState(false)
@@ -88,8 +94,35 @@ export function ToolsSettingsPage() {
   // 右侧显示插件仓库还是选中插件的详情；没装任何插件时默认进仓库。
   const [showCatalog, setShowCatalog] = useState(false)
   useEffect(() => {
-    if (desiredTab) setShowCatalog(false)
+    if (desiredTab) {
+      setShowCatalog(false)
+      setShowHubAssets(false)
+    }
   }, [desiredTab])
+
+  useEffect(() => {
+    let mounted = true
+    let unsub: (() => void) | null = null
+    void (async () => {
+      try {
+        const status = await hubSyncStatus()
+        if (mounted) setHubConfigured(status.configured)
+        const off = await subscribeHubSyncStatus((next) => {
+          if (!mounted) return
+          setHubConfigured(next.configured)
+          if (!next.configured) setShowHubAssets(false)
+        })
+        if (mounted) unsub = off
+        else off()
+      } catch {
+        // 单机或测试环境忽略
+      }
+    })()
+    return () => {
+      mounted = false
+      unsub?.()
+    }
+  }, [])
   const [showDirDialog, setShowDirDialog] = useState(false)
   const [removing, setRemoving] = useState<ToolAssetSummary | null>(null)
 
@@ -469,10 +502,13 @@ export function ToolsSettingsPage() {
             <div className="shrink-0 space-y-2 border-b p-2">
               <button
                 type="button"
-                onClick={() => setShowCatalog(true)}
+                onClick={() => {
+                  setShowHubAssets(false)
+                  setShowCatalog(true)
+                }}
                 className={cn(
                   "flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm font-medium hover:bg-muted",
-                  showCatalog && "bg-muted"
+                  showCatalog && !showHubAssets && "bg-muted"
                 )}
               >
                 <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
@@ -488,6 +524,27 @@ export function ToolsSettingsPage() {
                   </Badge>
                 ) : null}
               </button>
+
+              {hubConfigured ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCatalog(false)
+                    setShowHubAssets(true)
+                  }}
+                  className={cn(
+                    "flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm font-medium hover:bg-muted",
+                    showHubAssets && "bg-muted"
+                  )}
+                >
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <Cloud className="h-4 w-4" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {tHub("sharedAssets")}
+                  </span>
+                </button>
+              ) : null}
 
               {tools.length > 1 || searchQuery || filter !== "all" ? (
                 <div className="space-y-1.5 px-1">
@@ -556,10 +613,16 @@ export function ToolsSettingsPage() {
                       <button
                         key={tool.id}
                         type="button"
-                        onClick={() => openTool(tool.id)}
+                        onClick={() => {
+                          setShowHubAssets(false)
+                          openTool(tool.id)
+                        }}
                         className={cn(
                           "mb-0.5 flex w-full items-center gap-3 rounded-md px-3 py-2 text-left hover:bg-muted",
-                          !showCatalog && selectedId === tool.id && "bg-muted",
+                          !showCatalog &&
+                            !showHubAssets &&
+                            selectedId === tool.id &&
+                            "bg-muted",
                           !tool.enabled && "opacity-60"
                         )}
                       >
@@ -614,7 +677,8 @@ export function ToolsSettingsPage() {
         }
       >
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {showCatalog ? (
+          {showHubAssets && hubConfigured ? <HubSharedAssetsSection /> : null}
+          {!showHubAssets && showCatalog ? (
             <CatalogView
               repositories={repositories}
               onRepositoriesChange={setRepositories}
@@ -622,12 +686,12 @@ export function ToolsSettingsPage() {
               onOpen={openTool}
             />
           ) : null}
-          {!showCatalog && detailLoading ? (
+          {!showHubAssets && !showCatalog && detailLoading ? (
             <div className="flex flex-1 items-center justify-center text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin" />
             </div>
           ) : null}
-          {!showCatalog && !detailLoading && detail ? (
+          {!showHubAssets && !showCatalog && !detailLoading && detail ? (
             <PluginDetailView
               detail={detail}
               enabled={selectedEnabled}
@@ -642,7 +706,11 @@ export function ToolsSettingsPage() {
               onRemove={() => setRemoving(detail.summary)}
             />
           ) : null}
-          {!showCatalog && !detailLoading && !detail && !loading ? (
+          {!showHubAssets &&
+          !showCatalog &&
+          !detailLoading &&
+          !detail &&
+          !loading ? (
             <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
               {t("selectTool")}
             </div>

@@ -134,7 +134,31 @@ export interface BrowserWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
+/** Hub 共享笔记阅读/编辑面板（全局 Tab，按 noteId 复用；新建时 noteId 为 null）。 */
+export interface HubNoteWorkspaceTab extends BaseWorkspaceTab {
+  kind: "hub-note"
+  noteId: string | null
+  path: null
+  readonly: true
+}
+
+/** Hub 共享全局任务详情/编辑面板（全局 Tab，按 taskId 复用；新建时 taskId 为 null）。 */
+export interface HubTaskWorkspaceTab extends BaseWorkspaceTab {
+  kind: "hub-task"
+  taskId: string | null
+  path: null
+  readonly: true
+}
+
 export const BROWSER_TAB_PREFIX = "browser:"
+
+export function buildHubNoteTabId(noteId: string | null): string {
+  return noteId ? `hub-note:${noteId}` : "hub-note:new"
+}
+
+export function buildHubTaskTabId(taskId: string | null): string {
+  return taskId ? `hub-task:${taskId}` : "hub-task:new"
+}
 
 export interface WorkspaceFileRef {
   rootPath: string
@@ -171,6 +195,8 @@ export type FileWorkspaceTab =
   | PluginPageWorkspaceTab
   | DevicesWorkspaceTab
   | BrowserWorkspaceTab
+  | HubNoteWorkspaceTab
+  | HubTaskWorkspaceTab
 
 export function isTextFileTab(
   tab: FileWorkspaceTab

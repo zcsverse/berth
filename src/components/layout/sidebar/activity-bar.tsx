@@ -1,14 +1,11 @@
 "use client"
 
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
-import { PanelLeft, Puzzle, Server, Settings } from "lucide-react"
+import { PanelLeft, Puzzle, Settings } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
-import { openDevicesPanel } from "@/components/devices/devices"
-import { DEVICES_TAB_ID } from "@/lib/files/file-workspace-tab"
-import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { listBerthTasks } from "@/lib/agent/berth-tasks"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -196,33 +193,13 @@ export function useSettingsViewSync() {
   }, [isActive])
 }
 
-/** 底部入口：设备面板与设置，常驻在视图图标下方（桌面在活动栏底部，手机在侧栏图标列底部）。 */
+/** 底部入口：设置，常驻在视图图标下方（桌面在活动栏底部，手机在侧栏图标列底部）。设备监控已合并到项目列表视图。 */
 export function FooterNav() {
   const tTitleBar = useTranslations("Folder.folderTitleBar")
-  const tDevices = useTranslations("Folder.sidebar.devices")
   const { isActive: settingsActive, openSettings } = useSettingsWorkspace()
-  const homeOver = useAppUiStore((state) => state.projectHomeOver)
-  const devicesActive = useWorkspaceLayoutProjection(
-    ({ activeWorkspaceTab }) =>
-      activeWorkspaceTab?.kind === "file" &&
-      activeWorkspaceTab.id === DEVICES_TAB_ID
-  )
   const settingsLabel = tTitleBar("openSettings")
-  const devicesLabel = tDevices("openPage")
-  const devicesShown = devicesActive && homeOver !== `file:${DEVICES_TAB_ID}`
   return (
     <nav className="flex flex-col items-center gap-1.5">
-      <Button
-        variant="ghost"
-        size="icon"
-        className={cn(ICON_BUTTON, devicesShown && ACTIVE_ICON_BUTTON)}
-        onClick={() => openDevicesPanel()}
-        title={devicesLabel}
-        aria-label={devicesLabel}
-        aria-pressed={devicesShown}
-      >
-        <Server className="size-[1.125rem]" />
-      </Button>
       <Button
         variant="ghost"
         size="icon"
@@ -243,8 +220,8 @@ export function FooterNav() {
 
 /**
  * Desktop activity bar: a fixed column left of the sidebar that stays visible
- * when the sidebar collapses. Top: sidebar toggle and views; bottom: the devices
- * panel and the settings gear. Adding a project lives in the project list header.
+ * when the sidebar collapses. Top: sidebar toggle and views; bottom: the settings
+ * gear. Device monitor and adding a project live in the project list header.
  */
 export const ActivityBar = memo(function ActivityBar() {
   useSettingsViewSync()

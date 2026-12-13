@@ -17,6 +17,8 @@ export type KnownSyncKind =
   | "provider"
   | "memory"
   | "expert"
+  | "prompt"
+  | "skill"
 
 /**
  * Hub 轻量同步资源类型（向后兼容预置类型，并前瞻允许任意合法 `snake_case` 自定义命名空间）。
@@ -457,6 +459,82 @@ export function isHubSyncOfflineError(error: unknown): boolean {
   return (
     parsed?.code === "offline_readonly" || parsed?.code === "offline_cache_miss"
   )
+}
+
+/** 本机专家 / 提示词 / Skills 轻量摘要快照。 */
+export type HubAssetKind = "expert" | "prompt" | "skill"
+
+export interface LocalExpertAsset {
+  id: string
+  name: string
+  prompt: string | null
+  skills: string[]
+}
+
+export interface LocalPromptAsset {
+  id: string
+  sizeBytes: number
+}
+
+export interface LocalSkillAsset {
+  id: string
+  description: string | null
+  fileCount: number
+}
+
+export interface LocalHubAssetsSnapshot {
+  experts: LocalExpertAsset[]
+  prompts: LocalPromptAsset[]
+  skills: LocalSkillAsset[]
+}
+
+export interface PublishHubAssetResult {
+  writeResult: HubSyncWriteResult
+  bundledSkillsPublished: string[]
+  bundledSkillsSkipped: string[]
+}
+
+export interface ApplyHubAssetResult {
+  assetKind: HubAssetKind
+  id: string
+  writtenFiles: string[]
+  appliedSkills: string[]
+  skippedSkills: string[]
+}
+
+/** 扫描本机专家、提示词与 Skills 轻量摘要。 */
+export async function hubSyncListLocalAssets(): Promise<LocalHubAssetsSnapshot> {
+  return getTransport().call<LocalHubAssetsSnapshot>(
+    "hub_sync_list_local_assets"
+  )
+}
+
+/** 发布本机专家（含其提示词及可选关联 Skills）、独立提示词或 Skill 到 Hub。 */
+export async function hubSyncPublishAsset(params: {
+  assetKind: HubAssetKind
+  id: string
+  baseRev?: number
+  includeSkills?: boolean
+}): Promise<PublishHubAssetResult> {
+  return getTransport().call<PublishHubAssetResult>("hub_sync_publish_asset", {
+    asset_kind: params.assetKind,
+    id: params.id,
+    base_rev: params.baseRev ?? null,
+    include_skills: params.includeSkills ?? true,
+  })
+}
+
+/** 从 Hub 拉取共享专家（含提示词及可选关联 Skills）、提示词或 Skill 并落盘到本机。 */
+export async function hubSyncApplyAsset(params: {
+  assetKind: HubAssetKind
+  id: string
+  includeSkills?: boolean
+}): Promise<ApplyHubAssetResult> {
+  return getTransport().call<ApplyHubAssetResult>("hub_sync_apply_asset", {
+    asset_kind: params.assetKind,
+    id: params.id,
+    include_skills: params.includeSkills ?? true,
+  })
 }
 
 /** 判断错误是否因单机未配置 Hub 导致。 */

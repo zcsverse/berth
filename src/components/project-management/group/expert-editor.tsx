@@ -8,7 +8,14 @@ import {
   useMemo,
   useState,
 } from "react"
-import { AlertTriangle, Loader2, Plus, Trash2, UserCog } from "lucide-react"
+import {
+  AlertTriangle,
+  CloudUpload,
+  Loader2,
+  Plus,
+  Trash2,
+  UserCog,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
 import { create } from "zustand"
 
@@ -20,6 +27,12 @@ import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
 import { confirmDialog } from "@/lib/platform"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
+import {
+  canWriteHubSync,
+  hubSyncPublishAsset,
+  hubSyncStatus,
+  subscribeHubSyncStatus,
+} from "@/lib/transport"
 import { cn } from "@/lib/utils"
 import { ExpertAvatarPicker } from "./expert-avatar"
 
@@ -233,11 +246,36 @@ export function ExpertEditor({
   onDeleted: () => void
 }) {
   const t = useTranslations("ExpertsSettings")
+  const tHub = useTranslations("HubSync")
   // 侧栏专家页编辑本机的专家。
   const { catalog, loading, error, reload } = useExperts(0)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [kind, setKind] = useState<AssetKind | "memory">("skills")
   const [saving, setSaving] = useState(false)
+  const [publishing, setPublishing] = useState(false)
+  const [canWriteHub, setCanWriteHub] = useState(false)
+
+  useEffect(() => {
+    let mounted = true
+    let unsub: (() => void) | null = null
+    void (async () => {
+      try {
+        const status = await hubSyncStatus()
+        if (mounted) setCanWriteHub(canWriteHubSync(status))
+        const off = await subscribeHubSyncStatus((next) => {
+          if (mounted) setCanWriteHub(canWriteHubSync(next))
+        })
+        if (mounted) unsub = off
+        else off()
+      } catch {
+        // 单机或测试环境忽略
+      }
+    })()
+    return () => {
+      mounted = false
+      unsub?.()
+    }
+  }, [])
 
   const selected = catalog?.experts.find((entry) => entry.id === id)
   // 切换专家或重新加载后，草稿回到磁盘内容。
@@ -297,6 +335,36 @@ export function ExpertEditor({
       await reload()
     } catch (cause) {
       toast.error(toErrorMessage(cause))
+    }
+  }
+
+  const publishToHub = async () => {
+    if (!selected || !canWriteHub || publishing) return
+    setPublishing(true)
+    try {
+      if (dirty) {
+        await save()
+      }
+      const res = await hubSyncPublishAsset({
+        assetKind: "expert",
+        id: selected.id,
+        includeSkills: true,
+      })
+      if (res.writeResult.status === "conflict") {
+        toast.error(
+          tHub("conflict", { rev: res.writeResult.conflict.current_rev })
+        )
+      } else if (res.bundledSkillsSkipped.length > 0) {
+        toast(
+          tHub("assetPublishedPartial", {
+            count: res.bundledSkillsSkipped.length,
+          })
+        )
+      }
+    } catch (cause) {
+      toast.error(toErrorMessage(cause))
+    } finally {
+      setPublishing(false)
     }
   }
 
@@ -363,6 +431,21 @@ export function ExpertEditor({
                 ) : null}
                 {t("save")}
               </Button>
+              {canWriteHub ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void publishToHub()}
+                  disabled={publishing || saving}
+                >
+                  {publishing ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="mr-1.5 h-3.5 w-3.5" />
+                  )}
+                  {tHub("publishToHub")}
+                </Button>
+              ) : null}
               <Button
                 size="sm"
                 variant="ghost"

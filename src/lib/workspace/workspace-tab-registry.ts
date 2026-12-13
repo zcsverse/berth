@@ -61,6 +61,16 @@ export const WORKSPACE_TAB_REGISTRY = {
     defaultPane: "files",
     section: "regular",
   },
+  "hub-note": {
+    collection: "file",
+    defaultPane: "files",
+    section: "regular",
+  },
+  "hub-task": {
+    collection: "file",
+    defaultPane: "files",
+    section: "regular",
+  },
   conversation: {
     collection: "primary",
     defaultPane: "files",

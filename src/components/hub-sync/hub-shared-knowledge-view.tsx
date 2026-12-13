@@ -1,355 +1,203 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import { Plus, RefreshCw, Save, Trash2 } from "lucide-react"
-import { getHubSessionKey } from "@/lib/transport"
 import {
-  evaluateNoteDetailFreshness,
-  useSharedKnowledge,
-  type SharedNoteDetail,
-} from "@/lib/hub-knowledge"
-import { toErrorMessage } from "@/lib/app-error"
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  Folder,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react"
+import {
+  SidebarHeaderActions,
+  SidebarHeaderButton,
+} from "@/components/layout/sidebar/sidebar-header"
+import { Input } from "@/components/ui/input"
+import { buildHubNoteTabId } from "@/lib/files/file-workspace-tab"
+import { getHubSessionKey } from "@/lib/transport"
+import { useSharedKnowledge, type SharedNoteSummary } from "@/lib/hub-knowledge"
+import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { cn } from "@/lib/utils"
+import { closeAllHubWorkspaceTabs, openHubNoteTab } from "./hub-workspace-tabs"
+
+interface NoteFolderGroup {
+  folder: string
+  notes: SharedNoteSummary[]
+}
 
 /**
- * Hub 显式共享笔记侧栏视图（本地轻量目录瞬时筛选、点开按需读正文、在线乐观锁编辑与冲突刷新）。
+ * Hub 显式共享笔记侧栏视图：
+ * - 顶栏与本机知识库统一，经 SidebarHeaderActions 提供搜索、新建、刷新；
+ * - 列表按 folder 组织为可折叠目录树，单击在主阅读区打开（默认预览态）。
  */
 export function HubSharedKnowledgeView() {
   const t = useTranslations("HubSync")
+  const [searching, setSearching] = useState(false)
   const [query, setQuery] = useState("")
-  const {
-    status,
-    canWrite,
-    headers,
-    notes,
-    staleNoteIds,
-    acknowledgeNoteRefresh,
-    loadNote,
-    createNote,
-    updateNote,
-    deleteNote,
-    refresh,
-  } = useSharedKnowledge(query ? { query } : null)
+  const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
+  const { status, canWrite, notes, staleNoteIds, refresh } = useSharedKnowledge(
+    query ? { query } : null
+  )
+  const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
 
-  const [selected, setSelected] = useState<SharedNoteDetail | null>(null)
-  const [creating, setCreating] = useState(false)
-  const [title, setTitle] = useState("")
-  const [folder, setFolder] = useState("")
-  const [tagsRaw, setTagsRaw] = useState("")
-  const [markdown, setMarkdown] = useState("")
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [conflictRev, setConflictRev] = useState<number | null>(null)
-
-  // R17：覆盖不透明 sessionGeneration，切域 / 同地址换凭据 / 退网 / 撤权时立即清理已打开的旧详情。
+  // R17：切域 / 同地址换凭据 / 退网 / 撤权时立即清理已打开的共享笔记 Tab。
   const sessionKey = getHubSessionKey(status)
   const sessionKeyRef = useRef(sessionKey)
-  const openReqSeqRef = useRef(0)
   useEffect(() => {
-    sessionKeyRef.current = sessionKey
-    openReqSeqRef.current += 1
+    if (sessionKeyRef.current !== sessionKey) {
+      sessionKeyRef.current = sessionKey
+      closeAllHubWorkspaceTabs()
+    }
   }, [sessionKey])
 
-  const [lastSessionKey, setLastSessionKey] = useState(sessionKey)
-  if (lastSessionKey !== sessionKey) {
-    setLastSessionKey(sessionKey)
-    if (selected || creating) {
-      setSelected(null)
-      setCreating(false)
-      setConflictRev(null)
-      setError(null)
-    }
-  }
-
-  const openNote = async (id: string) => {
-    const reqSeq = ++openReqSeqRef.current
-    const reqSession = sessionKeyRef.current
-    setBusy(true)
-    setError(null)
-    setConflictRev(null)
-    try {
-      const detail = await loadNote(id)
-      // R16/R17：若期间快速切换了目标或发生了切域，丢弃迟到正文响应，绝不覆盖新目标。
-      if (
-        reqSeq !== openReqSeqRef.current ||
-        reqSession !== sessionKeyRef.current
-      ) {
-        return
-      }
-      setSelected(detail)
-      setCreating(false)
-      if (detail) {
-        setTitle(detail.summary.title)
-        setFolder(detail.summary.folder ?? "")
-        setTagsRaw(detail.summary.tags.join(", "))
-        setMarkdown(detail.body.markdown)
-        acknowledgeNoteRefresh(id)
-      }
-    } catch (err) {
-      if (reqSeq === openReqSeqRef.current) {
-        setError(toErrorMessage(err))
-      }
-    } finally {
-      if (reqSeq === openReqSeqRef.current) {
-        setBusy(false)
-      }
-    }
-  }
-
-  const startCreate = () => {
-    openReqSeqRef.current += 1
-    setSelected(null)
-    setCreating(true)
-    setTitle("")
-    setFolder("")
-    setTagsRaw("")
-    setMarkdown("")
-    setError(null)
-    setConflictRev(null)
-  }
-
-  const handleSave = async () => {
-    if (!title.trim()) return
-    const tags = tagsRaw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
-    setBusy(true)
-    setError(null)
-    setConflictRev(null)
-    try {
-      if (creating) {
-        const res = await createNote({
-          title,
-          folder: folder.trim() || null,
-          tags,
-          markdown,
-        })
-        if (res.status === "applied") {
-          setCreating(false)
-          await openNote(res.header.id)
-        } else {
-          setConflictRev(res.conflict.current_rev)
-        }
-      } else if (selected) {
-        const res = await updateNote({
-          id: selected.summary.id,
-          baseRev: selected.summary.revision,
-          title,
-          folder: folder.trim() || null,
-          tags,
-          markdown,
-          baseMeta: selected.rawMeta,
-          baseBody: selected.rawBody,
-        })
-        if (res.status === "applied") {
-          await openNote(res.header.id)
-        } else {
-          // 冲突时仅提示并保留用户当前未保存编辑内容。
-          setConflictRev(res.conflict.current_rev)
-        }
-      }
-    } catch (err) {
-      setError(toErrorMessage(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const handleDelete = async () => {
-    if (!selected) return
-    setBusy(true)
-    setError(null)
-    setConflictRev(null)
-    try {
-      const res = await deleteNote({
-        id: selected.summary.id,
-        baseRev: selected.summary.revision,
-      })
-      if (res.status === "applied") {
-        setSelected(null)
+  const { rootNotes, folderGroups } = useMemo(() => {
+    const roots: SharedNoteSummary[] = []
+    const byFolder = new Map<string, SharedNoteSummary[]>()
+    for (const note of notes) {
+      const folder = note.folder?.trim()
+      if (!folder) {
+        roots.push(note)
       } else {
-        setConflictRev(res.conflict.current_rev)
+        const list = byFolder.get(folder) ?? []
+        list.push(note)
+        byFolder.set(folder, list)
       }
-    } catch (err) {
-      setError(toErrorMessage(err))
-    } finally {
-      setBusy(false)
     }
+    const groups: NoteFolderGroup[] = Array.from(byFolder.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([folder, items]) => ({ folder, notes: items }))
+    return { rootNotes: roots, folderGroups: groups }
+  }, [notes])
+
+  const toggleFolder = (folder: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev)
+      if (next.has(folder)) next.delete(folder)
+      else next.add(folder)
+      return next
+    })
   }
 
-  const freshness = creating
-    ? "fresh"
-    : evaluateNoteDetailFreshness(selected, headers, staleNoteIds)
+  const closeSearch = () => {
+    setSearching(false)
+    setQuery("")
+  }
+
+  const renderNoteRow = (note: SharedNoteSummary, nested: boolean) => {
+    const tabId = buildHubNoteTabId(note.id)
+    const active = activeFileTabId === tabId
+    const stale = staleNoteIds[note.id] !== undefined
+    return (
+      <button
+        key={note.id}
+        type="button"
+        onClick={() => openHubNoteTab(note.id, note.title)}
+        className={cn(
+          "flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs transition-colors hover:bg-sidebar-accent/70",
+          nested ? "pl-6" : "pl-2",
+          active &&
+            "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+        )}
+      >
+        <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate">{note.title}</span>
+        {note.tags.length > 0 ? (
+          <span className="max-w-20 shrink-0 truncate rounded bg-muted px-1 py-0.2 text-[0.625rem] text-muted-foreground">
+            {note.tags[0]}
+          </span>
+        ) : null}
+        {stale ? (
+          <span
+            title={t("stale")}
+            className="size-1.5 shrink-0 rounded-full bg-amber-500"
+          />
+        ) : null}
+      </button>
+    )
+  }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t("searchPlaceholder")}
-          aria-label={t("searchPlaceholder")}
-          className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground"
+    <div className="flex h-full min-h-0 flex-col">
+      <SidebarHeaderActions>
+        <SidebarHeaderButton
+          icon={searching ? X : Search}
+          label={searching ? t("closeSearch") : t("search")}
+          onClick={() => (searching ? closeSearch() : setSearching(true))}
         />
-        <button
-          type="button"
-          disabled={!canWrite || busy}
-          onClick={startCreate}
-          aria-label={t("create")}
-          className="inline-flex h-7 w-7 items-center justify-center rounded border border-border bg-background text-foreground hover:bg-accent disabled:opacity-40"
-        >
-          <Plus className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true)
-            void refresh()
-              .catch((err) => setError(toErrorMessage(err)))
-              .finally(() => setBusy(false))
-          }}
-          aria-label={t("refresh")}
-          className="inline-flex h-7 w-7 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
-        >
-          <RefreshCw className="h-3 w-3" />
-        </button>
-      </div>
+        {canWrite ? (
+          <SidebarHeaderButton
+            icon={Plus}
+            label={t("newNote")}
+            onClick={() => openHubNoteTab(null, t("newNote"))}
+          />
+        ) : null}
+        <SidebarHeaderButton
+          icon={RefreshCw}
+          label={t("refresh")}
+          onClick={() => void refresh()}
+        />
+      </SidebarHeaderActions>
 
-      {status && !status.online ? (
-        <div className="border-b border-border/50 px-2.5 py-1 text-[10px] text-muted-foreground">
-          {t("offline")} · {t("readonly")}
+      {searching ? (
+        <div className="shrink-0 border-b border-border/50 px-2 py-1.5">
+          <Input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") closeSearch()
+            }}
+            placeholder={t("searchPlaceholder")}
+            className="h-7 text-xs"
+          />
         </div>
       ) : null}
 
-      {error ? (
-        <div
-          role="alert"
-          className="mx-2.5 mt-2 rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs text-destructive"
-        >
-          {error}
+      {!canWrite ? (
+        <div className="shrink-0 border-b border-border/50 px-2.5 py-1 text-[0.6875rem] text-muted-foreground">
+          {status?.online ? t("readonly") : t("offline")}
         </div>
       ) : null}
 
-      <ul className="min-h-0 flex-1 divide-y divide-border/50 overflow-auto">
-        {notes.map((note) => {
-          const active = selected?.summary.id === note.id && !creating
-          return (
-            <li key={note.id}>
-              <button
-                type="button"
-                onClick={() => void openNote(note.id)}
-                className={cn(
-                  "flex w-full flex-col gap-0.5 px-2.5 py-1.5 text-left text-xs hover:bg-accent/60",
-                  active && "bg-accent text-foreground"
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-medium text-foreground">
-                    {note.title}
-                  </span>
-                  {note.folder ? (
-                    <span className="shrink-0 truncate text-[10px] text-muted-foreground">
-                      {note.folder}
-                    </span>
-                  ) : null}
-                </div>
-                {note.excerpt ? (
-                  <span className="truncate text-[11px] text-muted-foreground">
-                    {note.excerpt}
-                  </span>
-                ) : null}
-              </button>
-            </li>
-          )
-        })}
-      </ul>
-
-      {creating || selected ? (
-        <div className="flex max-h-[58%] shrink-0 flex-col gap-1.5 overflow-auto border-t border-border/60 p-2.5">
-          {conflictRev !== null || freshness !== "fresh" ? (
-            <div className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs">
-              <span>
-                {conflictRev !== null
-                  ? t("conflict", { rev: conflictRev })
-                  : freshness === "deleted"
-                    ? t("deletedRemotely")
-                    : t("stale")}
-              </span>
-              {selected && freshness !== "deleted" ? (
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+        <div className="flex flex-col gap-0.5">
+          {folderGroups.map((group) => {
+            const collapsed = !query && collapsedFolders.has(group.folder)
+            const Chevron = collapsed ? ChevronRight : ChevronDown
+            return (
+              <section key={group.folder} aria-label={group.folder}>
                 <button
                   type="button"
-                  onClick={() => void openNote(selected.summary.id)}
-                  className="rounded border border-border bg-background px-1.5 py-0.5 text-[11px] hover:bg-accent"
+                  onClick={() => toggleFolder(group.folder)}
+                  aria-expanded={!collapsed}
+                  className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground"
                 >
-                  {t("reload")}
+                  <Chevron className="size-3.5 shrink-0" />
+                  <Folder className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {group.folder}
+                  </span>
+                  <span className="shrink-0 text-[0.6875rem] tabular-nums opacity-70">
+                    {group.notes.length}
+                  </span>
                 </button>
-              ) : null}
-            </div>
-          ) : null}
-
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder={t("titlePlaceholder")}
-            disabled={!canWrite || busy}
-            className="h-7 rounded border border-border bg-background px-2 text-xs text-foreground disabled:opacity-60"
-          />
-          <div className="flex items-center gap-1.5">
-            <input
-              type="text"
-              value={folder}
-              onChange={(e) => setFolder(e.target.value)}
-              placeholder={t("folderPlaceholder")}
-              disabled={!canWrite || busy}
-              className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground disabled:opacity-60"
-            />
-            <input
-              type="text"
-              value={tagsRaw}
-              onChange={(e) => setTagsRaw(e.target.value)}
-              placeholder={t("tagsPlaceholder")}
-              disabled={!canWrite || busy}
-              className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground disabled:opacity-60"
-            />
-          </div>
-          <textarea
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
-            placeholder={t("markdownPlaceholder")}
-            disabled={!canWrite || busy}
-            className="min-h-[120px] resize-y rounded border border-border bg-background p-2 font-mono text-xs text-foreground disabled:opacity-60"
-          />
-          <div className="flex items-center justify-between gap-2">
-            {selected && !creating ? (
-              <button
-                type="button"
-                disabled={!canWrite || busy}
-                onClick={() => void handleDelete()}
-                className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs text-destructive hover:bg-accent disabled:opacity-40"
-              >
-                <Trash2 className="h-3 w-3" />
-                {t("delete")}
-              </button>
-            ) : (
-              <span />
-            )}
-            <button
-              type="button"
-              disabled={!canWrite || busy || !title.trim()}
-              onClick={() => void handleSave()}
-              className="inline-flex h-7 items-center gap-1 rounded border border-border bg-primary px-2.5 text-xs text-primary-foreground disabled:opacity-40"
-            >
-              <Save className="h-3 w-3" />
-              {t("save")}
-            </button>
-          </div>
+                {collapsed ? null : (
+                  <div className="flex flex-col gap-0.5">
+                    {group.notes.map((note) => renderNoteRow(note, true))}
+                  </div>
+                )}
+              </section>
+            )
+          })}
+          {rootNotes.map((note) => renderNoteRow(note, false))}
         </div>
-      ) : null}
+      </div>
     </div>
   )
 }

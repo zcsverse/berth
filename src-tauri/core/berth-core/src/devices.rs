@@ -2086,13 +2086,20 @@ async fn ensure_mesh_inbound_running(data_dir: PathBuf) -> bool {
 }
 
 /// 宿主启动时调用（GUI / 无头宿主，`host_lock` 保证每个数据目录唯一）：已入网就拉起入站守护。
-/// 起不来就每 5 秒重试、退网即止：只装 CLI 时兜底的 `berth node serve` 可能还持有身份（发现宿主后
-/// 30 秒内让出），或网络尚未就绪。
+/// 起不来就重试、退网即止：只装 CLI 时兜底的 `berth node serve` 可能还持有身份（发现宿主后
+/// 2 秒内让出），前 10 次每秒重试一次实现秒级接管，之后每 5 秒重试。
 pub async fn keep_mesh_inbound_running(data_dir: PathBuf) {
+    let mut attempts: u32 = 0;
     while !ensure_mesh_inbound_running(data_dir.clone()).await
         && matches!(berth_mesh::MeshMembership::load(&data_dir), Ok(Some(_)))
     {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        attempts = attempts.saturating_add(1);
+        let delay = if attempts <= 10 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
