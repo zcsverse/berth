@@ -356,10 +356,11 @@ jobs:
       - name: Build Electron bundles (Linux)
         if: matrix.eb_os == 'linux'
         shell: bash
-        env:
-          USE_SYSTEM_FPM: ${{ matrix.eb_arch == 'arm64' && 'true' || '' }}
         run: |
           set -euo pipefail
+          if [ "${{ matrix.eb_arch }}" = "arm64" ]; then
+            export USE_SYSTEM_FPM=true
+          fi
           cd electron
           npx electron-builder --config electron-builder.yml \
             --${{ matrix.eb_os }} ${{ matrix.eb_targets }} \

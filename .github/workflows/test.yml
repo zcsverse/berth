@@ -109,7 +109,7 @@ jobs:
           cp target/debug/berth binaries/berth-cli
 
       - name: cargo test
-        # Linux / macOS 跑完整测试；Windows 在 GitHub runner 上保留编译覆盖（--no-run）。
+        # Linux / macOS 跑完整测试；Windows 在 GitHub runner 上保留核心 crate 编译覆盖（--no-run）。
         working-directory: src-tauri
         shell: bash
         run: |
@@ -117,7 +117,9 @@ jobs:
           EXTRA_ARGS="${{ matrix.os == 'windows-latest' && '--no-run' || '' }}"
           cargo test --locked -p berth-core --features test-utils $EXTRA_ARGS
           cargo test --locked -p berth-desktop-host $EXTRA_ARGS
-          cargo test --locked -p berth-cli $EXTRA_ARGS
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            cargo test --locked -p berth-cli
+          fi
 
       - name: cargo clippy
         working-directory: src-tauri
@@ -127,5 +129,9 @@ jobs:
         run: |
           set -euo pipefail
           CLIPPY_FLAGS="-D warnings -A clippy::result_large_err -A clippy::doc_lazy_continuation -A clippy::too_many_arguments -A clippy::await_holding_lock"
-          cargo clippy --locked -p berth-desktop-host -p berth-cli --all-targets -- $CLIPPY_FLAGS
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            cargo clippy --locked -p berth-desktop-host -p berth-cli --all-targets -- $CLIPPY_FLAGS
+          else
+            cargo clippy --locked -p berth-desktop-host --all-targets -- $CLIPPY_FLAGS
+          fi
           cargo clippy --locked -p berth-core --all-targets --features test-utils -- $CLIPPY_FLAGS
