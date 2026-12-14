@@ -1,7 +1,8 @@
 "use client"
 
 import { useEffect, useState, type CSSProperties } from "react"
-import { getCurrentWindow, isDesktop } from "@/lib/platform"
+import { isDesktopApp } from "@/lib/desktop"
+import { getCurrentWindow } from "@/lib/platform"
 import { usePlatform } from "@/hooks/use-platform"
 import { WINDOW_CONTROLS_WIDTH } from "@/components/layout/chrome/window-controls"
 
@@ -97,7 +98,7 @@ export function WindowResizeGrips() {
   const [enabled, setEnabled] = useState(false)
 
   useEffect(() => {
-    if (!isLinux || !isDesktop()) {
+    if (!isLinux || !isDesktopApp()) {
       return
     }
 
@@ -146,7 +147,7 @@ export function WindowResizeGrips() {
     }
   }, [isLinux])
 
-  if (!isLinux || !isDesktop() || !enabled) return null
+  if (!isLinux || !isDesktopApp() || !enabled) return null
 
   return (
     <div aria-hidden className="pointer-events-none fixed inset-0 z-[100]">

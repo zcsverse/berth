@@ -41,6 +41,7 @@ import {
 } from "@/lib/files/file-workspace-tab"
 import { fileTabsForFolderScope } from "@/lib/workspace/tab-scope"
 import { installBrowserEvents } from "@/components/browser/browser-actions"
+import { exitApp } from "@/lib/desktop/platform"
 import { resolveFolderWorkspaceChrome } from "@/lib/workspace/folder-workspace-chrome"
 import { workspaceRuntime } from "@/lib/workspace/workspace-runtime"
 import { type WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
@@ -170,7 +171,9 @@ export function WorkspaceRuntimeHost() {
   const folders = useAppWorkspaceStore((state) => state.allFolders)
   const actions = useWorkspaceRuntimeActions()
   const closeFileTabRef = useRef(actions.closeFileTab)
-  closeFileTabRef.current = actions.closeFileTab
+  useEffect(() => {
+    closeFileTabRef.current = actions.closeFileTab
+  }, [actions.closeFileTab])
   const activePane = useWorkspaceLayoutStore((state) => state.activePane)
   const previousPaneRef = useRef(activePane)
   const initialScopeRef = useRef(activeFolderId)
@@ -250,8 +253,7 @@ export function WorkspaceRuntimeHost() {
       ) {
         return
       }
-      const { exit } = await import("@tauri-apps/plugin-process")
-      await exit(0)
+      await exitApp(0)
     }).then((dispose) => {
       if (disposed) dispose()
       else unsubscribe = dispose

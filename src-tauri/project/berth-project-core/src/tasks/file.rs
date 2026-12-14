@@ -13,7 +13,6 @@ use serde_json::Value;
 use super::fsutil::{self, MAX_ARTIFACT_BYTES};
 use super::state::Live;
 use super::{TaskError, TaskResult};
-use crate::knowledge::{replace_status, split_frontmatter};
 
 /// 只有用户的想法（和 Agent 的回应），还没开工。
 pub(crate) const IDEA: &str = "想法";
@@ -195,16 +194,6 @@ pub(crate) fn set_field(path: &Path, key: &str, value: &str) -> TaskResult<()> {
     fsutil::atomic_write(path, compose(&map, body(&text))?.as_bytes())
 }
 
-/// 改 frontmatter 的一个字段为一段 YAML（如列表），其余原样保留。
-pub(crate) fn set_yaml(path: &Path, key: &str, yaml: &str) -> TaskResult<()> {
-    let value: serde_yaml::Value =
-        serde_yaml::from_str(yaml).map_err(|error| TaskError::new("invalid_input", error.to_string()))?;
-    let text = read(path)?;
-    let mut map = mapping(path, &text)?;
-    map.insert(key.into(), value);
-    fsutil::atomic_write(path, compose(&map, body(&text))?.as_bytes())
-}
-
 /// 改写步骤和 / 或正文，其余 frontmatter 原样保留。
 /// `body` 是（加载时的正文，新正文）：磁盘上的正文已被别人改过就拒绝，免得盖掉 Agent 写的记录。
 pub(crate) fn save(
@@ -294,22 +283,6 @@ pub(crate) fn check_plan(steps: &[FileStep]) -> TaskResult<()> {
     }
 }
 
-/// `## <heading>` 下非空行的最后 `count` 行。
-pub(crate) fn section_tail(body: &str, heading: &str, count: usize) -> Vec<String> {
-    let marker = format!("## {heading}");
-    let Some(start) = body.lines().position(|line| line.trim() == marker) else {
-        return Vec::new();
-    };
-    let lines: Vec<String> = body
-        .lines()
-        .skip(start + 1)
-        .take_while(|line| !line.starts_with("## "))
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
-        .collect();
-    lines[lines.len().saturating_sub(count)..].to_vec()
-}
-
 /// 单文件任务的状态以文件为准，覆盖 `local/tasks.json` 里的同名字段；旧任务的记录没有这些取值，原样返回。
 pub(crate) fn apply_status(record: &Value, live: &mut Live) {
     let (status, abandoned) = match record.get("status").and_then(Value::as_str) {
@@ -321,4 +294,36 @@ pub(crate) fn apply_status(record: &Value, live: &mut Live) {
     };
     live.status = status.map(str::to_owned);
     live.abandoned = abandoned;
+}
+
+/// 返回 `(frontmatter, body)`；要求文件以 `---\n` 开头。
+pub(crate) fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+    let Some(rest) = content.strip_prefix("---\n") else {
+        return (None, content);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return (None, content);
+    };
+    let body = &rest[end + 4..];
+    (Some(&rest[..end]), body.strip_prefix('\n').unwrap_or(body))
+}
+
+/// 改写或补上 frontmatter 的 `status:` 一行，其余原样保留。
+fn replace_status(content: &str, status: &str) -> String {
+    let line = format!("status: {status}");
+    let Some(frontmatter) = split_frontmatter(content).0 else {
+        return format!("---\n{line}\n---\n{content}");
+    };
+    // frontmatter 紧跟在开头的 `---\n` 之后。
+    let start = 4;
+    let end = start + frontmatter.len();
+    let mut offset = start;
+    for row in frontmatter.split_inclusive('\n') {
+        if row.starts_with("status:") {
+            let row_end = offset + row.trim_end_matches(['\n', '\r']).len();
+            return format!("{}{line}{}", &content[..offset], &content[row_end..]);
+        }
+        offset += row.len();
+    }
+    format!("{}\n{line}{}", &content[..end], &content[end..])
 }

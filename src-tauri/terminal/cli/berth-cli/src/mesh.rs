@@ -30,11 +30,14 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 退出当前组网（清除本机入网凭据，保留节点私钥）。
+    /// 退出当前组网（清除本机入网凭据，保留节点私钥）；知识与待办先写回本机库。
     Leave {
         /// Berth 数据目录。
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// 仍有正文未同步到本机时也退出（这些条目本机不保留）。
+        #[arg(long)]
+        force: bool,
     },
     /// 查看本机入网状态与同网设备列表。
     Status {
@@ -96,8 +99,24 @@ pub(crate) fn run(command: MeshCommand) -> Result<(), CliError> {
             }
             Ok(())
         }
-        MeshCommand::Leave { data_dir } => {
+        MeshCommand::Leave { data_dir, force } => {
             let data_dir = resolve_mesh_data_dir(data_dir)?;
+            let engine = berth_mesh::HubSyncEngine::open(&data_dir, Default::default())
+                .map_err(|e| CliError::user(format!("mesh leave failed: {e}")))?;
+            let written = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::user(format!("tokio runtime: {e}")))?
+                .block_on(engine.write_back_before_leave(force))
+                .map_err(|e| match e {
+                    berth_mesh::HubSyncClientError::MissingBodies(n) => CliError::user(format!(
+                        "{n} notes or to-dos have not synced to this device; rerun with --force to leave without them"
+                    )),
+                    other => CliError::user(format!("mesh leave failed: {other}")),
+                })?;
+            if written > 0 {
+                println!("kept {written} notes and to-dos on this device");
+            }
             let removed = MeshMembership::remove(&data_dir)
                 .map_err(|e| CliError::user(format!("mesh leave failed: {e}")))?;
             if removed {
@@ -328,6 +347,7 @@ mod tests {
 
         run(MeshCommand::Leave {
             data_dir: Some(client_dir.path().to_path_buf()),
+            force: false,
         })
         .expect("mesh leave");
 

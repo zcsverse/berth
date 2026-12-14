@@ -1,5 +1,7 @@
 export interface RemoteSessionOptions {
   base(): string | Promise<string>
+  /** 可选覆盖聚合事件 WS（`/__berth/events-ws`）的宿主 origin；未提供时保持默认 `location.origin`。 */
+  eventsMuxOrigin?: string | (() => string)
   request?(path: string, init: RequestInit): Promise<Response>
   deliver(
     channel: number,
@@ -13,6 +15,21 @@ export interface RemoteSessionOptions {
   stall?(ms: number): void
 }
 
+export interface ChannelDiagnostics {
+  gen: number
+  activeConnections: number
+  pendingReconnects: number
+  attempts: number
+  lastConnectMs: number
+  lastOutageMs: number
+}
+
+export interface RemoteSessionDiagnostics {
+  commands: ChannelDiagnostics
+  events: ChannelDiagnostics
+  terminal: ChannelDiagnostics
+}
+
 export interface RemoteSession {
   call<T>(
     cmd: string,
@@ -23,6 +40,7 @@ export interface RemoteSession {
   setEvents(names: string[]): void
   log(text: string): void
   wake(): void
+  diagnostics(): RemoteSessionDiagnostics
   readonly open: boolean
   dispose(): void
 }

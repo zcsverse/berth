@@ -68,14 +68,14 @@ impl Handler for Ctx {
     }
 }
 
-/// 文件访问范围：对方库里全部项目的根目录。
+/// 文件访问范围：对方库里全部项目的根目录加资料目录。
 async fn scope() -> Result<files::Scope, ApiError> {
     let roots: Vec<PathBuf> = views::catalog()
         .await?
         .into_iter()
         .map(|entry| PathBuf::from(entry.path))
         .collect();
-    Ok(files::Scope::new(roots))
+    Ok(files::Scope::new(roots).with_knowledge_files(berth_tool_core::paths::knowledge_files_dir()))
 }
 
 /// 拉起无头宿主后仍连不上，这段时间内不再拉起、不再空等。

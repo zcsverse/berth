@@ -14,7 +14,6 @@ import { listBerthTasks, type BerthTaskList } from "@/lib/agent/berth-tasks"
 import { spaceTopic, useDataReload } from "@/lib/data-watch"
 import type { RuntimeBridgeError } from "@/lib/runtime-bridge"
 import { cn } from "@/lib/utils"
-import { HubSharedTasksView } from "@/components/hub-sync/hub-shared-tasks-view"
 import { BerthTasksPanel } from "./berth-tasks-panel"
 import { TodayList } from "./today-list"
 
@@ -24,20 +23,16 @@ interface BerthTasksConsoleProps {
   className?: string
   /** Launch section is selected and the project surface is visible. */
   surfaceActive?: boolean
-  /** 已配置 Hub 时在顶栏显示「共享」来源页，同时始终保留本机今天/待办/归档入口。 */
-  hubConfigured?: boolean
 }
 
 /** 侧栏「待办」的页签；记住上次停在哪页。 */
-type TodoTab = "today" | "items" | "archive" | "shared"
+type TodoTab = "today" | "items" | "archive"
 const TAB_KEY = "berth.todo.tab"
 
 function initialTab(): TodoTab {
   const saved =
     typeof localStorage === "undefined" ? null : localStorage.getItem(TAB_KEY)
-  return saved === "items" || saved === "archive" || saved === "shared"
-    ? saved
-    : "today"
+  return saved === "items" || saved === "archive" ? saved : "today"
 }
 
 type LoadState =
@@ -56,16 +51,11 @@ export function BerthTasksConsole({
   folderId,
   className,
   surfaceActive = true,
-  hubConfigured = false,
 }: BerthTasksConsoleProps) {
   const t = useTranslations("BerthTasks")
-  const tHub = useTranslations("HubSync")
   const workspace = useWorkspaceRuntimeActions()
   const [state, setState] = useState<LoadState>({ status: "idle" })
   const [tab, setTab] = useState<TodoTab>(initialTab)
-  const effectiveTab: TodoTab =
-    !hubConfigured && tab === "shared" ? "today" : tab
-
   const load = useCallback(
     async (showLoading = true) => {
       if (showLoading) setState({ status: "loading" })
@@ -83,16 +73,13 @@ export function BerthTasksConsole({
   )
 
   useEffect(() => {
+    if (!surfaceActive || tab === "today") return
     const timeout = window.setTimeout(() => void load(false), 0)
     return () => window.clearTimeout(timeout)
-  }, [load])
+  }, [load, surfaceActive, tab])
 
   const refresh = useCallback(() => load(false), [load])
-  useDataReload(
-    spaceTopic(folderId),
-    refresh,
-    surfaceActive && effectiveTab !== "today" && effectiveTab !== "shared"
-  )
+  useDataReload(spaceTopic(folderId), refresh, surfaceActive && tab !== "today")
 
   const changeTab = (next: TodoTab) => {
     setTab(next)
@@ -121,14 +108,11 @@ export function BerthTasksConsole({
               ? `${t("todo.archive")} ${archivedCount}`
               : t("todo.archive"),
           },
-          ...(hubConfigured
-            ? [{ id: "shared" as const, label: tHub("sharedTab") }]
-            : []),
         ]}
-        value={effectiveTab}
+        value={tab}
         onChange={changeTab}
       />
-      {effectiveTab === "shared" ? null : (
+      {tab !== "today" && (
         <SidebarHeaderActions>
           {template ? (
             <SidebarHeaderButton
@@ -145,48 +129,41 @@ export function BerthTasksConsole({
           />
         </SidebarHeaderActions>
       )}
+      <div className="min-h-0 flex-1 space-y-4 overflow-auto px-2 py-3">
+        {tab === "today" ? (
+          <TodayList folderId={folderId} active={surfaceActive} />
+        ) : (
+          <>
+            {state.status === "loading" || state.status === "idle" ? (
+              <p className="text-sm text-muted-foreground">{t("loading")}</p>
+            ) : null}
 
-      {effectiveTab === "shared" ? (
-        <div className="min-h-0 flex-1">
-          <HubSharedTasksView />
-        </div>
-      ) : (
-        <div className="min-h-0 flex-1 space-y-4 overflow-auto px-2 py-3">
-          {effectiveTab === "today" ? (
-            <TodayList folderId={folderId} active={surfaceActive} />
-          ) : (
-            <>
-              {state.status === "loading" || state.status === "idle" ? (
-                <p className="text-sm text-muted-foreground">{t("loading")}</p>
-              ) : null}
+            {state.status === "error" ? (
+              <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
+                <p className="font-medium text-destructive">
+                  {t("errorTitle")}
+                </p>
+                <p className="break-all font-mono text-xs">
+                  {state.error.message}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t("agentBootstrapHint")}
+                </p>
+              </div>
+            ) : null}
 
-              {state.status === "error" ? (
-                <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
-                  <p className="font-medium text-destructive">
-                    {t("errorTitle")}
-                  </p>
-                  <p className="break-all font-mono text-xs">
-                    {state.error.message}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {t("agentBootstrapHint")}
-                  </p>
-                </div>
-              ) : null}
-
-              {state.status === "ready" ? (
-                <BerthTasksPanel
-                  folderId={folderId}
-                  data={state.tasks}
-                  active={surfaceActive}
-                  archive={effectiveTab === "archive"}
-                  onChanged={() => load(false)}
-                />
-              ) : null}
-            </>
-          )}
-        </div>
-      )}
+            {state.status === "ready" ? (
+              <BerthTasksPanel
+                folderId={folderId}
+                data={state.tasks}
+                active={surfaceActive}
+                archive={tab === "archive"}
+                onChanged={() => load(false)}
+              />
+            ) : null}
+          </>
+        )}
+      </div>
     </div>
   )
 }

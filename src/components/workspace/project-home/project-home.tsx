@@ -36,12 +36,6 @@ import {
 } from "@/components/layout/sidebar/views"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
-import { KnowledgeOrbit } from "@/knowledge/components/knowledge-orbit"
-import {
-  knowledgeWatchDirs,
-  useKnowledgePathRefresh,
-} from "@/knowledge/hooks/use-knowledge-path-refresh"
-import { useKnowledgeSnapshot } from "@/knowledge/hooks/use-knowledge-snapshot"
 import { type BerthTaskView } from "@/lib/agent/berth-tasks"
 import {
   paneFolderId,
@@ -106,7 +100,7 @@ function HomeGroup({ folderId }: { folderId: number }) {
  * 没有打开的 tab（或点了 tab 条的「空间」tab）时，中间工作区显示的空间首页。
  * 首页属于项目：选中哪个成员都显示主成员的首页，当前成员只在港湾里标出。
  */
-export function ProjectHome({ visible = true }: { visible?: boolean }) {
+export function ProjectHome() {
   const { activeFolder } = useActiveFolder()
   const main = useAppWorkspaceStore((s) =>
     activeFolder
@@ -120,7 +114,6 @@ export function ProjectHome({ visible = true }: { visible?: boolean }) {
       key={folder.id}
       folder={folder}
       activeId={activeFolder.id}
-      visible={visible}
     />
   )
 }
@@ -322,13 +315,10 @@ function GitProbe({
 function ProjectHomeBody({
   folder,
   activeId,
-  visible,
 }: {
   folder: NonNullable<ReturnType<typeof useActiveFolder>["activeFolder"]>
   /** 当前选中的成员（港湾里标「当前」）。 */
   activeId: number
-  /** 首页当前是否处于可见态；隐藏时暂停后台知识库监听。 */
-  visible: boolean
 }) {
   const t = useTranslations("ProjectHome")
   const gitHeads = useAppWorkspaceStore((s) => s.gitHeads)
@@ -337,7 +327,7 @@ function ProjectHomeBody({
   const root = mainFolderId(folder)
   const family = useProjectMembers(folder)
   const familyPaths = useMemo(() => family.map((f) => f.path), [family])
-  const { data, reload } = useHomeData(folder.id, familyPaths)
+  const { data } = useHomeData(folder.id, familyPaths)
   // 未提交改动合计所有项目成员。
   const [gitTotals, setGitTotals] = useState<Map<string, GitTotals>>(
     () => new Map()
@@ -348,20 +338,6 @@ function ProjectHomeBody({
     []
   )
   const [overviewOpen, setOverviewOpen] = useState(false)
-
-  const { snapshot, refresh } = useKnowledgeSnapshot(folder.id, visible)
-
-  // 星图是活的：知识库一有变化就重读（监听不递归，按目录登记）
-  const watchDirs = useMemo(() => knowledgeWatchDirs(snapshot), [snapshot])
-  const refreshAll = useCallback(() => {
-    void refresh()
-    reload()
-  }, [refresh, reload])
-  useKnowledgePathRefresh({
-    dirs: watchDirs,
-    active: visible,
-    onRefresh: refreshAll,
-  })
 
   if (data == null) return <div className="h-full bg-background" />
 
@@ -443,8 +419,6 @@ function ProjectHomeBody({
   const running = states.filter((state) => state === "running").length
   const open = states.filter((state) => state !== "completed").length
 
-  const documents = snapshot?.documents ?? []
-
   return (
     <div className="@container flex h-full flex-col bg-background">
       {familyPaths.map((path) => (
@@ -519,11 +493,7 @@ function ProjectHomeBody({
             />
             <span className="font-medium">{t("overview.title")}</span>
             <span className="truncate">
-              ·{" "}
-              {t("overview.summary", {
-                members: berths.length,
-                notes: documents.length,
-              })}
+              · {t("overview.summary", { members: berths.length })}
             </span>
           </button>
 
@@ -578,24 +548,6 @@ function ProjectHomeBody({
                   </div>
                 </Section>
               </div>
-
-              {snapshot && (
-                <Section
-                  className="mt-7"
-                  title={t("knowledge.title")}
-                  summary={t("knowledge.summary", {
-                    notes: documents.length,
-                  })}
-                >
-                  {documents.length > 0 ? (
-                    <KnowledgeOrbit
-                      documents={documents}
-                      edges={snapshot.edges}
-                      onSelectNote={() => showSidebarView("memory")}
-                    />
-                  ) : null}
-                </Section>
-              )}
             </div>
           )}
         </div>

@@ -17,9 +17,9 @@ vi.mock("@/lib/transport", () => ({
   useRemoteLiteMode: () => false,
 }))
 
-vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.16.0" }))
 vi.mock("@/lib/updater", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/updater")>()),
+  getCurrentAppVersion: async () => "0.16.0",
   checkAppUpdate: async () => ({ currentVersion: "0.16.0", update: null }),
 }))
 

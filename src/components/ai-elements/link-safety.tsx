@@ -9,7 +9,12 @@ import { useAppUiStore } from "@/stores/app-ui-store"
 import { isDesktop } from "@/lib/transport"
 import { toErrorMessage } from "@/lib/app-error"
 import type { LinkSafetyConfig, LinkSafetyModalProps } from "streamdown"
-import { toast } from "@/lib/notify"
+import { dismissToast, toast } from "@/lib/notify"
+import {
+  KnowledgeFileDeviceUnknown,
+  parseKnowledgeFileUri,
+  resolveKnowledgeFile,
+} from "@/lib/knowledge-files"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { isHomeRelativePath } from "@/lib/files/file-open-target"
@@ -303,6 +308,38 @@ export function useOpenLinkOrFile() {
 
   return useCallback(
     async (url: string) => {
+      // 知识库原件：本机直接打开，其他设备先拉到本机缓存（ADR-003）。
+      const source = parseKnowledgeFileUri(url)
+      if (source) {
+        let cancel: (() => void) | null = null
+        let pulling: string | null = null
+        let deviceName = ""
+        const slow = window.setTimeout(() => {
+          pulling = toast.info(t("pullingSource", { device: deviceName }), {
+            action: { label: t("cancel"), onClick: () => cancel?.() },
+          })
+        }, 800)
+        try {
+          const path = await resolveKnowledgeFile(source, (name, stop) => {
+            deviceName = name
+            cancel = stop
+          })
+          if (path)
+            await openFilePreview(path, { page: source.page ?? undefined })
+        } catch (error) {
+          toast.error(t("errorFailedOpen"), {
+            description:
+              error instanceof KnowledgeFileDeviceUnknown
+                ? t("errorSourceDeviceUnknown")
+                : toErrorMessage(error),
+          })
+        } finally {
+          window.clearTimeout(slow)
+          if (pulling) dismissToast(pulling)
+        }
+        return
+      }
+
       const localTarget = parseLocalFileTarget(url)
       if (localTarget) {
         // Absolute and ~ paths open with no folder context (works in chat

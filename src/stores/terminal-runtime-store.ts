@@ -15,7 +15,11 @@
 import { create } from "zustand"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { isLocalDesktop } from "@/lib/platform"
-import { getTransport, isRemoteBrowser } from "@/lib/transport"
+import {
+  getTransport,
+  isElectronDesktop,
+  isRemoteBrowser,
+} from "@/lib/transport"
 import type {
   TerminalAttachment,
   TerminalHistoryPage,
@@ -399,6 +403,13 @@ async function resolveTerminalStream(): Promise<TerminalStream> {
     throw new Error(
       "Berth requires the desktop app runtime for personal terminals"
     )
+  }
+
+  if (isElectronDesktop()) {
+    const { RemoteTerminalStream } =
+      await import("@/lib/terminal/remote-terminal-stream")
+    streamCache = new RemoteTerminalStream(transport)
+    return streamCache
   }
 
   const { TauriTerminalStream } =

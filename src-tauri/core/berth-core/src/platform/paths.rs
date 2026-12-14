@@ -101,6 +101,11 @@ pub fn berth_home_dir() -> PathBuf {
     berth_tool_core::paths::berth_home_dir()
 }
 
+/// 本机资料目录：知识库引用的原件（ADR-003）。
+pub fn knowledge_files_dir() -> PathBuf {
+    berth_tool_core::paths::knowledge_files_dir()
+}
+
 /// App-data subdirectory: db-adjacent files (uploads, logs).
 ///
 /// `$BERTH_DATA_DIR` 优先；开发实例把数据库、uploads 和 logs 放在

@@ -1,7 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
-import { createPortal } from "react-dom"
+import { useEffect, useRef, useState } from "react"
 import type { Extension } from "@codemirror/state"
 import {
   isUncPath,
@@ -23,13 +22,6 @@ import {
   inlineCodePathUrl,
   projectPathHref,
 } from "@/components/ai-elements/remark-inline-code-paths"
-import { getKnowledgeSnapshot } from "@/knowledge/api/knowledge-client"
-import { buildLinkTable, isVaultNotePath } from "@/knowledge/lib/vault"
-import type { KnowledgeSnapshot } from "@/knowledge/model/types"
-import {
-  VaultPropertyBar,
-  VaultRelations,
-} from "@/knowledge/preview/vault-note"
 
 function safeDecodeUri(value: string) {
   try {
@@ -50,14 +42,12 @@ interface MarkdownLivePreviewInput {
   /** "/x" 引用的基准：所属文件夹根，文件夹外的文件取文档目录 */
   previewRoot: string | null
   owningFolder: { folderId: number; rootPath: string; relPath: string } | null
-  /** 文件 etag：保存 / 重载后刷新知识库快照 */
-  revision: string | null
   openFilePreview: (path: string) => unknown
 }
 
 /**
- * 文件编辑器的 markdown live preview：按需加载扩展，处理本地链接 / 图片、知识库双链，
- * 并把知识库笔记的属性栏与关系区 portal 进文档首尾。扩展只建一次，回调经 ref 读最新上下文。
+ * 文件编辑器的 markdown live preview：按需加载扩展，处理本地链接 / 图片与嵌入。
+ * 扩展只建一次，回调经 ref 读最新上下文。
  */
 export function useMarkdownLivePreview({
   enabled,
@@ -65,48 +55,8 @@ export function useMarkdownLivePreview({
   docDir,
   previewRoot,
   owningFolder,
-  revision,
   openFilePreview,
-}: MarkdownLivePreviewInput): {
-  extension: Extension | null
-  overlays: ReactNode
-} {
-  const vault = useMemo(
-    () =>
-      owningFolder && isVaultNotePath(owningFolder.relPath)
-        ? owningFolder
-        : null,
-    [owningFolder]
-  )
-
-  // 知识库快照：打开 / 保存（revision 变）时拉一次，供双链、属性栏与关系区共用
-  const snapshotRequest = useMemo(
-    () =>
-      enabled && vault
-        ? getKnowledgeSnapshot(vault.folderId).catch(() => null)
-        : null,
-    // revision 只作重新拉取的信号
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enabled, vault, revision]
-  )
-  const [snapshot, setSnapshot] = useState<KnowledgeSnapshot | null>(null)
-  useEffect(() => {
-    let cancelled = false
-    void snapshotRequest?.then((next) => {
-      if (!cancelled) setSnapshot(next)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [snapshotRequest])
-  const linkTable = useMemo(
-    () =>
-      snapshotRequest?.then((next) =>
-        next ? buildLinkTable(next.documents) : null
-      ) ?? null,
-    [snapshotRequest]
-  )
-
+}: MarkdownLivePreviewInput): Extension | null {
   // 行内代码路径与会话里同一口径：相对项目解析，只写文件名时在项目里找
   const openLinkOrFile = useOpenLinkOrFile()
   const latest = {
@@ -115,24 +65,12 @@ export function useMarkdownLivePreview({
     docDir,
     previewRoot,
     openFilePreview,
-    vault,
-    linkTable,
     projectRoot: owningFolder?.rootPath ?? null,
   }
   const context = useRef(latest)
   useEffect(() => {
     context.current = latest
   })
-
-  // 属性栏 / 关系区的稳定宿主元素，由扩展挂在文档首尾
-  const [slots] = useState(() =>
-    typeof document === "undefined"
-      ? undefined
-      : {
-          top: document.createElement("div"),
-          bottom: document.createElement("div"),
-        }
-  )
 
   const [extension, setExtension] = useState<Extension | null>(null)
   useEffect(() => {
@@ -171,10 +109,6 @@ export function useMarkdownLivePreview({
         return null
       }
     }
-    const findNote = async (target: string) =>
-      (await context.current.linkTable)?.get(
-        target.split("#")[0].trim().toLowerCase()
-      )
     void import("@/lib/editor/markdown-live-preview").then((m) => {
       if (cancelled) return
       setExtension(
@@ -235,68 +169,14 @@ export function useMarkdownLivePreview({
               void context.current.openFilePreview(path)
             },
           },
-          wikiLinks: {
-            shouldResolve: () => context.current.vault !== null,
-            resolve: async (target) => ({
-              target,
-              label: target,
-              status: (await findNote(target)) ? "resolved" : "missing",
-            }),
-            suggest: async (query) => {
-              const table = await context.current.linkTable
-              const q = query.trim().toLowerCase()
-              return [...new Set(table?.values() ?? [])]
-                .filter((note) => note.title.toLowerCase().includes(q))
-                .map((note) => ({
-                  target: note.title,
-                  label: note.title,
-                  detail: note.noteType,
-                }))
-            },
-            onOpen: (target) => {
-              void findNote(target).then((note) => {
-                const { vault: current, openFilePreview: open } =
-                  context.current
-                if (note && current)
-                  open(`${current.rootPath.replace(/\/+$/, "")}/${note.path}`)
-              })
-            },
-          },
-          slots,
+          wikiLinks: {},
         })
       )
     })
     return () => {
       cancelled = true
     }
-  }, [enabled, slots])
+  }, [enabled])
 
-  const document_ = vault
-    ? snapshot?.documents.find((d) => d.path === vault.relPath)
-    : undefined
-  const overlays =
-    enabled && slots && vault && snapshot && document_ ? (
-      <>
-        {createPortal(
-          <VaultPropertyBar
-            folderId={vault.folderId}
-            document={document_}
-            folderPath={vault.rootPath}
-            openFilePreview={openFilePreview}
-          />,
-          slots.top
-        )}
-        {createPortal(
-          <VaultRelations
-            snapshot={snapshot}
-            document={document_}
-            folderPath={vault.rootPath}
-            openFilePreview={openFilePreview}
-          />,
-          slots.bottom
-        )}
-      </>
-    ) : null
-
-  return { extension: enabled ? extension : null, overlays }
+  return enabled ? extension : null
 }

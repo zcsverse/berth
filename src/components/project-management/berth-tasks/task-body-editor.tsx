@@ -61,7 +61,6 @@ export function TaskBodyEditor({
     docDir,
     previewRoot: owningFolder?.rootPath ?? docDir,
     owningFolder,
-    revision: body,
     openFilePreview,
   })
   const { zoomLevel } = useZoomLevel()
@@ -148,7 +147,7 @@ export function TaskBodyEditor({
               wordWrap: true,
             }}
             capabilities={{ readOnly: false, search: true, lineNumbers: false }}
-            languageExtension={livePreview.extension ?? []}
+            languageExtension={livePreview ?? []}
             onChange={(next) => {
               latest.current.value = next
               setValue(next)
@@ -156,7 +155,6 @@ export function TaskBodyEditor({
             className="h-full min-h-0 overflow-hidden"
           />
         </Suspense>
-        {livePreview.overlays}
       </div>
     </div>
   )

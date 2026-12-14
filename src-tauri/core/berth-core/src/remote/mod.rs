@@ -69,7 +69,12 @@ use crate::terminal::manager::{TerminalManager, TerminalOperationError};
 use crate::Core;
 
 pub mod assets;
+pub mod desktop_rpc;
 mod shell;
+pub use desktop_rpc::{
+    DesktopRpcCaller, DesktopRpcCancel, DesktopRpcError, DesktopRpcErrorCode, DesktopRpcHub,
+    DesktopRpcRequest, DesktopRpcResponse, DesktopRpcStreamFrame,
+};
 pub use shell::{
     BrowserStreamControl, BrowserStreamFrame, BrowserStreamSession, HeaderMap, InvokeBody,
     InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell,
@@ -177,6 +182,132 @@ struct LoginAttempt {
     locked_until: Option<Instant>,
 }
 
+/// 本地桌面宿主的一次性握手凭证与可轮换会话凭证状态。
+struct LocalDesktopAuthState {
+    bootstrap_token: Option<String>,
+    session_token: Option<String>,
+}
+
+/// 本地桌面（Electron 薄壳）专属鉴权状态：与远程密码/Cookie 体系解耦。
+struct LocalDesktopAuth {
+    state: Mutex<LocalDesktopAuthState>,
+    /// DesktopRPC 专用 32 字节随机十六进制凭证，与 bootstrap/session 严格隔离。
+    rpc_token: String,
+}
+
+impl LocalDesktopAuth {
+    fn new() -> (Arc<Self>, String, String) {
+        let bootstrap = generate_random_hex_token();
+        let rpc_token = generate_random_hex_token();
+        let auth = Arc::new(Self {
+            state: Mutex::new(LocalDesktopAuthState {
+                bootstrap_token: Some(bootstrap.clone()),
+                session_token: None,
+            }),
+            rpc_token: rpc_token.clone(),
+        });
+        (auth, bootstrap, rpc_token)
+    }
+
+    /// 校验 DesktopRPC 建连请求头中的专用凭证（`Authorization: Bearer <rpcToken>` 或 `X-Berth-Desktop-Rpc-Token`）。
+    fn verify_rpc(&self, headers: &HeaderMap) -> bool {
+        let candidate = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .or_else(|| {
+                headers
+                    .get("x-berth-desktop-rpc-token")
+                    .and_then(|value| value.to_str().ok())
+            });
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        constant_time_eq(self.rpc_token.as_bytes(), candidate.as_bytes())
+    }
+
+    /// 用一次性 `bootstrap_token` 兑换会话凭证；无论是否成功，已消费的 `bootstrap_token` 不可复用。
+    fn exchange(&self, candidate: &str) -> Option<String> {
+        let mut guard = self.state.lock().expect("local desktop auth");
+        let expected = guard.bootstrap_token.as_deref()?;
+        if !constant_time_eq(expected.as_bytes(), candidate.as_bytes()) {
+            return None;
+        }
+        guard.bootstrap_token = None;
+        let session_token = generate_random_hex_token();
+        guard.session_token = Some(session_token.clone());
+        Some(session_token)
+    }
+
+    /// 校验本地桌面请求头中的会话凭证（`Authorization: Bearer <token>` 或 `X-Berth-Local-Session`）。
+    fn verify_session(&self, headers: &HeaderMap) -> bool {
+        let candidate = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .or_else(|| {
+                headers
+                    .get("x-berth-local-session")
+                    .and_then(|value| value.to_str().ok())
+            });
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        let guard = self.state.lock().expect("local desktop auth");
+        let Some(expected) = guard.session_token.as_deref() else {
+            return false;
+        };
+        constant_time_eq(expected.as_bytes(), candidate.as_bytes())
+    }
+}
+
+fn generate_random_hex_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 本地桌面宿主句柄：持有监听端口、一次性握手凭证、DesktopRPC 凭证/枢纽与优雅停机通道。
+pub struct LocalDesktopHandle {
+    pub port: u16,
+    pub bootstrap_token: String,
+    pub rpc_token: String,
+    pub desktop_rpc: Arc<DesktopRpcHub>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl LocalDesktopHandle {
+    /// 停止接受新的本地连接。
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for LocalDesktopHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 struct Remote {
     core: Arc<Core>,
     shell: Arc<dyn Shell>,
@@ -195,6 +326,10 @@ struct Remote {
     login_guard: Mutex<HashMap<IpAddr, LoginAttempt>>,
     /// 聚合事件 WebSocket 连接的撤销通知器：`(session_id, Notify)`。
     ws_mux_revokers: Mutex<Vec<(Option<String>, Arc<Notify>)>>,
+    /// 本地桌面模式鉴权状态；非本地桌面宿主为 `None`。
+    local_desktop: Option<Arc<LocalDesktopAuth>>,
+    /// 本地桌面双向 DesktopRPC 枢纽；非本地桌面宿主为 `None`。
+    desktop_rpc: Option<Arc<DesktopRpcHub>>,
 }
 
 /// 一个页面（shim 生成的随机 id）：事件流与调用去重。终端专线另是一个（`<页面 id>/term`）。
@@ -288,6 +423,8 @@ pub async fn host(core: Arc<Core>, shell: Arc<dyn Shell>) {
         last_touch: Mutex::default(),
         login_guard: Mutex::default(),
         ws_mux_revokers: Mutex::default(),
+        local_desktop: None,
+        desktop_rpc: None,
     });
     tokio::spawn(reap(remote.clone()));
     tokio::spawn(sync_sessions_loop(remote.clone()));
@@ -306,6 +443,84 @@ pub async fn host(core: Arc<Core>, shell: Arc<dyn Shell>) {
         return;
     }
     listeners.apply(&settings).await;
+}
+
+/// 启动本地桌面模式宿主：强制仅绑定 `127.0.0.1:0`，不扩大远程监听。
+/// 返回实际监听端口、一次性 `bootstrap_token` 与 DesktopRPC 专用 `rpc_token`。
+pub async fn host_local_desktop(
+    core: Arc<Core>,
+    shell: Arc<dyn Shell>,
+) -> std::io::Result<LocalDesktopHandle> {
+    host_local_desktop_with_rpc(core, shell, Arc::new(DesktopRpcHub::new())).await
+}
+
+/// 启动本地桌面模式宿主，并复用调用方预先构造的 [`DesktopRpcHub`]（便于与 Shell / control 共享）。
+pub async fn host_local_desktop_with_rpc(
+    core: Arc<Core>,
+    shell: Arc<dyn Shell>,
+    desktop_rpc: Arc<DesktopRpcHub>,
+) -> std::io::Result<LocalDesktopHandle> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (local_auth, bootstrap_token, rpc_token) = LocalDesktopAuth::new();
+    let remote = Arc::new(Remote {
+        core: core.clone(),
+        shell,
+        clients: Mutex::default(),
+        hooked: Mutex::default(),
+        session: std::sync::RwLock::default(),
+        salt: std::sync::RwLock::default(),
+        sessions: std::sync::RwLock::default(),
+        last_touch: Mutex::default(),
+        login_guard: Mutex::default(),
+        ws_mux_revokers: Mutex::default(),
+        local_desktop: Some(local_auth),
+        desktop_rpc: Some(desktop_rpc.clone()),
+    });
+    tokio::spawn(reap(remote.clone()));
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(accept_loop_local_desktop(listener, remote, shutdown_rx));
+    Ok(LocalDesktopHandle {
+        port,
+        bootstrap_token,
+        rpc_token,
+        desktop_rpc,
+        shutdown_tx: Some(shutdown_tx),
+    })
+}
+
+async fn accept_loop_local_desktop(
+    listener: tokio::net::TcpListener,
+    remote: Arc<Remote>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((socket, peer)) = accepted else {
+                    continue;
+                };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let _ = socket.set_nodelay(true);
+                limit_unsent(&socket);
+                let remote = remote.clone();
+                tokio::spawn(serve_connection(
+                    socket,
+                    remote,
+                    ConnInfo {
+                        trusted: false,
+                        is_tls: false,
+                        peer_ip: Some(peer.ip()),
+                    },
+                ));
+            }
+        }
+    }
 }
 
 /// 远程访问设置：没启动（启动早期）时报「正在启动」。
@@ -965,10 +1180,164 @@ fn check_origin(request: &Request<Incoming>, path: &str, trusted: bool) {
     );
 }
 
+fn allowed_local_desktop_origin(origin: &str) -> bool {
+    origin == "berth-app://app"
+        || origin == "http://127.0.0.1"
+        || origin == "http://localhost"
+        || origin.starts_with("http://127.0.0.1:")
+        || origin.starts_with("http://localhost:")
+}
+
+fn attach_local_desktop_cors(response: &mut Response<Body>, origin: &str) {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("ETag, Server-Timing, Content-Type, X-Berth-Background"),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+}
+
+#[derive(Deserialize)]
+struct LocalSessionRequest {
+    #[serde(rename = "bootstrapToken")]
+    bootstrap_token: Option<String>,
+}
+
+async fn exchange_local_session(
+    auth: &LocalDesktopAuth,
+    request: Request<Incoming>,
+) -> Response<Body> {
+    if request.method() != Method::POST {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
+    }
+    let header_token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let Some(body) = read_body(request, 16 * 1024).await else {
+        return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+    };
+    let body_token = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<LocalSessionRequest>(&body)
+            .ok()
+            .and_then(|parsed| parsed.bootstrap_token)
+    };
+    let Some(candidate) = body_token.or(header_token) else {
+        return plain(StatusCode::UNAUTHORIZED, "missing bootstrap token");
+    };
+    let Some(session_token) = auth.exchange(&candidate) else {
+        return plain(StatusCode::UNAUTHORIZED, "invalid bootstrap token");
+    };
+    let payload = serde_json::json!({
+        "sessionToken": session_token,
+        "sessionId": "local-desktop",
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, JSON_MIME)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(full(payload.into_bytes()))
+        .unwrap_or_default()
+}
+
 async fn handle(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo) -> Response<Body> {
+    let is_local_loopback =
+        remote.local_desktop.is_some() && conn.peer_ip.is_some_and(|ip| ip.is_loopback());
+    let local_cors_origin = if is_local_loopback {
+        request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .filter(|origin| allowed_local_desktop_origin(origin))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    if is_local_loopback
+        && request.method() == Method::OPTIONS
+        && request.uri().path().starts_with("/__berth/")
+    {
+        if let Some(origin) = local_cors_origin.as_deref() {
+            let req_headers = request
+                .headers()
+                .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or(
+                    "Content-Type, Authorization, X-Berth-Local-Session, Berth-Call, Berth-Term, If-None-Match",
+                )
+                .to_owned();
+            let mut resp = Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, HEAD, OPTIONS")
+                .header(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_str(&req_headers)
+                        .unwrap_or_else(|_| HeaderValue::from_static("Content-Type, Authorization")),
+                )
+                .header(header::ACCESS_CONTROL_MAX_AGE, "600")
+                .body(empty())
+                .unwrap_or_default();
+            attach_local_desktop_cors(&mut resp, origin);
+            return resp;
+        }
+        return plain(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+
+    let mut response = handle_inner(remote, request, conn).await;
+    if let Some(origin) = local_cors_origin.as_deref() {
+        attach_local_desktop_cors(&mut response, origin);
+    }
+    response
+}
+
+async fn handle_inner(
+    remote: &Arc<Remote>,
+    request: Request<Incoming>,
+    conn: ConnInfo,
+) -> Response<Body> {
     let trusted = conn.trusted;
     let path = request.uri().path().to_owned();
-    check_origin(&request, &path, trusted);
+    if path == "/__berth/local-session" {
+        if let Some(auth) = remote.local_desktop.as_deref() {
+            if conn.peer_ip.is_some_and(|ip| ip.is_loopback()) {
+                return exchange_local_session(auth, request).await;
+            }
+        }
+        return plain(StatusCode::NOT_FOUND, "unknown endpoint");
+    }
+    if path == desktop_rpc::DESKTOP_RPC_PATH {
+        if let (Some(auth), Some(hub)) = (
+            remote.local_desktop.as_deref(),
+            remote.desktop_rpc.as_ref(),
+        ) {
+            if conn.peer_ip.is_some_and(|ip| ip.is_loopback()) {
+                if !auth.verify_rpc(request.headers()) {
+                    return plain(StatusCode::UNAUTHORIZED, "invalid rpc token");
+                }
+                return desktop_rpc::upgrade(hub.clone(), request);
+            }
+        }
+        return plain(StatusCode::NOT_FOUND, "unknown endpoint");
+    }
+    if !(remote.local_desktop.is_some() && conn.peer_ip.is_some_and(|ip| ip.is_loopback())) {
+        check_origin(&request, &path, trusted);
+    }
     if path == "/__berth/login" {
         return login(remote, request, conn).await;
     }
@@ -989,8 +1358,16 @@ async fn handle(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo
     }
     // 清单与图标由浏览器不带 cookie 地取（添加到主屏幕），放行；其余都要登录。
     let public = path == "/manifest.webmanifest" || path.starts_with("/icon");
+    let local_desktop_authed = remote
+        .local_desktop
+        .as_deref()
+        .is_some_and(|auth| {
+            conn.peer_ip.is_some_and(|ip| ip.is_loopback()) && auth.verify_session(request.headers())
+        });
     let session_id = if trusted {
         None
+    } else if local_desktop_authed {
+        Some("local-desktop".to_owned())
     } else {
         signed_in(remote, request.headers())
     };
@@ -3344,6 +3721,8 @@ mod tests {
             last_touch: Mutex::default(),
             login_guard: Mutex::default(),
             ws_mux_revokers: Mutex::default(),
+            local_desktop: None,
+            desktop_rpc: None,
         });
 
         let pairing = listen::create_pairing(

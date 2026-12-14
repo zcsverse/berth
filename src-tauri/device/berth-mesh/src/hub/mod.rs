@@ -4,7 +4,8 @@ mod api;
 mod gateway;
 mod relay;
 mod store;
-mod sync_store;
+// 存储层不依赖 Hub 服务端：未入网设备的本机知识库也用它（见 ADR-003）。
+pub(crate) use crate::sync_store;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

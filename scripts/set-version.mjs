@@ -36,7 +36,17 @@ function replaceOne(relativePath, pattern, replacement, label) {
 }
 
 updateJson("package.json")
-updateJson("src-tauri/tauri.conf.json")
+updateJson("electron/package.json")
+// Electron 锁文件若存在则同步顶层与根包版本号，保证 npm ci 一致
+const electronLockPath = path.join(root, "electron/package-lock.json")
+if (fs.existsSync(electronLockPath)) {
+  const lockValue = JSON.parse(fs.readFileSync(electronLockPath, "utf8"))
+  lockValue.version = version
+  if (lockValue.packages?.[""]) {
+    lockValue.packages[""].version = version
+  }
+  fs.writeFileSync(electronLockPath, `${JSON.stringify(lockValue, null, 2)}\n`)
+}
 // Rust 侧所有 crate 都继承 workspace 版本，只改这一处
 replaceOne(
   "src-tauri/Cargo.toml",

@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::file;
 use super::fsutil;
 use super::TaskResult;
-use crate::knowledge::split_frontmatter;
+use super::file::split_frontmatter;
 
 /// 一条旧想法。
 struct Idea {

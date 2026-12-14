@@ -11,6 +11,8 @@ const DEFAULT_HISTORY_PAGE_SIZE = 500
 const SCROLL_TOP_THRESHOLD_LINES = 5
 const IDLE_PREFETCH_DELAY_MS = 600
 const MAX_LIVE_TAIL_BYTES = 512 * 1024
+/** 单个终端前端历史分页缓存上限（2 MiB），防止无限上滚撑爆主页面 Renderer 内存。 */
+const MAX_HISTORY_CACHE_BYTES = 2 * 1024 * 1024
 const CRLF = new Uint8Array([0x0d, 0x0a])
 
 export interface HistoryLoaderTerminal {
@@ -108,6 +110,7 @@ export function createTerminalHistoryLoader(
   // 失效方：收到新快照（`onSnapshotPainted`）或组件卸载（`dispose`）。
   let baseSnapshotAnsi: Uint8Array = new Uint8Array(0)
   let olderPages: Uint8Array[] = []
+  let olderPagesBytes = 0
   let liveTailChunks: Uint8Array[] = []
   let liveTailBytes = 0
   let liveTailOverflowed = false
@@ -166,6 +169,7 @@ export function createTerminalHistoryLoader(
 
   const loadNextPage = async (): Promise<boolean> => {
     if (disposed || loading || liveTailOverflowed) return false
+    if (olderPagesBytes >= MAX_HISTORY_CACHE_BYTES) return false
     if (options.term.buffer.active.type !== "normal") return false
     if (!options.hasMoreHistory()) return false
 
@@ -175,8 +179,12 @@ export function createTerminalHistoryLoader(
       const page = await options.fetchPage(pageSize)
       if (disposed || epoch !== snapshotEpoch || !page) return false
       if (page.ansi.byteLength === 0 || page.linesReturned === 0) return false
+      if (olderPagesBytes + page.ansi.byteLength > MAX_HISTORY_CACHE_BYTES) {
+        return false
+      }
       // 更早的历史页插在头部，保证 olderPages 始终按时间从旧到新排列。
       olderPages.unshift(page.ansi)
+      olderPagesBytes += page.ansi.byteLength
       return await repaintWithPrependedHistory(epoch)
     } catch {
       return false
@@ -191,6 +199,7 @@ export function createTerminalHistoryLoader(
       snapshotEpoch += 1
       baseSnapshotAnsi = snapshot.ansi
       olderPages = []
+      olderPagesBytes = 0
       liveTailChunks = []
       liveTailBytes = 0
       liveTailOverflowed = false
@@ -242,6 +251,7 @@ export function createTerminalHistoryLoader(
       disposed = true
       clearPrefetchTimer()
       olderPages = []
+      olderPagesBytes = 0
       liveTailChunks = []
       liveTailBytes = 0
       baseSnapshotAnsi = new Uint8Array(0)

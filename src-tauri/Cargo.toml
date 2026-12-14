@@ -19,206 +19,16 @@ members = [
     "device/berth-mesh",
     "device/berth-remote-env",
     "core/berth-core",
+    "desktop-host/berth-desktop-host",
 ]
-default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.42.3"
+version = "0.43.0-rc.1"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zcsverse/berth"
-
-[package]
-name = "berth-gui"
-version.workspace = true
-description = "Reading and research workspace with agent collaboration"
-authors = ["zcs"]
-edition = "2021"
-default-run = "berth-gui"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "berth_lib"
-# Desktop only: the bin links the rlib. staticlib/cdylib are the Tauri mobile
-# template outputs; emitting them cost ~1.1GB of writes per debug rebuild.
-# Add them back only if Android/iOS targets land.
-crate-type = ["rlib"]
-
-[features]
-default = ["tauri-runtime"]
-tauri-runtime = [
-    "dep:tauri",
-    "dep:tauri-runtime-cef",
-    "dep:cef",
-    # MockRuntime：`berth-gui --headless`（无显示器设备上的无界面宿主）用它跑同一份后端。
-    "tauri/test",
-    "dep:tauri-plugin-opener",
-    "dep:gtk4",
-    "dep:x11-dl",
-    "dep:raw-window-handle",
-    "dep:drag",
-    "dep:arboard",
-    "dep:tauri-plugin-dialog",
-    "dep:fix-path-env",
-    "dep:tauri-build",
-    "dep:tauri-plugin-window-state",
-    "dep:tauri-plugin-updater",
-    "dep:tauri-plugin-process",
-    "dep:tauri-plugin-notification",
-    "dep:tauri-plugin-single-instance",
-    "berth-core/os-keyring",
-]
-# Exposes test scaffolding (`AppState::new_for_test`, `EventEmitter::test_web_only`,
-# `ConnectionManager::insert_test_connection`, parser `with_base_dir`, the
-# `db::test_helpers` module) for integration tests in `tests/*.rs`. Without
-# this feature the items are physically uncompiled in release builds.
-test-utils = ["berth-core/test-utils"]
-# Dev-only: tauri-plugin-debug-bridge exposes a localhost HTTP+WS server
-# inside the running app so `tauri-browser` can evaluate JS, take screenshots,
-# and stream console output for Phase A8 performance measurement.
-# NEVER enable in release builds.
-debug-bridge = ["dep:tauri-plugin-debug-bridge"]
-
-[[bin]]
-name = "berth-gui"
-path = "src/main.rs"
-required-features = ["tauri-runtime"]
-
-[build-dependencies]
-tauri-build = { version = "3.0.0-alpha.4", features = [], optional = true }
-
-[dependencies]
-# 渲染引擎是 CEF（打包 Chromium），三平台统一；核心 crate 经下方 [patch.crates-io] 锁到上游 v3 分支。
-tauri = { version = "3.0.0-alpha.6", features = ["tray-icon", "unstable"], optional = true }
-tauri-runtime-cef = { version = "3.0.0-alpha.7", features = ["devtools", "unstable"], optional = true }
-# 给应用页面写内容设置（`RequestContext::set_content_setting`），runtime 未重新导出；版本跟 tauri-runtime-cef 锁死。
-cef = { version = "=154.5.0", optional = true }
-tauri-plugin-opener = { version = "3.0.0-alpha.3", optional = true }
-# Linux 默认后端 rfd/gtk3 与 CEF 的 GTK4 不能同进程共存，改走 xdg-desktop-portal。
-tauri-plugin-dialog = { version = "3.0.0-alpha.4", default-features = false, features = ["xdg-portal"], optional = true }
-async-trait = "0.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-cron = "0.12"
-thiserror = "2"
-dirs = "6"
-walkdir = "2"
-ignore = "0.4"
-tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt", "net", "rt-multi-thread", "time"] }
-uuid = { version = "1", features = ["v4"] }
-futures = "0.3"
-reqwest = { version = "0.13", features = ["stream", "json", "query", "form"] }
-flate2 = "1"
-# 标准 OTLP 协议消息定义（仅纯消息结构体，不引 tonic/gRPC）：同时支持 Protobuf 与 JSON 遥测上报。
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "with-serde"] }
-prost = "0.14"
-tar = "0.4"
-# Only our own backup archives (Deflated/Stored); the default features add
-# zstd/bzip2/xz C builds and AES.
-zip = { version = "2", default-features = false, features = ["deflate", "time"] }
-urlencoding = "2"
-fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs", version = "0.0.0", optional = true }
-# Same trimmed SQLite stack as berth-project-core: no TLS (a second rustls
-# backend) and no decimal/uuid/time column types.
-sea-orm = { version = "1.1", default-features = false, features = ["macros", "with-json", "with-chrono", "sqlx-sqlite", "runtime-tokio"] }
-sea-orm-migration = { version = "1.1", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
-# Synchronous read-only access to declared SQLite session stores from the
-# sync AgentParser trait, where sqlx's async pool doesn't fit. Pinned to the
-# rusqlite line whose libsqlite3-sys (0.30) matches sqlx-sqlite's, so both link
-# the same bundled SQLite.
-rusqlite = "0.32"
-toml = "0.8"
-notify = "6"
-base64 = "0.22"
-kill_tree = { version = "0.2", features = ["blocking", "tokio"] }
-which = "7"
-futures-util = "0.3"
-tokio-util = { version = "0.7", features = ["io", "rt"] }
-rand = "0.8"
-image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
-sha2 = "0.10"
-aes-gcm = { version = "0.10", features = ["stream"] }
-argon2 = "0.5"
-tempfile = "3"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry", "std"] }
-tracing-appender = "0.2"
-# 状态栏「资源」段（`src/system_resources.rs`）：只要 CPU / 内存 / 进程与磁盘，不带 GPU、网络、多线程。
-sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
-# 关闭 available：GUI 只编译当前生产调用闭包，不编入未用 SDK 能力。
-berth-term-sdk = { path = "terminal/sdk/berth-term-sdk", default-features = false }
-# 不依赖图形栈的业务核心（数据库、Git、终端、设备、远程访问服务、命令路由表），与 berth-host 共用。
-berth-core = { path = "core/berth-core" }
-berth-control-proto = { path = "control/berth-control-proto" }
-berth-group = { path = "project/berth-group" }
-berth-project-core = { path = "project/berth-project-core" }
-berth-tool-core = { path = "tool/berth-tool-core" }
-# 插件视图脚本（plugin_views）在 GUI 进程内运行，与 berth-cli 同一实现。
-berth-plugin-api = { path = "tool/berth-plugin-api" }
-berth-provider-proxy = { path = "provider/berth-provider-proxy" }
-berth-term-ipc = { path = "terminal/shared/berth-term-ipc" }
-berth-term-os = { path = "terminal/shared/berth-term-os" }
-# Dev-only debug bridge — localhost HTTP+WS server for `tauri-browser` JS eval,
-# screenshots, and console streaming during performance measurement (Phase A8).
-# Gated behind the `debug-bridge` feature; never enabled in release builds.
-# 上游还没有 Tauri 3 版本，vendor 一份改依赖（见 vendor/tauri-plugin-debug-bridge/VENDORED.md）。
-tauri-plugin-debug-bridge = { path = "vendor/tauri-plugin-debug-bridge", optional = true }
-
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-window-state = { version = "3.0.0-alpha.2", optional = true }
-tauri-plugin-updater = { version = "3.0.0-alpha.3", optional = true }
-tauri-plugin-process = { version = "3.0.0-alpha.3", optional = true }
-tauri-plugin-notification = { version = "3.0.0-alpha.3", optional = true }
-tauri-plugin-single-instance = { version = "3.0.0-alpha.3", optional = true }
-
-# 系统文件拖动（`src/file_drag.rs`）：HTML5 拖动带不出窗口。与 tauri-runtime-cef 同一版本 GTK4。
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk4 = { version = "0.11.4", optional = true }
-# X11 下把输入焦点交给 CEF 的子窗口（`src/cef_focus.rs`），版本跟 tauri-runtime-cef 一致。
-x11-dl = { version = "2.21", optional = true }
-raw-window-handle = { version = "0.6", optional = true }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-drag = { version = "2", optional = true }
-# 系统剪贴板里的文件（`src/file_clipboard.rs`）；Linux 用 gtk。
-arboard = { version = "3.7", optional = true, default-features = false }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-mac-notification-sys = "0.6"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-# 上游 v3 分支的 fork（含 alpha.6 之后的修复，如 Linux 打包 #16338），分支 berth/cef-close-commands 在
-# 上游 17a5273 之上补了：屏蔽 Ctrl+W 等关闭命令（关掉宿主 browser 后窗口空死）、Chrome 保留快捷键先交给页面（终端要 Ctrl+W/T/N）、Linux 空闲主线程不再满核（移植上游 PR #16721，合并后可去掉）、暴露 on_context_menu 回调以接管内置 PDF 插件及跨域 iframe 右键菜单；升级时在 fork 上 rebase 后改 rev。
-[patch.crates-io]
-tauri = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-build = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-runtime = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-runtime-cef = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-macros = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-codegen = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-utils = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-tauri-plugin = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
-
-[dev-dependencies]
-berth-core = { path = "core/berth-core", features = ["test-utils"] }
-tempfile = "3"
-temp-env = { version = "0.3", features = ["async_closure"] }
-tokio = { version = "1", features = ["test-util", "macros", "rt", "sync", "time"] }
-insta = { version = "1", features = ["json", "redactions"] }
-berth-term-proto = { path = "terminal/shared/berth-term-proto" }
 
 [profile.dev]
 debug = 1
@@ -232,13 +42,12 @@ debug = false
 
 [profile.dev.build-override]
 # build script 与 proc-macro 在构建期被执行；dev profile 默认 opt-level=0
-# 会让它们跑得很慢。本项目有 368 个 #[tauri::command]，宏展开量大。
-# 参考 Tauri 官方 App Size 文档与 corrode.dev 编译加速建议。
+# 会让它们跑得很慢。
 # 注意：首次写入会触发 build-script/proc-macro 全量重编（一次性成本）；
 # 收益体现在之后的每次增量编译。
 opt-level = 3
 
-# 体积优先的生产基线。覆盖 workspace 内 berth-gui 与 berth-cli（内置终端守护进程）。
+# 体积优先的生产基线。覆盖 workspace 内 berth-desktop-host 与 berth-cli（内置终端守护进程）。
 # strip 后崩溃栈不可读，靠应用内 Runtime Logs。
 # 保留默认 unwind（不设 panic = "abort"）：隔离后台/守护进程线程级异常，避免单线程 panic 直接拖垮整棵进程。
 [profile.release]
@@ -247,7 +56,7 @@ lto = "thin"
 codegen-units = 16
 strip = true
 
-# `tauri dev` / dev-trial 编 sidecar（berth-cli）用：发布 profile 的 fat LTO 与
+# 开发期编 sidecar（berth-cli）用：发布 profile 的 LTO 与
 # opt-level="z" 让每次改 berth-project-core 后启动 dev 都要等很久。语义与 release 一致
 # （断言、溢出检查、panic 策略都继承），只换编译速度；发布包仍走 release。
 [profile.sidecar-dev]

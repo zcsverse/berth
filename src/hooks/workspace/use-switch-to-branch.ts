@@ -10,16 +10,11 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { invalidateGitFolderCache } from "@/lib/git/git-folder-cache"
 import { useTabStore } from "@/stores/tab-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
+import { emitAppEvent } from "@/lib/desktop/platform"
 import type { FolderDetail, WorktreeResolution } from "@/lib/types"
 
-const emitEvent = async (event: string, payload?: unknown) => {
-  try {
-    const { emit } = await import("@tauri-apps/api/event")
-    await emit(event, payload)
-  } catch {
-    /* not in Tauri */
-  }
-}
+const emitEvent = (event: string, payload?: unknown) =>
+  emitAppEvent(event, payload)
 
 export interface SwitchToBranchArgs {
   /** The folder the selector belongs to (top bar: active folder; below input:

@@ -1,0 +1,684 @@
+"use strict"
+
+const test = require("node:test")
+const assert = require("node:assert/strict")
+const { EventEmitter } = require("node:events")
+const fs = require("node:fs")
+const os = require("node:os")
+const path = require("node:path")
+const { PassThrough } = require("node:stream")
+
+const { HostManager, redactTokens } = require("./host-manager.cjs")
+const { DesktopRpcClient } = require("./desktop-rpc.cjs")
+const {
+  assertTrustedSender,
+  validateExternalUrl,
+  parseFileUriList,
+  formatFileUriList,
+  parseMacPlistPaths,
+  formatMacPlistPaths,
+  readClipboardFiles,
+  writeClipboardFiles,
+  createElectronUpdaterProvider,
+  createUpdateController,
+  registerNativeIpcHandlers,
+} = require("./native-capabilities.cjs")
+const {
+  loadWindowState,
+  saveWindowState,
+  isBoundsVisibleOnDisplays,
+} = require("./window-state.cjs")
+
+/**
+ * 构造可控的 Mock WebSocket，用于精确测试 DesktopRpcClient 协议与重连。
+ */
+function createMockWebSocketClass() {
+  const instances = []
+
+  class MockWebSocket extends EventTarget {
+    constructor(url, options) {
+      super()
+      this.url = url
+      this.options = options
+      this.readyState = 0 // CONNECTING
+      this.sent = []
+      instances.push(this)
+    }
+
+    simulateOpen() {
+      this.readyState = 1 // OPEN
+      this.dispatchEvent(new Event("open"))
+    }
+
+    simulateMessage(obj) {
+      const data = typeof obj === "string" ? obj : JSON.stringify(obj)
+      this.dispatchEvent(new MessageEvent("message", { data }))
+    }
+
+    simulateClose(code = 1006) {
+      this.readyState = 3 // CLOSED
+      const evt = new Event("close")
+      evt.code = code
+      this.dispatchEvent(evt)
+    }
+
+    send(data) {
+      this.sent.push(JSON.parse(data))
+    }
+
+    close() {
+      if (this.readyState === 3) return
+      this.readyState = 3
+    }
+  }
+
+  return { MockWebSocket, instances }
+}
+
+/**
+ * 构造可控的 Mock 子进程，用于测试 HostManager 握手、轮换与熔断。
+ */
+function createMockChild(handshakeObj) {
+  const child = new EventEmitter()
+  child.stdin = new PassThrough()
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.killed = false
+  child.kill = () => {
+    child.killed = true
+    child.emit("exit", null, "SIGKILL")
+  }
+  child.stdin.on("finish", () => {
+    setImmediate(() => {
+      if (!child.killed) {
+        child.emit("exit", 0, null)
+      }
+    })
+  })
+  setImmediate(() => {
+    child.stdout.write(`${JSON.stringify(handshakeObj)}\n`)
+  })
+  return child
+}
+
+test("redactTokens 脱敏所有显式凭证与 Bearer / JSON 字段", () => {
+  const raw =
+    'Authorization: Bearer secret-bearer-12345 {"rpcToken":"rpc-tok-99999","bootstrapToken":"boot-tok-88888"} session=sess-tok-77777'
+  const out = redactTokens(raw, [
+    "boot-tok-88888",
+    "sess-tok-77777",
+    "rpc-tok-99999",
+  ])
+  assert.equal(out.includes("secret-bearer-12345"), false)
+  assert.equal(out.includes("rpc-tok-99999"), false)
+  assert.equal(out.includes("boot-tok-88888"), false)
+  assert.equal(out.includes("sess-tok-77777"), false)
+  assert.equal(out.includes("[REDACTED]"), true)
+})
+
+test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启轮换与第 4 次熔断", async () => {
+  let spawnCount = 0
+  const children = []
+  const restarts = []
+  let circuitEvent = null
+  const logs = []
+
+  const manager = new HostManager({
+    resolveBinFn: () => "/fake/berth-desktop-host",
+    restartWindowMs: 30_000,
+    maxRestarts: 3,
+    restartDelayMs: 15,
+    logger: (msg) => logs.push(msg),
+    spawnFn: () => {
+      spawnCount += 1
+      const child = createMockChild({
+        protocol: 1,
+        hostVersion: "0.42.4",
+        port: 40000 + spawnCount,
+        bootstrapToken: `boot-secret-token-${spawnCount}`,
+        rpcToken: `rpc-secret-token-${spawnCount}`,
+        pid: 1000 + spawnCount,
+      })
+      children.push(child)
+      return child
+    },
+    fetchFn: async (_url, init) => {
+      const body = JSON.parse(init.body)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sessionToken: `sess-secret-for-${body.bootstrapToken}`,
+        }),
+      }
+    },
+    onRestart: (info) => {
+      restarts.push(info)
+    },
+    onCircuitOpen: (evt) => {
+      circuitEvent = evt
+    },
+  })
+
+  const info = await manager.start()
+  assert.equal(info.port, 40001)
+  assert.equal(info.rpcToken, "rpc-secret-token-1")
+  assert.equal(info.sessionToken, "sess-secret-for-boot-secret-token-1")
+
+  // 公开信息绝不含任何 token
+  const pub = manager.getPublicHostInfo()
+  assert.deepEqual(Object.keys(pub).sort(), [
+    "hostBaseUrl",
+    "hostVersion",
+    "pid",
+    "port",
+  ])
+  assert.equal("rpcToken" in pub, false)
+  assert.equal("sessionToken" in pub, false)
+  assert.equal("bootstrapToken" in pub, false)
+
+  // stderr 输出的 token 必须自动脱敏
+  children[0].stderr.write(
+    "debug rpc-secret-token-1 sess-secret-for-boot-secret-token-1\n"
+  )
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(
+    logs.some(
+      (l) => l.includes("rpc-secret-token-1") || l.includes("sess-secret")
+    ),
+    false
+  )
+
+  // 触发 3 次崩溃并等待每次自动重启轮换端口与凭证
+  for (let i = 0; i < 3; i += 1) {
+    const prevRestarts = restarts.length
+    children[i].emit("exit", 1, null)
+    while (restarts.length === prevRestarts) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+  }
+  assert.equal(restarts.length, 3)
+  assert.equal(restarts[0].port, 40002)
+  assert.equal(restarts[0].rpcToken, "rpc-secret-token-2")
+  assert.equal(restarts[2].port, 40004)
+  assert.equal(restarts[2].rpcToken, "rpc-secret-token-4")
+  assert.equal(manager.circuitOpen, false)
+
+  // 第 4 次崩溃触发熔断，不再拉起新进程
+  children[3].emit("exit", 1, null)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(manager.circuitOpen, true)
+  assert.ok(circuitEvent)
+  assert.equal(circuitEvent.attempts, 3)
+  assert.equal(spawnCount, 4)
+
+  await manager.stop()
+})
+
+test("DesktopRpcClient 鉴权建连、处理 window/desktop 请求与 browser 不可用返回 UNAVAILABLE", async () => {
+  const { MockWebSocket, instances } = createMockWebSocketClass()
+  let shown = false
+  const openedPaths = []
+  const openedUrls = []
+
+  const client = new DesktopRpcClient({
+    port: 41234,
+    rpcToken: "rpc-test-token-abcdef",
+    WebSocketImpl: MockWebSocket,
+    logger: () => {},
+    getBrowserManager: () => null,
+    handlers: {
+      windowIsVisible: () => true,
+      windowShow: () => {
+        shown = true
+      },
+      openPath: (p) => {
+        openedPaths.push(p)
+      },
+      openUrl: (u) => {
+        const safe = validateExternalUrl(u)
+        openedUrls.push(safe)
+      },
+    },
+  })
+
+  client.connect()
+  assert.equal(instances.length, 1)
+  const ws = instances[0]
+  assert.equal(ws.url, "ws://127.0.0.1:41234/__berth/desktop-rpc")
+  assert.equal(ws.options.headers.Authorization, "Bearer rpc-test-token-abcdef")
+  ws.simulateOpen()
+
+  // window.isVisible
+  ws.simulateMessage({
+    type: "request",
+    id: "req-1",
+    caller: "cli",
+    method: "window.isVisible",
+    params: {},
+  })
+  // window.show
+  ws.simulateMessage({
+    type: "request",
+    id: "req-2",
+    caller: "cli",
+    method: "window.show",
+    params: {},
+  })
+  // desktop.openPath
+  ws.simulateMessage({
+    type: "request",
+    id: "req-3",
+    caller: "plugin",
+    method: "desktop.openPath",
+    params: { path: "/tmp/demo.txt" },
+  })
+  // desktop.openUrl（合法）
+  ws.simulateMessage({
+    type: "request",
+    id: "req-4",
+    caller: "remote",
+    method: "desktop.openUrl",
+    params: { url: "https://example.com/berth" },
+  })
+  // desktop.openUrl（非法协议注入）
+  ws.simulateMessage({
+    type: "request",
+    id: "req-5",
+    caller: "remote",
+    method: "desktop.openUrl",
+    params: { url: "javascript:alert(1)" },
+  })
+  // browser.action（未加载 browser-manager）
+  ws.simulateMessage({
+    type: "request",
+    id: "req-6",
+    caller: "cli",
+    method: "browser.action",
+    params: { action: "navigate", payload: { url: "https://example.com" } },
+  })
+  // browser.streamStart（未加载 browser-manager）
+  ws.simulateMessage({
+    type: "request",
+    id: "req-7",
+    caller: "remote",
+    method: "browser.streamStart",
+    params: { streamId: "s-1" },
+  })
+
+  await new Promise((r) => setTimeout(r, 20))
+
+  const byId = new Map(ws.sent.map((m) => [m.id, m]))
+  assert.deepEqual(byId.get("req-1"), {
+    type: "response",
+    id: "req-1",
+    ok: true,
+    result: { visible: true },
+  })
+  assert.equal(shown, true)
+  assert.equal(byId.get("req-2").ok, true)
+  assert.deepEqual(openedPaths, ["/tmp/demo.txt"])
+  assert.equal(byId.get("req-3").ok, true)
+  assert.deepEqual(openedUrls, ["https://example.com/berth"])
+  assert.equal(byId.get("req-4").ok, true)
+  assert.equal(byId.get("req-5").ok, false)
+  assert.equal(byId.get("req-5").error.code, "INVALID_PARAMS")
+  assert.equal(byId.get("req-6").ok, false)
+  assert.equal(byId.get("req-6").error.code, "UNAVAILABLE")
+  assert.equal(byId.get("req-7").ok, false)
+  assert.equal(byId.get("req-7").error.code, "UNAVAILABLE")
+
+  client.close()
+})
+
+test("DesktopRpcClient 委托 browser-manager 流推送、取消与断线退避重连", async () => {
+  const { MockWebSocket, instances } = createMockWebSocketClass()
+  const stoppedStreams = []
+  const fakeBrowserManager = {
+    isAvailable: () => true,
+    handleAction: async (action, payload, caller) => ({
+      action,
+      payload,
+      caller,
+    }),
+    startStream: async (streamId, _params, sendFrame) => {
+      sendFrame({ frame: "base64-chunk-1" }, false)
+      sendFrame({ frame: "base64-chunk-2" }, false)
+    },
+    stopStream: async (streamId) => {
+      stoppedStreams.push(streamId)
+    },
+    dispose: () => {},
+  }
+
+  const client = new DesktopRpcClient({
+    port: 42000,
+    rpcToken: "rpc-token-stream",
+    WebSocketImpl: MockWebSocket,
+    initialRetryMs: 15,
+    maxRetryMs: 60,
+    logger: () => {},
+    getBrowserManager: () => fakeBrowserManager,
+  })
+
+  client.connect()
+  const ws1 = instances[0]
+  ws1.simulateOpen()
+
+  ws1.simulateMessage({
+    type: "request",
+    id: "b-1",
+    caller: "cli",
+    method: "browser.action",
+    params: { action: "snapshot", payload: { full: true } },
+  })
+  ws1.simulateMessage({
+    type: "request",
+    id: "s-req-1",
+    caller: "remote",
+    method: "browser.streamStart",
+    params: { streamId: "stream-abc" },
+  })
+
+  await new Promise((r) => setTimeout(r, 20))
+
+  const actionResp = ws1.sent.find(
+    (m) => m.type === "response" && m.id === "b-1"
+  )
+  assert.equal(actionResp.ok, true)
+  assert.deepEqual(actionResp.result, {
+    action: "snapshot",
+    payload: { full: true },
+    caller: "cli",
+  })
+
+  const frames = ws1.sent.filter(
+    (m) => m.type === "stream" && m.id === "s-req-1"
+  )
+  assert.equal(frames.length, 2)
+  assert.deepEqual(frames[0].payload, { frame: "base64-chunk-1" })
+
+  // 取消流
+  ws1.simulateMessage({ type: "cancel", id: "s-req-1" })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(stoppedStreams, ["stream-abc"])
+
+  // 断线自动重连
+  ws1.simulateClose(1006)
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(instances.length, 2)
+  assert.equal(instances[1].url, "ws://127.0.0.1:42000/__berth/desktop-rpc")
+
+  // 切换端点（模拟 Host 重启）
+  client.updateEndpoint({ port: 43000, rpcToken: "rpc-token-rotated" })
+  assert.equal(instances.length, 3)
+  assert.equal(instances[2].url, "ws://127.0.0.1:43000/__berth/desktop-rpc")
+  assert.equal(
+    instances[2].options.headers.Authorization,
+    "Bearer rpc-token-rotated"
+  )
+
+  client.close()
+})
+
+test("安全校验：非主页面 IPC 发送方被拒绝，非法外部 URL 协议被拦截", async () => {
+  const handlers = new Map()
+  const mockIpcMain = {
+    handle: (channel, fn) => handlers.set(channel, fn),
+  }
+  const fakeWin = {
+    isDestroyed: () => false,
+    webContents: { id: 101 },
+    isVisible: () => true,
+  }
+
+  registerNativeIpcHandlers({
+    ipcMain: mockIpcMain,
+    app: {
+      getVersion: () => "0.42.4",
+      quit: () => {},
+      exit: () => {},
+      relaunch: () => {},
+    },
+    shell: {
+      openExternal: async () => {},
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    },
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+    clipboard: { readBuffer: () => Buffer.alloc(0), writeBuffer: () => {} },
+    nativeImage: { createFromDataURL: () => ({ isEmpty: () => false }) },
+    Notification: { isSupported: () => false },
+    getMainWindow: () => fakeWin,
+    getHostInfo: () => ({ hostVersion: "0.42.4" }),
+    getBrowserManager: () => null,
+    triggerWindowReload: () => {},
+    setTrayLocale: () => {},
+    stopHostGracefully: async () => {},
+    updateController: createUpdateController(),
+  })
+
+  // 非法 sender 被拒绝
+  const isVisibleHandler = handlers.get("berth:window-is-visible")
+  await assert.rejects(
+    () => isVisibleHandler({ sender: { id: 999 } }),
+    (err) =>
+      err.message === "Untrusted IPC sender" && err.code === "UNAUTHORIZED"
+  )
+
+  // 可信主页面 sender 通过
+  const vis = await isVisibleHandler({ sender: { id: 101 } })
+  assert.equal(vis, true)
+
+  // 协议白名单校验
+  assert.equal(
+    validateExternalUrl("https://berth.dev/docs"),
+    "https://berth.dev/docs"
+  )
+  assert.equal(
+    validateExternalUrl("http://127.0.0.1:3000"),
+    "http://127.0.0.1:3000/"
+  )
+  assert.equal(
+    validateExternalUrl("mailto:hi@berth.dev"),
+    "mailto:hi@berth.dev"
+  )
+  assert.throws(
+    () => validateExternalUrl("file:///etc/passwd"),
+    /Blocked external URL protocol/
+  )
+  assert.throws(
+    () => validateExternalUrl("javascript:alert(1)"),
+    /Blocked external URL protocol/
+  )
+  assert.throws(
+    () => validateExternalUrl("data:text/html,<h1>x</h1>"),
+    /Blocked external URL protocol/
+  )
+
+  // assertTrustedSender 直接校验
+  assert.throws(
+    () => assertTrustedSender({ sender: { id: 202 } }, () => fakeWin),
+    /Untrusted IPC sender/
+  )
+})
+
+test("剪贴板文件路径编解码（Linux text/uri-list 与 macOS NSFilenamesPboardType）", () => {
+  // Linux
+  const uriList = formatFileUriList(["/tmp/a b.txt", "/tmp/c.md"])
+  assert.deepEqual(parseFileUriList(`# comment\n${uriList}\n`), [
+    "/tmp/a b.txt",
+    "/tmp/c.md",
+  ])
+
+  const linuxStore = new Map()
+  const mockClipboard = {
+    writeBuffer: (format, buf) => linuxStore.set(format, buf),
+    readBuffer: (format) => linuxStore.get(format) || Buffer.alloc(0),
+    read: () => "",
+  }
+  writeClipboardFiles(mockClipboard, ["/tmp/hello world.txt"], "linux")
+  assert.deepEqual(readClipboardFiles(mockClipboard, "linux"), [
+    "/tmp/hello world.txt",
+  ])
+
+  // macOS plist（含 XML 特殊字符）
+  const plist = formatMacPlistPaths(["/Users/test/a&b's.txt"])
+  assert.deepEqual(parseMacPlistPaths(plist), ["/Users/test/a&b's.txt"])
+
+  const macStore = new Map()
+  const macClipboard = {
+    writeBuffer: (format, buf) => macStore.set(format, buf),
+    readBuffer: (format) => macStore.get(format) || Buffer.alloc(0),
+    read: () => "",
+  }
+  writeClipboardFiles(macClipboard, ["/Users/test/a&b's.txt"], "darwin")
+  assert.deepEqual(readClipboardFiles(macClipboard, "darwin"), [
+    "/Users/test/a&b's.txt",
+  ])
+})
+
+test("更新重启前先优雅关闭 Host，再 relaunch + exit", async () => {
+  const order = []
+  const controller = createUpdateController({
+    stopHostGracefully: async () => {
+      await new Promise((r) => setTimeout(r, 15))
+      order.push("stop-host")
+    },
+    app: {
+      relaunch: () => order.push("relaunch"),
+      exit: (code) => order.push(`exit:${code}`),
+    },
+  })
+
+  assert.deepEqual(controller.getState(), { status: "idle" })
+  assert.deepEqual(await controller.check(), { status: "idle" })
+  await controller.restart()
+  assert.deepEqual(order, ["stop-host", "relaunch", "exit:0"])
+})
+
+test("createElectronUpdaterProvider 未打包开发态返回 null，打包/注入 loader 时走完整检查-下载-重启安装链", async () => {
+  // 1. 未打包且无自定义 loader 时返回 null，保持开发态安全空操作
+  assert.equal(
+    createElectronUpdaterProvider({
+      app: { isPackaged: false, getVersion: () => "0.42.4" },
+    }),
+    null
+  )
+
+  // 2. 注入 mock autoUpdater 测试完整状态流转与顺序约束
+  const order = []
+  const fakeAutoUpdater = new EventEmitter()
+  fakeAutoUpdater.autoDownload = true
+  fakeAutoUpdater.autoInstallOnAppQuit = true
+  let nextCheckResult = {
+    updateInfo: { version: "0.43.0", releaseNotes: "Bug fixes & Electron G4" },
+  }
+  fakeAutoUpdater.checkForUpdates = async () => nextCheckResult
+  fakeAutoUpdater.downloadUpdate = async () => {
+    fakeAutoUpdater.emit("download-progress", { percent: 12.4 })
+    fakeAutoUpdater.emit("download-progress", { percent: 67.8 })
+    fakeAutoUpdater.emit("download-progress", { percent: 100 })
+  }
+  fakeAutoUpdater.quitAndInstall = (isSilent, isForceRunAfter) => {
+    order.push(`quitAndInstall:${isSilent}:${isForceRunAfter}`)
+  }
+
+  const provider = createElectronUpdaterProvider({
+    app: { isPackaged: true, getVersion: () => "0.42.4" },
+    loader: () => ({ autoUpdater: fakeAutoUpdater }),
+  })
+  assert.ok(provider)
+  assert.equal(fakeAutoUpdater.autoDownload, false)
+  assert.equal(fakeAutoUpdater.autoInstallOnAppQuit, false)
+
+  // 有可用新版本
+  const controller = createUpdateController({
+    stopHostGracefully: async () => {
+      await new Promise((r) => setTimeout(r, 15))
+      order.push("stop-host")
+    },
+    app: {
+      relaunch: () => order.push("relaunch"),
+      exit: (code) => order.push(`exit:${code}`),
+    },
+    provider,
+  })
+
+  const available = await controller.check()
+  assert.deepEqual(available, {
+    status: "available",
+    version: "0.43.0",
+    notes: "Bug fixes & Electron G4",
+  })
+
+  // 下载进度透传且结束后清理 download-progress 监听器
+  const progressList = []
+  await provider.perform((pct) => progressList.push(pct))
+  assert.deepEqual(progressList, [12, 68, 100])
+  assert.equal(fakeAutoUpdater.listenerCount("download-progress"), 0)
+
+  // 通过 controller.perform() 驱动状态机到 downloaded
+  await controller.perform()
+  assert.deepEqual(controller.getState(), {
+    status: "downloaded",
+    version: "0.43.0",
+    progress: 100,
+  })
+  assert.equal(fakeAutoUpdater.listenerCount("download-progress"), 0)
+
+  // 重启安装必须先 stopHostGracefully 再 quitAndInstall(false, true)
+  await controller.restart()
+  assert.deepEqual(order, ["stop-host", "quitAndInstall:false:true"])
+
+  // 同版本时返回 idle
+  nextCheckResult = { updateInfo: { version: "0.42.4" } }
+  assert.deepEqual(await controller.check(), { status: "idle" })
+})
+
+test("window-state 持久化与越界坐标安全回退", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "berth-win-state-"))
+  try {
+    const displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }]
+    saveWindowState(tmpDir, {
+      x: 120,
+      y: 80,
+      width: 1400,
+      height: 900,
+      isMaximized: true,
+    })
+
+    const loaded = loadWindowState(tmpDir, { getDisplays: () => displays })
+    assert.deepEqual(loaded, {
+      x: 120,
+      y: 80,
+      width: 1400,
+      height: 900,
+      isMaximized: true,
+    })
+
+    // 越界坐标（模拟外接屏拔掉）回退去掉 x/y
+    saveWindowState(tmpDir, {
+      x: 5000,
+      y: 3000,
+      width: 1200,
+      height: 800,
+      isMaximized: false,
+    })
+    const fallback = loadWindowState(tmpDir, { getDisplays: () => displays })
+    assert.equal("x" in fallback, false)
+    assert.equal("y" in fallback, false)
+    assert.equal(fallback.width, 1200)
+    assert.equal(fallback.height, 800)
+
+    assert.equal(
+      isBoundsVisibleOnDisplays(
+        { x: 1850, y: 100, width: 500, height: 400 },
+        displays
+      ),
+      false
+    )
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

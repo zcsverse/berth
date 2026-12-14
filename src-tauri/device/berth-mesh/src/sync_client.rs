@@ -1,11 +1,15 @@
-//! 客户端本地同步引擎与有界 LRU 正文缓存（[`HubSyncEngine`]）。
+//! 客户端本地同步引擎与正文缓存（[`HubSyncEngine`]）。
 //!
 //! 缓存与数据权威契约：
 //! - **权威来源**：守望节点 Hub（`hub_sync.db`）。本模块维护的目录与正文缓存均为派生只读视图；
 //! - **轻量目录持久化**：`<data_dir>/hub_sync_catalog.json`（Unix 权限 `0600`），仅存会话身份指纹、`last_seq` 与 `SyncItemHeader`（绝不含 `body`）；
-//! - **正文有界 LRU 缓存**：纯内存有界淘汰（默认上限 `200` 条且总字节数 `<= 50 MiB`），按最久未读淘汰；
+//! - **正文**：知识及待办按目录版本存入本机 hub_sync_text.db，由变更、撤权和切换身份失效。其他资源使用纯内存有界淘汰（默认上限 `200` 条且总字节数 `<= 50 MiB`），按最久未读淘汰；
 //! - **会话代次隔离（R01）**：完整比对 `hub_url` + `node_id` + 凭据摘要；退网、切换 Hub 或同地址换身份时立即递增 `generation`、清空目录与缓存、取消旧 SSE 流，所有在途响应在写回前必须匹配当前 `generation` 与身份指纹；
+//! - **未入网本机库**：未入网时知识与待办直接读写 `<data_dir>/hub/hub_sync.db`（[`HubSyncStore`]），与本机运行 Hub 时是同一文件，不经目录与正文缓存；其他资源仍为未配置（见 ADR-003）；
 //! - **撤权闭环（R04）**：收到 HTTP `401`/`403`（[`MeshError::Unauthorized`]）时立即置 `unauthorized = true`、清空受限缓存并拒绝回显；真正网络中断仍维持离线只读缓存策略。
+
+mod text_cache;
+use text_cache::TextCache;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -21,9 +25,17 @@ use tokio::task::JoinHandle;
 
 use crate::client::{HubClient, MeshMembership, SyncStreamEvent};
 use crate::protocol::{
-    GetItemOutcome, SyncConflict, SyncItem, SyncItemHeader, SyncKind, WriteItemOutcome,
+    GetItemOutcome, ImportSyncItem, SyncConflict, SyncItem, SyncItemHeader, SyncKind,
+    WriteItemOutcome, MAX_SYNC_BODY_BYTES, MAX_SYNC_CHANGES_LIMIT, SYNC_BATCH_LIMIT,
+};
+use crate::sync_store::{
+    unix_now_millis, HubSyncStore, SyncStoreError, HUB_DATA_SUBDIR, HUB_STATE_FILE,
+    HUB_SYNC_DB_FILE,
 };
 use crate::MeshError;
+
+/// 本机库写入记录的 `updated_by`。
+const LOCAL_WRITER: &str = "local";
 
 /// 本地持久化轻量目录文件名（位于数据目录内，Unix 权限 `0600`）。
 pub const HUB_SYNC_CATALOG_FILE: &str = "hub_sync_catalog.json";
@@ -81,9 +93,9 @@ pub struct HubSyncStatus {
     pub last_seq: u64,
     /// 本地轻量目录条目数。
     pub catalog_count: usize,
-    /// 本地正文 LRU 缓存条目数。
+    /// 本地正文缓存条目数。
     pub cached_body_count: usize,
-    /// 本地正文 LRU 缓存占用字节数。
+    /// 本地正文缓存占用字节数。
     pub cached_body_bytes: usize,
     /// 当前 Hub 地址（未配置时为 `None`）。
     pub hub_url: Option<String>,
@@ -94,6 +106,9 @@ pub struct HubSyncStatus {
     /// 不透明单调递增会话代次：任何退网、切换 Hub 或同地址同节点更换凭据均递增（R17），绝不暴露凭据摘要。
     #[serde(default)]
     pub session_generation: u64,
+    /// 未入网且本机库可用：知识与待办直接读写本机库，可写。
+    #[serde(default)]
+    pub local: bool,
 }
 
 /// 按需读取单条资源的结果。
@@ -102,7 +117,7 @@ pub struct HubSyncStatus {
 pub struct HubSyncReadResult {
     /// 读取到的完整条目（资源不存在时为 `None`）。
     pub item: Option<SyncItem>,
-    /// 是否来自本地有界缓存（命中 304 或离线只读回退均为 `true`）。
+    /// 是否来自本地缓存（本地文本命中、304 或离线只读回退均为 `true`）。
     pub from_cache: bool,
     /// 是否命中服务端 `304 Not Modified`（0 正文传输）。
     pub not_modified: bool,
@@ -158,6 +173,9 @@ pub enum HubSyncClientError {
     /// 会话在请求期间发生切域、换身份或退网，在途响应已安全丢弃。
     #[error("Hub 会话已切换，旧请求结果已丢弃")]
     SessionChanged,
+    /// 退网写回本机库时仍有正文未缓存；确认后才可丢弃这些条目退网。
+    #[error("还有 {0} 条知识或待办的正文未同步到本机")]
+    MissingBodies(usize),
     /// 底层组网或 Hub 协议错误。
     #[error("{0}")]
     Mesh(#[from] MeshError),
@@ -172,6 +190,7 @@ impl HubSyncClientError {
             Self::OfflineReadOnly => "offline_readonly",
             Self::OfflineCacheMiss => "offline_cache_miss",
             Self::SessionChanged => "hub_error",
+            Self::MissingBodies(_) => "missing_bodies",
             Self::Mesh(_) => "hub_error",
         }
     }
@@ -383,6 +402,9 @@ struct EngineState {
     catalog: HashMap<ItemKey, SyncItemHeader>,
     /// 有界 LRU 正文缓存（按需读取填充，变更事件到达时失效）。
     body_cache: BoundedBodyLru,
+    texts: TextCache,
+    /// 本机库是否已成功打开（与 `session.is_none()` 同时成立才处于本机模式）。
+    local_ready: bool,
 }
 
 /// 版本单调性判断（R06）：仅当新事件的 `(revision, seq)` 严格高于现有记录时才允许合入。
@@ -400,19 +422,21 @@ impl EngineState {
 
     fn status_snapshot(&self) -> HubSyncStatus {
         let configured = self.session.is_some();
+        let local = !configured && self.local_ready;
         HubSyncStatus {
             configured,
             online: self.online && !self.unauthorized && configured,
-            readonly: !configured || !self.online || self.unauthorized,
+            readonly: !local && (!configured || !self.online || self.unauthorized),
             unauthorized: self.unauthorized,
             last_seq: self.last_seq,
             catalog_count: self.active_catalog_count(),
-            cached_body_count: self.body_cache.len(),
-            cached_body_bytes: self.body_cache.total_bytes(),
+            cached_body_count: self.body_cache.len() + self.texts.len(),
+            cached_body_bytes: self.body_cache.total_bytes() + self.texts.bytes,
             hub_url: self.session.as_ref().map(|s| s.hub_url.clone()),
             node_id: self.session.as_ref().map(|s| s.node_id.clone()),
             last_error: self.last_error.clone(),
             session_generation: self.generation,
+            local,
         }
     }
 
@@ -433,6 +457,10 @@ impl EngineState {
         self.last_error = None;
         self.catalog.clear();
         self.body_cache.clear();
+        self.texts.clear();
+        if !self.memory_only {
+            self.texts = TextCache::open(&self.catalog_path, self.session.as_ref(), &self.catalog);
+        }
         let _ = self.persist_catalog();
         true
     }
@@ -453,9 +481,51 @@ impl EngineState {
             self.body_cache.invalidate(header.kind.clone(), &header.id);
         }
 
+        if header.kind.is_text() {
+            if header.deleted {
+                self.texts.remove(&key);
+            } else if !self.texts.has(&key, header.revision) {
+                self.texts.evict(&key);
+            }
+        }
         // 保留墓碑版本依据（deleted=true + revision + seq），防止迟到的旧更新复活已删记录。
         self.catalog.insert(key, header);
         true
+    }
+
+    fn cached_body(&mut self, key: &ItemKey) -> Option<SyncItem> {
+        let header = self.catalog.get(key)?;
+        if key.kind.is_text() {
+            self.texts.get(key, header)
+        } else {
+            self.body_cache
+                .get(key.kind.clone(), &key.id)
+                .filter(|item| !header.deleted && item.revision == header.revision)
+        }
+    }
+
+    // 仅接受当前目录指向的正文；SSE 比写入回执先到时也能复用该回执。
+    fn cache_bodies(&mut self, items: Vec<SyncItem>) {
+        let mut texts = Vec::new();
+        for item in items {
+            let key = ItemKey::new(item.kind.clone(), &item.id);
+            if item.deleted
+                || !self
+                    .catalog
+                    .get(&key)
+                    .is_some_and(|h| !h.deleted && h.revision == item.revision)
+            {
+                continue;
+            }
+            if item.kind.is_text() {
+                texts.push(item);
+            } else {
+                self.body_cache.put(item);
+            }
+        }
+        if !texts.is_empty() {
+            self.texts.put(texts);
+        }
     }
 
     fn persist_catalog(&self) -> Result<(), MeshError> {
@@ -511,6 +581,9 @@ pub struct HubSyncEngine {
     events: broadcast::Sender<HubSyncEngineEvent>,
     generation_tx: watch::Sender<u64>,
     wake_loop: Arc<Notify>,
+    wake_texts: Arc<Notify>,
+    /// 未入网本机库连接，需要时打开；入网后释放，免得并入后改名存档时仍指向旧文件。
+    local: Arc<Mutex<Option<HubSyncStore>>>,
 }
 
 impl std::fmt::Debug for HubSyncEngine {
@@ -562,12 +635,18 @@ impl HubSyncEngine {
             None => (None, 0),
         };
 
+        let texts = if dir_writable {
+            TextCache::open(&catalog_path, session.as_ref(), &catalog)
+        } else {
+            TextCache::default()
+        };
         let (events, _) = broadcast::channel(ENGINE_EVENT_CAPACITY);
         let (generation_tx, _) = watch::channel(1u64);
         Ok(Self {
             data_dir,
             state: Arc::new(Mutex::new(EngineState {
                 catalog_path,
+                texts,
                 memory_only: !dir_writable,
                 generation: 1,
                 session,
@@ -577,10 +656,17 @@ impl HubSyncEngine {
                 last_error: None,
                 catalog,
                 body_cache: BoundedBodyLru::new(cache_config),
+                local_ready: false,
             })),
             events,
             generation_tx,
             wake_loop: Arc::new(Notify::new()),
+            wake_texts: Arc::new(Notify::new()),
+            local: Arc::default(),
+        })
+        .inspect(|engine| {
+            // 未入网时立即打开本机库，状态从启动起就是本机模式。
+            engine.local_store(None);
         })
     }
 
@@ -597,6 +683,7 @@ impl HubSyncEngine {
                     data_dir,
                     state: Arc::new(Mutex::new(EngineState {
                         catalog_path: PathBuf::new(),
+                        texts: TextCache::default(),
                         memory_only: true,
                         generation: 1,
                         session: None,
@@ -606,10 +693,13 @@ impl HubSyncEngine {
                         last_error: Some(err.to_string()),
                         catalog: HashMap::new(),
                         body_cache: BoundedBodyLru::new(cache_config),
+                        local_ready: false,
                     })),
                     events,
                     generation_tx,
                     wake_loop: Arc::new(Notify::new()),
+                    wake_texts: Arc::new(Notify::new()),
+                    local: Arc::default(),
                 }
             }
         }
@@ -645,6 +735,12 @@ impl HubSyncEngine {
             let changed = state.reconcile_session(next);
             (changed, state.generation, state.status_snapshot())
         };
+        // 退网后立即打开本机库，状态直接是本机模式。
+        let status = if self.local_store(None).is_some() {
+            self.status()
+        } else {
+            status
+        };
         if changed {
             let _ = self.generation_tx.send(new_gen);
             let _ = self.events.send(HubSyncEngineEvent::Status(status.clone()));
@@ -660,6 +756,9 @@ impl HubSyncEngine {
 
     /// 列出本地已同步的轻量目录条目（不含 `body`，离线可用；撤权后为空）。
     pub fn list_catalog(&self, kind: Option<SyncKind>) -> Vec<SyncItemHeader> {
+        if let Some(store) = self.local_store(kind.as_ref()) {
+            return local_headers(&store, kind);
+        }
         let state = self.state.lock().expect("sync engine lock");
         if state.unauthorized {
             return Vec::new();
@@ -674,8 +773,62 @@ impl HubSyncEngine {
         list
     }
 
+    /// 知识检索：标题、主题、摘要或已缓存正文命中；正文还没缓存的文章仍能按标题找到。空查询返回全部。
+    pub fn search_knowledge(&self, query: &str) -> Vec<SyncItemHeader> {
+        let mut headers = self.list_catalog(Some(SyncKind::Knowledge));
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return headers;
+        }
+        let matches: std::collections::HashSet<_> = self
+            .cached_items(SyncKind::Knowledge)
+            .into_iter()
+            .filter(|item| {
+                item.body["markdown"]
+                    .as_str()
+                    .is_some_and(|text| text.to_lowercase().contains(&needle))
+            })
+            .map(|item| (item.id, item.revision))
+            .collect();
+        let contains = |v: &Value| v.as_str().is_some_and(|t| t.to_lowercase().contains(&needle));
+        headers.retain(|h| {
+            matches.contains(&(h.id.clone(), h.revision))
+                || ["title", "folder", "excerpt"].iter().any(|key| contains(&h.meta[*key]))
+                || h.meta["tags"].as_array().is_some_and(|tags| tags.iter().any(contains))
+        });
+        headers
+    }
+
+    /// 本地全文查询。只返回已缓存且与目录版本一致的正文，不等待网络或访问磁盘。
+    pub fn cached_items(&self, kind: SyncKind) -> Vec<SyncItem> {
+        if let Some(store) = self.local_store(Some(&kind)) {
+            return store.live_items(kind).unwrap_or_else(|err| {
+                tracing::warn!("[hub_sync] 读取本机库失败: {err}");
+                Vec::new()
+            });
+        }
+        let state = self.state.lock().expect("sync engine lock");
+        if state.unauthorized {
+            return Vec::new();
+        }
+        let mut items: Vec<_> = state
+            .catalog
+            .iter()
+            .filter(|(key, _)| key.kind == kind)
+            .filter_map(|(key, h)| state.texts.get(key, h))
+            .collect();
+        items.sort_by_key(|i| i.seq);
+        items
+    }
+
     /// 读取本地目录中单条记录的当前头信息（包含已软删除的墓碑，用于显式重新注册时携带准确 `base_rev`；撤权后返回 `None`）。
     pub fn catalog_header(&self, kind: SyncKind, id: &str) -> Option<SyncItemHeader> {
+        if let Some(store) = self.local_store(Some(&kind)) {
+            return match store.get_item(kind, id, None) {
+                Ok(GetItemOutcome::Item(item)) => Some(header_of(&item)),
+                _ => None,
+            };
+        }
         let state = self.state.lock().expect("sync engine lock");
         if state.unauthorized {
             return None;
@@ -779,6 +932,9 @@ impl HubSyncEngine {
                     .collect();
                 for key in stale_keys {
                     state.body_cache.invalidate(key.kind.clone(), &key.id);
+                    if key.kind.is_text() {
+                        state.texts.remove(&key);
+                    }
                     state.catalog.remove(&key);
                 }
             } else {
@@ -794,22 +950,308 @@ impl HubSyncEngine {
             (state.status_snapshot(), state.active_catalog_count())
         };
 
+        self.wake_texts.notify_one();
         let (status, count) = committed;
         let _ = self.events.send(HubSyncEngineEvent::CatalogSynced {
             latest_seq: status.last_seq,
             count,
         });
         let _ = self.events.send(HubSyncEngineEvent::Status(status.clone()));
+        // 入网后追平成功即并入本机库；失败只记录，下次追平重试。
+        if let Err(err) = self.merge_local_library().await {
+            tracing::warn!("[hub_sync] 本机库并入 Hub 失败，稍后重试: {err}");
+        }
         Ok(status)
     }
 
-    /// 按需读取单条资源完整正文（携带本地缓存 `revision` 触发 `304 Not Modified`；
-    /// 真正断网时回退本地缓存，鉴权失效/撤权时直接拒绝且绝不回显旧缓存）。
+    /// 入网后把本机库并入 Hub（ADR-003）：只新建，Hub 已有同 ID 的跳过；全部有回执后把本机库目录
+    /// 改名存档，不再自动启用。本机库目录同时是本机 Hub 的数据目录时它就是 Hub 库本身，不动。
+    async fn merge_local_library(&self) -> Result<(), HubSyncClientError> {
+        let dir = self.data_dir.join(HUB_DATA_SUBDIR);
+        if !dir.join(HUB_SYNC_DB_FILE).exists() || dir.join(HUB_STATE_FILE).exists() {
+            return Ok(());
+        }
+        let items = {
+            let store = HubSyncStore::open(&dir)?;
+            let mut items = Vec::new();
+            for kind in [SyncKind::Knowledge, SyncKind::Todo] {
+                items.extend(store.live_items(kind)?.into_iter().map(|item| ImportSyncItem {
+                    kind: item.kind,
+                    id: item.id,
+                    meta: item.meta,
+                    body: item.body,
+                }));
+            }
+            items
+        };
+        if !items.is_empty() {
+            self.import_items(&items).await?;
+        }
+        // 先释放本进程的本机库连接。
+        // ponytail: Windows 上若其他进程（如 CLI）仍打开本机库，改名失败，下次追平重试（导入幂等）。
+        self.local.lock().expect("local store lock").take();
+        let archive = self
+            .data_dir
+            .join(format!("{HUB_DATA_SUBDIR}.merged-{}", unix_now_millis()));
+        fs::rename(&dir, &archive).map_err(MeshError::from)?;
+        tracing::info!(
+            "[hub_sync] 本机库 {} 条已并入 Hub，原库存档于 {}",
+            items.len(),
+            archive.display()
+        );
+        Ok(())
+    }
+
+    /// 退网前把 Hub 的知识与待办写回本机库（ADR-003），返回写入条数。
+    ///
+    /// 先尽量补齐正文；仍有缺失时返回 [`HubSyncClientError::MissingBodies`]，`force` 时丢弃缺失条目继续。
+    /// 未入网、或本机库目录就是本机 Hub 的数据目录（内容本来就在）时不写。
+    pub async fn write_back_before_leave(&self, force: bool) -> Result<usize, HubSyncClientError> {
+        let dir = self.data_dir.join(HUB_DATA_SUBDIR);
+        if MeshMembership::load(&self.data_dir)?.is_none() || dir.join(HUB_STATE_FILE).exists() {
+            return Ok(0);
+        }
+        // 离线时补不了，按已缓存的写回。
+        if self.sync_once().await.is_ok() {
+            let _ = self.sync_texts().await;
+        }
+        let mut items = Vec::new();
+        let mut total = 0;
+        for kind in [SyncKind::Knowledge, SyncKind::Todo] {
+            total += self.list_catalog(Some(kind.clone())).len();
+            items.extend(self.cached_items(kind).into_iter().map(|item| ImportSyncItem {
+                kind: item.kind,
+                id: item.id,
+                meta: item.meta,
+                body: item.body,
+            }));
+        }
+        let missing = total.saturating_sub(items.len());
+        if missing > 0 && !force {
+            return Err(HubSyncClientError::MissingBodies(missing));
+        }
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let outcomes = HubSyncStore::open(&dir)?
+            .import_items(items, LOCAL_WRITER)
+            .map_err(local_err)?;
+        Ok(outcomes
+            .iter()
+            .filter(|o| matches!(o, WriteItemOutcome::Applied(_)))
+            .count())
+    }
+
+    async fn prefetch_texts(&self) {
+        loop {
+            self.wake_texts.notified().await;
+            // 合并连续推送，优先让本机写入/导入回执直接填充正文。
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if let Err(err) = self.sync_texts().await {
+                tracing::debug!("[hub_sync] 后台正文补齐中断: {err}");
+                return;
+            }
+        }
+    }
+
+    fn batch_error(
+        &self,
+        generation: u64,
+        session: &SessionIdentity,
+        err: MeshError,
+    ) -> HubSyncClientError {
+        match err {
+            MeshError::Unauthorized(msg) => {
+                self.mark_unauthorized(generation, session, msg.clone());
+                HubSyncClientError::Unauthorized(msg)
+            }
+            other => HubSyncClientError::Mesh(other),
+        }
+    }
+
+    /// 仅补齐目录中缺失或已过期的知识和待办正文。常驻引擎自动执行，独立客户端可在同步目录后调用。
+    pub async fn sync_texts(&self) -> Result<(), HubSyncClientError> {
+        let (membership, generation, session) = self.require_online_session()?;
+        let mut keys = {
+            let state = self.state.lock().expect("sync engine lock");
+            if !state.matches(generation, &session) {
+                return Err(HubSyncClientError::SessionChanged);
+            }
+            state
+                .catalog
+                .iter()
+                .filter(|(key, h)| {
+                    key.kind.is_text() && !h.deleted && !state.texts.has(key, h.revision)
+                })
+                .map(|(key, h)| (h.seq, key.kind.clone(), key.id.clone()))
+                .collect::<Vec<_>>()
+        };
+        if keys.is_empty() {
+            return Ok(());
+        }
+        // 待办列表依赖正文中的打卡记录，先补待办再补知识，类型内优先最近变更。
+        keys.sort_by_key(|(seq, kind, _)| (*kind != SyncKind::Todo, std::cmp::Reverse(*seq)));
+        let client = HubClient::new(&membership.hub_url)?;
+        for chunk in keys.chunks(SYNC_BATCH_LIMIT) {
+            let batch = {
+                let state = self.state.lock().expect("sync engine lock");
+                if !state.matches(generation, &session) {
+                    return Err(HubSyncClientError::SessionChanged);
+                }
+                // 用户提前打开或写回的条目不再下载。
+                chunk
+                    .iter()
+                    .filter_map(|(_, kind, id)| {
+                        let key = ItemKey::new(kind.clone(), id);
+                        let h = state.catalog.get(&key)?;
+                        (!h.deleted && !state.texts.has(&key, h.revision))
+                            .then(|| (kind.clone(), id.clone()))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut remaining = batch.as_slice();
+            while !remaining.is_empty() {
+                let items = client
+                    .read_texts(&membership.device_credential, remaining)
+                    .await
+                    .map_err(|err| self.batch_error(generation, &session, err))?;
+                if items.is_empty()
+                    || items.len() > remaining.len()
+                    || items.iter().zip(remaining).any(|(item, (kind, id))| {
+                        item.as_ref()
+                            .is_some_and(|i| &i.kind != kind || &i.id != id)
+                    })
+                {
+                    return Err(MeshError::Hub("无效的批量正文回执".into()).into());
+                }
+                remaining = &remaining[items.len()..];
+                let mut state = self.state.lock().expect("sync engine lock");
+                if !state.matches(generation, &session) {
+                    return Err(HubSyncClientError::SessionChanged);
+                }
+                // 并发新版本交由 SSE / 下次对账更新目录；旧响应不能复活已删内容。
+                state.cache_bodies(items.into_iter().flatten().collect());
+            }
+        }
+        let status = self.status();
+        let _ = self.events.send(HubSyncEngineEvent::CatalogSynced {
+            latest_seq: status.last_seq,
+            count: status.catalog_count,
+        });
+        Ok(())
+    }
+
+    /// 按条数及序列化体积分批创建。失败后可使用相同 ID 重试；已存在或已删除的 ID 一律返回冲突。
+    pub async fn import_items(
+        &self,
+        items: &[ImportSyncItem],
+    ) -> Result<Vec<HubSyncWriteResult>, HubSyncClientError> {
+        if items.iter().all(|item| item.kind.is_text()) {
+            if let Some(store) = self.local_store(None) {
+                let outcomes = store
+                    .import_items(items.to_vec(), LOCAL_WRITER)
+                    .map_err(local_err)?;
+                let results: Vec<_> = outcomes.into_iter().map(local_result).collect();
+                let latest_seq = results
+                    .iter()
+                    .filter_map(|r| match r {
+                        HubSyncWriteResult::Applied { header } => Some(header.seq),
+                        HubSyncWriteResult::Conflict { .. } => None,
+                    })
+                    .max();
+                if let Some(latest_seq) = latest_seq {
+                    let count = local_headers(&store, None).len();
+                    let _ = self
+                        .events
+                        .send(HubSyncEngineEvent::CatalogSynced { latest_seq, count });
+                }
+                return Ok(results);
+            }
+        }
+        let (membership, generation, session) = self.require_online_session()?;
+        let client = HubClient::new(&membership.hub_url)?;
+        let mut pending = items;
+        let mut results = Vec::with_capacity(items.len());
+        while !pending.is_empty() {
+            if self.generation() != generation {
+                return Err(HubSyncClientError::SessionChanged);
+            }
+            let mut len = 0;
+            let mut bytes = 2;
+            for item in pending.iter().take(SYNC_BATCH_LIMIT) {
+                bytes += serde_json::to_vec(item)
+                    .map_err(|err| MeshError::Hub(err.to_string()))?
+                    .len()
+                    + usize::from(len != 0);
+                if bytes > MAX_SYNC_BODY_BYTES {
+                    break;
+                }
+                len += 1;
+            }
+            if len == 0 {
+                return Err(MeshError::Hub("单条导入内容超出 Hub 体积限制".into()).into());
+            }
+            let batch = &pending[..len];
+            pending = &pending[len..];
+            let outcomes = client
+                .import_items(&membership.device_credential, batch)
+                .await
+                .map_err(|err| self.batch_error(generation, &session, err))?;
+            if outcomes.len() != len || outcomes.iter().zip(batch).any(|(outcome, item)|
+                matches!(outcome, WriteItemOutcome::Applied(h) if h.kind != item.kind || h.id != item.id || h.deleted)
+            ) {
+                return Err(MeshError::Hub("无效的批量导入回执".into()).into());
+            }
+            let mut state = self.state.lock().expect("sync engine lock");
+            if !state.matches(generation, &session) {
+                return Err(HubSyncClientError::SessionChanged);
+            }
+            let mut bodies = Vec::with_capacity(len);
+            for (outcome, item) in outcomes.into_iter().zip(batch) {
+                results.push(match outcome {
+                    WriteItemOutcome::Applied(header) => {
+                        state.apply_header(header.clone());
+                        if header.seq == state.last_seq.saturating_add(1) {
+                            state.last_seq = header.seq;
+                        }
+                        bodies.push(header.with_body(item.body.clone()));
+                        HubSyncWriteResult::Applied { header }
+                    }
+                    WriteItemOutcome::Conflict(conflict) => {
+                        HubSyncWriteResult::Conflict { conflict }
+                    }
+                });
+            }
+            if !bodies.is_empty() {
+                state.cache_bodies(bodies);
+                state.persist_catalog()?;
+                let _ = self.events.send(HubSyncEngineEvent::CatalogSynced {
+                    latest_seq: state.last_seq,
+                    count: state.active_catalog_count(),
+                });
+            }
+        }
+        Ok(results)
+    }
+
+    /// 知识和待办命中本地缓存即返回，未命中时独立于预取队列直接读取。
+    /// 其他资源按版本发起 304 校验，断网时回退本地缓存，撤权时拒绝回显。
     pub async fn get_item(
         &self,
         kind: SyncKind,
         id: &str,
     ) -> Result<HubSyncReadResult, HubSyncClientError> {
+        if let Some(store) = self.local_store(Some(&kind)) {
+            let item = match store.get_item(kind, id, None).map_err(local_err)? {
+                GetItemOutcome::Item(item) if !item.deleted => Some(item),
+                _ => None,
+            };
+            return Ok(HubSyncReadResult {
+                item,
+                from_cache: true,
+                not_modified: false,
+            });
+        }
         let membership = MeshMembership::load(&self.data_dir)?;
         let next_session = membership.as_ref().map(SessionIdentity::from_membership);
 
@@ -817,6 +1259,27 @@ impl HubSyncEngine {
             let mut state = self.state.lock().expect("sync engine lock");
             let changed = state.reconcile_session(next_session.clone());
             let key = ItemKey::new(kind.clone(), id.to_owned());
+            if kind.is_text() && !state.unauthorized && !changed {
+                if let Some(header) = state.catalog.get(&key) {
+                    if let Some(item) = state.texts.get(&key, header) {
+                        return Ok(HubSyncReadResult {
+                            item: Some(item),
+                            from_cache: true,
+                            not_modified: false,
+                        });
+                    }
+                    if header.deleted {
+                        return Ok(HubSyncReadResult {
+                            item: None,
+                            from_cache: true,
+                            not_modified: false,
+                        });
+                    }
+                }
+                if state.session.is_some() && !state.online && state.last_error.is_some() {
+                    return Err(HubSyncClientError::OfflineCacheMiss);
+                }
+            }
             (
                 changed,
                 state.generation,
@@ -879,53 +1342,29 @@ impl HubSyncEngine {
                         state.unauthorized = false;
                         state.last_error = None;
                         let key = ItemKey::new(item.kind.clone(), item.id.clone());
-                        if let Some(existing) = state.catalog.get(&key).cloned() {
-                            if existing.revision > item.revision {
-                                // R16：收到迟到旧正文（如 V2 晚于 V3 通知或删除 V4 到达），绝不倒退给调用方。
-                                if existing.deleted {
-                                    return Ok(HubSyncReadResult {
-                                        item: None,
-                                        from_cache: false,
-                                        not_modified: false,
-                                    });
-                                }
-                                if let Some(newer_cached) =
-                                    state.body_cache.get(item.kind.clone(), &item.id)
-                                {
-                                    if newer_cached.revision >= existing.revision {
-                                        return Ok(HubSyncReadResult {
-                                            item: Some(newer_cached),
-                                            from_cache: true,
-                                            not_modified: false,
-                                        });
-                                    }
-                                }
-                                true
-                            } else {
-                                let header = SyncItemHeader {
-                                    kind: item.kind.clone(),
-                                    id: item.id.clone(),
-                                    revision: item.revision,
-                                    seq: item.seq,
-                                    meta: item.meta.clone(),
-                                    updated_at: item.updated_at,
-                                    updated_by: item.updated_by.clone(),
-                                    deleted: item.deleted,
-                                };
-                                let applied = state.apply_header(header);
-                                if !item.deleted
-                                    && (applied
-                                        || state
-                                            .catalog
-                                            .get(&key)
-                                            .is_some_and(|h| !h.deleted && h.revision == item.revision))
-                                {
-                                    state.body_cache.put(item.clone());
-                                }
-                                false
+                        if let Some(existing) = state
+                            .catalog
+                            .get(&key)
+                            .filter(|h| h.revision > item.revision)
+                        {
+                            // 迟到旧正文不能覆盖新版本，更不能复活墓碑。
+                            if existing.deleted {
+                                return Ok(HubSyncReadResult {
+                                    item: None,
+                                    from_cache: false,
+                                    not_modified: false,
+                                });
                             }
+                            if let Some(newer) = state.cached_body(&key) {
+                                return Ok(HubSyncReadResult {
+                                    item: Some(newer),
+                                    from_cache: true,
+                                    not_modified: false,
+                                });
+                            }
+                            true
                         } else {
-                            let header = SyncItemHeader {
+                            let applied = state.apply_header(SyncItemHeader {
                                 kind: item.kind.clone(),
                                 id: item.id.clone(),
                                 revision: item.revision,
@@ -934,9 +1373,10 @@ impl HubSyncEngine {
                                 updated_at: item.updated_at,
                                 updated_by: item.updated_by.clone(),
                                 deleted: item.deleted,
-                            };
-                            if state.apply_header(header) && !item.deleted {
-                                state.body_cache.put(item.clone());
+                            });
+                            state.cache_bodies(vec![item.clone()]);
+                            if applied && item.kind.is_text() {
+                                let _ = state.persist_catalog();
                             }
                             false
                         }
@@ -974,6 +1414,9 @@ impl HubSyncEngine {
                     if !newer_created {
                         // 仅当未发生更新版本的新建时才移除记录，防止迟到 404 抹掉新建成功条目（R16）。
                         state.catalog.remove(&key);
+                        if kind.is_text() {
+                            state.texts.remove(&key);
+                        }
                         state.body_cache.invalidate(kind.clone(), id);
                     }
                     return Ok(HubSyncReadResult {
@@ -993,7 +1436,7 @@ impl HubSyncEngine {
                         if !state.matches(expected_gen, &expected_session) || state.unauthorized {
                             return Err(HubSyncClientError::SessionChanged);
                         }
-                        state.body_cache.get(kind, id)
+                        state.cached_body(&ItemKey::new(kind, id))
                     };
                     if let Some(item) = cached {
                         return Ok(HubSyncReadResult {
@@ -1022,6 +1465,12 @@ impl HubSyncEngine {
         meta: Value,
         body: Value,
     ) -> Result<HubSyncWriteResult, HubSyncClientError> {
+        if let Some(store) = self.local_store(Some(&kind)) {
+            let outcome = store
+                .put_item(kind, id, base_rev, meta, body, LOCAL_WRITER)
+                .map_err(local_err)?;
+            return Ok(self.local_outcome(outcome));
+        }
         let (membership, expected_gen, expected_session) = self.require_online_session()?;
         let client = HubClient::new(&membership.hub_url)?;
 
@@ -1037,25 +1486,14 @@ impl HubSyncEngine {
             .await
         {
             Ok(WriteItemOutcome::Applied(header)) => {
-                let item = SyncItem {
-                    kind: header.kind.clone(),
-                    id: header.id.clone(),
-                    revision: header.revision,
-                    seq: header.seq,
-                    meta: header.meta.clone(),
-                    body,
-                    updated_at: header.updated_at,
-                    updated_by: header.updated_by.clone(),
-                    deleted: header.deleted,
-                };
+                let item = header.with_body(body);
                 {
                     let mut state = self.state.lock().expect("sync engine lock");
                     if !state.matches(expected_gen, &expected_session) {
                         return Err(HubSyncClientError::SessionChanged);
                     }
-                    if state.apply_header(header.clone()) {
-                        state.body_cache.put(item);
-                    }
+                    state.apply_header(header.clone());
+                    state.cache_bodies(vec![item]);
                     if header.seq == state.last_seq.saturating_add(1) {
                         state.last_seq = header.seq;
                     }
@@ -1085,6 +1523,12 @@ impl HubSyncEngine {
         id: &str,
         base_rev: u64,
     ) -> Result<HubSyncWriteResult, HubSyncClientError> {
+        if let Some(store) = self.local_store(Some(&kind)) {
+            let outcome = store
+                .delete_item(kind, id, base_rev, LOCAL_WRITER)
+                .map_err(local_err)?;
+            return Ok(self.local_outcome(outcome));
+        }
         let (membership, expected_gen, expected_session) = self.require_online_session()?;
         let client = HubClient::new(&membership.hub_url)?;
 
@@ -1277,8 +1721,12 @@ impl HubSyncEngine {
                     continue;
                 }
 
+                // 正文预取独立于 SSE 读取，断线、退网或关闭引擎时随内层循环取消。
+                let prefetch = engine.prefetch_texts();
+                tokio::pin!(prefetch);
                 loop {
                     tokio::select! {
+                        _ = &mut prefetch => break,
                         _ = shutdown_rx.changed() => {
                             if *shutdown_rx.borrow() {
                                 return;
@@ -1356,6 +1804,36 @@ impl HubSyncEngine {
         HubSyncLoopHandle { shutdown_tx, task }
     }
 
+    /// 未入网时知识与待办的本机库；已入网、非文本资源或打不开时为 `None`。
+    fn local_store(&self, kind: Option<&SyncKind>) -> Option<HubSyncStore> {
+        if kind.is_some_and(|k| !k.is_text()) {
+            return None;
+        }
+        let mut local = self.local.lock().expect("local store lock");
+        if !matches!(MeshMembership::load(&self.data_dir), Ok(None)) {
+            *local = None;
+            return None;
+        }
+        if local.is_none() {
+            *local = HubSyncStore::open(self.data_dir.join(HUB_DATA_SUBDIR))
+                .inspect_err(|err| tracing::warn!("[hub_sync] 打开本机库失败: {err}"))
+                .ok();
+        }
+        let store = local.clone()?;
+        drop(local);
+        self.state.lock().expect("sync engine lock").local_ready = true;
+        Some(store)
+    }
+
+    /// 本机库写入结果：已生效时与 Hub 写入一样推送变更事件。
+    fn local_outcome(&self, outcome: WriteItemOutcome) -> HubSyncWriteResult {
+        let result = local_result(outcome);
+        if let HubSyncWriteResult::Applied { header } = &result {
+            let _ = self.events.send(HubSyncEngineEvent::Change(header.clone()));
+        }
+        result
+    }
+
     fn require_online_session(
         &self,
     ) -> Result<(MeshMembership, u64, SessionIdentity), HubSyncClientError> {
@@ -1409,6 +1887,9 @@ impl HubSyncEngine {
             (applied, gap)
         };
         if applied {
+            if header.kind.is_text() && !header.deleted {
+                self.wake_texts.notify_one();
+            }
             let _ = self.events.send(HubSyncEngineEvent::Change(header));
         }
         if need_catchup {
@@ -1442,10 +1923,13 @@ impl HubSyncEngine {
             }
             state.online = false;
             state.unauthorized = true;
+            // 使所有在途请求失效，防止撤权后的成功回执重新填充缓存。
+            state.generation = state.generation.saturating_add(1);
             state.last_seq = 0;
             state.last_error = Some(reason);
             state.catalog.clear();
             state.body_cache.clear();
+            state.texts.clear();
             let _ = state.persist_catalog();
             state.status_snapshot()
         };
@@ -1527,6 +2011,60 @@ fn enforce_owner_only_permissions(path: &Path) -> Result<(), MeshError> {
     Ok(())
 }
 
+fn local_err(err: SyncStoreError) -> HubSyncClientError {
+    match err {
+        SyncStoreError::Validation(err) => MeshError::Hub(err.to_string()).into(),
+        SyncStoreError::Internal(err) => err.into(),
+    }
+}
+
+fn local_result(outcome: WriteItemOutcome) -> HubSyncWriteResult {
+    match outcome {
+        WriteItemOutcome::Applied(header) => HubSyncWriteResult::Applied { header },
+        WriteItemOutcome::Conflict(conflict) => HubSyncWriteResult::Conflict { conflict },
+    }
+}
+
+fn header_of(item: &SyncItem) -> SyncItemHeader {
+    SyncItemHeader {
+        kind: item.kind.clone(),
+        id: item.id.clone(),
+        revision: item.revision,
+        seq: item.seq,
+        meta: item.meta.clone(),
+        updated_at: item.updated_at,
+        updated_by: item.updated_by.clone(),
+        deleted: item.deleted,
+    }
+}
+
+/// 本机库的未删除目录头（不读正文），按 `seq` 升序；`kind` 为空时列出知识与待办。
+fn local_headers(store: &HubSyncStore, kind: Option<SyncKind>) -> Vec<SyncItemHeader> {
+    let kinds = kind.map_or_else(|| vec![SyncKind::Knowledge, SyncKind::Todo], |k| vec![k]);
+    let mut list = Vec::new();
+    for kind in kinds {
+        let mut since = 0;
+        loop {
+            let limit = Some(MAX_SYNC_CHANGES_LIMIT);
+            let page = match store.sync_changes(since, Some(kind.clone()), limit) {
+                Ok(page) => page,
+                Err(err) => {
+                    tracing::warn!("[hub_sync] 读取本机库目录失败: {err}");
+                    break;
+                }
+            };
+            since = page.items.last().map_or(since, |h| h.seq);
+            let more = page.has_more && since > 0;
+            list.extend(page.items.into_iter().filter(|h| !h.deleted));
+            if !more {
+                break;
+            }
+        }
+    }
+    list.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1584,7 +2122,9 @@ mod tests {
         let status = engine.sync_once().await.expect("silent unconfigured sync");
         assert!(!status.configured);
         assert!(!status.online);
-        assert!(status.readonly);
+        // 未入网：知识与待办走本机库，可写；其他资源仍为未配置。
+        assert!(status.local);
+        assert!(!status.readonly);
         assert!(!status.unauthorized);
         assert!(engine.list_catalog(None).is_empty());
 
@@ -1593,6 +2133,61 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(write_err.code(), "not_configured");
+    }
+
+    #[tokio::test]
+    async fn unjoined_device_reads_and_writes_local_library_that_hub_reuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = HubSyncEngine::open(dir.path(), HubSyncCacheConfig::default()).expect("open");
+
+        let created = engine
+            .put_item(
+                SyncKind::Knowledge,
+                "note_a",
+                0,
+                json!({"title": "缓存"}),
+                json!({"markdown": "本机直接读写"}),
+            )
+            .await
+            .expect("local put");
+        let HubSyncWriteResult::Applied { header } = created else {
+            panic!("expected applied");
+        };
+        assert_eq!(header.revision, 1);
+
+        // 版本不符不覆盖。
+        let stale = engine
+            .put_item(SyncKind::Knowledge, "note_a", 0, json!({}), json!({}))
+            .await
+            .expect("conflict is a result");
+        assert!(matches!(stale, HubSyncWriteResult::Conflict { .. }));
+
+        assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
+        assert_eq!(
+            engine.cached_items(SyncKind::Knowledge)[0].body["markdown"],
+            "本机直接读写"
+        );
+        let read = engine.get_item(SyncKind::Knowledge, "note_a").await.expect("get");
+        assert_eq!(read.item.expect("item").revision, 1);
+
+        // 本机成为 Hub 时打开的是同一文件，内容已在。
+        let hub_store = HubSyncStore::open(dir.path().join(HUB_DATA_SUBDIR)).expect("hub store");
+        assert!(matches!(
+            hub_store.get_item(SyncKind::Knowledge, "note_a", None),
+            Ok(GetItemOutcome::Item(item)) if item.body["markdown"] == "本机直接读写"
+        ));
+
+        engine
+            .delete_item(SyncKind::Knowledge, "note_a", 1)
+            .await
+            .expect("local delete");
+        assert!(engine.list_catalog(None).is_empty());
+        assert!(engine
+            .get_item(SyncKind::Knowledge, "note_a")
+            .await
+            .expect("get deleted")
+            .item
+            .is_none());
     }
 
     #[test]
@@ -1814,6 +2409,7 @@ mod tests {
             let ro_engine = HubSyncEngine::open_resilient(ro_dir.path(), HubSyncCacheConfig::default());
             assert!(ro_engine.is_memory_only());
             assert!(!ro_engine.status().configured);
+            assert!(!ro_engine.status().local);
             // 恢复权限以便 tempdir 正常清理。
             let _ = fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(0o755));
         }

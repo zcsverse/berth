@@ -505,14 +505,6 @@ fn save_storage(id: &str, data: Value) -> Result<ToolAssetsResponse, AppCommandE
     load_storage(id)
 }
 
-fn ensure_knowledge_host() {
-    berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
-        vault: berth_project_core::knowledge::vault_project,
-        find_source: berth_project_core::knowledge::find_source,
-        add_source: berth_project_core::knowledge::add_source,
-    });
-}
-
 fn load_settings_spec(
     id: &str,
 ) -> Result<(std::path::PathBuf, berth_tool_core::settings::PluginSettingsSpec), AppCommandError> {
@@ -660,7 +652,6 @@ fn call_settings_script(
     script: &str,
     input: Value,
 ) -> Result<Value, AppCommandError> {
-    ensure_knowledge_host();
     berth_plugin_api::call_script(
         package,
         script,

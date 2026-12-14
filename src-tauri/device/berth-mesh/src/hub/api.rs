@@ -33,13 +33,13 @@ use tokio_rustls::TlsAcceptor;
 use crate::hub::gateway::GatewayPool;
 use crate::hub::store::{DeviceRegistration, HubStore};
 use crate::hub::sync_store::{HubSyncStore, SyncStoreError};
+use crate::protocol::{
+    DeleteSyncItemRequest, GetItemOutcome, ImportSyncItem, PutSyncItemRequest, SyncItemHeader,
+    SyncKind, WriteItemOutcome, MAX_SYNC_BODY_BYTES, SYNC_BATCH_LIMIT,
+};
 pub use crate::protocol::{
     HeartbeatRequest, HeartbeatResponse, HubStatusResponse, JoinRequest, JoinResponse, PeerInfo,
     PeersResponse,
-};
-use crate::protocol::{
-    DeleteSyncItemRequest, GetItemOutcome, PutSyncItemRequest, SyncItemHeader, SyncKind,
-    WriteItemOutcome, MAX_SYNC_BODY_BYTES,
 };
 use crate::{MeshError, NodeId};
 
@@ -283,6 +283,8 @@ async fn handle_request(state: Arc<ApiState>, req: Request<Incoming>) -> Respons
         },
         (&Method::GET, "/hub/sync/changes") => handle_sync_changes(state, req),
         (&Method::GET, "/hub/sync/events") => handle_sync_events(state, req),
+        (&Method::POST, "/hub/sync/import") => handle_sync_import(state, req).await,
+        (&Method::POST, "/hub/sync/read") => handle_sync_read(state, req).await,
         _ if path.starts_with("/hub/sync/items/") => handle_sync_item(state, req, &path).await,
         (&Method::POST, "/hub/login") => handle_gateway_login(state, req).await,
         (&Method::POST, "/hub/logout") => handle_gateway_logout(state, req),
@@ -616,6 +618,78 @@ fn handle_sync_events(state: Arc<ApiState>, req: Request<Incoming>) -> Response<
         .header(CACHE_CONTROL, "no-cache")
         .body(ChannelBody { rx: body_rx }.boxed())
         .expect("build sse response")
+}
+
+async fn handle_sync_import(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+    let caller = match authenticate_sync_request(&state, &req) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let body = match read_body_with_limit(req, MAX_SYNC_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<ImportSyncItem>>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid import batch");
+    };
+    if items.is_empty() || items.len() > SYNC_BATCH_LIMIT {
+        return json_error(StatusCode::BAD_REQUEST, "invalid import batch size");
+    }
+    match state.sync_store.import_items(items, &caller) {
+        Ok(results) => {
+            // 导入是连续 seq 的单次提交。只推末条，其他设备按现有缺口补差机制一次追平整批。
+            if let Some(last) = results.iter().rev().find_map(|result| match result {
+                WriteItemOutcome::Applied(header) => Some(header),
+                WriteItemOutcome::Conflict(_) => None,
+            }) {
+                let _ = state.sync_events.send(last.clone());
+            }
+            json_ok(StatusCode::OK, &results)
+        }
+        Err(SyncStoreError::Validation(err)) => {
+            json_error(StatusCode::BAD_REQUEST, &err.to_string())
+        }
+        Err(SyncStoreError::Internal(err)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
+    }
+}
+
+async fn handle_sync_read(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+    if let Err(resp) = authenticate_sync_request(&state, &req) {
+        return resp;
+    }
+    let body = match read_body_limited(req).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    let Ok(keys) = serde_json::from_slice::<Vec<(SyncKind, String)>>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid text keys");
+    };
+    if keys.len() > SYNC_BATCH_LIMIT || keys.iter().any(|(kind, _)| !kind.is_text()) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid text batch");
+    }
+    // 结果按请求顺序返回，超出体积预算则只返回前缀，客户端继续请求剩余项。
+    let mut items = Vec::with_capacity(keys.len());
+    let mut bytes = 2;
+    for (kind, id) in keys {
+        let item = match state.sync_store.get_item(kind, &id, None) {
+            Ok(GetItemOutcome::Item(item)) => Some(item),
+            Ok(_) => None,
+            Err(SyncStoreError::Validation(err)) => {
+                return json_error(StatusCode::BAD_REQUEST, &err.to_string())
+            }
+            Err(SyncStoreError::Internal(err)) => {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+            }
+        };
+        bytes += serde_json::to_vec(&item).map_or(MAX_SYNC_BODY_BYTES, |raw| raw.len() + 1);
+        if !items.is_empty() && bytes > MAX_SYNC_BODY_BYTES {
+            break;
+        }
+        items.push(item);
+    }
+    json_ok(StatusCode::OK, &items)
 }
 
 async fn handle_sync_item(

@@ -8,9 +8,18 @@ vi.mock(
   })
 )
 
+vi.mock("@/components/project-management/berth-tasks/today-list", () => ({
+  TodayList: () => <div>personal-todos</div>,
+}))
+
 import { BerthTasksPage } from "./berth-tasks"
 
 describe("BerthTasksPage", () => {
+  it("shows personal todos without an active project", () => {
+    render(<BerthTasksPage visible active />)
+    expect(screen.getByText("personal-todos")).toBeTruthy()
+  })
+
   it("shows the project tasks; schedules live on each task", () => {
     render(
       <BerthTasksPage

@@ -56,17 +56,17 @@ import {
   type WorkspaceBgFillMode,
 } from "@/lib/workspace/workspace-background"
 
+import { isDesktopApp } from "@/lib/desktop/platform"
+
 function syncTrafficLightPosition(zoom: number) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
-    return
+  if (!isDesktopApp()) return
   import("@/lib/api").then((t) =>
     t.updateTrafficLightPosition(zoom).catch(() => {})
   )
 }
 
 function syncAppearanceMode(mode: string) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
-    return
+  if (!isDesktopApp()) return
   import("@/lib/api").then((t) => t.updateAppearanceMode(mode).catch(() => {}))
 }
 

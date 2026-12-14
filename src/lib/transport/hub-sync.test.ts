@@ -20,6 +20,7 @@ import {
   hubSyncApplyAsset,
   hubSyncDeleteItem,
   hubSyncGetItem,
+  hubSyncImportLocalAssets,
   hubSyncList,
   hubSyncListLocalAssets,
   hubSyncPublishAsset,
@@ -45,6 +46,19 @@ describe("hub-sync transport facade", () => {
     mockSubscribe.mockReset()
   })
 
+  it("先只读盘点，确认时携带相同清单指纹", async () => {
+    await hubSyncImportLocalAssets()
+    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_import_local_assets", {
+      dryRun: true,
+      preview: null,
+    })
+    await hubSyncImportLocalAssets("digest")
+    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_import_local_assets", {
+      dryRun: false,
+      preview: "digest",
+    })
+  })
+
   it("调用核心同步命令并传递规范 camelCase 参数", async () => {
     const status: HubSyncStatus = {
       configured: true,
@@ -65,6 +79,13 @@ describe("hub-sync transport facade", () => {
     mockCall.mockResolvedValueOnce([])
     await hubSyncList("task")
     expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list", { kind: "task" })
+
+    mockCall.mockResolvedValueOnce([])
+    await hubSyncList("knowledge", "  note text  ")
+    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list", {
+      kind: "knowledge",
+      query: "note text",
+    })
 
     mockCall.mockResolvedValueOnce([])
     await hubSyncList()

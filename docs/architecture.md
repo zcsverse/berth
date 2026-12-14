@@ -329,13 +329,10 @@ UI → automations command → automation_service / SQLite
 ### 7.8 知识库
 
 ```text
-berth-memory panel
-  → src/knowledge/api/knowledge-client.ts
-  → runtime_bridge_operation(method = knowledge.*)
-  → knowledge::dispatch / service
-  → 项目 Markdown、.berth/knowledge、.trellis/spec、.trellis/tasks、
-    .berth/tasks、memory
-  → snapshot / search / graph
+侧栏「记忆」 / berth knowledge / MCP / 插件 knowledge.addSource
+  → HubSyncEngine（berth-mesh sync_client）
+  → 未入网：本机库 <数据目录>/hub/hub_sync.db；入网：Hub（本机只留缓存）
+  → 原件链接 berth://file/<node_id>/<资料目录内路径>，见 ADR-003
 ```
 
 外部 CodeGraph/GitNexus 是可选 provider；失败不改变本地知识库的基本可用性。

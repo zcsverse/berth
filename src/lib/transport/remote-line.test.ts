@@ -685,4 +685,303 @@ describe("remote line", () => {
 
     remote.dispose()
   })
+
+  it("FR-012: 连续并发 drop/wake 保持每逻辑通道单飞重连（有效连接 ≤ 1，在途重连 ≤ 1）并递增 gen", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    })
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.8)
+    try {
+      const http = fakeRequest()
+      const remote = session(http)
+      await vi.advanceTimersByTimeAsync(0)
+
+      const term0 = FakeSocket.all[0]
+      const es0 = FakeEventSource.all[0]
+      const clientId = new URL(es0.url).searchParams.get("client")!
+      const ownSockets = () =>
+        FakeSocket.all.filter((s) => s.url.includes(`client=${clientId}`))
+      const ownEvents = () =>
+        FakeEventSource.all.filter((s) => s.url.includes(`client=${clientId}`))
+      term0.open()
+      es0.hello(false)
+
+      const initialDiag = remote.diagnostics()
+      expect(initialDiag.terminal.gen).toBe(1)
+      expect(initialDiag.terminal.activeConnections).toBe(1)
+      expect(initialDiag.events.gen).toBe(1)
+      expect(initialDiag.events.activeConnections).toBe(1)
+      expect(initialDiag.commands.gen).toBe(1)
+      expect(initialDiag.commands.activeConnections).toBe(1)
+
+      // 模拟连续并发断线与多次 wake/online 冲击
+      term0.drop()
+      term0.drop()
+      es0.close()
+      es0.onerror?.()
+      es0.onerror?.()
+
+      // 第一次立即重连建立中，再连续调用多次 wake() 不应并发创建第二条连接
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ownSockets()).toHaveLength(2)
+      expect(ownEvents()).toHaveLength(2)
+
+      remote.wake()
+      remote.wake()
+      window.dispatchEvent(new Event("online"))
+      await vi.advanceTimersByTimeAsync(0)
+
+      // 仍在建连中：每条通道最多只有 1 个在途重连，不会额外新建连接
+      expect(ownSockets()).toHaveLength(2)
+      expect(ownEvents()).toHaveLength(2)
+      const connectingDiag = remote.diagnostics()
+      expect(connectingDiag.terminal.activeConnections).toBe(0)
+      expect(connectingDiag.terminal.pendingReconnects).toBe(1)
+      expect(connectingDiag.events.activeConnections).toBe(0)
+      expect(connectingDiag.events.pendingReconnects).toBe(1)
+      // 命令线 wake 单飞：并发多次 wake 只发 1 条 ping
+      expect(http.pings()).toHaveLength(1)
+
+      // 若建连再次断开，触发带抖动的退避（500ms * (1 + (0.8*2-1)*0.25) = 575ms）
+      ownSockets()[1].drop()
+      await vi.advanceTimersByTimeAsync(500)
+      expect(ownSockets()).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(ownSockets()).toHaveLength(3)
+
+      // 恢复成功：gen 递增，有效连接恢复为 1，在途重连归 0
+      ownSockets()[2].open(true)
+      ownEvents()[1].hello(true)
+      http
+        .pings()
+        .at(-1)!
+        .resolve(new Response(null, { status: 204 }))
+      await vi.advanceTimersByTimeAsync(0)
+
+      const recoveredDiag = remote.diagnostics()
+      expect(recoveredDiag.terminal.gen).toBe(3)
+      expect(recoveredDiag.terminal.activeConnections).toBe(1)
+      expect(recoveredDiag.terminal.pendingReconnects).toBe(0)
+      expect(recoveredDiag.events.gen).toBe(2)
+      expect(recoveredDiag.events.activeConnections).toBe(1)
+      expect(recoveredDiag.events.pendingReconnects).toBe(0)
+
+      remote.dispose()
+    } finally {
+      randomSpy.mockRestore()
+    }
+  })
+
+  it("FR-012: 在线高频并发只读查询 terminal_list_sessions 合并为 1 次底层请求，写命令不合并", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    await flush()
+    FakeEventSource.all[0].hello(false)
+    expect(remote.open).toBe(true)
+
+    // 并发 5 次相同参数的只读列表查询：底层只发 1 次请求
+    const polls = Array.from({ length: 5 }, () =>
+      remote.call("terminal_list_sessions", { folderId: 1 })
+    )
+    // 不同参数与写命令独立发送
+    const otherPoll = remote.call("terminal_list_sessions", { folderId: 2 })
+    const write1 = remote.call("create_file", { path: "/a" })
+    const write2 = remote.call("create_file", { path: "/a" })
+
+    await flush()
+    expect(http.calls()).toHaveLength(4)
+    expect(
+      http
+        .calls()
+        .filter((c) => c.path === "/__berth/invoke/terminal_list_sessions")
+    ).toHaveLength(2)
+
+    http.calls()[0].resolve(json([{ terminalId: "t1" }]))
+    http.calls()[1].resolve(json([{ terminalId: "t2" }]))
+    http.calls()[2].resolve(json({ id: 1 }))
+    http.calls()[3].resolve(json({ id: 2 }))
+
+    await expect(Promise.all(polls)).resolves.toEqual([
+      [{ terminalId: "t1" }],
+      [{ terminalId: "t1" }],
+      [{ terminalId: "t1" }],
+      [{ terminalId: "t1" }],
+      [{ terminalId: "t1" }],
+    ])
+    await expect(otherPoll).resolves.toEqual([{ terminalId: "t2" }])
+    await expect(write1).resolves.toEqual({ id: 1 })
+    await expect(write2).resolves.toEqual({ id: 2 })
+
+    remote.dispose()
+  })
+
+  it("FR-012: 断网 30s 期间只读查询有界快速失败不堆积，恢复后 5s 内列表首包可用", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    })
+    let networkDown = false
+    const invokeCalls: string[] = []
+    const request = (path: string, init: RequestInit = {}) =>
+      new Promise<Response>((resolve, reject) => {
+        if (path.startsWith("/__berth/invoke/")) invokeCalls.push(path)
+        if (networkDown) {
+          reject(new TypeError("Failed to fetch"))
+          return
+        }
+        if (path === "/__berth/ping") {
+          resolve(new Response(null, { status: 204 }))
+          return
+        }
+        if (path === "/__berth/invoke/terminal_list_sessions") {
+          resolve(json([{ terminalId: "t-recovered" }]))
+          return
+        }
+        resolve(new Response(null, { status: 204 }))
+        void init
+      })
+
+    const remote = createRemoteSession({
+      base: () => "https://host",
+      request,
+      deliver: () => {},
+      alive: () => true,
+      onEvent: () => {},
+      onReset: () => {},
+      notice: () => {},
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    FakeEventSource.all[0].hello(false)
+    expect(remote.open).toBe(true)
+
+    // 断网开始：一次调用失败使命令线进入断线重连窗口
+    networkDown = true
+    const triggerErr = remote.call("terminal_list_sessions", {}).catch((e) => e)
+    await vi.advanceTimersByTimeAsync(4100)
+    const firstErr = await triggerErr
+    expect(firstErr).toMatchObject({
+      name: "TimeoutError",
+      code: "OFFLINE_TIMEOUT",
+    })
+    expect(remote.open).toBe(false)
+
+    // 模拟持续断网至 30s：每 5s 前端并发轮询 3 次，均应在 4s 内快速失败且不发死链 HTTP 请求
+    const callsBeforeLoop = invokeCalls.length
+    for (let elapsed = 5000; elapsed < 30_000; elapsed += 5000) {
+      const batch = [1, 2, 3].map(() =>
+        remote.call("terminal_list_sessions", {}).catch((e) => e)
+      )
+      await vi.advanceTimersByTimeAsync(4100)
+      const errors = await Promise.all(batch)
+      for (const err of errors) {
+        expect(err).toMatchObject({
+          name: "TimeoutError",
+          code: "OFFLINE_TIMEOUT",
+        })
+      }
+      await vi.advanceTimersByTimeAsync(900)
+    }
+    // 断线窗口内轮询全部在本地快速失败，未向死链路堆积任何 HTTP 请求
+    expect(invokeCalls.length).toBe(callsBeforeLoop)
+
+    // 第 30s 恢复网络：不超过 5s 自动探测恢复并拿到首包列表，且无旧请求堆积重放
+    networkDown = false
+    const recoverStart = performance.now()
+    await vi.advanceTimersByTimeAsync(4500)
+    expect(remote.open).toBe(true)
+    const list = await remote.call("terminal_list_sessions", {})
+    const recoverElapsed = performance.now() - recoverStart
+
+    expect(list).toEqual([{ terminalId: "t-recovered" }])
+    expect(recoverElapsed).toBeLessThanOrEqual(5000)
+    // 恢复后仅发出本次 1 个列表请求，无断网期旧请求堆积
+    expect(invokeCalls.length).toBe(callsBeforeLoop + 1)
+
+    remote.dispose()
+  })
+
+  it("FR-012: 断线期连续 PTY resize 只缓存最新尺寸，重连恢复后合并发送 1 次最终尺寸", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http)
+    await vi.advanceTimersByTimeAsync(0)
+    FakeEventSource.all[0].hello(false)
+    FakeSocket.all[0].open()
+
+    // 先 attach 终端
+    const attachPromise = remote.call("terminal_attach_channel", {
+      terminalId: "t1",
+      clientId: "c1",
+      onOutput: "__CHANNEL__:11",
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    http.calls()[0].resolve(json({ terminalId: "t1", sequence: 1 }))
+    await attachPromise
+
+    // 模拟终端专线断线重连中
+    FakeSocket.all[0].drop()
+    await vi.advanceTimersByTimeAsync(0)
+
+    // 断线期间连续触发 5 次不同尺寸 resize
+    const sizes = [
+      { rows: 24, cols: 80 },
+      { rows: 26, cols: 90 },
+      { rows: 28, cols: 100 },
+      { rows: 30, cols: 110 },
+      { rows: 36, cols: 120 },
+    ]
+    const resizePromises = sizes.map((size) =>
+      remote.call("terminal_resize_attached", {
+        terminalId: "t1",
+        clientId: "c1",
+        ...size,
+      })
+    )
+    await vi.advanceTimersByTimeAsync(0)
+
+    // 断线期间 0 次 resize 发往底层 HTTP
+    const resizeCallsOffline = http
+      .calls()
+      .filter((c) => c.path === "/__berth/invoke/terminal_resize_attached")
+    expect(resizeCallsOffline).toHaveLength(0)
+
+    // 专线重连恢复（resumed=true）：仅合并发送 1 次最终尺寸 (36x120)
+    FakeSocket.all[1].open(true)
+    await vi.advanceTimersByTimeAsync(0)
+
+    const resizeCallsAfter = http
+      .calls()
+      .filter((c) => c.path === "/__berth/invoke/terminal_resize_attached")
+    expect(resizeCallsAfter).toHaveLength(1)
+    const sentBody = JSON.parse(
+      new TextDecoder().decode(resizeCallsAfter[0].init.body as Uint8Array)
+    )
+    expect(sentBody).toEqual({ ch: 11, rows: 36, cols: 120 })
+
+    resizeCallsAfter[0].resolve(
+      json({ terminalId: "t1", rows: 36, cols: 120, sequence: 2 })
+    )
+    const results = await Promise.all(resizePromises)
+    for (const res of results) {
+      expect(res).toEqual({
+        terminalId: "t1",
+        rows: 36,
+        cols: 120,
+        sequence: 2,
+      })
+    }
+
+    remote.dispose()
+  })
 })

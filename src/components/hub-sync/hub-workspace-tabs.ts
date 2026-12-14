@@ -2,9 +2,7 @@
 
 import {
   buildHubNoteTabId,
-  buildHubTaskTabId,
   type HubNoteWorkspaceTab,
-  type HubTaskWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -43,39 +41,6 @@ export function openHubNoteTab(noteId: string | null, title: string): void {
   })
 }
 
-/** 在主阅读区打开（或激活）Hub 共享全局任务 Tab；taskId 为 null 表示新建。 */
-export function openHubTaskTab(taskId: string | null, title: string): void {
-  const id = buildHubTaskTabId(taskId)
-  const fileStore = useWorkspaceFileStore.getState()
-  const existing = fileStore.fileTabs.find((tab) => tab.id === id)
-  if (!existing) {
-    const next: HubTaskWorkspaceTab = {
-      id,
-      folderId: null,
-      kind: "hub-task",
-      taskId,
-      lifetime: "global",
-      title,
-      description: title,
-      path: null,
-      readonly: true,
-      loading: false,
-      saveState: "idle",
-      saveError: null,
-    }
-    fileStore.insertFileTab(next)
-  } else if (existing.title !== title && title.trim()) {
-    updateHubWorkspaceTabTitle(id, title)
-  }
-  fileStore.setActiveFileTabId(id)
-  useAppUiStore.setState({ projectHomeOver: null })
-  useWorkspaceLayoutStore.getState().selectWorkspaceTab({
-    kind: "file",
-    id,
-    type: "hub-task",
-  })
-}
-
 /** 更新指定 Hub Tab 的显示标题。 */
 export function updateHubWorkspaceTabTitle(tabId: string, title: string): void {
   const trimmed = title.trim()
@@ -102,16 +67,12 @@ export function closeHubWorkspaceTab(tabId: string): void {
   }
 }
 
-/** R17：切域 / 同地址换凭据 / 退网 / 撤权时，立即关闭所有已打开的 Hub 共享笔记与任务 Tab，防止串域残留。 */
+/** R17：切域 / 同地址换凭据 / 退网 / 撤权时，立即关闭所有已打开的 Hub 共享笔记 Tab，防止串域残留。 */
 export function closeAllHubWorkspaceTabs(): void {
   const fileStore = useWorkspaceFileStore.getState()
-  const hasHubTab = fileStore.fileTabs.some(
-    (tab) => tab.kind === "hub-note" || tab.kind === "hub-task"
-  )
+  const hasHubTab = fileStore.fileTabs.some((tab) => tab.kind === "hub-note")
   if (!hasHubTab) return
-  const nextTabs = fileStore.fileTabs.filter(
-    (tab) => tab.kind !== "hub-note" && tab.kind !== "hub-task"
-  )
+  const nextTabs = fileStore.fileTabs.filter((tab) => tab.kind !== "hub-note")
   fileStore.setFileTabs(nextTabs)
   if (
     fileStore.activeFileTabId &&

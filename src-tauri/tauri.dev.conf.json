@@ -1,7 +1,0 @@
-{
-  "productName": "berth-dev",
-  "identifier": "app.berth.dev",
-  "bundle": {
-    "externalBin": ["binaries/berth-cli"]
-  }
-}

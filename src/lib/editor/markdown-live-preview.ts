@@ -18,17 +18,11 @@ import {
   type WikiEmbedLoader,
 } from "./markdown-embeds"
 import { syntaxTree } from "@codemirror/language"
-import {
-  EditorState,
-  StateField,
-  type Extension,
-  type Range,
-} from "@codemirror/state"
+import { EditorState, type Extension, type Range } from "@codemirror/state"
 import {
   Decoration,
   EditorView,
   ViewPlugin,
-  WidgetType,
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view"
@@ -39,12 +33,10 @@ export interface MarkdownLivePreviewOptions {
   openCodePath: (code: string) => (() => void) | null
   /** 把图片引用解析成可显示的 URL（本地文件读成 data URL）；null = 不显示 */
   resolveImage: (src: string) => Promise<string | null>
-  /** `[[双链]]` 的解析 / 补全 / 打开；只在知识库笔记里生效（shouldResolve） */
+  /** `[[双链]]` 的显示与解析 */
   wikiLinks: WikiLinksConfig
   /** `![[目标]]` 嵌入：解析成可显示的 URL；画板带 openPath，点击时交给 open */
   wikiEmbed: { load: WikiEmbedLoader; open: (path: string) => void }
-  /** 文档首尾的宿主容器（React portal 渲染属性栏 / 关系区），随正文滚动 */
-  slots?: { top: HTMLElement; bottom: HTMLElement }
 }
 
 /**
@@ -58,7 +50,6 @@ export function markdownLivePreview({
   resolveImage,
   wikiLinks: wikiLinksConfig,
   wikiEmbed,
-  slots,
 }: MarkdownLivePreviewOptions): Extension {
   return [
     // frontmatter 按 YAML 解析，否则 `key: v` + `---` 会被当成 setext 标题；
@@ -80,7 +71,6 @@ export function markdownLivePreview({
     wikiEmbeds(wikiEmbed.load, wikiEmbed.open),
     wikiLinks(wikiLinksConfig),
     clickToOpen(onLinkClick, openCodePath),
-    slots ? slotBlocks(slots.top, slots.bottom) : [],
     EditorView.editorAttributes.of({ class: "atomic-cm-editor" }),
     EditorView.lineWrapping,
   ]
@@ -204,45 +194,4 @@ function clickToOpen(
     },
     { decorations: (plugin) => plugin.decorations }
   )
-}
-
-// 宿主容器部件：直接挂调用方持有的稳定元素，CodeMirror 虚拟化卸载 / 重挂时 portal 内容不丢
-class SlotWidget extends WidgetType {
-  constructor(readonly element: HTMLElement) {
-    super()
-  }
-
-  eq(other: SlotWidget) {
-    return other.element === this.element
-  }
-
-  toDOM() {
-    return this.element
-  }
-
-  // 事件交给容器里的 React 组件处理
-  ignoreEvent() {
-    return true
-  }
-}
-
-function slotBlocks(top: HTMLElement, bottom: HTMLElement) {
-  const build = (state: EditorState) =>
-    Decoration.set([
-      Decoration.widget({
-        widget: new SlotWidget(top),
-        block: true,
-        side: -1,
-      }).range(0),
-      Decoration.widget({
-        widget: new SlotWidget(bottom),
-        block: true,
-        side: 1,
-      }).range(state.doc.length),
-    ])
-  return StateField.define<DecorationSet>({
-    create: build,
-    update: (deco, tr) => (tr.docChanged ? build(tr.state) : deco),
-    provide: (field) => EditorView.decorations.from(field),
-  })
 }

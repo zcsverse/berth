@@ -43,6 +43,7 @@ local_checks() {
 $types"
   (cd "$dev" && pnpm test) || die "前端单元测试（vitest）没过"
   (cd "$dev" && scripts/publish-plugins --check dev) || die "插件版本号校验未通过"
+  "$dev/scripts/check-berth-home-paths.sh" || die "用户资产路径检查未通过"
 }
 
 # 等公开仓库 main 当前快照上某个工作流跑完；不绿就停，不打 tag。
@@ -111,7 +112,10 @@ git -C "$main" merge -q --ff-only origin/main
 git -C "$main" merge --no-edit dev
 
 (cd "$main" && node scripts/set-version.mjs "$version")
-git -C "$main" add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+git -C "$main" add package.json electron/package.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+if git -C "$main" ls-files --error-unmatch electron/package-lock.json >/dev/null 2>&1; then
+  git -C "$main" add electron/package-lock.json
+fi
 # 同一版本号重跑（上次停在公开 Test）时版本号已改过，没有可提交的
 git -C "$main" diff --cached --quiet || git -C "$main" commit -q -m "chore(release): 发布 $version"
 git -C "$main" push origin main

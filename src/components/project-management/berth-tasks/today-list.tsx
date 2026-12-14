@@ -3,6 +3,21 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import { Check, Lightbulb, Plus, Send, X } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Textarea } from "@/components/ui/textarea"
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import {
+  hasTextLibrary,
+  subscribeHubSyncCatalogSynced,
+  subscribeHubSyncChanges,
+  subscribeHubSyncStatus,
+} from "@/lib/transport"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { createTask } from "@/lib/agent/berth-tasks"
@@ -11,7 +26,7 @@ import { toast } from "@/lib/notify"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { cn } from "@/lib/utils"
 
-/** 个人打卡与提醒：后端直接读写 `<data_dir>/personal/*.md`，不分项目，GUI 与 Agent MCP 共用同一份。 */
+/** 个人打卡与提醒：单机用文件，入网后只使用 Hub，不分项目，GUI 与 Agent MCP 共用同一份。 */
 interface Todo {
   id: string
   title: string
@@ -21,12 +36,16 @@ interface Todo {
   log: string[]
   streak: number
   path: string
+  revision?: number
+  markdown?: string
 }
 
 interface TodosList {
   today: string
   dir: string
   items: Todo[]
+  readonly?: boolean
+  generation?: number
 }
 
 /** 本地日期 `YYYY-MM-DD`（与插件 `dayOf` 一致）。 */
@@ -43,10 +62,14 @@ export function TodayList({
   folderId,
   active,
 }: {
-  folderId: number
+  folderId?: number
   active: boolean
 }) {
   const t = useTranslations("BerthTasks.todo")
+  const hub = useTranslations("HubSync")
+  const [editing, setEditing] = useState<Todo | null>(null)
+  const request = useRef(0)
+  const generation = useRef<number | undefined>(undefined)
   const locale = useLocale()
   const { send } = useSendToAgent()
   const [data, setData] = useState<TodosList | null>(null)
@@ -69,40 +92,77 @@ export function TodayList({
     []
   )
 
-  const load = useCallback(
-    () =>
-      call<TodosList>("list")
-        .then((list) => {
-          setData(list)
-          setError(null)
-        })
-        .catch((cause) => setError(String((cause as Error)?.message ?? cause))),
-    [call]
-  )
+  const load = useCallback(async () => {
+    const token = ++request.current
+    try {
+      const list = await call<TodosList>("list")
+      if (token !== request.current) return
+      if (generation.current !== list.generation) {
+        setEditing(null)
+        setAdding(null)
+        generation.current = list.generation
+      }
+      setData(list)
+      setError(null)
+    } catch (cause) {
+      if (token === request.current)
+        setError(String((cause as Error)?.message ?? cause))
+    }
+  }, [call])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    if (!active) return
+    const subs = [
+      subscribeHubSyncChanges((header) => {
+        if (header.kind === "todo") void load()
+      }),
+      subscribeHubSyncCatalogSynced(load),
+      subscribeHubSyncStatus((status) => {
+        if (
+          !hasTextLibrary(status) ||
+          (generation.current != null &&
+            generation.current !== status.sessionGeneration)
+        ) {
+          setEditing(null)
+          setAdding(null)
+          setData(null)
+        }
+        void load()
+      }),
+    ]
+    let mounted = true
+    void Promise.allSettled(subs).then(() => {
+      if (mounted) void load()
+    })
+    return () => {
+      mounted = false
+      for (const sub of subs) void sub.then((stop) => stop()).catch(() => {})
+    }
+  }, [active, load])
   // Agent 经 MCP 或直接改了 personal/*.md 也会推送刷新
   useDataReload(PERSONAL_TODOS_TOPIC, load, active)
 
   const act = async (action: string, params: Record<string, unknown>) => {
     try {
-      await call(action, params)
+      await call(action, { ...params, generation: data?.generation })
+      return true
     } catch (cause) {
       toast.error(String((cause as Error)?.message ?? cause))
+      return false
+    } finally {
+      await load()
     }
-    await load()
   }
 
   /** 提醒要认真做了：记成想法（原话是提醒标题）并打开，提醒本身删掉。 */
   const expand = async (todo: Todo) => {
+    if (folderId == null) return
     const response = await createTask(folderId, {
       title: todo.title.slice(0, 60),
-      idea: todo.title,
+      idea: todo.markdown || todo.title,
     })
     if (!response.ok) return void toast.error(response.error.message)
-    await act("remove", { id: todo.id })
+    await act("remove", { id: todo.id, revision: todo.revision })
     workspace.openTaskTab({
       folderId,
       taskDirName: response.result.taskDirName,
@@ -121,6 +181,8 @@ export function TodayList({
     )
   }
 
+  const latest = editing && data.items.find((todo) => todo.id === editing.id)
+  const stale = editing && latest?.revision !== editing.revision
   const isDaily = (todo: Todo) => todo.kind === "打卡"
   const daily = data.items.filter(isDaily)
   const reminders = data.items.filter(
@@ -152,12 +214,13 @@ export function TodayList({
           className="ml-auto rounded p-0.5 opacity-0 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/heading:opacity-100"
           aria-label={kind === "daily" ? t("newDaily") : t("newReminder")}
           title={kind === "daily" ? t("newDaily") : t("newReminder")}
+          disabled={data.readonly}
           onClick={() => setAdding(kind)}
         >
           <Plus aria-hidden="true" className="size-3.5" />
         </button>
       </h3>
-      {adding === kind ? (
+      {adding === kind && !data.readonly ? (
         <AddInput
           placeholder={
             kind === "daily" ? t("dailyPlaceholder") : t("reminderPlaceholder")
@@ -193,7 +256,14 @@ export function TodayList({
                       ? "border-chart-2 bg-chart-2 text-background"
                       : "border-muted-foreground/70 hover:border-foreground"
                   )}
-                  onClick={() => void act("toggle", { id: todo.id })}
+                  disabled={data.readonly}
+                  onClick={() =>
+                    void act("toggle", {
+                      id: todo.id,
+                      checked: !done,
+                      day: data.today,
+                    })
+                  }
                 >
                   {done ? (
                     <Check
@@ -206,7 +276,9 @@ export function TodayList({
                 <button
                   type="button"
                   onClick={() => {
-                    if (todo.path) {
+                    if (todo.revision != null) {
+                      setEditing(todo)
+                    } else if (todo.path) {
                       void workspace.openFilePreview(todo.path, { folderId })
                     }
                   }}
@@ -234,18 +306,19 @@ export function TodayList({
                       : null}
                 </span>
                 <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-                  {!isDaily(todo) && !done ? (
+                  {folderId != null && !isDaily(todo) && !done ? (
                     <button
                       type="button"
                       className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                       title={t("expandToIdea")}
                       aria-label={t("expandToIdea")}
+                      disabled={data.readonly}
                       onClick={() => void expand(todo)}
                     >
                       <Lightbulb aria-hidden="true" className="size-3.5" />
                     </button>
                   ) : null}
-                  {!isDaily(todo) && !done ? (
+                  {folderId != null && !isDaily(todo) && !done ? (
                     <button
                       type="button"
                       className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -263,7 +336,13 @@ export function TodayList({
                     className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-destructive"
                     title={t("remove")}
                     aria-label={t("remove")}
-                    onClick={() => void act("remove", { id: todo.id })}
+                    disabled={data.readonly}
+                    onClick={() =>
+                      void act("remove", {
+                        id: todo.id,
+                        revision: todo.revision,
+                      })
+                    }
                   >
                     <X aria-hidden="true" className="size-3.5" />
                   </button>
@@ -281,9 +360,71 @@ export function TodayList({
       <div className="flex items-baseline justify-between px-2">
         <span className="text-sm font-semibold">{date}</span>
         <span className="text-[11px] text-muted-foreground">
-          {left ? t("left", { count: left }) : t("allDone")}
+          {data.readonly
+            ? hub("readonly")
+            : left
+              ? t("left", { count: left })
+              : t("allDone")}
         </span>
       </div>
+      {editing ? (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setEditing(null)
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{editing.title}</DialogTitle>
+            </DialogHeader>
+            <Textarea
+              className="min-h-48"
+              aria-label={editing.title}
+              readOnly={data.readonly}
+              value={editing.markdown ?? ""}
+              onChange={(event) =>
+                setEditing({ ...editing, markdown: event.target.value })
+              }
+            />
+            {!data.readonly && (
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setEditing(null)}>
+                  {hub("cancel")}
+                </Button>
+                {stale &&
+                  (latest ? (
+                    <Button
+                      variant="outline"
+                      onClick={() => setEditing(latest)}
+                    >
+                      {hub("reload")}
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">
+                      {hub("deletedRemotely")}
+                    </span>
+                  ))}
+                <Button
+                  disabled={Boolean(stale)}
+                  onClick={async () => {
+                    if (
+                      await act("edit", {
+                        id: editing.id,
+                        revision: editing.revision,
+                        markdown: editing.markdown,
+                      })
+                    )
+                      setEditing(null)
+                  }}
+                >
+                  {hub("save")}
+                </Button>
+              </DialogFooter>
+            )}
+          </DialogContent>
+        </Dialog>
+      ) : null}
       {section("daily", t("daily"), daily, t("dailyEmpty"))}
       {section("none", t("reminders"), reminders, t("remindersEmpty"))}
     </section>

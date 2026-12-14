@@ -1,7 +1,8 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { getCurrentWindow, isDesktop } from "@/lib/platform"
+import { isDesktopApp } from "@/lib/desktop"
+import { getCurrentWindow } from "@/lib/platform"
 import { hasNativeWindowChrome } from "@/lib/window-chrome"
 import { useTranslations } from "next-intl"
 import { usePlatform } from "@/hooks/use-platform"
@@ -21,7 +22,7 @@ export function WindowControls() {
   > | null>(null)
 
   useEffect(() => {
-    if (!showControls || !isDesktop()) return
+    if (!showControls || !isDesktopApp()) return
 
     let disposed = false
     let unlistenResize: (() => void) | null = null
@@ -69,7 +70,7 @@ export function WindowControls() {
     }
   }, [showControls])
 
-  if (!showControls || !isDesktop()) return null
+  if (!showControls || !isDesktopApp()) return null
 
   return (
     <div className="flex h-full items-stretch [-webkit-app-region:no-drag]">

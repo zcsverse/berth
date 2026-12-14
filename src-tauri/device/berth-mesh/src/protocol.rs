@@ -137,6 +137,8 @@ pub enum SyncKind {
     Task,
     /// 显式共享的知识/笔记（`"knowledge"`）。
     Knowledge,
+    /// 跨设备共享的个人待办（"todo"）。
+    Todo,
     /// 信任设备间加密同步的模型服务商配置（`"provider"`）。
     Provider,
     /// 跨设备共享的轻量记忆条目（`"memory"`）。
@@ -148,12 +150,17 @@ pub enum SyncKind {
 }
 
 impl SyncKind {
+    pub(crate) fn is_text(&self) -> bool {
+        matches!(self, Self::Knowledge | Self::Todo)
+    }
+
     /// 返回资源类型对应的协议字符串标识。
     pub fn as_str(&self) -> &str {
         match self {
             Self::DeviceProject => "device_project",
             Self::Task => "task",
             Self::Knowledge => "knowledge",
+            Self::Todo => "todo",
             Self::Provider => "provider",
             Self::Memory => "memory",
             Self::Expert => "expert",
@@ -190,6 +197,7 @@ impl std::str::FromStr for SyncKind {
             "device_project" => Ok(Self::DeviceProject),
             "task" => Ok(Self::Task),
             "knowledge" => Ok(Self::Knowledge),
+            "todo" => Ok(Self::Todo),
             "provider" => Ok(Self::Provider),
             "memory" => Ok(Self::Memory),
             "expert" => Ok(Self::Expert),
@@ -319,10 +327,42 @@ pub enum GetItemOutcome {
 }
 
 /// `put_item` / `delete_item` 写入结果。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WriteItemOutcome {
     /// 写入或软删除已提交，返回最新轻量头。
     Applied(SyncItemHeader),
     /// 乐观锁版本冲突，拒绝静默覆盖。
     Conflict(SyncConflict),
+}
+
+pub(crate) const SYNC_BATCH_LIMIT: usize = 100;
+
+/// 一次性导入条目。只允许创建，重复提交不能覆盖后续修改或恢复墓碑。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportSyncItem {
+    /// 资源类型。
+    pub kind: SyncKind,
+    /// 由导入方稳定生成的标识。
+    pub id: String,
+    /// 目录信息。
+    pub meta: serde_json::Value,
+    /// 完整正文。
+    pub body: serde_json::Value,
+}
+
+impl SyncItemHeader {
+    pub(crate) fn with_body(&self, body: serde_json::Value) -> SyncItem {
+        SyncItem {
+            kind: self.kind.clone(),
+            id: self.id.clone(),
+            revision: self.revision,
+            seq: self.seq,
+            meta: self.meta.clone(),
+            body,
+            updated_at: self.updated_at,
+            updated_by: self.updated_by.clone(),
+            deleted: self.deleted,
+        }
+    }
 }

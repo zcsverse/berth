@@ -23,6 +23,7 @@ import {
   type IntlLocale,
 } from "@/lib/i18n"
 import { getSystemLanguageSettings } from "@/lib/api"
+import { isDesktopApp } from "@/lib/desktop/platform"
 import { subscribe } from "@/lib/platform"
 import { disposeTauriListener } from "@/lib/tauri-listener"
 import { AppBootLoading } from "@/components/layout/chrome/app-boot-loading"
@@ -225,12 +226,9 @@ export function AppI18nProvider({
     persistLanguageCookies(languageSettings, appLocale)
   }, [appLocale, languageSettings, languageSettingsLoaded])
 
-  // Push the resolved locale to the system tray menu (Tauri only). The
-  // tray was built once at app startup with whatever was persisted then,
-  // so without this it would stay stale after a language change.
+  // 将解析后的语言同步给桌面托盘菜单（Tauri / Electron 均生效）。
   useEffect(() => {
-    if (typeof window === "undefined") return
-    if (!("__TAURI_INTERNALS__" in window)) return
+    if (!isDesktopApp()) return
     void import("@/lib/api")
       .then((t) => t.setTrayLocale(appLocale))
       .catch(() => {

@@ -7,7 +7,7 @@ import { FileTabButton } from "@/components/files/file-viewer-runtime"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { getHubSessionKey } from "@/lib/transport"
+import { getHubSessionKey, hasTextLibrary } from "@/lib/transport"
 import {
   evaluateNoteDetailFreshness,
   useSharedKnowledge,
@@ -47,8 +47,6 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   const [detail, setDetail] = useState<SharedNoteDetail | null>(null)
   const [editing, setEditing] = useState<boolean>(isNew)
   const [title, setTitle] = useState("")
-  const [folder, setFolder] = useState("")
-  const [tagsRaw, setTagsRaw] = useState("")
   const [markdown, setMarkdown] = useState("")
   const [loading, setLoading] = useState(!isNew)
   const [busy, setBusy] = useState(false)
@@ -56,12 +54,14 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   const [conflictRev, setConflictRev] = useState<number | null>(null)
 
   // R17：切域 / 换凭据 / 退网 / 撤权时清理所有已打开的 Hub Tab，防止串域残留。
-  const sessionKey = getHubSessionKey(status)
+  const sessionKey = status ? getHubSessionKey(status) : null
   const sessionKeyRef = useRef(sessionKey)
   const loadSeqRef = useRef(0)
   useEffect(() => {
-    if (sessionKeyRef.current !== sessionKey) {
-      sessionKeyRef.current = sessionKey
+    if (!sessionKey) return
+    const previous = sessionKeyRef.current
+    sessionKeyRef.current = sessionKey
+    if (previous !== null && previous !== sessionKey) {
       loadSeqRef.current += 1
       closeAllHubWorkspaceTabs()
     }
@@ -69,8 +69,6 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
 
   const syncFormFromDetail = useCallback((next: SharedNoteDetail) => {
     setTitle(next.summary.title)
-    setFolder(next.summary.folder ?? "")
-    setTagsRaw(next.summary.tags.join(", "))
     setMarkdown(next.body.markdown)
   }, [])
 
@@ -108,18 +106,15 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     [acknowledgeNoteRefresh, loadNote, syncFormFromDetail, tab.id]
   )
 
+  const available = hasTextLibrary(status)
   useEffect(() => {
-    if (tab.noteId) {
+    if (tab.noteId && sessionKey && available) {
       void fetchNote(tab.noteId)
     }
-  }, [fetchNote, tab.noteId])
+  }, [fetchNote, tab.noteId, sessionKey, available])
 
   const handleSave = useCallback(async () => {
     if (!canWrite || busy || !title.trim()) return
-    const tags = tagsRaw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
     setBusy(true)
     setError(null)
     setConflictRev(null)
@@ -127,8 +122,6 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
       if (isNew) {
         const res = await createNote({
           title,
-          folder: folder.trim() || null,
-          tags,
           markdown,
         })
         if (res.status === "applied") {
@@ -142,8 +135,6 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
           id: detail.summary.id,
           baseRev: detail.summary.revision,
           title,
-          folder: folder.trim() || null,
-          tags,
           markdown,
           baseMeta: detail.rawMeta,
           baseBody: detail.rawBody,
@@ -166,11 +157,9 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     createNote,
     detail,
     fetchNote,
-    folder,
     isNew,
     markdown,
     tab.id,
-    tagsRaw,
     title,
     updateNote,
   ])
@@ -210,15 +199,16 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     setEditing(false)
   }, [detail, isNew, syncFormFromDetail, tab.id])
 
-  const freshness = detail
-    ? evaluateNoteDetailFreshness(detail, headers, staleNoteIds)
-    : "fresh"
+  const freshness =
+    detail && status
+      ? evaluateNoteDetailFreshness(detail, headers, staleNoteIds)
+      : "fresh"
 
   const displayTags = detail?.summary.tags ?? []
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      {!isNew && canWrite ? (
+      {!isNew && canWrite && detail ? (
         <FileTabButton
           icon={editing ? Eye : Pencil}
           label={editing ? t("preview") : t("edit")}
@@ -232,7 +222,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
           }}
         />
       ) : null}
-      {!isNew && tab.noteId ? (
+      {!isNew && tab.noteId && !editing ? (
         <FileTabButton
           icon={RefreshCw}
           label={t("refresh")}
@@ -249,7 +239,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
 
       {(!canWrite || error || conflictRev != null || freshness !== "fresh") && (
         <div className="shrink-0 space-y-1.5 border-b border-border/60 px-6 py-2 text-xs">
-          {!canWrite ? (
+          {status && !canWrite ? (
             <div className="text-muted-foreground">
               {status?.online ? t("readonly") : t("offline")}
             </div>
@@ -306,30 +296,14 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder={t("titlePlaceholder")}
-            disabled={!canWrite || busy}
+            readOnly={!canWrite || busy}
             className="h-10 text-base font-semibold"
           />
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <Input
-              value={folder}
-              onChange={(e) => setFolder(e.target.value)}
-              placeholder={t("folderPlaceholder")}
-              disabled={!canWrite || busy}
-              className="h-8 text-xs"
-            />
-            <Input
-              value={tagsRaw}
-              onChange={(e) => setTagsRaw(e.target.value)}
-              placeholder={t("tagsPlaceholder")}
-              disabled={!canWrite || busy}
-              className="h-8 text-xs"
-            />
-          </div>
           <textarea
             value={markdown}
             onChange={(e) => setMarkdown(e.target.value)}
             placeholder={t("markdownPlaceholder")}
-            disabled={!canWrite || busy}
+            readOnly={!canWrite || busy}
             className="min-h-[24rem] flex-1 resize-none rounded-md border border-input bg-background p-3 font-mono text-sm leading-relaxed outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
           />
           <div className="flex shrink-0 items-center justify-end gap-2">

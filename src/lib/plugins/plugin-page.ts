@@ -1,6 +1,7 @@
 import { readWorkspaceFileBase64 } from "@/lib/api"
 import { openPdfSource, type PdfSource } from "@/lib/pdf/pdf-source"
 import { openUrl } from "@/lib/platform"
+import { getElectronBridge, isElectronApp } from "@/lib/desktop/platform"
 import { isRemoteBrowser } from "@/lib/transport/detect"
 import { randomUUID } from "@/lib/utils"
 import {
@@ -120,13 +121,17 @@ function notifyEditorViews(source: PageHost) {
  */
 export function pluginAssetUrl(plugin: string, path: string): string {
   const rel = [plugin, ...path.split("/")].map(encodeURIComponent).join("/")
+  const token =
+    typeof window === "undefined"
+      ? "-"
+      : ((window as { __BERTH_PLUGIN_TOKEN__?: string })
+          .__BERTH_PLUGIN_TOKEN__ ?? "-")
   if (isRemoteBrowser() || typeof window === "undefined") {
-    const token =
-      typeof window === "undefined"
-        ? "-"
-        : ((window as { __BERTH_PLUGIN_TOKEN__?: string })
-            .__BERTH_PLUGIN_TOKEN__ ?? "-")
     return `/__berth/plugin/${token}/${rel}`
+  }
+  const electronBridge = getElectronBridge()
+  if (electronBridge) {
+    return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/plugin/${token}/${rel}`
   }
   const internals = (
     window as {
@@ -144,10 +149,12 @@ export function pluginAssetUrl(plugin: string, path: string): string {
 
 /**
  * iframe 的 sandbox：桌面协议与主窗口不同源，带 allow-same-origin 页面才能读自己的资源与存储；
- * 远程浏览器里资源与主页面同源，带上它页面就能碰到宿主，所以不带（不透明源，资源回 CORS 头）。
+ * 远程浏览器或 Electron 经宿主 HTTP 加载时资源与宿主同源，不带 allow-same-origin 以保证隔离。
  */
 export function pluginFrameSandbox(): string {
-  return isRemoteBrowser() ? "allow-scripts" : "allow-scripts allow-same-origin"
+  return isRemoteBrowser() || isElectronApp()
+    ? "allow-scripts"
+    : "allow-scripts allow-same-origin"
 }
 
 /** 宿主主题变量，以 `--berth-*` 交给页面（§2.5）。 */
@@ -198,9 +205,13 @@ function platform(): "linux" | "darwin" | "windows" {
 
 let versionPromise: Promise<string> | null = null
 function berthVersion(): Promise<string> {
-  versionPromise ??= import("@tauri-apps/api/app")
-    .then(({ getVersion }) => getVersion())
-    .catch(() => "")
+  versionPromise ??= (async () => {
+    const electronBridge = getElectronBridge()
+    if (electronBridge) {
+      return electronBridge.getVersion()
+    }
+    return ""
+  })().catch(() => "")
   return versionPromise
 }
 

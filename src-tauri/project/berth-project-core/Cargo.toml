@@ -8,13 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+berth-mesh = { path = "../../device/berth-mesh", default-features = false, optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
 async-trait = "0.1"
 # 任务归档时按 sessions.json 读各 Agent 的会话。
 berth-tool-core = { path = "../../tool/berth-tool-core" }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
-# `.berth/knowledge` 扫描（knowledge 模块）：与 GUI 同版本。
-pulldown-cmark = "0.13"
 serde_yaml = "0.9"
 walkdir = "2"
 # 空间成员的同步只读查询（`space`，路径解析在同步代码里）；与 berth-tool-core 同版本，不新增编译单元。
@@ -41,6 +41,7 @@ urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [features]
+mesh = ["dep:berth-mesh", "dep:tokio"]
 # `space::testing`：别的 crate 的测试登记临时空间。
 testing = []
 

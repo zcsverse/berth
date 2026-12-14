@@ -126,6 +126,8 @@ const sessions = vi.hoisted(
     [] as {
       base: () => Promise<string>
       request: (path: string, init: RequestInit) => Promise<Response>
+      deliver: (channel: number, packet: unknown) => void
+      alive: (channel: number) => boolean
       onEvent: (name: string, payload: unknown) => void
     }[]
 )
@@ -133,10 +135,17 @@ vi.mock("./remote-line", () => ({
   createRemoteSession: (options: {
     base: () => Promise<string>
     request: (path: string, init: RequestInit) => Promise<Response>
+    deliver: (channel: number, packet: unknown) => void
+    alive: (channel: number) => boolean
     onEvent: (name: string, payload: unknown) => void
   }) => {
     sessions.push(options)
-    return { open: true, setEvents: () => {}, call: async () => null }
+    return {
+      open: true,
+      setEvents: () => {},
+      call: async () => null,
+      dispose: () => {},
+    }
   },
 }))
 
@@ -328,5 +337,83 @@ describe("device terminal inventory", () => {
 
     adoptNodeTerminals(98, null)
     expect((await listDeviceTerminals(() => true)).authoritative).toEqual([])
+  })
+
+  it("routes device base/request via hostBaseUrl + /__berth/device/<id> in Electron without Tauri invoke", async () => {
+    const originalWindow = globalThis.window
+    const originalFetch = globalThis.fetch
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+    )
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          berthDesktop: {
+            isDesktop: true,
+            hostBaseUrl: "http://127.0.0.1:45678",
+            reloadWindow: async () => {},
+            getVersion: async () => "0.43.0",
+            exit: async () => {},
+          },
+        },
+      })
+      globalThis.fetch = fetchMock as typeof fetch
+      invokeMock.mockClear()
+
+      deviceSession(55, async () => 50555)
+      const session = sessions.at(-1)!
+
+      // base() 走 hostBaseUrl + /__berth/device/55
+      expect(await session.base()).toBe(
+        "http://127.0.0.1:45678/__berth/device/55"
+      )
+
+      // request() 走 fetch 且保留 AbortSignal，不触发 Tauri invoke
+      const controller = new AbortController()
+      const res = await session.request("/__berth/call", {
+        method: "POST",
+        body: "{}",
+        signal: controller.signal,
+      })
+      expect(res.status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:45678/__berth/device/55/__berth/call",
+        expect.objectContaining({
+          method: "POST",
+          body: "{}",
+          signal: controller.signal,
+        })
+      )
+      expect(invokeMock).not.toHaveBeenCalled()
+
+      // AbortSignal 中止语义保留
+      controller.abort()
+      await expect(
+        session.request("/__berth/call", {
+          method: "POST",
+          signal: controller.signal,
+        })
+      ).rejects.toThrow("Aborted")
+
+      // 无 __TAURI_INTERNALS__ 时 alive/deliver 安全工作不抛错
+      expect(session.alive(999)).toBe(false)
+      expect(() =>
+        session.deliver(999, { index: 0, message: new ArrayBuffer(0) })
+      ).not.toThrow()
+    } finally {
+      forgetDevice(55)
+      globalThis.fetch = originalFetch
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: originalWindow,
+      })
+    }
   })
 })

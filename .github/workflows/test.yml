@@ -44,8 +44,14 @@ jobs:
       - name: Lint
         run: pnpm eslint .
 
+      - name: BERTH_HOME asset paths
+        run: scripts/check-berth-home-paths.sh
+
       - name: Unit tests (vitest)
         run: pnpm test
+
+      - name: Electron unit tests (node --test)
+        run: node --test electron/desktop-rpc.test.cjs electron/browser-manager.test.cjs
 
       - name: Static export build
         run: pnpm build
@@ -60,21 +66,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest, windows-latest]
-        include:
-          # `test-utils` exposes test scaffolding (AppState::new_for_test,
-          # EventEmitter::test_web_only, ConnectionManager::insert_test_connection,
-          # parser `with_base_dir`, `db::test_helpers`) for integration tests
-          # under `tests/`. Without the flag those items are physically
-          # uncompiled, so integration tests would fail to link.
-          - cargo_args: "--features test-utils"
-            # Desktop clippy must lint integration tests too, so it picks up
-            # `--all-targets`. test-utils is already on, so tests compile.
-            clippy_args: "--all-targets --features test-utils"
     steps:
       - uses: actions/checkout@v4
 
-      # 钉住与本地一致的版本：1.100 起 cargo 的 build 目录改为 build/<包>/<hash>，tauri-build 2.6
-      # 按旧布局推算 target 目录，复制 sidecar 时撞上 build/berth-cli 目录而失败（v0.38.2 Linux 构建）。
+      # 钉住与本地一致的 Rust 工具链版本，避免 CI 与本地编译器差异
       - name: Install Rust 1.96.1
         uses: dtolnay/rust-toolchain@master
         with:
@@ -88,34 +83,18 @@ jobs:
           shared-key: test-${{ matrix.os }}
           cache-on-failure: true
 
-      - name: Cache CEF
-        uses: ./.github/actions/cef-cache
-        with:
-          target: ${{ matrix.os }}
-
       # berth-remote-env 用 winfsp 的 system feature：构建时从注册表找 WinFsp 头文件与导入库，运行时据此加载已安装的 DLL。
       - name: Install WinFsp
         if: matrix.os == 'windows-latest'
         run: choco install winfsp -y --no-progress
 
       - name: Install Linux desktop dependencies
-        # CEF runtime links GTK 4 (>= 4.14, shipped on Ubuntu 24.04); keyring / ksni link libdbus.
+        # keyring / ksni 链接 libdbus。
         if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libgtk-4-dev \
             libdbus-1-dev
-
-      - name: Prepare Tauri frontendDist placeholder
-        # Tauri's build script validates `frontendDist` and bundled resource
-        # paths during Rust compilation. The frontend job owns the real static
-        # export; Rust desktop cells only need the path to exist for tests.
-        if: true
-        shell: bash
-        run: |
-          mkdir -p out
-          printf '<!doctype html><html><body></body></html>\n' > out/index.html
 
       - name: Build berth-cli for terminal tests
         # 终端回归测试要真的拉起内置守护进程。放进 src-tauri/binaries/（与本地 sidecar
@@ -125,24 +104,28 @@ jobs:
         working-directory: src-tauri
         shell: bash
         run: |
-          cargo build -p berth-cli --bin berth
+          cargo build --locked -p berth-cli --bin berth
           mkdir -p binaries
           cp target/debug/berth binaries/berth-cli
 
       - name: cargo test
-        # Windows desktop test binaries link the Tauri runtime and can fail at
-        # process load on GitHub-hosted runners before Rust tests start. Keep
-        # compile coverage here; Linux/macOS desktop and Windows server cells
-        # run the executable test suites.
+        # Linux / macOS 跑完整测试；Windows 在 GitHub runner 上保留编译覆盖（--no-run）。
         working-directory: src-tauri
-        run: cargo test ${{ matrix.cargo_args }} ${{ matrix.os == 'windows-latest' && '--no-run' || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS="${{ matrix.os == 'windows-latest' && '--no-run' || '' }}"
+          cargo test --locked -p berth-core --features test-utils $EXTRA_ARGS
+          cargo test --locked -p berth-desktop-host $EXTRA_ARGS
+          cargo test --locked --workspace --exclude berth-core --exclude berth-desktop-host $EXTRA_ARGS
 
       - name: cargo clippy
-        # Clippy on each (os, mode) cell — desktop covers tauri-only code
-        # paths plus integration tests, server covers cfg-gated server-only
-        # code. Treat warnings as errors now that the 8 pre-existing
-        # advisories are cleared.
         working-directory: src-tauri
+        shell: bash
         # ponytail: result_large_err / doc_lazy_continuation / too_many_arguments / await_holding_lock
         # are allowed until the codebase is clean; revisit when these lints have < 10 hits.
-        run: cargo clippy ${{ matrix.clippy_args }} -- -D warnings -A clippy::result_large_err -A clippy::doc_lazy_continuation -A clippy::too_many_arguments -A clippy::await_holding_lock
+        run: |
+          set -euo pipefail
+          CLIPPY_FLAGS="-D warnings -A clippy::result_large_err -A clippy::doc_lazy_continuation -A clippy::too_many_arguments -A clippy::await_holding_lock"
+          cargo clippy --locked --workspace --all-targets -- $CLIPPY_FLAGS
+          cargo clippy --locked -p berth-core --all-targets --features test-utils -- $CLIPPY_FLAGS

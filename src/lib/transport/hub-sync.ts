@@ -3,7 +3,7 @@
  *
  * 与后端 `berth-core/src/commands/hub_sync.rs` 及 `berth-mesh/src/sync_client.rs` 对齐：
  * - 所有调用均经 `getTransport()` 发出，绝不直接调用 `invoke` / `fetch`；
- * - 目录流与实时推送事件只含轻量元数据，正文按需读取并命中 `304 Not Modified`；
+ * - 目录和事件只含元数据，知识和待办正文后台补齐，其他正文按需读取；
  * - 写入/删除透传乐观锁 `conflict`，离线时直接返回只读错误。
  */
 
@@ -13,6 +13,7 @@ import { getTransport, type UnsubscribeFn } from "./index"
 export type KnownSyncKind =
   | "device_project"
   | "task"
+  | "todo"
   | "knowledge"
   | "provider"
   | "memory"
@@ -68,6 +69,8 @@ export interface HubSyncStatus {
   lastError: string | null
   /** 不透明单调递增会话代次：任何切 Hub、退网或同地址换凭据均递增（R17）。 */
   sessionGeneration?: number
+  /** 未入网且本机库可用：知识与待办直接读写本机库（ADR-003）。 */
+  local?: boolean
 }
 
 /**
@@ -209,14 +212,16 @@ export async function hubSyncStatus(): Promise<HubSyncStatus> {
 
 /** 列出本地已同步的轻量目录条目（不含正文，离线可用）。 */
 export async function hubSyncList<TMeta = Record<string, unknown>>(
-  kind?: SyncKind
+  kind?: SyncKind,
+  query?: string
 ): Promise<SyncItemHeader<TMeta>[]> {
   return getTransport().call<SyncItemHeader<TMeta>[]>("hub_sync_list", {
     kind: kind ?? null,
+    ...(query?.trim() ? { query: query.trim() } : {}),
   })
 }
 
-/** 按需读取单条资源完整正文（在线走 `304 Not Modified`，离线回退本地有界 LRU 缓存）。 */
+/** 按需读取单条资源完整正文（知识和待办优先读本地缓存，其他资源按版本校验）。 */
 export async function hubSyncGetItem<
   TBody = unknown,
   TMeta = Record<string, unknown>,
@@ -329,6 +334,22 @@ export function isHubSyncConflict<TMeta = Record<string, unknown>>(
 }
 
 /** 判断当前状态是否允许发起在线写操作（未配置或离线只读均返回 `false`）。 */
+/** 知识与待办是否有库可读：入网读 Hub，未入网读本机库。 */
+export function hasTextLibrary(
+  status: HubSyncStatus | null | undefined
+): boolean {
+  return Boolean(
+    status && (status.local || (status.configured && !status.unauthorized))
+  )
+}
+
+/** 知识与待办能否写入：本机库随时可写，Hub 需在线。 */
+export function canWriteTextLibrary(
+  status: HubSyncStatus | null | undefined
+): boolean {
+  return Boolean(status?.local) || canWriteHubSync(status)
+}
+
 export function canWriteHubSync(
   status: HubSyncStatus | null | undefined
 ): boolean {
@@ -487,4 +508,19 @@ export async function hubSyncApplyAsset(params: {
 /** 判断错误是否因单机未配置 Hub 导致。 */
 export function isHubSyncNotConfiguredError(error: unknown): boolean {
   return parseHubSyncError(error)?.code === "not_configured"
+}
+
+/** 只有携带预览凭据时才提交该批本地知识和个人待办。 */
+export function hubSyncImportLocalAssets(preview?: string) {
+  return getTransport().call<{
+    preview: string
+    totalBytes: number
+    created: number
+    skipped: number
+    excluded: number
+    byKind: Record<string, { created: number }>
+  }>("hub_sync_import_local_assets", {
+    dryRun: !preview,
+    preview: preview ?? null,
+  })
 }

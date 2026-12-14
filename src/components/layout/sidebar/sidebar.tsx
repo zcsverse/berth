@@ -52,8 +52,8 @@ const LazyGroupPanel = lazy(() =>
 )
 
 const LazyMemoryPage = lazy(() =>
-  import("@/knowledge/pages/knowledge-sidebar").then((m) => ({
-    default: m.KnowledgeSidebar,
+  import("@/components/hub-sync/hub-shared-knowledge-view").then((m) => ({
+    default: m.HubSharedKnowledgeView,
   }))
 )
 
@@ -273,36 +273,22 @@ export const Sidebar = memo(function Sidebar() {
 
             {currentView === "tasks" && (
               <div className="h-full min-h-0 overflow-hidden">
-                {mainFolder ? (
-                  <Suspense fallback={tabFallback}>
-                    <LazyTasksPage
-                      folderId={mainFolder.id}
-                      folderPath={mainFolder.path}
-                      visible={isOpen && currentView === "tasks"}
-                      active={currentView === "tasks"}
-                      selectedAgent={mainFolder.default_agent_type ?? "claude"}
-                      onSelectAgent={() => {}}
-                    />
-                  </Suspense>
-                ) : (
-                  <AuxPanelNoFolderEmpty />
-                )}
+                <Suspense fallback={tabFallback}>
+                  <LazyTasksPage
+                    folderId={mainFolder?.id}
+                    visible={isOpen && currentView === "tasks"}
+                    active={currentView === "tasks"}
+                    selectedAgent={mainFolder?.default_agent_type ?? undefined}
+                  />
+                </Suspense>
               </div>
             )}
 
             {currentView === "memory" && (
               <div className="h-full min-h-0 overflow-hidden">
-                {mainFolder ? (
-                  <Suspense fallback={tabFallback}>
-                    <LazyMemoryPage
-                      folderId={mainFolder.id}
-                      folderPath={mainFolder.path}
-                      active={isOpen && currentView === "memory"}
-                    />
-                  </Suspense>
-                ) : (
-                  <AuxPanelNoFolderEmpty />
-                )}
+                <Suspense fallback={tabFallback}>
+                  <LazyMemoryPage />
+                </Suspense>
               </div>
             )}
 

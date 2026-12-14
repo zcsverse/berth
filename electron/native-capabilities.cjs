@@ -1,0 +1,733 @@
+"use strict"
+
+const fs = require("node:fs")
+const path = require("node:path")
+const { fileURLToPath, pathToFileURL } = require("node:url")
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
+
+// 1x1 透明 PNG，用于 webContents.startDrag 未指定图标时的最小合法占位图。
+const TRANSPARENT_1X1_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+/**
+ * 校验 IPC 调用方是否为主窗口自身 webContents，拒绝子帧/内置浏览器/非法来源。
+ */
+function isTrustedSender(sender, mainWindow) {
+  return Boolean(
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    sender &&
+    mainWindow.webContents &&
+    sender.id === mainWindow.webContents.id
+  )
+}
+
+function assertTrustedSender(event, getMainWindow) {
+  const win = typeof getMainWindow === "function" ? getMainWindow() : null
+  if (!isTrustedSender(event?.sender, win)) {
+    const err = new Error("Untrusted IPC sender")
+    err.code = "UNAUTHORIZED"
+    throw err
+  }
+  return win
+}
+
+/**
+ * 校验外部打开 URL 的协议白名单（仅允许 http: / https: / mailto:），防止协议注入攻击。
+ */
+function validateExternalUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    const err = new Error("Invalid URL: empty string")
+    err.code = "INVALID_PARAMS"
+    throw err
+  }
+  let parsed
+  try {
+    parsed = new URL(rawUrl.trim())
+  } catch {
+    const err = new Error(`Invalid URL syntax: ${rawUrl}`)
+    err.code = "INVALID_PARAMS"
+    throw err
+  }
+  if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+    const err = new Error(
+      `Blocked external URL protocol: ${parsed.protocol} (only http:, https:, mailto: allowed)`
+    )
+    err.code = "INVALID_PARAMS"
+    throw err
+  }
+  return parsed.toString()
+}
+
+function escapeXml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;")
+}
+
+function unescapeXml(str) {
+  return String(str)
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&")
+}
+
+/**
+ * 解析 Linux/通用 `text/uri-list` 或 `x-special/gnome-copied-files` 为本地路径数组。
+ */
+function parseFileUriList(rawText) {
+  if (typeof rawText !== "string" || !rawText) return []
+  const paths = []
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith("#") || line === "copy" || line === "cut") {
+      continue
+    }
+    if (line.startsWith("file://")) {
+      try {
+        paths.push(fileURLToPath(line))
+      } catch {
+        // 忽略无效 URI
+      }
+    }
+  }
+  return paths
+}
+
+/**
+ * 将本地文件路径数组编码为 `text/uri-list` 格式。
+ */
+function formatFileUriList(paths) {
+  if (!Array.isArray(paths)) return ""
+  return paths
+    .filter((p) => typeof p === "string" && p.trim())
+    .map((p) => pathToFileURL(path.resolve(p)).toString())
+    .join("\r\n")
+}
+
+/**
+ * 解析 macOS `NSFilenamesPboardType` XML plist 为路径数组。
+ */
+function parseMacPlistPaths(xmlText) {
+  if (typeof xmlText !== "string" || !xmlText) return []
+  const paths = []
+  const regex = /<string>([\s\S]*?)<\/string>/gi
+  let match
+  while ((match = regex.exec(xmlText)) !== null) {
+    const value = unescapeXml(match[1]).trim()
+    if (value) paths.push(value)
+  }
+  return paths
+}
+
+/**
+ * 将本地文件路径数组编码为 macOS `NSFilenamesPboardType` XML plist。
+ */
+function formatMacPlistPaths(paths) {
+  const items = (Array.isArray(paths) ? paths : [])
+    .filter((p) => typeof p === "string" && p.trim())
+    .map((p) => `  <string>${escapeXml(path.resolve(p))}</string>`)
+    .join("\n")
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` +
+    `<plist version="1.0">\n<array>\n${items}\n</array>\n</plist>\n`
+  )
+}
+
+/**
+ * 从系统剪贴板读取文件路径列表（macOS NSFilenamesPboardType / Linux text/uri-list）。
+ */
+function readClipboardFiles(clipboard, platform = process.platform) {
+  if (!clipboard) return []
+  if (platform === "darwin") {
+    const buf = clipboard.readBuffer("NSFilenamesPboardType")
+    if (buf && buf.length > 0) {
+      const parsed = parseMacPlistPaths(buf.toString("utf8"))
+      if (parsed.length > 0) return parsed
+    }
+    const fileUrl = clipboard.read("public.file-url")
+    return parseFileUriList(fileUrl)
+  }
+  if (platform === "win32") {
+    const buf = clipboard.readBuffer("FileNameW")
+    if (buf && buf.length > 0) {
+      const text = buf.toString("ucs2").replace(/\0+$/, "")
+      if (text) return [text]
+    }
+  }
+  // Linux 及兜底：优先读 text/uri-list，其次 x-special/gnome-copied-files
+  const uriBuf = clipboard.readBuffer("text/uri-list")
+  if (uriBuf && uriBuf.length > 0) {
+    const parsed = parseFileUriList(uriBuf.toString("utf8"))
+    if (parsed.length > 0) return parsed
+  }
+  const gnomeBuf = clipboard.readBuffer("x-special/gnome-copied-files")
+  if (gnomeBuf && gnomeBuf.length > 0) {
+    return parseFileUriList(gnomeBuf.toString("utf8"))
+  }
+  return []
+}
+
+/**
+ * 将文件路径列表写入系统剪贴板。
+ */
+function writeClipboardFiles(clipboard, paths, platform = process.platform) {
+  if (!clipboard || !Array.isArray(paths)) return
+  const normalized = paths
+    .filter((p) => typeof p === "string" && p.trim())
+    .map((p) => path.resolve(p))
+  if (normalized.length === 0) return
+
+  if (platform === "darwin") {
+    const plist = formatMacPlistPaths(normalized)
+    clipboard.writeBuffer("NSFilenamesPboardType", Buffer.from(plist, "utf8"))
+    return
+  }
+
+  const uriList = formatFileUriList(normalized)
+  if (!uriList) return
+  clipboard.writeBuffer("text/uri-list", Buffer.from(`${uriList}\r\n`, "utf8"))
+  if (platform === "linux") {
+    const gnomePayload = `copy\n${uriList.replace(/\r\n/g, "\n")}`
+    clipboard.writeBuffer(
+      "x-special/gnome-copied-files",
+      Buffer.from(gnomePayload, "utf8")
+    )
+  }
+}
+
+/**
+ * 使用 Electron 原生 webContents.startDrag 发起拖出（替代旧 file_drag.rs）。
+ */
+function startFileDrag(sender, paths, iconPath, nativeImage) {
+  const validPaths = (Array.isArray(paths) ? paths : [])
+    .filter((p) => typeof p === "string" && p.trim())
+    .map((p) => path.resolve(p))
+    .filter((p) => fs.existsSync(p))
+  if (validPaths.length === 0) return
+
+  let icon = null
+  if (
+    typeof iconPath === "string" &&
+    iconPath.trim() &&
+    fs.existsSync(iconPath)
+  ) {
+    icon = nativeImage.createFromPath(iconPath)
+  }
+  if (!icon || icon.isEmpty()) {
+    icon = nativeImage.createFromDataURL(TRANSPARENT_1X1_PNG_DATA_URL)
+  }
+  sender.startDrag({
+    file: validPaths[0],
+    files: validPaths,
+    icon,
+  })
+}
+
+/**
+ * 将 electron-updater 返回的 releaseNotes 归一化为纯字符串。
+ */
+function normalizeReleaseNotes(releaseNotes) {
+  if (typeof releaseNotes === "string") {
+    return releaseNotes.trim() || undefined
+  }
+  if (Array.isArray(releaseNotes)) {
+    const parts = releaseNotes
+      .map((entry) =>
+        typeof entry?.note === "string" ? entry.note.trim() : ""
+      )
+      .filter(Boolean)
+    return parts.length > 0 ? parts.join("\n\n") : undefined
+  }
+  return undefined
+}
+
+/**
+ * 创建基于 electron-updater 的真实自动更新提供者（开发未打包态返回 null 保持安全空操作）。
+ */
+function createElectronUpdaterProvider({ app, log, loader } = {}) {
+  // 开发态未打包且未注入测试 loader 时，不做任何网络检查或安装操作。
+  if (!app?.isPackaged && typeof loader !== "function") {
+    return null
+  }
+
+  let mod = null
+  try {
+    mod = typeof loader === "function" ? loader() : require("electron-updater")
+  } catch (err) {
+    if (typeof log === "function") {
+      log(`electron-updater unavailable: ${err?.message || err}`)
+    }
+    return null
+  }
+
+  const autoUpdater = mod?.autoUpdater
+  if (!autoUpdater) {
+    return null
+  }
+
+  // 禁止后台静默下载与退出时自动安装，由前端状态机与 stopHostGracefully 显式协调。
+  autoUpdater.autoDownload = false
+  autoUpdater.autoInstallOnAppQuit = false
+  if (typeof log === "function") {
+    autoUpdater.logger = {
+      info: (msg) => log(String(msg)),
+      warn: (msg) => log(String(msg)),
+      error: (msg) => log(String(msg)),
+    }
+  } else if (log && typeof log === "object") {
+    autoUpdater.logger = log
+  }
+
+  return {
+    async check() {
+      const result = await autoUpdater.checkForUpdates()
+      const info = result?.updateInfo
+      const currentVersion =
+        typeof app?.getVersion === "function" ? app.getVersion() : ""
+      if (info?.version && info.version !== currentVersion) {
+        const notes = normalizeReleaseNotes(info.releaseNotes)
+        return notes !== undefined
+          ? { status: "available", version: info.version, notes }
+          : { status: "available", version: info.version }
+      }
+      return { status: "idle" }
+    },
+    async perform(onProgress) {
+      const onDownloadProgress = (progressObj) => {
+        if (typeof onProgress === "function") {
+          const pct = Number(progressObj?.percent)
+          const rounded = Number.isFinite(pct)
+            ? Math.max(0, Math.min(100, Math.round(pct)))
+            : 0
+          onProgress(rounded)
+        }
+      }
+      autoUpdater.on("download-progress", onDownloadProgress)
+      try {
+        await autoUpdater.downloadUpdate()
+      } finally {
+        if (typeof autoUpdater.off === "function") {
+          autoUpdater.off("download-progress", onDownloadProgress)
+        } else if (typeof autoUpdater.removeListener === "function") {
+          autoUpdater.removeListener("download-progress", onDownloadProgress)
+        }
+      }
+    },
+    quitAndInstall() {
+      autoUpdater.quitAndInstall(false, true)
+    },
+  }
+}
+
+/**
+ * 自动更新控制器（重启安装前强制先优雅关闭 Host）。
+ */
+function createUpdateController({ stopHostGracefully, app, provider } = {}) {
+  /** @type {import("./contracts").DesktopUpdateState} */
+  let state = { status: "idle" }
+
+  return {
+    getState() {
+      return { ...state }
+    },
+    async check() {
+      if (provider && typeof provider.check === "function") {
+        state = { status: "checking" }
+        try {
+          const next = await provider.check()
+          state =
+            next && typeof next.status === "string"
+              ? { ...next }
+              : { status: "idle" }
+        } catch (err) {
+          state = { status: "error", error: err?.message || String(err) }
+        }
+        return { ...state }
+      }
+      state = { status: "idle" }
+      return { ...state }
+    },
+    async perform() {
+      if (provider && typeof provider.perform === "function") {
+        state = { status: "downloading", version: state.version, progress: 0 }
+        try {
+          await provider.perform((progress) => {
+            state = { ...state, status: "downloading", progress }
+          })
+          state = {
+            status: "downloaded",
+            version: state.version,
+            progress: 100,
+          }
+        } catch (err) {
+          state = { status: "error", error: err?.message || String(err) }
+          throw err
+        }
+      }
+    },
+    async restart() {
+      // 更新重启前必须先优雅关闭 berth-desktop-host，防止孤儿进程。
+      if (typeof stopHostGracefully === "function") {
+        await stopHostGracefully()
+      }
+      if (provider && typeof provider.quitAndInstall === "function") {
+        provider.quitAndInstall()
+        return
+      }
+      if (app) {
+        app.relaunch()
+        app.exit(0)
+      }
+    },
+  }
+}
+
+/**
+ * 解析日志目录路径。
+ */
+function resolveLogsDir(app) {
+  if (process.env.BERTH_DATA_DIR) {
+    return path.join(process.env.BERTH_DATA_DIR, "logs")
+  }
+  if (app && typeof app.getPath === "function") {
+    try {
+      return app.getPath("logs")
+    } catch {
+      return path.join(app.getPath("userData"), "logs")
+    }
+  }
+  return path.resolve("logs")
+}
+
+/**
+ * 统一注册全部受安全校验保护的原生桌面 IPC 处理器。
+ */
+function registerNativeIpcHandlers(deps) {
+  const {
+    ipcMain,
+    app,
+    shell,
+    dialog,
+    clipboard,
+    nativeImage,
+    Notification,
+    getMainWindow,
+    getHostInfo,
+    getBrowserManager,
+    triggerWindowReload,
+    setTrayLocale,
+    stopHostGracefully,
+    updateController,
+    onRequestQuit,
+  } = deps
+
+  const secureHandle = (channel, handler) => {
+    ipcMain.handle(channel, async (event, ...args) => {
+      const win = assertTrustedSender(event, getMainWindow)
+      return handler(event, win, ...args)
+    })
+  }
+
+  // 应用与窗口生命周期
+  secureHandle("berth:reload-window", () => {
+    triggerWindowReload()
+  })
+
+  secureHandle("berth:get-version", () => {
+    const info = typeof getHostInfo === "function" ? getHostInfo() : null
+    return info?.hostVersion || app.getVersion()
+  })
+
+  secureHandle("berth:exit", async (_event, _win, code) => {
+    if (typeof onRequestQuit === "function") onRequestQuit()
+    if (typeof stopHostGracefully === "function") {
+      await stopHostGracefully()
+    }
+    if (typeof code === "number" && Number.isInteger(code)) {
+      app.exit(code)
+    } else {
+      app.quit()
+    }
+  })
+
+  secureHandle("berth:relaunch", async () => {
+    if (typeof onRequestQuit === "function") onRequestQuit()
+    if (typeof stopHostGracefully === "function") {
+      await stopHostGracefully()
+    }
+    app.relaunch()
+    app.exit(0)
+  })
+
+  // 窗口控制
+  secureHandle("berth:window-show", (_event, win) => {
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  })
+
+  secureHandle("berth:window-hide", (_event, win) => {
+    win.hide()
+  })
+
+  secureHandle("berth:window-minimize", (_event, win) => {
+    win.minimize()
+  })
+
+  secureHandle("berth:window-toggle-maximize", (_event, win) => {
+    if (win.isMaximized()) {
+      win.unmaximize()
+      return false
+    }
+    win.maximize()
+    return true
+  })
+
+  secureHandle("berth:window-is-maximized", (_event, win) => win.isMaximized())
+  secureHandle("berth:window-is-visible", (_event, win) => win.isVisible())
+  secureHandle("berth:window-is-focused", (_event, win) => win.isFocused())
+
+  secureHandle("berth:window-set-title", (_event, win, title) => {
+    if (typeof title === "string") {
+      win.setTitle(title)
+    }
+  })
+
+  secureHandle("berth:window-start-dragging", () => {
+    // Electron 窗口拖拽由 CSS `-webkit-app-region: drag` 原生接管，此处保留兼容接口。
+  })
+
+  secureHandle(
+    "berth:window-start-resize-dragging",
+    (_event, _win, _direction) => {
+      // Electron 窗口缩放由原生边框接管，此处保留兼容接口。
+    }
+  )
+
+  secureHandle("berth:window-set-always-on-top", (_event, win, alwaysOnTop) => {
+    win.setAlwaysOnTop(Boolean(alwaysOnTop))
+  })
+
+  secureHandle(
+    "berth:window-set-traffic-light-position",
+    (_event, win, x, y) => {
+      if (
+        process.platform === "darwin" &&
+        typeof win.setWindowButtonPosition === "function" &&
+        typeof x === "number" &&
+        typeof y === "number"
+      ) {
+        win.setWindowButtonPosition({ x, y })
+      }
+    }
+  )
+
+  secureHandle("berth:window-set-theme-source", (_event, _win, mode) => {
+    try {
+      const { nativeTheme } = require("electron")
+      if (mode === "light" || mode === "dark" || mode === "system") {
+        nativeTheme.themeSource = mode
+      }
+    } catch {
+      // 非 Electron 运行时单测环境下忽略
+    }
+  })
+
+  secureHandle("berth:window-set-tray-locale", (_event, _win, locale) => {
+    if (typeof setTrayLocale === "function" && typeof locale === "string") {
+      setTrayLocale(locale)
+    }
+  })
+
+  // 系统打开
+  secureHandle("berth:opener-open-url", async (_event, _win, url) => {
+    const safeUrl = validateExternalUrl(url)
+    await shell.openExternal(safeUrl)
+  })
+
+  secureHandle("berth:opener-open-path", async (_event, _win, targetPath) => {
+    if (typeof targetPath !== "string" || !targetPath.trim()) {
+      const err = new Error("Invalid path")
+      err.code = "INVALID_PARAMS"
+      throw err
+    }
+    const errMsg = await shell.openPath(targetPath)
+    if (errMsg) {
+      throw new Error(errMsg)
+    }
+  })
+
+  secureHandle(
+    "berth:opener-reveal-item-in-dir",
+    (_event, _win, targetPath) => {
+      if (typeof targetPath !== "string" || !targetPath.trim()) {
+        const err = new Error("Invalid path")
+        err.code = "INVALID_PARAMS"
+        throw err
+      }
+      shell.showItemInFolder(targetPath)
+    }
+  )
+
+  secureHandle("berth:opener-open-logs-dir", async () => {
+    const logsDir = resolveLogsDir(app)
+    fs.mkdirSync(logsDir, { recursive: true })
+    const errMsg = await shell.openPath(logsDir)
+    if (errMsg) {
+      throw new Error(errMsg)
+    }
+  })
+
+  // 系统对话框
+  secureHandle("berth:dialog-open", async (_event, win, options = {}) => {
+    const opts = options && typeof options === "object" ? options : {}
+    const properties = [opts.directory ? "openDirectory" : "openFile"]
+    if (opts.multiple) {
+      properties.push("multiSelections")
+    }
+    const result = await dialog.showOpenDialog(win, {
+      title: typeof opts.title === "string" ? opts.title : undefined,
+      defaultPath:
+        typeof opts.defaultPath === "string" ? opts.defaultPath : undefined,
+      filters: Array.isArray(opts.filters) ? opts.filters : undefined,
+      properties,
+    })
+    if (
+      result.canceled ||
+      !Array.isArray(result.filePaths) ||
+      result.filePaths.length === 0
+    ) {
+      return null
+    }
+    return opts.multiple ? result.filePaths : result.filePaths[0]
+  })
+
+  secureHandle("berth:dialog-save", async (_event, win, options = {}) => {
+    const opts = options && typeof options === "object" ? options : {}
+    const result = await dialog.showSaveDialog(win, {
+      title: typeof opts.title === "string" ? opts.title : undefined,
+      defaultPath:
+        typeof opts.defaultPath === "string" ? opts.defaultPath : undefined,
+      filters: Array.isArray(opts.filters) ? opts.filters : undefined,
+    })
+    if (result.canceled || !result.filePath) {
+      return null
+    }
+    return result.filePath
+  })
+
+  secureHandle("berth:dialog-confirm", async (_event, win, options = {}) => {
+    const opts = options && typeof options === "object" ? options : {}
+    const cancelLabel =
+      typeof opts.cancelLabel === "string" && opts.cancelLabel
+        ? opts.cancelLabel
+        : "Cancel"
+    const okLabel =
+      typeof opts.okLabel === "string" && opts.okLabel ? opts.okLabel : "OK"
+    const result = await dialog.showMessageBox(win, {
+      type: "question",
+      title: typeof opts.title === "string" ? opts.title : "Berth",
+      message: typeof opts.message === "string" ? opts.message : "",
+      buttons: [cancelLabel, okLabel],
+      defaultId: 1,
+      cancelId: 0,
+    })
+    return result.response === 1
+  })
+
+  // 文件拖拽与剪贴板
+  secureHandle("berth:file-drag-start", (event, _win, paths, iconPath) => {
+    startFileDrag(event.sender, paths, iconPath, nativeImage)
+  })
+
+  secureHandle("berth:file-clipboard-read", () => {
+    return readClipboardFiles(clipboard)
+  })
+
+  secureHandle("berth:file-clipboard-write", (_event, _win, paths) => {
+    writeClipboardFiles(clipboard, paths)
+  })
+
+  // 系统通知
+  secureHandle("berth:notification-send", (_event, _win, title, body) => {
+    if (typeof title !== "string" || !title.trim()) return
+    if (
+      Notification &&
+      typeof Notification.isSupported === "function" &&
+      Notification.isSupported()
+    ) {
+      const notification = new Notification({
+        title,
+        body: typeof body === "string" ? body : undefined,
+      })
+      notification.show()
+    }
+  })
+
+  // 自动更新
+  secureHandle("berth:update-get-state", () => updateController.getState())
+  secureHandle("berth:update-check", () => updateController.check())
+  secureHandle("berth:update-perform", () => updateController.perform())
+  secureHandle("berth:update-restart", () => {
+    if (typeof onRequestQuit === "function") onRequestQuit()
+    return updateController.restart()
+  })
+
+  // 内置浏览器插槽（委托给可选的 browser-manager.cjs）
+  secureHandle("berth:browser-is-available", () => {
+    const bm =
+      typeof getBrowserManager === "function" ? getBrowserManager() : null
+    return Boolean(
+      bm && typeof bm.isAvailable === "function" && bm.isAvailable()
+    )
+  })
+
+  secureHandle(
+    "berth:browser-action",
+    async (_event, _win, action, payload) => {
+      const bm =
+        typeof getBrowserManager === "function" ? getBrowserManager() : null
+      if (!bm || typeof bm.isAvailable !== "function" || !bm.isAvailable()) {
+        const err = new Error("Embedded browser is not available")
+        err.code = "UNAVAILABLE"
+        throw err
+      }
+      if (typeof action !== "string" || !action.trim()) {
+        const err = new Error("Missing browser action")
+        err.code = "INVALID_PARAMS"
+        throw err
+      }
+      const safePayload =
+        payload && typeof payload === "object" && !Array.isArray(payload)
+          ? payload
+          : {}
+      return await bm.handleAction(action, safePayload, "main")
+    }
+  )
+}
+
+module.exports = {
+  TRANSPARENT_1X1_PNG_DATA_URL,
+  isTrustedSender,
+  assertTrustedSender,
+  validateExternalUrl,
+  parseFileUriList,
+  formatFileUriList,
+  parseMacPlistPaths,
+  formatMacPlistPaths,
+  readClipboardFiles,
+  writeClipboardFiles,
+  startFileDrag,
+  createElectronUpdaterProvider,
+  createUpdateController,
+  resolveLogsDir,
+  registerNativeIpcHandlers,
+}

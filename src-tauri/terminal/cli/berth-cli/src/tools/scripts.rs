@@ -97,13 +97,26 @@ fn inject_desktop() {
     }));
 }
 
-/// `berth.knowledge` 的来源方法：交给 berth-project-core（GUI 的插件视图注入同一组）。
+/// `berth.knowledge` 的来源方法：用到时才打开同步引擎（未入网是本机库），与 GUI 同一实现。
 fn inject_knowledge() {
-    use berth_project_core::knowledge;
+    use berth_project_core::sources;
+    fn with_engine<T>(
+        run: impl FnOnce(berth_mesh::HubSyncEngine) -> Result<T, String>,
+    ) -> std::io::Result<T> {
+        let engine = crate::knowledge::network::open().map_err(|e| std::io::Error::other(e.message))?;
+        run(engine).map_err(std::io::Error::other)
+    }
     berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
-        vault: knowledge::vault_project,
-        find_source: knowledge::find_source,
-        add_source: knowledge::add_source,
+        find_source: Box::new(|url| with_engine(|engine| Ok(sources::find(&engine, url)))),
+        add_source: Box::new(|url, title, markdown, meta| {
+            with_engine(|engine| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(sources::add(&engine, url, title, markdown, meta))
+            })
+        }),
     });
 }
 

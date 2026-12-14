@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react"
 import { startFileDrag } from "@/lib/platform"
+import { subscribeDesktopFileDrop } from "@/lib/desktop/platform"
 import {
   Check,
   ChevronRight,
@@ -1441,91 +1442,63 @@ export function FileTreeTab({
 
   useEffect(() => {
     if (!isDesktop()) return
-    let cancelled = false
-    const unlisteners: Array<() => void> = []
-    const setup = async () => {
-      const { getCurrentWebview } = await import("@tauri-apps/api/webview")
-      const { TauriEvent } = await import("@tauri-apps/api/event")
-      const webview = getCurrentWebview()
-      // Which directory zone (relative path; "" = root) the drag is over, or
-      // null. Mirrors commitDesktopDrop's hit-test but for the live highlight:
-      // same authoritative-CSS-pixel scaling (macOS window points already equal
-      // CSS px; elsewhere physical ÷ DPR), and only a *droppable* directory
-      // (canMoveEntry) lights up — hovering a file, the composer, or an invalid
-      // target clears it.
-      const resolveNativeDropDir = (position: {
-        x: number
-        y: number
-      }): string | null => {
-        const zone = resolveFileTreeDropZone(elementAtDropPosition(position))
-        if (zone?.kind !== "dir") return null
-        // 系统文件拖进对方项目：高亮的目录就是放下后传入的目录。
-        if (osDragRef.current)
-          return deviceRootRef.current ? zone.destDir : null
-        const src = dragSourceRef.current
-        return src && canMoveEntry(src, zone.destDir) ? zone.destDir : null
-      }
-      const unlistenOver = await webview.listen<{
-        position: { x: number; y: number }
-      }>(TauriEvent.DRAG_OVER, (event) => {
-        if (cancelled) return
-        setDropDir(resolveNativeDropDir(event.payload.position))
-        // 系统文件的放置提示归 useOsFileDropToTerminals。
-        if (osDragRef.current) return
-        const src = dragSourceRef.current
-        const point = cssDropPoint(event.payload.position)
-        useWorkspaceLayoutStore
-          .getState()
-          .setTreeDropOver(
-            src ? treeDropOverAt(point.x, point.y, src.kind) : null
-          )
-      })
-      const unlistenLeave = await webview.listen(TauriEvent.DRAG_LEAVE, () => {
-        if (cancelled) return
-        setDropDir(null)
-        useWorkspaceLayoutStore.getState().setTreeDropOver(null)
-      })
-      const unlistenDrop = await webview.listen<{
-        paths: string[]
-        position: { x: number; y: number }
-      }>(TauriEvent.DRAG_DROP, (event) => {
-        if (cancelled) return
-        setDropDir(null)
-        useWorkspaceLayoutStore.getState().setTreeDropOver(null)
-        commitDesktopDropRef.current(
-          event.payload.paths,
-          event.payload.position
-        )
-      })
-      // A new drag entering the webview after our own drag ended means the
-      // retained source belongs to a cancelled drag — evict it so this foreign
-      // (also path-less) drop can't replay it. Our own drag re-enters while
-      // `dragEndedRef` is false (dragstart runs first), so it's untouched.
-      const unlistenEnter = await webview.listen<{
-        paths: string[]
-      }>(TauriEvent.DRAG_ENTER, (event) => {
-        if (cancelled) return
-        const first = event.payload.paths[0]
-        osDragRef.current = first !== undefined && !isOwnNativeDrag(first)
-        if (dragEndedRef.current) {
-          dragSourceRef.current = null
-          dragEndedRef.current = false
+    // Which directory zone (relative path; "" = root) the drag is over, or
+    // null. Mirrors commitDesktopDrop's hit-test but for the live highlight:
+    // same authoritative-CSS-pixel scaling (macOS window points already equal
+    // CSS px; elsewhere physical ÷ DPR), and only a *droppable* directory
+    // (canMoveEntry) lights up — hovering a file, the composer, or an invalid
+    // target clears it.
+    const resolveNativeDropDir = (position: {
+      x: number
+      y: number
+    }): string | null => {
+      const zone = resolveFileTreeDropZone(elementAtDropPosition(position))
+      if (zone?.kind !== "dir") return null
+      // 系统文件拖进对方项目：高亮的目录就是放下后传入的目录。
+      if (osDragRef.current) return deviceRootRef.current ? zone.destDir : null
+      const src = dragSourceRef.current
+      return src && canMoveEntry(src, zone.destDir) ? zone.destDir : null
+    }
+
+    return subscribeDesktopFileDrop((payload) => {
+      switch (payload.type) {
+        case "enter": {
+          const first = payload.paths[0]
+          osDragRef.current = first !== undefined && !isOwnNativeDrag(first)
+          if (dragEndedRef.current) {
+            dragSourceRef.current = null
+            dragEndedRef.current = false
+          }
+          break
         }
-      })
-      if (cancelled) {
-        unlistenOver()
-        unlistenLeave()
-        unlistenDrop()
-        unlistenEnter()
-        return
+        case "over": {
+          if (!payload.position) return
+          setDropDir(resolveNativeDropDir(payload.position))
+          // 系统文件的放置提示归 useOsFileDropToTerminals。
+          if (osDragRef.current) return
+          const src = dragSourceRef.current
+          const point = cssDropPoint(payload.position)
+          useWorkspaceLayoutStore
+            .getState()
+            .setTreeDropOver(
+              src ? treeDropOverAt(point.x, point.y, src.kind) : null
+            )
+          break
+        }
+        case "leave": {
+          setDropDir(null)
+          useWorkspaceLayoutStore.getState().setTreeDropOver(null)
+          break
+        }
+        case "drop": {
+          setDropDir(null)
+          useWorkspaceLayoutStore.getState().setTreeDropOver(null)
+          if (!payload.position) return
+          commitDesktopDropRef.current(payload.paths, payload.position)
+          break
+        }
       }
-      unlisteners.push(unlistenOver, unlistenLeave, unlistenDrop, unlistenEnter)
-    }
-    void setup()
-    return () => {
-      cancelled = true
-      for (const unlisten of unlisteners.splice(0)) unlisten()
-    }
+    })
   }, [])
 
   // A workspace-folder switch invalidates any retained drag source: its path is

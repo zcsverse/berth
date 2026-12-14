@@ -69,9 +69,14 @@ jobs:
       - name: Verify tag matches app version
         shell: bash
         run: |
-          APP_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [[ "v$APP_VERSION" != "${GITHUB_REF_NAME}" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match app version v$APP_VERSION"
+          ROOT_VERSION=$(node -p "require('./package.json').version")
+          ELECTRON_VERSION=$(node -p "require('./electron/package.json').version")
+          if [[ "v$ROOT_VERSION" != "${GITHUB_REF_NAME}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version v$ROOT_VERSION"
+            exit 1
+          fi
+          if [[ "v$ELECTRON_VERSION" != "${GITHUB_REF_NAME}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match electron/package.json version v$ELECTRON_VERSION"
             exit 1
           fi
 
@@ -204,7 +209,8 @@ jobs:
           path: out
           retention-days: 1
 
-  build-tauri:
+  # Electron 桌面端打包（macOS arm64/x64 + Linux x64/arm64；Windows 暂缓）
+  build-electron:
     needs: build-frontend
     name: Build ${{ matrix.name }}
     permissions:
@@ -213,45 +219,34 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 两个架构分成并行的两个 job（原先同一 job 串行，macOS 因此最慢）
           - name: "macOS arm64"
             runner: "macos-latest"
             target: "aarch64-apple-darwin"
-            rust_targets: "aarch64-apple-darwin"
-            bundle_args: ""
+            eb_os: "mac"
+            eb_targets: "dmg zip"
+            eb_arch: "arm64"
           - name: "macOS x64"
             runner: "macos-latest"
             target: "x86_64-apple-darwin"
-            rust_targets: "x86_64-apple-darwin"
-            bundle_args: ""
+            eb_os: "mac"
+            eb_targets: "dmg zip"
+            eb_arch: "x64"
           - name: "Linux x64"
             runner: "ubuntu-24.04"
             target: "x86_64-unknown-linux-gnu"
-            rust_targets: "x86_64-unknown-linux-gnu"
-            # CEF 嵌入式 AppImage 依赖 quick-sharun 的 STRACE_MODE 在无显示器 CI 下采样动态库，
-            # 暂只出 deb/rpm（待上游 AppImage 打包稳定后再恢复 AppImage 与 Linux updater JSON）。
-            bundle_args: "--bundles deb,rpm"
+            eb_os: "linux"
+            eb_targets: "AppImage deb"
+            eb_arch: "x64"
           - name: "Linux arm64"
             runner: "ubuntu-24.04-arm"
             target: "aarch64-unknown-linux-gnu"
-            rust_targets: "aarch64-unknown-linux-gnu"
-            bundle_args: "--bundles deb,rpm"
-          - name: "Windows x64"
-            runner: "windows-2022"
-            target: "x86_64-pc-windows-msvc"
-            rust_targets: "x86_64-pc-windows-msvc"
-            # 不出 MSI：tauri-apps/tauri#14681，配了 externalBin 时 light.exe 失败；NSIS + updater 覆盖同一渠道
-            bundle_args: "--bundles nsis,updater"
-          - name: "Windows arm64"
-            runner: "windows-latest"
-            target: "aarch64-pc-windows-msvc"
-            rust_targets: "aarch64-pc-windows-msvc"
-            # 不出 MSI：tauri-apps/tauri#14681，配了 externalBin 时 light.exe 失败；NSIS + updater 覆盖同一渠道
-            bundle_args: "--bundles nsis,updater"
+            eb_os: "linux"
+            eb_targets: "AppImage deb"
+            eb_arch: "arm64"
     runs-on: ${{ matrix.runner }}
     env:
       # 没配 Apple 证书时 macOS 出 ad-hoc 签名的包（不公证，用户首次打开需手动放行）；
-      # 配上 APPLE_* Secret 后自动改为 Developer ID 签名 + 公证。
+      # 配上 APPLE_* Secret 后自动由 electron-builder 完成 Developer ID 签名 + 公证。
       APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
@@ -269,13 +264,11 @@ jobs:
         with:
           node-version: 24
 
-      # 钉住与本地一致的版本：1.100 起 cargo 的 build 目录改为 build/<包>/<hash>，tauri-build 2.6
-      # 按旧布局推算 target 目录，复制 sidecar 时撞上 build/berth-cli 目录而失败（v0.38.2 Linux 构建）。
       - name: Install Rust 1.96.1
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
-          targets: ${{ matrix.rust_targets }}
+          targets: ${{ matrix.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -285,267 +278,111 @@ jobs:
           # 只在 main 存（手动在其它分支触发时不存）
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache CEF
-        uses: ./.github/actions/cef-cache
-        with:
-          target: ${{ matrix.target }}
-
-      # npm 版 @tauri-apps/cli@3.0.0-alpha.6 缺少 CEF libEGL 修复（tauri#16338）；
-      # 临时从 Cargo.toml 锁定的同一上游 rev 安装并缓存 tauri-cli，上游发布更高 npm 版本后撤除。
-      - id: tauri-rev
-        name: Resolve Tauri CLI rev
-        shell: bash
-        run: |
-          set -euo pipefail
-          rev=$(sed -nE 's/^tauri = \{ git = "[^"]+", rev = "([0-9a-f]+)".*/\1/p' src-tauri/Cargo.toml)
-          if [ -z "$rev" ]; then
-            echo "::error::Could not resolve tauri rev from src-tauri/Cargo.toml [patch.crates-io]"
-            exit 1
-          fi
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-
-      - id: tauri-cli-cache
-        name: Cache Tauri CLI binary
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/cargo-tauri*
-          key: tauri-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.tauri-rev.outputs.rev }}
-
-      - name: Install Tauri CLI (matching Cargo.toml rev)
-        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Installing tauri-cli from rev ${{ steps.tauri-rev.outputs.rev }}"
-          # --force：rust-cache 会连同 ~/.cargo/bin 一起恢复旧的 cargo-tauri，CLI 缓存未命中时不加会报 already exists
-          cargo install tauri-cli --git https://github.com/tauri-apps/tauri --rev "${{ steps.tauri-rev.outputs.rev }}" --locked --force
-
-      # berth-remote-env 用 winfsp 的 system feature：构建时从注册表找 WinFsp 头文件与导入库，运行时据此加载已安装的 DLL。
-      - name: Install WinFsp
-        if: runner.os == 'Windows'
-        run: choco install winfsp -y --no-progress
-
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libgtk-4-dev \
             libdbus-1-dev \
-            patchelf \
             xvfb \
-            dbus-x11
+            dbus-x11 \
+            rpm
 
-      # Build and stage Berth's companion CLI (with embedded terminal daemon).
-      # `tauri-action` bundles the entries from `bundle.externalBin` next to
-      # the main executable; the terminal adapter locates berth-cli via
-      # that companion path at runtime.
-      - name: Stage Berth companion sidecars for Tauri bundle
-        shell: bash
-        run: node src-tauri/scripts/prepare-sidecars.mjs --target ${{ matrix.target }}
-
-      - name: Verify Berth companion sidecars landed
+      - name: Build berth-desktop-host and berth-cli
         shell: bash
         run: |
-          ext=""
-          case "${{ matrix.target }}" in
-            *windows*) ext=".exe" ;;
-          esac
-          for name in berth-cli; do
-            file="src-tauri/binaries/${name}-${{ matrix.target }}${ext}"
-            if [ ! -s "$file" ]; then
-              echo "FATAL: sidecar $file missing or empty after prepare-sidecars"
-              exit 1
-            fi
-            ls -la "$file"
-          done
+          set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --release --locked \
+            --target "${{ matrix.target }}" \
+            -p berth-desktop-host --bin berth-desktop-host \
+            -p berth-cli --bin berth
 
-      - name: Import Apple Developer ID certificate
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true'
+      - name: Install Electron dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd electron
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Stage host, CLI, and static web assets
+        shell: bash
+        run: node electron/scripts/prepare-host.cjs --profile release --target "${{ matrix.target }}"
+
+      # 有 Apple 证书时由 electron-builder 原生导入 base64 p12（CSC_LINK）并自动公证；
+      # 公证偶发超时时重试两次。
+      - name: Build and sign Electron bundles (macOS Developer ID)
+        if: matrix.eb_os == 'mac' && env.APPLE_SIGNING == 'true'
         shell: bash
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-
-          missing=()
-          for name in \
-            APPLE_CERTIFICATE \
-            APPLE_CERTIFICATE_PASSWORD \
-            KEYCHAIN_PASSWORD \
-            APPLE_ID \
-            APPLE_PASSWORD \
-            APPLE_TEAM_ID; do
-            if [ -z "${!name:-}" ]; then
-              missing+=("$name")
-            fi
-          done
-
-          if [ "${#missing[@]}" -ne 0 ]; then
-            printf '::error::Missing required Apple signing secret(s): %s\n' "${missing[*]}"
-            exit 1
-          fi
-
-          keychain_path="$RUNNER_TEMP/codeg-signing.keychain-db"
-          certificate_path="$RUNNER_TEMP/developer-id.p12"
-          keychain_search_list_path="$RUNNER_TEMP/codeg-keychains.txt"
-          original_default_keychain="$(
-            security default-keychain -d user \
-              | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//'
-          )"
-          security list-keychains -d user \
-            | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//' \
-            > "$keychain_search_list_path"
-
-          echo "APPLE_KEYCHAIN_PATH=$keychain_path" >> "$GITHUB_ENV"
-          echo "APPLE_CERTIFICATE_PATH=$certificate_path" >> "$GITHUB_ENV"
-          echo "APPLE_KEYCHAIN_SEARCH_LIST_PATH=$keychain_search_list_path" >> "$GITHUB_ENV"
-          echo "APPLE_ORIGINAL_DEFAULT_KEYCHAIN=$original_default_keychain" >> "$GITHUB_ENV"
-          # 公证凭据只在有证书时导出：Tauri 见到 APPLE_ID 等变量（哪怕是空串）就会去公证
-          {
-            echo "APPLE_ID=$APPLE_ID"
-            echo "APPLE_PASSWORD=$APPLE_PASSWORD"
-            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
-          } >> "$GITHUB_ENV"
-
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$certificate_path"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain_path"
-          existing_keychains=()
-          while IFS= read -r existing_keychain; do
-            if [ -n "$existing_keychain" ]; then
-              existing_keychains+=("$existing_keychain")
-            fi
-          done < "$keychain_search_list_path"
-          if [ "${#existing_keychains[@]}" -eq 0 ]; then
-            security list-keychains -d user -s "$keychain_path"
-          else
-            security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
-          fi
-          security default-keychain -s "$keychain_path"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain_path"
-          security set-keychain-settings -t 21600 -u "$keychain_path"
-          security import "$certificate_path" \
-            -k "$keychain_path" \
-            -P "$APPLE_CERTIFICATE_PASSWORD" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/productbuild
-          security set-key-partition-list \
-            -S apple-tool:,apple:,codesign: \
-            -s \
-            -k "$KEYCHAIN_PASSWORD" \
-            "$keychain_path"
-          security find-identity -v -p codesigning "$keychain_path"
-
-      - name: Resolve Apple Developer ID identity
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cert_info="$(
-            security find-identity -v -p codesigning "$APPLE_KEYCHAIN_PATH" \
-              | grep "Developer ID Application" \
-              | head -n 1 \
-              || true
-          )"
-
-          if [ -z "$cert_info" ]; then
-            echo "::error::No Developer ID Application signing identity found in imported keychain."
-            security find-identity -v -p codesigning "$APPLE_KEYCHAIN_PATH" || true
-            exit 1
-          fi
-
-          cert_id="$(echo "$cert_info" | awk -F'"' '{print $2}')"
-          echo "APPLE_SIGNING_IDENTITY=$cert_id" >> "$GITHUB_ENV"
-          echo "Using Apple signing identity: $cert_id"
-
-      # CEF 嵌入式 AppImage 依赖 quick-sharun 的 STRACE_MODE 在无显示器 CI 下采样动态库，
-      # 暂只出 deb/rpm（待上游 AppImage 打包稳定后再恢复 AppImage 与 Linux updater JSON）。
-      - name: Use ad-hoc signing (macOS, no Apple certificate)
-        if: contains(matrix.target, 'apple-darwin') && env.APPLE_SIGNING != 'true'
-        shell: bash
-        run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-
-      # 与 tauri-action 同一条构建命令；APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID 由导入证书那一步写进
-      # GITHUB_ENV，ad-hoc 签名时不设置，Tauri 就不会公证。失败重试两次（公证偶发超时）。
-      - name: Build and sign bundles
-        shell: bash
-        env:
-          # The shared static frontend and matrix-target sidecar are already staged above.
-          BERTH_SKIP_FRONTEND: "1"
-          BERTH_SKIP_SIDECAR: "1"
-          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
+          cd electron
           for attempt in 1 2 3; do
-            cargo tauri build --target ${{ matrix.target }} ${{ matrix.bundle_args }} && exit 0
-            echo "::warning::tauri build attempt $attempt failed"
+            npx electron-builder --config electron-builder.yml \
+              --${{ matrix.eb_os }} ${{ matrix.eb_targets }} \
+              --${{ matrix.eb_arch }} --publish never && exit 0
+            echo "::warning::electron-builder attempt $attempt failed"
           done
           exit 1
 
-      # 真实安装刚打出的 .deb 并在 xvfb 下拉起正式版 berth-gui，验证未卡启动页且无 CSP / 致命 JS 错；
+      # 无 Apple 证书时禁用证书自动发现与公证，产出 ad-hoc 签名 macOS 安装包。
+      - name: Build Electron bundles (macOS ad-hoc)
+        if: matrix.eb_os == 'mac' && env.APPLE_SIGNING != 'true'
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set -euo pipefail
+          cd electron
+          npx electron-builder --config electron-builder.yml \
+            --${{ matrix.eb_os }} ${{ matrix.eb_targets }} \
+            --${{ matrix.eb_arch }} --publish never \
+            -c.mac.notarize=false
+
+      - name: Build Electron bundles (Linux)
+        if: matrix.eb_os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd electron
+          npx electron-builder --config electron-builder.yml \
+            --${{ matrix.eb_os }} ${{ matrix.eb_targets }} \
+            --${{ matrix.eb_arch }} --publish never
+
+      # 真实安装刚打出的 .deb 并在 xvfb 下拉起 Electron 与 berth-desktop-host，验证启动就绪且无致命错误；
       # 失败则没有产物，tag 发布找不到构建而中止，防止残次正式包公开。
       - name: Smoke test packaged Linux app
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          deb=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1)
-          [ -n "$deb" ] || { echo "::error::No .deb bundle found"; exit 1; }
+          deb=$(find electron/dist -maxdepth 1 -name '*.deb' | head -n 1)
+          [ -n "$deb" ] || { echo "::error::No .deb bundle found in electron/dist"; exit 1; }
           bash scripts/smoke-release-linux.sh "$deb"
 
-      # tag 发布时 tauri-action 从这里取安装包与签名。不传中间目录：.app（上传的是 .app.tar.gz）
-      # 与 deb 的解包目录（数百 MB 的 CEF 库）。
-      - name: Upload bundles
+      - name: Upload Electron bundles
         uses: actions/upload-artifact@v4
         with:
-          name: bundle-${{ matrix.target }}
+          name: electron-bundle-${{ matrix.target }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle
-            !src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app/**
-            # 只排除 deb 打包的暂存目录（deb/<包名>/…）；写成 deb/*/** 时结尾 ** 可匹配零层，会把 .deb 本身也排除
-            !src-tauri/target/${{ matrix.target }}/release/bundle/deb/*/*/**
+            electron/dist/*
+            !electron/dist/mac*
+            !electron/dist/mac*/**
+            !electron/dist/linux-*unpacked
+            !electron/dist/linux-*unpacked/**
+            !electron/dist/builder-*.yaml
+            !electron/dist/builder-debug.yml
           if-no-files-found: error
           retention-days: 14
-
-      - name: Delete Apple signing keychain
-        if: always() && contains(matrix.target, 'apple-darwin')
-        shell: bash
-        run: |
-          if [ -n "${APPLE_ORIGINAL_DEFAULT_KEYCHAIN:-}" ]; then
-            security default-keychain -s "$APPLE_ORIGINAL_DEFAULT_KEYCHAIN" || true
-          fi
-
-          if [ -n "${APPLE_KEYCHAIN_SEARCH_LIST_PATH:-}" ] && \
-             [ -f "$APPLE_KEYCHAIN_SEARCH_LIST_PATH" ]; then
-            restored_keychains=()
-            while IFS= read -r restored_keychain; do
-              if [ -n "$restored_keychain" ]; then
-                restored_keychains+=("$restored_keychain")
-              fi
-            done < "$APPLE_KEYCHAIN_SEARCH_LIST_PATH"
-
-            if [ "${#restored_keychains[@]}" -ne 0 ]; then
-              security list-keychains -d user -s "${restored_keychains[@]}" || true
-            fi
-          fi
-
-          if [ -n "${APPLE_KEYCHAIN_PATH:-}" ]; then
-            security delete-keychain "$APPLE_KEYCHAIN_PATH" || true
-          fi
-
-          for path in \
-            "${APPLE_CERTIFICATE_PATH:-}" \
-            "${APPLE_KEYCHAIN_SEARCH_LIST_PATH:-}"; do
-            if [ -n "$path" ]; then
-              rm -f "$path"
-            fi
-          done
 
   # 无头 Linux 单二进制（Ubuntu 22.04 / GLIBC 2.35 编译，兼容 Debian 12 / Ubuntu 22.04+ / RHEL 9+）
   build-headless:
@@ -646,63 +483,160 @@ jobs:
           echo "::error::没有等到 main 上 $SHA 的构建：gh workflow run release.yml --ref main"
           exit 1
 
+  # 汇总四端 Electron 安装包、合并双架构 latest-mac.yml 并上传到草稿 Release
   publish-bundles:
     needs:
       - create-draft-release
       - find-build
-    name: Publish ${{ matrix.target }}
+    name: Publish Electron bundles
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
-    strategy:
-      # 逐个上传：tauri-action 读改写 latest.json，并行会互相覆盖平台条目
-      max-parallel: 1
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            updater_json: true
-          - target: x86_64-apple-darwin
-            updater_json: true
-          - target: x86_64-pc-windows-msvc
-            updater_json: true
-          - target: aarch64-pc-windows-msvc
-            updater_json: true
-          - target: x86_64-unknown-linux-gnu
-            updater_json: false
-          - target: aarch64-unknown-linux-gnu
-            updater_json: false
     steps:
-      - uses: actions/checkout@v4
-
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Download bundles from main build
+      - name: Download macOS arm64 bundles
         uses: actions/download-artifact@v4
         with:
-          name: bundle-${{ matrix.target }}
-          path: src-tauri/target/${{ matrix.target }}/release/bundle
+          name: electron-bundle-aarch64-apple-darwin
+          path: bundles/aarch64-apple-darwin
           run-id: ${{ needs.find-build.outputs.run_id }}
           github-token: ${{ github.token }}
 
-      # tauri-action 只执行一次 `<tauriScript> build <args>`，再按固定路径取产物（平台按 --target 判断）：
-      # 构建命令换成空操作，就只做上传与 latest.json。
-      - name: Upload to draft release
-        uses: tauri-apps/tauri-action@v0.6.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download macOS x64 bundles
+        uses: actions/download-artifact@v4
         with:
-          releaseId: ${{ needs.create-draft-release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
-          releaseBody: ${{ needs.create-draft-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: ${{ needs.create-draft-release.outputs.prerelease }}
-          tauriScript: node -e 0
-          args: --target ${{ matrix.target }}
-          includeUpdaterJson: ${{ matrix.updater_json }}
+          name: electron-bundle-x86_64-apple-darwin
+          path: bundles/x86_64-apple-darwin
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Linux x64 bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-bundle-x86_64-unknown-linux-gnu
+          path: bundles/x86_64-unknown-linux-gnu
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Linux arm64 bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-bundle-aarch64-unknown-linux-gnu
+          path: bundles/aarch64-unknown-linux-gnu
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Merge latest-mac.yml and stage upload assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+
+          # 收集四端安装包与 blockmap
+          shopt -s nullglob
+          for dir in \
+            bundles/aarch64-apple-darwin \
+            bundles/x86_64-apple-darwin \
+            bundles/x86_64-unknown-linux-gnu \
+            bundles/aarch64-unknown-linux-gnu; do
+            for f in "$dir"/*.dmg "$dir"/*.zip "$dir"/*.deb "$dir"/*.AppImage "$dir"/*.blockmap; do
+              cp "$f" upload/
+            done
+          done
+
+          # 拷贝 Linux 更新元数据
+          cp bundles/x86_64-unknown-linux-gnu/latest-linux.yml upload/latest-linux.yml
+          cp bundles/aarch64-unknown-linux-gnu/latest-linux-arm64.yml upload/latest-linux-arm64.yml
+
+          # 合并 macOS arm64 与 x64 的 latest-mac.yml，确保双架构客户端均可自动更新
+          node - <<'EOF'
+          const fs = require("node:fs");
+
+          function parseLatestMac(filePath) {
+            const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+            const header = {};
+            const files = [];
+            let inFiles = false;
+            let current = null;
+            for (const line of lines) {
+              if (/^files:\s*$/.test(line)) {
+                inFiles = true;
+                continue;
+              }
+              if (inFiles && /^\s+-\s+/.test(line)) {
+                current = [line];
+                files.push(current);
+                continue;
+              }
+              if (inFiles && /^\s{4,}\S/.test(line) && current) {
+                current.push(line);
+                continue;
+              }
+              if (inFiles && /^\S/.test(line)) {
+                inFiles = false;
+                current = null;
+              }
+              const match = line.match(/^([A-Za-z0-9_]+):\s*(.*)$/);
+              if (match && !inFiles) {
+                header[match[1]] = match[2];
+              }
+            }
+            return { header, files };
+          }
+
+          const arm64 = parseLatestMac("bundles/aarch64-apple-darwin/latest-mac.yml");
+          const x64 = parseLatestMac("bundles/x86_64-apple-darwin/latest-mac.yml");
+
+          const seen = new Set();
+          const mergedFiles = [];
+          for (const entry of [...arm64.files, ...x64.files]) {
+            const key = entry[0].trim();
+            if (!seen.has(key)) {
+              seen.add(key);
+              mergedFiles.push(entry);
+            }
+          }
+
+          const version = arm64.header.version || x64.header.version;
+          const pathVal = x64.header.path || arm64.header.path;
+          const sha512Val = x64.header.sha512 || arm64.header.sha512;
+          const releaseDate = arm64.header.releaseDate || x64.header.releaseDate;
+
+          if (!version || !pathVal || !sha512Val || mergedFiles.length < 2) {
+            throw new Error("Invalid latest-mac.yml merge inputs");
+          }
+
+          const out = [
+            `version: ${version}`,
+            "files:",
+            ...mergedFiles.flat(),
+            `path: ${pathVal}`,
+            `sha512: ${sha512Val}`,
+            ...(releaseDate ? [`releaseDate: ${releaseDate}`] : []),
+            "",
+          ].join("\n");
+
+          fs.writeFileSync("upload/latest-mac.yml", out, "utf8");
+          EOF
+
+          echo "=== merged latest-mac.yml ==="
+          cat upload/latest-mac.yml
+          echo "=== staged upload files ==="
+          ls -lh upload/
+
+      - name: Upload Electron bundles to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" upload/* \
+            -R "$GITHUB_REPOSITORY" --clobber
 
   publish-headless:
     needs:
@@ -740,7 +674,7 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" dist-headless/* \
             -R "$GITHUB_REPOSITORY" --clobber
 
-  # tauri-action 找不到产物时静默跳过：发布前核对平台齐全
+  # 发布前核对全平台安装包、更新元数据与无头二进制校验文件齐全
   verify-release:
     needs:
       - create-draft-release
@@ -757,16 +691,27 @@ jobs:
         run: |
           set -euo pipefail
           dir=$(mktemp -d)
-          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p latest.json -D "$dir"
-          for key in darwin-aarch64 darwin-x86_64 windows-x86_64 windows-aarch64; do
-            jq -e --arg k "$key" '.platforms[$k].signature | length > 0' "$dir/latest.json" > /dev/null ||
-              { echo "::error::latest.json 缺少 $key"; exit 1; }
-          done
+          trap 'rm -rf "$dir"' EXIT
+
           assets=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
           echo "$assets"
+
+          [ "$(grep -c '\.dmg$' <<< "$assets")" -eq 2 ] || { echo "::error::dmg 不是 2 个"; exit 1; }
+          [ "$(grep -c '\.zip$' <<< "$assets")" -eq 2 ] || { echo "::error::zip 不是 2 个"; exit 1; }
           [ "$(grep -c '\.deb$' <<< "$assets")" -eq 2 ] || { echo "::error::deb 不是 2 个"; exit 1; }
-          [ "$(grep -c '\.rpm$' <<< "$assets")" -eq 2 ] || { echo "::error::rpm 不是 2 个"; exit 1; }
+          [ "$(grep -c '\.AppImage$' <<< "$assets")" -eq 2 ] || { echo "::error::AppImage 不是 2 个"; exit 1; }
+          [ "$(grep -c '^latest-mac\.yml$' <<< "$assets")" -eq 1 ] || { echo "::error::缺少 latest-mac.yml"; exit 1; }
+          [ "$(grep -c '^latest-linux\.yml$' <<< "$assets")" -eq 1 ] || { echo "::error::缺少 latest-linux.yml"; exit 1; }
+          [ "$(grep -c '^latest-linux-arm64\.yml$' <<< "$assets")" -eq 1 ] || { echo "::error::缺少 latest-linux-arm64.yml"; exit 1; }
           [ "$(grep -c '^berth-headless-.*\.sha256$' <<< "$assets")" -eq 2 ] || { echo "::error::headless sha256 不是 2 个"; exit 1; }
+
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p latest-mac.yml -D "$dir"
+          cat "$dir/latest-mac.yml"
+          grep -qi 'arm64' "$dir/latest-mac.yml" || { echo "::error::latest-mac.yml 缺少 arm64 条目"; exit 1; }
+          if ! grep -Eqi 'url:.*x64' "$dir/latest-mac.yml"; then
+            non_arm64_zips=$(grep -E '^[[:space:]]*-[[:space:]]*url:.*\.zip$' "$dir/latest-mac.yml" | grep -ivc 'arm64' || true)
+            [ "$non_arm64_zips" -ge 1 ] || { echo "::error::latest-mac.yml 缺少 x64 条目"; exit 1; }
+          fi
 
   publish-release:
     needs:

@@ -40,8 +40,11 @@ import { createTask } from "@/lib/agent/berth-tasks"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import {
   looksLikeBrowserUrl,
+  normalizeBrowserUrl,
   openBrowserTab,
 } from "@/components/browser/browser-actions"
+import { openExternalUrl } from "@/lib/platform"
+import { useBuiltinBrowserAvailable } from "@/lib/desktop/platform"
 import { showProjectHome } from "@/lib/workspace/project-home"
 import { cn } from "@/lib/utils"
 import {
@@ -181,6 +184,7 @@ function NewFileButton() {
   const [todoMode, setTodoMode] = useState(false)
   const input = useRef<HTMLInputElement>(null)
   const { trackTrigger, content: paneContent } = usePaneBoundary()
+  const builtinBrowserAvailable = useBuiltinBrowserAvailable()
   const locale = useLocale()
   const editors = usePluginViewsStore((state) => state.editors)
   const views = usePluginViewsStore((state) => state.views)
@@ -217,11 +221,16 @@ function NewFileButton() {
   const create = (preset?: FileCreationPreset) => {
     const trimmed = name.trim()
     if (!trimmed && !preset) return
-    // 直接输入网址或本地端口（如 https://...、localhost:3000、:5173）时直开浏览器 Tab
+    // 直接输入网址或本地端口（如 https://...、localhost:3000、:5173）时直开浏览器 Tab；
+    // 内置浏览器不可用时自动退回系统默认浏览器。
     if (!preset && looksLikeBrowserUrl(trimmed)) {
       setOpen(false)
       setName("")
-      openBrowserTab(trimmed)
+      if (builtinBrowserAvailable) {
+        openBrowserTab(trimmed)
+      } else {
+        void openExternalUrl(normalizeBrowserUrl(trimmed))
+      }
       return
     }
     return createAndOpen(
@@ -340,17 +349,19 @@ function NewFileButton() {
               onClick={() => void create(preset)}
             />
           ))}
-          <NewFileMenuRow
-            label={t("createDialog.browser")}
-            ext="http://"
-            disabled={creating}
-            onClick={() => {
-              const target = name.trim()
-              setOpen(false)
-              setName("")
-              openBrowserTab(target)
-            }}
-          />
+          {builtinBrowserAvailable && (
+            <NewFileMenuRow
+              label={t("createDialog.browser")}
+              ext="http://"
+              disabled={creating}
+              onClick={() => {
+                const target = name.trim()
+                setOpen(false)
+                setName("")
+                openBrowserTab(target)
+              }}
+            />
+          )}
           <NewFileMenuRow
             label={t("createDialog.todo")}
             disabled={creating}

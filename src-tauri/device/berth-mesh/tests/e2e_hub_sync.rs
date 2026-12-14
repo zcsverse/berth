@@ -359,10 +359,28 @@ async fn sync_rejects_unauthenticated_and_revoked_devices() {
     let raw_http = reqwest::Client::new();
     let base = format!("http://{}", hub.api_addr());
 
-    // 1. 缺失 Authorization 头：全部 5 个端点必须返回 401。
+    // 1. 缺失 Authorization 头：全部端点必须返回 401。
     for resp in [
-        raw_http.get(format!("{base}/hub/sync/changes")).send().await.expect("changes"),
-        raw_http.get(format!("{base}/hub/sync/events")).send().await.expect("events"),
+        raw_http
+            .get(format!("{base}/hub/sync/changes"))
+            .send()
+            .await
+            .expect("changes"),
+        raw_http
+            .get(format!("{base}/hub/sync/events"))
+            .send()
+            .await
+            .expect("events"),
+        raw_http
+            .post(format!("{base}/hub/sync/import"))
+            .send()
+            .await
+            .expect("import"),
+        raw_http
+            .post(format!("{base}/hub/sync/read"))
+            .send()
+            .await
+            .expect("read"),
         raw_http
             .get(format!("{base}/hub/sync/items/task/t1"))
             .send()
@@ -427,12 +445,21 @@ async fn sync_rejects_unauthenticated_and_revoked_devices() {
         .await
         .is_err());
     assert!(client.subscribe_sync_events(&cred_a).await.is_err());
+    for operation in ["import", "read"] {
+        let response = raw_http
+            .post(format!("{base}/hub/sync/{operation}"))
+            .bearer_auth(&cred_a)
+            .send()
+            .await
+            .expect("已撤权");
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
 
     hub.shutdown().await.expect("shutdown hub");
 }
 
 #[tokio::test]
-async fn sync_engine_304_cache_sse_invalidation_offline_readonly_and_reconnect_catchup() {
+async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_catchup() {
     use berth_mesh::{
         join_hub, HubSyncCacheConfig, HubSyncClientError, HubSyncEngine, HubSyncEngineEvent,
         HubSyncWriteResult,
@@ -499,14 +526,13 @@ async fn sync_engine_304_cache_sse_invalidation_offline_readonly_and_reconnect_c
     .expect("b sse change");
     assert_eq!(got_sse.revision, 1);
     assert_eq!(engine_b.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
-    assert_eq!(engine_b.status().cached_body_count, 0, "目录同步绝不提前下载正文");
 
-    // 2. B 首次按需读取正文（未命中缓存）；再次读取命中 304 NotModified（0 正文传输）。
+    // 2. 首次按需读取可与后台预取竞争；再次读取只走本地，不发送 304 探测。
     let first_read = engine_b
         .get_item(SyncKind::Knowledge, "doc-1")
         .await
         .expect("b first read");
-    assert!(!first_read.from_cache);
+
     assert!(!first_read.not_modified);
     assert_eq!(first_read.item.as_ref().unwrap().body, json!({"markdown": "初始正文"}));
     assert_eq!(engine_b.status().cached_body_count, 1);
@@ -516,7 +542,7 @@ async fn sync_engine_304_cache_sse_invalidation_offline_readonly_and_reconnect_c
         .await
         .expect("b second read");
     assert!(second_read.from_cache);
-    assert!(second_read.not_modified);
+    assert!(!second_read.not_modified);
     assert_eq!(second_read.item.as_ref().unwrap().body, json!({"markdown": "初始正文"}));
 
     // 3. A 更新到 revision=2；B 收到 SSE 后自动使旧正文缓存失效。
@@ -543,7 +569,10 @@ async fn sync_engine_304_cache_sse_invalidation_offline_readonly_and_reconnect_c
     })
     .await
     .expect("b sse rev 2");
-    assert_eq!(engine_b.status().cached_body_count, 0, "远端变更后旧正文缓存应立即失效");
+    assert!(engine_b
+        .cached_items(SyncKind::Knowledge)
+        .iter()
+        .all(|i| i.revision == 2));
 
     // 乐观锁冲突透传验证。
     let conflict = engine_b
@@ -566,7 +595,7 @@ async fn sync_engine_304_cache_sse_invalidation_offline_readonly_and_reconnect_c
         .get_item(SyncKind::Knowledge, "doc-1")
         .await
         .expect("b fresh read");
-    assert!(!fresh.from_cache);
+
     assert_eq!(fresh.item.as_ref().unwrap().body, json!({"markdown": "更新后正文"}));
 
     // 4. 停止 Hub 模拟断网：B 仍可离线读目录与已缓存正文，写操作被拒绝。
@@ -578,7 +607,14 @@ async fn sync_engine_304_cache_sse_invalidation_offline_readonly_and_reconnect_c
     assert!(offline_read.from_cache);
     assert!(!offline_read.not_modified);
     assert_eq!(offline_read.item.as_ref().unwrap().body, json!({"markdown": "更新后正文"}));
-    assert!(engine_b.status().readonly);
+    // 本地读取不探测连接，断线由 SSE 感知。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !engine_b.status().readonly {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("断线后切换只读");
 
     let offline_write = engine_b
         .put_item(SyncKind::Knowledge, "doc-2", 0, json!({}), json!({}))
@@ -880,6 +916,9 @@ async fn r04_revoke_device_kicks_sse_clears_cache_while_real_outage_keeps_offlin
         json!({"markdown": "RESTRICTED_CONTENT"})
     );
     assert!(!outage_engine.status().unauthorized);
+    // 此引擎没有后台循环，缓存命中时网络状态不变。
+    assert!(outage_engine.status().online);
+    assert!(outage_engine.sync_once().await.is_err());
     assert!(outage_engine.status().readonly);
 }
 
@@ -1199,4 +1238,225 @@ async fn r11_external_cli_store_revoke_drops_existing_sse_and_clears_cache() {
 
     revoked_loop.shutdown().await;
     hub.shutdown().await.expect("shutdown hub");
+}
+
+#[tokio::test]
+async fn import_batches_are_create_only_and_all_text_survives_offline_restart() {
+    use berth_mesh::protocol::ImportSyncItem;
+    use berth_mesh::{join_hub, HubSyncEngine, HubSyncWriteResult};
+
+    let hub_dir = tempfile::tempdir().unwrap();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (hub, _, token) = start_test_hub(hub_dir.path()).await;
+    let url = format!("http://{}", hub.api_addr());
+    for (dir, name) in [(&a, "a"), (&b, "b")] {
+        join_hub(dir.path(), &url, &token, name, "0.42.0")
+            .await
+            .unwrap();
+    }
+    let writer = HubSyncEngine::open(a.path(), Default::default()).unwrap();
+    let reader = HubSyncEngine::open(b.path(), Default::default()).unwrap();
+    writer.sync_once().await.unwrap();
+    reader.sync_once().await.unwrap();
+    let background = reader.spawn_background_loop();
+    let items: Vec<_> = (0..202)
+        .map(|n| ImportSyncItem {
+            kind: if n == 0 {
+                SyncKind::Todo
+            } else {
+                SyncKind::Knowledge
+            },
+            id: format!("doc-{n}"),
+            meta: json!({"title":"同名"}),
+            body: json!({"markdown":format!("正文{n}")}),
+        })
+        .collect();
+    // 一个非法 ID 触发整批回滚，成功那条也不得写入。
+    let mut invalid = items[..2].to_vec();
+    invalid[1].id.clear();
+    assert!(writer.import_items(&invalid).await.is_err());
+    assert_eq!(writer.sync_once().await.unwrap().last_seq, 0);
+    let results = writer.import_items(&items).await.unwrap();
+    assert_eq!(results.len(), 202);
+    assert!(results
+        .iter()
+        .all(|r| matches!(r, HubSyncWriteResult::Applied { .. })));
+    assert_eq!(writer.cached_items(SyncKind::Knowledge).len(), 201);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reader.status().cached_body_count != 202 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("自动补齐全部正文");
+    background.shutdown().await;
+    writer
+        .put_item(
+            SyncKind::Todo,
+            "doc-0",
+            1,
+            json!({}),
+            json!({"markdown":"编辑后"}),
+        )
+        .await
+        .unwrap();
+    writer
+        .delete_item(SyncKind::Knowledge, "doc-1", 1)
+        .await
+        .unwrap();
+    let retried = writer.import_items(&items).await.unwrap();
+    assert!(retried
+        .iter()
+        .all(|r| matches!(r, HubSyncWriteResult::Conflict { .. })));
+    reader.sync_once().await.unwrap();
+    reader.sync_texts().await.unwrap();
+    drop(reader);
+    hub.shutdown().await.unwrap();
+    let reopened = HubSyncEngine::open(b.path(), Default::default()).unwrap();
+    assert_eq!(reopened.cached_items(SyncKind::Knowledge).len(), 200);
+    assert!(reopened
+        .cached_items(SyncKind::Knowledge)
+        .iter()
+        .all(|i| i.id != "doc-1"));
+    let todo = reopened.get_item(SyncKind::Todo, "doc-0").await.unwrap();
+    assert!(todo.from_cache);
+    assert_eq!(todo.item.unwrap().body["markdown"], "编辑后");
+    assert!(reopened.import_items(&items).await.is_err());
+}
+
+/// 仅测同步引擎本地路径，不包含 GUI 渲染和传输桥耗时。按需手动运行，避免 CI 时间抖动。
+#[tokio::test]
+#[ignore]
+async fn measure_local_text_cache_after_restart() {
+    use berth_mesh::protocol::ImportSyncItem;
+    use berth_mesh::{join_hub, HubSyncEngine};
+    use std::time::Instant;
+
+    let hub_dir = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let (hub, _, token) = start_test_hub(hub_dir.path()).await;
+    let url = format!("http://{}", hub.api_addr());
+    join_hub(device.path(), &url, &token, "a", "0.42.0")
+        .await
+        .unwrap();
+    let writer = HubSyncEngine::open(device.path(), Default::default()).unwrap();
+    writer.sync_once().await.unwrap();
+    let items: Vec<_> = (0..3000)
+        .map(|n| ImportSyncItem {
+            kind: SyncKind::Knowledge,
+            id: format!("doc-{n}"),
+            meta: json!({"title":format!("知识 {n}")}),
+            body: json!({"markdown":"测试".repeat(390)}),
+        })
+        .collect();
+    let start = Instant::now();
+    writer.import_items(&items).await.unwrap();
+    let upload = start.elapsed();
+    drop(writer);
+    hub.shutdown().await.unwrap();
+    let start = Instant::now();
+    let reader = HubSyncEngine::open(device.path(), Default::default()).unwrap();
+    let open = start.elapsed();
+    let mut list = Vec::new();
+    let mut read = Vec::new();
+    let mut scan = Vec::new();
+    for n in 0..30 {
+        let start = Instant::now();
+        let headers = reader.list_catalog(Some(SyncKind::Knowledge));
+        list.push(start.elapsed());
+        assert_eq!(headers.len(), 3000);
+        let start = Instant::now();
+        let item = reader
+            .get_item(SyncKind::Knowledge, &headers[n * 100].id)
+            .await
+            .unwrap();
+        read.push(start.elapsed());
+        assert!(item.from_cache);
+        let start = Instant::now();
+        let count = reader
+            .cached_items(SyncKind::Knowledge)
+            .into_iter()
+            .filter(|i| i.body["markdown"].as_str().unwrap().contains("缺失关键词"))
+            .count();
+        scan.push(start.elapsed());
+        assert_eq!(count, 0);
+    }
+    list.sort();
+    read.sort();
+    scan.sort();
+    println!(
+        "3k / 7 MB: upload {upload:?}, cold open {open:?}, P95 list {:?}, read {:?}, scan {:?}",
+        list[28], read[28], scan[28]
+    );
+}
+
+/// ADR-003：未入网写本机库 → 入网并入 Hub 并存档本机库 → 退网写回本机库继续读写。
+#[tokio::test]
+async fn local_library_merges_into_hub_on_join_and_returns_on_leave() {
+    use berth_mesh::sync_store::{HUB_DATA_SUBDIR, HUB_STATE_FILE};
+    use berth_mesh::{join_hub, HubSyncCacheConfig, HubSyncEngine, HubSyncWriteResult, MeshMembership};
+
+    let hub_dir = tempfile::tempdir().expect("hub dir");
+    let dev_dir = tempfile::tempdir().expect("dev dir");
+    let (hub, _client, token) = start_test_hub(hub_dir.path()).await;
+    let hub_url = format!("http://{}", hub.api_addr());
+
+    // 1. 未入网：写进本机库。
+    let engine = HubSyncEngine::open(dev_dir.path(), HubSyncCacheConfig::default()).expect("open");
+    assert!(engine.status().local);
+    let put = engine
+        .put_item(
+            SyncKind::Knowledge,
+            "note_local",
+            0,
+            json!({"title": "本机笔记"}),
+            json!({"markdown": "入网前写的"}),
+        )
+        .await
+        .expect("local put");
+    assert!(matches!(put, HubSyncWriteResult::Applied { .. }));
+
+    // 2. 入网：追平后并入 Hub，本机库改名存档。
+    join_hub(dev_dir.path(), &hub_url, &token, "dev", "0.42.0")
+        .await
+        .expect("join");
+    engine.reload_membership().expect("reload");
+    assert!(!engine.status().local);
+    engine.sync_once().await.expect("sync");
+    assert!(matches!(
+        hub.sync_store().get_item(SyncKind::Knowledge, "note_local", None),
+        Ok(GetItemOutcome::Item(item)) if item.body["markdown"] == "入网前写的"
+    ));
+    assert!(!dev_dir.path().join(HUB_DATA_SUBDIR).exists());
+    let archived = std::fs::read_dir(dev_dir.path())
+        .expect("read dev dir")
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with("hub.merged-"));
+    assert!(archived);
+    // 重复追平不重复导入。
+    engine.sync_once().await.expect("sync again");
+    assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
+
+    // 3. 退网：写回本机库，退网后照常读写。
+    let written = engine.write_back_before_leave(false).await.expect("write back");
+    assert_eq!(written, 1);
+    MeshMembership::remove(dev_dir.path()).expect("leave");
+    let status = engine.reload_membership().expect("reload after leave");
+    assert!(status.local && !status.readonly);
+    let read = engine
+        .get_item(SyncKind::Knowledge, "note_local")
+        .await
+        .expect("read local");
+    assert_eq!(read.item.expect("item").body["markdown"], "入网前写的");
+
+    // 4. 本机库目录就是本机 Hub 的数据目录时不并入、不存档。
+    std::fs::write(dev_dir.path().join(HUB_DATA_SUBDIR).join(HUB_STATE_FILE), "{}")
+        .expect("mark as hub dir");
+    join_hub(dev_dir.path(), &hub_url, &token, "dev", "0.42.0")
+        .await
+        .expect("rejoin");
+    engine.reload_membership().expect("reload");
+    engine.sync_once().await.expect("sync");
+    assert!(dev_dir.path().join(HUB_DATA_SUBDIR).exists());
 }

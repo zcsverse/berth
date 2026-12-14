@@ -1,4 +1,4 @@
-// 存到项目知识库「来源」（空间目录 `knowledge/来源/<标题>.md`，kind other、digested false，之后由用户自己看、自己整理）。
+// 存到知识库「来源」主题（未入网是本机库，入网后是 Hub），之后由用户自己看、自己整理。
 // 只在用户要求时调用。记录里有这个网址的正文就直接用，没有先抓；抓取失败不写。
 
 import * as records from "./core/records.js"
@@ -23,7 +23,7 @@ export async function save(input) {
       error: "url must be http(s)",
     }
   const existing = await berth.knowledge.findSource(url)
-  if (existing) return { ok: true, url, path: existing.path, existed: true }
+  if (existing) return { ok: true, url, id: existing.id, existed: true }
   let content = input.content || (await records.pageFor(deps, url))
   if (!content) {
     const fetched = await route.fetchPage(deps, cfg, url)
@@ -53,26 +53,26 @@ export async function save(input) {
     ...(input.query ? { query: String(input.query) } : {}),
   }
   try {
-    const { path } = await berth.knowledge.addSource({
+    const { id } = await berth.knowledge.addSource({
       url,
       title: String(input.title || titleOf(content, url)),
       markdown: content,
       meta,
     })
-    return { ok: true, url, path, existed: false }
+    return { ok: true, url, id, existed: false }
   } catch (error) {
     if (error?.reason === "conflict")
-      return { ok: true, url, path: error.data?.path, existed: true }
+      return { ok: true, url, id: error.data?.id, existed: true }
     throw error
   }
 }
 
-/** 页面用：一组网址里哪些已存（`{ <url>: path }`）。 */
+/** 页面用：一组网址里哪些已存（`{ <url>: 文章 id }`）。 */
 async function check(urls) {
   const saved = {}
   for (const url of urls ?? []) {
     const found = await berth.knowledge.findSource(url).catch(() => null)
-    if (found) saved[url] = found.path
+    if (found) saved[url] = found.id
   }
   return saved
 }

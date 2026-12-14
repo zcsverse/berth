@@ -47,11 +47,13 @@ export function HubSharedKnowledgeView() {
   const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
 
   // R17：切域 / 同地址换凭据 / 退网 / 撤权时立即清理已打开的共享笔记 Tab。
-  const sessionKey = getHubSessionKey(status)
+  const sessionKey = status ? getHubSessionKey(status) : null
   const sessionKeyRef = useRef(sessionKey)
   useEffect(() => {
-    if (sessionKeyRef.current !== sessionKey) {
-      sessionKeyRef.current = sessionKey
+    if (!sessionKey) return
+    const previous = sessionKeyRef.current
+    sessionKeyRef.current = sessionKey
+    if (previous !== null && previous !== sessionKey) {
       closeAllHubWorkspaceTabs()
     }
   }, [sessionKey])
@@ -159,7 +161,7 @@ export function HubSharedKnowledgeView() {
         </div>
       ) : null}
 
-      {!canWrite ? (
+      {status && !canWrite ? (
         <div className="shrink-0 border-b border-border/50 px-2.5 py-1 text-[0.6875rem] text-muted-foreground">
           {status?.online ? t("readonly") : t("offline")}
         </div>

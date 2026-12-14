@@ -3,7 +3,7 @@
 //! 所有命令均经 `berth-core` 核心路由表派发：
 //! - `hub_sync_status`：查询同步状态（`configured` / `online` / `readonly` / `lastSeq` / 缓存统计）；
 //! - `hub_sync_list`：列出本地已同步的轻量目录（不含正文，离线可用）；
-//! - `hub_sync_get_item`：按需读取单条完整资源（在线走 `304 Not Modified`，离线回退本地 LRU）；
+//! - `hub_sync_get_item`：按需读取单条完整资源（知识与待办正文优先命中本地版本缓存）；
 //! - `hub_sync_put_item` / `hub_sync_delete_item`：乐观锁直写 Hub，透传 `Conflict`，离线返回只读错误；
 //! - `hub_sync_refresh`：立即重读入网凭据并执行一次增量追平。
 
@@ -19,9 +19,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use berth_mesh::protocol::{SyncItemHeader, SyncKind};
 use berth_mesh::{
-    import_local_light_assets, HubSyncClientError, HubSyncEngine, HubSyncEngineEvent,
-    HubSyncReadResult, HubSyncStatus, HubSyncWriteResult, LocalImportReport, MeshMembership,
+    HubSyncClientError, HubSyncEngine, HubSyncEngineEvent,
+    HubSyncReadResult, HubSyncStatus, HubSyncWriteResult, MeshMembership,
 };
+use berth_project_core::local_import::{import_local_light_assets, LocalImportReport};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -198,7 +199,8 @@ fn spawn_reconcile_task(
         if let Err(err) = reconcile_local_device_projects(&conn, &data_dir, &engine).await {
             tracing::debug!("[hub_sync] 本机项目自动对齐跳过或失败: {err}");
         }
-        reconcile_local_hub_assets(&data_dir, &engine).await;
+        // 专家、提示词、Skills 的权威目录是 BERTH_HOME，不是应用数据目录
+        reconcile_local_hub_assets(&crate::platform::paths::berth_home_dir(), &engine).await;
         if let Some(emitter) = emitter {
             if let Err(err) =
                 crate::model_provider::hub_sync::reconcile(&conn, &data_dir, &engine, &emitter)
@@ -425,7 +427,13 @@ async fn status_core(engine: &HubSyncEngine) -> Result<HubSyncStatus, HubSyncCom
 async fn list_core(
     engine: &HubSyncEngine,
     kind: Option<SyncKind>,
+    query: Option<String>,
 ) -> Result<Vec<SyncItemHeader>, HubSyncCommandError> {
+    if kind == Some(SyncKind::Knowledge) {
+        if let Some(query) = query.filter(|s| !s.trim().is_empty()) {
+            return Ok(engine.search_knowledge(&query));
+        }
+    }
     Ok(engine.list_catalog(kind))
 }
 
@@ -1019,21 +1027,18 @@ async fn delete_provider_core(
         .map_err(Into::into)
 }
 
-/// 盘点或幂等导入本机轻资产目录（`knowledge/`、`memory/`、`experts/`）到 Hub。
+/// 盘点或幂等导入空间知识和个人待办到 Hub。
 /// 绝不修改或删除任何本地原文件，`dry_run = true` 时零写入。
 pub async fn import_local_assets_core(
-    default_data_dir: &Path,
+    data_dir: &Path,
     engine: &HubSyncEngine,
     dry_run: bool,
-    source_dir: Option<String>,
+    preview: Option<String>,
 ) -> Result<LocalImportReport, HubSyncCommandError> {
-    let resolved_dir = source_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_data_dir.to_path_buf());
-    import_local_light_assets(&resolved_dir, engine, dry_run)
+    if !dry_run && preview.is_none() {
+        return Err(HubSyncClientError::SessionChanged.into());
+    }
+    import_local_light_assets(data_dir, engine, dry_run, preview.as_deref())
         .await
         .map_err(Into::into)
 }
@@ -1344,11 +1349,11 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), HubSyncCommandEr
     Ok(())
 }
 
-/// 扫描本机 `<data_dir>` 下的专家、提示词与 Skills 轻量摘要（不读大正文）。
+/// 扫描本机 `<home>`（BERTH_HOME）下的专家、提示词与 Skills 轻量摘要（不读大正文）。
 pub async fn list_local_assets_core(
-    data_dir: &Path,
+    home: &Path,
 ) -> Result<LocalHubAssetsSnapshot, HubSyncCommandError> {
-    let base = data_dir.to_path_buf();
+    let base = home.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut snapshot = LocalHubAssetsSnapshot::default();
 
@@ -1490,13 +1495,13 @@ pub async fn list_local_assets_core(
 }
 
 async fn publish_single_skill_to_hub(
-    data_dir: &Path,
+    home: &Path,
     engine: &HubSyncEngine,
     skill_id: &str,
     explicit_base_rev: Option<u64>,
 ) -> Result<HubSyncWriteResult, HubSyncCommandError> {
     let id = validate_asset_id(skill_id)?;
-    let skill_dir = data_dir.join("skills").join(id);
+    let skill_dir = home.join("skills").join(id);
     if !skill_dir.is_dir() {
         return Err(HubSyncCommandError {
             code: "hub_error",
@@ -1533,7 +1538,7 @@ async fn publish_single_skill_to_hub(
 
 /// 将本机专家（含其提示词及可选关联 Skills）、独立提示词或指定 Skill 发布到 Hub。
 pub async fn publish_asset_core(
-    data_dir: &Path,
+    home: &Path,
     engine: &HubSyncEngine,
     asset_kind: String,
     id: String,
@@ -1545,7 +1550,7 @@ pub async fn publish_asset_core(
 
     match asset_kind.as_str() {
         "expert" => {
-            let expert_path = data_dir.join("experts").join(format!("{clean_id}.json"));
+            let expert_path = home.join("experts").join(format!("{clean_id}.json"));
             let raw = std::fs::read_to_string(&expert_path).map_err(|err| HubSyncCommandError {
                 code: "hub_error",
                 message: format!("读取本机专家配置失败: {err}"),
@@ -1569,7 +1574,7 @@ pub async fn publish_asset_core(
                 .map(ToString::to_string);
             let prompt_markdown = match prompt_name.as_deref() {
                 Some(pname) if validate_asset_id(pname).is_ok() => {
-                    let ppath = data_dir.join("prompts").join(format!("{pname}.md"));
+                    let ppath = home.join("prompts").join(format!("{pname}.md"));
                     std::fs::read_to_string(&ppath).ok()
                 }
                 _ => None,
@@ -1591,7 +1596,7 @@ pub async fn publish_asset_core(
             let mut bundled_skipped = Vec::new();
             if include_skills {
                 for skill_id in &skills {
-                    match publish_single_skill_to_hub(data_dir, engine, skill_id, None).await {
+                    match publish_single_skill_to_hub(home, engine, skill_id, None).await {
                         Ok(HubSyncWriteResult::Applied { .. }) => {
                             bundled_published.push(skill_id.clone());
                         }
@@ -1626,7 +1631,7 @@ pub async fn publish_asset_core(
             })
         }
         "prompt" => {
-            let prompt_path = data_dir.join("prompts").join(format!("{clean_id}.md"));
+            let prompt_path = home.join("prompts").join(format!("{clean_id}.md"));
             let markdown =
                 std::fs::read_to_string(&prompt_path).map_err(|err| HubSyncCommandError {
                     code: "hub_error",
@@ -1653,7 +1658,7 @@ pub async fn publish_asset_core(
         }
         "skill" => {
             let write_result =
-                publish_single_skill_to_hub(data_dir, engine, &clean_id, base_rev).await?;
+                publish_single_skill_to_hub(home, engine, &clean_id, base_rev).await?;
             Ok(PublishHubAssetResult {
                 write_result,
                 bundled_skills_published: Vec::new(),
@@ -1669,12 +1674,12 @@ pub async fn publish_asset_core(
 
 /// 接入 Hub 并在线时，自动将本机独有（Hub 上尚不存在）的专家、提示词与轻量 Skills 登记到 Hub。
 /// - Hub 已有同名条目时绝不静默覆盖（哪怕内容 hash 不同），留给前端通过 `contentHash` 提示差异由用户决定。
-pub async fn reconcile_local_hub_assets(data_dir: &Path, engine: &HubSyncEngine) {
+pub async fn reconcile_local_hub_assets(home: &Path, engine: &HubSyncEngine) {
     let status = engine.status();
     if !status.configured || !status.online {
         return;
     }
-    let Ok(local) = list_local_assets_core(data_dir).await else {
+    let Ok(local) = list_local_assets_core(home).await else {
         return;
     };
 
@@ -1689,7 +1694,7 @@ pub async fn reconcile_local_hub_assets(data_dir: &Path, engine: &HubSyncEngine)
             continue;
         }
         let _ = publish_asset_core(
-            data_dir,
+            home,
             engine,
             "prompt".into(),
             item.id.clone(),
@@ -1710,7 +1715,7 @@ pub async fn reconcile_local_hub_assets(data_dir: &Path, engine: &HubSyncEngine)
             continue;
         }
         let _ = publish_asset_core(
-            data_dir,
+            home,
             engine,
             "skill".into(),
             item.id.clone(),
@@ -1731,7 +1736,7 @@ pub async fn reconcile_local_hub_assets(data_dir: &Path, engine: &HubSyncEngine)
             continue;
         }
         let _ = publish_asset_core(
-            data_dir,
+            home,
             engine,
             "expert".into(),
             item.id.clone(),
@@ -1743,7 +1748,7 @@ pub async fn reconcile_local_hub_assets(data_dir: &Path, engine: &HubSyncEngine)
 }
 
 async fn apply_single_skill_from_hub(
-    data_dir: &Path,
+    home: &Path,
     engine: &HubSyncEngine,
     skill_id: &str,
 ) -> Result<Vec<String>, HubSyncCommandError> {
@@ -1762,7 +1767,7 @@ async fn apply_single_skill_from_hub(
             message: format!("Hub Skill 数据格式无效: {clean_id}"),
         });
     };
-    let skill_dir = data_dir.join("skills").join(clean_id);
+    let skill_dir = home.join("skills").join(clean_id);
     let mut written = Vec::new();
     for (rel_path, content_val) in files {
         let safe_rel = validate_relative_skill_path(rel_path)?;
@@ -1778,7 +1783,7 @@ async fn apply_single_skill_from_hub(
 
 /// 从 Hub 拉取共享专家（含提示词及可选关联 Skills）、提示词或 Skill 并安全落盘到本机。
 pub async fn apply_asset_core(
-    data_dir: &Path,
+    home: &Path,
     engine: &HubSyncEngine,
     asset_kind: String,
     id: String,
@@ -1807,7 +1812,7 @@ pub async fn apply_asset_core(
                     code: "hub_error",
                     message: format!("序列化专家配置失败: {err}"),
                 })?;
-            let expert_path = data_dir.join("experts").join(format!("{clean_id}.json"));
+            let expert_path = home.join("experts").join(format!("{clean_id}.json"));
             write_file_atomic(&expert_path, &expert_json)?;
             let mut written_files = vec![format!("experts/{clean_id}.json")];
 
@@ -1816,7 +1821,7 @@ pub async fn apply_asset_core(
                 item.body.get("promptMarkdown").and_then(Value::as_str),
             ) {
                 if let Ok(safe_prompt) = validate_asset_id(pname) {
-                    let prompt_path = data_dir.join("prompts").join(format!("{safe_prompt}.md"));
+                    let prompt_path = home.join("prompts").join(format!("{safe_prompt}.md"));
                     write_file_atomic(&prompt_path, markdown.as_bytes())?;
                     written_files.push(format!("prompts/{safe_prompt}.md"));
                 }
@@ -1838,7 +1843,7 @@ pub async fn apply_asset_core(
                     })
                     .unwrap_or_default();
                 for skill_id in skill_ids {
-                    match apply_single_skill_from_hub(data_dir, engine, &skill_id).await {
+                    match apply_single_skill_from_hub(home, engine, &skill_id).await {
                         Ok(mut paths) => {
                             written_files.append(&mut paths);
                             applied_skills.push(skill_id);
@@ -1872,7 +1877,7 @@ pub async fn apply_asset_core(
                     message: format!("Hub 提示词数据格式无效: {clean_id}"),
                 });
             };
-            let prompt_path = data_dir.join("prompts").join(format!("{clean_id}.md"));
+            let prompt_path = home.join("prompts").join(format!("{clean_id}.md"));
             write_file_atomic(&prompt_path, markdown.as_bytes())?;
             Ok(ApplyHubAssetResult {
                 asset_kind,
@@ -1883,7 +1888,7 @@ pub async fn apply_asset_core(
             })
         }
         "skill" => {
-            let written_files = apply_single_skill_from_hub(data_dir, engine, &clean_id).await?;
+            let written_files = apply_single_skill_from_hub(home, engine, &clean_id).await?;
             Ok(ApplyHubAssetResult {
                 asset_kind,
                 id: clean_id,
@@ -1902,7 +1907,7 @@ pub async fn apply_asset_core(
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes!(table;
         hub_sync_status(core) => status_core(&core.hub_sync);
-        hub_sync_list(core, kind: Option<SyncKind>) => list_core(&core.hub_sync, kind);
+        hub_sync_list(core, kind: Option<SyncKind>, query: Option<String>) => list_core(&core.hub_sync, kind, query);
         hub_sync_get_item(core, kind: SyncKind, id: String) => get_item_core(&core.hub_sync, kind, id);
         hub_sync_put_item(
             core,
@@ -1960,14 +1965,14 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         hub_sync_import_local_assets(
             core,
             dry_run: Option<bool>,
-            source_dir: Option<String>,
+            preview: Option<String>,
         ) => import_local_assets_core(
             &core.data_dir,
             &core.hub_sync,
-            dry_run.unwrap_or(false),
-            source_dir,
+            dry_run.unwrap_or(true),
+            preview,
         );
-        hub_sync_list_local_assets(core) => list_local_assets_core(&core.data_dir);
+        hub_sync_list_local_assets(core) => list_local_assets_core(&crate::platform::paths::berth_home_dir());
         hub_sync_publish_asset(
             core,
             asset_kind: String,
@@ -1975,7 +1980,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             base_rev: Option<u64>,
             include_skills: Option<bool>,
         ) => publish_asset_core(
-            &core.data_dir,
+            &crate::platform::paths::berth_home_dir(),
             &core.hub_sync,
             asset_kind,
             id,
@@ -1988,7 +1993,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             id: String,
             include_skills: Option<bool>,
         ) => apply_asset_core(
-            &core.data_dir,
+            &crate::platform::paths::berth_home_dir(),
             &core.hub_sync,
             asset_kind,
             id,
@@ -2489,23 +2494,23 @@ mod tests {
     #[tokio::test]
     async fn import_local_assets_supports_dry_run_idempotency_exclusions_and_preserves_files() {
         use berth_mesh::hub::{HubConfig, HubServer};
-        use berth_mesh::{join_hub, HubSyncCacheConfig, LocalImportAction};
+        use berth_mesh::{join_hub, HubSyncCacheConfig};
+        use berth_project_core::local_import::LocalImportAction;
 
         let hub_dir = tempfile::tempdir().expect("hub dir");
         let dev_dir = tempfile::tempdir().expect("dev dir");
         let source_dir = tempfile::tempdir().expect("source dir");
 
-        // 构造合法轻资产：knowledge/、memory/、experts/
-        std::fs::create_dir_all(source_dir.path().join("knowledge/architecture")).unwrap();
-        std::fs::create_dir_all(source_dir.path().join("memory")).unwrap();
-        std::fs::create_dir_all(source_dir.path().join("experts/reviewer")).unwrap();
-
+        for dir in ["knowledge/architecture", "spaces/7/knowledge", "personal", "memory"] {
+            std::fs::create_dir_all(source_dir.path().join(dir)).unwrap();
+        }
         let k_path = source_dir.path().join("knowledge/architecture/sync.md");
-        let m_path = source_dir.path().join("memory/preferences.md");
-        let e_path = source_dir.path().join("experts/reviewer/profile.json");
+        let m_path = source_dir.path().join("spaces/7/knowledge/sync.md");
+        let e_path = source_dir.path().join("personal/example.md");
         std::fs::write(&k_path, "# Sync Architecture\nThree-layer light sync.").unwrap();
         std::fs::write(&m_path, "# Memory\nPrefer concise Chinese comments.").unwrap();
-        std::fs::write(&e_path, r#"{"name":"Reviewer","role":"audit"}"#).unwrap();
+        std::fs::write(&e_path, "---\ntitle: Todo\ntype: 提醒\n---\nDetails").unwrap();
+        std::fs::write(source_dir.path().join("memory/private.md"), "ignore").unwrap();
 
         // 构造应被严格排除的目录、隐藏/密钥/二进制/超大文件。
         for excluded_dir in [
@@ -2529,13 +2534,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            source_dir.path().join("experts/reviewer/binary.bin"),
+            source_dir.path().join("knowledge/binary.md"),
             [0_u8, 1, 2, 3, 255],
         )
         .unwrap();
         std::fs::write(
             source_dir.path().join("knowledge/huge.md"),
-            "x".repeat((berth_mesh::MAX_LOCAL_IMPORT_FILE_BYTES + 16) as usize),
+            "x".repeat((berth_project_core::local_import::MAX_LOCAL_IMPORT_FILE_BYTES + 16) as usize),
         )
         .unwrap();
 
@@ -2578,12 +2583,12 @@ mod tests {
         assert!(dry.excluded >= 4);
         assert!(engine.list_catalog(None).is_empty(), "dry-run 绝不能写入 Hub");
 
-        // 2. 正式导入：写入 3 条记录（knowledge / memory / expert）。
+        // 2. 正式导入：写入 3 条记录（知识和待办）。
         let first = import_local_assets_core(
             source_dir.path(),
             &engine,
             false,
-            None,
+            Some(dry.preview.clone()),
         )
         .await
         .expect("first import");
@@ -2591,16 +2596,16 @@ mod tests {
         assert_eq!(first.created, 3);
         assert_eq!(first.updated, 0);
         assert_eq!(first.skipped, 0);
-        assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
-        assert_eq!(engine.list_catalog(Some(SyncKind::Memory)).len(), 1);
-        assert_eq!(engine.list_catalog(Some(SyncKind::Expert)).len(), 1);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 2);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Memory)).len(), 0);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Todo)).len(), 1);
 
         // 3. 再次执行导入：完全幂等，全部 skipped，0 重复条目。
         let second = import_local_assets_core(
             source_dir.path(),
             &engine,
             false,
-            None,
+            Some(dry.preview.clone()),
         )
         .await
         .expect("second import");
@@ -2613,19 +2618,20 @@ mod tests {
             .all(|e| e.action == LocalImportAction::Skip));
         assert_eq!(engine.list_catalog(None).len(), 3);
 
-        // 4. 修改其中一个本地文件后重跑：仅该条目更新，其余跳过。
+        // 4. 修改其中一个本地文件后重跑：也不覆盖 Hub 已有内容。
         std::fs::write(&m_path, "# Memory\nUpdated preference v2.").unwrap();
+        let refreshed = import_local_assets_core(source_dir.path(), &engine, true, None).await.unwrap();
         let third = import_local_assets_core(
             source_dir.path(),
             &engine,
             false,
-            None,
+            Some(refreshed.preview),
         )
         .await
         .expect("third import");
         assert_eq!(third.created, 0);
-        assert_eq!(third.updated, 1);
-        assert_eq!(third.skipped, 2);
+        assert_eq!(third.updated, 0);
+        assert_eq!(third.skipped, 3);
 
         // 5. 校验所有本地原文件完好无损。
         assert_eq!(
@@ -2638,7 +2644,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&e_path).unwrap(),
-            r#"{"name":"Reviewer","role":"audit"}"#
+            "---\ntitle: Todo\ntype: 提醒\n---\nDetails"
         );
 
         hub.shutdown().await.expect("shutdown hub");

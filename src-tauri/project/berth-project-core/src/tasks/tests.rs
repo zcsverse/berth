@@ -677,55 +677,6 @@ fn only_task_commands_and_commit_trailers_link_a_session() {
 }
 
 #[test]
-fn archiving_fills_the_knowledge_inbox_and_reopening_clears_it() {
-    use crate::knowledge::inbox;
-    let repo = Repo::new();
-    let name = planned_task(&repo, "boxed");
-    let task_file = repo.data.join("tasks").join(format!("{name}.md"));
-    file::append_note(&task_file, "S1 换了文件").unwrap();
-    assert!(fs::read_to_string(&task_file).unwrap().contains("## 记录\n\n- S1 换了文件"));
-    repo.commit(&repo.main, "a.txt", &format!("feat: a\n\nTask: {name} S1"));
-    step(&repo.main, "boxed", "S1").unwrap();
-    repo.commit(&repo.main, "b.txt", &format!("feat: b\n\nTask: {name} S2"));
-    step(&repo.main, "boxed", "S2").unwrap();
-    let body = show(&repo.main, Some("boxed")).unwrap().prd_text;
-    let agent = file::replace_section(&body, file::AGENT_SECTION, "结论：先测量");
-    let edited = file::replace_section(&agent, file::IDEA_SECTION, "第一段\n\n第二段");
-    save(&repo.main, "boxed", SaveOptions { body: Some((body, edited)), ..Default::default() }).unwrap();
-    let last = json!({"settled": complete(&repo.main, Some("boxed")).unwrap()});
-
-    let items = inbox::list(&repo.main).unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!((items[0].kind.as_str(), items[0].result.as_str()), ("任务", "已完成"));
-    assert_eq!(items[0].source, name);
-    assert_eq!(last["settled"]["inbox"], 1, "归档结果带当前总数");
-    let text = fs::read_to_string(repo.data.join(&items[0].path)).unwrap();
-    assert!(text.contains("## 提交\n\n- S1 ") && text.contains("写 a"), "{text}");
-    assert!(text.contains("## 偏离记录\n\n- S1 换了文件"), "{text}");
-    assert!(text.contains("## Agent\n\n结论：先测量"), "{text}");
-    assert!(text.contains("## 我的想法\n\n第一段\n\n第二段"), "想法保留分段：{text}");
-    assert!(text.contains("tasks/archive/"), "{text}");
-
-    reopen(&repo.main, "boxed").unwrap();
-    assert!(inbox::list(&repo.main).unwrap().is_empty());
-
-    // 放弃也进清单，带原因；旧任务（目录）同样进。
-    archive(&repo.main, "boxed", Some("不做了")).unwrap();
-    archive(&repo.main, "demo", None).unwrap();
-    let items = inbox::list(&repo.main).unwrap();
-    assert_eq!(items.len(), 2);
-    let abandoned = items.iter().find(|item| item.source == name).unwrap();
-    assert_eq!(abandoned.result, "已放弃");
-    assert!(fs::read_to_string(repo.data.join(&abandoned.path)).unwrap().contains("放弃原因：不做了"));
-
-    // 处理后不计数；再重开也不动已处理的记录。
-    let processed = inbox::done(&repo.main, &name, "不入库").unwrap();
-    assert_eq!(inbox::list(&repo.main).unwrap().len(), 1);
-    reopen(&repo.main, "boxed").unwrap();
-    assert!(repo.data.join(processed).is_file());
-}
-
-#[test]
 fn checklist_parsing_matches_the_old_script() {
     let (steps, accept) = view::checklists(
         "## 步骤\n- [ ] S1 一\n* [x] S2: 二\n- [ ] S3先做\n- [ ] 无编号\n### 其他\n- [ ] 不算\n## Acceptance\n  - [X] ok\n- [] 坏的\n",
@@ -1827,55 +1778,4 @@ fn group_settings_default_and_chat_groups_skip_checkout_records() {
     // 群列表：main 在前，checkout 记录不算群。
     assert_eq!(group::chat_groups(main).unwrap(), vec!["main".to_owned(), "review".to_owned()]);
     assert!(!group::is_chat_group(main, &checkouts.iter().find(|(name, _)| name != "main").unwrap().0).unwrap());
-}
-
-#[test]
-fn personal_checkins_and_reminders_are_plain_files_and_old_todos_migrate_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("personal");
-    let today = "2026-11-26";
-    let daily = personal::add(&root, "学六级", "打卡", Some("2026-12-01"), today).unwrap();
-    assert_eq!((daily.id.as_str(), daily.due.as_deref()), ("学六级", None), "文件名就是标题，打卡没有日子");
-    let text = fs::read_to_string(&daily.path).unwrap();
-    assert!(text.contains("type: 打卡") && text.contains("## 我的想法\n\n学六级\n\n## Agent"), "{text}");
-    assert_eq!(personal::add(&root, "学六级", "打卡", None, today).unwrap().id, "学六级-2");
-    assert_eq!(personal::add(&root, "", "打卡", None, today).unwrap_err().code, "invalid_input");
-    assert_eq!(personal::add(&root, "x", "猜想", None, today).unwrap_err().code, "invalid_input");
-    let aliases = dir.path().join("aliases");
-    assert_eq!(personal::add(&aliases, "背单词", "daily", None, today).unwrap().kind, "打卡", "英文别名归一");
-    assert_eq!(personal::add(&aliases, "交作业", "none", None, today).unwrap().kind, "提醒");
-
-    // 打卡记今天、连续天数从今天往回数；提醒切换完成日。正文原样保留。
-    fs::write(&daily.path, text.replace("## Agent", "## Agent\n\n每天 30 分钟")).unwrap();
-    personal::toggle(&root, "学六级", "2026-11-25").unwrap();
-    let checked = personal::toggle(&root, "学六级", today).unwrap();
-    assert_eq!((checked.log.len(), checked.streak), (2, 2));
-    assert!(fs::read_to_string(&daily.path).unwrap().contains("每天 30 分钟"));
-    assert_eq!(personal::toggle(&root, "学六级", today).unwrap().streak, 1, "今天取消后从昨天数");
-    let reminder = personal::add(&root, "交房租", "提醒", Some("2026-11-30"), today).unwrap();
-    assert_eq!(personal::toggle(&root, &reminder.id, today).unwrap().done.as_deref(), Some(today));
-    assert_eq!(personal::toggle(&root, &reminder.id, today).unwrap().done, None);
-
-    let listed = personal::list(&root, today).unwrap();
-    let kinds: Vec<&str> = listed["items"].as_array().unwrap().iter().map(|item| item["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["打卡", "打卡", "提醒"], "打卡在前");
-    personal::remove(&root, "学六级-2").unwrap();
-    assert_eq!(personal::remove(&root, "学六级-2").unwrap_err().code, "not_found");
-    assert_eq!(personal::remove(&root, "../x").unwrap_err().code, "invalid_input");
-
-    // 旧 To-dos 插件数据迁成文件，原文件留作备份；再迁一次什么都不做。
-    let storage = dir.path().join("storage.json");
-    fs::write(
-        &storage,
-        r#"{"todos":[{"id":"a","title":"背单词","repeat":"daily","due":null,"done":null,"log":["2026-11-26"]},{"id":"b","title":"买菜","repeat":"none","due":"2026-11-27","done":null,"log":[]}]}"#,
-    )
-    .unwrap();
-    assert_eq!(personal::migrate(&root, &storage).unwrap(), 2);
-    assert!(!storage.exists() && dir.path().join("storage.json.migrated").is_file());
-    assert_eq!(personal::migrate(&root, &storage).unwrap(), 0);
-    let items = personal::list(&root, today).unwrap()["items"].clone();
-    let word = items.as_array().unwrap().iter().find(|item| item["title"] == "背单词").unwrap();
-    assert_eq!((word["kind"].as_str(), word["streak"].as_u64()), (Some("打卡"), Some(1)));
-    let food = items.as_array().unwrap().iter().find(|item| item["title"] == "买菜").unwrap();
-    assert_eq!(food["due"], "2026-11-27");
 }

@@ -57,6 +57,7 @@ describe("BerthTasksConsole", () => {
   })
 
   it("loads tasks directly for the space without an enable step", async () => {
+    localStorage.setItem("berth.todo.tab", "items")
     renderConsole()
     await waitFor(() => expect(listBerthTasks).toHaveBeenCalledWith(7))
     expect(screen.queryByText("Tasks unavailable")).toBeNull()
@@ -71,6 +72,65 @@ describe("BerthTasksConsole", () => {
     renderConsole()
     expect(await screen.findByText("not in space")).toBeInTheDocument()
   })
+
+  it.each([true, false])(
+    "opens the cached Hub todo with readonly=%s",
+    async (readonly) => {
+      localStorage.setItem("berth.todo.tab", "shared")
+      const user = userEvent.setup()
+      runtimeBridgeOperation.mockResolvedValue({
+        ok: true,
+        result: {
+          today: "2026-11-26",
+          dir: "",
+          generation: 3,
+          readonly,
+          items: [
+            {
+              id: "mesh",
+              title: "A shared reminder",
+              path: "",
+              kind: "提醒",
+              done: null,
+              due: null,
+              log: [],
+              markdown: "old",
+              revision: 4,
+            },
+          ],
+        },
+      })
+      renderConsole()
+      const check = await screen.findByRole("checkbox", {
+        name: "A shared reminder",
+      })
+      expect(listBerthTasks).not.toHaveBeenCalled()
+      expect(check).toHaveProperty("disabled", readonly)
+      await user.click(
+        screen.getByRole("button", { name: "A shared reminder" })
+      )
+      const textbox = await screen.findByRole("textbox")
+      expect(textbox).toHaveValue("old")
+      expect(textbox).toHaveProperty("readOnly", readonly)
+      if (readonly) {
+        expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
+      } else {
+        await user.type(textbox, " updated")
+        await user.click(screen.getByRole("button", { name: "Save" }))
+        expect(runtimeBridgeOperation).toHaveBeenCalledWith(
+          expect.objectContaining({
+            method: "personal.edit",
+            params: expect.objectContaining({
+              id: "mesh",
+              revision: 4,
+              generation: 3,
+              markdown: "old updated",
+            }),
+          })
+        )
+      }
+    }
+  )
 
   it("shows today's check-ins and reminders from built-in personal todos", async () => {
     const user = userEvent.setup()

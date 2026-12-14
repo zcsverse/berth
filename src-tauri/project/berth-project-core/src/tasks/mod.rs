@@ -7,7 +7,7 @@
 pub mod group;
 mod group_db;
 pub(crate) mod fsutil;
-mod file;
+pub(crate) mod file;
 mod git;
 mod hub;
 mod ideas;

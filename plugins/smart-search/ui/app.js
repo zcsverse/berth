@@ -48,7 +48,6 @@ const TEXT = {
       fetch: "网页抓取",
       general: "通用",
     },
-    noProject: "不在项目里，无法存到来源。",
   },
   en: {
     tabs: { search: "Search", records: "Records", config: "Settings" },
@@ -94,7 +93,6 @@ const TEXT = {
       fetch: "Page fetching",
       general: "General",
     },
-    noProject: "Not inside a project; cannot save sources.",
   },
 }
 
@@ -185,7 +183,7 @@ const model = {
     /** @type {string | null} */ record: null,
   },
   /** 每个网址的状态：已存路径、抓到的正文、进行中。 */
-  urls: /** @type {Record<string, { path?: string, content?: string, busy?: boolean, error?: string }>} */ ({}),
+  urls: /** @type {Record<string, { saved?: string, content?: string, busy?: boolean, error?: string }>} */ ({}),
   records: {
     all: false,
     /** @type {any[] | null} */ list: null,
@@ -443,16 +441,8 @@ function renderItems(items, query) {
             { disabled: state.busy, onclick: () => fetchFull(item.url) },
             [state.busy && !state.content ? t.fetching : t.fetch]
           ),
-          state.path
-            ? h(
-                "button",
-                {
-                  class: "saved",
-                  onclick: () =>
-                    berth.files.open(/** @type {string} */ (state.path)),
-                },
-                [`✓ ${t.saved}`]
-              )
+          state.saved
+            ? h("span", { class: "saved" }, [`✓ ${t.saved}`])
             : h(
                 "button",
                 {
@@ -483,16 +473,8 @@ function renderPage(page) {
           { onclick: () => attach(page.url, `${page.url}\n\n${page.content}`) },
           [t.toAgent]
         ),
-        state.path
-          ? h(
-              "button",
-              {
-                class: "saved",
-                onclick: () =>
-                  berth.files.open(/** @type {string} */ (state.path)),
-              },
-              [`✓ ${t.saved}`]
-            )
+        state.saved
+          ? h("span", { class: "saved" }, [`✓ ${t.saved}`])
           : h(
               "button",
               {
@@ -634,11 +616,11 @@ async function checkSaved() {
   for (const url of urls) model.urls[url] = {}
   try {
     const saved = await run("save", { action: "check", urls })
-    for (const [url, path] of Object.entries(saved))
-      model.urls[url].path = /** @type {string} */ (path)
+    for (const [url, id] of Object.entries(saved))
+      model.urls[url].saved = /** @type {string} */ (id)
     render()
   } catch {
-    // 不在项目里等：不显示「已存」即可
+    // 查不到时不显示「已存」即可
   }
 }
 
@@ -679,10 +661,10 @@ async function saveSource(url, title, query, content) {
       query: query || undefined,
       content: content ?? state.content,
     })
-    if (result.ok) state.path = result.path
+    if (result.ok) state.saved = result.id
     else state.error = result.error
   } catch (error) {
-    state.error = error?.reason === "not-found" ? t.noProject : errorText(error)
+    state.error = errorText(error)
   }
   state.busy = false
   render()

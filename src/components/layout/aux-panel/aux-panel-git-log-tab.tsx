@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { emitAppEvent } from "@/lib/desktop/platform"
 import { LineCounts } from "@/components/layout/git/line-counts"
 import { parseDate } from "@/components/layout/git/git-log-timeline"
 import { Button } from "@/components/ui/button"
@@ -184,14 +185,8 @@ function saveSelection(folderPath: string, selection: GitLogSelection): void {
   }
 }
 
-const emitEvent = async (event: string, payload?: unknown) => {
-  try {
-    const { emit } = await import("@tauri-apps/api/event")
-    await emit(event, payload)
-  } catch {
-    // not in Tauri
-  }
-}
+const emitEvent = (event: string, payload?: unknown) =>
+  emitAppEvent(event, payload)
 
 function formatRelativeTime(
   dateStr: string,

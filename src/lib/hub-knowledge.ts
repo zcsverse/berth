@@ -1,17 +1,10 @@
-/**
- * Hub 显式共享知识/笔记（`knowledge`）：轻量目录流、点开按需读与乐观锁保存。
- *
- * 架构边界：
- * - 仅同步用户显式创建或放入 Hub 的共享笔记，绝不扫描、不自动上传、也不修改项目仓库里的本地 Markdown；
- * - 复用阶段 1–2 通用同步底座 `hub_sync_list("knowledge")` / `hub_sync_get_item` / `hub_sync_put_item` / `hub_sync_delete_item`；
- * - 目录列表与筛选全部在本地轻量目录中瞬时完成（0 正文下载、0 额外请求），点开单条才按需拉取正文并走 304 缓存。
- */
-
+/** 组网知识库：本地读取已授权文本，在线提交版本化修改。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { randomUUID } from "@/lib/utils"
 import {
-  canWriteHubSync,
+  canWriteTextLibrary,
   getHubSessionKey,
+  hasTextLibrary,
   hubSyncDeleteItem,
   hubSyncGetItem,
   hubSyncList,
@@ -41,7 +34,7 @@ export interface SharedNoteMeta {
   updatedAt: number
 }
 
-/** `knowledge` 按需读取的正文载荷（仅点开笔记时拉取，自动走 304 缓存）。 */
+/** `knowledge` 正文载荷（优先读取已缓存的最新版本）。 */
 export interface SharedNoteBody {
   /** 完整笔记正文（Markdown）。 */
   markdown: string
@@ -80,7 +73,7 @@ export interface SharedKnowledgeFilter {
   folder?: string | null
   /** 按单个标签筛选（忽略大小写）。 */
   tag?: string | null
-  /** 按标题、摘要、标签或目录关键词筛选。 */
+  /** 界面搜索还会匹配本地已缓存正文。 */
   query?: string | null
 }
 
@@ -248,7 +241,7 @@ export function filterSharedNoteSummaries(
   return list
 }
 
-/** 按需读取单条共享笔记正文（自动携带缓存版本命中 304）。 */
+/** 本地优先，尚未同步的正文按需读取。 */
 export async function loadSharedNote(
   id: string
 ): Promise<SharedNoteDetail | null> {
@@ -441,7 +434,7 @@ export function evaluateNoteDetailFreshness(
 }
 
 /**
- * React Hook：显式共享知识目录、本地瞬时筛选与实时增量同步。
+ * React Hook：组网知识目录、本地筛选与实时增量同步。
  *
  * - 只消费 `hubSyncList("knowledge")`（0 正文下载）；
  * - 远端变更到达时自动更新目录并记录 `staleNoteIds[id] = revision` 供当前打开笔记按需刷新。
@@ -450,6 +443,7 @@ export function useSharedKnowledge(filter?: SharedKnowledgeFilter | null) {
   const [status, setStatus] = useState<HubSyncStatus | null>(null)
   const [headers, setHeaders] = useState<SyncItemHeader<SharedNoteMeta>[]>([])
   const [staleNoteIds, setStaleNoteIds] = useState<Record<string, number>>({})
+  const [matches, setMatches] = useState<SyncItemHeader<SharedNoteMeta>[]>([])
   const sessionKeyRef = useRef<string | null>(null)
   const fetchSeqRef = useRef(0)
 
@@ -470,10 +464,18 @@ export function useSharedKnowledge(filter?: SharedKnowledgeFilter | null) {
         sessionKeyRef.current = nextKey
         setStatus(nextStatus)
         if (!sameSession) {
+          setMatches([])
           setStaleNoteIds({})
         }
+        // 本地目录不返回已删除项。重连后丢弃快照游标之前的旧头，只合并更晚到达的推送。
         setHeaders((prev) =>
-          mergeCatalogSnapshotMonotonic(prev, nextHeaders, sameSession)
+          mergeCatalogSnapshotMonotonic(
+            prev.filter(
+              (item) => item.deleted || item.seq > nextStatus.lastSeq
+            ),
+            nextHeaders,
+            sameSession
+          )
         )
       } catch {
         // 单机或未配置 Hub 时保持空列表，不影响本地知识库。
@@ -506,6 +508,7 @@ export function useSharedKnowledge(filter?: SharedKnowledgeFilter | null) {
             setStatus(next)
             if (changed) {
               setHeaders([])
+              setMatches([])
               setStaleNoteIds({})
               void fetchLatest()
             }
@@ -530,10 +533,35 @@ export function useSharedKnowledge(filter?: SharedKnowledgeFilter | null) {
     }
   }, [])
 
-  const notes = useMemo(
-    () => filterSharedNoteSummaries(headers, filter),
-    [headers, filter]
-  )
+  // 全文筛选只向本机请求命中条目的头，不把整库正文传进 WebView。
+  const query = filter?.query?.trim()
+  useEffect(() => {
+    if (!query || !hasTextLibrary(status)) return
+    let active = true
+    const timer = setTimeout(() => {
+      void hubSyncList<SharedNoteMeta>("knowledge", query)
+        .then((items) => {
+          if (active) setMatches(items)
+        })
+        .catch(() => {
+          if (active) setMatches([])
+        })
+    }, 60)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [query, headers, status])
+
+  const notes = useMemo(() => {
+    if (!hasTextLibrary(status)) return []
+    if (!query) return filterSharedNoteSummaries(headers, filter)
+    const ids = new Set(matches.map((item) => item.id))
+    return filterSharedNoteSummaries(
+      headers.filter((item) => ids.has(item.id)),
+      { folder: filter?.folder, tag: filter?.tag }
+    )
+  }, [headers, filter, query, matches, status])
 
   const acknowledgeNoteRefresh = useCallback((id: string) => {
     setStaleNoteIds((prev) => {
@@ -581,7 +609,7 @@ export function useSharedKnowledge(filter?: SharedKnowledgeFilter | null) {
 
   return {
     status,
-    canWrite: canWriteHubSync(status),
+    canWrite: canWriteTextLibrary(status),
     headers,
     notes,
     staleNoteIds,

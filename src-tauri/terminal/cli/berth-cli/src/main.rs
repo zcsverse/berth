@@ -67,7 +67,7 @@ Berth 命令行：与 GUI 同一套功能。
   群组      berth project <项目> group who | read | post | spawn | join --acp
   会话      berth project <项目> session ls | show | last
   成员      berth project <项目> member ls（检出来自 git）
-  记忆      berth project <项目> knowledge search | for | show | lint | digest | root | inbox
+  记忆      berth project <项目> knowledge search | show | save | delete | for | lint | digest | root | inbox
 
 常用：
   berth terminal ls --project codeg           列出终端
@@ -301,7 +301,7 @@ enum Command {
     /// `~/.berth/guides/<主题>.md` 是用户补充，附在内置之后。
     #[command(display_order = 10)]
     Guide {
-        /// 只看某个主题，如 `knowledge`（项目知识库怎么维护）；`berth guide` 末尾列出全部主题。
+        /// 只看某个主题，如 `knowledge`（知识库怎么读写）；`berth guide` 末尾列出全部主题。
         topic: Option<String>,
         /// 只打印命令清单：Agent 启动器把它注入系统提示词。
         #[arg(long, conflicts_with = "topic")]
@@ -311,7 +311,7 @@ enum Command {
         check: bool,
     },
 
-    /// 记忆（项目知识库，worktree 共用主项目这一份）：检索、阅读、体检、会话摘要、待入库。维护方法见 `berth guide knowledge`。
+    /// 知识库（所有设备共用一个：未入网在本机，入网后以 Hub 为准）：检索、阅读、写入、原件链接、会话摘要。写法见 `berth guide knowledge`。
     /// 写作 `berth project <项目> knowledge`。
     #[command(hide = true)]
     Knowledge {
@@ -326,14 +326,12 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum KnowledgeCommand {
-    /// 打印知识库的绝对路径（空间目录的 `knowledge/`）；写知识一律写到这里。
-    Root,
-    /// 检索笔记：标题、别名、标签、正文全文，空格分词全部命中。每条只给标题、类型、摘要和命中片段（文本输出 ≤ 2 KB）。
+    /// 检索文章：标题、主题、摘要、已缓存正文。每条只给标题和摘要（文本输出 ≤ 2 KB）。
     Search {
         /// 检索词。
         #[arg(required = true)]
         query: Vec<String>,
-        /// 只看这一类：地图 | 概念 | 模块 | 决策 | 经验 | 来源 | 未分类。
+        /// 只看这个主题。
         #[arg(long = "type")]
         note_type: Option<String>,
         /// 最多几条。
@@ -343,15 +341,7 @@ enum KnowledgeCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 改文件前查它的设计缘由与踩过的坑：列出 `code` 关联这个文件或目录的笔记（文本输出 ≤ 2 KB）。
-    For {
-        /// 文件或目录：绝对路径，或相对当前目录。
-        path: String,
-        /// 输出一个机器可读的 JSON 对象。
-        #[arg(long)]
-        json: bool,
-    },
-    /// 读一篇笔记：按标题或别名，打印正文与链接到 / 被引用的笔记标题。
+    /// 读一篇文章：按标题，打印正文。
     Show {
         /// 标题或别名。
         #[arg(required = true)]
@@ -363,44 +353,38 @@ enum KnowledgeCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 体检：格式、重名、断链、孤立、code 路径、首页、可能过期。有 ERROR 时退出码 1。
-    Lint {
-        /// 输出一个机器可读的 JSON 对象。
+    /// 从标准输入读取 Markdown，新增或按版本更新。
+    Save {
         #[arg(long)]
-        json: bool,
+        title: String,
+        #[arg(long, requires = "base_rev")]
+        id: Option<String>,
+        #[arg(long, requires = "id")]
+        base_rev: Option<u64>,
     },
-    /// 会话摘要：本项目（含 worktree）在游标之后的 Agent 会话，只含用户与助手文本。需要 Berth GUI 在运行。
+    /// 给资料目录（`$BERTH_HOME/knowledge-files`）里的原件生成知识库链接，写在文章文末。
+    Link {
+        /// 资料目录内的文件：绝对路径，或相对当前目录。
+        path: std::path::PathBuf,
+        /// 指向第几页（PDF）。
+        #[arg(long)]
+        page: Option<u32>,
+    },
+    /// 按 id 和已读版本删除。
+    Delete {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        base_rev: u64,
+    },
+    /// 会话摘要：本项目（含 worktree）在 `--since` 之后的 Agent 会话，只含用户与助手文本。需要 Berth GUI 在运行。
     Digest {
-        /// RFC 3339 游标；默认取空间目录 `knowledge/.curation.json` 的 `since`，都没有时读全部历史。
+        /// RFC 3339 时间；不给就读全部历史。
         #[arg(long)]
         since: Option<String>,
         /// 输出一个机器可读的 JSON 对象。
         #[arg(long)]
         json: bool,
-    },
-    /// 待入库清单（`待入库/`）：任务归档时进来，用户说要维护知识库时逐条处理。
-    Inbox {
-        #[command(subcommand)]
-        command: InboxCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum InboxCommand {
-    /// 列出未处理的待入库。
-    Ls {
-        /// 输出一个机器可读的 JSON 对象。
-        #[arg(long)]
-        json: bool,
-    },
-    /// 移除一条未处理的（重开时）；已处理的记录不动。
-    Remove { source: String },
-    /// 标记处理完：写明结果并移到 `待入库/已处理/`。写笔记要先经用户确认。
-    Done {
-        source: String,
-        /// 处理结果，如「写入 [[笔记标题]]」「不入库：<理由>」。
-        #[arg(long)]
-        outcome: String,
     },
 }
 
@@ -1192,6 +1176,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
         return member::run(command.clone(), socket.as_deref());
     }
 
+    if let Command::Knowledge { command } = &cli.command {
+        if let KnowledgeCommand::Digest { since, json } = command {
+            return knowledge::digest(gui_endpoint, since.clone(), *json);
+        }
+        return knowledge::network::dispatch(command);
+    }
+
     match &cli.command {
         Command::Group { .. } | Command::Expert { .. } => {
             // `berth project . expert …` 由 group 子命令的 expert 实现（同一套群账本与终端探测）。
@@ -1218,59 +1209,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Task(args) => {
             std::process::exit(task::run(args));
-        }
-        Command::Knowledge {
-            command: KnowledgeCommand::Root,
-        } => {
-            let root = knowledge::root().map_err(CliError::from_runtime)?;
-            println!("{}", root.display());
-            return Ok(());
-        }
-        Command::Knowledge {
-            command:
-                KnowledgeCommand::Search {
-                    query,
-                    note_type,
-                    limit,
-                    json,
-                },
-        } => {
-            return knowledge::search(&query.join(" "), note_type.as_deref(), *limit, *json)
-                .map_err(CliError::from_runtime);
-        }
-        Command::Knowledge {
-            command: KnowledgeCommand::For { path, json },
-        } => {
-            return knowledge::covering(path, *json).map_err(CliError::from_runtime);
-        }
-        Command::Knowledge {
-            command: KnowledgeCommand::Show { name, links, json },
-        } => {
-            return knowledge::show(&name.join(" "), *links, *json).map_err(CliError::from_runtime);
-        }
-        Command::Knowledge {
-            command: KnowledgeCommand::Lint { json },
-        } => {
-            let code = knowledge::lint(*json).map_err(CliError::from_runtime)?;
-            std::process::exit(code);
-        }
-        Command::Knowledge {
-            command: KnowledgeCommand::Digest { since, json },
-        } => {
-            return knowledge::digest(gui_endpoint, since.clone(), *json);
-        }
-        Command::Knowledge {
-            command: KnowledgeCommand::Inbox { command },
-        } => {
-            let root = knowledge::root_project().map_err(CliError::from_runtime)?;
-            return match command {
-                InboxCommand::Ls { json } => knowledge::inbox_ls(&root, *json),
-                InboxCommand::Remove { source } => knowledge::inbox_remove(&root, source),
-                InboxCommand::Done { source, outcome } => {
-                    knowledge::inbox_done(&root, source, outcome)
-                }
-            }
-            .map_err(CliError::from_runtime);
         }
         Command::Guide { check: true, .. } => {
             let problems = guide::check();

@@ -73,7 +73,7 @@ berth-node = { path = "../../device/berth-node" }
 berth-remote-env = { path = "../../device/berth-remote-env" }
 berth-plugin-api = { path = "../../tool/berth-plugin-api" }
 berth-provider-proxy = { path = "../../provider/berth-provider-proxy" }
-berth-project-core = { path = "../../project/berth-project-core" }
+berth-project-core = { path = "../../project/berth-project-core", features = ["mesh"] }
 berth-term-ipc = { path = "../../terminal/shared/berth-term-ipc" }
 berth-term-os = { path = "../../terminal/shared/berth-term-os" }
 berth-term-sdk = { path = "../../terminal/sdk/berth-term-sdk", default-features = false }

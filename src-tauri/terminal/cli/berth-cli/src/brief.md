@@ -15,5 +15,5 @@
 - 群组 → `berth project . group --json who <群>`、`berth project . group --json read <群>`、`berth project . group --json post <群> --as <你的名字> --to <成员> --text <消息>`、`berth project . group --json spawn <目录> --agent <工具> --expert <专家> --text <简报>`
 - 专家 → `berth project . expert ls`（全部专家与它们在群里的终端数）、`berth project . expert show <id>`（它的终端）
 - 读其他会话 → `berth project . session ls`、`berth project . session show <会话id>`
-- 知识库（主要给用户看，只有用户指定时才读写）→ `berth project . knowledge for <路径>`、`berth project . knowledge search <词>`、`berth project . knowledge show <标题>`、`berth project . knowledge inbox ls`（待入库，用户说要维护时才处理）；写之前先读 `berth guide knowledge`
+- 知识库（人和 Agent 共用，只有用户指定时才读写）→ `berth knowledge search <词>`、`berth knowledge show <标题>`；写之前先读 `berth guide knowledge`
 {tools}

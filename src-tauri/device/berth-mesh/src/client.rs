@@ -8,9 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    GetItemOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, PeersResponse,
-    PutSyncItemRequest, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader, SyncKind,
-    WriteItemOutcome,
+    GetItemOutcome, HeartbeatRequest, HeartbeatResponse, ImportSyncItem, JoinRequest, JoinResponse,
+    PeersResponse, PutSyncItemRequest, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader,
+    SyncKind, WriteItemOutcome,
 };
 use crate::{MeshError, NodeId, NodeIdentity};
 
@@ -292,6 +292,81 @@ impl HubClient {
         resp.json::<SyncChangesResponse>()
             .await
             .map_err(|err| MeshError::Hub(format!("解析 /hub/sync/changes 响应失败: {err}")))
+    }
+
+    async fn sync_batch<T: Serialize + ?Sized, R: serde::de::DeserializeOwned>(
+        &self,
+        credential: &str,
+        operation: &str,
+        entries: &T,
+    ) -> Result<Option<R>, MeshError> {
+        let response = self
+            .http
+            .post(format!("{}/hub/sync/{operation}", self.base_url))
+            .bearer_auth(credential)
+            .json(entries)
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("批量同步请求失败: {err}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(classify_hub_http_error(status, "批量同步被拒绝", &text));
+        }
+        response
+            .json()
+            .await
+            .map(Some)
+            .map_err(|err| MeshError::Hub(format!("批量同步响应解析失败: {err}")))
+    }
+
+    pub(crate) async fn read_texts(
+        &self,
+        credential: &str,
+        keys: &[(SyncKind, String)],
+    ) -> Result<Vec<Option<SyncItem>>, MeshError> {
+        if let Some(items) = self.sync_batch(credential, "read", keys).await? {
+            return Ok(items);
+        }
+        // 旧 Hub 仅有单条 API，保持同样的结果顺序。
+        let mut items = Vec::with_capacity(keys.len());
+        for (kind, id) in keys {
+            items.push(
+                match self.get_item(credential, kind.clone(), id, None).await? {
+                    GetItemOutcome::Item(item) => Some(item),
+                    _ => None,
+                },
+            );
+        }
+        Ok(items)
+    }
+
+    pub(crate) async fn import_items(
+        &self,
+        credential: &str,
+        items: &[ImportSyncItem],
+    ) -> Result<Vec<WriteItemOutcome>, MeshError> {
+        if let Some(results) = self.sync_batch(credential, "import", items).await? {
+            return Ok(results);
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            results.push(
+                self.put_item(
+                    credential,
+                    item.kind.clone(),
+                    &item.id,
+                    0,
+                    item.meta.clone(),
+                    item.body.clone(),
+                )
+                .await?,
+            );
+        }
+        Ok(results)
     }
 
     /// 调用 `GET /hub/sync/items/{kind}/{id}` 按需读取单条完整资源；版本一致时返回 [`GetItemOutcome::NotModified`]。

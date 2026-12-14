@@ -1,0 +1,55 @@
+/**
+ * 知识库原件链接（ADR-003）：`berth://file/<node_id>/<资料目录内相对路径>[#page=N]`。
+ * 原件留在所在设备的资料目录，链接只记设备和相对路径，由那台设备自己定位。
+ */
+import { listDevices, localDevice, pullDeviceFile } from "@/lib/devices"
+import { parseMeshNodeId } from "@/lib/hub-device-projects"
+
+export interface KnowledgeFileRef {
+  nodeId: string
+  /** 资料目录内的相对路径（`/` 分隔）。 */
+  path: string
+  page: number | null
+}
+
+const KNOWLEDGE_FILE_URI =
+  /^berth:\/\/file\/([^/#?]+)\/([^#?]+)(?:#page=(\d+))?$/i
+
+export function parseKnowledgeFileUri(uri: string): KnowledgeFileRef | null {
+  const match = uri.trim().match(KNOWLEDGE_FILE_URI)
+  if (!match) return null
+  let path: string
+  try {
+    path = match[2].split("/").map(decodeURIComponent).join("/")
+  } catch {
+    return null
+  }
+  // 只认资料目录之内的相对路径，越界由原件所在设备再拒一次。
+  if (path.split("/").some((part) => part === ".." || part === "")) return null
+  const page = match[3] ? Number.parseInt(match[3], 10) : null
+  return { nodeId: match[1], path, page: page && page > 0 ? page : null }
+}
+
+/** 原件所在设备不在本机设备列表里（未入同一组网或尚未同步）。 */
+export class KnowledgeFileDeviceUnknown extends Error {}
+
+/**
+ * 取原件的本机路径：本机的直接拼出，其他设备的经节点拉到本机缓存（复用 `device.pull`）。
+ * 被取消返回 `null`；`onPulling` 在开始跨设备拉取时给出设备名与取消函数。
+ */
+export async function resolveKnowledgeFile(
+  ref: KnowledgeFileRef,
+  onPulling: (deviceName: string, cancel: () => void) => void
+): Promise<string | null> {
+  const local = await localDevice()
+  if (local.nodeId && local.nodeId === ref.nodeId && local.knowledgeFiles) {
+    return `${local.knowledgeFiles.replace(/[\\/]+$/, "")}/${ref.path}`
+  }
+  const device = (await listDevices()).find(
+    (item) => parseMeshNodeId(item.target) === ref.nodeId
+  )
+  if (!device) throw new KnowledgeFileDeviceUnknown(ref.nodeId)
+  return pullDeviceFile(device.id, ref.path, (cancel) =>
+    onPulling(device.name, cancel)
+  )
+}

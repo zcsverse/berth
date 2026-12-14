@@ -1,0 +1,28 @@
+[package]
+name = "berth-desktop-host"
+description = "Berth 独立桌面宿主：复用 berth-core 为 Electron 薄壳提供本地受限 HTTP/SSE/WS 服务"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "berth-desktop-host"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+berth-core = { path = "../../core/berth-core" }
+berth-project-core = { path = "../../project/berth-project-core" }
+berth-term-ipc = { path = "../../terminal/shared/berth-term-ipc" }
+berth-tool-core = { path = "../../tool/berth-tool-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+futures-util = "0.3"
+reqwest = { version = "0.13", features = ["json"] }
+tempfile = "3"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

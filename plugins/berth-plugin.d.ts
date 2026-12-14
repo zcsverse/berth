@@ -34,7 +34,7 @@ declare module "berth" {
 
   export interface BerthError extends Error {
     readonly reason: ErrorReason
-    /** 附加数据，如 `knowledge.addSource` 的 `conflict` 带 `{ path }`。 */
+    /** 附加数据，如 `knowledge.addSource` 的 `conflict` 带 `{ id }`。 */
     readonly data?: unknown
   }
 
@@ -497,24 +497,18 @@ declare module "berth" {
 
   /** knowledge@1 · 两者 · 权限 `knowledge` */
   export interface KnowledgeApi {
-    search(
-      query: string
-    ): Promise<Array<{ title: string; path: string; excerpt: string }>>
-    addIdea(text: string): Promise<{ id: string }>
+    /** 仅脚本：按 url 查知识库「来源」主题下的文章，返回文章 id。 */
+    findSource(url: string): Promise<{ id: string } | null>
     /**
-     * 仅脚本：按 url 查知识库「来源」笔记（末尾 `/` 不计），返回绝对路径。不在项目里 reject `not-found`。
-     */
-    findSource(url: string): Promise<{ path: string } | null>
-    /**
-     * 仅脚本：写项目知识库「来源」（空间目录 `knowledge/来源/<标题>.md`，`type: 来源`、`kind: other`、url、title、added_at、
-     * `digested: false`，`meta` 并入，正文是 `markdown`）。同 url 已有时 reject `conflict`，`data.path` 指向它。
+     * 仅脚本：存一篇来源文章到知识库「来源」主题（未入网是本机库，入网后是 Hub），网址记在文章属性 `url`，
+     * `meta` 并入属性，正文是 `markdown`。同 url 已有时 reject `conflict`，`data.id` 指向它。
      */
     addSource(source: {
       url: string
       title: string
       markdown: string
       meta?: Record<string, unknown>
-    }): Promise<{ path: string }>
+    }): Promise<{ id: string }>
   }
 
   /** agent@1 · 两者 · 权限 `agent`。 */

@@ -1378,7 +1378,12 @@
       "meshHubUnavailable": "守望节点不可用",
       "meshJoin": "入网",
       "meshSync": "同步",
+      "meshImport": "导入知识和待办",
+      "meshImportConfirm": "将本机所有空间的 {notes} 篇知识和 {todos} 条个人待办共享给 {hub} 的组网成员？本地文件共 {size}，保留原文件。",
+      "meshImportLocalConfirm": "将本机所有空间的 {notes} 篇知识和 {todos} 条个人待办导入本机知识库？本地文件共 {size}，保留原文件。",
+      "meshImportResult": "已导入 {created} · 已有 {skipped} · 已排除 {excluded}",
       "meshLeave": "退出",
+      "meshLeaveMissing": "还有 {count} 条知识或待办的正文没同步到本机，退出后本机不会保留它们。仍要退出？",
       "meshDirect": "直连",
       "meshRelay": "Hub 中继",
       "openMonitor": "打开多机总览",
@@ -2635,6 +2640,9 @@
         "thoughtForSeconds": "思考"
       },
       "linkSafety": {
+        "pullingSource": "正在从 {device} 取原件",
+        "cancel": "取消",
+        "errorSourceDeviceUnknown": "原件所在设备不在设备列表里。",
         "errorCannotOpen": "无法打开本地文件",
         "errorNoWorkspace": "当前没有活跃的工作区文件夹。",
         "errorFailedOpen": "打开本地文件失败",
@@ -3605,69 +3613,6 @@
     "secretReplace": "替换",
     "secretClear": "清除"
   },
-  "Knowledge": {
-    "inbox": {
-      "title": "待入库",
-      "result": {
-        "done": "已完成",
-        "abandoned": "已放弃",
-        "dropped": "已放下"
-      }
-    },
-    "refresh": "刷新",
-    "search": "搜索",
-    "closeSearch": "关闭搜索",
-    "searchPlaceholder": "搜索标题、别名与正文…",
-    "noResults": "没有匹配的笔记。",
-    "status": "状态",
-    "missingNote": "笔记「{title}」不存在",
-    "empty": {
-      "title": "知识库还没有笔记",
-      "hint": "笔记由 Agent 读代码来写和维护（会先给你看提纲）。",
-      "askAgent": "交给 Agent",
-      "agentRequest": "运行 `berth guide knowledge`，按「更新知识库」给这个空间写第一批笔记：先把提纲给我确认再写。"
-    },
-    "agent": {
-      "sent": "已发给 {agent}",
-      "launchFirst": "本空间没有在运行的 Agent：先启动一个，再点一次"
-    },
-    "outline": {
-      "others": "其他笔记",
-      "sources": "来源"
-    },
-    "maintenance": {
-      "title": "待维护",
-      "drafts": "待确认草稿",
-      "stale": "可能过期",
-      "unreadSources": "未读来源",
-      "broken": "断链",
-      "orphans": "孤立笔记"
-    },
-    "current": {
-      "mentions": "引用当前文件的笔记",
-      "verifiedAt": "核实于",
-      "confirm": "确认"
-    },
-    "relations": {
-      "title": "关系",
-      "outgoing": "链接到",
-      "backlinks": "被引用",
-      "missing": "不存在"
-    },
-    "orbit": {
-      "rings": {
-        "map": "地图",
-        "concept": "概念",
-        "module": "模块",
-        "record": "决策与经验"
-      },
-      "center": "中心",
-      "ring": "第 {n} 圈",
-      "code": "代码",
-      "open": "打开笔记",
-      "selectHint": "点节点在侧栏「记忆」看关联"
-    }
-  },
   "ProjectHome": {
     "home": "空间",
     "pulse": {
@@ -3731,13 +3676,9 @@
       "empty": "近 14 天本空间没有会话用量",
       "aria": "近 {days} 天各 Agent 每日 token 用量"
     },
-    "knowledge": {
-      "title": "知识库",
-      "summary": "{notes} 篇笔记"
-    },
     "overview": {
       "title": "概览",
-      "summary": "{members} 个项目与 worktree · {notes} 篇笔记"
+      "summary": "{members} 个项目与 worktree"
     }
   },
   "LaunchManifest": {
@@ -4194,7 +4135,6 @@
       "summary": "完成总结",
       "ideaCreated": "已变成新想法",
       "toIdea": "变成新想法",
-      "toInbox": "归档时进知识库待入库",
       "ideaHint": "想法写清楚后，让 Agent 按当前版本写目标、约定和步骤；你确认了才开工。",
       "writePlan": "让 Agent 按 v{v} 写计划",
       "doNow": "一次能做完，直接做",
@@ -4308,7 +4248,7 @@
     },
     "open_memory": {
       "title": "打开记忆",
-      "description": "显示空间知识库"
+      "description": "显示知识库"
     },
     "switch_session": {
       "title": "切换会话",
@@ -4591,7 +4531,6 @@
     "search": "搜索",
     "closeSearch": "关闭搜索",
     "newNote": "新建笔记",
-    "newTask": "新建任务",
     "publish": "发布",
     "apply": "应用",
     "applyToLocal": "应用到本机",
@@ -4610,29 +4549,14 @@
     "conflict": "版本冲突（v{rev}）",
     "stale": "远端已更新",
     "deletedRemotely": "远端已删除",
-    "workStage": "工作阶段",
     "projects": "关联项目",
     "sharedProviders": "Hub 服务商",
     "selectLocalProvider": "本机服务商",
     "passphrase": "共享口令",
     "titlePlaceholder": "标题",
-    "folderPlaceholder": "分组",
-    "tagsPlaceholder": "标签（逗号分隔）",
     "searchPlaceholder": "筛选",
     "markdownPlaceholder": "Markdown",
     "shareProject": "共享到 Hub",
-    "unshareProject": "取消共享到 Hub",
-    "localSource": "本机",
-    "hubSource": "Hub 共享",
-    "sharedTab": "共享",
-    "stages": {
-      "idea": "想法",
-      "planning": "计划",
-      "active": "进行中",
-      "blocked": "阻塞",
-      "review": "评审",
-      "done": "已完成",
-      "cancelled": "已取消"
-    }
+    "unshareProject": "取消共享到 Hub"
   }
 }

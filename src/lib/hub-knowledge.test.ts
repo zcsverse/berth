@@ -1,5 +1,8 @@
+import { act, renderHook, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+const mockHubSyncList = vi.fn()
+let catalogSynced: () => void
 const mockHubSyncGetItem = vi.fn()
 const mockHubSyncPutItem = vi.fn()
 const mockHubSyncDeleteItem = vi.fn()
@@ -8,6 +11,19 @@ vi.mock("@/lib/transport", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/transport")>()
   return {
     ...actual,
+    hubSyncList: (...args: unknown[]) => mockHubSyncList(...args),
+    hubSyncStatus: async () => ({
+      configured: true,
+      online: false,
+      readonly: true,
+      lastSeq: 2,
+    }),
+    subscribeHubSyncCatalogSynced: async (handler: () => void) => {
+      catalogSynced = handler
+      return () => {}
+    },
+    subscribeHubSyncChanges: async () => () => {},
+    subscribeHubSyncStatus: async () => () => {},
     hubSyncGetItem: (...args: unknown[]) => mockHubSyncGetItem(...args),
     hubSyncPutItem: (...args: unknown[]) => mockHubSyncPutItem(...args),
     hubSyncDeleteItem: (...args: unknown[]) => mockHubSyncDeleteItem(...args),
@@ -26,6 +42,7 @@ import {
   mergeNoteHeaderMonotonic,
   normalizeNoteFolder,
   updateSharedNote,
+  useSharedKnowledge,
   type SharedNoteMeta,
 } from "./hub-knowledge"
 
@@ -49,9 +66,31 @@ function makeNoteHeader(
 
 describe("hub-knowledge", () => {
   beforeEach(() => {
+    mockHubSyncList.mockReset()
     mockHubSyncGetItem.mockReset()
     mockHubSyncPutItem.mockReset()
     mockHubSyncDeleteItem.mockReset()
+  })
+
+  it("离线检索正文命中，不重复按标题过滤，重连后撤掉已删除的笔记", async () => {
+    const note = makeNoteHeader("note-1", {
+      title: "设计",
+      tags: [],
+      updatedAt: 10,
+    })
+    mockHubSyncList.mockResolvedValue([note])
+    const { result, unmount } = renderHook(() =>
+      useSharedKnowledge({ query: "只在文末" })
+    )
+    await waitFor(() => expect(result.current.notes).toHaveLength(1))
+    expect(mockHubSyncList).toHaveBeenCalledWith("knowledge", "只在文末")
+    expect(mockHubSyncGetItem).not.toHaveBeenCalled()
+    expect(result.current.canWrite).toBe(false)
+    mockHubSyncList.mockResolvedValue([])
+    act(() => catalogSynced())
+    await waitFor(() => expect(result.current.headers).toHaveLength(0))
+    expect(result.current.notes).toEqual([])
+    unmount()
   })
 
   it("自动生成严格 <= 200 字符的轻量摘要并归一化目录路径", () => {

@@ -279,4 +279,33 @@ mod tests {
             );
         }
     }
+
+    /// 正式版里 BERTH_HOME 与应用数据目录是两个地方（dev 里两者相同，测不出来）：
+    /// Hub 轻资产必须读写 BERTH_HOME，误用 `core.data_dir` 时这里会列不出专家。
+    #[tokio::test]
+    async fn hub_asset_routes_use_berth_home_not_data_dir() {
+        let lock = berth_tool_core::paths::TEST_ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("experts")).unwrap();
+        std::fs::write(home.path().join("experts").join("probe.json"), r#"{"name":"probe"}"#).unwrap();
+        let previous = std::env::var_os("BERTH_HOME");
+        std::env::set_var("BERTH_HOME", home.path());
+
+        let core = core(data.path()).await;
+        let reply = dispatch(&core, Caller::main(), "hub_sync_list_local_assets", Value::Null)
+            .unwrap()
+            .await;
+        match previous {
+            Some(value) => std::env::set_var("BERTH_HOME", value),
+            None => std::env::remove_var("BERTH_HOME"),
+        }
+
+        let InvokeResponseBody::Json(body) = reply.unwrap() else {
+            panic!("expected json response");
+        };
+        let assets: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(assets["experts"][0]["id"], "probe");
+    }
 }

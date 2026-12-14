@@ -15,7 +15,16 @@
 
 import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
-import { isRemoteBrowser } from "./detect"
+import {
+  getElectronDesktopBridge,
+  isElectronDesktop,
+  isRemoteBrowser,
+} from "./detect"
+import {
+  deliverElectronTerminalChannel,
+  isElectronTerminalChannelAlive,
+  type TerminalChannelPacket,
+} from "./electron-transport"
 import { randomUUID } from "@/lib/utils"
 import type { NodeTerminal } from "@/lib/devices"
 import type { TerminalDescriptor } from "@/lib/types"
@@ -300,9 +309,11 @@ interface TauriInternals {
   runCallback(id: number, data: unknown): void
   callbacks: Map<number, unknown>
 }
-const internals = () =>
-  (window as unknown as { __TAURI_INTERNALS__: TauriInternals })
-    .__TAURI_INTERNALS__
+const internals = (): TauriInternals | undefined =>
+  typeof window === "undefined"
+    ? undefined
+    : (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
+        .__TAURI_INTERNALS__
 
 /**
  * 对方宿主自己的事件：它的窗口、设置、更新、它连的设备、它的标签页。与本机无关，不订——
@@ -397,21 +408,47 @@ export function deviceSession(
           })
           port = fetching
         }
-        // 远程浏览器连不到宿主的回环端口：经同源的 `/__berth/device/<id>` 由宿主转过去
+        // 远程浏览器连不到宿主的回环端口：经同源的 `/__berth/device/<id>` 由宿主转过去；
+        // Electron 桌面薄壳无 Tauri `device_fetch`，同样走 `hostBaseUrl + /__berth/device/<id>`
         // （端口仍要先取，`device.connect` 负责把它开起来）
-        return port.then((value) =>
-          isRemoteBrowser()
-            ? `${location.origin}/__berth/device/${deviceId}`
-            : `http://localhost:${value}`
-        )
+        return port.then((value) => {
+          if (isRemoteBrowser()) {
+            return `${location.origin}/__berth/device/${deviceId}`
+          }
+          const electronBridge = getElectronDesktopBridge()
+          if (electronBridge && isElectronDesktop()) {
+            return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/device/${deviceId}`
+          }
+          return `http://localhost:${value}`
+        })
       },
       // 端口开着 Rust 那边才有到对方的客户端：先取端口（连不上就随断线重试）。
       async request(path, init) {
         await port
+        const electronBridge = getElectronDesktopBridge()
+        if (electronBridge && isElectronDesktop()) {
+          const base = `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/device/${deviceId}`
+          const normalizedPath = path.startsWith("/") ? path : `/${path}`
+          return fetch(`${base}${normalizedPath}`, init)
+        }
         return deviceFetch(deviceId, path, init)
       },
-      deliver: (channel, packet) => internals().runCallback(channel, packet),
-      alive: (channel) => internals().callbacks.has(channel),
+      deliver: (channel, packet) => {
+        if (isElectronDesktop()) {
+          deliverElectronTerminalChannel(
+            channel,
+            packet as TerminalChannelPacket
+          )
+          return
+        }
+        internals()?.runCallback(channel, packet)
+      },
+      alive: (channel) => {
+        if (isElectronDesktop()) {
+          return isElectronTerminalChannelAlive(channel)
+        }
+        return internals()?.callbacks.has(channel) ?? false
+      },
       onEvent(name, payload) {
         const handlers = device.listeners.get(name)
         if (!handlers) return

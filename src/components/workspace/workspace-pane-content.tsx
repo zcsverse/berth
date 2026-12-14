@@ -194,7 +194,7 @@ export function WorkspacePaneContent({
           inert={!showHome || undefined}
         >
           <Suspense fallback={null}>
-            <LazyProjectHome visible={showHome} />
+            <LazyProjectHome />
           </Suspense>
         </div>
       )}

@@ -290,6 +290,10 @@ export interface LocalDevice {
   os: string
   arch: string
   probeConfig?: DeviceProbeConfig | null
+  /** 本机组网身份；从未建过身份时为空。 */
+  nodeId?: string | null
+  /** 本机资料目录（知识库原件所在）。 */
+  knowledgeFiles?: string
 }
 export const localDevice = () => call<LocalDevice>("device.local")
 /** 读取设备探针配置（本机传 0）。 */
@@ -493,9 +497,15 @@ export const meshJoin = (hubUrl: string, token: string, name?: string) =>
     ...(name?.trim() ? { name: name.trim() } : {}),
   }).finally(invalidateMeshController)
 
-/** 退出当前组网并断开 mesh:// 连接。 */
-export const meshLeave = () =>
-  call<{ joined: false }>("device.meshLeave").finally(invalidateMeshController)
+/**
+ * 退出当前组网并断开 mesh:// 连接；退网前知识与待办写回本机库。
+ * 有正文未同步到本机时不退网，返回缺失条数，确认后带 `force` 再调。
+ */
+export const meshLeave = (force = false) =>
+  call<{ joined: false } | { joined: true; missing: number }>(
+    "device.meshLeave",
+    force ? { force } : undefined
+  ).finally(invalidateMeshController)
 
 /** 手动触发一次心跳并同步同网设备到设备列表。 */
 export const meshSync = () => call<MeshSyncResult>("device.meshSync")

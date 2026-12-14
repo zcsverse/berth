@@ -47,23 +47,25 @@ mod boundary_tests {
     }
 
     #[test]
-    fn berth_gui_keeps_default_features_disabled() {
+    fn berth_core_keeps_default_features_disabled() {
         let cargo_toml = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join("..")
                 .join("..")
+                .join("core")
+                .join("berth-core")
                 .join("Cargo.toml"),
         )
-        .expect("read src-tauri/Cargo.toml");
+        .expect("read src-tauri/core/berth-core/Cargo.toml");
         // 只看依赖行本身，不绑定版本号等无关写法
         let dependency = cargo_toml
             .lines()
             .find(|line| line.trim_start().starts_with("berth-term-sdk ="))
-            .expect("berth-gui depends on berth-term-sdk");
+            .expect("berth-core depends on berth-term-sdk");
         assert!(
             dependency.contains("default-features = false"),
-            "berth-gui must depend on berth-term-sdk with default-features = false"
+            "berth-core must depend on berth-term-sdk with default-features = false"
         );
     }
 

@@ -68,11 +68,6 @@ const LazyHubSharedNoteViewer = lazy(() =>
     default: m.HubSharedNoteViewer,
   }))
 )
-const LazyHubSharedTaskViewer = lazy(() =>
-  import("@/components/hub-sync/hub-shared-task-viewer").then((m) => ({
-    default: m.HubSharedTaskViewer,
-  }))
-)
 const LazyTranscriptReader = lazy(() =>
   import("@/sessions/components/transcript-reader").then((m) => ({
     default: m.TranscriptReader,
@@ -105,8 +100,7 @@ function isTabRendererReady(tab: FileWorkspaceTab): boolean {
     tab.kind === "plugin-page" ||
     tab.kind === "devices" ||
     tab.kind === "browser" ||
-    tab.kind === "hub-note" ||
-    tab.kind === "hub-task"
+    tab.kind === "hub-note"
   )
     return true
   if (tab.kind === "rich-diff") {
@@ -379,14 +373,6 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     return (
       <Suspense fallback={viewerFallback}>
         <LazyHubSharedNoteViewer key={activeFileTab.id} tab={activeFileTab} />
-      </Suspense>
-    )
-  }
-
-  if (activeFileTab.kind === "hub-task") {
-    return (
-      <Suspense fallback={viewerFallback}>
-        <LazyHubSharedTaskViewer key={activeFileTab.id} tab={activeFileTab} />
       </Suspense>
     )
   }

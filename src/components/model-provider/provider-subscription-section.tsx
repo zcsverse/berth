@@ -16,9 +16,9 @@ import { useTranslations } from "next-intl"
 
 import {
   browserAction,
-  openBrowserTab,
   type BrowserSnapshot,
 } from "@/components/browser/browser-actions"
+import { useBuiltinBrowserAvailable } from "@/lib/desktop/platform"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
@@ -37,7 +37,7 @@ import {
   type ProviderSubscriptionPayload,
   type ResetCard,
 } from "@/lib/model-provider"
-import { isLocalDesktop } from "@/lib/platform"
+import { isLocalDesktop, openUrl } from "@/lib/platform"
 import { type UsageState } from "@/lib/transport/usage"
 import { toast } from "@/lib/notify"
 import { toErrorMessage } from "@/lib/app-error"
@@ -381,6 +381,7 @@ export function ProviderSubscriptionSection({
     wasteAlertEnabled: true,
     lowBalanceThreshold: null,
   }
+  const builtinBrowserAvailable = useBuiltinBrowserAvailable()
   const daysLeft = useMemo(() => daysUntilYmd(sub?.expiresAt), [sub?.expiresAt])
   const manualResetCountdown = useMemo(() => {
     const ts = nextManualResetTimestamp(quota.manualCycle, new Date(tick))
@@ -403,13 +404,13 @@ export function ProviderSubscriptionSection({
               size="sm"
               variant="outline"
               className="h-6 px-2 text-[11px]"
-              onClick={() => openBrowserTab(websiteUrl.trim())}
+              onClick={() => void openUrl(websiteUrl.trim())}
             >
               <Globe className="mr-1 h-3 w-3" />
               {t("openConsole")}
             </Button>
           )}
-          {isLocalDesktop() && (
+          {isLocalDesktop() && builtinBrowserAvailable && (
             <Button
               type="button"
               size="sm"

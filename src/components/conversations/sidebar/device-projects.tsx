@@ -12,6 +12,7 @@ import {
   parseDeviceDropZone,
   readFileTreeDragPayload,
 } from "@/lib/files/file-tree-dnd"
+import { subscribeDesktopFileDrop } from "@/lib/desktop/platform"
 import { isDesktop } from "@/lib/transport"
 
 import {
@@ -91,8 +92,6 @@ export function useOsFileDropToDevices() {
   const t = useTranslations("Folder.fileTreeTab")
   useEffect(() => {
     if (!isDesktop()) return
-    let disposed = false
-    const unlisteners: Array<() => void> = []
     // 这次拖动是不是系统文件（带路径）；高亮着的行（放下即传到它）。
     let osDrag = false
     let lit: Element | null = null
@@ -106,47 +105,39 @@ export function useOsFileDropToDevices() {
       elementAtDropPosition(position)?.closest(
         `[${FILE_TREE_DROP_DEVICE_ATTR}]`
       ) ?? null
-    void (async () => {
-      const { getCurrentWebview } = await import("@tauri-apps/api/webview")
-      const { TauriEvent } = await import("@tauri-apps/api/event")
-      const webview = getCurrentWebview()
-      type Position = { position: { x: number; y: number } }
-      const offs = await Promise.all([
-        webview.listen<{ paths: string[] }>(TauriEvent.DRAG_ENTER, (event) => {
-          osDrag = event.payload.paths.length > 0
-        }),
-        webview.listen<Position>(TauriEvent.DRAG_OVER, (event) =>
-          light(osDrag ? rowAt(event.payload.position) : null)
-        ),
-        webview.listen(TauriEvent.DRAG_LEAVE, () => light(null)),
-        webview.listen<Position & { paths: string[] }>(
-          TauriEvent.DRAG_DROP,
-          ({ payload }) => {
-            light(null)
-            if (payload.paths.length === 0) return
-            const zone = parseDeviceDropZone(
-              rowAt(payload.position)?.getAttribute(
-                FILE_TREE_DROP_DEVICE_ATTR
-              ) ?? null
+    const unsubscribe = subscribeDesktopFileDrop((payload) => {
+      switch (payload.type) {
+        case "enter":
+          osDrag = payload.paths.length > 0
+          break
+        case "over":
+          light(osDrag && payload.position ? rowAt(payload.position) : null)
+          break
+        case "leave":
+          light(null)
+          break
+        case "drop": {
+          light(null)
+          if (payload.paths.length === 0 || !payload.position) return
+          const zone = parseDeviceDropZone(
+            rowAt(payload.position)?.getAttribute(FILE_TREE_DROP_DEVICE_ATTR) ??
+              null
+          )
+          if (!zone) return
+          for (const path of payload.paths) {
+            transferInto(zone, path).catch((error) =>
+              toast.error(t("toasts.transferFailed"), {
+                description: toErrorMessage(error),
+              })
             )
-            if (!zone) return
-            for (const path of payload.paths) {
-              transferInto(zone, path).catch((error) =>
-                toast.error(t("toasts.transferFailed"), {
-                  description: toErrorMessage(error),
-                })
-              )
-            }
           }
-        ),
-      ])
-      if (disposed) offs.forEach((off) => off())
-      else unlisteners.push(...offs)
-    })()
+          break
+        }
+      }
+    })
     return () => {
-      disposed = true
       light(null)
-      for (const off of unlisteners.splice(0)) off()
+      unsubscribe()
     }
   }, [t])
 }

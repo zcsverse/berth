@@ -5,6 +5,7 @@ import { readWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-l
 import { quotePathForShell } from "@/lib/content-reference/serialize"
 import { cssDropPoint, isOwnNativeDrag } from "@/lib/files/file-tree-dnd"
 import { toast } from "@/lib/notify"
+import { subscribeDesktopFileDrop } from "@/lib/desktop/platform"
 import { isDesktop } from "@/lib/transport"
 import { isTerminalTab } from "@/lib/workspace/primary-tabs"
 import type { WorkspacePane } from "@/lib/workspace/workspace-tab-placement"
@@ -80,50 +81,42 @@ export function useOsFileDropToTerminals() {
   const t = useTranslations("Folder.fileTreeTab")
   useEffect(() => {
     if (!isDesktop()) return
-    let disposed = false
     let osDrag = false
-    const unlisteners: Array<() => void> = []
     const setOver = useWorkspaceLayoutStore.getState().setTreeDropOver
     const overAt = (position: { x: number; y: number }) => {
       const { x, y } = cssDropPoint(position)
       return osDropOverAt(x, y)
     }
-    void (async () => {
-      const { getCurrentWebview } = await import("@tauri-apps/api/webview")
-      const { TauriEvent } = await import("@tauri-apps/api/event")
-      const webview = getCurrentWebview()
-      type Position = { position: { x: number; y: number } }
-      const offs = await Promise.all([
-        webview.listen<{ paths: string[] }>(TauriEvent.DRAG_ENTER, (event) => {
-          const first = event.payload.paths[0]
+    return subscribeDesktopFileDrop((payload) => {
+      switch (payload.type) {
+        case "enter": {
+          const first = payload.paths[0]
           osDrag = first !== undefined && !isOwnNativeDrag(first)
-        }),
-        webview.listen<Position>(TauriEvent.DRAG_OVER, (event) => {
-          if (osDrag) setOver(overAt(event.payload.position))
-        }),
-        webview.listen(TauriEvent.DRAG_LEAVE, () => {
-          if (osDrag) setOver(null)
-        }),
-        webview.listen<Position & { paths: string[] }>(
-          TauriEvent.DRAG_DROP,
-          ({ payload }) => {
-            if (!osDrag) return
-            osDrag = false
-            setOver(null)
-            const over = overAt(payload.position)
-            if (!over) return
-            void pastePathsIntoPane(over.pane, payload.paths).then((ok) => {
-              if (!ok) toast.error(t("toasts.dropPathFailed"))
-            })
+          break
+        }
+        case "over": {
+          if (osDrag && payload.position) {
+            setOver(overAt(payload.position))
           }
-        ),
-      ])
-      if (disposed) offs.forEach((off) => off())
-      else unlisteners.push(...offs)
-    })()
-    return () => {
-      disposed = true
-      for (const off of unlisteners.splice(0)) off()
-    }
+          break
+        }
+        case "leave": {
+          if (osDrag) setOver(null)
+          break
+        }
+        case "drop": {
+          if (!osDrag) return
+          osDrag = false
+          setOver(null)
+          if (!payload.position) return
+          const over = overAt(payload.position)
+          if (!over) return
+          void pastePathsIntoPane(over.pane, payload.paths).then((ok) => {
+            if (!ok) toast.error(t("toasts.dropPathFailed"))
+          })
+          break
+        }
+      }
+    })
   }, [t])
 }

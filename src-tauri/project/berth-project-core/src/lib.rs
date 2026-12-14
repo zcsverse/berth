@@ -2,7 +2,7 @@
 //!
 //! 本 crate 是项目事实（SQLite）的唯一 owner：实体定义、全部历史迁移、
 //! 数据实例解析、项目领域服务与唯一的迁移入口 [`open::open_or_upgrade`]；
-//! 以及空间目录（[`space`]）：骨架 [`berth_dir::ensure_space`] 与知识库扫描 / 体检 [`knowledge`]。
+//! 以及空间目录（[`space`]）：骨架 [`berth_dir::ensure_space`]。
 //! 桌面宿主（`berth-gui`）与 CLI（`berth-cli`）消费同一份投影，禁止任一侧
 //! 复制 SQL、DTO 或迁移清单。
 //!
@@ -14,7 +14,10 @@ pub mod credentials;
 pub mod entities;
 pub mod error;
 pub mod instance;
-pub mod knowledge;
+#[cfg(feature = "mesh")]
+pub mod local_import;
+#[cfg(feature = "mesh")]
+pub mod sources;
 pub mod migration;
 pub mod open;
 pub mod runtime;

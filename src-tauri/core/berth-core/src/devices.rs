@@ -303,6 +303,13 @@ pub async fn dispatch(
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "probeConfig": load_probe_config(mount_root, 0),
+            // 知识库原件链接 `berth://file/<nodeId>/…` 认本机用（ADR-003）；从未入网且没建过身份时为空。
+            "nodeId": berth_mesh::NodeIdentity::load(berth_mesh::MeshMembership::identity_path(
+                data_dir_from_mount(mount_root)
+            ))
+            .ok()
+            .map(|id| id.node_id().to_string()),
+            "knowledgeFiles": crate::platform::paths::knowledge_files_dir(),
         })),
         "device.candidates" => {
             let added: Vec<String> = device::Entity::find()
@@ -2187,7 +2194,7 @@ impl MeshHost {
             .await
     }
 
-    /// 文件访问范围：宿主库里全部项目的根目录（与 CLI 节点同口径）。
+    /// 文件访问范围：宿主库里全部项目的根目录加资料目录（与 CLI 节点同口径）。
     async fn scope(&self) -> Result<berth_node::server::files::Scope, ApiError> {
         use berth_project_core::service::catalog::{list_catalog, CatalogScope};
         let roots: Vec<PathBuf> = list_catalog(self.conn().await?, CatalogScope::All)
@@ -2196,7 +2203,8 @@ impl MeshHost {
             .into_iter()
             .map(|entry| PathBuf::from(entry.path))
             .collect();
-        Ok(berth_node::server::files::Scope::new(roots))
+        Ok(berth_node::server::files::Scope::new(roots)
+            .with_knowledge_files(crate::platform::paths::knowledge_files_dir()))
     }
 
     async fn answer(&self, request: Request, body: Vec<u8>) -> berth_node::server::Answer {

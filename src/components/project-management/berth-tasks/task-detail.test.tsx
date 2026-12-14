@@ -616,9 +616,6 @@ describe("TaskDetail", () => {
     })
     renderDetail()
     expect(await screen.findByText("做完了")).toBeVisible()
-    expect(
-      screen.getByText("Goes to the knowledge inbox on archive")
-    ).toBeVisible()
     await userEvent.click(
       screen.getByRole("button", { name: "Turn into an idea" })
     )

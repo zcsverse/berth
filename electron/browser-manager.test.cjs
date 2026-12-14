@@ -1,0 +1,1137 @@
+"use strict"
+
+const test = require("node:test")
+const assert = require("node:assert/strict")
+const { EventEmitter } = require("node:events")
+const {
+  DEFAULT_PARTITION,
+  DEFAULT_AUTO_SLEEP_MS,
+  createBrowserManager,
+  normalizeBrowserUrl,
+  resolveBrowserSelector,
+  isHostExcluded,
+} = require("./browser-manager.cjs")
+
+/** 创建可控的 Mock Electron 环境（WebContentsView + session + BrowserWindow） */
+function createMockEnv({
+  mainUrl = "berth-app://app/",
+  hostBaseUrl = "http://127.0.0.1:45678",
+  sleepPolicy,
+} = {}) {
+  let nextWcId = 100
+  const createdViews = []
+  const partitionSessions = new Map()
+
+  const getSession = (partition) => {
+    if (!partitionSessions.has(partition)) {
+      const sess = new EventEmitter()
+      sess.partition = partition
+      partitionSessions.set(partition, sess)
+    }
+    return partitionSessions.get(partition)
+  }
+
+  class MockWebContents extends EventEmitter {
+    constructor(opts) {
+      super()
+      this.id = nextWcId++
+      this.opts = opts
+      this.destroyed = false
+      this.currentUrl = ""
+      this.history = []
+      this.historyIndex = -1
+      this.loading = false
+      this.devtoolsOpen = false
+      this.zoomFactor = 1
+      this.windowOpenHandler = null
+      this.findCalls = []
+      this.inputEvents = []
+      this.insertedTexts = []
+      this.insertedCss = new Map()
+      this.nextCssKey = 1
+      this.evalImpl = async (script) => ({ executed: script })
+      this.frameCounter = 0
+      this.fixedFrame = null
+      this.backgroundThrottling = null
+      this.throttlingHistory = []
+      this.audible = false
+      this.scrollPosition = { x: 0, y: 0 }
+      this.restoredScrolls = []
+      this.dirtyFormResult = null // 默认 null（无法判断），测试可设为 { dirty: false } / { dirty: true } / "throw"
+
+      this.navigationHistory = {
+        canGoBack: () => this.historyIndex > 0,
+        canGoForward: () =>
+          this.historyIndex >= 0 && this.historyIndex < this.history.length - 1,
+        goBack: () => {
+          if (this.historyIndex > 0) {
+            this.historyIndex -= 1
+            this.currentUrl = this.history[this.historyIndex]
+          }
+        },
+        goForward: () => {
+          if (this.historyIndex < this.history.length - 1) {
+            this.historyIndex += 1
+            this.currentUrl = this.history[this.historyIndex]
+          }
+        },
+      }
+    }
+
+    isDestroyed() {
+      return this.destroyed
+    }
+
+    getURL() {
+      return this.currentUrl
+    }
+
+    isLoading() {
+      return this.loading
+    }
+
+    setWindowOpenHandler(fn) {
+      this.windowOpenHandler = fn
+    }
+
+    async loadURL(url) {
+      this.loading = true
+      this.emit("did-start-loading")
+      this.currentUrl = url
+      this.history = this.history.slice(0, this.historyIndex + 1)
+      this.history.push(url)
+      this.historyIndex = this.history.length - 1
+      this.emit("did-navigate", {}, url)
+      this.loading = false
+      this.emit("did-stop-loading")
+    }
+
+    reload() {
+      this.reloadedCount = (this.reloadedCount || 0) + 1
+    }
+
+    stop() {
+      this.loading = false
+      this.stoppedCount = (this.stoppedCount || 0) + 1
+    }
+
+    isDevToolsOpened() {
+      return this.devtoolsOpen
+    }
+
+    openDevTools() {
+      this.devtoolsOpen = true
+    }
+
+    closeDevTools() {
+      this.devtoolsOpen = false
+    }
+
+    findInPage(query, options) {
+      this.findCalls.push({ type: "find", query, options })
+    }
+
+    stopFindInPage(action) {
+      this.findCalls.push({ type: "stop", action })
+    }
+
+    getZoomFactor() {
+      return this.zoomFactor
+    }
+
+    setZoomFactor(factor) {
+      this.zoomFactor = factor
+    }
+
+    async insertCSS(css) {
+      const key = `css-${this.nextCssKey++}`
+      this.insertedCss.set(key, css)
+      return key
+    }
+
+    async removeInsertedCSS(key) {
+      this.insertedCss.delete(key)
+    }
+
+    setBackgroundThrottling(allowed) {
+      this.backgroundThrottling = Boolean(allowed)
+      this.throttlingHistory.push(this.backgroundThrottling)
+    }
+
+    isCurrentlyAudible() {
+      return Boolean(this.audible)
+    }
+
+    async executeJavaScript(script) {
+      const s = String(script || "")
+      if (s.includes("window.scrollTo(")) {
+        const m = s.match(/window\.scrollTo\((\d+),\s*(\d+)\)/)
+        if (m) {
+          const pos = { x: Number(m[1]), y: Number(m[2]) }
+          this.scrollPosition = pos
+          this.restoredScrolls.push(pos)
+        }
+        return undefined
+      }
+      if (s.includes("window.scrollX") && s.includes("scrollY")) {
+        return {
+          scrollX: this.scrollPosition.x,
+          scrollY: this.scrollPosition.y,
+        }
+      }
+      if (s.includes("window.onbeforeunload") && s.includes("defaultChecked")) {
+        if (this.dirtyFormResult === "throw") throw new Error("CSP blocked")
+        if (this.dirtyFormResult !== null) return this.dirtyFormResult
+      }
+      return this.evalImpl(script)
+    }
+
+    async capturePage() {
+      this.frameCounter += 1
+      const text = this.fixedFrame ?? `frame-${this.frameCounter}`
+      return {
+        toJPEG: (quality) => Buffer.from(`${text}:q${quality}`),
+      }
+    }
+
+    sendInputEvent(evt) {
+      this.inputEvents.push(evt)
+    }
+
+    async insertText(text) {
+      this.insertedTexts.push(text)
+    }
+
+    close() {
+      this.destroyed = true
+      this.devtoolsOpen = false
+    }
+  }
+
+  class MockWebContentsView {
+    constructor(options) {
+      this.options = options
+      this.webContents = new MockWebContents(options)
+      this.bounds = { x: 0, y: 0, width: 0, height: 0 }
+      this.visible = true
+      createdViews.push(this)
+    }
+
+    setBounds(rect) {
+      this.bounds = { ...rect }
+    }
+
+    setVisible(v) {
+      this.visible = Boolean(v)
+    }
+  }
+
+  const childViews = []
+  const mainWindow = {
+    isDestroyed: () => false,
+    webContents: {
+      id: 1,
+      getURL: () => mainUrl,
+    },
+    contentView: {
+      addChildView: (view) => {
+        const idx = childViews.indexOf(view)
+        if (idx >= 0) childViews.splice(idx, 1)
+        childViews.push(view)
+      },
+      removeChildView: (view) => {
+        const idx = childViews.indexOf(view)
+        if (idx >= 0) childViews.splice(idx, 1)
+      },
+    },
+  }
+
+  const events = []
+  const manager = createBrowserManager({
+    mainWindow,
+    hostBaseUrl,
+    sleepPolicy,
+    sendBrowserEvent: (event, payload) => events.push({ event, payload }),
+    electron: {
+      WebContentsView: MockWebContentsView,
+      session: { fromPartition: getSession },
+    },
+  })
+
+  return { manager, mainWindow, childViews, createdViews, events, getSession }
+}
+
+test("工具函数：URL 规范化与 @eN 选择器解析", () => {
+  assert.equal(normalizeBrowserUrl(":3000"), "http://localhost:3000/")
+  assert.equal(
+    normalizeBrowserUrl("localhost:5173/app"),
+    "http://localhost:5173/app"
+  )
+  assert.equal(normalizeBrowserUrl("example.com"), "https://example.com/")
+  assert.throws(
+    () => normalizeBrowserUrl("javascript:alert(1)"),
+    /Blocked browser URL protocol/
+  )
+  assert.throws(
+    () => normalizeBrowserUrl("berth-app://app/"),
+    /Blocked browser URL protocol/
+  )
+
+  assert.equal(resolveBrowserSelector("@e12"), '[data-berth-ref="e12"]')
+  assert.equal(resolveBrowserSelector("ref=e3"), '[data-berth-ref="e3"]')
+  assert.equal(resolveBrowserSelector("button.primary"), "button.primary")
+})
+
+test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航栈", async () => {
+  const { manager, childViews, createdViews, events } = createMockEnv()
+  assert.equal(manager.isAvailable(), true)
+
+  // 创建 Tab 1 与 Tab 2
+  const r1 = await manager.handleAction("open", {
+    tabId: "browser:t1",
+    url: "https://example.com",
+    x: 10,
+    y: 20,
+    width: 800,
+    height: 600,
+    visible: true,
+    seq: 10,
+  })
+  assert.equal(r1.reused, false)
+  assert.equal(r1.url, "https://example.com/")
+  assert.equal(createdViews.length, 1)
+
+  const r2 = await manager.handleAction("open", {
+    tabId: "browser:t2",
+    url: "https://nodejs.org",
+    x: 10,
+    y: 20,
+    width: 800,
+    height: 600,
+    visible: true,
+    seq: 11,
+  })
+  assert.equal(r2.reused, false)
+  // t2 在 Z-order 顶部
+  assert.equal(childViews[childViews.length - 1], createdViews[1])
+
+  // 过期的 seq 应被丢弃
+  const stale = await manager.handleAction("bounds", {
+    tabId: "browser:t1",
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    visible: false,
+    seq: 5,
+  })
+  assert.equal(stale.accepted, false)
+  assert.deepEqual(createdViews[0].bounds, {
+    x: 10,
+    y: 20,
+    width: 800,
+    height: 600,
+  })
+
+  // 更新 bounds 并显示 t1，应将 t1 提到 Z-order 顶部
+  const updated = await manager.handleAction("bounds", {
+    tabId: "browser:t1",
+    x: 15,
+    y: 25,
+    width: 900,
+    height: 700,
+    visible: true,
+    seq: 20,
+  })
+  assert.equal(updated.accepted, true)
+  assert.equal(updated.visible, true)
+  assert.equal(childViews[childViews.length - 1], createdViews[0])
+
+  // 导航、前进后退、刷新、停止、nav_state
+  await manager.handleAction("navigate", {
+    tabId: "browser:t1",
+    url: "https://example.com/docs",
+  })
+  let nav = await manager.handleAction("nav_state", { tabId: "browser:t1" })
+  assert.deepEqual(nav, {
+    canGoBack: true,
+    canGoForward: false,
+    isLoading: false,
+  })
+
+  await manager.handleAction("back", { tabId: "browser:t1" })
+  nav = await manager.handleAction("nav_state", { tabId: "browser:t1" })
+  assert.deepEqual(nav, {
+    canGoBack: false,
+    canGoForward: true,
+    isLoading: false,
+  })
+
+  await manager.handleAction("forward", { tabId: "browser:t1" })
+  await manager.handleAction("reload", { tabId: "browser:t1" })
+  await manager.handleAction("stop", { tabId: "browser:t1" })
+  assert.equal(createdViews[0].webContents.reloadedCount, 1)
+  assert.equal(createdViews[0].webContents.stoppedCount, 1)
+
+  // 标题变更与右键菜单事件转发
+  createdViews[0].webContents.emit("page-title-updated", {}, "Docs Page")
+  createdViews[0].webContents.emit(
+    "context-menu",
+    {},
+    { x: 50, y: 60, selectionText: "hello", linkURL: "https://a.com" }
+  )
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://title-changed" && e.payload.title === "Docs Page"
+    )
+  )
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://contextmenu" &&
+        e.payload.selectionText === "hello"
+    )
+  )
+
+  // list 与 close
+  const listed = await manager.handleAction("list")
+  assert.equal(listed.tabs.length, 2)
+  await manager.handleAction("close", { tabId: "browser:t1" })
+  assert.equal(createdViews[0].webContents.isDestroyed(), true)
+  assert.equal((await manager.handleAction("list")).tabs.length, 1)
+
+  manager.dispose()
+})
+
+test("Phase 2：安全隔离分区、零 preload、防自嵌套、弹窗拦截与下载事件", async () => {
+  const { manager, createdViews, events, getSession } = createMockEnv({
+    mainUrl: "http://127.0.0.1:3000/workspace",
+    hostBaseUrl: "http://127.0.0.1:45678",
+  })
+
+  await manager.handleAction("open", {
+    tabId: "browser:sec",
+    url: "https://example.com",
+  })
+  const view = createdViews[0]
+  const prefs = view.options.webPreferences
+
+  // 严格安全隔离配置
+  assert.equal(prefs.partition, DEFAULT_PARTITION)
+  assert.equal(prefs.preload, undefined)
+  assert.equal(prefs.nodeIntegration, false)
+  assert.equal(prefs.contextIsolation, true)
+  assert.equal(prefs.sandbox, true)
+  assert.equal(prefs.webSecurity, true)
+
+  // 防自嵌套：拒绝 berth-app://、file://、主页面 origin 与 hostBaseUrl origin
+  await assert.rejects(() =>
+    manager.handleAction("navigate", {
+      tabId: "browser:sec",
+      url: "berth-app://app/",
+    })
+  )
+  await assert.rejects(() =>
+    manager.handleAction("navigate", {
+      tabId: "browser:sec",
+      url: "file:///etc/hosts",
+    })
+  )
+  await assert.rejects(() =>
+    manager.handleAction("navigate", {
+      tabId: "browser:sec",
+      url: "http://127.0.0.1:3000/hack",
+    })
+  )
+  await assert.rejects(() =>
+    manager.handleAction("navigate", {
+      tabId: "browser:sec",
+      url: "http://127.0.0.1:45678/api",
+    })
+  )
+
+  // will-navigate 拦截页面内重定向至主页面
+  let prevented = false
+  view.webContents.emit(
+    "will-navigate",
+    {
+      preventDefault: () => {
+        prevented = true
+      },
+    },
+    "http://127.0.0.1:3000/"
+  )
+  assert.equal(prevented, true)
+
+  // setWindowOpenHandler：合法外链 deny + 通知前端开新 Tab；非法自嵌套静默 deny
+  const allowRes = view.webContents.windowOpenHandler({
+    url: "https://github.com/berth",
+  })
+  assert.deepEqual(allowRes, { action: "deny" })
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://open-tab" &&
+        e.payload.url === "https://github.com/berth"
+    )
+  )
+
+  const beforeCount = events.length
+  const denyRes = view.webContents.windowOpenHandler({
+    url: "http://127.0.0.1:3000/secret",
+  })
+  assert.deepEqual(denyRes, { action: "deny" })
+  assert.equal(events.length, beforeCount)
+
+  // 隔离 session 下载事件
+  const browserSess = getSession(DEFAULT_PARTITION)
+  const dlItem = new EventEmitter()
+  dlItem.getFilename = () => "report.pdf"
+  dlItem.getSavePath = () => "/tmp/report.pdf"
+  browserSess.emit("will-download", {}, dlItem, view.webContents)
+  dlItem.emit("done", {}, "completed")
+  const dlEvents = events.filter((e) => e.event === "browser://download")
+  assert.equal(dlEvents.length, 2)
+  assert.equal(dlEvents[0].payload.state, "started")
+  assert.equal(dlEvents[1].payload.state, "completed")
+  assert.equal(dlEvents[1].payload.fileName, "report.pdf")
+
+  // DevTools、Find、Zoom、Theme Selection
+  assert.deepEqual(
+    await manager.handleAction("devtools", {
+      tabId: "browser:sec",
+      mode: "open",
+    }),
+    { open: true }
+  )
+  assert.deepEqual(
+    await manager.handleAction("devtools", {
+      tabId: "browser:sec",
+      mode: "toggle",
+    }),
+    { open: false }
+  )
+  await manager.handleAction("find", {
+    tabId: "browser:sec",
+    query: "hello",
+    matchCase: true,
+  })
+  await manager.handleAction("stop_find", { tabId: "browser:sec" })
+  assert.equal(view.webContents.findCalls.length, 2)
+
+  assert.deepEqual(
+    await manager.handleAction("zoom", { tabId: "browser:sec", mode: "in" }),
+    { percent: 110 }
+  )
+  assert.deepEqual(
+    await manager.handleAction("zoom", { tabId: "browser:sec", mode: "reset" }),
+    { percent: 100 }
+  )
+  assert.deepEqual(
+    await manager.handleAction("zoom", { tabId: "browser:sec", percent: 150 }),
+    { percent: 150 }
+  )
+
+  await manager.handleAction("theme_selection", {
+    tabId: "browser:sec",
+    color: "rgba(0, 120, 255, 0.3)",
+  })
+  assert.equal(view.webContents.insertedCss.size, 1)
+
+  manager.dispose()
+})
+
+test("Phase 3：截图、受控 JS 注入、Console、Click/Fill、权限边界与远程流生命周期", async () => {
+  const { manager, createdViews, events, getSession } = createMockEnv()
+
+  await manager.handleAction("open", {
+    tabId: "browser:main",
+    url: "https://example.com",
+    width: 1024,
+    height: 768,
+    visible: true,
+  })
+  const wc = createdViews[0].webContents
+
+  // Console 事件收集（忽略 info=1，保留 warn=2 与 error=3）
+  wc.emit("console-message", {}, 1, "ignored info")
+  wc.emit("console-message", {}, 2, "warn msg")
+  wc.emit("console-message", {}, 3, "error msg")
+  const logs = await manager.handleAction("console", { tabId: "browser:main" })
+  assert.equal(logs.length, 2)
+  assert.equal(logs[0].level, "warn")
+  assert.equal(logs[1].level, "error")
+
+  // 截图与 eval
+  const shot = await manager.handleAction("screenshot", {
+    tabId: "browser:main",
+    quality: 80,
+  })
+  assert.ok(shot.dataUrl.startsWith("data:image/jpeg;base64,"))
+  assert.equal(shot.width, 1024)
+
+  wc.evalImpl = async (script) => ({
+    ok: true,
+    hasRef: script.includes(JSON.stringify('[data-berth-ref="e5"]')),
+  })
+  const evalRes = await manager.handleAction("eval", {
+    tabId: "browser:main",
+    js: "1 + 1",
+  })
+  assert.equal(evalRes.ok, true)
+
+  const clickRes = await manager.handleAction(
+    "click",
+    { tabId: "browser:main", selector: "@e5" },
+    "cli"
+  )
+  assert.equal(clickRes.hasRef, true)
+
+  // CLI 权限：禁止 eval / bounds / devtools，禁止对不可见 Tab 执行 click
+  await assert.rejects(
+    () =>
+      manager.handleAction("eval", { tabId: "browser:main", js: "1" }, "cli"),
+    /Unsupported/
+  )
+  await assert.rejects(
+    () => manager.handleAction("bounds", { tabId: "browser:main" }, "cli"),
+    /Unsupported/
+  )
+  await assert.rejects(
+    () =>
+      manager.handleAction(
+        "eval",
+        { tabId: "browser:main", js: "1" },
+        "remote"
+      ),
+    /Unsupported/
+  )
+
+  // CLI 无 tabId open 自动生成 agent Tab 并推送 browser://open-tab，且隐藏 Tab 禁止 click
+  const agentTab = await manager.handleAction(
+    "open",
+    { url: "https://example.org" },
+    "cli"
+  )
+  assert.ok(agentTab.tabId.startsWith("browser:agent-"))
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://open-tab" && e.payload.tabId === agentTab.tabId
+    )
+  )
+  await assert.rejects(
+    () =>
+      manager.handleAction(
+        "click",
+        { tabId: agentTab.tabId, selector: "@e1" },
+        "cli"
+      ),
+    /not visible/
+  )
+
+  // 远程 mouse / input
+  await manager.handleAction(
+    "mouse",
+    { tabId: "browser:main", x: 100, y: 200 },
+    "remote"
+  )
+  await manager.handleAction(
+    "mouse",
+    { tabId: "browser:main", kind: "wheel", x: 100, y: 200, deltaY: -120 },
+    "remote"
+  )
+  await manager.handleAction(
+    "input",
+    { tabId: "browser:main", text: "abc", key: "Enter" },
+    "remote"
+  )
+  assert.ok(
+    wc.inputEvents.some((e) => e.type === "mouseWheel" && e.deltaY === -120)
+  )
+  assert.deepEqual(wc.insertedTexts, ["abc"])
+
+  // fetch_rendered：创建临时视图抓取后自动销毁
+  const viewsBeforeFetch = createdViews.length
+  const fetched = await manager.handleAction(
+    "fetch_rendered",
+    { url: "https://example.net" },
+    "cli"
+  )
+  assert.ok(fetched)
+  assert.equal(createdViews.length, viewsBeforeFetch + 1)
+  assert.equal(
+    createdViews[createdViews.length - 1].webContents.isDestroyed(),
+    true
+  )
+
+  // 远程流启停：首帧立即推送，后续按帧变化推送，stopStream 通知 done=true
+  const frames = []
+  await manager.startStream(
+    "stream-1",
+    { tabId: "browser:main", fps: 15, quality: 70 },
+    (payload, done) => frames.push({ payload, done })
+  )
+  assert.equal(frames.length, 1)
+  assert.equal(frames[0].done, false)
+  assert.equal(frames[0].payload.mime, "image/jpeg")
+
+  await new Promise((r) => setTimeout(r, 90))
+  assert.ok(frames.length >= 2, "流定时采帧应继续推送变化帧")
+
+  await manager.stopStream("stream-1")
+  const lastFrame = frames[frames.length - 1]
+  assert.equal(lastFrame.done, true)
+  const countAfterStop = frames.length
+  await new Promise((r) => setTimeout(r, 90))
+  assert.equal(frames.length, countAfterStop, "stopStream 后不应再推送帧")
+
+  // dispose 清理所有视图、流与 session 监听
+  const sess = getSession(DEFAULT_PARTITION)
+  assert.equal(sess.listenerCount("will-download"), 1)
+  manager.dispose()
+  assert.equal(manager.isAvailable(), false)
+  assert.equal(sess.listenerCount("will-download"), 0)
+  assert.equal(wc.isDestroyed(), true)
+  await assert.rejects(() => manager.handleAction("list"), /disposed/)
+})
+
+test("FR-010：背景降频（非活跃开启 setBackgroundThrottling，切回活跃恢复）", async () => {
+  const { manager, createdViews } = createMockEnv()
+
+  await manager.handleAction("open", {
+    tabId: "browser:active",
+    url: "https://example.com",
+    width: 800,
+    height: 600,
+    visible: true,
+  })
+  await manager.handleAction("open", {
+    tabId: "browser:bg",
+    url: "https://nodejs.org",
+    width: 800,
+    height: 600,
+    visible: false,
+  })
+
+  assert.equal(createdViews[0].webContents.backgroundThrottling, false)
+  assert.equal(createdViews[1].webContents.backgroundThrottling, true)
+
+  // 将活跃 Tab 切到后台，再切回前台
+  await manager.handleAction("bounds", {
+    tabId: "browser:active",
+    visible: false,
+  })
+  assert.equal(createdViews[0].webContents.backgroundThrottling, true)
+
+  await manager.handleAction("bounds", {
+    tabId: "browser:active",
+    visible: true,
+  })
+  assert.equal(createdViews[0].webContents.backgroundThrottling, false)
+
+  // 将后台 Tab 切到前台
+  await manager.handleAction("bounds", { tabId: "browser:bg", visible: true })
+  assert.equal(createdViews[1].webContents.backgroundThrottling, false)
+
+  manager.dispose()
+})
+
+test("FR-010：手动休眠与唤醒恢复（URL/标题/滚动位置/缩放/隔离登录分区）", async () => {
+  const { manager, createdViews, events } = createMockEnv()
+
+  await manager.handleAction("open", {
+    tabId: "browser:doc",
+    url: "https://docs.example.com/guide",
+    x: 20,
+    y: 30,
+    width: 1000,
+    height: 700,
+    visible: true,
+  })
+  const firstView = createdViews[0]
+  firstView.webContents.emit("page-title-updated", {}, "Berth Guide")
+  firstView.webContents.scrollPosition = { x: 120, y: 1450 }
+  await manager.handleAction("zoom", { tabId: "browser:doc", percent: 125 })
+
+  // 手动休眠：销毁底层 WebContentsView，保留逻辑元数据并推送状态更新事件
+  const sleepRes = await manager.handleAction("sleep", { tabId: "browser:doc" })
+  assert.equal(sleepRes.sleeping, true)
+  assert.equal(sleepRes.reason, "manual")
+  assert.equal(sleepRes.url, "https://docs.example.com/guide")
+  assert.equal(sleepRes.title, "Berth Guide")
+  assert.equal(sleepRes.scrollX, 120)
+  assert.equal(sleepRes.scrollY, 1450)
+  assert.equal(firstView.webContents.isDestroyed(), true)
+
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://sleep-changed" &&
+        e.payload.tabId === "browser:doc" &&
+        e.payload.sleeping === true &&
+        e.payload.scrollY === 1450
+    )
+  )
+
+  // list 仍保留逻辑 Tab 元数据
+  const listed = await manager.handleAction("list")
+  assert.equal(listed.tabs.length, 1)
+  assert.equal(listed.tabs[0].sleeping, true)
+  assert.equal(listed.tabs[0].title, "Berth Guide")
+  assert.equal(listed.tabs[0].scrollY, 1450)
+
+  // 休眠态下 nav_state 不报错且不强制唤醒
+  const navWhileSleeping = await manager.handleAction("nav_state", {
+    tabId: "browser:doc",
+  })
+  assert.equal(navWhileSleeping.sleeping, true)
+  assert.equal(createdViews.length, 1)
+
+  // 幂等重复休眠
+  const sleepAgain = await manager.handleAction("sleep", {
+    tabId: "browser:doc",
+  })
+  assert.equal(sleepAgain.alreadySleeping, true)
+
+  // 通过 bounds 置可见自动唤醒：重建视图、沿用 persist:berth-browser 分区、恢复 URL/滚动/缩放
+  const boundsRes = await manager.handleAction("bounds", {
+    tabId: "browser:doc",
+    x: 20,
+    y: 30,
+    width: 1000,
+    height: 700,
+    visible: true,
+  })
+  assert.equal(boundsRes.accepted, true)
+  assert.equal(boundsRes.visible, true)
+  assert.equal(boundsRes.woke, true)
+  assert.equal(createdViews.length, 2)
+
+  const wokeView = createdViews[1]
+  assert.equal(wokeView.options.webPreferences.partition, DEFAULT_PARTITION)
+  assert.equal(wokeView.webContents.getURL(), "https://docs.example.com/guide")
+  assert.equal(wokeView.webContents.getZoomFactor(), 1.25)
+  assert.deepEqual(wokeView.webContents.restoredScrolls, [{ x: 120, y: 1450 }])
+  assert.equal(wokeView.webContents.backgroundThrottling, false)
+
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://sleep-changed" &&
+        e.payload.tabId === "browser:doc" &&
+        e.payload.sleeping === false
+    )
+  )
+
+  // 再次手动休眠后通过显式 action: "wake" 唤醒
+  wokeView.webContents.scrollPosition = { x: 0, y: 640 }
+  await manager.handleAction("sleep", { tabId: "browser:doc" })
+  const wakeRes = await manager.handleAction("wake", { tabId: "browser:doc" })
+  assert.equal(wakeRes.sleeping, false)
+  assert.equal(createdViews.length, 3)
+  assert.deepEqual(createdViews[2].webContents.restoredScrolls, [
+    { x: 0, y: 640 },
+  ])
+
+  // 权限边界：CLI 与 remote 不允许调用休眠/策略动作
+  await assert.rejects(
+    () => manager.handleAction("sleep", { tabId: "browser:doc" }, "cli"),
+    /Unsupported/
+  )
+  await assert.rejects(
+    () => manager.handleAction("wake", { tabId: "browser:doc" }, "remote"),
+    /Unsupported/
+  )
+  await assert.rejects(
+    () => manager.handleAction("set_sleep_policy", { enabled: false }, "cli"),
+    /Unsupported/
+  )
+
+  // 休眠中的 Tab 也可以正常 close
+  await manager.handleAction("sleep", { tabId: "browser:doc" })
+  await manager.handleAction("close", { tabId: "browser:doc" })
+  assert.equal((await manager.handleAction("list")).tabs.length, 0)
+
+  manager.dispose()
+})
+
+test("FR-010：超时自动休眠与策略配置（默认 10 分钟，可动态调整）", async () => {
+  const { manager, createdViews, events } = createMockEnv()
+
+  // 验证默认常量为 10 分钟
+  assert.equal(DEFAULT_AUTO_SLEEP_MS, 10 * 60 * 1000)
+
+  // 配置短超时以触发自动休眠
+  const policy = await manager.handleAction("set_sleep_policy", {
+    enabled: true,
+    idleTimeoutMs: 40,
+    checkIntervalMs: 15,
+    excludeHosts: ["Docs.Example.com", "*.figma.com"],
+  })
+  assert.equal(policy.enabled, true)
+  assert.equal(policy.idleTimeoutMs, 40)
+  assert.deepEqual(policy.excludeHosts, ["docs.example.com", "*.figma.com"])
+
+  // 主机排除匹配辅助校验
+  assert.equal(
+    isHostExcluded("https://docs.example.com/a", policy.excludeHosts),
+    true
+  )
+  assert.equal(
+    isHostExcluded("https://app.figma.com/file/1", policy.excludeHosts),
+    true
+  )
+  assert.equal(isHostExcluded("https://figma.com/", policy.excludeHosts), true)
+  assert.equal(
+    isHostExcluded("https://example.org/", policy.excludeHosts),
+    false
+  )
+
+  // 打开一个干净的后台 Tab
+  await manager.handleAction("open", {
+    tabId: "browser:idle",
+    url: "https://example.org/article",
+    visible: false,
+  })
+  const view = createdViews[0]
+  view.webContents.dirtyFormResult = { dirty: false }
+  view.webContents.scrollPosition = { x: 0, y: 320 }
+
+  await new Promise((r) => setTimeout(r, 110))
+
+  assert.equal(view.webContents.isDestroyed(), true)
+  const listed = await manager.handleAction("list")
+  assert.equal(listed.tabs[0].sleeping, true)
+  assert.equal(listed.tabs[0].scrollY, 320)
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "browser://sleep-changed" &&
+        e.payload.tabId === "browser:idle" &&
+        e.payload.sleeping === true &&
+        e.payload.reason === "auto"
+    )
+  )
+
+  manager.dispose()
+})
+
+test("R11 安全豁免白名单：5 类场景均不得被自动销毁", async () => {
+  const { manager, createdViews, getSession } = createMockEnv({
+    sleepPolicy: {
+      enabled: true,
+      idleTimeoutMs: 35,
+      checkIntervalMs: 15,
+      excludeHosts: ["excluded.example.com", "*.notion.so"],
+    },
+  })
+
+  // 1. 活跃可见 Tab
+  await manager.handleAction("open", {
+    tabId: "t:visible",
+    url: "https://example.com/1",
+    visible: true,
+  })
+  // 2. 正在播放媒体的后台 Tab
+  await manager.handleAction("open", {
+    tabId: "t:audible",
+    url: "https://example.com/2",
+    visible: false,
+  })
+  // 3a. 存在进行中下载的后台 Tab
+  await manager.handleAction("open", {
+    tabId: "t:download",
+    url: "https://example.com/3",
+    visible: false,
+  })
+  // 3b. 存在活跃推流的后台 Tab
+  await manager.handleAction("open", {
+    tabId: "t:stream",
+    url: "https://example.com/4",
+    visible: false,
+  })
+  // 3c. 存在活跃自动化会话的后台 Tab
+  await manager.handleAction("open", {
+    tabId: "t:auto",
+    url: "https://example.com/5",
+    visible: false,
+  })
+  // 4a. 固定页（pinned）
+  await manager.handleAction("open", {
+    tabId: "t:pinned",
+    url: "https://example.com/6",
+    visible: false,
+    pinned: true,
+  })
+  // 4b. 命中用户排除站点列表（通配符子域名）
+  await manager.handleAction("open", {
+    tabId: "t:excluded",
+    url: "https://team.notion.so/page",
+    visible: false,
+  })
+  // 5a. 页面检测到未保存表单/脏输入
+  await manager.handleAction("open", {
+    tabId: "t:dirty",
+    url: "https://example.com/7",
+    visible: false,
+  })
+  // 5b. 无法可靠判断脏状态（脚本抛错 / 返回非法结构）-> 保守跳过销毁
+  await manager.handleAction("open", {
+    tabId: "t:uncertain-throw",
+    url: "https://example.com/8",
+    visible: false,
+  })
+  await manager.handleAction("open", {
+    tabId: "t:uncertain-shape",
+    url: "https://example.com/9",
+    visible: false,
+  })
+  // 对照组：无任何豁免的干净后台 Tab（应被自动休眠）
+  await manager.handleAction("open", {
+    tabId: "t:clean",
+    url: "https://example.com/clean",
+    visible: false,
+  })
+
+  const byId = new Map()
+  const ids = [
+    "t:visible",
+    "t:audible",
+    "t:download",
+    "t:stream",
+    "t:auto",
+    "t:pinned",
+    "t:excluded",
+    "t:dirty",
+    "t:uncertain-throw",
+    "t:uncertain-shape",
+    "t:clean",
+  ]
+  ids.forEach((id, i) => byId.set(id, createdViews[i]))
+
+  // 默认把前 7 个和对照组标记为表单干净，确保豁免仅由各自对应条件触发
+  for (const id of [
+    "t:visible",
+    "t:audible",
+    "t:download",
+    "t:stream",
+    "t:auto",
+    "t:pinned",
+    "t:excluded",
+    "t:clean",
+  ]) {
+    byId.get(id).webContents.dirtyFormResult = { dirty: false }
+  }
+  byId.get("t:dirty").webContents.dirtyFormResult = {
+    dirty: true,
+    reason: "textarea-value",
+  }
+  byId.get("t:uncertain-throw").webContents.dirtyFormResult = "throw"
+  byId.get("t:uncertain-shape").webContents.dirtyFormResult = null // 回退到 mock 默认 { executed }，无 boolean dirty
+
+  // 触发豁免条件 2：媒体播放中
+  byId.get("t:audible").webContents.audible = true
+
+  // 触发豁免条件 3a：进行中的下载
+  const browserSess = getSession(DEFAULT_PARTITION)
+  const dlItem = new EventEmitter()
+  dlItem.getFilename = () => "archive.zip"
+  dlItem.getSavePath = () => "/tmp/archive.zip"
+  browserSess.emit(
+    "will-download",
+    {},
+    dlItem,
+    byId.get("t:download").webContents
+  )
+
+  // 触发豁免条件 3b：活跃推流
+  await manager.startStream(
+    "stream-keep",
+    { tabId: "t:stream", fps: 5 },
+    () => {}
+  )
+
+  // 触发豁免条件 3c：挂起中的自动化 snapshot
+  let finishAutomation
+  byId.get("t:auto").webContents.evalImpl = () =>
+    new Promise((resolve) => {
+      finishAutomation = () =>
+        resolve({
+          url: "https://example.com/5",
+          title: "",
+          text: "",
+          links: [],
+          inputs: [],
+          elements: [],
+        })
+    })
+  const pendingSnapshot = manager.handleAction(
+    "snapshot",
+    { tabId: "t:auto" },
+    "cli"
+  )
+
+  // 等待超过自动休眠周期
+  await new Promise((r) => setTimeout(r, 120))
+
+  // 对照组必须已被自动休眠
+  assert.equal(
+    byId.get("t:clean").webContents.isDestroyed(),
+    true,
+    "干净的闲置后台 Tab 应被自动休眠"
+  )
+
+  // 全部 5 类 R11 豁免场景均绝不得被自动销毁
+  for (const exemptId of [
+    "t:visible",
+    "t:audible",
+    "t:download",
+    "t:stream",
+    "t:auto",
+    "t:pinned",
+    "t:excluded",
+    "t:dirty",
+    "t:uncertain-throw",
+    "t:uncertain-shape",
+  ]) {
+    assert.equal(
+      byId.get(exemptId).webContents.isDestroyed(),
+      false,
+      `R11 豁免 Tab ${exemptId} 绝不可被自动销毁`
+    )
+  }
+
+  // 验证豁免解除后（下载完成、停止推流、自动化完成）可正常进入自动休眠
+  dlItem.emit("done", {}, "completed")
+  await manager.stopStream("stream-keep")
+  finishAutomation()
+  await pendingSnapshot
+
+  await new Promise((r) => setTimeout(r, 110))
+  assert.equal(
+    byId.get("t:download").webContents.isDestroyed(),
+    true,
+    "下载完成后应允许自动休眠"
+  )
+  assert.equal(
+    byId.get("t:stream").webContents.isDestroyed(),
+    true,
+    "停流后应允许自动休眠"
+  )
+  assert.equal(
+    byId.get("t:auto").webContents.isDestroyed(),
+    true,
+    "自动化结束后应允许自动休眠"
+  )
+
+  // 仍处于豁免中的 Tab 依然保持存活
+  assert.equal(byId.get("t:visible").webContents.isDestroyed(), false)
+  assert.equal(byId.get("t:audible").webContents.isDestroyed(), false)
+  assert.equal(byId.get("t:pinned").webContents.isDestroyed(), false)
+  assert.equal(byId.get("t:excluded").webContents.isDestroyed(), false)
+  assert.equal(byId.get("t:dirty").webContents.isDestroyed(), false)
+
+  manager.dispose()
+})

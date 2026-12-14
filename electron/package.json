@@ -1,0 +1,24 @@
+{
+  "name": "berth",
+  "version": "0.43.0-rc.1",
+  "private": true,
+  "description": "Berth AI Workspace Desktop (Electron)",
+  "homepage": "https://github.com/zcsverse/berth",
+  "author": "Berth Contributors <dev@berth.app>",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "prepare:host": "node scripts/prepare-host.cjs",
+    "pack:linux": "node scripts/prepare-host.cjs && electron-builder --config electron-builder.yml --linux --dir",
+    "build:linux": "node scripts/prepare-host.cjs && electron-builder --config electron-builder.yml --linux AppImage deb",
+    "build:mac": "node scripts/prepare-host.cjs && electron-builder --config electron-builder.yml --mac dmg zip",
+    "verify:g3": "node verify-g3.cjs"
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

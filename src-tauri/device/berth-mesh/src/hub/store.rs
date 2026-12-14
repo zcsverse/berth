@@ -22,8 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{MeshError, NodeId, PeerAllowlist};
 
-/// 状态文件名（位于 Hub 数据目录内）。
-pub const HUB_STATE_FILE: &str = "hub_state.json";
+pub use crate::sync_store::HUB_STATE_FILE;
 
 /// 判定设备在线的默认心跳超时窗口（秒）。
 pub const DEFAULT_ONLINE_TTL_SECS: u64 = 90;

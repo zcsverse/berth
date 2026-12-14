@@ -19,9 +19,9 @@ pub mod hub;
 mod identity;
 mod inbound;
 mod listener;
-pub mod local_import;
 pub mod protocol;
 pub mod sync_client;
+pub mod sync_store;
 
 pub use client::{
     format_mesh_target, join_hub, parse_mesh_target, HubClient, MeshMembership, SyncEventStream,
@@ -32,10 +32,6 @@ pub use endpoint::{MeshEndpoint, MeshEndpointConfig};
 pub use identity::NodeIdentity;
 pub use inbound::{MeshInboundDaemon, MeshInboundHandle};
 pub use listener::{AcceptedLink, IrohNodeListener, PeerAllowlist};
-pub use local_import::{
-    deterministic_local_asset_id, import_local_light_assets, KindImportStats, LocalImportAction,
-    LocalImportEntry, LocalImportReport, MAX_LOCAL_IMPORT_FILE_BYTES,
-};
 pub use sync_client::{
     BoundedBodyLru, HubSyncCacheConfig, HubSyncClientError, HubSyncEngine, HubSyncEngineEvent,
     HubSyncLoopHandle, HubSyncReadResult, HubSyncStatus, HubSyncWriteResult,

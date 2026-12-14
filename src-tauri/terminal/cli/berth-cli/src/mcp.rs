@@ -152,6 +152,7 @@ async fn handle_tool_call(id: Value, params: Value) -> String {
         "berth_terminal_capture" => call_terminal_capture(&args).await,
         "berth_terminal_send" => call_terminal_send(&args).await,
         "berth_knowledge_search" => call_knowledge_search(&args).await,
+        "berth_knowledge_note" => call_knowledge_note(&args).await,
         "berth_task_list" => call_task_list(&args).await,
         "berth_task_create" => call_task_create(&args).await,
         "berth_group_post" => call_group_post(&args).await,
@@ -428,25 +429,40 @@ async fn call_terminal_send(args: &Value) -> Result<String, String> {
     run_self_cli(cli_args).await
 }
 
+async fn call_knowledge_note(args: &Value) -> Result<String, String> {
+    use crate::knowledge::network;
+    let engine = network::open().map_err(|e| e.message)?;
+    let result = match req_str(args, "action")?.as_str() {
+        "show" => network::show(&engine, &req_str(args, "id")?).await?,
+        "save" => {
+            let id = args.get("id").map(|_| req_str(args, "id")).transpose()?;
+            let revision = args.get("baseRev")
+                .map(|v| v.as_u64().ok_or("baseRev must be an integer")).transpose()?;
+            let title = req_str(args, "title")?;
+            let markdown = args["markdown"].as_str().ok_or("markdown is required")?;
+            network::save(&engine, id.as_deref(), revision, &title, markdown).await?
+        }
+        "delete" => network::delete(
+            &engine,
+            &req_str(args, "id")?,
+            opt_u64(args, "baseRev").ok_or("baseRev is required")?,
+        ).await?,
+        _ => return Err("expected show, save or delete".into()),
+    };
+    Ok(result.to_string())
+}
+
 async fn call_knowledge_search(args: &Value) -> Result<String, String> {
-    let project = req_str(args, "project")?;
     let query = req_str(args, "query")?;
-    let mut cli_args = vec![
-        "project".to_owned(),
-        project,
-        "knowledge".to_owned(),
-        "search".to_owned(),
-    ];
-    if let Some(note_type) = opt_str(args, "noteType") {
-        cli_args.push("--type".to_owned());
-        cli_args.push(note_type);
-    }
-    if let Some(limit) = opt_u64(args, "limit") {
-        cli_args.push("--limit".to_owned());
-        cli_args.push(limit.to_string());
-    }
-    cli_args.extend(query.split_whitespace().map(ToOwned::to_owned));
-    run_self_cli(cli_args).await
+    let engine = crate::knowledge::network::open().map_err(|e| e.message)?;
+    let hits = crate::knowledge::network::search(
+        &engine,
+        &query,
+        opt_str(args, "noteType").as_deref(),
+        opt_u64(args, "limit").unwrap_or(10) as usize,
+    )
+    .await?;
+    Ok(json!({ "hits": hits }).to_string())
 }
 
 async fn call_task_list(args: &Value) -> Result<String, String> {
@@ -609,16 +625,30 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "berth_knowledge_search",
-            "description": "Search notes in a Berth project's knowledge vault.",
+            "description": "Search the knowledge base (the Hub when joined, this device's library otherwise). Only on explicit user request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Project ID, name, or path." },
                     "query": { "type": "string", "description": "Space-separated search keywords." },
                     "noteType": { "type": "string", "description": "Optional note type filter." },
                     "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of results." }
                 },
-                "required": ["project", "query"]
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "berth_knowledge_note",
+            "description": "Read, save or delete a knowledge note only on explicit user request. Show by id. Save with title and markdown; pass id and baseRev together to update or delete.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["show", "save", "delete"] },
+                    "id": { "type": "string" },
+                    "baseRev": { "type": "integer", "minimum": 1 },
+                    "title": { "type": "string" },
+                    "markdown": { "type": "string" }
+                },
+                "required": ["action"]
             }
         }),
         json!({
@@ -713,15 +743,18 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "berth_todo",
-            "description": "Manage personal to-dos and daily check-ins (list, add, toggle, remove).",
+            "description": "Manage personal to-dos and daily check-ins. For Hub todos, edit Markdown using the revision from list; pass checked to set an explicit check-in state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "add", "toggle", "remove"], "description": "Operation to perform." },
+                    "action": { "type": "string", "enum": ["list", "add", "toggle", "remove", "edit"], "description": "Operation to perform." },
                     "title": { "type": "string", "description": "Todo title (required for add)." },
                     "kind": { "type": "string", "enum": ["daily", "none", "打卡", "提醒"], "description": "daily/打卡 for daily check-in, none/提醒 for one-time reminder (default reminder)." },
                     "due": { "type": "string", "description": "Optional YYYY-MM-DD due date for one-time reminders." },
-                    "id": { "type": "string", "description": "Todo ID (required for toggle/remove)." },
+                    "id": { "type": "string", "description": "Todo ID (required for toggle/remove/edit)." },
+                    "revision": { "type": "integer", "description": "Expected Hub revision for edit or remove." },
+                    "checked": { "type": "boolean", "description": "Desired state for Hub toggle." },
+                    "markdown": { "type": "string", "description": "Markdown for Hub add/edit." },
                     "today": { "type": "string", "description": "Optional YYYY-MM-DD date override." }
                 },
                 "required": ["action"]
@@ -879,30 +912,17 @@ async fn call_todo(args: &Value) -> Result<String, String> {
     use berth_project_core::tasks::personal;
 
     let action = req_str(args, "action")?;
-    let today = opt_str(args, "today").unwrap_or_else(personal::today);
-    let root = personal::dir().map_err(|e| e.message)?;
-
-    let value = match action.as_str() {
-        "list" => personal::list(&root, &today).map_err(|e| e.message)?,
-        "add" => {
-            let title = req_str(args, "title")?;
-            let kind = opt_str(args, "kind").unwrap_or_else(|| "提醒".to_owned());
-            let due = opt_str(args, "due");
-            let todo = personal::add(&root, &title, &kind, due.as_deref(), &today)
-                .map_err(|e| e.message)?;
-            serde_json::to_value(todo).map_err(|e| e.to_string())?
-        }
-        "toggle" => {
-            let id = req_str(args, "id")?;
-            let todo = personal::toggle(&root, &id, &today).map_err(|e| e.message)?;
-            serde_json::to_value(todo).map_err(|e| e.to_string())?
-        }
-        "remove" => {
-            let id = req_str(args, "id")?;
-            personal::remove(&root, &id).map_err(|e| e.message)?
-        }
-        other => return Err(format!("unsupported todo action: {other}")),
-    };
+    let data_dir = crate::hub::resolve_client_data_dir(None).map_err(|e| e.message)?;
+    // 未入网时引擎直接读写本机库（ADR-003），不再读 `personal/*.md`。
+    let engine = berth_mesh::HubSyncEngine::open(&data_dir, Default::default())
+        .map_err(|e| e.to_string())?;
+    // MCP 没有常驻同步循环。断线后仍允许列出本地缓存。
+    if action == "list" {
+        crate::hub::refresh_text_cache(&engine).await?;
+    } else {
+        engine.sync_once().await.map_err(|e| e.to_string())?;
+    }
+    let value = personal::hub::run(&engine, &action, args).await?;
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
 }
 
@@ -1052,7 +1072,7 @@ mod tests {
             .unwrap();
         let parsed: Value = serde_json::from_str(&reply).unwrap();
         let tools = parsed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         let mut names = std::collections::HashSet::new();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();

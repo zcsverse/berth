@@ -59,6 +59,33 @@ pub struct Core {
     remote: OnceLock<Arc<remote::listen::Listeners>>,
 }
 
+/// 插件脚本里的 `berth.knowledge` 来源读写走本进程的同步引擎。脚本跑在阻塞线程上，
+/// 异步写入交给运行时执行、这里同步等结果。
+fn register_knowledge_sources(engine: &Arc<berth_mesh::HubSyncEngine>) {
+    use berth_project_core::sources;
+    fn wait<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let handle = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle.spawn(async move {
+            let _ = tx.send(future.await);
+        });
+        rx.recv().map_err(std::io::Error::other)
+    }
+    let find = engine.clone();
+    let add = engine.clone();
+    berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
+        find_source: Box::new(move |url| Ok(sources::find(&find, url))),
+        add_source: Box::new(move |url, title, markdown, meta| {
+            let (engine, url, title, markdown, meta) =
+                (add.clone(), url.to_owned(), title.to_owned(), markdown.to_owned(), meta.cloned());
+            wait(async move { sources::add(&engine, &url, &title, &markdown, meta.as_ref()).await })?
+                .map_err(std::io::Error::other)
+        }),
+    });
+}
+
 impl Core {
     pub fn new(
         db: db::AppDatabase,
@@ -76,6 +103,7 @@ impl Core {
             &data_dir,
             berth_mesh::HubSyncCacheConfig::default(),
         ));
+        register_knowledge_sources(&hub_sync);
         Self {
             db,
             data_dir,

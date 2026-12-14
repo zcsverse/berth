@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 
 use berth_mesh::hub::{HubConfig, HubServer, HubStore, HUB_IDENTITY_FILE};
 use berth_mesh::{
-    import_local_light_assets, HubSyncCacheConfig, HubSyncEngine, PeerAllowlist, RelayUrl,
+    HubSyncCacheConfig, HubSyncEngine, PeerAllowlist, RelayUrl,
 };
 use berth_project_core::instance::{default_data_dir, BuildInstance};
+use berth_project_core::local_import::import_local_light_assets;
 use clap::Subcommand;
 
 use crate::CliError;
@@ -93,15 +94,18 @@ pub(crate) enum HubCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 盘点或幂等导入本机轻资产（knowledge/、memory/、experts/）到已加入的 Hub（绝不删改原文件）。
+    /// 盘点或一次性导入本机知识和个人待办到已加入的 Hub（绝不删改原文件）。
     ImportLocal {
         /// 仅盘点并输出报告，不执行任何 Hub 写入。
         #[arg(long)]
         dry_run: bool,
-        /// 本机 Berth 数据目录（默认使用当前实例数据目录，含入网凭据与轻资产子目录）。
+        /// 确认将扫描范围内的知识和个人待办发布到当前 Hub；未指定时只盘点。
+        #[arg(long, conflicts_with = "dry_run")]
+        confirm: bool,
+        /// 本机 Berth 数据目录（默认使用当前实例数据目录，含入网凭据与同步缓存）。
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// 可选：指定要扫描的轻资产根目录（省略时使用 `--data-dir`）。
+        /// 可选：指定要扫描的根目录（默认当前实例数据目录）。
         #[arg(long)]
         source_dir: Option<PathBuf>,
         /// 以 JSON 格式输出完整报告。
@@ -345,11 +349,13 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
         }
         HubCommand::ImportLocal {
             dry_run,
+            confirm,
             data_dir,
             source_dir,
             json,
         } => {
             let client_data_dir = resolve_client_data_dir(data_dir)?;
+            let dry_run = dry_run || !confirm;
             let scan_dir = source_dir.unwrap_or_else(|| client_data_dir.clone());
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -359,11 +365,7 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
             runtime.block_on(async move {
                 let engine = HubSyncEngine::open(&client_data_dir, HubSyncCacheConfig::default())
                     .map_err(|e| CliError::user(format!("open hub sync engine: {e}")))?;
-                // 先按现有游标追平远端目录，确保幂等比对基于最新状态；未配置时仅在 dry-run 下盘点。
-                if engine.status().configured {
-                    let _ = engine.sync_once().await;
-                }
-                let report = import_local_light_assets(&scan_dir, &engine, dry_run)
+                let report = import_local_light_assets(&scan_dir, &engine, dry_run, None)
                     .await
                     .map_err(|e| CliError::user(format!("import local assets: {e}")))?;
 
@@ -558,7 +560,33 @@ fn open_store(data_dir: &std::path::Path) -> Result<HubStore, CliError> {
         .map_err(|e| CliError::user(format!("open hub store: {e}")))
 }
 
-fn resolve_client_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+/// CLI/MCP 复用桌面端的缓存；独立运行时短暂追平，热缓存离线也能读。
+pub(crate) async fn refresh_text_cache(engine: &HubSyncEngine) -> Result<(), String> {
+    // 未入网直接读本机库，没有缓存可追。
+    if engine.status().local {
+        return Ok(());
+    }
+    let cold = engine.status().last_seq == 0;
+    if !cold && crate::gui_client::resolve_gui_endpoint(None)
+        .is_ok_and(|endpoint| endpoint.into_path().exists())
+    {
+        return Ok(());
+    }
+    let budget = std::time::Duration::from_millis(if cold { 8000 } else { 300 });
+    let result = tokio::time::timeout(budget, async {
+        engine.sync_once().await?;
+        engine.sync_texts().await
+    }).await;
+    if engine.status().unauthorized {
+        return Err("Hub access revoked".into());
+    }
+    if cold {
+        result.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_client_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
     if let Some(dir) = explicit {
         return Ok(dir);
     }
@@ -601,7 +629,7 @@ fn resolve_hub_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> 
             _ => BuildInstance::Release,
         };
         let base = paths::resolve_effective_data_dir(&default_data_dir(instance));
-        Ok(base.join("hub"))
+        Ok(base.join(berth_mesh::sync_store::HUB_DATA_SUBDIR))
     }
     #[cfg(not(feature = "serve"))]
     {
@@ -609,7 +637,7 @@ fn resolve_hub_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> 
             Ok("dev") => BuildInstance::Dev,
             _ => BuildInstance::Release,
         };
-        Ok(default_data_dir(instance).join("hub"))
+        Ok(default_data_dir(instance).join(berth_mesh::sync_store::HUB_DATA_SUBDIR))
     }
 }
 

@@ -1,0 +1,120 @@
+# Berth Electron 三端打包配置（electron-builder）
+# 使用前由 scripts/prepare-host.cjs 将 berth-desktop-host 与 ../out 归一化到 build-resources/。
+
+appId: app.berth
+productName: Berth
+copyright: Copyright © Berth Contributors
+
+asar: true
+
+directories:
+  output: dist
+
+# GitHub Releases 自动更新源（供 electron-updater 生成与读取 latest-*.yml）。
+publish:
+  provider: github
+  owner: zcsverse
+  repo: berth
+
+# 仅打包正式运行时所需脚本，严禁将验证/单测/构建脚本打进正式安装包。
+files:
+  - "**/*.cjs"
+  - "package.json"
+  - "!verify-*.cjs"
+  - "!**/*.test.cjs"
+  - "!scripts/**"
+  - "!build-resources/**"
+  - "!dist/**"
+  - "!contracts.d.ts"
+  - "!electron-builder.yml"
+
+# 将原生 Rust 宿主二进制与静态导出前端分别打入 resources/bin/ 与 resources/web/。
+extraResources:
+  - from: build-resources/bin
+    to: bin
+    filter:
+      - "**/*"
+  - from: build-resources/web
+    to: web
+    filter:
+      - "**/*"
+
+# macOS 打包与签名公证配置：
+# - hardenedRuntime: true 满足 Apple 公证要求；
+# - entitlements 占位文件（正式发布前放置于 electron/build/entitlements.mac.plist，
+#   需包含 com.apple.security.cs.allow-jit / allow-unsigned-executable-memory /
+#   disable-library-validation / network.client / network.server）；
+# - extraResources/bin/berth-desktop-host 会随 App Bundle 一同由 electron-builder 递归签名，
+#   确保正式发布不再出现 -67030 签名校验失败。
+mac:
+  category: public.app-category.developer-tools
+  icon: ../src-tauri/icons/icon.icns
+  artifactName: "Berth-${version}-${arch}.${ext}"
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  # electron-builder v25 已确认：仅在提供 APPLE_* 凭证时触发 notarytool 公证，无凭证/未签名构建自动跳过不报错。
+  notarize: true
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  title: "${productName} ${version}"
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+# Linux 打包配置：优先产出 AppImage 与 deb。
+linux:
+  executableName: berth
+  icon: ../src-tauri/icons/icon.png
+  category: Development
+  maintainer: Berth <dev@berth.app>
+  synopsis: Berth AI Workspace Desktop
+  artifactName: "Berth-${version}-${arch}.${ext}"
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64
+
+deb:
+  packageName: berth
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
+
+# Windows 打包占位配置（后续扩展发布流水线时启用签名证书）。
+win:
+  icon: ../src-tauri/icons/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

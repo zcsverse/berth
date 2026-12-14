@@ -14,7 +14,6 @@ use super::session_snapshot;
 use super::state::{self, Live};
 use super::view::{self, TaskView};
 use super::{TaskError, TaskResult};
-use crate::knowledge::inbox;
 
 const TASK_REF_MAX: usize = 128;
 /// 进行中超过这么多，`start` 给出警告（不阻止）。
@@ -884,65 +883,7 @@ fn settle(ctx: &Ctx, directory: &Path, cancel_reason: Option<&str>) -> TaskResul
             }
         }
     }
-    if let Err(error) = add_to_inbox(&ctx.main, &name, &destination, cancel_reason) {
-        result["inboxError"] = json!(error.to_string());
-    }
-    // 告诉 Agent 当前总数；不等于要去处理，用户说要维护时才处理。
-    if let Ok(items) = inbox::list(&ctx.main) {
-        result["inbox"] = json!(items.len());
-    }
     Ok(result)
-}
-
-/// 归档的任务进知识库的待入库清单：来源、结果类型，以及提交、偏离记录和关联会话。
-fn add_to_inbox(
-    main: &Path,
-    name: &str,
-    destination: &Path,
-    cancel_reason: Option<&str>,
-) -> TaskResult<()> {
-    let record = record(destination)?;
-    let source = destination.strip_prefix(main).unwrap_or(destination);
-    let mut body = format!("任务文件：`{}`\n", source.display());
-    if let Some(reason) = cancel_reason.map(str::trim).filter(|reason| !reason.is_empty()) {
-        body.push_str(&format!("\n放弃原因：{reason}\n"));
-    }
-    if file::is_file_task(destination) {
-        let text = file::read(destination)?;
-        let mut section = |heading: &str, lines: Vec<String>| {
-            if !lines.is_empty() {
-                body.push_str(&format!("\n## {heading}\n\n{}\n", lines.join("\n")));
-            }
-        };
-        // 两节原样保留分段。
-        for heading in [file::IDEA_SECTION, file::AGENT_SECTION] {
-            let content = file::section(file::body(&text), heading).unwrap_or_default();
-            section(heading, Some(content.trim()).filter(|text| !text.is_empty()).map(str::to_owned).into_iter().collect());
-        }
-        section(
-            "提交",
-            file::steps(&record)?
-                .iter()
-                .filter_map(|step| {
-                    let commit = step.commit.as_ref()?;
-                    let title = if step.title.is_empty() { &step.action } else { &step.title };
-                    Some(format!("- {} {commit} {title}", step.id))
-                })
-                .collect(),
-        );
-        // ponytail: 记录一节按 1000 行封顶，真有更长的再说。
-        section("偏离记录", file::section_tail(file::body(&text), "记录", 1000));
-        section(
-            "关联会话",
-            file::sessions(&record)
-                .iter()
-                .map(|session| format!("- {}:{} {}", session.agent, session.id, session.title))
-                .collect(),
-        );
-    }
-    let result = if cancel_reason.is_some() { file::ABANDONED } else { file::DONE };
-    inbox::add(main, "任务", name, &view::record_title(&record, name), result, &body)?;
-    Ok(())
 }
 
 /// 完成即归档（一次操作）。
@@ -1001,8 +942,6 @@ pub fn reopen(workspace: &Path, reference: &str) -> TaskResult<Value> {
     if file::is_file_task(&destination) {
         file::set_status(&destination, file::RUNNING)?;
     }
-    // 再次归档时重新生成；已处理的记录不动。
-    let _ = inbox::remove(&ctx.main, &name);
     Ok(json!({"taskDirName": name, "archived": false, "state": "running"}))
 }
 

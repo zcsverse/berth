@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# 正式版 Linux .deb 启动冒烟门禁（供 .github/workflows/release.yml 在发布草稿前执行，
+# 正式版 Linux Electron .deb 启动冒烟门禁（供 .github/workflows/release.yml 在发布草稿前执行，
 # 也可在本地 Ubuntu 24.04 上直接传 .deb 路径手动验证）：
-#   1. 真实安装 .deb，验证 dpkg 依赖与 chrome-sandbox (4755) 权限；
-#   2. 验证内置 sidecar `/usr/bin/berth-cli` 可执行；
-#   3. 在隔离目录与 xvfb 下真实启动 `/usr/bin/berth-gui`，确认前端在超时内完成水合、
-#      退出启动加载页并走通 Tauri IPC（`[Startup] workspace frontend ready`）；
-#   4. 断言 `[webview:main]` 日志中无 CSP 拦截或未捕获脚本致命错误。
+#   1. 真实安装 .deb，验证 dpkg 依赖与安装后的 Electron 主程序路径；
+#   2. 验证内置 resources/bin/berth-desktop-host 与 resources/bin/berth-cli 可执行，并跑 berth-cli --version；
+#   3. 在隔离目录与 xvfb 下真实启动 Electron（--no-sandbox），等待 berth-desktop-host 就绪与 DesktopRPC 建连；
+#   4. 断言无致命启动异常、宿主熔断或渲染层脚本致命错误。
 #
 # 用法：scripts/smoke-release-linux.sh <deb 路径>
 set -euo pipefail
@@ -22,10 +21,38 @@ echo "smoke: installing $deb"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb"
 
-echo "smoke: verifying installed binaries"
-test -x /usr/bin/berth-gui
-test -x /usr/bin/berth-cli
-/usr/bin/berth-cli --version
+echo "smoke: locating installed Electron binary"
+app_bin=""
+for candidate in /opt/Berth/berth /usr/bin/berth "$(command -v berth 2>/dev/null || true)"; do
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    app_bin="$candidate"
+    break
+  fi
+done
+if [ -z "$app_bin" ]; then
+  pkg_name=$(dpkg-deb -f "$deb" Package)
+  app_bin=$(dpkg -L "$pkg_name" | grep -E '^/usr/bin/|^/opt/Berth/[^/]+$' | while IFS= read -r p; do
+    base=$(basename "$p")
+    if [ -f "$p" ] && [ -x "$p" ] && [ "$base" != "chrome-sandbox" ] && [ "$base" != "chrome_crashpad_handler" ]; then
+      echo "$p"
+      break
+    fi
+  done)
+fi
+[ -n "$app_bin" ] && [ -x "$app_bin" ] || {
+  echo "smoke: failed to locate installed Berth Electron binary" >&2
+  exit 1
+}
+
+app_real=$(realpath "$app_bin")
+app_dir=$(dirname "$app_real")
+host_bin="$app_dir/resources/bin/berth-desktop-host"
+cli_bin="$app_dir/resources/bin/berth-cli"
+
+echo "smoke: verifying installed binaries ($app_real)"
+test -x "$host_bin"
+test -x "$cli_bin"
+"$cli_bin" --version
 
 tmp=$(mktemp -d)
 app_pid=""
@@ -47,56 +74,76 @@ export BERTH_DATA_DIR="$tmp/data"
 export BERTH_LOG="info"
 export XDG_CACHE_HOME="$tmp/cache"
 export XDG_CONFIG_HOME="$tmp/config"
+export BERTH_G1_STATUS_FILE="$tmp/status.json"
 mkdir -p "$BERTH_HOME" "$BERTH_DATA_DIR" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
 
 dump_diagnostics() {
   echo "=== smoke: stdout/stderr ==="
   cat "$tmp/stdout.log" 2>/dev/null || true
+  echo "=== smoke: status.json ==="
+  cat "$tmp/status.json" 2>/dev/null || true
   echo "=== smoke: berth logs ==="
   cat "$BERTH_DATA_DIR"/logs/berth.*.log 2>/dev/null || true
-  echo "=== smoke: cef.log ==="
-  cat "$XDG_CACHE_HOME"/app.berth/cef/cef.log 2>/dev/null || true
 }
 
-echo "smoke: launching /usr/bin/berth-gui under xvfb"
+echo "smoke: launching $app_bin under xvfb"
 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
-  /usr/bin/berth-gui >"$tmp/stdout.log" 2>&1 &
+  "$app_bin" --no-sandbox >"$tmp/stdout.log" 2>&1 &
 app_pid=$!
 
-ready=false
+host_ready=false
+rpc_ready=false
 for _ in $(seq 1 90); do
   if ! kill -0 "$app_pid" 2>/dev/null; then
-    echo "smoke: berth-gui exited prematurely" >&2
+    echo "smoke: Berth exited prematurely" >&2
     dump_diagnostics
     exit 1
   fi
-  if grep -qs '\[Startup\] workspace frontend ready' "$BERTH_DATA_DIR"/logs/berth.*.log 2>/dev/null; then
-    ready=true
+  if grep -qs '\[berth-desktop-host\] ready on 127\.0\.0\.1:' "$BERTH_DATA_DIR"/logs/berth.*.log 2>/dev/null || \
+     grep -qs '\[electron\] host ready on 127\.0\.0\.1:' "$tmp/stdout.log" 2>/dev/null; then
+    host_ready=true
+  fi
+  if grep -qs '\[desktop-rpc\] Electron main connected' "$BERTH_DATA_DIR"/logs/berth.*.log 2>/dev/null; then
+    rpc_ready=true
+  fi
+  if $host_ready && $rpc_ready; then
     break
   fi
   sleep 0.5
 done
 
-if ! $ready; then
-  echo "smoke: timed out waiting for '[Startup] workspace frontend ready' (app stuck on boot loading screen?)" >&2
+if ! $host_ready; then
+  echo "smoke: timed out waiting for berth-desktop-host readiness" >&2
   dump_diagnostics
   exit 1
 fi
 
-# 再留 2 秒让首屏挂载后的异步控制台错误落盘。
-sleep 2
+if ! $rpc_ready; then
+  echo "smoke: timed out waiting for DesktopRPC connection from Electron main" >&2
+  dump_diagnostics
+  exit 1
+fi
 
-webview_errors=$(grep -h '\[webview:main\]' "$BERTH_DATA_DIR"/logs/berth.*.log 2>/dev/null || true)
-if [ -n "$webview_errors" ]; then
-  echo "=== smoke: [webview:main] lines ==="
-  printf '%s\n' "$webview_errors"
-  # 排除 Tauri CEF 内部初始占位页（data: URI 尚未切到 http://tauri.localhost 前）的竞态噪音。
-  app_webview_errors=$(printf '%s\n' "$webview_errors" | grep -v 'data-tauri-cef-internal' || true)
-  if printf '%s\n' "$app_webview_errors" | grep -Eiq 'Content Security Policy|SyntaxError|ReferenceError|ChunkLoadError|Uncaught'; then
-    echo "smoke: fatal webview error detected" >&2
+# 再留 2 秒让首屏挂载后的异步控制台错误落盘，并确认进程仍存活。
+sleep 2
+if ! kill -0 "$app_pid" 2>/dev/null; then
+  echo "smoke: Berth crashed shortly after startup" >&2
+  dump_diagnostics
+  exit 1
+fi
+
+if grep -Eiq '\[electron\] fatal startup error|host circuit breaker opened' "$tmp/stdout.log" 2>/dev/null; then
+  echo "smoke: fatal Electron startup error detected" >&2
+  dump_diagnostics
+  exit 1
+fi
+
+if [ -f "$tmp/status.json" ]; then
+  if grep -Eiq 'Content Security Policy|SyntaxError|ReferenceError|ChunkLoadError|Uncaught' "$tmp/status.json" 2>/dev/null; then
+    echo "smoke: fatal renderer JS error detected in status.json" >&2
     dump_diagnostics
     exit 1
   fi
 fi
 
-echo "smoke: PASS — workspace hydrated and Tauri IPC verified"
+echo "smoke: PASS — Electron shell, berth-desktop-host, berth-cli, and DesktopRPC verified"

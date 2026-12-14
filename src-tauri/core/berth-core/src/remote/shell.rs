@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub use hyper::HeaderMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 远程浏览器投屏的一帧原始图像（JPEG/WebP 字节，未经 Base64）。
@@ -20,7 +20,7 @@ pub struct BrowserStreamFrame {
 }
 
 /// 远程浏览器经 WebSocket 发往宿主的交互与控制指令。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BrowserStreamControl {
     Resize {

@@ -1,6 +1,13 @@
 import { isDesktop, getTransport } from "./transport"
 import { isRemoteBrowser } from "./transport/detect"
 import type { UnsubscribeFn } from "./transport/types"
+import {
+  getDesktopWindow,
+  getElectronBridge,
+  isBuiltinBrowserAvailable,
+  isElectronApp,
+  type DesktopWindowHandle,
+} from "./desktop/platform"
 
 /**
  * Platform-aware API wrappers for the desktop-only product.
@@ -17,7 +24,7 @@ export function isLocalDesktop(): boolean {
 }
 
 /**
- * Subscribe to backend events via Tauri listen().
+ * Subscribe to backend events via transport.
  */
 export async function subscribe<T>(
   event: string,
@@ -30,23 +37,29 @@ export async function subscribe<T>(
  * 使用系统默认浏览器 / 外部应用打开 URL。
  */
 export async function openExternalUrl(url: string): Promise<void> {
-  if (isDesktop()) {
-    const { openUrl: tauriOpenUrl } = await import("@tauri-apps/plugin-opener")
-    await tauriOpenUrl(url)
-  } else {
+  const electronBridge = getElectronBridge()
+  if (electronBridge?.opener?.openUrl) {
+    await electronBridge.opener.openUrl(url)
+    return
+  }
+  if (typeof window !== "undefined" && typeof window.open === "function") {
     window.open(url, "_blank")
   }
 }
 
 /**
  * 打开 URL：本机桌面端对 `http(s)://` 默认在 Berth 内置浏览器 Tab 打开；
- * 显式传 `{ external: true }`、非网页协议（如 `mailto:`）或远程浏览器下退回系统浏览器。
+ * 显式传 `{ external: true }`、非网页协议（如 `mailto:`）、内置浏览器不可用或远程浏览器下退回系统浏览器。
  */
 export async function openUrl(
   url: string,
   options?: { external?: boolean }
 ): Promise<void> {
   if (!options?.external && isLocalDesktop() && /^https?:\/\//i.test(url)) {
+    if (isElectronApp() && !(await isBuiltinBrowserAvailable())) {
+      await openExternalUrl(url)
+      return
+    }
     const { openBrowserTab } =
       await import("@/components/browser/browser-actions")
     openBrowserTab(url)
@@ -60,8 +73,10 @@ export async function openUrl(
  */
 export async function openPath(path: string): Promise<void> {
   if (!isDesktop()) return
-  const { openPath: tauriOpenPath } = await import("@tauri-apps/plugin-opener")
-  await tauriOpenPath(path)
+  const electronBridge = getElectronBridge()
+  if (electronBridge?.opener?.openPath) {
+    await electronBridge.opener.openPath(path)
+  }
 }
 
 /**
@@ -69,11 +84,12 @@ export async function openPath(path: string): Promise<void> {
  */
 export async function revealItemInDir(path: string): Promise<void> {
   if (!isDesktop()) return
-  const { revealItemsInDir } = await import("@tauri-apps/plugin-opener")
-  await revealItemsInDir(path)
+  const electronBridge = getElectronBridge()
+  if (electronBridge?.opener?.revealItemInDir) {
+    await electronBridge.opener.revealItemInDir(path)
+  }
 }
 
-/** 把本机文件作为系统拖动发起（可拖到文件管理器），拖动结束后返回。需要鼠标还按着。 */
 /** 系统剪贴板里的文件（别的应用复制的也算）；不是桌面端或没有文件时为空。 */
 export async function readClipboardFiles(): Promise<
   { absPath: string; name: string; kind: "file" | "dir" }[]
@@ -88,6 +104,7 @@ export async function writeClipboardFiles(paths: string[]): Promise<void> {
   await getTransport().call("clipboard_write_files", { paths })
 }
 
+/** 把本机文件作为系统拖动发起（可拖到文件管理器），拖动结束后返回。需要鼠标还按着。 */
 export async function startFileDrag(
   path: string,
   imagePngDataUrl: string
@@ -110,8 +127,11 @@ export async function openFileDialog(options?: {
   filters?: { name: string; extensions: string[] }[]
 }): Promise<string | string[] | null> {
   if (!isDesktop()) return null
-  const { open } = await import("@tauri-apps/plugin-dialog")
-  return open(options ?? {})
+  const electronBridge = getElectronBridge()
+  if (electronBridge?.dialog?.open) {
+    return electronBridge.dialog.open(options ?? {})
+  }
+  return null
 }
 
 /** Native save dialog; returns the chosen path or null (cancelled / web). */
@@ -121,23 +141,29 @@ export async function saveFileDialog(options?: {
   filters?: { name: string; extensions: string[] }[]
 }): Promise<string | null> {
   if (!isDesktop()) return null
-  const { save } = await import("@tauri-apps/plugin-dialog")
-  return save(options ?? {})
+  const electronBridge = getElectronBridge()
+  if (electronBridge?.dialog?.save) {
+    return electronBridge.dialog.save(options ?? {})
+  }
+  return null
 }
 
 /** 通过当前平台实现显示确认对话框。 */
 export async function confirmDialog(message: string): Promise<boolean> {
-  if (!isDesktop()) return window.confirm(message)
-  const { confirm } = await import("@tauri-apps/plugin-dialog")
-  return confirm(message)
+  const electronBridge = getElectronBridge()
+  if (electronBridge?.dialog?.confirm) {
+    return electronBridge.dialog.confirm({ message })
+  }
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    return window.confirm(message)
+  }
+  return false
 }
 
 /**
- * Get the current Tauri window.
+ * 获取当前桌面窗口句柄（Electron 走 `window.berthDesktop.window`）。
  */
-export async function getCurrentWindow() {
+export async function getCurrentWindow(): Promise<DesktopWindowHandle | null> {
   if (!isDesktop()) return null
-  const { getCurrentWindow: tauriGetCurrentWindow } =
-    await import("@tauri-apps/api/window")
-  return tauriGetCurrentWindow()
+  return getDesktopWindow()
 }

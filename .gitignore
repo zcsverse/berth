@@ -103,3 +103,7 @@ REMOVE/
 
 # 页面插件的构建产物（pnpm build:plugins）；发布脚本构建后带上
 /plugins/*/page/
+
+# Electron packaging artifacts
+electron/build-resources/
+electron/dist/

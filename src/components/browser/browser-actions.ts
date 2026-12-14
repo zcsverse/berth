@@ -1,6 +1,10 @@
 "use client"
 
 import { subscribe } from "@/lib/platform"
+import {
+  isBuiltinBrowserAvailable,
+  isElectronApp,
+} from "@/lib/desktop/platform"
 import { isRemoteBrowser } from "@/lib/transport/detect"
 import { BROWSER_TAB_PREFIX } from "@/lib/files/file-workspace-tab"
 import { getTransport } from "@/lib/transport"
@@ -288,45 +292,58 @@ export function installBrowserEvents(host: {
 }): void {
   if (isRemoteBrowser() || browserEventsInstalled) return
   browserEventsInstalled = true
-  void subscribe<{ tabId: string; url: string }>(
-    "browser://navigated",
-    ({ tabId, url }) => updateBrowserTabMeta(tabId, { url })
-  ).catch(() => undefined)
-  void subscribe<{ tabId: string; title: string }>(
-    "browser://title-changed",
-    ({ tabId, title }) => updateBrowserTabMeta(tabId, { title })
-  ).catch(() => undefined)
-  void subscribe<{ url: string; tabId?: string }>(
-    "browser://open-tab",
-    ({ url, tabId }) => {
-      if (url) openBrowserTab(url, { id: tabId })
-    }
-  ).catch(() => undefined)
-  void subscribe<{ tabId: string }>("browser://closed", ({ tabId }) => {
-    if (browserTabIds().has(tabId)) host.closeTab(tabId)
-  }).catch(() => undefined)
 
-  let known = browserTabIds()
-  useWorkspaceFileStore.subscribe(() => {
-    const next = browserTabIds()
-    for (const id of known) {
-      if (!next.has(id)) {
-        void browserAction({ action: "close", tabId: id }).catch(
-          () => undefined
-        )
+  const start = () => {
+    void subscribe<{ tabId: string; url: string }>(
+      "browser://navigated",
+      ({ tabId, url }) => updateBrowserTabMeta(tabId, { url })
+    ).catch(() => undefined)
+    void subscribe<{ tabId: string; title: string }>(
+      "browser://title-changed",
+      ({ tabId, title }) => updateBrowserTabMeta(tabId, { title })
+    ).catch(() => undefined)
+    void subscribe<{ url: string; tabId?: string }>(
+      "browser://open-tab",
+      ({ url, tabId }) => {
+        if (url) openBrowserTab(url, { id: tabId })
       }
-    }
-    known = next
-  })
+    ).catch(() => undefined)
+    void subscribe<{ tabId: string }>("browser://closed", ({ tabId }) => {
+      if (browserTabIds().has(tabId)) host.closeTab(tabId)
+    }).catch(() => undefined)
 
-  void browserAction<{ tabs: { tabId: string }[] }>({ action: "list" })
-    .then(({ tabs }) => {
-      const open = browserTabIds()
-      for (const { tabId } of tabs) {
-        if (!open.has(tabId)) {
-          void browserAction({ action: "close", tabId }).catch(() => undefined)
+    let known = browserTabIds()
+    useWorkspaceFileStore.subscribe(() => {
+      const next = browserTabIds()
+      for (const id of known) {
+        if (!next.has(id)) {
+          void browserAction({ action: "close", tabId: id }).catch(
+            () => undefined
+          )
         }
       }
+      known = next
     })
-    .catch(() => undefined)
+
+    void browserAction<{ tabs: { tabId: string }[] }>({ action: "list" })
+      .then(({ tabs }) => {
+        const open = browserTabIds()
+        for (const { tabId } of tabs) {
+          if (!open.has(tabId)) {
+            void browserAction({ action: "close", tabId }).catch(
+              () => undefined
+            )
+          }
+        }
+      })
+      .catch(() => undefined)
+  }
+
+  if (isElectronApp()) {
+    void isBuiltinBrowserAvailable().then((available) => {
+      if (available) start()
+    })
+    return
+  }
+  start()
 }

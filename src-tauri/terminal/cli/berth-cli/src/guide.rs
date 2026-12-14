@@ -83,9 +83,9 @@ pub(crate) fn space_brief_line() -> &'static str {
     if std::env::current_dir()
         .is_ok_and(|cwd| berth_project_core::tasks::main_project(&cwd).is_ok())
     {
-        "- 本项目属于一个空间：任务、群组、知识库在空间目录，只用 `berth project . task` / `group` / `knowledge` 读写；代码仓库里旧的 `.berth/` 不再使用\n"
+        "- 本项目属于一个空间：任务、群组在空间目录，知识库入网后全局共用，只用 `berth project . task` / `group` / `knowledge` 读写；代码仓库里旧的 `.berth/` 不再使用\n"
     } else {
-        "- 本项目不属于任何空间：需要任务或知识库时请用户在 Berth 里把它加进空间，不要自己创建\n"
+        "- 本项目不属于任何空间：需要任务或单机知识库时请用户在 Berth 里把它加进空间，不要自己创建\n"
     }
 }
 
@@ -273,7 +273,7 @@ mod tests {
         std::fs::write(guides.join("brief.md"), "").unwrap();
 
         let knowledge = topic("knowledge").unwrap();
-        assert!(knowledge.starts_with("# 空间知识库"));
+        assert!(knowledge.starts_with("# 知识库"));
         assert!(knowledge.trim_end().ends_with("讨论想法时先给三个方案"));
         assert!(topic("review").unwrap().contains("knowledge nope"));
         assert!(topic("missing").is_err());

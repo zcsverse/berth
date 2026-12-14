@@ -29,7 +29,7 @@ sha2 = "0.10"
 tracing = { version = "0.1", optional = true }
 berth-core = { path = "../../../core/berth-core", optional = true }
 berth-control-proto = { path = "../../../control/berth-control-proto" }
-berth-project-core = { path = "../../../project/berth-project-core" }
+berth-project-core = { path = "../../../project/berth-project-core", features = ["mesh"] }
 berth-group = { path = "../../../project/berth-group" }
 berth-term-ipc = { path = "../../shared/berth-term-ipc" }
 berth-term-os = { path = "../../shared/berth-term-os" }

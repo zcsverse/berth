@@ -1,4 +1,4 @@
-//! 空间目录骨架：任务、知识库与运行态 `local/`。解析范围时（[`crate::tasks::resolve`]）用 [`ensure_space`] 补齐。
+//! 空间目录骨架：任务与运行态 `local/`。解析范围时（[`crate::tasks::resolve`]）用 [`ensure_space`] 补齐。
 
 use std::fs;
 use std::io;
@@ -7,10 +7,6 @@ use std::path::Path;
 /// 骨架：相对空间目录的路径与文件内容；`None` 表示目录。
 const LAYOUT: &[(&str, Option<&str>)] = &[
     ("tasks", None),
-    (
-        "knowledge/README.md",
-        Some(include_str!("../templates/knowledge-README.md")),
-    ),
     ("local", None),
 ];
 
@@ -45,11 +41,10 @@ mod tests {
     fn ensure_space_creates_the_skeleton_once_and_never_overwrites() {
         let root = tempfile::tempdir().unwrap();
         let created = ensure_space(root.path()).unwrap();
-        assert_eq!(created, ["tasks", "knowledge/README.md", "local"]);
-
-        let readme = root.path().join("knowledge/README.md");
-        fs::write(&readme, "mine").unwrap();
+        assert_eq!(created, ["tasks", "local"]);
+        let marker = root.path().join("tasks/mine");
+        fs::write(&marker, "mine").unwrap();
         assert!(ensure_space(root.path()).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(readme).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "mine");
     }
 }

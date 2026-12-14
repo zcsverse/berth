@@ -39,6 +39,7 @@
 - `tauri.conf.json` 保留 `dangerousDisableAssetCspModification: ["style-src", "script-src"]`；改 CSP 用正式构建验证。
 - GUI 不启动 `berth` 子进程复用逻辑，不做 GUI → CLI → GUI 回环；CLI 要桌面能力用 `berth-control-proto`。
 - 路径只从 `src-tauri/src/platform/paths.rs` 取。dev 数据在 `~/.berth-dev`，不拷进 `~/.berth`。
+- 用户资产（experts、prompts、skills、mcp、memory、tools、plugins、插件 `state/<id>`）只用 `berth_home_dir()` / `plugin_state_dir()`；`core.data_dir` 只放数据库、凭证、日志、socket、组网身份。正式版两者是不同目录，dev 里相同测不出来；`scripts/check-berth-home-paths.sh` 把关。
 - 优先扩展已有 command；不新增 `tmp_*`、`*_v2`、`*_for_<task>`、一次性或无调用方的 command。
 - 已执行的迁移不改，新增迁移 `m{YYYYMMDD}_{NNN}_{description}.rs`。
 

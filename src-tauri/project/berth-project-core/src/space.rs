@@ -81,9 +81,14 @@ pub fn configured() -> bool {
     CONFIG.get().is_some()
 }
 
+/// 和空间配置共用当前数据实例，避免插件自行猜测运行目录。
+pub(crate) fn data_dir() -> Option<&'static Path> {
+    CONFIG.get()?.spaces_root.parent()
+}
+
 /// 个人数据目录（打卡与提醒，见 `tasks::personal`）：和 `spaces/` 同级的 `personal/`。未配置时为 `None`。
 pub fn personal_dir() -> Option<PathBuf> {
-    CONFIG.get().and_then(|config| config.spaces_root.parent().map(|data| data.join(PERSONAL_DIR)))
+    data_dir().map(|data| data.join(PERSONAL_DIR))
 }
 
 /// 空间 `id` 的目录（不检查是否存在）。未配置时为 `None`。

@@ -143,7 +143,6 @@ export function TextFileViewer({
     docDir: io?.rootPath ?? null,
     previewRoot,
     owningFolder,
-    revision: tab.etag,
     openFilePreview,
   })
 
@@ -337,7 +336,7 @@ export function TextFileViewer({
                     }}
                     languageExtension={
                       isMarkdownEditor
-                        ? (markdownLivePreview.extension ?? [])
+                        ? (markdownLivePreview ?? [])
                         : languageExtension
                     }
                     lineMarkers={gitLineMarkers}
@@ -352,7 +351,6 @@ export function TextFileViewer({
                     className="h-full min-h-0 min-w-0 max-w-full overflow-hidden"
                   />
                 </Suspense>
-                {markdownLivePreview.overlays}
               </div>
             </ContextMenuTrigger>
             <ContextMenuContent>

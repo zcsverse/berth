@@ -100,6 +100,8 @@ import {
   type ProbeMonitorTarget,
   type ProbeSnapshot,
 } from "@/lib/devices"
+import { confirmDialog } from "@/lib/platform"
+import { hubSyncImportLocalAssets } from "@/lib/transport/hub-sync"
 import { deviceStats } from "@/lib/transport/device"
 import { isRemoteBrowser } from "@/lib/transport/detect"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -579,11 +581,75 @@ export function DevicesOverviewPage() {
     }
   }, [meshBusy, t])
 
+  const [importSummary, setImportSummary] = useState("")
+  const handleMeshImport = async () => {
+    if (meshBusy || !meshInfo) return
+    setMeshBusy(true)
+    setImportSummary("")
+    try {
+      let report = await hubSyncImportLocalAssets()
+      if (report.created > 0) {
+        const counts = {
+          hub: meshInfo.hubUrl ?? "",
+          notes: report.byKind.knowledge?.created ?? 0,
+          todos: report.byKind.todo?.created ?? 0,
+          size: fmtBytes(report.totalBytes),
+        }
+        // 未入网时导入本机库
+        const confirmed = await confirmDialog(
+          meshInfo.joined
+            ? t("meshImportConfirm", counts)
+            : t("meshImportLocalConfirm", counts)
+        )
+        if (!confirmed) return
+        report = await hubSyncImportLocalAssets(report.preview)
+      }
+      setImportSummary(
+        t("meshImportResult", {
+          created: report.created,
+          skipped: report.skipped,
+          excluded: report.excluded,
+        })
+      )
+    } catch (error) {
+      toast.error(t("opFailed", { message: toErrorMessage(error) }))
+    } finally {
+      setMeshBusy(false)
+    }
+  }
+
+  const importControls = !isRemoteBrowser() && (
+    <>
+      {importSummary && (
+        <span role="status" className="text-xs text-muted-foreground">
+          {importSummary}
+        </span>
+      )}
+      <button
+        type="button"
+        disabled={meshBusy}
+        onClick={() => void handleMeshImport()}
+        className="flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent disabled:opacity-40"
+      >
+        <Upload className="h-3 w-3" />
+        {t("meshImport")}
+      </button>
+    </>
+  )
+
   const handleMeshLeave = useCallback(async () => {
     if (meshBusy) return
     setMeshBusy(true)
     try {
-      await meshLeave()
+      const result = await meshLeave()
+      if (result.joined) {
+        const confirmed = await confirmDialog(
+          t("meshLeaveMissing", { count: result.missing })
+        )
+        if (!confirmed) return
+        await meshLeave(true)
+      }
+      setImportSummary("")
       notifyDevicesChanged()
     } catch (error) {
       toast.error(t("opFailed", { message: toErrorMessage(error) }))
@@ -1057,6 +1123,7 @@ export function DevicesOverviewPage() {
                 </span>
               )}
               <div className="ml-auto flex items-center gap-1.5">
+                {!meshInfo.hubError && importControls}
                 <button
                   type="button"
                   disabled={meshBusy}
@@ -1124,6 +1191,7 @@ export function DevicesOverviewPage() {
                 <Check className="h-3.5 w-3.5" />
                 {t("meshJoin")}
               </button>
+              {importControls}
               <button
                 type="button"
                 onClick={() => setMeshPanelOpen(false)}

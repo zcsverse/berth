@@ -198,11 +198,10 @@ mod tests {
     }
 
     #[test]
-    fn knowledge_conflict_carries_the_existing_path() {
+    fn knowledge_conflict_carries_the_existing_id() {
         set_knowledge(KnowledgeHost {
-            vault: |root| root.join("main"),
-            find_source: |_, _| Ok(None),
-            add_source: |_, url, _, _, _| Ok(Err(format!("来源/{url}.md"))),
+            find_source: Box::new(|_| Ok(None)),
+            add_source: Box::new(|url, _, _, _| Ok(Err(format!("note_{url}")))),
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -215,7 +214,7 @@ mod tests {
             r#"export default async () => [
                  await berth.knowledge.findSource("u"),
                  await berth.knowledge.addSource({ url: "u", title: "t", markdown: "m" })
-                   .catch((error) => [error.reason, error.data.path]),
+                   .catch((error) => [error.reason, error.data.id]),
                  await berth.knowledge.addSource({ url: "u" }).catch((error) => error.reason),
                ]"#,
         )
@@ -223,7 +222,7 @@ mod tests {
         let project = Box::new(|| json!({ "root": "/p" }));
         assert_eq!(
             call_script(dir.path(), "main.js", None, &json!(null), project, Default::default()).unwrap(),
-            json!([null, ["conflict", "/p/main/来源/u.md"], "invalid-params"])
+            json!([null, ["conflict", "note_u"], "invalid-params"])
         );
     }
 

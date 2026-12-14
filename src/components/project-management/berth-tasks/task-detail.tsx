@@ -442,11 +442,6 @@ function Summary({
                   </Button>
                 )
               ) : null}
-              {item.key === "学到" ? (
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {t("toInbox")}
-                </span>
-              ) : null}
             </div>
           </div>
         ))}

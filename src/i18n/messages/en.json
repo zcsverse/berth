@@ -1399,7 +1399,12 @@
       "meshHubUnavailable": "Hub unavailable",
       "meshJoin": "Join",
       "meshSync": "Sync",
+      "meshImport": "Import notes & to-dos",
+      "meshImportConfirm": "Share {notes} notes from all local spaces and {todos} personal to-dos with members of {hub}? Local files: {size}. Originals will be kept.",
+      "meshImportLocalConfirm": "Import {notes} notes and {todos} personal todos from all spaces on this device into the local library? {size} of local files; originals are kept.",
+      "meshImportResult": "Imported: {created} · Already present: {skipped} · Excluded: {excluded}",
       "meshLeave": "Leave",
+      "meshLeaveMissing": "The text of {count} notes or to-dos hasn't synced to this device yet, so they won't be kept locally after leaving. Leave anyway?",
       "meshDirect": "Direct",
       "meshRelay": "Hub relay",
       "openMonitor": "Open fleet monitor",
@@ -2656,6 +2661,9 @@
         "thoughtForSeconds": "Thought"
       },
       "linkSafety": {
+        "pullingSource": "Fetching the source from {device}",
+        "cancel": "Cancel",
+        "errorSourceDeviceUnknown": "The device holding this source isn't in your device list.",
         "errorCannotOpen": "Cannot open local file",
         "errorNoWorkspace": "No workspace folder is currently active.",
         "errorFailedOpen": "Failed to open local file",
@@ -3626,69 +3634,6 @@
     "secretReplace": "Replace",
     "secretClear": "Clear"
   },
-  "Knowledge": {
-    "inbox": {
-      "title": "To file",
-      "result": {
-        "done": "Done",
-        "abandoned": "Abandoned",
-        "dropped": "Dropped"
-      }
-    },
-    "refresh": "Refresh",
-    "search": "Search",
-    "closeSearch": "Close search",
-    "searchPlaceholder": "Search titles, aliases and text…",
-    "noResults": "No matching notes.",
-    "status": "Status",
-    "missingNote": "Note “{title}” does not exist",
-    "empty": {
-      "title": "No notes in the knowledge base yet",
-      "hint": "Notes are written and maintained by an Agent from the code (it shows you an outline first).",
-      "askAgent": "Ask an Agent",
-      "agentRequest": "Run `berth guide knowledge` and follow 「更新知识库」 to write the first notes for this space: show me the outline before writing."
-    },
-    "agent": {
-      "sent": "Sent to {agent}",
-      "launchFirst": "No Agent is running in this space: start one, then click again"
-    },
-    "outline": {
-      "others": "Other notes",
-      "sources": "Sources"
-    },
-    "maintenance": {
-      "title": "To maintain",
-      "drafts": "Drafts to confirm",
-      "stale": "Possibly stale",
-      "unreadSources": "Unread sources",
-      "broken": "Broken links",
-      "orphans": "Orphan notes"
-    },
-    "current": {
-      "mentions": "Notes covering this file",
-      "verifiedAt": "Verified at",
-      "confirm": "Confirm"
-    },
-    "relations": {
-      "title": "Relations",
-      "outgoing": "Links to",
-      "backlinks": "Linked from",
-      "missing": "Missing"
-    },
-    "orbit": {
-      "rings": {
-        "map": "Maps",
-        "concept": "Concepts",
-        "module": "Modules",
-        "record": "Decisions & lessons"
-      },
-      "center": "center",
-      "ring": "ring {n}",
-      "code": "Code",
-      "open": "Open note",
-      "selectHint": "Click a node to see its links in the Memory sidebar"
-    }
-  },
   "ProjectHome": {
     "home": "Space",
     "pulse": {
@@ -3752,13 +3697,9 @@
       "empty": "No session usage in this space in the last 14 days",
       "aria": "Daily token usage per agent over the last {days} days"
     },
-    "knowledge": {
-      "title": "Knowledge",
-      "summary": "{notes} notes"
-    },
     "overview": {
       "title": "Overview",
-      "summary": "{members, plural, one {# project or worktree} other {# projects and worktrees}} · {notes, plural, one {# note} other {# notes}}"
+      "summary": "{members, plural, one {# project or worktree} other {# projects and worktrees}}"
     }
   },
   "LaunchManifest": {
@@ -4215,7 +4156,6 @@
       "summary": "Wrap-up",
       "ideaCreated": "Turned into an idea",
       "toIdea": "Turn into an idea",
-      "toInbox": "Goes to the knowledge inbox on archive",
       "ideaHint": "Once the idea is clear, ask an Agent to write the goal, conventions and steps from this version; work starts after you approve.",
       "writePlan": "Ask Agent to plan from v{v}",
       "doNow": "Small enough, just do it",
@@ -4329,7 +4269,7 @@
     },
     "open_memory": {
       "title": "Open memory",
-      "description": "Show the space knowledge base"
+      "description": "Show the knowledge base"
     },
     "switch_session": {
       "title": "Switch session",
@@ -4591,7 +4531,6 @@
     "search": "Search",
     "closeSearch": "Close Search",
     "newNote": "New Note",
-    "newTask": "New Task",
     "publish": "Publish",
     "apply": "Apply",
     "applyToLocal": "Apply Locally",
@@ -4610,29 +4549,14 @@
     "conflict": "Version conflict (v{rev})",
     "stale": "Updated remotely",
     "deletedRemotely": "Deleted remotely",
-    "workStage": "Work stage",
     "projects": "Projects",
     "sharedProviders": "Hub Providers",
     "selectLocalProvider": "Local provider",
     "passphrase": "Sync passphrase",
     "titlePlaceholder": "Title",
-    "folderPlaceholder": "Folder",
-    "tagsPlaceholder": "Tags (comma separated)",
     "searchPlaceholder": "Filter",
     "markdownPlaceholder": "Markdown",
     "shareProject": "Share to Hub",
-    "unshareProject": "Stop sharing to Hub",
-    "localSource": "Local",
-    "hubSource": "Hub Shared",
-    "sharedTab": "Shared",
-    "stages": {
-      "idea": "Idea",
-      "planning": "Planning",
-      "active": "Active",
-      "blocked": "Blocked",
-      "review": "Review",
-      "done": "Done",
-      "cancelled": "Cancelled"
-    }
+    "unshareProject": "Stop sharing to Hub"
   }
 }

@@ -64,9 +64,60 @@ const IDLE_MS = 40000
 const CONNECT_MS = 10000
 // 回到前台时用 ping 探测旧连接，这么久没回音就重建。
 const PROBE_MS = 8000
-// 断线后第一次立即重连，之后从 RETRY_MIN_MS 起翻倍退避。
+// 断线后第一次立即重连，之后从 RETRY_MIN_MS 起翻倍退避并叠加随机抖动。
+// 上限控制在 3s（含 ±25% 抖动最大 3.75s），保证断网恢复后 5s 内可完成探测并恢复首包。
 const RETRY_MIN_MS = 500
-const RETRY_MAX_MS = 4000
+const RETRY_MAX_MS = 3000
+const RETRY_JITTER_RATIO = 0.25
+// 断线重连窗口内，仅对高频周期轮询的只读命令启用有界快速失败（毫秒）；
+// 首屏一次性初始化命令（如 get_system_language_settings、list_primary_tabs）仍等线路恢复后完成，避免短暂抖动导致卡在加载页。
+const OFFLINE_READ_TIMEOUT_MS = 4000
+const OFFLINE_FAST_FAIL_POLL_COMMANDS = new Set([
+  "terminal_list_sessions",
+  "get_git_head",
+  "get_git_status",
+  "get_git_branch",
+])
+// 只读幂等查询命令：支持在线/离线同 (cmd, args) in-flight 请求合并。
+const IDEMPOTENT_READ_COMMANDS = new Set([
+  "terminal_list_sessions",
+  "get_git_head",
+  "get_git_status",
+  "get_git_branch",
+  "get_git_log",
+  "list_projects",
+  "list_folders",
+  "list_files",
+  "list_sessions",
+  "list_devices",
+  "get_workspace_snapshot",
+  "read_file",
+  "read_file_base64",
+  "plugin_views",
+])
+const IDEMPOTENT_READ_PREFIX =
+  /^(?:get|list|read|fetch|query|search|stat|check)_/
+
+function isIdempotentReadCommand(cmd) {
+  return IDEMPOTENT_READ_COMMANDS.has(cmd) || IDEMPOTENT_READ_PREFIX.test(cmd)
+}
+
+function nextBackoffDelay(currentDelay) {
+  return Math.min(Math.max(currentDelay * 2, RETRY_MIN_MS), RETRY_MAX_MS)
+}
+
+function jitterDelay(baseDelay) {
+  if (baseDelay <= 0) return 0
+  const spread = baseDelay * RETRY_JITTER_RATIO
+  return Math.max(0, Math.round(baseDelay + (Math.random() * 2 - 1) * spread))
+}
+
+function offlineTimeoutError(timeoutMs) {
+  const error = new Error(`Remote line offline timeout after ${timeoutMs}ms`)
+  error.name = "TimeoutError"
+  error.code = "OFFLINE_TIMEOUT"
+  return error
+}
 // 前台时线路这么久没收到任何数据（ping 每 PING_MS 一次，正常时在一个往返内回来），就提示
 // 用户连接卡住了（同 mosh 的「Last contact N seconds ago」），收到数据即消失。
 const STALL_SHOW_MS = 4000
@@ -142,8 +193,6 @@ function abortError() {
   return new DOMException("Aborted", "AbortError")
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
 /** 非安全上下文（纯 HTTP 局域网 / Tailscale IP）下 `crypto.randomUUID` 为 undefined，降级到 `getRandomValues`。 */
 function safeRandomUUID() {
   if (
@@ -167,11 +216,21 @@ function safeRandomUUID() {
  * 页面级共享的聚合 WebSocket 事件通道（`/__berth/events-ws`）：
  * 纯 HTTP/1.1 下宿主 + 多台 SSH 设备的事件流合并进同一条 WS，避免撞上浏览器 6 连接池上限。
  */
-function getEventsMux() {
+function getEventsMux(muxOrigin) {
   if (typeof window === "undefined" || typeof WebSocket === "undefined") {
     return null
   }
-  if (window.__BERTH_EVENTS_MUX__) return window.__BERTH_EVENTS_MUX__
+  const defaultOrigin =
+    typeof location !== "undefined" ? location.origin : undefined
+  const origin = muxOrigin || defaultOrigin
+  if (!origin) return null
+  const isDefaultOrigin = Boolean(defaultOrigin && origin === defaultOrigin)
+  if (isDefaultOrigin && window.__BERTH_EVENTS_MUX__) {
+    return window.__BERTH_EVENTS_MUX__
+  }
+  if (!isDefaultOrigin && window.__BERTH_EVENTS_MUX_BY_ORIGIN__?.has(origin)) {
+    return window.__BERTH_EVENTS_MUX_BY_ORIGIN__.get(origin)
+  }
   const streams = new Map()
   let ws = null
   let open = false
@@ -180,6 +239,12 @@ function getEventsMux() {
   let retryTimer = null
   let retryDelay = 0
   let idleTimer = null
+  let gen = 0
+  let attempts = 0
+  let lostAt = null
+  let connectStartedAt = 0
+  let lastConnectMs = 0
+  let lastOutageMs = 0
 
   function sendJson(obj) {
     if (open && ws && ws.readyState === WebSocket.OPEN) {
@@ -207,11 +272,22 @@ function getEventsMux() {
     }, IDLE_MS)
   }
 
+  function scheduleRetry() {
+    if (unsupported || streams.size === 0 || ws || retryTimer !== null) return
+    if (lostAt === null) lostAt = performance.now()
+    const delay = jitterDelay(retryDelay)
+    retryDelay = nextBackoffDelay(retryDelay)
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      connect()
+    }, delay)
+  }
+
   function connect() {
     clearTimeout(retryTimer)
     retryTimer = null
     if (unsupported || streams.size === 0 || ws) return
-    const url = `${location.origin.replace(/^http/, "ws")}/__berth/events-ws`
+    const url = `${origin.replace(/^http/, "ws")}/__berth/events-ws`
     let socket
     try {
       socket = new WebSocket(url)
@@ -220,6 +296,9 @@ function getEventsMux() {
       fallbackAll()
       return
     }
+    gen += 1
+    attempts += 1
+    connectStartedAt = performance.now()
     ws = socket
     const connectTimer = setTimeout(() => {
       if (ws === socket && !open) {
@@ -236,6 +315,11 @@ function getEventsMux() {
       open = true
       everOpened = true
       retryDelay = 0
+      const now = performance.now()
+      lastConnectMs = Math.max(0, Math.round(now - connectStartedAt))
+      lastOutageMs = lostAt === null ? 0 : Math.max(0, Math.round(now - lostAt))
+      lostAt = null
+      attempts = 0
       resetIdle()
       for (const entry of streams.values()) {
         sendJson(entry.openCmd())
@@ -283,17 +367,13 @@ function getEventsMux() {
         fallbackAll()
         return
       }
-      if (streams.size > 0) {
-        retryTimer = setTimeout(connect, retryDelay)
-        retryDelay = Math.min(
-          Math.max(retryDelay * 2, RETRY_MIN_MS),
-          RETRY_MAX_MS
-        )
-      }
+      scheduleRetry()
     }
   }
 
   function fallbackAll() {
+    clearTimeout(retryTimer)
+    retryTimer = null
     const entries = [...streams.values()]
     streams.clear()
     for (const entry of entries) entry.onFallback()
@@ -303,24 +383,37 @@ function getEventsMux() {
     get unsupported() {
       return unsupported
     },
+    diagnostics() {
+      return {
+        gen,
+        activeConnections: open ? 1 : 0,
+        pendingReconnects: (ws && !open) || retryTimer !== null ? 1 : 0,
+        attempts,
+        lastConnectMs,
+        lastOutageMs,
+      }
+    },
     attach(stream, entry) {
       streams.set(stream, entry)
       if (open) sendJson(entry.openCmd())
-      else connect()
+      else if (!ws) connect()
       return () => {
         if (streams.get(stream) !== entry) return
         streams.delete(stream)
         sendJson({ op: "close", stream })
-        if (streams.size === 0 && ws) {
-          try {
-            ws.close()
-          } catch {
-            // ignore
-          }
-          ws = null
-          open = false
+        if (streams.size === 0) {
           clearTimeout(idleTimer)
           clearTimeout(retryTimer)
+          retryTimer = null
+          if (ws) {
+            try {
+              ws.close()
+            } catch {
+              // ignore
+            }
+            ws = null
+            open = false
+          }
         }
       }
     },
@@ -339,6 +432,7 @@ function getEventsMux() {
     },
     closeAll() {
       clearTimeout(retryTimer)
+      retryTimer = null
       clearTimeout(idleTimer)
       streams.clear()
       if (ws) {
@@ -352,20 +446,40 @@ function getEventsMux() {
       }
     },
   }
-  window.__BERTH_EVENTS_MUX__ = mux
+  if (isDefaultOrigin) {
+    window.__BERTH_EVENTS_MUX__ = mux
+  } else {
+    if (!window.__BERTH_EVENTS_MUX_BY_ORIGIN__) {
+      window.__BERTH_EVENTS_MUX_BY_ORIGIN__ = new Map()
+    }
+    window.__BERTH_EVENTS_MUX_BY_ORIGIN__.set(origin, mux)
+  }
   return mux
 }
 
-function muxStreamForBase(base, page) {
-  if (typeof location === "undefined") return null
-  if (base === location.origin) {
-    return { stream: `host:${page}`, deviceId: undefined }
+function resolveOriginFromBase(base) {
+  if (typeof base === "string" && base.length > 0) {
+    try {
+      return new URL(base).origin
+    } catch {
+      // 忽略无效 base，回退到 location.origin
+    }
   }
-  const prefix = `${location.origin}/__berth/device/`
+  return typeof location !== "undefined" ? location.origin : null
+}
+
+function muxStreamForBase(base, page, hostOrigin) {
+  const origin =
+    hostOrigin || (typeof location !== "undefined" ? location.origin : null)
+  if (!origin) return null
+  if (base === origin) {
+    return { stream: `host:${page}`, deviceId: undefined, origin }
+  }
+  const prefix = `${origin}/__berth/device/`
   if (base.startsWith(prefix)) {
     const id = Number(base.slice(prefix.length))
     if (Number.isInteger(id) && id > 0) {
-      return { stream: `device:${id}:${page}`, deviceId: id }
+      return { stream: `device:${id}:${page}`, deviceId: id, origin }
     }
   }
   return null
@@ -420,11 +534,29 @@ export function createRemoteSession(options) {
       .catch(() => new Set())
     return { ...tier, cache, known }
   })
-  const storeUrl = (key) =>
-    new URL(`/__berth/result-cache/${encodeURIComponent(key)}`, location.href)
-      .href
+  let resolvedBaseOrigin = null
+  const storeUrl = async (key) => {
+    let baseHref = resolvedBaseOrigin
+    if (!baseHref) {
+      try {
+        const b = await options.base()
+        if (typeof b === "string" && /^https?:\/\//i.test(b)) {
+          baseHref = b
+          resolvedBaseOrigin = b
+        }
+      } catch {
+        // 忽略，回退到 location.href
+      }
+    }
+    const fallback =
+      typeof location !== "undefined" ? location.href : "http://127.0.0.1"
+    return new URL(
+      `/__berth/result-cache/${encodeURIComponent(key)}`,
+      baseHref || fallback
+    ).href
+  }
   async function storedResult(key) {
-    const url = storeUrl(key)
+    const url = await storeUrl(key)
     for (const store of stores) {
       if (!(await store.known).has(url)) continue
       try {
@@ -438,7 +570,7 @@ export function createRemoteSession(options) {
     return undefined
   }
   async function storeResult(key, etag, type, bytes) {
-    const url = storeUrl(key)
+    const url = await storeUrl(key)
     const target = stores.find((store) => bytes.length > store.above)
     try {
       for (const store of stores) {
@@ -499,24 +631,37 @@ export function createRemoteSession(options) {
   let lastContact = performance.now()
   let lostAt = null
   let commandLagGraceUsed = false
+  let commandsGen = 0
+  let commandsAttempts = 0
+  let commandsLastConnectMs = 0
+  let commandsLastOutageMs = 0
   const waiters = []
   function contact() {
     lastContact = performance.now()
     commandLagGraceUsed = false
     if (up) return
     up = true
+    commandsGen += 1
     const outage = lostAt === null ? 0 : Math.round(performance.now() - lostAt)
+    commandsLastOutageMs = outage
+    const attempts = commandsAttempts
+    commandsAttempts = 0
     lostAt = null
-    if (outage > LOG_OUTAGE_MS) log(`commands reconnected after ${outage}ms`)
+    if (outage > LOG_OUTAGE_MS) {
+      log(
+        `commands reconnected gen=${commandsGen} after ${outage}ms attempts=${attempts}`
+      )
+    }
     options.onState?.(true, null)
     for (const resolve of waiters.splice(0)) resolve()
+    flushPendingResizes()
   }
   function down(reason) {
     if (!up && lostAt !== null) return
     if (up) {
       const silent = Math.round(performance.now() - lastContact)
       log(
-        `commands drop ${reason} silent=${silent}ms lag=${worstLag(lastContact)}ms visible=${foreground()}`
+        `commands drop ${reason} gen=${commandsGen} silent=${silent}ms lag=${worstLag(lastContact)}ms visible=${foreground()}`
       )
     }
     up = false
@@ -524,45 +669,93 @@ export function createRemoteSession(options) {
     options.onState?.(false, reason)
     void probe()
   }
-  // 等线路恢复：没通时退避探测，通了一起放行。
-  function online() {
+  // 等线路恢复：没通时退避探测，通了一起放行；可选 `timeoutMs` 用于只读查询在断线重连窗口内有界快速失败。
+  function online(timeoutMs) {
     if (up || disposed) return Promise.resolve()
-    return new Promise((resolve) => {
-      waiters.push(resolve)
+    return new Promise((resolve, reject) => {
+      let timer = null
+      const onUp = () => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        resolve()
+      }
+      waiters.push(onUp)
+      if (typeof timeoutMs === "number" && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timer = null
+          const idx = waiters.indexOf(onUp)
+          if (idx !== -1) waiters.splice(idx, 1)
+          reject(offlineTimeoutError(timeoutMs))
+        }, timeoutMs)
+      }
       void probe()
     })
   }
   let probing = false
+  let wakeProbeSleep = null
+  function sleepOrWake(ms) {
+    if (ms <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (wakeProbeSleep === wake) wakeProbeSleep = null
+        resolve()
+      }, ms)
+      const wake = () => {
+        clearTimeout(timer)
+        if (wakeProbeSleep === wake) wakeProbeSleep = null
+        resolve()
+      }
+      wakeProbeSleep = wake
+    })
+  }
   async function probe() {
     if (probing) return
     probing = true
     let delay = 0
     while (!up && !disposed) {
-      await sleep(delay)
+      await sleepOrWake(jitterDelay(delay))
+      if (up || disposed) break
+      commandsAttempts += 1
       await ping(CONNECT_MS)
-      delay = Math.min(Math.max(delay * 2, RETRY_MIN_MS), RETRY_MAX_MS)
+      delay = nextBackoffDelay(delay)
     }
+    wakeProbeSleep = null
     probing = false
   }
   // 前台每 PING_MS 一次的探测还在途。
   let pinging = false
+  // 单飞在途 ping：避免 wake / 定时探测 / probe 并发打出多条 ping。
+  let inFlightPing = null
   // 探测一次；`timeout` 内没回音算失败。
-  async function ping(timeout) {
+  function ping(timeout) {
+    if (inFlightPing) return inFlightPing
+    const startedAt = performance.now()
     const attempt = new AbortController()
     const timer = setTimeout(() => attempt.abort(), timeout)
-    try {
-      const response = await request("/__berth/ping", {
-        signal: attempt.signal,
-        cache: "no-store",
-      })
-      if (response.status === 401) unauthorized()
-      else contact()
-      return true
-    } catch {
-      return false
-    } finally {
-      clearTimeout(timer)
-    }
+    const runPing = (async () => {
+      try {
+        const response = await request("/__berth/ping", {
+          signal: attempt.signal,
+          cache: "no-store",
+        })
+        commandsLastConnectMs = Math.max(
+          0,
+          Math.round(performance.now() - startedAt)
+        )
+        if (response.status === 401) unauthorized()
+        else contact()
+        return true
+      } catch {
+        return false
+      } finally {
+        clearTimeout(timer)
+        if (inFlightPing === runPing) inFlightPing = null
+      }
+    })()
+    inFlightPing = runPing
+    return runPing
   }
   function unauthorized() {
     // 登录失效（改了密码）：整页重载回到登录页；存在本机的结果、PDF 块（`berth-*` 缓存）一并清掉。
@@ -607,21 +800,36 @@ export function createRemoteSession(options) {
   // 进行中的请求：判死时一起中止，各自等线路恢复后用同一 id 重发。
   const inflight = new Set()
   let nextCallId = 1
-  // 断线期间排着的同一请求（同命令、同小请求体）只留一份：轮询断线时照常触发，
-  // 重连后不该一下补执行几十条一样的。带 signal 的不合并（一方取消不能连带另一方）。
-  const offline = new Map()
+  // 同 (cmd, args) in-flight 请求合并：
+  // 1) 高频只读幂等查询（如 terminal_list_sessions）在线/离线均合并，避免弱网或断线时堆积多个相同请求；
+  // 2) 断线期间排着的同一小请求合并，避免重连后集中补发几十条相同轮询。
+  // 带 signal 的不合并（一方取消不能连带另一方）。
+  const inflightCoalesce = new Map()
   function ipc(cmd, payload, headers, signal, term) {
     if (signal?.aborted) return Promise.reject(abortError())
     const { json, data } = serialize(payload)
     const key = json && data.length <= ETAG_MAX_BODY ? `${cmd}\n${data}` : null
-    const coalesce = key && !signal && !up
-    if (coalesce && offline.has(key)) return offline.get(key)
+    const headerEntries = headers ? Object.entries(headers) : []
+    const headersKey =
+      headerEntries.length > 0
+        ? headerEntries
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([k, v]) => `${k}=${v}`)
+            .join("&")
+        : ""
+    const dedupeKey = key ? (headersKey ? `${key}\n${headersKey}` : key) : null
+    const readOnly = !term && isIdempotentReadCommand(cmd)
+    const coalesce = Boolean(dedupeKey && !signal && (readOnly || !up))
+    if (coalesce && inflightCoalesce.has(dedupeKey)) {
+      return inflightCoalesce.get(dedupeKey)
+    }
     const promise = run({
       id: nextCallId++,
       cmd,
       // runtime_bridge_operation 一个命令名下几十个方法：慢日志带上方法名才能定位。
       label: payload?.args?.method ? `${cmd}:${payload.args.method}` : cmd,
       key,
+      readOnly,
       json,
       body: json ? encoder.encode(data) : data,
       headers: headers || {},
@@ -631,8 +839,12 @@ export function createRemoteSession(options) {
       reconnects: 0,
     })
     if (coalesce) {
-      offline.set(key, promise)
-      const forget = () => offline.delete(key)
+      inflightCoalesce.set(dedupeKey, promise)
+      const forget = () => {
+        if (inflightCoalesce.get(dedupeKey) === promise) {
+          inflightCoalesce.delete(dedupeKey)
+        }
+      }
       promise.then(forget, forget)
     }
     return promise
@@ -652,8 +864,17 @@ export function createRemoteSession(options) {
       head["berth-lane"] = "bulk"
     for (const [name, value] of Object.entries(call.headers))
       head[`berth-h-${name}`] = value
+    // 断线重连窗口内，仅高频轮询只读命令有界快速失败，避免堆积旧请求同时不误杀首屏初始化调用。
+    const readOfflineTimeout =
+      OFFLINE_FAST_FAIL_POLL_COMMANDS.has(call.cmd) && !call.signal
+        ? OFFLINE_READ_TIMEOUT_MS
+        : undefined
     for (;;) {
       if (call.signal?.aborted || disposed) throw abortError()
+      if (!up && lostAt !== null) {
+        await online(readOfflineTimeout)
+        if (call.signal?.aborted || disposed) throw abortError()
+      }
       const cached = call.key
         ? (lastResult.get(call.key) ?? (await storedResult(call.key)))
         : undefined
@@ -679,7 +900,7 @@ export function createRemoteSession(options) {
         // 网络错误或判死中止：线路恢复后用同一 id 重发。原因（如对方版本过旧）交给调用方显示。
         down(error)
         call.reconnects += 1
-        await online()
+        await online(readOfflineTimeout)
         continue
       } finally {
         inflight.delete(attempt)
@@ -784,9 +1005,37 @@ export function createRemoteSession(options) {
   // 已收的事件条数：重连时告诉宿主，旧连接上丢的由它补发。
   let received = 0
   let everConnected = false
-  let eventsTimer = null
+  let eventsOpen = false
+  let eventsWatchTimer = null
+  let eventsRetryTimer = null
   let eventsDelay = 0
-  function openSse(base, pending) {
+  let eventsGen = 0
+  let eventsAttempts = 0
+  let eventsLostAt = null
+  let eventsConnectStartedAt = 0
+  let eventsLastConnectMs = 0
+  let eventsLastOutageMs = 0
+  function markEventsHello(resumed, gen) {
+    eventsOpen = true
+    eventsDelay = 0
+    const now = performance.now()
+    eventsLastConnectMs = Math.max(0, Math.round(now - eventsConnectStartedAt))
+    const outage =
+      eventsLostAt === null ? 0 : Math.max(0, Math.round(now - eventsLostAt))
+    eventsLastOutageMs = outage
+    const attempts = eventsAttempts
+    eventsLostAt = null
+    eventsAttempts = 0
+    if (outage > LOG_OUTAGE_MS) {
+      log(
+        `events reconnected gen=${gen} after ${outage}ms connect=${eventsLastConnectMs}ms attempts=${attempts} resumed=${resumed}`
+      )
+    }
+    if (everConnected && !resumed) reset()
+    everConnected = true
+    if (events.length > 0) syncSubscriptions()
+  }
+  function openSse(base, pending, gen) {
     if (source !== pending) return
     // 浏览器自带的重连沿用这个地址，但带上 Last-Event-ID，宿主优先认它。
     const es = new EventSource(
@@ -797,11 +1046,8 @@ export function createRemoteSession(options) {
     es.addEventListener("hello", (event) => {
       if (source !== es) return
       heard(es)
-      eventsDelay = 0
       const { resumed } = JSON.parse(event.data)
-      if (everConnected && !resumed) reset()
-      everConnected = true
-      if (events.length > 0) syncSubscriptions()
+      markEventsHello(resumed, gen)
     })
     es.addEventListener("beat", () => {
       if (source === es) heard(es)
@@ -819,12 +1065,18 @@ export function createRemoteSession(options) {
     }
   }
   function openEvents() {
-    clearTimeout(eventsTimer)
-    if (disposed) return
+    clearTimeout(eventsRetryTimer)
+    eventsRetryTimer = null
+    if (disposed || source !== null) return
     if (detachMux) {
       detachMux()
       detachMux = null
     }
+    eventsGen += 1
+    const currentGen = eventsGen
+    eventsAttempts += 1
+    eventsConnectStartedAt = performance.now()
+    eventsOpen = false
     const pending = {}
     source = pending
     Promise.resolve()
@@ -832,8 +1084,17 @@ export function createRemoteSession(options) {
       .then(
         (base) => {
           if (source !== pending) return
-          const muxTarget = muxStreamForBase(base, page)
-          const mux = muxTarget ? getEventsMux() : null
+          const configuredMuxOrigin =
+            typeof options.eventsMuxOrigin === "function"
+              ? options.eventsMuxOrigin()
+              : options.eventsMuxOrigin
+          const hostOrigin = configuredMuxOrigin
+            ? resolveOriginFromBase(configuredMuxOrigin)
+            : typeof location !== "undefined"
+              ? location.origin
+              : null
+          const muxTarget = muxStreamForBase(base, page, hostOrigin)
+          const mux = muxTarget ? getEventsMux(muxTarget.origin) : null
           if (mux && !mux.unsupported) {
             const token = {}
             source = token
@@ -850,10 +1111,7 @@ export function createRemoteSession(options) {
               onHello(resumed) {
                 if (source !== token) return
                 heard(token)
-                eventsDelay = 0
-                if (everConnected && !resumed) reset()
-                everConnected = true
-                if (events.length > 0) syncSubscriptions()
+                markEventsHello(resumed, currentGen)
               },
               onBeat() {
                 if (source === token) heard(token)
@@ -870,13 +1128,13 @@ export function createRemoteSession(options) {
               onFallback() {
                 if (source !== token) return
                 detachMux = null
-                openSse(base, token)
+                openSse(base, token, currentGen)
               },
             })
             watchEvents(token, CONNECT_MS)
             return
           }
-          openSse(base, pending)
+          openSse(base, pending, currentGen)
         },
         (error) => {
           if (source !== pending) return
@@ -892,28 +1150,36 @@ export function createRemoteSession(options) {
   }
   // 宿主每 15 秒一个 beat：久没动静就是连接已无声断掉。
   function watchEvents(es, ms) {
-    clearTimeout(eventsTimer)
-    eventsTimer = setTimeout(() => {
+    clearTimeout(eventsWatchTimer)
+    eventsWatchTimer = setTimeout(() => {
       if (source === es) restartEvents("events silent")
     }, ms)
   }
   function restartEvents(reason) {
+    if (disposed) return
+    // 单飞保护：若已断开且已排程重连定时器，不再重复覆盖定时器或翻倍退避。
+    if (source === null && eventsRetryTimer !== null) return
     if (detachMux) {
       detachMux()
       detachMux = null
     }
     if (source instanceof EventSource) source.close()
     source = null
-    clearTimeout(eventsTimer)
-    if (disposed) return
+    eventsOpen = false
+    clearTimeout(eventsWatchTimer)
+    eventsWatchTimer = null
+    if (eventsLostAt === null) eventsLostAt = performance.now()
     // 只记一连串重试里的第一次（上次连上后 eventsDelay 归零），否则断着时每次退避都刷一行
     if (reason !== "events closed" && eventsDelay === 0)
-      log(`events restart: ${reason}`)
-    eventsTimer = setTimeout(openEvents, eventsDelay)
-    eventsDelay = Math.min(
-      Math.max(eventsDelay * 2, RETRY_MIN_MS),
-      RETRY_MAX_MS
-    )
+      log(
+        `events restart: ${reason} gen=${eventsGen} attempts=${eventsAttempts}`
+      )
+    const delay = jitterDelay(eventsDelay)
+    eventsDelay = nextBackoffDelay(eventsDelay)
+    eventsRetryTimer = setTimeout(() => {
+      eventsRetryTimer = null
+      openEvents()
+    }, delay)
   }
 
   // —— 终端专线 ——
@@ -1035,10 +1301,41 @@ export function createRemoteSession(options) {
     }
   }
   // 宿主丢了 attach：给每路终端一个空包，前端判为无效包而重新同步（重新 attach）。
+  function rejectPendingResize(state, error) {
+    const pending = state?.pendingResize
+    if (!pending) return
+    state.pendingResize = null
+    for (const waiter of pending.waiters) waiter.reject(error)
+  }
+  function flushPendingResizes() {
+    if (disposed || (!up && lostAt !== null) || terminalLine.isReconnecting()) {
+      return
+    }
+    for (const [channel, state] of terminals) {
+      const pending = state.pendingResize
+      if (!pending) continue
+      state.pendingResize = null
+      ipc(
+        "terminal_resize_attached",
+        { ch: channel, rows: pending.rows, cols: pending.cols },
+        pending.headers,
+        undefined,
+        true
+      ).then(
+        (result) => {
+          for (const waiter of pending.waiters) waiter.resolve(result)
+        },
+        (error) => {
+          for (const waiter of pending.waiters) waiter.reject(error)
+        }
+      )
+    }
+  }
   function resyncTerminals() {
     const all = [...terminals]
     terminals.clear()
     for (const [channel, state] of all) {
+      rejectPendingResize(state, NOT_ATTACHED)
       closeInflater(channel)
       options.deliver(channel, {
         index: state.next,
@@ -1059,6 +1356,7 @@ export function createRemoteSession(options) {
         offset: 0,
         chunks: [],
         next: 0,
+        pendingResize: null,
       })
       return ipc(cmd, payload, headers, undefined, true).catch((error) => {
         terminals.delete(channel)
@@ -1085,6 +1383,26 @@ export function createRemoteSession(options) {
     if (cmd === "terminal_resize_attached") {
       const channel = channelOf(payload.terminalId, payload.clientId)
       if (channel === undefined) return Promise.reject(NOT_ATTACHED)
+      const state = terminals.get(channel)
+      // 断线或终端专线重连期间，只保留最新一次 (cols, rows)，待链路恢复后合并发送一次最终尺寸。
+      if ((!up && lostAt !== null) || terminalLine.isReconnecting()) {
+        if (disposed) return Promise.reject(abortError())
+        if (!state.pendingResize) {
+          state.pendingResize = {
+            rows: payload.rows,
+            cols: payload.cols,
+            headers,
+            waiters: [],
+          }
+        } else {
+          state.pendingResize.rows = payload.rows
+          state.pendingResize.cols = payload.cols
+          state.pendingResize.headers = headers
+        }
+        return new Promise((resolve, reject) => {
+          state.pendingResize.waiters.push({ resolve, reject })
+        })
+      }
       return ipc(
         cmd,
         { ch: channel, rows: payload.rows, cols: payload.cols },
@@ -1096,6 +1414,7 @@ export function createRemoteSession(options) {
     if (cmd === "terminal_detach") {
       const channel = channelOf(payload.terminalId, payload.clientId)
       if (channel !== undefined) {
+        rejectPendingResize(terminals.get(channel), NOT_ATTACHED)
         terminals.delete(channel)
         closeInflater(channel)
       }
@@ -1120,8 +1439,22 @@ export function createRemoteSession(options) {
     // 在途 ping 的发出时间；收到 pong 清空。
     let pingAt = null
     let attempts = 0
+    let termGen = 0
+    let connectStartedAt = 0
+    let lastConnectMs = 0
+    let lastOutageMs = 0
     const line = {
       open: false,
+      isReconnecting: () => everConnected && !line.open,
+      diagnostics: () => ({
+        gen: termGen,
+        activeConnections: line.open ? 1 : 0,
+        pendingReconnects:
+          (socket !== null && !line.open) || retryTimer !== null ? 1 : 0,
+        attempts,
+        lastConnectMs,
+        lastOutageMs,
+      }),
       send(data) {
         if (line.open) socket.send(data)
         return line.open
@@ -1138,7 +1471,9 @@ export function createRemoteSession(options) {
       },
       dispose() {
         clearTimeout(retryTimer)
+        retryTimer = null
         clearTimeout(idleTimer)
+        idleTimer = null
         line.open = false
         line.close(4000, "bye")
         socket = null
@@ -1166,22 +1501,29 @@ export function createRemoteSession(options) {
     function connect() {
       clearTimeout(retryTimer)
       retryTimer = null
-      if (disposed) return
+      // 单飞保护：已有活跃连接或在途建连时绝不并发开第二条 WS，防止互相触发 takeover 循环。
+      if (disposed || socket !== null) return
+      termGen += 1
+      const currentGen = termGen
       attempts += 1
+      connectStartedAt = performance.now()
       const pending = {}
       socket = pending
       Promise.resolve()
         .then(() => options.base())
         .then(
           (base) => {
-            if (socket === pending) open(base)
+            if (socket === pending) open(base, currentGen)
           },
           () => {
-            if (socket === pending) retry()
+            if (socket === pending) {
+              socket = null
+              retry()
+            }
           }
         )
     }
-    function open(base) {
+    function open(base, wsGen) {
       const ws = new WebSocket(
         `${base.replace(/^http/, "ws")}/__berth/term?client=${page}&received=${received}${DEFLATE ? "&z=1" : ""}`
       )
@@ -1192,6 +1534,10 @@ export function createRemoteSession(options) {
         if (socket !== ws) return
         line.open = true
         lastReceivedAt = performance.now()
+        lastConnectMs = Math.max(
+          0,
+          Math.round(lastReceivedAt - connectStartedAt)
+        )
         lagGraceUsed = false
         pingAt = null
         retryDelay = 0
@@ -1215,9 +1561,10 @@ export function createRemoteSession(options) {
         if (message.resumed === undefined) return
         const outage =
           lostAt === null ? 0 : Math.round(performance.now() - lostAt)
+        lastOutageMs = outage
         if (outage > LOG_OUTAGE_MS) {
           log(
-            `/__berth/term reconnected after ${outage}ms attempts=${attempts} resumed=${message.resumed}`
+            `/__berth/term reconnected gen=${wsGen} after ${outage}ms connect=${lastConnectMs}ms attempts=${attempts} resumed=${message.resumed}`
           )
         }
         lostAt = null
@@ -1225,11 +1572,12 @@ export function createRemoteSession(options) {
         if (everConnected && !message.resumed) reset()
         everConnected = true
         resendInput()
+        flushPendingResizes()
       }
-      ws.onclose = (event) => drop(ws, `close ${event.code}`)
+      ws.onclose = (event) => drop(ws, `close ${event.code}`, wsGen)
     }
     // 弃用这条连接并安排重连；已死的连接 close 可能很久才回调，不等它。
-    function drop(ws, reason) {
+    function drop(ws, reason, wsGen = termGen) {
       if (socket !== ws) return
       const wasOpen = line.open
       socket = null
@@ -1237,10 +1585,11 @@ export function createRemoteSession(options) {
       if (wasOpen) {
         const silent = Math.round(performance.now() - lastReceivedAt)
         log(
-          `/__berth/term drop ${reason} silent=${silent}ms lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
+          `/__berth/term drop ${reason} gen=${wsGen} silent=${silent}ms lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
         )
       }
       clearTimeout(idleTimer)
+      idleTimer = null
       try {
         ws.close()
       } catch {
@@ -1249,14 +1598,15 @@ export function createRemoteSession(options) {
       retry()
     }
     function retry() {
-      socket = null
-      if (disposed) return
+      // 单飞保护：已有连接或已排程重连定时器时不再重复调度。
+      if (disposed || socket !== null || retryTimer !== null) return
       if (lostAt === null) lostAt = performance.now()
-      retryTimer = setTimeout(connect, retryDelay)
-      retryDelay = Math.min(
-        Math.max(retryDelay * 2, RETRY_MIN_MS),
-        RETRY_MAX_MS
-      )
+      const delay = jitterDelay(retryDelay)
+      retryDelay = nextBackoffDelay(retryDelay)
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        connect()
+      }, delay)
     }
     function ping() {
       if (!line.open) return
@@ -1288,7 +1638,10 @@ export function createRemoteSession(options) {
     }
     // 线路可能刚恢复：没连着就立刻重连（不等退避）；连着就探测，死了再重建。
     function wake() {
+      if (disposed) return
       if (!socket) {
+        clearTimeout(retryTimer)
+        retryTimer = null
         retryDelay = 0
         connect()
         return
@@ -1367,10 +1720,25 @@ export function createRemoteSession(options) {
     { signal: life.signal }
   )
   const wakeAll = () => {
+    if (disposed) return
     terminalLine.wake()
     window.__BERTH_EVENTS_MUX__?.wake()
-    if (!source) openEvents()
-    void ping(PROBE_MS)
+    if (window.__BERTH_EVENTS_MUX_BY_ORIGIN__) {
+      for (const mux of window.__BERTH_EVENTS_MUX_BY_ORIGIN__.values()) {
+        mux.wake()
+      }
+    }
+    if (!source) {
+      clearTimeout(eventsRetryTimer)
+      eventsRetryTimer = null
+      eventsDelay = 0
+      openEvents()
+    }
+    if (probing) {
+      wakeProbeSleep?.()
+    } else {
+      void ping(PROBE_MS)
+    }
   }
   document.addEventListener(
     "visibilitychange",
@@ -1404,6 +1772,31 @@ export function createRemoteSession(options) {
     log,
     /** 立刻探测并重连（跳过退避等待）。 */
     wake: wakeAll,
+    /** 通道追踪诊断快照（连接代次、活跃连接数、在途重连数与耗时）。 */
+    diagnostics() {
+      return {
+        commands: {
+          gen: commandsGen,
+          activeConnections: up ? 1 : 0,
+          pendingReconnects: probing || inFlightPing !== null ? 1 : 0,
+          attempts: commandsAttempts,
+          lastConnectMs: commandsLastConnectMs,
+          lastOutageMs: commandsLastOutageMs,
+        },
+        events: {
+          gen: eventsGen,
+          activeConnections: eventsOpen ? 1 : 0,
+          pendingReconnects:
+            (source !== null && !eventsOpen) || eventsRetryTimer !== null
+              ? 1
+              : 0,
+          attempts: eventsAttempts,
+          lastConnectMs: eventsLastConnectMs,
+          lastOutageMs: eventsLastOutageMs,
+        },
+        terminal: terminalLine.diagnostics(),
+      }
+    },
     get open() {
       return up
     },
@@ -1414,16 +1807,25 @@ export function createRemoteSession(options) {
       for (const id of intervals) clearInterval(id)
       life.abort()
       clearTimeout(subscribeTimer)
-      clearTimeout(eventsTimer)
+      clearTimeout(eventsWatchTimer)
+      eventsWatchTimer = null
+      clearTimeout(eventsRetryTimer)
+      eventsRetryTimer = null
+      wakeProbeSleep?.()
       if (detachMux) {
         detachMux()
         detachMux = null
       }
       if (source instanceof EventSource) source.close()
       source = null
+      eventsOpen = false
+      for (const state of terminals.values()) {
+        rejectPendingResize(state, abortError())
+      }
       terminalLine.dispose()
       for (const attempt of inflight) attempt.abort()
       for (const resolve of waiters.splice(0)) resolve()
+      inflightCoalesce.clear()
       lastResult.clear()
       lastResultBytes = 0
     },

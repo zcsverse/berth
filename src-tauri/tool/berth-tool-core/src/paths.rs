@@ -63,6 +63,11 @@ pub fn berth_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(BERTH_DIR_NAME))
 }
 
+/// 本机资料目录：知识库引用的原件放这里（ADR-003），`$BERTH_HOME/knowledge-files`。
+pub fn knowledge_files_dir() -> PathBuf {
+    berth_home_dir().join("knowledge-files")
+}
+
 /// 默认的插件安装根目录：`$BERTH_HOME/tools`（默认 `~/.berth/tools`）。
 pub fn default_tools_root() -> PathBuf {
     berth_home_dir().join(CLI_TOOLS_DIR_NAME)

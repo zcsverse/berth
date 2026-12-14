@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { gitLog } from "@/lib/api"
 import { mainFolderId } from "@/lib/workspace/projects"
 import type { FolderDetail } from "@/lib/types"
@@ -63,7 +63,6 @@ const EMPTY_BERTH = {
  */
 export function useHomeData(folderId: number, worktreePaths: string[]) {
   const [data, setData] = useState<HomeData | null>(null)
-  const [revision, setRevision] = useState(0)
   const pathsKey = worktreePaths.join("\n")
   useEffect(() => {
     let disposed = false
@@ -122,8 +121,8 @@ export function useHomeData(folderId: number, worktreePaths: string[]) {
     return () => {
       disposed = true
     }
-  }, [folderId, pathsKey, revision])
-  return { data, reload: useCallback(() => setRevision((r) => r + 1), []) }
+  }, [folderId, pathsKey])
+  return { data }
 }
 
 /** 项目成员（不含 chat folder），主成员在前、其余按目录名。 */

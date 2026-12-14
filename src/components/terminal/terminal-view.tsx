@@ -25,9 +25,9 @@ import {
   waitForTerminalFont,
 } from "@/lib/terminal/terminal-surface"
 import {
-  DEFAULT_TERMINAL_SCROLLBACK,
   MAX_TERMINAL_COLS,
   MAX_TERMINAL_ROWS,
+  resolveTerminalScrollback,
   TERMINAL_URL_REGEX,
 } from "@/lib/terminal/terminal-constants"
 import {
@@ -367,6 +367,10 @@ export function TerminalView({
     isActiveRef.current = isActive
     isVisibleRef.current = isVisible
     webglRef.current?.setVisible(isVisible)
+    // 后台隐藏终端收缩前端 scrollback 缓冲，切回可见时恢复默认容量；权威历史仍由 daemon 保存。
+    if (termRef.current) {
+      termRef.current.options.scrollback = resolveTerminalScrollback(isVisible)
+    }
   }, [isActive, isVisible])
 
   useEffect(() => {
@@ -435,7 +439,7 @@ export function TerminalView({
       )
       const term = new Terminal({
         cursorBlink: false,
-        scrollback: DEFAULT_TERMINAL_SCROLLBACK,
+        scrollback: resolveTerminalScrollback(isVisibleRef.current),
         scrollSensitivity: 1,
         fastScrollSensitivity: 5,
         fontSize: computeTerminalFontSize(

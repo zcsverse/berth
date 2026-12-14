@@ -2,10 +2,9 @@
 //!
 //! Methods:
 //! - `task.*` / `group.*` — project tasks and groups
-//! - `knowledge.*` — knowledge vault
 //! - `device.*` — 可 SSH 连接的其他设备（`src/devices.rs`）
 //! - `expert.*` — 设置 →「专家」：`catalog` / `save` / `create` / `delete` / `asset`（`berth_tool_core::experts`）；`options`（id 与名字）
-//! - `personal.*` — 个人打卡与提醒（`berth_project_core::tasks::personal`）
+//! - `personal.*` — 个人打卡与提醒（`berth_project_core::tasks::personal::hub`）
 //! - `system.*` — 本机与 Berth 自身的资源占用（`src/system_resources.rs`）
 
 use serde::Deserialize;
@@ -113,18 +112,29 @@ pub async fn runtime_bridge_operation(
                 tokio::task::spawn_blocking(move || expert_operation(&method, &params))
                     .await
                     .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
-            } else if method.starts_with("personal.") {
-                // 个人打卡与提醒：直接读写 `<data_dir>/personal/*.md`
-                let method = method.clone();
-                let data_dir = core.data_dir.clone();
-                tokio::task::spawn_blocking(move || personal_operation(&data_dir, &method, &params))
-                    .await
-                    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
+            } else if let Some(action) = method.strip_prefix("personal.") {
+                // 未入网时引擎读写本机库，入网后读写 Hub（ADR-003）。
+                berth_project_core::tasks::personal::hub::run(&core.hub_sync, action, &params).await
             } else {
                 let mount_root = core.data_dir.join("remote");
-                let res =
-                    crate::devices::dispatch(db, &core.emitter, &mount_root, &method, &params)
-                        .await;
+                // 退网前先把知识与待办写回本机库（ADR-003）；正文没补齐时不退网，返回缺失条数，
+                // 用户确认后带 `force` 再退。
+                let write_back = if method == "device.meshLeave" {
+                    let force = params["force"].as_bool() == Some(true);
+                    core.hub_sync.write_back_before_leave(force).await
+                } else {
+                    Ok(0)
+                };
+                let res = match write_back {
+                    Err(berth_mesh::HubSyncClientError::MissingBodies(missing)) => {
+                        Ok(json!({ "joined": true, "missing": missing }))
+                    }
+                    Err(err) => Err(err.to_string()),
+                    Ok(_) => {
+                        crate::devices::dispatch(db, &core.emitter, &mount_root, &method, &params)
+                            .await
+                    }
+                };
                 // 入网 / 退网 / 同步同网设备后先同步刷新会话代次（立即取消旧流并清理旧域缓存），
                 // 再唤醒单一后台循环串行追平，避免并发竞态。
                 if res.is_ok()
@@ -186,37 +196,6 @@ pub async fn runtime_bridge_operation(
             });
         }
 
-        if method.starts_with("knowledge.") {
-            let folder_id = args
-                .folder_id
-                .ok_or_else(|| AppCommandError::invalid_input("folderId is required"))?;
-            let folder = crate::commands::folders::get_folder_core(db, folder_id)
-                .await
-                .map_err(AppCommandError::from)?;
-            let project_root = std::path::PathBuf::from(folder.path);
-            let method_for_worker = method.clone();
-            let started = Instant::now();
-            let outcome = tokio::task::spawn_blocking(move || {
-                crate::knowledge::dispatch(&project_root, &method_for_worker, params)
-            })
-            .await
-            .map_err(|e| {
-                AppCommandError::task_execution_failed(format!("berth_tasks join: {e}"))
-            })?;
-            return match outcome {
-                Ok(result) => Ok(json!({
-                    "ok": true,
-                    "result": result,
-                    "meta": {
-                        "binaryPath": "",
-                        "binarySource": "embedded-rust",
-                        "durationMs": started.elapsed().as_millis(),
-                        "method": method,
-                    }
-                })),
-                Err(error) => Ok(error.response(&method)),
-            };
-        }
     }
 
     Ok(json!({
@@ -336,62 +315,6 @@ fn expert_operation(method: &str, params: &Value) -> Result<Value, String> {
 }
 
 
-fn personal_operation(
-    data_dir: &std::path::Path,
-    method: &str,
-    params: &Value,
-) -> Result<Value, String> {
-    use berth_project_core::tasks::personal;
-
-    let root = personal::dir().unwrap_or_else(|_| data_dir.join("personal"));
-    let today = params["today"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-
-    // 首次读取或变更时，若有旧版 todos 插件的 storage.json 则自动迁移一次（幂等）
-    let legacy_storage = data_dir.join("state").join("todos").join("storage.json");
-    if legacy_storage.is_file() {
-        if let Err(error) = personal::migrate(&root, &legacy_storage) {
-            tracing::warn!("[personal] migrate {} failed: {}", legacy_storage.display(), error.message);
-        }
-    }
-
-    let result = match method {
-        "personal.list" => personal::list(&root, &today),
-        "personal.add" => {
-            let title = params["title"].as_str().unwrap_or_default();
-            let kind = params["kind"]
-                .as_str()
-                .or_else(|| params["repeat"].as_str())
-                .unwrap_or("提醒");
-            let due = params["due"].as_str().filter(|value| !value.is_empty());
-            personal::add(&root, title, kind, due, &today)
-                .and_then(|todo| serde_json::to_value(todo).map_err(|e| berth_project_core::tasks::TaskError::new("encode_error", e.to_string())))
-        }
-        "personal.toggle" => {
-            let id = params["id"].as_str().unwrap_or_default();
-            let day = params["day"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .unwrap_or(&today);
-            personal::toggle(&root, id, day)
-                .and_then(|todo| serde_json::to_value(todo).map_err(|e| berth_project_core::tasks::TaskError::new("encode_error", e.to_string())))
-        }
-        "personal.remove" => {
-            let id = params["id"].as_str().unwrap_or_default();
-            personal::remove(&root, id)
-        }
-        _ => return Err(format!("Unsupported personal operation: {method}")),
-    };
-
-    if root.is_dir() {
-        crate::data_watch::watch(&root, "personal:todos");
-    }
-
-    result.map_err(|error| error.message)
-}
 
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {

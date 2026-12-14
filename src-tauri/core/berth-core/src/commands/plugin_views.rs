@@ -151,12 +151,6 @@ fn watch_storage(plugin: &str) {
 }
 
 fn handle(request: PluginViewsRequest) -> Result<PluginViewsResponse, AppCommandError> {
-    // 脚本里的 `berth.knowledge`：与 berth-cli 注入同一组服务函数（只生效第一次）。
-    berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
-        vault: berth_project_core::knowledge::vault_project,
-        find_source: berth_project_core::knowledge::find_source,
-        add_source: berth_project_core::knowledge::add_source,
-    });
     match request {
         PluginViewsRequest::List => {
             let (views, editors, selection_actions) = list();

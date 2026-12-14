@@ -1,10 +1,12 @@
 import {
   assertTauriEnvironment,
   detectEnvironment,
+  isElectronDesktop,
   isRemoteBrowser,
 } from "./detect"
 import type { Transport } from "./types"
 import { TauriTransport } from "./tauri-transport"
+import { ElectronTransport } from "./electron-transport"
 import { installPerfBridge, withPerf } from "@/lib/perf"
 import {
   deviceCall,
@@ -17,7 +19,11 @@ import {
 } from "./device"
 
 export type { Transport, UnsubscribeFn, CallOptions } from "./types"
-export { isHeadlessHost, isRemoteBrowser } from "./detect"
+export { isElectronDesktop, isHeadlessHost, isRemoteBrowser } from "./detect"
+export {
+  ElectronTransport,
+  isTerminalChannelCapable,
+} from "./electron-transport"
 export {
   isRemoteLiteMode,
   setRemoteLiteMode,
@@ -30,6 +36,8 @@ export {
   HUB_SYNC_STATUS_EVENT,
   MODEL_PROVIDERS_CHANGED_EVENT,
   canWriteHubSync,
+  canWriteTextLibrary,
+  hasTextLibrary,
   getHubSessionKey,
   hubSyncDeleteItem,
   hubSyncGetItem,
@@ -74,13 +82,23 @@ export {
 } from "./hub-sync"
 
 let _shellTransport: Transport | null = null
+let _baseTransport: Transport | null = null
 
-function createTauriTransport(): Transport {
+function createDesktopTransport(): Transport {
   assertTauriEnvironment()
   // Install the developer console bridge once (no-op in production / SSR).
   installPerfBridge()
+  const base: Transport = isElectronDesktop()
+    ? new ElectronTransport()
+    : new TauriTransport()
+  _baseTransport = base
   // Wrap with perf proxy when enabled; returns base unchanged when disabled.
-  return withDeviceRouting(withPerf(new TauriTransport()))
+  return withDeviceRouting(withPerf(base))
+}
+
+/** 仅供终端流等底层模块访问原始桌面传输实例（例如 Electron 的终端通道注册）。 */
+export function getBaseTransport(): Transport | null {
+  return _baseTransport
 }
 
 /** 到这台设备 GUI 的会话（`./device`）：本机回环端口由 `device.connect` 给出。 */
@@ -157,13 +175,14 @@ function withDeviceRouting(base: Transport): Transport {
 
 export function getTransport(): Transport {
   if (!_shellTransport) {
-    _shellTransport = createTauriTransport()
+    _shellTransport = createDesktopTransport()
   }
   return _shellTransport
 }
 
 export function isDesktop(): boolean {
-  return detectEnvironment() === "tauri"
+  const env = detectEnvironment()
+  return env === "tauri" || env === "electron"
 }
 
 /**

@@ -34,12 +34,30 @@ const eslintConfig = defineConfig([
     "public/docx-editor/**",
     "public/pptx-editor/**",
     "src-tauri/gen/**",
+    "electron/node_modules/**",
+    "electron/dist/**",
+    "electron/build-resources/**",
   ]),
   eslintConfigPrettier,
   eslintPluginPrettierRecommended,
   {
     rules: {
       "prettier/prettier": "error",
+    },
+  },
+  {
+    // Electron 主进程 / Preload / 脚本使用 CommonJS (.cjs)
+    files: ["electron/**/*.cjs"],
+    rules: {
+      "@typescript-eslint/no-require-imports": "off",
+      "@typescript-eslint/no-unused-vars": [
+        "warn",
+        {
+          argsIgnorePattern: "^_",
+          varsIgnorePattern: "^_",
+          caughtErrorsIgnorePattern: "^_",
+        },
+      ],
     },
   },
   {

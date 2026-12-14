@@ -1,7 +1,8 @@
 import { toErrorMessage } from "./app-error"
 import { getTransport } from "./transport"
+import { getElectronBridge } from "./desktop/platform"
 
-// All updater imports are dynamic to avoid crashing outside the Tauri runtime.
+// 桌面端更新由 Electron 主进程经 window.berthDesktop 提供，非 Electron 环境返回安全兜底值。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Update = any
 
@@ -82,23 +83,49 @@ export interface AppUpdateErrorInfo {
 
 export async function getCurrentAppVersion(): Promise<string> {
   try {
-    const { getVersion } = await import("@tauri-apps/api/app")
-    return await getVersion()
+    const electronBridge = getElectronBridge()
+    if (electronBridge) {
+      return await electronBridge.getVersion()
+    }
+    return "unknown"
   } catch {
     return "unknown"
   }
 }
 
 export async function checkAppUpdate(): Promise<AppUpdateCheckResult> {
-  const { getVersion } = await import("@tauri-apps/api/app")
-  const { check } = await import("@tauri-apps/plugin-updater")
-  const [currentVersion, update] = await Promise.all([getVersion(), check()])
-  return { currentVersion, update }
+  const electronBridge = getElectronBridge()
+  if (electronBridge) {
+    const [currentVersion, state] = await Promise.all([
+      electronBridge.getVersion(),
+      electronBridge.update?.check
+        ? electronBridge.update.check()
+        : Promise.resolve({ status: "idle" as const }),
+    ])
+    const update =
+      state.status === "available" || state.status === "downloaded"
+        ? {
+            version: state.version ?? currentVersion,
+            currentVersion,
+            downloadAndInstall: async () => {
+              await electronBridge.update?.perform()
+            },
+            close: async () => {},
+          }
+        : null
+    return { currentVersion, update }
+  }
+  return { currentVersion: "unknown", update: null }
 }
 
 export async function relaunchApp(): Promise<void> {
-  const { relaunch } = await import("@tauri-apps/plugin-process")
-  await relaunch()
+  const electronBridge = getElectronBridge()
+  if (!electronBridge) return
+  if (typeof electronBridge.relaunch === "function") {
+    await electronBridge.relaunch()
+  } else if (typeof electronBridge.update?.restart === "function") {
+    await electronBridge.update.restart()
+  }
 }
 
 export async function closeAppUpdate(

@@ -20,9 +20,11 @@ pub(super) fn io_error(path: &Path, error: std::io::Error) -> ApiError {
     ApiError::new(kind, format!("{}: {error}", path.display()))
 }
 
-/// 已注册项目根（规范化后）。
+/// 已注册项目根（规范化后），加上本机资料目录。
 pub struct Scope {
     roots: Vec<PathBuf>,
+    /// 资料目录：相对路径按它解析，知识库链接只写相对路径，由原件所在设备自己定位。
+    knowledge: Option<PathBuf>,
 }
 
 impl Scope {
@@ -33,15 +35,31 @@ impl Scope {
                 .into_iter()
                 .filter_map(|root| fs::canonicalize(root).ok())
                 .collect(),
+            knowledge: None,
         }
+    }
+
+    /// 加入资料目录（不存在就建）：它在访问范围内，相对路径按它解析。
+    pub fn with_knowledge_files(mut self, dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(dir) = fs::canonicalize(dir) {
+            self.roots.push(dir.clone());
+            self.knowledge = Some(dir);
+        }
+        self
     }
 
     /// 解析路径并确认在某个项目根之内；`may_create` 时允许最后一级还不存在。
     pub fn resolve(&self, path: &str, may_create: bool) -> Result<PathBuf, ApiError> {
-        let path = Path::new(path);
-        if !path.is_absolute() {
-            return Err(ApiError::new("invalid", "path must be absolute"));
-        }
+        let joined;
+        let path = match (Path::new(path), &self.knowledge) {
+            (path, _) if path.is_absolute() => path,
+            (path, Some(knowledge)) => {
+                joined = knowledge.join(path);
+                &joined
+            }
+            (_, None) => return Err(ApiError::new("invalid", "path must be absolute")),
+        };
         let resolved = match fs::canonicalize(path) {
             Ok(resolved) => resolved,
             Err(error) if may_create && error.kind() == std::io::ErrorKind::NotFound => {
@@ -287,6 +305,21 @@ mod tests {
             assert_eq!(scope.resolve(&format!("{root}/link"), false).unwrap_err().kind, "forbidden");
         }
         assert_eq!(scope.resolve("relative", false).unwrap_err().kind, "invalid");
+    }
+
+    #[test]
+    fn relative_paths_resolve_inside_knowledge_files() {
+        let (dir, scope, _root) = scope();
+        let files = dir.path().join("files");
+        let scope = scope.with_knowledge_files(files.clone());
+        fs::create_dir(files.join("论文")).unwrap();
+        fs::write(files.join("论文/a.pdf"), "pdf").unwrap();
+        assert_eq!(
+            scope.resolve("论文/a.pdf", false).unwrap(),
+            fs::canonicalize(files.join("论文/a.pdf")).unwrap()
+        );
+        fs::write(dir.path().join("secret"), "x").unwrap();
+        assert_eq!(scope.resolve("../secret", false).unwrap_err().kind, "forbidden");
     }
 
     /// 宿主 mesh 入站只经 `request` 兜底：VFS 请求必须在这里被接住，不能回 `invalid`。
