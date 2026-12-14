@@ -32,10 +32,6 @@ import {
   useDeviceTransfers,
 } from "@/lib/devices"
 import {
-  hubSyncListSharedFolders,
-  hubSyncSetFolderShared,
-} from "@/lib/transport"
-import {
   computeDeviceProjectItemId,
   filterUnshownHubRemoteProjects,
   useSharedDeviceProjects,
@@ -248,11 +244,9 @@ export function SidebarProjectList({
       device: 0,
     }))
     const remote = devices.flatMap((device) =>
-      shownDeviceFolders(
-        device.id,
-        feeds[device.id]?.overview,
-        device.shown
-      ).map((project): ListFolder => ({ ...project, device: device.id }))
+      shownDeviceFolders(device.id, feeds[device.id]?.overview).map(
+        (project): ListFolder => ({ ...project, device: device.id })
+      )
     )
     return [...local, ...remote]
   }, [devices, feeds, folders])
@@ -297,43 +291,8 @@ export function SidebarProjectList({
 
   // 项目列表按设备分组：本机在前，与其他设备一样可折叠、可打开设备面板
   const local = useDeviceSnapshotStore((state) => state.local)
-  const {
-    status: hubSyncStatus,
-    projects: sharedHubProjects,
-    openProject: openSharedProject,
-  } = useSharedDeviceProjects()
-  const [sharedFolderIds, setSharedFolderIds] = useState<Set<number>>(
-    () => new Set()
-  )
-  const hubConfigured = Boolean(hubSyncStatus?.configured)
-
-  useEffect(() => {
-    if (!hubConfigured) return
-    let active = true
-    void hubSyncListSharedFolders()
-      .then((ids) => {
-        if (active) setSharedFolderIds(new Set(ids))
-      })
-      .catch(() => {
-        // 单机或非桌面环境忽略。
-      })
-    return () => {
-      active = false
-    }
-  }, [hubConfigured])
-
-  const handleToggleShareToHub = useCallback(
-    (folderId: number, shared: boolean) => {
-      void hubSyncSetFolderShared(folderId, shared)
-        .then((ids) => {
-          setSharedFolderIds(new Set(ids))
-        })
-        .catch((err) => {
-          toast.error(toErrorMessage(err))
-        })
-    },
-    []
-  )
+  const { projects: sharedHubProjects, openProject: openSharedProject } =
+    useSharedDeviceProjects()
   const [openingSharedId, setOpeningSharedId] = useState<string | null>(null)
   const pendingRemoteFocusRef = useRef<{
     deviceId: number
@@ -901,12 +860,6 @@ export function SidebarProjectList({
           onRemoveFromWorkspace={handleRemoveFromWorkspace}
           onRename={handleRenameProject}
           onSetPinned={handleSetFolderPinned}
-          sharedToHub={hubConfigured && sharedFolderIds.has(head.id)}
-          onToggleShareToHub={
-            row.device === 0 && hubConfigured
-              ? handleToggleShareToHub
-              : undefined
-          }
         />
         {expanded ? (
           <ProjectMembers
@@ -1076,7 +1029,6 @@ export function SidebarProjectList({
             key={device.id}
             deviceId={device.id}
             live={statusOf(device).state === "online"}
-            shown={device.shown}
             onUpdate={handleFeed}
           />
         ) : null

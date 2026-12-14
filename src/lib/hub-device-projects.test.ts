@@ -459,15 +459,11 @@ describe("hub-device-projects", () => {
       git_branch: "feat/hub",
       role: "worktree" as const,
     }
-    const result = shownDeviceFolders(
-      10,
-      {
-        version: "0.42.0",
-        hostname: "mac",
-        projects: [mainFolder, worktreeFolder] as never,
-      } as never,
-      ["/work/berth-wt"]
-    )
+    const result = shownDeviceFolders(10, {
+      version: "0.42.0",
+      hostname: "mac",
+      projects: [mainFolder, worktreeFolder] as never,
+    } as never)
     expect(result.map((f) => f.path)).toEqual(["/work/berth", "/work/berth-wt"])
   })
 })

@@ -24,7 +24,7 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.42.1"
+version = "0.42.2"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -201,16 +201,16 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32
 libc = "0.2"
 
 # 上游 v3 分支的 fork（含 alpha.6 之后的修复，如 Linux 打包 #16338），分支 berth/cef-close-commands 在
-# 上游 17a5273 之上补了：屏蔽 Ctrl+W 等关闭命令（关掉宿主 browser 后窗口空死）、Chrome 保留快捷键先交给页面（终端要 Ctrl+W/T/N）、Linux 空闲主线程不再满核（移植上游 PR #16721，合并后可去掉）；升级时在 fork 上 rebase 后改 rev。
+# 上游 17a5273 之上补了：屏蔽 Ctrl+W 等关闭命令（关掉宿主 browser 后窗口空死）、Chrome 保留快捷键先交给页面（终端要 Ctrl+W/T/N）、Linux 空闲主线程不再满核（移植上游 PR #16721，合并后可去掉）、暴露 on_context_menu 回调以接管内置 PDF 插件及跨域 iframe 右键菜单；升级时在 fork 上 rebase 后改 rev。
 [patch.crates-io]
-tauri = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-build = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-runtime = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-runtime-cef = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-macros = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-codegen = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-utils = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
-tauri-plugin = { git = "https://github.com/zcsverse/tauri", rev = "6366d455b626307cfeb0ed330f50b682b46a8d10" }
+tauri = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-build = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-runtime = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-runtime-cef = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-macros = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-codegen = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-utils = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
+tauri-plugin = { git = "https://github.com/zcsverse/tauri", rev = "abcc6aead0062bbe38175f9e0ec0167237ce014b" }
 
 [dev-dependencies]
 berth-core = { path = "core/berth-core", features = ["test-utils"] }

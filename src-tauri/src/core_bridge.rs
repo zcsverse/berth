@@ -123,6 +123,7 @@ pub fn app_local_url<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Url
 pub async fn host_remote<R: tauri::Runtime>(app: tauri::AppHandle<R>)
 where
     R::WebviewDispatcher: tauri_runtime_cef::AsCefWebviewDispatcher,
+    R::RuntimeWebviewAttributes: tauri_runtime_cef::AsCefWebviewAttributes,
 {
     let core = app.state::<Arc<Core>>().inner().clone();
     let shell = Arc::new(TauriShell {
@@ -167,6 +168,7 @@ fn failure(message: String) -> InvokeResponse {
 impl<R: tauri::Runtime> Shell for TauriShell<R>
 where
     R::WebviewDispatcher: tauri_runtime_cef::AsCefWebviewDispatcher,
+    R::RuntimeWebviewAttributes: tauri_runtime_cef::AsCefWebviewAttributes,
 {
     /// 交给主窗口 webview 的 `on_message`：与 webview 自己的 IPC 一样在主线程分发，走 Tauri 的
     /// 命令分发与 ACL，同步命令的线程语义不变。

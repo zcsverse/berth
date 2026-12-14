@@ -592,6 +592,7 @@ export function createRemoteSession(options) {
       try {
         await request("/__berth/log", {
           method: "POST",
+          headers: { "berth-lane": "bulk" },
           body: encoder.encode(outbox[0]),
         })
         outbox.shift()

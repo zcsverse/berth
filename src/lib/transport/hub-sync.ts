@@ -190,26 +190,6 @@ export interface DeviceProjectBody {
   branch?: string | null
 }
 
-/** `provider` 轻量目录元数据（严禁包含任何密钥、token 或认证头）。 */
-export interface SharedProviderMeta {
-  name: string
-  providerType: string
-  baseUrl?: string | null
-  models: string[]
-  enabled: boolean
-  updatedAt: number
-}
-
-/** 同步并解密应用到本机后的脱敏回执（绝不含明文 `apiKey`）。 */
-export interface AppliedSharedProvider {
-  localProviderId: number
-  sharedId: string
-  name: string
-  baseUrl: string | null
-  fromCache: boolean
-  notModified: boolean
-}
-
 /** 轻量变更推送事件名。 */
 export const HUB_SYNC_CHANGE_EVENT = "hub-sync://change"
 
@@ -218,6 +198,9 @@ export const HUB_SYNC_CATALOG_SYNCED_EVENT = "hub-sync://catalog-synced"
 
 /** 连接与只读状态变化事件名。 */
 export const HUB_SYNC_STATUS_EVENT = "hub-sync://status"
+
+/** 模型服务商共享投影变更事件名。 */
+export const MODEL_PROVIDERS_CHANGED_EVENT = "model-providers:changed"
 
 /** 查询当前 Hub 轻量同步引擎状态（单机未配置时返回 `configured: false`）。 */
 export async function hubSyncStatus(): Promise<HubSyncStatus> {
@@ -300,51 +283,12 @@ export async function hubSyncSetFolderShared(
   })
 }
 
-/** 将本机模型服务商配置以 AEAD 加密信封发布（新建）或显式按 `sharedId + baseRev` 更新到 Hub。 */
-export async function hubSyncPublishProvider(params: {
-  providerId: number
-  passphrase: string
-  sharedId?: string | null
-  baseRev?: number | null
-  providerType?: string | null
-  models?: string[] | null
-  enabled?: boolean | null
-}): Promise<HubSyncWriteResult<SharedProviderMeta>> {
-  return getTransport().call<HubSyncWriteResult<SharedProviderMeta>>(
-    "hub_sync_publish_provider",
-    {
-      providerId: params.providerId,
-      passphrase: params.passphrase,
-      sharedId: params.sharedId ?? null,
-      baseRev: params.baseRev ?? null,
-      providerType: params.providerType ?? null,
-      models: params.models ?? null,
-      enabled: params.enabled ?? null,
-    }
-  )
-}
-
-/** 按需拉取加密服务商信封、在后端解密并写入本机服务商配置与密钥存储（各设备直连模型厂商）。 */
-export async function hubSyncApplyProvider(params: {
-  id: string
-  passphrase: string
-  localProviderId?: number | null
-}): Promise<AppliedSharedProvider> {
-  return getTransport().call<AppliedSharedProvider>("hub_sync_apply_provider", {
-    id: params.id,
-    passphrase: params.passphrase,
-    localProviderId: params.localProviderId ?? null,
-  })
-}
-
-/** 从 Hub 软删除共享服务商条目（绝不删除本机已导入的服务商档案或密钥）。 */
-export async function hubSyncDeleteProvider(
-  id: string,
-  baseRev?: number
-): Promise<HubSyncWriteResult<SharedProviderMeta>> {
-  return getTransport().call<HubSyncWriteResult<SharedProviderMeta>>(
-    "hub_sync_delete_provider",
-    { id, baseRev: baseRev ?? null }
+/** 订阅模型服务商因 Hub 同步引起的列表变更事件。 */
+export async function subscribeModelProvidersChanged(
+  handler: () => void
+): Promise<UnsubscribeFn> {
+  return getTransport().subscribe<unknown>(MODEL_PROVIDERS_CHANGED_EVENT, () =>
+    handler()
   )
 }
 
@@ -469,17 +413,20 @@ export interface LocalExpertAsset {
   name: string
   prompt: string | null
   skills: string[]
+  contentHash: string
 }
 
 export interface LocalPromptAsset {
   id: string
   sizeBytes: number
+  contentHash: string
 }
 
 export interface LocalSkillAsset {
   id: string
   description: string | null
   fileCount: number
+  contentHash: string | null
 }
 
 export interface LocalHubAssetsSnapshot {
@@ -517,10 +464,10 @@ export async function hubSyncPublishAsset(params: {
   includeSkills?: boolean
 }): Promise<PublishHubAssetResult> {
   return getTransport().call<PublishHubAssetResult>("hub_sync_publish_asset", {
-    asset_kind: params.assetKind,
+    assetKind: params.assetKind,
     id: params.id,
-    base_rev: params.baseRev ?? null,
-    include_skills: params.includeSkills ?? true,
+    baseRev: params.baseRev ?? null,
+    includeSkills: params.includeSkills ?? true,
   })
 }
 
@@ -531,9 +478,9 @@ export async function hubSyncApplyAsset(params: {
   includeSkills?: boolean
 }): Promise<ApplyHubAssetResult> {
   return getTransport().call<ApplyHubAssetResult>("hub_sync_apply_asset", {
-    asset_kind: params.assetKind,
+    assetKind: params.assetKind,
     id: params.id,
-    include_skills: params.includeSkills ?? true,
+    includeSkills: params.includeSkills ?? true,
   })
 }
 

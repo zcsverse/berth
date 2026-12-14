@@ -20,7 +20,8 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl,
 };
 use tauri_runtime_cef::{
-    allocate_devtools_message_id, AsCefWebviewDispatcher, DevToolsProtocol, WebviewCefExt,
+    allocate_devtools_message_id, AsCefWebviewAttributes, AsCefWebviewDispatcher, DevToolsProtocol,
+    WebviewBuilderCefExt, WebviewCefExt,
 };
 
 use crate::app_error::AppCommandError;
@@ -1609,6 +1610,7 @@ pub fn start_browser_stream<R: tauri::Runtime>(
 ) -> Option<BrowserStreamSession>
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
+    R::RuntimeWebviewAttributes: AsCefWebviewAttributes,
 {
     if *crate::HEADLESS {
         return None;
@@ -1883,6 +1885,7 @@ pub async fn browser_action_from_value<R: tauri::Runtime>(
 ) -> Result<Value, String>
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
+    R::RuntimeWebviewAttributes: AsCefWebviewAttributes,
 {
     let mut args: BrowserActionArgs = serde_json::from_value(params)
         .map_err(|e| format!("invalid browser action params: {e}"))?;
@@ -1938,6 +1941,7 @@ pub async fn browser_action<R: tauri::Runtime>(
 ) -> Result<Value, AppCommandError>
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
+    R::RuntimeWebviewAttributes: AsCefWebviewAttributes,
 {
     match args.action.as_str() {
         "open" => open_tab(&app, &args, false),
@@ -2523,6 +2527,7 @@ fn open_tab<R: tauri::Runtime>(
 ) -> Result<Value, AppCommandError>
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
+    R::RuntimeWebviewAttributes: AsCefWebviewAttributes,
 {
     let tab_id = require_tab_id(args)?;
     let url = normalize_url(args.url.as_deref().unwrap_or_default())?;
@@ -2564,6 +2569,8 @@ where
     let new_win_app = app.clone();
     let download_app = app.clone();
     let download_tab_id = tab_id.clone();
+    let ctx_app = app.clone();
+    let ctx_tab_id = tab_id.clone();
     let blocked_origin = app_origin(app);
     let new_win_blocked_origin = blocked_origin.clone();
     let download_blocked_origin = blocked_origin.clone();
@@ -2577,6 +2584,50 @@ where
         .position(bounds.position)
         .size(bounds.size)
         .initialization_script(CONSOLE_INIT_SCRIPT)
+        .on_context_menu(move |event| {
+            // 普通网页未消费的右键已由 CONSOLE_INIT_SCRIPT 拦截并 preventDefault；
+            // 落到 CEF 原生层的典型场景是内置 PDF 插件（MimeHandlerView）和跨域 iframe，
+            // 在此直接屏蔽 Chromium 原生菜单并复用 browser://contextmenu 渲染 Berth 菜单。
+            let (fallback_url, fallback_title) = tabs_map()
+                .lock()
+                .ok()
+                .and_then(|map| {
+                    map.get(&ctx_tab_id)
+                        .map(|meta| (meta.url.clone(), meta.title.clone()))
+                })
+                .unwrap_or_default();
+            let page_url = event.page_url.trim();
+            let url = if !page_url.is_empty() && !page_url.starts_with("chrome-extension://") {
+                page_url.to_owned()
+            } else {
+                fallback_url
+            };
+            let selection_text = truncate_chars(event.selection_text.trim(), MAX_BRIDGE_TEXT_CHARS);
+            let link_url = {
+                let s = event.link_url.trim();
+                (!s.is_empty()).then(|| truncate_chars(s, 4_096))
+            };
+            let src_url = {
+                let s = event.src_url.trim();
+                (!s.is_empty() && !s.starts_with("chrome-extension://"))
+                    .then(|| truncate_chars(s, 4_096))
+            };
+            let _ = ctx_app.emit(
+                "browser://contextmenu",
+                json!({
+                    "tabId": ctx_tab_id,
+                    "x": event.x as f64,
+                    "y": event.y as f64,
+                    "selectionText": selection_text,
+                    "linkUrl": link_url,
+                    "srcUrl": src_url,
+                    "isEditable": event.is_editable,
+                    "url": url,
+                    "title": fallback_title,
+                }),
+            );
+            true
+        })
         .on_navigation(move |next_url| {
             if blocked_origin.as_deref() == Some(next_url.origin().ascii_serialization().as_str()) {
                 return false;

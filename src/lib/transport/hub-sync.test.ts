@@ -17,9 +17,12 @@ import {
   HUB_SYNC_STATUS_EVENT,
   canWriteHubSync,
   getHubSessionKey,
+  hubSyncApplyAsset,
   hubSyncDeleteItem,
   hubSyncGetItem,
   hubSyncList,
+  hubSyncListLocalAssets,
+  hubSyncPublishAsset,
   hubSyncPutItem,
   hubSyncRefresh,
   hubSyncStatus,
@@ -129,6 +132,57 @@ describe("hub-sync transport facade", () => {
     mockCall.mockResolvedValueOnce(status)
     await hubSyncRefresh()
     expect(mockCall).toHaveBeenLastCalledWith("hub_sync_refresh")
+
+    mockCall.mockResolvedValueOnce({ experts: [], prompts: [], skills: [] })
+    await hubSyncListLocalAssets()
+    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list_local_assets")
+
+    mockCall.mockResolvedValueOnce({
+      writeResult: {
+        status: "applied",
+        header: {
+          kind: "expert",
+          id: "reviewer",
+          revision: 1,
+          seq: 15,
+          meta: { name: "Reviewer" },
+          updated_at: 1700000002000,
+          updated_by: "node-a",
+          deleted: false,
+        },
+      },
+      bundledSkillsPublished: ["code-review"],
+      bundledSkillsSkipped: [],
+    })
+    await hubSyncPublishAsset({
+      assetKind: "expert",
+      id: "reviewer",
+      baseRev: 0,
+      includeSkills: false,
+    })
+    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_publish_asset", {
+      assetKind: "expert",
+      id: "reviewer",
+      baseRev: 0,
+      includeSkills: false,
+    })
+
+    mockCall.mockResolvedValueOnce({
+      assetKind: "prompt",
+      id: "collab-lead",
+      writtenFiles: ["prompts/collab-lead.md"],
+      appliedSkills: [],
+      skippedSkills: [],
+    })
+    await hubSyncApplyAsset({
+      assetKind: "prompt",
+      id: "collab-lead",
+    })
+    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_apply_asset", {
+      assetKind: "prompt",
+      id: "collab-lead",
+      includeSkills: true,
+    })
   })
 
   it("订阅三类轻量同步事件并透传取消函数", async () => {

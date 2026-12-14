@@ -174,17 +174,19 @@ pub fn device_http(device: i32) -> Option<reqwest::Client> {
         .map(|proxy| proxy.http.clone())
 }
 
-/// 按通道优先级选取对应端口与 h2c 客户端；`device.connect` 之前为 `None`。
+/// 按通道优先级选取对应端口与 h2c 客户端；`device.connect` 之前或节点明确离线时为 `None`。
 fn device_lane_endpoint(device: i32, lane: Lane) -> Option<(u16, reqwest::Client)> {
-    PROXIES
-        .lock()
-        .expect("proxies lock")
-        .get(&device)
-        .map(|proxy| match lane {
-            Lane::Interactive => (proxy.interactive_port, proxy.interactive_http.clone()),
-            Lane::Bulk => (proxy.bulk_port, proxy.bulk_http.clone()),
-            Lane::Normal => (proxy.port, proxy.http.clone()),
-        })
+    let proxies = PROXIES.lock().expect("proxies lock");
+    let proxy = proxies.get(&device)?;
+    let disconnected = proxy.current.lock().expect("proxy lock").0.is_disconnected();
+    if disconnected {
+        return None;
+    }
+    Some(match lane {
+        Lane::Interactive => (proxy.interactive_port, proxy.interactive_http.clone()),
+        Lane::Bulk => (proxy.bulk_port, proxy.bulk_http.clone()),
+        Lane::Normal => (proxy.port, proxy.http.clone()),
+    })
 }
 
 /// 隧道优先级只认页面给的 `berth-lane` 头（`remote-line.js` 的 `INTERACTIVE_COMMANDS` /
@@ -214,9 +216,14 @@ fn classify_stream_lane(head: &[u8], forced_lane: Option<Lane>) -> Lane {
 /// 各设备最近一次 [`fetch`] 传输错误（只记变化）。
 static FETCH_FAILURES: LazyLock<Mutex<HashMap<i32, String>>> = LazyLock::new(Mutex::default);
 
-/// 进行中的 [`fetch`]：页面中止时按令牌取消（丢掉请求即重置这条 h2 流）。
-static FETCHES: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
-    LazyLock::new(Mutex::default);
+struct ActiveFetch {
+    device: i32,
+    abort: tokio::task::AbortHandle,
+}
+
+/// 进行中的 [`fetch`]：页面中止或节点断开时按令牌/设备取消（丢掉请求即重置这条 h2 流）。
+static FETCHES: LazyLock<Mutex<HashMap<String, ActiveFetch>>> = LazyLock::new(Mutex::default);
+static NEXT_FETCH_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// 把页面的一个请求发给对方 GUI（`src/lib/transport/device.ts` 的 `request`）。请求：原始字节体，
 /// `berth-device` / `berth-path` / `berth-method` / `berth-token` 说明发到哪；`berth-content-type`
@@ -284,14 +291,20 @@ pub async fn fetch(
         let body = response.bytes().await?;
         Ok::<_, reqwest::Error>((status, headers, body))
     });
-    if !token.is_empty() {
-        FETCHES
-            .lock()
-            .expect("device fetches")
-            .insert(token.clone(), task.abort_handle());
-    }
+    let fetch_key = if token.is_empty() {
+        format!("__anon:{}", NEXT_FETCH_KEY.fetch_add(1, Ordering::Relaxed))
+    } else {
+        token
+    };
+    FETCHES.lock().expect("device fetches").insert(
+        fetch_key.clone(),
+        ActiveFetch {
+            device,
+            abort: task.abort_handle(),
+        },
+    );
     let result = task.await;
-    FETCHES.lock().expect("device fetches").remove(&token);
+    FETCHES.lock().expect("device fetches").remove(&fetch_key);
     let (status, headers, body) = match result {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -325,8 +338,25 @@ pub async fn fetch(
 
 /// 页面中止了一个 [`fetch`]。
 pub fn fetch_cancel(token: String) {
-    if let Some(task) = FETCHES.lock().expect("device fetches").remove(&token) {
-        task.abort();
+    if let Some(active) = FETCHES.lock().expect("device fetches").remove(&token) {
+        active.abort.abort();
+    }
+}
+
+/// 节点进入离线/失败态时立即中止该设备所有已在途的 [`fetch`]，避免继续空等 h2c 超时。
+pub(super) fn abort_device_fetches(device: i32) {
+    let aborted: Vec<tokio::task::AbortHandle> = {
+        let mut guard = FETCHES.lock().expect("device fetches");
+        let keys: Vec<String> = guard
+            .iter()
+            .filter_map(|(k, v)| (v.device == device).then(|| k.clone()))
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| guard.remove(&k).map(|active| active.abort))
+            .collect()
+    };
+    for handle in aborted {
+        handle.abort();
     }
 }
 
@@ -439,5 +469,35 @@ mod tests {
             classify_stream_lane(b"GET /__berth/term?client=abc HTTP/1.1\r\n", None),
             Lane::Interactive
         );
+    }
+
+    #[tokio::test]
+    async fn abort_device_fetches_only_cancels_matching_device() {
+        let target = tokio::spawn(std::future::pending::<()>());
+        let other = tokio::spawn(std::future::pending::<()>());
+        {
+            let mut guard = super::FETCHES.lock().expect("device fetches");
+            guard.insert(
+                "test-target".into(),
+                super::ActiveFetch {
+                    device: 9101,
+                    abort: target.abort_handle(),
+                },
+            );
+            guard.insert(
+                "test-other".into(),
+                super::ActiveFetch {
+                    device: 9102,
+                    abort: other.abort_handle(),
+                },
+            );
+        }
+
+        super::abort_device_fetches(9101);
+        assert!(target.await.is_err());
+        assert!(!other.is_finished());
+
+        super::fetch_cancel("test-other".into());
+        assert!(other.await.is_err());
     }
 }

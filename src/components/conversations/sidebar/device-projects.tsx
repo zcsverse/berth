@@ -33,7 +33,6 @@ import { connectDevice } from "@/lib/transport"
 import { refreshTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
 import { refreshAgentPanes } from "@/lib/terminal/agent-panes"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { mainFolderId } from "@/lib/workspace/projects"
 import type { FolderDetail } from "@/lib/types"
 import {
   deviceFolderId,
@@ -239,49 +238,36 @@ export function DeviceTransfers({
 }
 
 /**
- * 挑到侧栏的对方项目连同成员（成员由对方给出），换成本机身份（负 id）；路径保留对方原样。
+ * 将远端设备已注册的全部项目连同成员换成本机身份（负 id）；路径保留对方原样。
+ * 组网内所有设备默认可见全部注册项目，不再依赖手工勾选 `shown`。
  */
 export function shownDeviceFolders(
   deviceId: number,
-  overview: NodeOverview | null | undefined,
-  shown: readonly string[]
+  overview: NodeOverview | null | undefined
 ): FolderDetail[] {
-  if (!overview || shown.length === 0) return []
-  // O02：用户首次直接点开远端 worktree 时，`shown` 中记录的是该 worktree 路径；
-  // 需反查所属主项目 ID，连同主项目及该 worktree 成员一并加载到侧栏，避免一直等不到目标成员。
-  const mains = new Set(
-    overview.projects
-      .filter((item) => shown.includes(item.path))
-      .map((item) => mainFolderId(item))
-  )
-  return overview.projects
-    .filter((item) => mains.has(mainFolderId(item)))
-    .map((item) => ({
-      ...item,
-      id: deviceFolderId(deviceId, item.id),
-      project_id: null,
-      project: item.project
-        ? {
-            ...item.project,
-            main_folder_id: deviceFolderId(
-              deviceId,
-              item.project.main_folder_id
-            ),
-          }
-        : null,
-    }))
+  if (!overview || overview.projects.length === 0) return []
+  return overview.projects.map((item) => ({
+    ...item,
+    id: deviceFolderId(deviceId, item.id),
+    project_id: null,
+    project: item.project
+      ? {
+          ...item.project,
+          main_folder_id: deviceFolderId(deviceId, item.project.main_folder_id),
+        }
+      : null,
+  }))
 }
 
 /**
- * 设备概览到达且在线：挑到侧栏的对方项目以本机身份进工作区（`transport/device.ts`），并连上对方 GUI，
+ * 设备概览到达且在线：把对方全部已注册项目以本机身份进工作区（`transport/device.ts`），并连上对方 GUI，
  * 它的终端从此并入本机终端清单——项目下的终端、Agent 状态、点开终端都与本机项目同一套。
  * 对方 GUI 没开时在后台重试，打开后自动连上。返回连线状态。
  */
 function useDeviceWorkspace(
   deviceId: number,
   overview: NodeOverview | null,
-  live: boolean,
-  shownKey: string
+  live: boolean
 ) {
   useEffect(() => {
     if (!overview || !live) return
@@ -291,14 +277,13 @@ function useDeviceWorkspace(
     )
     useAppWorkspaceStore.getState().syncDeviceFolders(
       deviceId,
-      shownDeviceFolders(
-        deviceId,
-        overview,
-        shownKey ? shownKey.split("\n") : []
-      ).map((item) => ({ ...item, path: devicePath(deviceId, item.path) }))
+      shownDeviceFolders(deviceId, overview).map((item) => ({
+        ...item,
+        path: devicePath(deviceId, item.path),
+      }))
     )
     connectDevice(deviceId)
-  }, [deviceId, overview, live, shownKey])
+  }, [deviceId, overview, live])
   const state = useSyncExternalStore(watchDeviceLines, () =>
     deviceLineState(deviceId)
   )
@@ -341,17 +326,15 @@ export interface DeviceFeedState {
 export function DeviceFeed({
   deviceId,
   live,
-  shown,
   onUpdate,
 }: {
   deviceId: number
   /** 数据通道在线；否则只用缓存。 */
   live: boolean
-  shown: readonly string[]
   onUpdate: (deviceId: number, feed: DeviceFeedState) => void
 }) {
   const overview = useDeviceOverview(deviceId)
-  const line = useDeviceWorkspace(deviceId, overview, live, shown.join("\n"))
+  const line = useDeviceWorkspace(deviceId, overview, live)
   const problem = live && line && !line.open ? lineProblem(line.error) : null
   useEffect(() => {
     onUpdate(deviceId, { overview, problem })

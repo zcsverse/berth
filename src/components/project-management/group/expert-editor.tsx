@@ -10,6 +10,8 @@ import {
 } from "react"
 import {
   AlertTriangle,
+  Cloud,
+  CloudDownload,
   CloudUpload,
   Loader2,
   Plus,
@@ -27,12 +29,7 @@ import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
 import { confirmDialog } from "@/lib/platform"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
-import {
-  canWriteHubSync,
-  hubSyncPublishAsset,
-  hubSyncStatus,
-  subscribeHubSyncStatus,
-} from "@/lib/transport"
+import { useSharedHubAssets, type HubAssetSyncState } from "@/lib/hub-assets"
 import { cn } from "@/lib/utils"
 import { ExpertAvatarPicker } from "./expert-avatar"
 
@@ -191,46 +188,98 @@ export async function createExpert(id: string) {
   return id
 }
 
-/** 侧栏顶栏「新建专家」：输入 id 回车即建。 */
+/** 侧栏顶栏「新建专家」：输入 id 回车即建；接入 Hub 时可直接按需选用组网共享专家。 */
 export function ExpertCreateForm({
   onCreated,
 }: {
   onCreated: (id: string) => void
 }) {
   const t = useTranslations("ExpertsSettings")
+  const tHub = useTranslations("HubSync")
   const [newId, setNewId] = useState("")
+  const [applyingId, setApplyingId] = useState<string | null>(null)
+  const { hubConfigured, hubOnlyExperts, applyAsset } = useSharedHubAssets()
+
+  const applyFromHub = async (id: string) => {
+    if (applyingId) return
+    setApplyingId(id)
+    try {
+      await applyAsset({ assetKind: "expert", id, includeSkills: true })
+      await useExpertCatalog.getState().reload(0)
+      onCreated(id)
+    } catch (cause) {
+      toast.error(toErrorMessage(cause))
+    } finally {
+      setApplyingId(null)
+    }
+  }
+
   return (
-    <form
-      className="flex gap-2"
-      onSubmit={(event) => {
-        event.preventDefault()
-        const id = newId.trim()
-        if (!id) return
-        createExpert(id)
-          .then((created) => {
-            setNewId("")
-            onCreated(created)
-          })
-          .catch((cause: unknown) => toast.error(toErrorMessage(cause)))
-      }}
-    >
-      <Input
-        autoFocus
-        className="h-8"
-        value={newId}
-        placeholder={t("newIdPlaceholder")}
-        onChange={(event) => setNewId(event.target.value)}
-      />
-      <Button
-        size="sm"
-        variant="outline"
-        type="submit"
-        disabled={!newId.trim()}
+    <div className="space-y-2">
+      <form
+        className="flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault()
+          const id = newId.trim()
+          if (!id) return
+          createExpert(id)
+            .then((created) => {
+              setNewId("")
+              onCreated(created)
+            })
+            .catch((cause: unknown) => toast.error(toErrorMessage(cause)))
+        }}
       >
-        <Plus className="mr-1.5 h-3.5 w-3.5" />
-        {t("create")}
-      </Button>
-    </form>
+        <Input
+          autoFocus
+          className="h-8"
+          value={newId}
+          placeholder={t("newIdPlaceholder")}
+          onChange={(event) => setNewId(event.target.value)}
+        />
+        <Button
+          size="sm"
+          variant="outline"
+          type="submit"
+          disabled={!newId.trim()}
+        >
+          <Plus className="mr-1.5 h-3.5 w-3.5" />
+          {t("create")}
+        </Button>
+      </form>
+      {hubConfigured && hubOnlyExperts.length > 0 ? (
+        <div className="space-y-1 border-t pt-2">
+          <div className="flex items-center gap-1 px-1 text-[11px] font-medium text-muted-foreground">
+            <Cloud className="h-3 w-3" />
+            {tHub("fromHub")}
+          </div>
+          <ul className="max-h-44 space-y-0.5 overflow-auto">
+            {hubOnlyExperts.map((header) => (
+              <li key={header.id}>
+                <button
+                  type="button"
+                  disabled={applyingId !== null}
+                  onClick={() => void applyFromHub(header.id)}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-accent disabled:opacity-50"
+                >
+                  {applyingId === header.id ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+                  ) : (
+                    <CloudDownload className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate font-medium">
+                    {header.meta?.name || header.id}
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                    {header.id}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
   )
 }
 
@@ -249,33 +298,22 @@ export function ExpertEditor({
   const tHub = useTranslations("HubSync")
   // 侧栏专家页编辑本机的专家。
   const { catalog, loading, error, reload } = useExperts(0)
+  const {
+    hubConfigured,
+    canWrite: canWriteHub,
+    expertSyncMap,
+    promptSyncMap,
+    skillSyncMap,
+    sharedPrompts,
+    hubOnlySkills,
+    applyAsset,
+    publishAsset,
+    reloadLocal,
+  } = useSharedHubAssets()
   const [draft, setDraft] = useState<Draft | null>(null)
   const [kind, setKind] = useState<AssetKind | "memory">("skills")
   const [saving, setSaving] = useState(false)
-  const [publishing, setPublishing] = useState(false)
-  const [canWriteHub, setCanWriteHub] = useState(false)
-
-  useEffect(() => {
-    let mounted = true
-    let unsub: (() => void) | null = null
-    void (async () => {
-      try {
-        const status = await hubSyncStatus()
-        if (mounted) setCanWriteHub(canWriteHubSync(status))
-        const off = await subscribeHubSyncStatus((next) => {
-          if (mounted) setCanWriteHub(canWriteHubSync(next))
-        })
-        if (mounted) unsub = off
-        else off()
-      } catch {
-        // 单机或测试环境忽略
-      }
-    })()
-    return () => {
-      mounted = false
-      unsub?.()
-    }
-  }, [])
+  const [syncingKey, setSyncingKey] = useState<string | null>(null)
 
   const selected = catalog?.experts.find((entry) => entry.id === id)
   // 切换专家或重新加载后，草稿回到磁盘内容。
@@ -316,6 +354,23 @@ export function ExpertEditor({
         modified: selected.modified,
       })
       await reload()
+      await reloadLocal()
+      // 接入 Hub 且在线时静默同步专家与修改过的提示词，保持全网 hash 最新。
+      if (canWriteHub) {
+        const promptId = draft.expert.prompt || selected.id
+        void publishAsset({
+          assetKind: "expert",
+          id: selected.id,
+          includeSkills: false,
+        }).catch(() => {})
+        if (promptChanged && promptId) {
+          void publishAsset({
+            assetKind: "prompt",
+            id: promptId,
+            includeSkills: false,
+          }).catch(() => {})
+        }
+      }
     } catch (cause) {
       toast.error(toErrorMessage(cause))
     } finally {
@@ -333,40 +388,159 @@ export function ExpertEditor({
       await call("expert.delete", { id: selected.id })
       onDeleted()
       await reload()
+      await reloadLocal()
     } catch (cause) {
       toast.error(toErrorMessage(cause))
     }
   }
 
-  const publishToHub = async () => {
-    if (!selected || !canWriteHub || publishing) return
-    setPublishing(true)
+  const expertSyncState = selected
+    ? (expertSyncMap.get(selected.id)?.state ?? "local_only")
+    : "local_only"
+  const activePromptId = draft?.expert.prompt || selected?.id || ""
+  const promptSyncState = activePromptId
+    ? (promptSyncMap.get(activePromptId)?.state ?? "local_only")
+    : "local_only"
+
+  const pullExpertFromHub = async () => {
+    if (!selected || syncingKey) return
+    setSyncingKey(`pull:expert:${selected.id}`)
     try {
-      if (dirty) {
-        await save()
-      }
-      const res = await hubSyncPublishAsset({
+      await applyAsset({
         assetKind: "expert",
         id: selected.id,
-        includeSkills: true,
+        includeSkills: false,
+      })
+      await reload()
+    } catch (cause) {
+      toast.error(toErrorMessage(cause))
+    } finally {
+      setSyncingKey(null)
+    }
+  }
+
+  const pushExpertToHub = async () => {
+    if (!selected || !canWriteHub || syncingKey) return
+    setSyncingKey(`push:expert:${selected.id}`)
+    try {
+      if (dirty) await save()
+      const res = await publishAsset({
+        assetKind: "expert",
+        id: selected.id,
+        includeSkills: false,
       })
       if (res.writeResult.status === "conflict") {
         toast.error(
           tHub("conflict", { rev: res.writeResult.conflict.current_rev })
         )
-      } else if (res.bundledSkillsSkipped.length > 0) {
-        toast(
-          tHub("assetPublishedPartial", {
-            count: res.bundledSkillsSkipped.length,
-          })
+      }
+    } catch (cause) {
+      toast.error(toErrorMessage(cause))
+    } finally {
+      setSyncingKey(null)
+    }
+  }
+
+  const pullPromptFromHub = async (promptId: string) => {
+    if (!promptId || syncingKey) return
+    setSyncingKey(`pull:prompt:${promptId}`)
+    try {
+      await applyAsset({
+        assetKind: "prompt",
+        id: promptId,
+        includeSkills: false,
+      })
+      await reload()
+      if (draft && promptId !== (draft.expert.prompt || selected?.id)) {
+        setDraft({ ...draft, expert: { ...draft.expert, prompt: promptId } })
+      }
+    } catch (cause) {
+      toast.error(toErrorMessage(cause))
+    } finally {
+      setSyncingKey(null)
+    }
+  }
+
+  const pushPromptToHub = async (promptId: string) => {
+    if (!promptId || !canWriteHub || syncingKey) return
+    setSyncingKey(`push:prompt:${promptId}`)
+    try {
+      const res = await publishAsset({
+        assetKind: "prompt",
+        id: promptId,
+        includeSkills: false,
+      })
+      if (res.writeResult.status === "conflict") {
+        toast.error(
+          tHub("conflict", { rev: res.writeResult.conflict.current_rev })
         )
       }
     } catch (cause) {
       toast.error(toErrorMessage(cause))
     } finally {
-      setPublishing(false)
+      setSyncingKey(null)
     }
   }
+
+  const pullSkillFromHub = useCallback(
+    async (skillId: string) => {
+      setSyncingKey(`pull:skill:${skillId}`)
+      try {
+        await applyAsset({
+          assetKind: "skill",
+          id: skillId,
+          includeSkills: false,
+        })
+        await reload()
+        return true
+      } catch (cause) {
+        toast.error(toErrorMessage(cause))
+        return false
+      } finally {
+        setSyncingKey(null)
+      }
+    },
+    [applyAsset, reload]
+  )
+
+  const pushSkillToHub = useCallback(
+    async (skillId: string) => {
+      if (!canWriteHub) return
+      setSyncingKey(`push:skill:${skillId}`)
+      try {
+        const res = await publishAsset({
+          assetKind: "skill",
+          id: skillId,
+          includeSkills: false,
+        })
+        if (res.writeResult.status === "conflict") {
+          toast.error(
+            tHub("conflict", { rev: res.writeResult.conflict.current_rev })
+          )
+        }
+      } catch (cause) {
+        toast.error(toErrorMessage(cause))
+      } finally {
+        setSyncingKey(null)
+      }
+    },
+    [canWriteHub, publishAsset, tHub]
+  )
+
+  const skillCandidates = useMemo(() => {
+    const localSkills = catalog?.skills ?? []
+    if (!hubConfigured || hubOnlySkills.length === 0) return localSkills
+    const seen = new Set(localSkills.map((s) => s.id))
+    return [
+      ...localSkills,
+      ...hubOnlySkills
+        .filter((h) => !seen.has(h.id))
+        .map((h) => ({
+          id: h.id,
+          description: h.meta?.description ?? null,
+        })),
+    ]
+  }, [catalog?.skills, hubConfigured, hubOnlySkills])
 
   const sharedWith = selected
     ? (catalog?.experts.filter(
@@ -431,20 +605,32 @@ export function ExpertEditor({
                 ) : null}
                 {t("save")}
               </Button>
-              {canWriteHub ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void publishToHub()}
-                  disabled={publishing || saving}
-                >
-                  {publishing ? (
-                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <CloudUpload className="mr-1.5 h-3.5 w-3.5" />
-                  )}
-                  {tHub("publishToHub")}
-                </Button>
+              {hubConfigured && expertSyncState === "diff" ? (
+                <div className="flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
+                  <span>{tHub("diffWithHub")}</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-xs"
+                    disabled={syncingKey !== null}
+                    onClick={() => void pullExpertFromHub()}
+                  >
+                    <CloudDownload className="mr-1 h-3 w-3" />
+                    {tHub("pullFromHub")}
+                  </Button>
+                  {canWriteHub ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-1.5 text-xs"
+                      disabled={syncingKey !== null}
+                      onClick={() => void pushExpertToHub()}
+                    >
+                      <CloudUpload className="mr-1 h-3 w-3" />
+                      {tHub("pushToHub")}
+                    </Button>
+                  ) : null}
+                </div>
               ) : null}
               <Button
                 size="sm"
@@ -489,12 +675,15 @@ export function ExpertEditor({
             </div>
 
             {/* 提示词通常很长，默认折叠；切换专家时重新折叠。 */}
-            <details key={selected.id} className="group space-y-1">
+            <details key={selected.id} className="group space-y-2">
               <summary className="flex cursor-pointer items-baseline gap-2 text-xs text-muted-foreground">
                 {t("prompt")}
-                <span className="font-mono">
-                  prompts/{draft.expert.prompt || selected.id}.md
-                </span>
+                <span className="font-mono">prompts/{activePromptId}.md</span>
+                {hubConfigured && promptSyncState === "diff" ? (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    · {tHub("diffWithHub")}
+                  </span>
+                ) : null}
                 {sharedWith.length > 0 ? (
                   <span className="text-amber-600 dark:text-amber-500">
                     {t("promptShared", {
@@ -505,6 +694,66 @@ export function ExpertEditor({
                   </span>
                 ) : null}
               </summary>
+              {hubConfigured &&
+              (sharedPrompts.length > 0 || promptSyncState === "diff") ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  {sharedPrompts.length > 0 ? (
+                    <select
+                      aria-label={tHub("pickHubPrompt")}
+                      value=""
+                      disabled={syncingKey !== null}
+                      onChange={(event) => {
+                        const chosen = event.target.value
+                        if (chosen) void pullPromptFromHub(chosen)
+                      }}
+                      className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                    >
+                      <option value="">{tHub("pickHubPrompt")}…</option>
+                      {sharedPrompts.map((header) => {
+                        const st = promptSyncMap.get(header.id)?.state
+                        const tag =
+                          st === "diff"
+                            ? ` (${tHub("diffWithHub")})`
+                            : st === "hub_only"
+                              ? " (Hub)"
+                              : ""
+                        return (
+                          <option key={header.id} value={header.id}>
+                            {header.id}
+                            {tag}
+                          </option>
+                        )
+                      })}
+                    </select>
+                  ) : null}
+                  {promptSyncState === "diff" ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        disabled={syncingKey !== null}
+                        onClick={() => void pullPromptFromHub(activePromptId)}
+                      >
+                        <CloudDownload className="mr-1 h-3 w-3" />
+                        {tHub("pullFromHub")}
+                      </Button>
+                      {canWriteHub ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-xs"
+                          disabled={syncingKey !== null}
+                          onClick={() => void pushPromptToHub(activePromptId)}
+                        >
+                          <CloudUpload className="mr-1 h-3 w-3" />
+                          {tHub("pushToHub")}
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
               <Textarea
                 className="min-h-48 font-mono text-xs"
                 value={draft.promptText}
@@ -553,11 +802,20 @@ export function ExpertEditor({
                   selected={draft.expert[kind]}
                   candidates={
                     kind === "skills"
-                      ? catalog.skills
+                      ? skillCandidates
                       : catalog[kind].map((id) => ({ id, description: null }))
                   }
                   invalid={catalog.invalid[kind]}
                   usage={usage[kind]}
+                  syncStateOf={
+                    kind === "skills" && hubConfigured
+                      ? (id) => skillSyncMap.get(id)?.state ?? "local_only"
+                      : undefined
+                  }
+                  canWriteHub={canWriteHub}
+                  syncingKey={syncingKey}
+                  onPullSkill={kind === "skills" ? pullSkillFromHub : undefined}
+                  onPushSkill={kind === "skills" ? pushSkillToHub : undefined}
                   onChange={(items) =>
                     setDraft({
                       ...draft,
@@ -789,6 +1047,11 @@ function AssetPicker({
   candidates,
   invalid,
   usage,
+  syncStateOf,
+  canWriteHub = false,
+  syncingKey = null,
+  onPullSkill,
+  onPushSkill,
   onChange,
 }: {
   kind: AssetKind
@@ -796,11 +1059,18 @@ function AssetPicker({
   candidates: { id: string; description: string | null }[]
   invalid: string[]
   usage: Map<string, number>
+  syncStateOf?: (id: string) => HubAssetSyncState
+  canWriteHub?: boolean
+  syncingKey?: string | null
+  onPullSkill?: (id: string) => Promise<boolean>
+  onPushSkill?: (id: string) => Promise<void>
   onChange: (items: string[]) => void
 }) {
   const t = useTranslations("ExpertsSettings")
+  const tHub = useTranslations("HubSync")
   const [query, setQuery] = useState("")
   const [focused, setFocused] = useState<string | null>(selected[0] ?? null)
+  const [reloadTick, setReloadTick] = useState(0)
   const needle = query.trim().toLowerCase()
   const known = new Set(candidates.map((item) => item.id))
   const rows = [
@@ -820,12 +1090,28 @@ function AssetPicker({
         Number(selected.includes(b.id)) - Number(selected.includes(a.id))
     )
 
-  const toggle = (id: string) =>
-    onChange(
-      selected.includes(id)
-        ? selected.filter((item) => item !== id)
-        : [...selected, id]
-    )
+  const toggle = (id: string) => {
+    if (selected.includes(id)) {
+      onChange(selected.filter((item) => item !== id))
+      return
+    }
+    const st = syncStateOf?.(id)
+    if (kind === "skills" && st === "hub_only" && onPullSkill) {
+      void onPullSkill(id).then((ok) => {
+        if (ok) {
+          onChange([...selected, id])
+          setReloadTick((n) => n + 1)
+        }
+      })
+      return
+    }
+    onChange([...selected, id])
+  }
+
+  const focusedCandidate = focused
+    ? (candidates.find((c) => c.id === focused) ?? null)
+    : null
+  const focusedSyncState = focused ? syncStateOf?.(focused) : undefined
 
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
@@ -843,6 +1129,7 @@ function AssetPicker({
             const missing = !known.has(item.id)
             const unsafe = invalid.includes(item.id)
             const count = usage.get(item.id) ?? 0
+            const syncState = syncStateOf?.(item.id)
             return (
               <li
                 key={item.id}
@@ -853,7 +1140,10 @@ function AssetPicker({
               >
                 <Checkbox
                   checked={selected.includes(item.id)}
-                  disabled={unsafe && !selected.includes(item.id)}
+                  disabled={
+                    (unsafe && !selected.includes(item.id)) ||
+                    syncingKey === `pull:skill:${item.id}`
+                  }
                   onCheckedChange={() => toggle(item.id)}
                   aria-label={item.id}
                 />
@@ -863,18 +1153,34 @@ function AssetPicker({
                   className={cn(
                     "min-w-0 flex-1 truncate text-left font-mono text-xs",
                     missing && "text-destructive line-through",
-                    unsafe && "text-destructive"
+                    unsafe && "text-destructive",
+                    syncState === "hub_only" && "text-muted-foreground"
                   )}
                   title={
                     missing
                       ? t("missing")
                       : unsafe
                         ? t("issues.invalid-id")
-                        : item.id
+                        : syncState === "diff"
+                          ? `${item.id} · ${tHub("diffWithHub")}`
+                          : item.id
                   }
                 >
                   {item.id}
                 </button>
+                {syncingKey === `pull:skill:${item.id}` ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+                ) : syncState === "hub_only" ? (
+                  <Cloud
+                    className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                    aria-label="Hub"
+                  />
+                ) : syncState === "diff" ? (
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                    title={tHub("diffWithHub")}
+                  />
+                ) : null}
                 {unsafe ? (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                 ) : null}
@@ -894,7 +1200,25 @@ function AssetPicker({
           ) : null}
         </ul>
       </div>
-      <AssetDetail kind={kind} id={focused} usage={usage} />
+      <AssetDetail
+        kind={kind}
+        id={focused}
+        usage={usage}
+        reloadTick={reloadTick}
+        syncState={focusedSyncState}
+        hubDescription={focusedCandidate?.description ?? null}
+        canWriteHub={canWriteHub}
+        syncingKey={syncingKey}
+        onPullSkill={
+          onPullSkill
+            ? async (skillId) => {
+                const ok = await onPullSkill(skillId)
+                if (ok) setReloadTick((n) => n + 1)
+              }
+            : undefined
+        }
+        onPushSkill={onPushSkill}
+      />
     </div>
   )
 }
@@ -904,33 +1228,51 @@ function AssetDetail({
   kind,
   id,
   usage,
+  reloadTick = 0,
+  syncState,
+  hubDescription = null,
+  canWriteHub = false,
+  syncingKey = null,
+  onPullSkill,
+  onPushSkill,
 }: {
   kind: AssetKind
   id: string | null
   usage: Map<string, number>
+  reloadTick?: number
+  syncState?: HubAssetSyncState
+  hubDescription?: string | null
+  canWriteHub?: boolean
+  syncingKey?: string | null
+  onPullSkill?: (id: string) => Promise<void>
+  onPushSkill?: (id: string) => Promise<void>
 }) {
   const t = useTranslations("ExpertsSettings")
+  const tHub = useTranslations("HubSync")
   // 结果带上请求键：键和当前不一致就是还在加载，不需要单独的 loading 状态。
   const [result, setResult] = useState<{
     key: string
     text: string | null
   } | null>(null)
-  const key = `${kind}/${id}`
+  const key = `${kind}/${id}/${reloadTick}`
 
   useEffect(() => {
-    if (!id) return
+    if (!id || syncState === "hub_only") return
     let active = true
     call<string | null>("expert.asset", { kind, id }).then(
-      (text) => active && setResult({ key: `${kind}/${id}`, text }),
-      () => active && setResult({ key: `${kind}/${id}`, text: null })
+      (text) =>
+        active && setResult({ key: `${kind}/${id}/${reloadTick}`, text }),
+      () =>
+        active && setResult({ key: `${kind}/${id}/${reloadTick}`, text: null })
     )
     return () => {
       active = false
     }
-  }, [kind, id])
+  }, [kind, id, reloadTick, syncState])
 
-  const loading = result?.key !== key
-  const text = loading ? null : result.text
+  const loading = syncState !== "hub_only" && result?.key !== key
+  const text =
+    loading || syncState === "hub_only" ? null : (result?.text ?? null)
   if (!id)
     return <p className="p-4 text-xs text-muted-foreground">{t("pickAsset")}</p>
   const body =
@@ -939,13 +1281,60 @@ function AssetDetail({
       : text
   return (
     <div className="min-h-0 min-w-0 overflow-auto p-4">
-      <div className="mb-3 flex items-baseline gap-2">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
         <h4 className="font-mono text-sm font-semibold">{id}</h4>
         <span className="text-xs text-muted-foreground">
           {t("usedBy", { count: usage.get(id) ?? 0 })}
         </span>
+        {kind === "skills" && syncState === "diff" ? (
+          <div className="ml-auto flex items-center gap-1.5">
+            <span className="text-xs text-amber-600 dark:text-amber-400">
+              {tHub("diffWithHub")}
+            </span>
+            {onPullSkill ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-xs"
+                disabled={syncingKey !== null}
+                onClick={() => void onPullSkill(id)}
+              >
+                <CloudDownload className="mr-1 h-3 w-3" />
+                {tHub("pullFromHub")}
+              </Button>
+            ) : null}
+            {canWriteHub && onPushSkill ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-xs"
+                disabled={syncingKey !== null}
+                onClick={() => void onPushSkill(id)}
+              >
+                <CloudUpload className="mr-1 h-3 w-3" />
+                {tHub("pushToHub")}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        {kind === "skills" && syncState === "hub_only" && onPullSkill ? (
+          <Button
+            size="sm"
+            variant="outline"
+            className="ml-auto h-6 px-2 text-xs"
+            disabled={syncingKey !== null}
+            onClick={() => void onPullSkill(id)}
+          >
+            <CloudDownload className="mr-1 h-3 w-3" />
+            {tHub("pullFromHub")}
+          </Button>
+        ) : null}
       </div>
-      {loading ? (
+      {syncState === "hub_only" ? (
+        hubDescription ? (
+          <p className="text-xs text-muted-foreground">{hubDescription}</p>
+        ) : null
+      ) : loading ? (
         <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
       ) : !body ? (
         <p className="text-xs text-muted-foreground">{t("noDetail")}</p>

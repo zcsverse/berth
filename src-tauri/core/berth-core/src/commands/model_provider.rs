@@ -460,9 +460,8 @@ pub async fn create_model_provider(
     overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>,
     discovery_json: Option<String>,
 ) -> Result<ModelProviderInfo, AppCommandError> {
-    let db = &core.db;
-    let created = create_model_provider_core(
-        db,
+    crate::model_provider::hub_sync::create_provider(
+        core,
         name,
         api_url,
         api_key,
@@ -474,10 +473,7 @@ pub async fn create_model_provider(
         overlays,
         discovery_json,
     )
-    .await?;
-    let emitter = core.emitter.clone();
-    crate::event_bridge::emit_event(&emitter, "provider-usage:changed", created.id);
-    Ok(created)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,10 +491,8 @@ pub async fn update_model_provider(
     kind: Option<String>,
     discovery_json: Option<String>,
 ) -> Result<ModelProviderInfo, AppCommandError> {
-    let db = &core.db;
-    let emitter = core.emitter.clone();
-    update_model_provider_and_refresh(
-        db,
+    crate::model_provider::hub_sync::update_provider(
+        core,
         id,
         name,
         api_url,
@@ -510,7 +504,6 @@ pub async fn update_model_provider(
         overlays,
         kind,
         discovery_json,
-        &emitter,
     )
     .await
 }
@@ -519,11 +512,7 @@ pub async fn delete_model_provider(
     core: &crate::Core,
     id: i32,
 ) -> Result<(), AppCommandError> {
-    let db = &core.db;
-    delete_model_provider_core(db, id).await?;
-    let emitter = core.emitter.clone();
-    crate::event_bridge::emit_event(&emitter, "provider-usage:changed", id);
-    Ok(())
+    crate::model_provider::hub_sync::delete_provider(core, id).await
 }
 
 // ---------------------------------------------------------------------------

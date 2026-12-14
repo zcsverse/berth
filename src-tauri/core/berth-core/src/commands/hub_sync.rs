@@ -116,7 +116,23 @@ pub fn start_background_bridge(
         loop {
             match rx.recv().await {
                 Ok(HubSyncEngineEvent::Change(header)) => {
+                    let is_provider = header.kind == SyncKind::Provider;
                     emit_event(&emitter, EVENT_HUB_SYNC_CHANGE, &header);
+                    if is_provider {
+                        let conn = conn.clone();
+                        let data_dir = data_dir.clone();
+                        let engine = engine.clone();
+                        let emitter = emitter.clone();
+                        crate::rt::spawn(async move {
+                            if let Err(err) = crate::model_provider::hub_sync::reconcile(
+                                &conn, &data_dir, &engine, &emitter,
+                            )
+                            .await
+                            {
+                                tracing::debug!("[hub_sync] 服务商变更同步失败: {err}");
+                            }
+                        });
+                    }
                 }
                 Ok(HubSyncEngineEvent::CatalogSynced { latest_seq, count }) => {
                     emit_event(
@@ -124,14 +140,24 @@ pub fn start_background_bridge(
                         EVENT_HUB_SYNC_CATALOG_SYNCED,
                         json!({ "latestSeq": latest_seq, "count": count }),
                     );
-                    spawn_reconcile_task(conn.clone(), data_dir.clone(), engine.clone());
+                    spawn_reconcile_task(
+                        conn.clone(),
+                        data_dir.clone(),
+                        engine.clone(),
+                        Some(emitter.clone()),
+                    );
                 }
                 Ok(HubSyncEngineEvent::Status(status)) => {
                     let became_online = !was_online && status.configured && status.online;
                     was_online = status.online;
                     emit_event(&emitter, EVENT_HUB_SYNC_STATUS, &status);
                     if became_online {
-                        spawn_reconcile_task(conn.clone(), data_dir.clone(), engine.clone());
+                        spawn_reconcile_task(
+                            conn.clone(),
+                            data_dir.clone(),
+                            engine.clone(),
+                            Some(emitter.clone()),
+                        );
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -158,6 +184,7 @@ pub fn schedule_local_device_projects_reconcile(core: &crate::Core) {
         core.db.conn.clone(),
         core.data_dir.clone(),
         core.hub_sync.clone(),
+        Some(core.emitter.clone()),
     );
 }
 
@@ -165,10 +192,20 @@ fn spawn_reconcile_task(
     conn: sea_orm::DatabaseConnection,
     data_dir: PathBuf,
     engine: Arc<HubSyncEngine>,
+    emitter: Option<EventEmitter>,
 ) {
     crate::rt::spawn(async move {
         if let Err(err) = reconcile_local_device_projects(&conn, &data_dir, &engine).await {
             tracing::debug!("[hub_sync] 本机项目自动对齐跳过或失败: {err}");
+        }
+        reconcile_local_hub_assets(&data_dir, &engine).await;
+        if let Some(emitter) = emitter {
+            if let Err(err) =
+                crate::model_provider::hub_sync::reconcile(&conn, &data_dir, &engine, &emitter)
+                    .await
+            {
+                tracing::debug!("[hub_sync] 共享模型服务商自动对齐跳过或失败: {err}");
+            }
         }
     });
 }
@@ -186,11 +223,11 @@ pub struct ReconcileSummary {
     pub conflicts: usize,
 }
 
-/// 将本机**显式勾选共享**的项目（`folder.id > 0` 且在 `hub_shared_folders.json` 白名单内）幂等对齐到 Hub `device_project` 目录：
+/// 将本机全部已注册项目（`folder.id > 0` 且非 Chat）幂等对齐到 Hub `device_project` 目录：
 /// - 仅在已配置且在线时运行；
-/// - 未勾选的本机项目与历史目录绝不自动上传；
-/// - 仅对新增或 `name` / `deviceName` / `gitRemote` 发生变化的条目调用 `put_item`（未变化 0 带宽）；
-/// - 取消勾选或本机已删除但 Hub 仍存在的本节点条目自动调用 `delete_item` 清理墓碑（绝不删除本机目录文件）。
+/// - 通过 Hub 注册的设备自动同步全部已注册项目，组网内所有设备开箱可见；
+/// - 仅对新增或 `name` / `deviceName` / `gitRemote` / 空间元数据发生变化的条目调用 `put_item`（未变化 0 带宽）；
+/// - 本机已移除但 Hub 仍存在的本节点条目自动调用 `delete_item` 清理墓碑（绝不删除本机目录文件）。
 pub async fn reconcile_local_device_projects(
     conn: &sea_orm::DatabaseConnection,
     data_dir: &Path,
@@ -205,19 +242,17 @@ pub async fn reconcile_local_device_projects(
         return Ok(ReconcileSummary::default());
     };
 
-    let shared_folder_ids = load_shared_folder_ids(data_dir);
     let folders = berth_project_core::service::folder_service::list_all_folder_details(conn)
         .await
         .map_err(|err| HubSyncClientError::Mesh(berth_mesh::MeshError::Hub(err.to_string())))?;
 
     let mut desired: HashMap<String, (DeviceProjectMeta, DeviceProjectBody)> = HashMap::new();
-    // O01：显式勾选共享但当前磁盘暂不可访问（如外接盘卸载）的目录，跳过上传但绝不误判为取消共享而发删除。
+    // O01：本机已注册但当前磁盘暂不可访问（如外接盘卸载）的目录，跳过上传但绝不误判为移除而发删除。
     let mut temporarily_unavailable: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     for folder in folders {
         if folder.id <= 0
             || folder.kind == berth_project_core::entities::folder::FolderKind::Chat
-            || !shared_folder_ids.contains(&folder.id)
         {
             continue;
         }
@@ -1051,6 +1086,7 @@ pub struct LocalExpertAsset {
     pub name: String,
     pub prompt: Option<String>,
     pub skills: Vec<String>,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1058,6 +1094,7 @@ pub struct LocalExpertAsset {
 pub struct LocalPromptAsset {
     pub id: String,
     pub size_bytes: u64,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1066,6 +1103,7 @@ pub struct LocalSkillAsset {
     pub id: String,
     pub description: Option<String>,
     pub file_count: usize,
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1225,6 +1263,44 @@ fn collect_skill_text_files(
     Ok((files, total_bytes))
 }
 
+fn short_sha256_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn hash_prompt_asset(markdown: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(markdown.as_bytes());
+    short_sha256_hex(hasher)
+}
+
+fn hash_expert_asset(config: &Value, prompt_markdown: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    let canonical = serde_json::to_string(config).unwrap_or_default();
+    hasher.update(canonical.as_bytes());
+    hasher.update([0]);
+    if let Some(md) = prompt_markdown {
+        hasher.update(md.as_bytes());
+    }
+    short_sha256_hex(hasher)
+}
+
+fn hash_skill_files(files: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (rel, text) in files {
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(text.as_bytes());
+        hasher.update([0]);
+    }
+    short_sha256_hex(hasher)
+}
+
 fn sync_kind_for_asset(asset_kind: &str) -> Result<SyncKind, HubSyncCommandError> {
     match asset_kind {
         "expert" => Ok(SyncKind::Expert),
@@ -1318,11 +1394,20 @@ pub async fn list_local_assets_core(
                             .collect()
                     })
                     .unwrap_or_default();
+                let prompt_md = prompt
+                    .as_deref()
+                    .filter(|pname| validate_asset_id(pname).is_ok())
+                    .and_then(|pname| {
+                        std::fs::read_to_string(base.join("prompts").join(format!("{pname}.md")))
+                            .ok()
+                    });
+                let content_hash = hash_expert_asset(&val, prompt_md.as_deref());
                 snapshot.experts.push(LocalExpertAsset {
                     id: stem.to_string(),
                     name,
                     prompt,
                     skills,
+                    content_hash,
                 });
             }
             snapshot.experts.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1339,10 +1424,13 @@ pub async fn list_local_assets_core(
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let markdown = std::fs::read_to_string(&path).unwrap_or_default();
+                let size_bytes = markdown.len() as u64;
+                let content_hash = hash_prompt_asset(&markdown);
                 snapshot.prompts.push(LocalPromptAsset {
                     id: stem.to_string(),
                     size_bytes,
+                    content_hash,
                 });
             }
             snapshot.prompts.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1363,17 +1451,30 @@ pub async fn list_local_assets_core(
                 if id.starts_with('.') {
                     continue;
                 }
-                let skill_md_path = path.join("SKILL.md");
-                let description = std::fs::read_to_string(&skill_md_path)
-                    .ok()
-                    .and_then(|content| extract_skill_description(&content));
-                let file_count = std::fs::read_dir(&path)
-                    .map(|iter| iter.flatten().count())
-                    .unwrap_or(0);
+                let (description, file_count, content_hash) =
+                    match collect_skill_text_files(&path) {
+                        Ok((files, _)) => (
+                            files
+                                .get("SKILL.md")
+                                .and_then(|content| extract_skill_description(content)),
+                            files.len(),
+                            Some(hash_skill_files(&files)),
+                        ),
+                        Err(_) => {
+                            let desc = std::fs::read_to_string(path.join("SKILL.md"))
+                                .ok()
+                                .and_then(|content| extract_skill_description(&content));
+                            let count = std::fs::read_dir(&path)
+                                .map(|iter| iter.flatten().count())
+                                .unwrap_or(0);
+                            (desc, count, None)
+                        }
+                    };
                 snapshot.skills.push(LocalSkillAsset {
                     id,
                     description,
                     file_count,
+                    content_hash,
                 });
             }
             snapshot.skills.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1411,6 +1512,7 @@ async fn publish_single_skill_to_hub(
     let description = files
         .get("SKILL.md")
         .and_then(|content| extract_skill_description(content));
+    let content_hash = hash_skill_files(&files);
     let kind = SyncKind::Custom("skill".into());
     let base_rev = resolve_base_rev(engine, &kind, id, explicit_base_rev);
     let meta = json!({
@@ -1418,6 +1520,7 @@ async fn publish_single_skill_to_hub(
         "description": description,
         "fileCount": files.len(),
         "totalBytes": total_bytes,
+        "contentHash": content_hash,
     });
     let body = json!({
         "files": files,
@@ -1499,12 +1602,14 @@ pub async fn publish_asset_core(
                 }
             }
 
+            let content_hash = hash_expert_asset(&config, prompt_markdown.as_deref());
             let resolved_rev = resolve_base_rev(engine, &kind, &clean_id, base_rev);
             let meta = json!({
                 "name": name,
                 "prompt": prompt_name,
                 "hasPrompt": prompt_markdown.is_some(),
                 "skills": skills,
+                "contentHash": content_hash,
             });
             let body = json!({
                 "config": config,
@@ -1527,10 +1632,12 @@ pub async fn publish_asset_core(
                     code: "hub_error",
                     message: format!("读取本机提示词失败: {err}"),
                 })?;
+            let content_hash = hash_prompt_asset(&markdown);
             let resolved_rev = resolve_base_rev(engine, &kind, &clean_id, base_rev);
             let meta = json!({
                 "name": clean_id,
                 "sizeBytes": markdown.len(),
+                "contentHash": content_hash,
             });
             let body = json!({
                 "markdown": markdown,
@@ -1557,6 +1664,81 @@ pub async fn publish_asset_core(
             code: "hub_error",
             message: format!("不支持的资产类型: {asset_kind}"),
         }),
+    }
+}
+
+/// 接入 Hub 并在线时，自动将本机独有（Hub 上尚不存在）的专家、提示词与轻量 Skills 登记到 Hub。
+/// - Hub 已有同名条目时绝不静默覆盖（哪怕内容 hash 不同），留给前端通过 `contentHash` 提示差异由用户决定。
+pub async fn reconcile_local_hub_assets(data_dir: &Path, engine: &HubSyncEngine) {
+    let status = engine.status();
+    if !status.configured || !status.online {
+        return;
+    }
+    let Ok(local) = list_local_assets_core(data_dir).await else {
+        return;
+    };
+
+    let existing_prompts: std::collections::HashSet<String> = engine
+        .list_catalog(Some(SyncKind::Custom("prompt".into())))
+        .into_iter()
+        .filter(|h| !h.deleted)
+        .map(|h| h.id)
+        .collect();
+    for item in &local.prompts {
+        if existing_prompts.contains(&item.id) {
+            continue;
+        }
+        let _ = publish_asset_core(
+            data_dir,
+            engine,
+            "prompt".into(),
+            item.id.clone(),
+            None,
+            false,
+        )
+        .await;
+    }
+
+    let existing_skills: std::collections::HashSet<String> = engine
+        .list_catalog(Some(SyncKind::Custom("skill".into())))
+        .into_iter()
+        .filter(|h| !h.deleted)
+        .map(|h| h.id)
+        .collect();
+    for item in &local.skills {
+        if item.content_hash.is_none() || existing_skills.contains(&item.id) {
+            continue;
+        }
+        let _ = publish_asset_core(
+            data_dir,
+            engine,
+            "skill".into(),
+            item.id.clone(),
+            None,
+            false,
+        )
+        .await;
+    }
+
+    let existing_experts: std::collections::HashSet<String> = engine
+        .list_catalog(Some(SyncKind::Expert))
+        .into_iter()
+        .filter(|h| !h.deleted)
+        .map(|h| h.id)
+        .collect();
+    for item in &local.experts {
+        if existing_experts.contains(&item.id) {
+            continue;
+        }
+        let _ = publish_asset_core(
+            data_dir,
+            engine,
+            "expert".into(),
+            item.id.clone(),
+            None,
+            false,
+        )
+        .await;
     }
 }
 
@@ -1977,49 +2159,16 @@ mod tests {
             .await
             .expect("add b");
 
-        // 0. R12：默认未勾选任何项目时绝不自动上传历史/私有目录。
-        let unshared = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
-            .await
-            .expect("unshared reconcile");
-        assert_eq!(
-            unshared,
-            ReconcileSummary {
-                upserted: 0,
-                deleted: 0,
-                skipped: 0,
-                conflicts: 0,
-            }
-        );
-        assert_eq!(engine.status().last_seq, 0);
-
-        // 显式仅勾选 A：只有 A 同步上 Hub，B 保持私有。
-        save_shared_folder_ids(dev_dir.path(), &BTreeSet::from([row_a.id]))
-            .expect("share only a");
-        let only_a = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
-            .await
-            .expect("only a reconcile");
-        assert_eq!(
-            only_a,
-            ReconcileSummary {
-                upserted: 1,
-                deleted: 0,
-                skipped: 0,
-                conflicts: 0,
-            }
-        );
-
-        // 再显式勾选 B：补充写入 B，A 跳过。
-        save_shared_folder_ids(dev_dir.path(), &BTreeSet::from([row_a.id, row_b.id]))
-            .expect("share a and b");
+        // 1. 接入 Hub 后自动全量同步本机已注册项目，无需手动勾选共享。
         let first = reconcile_local_device_projects(&db.conn, dev_dir.path(), &engine)
             .await
             .expect("first reconcile");
         assert_eq!(
             first,
             ReconcileSummary {
-                upserted: 1,
+                upserted: 2,
                 deleted: 0,
-                skipped: 1,
+                skipped: 0,
                 conflicts: 0,
             }
         );
@@ -2105,18 +2254,13 @@ mod tests {
         assert!(proj_b.path().is_dir(), "软删除 Hub 条目绝不能删除本机目录");
         assert_eq!(engine.list_catalog(Some(SyncKind::DeviceProject)).len(), 1);
 
-        // 5. R14：重启引擎后，同路径显式重新添加并勾选共享：携带墓碑 revision 成功重新注册，不冲突。
+        // 5. R14：重启引擎后，同路径重新添加：携带墓碑 revision 成功重新注册，不冲突。
         let restarted_engine =
             HubSyncEngine::open(dev_dir.path(), HubSyncCacheConfig::default()).expect("reopen");
         restarted_engine.sync_once().await.expect("resync");
-        let row_b_readded = folder_service::add_folder(&db.conn, &path_b)
+        let _row_b_readded = folder_service::add_folder(&db.conn, &path_b)
             .await
             .expect("readd b");
-        save_shared_folder_ids(
-            dev_dir.path(),
-            &BTreeSet::from([row_a.id, row_b_readded.id]),
-        )
-        .expect("reshare b");
         let after_readd =
             reconcile_local_device_projects(&db.conn, dev_dir.path(), &restarted_engine)
                 .await

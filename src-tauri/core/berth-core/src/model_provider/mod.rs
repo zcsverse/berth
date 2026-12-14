@@ -25,6 +25,7 @@
 pub mod balance;
 pub mod binding;
 pub mod declared;
+pub mod hub_sync;
 pub mod usage;
 pub mod import;
 pub mod injection;

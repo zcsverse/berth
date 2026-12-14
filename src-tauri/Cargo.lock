@@ -677,7 +677,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "berth-cli"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "async-trait",
  "berth-control-proto",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "berth-control-proto"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "berth-core"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "berth-group"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "agent-client-protocol",
  "berth-project-core",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "berth-gui"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "berth-mesh"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "base64 0.22.1",
  "berth-node",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "berth-node"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "berth-plugin-api"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "base64 0.22.1",
  "berth-tool-core",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "berth-project-core"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "async-trait",
  "berth-tool-core",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "berth-provider-proxy"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "bytes",
  "http",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "berth-remote-env"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "async-trait",
  "berth-node",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-engine"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "berth-term-proto",
  "chrono",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-ipc"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "berth-term-os",
  "libc",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-os"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "berth-term-types",
  "libc",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-proto"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "berth-term-types",
  "bincode",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-pty"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "berth-term-os",
  "berth-term-types",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-sdk"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "berth-term-ipc",
  "berth-term-os",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-server"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "async-recursion",
  "berth-control-proto",
@@ -1105,14 +1105,14 @@ dependencies = [
 
 [[package]]
 name = "berth-term-types"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "berth-tool-core"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "dirs 6.0.0",
  "rusqlite",
@@ -9039,7 +9039,7 @@ dependencies = [
 [[package]]
 name = "tauri"
 version = "3.0.0-alpha.6"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9086,7 +9086,7 @@ dependencies = [
 [[package]]
 name = "tauri-build"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "anyhow",
  "cargo_toml",
@@ -9108,7 +9108,7 @@ dependencies = [
 [[package]]
 name = "tauri-codegen"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "base64 0.23.1",
  "brotli",
@@ -9134,7 +9134,7 @@ dependencies = [
 [[package]]
 name = "tauri-macros"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -9147,7 +9147,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "anyhow",
  "glob",
@@ -9337,7 +9337,7 @@ dependencies = [
 [[package]]
 name = "tauri-runtime"
 version = "3.0.0-alpha.5"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "cookie",
  "dpi",
@@ -9357,7 +9357,7 @@ dependencies = [
 [[package]]
 name = "tauri-runtime-cef"
 version = "3.0.0-alpha.7"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "base64 0.22.1",
  "cef",
@@ -9395,7 +9395,7 @@ dependencies = [
 [[package]]
 name = "tauri-utils"
 version = "3.0.0-alpha.4"
-source = "git+https://github.com/zcsverse/tauri?rev=6366d455b626307cfeb0ed330f50b682b46a8d10#6366d455b626307cfeb0ed330f50b682b46a8d10"
+source = "git+https://github.com/zcsverse/tauri?rev=abcc6aead0062bbe38175f9e0ec0167237ce014b#abcc6aead0062bbe38175f9e0ec0167237ce014b"
 dependencies = [
  "anyhow",
  "brotli",

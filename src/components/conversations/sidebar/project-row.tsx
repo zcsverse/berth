@@ -2,14 +2,7 @@
 
 import { memo, useCallback, useState, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
-import {
-  Cloud,
-  CloudOff,
-  MoreHorizontal,
-  PencilLine,
-  Pin,
-  XCircle,
-} from "lucide-react"
+import { MoreHorizontal, PencilLine, Pin, XCircle } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -55,8 +48,6 @@ export const ProjectRow = memo(function ProjectRow({
   onRemoveFromWorkspace,
   onRename,
   onSetPinned,
-  sharedToHub = false,
-  onToggleShareToHub,
 }: {
   /** 主成员 id：项目的名称、置顶记在它的项目记录上。 */
   folderId: number
@@ -78,14 +69,10 @@ export const ProjectRow = memo(function ProjectRow({
   onRemoveFromWorkspace: (folderId: number) => void
   onRename: (folderId: number, name: string) => void
   onSetPinned: (folderId: number, pinned: boolean) => void
-  /** 是否已显式共享到 Hub（仅本机项目在配置 Hub 时生效）。 */
-  sharedToHub?: boolean
-  onToggleShareToHub?: (folderId: number, shared: boolean) => void
 }) {
   // Own the translations here rather than receiving `t` as a prop: next-intl
   // returns a fresh `t` on every parent render, which would defeat this memo.
   const t = useTranslations("Folder.sidebar")
-  const tHub = useTranslations("HubSync")
 
   // 重命名对话框与 ContextMenu 平级，菜单选中关闭后它还在。初值是当前项目名。
   const [renameOpen, setRenameOpen] = useState(false)
@@ -180,18 +167,6 @@ export const ProjectRow = memo(function ProjectRow({
                 <PencilLine className="h-4 w-4" />
                 {t("folderHeaderMenu.renameProject")}
               </ContextMenuItem>
-              {onToggleShareToHub ? (
-                <ContextMenuItem
-                  onSelect={() => onToggleShareToHub(folderId, !sharedToHub)}
-                >
-                  {sharedToHub ? (
-                    <CloudOff className="h-4 w-4" />
-                  ) : (
-                    <Cloud className="h-4 w-4" />
-                  )}
-                  {sharedToHub ? tHub("unshareProject") : tHub("shareProject")}
-                </ContextMenuItem>
-              ) : null}
               <ContextMenuSeparator />
               <ContextMenuItem
                 variant="destructive"

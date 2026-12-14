@@ -718,6 +718,14 @@ impl Node {
             .expect("node push sinks lock")
             .remove(&stream_id);
     }
+
+    /// 节点当前是否明确处于离线或永久失败态（权威来源：`berth_node::client::Client::status`）。
+    pub(crate) fn is_disconnected(&self) -> bool {
+        matches!(
+            &*self.data.status().borrow(),
+            client::Status::Offline { .. } | client::Status::Failed { .. }
+        )
+    }
 }
 
 /// 供 `remote_env` 复用的目标设备解析结果（含在线节点连接与目标系统信息）。
@@ -911,6 +919,9 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
             // 偶发丢一次心跳都会很快连上）；每次重连失败都会更新状态，届时再判。报过的断开恢复时再报一条，带断了多久。
             match &current {
                 client::Status::Offline { error, reason_code, .. } => {
+                    if down_since.is_none() {
+                        workspace::abort_device_fetches(id);
+                    }
                     let since = *down_since.get_or_insert_with(std::time::Instant::now);
                     if since.elapsed() >= DOWN_REPORT_AFTER && !down_reported {
                         down_reported = true;
@@ -918,6 +929,9 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
                     }
                 }
                 client::Status::Failed { error, reason_code } => {
+                    if down_since.is_none() {
+                        workspace::abort_device_fetches(id);
+                    }
                     down_since.get_or_insert_with(std::time::Instant::now);
                     if !down_reported {
                         down_reported = true;

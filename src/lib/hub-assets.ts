@@ -27,11 +27,13 @@ export interface SharedExpertMeta {
   prompt?: string | null
   hasPrompt?: boolean
   skills?: string[]
+  contentHash?: string
 }
 
 export interface SharedPromptMeta {
   name?: string
   sizeBytes?: number
+  contentHash?: string
 }
 
 export interface SharedSkillMeta {
@@ -39,6 +41,22 @@ export interface SharedSkillMeta {
   description?: string | null
   fileCount?: number
   totalBytes?: number
+  contentHash?: string
+}
+
+/** 单条资产与 Hub 的轻量 hash 比对状态（零正文下载）。 */
+export type HubAssetSyncState = "synced" | "diff" | "hub_only" | "local_only"
+
+function computeSyncState(
+  localHash: string | null | undefined,
+  hasLocal: boolean,
+  hubHeader: SyncItemHeader<{ contentHash?: string }> | undefined
+): HubAssetSyncState {
+  if (!hubHeader) return "local_only"
+  if (!hasLocal) return "hub_only"
+  const hubHash = hubHeader.meta?.contentHash
+  if (hubHash && localHash && hubHash !== localHash) return "diff"
+  return "synced"
 }
 
 const EMPTY_LOCAL: LocalHubAssetsSnapshot = {
@@ -186,6 +204,84 @@ export function useSharedHubAssets() {
     [skillHeaders]
   )
 
+  const hubConfigured = Boolean(status?.configured)
+
+  const expertSyncMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        state: HubAssetSyncState
+        hubHeader?: SyncItemHeader<SharedExpertMeta>
+      }
+    >()
+    const hubById = new Map(sharedExperts.map((h) => [h.id, h]))
+    const localById = new Map(localAssets.experts.map((a) => [a.id, a]))
+    const ids = new Set([...hubById.keys(), ...localById.keys()])
+    for (const id of ids) {
+      const local = localById.get(id)
+      const hub = hubById.get(id)
+      map.set(id, {
+        state: computeSyncState(local?.contentHash, Boolean(local), hub),
+        hubHeader: hub,
+      })
+    }
+    return map
+  }, [localAssets.experts, sharedExperts])
+
+  const promptSyncMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        state: HubAssetSyncState
+        hubHeader?: SyncItemHeader<SharedPromptMeta>
+      }
+    >()
+    const hubById = new Map(sharedPrompts.map((h) => [h.id, h]))
+    const localById = new Map(localAssets.prompts.map((a) => [a.id, a]))
+    const ids = new Set([...hubById.keys(), ...localById.keys()])
+    for (const id of ids) {
+      const local = localById.get(id)
+      const hub = hubById.get(id)
+      map.set(id, {
+        state: computeSyncState(local?.contentHash, Boolean(local), hub),
+        hubHeader: hub,
+      })
+    }
+    return map
+  }, [localAssets.prompts, sharedPrompts])
+
+  const skillSyncMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        state: HubAssetSyncState
+        hubHeader?: SyncItemHeader<SharedSkillMeta>
+      }
+    >()
+    const hubById = new Map(sharedSkills.map((h) => [h.id, h]))
+    const localById = new Map(localAssets.skills.map((a) => [a.id, a]))
+    const ids = new Set([...hubById.keys(), ...localById.keys()])
+    for (const id of ids) {
+      const local = localById.get(id)
+      const hub = hubById.get(id)
+      map.set(id, {
+        state: computeSyncState(local?.contentHash, Boolean(local), hub),
+        hubHeader: hub,
+      })
+    }
+    return map
+  }, [localAssets.skills, sharedSkills])
+
+  const hubOnlyExperts = useMemo(() => {
+    const localIds = new Set(localAssets.experts.map((a) => a.id))
+    return sharedExperts.filter((h) => !localIds.has(h.id))
+  }, [localAssets.experts, sharedExperts])
+
+  const hubOnlySkills = useMemo(() => {
+    const localIds = new Set(localAssets.skills.map((a) => a.id))
+    return sharedSkills.filter((h) => !localIds.has(h.id))
+  }, [localAssets.skills, sharedSkills])
+
   const publishAsset = useCallback(
     async (params: {
       assetKind: HubAssetKind
@@ -239,15 +335,22 @@ export function useSharedHubAssets() {
 
   return {
     status,
+    hubConfigured,
     canWrite: canWriteHubSync(status),
     loading,
     sharedExperts,
     sharedPrompts,
     sharedSkills,
+    hubOnlyExperts,
+    hubOnlySkills,
+    expertSyncMap,
+    promptSyncMap,
+    skillSyncMap,
     localAssets,
     publishAsset,
     applyAsset,
     deleteSharedAsset,
+    reloadLocal,
     refresh,
   }
 }

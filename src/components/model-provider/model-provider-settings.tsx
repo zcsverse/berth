@@ -57,8 +57,8 @@ import {
 } from "@/components/model-provider/endpoint-list"
 import { LoginCardDetail } from "@/components/model-provider/login-card-detail"
 import { ProviderSubscriptionSection } from "@/components/model-provider/provider-subscription-section"
-import { HubSharedProvidersSection } from "@/components/hub-sync/hub-shared-providers-section"
 import { ProviderTokenUsage } from "@/components/model-provider/provider-token-usage"
+import { subscribeModelProvidersChanged } from "@/lib/transport"
 import {
   createModelProvider,
   deleteModelProvider,
@@ -409,6 +409,27 @@ export function ModelProviderSettings() {
 
   useEffect(() => {
     loadProviders().catch(console.error)
+  }, [loadProviders])
+
+  useEffect(() => {
+    let alive = true
+    let unsub: (() => void) | null = null
+    void subscribeModelProvidersChanged(() => {
+      if (!alive) return
+      void loadProviders()
+    })
+      .then((fn) => {
+        if (alive) {
+          unsub = fn
+        } else {
+          fn()
+        }
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+      unsub?.()
+    }
   }, [loadProviders])
 
   // 选中行被删/被过滤时回落到空态。
@@ -856,10 +877,6 @@ export function ModelProviderSettings() {
           </div>
         )}
       </SettingsSplit>
-      <HubSharedProvidersSection
-        localProviders={providers}
-        onApplied={loadProviders}
-      />
     </div>
   )
 }

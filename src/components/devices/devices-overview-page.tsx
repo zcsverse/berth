@@ -88,7 +88,6 @@ import {
   removeDevice,
   restartDeviceServe,
   setDeviceProbeConfig,
-  showDeviceProject,
   useDevicesPanelStore,
   useDeviceSnapshotStore,
   type Device,
@@ -210,7 +209,6 @@ export function DevicesOverviewPage() {
 
   // 项目筛选状态
   const [projectQuery, setProjectQuery] = useState("")
-  const [shownOnly, setShownOnly] = useState(false)
 
   // 远端目录浏览器状态
   const [browsingRemote, setBrowsingRemote] = useState(false)
@@ -289,7 +287,6 @@ export function DevicesOverviewPage() {
   // 切换选中设备时刷新概览并重置筛选/目录浏览（保留监控/项目 Tab 选择）
   useEffect(() => {
     setProjectQuery("")
-    setShownOnly(false)
     setBrowsingRemote(false)
     if (selected === 0) {
       setOverview(null)
@@ -540,16 +537,12 @@ export function DevicesOverviewPage() {
   const filteredRemoteProjects = useMemo(() => {
     const list = overview?.projects ?? []
     const q = projectQuery.trim().toLowerCase()
-    return list.filter((p) => {
-      if (shownOnly && !(selectedDevice?.shown.includes(p.path) ?? false)) {
-        return false
-      }
-      if (!q) return true
-      return (
+    if (!q) return list
+    return list.filter(
+      (p) =>
         p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)
-      )
-    })
-  }, [overview, projectQuery, shownOnly, selectedDevice])
+    )
+  }, [overview, projectQuery])
 
   useEffect(() => {
     if (!meshPanelOpen) return
@@ -665,18 +658,6 @@ export function DevicesOverviewPage() {
       setBusy(false)
     }
   }, [newName, newTarget, newPassword, needPassword, busy, errorText])
-
-  const handleToggleProject = useCallback(
-    async (deviceId: number, path: string, nextShown: boolean) => {
-      try {
-        await showDeviceProject(deviceId, path, nextShown)
-        notifyDevicesChanged()
-      } catch (error) {
-        toast.error(toErrorMessage(error))
-      }
-    },
-    []
-  )
 
   const handleAddLocalProject = useCallback(async () => {
     if (busy) return
@@ -2189,38 +2170,7 @@ export function DevicesOverviewPage() {
             {/* Tab 2：工作项目配置 + 搜索筛选 + 远端目录浏览器 */}
             {detailTab === "projects" && (
               <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {selected !== 0 && totalProjectsForSelected > 0 && (
-                      <div className="flex overflow-hidden rounded border border-input text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => setShownOnly(false)}
-                          className={cn(
-                            "px-2 py-0.5",
-                            !shownOnly
-                              ? "bg-accent text-foreground"
-                              : "text-muted-foreground hover:bg-accent/50"
-                          )}
-                        >
-                          {t("allProjects")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShownOnly(true)}
-                          className={cn(
-                            "px-2 py-0.5",
-                            shownOnly
-                              ? "bg-accent text-foreground"
-                              : "text-muted-foreground hover:bg-accent/50"
-                          )}
-                        >
-                          {t("shownOnly")}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     {totalProjectsForSelected > 5 && (
                       <div className="relative">
@@ -2363,39 +2313,19 @@ export function DevicesOverviewPage() {
                     )
                   : filteredRemoteProjects.length > 0 && (
                       <div className="max-h-60 divide-y divide-border/40 overflow-y-auto rounded border border-border/60">
-                        {filteredRemoteProjects.map((proj) => {
-                          const isShown =
-                            selectedDevice?.shown.includes(proj.path) ?? false
-                          return (
-                            <label
-                              key={proj.path}
-                              className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/40"
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                {canOperate(selected) && (
-                                  <input
-                                    type="checkbox"
-                                    checked={isShown}
-                                    onChange={(e) =>
-                                      void handleToggleProject(
-                                        selected,
-                                        proj.path,
-                                        e.target.checked
-                                      )
-                                    }
-                                    className="h-3.5 w-3.5 shrink-0 accent-primary"
-                                  />
-                                )}
-                                <span className="truncate font-medium text-foreground">
-                                  {proj.name}
-                                </span>
-                              </div>
-                              <span className="truncate font-mono text-[11px] text-muted-foreground">
-                                {proj.path}
-                              </span>
-                            </label>
-                          )
-                        })}
+                        {filteredRemoteProjects.map((proj) => (
+                          <div
+                            key={proj.path}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                          >
+                            <span className="truncate font-medium text-foreground">
+                              {proj.name}
+                            </span>
+                            <span className="truncate font-mono text-[11px] text-muted-foreground">
+                              {proj.path}
+                            </span>
+                          </div>
+                        ))}
                       </div>
                     )}
               </div>
