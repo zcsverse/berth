@@ -53,9 +53,7 @@ pub struct LogGuard {
 /// - `berth_lib::logging=off` — the logging stack must not log about itself
 ///   (cross-thread feedback-loop backstop; the layer's thread-local guard
 ///   handles the same-thread case).
-// tauri_runtime_cef / tauri::protocol：每次启动固定几行环境提示（无沙箱、缓存目录、HTTPS 证书），不是问题
-const TARGET_BACKSTOPS: &str =
-    "kill_tree=warn,berth_lib::logging=off,tauri_runtime_cef=error,tauri::protocol=error";
+const TARGET_BACKSTOPS: &str = "kill_tree=warn,berth_lib::logging=off";
 
 /// Directive string for an explicit env-override level `s`, with the standing
 /// [`TARGET_BACKSTOPS`] appended. Extracted so the backstop application on the

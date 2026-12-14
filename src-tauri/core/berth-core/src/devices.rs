@@ -3169,11 +3169,14 @@ mod tests {
             .expect("create token")
             .token;
 
-        // 1. 对端设备先入网，使桌面端入网时就能在首次白名单同步中将其纳入授权列表。
+        // 1. 对端设备先入网并授予管理端权限，使桌面端入网时就能在首次白名单同步中将其纳入授权列表。
         let (peer_id, peer_membership) =
             berth_mesh::join_hub(peer_dir.path(), &hub_url, &join_token, "peer-box", "0.40.5")
                 .await
                 .expect("peer join");
+        hub.store()
+            .set_controller(&peer_id.node_id().to_string(), true)
+            .expect("grant peer controller");
 
         // 2. 桌面端仅调用 `device.meshJoin`（不手动启动任何 IrohNodeListener）。
         let db = crate::db::test_helpers::fresh_in_memory_db().await;

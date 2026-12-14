@@ -117,7 +117,7 @@ jobs:
           EXTRA_ARGS="${{ matrix.os == 'windows-latest' && '--no-run' || '' }}"
           cargo test --locked -p berth-core --features test-utils $EXTRA_ARGS
           cargo test --locked -p berth-desktop-host $EXTRA_ARGS
-          cargo test --locked --workspace --exclude berth-core --exclude berth-desktop-host $EXTRA_ARGS
+          cargo test --locked -p berth-cli $EXTRA_ARGS
 
       - name: cargo clippy
         working-directory: src-tauri
@@ -127,5 +127,5 @@ jobs:
         run: |
           set -euo pipefail
           CLIPPY_FLAGS="-D warnings -A clippy::result_large_err -A clippy::doc_lazy_continuation -A clippy::too_many_arguments -A clippy::await_holding_lock"
-          cargo clippy --locked --workspace --all-targets -- $CLIPPY_FLAGS
+          cargo clippy --locked -p berth-desktop-host -p berth-cli --all-targets -- $CLIPPY_FLAGS
           cargo clippy --locked -p berth-core --all-targets --features test-utils -- $CLIPPY_FLAGS

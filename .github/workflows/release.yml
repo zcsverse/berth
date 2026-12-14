@@ -287,6 +287,11 @@ jobs:
             xvfb \
             dbus-x11 \
             rpm
+          # ubuntu-24.04-arm 上 electron-builder 内置 fpm 为 x86 二进制，需安装系统原生 arm64 fpm
+          if [ "${{ matrix.eb_arch }}" = "arm64" ]; then
+            sudo apt-get install -y ruby-dev build-essential
+            sudo gem install --no-document fpm
+          fi
 
       - name: Build berth-desktop-host and berth-cli
         shell: bash
@@ -351,6 +356,8 @@ jobs:
       - name: Build Electron bundles (Linux)
         if: matrix.eb_os == 'linux'
         shell: bash
+        env:
+          USE_SYSTEM_FPM: ${{ matrix.eb_arch == 'arm64' && 'true' || '' }}
         run: |
           set -euo pipefail
           cd electron
