@@ -172,7 +172,7 @@ async fn ac_m01_client_ping_request_reply_and_tunnel_over_iroh() {
     });
 
     let connector = iroh_connector(client_ep.endpoint().clone(), server_ep.addr());
-    let (client, mut pushes) = Client::start(connector);
+    let (client, mut pushes) = Client::start_as(connector, berth_node::client::TransportKind::Mesh);
 
     // 1. 等待握手完成进入 Online。
     let mut status_rx = client.status();
@@ -201,6 +201,10 @@ async fn ac_m01_client_ping_request_reply_and_tunnel_over_iroh() {
     })
     .await
     .expect("ping/pong should update rtt_ms");
+
+    let status = serde_json::to_value(&*status_rx.borrow()).unwrap();
+    assert_eq!(status["transport"], "mesh");
+    assert_eq!(status["mesh_path"], "direct");
 
     // 3. 验证普通 Request / Reply（含 JSON 头与原始字节体）。
     let (value, body) = client

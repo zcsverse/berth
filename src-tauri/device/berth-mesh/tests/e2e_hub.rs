@@ -37,6 +37,17 @@ async fn http_json(
     bearer: Option<&str>,
     body: Option<Vec<u8>>,
 ) -> (StatusCode, Vec<u8>) {
+    http_json_host(addr, addr, method, path, bearer, body).await
+}
+
+async fn http_json_host(
+    addr: SocketAddr,
+    host: SocketAddr,
+    method: Method,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<Vec<u8>>,
+) -> (StatusCode, Vec<u8>) {
     let stream = TcpStream::connect(addr).await.expect("connect hub api");
     let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
         .await
@@ -48,7 +59,7 @@ async fn http_json(
     let mut builder = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", addr.to_string())
+        .header("host", host.to_string())
         .header("content-type", "application/json");
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
@@ -389,7 +400,7 @@ async fn ac_m06_forced_hub_relay_communication_and_unregistered_node_denied() {
     // 仅凭目标 NodeId + 自建中继 URL 建立 berth-node 加密连接。
     let connector =
         iroh_connector_with_relay(ep_a.endpoint().clone(), ep_b.node_id(), Some(relay_url.clone()));
-    let (client, _pushes) = Client::start(connector);
+    let (client, _pushes) = Client::start_as(connector, berth_node::client::TransportKind::Mesh);
 
     let (value, body) = client
         .request(
@@ -404,6 +415,9 @@ async fn ac_m06_forced_hub_relay_communication_and_unregistered_node_denied() {
     assert_eq!(value["via"], "hub-relay");
     assert_eq!(value["path"], "/via-relay");
     assert_eq!(body, b"relayed-ok");
+    let status = serde_json::to_value(&*client.status().borrow()).unwrap();
+    assert_eq!(status["transport"], "mesh");
+    assert_eq!(status["mesh_path"], "relay");
 
     // 验证未注册节点 C（id_rogue）连接自建中继时被中继 AccessControl 拒绝，无法上线。
     let ep_rogue = MeshEndpoint::bind(
@@ -641,13 +655,14 @@ async fn ac_m09_mobile_https_gateway_proxies_http_and_websocket_over_iroh() {
     let dir = tempfile::tempdir().expect("tempdir");
     let hub = HubServer::start(HubConfig::new(
         localhost_any_port(),
-        localhost_any_port(),
+        "0.0.0.0:0".parse().unwrap(),
         dir.path().to_path_buf(),
     ))
     .await
     .expect("start hub");
     let api_addr = hub.api_addr();
-    let relay_url = hub.relay_url().clone();
+    assert_eq!(hub.relay_url().host_str(), Some("127.0.0.1"));
+    let public_host = SocketAddr::from(([127, 0, 0, 2], api_addr.port()));
 
     // 1. 未配置网关密码时，网关入口默认关闭（返回 403）。
     let (disabled_st, _) = http_json(api_addr, Method::GET, "/", None, None).await;
@@ -675,9 +690,24 @@ async fn ac_m09_mobile_https_gateway_proxies_http_and_websocket_over_iroh() {
     })
     .unwrap();
     let (join_st, join_resp_bytes) =
-        http_json(api_addr, Method::POST, "/hub/join", None, Some(join_body)).await;
+        http_json_host(api_addr, public_host, Method::POST, "/hub/join", None, Some(join_body)).await;
     assert_eq!(join_st, StatusCode::OK);
     let join_resp: JoinResponse = serde_json::from_slice(&join_resp_bytes).unwrap();
+    // 同一中继：Hub 从本地回环拨号，设备使用请求中不同的主机地址。
+    let relay_url: RelayUrl = join_resp.relay_url.parse().unwrap();
+    assert_eq!(relay_url.host_str(), Some("127.0.0.2"));
+    assert_eq!(relay_url.port(), Some(hub.relay_addr().port()));
+    for path in ["/hub/peers", "/hub/status"] {
+        let (st, bytes) = http_json_host(
+            api_addr, public_host, Method::GET, path, Some(&join_resp.credential), None,
+        ).await;
+        assert_eq!(st, StatusCode::OK);
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["relay_url"], join_resp.relay_url);
+        if path == "/hub/peers" {
+            assert_eq!(data["peers"][0]["relay_url"], join_resp.relay_url);
+        }
+    }
     let hub_node_id = join_resp
         .hub_node_id
         .expect("join should return hub_node_id")

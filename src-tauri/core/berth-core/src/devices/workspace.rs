@@ -349,7 +349,8 @@ pub(super) fn abort_device_fetches(device: i32) {
         let mut guard = FETCHES.lock().expect("device fetches");
         let keys: Vec<String> = guard
             .iter()
-            .filter_map(|(k, v)| (v.device == device).then(|| k.clone()))
+            .filter(|(_, v)| v.device == device)
+            .map(|(k, _)| k.clone())
             .collect();
         keys.into_iter()
             .filter_map(|k| guard.remove(&k).map(|active| active.abort))

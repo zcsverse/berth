@@ -54,6 +54,18 @@ pub struct JoinTokenRecord {
     /// 已被用于入网的次数。
     #[serde(default)]
     pub used_count: u64,
+    /// 旧令牌不带此字段，保留原有多次入网语义。
+    #[serde(default)]
+    pub single_use: bool,
+}
+
+impl JoinTokenRecord {
+    /// 列表、摘要和实际入网使用同一有效性判断。
+    pub fn is_active_at(&self, now: u64) -> bool {
+        !self.revoked
+            && (!self.single_use || self.used_count == 0)
+            && self.expires_at.is_none_or(|exp| now < exp)
+    }
 }
 
 /// 新签发的入网令牌（含一次性展示的明文 `token`）。
@@ -136,6 +148,27 @@ struct HubState {
     gateway_sessions: Vec<GatewaySessionRecord>,
 }
 
+/// 本地注册表的只读摘要。设备在线数仅反映最近心跳，不代表 Hub 正在运行。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HubSummary {
+    /// 未撤销的设备总数。
+    pub total_devices: usize,
+    /// 心跳仍在有效期内的设备数。
+    pub online_devices: usize,
+    /// 当前仍可用于入网的令牌数。
+    pub active_tokens: usize,
+}
+
+impl HubState {
+    fn active_token_count(&self, now: u64) -> usize {
+        self.tokens.iter().filter(|t| t.is_active_at(now)).count()
+    }
+}
+
+fn heartbeat_active(now: u64, last_seen: u64, ttl: u64) -> bool {
+    now.saturating_sub(last_seen) <= ttl
+}
+
 struct StoreInner {
     state_path: PathBuf,
     /// 内存缓存：由 `state_path` 派生，通过 `last_mtime` 感知外部 CLI 变更并在写入时同步更新。
@@ -162,6 +195,25 @@ impl std::fmt::Debug for HubStore {
 }
 
 impl HubStore {
+    /// 诊断时不创建目录、不修正文件权限，也不把设备凭据或令牌摘要暴露给调用方。
+    pub fn read_summary(data_dir: &Path) -> Result<Option<HubSummary>, MeshError> {
+        let path = data_dir.join(HUB_STATE_FILE);
+        let state = match fs::read_to_string(&path) {
+            Ok(raw) => parse_state(&raw)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let now = unix_now_secs();
+        let devices = state.devices.iter().filter(|device| !device.revoked);
+        Ok(Some(HubSummary {
+            total_devices: devices.clone().count(),
+            online_devices: devices
+                .filter(|d| heartbeat_active(now, d.last_seen, DEFAULT_ONLINE_TTL_SECS))
+                .count(),
+            active_tokens: state.active_token_count(now),
+        }))
+    }
+
     /// 打开或初始化位于 `data_dir` 的 Hub 状态存储，并将所有已授权设备同步到 `allowlist`。
     pub fn open(data_dir: impl AsRef<Path>, allowlist: PeerAllowlist) -> Result<Self, MeshError> {
         let data_dir = data_dir.as_ref();
@@ -200,14 +252,35 @@ impl HubStore {
         self.online_ttl_secs
     }
 
-    /// 签发新的入网令牌，持久化到磁盘并返回明文令牌。
+    /// 签发可复用令牌，保留已有程序调用语义。
     pub fn create_token(
         &self,
         label: Option<String>,
         ttl_secs: Option<u64>,
     ) -> Result<CreatedJoinToken, MeshError> {
+        self.issue_token(label, ttl_secs, false)
+    }
+
+    /// 签发一次性入网码。凭据和消费记录在同一次原子写入中持久化。
+    pub fn create_invite(
+        &self,
+        label: Option<String>,
+        ttl_secs: u64,
+    ) -> Result<CreatedJoinToken, MeshError> {
+        if ttl_secs == 0 {
+            return Err(MeshError::Hub("入网码有效期必须大于零".into()));
+        }
+        self.issue_token(label, Some(ttl_secs), true)
+    }
+
+    fn issue_token(
+        &self,
+        label: Option<String>,
+        ttl_secs: Option<u64>,
+        single_use: bool,
+    ) -> Result<CreatedJoinToken, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let now = unix_now_secs();
         let token = generate_secret_string("bht_")?;
@@ -221,6 +294,7 @@ impl HubStore {
             expires_at: ttl_secs.map(|ttl| now.saturating_add(ttl)),
             revoked: false,
             used_count: 0,
+            single_use,
         };
 
         inner.state.tokens.push(record.clone());
@@ -233,7 +307,7 @@ impl HubStore {
     /// 按令牌 ID 吊销入网令牌；找到并成功吊销返回 `Ok(true)`，未找到返回 `Ok(false)`。
     pub fn revoke_token(&self, id: &str) -> Result<bool, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let Some(entry) = inner.state.tokens.iter_mut().find(|t| t.id == id) else {
             return Ok(false);
@@ -253,12 +327,9 @@ impl HubStore {
 
     /// 统计当前未吊销且未过期的有效令牌数量。
     pub fn active_token_count(&self) -> Result<usize, MeshError> {
-        let now = unix_now_secs();
-        let tokens = self.list_tokens()?;
-        Ok(tokens
-            .into_iter()
-            .filter(|t| !t.revoked && t.expires_at.is_none_or(|exp| now <= exp))
-            .count())
+        let mut inner = self.inner.lock().expect("hub store lock");
+        refresh_if_modified(&mut inner, &self.allowlist)?;
+        Ok(inner.state.active_token_count(unix_now_secs()))
     }
 
     /// 凭入网令牌注册（或重新注册）设备，成功时返回新签发的长期设备凭据并更新白名单。
@@ -270,19 +341,22 @@ impl HubStore {
         reg: DeviceRegistration,
     ) -> Result<Option<String>, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let now = unix_now_secs();
         let candidate_hash = sha256_hex(token.trim().as_bytes());
         let Some(token_entry) = inner.state.tokens.iter_mut().find(|entry| {
-            !entry.revoked
-                && entry.expires_at.is_none_or(|exp| now <= exp)
+            entry.is_active_at(now)
                 && ct_eq(entry.token_hash.as_bytes(), candidate_hash.as_bytes())
         }) else {
             return Ok(None);
         };
 
         token_entry.used_count = token_entry.used_count.saturating_add(1);
+        // 已消费的单次码在旧版读取时也不可用。
+        if token_entry.single_use {
+            token_entry.revoked = true;
+        }
 
         let credential = generate_secret_string("bhc_")?;
         let credential_hash = sha256_hex(credential.as_bytes());
@@ -346,7 +420,7 @@ impl HubStore {
         version: Option<String>,
     ) -> Result<Option<u64>, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let candidate_hash = sha256_hex(credential.trim().as_bytes());
         let Some(dev) = inner.state.devices.iter_mut().find(|dev| {
@@ -378,7 +452,7 @@ impl HubStore {
     /// 吊销指定设备并从白名单中移除。
     pub fn revoke_device(&self, node_id: &str) -> Result<bool, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let Some(dev) = inner
             .state
@@ -400,7 +474,7 @@ impl HubStore {
     /// 设置（或取消）管理端；设备不存在或已吊销返回 `Ok(false)`。
     pub fn set_controller(&self, node_id: &str, controller: bool) -> Result<bool, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
         let Some(dev) = inner
             .state
             .devices
@@ -430,8 +504,7 @@ impl HubStore {
 
     /// 判断设备当前是否在线。
     pub fn is_online(&self, last_seen: u64) -> bool {
-        let now = unix_now_secs();
-        now.saturating_sub(last_seen) <= self.online_ttl_secs
+        heartbeat_active(unix_now_secs(), last_seen, self.online_ttl_secs)
     }
 
     /// 检查是否已配置手机网关访问密码（未配置时网关路由默认关闭）。
@@ -447,7 +520,7 @@ impl HubStore {
             return Err(MeshError::Hub("网关密码不能为空".into()));
         }
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let rng = SystemRandom::new();
         let mut salt = [0u8; 16];
@@ -503,7 +576,7 @@ impl HubStore {
     /// 签发新的网关会话令牌（返回明文 Cookie 值，磁盘仅存 SHA-256 摘要）。
     pub fn create_gateway_session(&self) -> Result<String, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let now = unix_now_secs();
         inner.state.gateway_sessions.retain(|s| s.expires_at > now);
@@ -537,7 +610,7 @@ impl HubStore {
     /// 注销指定网关会话令牌。
     pub fn revoke_gateway_session(&self, token: &str) -> Result<bool, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");
-        refresh_if_modified(&mut inner, &self.allowlist)?;
+        let _write = lock_for_update(&mut inner, &self.allowlist)?;
 
         let candidate = sha256_hex(token.trim().as_bytes());
         let before = inner.state.gateway_sessions.len();
@@ -567,6 +640,23 @@ fn sync_allowlist(allowlist: &PeerAllowlist, state: &HubState, reserved_hub: Opt
     allowlist.replace(nodes);
 }
 
+/// CLI 与服务进程共同写注册表。锁独立文件，避免原子替换 JSON 后锁住旧 inode。
+/// 持锁后从磁盘重读，避免同一时间戳内的心跳、授权和入网互相覆盖。
+fn lock_for_update(inner: &mut StoreInner, allowlist: &PeerAllowlist) -> Result<fs::File, MeshError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(inner.state_path.with_file_name("hub_state.lock"))?;
+    file.lock()?;
+    let (state, mtime) = load_state_file(&inner.state_path)?;
+    inner.state = state;
+    inner.last_mtime = mtime;
+    sync_allowlist(allowlist, &inner.state, inner.reserved_hub_node_id);
+    Ok(file)
+}
+
 fn refresh_if_modified(
     inner: &mut StoreInner,
     allowlist: &PeerAllowlist,
@@ -591,9 +681,13 @@ fn load_state_file(path: &Path) -> Result<(HubState, Option<SystemTime>), MeshEr
     }
     enforce_owner_only_permissions(path)?;
     let raw = fs::read_to_string(path)?;
-    let state: HubState = serde_json::from_str(&raw)
-        .map_err(|err| MeshError::Hub(format!("解析 Hub 状态文件失败: {err}")))?;
+    let state = parse_state(&raw)?;
     Ok((state, file_mtime(path)))
+}
+
+fn parse_state(raw: &str) -> Result<HubState, MeshError> {
+    serde_json::from_str(raw)
+        .map_err(|err| MeshError::Hub(format!("解析 Hub 状态文件失败: {err}")))
 }
 
 fn save_state_file(path: &Path, state: &HubState) -> Result<(), MeshError> {
@@ -716,6 +810,14 @@ mod tests {
         let reloaded = HubStore::open(dir.path(), reloaded_allowlist.clone()).expect("reopen");
         assert!(reloaded_allowlist.contains(&dev_id));
         assert_eq!(reloaded.list_devices().expect("devices").len(), 1);
+        assert_eq!(
+            HubStore::read_summary(dir.path()).unwrap().unwrap(),
+            HubSummary {
+                total_devices: 1,
+                online_devices: 1,
+                active_tokens: reloaded.active_token_count().unwrap(),
+            }
+        );
 
         // 吊销令牌后不可再用该令牌入网。
         assert!(reloaded.revoke_token(&created.record.id).expect("revoke"));
@@ -734,6 +836,8 @@ mod tests {
             .expect("join attempt");
         assert!(denied.is_none());
         assert!(!reloaded_allowlist.contains(&second_id));
+        let summary = HubStore::read_summary(dir.path()).unwrap().unwrap();
+        assert_eq!(summary.active_tokens, 0);
 
         #[cfg(unix)]
         {
@@ -745,6 +849,56 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn diagnostic_summary_does_not_rewrite_or_initialize_state() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(HubStore::read_summary(dir.path()).unwrap().is_none());
+        let path = dir.path().join(HUB_STATE_FILE);
+        assert!(!path.exists());
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(
+            HubStore::read_summary(dir.path()).unwrap(),
+            Some(HubSummary::default())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(HubStore::read_summary(dir.path()).unwrap().is_some());
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o400);
+        }
+    }
+
+    #[test]
+    fn single_use_is_atomic_across_independent_stores_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || HubStore::open(dir.path(), PeerAllowlist::new()).unwrap();
+        let issued = open().create_invite(None, 600).unwrap();
+        assert!(!issued.record.is_active_at(issued.record.created_at + 600));
+        assert!(open().create_invite(None, 0).is_err());
+        let gate = std::sync::Barrier::new(2);
+        let join = || {
+            let store = open();
+            let reg = DeviceRegistration {
+                node_id: NodeIdentity::generate().node_id(),
+                name: "test".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: "test".into(),
+            };
+            gate.wait();
+            store.join_device(&issued.token, reg).unwrap().is_some()
+        };
+        std::thread::scope(|s| {
+            let other = s.spawn(join);
+            assert_ne!(join(), other.join().unwrap());
+        });
+        let store = open();
+        assert_eq!(store.active_token_count().unwrap(), 0);
+        assert_eq!(store.list_devices().unwrap().len(), 1);
+        assert_eq!(store.list_tokens().unwrap()[0].used_count, 1);
     }
 
     #[test]

@@ -148,12 +148,23 @@ export type NodeErrorReason =
   | "unknown"
 
 export type NodeTransportKind = "ssh" | "quic" | "mesh"
+export type MeshPath = "direct" | "relay"
 
 /** 一条节点连接的状态（`berth_node::client::Status`）。 */
 export type NodeChannelStatus =
   | { state: "connecting"; attempt: number }
-  | { state: "online"; rtt_ms?: number; transport?: NodeTransportKind }
-  | { state: "degraded"; rtt_ms: number; transport?: NodeTransportKind }
+  | {
+      state: "online"
+      rtt_ms?: number
+      transport?: NodeTransportKind
+      mesh_path?: MeshPath
+    }
+  | {
+      state: "degraded"
+      rtt_ms: number
+      transport?: NodeTransportKind
+      mesh_path?: MeshPath
+    }
   | {
       state: "offline"
       error: string
@@ -229,8 +240,9 @@ export interface DeviceState {
   keyMissing: boolean
   /** 实时往返时延（毫秒） */
   rttMs?: number | null
-  /** 当前传输通道（`ssh` / `quic`） */
+  /** 当前传输通道（`ssh` / `quic` / `mesh`） */
   transport?: NodeTransportKind | null
+  meshPath?: MeshPath
   /** 是否高延迟降级 */
   degraded?: boolean
   /** 精确断连根因码 */
@@ -249,7 +261,7 @@ export const useDeviceSnapshotStore = create<{
   /** 重新检测并返回结果（状态同时写进 store）。 */
   recheck: (device: Device) => Promise<DeviceCheck>
   reload: () => void
-  /** 本机是否组网管理端；未知（未入网、连不上守望节点）为 null，此时界面不拦，由对方设备把关 */
+  /** 本机是否组网管理端；未入网、旧 Hub 或权限未知时为 null，只显示只读入口 */
   meshController: boolean | null
 }>()(() => ({
   local: null,
@@ -449,8 +461,29 @@ export interface MeshSyncResult {
   peers: MeshPeerInfo[]
 }
 
+// 权限只来自最近一次状态查询。入退网和较新的查询使迟到的授权响应失效。
+let meshStatusRevision = 0
+
+function invalidateMeshController() {
+  meshStatusRevision++
+  useDeviceSnapshotStore.setState({ meshController: null })
+}
+
 /** 查询本机守望节点组网状态与同网设备。 */
-export const meshStatus = () => call<MeshStatus>("device.meshStatus")
+export async function meshStatus(): Promise<MeshStatus> {
+  const revision = ++meshStatusRevision
+  let controller: boolean | null = null
+  try {
+    const status = await call<MeshStatus>("device.meshStatus")
+    if (status.joined && !status.hubError)
+      controller = status.controller ?? null
+    return status
+  } finally {
+    if (revision === meshStatusRevision) {
+      useDeviceSnapshotStore.setState({ meshController: controller })
+    }
+  }
+}
 
 /** 凭入网令牌加入守望节点组网并自动同步同网设备。 */
 export const meshJoin = (hubUrl: string, token: string, name?: string) =>
@@ -458,10 +491,11 @@ export const meshJoin = (hubUrl: string, token: string, name?: string) =>
     hubUrl,
     token,
     ...(name?.trim() ? { name: name.trim() } : {}),
-  })
+  }).finally(invalidateMeshController)
 
 /** 退出当前组网并断开 mesh:// 连接。 */
-export const meshLeave = () => call<{ joined: false }>("device.meshLeave")
+export const meshLeave = () =>
+  call<{ joined: false }>("device.meshLeave").finally(invalidateMeshController)
 
 /** 手动触发一次心跳并同步同网设备到设备列表。 */
 export const meshSync = () => call<MeshSyncResult>("device.meshSync")
@@ -696,6 +730,19 @@ export function nodeOnline(
     : "offline"
 }
 
+/** 只展示活跃 Mesh 通道实际选中的路径；旧节点或路径尚未选定时不推测。 */
+export function activeMeshPath(
+  status: NodeChannelStatus | null | undefined
+): MeshPath | undefined {
+  if (
+    (status?.state === "online" || status?.state === "degraded") &&
+    status.transport === "mesh" &&
+    (status.mesh_path === "direct" || status.mesh_path === "relay")
+  ) {
+    return status.mesh_path
+  }
+}
+
 /** 连接失败是否因为还没配免密登录（服务器要密码）。 */
 export function needsKeySetup(message: string | null | undefined): boolean {
   return /permission denied|publickey|password/i.test(message ?? "")
@@ -711,5 +758,5 @@ export function canOperateDevice(
   device: Device,
   meshController: boolean | null
 ): boolean {
-  return !isMeshTarget(device.target) || meshController !== false
+  return !isMeshTarget(device.target) || meshController === true
 }

@@ -4,12 +4,14 @@
 //! - `berth hub devices`：查看已入网设备、在线状态与管理端
 //! - `berth hub controller <设备> [--off]`：授予 / 取消管理端（只有管理端能操作同网其他设备）
 //! - `berth hub revoke <设备>`：把设备移出组网（同网设备下次同步时断开它）
-//! - `berth hub status`：查看 Hub 数据目录、设备与令牌摘要
+//! - `berth hub status`：查看本地 Hub 进程状态、数据目录、设备与令牌摘要
 
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use berth_mesh::hub::{HubConfig, HubServer, HubStore};
+use berth_mesh::hub::{HubConfig, HubServer, HubStore, HUB_IDENTITY_FILE};
 use berth_mesh::{
     import_local_light_assets, HubSyncCacheConfig, HubSyncEngine, PeerAllowlist, RelayUrl,
 };
@@ -28,7 +30,7 @@ pub(crate) enum HubCommand {
         /// 内嵌 iroh-relay 监听地址。
         #[arg(long, default_value = "0.0.0.0:3340")]
         relay_bind: String,
-        /// 对外通告的中继 URL（例如 `https://relay.example.com`）；省略时使用内嵌中继实际地址。
+        /// 对外通告的中继 URL；默认通配监听时取 Hub 请求主机与中继 HTTP 端口，反代或端口映射时请显式指定。
         #[arg(long)]
         relay_url: Option<String>,
         /// Hub 数据目录（默认位于 Berth 数据目录下的 `hub/`）。
@@ -82,7 +84,7 @@ pub(crate) enum HubCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// 查看守望节点 Hub 状态摘要。
+    /// 只读查看本机 Hub 进程与注册表摘要，不代表外网可达；旧版无进程锁时状态未知。
     Status {
         /// Hub 数据目录。
         #[arg(long)]
@@ -127,9 +129,12 @@ pub(crate) enum TokenCommand {
         /// 可选令牌备注名。
         #[arg(long)]
         label: Option<String>,
-        /// 可选有效期（秒）；省略表示永不过期。
-        #[arg(long)]
+        /// 入网码有效期（秒），默认 10 分钟。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         ttl: Option<u64>,
+        /// 明确允许同一码供多台设备使用，默认只可入网一次。
+        #[arg(long)]
+        reusable: bool,
         /// Hub 数据目录。
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -180,6 +185,7 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
                 ),
                 None => None,
             };
+            let infer_relay = public_relay_url.is_none() && relay_bind.ip().is_unspecified();
             let data_dir = resolve_hub_data_dir(data_dir)?;
             let mut config = HubConfig::new(api_bind, relay_bind, data_dir.clone());
             config.public_relay_url = public_relay_url;
@@ -195,13 +201,20 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
                 .map_err(|e| CliError::user(format!("tokio runtime: {e}")))?;
 
             runtime.block_on(async move {
+                let mut process_lock = lock_hub(&data_dir)?;
                 let server = HubServer::start(config)
                     .await
                     .map_err(|e| CliError::user(format!("start berth hub: {e}")))?;
+                writeln!(process_lock, "{}", std::process::id())
+                    .map_err(|e| CliError::user(format!("mark hub ready: {e}")))?;
                 println!("berth hub listening:");
                 println!("  node_id:  {}", server.hub_node_id());
                 println!("  api:      {}", server.api_addr());
-                println!("  relay:    {}", server.relay_url());
+                if infer_relay {
+                    println!("  relay:    http://<Hub host>:{}/", server.relay_addr().port());
+                } else {
+                    println!("  relay:    {}", server.relay_url());
+                }
                 println!("  data_dir: {}", data_dir.display());
                 wait_shutdown_signal().await;
                 server
@@ -293,34 +306,40 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
         }
         HubCommand::Status { data_dir, json } => {
             let data_dir = resolve_hub_data_dir(data_dir)?;
-            let store = open_store(&data_dir)?;
-            let devices = store
-                .list_devices()
-                .map_err(|e| CliError::user(format!("list devices: {e}")))?;
-            let online = devices
-                .iter()
-                .filter(|d| store.is_online(d.last_seen))
-                .count();
-            let active_tokens = store
-                .active_token_count()
-                .map_err(|e| CliError::user(format!("count tokens: {e}")))?;
+            let process_state = hub_process_state(&data_dir)
+                .map_err(|e| CliError::user(format!("inspect hub process: {e}")))?;
+            let summary = HubStore::read_summary(&data_dir)
+                .map_err(|e| CliError::user(format!("read hub state: {e}")))?;
+            // 首次启动尚无令牌和设备时，只有身份文件，注册表还未落盘。
+            if summary.is_none()
+                && !matches!(process_state, "starting" | "running")
+                && !data_dir.join(HUB_IDENTITY_FILE).is_file()
+            {
+                return Err(CliError::not_found(format!(
+                    "no hub state in {}",
+                    data_dir.display()
+                )));
+            }
+            let summary = summary.unwrap_or_default();
 
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "data_dir": data_dir,
-                        "total_devices": devices.len(),
-                        "online_devices": online,
-                        "active_tokens": active_tokens,
+                        "process_state": process_state,
+                        "total_devices": summary.total_devices,
+                        "online_devices": summary.online_devices,
+                        "active_tokens": summary.active_tokens,
                     }))
                     .expect("serialize status")
                 );
             } else {
                 println!("data_dir:       {}", data_dir.display());
-                println!("total_devices:  {}", devices.len());
-                println!("online_devices: {}", online);
-                println!("active_tokens:  {}", active_tokens);
+                println!("process_state:  {process_state}");
+                println!("total_devices:  {}", summary.total_devices);
+                println!("online_devices: {}", summary.online_devices);
+                println!("active_tokens:  {}", summary.active_tokens);
             }
             Ok(())
         }
@@ -381,13 +400,18 @@ fn run_token_command(command: TokenCommand) -> Result<(), CliError> {
         TokenCommand::Create {
             label,
             ttl,
+            reusable,
             data_dir,
             json,
         } => {
             let data_dir = resolve_hub_data_dir(data_dir)?;
             let store = open_store(&data_dir)?;
-            let created = store
-                .create_token(label, ttl)
+            let ttl = ttl.unwrap_or(600);
+            let created = if reusable {
+                store.create_token(label, Some(ttl))
+            } else {
+                store.create_invite(label, ttl)
+            }
                 .map_err(|e| CliError::user(format!("create token: {e}")))?;
             if json {
                 println!(
@@ -398,6 +422,7 @@ fn run_token_command(command: TokenCommand) -> Result<(), CliError> {
                         "token": created.token,
                         "created_at": created.record.created_at,
                         "expires_at": created.record.expires_at,
+                        "single_use": created.record.single_use,
                     }))
                     .expect("serialize created token")
                 );
@@ -428,7 +453,15 @@ fn run_token_command(command: TokenCommand) -> Result<(), CliError> {
                 println!("(no tokens)");
             } else {
                 for t in &tokens {
-                    let status = if t.revoked { "revoked" } else { "active" };
+                    let status = if t.single_use && t.used_count > 0 {
+                        "used"
+                    } else if t.revoked {
+                        "revoked"
+                    } else if !t.is_active_at(berth_mesh::hub::unix_now_secs()) {
+                        "expired"
+                    } else {
+                        "active"
+                    };
                     let label = t.label.as_deref().unwrap_or("-");
                     println!("{}\t{}\t{}\tused={}", t.id, status, label, t.used_count);
                 }
@@ -475,6 +508,48 @@ fn find_device(store: &HubStore, query: &str) -> Result<(String, String), CliErr
         _ => Err(CliError::user(format!(
             "`{query}` matches several devices; use the full NodeId from `berth hub devices`"
         ))),
+    }
+}
+
+// 同目录只能由一个 Hub 持有。退出或崩溃时系统释放锁，不根据遗留 PID 判断存活。
+const HUB_LOCK: &str = "hub.lock";
+
+fn lock_hub(data_dir: &Path) -> Result<File, CliError> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| CliError::user(format!("create hub directory: {e}")))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(data_dir.join(HUB_LOCK))
+        .map_err(|e| CliError::user(format!("open hub lock: {e}")))?;
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => CliError::user(format!(
+            "hub already running in {}",
+            data_dir.display()
+        )),
+        TryLockError::Error(e) => CliError::user(format!("lock hub: {e}")),
+    })?;
+    file.set_len(0)
+        .map_err(|e| CliError::user(format!("clear hub lock: {e}")))?;
+    Ok(file)
+}
+
+fn hub_process_state(data_dir: &Path) -> io::Result<&'static str> {
+    let file = match File::open(data_dir.join(HUB_LOCK)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("unknown"),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok("stopped"),
+        Err(TryLockError::WouldBlock) if file.metadata()?.len() == 0 => Ok("starting"),
+        Err(TryLockError::WouldBlock) => Ok("running"),
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
@@ -670,6 +745,38 @@ mod tests {
     }
 
     #[test]
+    fn hub_status_does_not_create_uninitialized_data() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("not-a-hub");
+        let err = run(HubCommand::Status {
+            data_dir: Some(data_dir.clone()),
+            json: true,
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code, crate::EXIT_TARGET_NOT_FOUND);
+        assert!(!data_dir.exists());
+    }
+
+    #[test]
+    fn hub_status_checks_the_directory_lock_not_a_stale_pid() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let dir = first.path();
+        assert_eq!(hub_process_state(dir).unwrap(), "unknown");
+        let mut holder = lock_hub(dir).unwrap();
+        assert_eq!(hub_process_state(dir).unwrap(), "starting");
+        writeln!(holder, "{}", std::process::id()).unwrap();
+        assert_eq!(hub_process_state(dir).unwrap(), "running");
+        assert!(lock_hub(dir).is_err());
+        assert_eq!(hub_process_state(dir).unwrap(), "running");
+        let _independent = lock_hub(second.path()).unwrap();
+        drop(holder);
+        assert_eq!(hub_process_state(dir).unwrap(), "stopped");
+        let _restart = lock_hub(dir).unwrap();
+        assert_eq!(hub_process_state(dir).unwrap(), "starting");
+    }
+
+    #[test]
     fn hub_cli_token_lifecycle_and_status() {
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().to_path_buf();
@@ -677,7 +784,8 @@ mod tests {
         run(HubCommand::Token {
             command: TokenCommand::Create {
                 label: Some("test-node".into()),
-                ttl: Some(600),
+                ttl: None,
+                reusable: false,
                 data_dir: Some(data_dir.clone()),
                 json: true,
             },
@@ -688,6 +796,8 @@ mod tests {
         let tokens = store.list_tokens().expect("list tokens");
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].label.as_deref(), Some("test-node"));
+        assert!(tokens[0].single_use);
+        assert_eq!(tokens[0].expires_at, Some(tokens[0].created_at + 600));
         let token_id = tokens[0].id.clone();
 
         run(HubCommand::Devices {

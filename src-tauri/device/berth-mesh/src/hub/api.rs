@@ -73,6 +73,48 @@ const SSE_KEEPALIVE_SECS: u64 = 25;
 /// SSE 定时复验设备凭据间隔（秒），确保独立 CLI 进程写磁盘撤权后远早于 30s 断开旧流。
 const SSE_AUTH_RECHECK_SECS: u64 = 5;
 
+/// 仅用于生成当前请求的响应，不将请求中的主机保存为全局配置或用于 Hub 拨号。
+#[derive(Clone)]
+pub(super) enum RelayAdvertisement {
+    Fixed(String),
+    HubHost(u16),
+}
+
+impl RelayAdvertisement {
+    fn for_request<B>(&self, req: &Request<B>) -> Option<String> {
+        let port = match self {
+            Self::Fixed(url) => return Some(url.clone()),
+            Self::HubHost(port) => port,
+        };
+        let mut hosts = req.headers().get_all(hyper::header::HOST).iter();
+        let header = hosts.next().map(|h| h.to_str()).transpose().ok()?;
+        if hosts.next().is_some() {
+            return None;
+        }
+        let authority = match (req.uri().authority(), header) {
+            (Some(a), Some(h)) if !a.as_str().eq_ignore_ascii_case(h) => return None,
+            (Some(a), _) => a.clone(),
+            (None, h) => h?.parse::<hyper::http::uri::Authority>().ok()?,
+        };
+        let host = authority.host();
+        // 拒绝 userinfo；主机后若有内容，必须恰好是 `:<非 0 端口>`。
+        let suffix = authority.as_str().strip_prefix(host)?;
+        let port_ok = suffix.is_empty()
+            || matches!(authority.port_u16(), Some(p) if p != 0 && suffix == format!(":{p}"));
+        if authority.as_str().contains('@') || host.contains("..") || !port_ok {
+            return None;
+        }
+        // 内嵌中继使用 HTTP，控制面的 TLS 和端口不适用于它。
+        let url = reqwest::Url::parse(&format!("http://{host}:{port}/")).ok()?;
+        let parsed = url.host_str()?;
+        // Url 会规范化主机（百分号解码、数字 IPv4 补全），与原文不一致即视为非法。
+        if !parsed.eq_ignore_ascii_case(host) || matches!(parsed, "0.0.0.0" | "[::]") {
+            return None;
+        }
+        Some(url.to_string())
+    }
+}
+
 #[derive(Clone)]
 struct ApiState {
     store: HubStore,
@@ -83,7 +125,7 @@ struct ApiState {
     gateway: Arc<GatewayPool>,
     hub_node_id: NodeId,
     api_addr: SocketAddr,
-    relay_url: String,
+    relay: RelayAdvertisement,
     tls_enabled: bool,
 }
 
@@ -112,13 +154,13 @@ impl HubApiHandle {
 }
 
 /// 启动 Hub 控制面与手机网关 HTTP/HTTPS 监听器。
-pub(crate) async fn spawn_api_server(
+pub(super) async fn spawn_api_server(
     bind_addr: SocketAddr,
     store: HubStore,
     sync_store: HubSyncStore,
     gateway: Arc<GatewayPool>,
     hub_node_id: NodeId,
-    relay_url: String,
+    relay: RelayAdvertisement,
     tls: Option<(&Path, &Path)>,
 ) -> Result<HubApiHandle, MeshError> {
     let tls_enabled = tls.is_some();
@@ -141,7 +183,7 @@ pub(crate) async fn spawn_api_server(
         gateway,
         hub_node_id,
         api_addr: local_addr,
-        relay_url,
+        relay,
         tls_enabled,
     });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -224,11 +266,21 @@ fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, 
 
 async fn handle_request(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
     let path = req.uri().path().to_owned();
+    let relay_url = || state.relay.for_request(&req);
     match (req.method(), path.as_str()) {
-        (&Method::POST, "/hub/join") => handle_join(state, req).await,
+        (&Method::POST, "/hub/join") => match relay_url() {
+            Some(url) => handle_join(state, req, url).await,
+            None => json_error(StatusCode::BAD_REQUEST, "invalid Hub host"),
+        },
         (&Method::POST, "/hub/heartbeat") => handle_heartbeat(state, req).await,
-        (&Method::GET, "/hub/peers") => handle_peers(state, req).await,
-        (&Method::GET, "/hub/status") => handle_status(state),
+        (&Method::GET, "/hub/peers") => match relay_url() {
+            Some(url) => handle_peers(state, req, url).await,
+            None => json_error(StatusCode::BAD_REQUEST, "invalid Hub host"),
+        },
+        (&Method::GET, "/hub/status") => match relay_url() {
+            Some(url) => handle_status(state, url),
+            None => json_error(StatusCode::BAD_REQUEST, "invalid Hub host"),
+        },
         (&Method::GET, "/hub/sync/changes") => handle_sync_changes(state, req),
         (&Method::GET, "/hub/sync/events") => handle_sync_events(state, req),
         _ if path.starts_with("/hub/sync/items/") => handle_sync_item(state, req, &path).await,
@@ -242,7 +294,11 @@ async fn handle_request(state: Arc<ApiState>, req: Request<Incoming>) -> Respons
     }
 }
 
-async fn handle_join(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+async fn handle_join(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    relay_url: String,
+) -> Response<RespBody> {
     let header_token = extract_bearer_token(&req);
     let body = match read_body_limited(req).await {
         Ok(bytes) => bytes,
@@ -287,7 +343,7 @@ async fn handle_join(state: Arc<ApiState>, req: Request<Incoming>) -> Response<R
             &JoinResponse {
                 node_id: node_id.to_string(),
                 credential,
-                relay_url: state.relay_url.clone(),
+                relay_url,
                 hub_node_id: Some(state.hub_node_id.to_string()),
             },
         ),
@@ -333,7 +389,11 @@ async fn handle_heartbeat(state: Arc<ApiState>, req: Request<Incoming>) -> Respo
     }
 }
 
-async fn handle_peers(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+async fn handle_peers(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    relay_url: String,
+) -> Response<RespBody> {
     let Some(credential) = extract_bearer_token(&req) else {
         return json_error(StatusCode::UNAUTHORIZED, "missing device credential");
     };
@@ -358,7 +418,7 @@ async fn handle_peers(state: Arc<ApiState>, req: Request<Incoming>) -> Response<
             arch: dev.arch,
             version: dev.version,
             last_seen: dev.last_seen,
-            relay_url: state.relay_url.clone(),
+            relay_url: relay_url.clone(),
             controller: Some(dev.controller),
         })
         .collect();
@@ -367,12 +427,12 @@ async fn handle_peers(state: Arc<ApiState>, req: Request<Incoming>) -> Response<
         StatusCode::OK,
         &PeersResponse {
             peers,
-            relay_url: state.relay_url.clone(),
+            relay_url,
         },
     )
 }
 
-fn handle_status(state: Arc<ApiState>) -> Response<RespBody> {
+fn handle_status(state: Arc<ApiState>, relay_url: String) -> Response<RespBody> {
     let devices = match state.store.list_devices() {
         Ok(list) => list,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
@@ -391,7 +451,7 @@ fn handle_status(state: Arc<ApiState>) -> Response<RespBody> {
         &HubStatusResponse {
             running: true,
             api_addr: state.api_addr.to_string(),
-            relay_url: state.relay_url.clone(),
+            relay_url,
             total_devices: devices.len(),
             online_devices,
             active_tokens,
@@ -1384,4 +1444,48 @@ fn json_error(status: StatusCode, message: &str) -> Response<RespBody> {
         .header(CONTENT_TYPE, "application/json")
         .body(full_body(Bytes::from(body)))
         .expect("build error response")
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[test]
+    fn relay_advertisement_uses_only_valid_request_authority() {
+        let relay = RelayAdvertisement::HubHost(3340);
+        let request = |host: &str| {
+            Request::builder()
+                .header("host", host)
+                .header("x-forwarded-host", "ignored.example.org")
+                .body(())
+                .unwrap()
+        };
+        assert_eq!(
+            relay.for_request(&request("hub.example.org:7443")).as_deref(),
+            Some("http://hub.example.org:3340/")
+        );
+        let h2 = Request::builder()
+            .uri("https://[2001:db8::1]:7443/hub/status")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            relay.for_request(&h2).as_deref(),
+            Some("http://[2001:db8::1]:3340/")
+        );
+        let fixed = RelayAdvertisement::Fixed("https://relay.example.org/prefix/".into());
+        assert_eq!(
+            fixed.for_request(&h2).as_deref(),
+            Some("https://relay.example.org/prefix/")
+        );
+        assert!(relay.for_request(&Request::new(())).is_none());
+        let mut duplicate = request("hub.local");
+        duplicate.headers_mut().append("host", HeaderValue::from_static("other"));
+        assert!(relay.for_request(&duplicate).is_none());
+        for invalid in [
+            "0.0.0.0", "[::]:443", "0", "bad@host", "a..b", "bad/path", "host:65536",
+            "host:x", "host:", "host:0", "x%2ey", "[::1]extra:80", "a b",
+        ] {
+            assert!(relay.for_request(&request(invalid)).is_none(), "{invalid}");
+        }
+    }
 }

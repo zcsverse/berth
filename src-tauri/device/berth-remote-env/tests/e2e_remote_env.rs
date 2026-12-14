@@ -597,6 +597,7 @@ fn connect_duplex_node(
                 writer: Box::new(cli_w),
                 reason: None,
                 guard: None,
+                mesh_path: None,
             })
         })
     });

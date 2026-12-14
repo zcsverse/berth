@@ -200,6 +200,7 @@ pub async fn connect_quic(
         writer: Box::new(send),
         reason: None,
         guard: Some(Box::new((endpoint, conn))),
+        mesh_path: None,
     })
 }
 

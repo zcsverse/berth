@@ -74,8 +74,10 @@ impl MeshMembership {
         }
         enforce_owner_only_permissions(&path)?;
         let raw = fs::read_to_string(&path)?;
-        let membership: Self = serde_json::from_str(&raw)
+        let mut membership: Self = serde_json::from_str(&raw)
             .map_err(|err| MeshError::Hub(format!("解析 mesh_membership.json 失败: {err}")))?;
+        // 旧 Hub 曾将监听通配地址下发并持久化。只修正内存副本，不触碰磁盘凭据。
+        repair_wildcard_relay(&mut membership.relay_url, &membership.hub_url);
         Ok(Some(membership))
     }
 
@@ -120,6 +122,19 @@ impl MeshMembership {
         self.relay_url
             .parse()
             .map_err(|err| MeshError::Hub(format!("非法 relay_url `{}`: {err}", self.relay_url)))
+    }
+}
+
+fn repair_wildcard_relay(relay: &mut String, hub_url: &str) {
+    let Ok(mut url) = reqwest::Url::parse(relay) else { return };
+    if !matches!(url.host_str(), Some("0.0.0.0" | "[::]")) {
+        return;
+    }
+    let Ok(hub) = reqwest::Url::parse(hub_url) else { return };
+    if let Some(host) = hub.host_str() {
+        if url.set_host(Some(host)).is_ok() {
+            *relay = url.to_string();
+        }
     }
 }
 
@@ -178,9 +193,11 @@ impl HubClient {
                 extract_error_message(&text)
             )));
         }
-        resp.json::<JoinResponse>()
+        let mut joined = resp.json::<JoinResponse>()
             .await
-            .map_err(|err| MeshError::Hub(format!("解析 /hub/join 响应失败: {err}")))
+            .map_err(|err| MeshError::Hub(format!("解析 /hub/join 响应失败: {err}")))?;
+        repair_wildcard_relay(&mut joined.relay_url, &self.base_url);
+        Ok(joined)
     }
 
     /// 调用 `POST /hub/heartbeat` 上报设备存活。
@@ -229,9 +246,14 @@ impl HubClient {
                 extract_error_message(&text)
             )));
         }
-        resp.json::<PeersResponse>()
+        let mut peers = resp.json::<PeersResponse>()
             .await
-            .map_err(|err| MeshError::Hub(format!("解析 /hub/peers 响应失败: {err}")))
+            .map_err(|err| MeshError::Hub(format!("解析 /hub/peers 响应失败: {err}")))?;
+        repair_wildcard_relay(&mut peers.relay_url, &self.base_url);
+        for peer in &mut peers.peers {
+            repair_wildcard_relay(&mut peer.relay_url, &self.base_url);
+        }
+        Ok(peers)
     }
 
     /// 调用 `GET /hub/sync/changes` 增量拉取轻量目录与状态（绝不返回 `body`）。
@@ -670,6 +692,18 @@ mod tests {
             .expect("load")
             .expect("exists");
         assert_eq!(loaded, membership);
+
+        let mut legacy = membership;
+        legacy.relay_url = "http://0.0.0.0:3340".into();
+        legacy.save(dir.path()).unwrap();
+        let path = MeshMembership::membership_path(dir.path());
+        let before = fs::read(&path).unwrap();
+        let repaired = MeshMembership::load(dir.path()).unwrap().unwrap();
+        assert_eq!(repaired.relay_url, "http://hub.example.com:3340/");
+        assert_eq!(fs::read(path).unwrap(), before);
+        let mut v6 = "http://[::]:3340/".to_string();
+        repair_wildcard_relay(&mut v6, "https://[2001:db8::7]:7443");
+        assert_eq!(v6, "http://[2001:db8::7]:3340/");
 
         assert!(MeshMembership::remove(dir.path()).expect("remove"));
         assert!(MeshMembership::load(dir.path()).expect("load none").is_none());

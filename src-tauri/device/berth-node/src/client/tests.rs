@@ -110,6 +110,7 @@ fn node(mode: Arc<Mutex<Mode>>, seen: Arc<Mutex<Seen>>) -> Connector {
                 writer: Box::new(writer),
                 reason: None,
                 guard: None,
+                mesh_path: None,
             })
         })
     })
@@ -134,6 +135,39 @@ async fn wait_for(client: &Client, wanted: impl Fn(&Status) -> bool) -> Status {
         .unwrap()
         .clone();
     found
+}
+
+#[tokio::test(start_paused = true)]
+async fn mesh_path_refreshes_on_heartbeat_without_reconnecting() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut connect = node(Arc::new(Mutex::new(Mode::Normal)), seen.clone());
+    let path = Arc::new(Mutex::new(Some(MeshPath::Relay)));
+    let shared = path.clone();
+    let connector: Connector = Box::new(move || {
+        let probe = shared.clone();
+        let link = connect();
+        Box::pin(async move {
+            let mut link = link.await?;
+            link.mesh_path = Some(Box::new(move || *probe.lock().unwrap()));
+            Ok(link)
+        })
+    });
+    let (client, _) = Client::start_as(connector, TransportKind::Mesh);
+    for expected in [Some(MeshPath::Relay), Some(MeshPath::Direct), None] {
+        *path.lock().unwrap() = expected;
+        let found = tokio::time::timeout(
+            PING_EVERY * 2,
+            wait_for(&client, |s| {
+                matches!(s, Status::Online { mesh_path, .. } if *mesh_path == expected)
+            }),
+        )
+        .await
+        .expect("路径应在心跳时刷新");
+        if expected.is_none() {
+            assert!(serde_json::to_value(found).unwrap().get("mesh_path").is_none());
+        }
+    }
+    assert_eq!(seen.lock().unwrap().links, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -249,6 +283,7 @@ async fn a_rejecting_node_is_not_retried_until_asked() {
                 writer: Box::new(writer),
                 reason: None,
                 guard: None,
+                mesh_path: None,
             })
         })
     });

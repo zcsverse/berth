@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use berth_node::client::{Connector, Link};
+use berth_node::client::{Connector, Link, MeshPath};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, RelayUrl};
 use tokio::task::JoinHandle;
@@ -97,7 +97,20 @@ pub fn link_from_connection(conn: Connection, send: SendStream, recv: RecvStream
         }
     });
 
+    // 中继连接可在握手后切换为直连；每次都只读取当前选中的路径。
+    let active = conn.clone();
     Link {
+        mesh_path: Some(Box::new(move || {
+            let paths = active.paths();
+            let selected = paths.iter().find(|path| path.is_selected())?;
+            if selected.is_ip() {
+                Some(MeshPath::Direct)
+            } else if selected.is_relay() {
+                Some(MeshPath::Relay)
+            } else {
+                None
+            }
+        })),
         reader: Box::new(recv),
         writer: Box::new(send),
         reason: Some(reason),

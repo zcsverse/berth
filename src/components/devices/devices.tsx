@@ -10,6 +10,7 @@ import { toast } from "@/lib/notify"
 import { toErrorMessage } from "@/lib/app-error"
 import { subscribe } from "@/lib/platform"
 import {
+  activeMeshPath,
   checkDevice,
   listDevices,
   localDevice,
@@ -217,6 +218,7 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
         keyMissing: state === "offline" && needsKeySetup(current?.message),
         rttMs,
         transport,
+        meshPath: activeMeshPath(node),
         degraded,
         reasonCode,
       }
@@ -240,13 +242,8 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
   }, [])
   // 管理端身份随设备列表一起刷新（授予 / 取消后点刷新或下次重读列表即生效）
   useEffect(() => {
-    void meshStatus()
-      .then((status) =>
-        useDeviceSnapshotStore.setState({
-          meshController: status.controller ?? null,
-        })
-      )
-      .catch(() => {})
+    // meshStatus 内部把管理端身份写入 store，这里只为触发刷新
+    void meshStatus().catch(() => {})
   }, [devices])
   return children
 }

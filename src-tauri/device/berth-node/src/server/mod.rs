@@ -735,6 +735,7 @@ mod tests {
                     writer: Box::new(cw),
                     reason: None,
                     guard: None,
+                    mesh_path: None,
                 })
             })
         });

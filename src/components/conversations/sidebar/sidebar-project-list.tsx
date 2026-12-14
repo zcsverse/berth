@@ -340,13 +340,18 @@ export function SidebarProjectList({
     return hasRemote ? shownInstanceIds : new Set<string>()
   }, [listFolders, shownInstanceIds])
 
+  // 普通成员只读：列出共享项目，但非本机项目不可打开，由管理端操作
   const hubRemoteProjects = useMemo(
     () =>
       filterUnshownHubRemoteProjects(
         sharedHubProjects,
         effectiveShownInstanceIds
+      ).map((project) =>
+        meshController === true || project.isLocal
+          ? project
+          : { ...project, canOpen: false }
       ),
-    [effectiveShownInstanceIds, sharedHubProjects]
+    [effectiveShownInstanceIds, meshController, sharedHubProjects]
   )
 
   const orphanHubDeviceGroups = useMemo(() => {
@@ -354,8 +359,11 @@ export function SidebarProjectList({
       string,
       { nodeId: string; deviceName: string; items: SharedDeviceProject[] }
     >()
+    // 设备不在侧栏分组里（未同步或无操作权被隐藏）的项目，按节点单独成组
+    const visibleDeviceIds = new Set(devices.map((device) => device.id))
     for (const project of hubRemoteProjects) {
-      if (project.deviceId !== null) continue
+      if (project.deviceId !== null && visibleDeviceIds.has(project.deviceId))
+        continue
       let group = byNode.get(project.nodeId)
       if (!group) {
         group = {
@@ -368,7 +376,7 @@ export function SidebarProjectList({
       group.items.push(project)
     }
     return Array.from(byNode.values())
-  }, [hubRemoteProjects])
+  }, [devices, hubRemoteProjects])
 
   const handleOpenSharedProject = useCallback(
     (project: SharedDeviceProject) => {
@@ -1000,7 +1008,11 @@ export function SidebarProjectList({
                   aria-hidden
                   className={cn(
                     "size-1.5 shrink-0 rounded-full",
-                    STATUS_DOT.offline
+                    STATUS_DOT[
+                      group.items.some((project) => project.online)
+                        ? "online"
+                        : "offline"
+                    ]
                   )}
                 />
                 <span className="truncate">{group.deviceName}</span>

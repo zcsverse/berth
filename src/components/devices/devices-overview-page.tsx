@@ -60,7 +60,10 @@ import { HealthPips } from "@/components/devices/health-pips"
 import { DeviceOsIcon } from "@/components/devices/device-os-icon"
 import { DeviceProbeConfigDialog } from "@/components/devices/device-probe-config-dialog"
 import { DeviceProbeHistoryChart } from "@/components/devices/device-probe-history-chart"
-import { DeviceProbeCard } from "@/components/devices/device-probe-panel"
+import {
+  DeviceProbeCard,
+  MeshPathBadge,
+} from "@/components/devices/device-probe-panel"
 import { regionFlag } from "@/components/devices/probe-format"
 import {
   MetricChart,
@@ -81,7 +84,6 @@ import {
   installDeviceBerth,
   meshJoin,
   meshLeave,
-  meshStatus,
   meshSync,
   notifyDevicesChanged,
   reconnectDevice,
@@ -93,7 +95,6 @@ import {
   type Device,
   type DeviceInventoryItem,
   type DeviceProbeConfig,
-  type MeshStatus,
   type NodeOverview,
   type ProbeHistorySnapshot,
   type ProbeMonitorTarget,
@@ -106,6 +107,7 @@ import { useDeviceMetricsStore } from "@/stores/device-metrics-store"
 import { toast } from "@/lib/notify"
 import { toErrorMessage } from "@/lib/app-error"
 import { cn } from "@/lib/utils"
+import { useMeshPanel } from "./use-mesh-panel"
 
 type DetailTab = "monitor" | "projects"
 
@@ -186,11 +188,15 @@ export function DevicesOverviewPage() {
   const [overview, setOverview] = useState<NodeOverview | null>(null)
   const [addingDevice, setAddingDevice] = useState(false)
   const [meshPanelOpen, setMeshPanelOpen] = useState(false)
-  const [meshInfo, setMeshInfo] = useState<MeshStatus | null>(null)
   const [meshHubUrl, setMeshHubUrl] = useState("")
   const [meshToken, setMeshToken] = useState("")
   const [meshName, setMeshName] = useState("")
   const [meshBusy, setMeshBusy] = useState(false)
+  const {
+    info: meshInfo,
+    error: meshError,
+    refresh: refreshMesh,
+  } = useMeshPanel(meshPanelOpen, meshBusy)
   const [newName, setNewName] = useState("")
   const [newTarget, setNewTarget] = useState("")
   const [newPassword, setNewPassword] = useState("")
@@ -544,34 +550,13 @@ export function DevicesOverviewPage() {
     )
   }, [overview, projectQuery])
 
-  useEffect(() => {
-    if (!meshPanelOpen) return
-    let cancelled = false
-    void meshStatus()
-      .then((info) => {
-        if (!cancelled) setMeshInfo(info)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [meshPanelOpen])
-
   const handleMeshJoin = useCallback(async () => {
     const hub = meshHubUrl.trim()
     const tok = meshToken.trim()
     if (!hub || !tok || meshBusy) return
     setMeshBusy(true)
     try {
-      const joined = await meshJoin(hub, tok, meshName.trim() || undefined)
-      setMeshInfo({
-        joined: true,
-        nodeId: joined.nodeId,
-        deviceName: joined.deviceName,
-        hubUrl: joined.hubUrl,
-        relayUrl: joined.relayUrl,
-        peers: joined.peers,
-      })
+      await meshJoin(hub, tok, meshName.trim() || undefined)
       setMeshToken("")
       notifyDevicesChanged()
     } catch (error) {
@@ -585,10 +570,7 @@ export function DevicesOverviewPage() {
     if (meshBusy) return
     setMeshBusy(true)
     try {
-      const synced = await meshSync()
-      setMeshInfo((prev) =>
-        prev ? { ...prev, peers: synced.peers, hubError: undefined } : prev
-      )
+      await meshSync()
       notifyDevicesChanged()
     } catch (error) {
       toast.error(t("opFailed", { message: toErrorMessage(error) }))
@@ -602,18 +584,6 @@ export function DevicesOverviewPage() {
     setMeshBusy(true)
     try {
       await meshLeave()
-      setMeshInfo((prev) =>
-        prev
-          ? {
-              ...prev,
-              joined: false,
-              hubUrl: null,
-              relayUrl: null,
-              deviceName: null,
-              peers: [],
-            }
-          : null
-      )
       notifyDevicesChanged()
     } catch (error) {
       toast.error(t("opFailed", { message: toErrorMessage(error) }))
@@ -943,7 +913,9 @@ export function DevicesOverviewPage() {
             }}
             className={cn(
               "flex h-7 items-center gap-1 rounded border border-input bg-background px-2.5 text-xs hover:bg-accent",
-              meshInfo?.joined && "border-emerald-500/50 text-foreground"
+              meshInfo?.joined &&
+                !meshInfo.hubError &&
+                "border-emerald-500/50 text-foreground"
             )}
           >
             <Network className="h-3.5 w-3.5" />
@@ -1033,12 +1005,52 @@ export function DevicesOverviewPage() {
       {/* 星型组网入网与状态栏 */}
       {meshPanelOpen && (
         <div className="flex flex-wrap items-center gap-2 border-b border-border/60 bg-muted/20 px-3 py-2 sm:px-4">
-          {meshInfo?.joined ? (
+          {meshError ? (
+            <>
+              <span role="alert" className="text-xs text-destructive">
+                {meshError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshMesh()}
+                className="h-7 rounded border border-input px-2 text-xs hover:bg-accent"
+              >
+                {t("refresh")}
+              </button>
+            </>
+          ) : !meshInfo ? (
+            <Loader2 aria-label={t("mesh")} className="size-3.5 animate-spin" />
+          ) : meshInfo.joined ? (
             <>
               <span className="inline-flex items-center gap-1.5 font-mono text-xs text-foreground">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                <span
+                  className={cn(
+                    "h-2 w-2 rounded-full",
+                    meshInfo.hubError ? "bg-destructive" : "bg-emerald-500"
+                  )}
+                />
                 {meshInfo.hubUrl}
               </span>
+              {meshInfo.hubError && (
+                <span
+                  role="status"
+                  className="text-xs text-destructive"
+                  title={meshInfo.hubError}
+                >
+                  {t("meshHubUnavailable")}
+                </span>
+              )}
+              {!meshInfo.hubError && (
+                <span className="text-xs text-muted-foreground">
+                  {t(
+                    meshController === true
+                      ? "meshController"
+                      : meshController === false
+                        ? "meshMember"
+                        : "meshUnconfirmed"
+                  )}
+                </span>
+              )}
               {meshInfo.nodeId && (
                 <span className="font-mono text-[11px] text-muted-foreground">
                   {meshInfo.nodeId.slice(0, 12)}
@@ -1248,6 +1260,7 @@ export function DevicesOverviewPage() {
                   key={id}
                   name={displayName}
                   subtitle={subtitle}
+                  meshPath={st.meshPath}
                   isLocal={isLocal}
                   selected={selected === id}
                   dotClass={dotClass}
@@ -1261,7 +1274,11 @@ export function DevicesOverviewPage() {
                     useDevicesPanelStore.setState({ selected: id })
                   }
                   onOpenDetail={() => handleOpenDeviceDetail(id)}
-                  onOpenConfig={() => setProbeDialogDeviceId(id)}
+                  onOpenConfig={
+                    canOperate(id)
+                      ? () => setProbeDialogDeviceId(id)
+                      : undefined
+                  }
                 />
               )
             })}
@@ -1335,6 +1352,7 @@ export function DevicesOverviewPage() {
                         <span className="truncate text-xs font-medium text-foreground">
                           {displayName}
                         </span>
+                        <MeshPathBadge path={st.meshPath} />
                         {isLocal && (
                           <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
                             {t("local")}
@@ -1517,6 +1535,7 @@ export function DevicesOverviewPage() {
                                 </span>
                               )}
                               <span className="truncate">{displayName}</span>
+                              <MeshPathBadge path={st.meshPath} />
                               {isLocal && (
                                 <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">
                                   {t("local")}
@@ -1733,6 +1752,7 @@ export function DevicesOverviewPage() {
                       {selectedState.transport}
                     </span>
                   )}
+                  <MeshPathBadge path={selectedState.meshPath} />
                   {selectedDevice && selectedState.rttMs != null && (
                     <span
                       className={cn(
@@ -2220,7 +2240,7 @@ export function DevicesOverviewPage() {
                 </div>
 
                 {/* 目录浏览器：远程浏览器下支持本机(id=0)与远端节点设备逐层点选目录添加为项目 */}
-                {browsingRemote && (
+                {browsingRemote && canOperate(selected) && (
                   <div className="space-y-1.5 rounded border border-border/60 bg-muted/20 p-2">
                     <form
                       onSubmit={(e) => {
@@ -2384,7 +2404,7 @@ export function DevicesOverviewPage() {
         </div>
       )}
       <DeviceProbeConfigDialog
-        open={probeDialogDeviceId != null}
+        open={probeDialogDeviceId != null && canOperate(probeDialogDeviceId)}
         deviceName={
           probeDialogDeviceId === 0
             ? local?.host || t("local")

@@ -7,7 +7,15 @@ vi.mock("@/lib/runtime-bridge", () => ({
     runtimeBridgeOperationMock(...args),
 }))
 
-import { meshJoin, meshLeave, meshStatus, meshSync } from "@/lib/devices"
+import {
+  canOperateDevice,
+  meshJoin,
+  meshLeave,
+  meshStatus,
+  meshSync,
+  useDeviceSnapshotStore,
+  type Device,
+} from "@/lib/devices"
 
 describe("devices mesh operations", () => {
   beforeEach(() => {
@@ -102,5 +110,73 @@ describe("devices mesh operations", () => {
     await expect(
       meshJoin("https://hub.example.com:7443", "bad-token")
     ).rejects.toThrow("invalid or revoked join token")
+  })
+})
+
+describe("组网操作权限", () => {
+  const mesh: Device = {
+    id: 1,
+    name: "node",
+    target: "mesh://node-a",
+    localDir: "",
+    shown: [],
+  }
+  const ssh = { ...mesh, target: "user@host" }
+  const controller = () => useDeviceSnapshotStore.getState().meshController
+
+  beforeEach(() => {
+    runtimeBridgeOperationMock.mockReset()
+    useDeviceSnapshotStore.setState({ meshController: null })
+  })
+
+  it("只有 Hub 明确授权的管理端能操作 Mesh，SSH 不受影响", () => {
+    for (const role of [true, false, null]) {
+      expect(canOperateDevice(mesh, role)).toBe(role === true)
+      expect(canOperateDevice(ssh, role)).toBe(true)
+    }
+  })
+
+  it("旧 Hub 未返回角色、Hub 失联、未入网时都不沿用之前的授权", async () => {
+    for (const result of [
+      { joined: true },
+      { joined: true, controller: true, hubError: "offline" },
+      { joined: false, controller: true },
+    ]) {
+      useDeviceSnapshotStore.setState({ meshController: true })
+      runtimeBridgeOperationMock.mockResolvedValueOnce({ ok: true, result })
+      await meshStatus()
+      expect(controller()).toBeNull()
+    }
+  })
+
+  it("查询失败或退网后，迟到的旧授权不能重新启用操作入口", async () => {
+    for (const leave of [true, false]) {
+      const granted = { ok: true, result: { joined: true, controller: true } }
+      runtimeBridgeOperationMock.mockResolvedValueOnce(granted)
+      await meshStatus()
+      expect(controller()).toBe(true)
+      let resolve!: (value: typeof granted) => void
+      runtimeBridgeOperationMock.mockReturnValueOnce(
+        new Promise<typeof granted>((done) => {
+          resolve = done
+        })
+      )
+      const pending = meshStatus()
+      if (leave) {
+        runtimeBridgeOperationMock.mockResolvedValueOnce({
+          ok: true,
+          result: { joined: false },
+        })
+        await meshLeave()
+        expect(controller()).toBeNull()
+      } else {
+        runtimeBridgeOperationMock.mockRejectedValueOnce(new Error("offline"))
+        await expect(meshStatus()).rejects.toThrow("offline")
+        expect(controller()).toBeNull()
+      }
+      resolve(granted)
+      await pending
+      expect(controller()).toBeNull()
+    }
   })
 })

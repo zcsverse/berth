@@ -19,7 +19,7 @@ pub use api::{
 };
 pub use relay::HubRelay;
 pub use store::{
-    unix_now_secs, CreatedJoinToken, DeviceRegistration, HubDeviceRecord, HubStore,
+    unix_now_secs, CreatedJoinToken, DeviceRegistration, HubDeviceRecord, HubStore, HubSummary,
     JoinTokenRecord, DEFAULT_ONLINE_TTL_SECS, HUB_STATE_FILE,
 };
 pub use sync_store::{
@@ -39,7 +39,7 @@ pub struct HubConfig {
     pub api_bind: SocketAddr,
     /// 内嵌 `iroh-relay` 监听地址（例如 `0.0.0.0:3340` 或 `127.0.0.1:0`）。
     pub relay_bind: SocketAddr,
-    /// 对外通告的中继地址（如 `https://relay.example.com`）；为 `None` 时自动使用内嵌中继实际监听地址。
+    /// 对外通告的中继地址（如 `https://relay.example.com`）；省略时使用实际监听地址，通配主机替换为请求的 Hub 主机。
     pub public_relay_url: Option<RelayUrl>,
     /// Hub 持久化数据目录（存放 `hub_state.json` 与 `hub_identity.key`，权限 `0600`）。
     pub data_dir: PathBuf,
@@ -112,6 +112,7 @@ impl HubServer {
         let hub_node_id = hub_identity.node_id();
         store.set_hub_node_id(hub_node_id);
 
+        let infer_host = config.public_relay_url.is_none() && config.relay_bind.ip().is_unspecified();
         let relay =
             HubRelay::spawn(config.relay_bind, allowlist.clone(), config.public_relay_url).await?;
         let relay_url = relay.relay_url().clone();
@@ -137,7 +138,11 @@ impl HubServer {
             sync_store.clone(),
             gateway.clone(),
             hub_node_id,
-            relay_url.to_string(),
+            if infer_host {
+                api::RelayAdvertisement::HubHost(relay.http_addr().port())
+            } else {
+                api::RelayAdvertisement::Fixed(relay_url.to_string())
+            },
             tls,
         )
         .await
@@ -175,7 +180,7 @@ impl HubServer {
         self.relay.http_addr()
     }
 
-    /// 返回对外通告的中继 [`RelayUrl`]。
+    /// 返回 Hub 自身连接的中继 [`RelayUrl`]。
     pub fn relay_url(&self) -> &RelayUrl {
         self.relay.relay_url()
     }

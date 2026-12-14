@@ -42,7 +42,7 @@ const CURRENCIES = ["USD", "CNY", "EUR", "GBP", "HKD", "JPY"] as const
 const PERIODS: PricePeriod[] = ["month", "quarter", "year", "onetime"]
 const TRAFFIC_MODES: TrafficMode[] = ["both", "tx", "rx", "max"]
 
-/** 设备探针配置弹窗：资产元数据、月流量配额、TCPing 目标列表、守望节点开关。 */
+/** 设备探针配置弹窗：资产元数据、月流量配额、TCPing 目标列表、本地监控标记。 */
 export function DeviceProbeConfigDialog(props: DeviceProbeConfigDialogProps) {
   if (!props.open) return null
   return <DeviceProbeConfigForm {...props} />
@@ -633,7 +633,7 @@ function DeviceProbeConfigForm({
               )}
             </section>
 
-            {/* 守望节点 */}
+            {/* 仅为本地标记，不启用 Hub 服务。 */}
             <section className="border-t border-border/50 pt-3">
               <label className="flex cursor-pointer items-center gap-2">
                 <input

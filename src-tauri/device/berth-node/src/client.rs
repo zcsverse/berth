@@ -50,6 +50,19 @@ fn high_rtt_streak(streak: u32, rtt_ms: u64) -> u32 {
     }
 }
 
+/// Mesh 当前实际选中的传输路径，不能由中继配置是否存在推断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshPath {
+    /// 当前选中的路径直接使用 IP。
+    Direct,
+    /// 当前选中的路径经过中继。
+    Relay,
+}
+
+/// 只在连接建立或收到心跳回复时读取该连接的路径。
+pub type MeshPathProbe = Box<dyn Fn() -> Option<MeshPath> + Send>;
+
 /// 一条字节流。
 pub struct Link {
     /// 读端。
@@ -60,6 +73,8 @@ pub struct Link {
     pub reason: Option<Arc<Mutex<String>>>,
     /// 随字节流一起释放的资源（如 ssh 子进程，释放即结束）。
     pub guard: Option<Box<dyn Send>>,
+    /// 非 Mesh 通道不提供路径采样器。
+    pub mesh_path: Option<MeshPathProbe>,
 }
 
 /// 建字节流的函数：每次重连调用一次。
@@ -165,15 +180,21 @@ pub enum Status {
         /// 最近一次应用层心跳往返时延（毫秒）。
         #[serde(skip_serializing_if = "Option::is_none")]
         rtt_ms: Option<u64>,
-        /// 当前传输通道（`ssh` 或 `quic`）。
+        /// 当前传输通道。
         transport: TransportKind,
+        /// 仅在 Mesh 已选定路径时返回。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mesh_path: Option<MeshPath>,
     },
     /// 在线但高延迟（RTT 超过阈值）。
     Degraded {
         /// 最近一次应用层心跳往返时延（毫秒）。
         rtt_ms: u64,
-        /// 当前传输通道（`ssh` 或 `quic`）。
+        /// 当前传输通道。
         transport: TransportKind,
+        /// 仅在 Mesh 已选定路径时返回。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mesh_path: Option<MeshPath>,
     },
     /// 断开，`retry_in_ms` 后自动重连（[`Client::retry`] 立即重连）。
     Offline {
@@ -253,6 +274,7 @@ impl Client {
             rtt_ms: None,
             high_rtt: 0,
             connector_transport: transport,
+            mesh_path: None,
             transport,
         };
         tokio::spawn(actor.run());
@@ -387,6 +409,7 @@ struct Actor {
     high_rtt: u32,
     /// `connector` 建出的字节流类型；升级 QUIC 断开后回到它。
     connector_transport: TransportKind,
+    mesh_path: Option<MeshPathProbe>,
     transport: TransportKind,
 }
 
@@ -498,7 +521,9 @@ impl Actor {
             mut writer,
             reason,
             guard: _guard,
+            mesh_path,
         } = link;
+        self.mesh_path = mesh_path;
         let lost = |fallback: &str| {
             let reason = reason
                 .as_ref()
@@ -562,8 +587,16 @@ impl Actor {
                 }
             }
         };
+        self.mesh_path = None;
         self.session.disconnected();
         end
+    }
+
+    fn selected_mesh_path(&self) -> Option<MeshPath> {
+        if self.transport != TransportKind::Mesh {
+            return None;
+        }
+        self.mesh_path.as_ref().and_then(|probe| probe())
     }
 
     fn on_frames(&mut self, decoder: &mut Decoder) -> Option<End> {
@@ -588,14 +621,22 @@ impl Actor {
                                     Status::Degraded {
                                         rtt_ms: rtt,
                                         transport: self.transport,
+                                        mesh_path: self.selected_mesh_path(),
                                     }
                                 } else {
                                     Status::Online {
                                         rtt_ms: Some(rtt),
                                         transport: self.transport,
+                                        mesh_path: self.selected_mesh_path(),
                                     }
                                 };
-                                let _ = self.status.send(next);
+                                self.status.send_if_modified(|current| {
+                                    if *current == next {
+                                        return false;
+                                    }
+                                    *current = next;
+                                    true
+                                });
                             }
                         }
                     }
@@ -638,6 +679,7 @@ impl Actor {
                     let _ = self.status.send(Status::Online {
                         rtt_ms: self.rtt_ms,
                         transport: self.transport,
+                        mesh_path: self.selected_mesh_path(),
                     });
                 }
                 Event::Message(message) if message.reply => {
@@ -790,6 +832,7 @@ pub fn ssh(target: String, command: String) -> Connector {
                 writer: Box::new(writer),
                 reason: Some(reason),
                 guard: Some(Box::new(child)),
+                mesh_path: None,
             })
         })
     })

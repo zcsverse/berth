@@ -27,6 +27,7 @@ import {
 } from "@/components/devices/probe-format"
 import type {
   DeviceProbeConfig,
+  MeshPath,
   MonitorProbeSnapshot,
   PricePeriod,
   ProbeSnapshot,
@@ -34,9 +35,20 @@ import type {
 import type { DeviceStats } from "@/lib/transport/device"
 import { cn } from "@/lib/utils"
 
+export function MeshPathBadge({ path }: { path?: MeshPath }) {
+  const t = useTranslations("Folder.devicesPanel")
+  if (!path) return null
+  return (
+    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">
+      {t(path === "direct" ? "meshDirect" : "meshRelay")}
+    </span>
+  )
+}
+
 export interface DeviceProbeCardProps {
   name: string
   subtitle?: string | null
+  meshPath?: MeshPath
   isLocal?: boolean
   selected: boolean
   dotClass: string
@@ -48,7 +60,7 @@ export interface DeviceProbeCardProps {
   probeSnapshot?: ProbeSnapshot | null
   onSelect: () => void
   onOpenDetail: () => void
-  onOpenConfig: () => void
+  onOpenConfig?: () => void
 }
 
 function fmtRate(bps: number): string {
@@ -202,6 +214,7 @@ function MonitorStripRow({
 export function DeviceProbeCard({
   name,
   subtitle,
+  meshPath,
   isLocal = false,
   selected,
   dotClass,
@@ -329,6 +342,7 @@ export function DeviceProbeCard({
           <span className="truncate text-xs font-semibold text-foreground">
             {name}
           </span>
+          <MeshPathBadge path={meshPath} />
           {isLocal && (
             <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
               {t("local")}
@@ -355,15 +369,17 @@ export function DeviceProbeCard({
           >
             <BarChart2 className="h-3.5 w-3.5" />
           </button>
-          <button
-            type="button"
-            title={t("probe.config")}
-            aria-label={t("probe.config")}
-            onClick={onOpenConfig}
-            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-          </button>
+          {onOpenConfig && (
+            <button
+              type="button"
+              title={t("probe.config")}
+              aria-label={t("probe.config")}
+              onClick={onOpenConfig}
+              className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+          )}
           <span className="pl-0.5">
             <DeviceOsIcon os={stats?.os ?? os} />
           </span>
