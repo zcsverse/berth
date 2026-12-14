@@ -5,10 +5,11 @@ import {
   exitApp,
   getDesktopWindow,
   getElectronBridge,
+  hasBackendHost,
+  hasNativeShell,
   isBuiltinBrowserAvailable,
   isDesktopApp,
   isElectronApp,
-  isTauriApp,
   resetBuiltinBrowserAvailabilityCache,
   subscribeDesktopFileDrop,
   subscribeLocalAppEvent,
@@ -25,6 +26,7 @@ function createMockBridge(
     getVersion: vi.fn(async () => "0.43.0"),
     exit: vi.fn(async () => {}),
     relaunch: vi.fn(async () => {}),
+    onPowerEvent: vi.fn(() => () => {}),
     window: {
       show: vi.fn(async () => {}),
       hide: vi.fn(async () => {}),
@@ -38,6 +40,7 @@ function createMockBridge(
       startResizeDragging: vi.fn(async () => {}),
       setAlwaysOnTop: vi.fn(async () => {}),
       setTrafficLightPosition: vi.fn(async () => {}),
+      setThemeSource: vi.fn(async () => {}),
       setTrayLocale: vi.fn(async () => {}),
       onStateChange: vi.fn(() => () => {}),
     },
@@ -89,47 +92,59 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
     })
   })
 
-  it("identifies Electron, Tauri and web environments consistently", () => {
+  it("identifies Electron, remote browser and unsupported environments consistently", () => {
     const bridge = createMockBridge()
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: { berthDesktop: bridge },
     })
+    expect(hasBackendHost()).toBe(true)
+    expect(hasNativeShell()).toBe(true)
     expect(isElectronApp()).toBe(true)
-    expect(isTauriApp()).toBe(false)
     expect(isDesktopApp()).toBe(true)
     expect(getElectronBridge()).toBe(bridge)
 
     Object.defineProperty(globalThis, "window", {
       configurable: true,
-      value: { __TAURI_INTERNALS__: {} },
+      value: {
+        __BERTH_REMOTE__: {
+          isRemote: true as const,
+          invoke: async () => null,
+          subscribe: () => () => {},
+          registerTerminalChannel: () => ({
+            channelId: 1,
+            ref: "__CHANNEL__:1",
+            dispose: () => {},
+          }),
+          deliverTerminalChannel: () => {},
+          isTerminalChannelAlive: () => false,
+        },
+      },
     })
+    expect(hasBackendHost()).toBe(true)
+    expect(hasNativeShell()).toBe(false)
     expect(isElectronApp()).toBe(false)
-    expect(isTauriApp()).toBe(true)
-    expect(isDesktopApp()).toBe(true)
+    expect(isDesktopApp()).toBe(false)
     expect(getElectronBridge()).toBeNull()
 
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: {},
     })
+    expect(hasBackendHost()).toBe(false)
+    expect(hasNativeShell()).toBe(false)
     expect(isElectronApp()).toBe(false)
-    expect(isTauriApp()).toBe(false)
     expect(isDesktopApp()).toBe(false)
   })
 
   it("wraps Electron window controls via DesktopWindowHandle", async () => {
-    let stateCb:
-      | ((s: {
-          maximized?: boolean
-          focused?: boolean
-          visible?: boolean
-        }) => void)
-      | null = null
+    const stateHandlers: Array<
+      (s: { maximized?: boolean; focused?: boolean; visible?: boolean }) => void
+    > = []
     const offState = vi.fn()
     const bridge = createMockBridge()
-    bridge.window!.onStateChange = vi.fn((cb) => {
-      stateCb = cb
+    bridge.window.onStateChange = vi.fn((cb) => {
+      stateHandlers.push(cb)
       return offState
     })
 
@@ -164,18 +179,18 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
 
     const onResize = vi.fn()
     const unsub = await win!.onResized(onResize)
-    stateCb?.({ maximized: true })
+    stateHandlers.forEach((cb) => cb({ maximized: true }))
     expect(onResize).toHaveBeenCalledTimes(1)
     unsub()
     expect(offState).toHaveBeenCalledTimes(1)
   })
 
   it("delegates exitApp and subscribeDesktopFileDrop to Electron bridge", async () => {
-    let dropHandler: ((payload: FileDropEventPayload) => void) | null = null
+    const dropHandlers: Array<(payload: FileDropEventPayload) => void> = []
     const offDrop = vi.fn()
     const bridge = createMockBridge()
-    bridge.fileDrag!.onFileDrop = vi.fn((cb) => {
-      dropHandler = cb
+    bridge.fileDrag.onFileDrop = vi.fn((cb) => {
+      dropHandlers.push(cb)
       return offDrop
     })
     Object.defineProperty(globalThis, "window", {
@@ -188,11 +203,13 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
 
     const received: FileDropEventPayload[] = []
     const unsub = subscribeDesktopFileDrop((payload) => received.push(payload))
-    dropHandler?.({
-      type: "drop",
-      paths: ["/tmp/demo.txt"],
-      position: { x: 10, y: 20 },
-    })
+    dropHandlers.forEach((cb) =>
+      cb({
+        type: "drop",
+        paths: ["/tmp/demo.txt"],
+        position: { x: 10, y: 20 },
+      })
+    )
     expect(received).toEqual([
       { type: "drop", paths: ["/tmp/demo.txt"], position: { x: 10, y: 20 } },
     ])

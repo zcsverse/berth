@@ -6,12 +6,16 @@
 
 import { useEffect, useState } from "react"
 import {
-  detectEnvironment,
   getElectronDesktopBridge,
+  hasBackendHost,
+  hasNativeShell,
   isRemoteBrowser,
   type BerthDesktopBridge,
   type FileDropEventPayload,
+  type PowerEventPayload,
 } from "@/lib/transport/detect"
+
+export { hasBackendHost, hasNativeShell }
 
 export type {
   BerthDesktopBridge,
@@ -19,6 +23,8 @@ export type {
   DesktopUpdateState,
   FileDropEventPayload,
   OpenDialogOptions,
+  PowerEventPayload,
+  PowerEventType,
   SaveDialogOptions,
 } from "@/lib/transport/detect"
 
@@ -30,21 +36,14 @@ export interface LocalAppEventDetail {
   payload: unknown
 }
 
-/** 当前是否运行在 Tauri 桌面壳中。 */
-export function isTauriApp(): boolean {
-  return detectEnvironment() === "tauri"
-}
-
 /** 当前是否运行在 Electron 桌面壳中。 */
 export function isElectronApp(): boolean {
-  return detectEnvironment() === "electron"
+  return hasNativeShell()
 }
 
-/** 当前是否运行在桌面壳（Tauri 或 Electron）中（排除注入了 shim 的远程浏览器）。 */
+/** 兼容别名：当前是否运行在本地原生桌面壳中（排除远程浏览器，等价于 `hasNativeShell()`）。 */
 export function isDesktopApp(): boolean {
-  if (isRemoteBrowser()) return false
-  const env = detectEnvironment()
-  return env === "tauri" || env === "electron"
+  return hasNativeShell()
 }
 
 /** 安全获取 Electron Preload 暴露的 `window.berthDesktop` 桥接对象。 */
@@ -52,7 +51,7 @@ export function getElectronBridge(): BerthDesktopBridge | null {
   return isElectronApp() ? getElectronDesktopBridge() : null
 }
 
-/** 统一窗口控制句柄（屏蔽 Tauri Window 与 Electron bridge.window 差异）。 */
+/** 统一窗口控制句柄（封装 Electron bridge.window 窗口操作）。 */
 export interface DesktopWindowHandle {
   label: string
   show(): Promise<void>
@@ -69,7 +68,7 @@ export interface DesktopWindowHandle {
   onResized(handler: () => void): Promise<() => void>
 }
 
-/** 将 Electron `bridge.window` 包装为与 Tauri `Window` 兼容的控制句柄。 */
+/** 将 Electron `bridge.window` 包装为统一的桌面窗口控制句柄。 */
 export function createElectronWindowHandle(
   bridge: BerthDesktopBridge
 ): DesktopWindowHandle {
@@ -148,6 +147,82 @@ export async function exitApp(code = 0): Promise<void> {
 }
 
 /**
+ * 订阅桌面端电源状态事件（suspend / resume / unlock-screen）。
+ * 非 Electron 桌面端返回空清理函数。
+ */
+export function subscribeDesktopPowerEvent(
+  handler: (payload: PowerEventPayload) => void
+): () => void {
+  const electronBridge = getElectronBridge()
+  if (typeof electronBridge?.onPowerEvent === "function") {
+    return electronBridge.onPowerEvent(handler)
+  }
+  return () => {}
+}
+
+let powerResumeCleanup: (() => void) | null = null
+let powerResumeBridgeRef: BerthDesktopBridge | null = null
+
+/**
+ * 监听 Electron 电源唤醒与锁屏解锁事件（resume / unlock-screen），
+ * 主动派发浏览器原生 `online` 事件以立即触发远程/本地连接重连与状态刷新。
+ */
+export function initDesktopPowerResumeBridge(): () => void {
+  const electronBridge = getElectronBridge()
+  if (
+    typeof window === "undefined" ||
+    !electronBridge ||
+    typeof electronBridge.onPowerEvent !== "function"
+  ) {
+    return () => {}
+  }
+  if (powerResumeBridgeRef === electronBridge && powerResumeCleanup) {
+    return powerResumeCleanup
+  }
+  powerResumeCleanup?.()
+  powerResumeBridgeRef = electronBridge
+  const unsub = electronBridge.onPowerEvent((payload) => {
+    if (
+      payload &&
+      (payload.type === "resume" || payload.type === "unlock-screen")
+    ) {
+      window.dispatchEvent(new Event("online"))
+    }
+  })
+  powerResumeCleanup = () => {
+    unsub()
+    if (powerResumeBridgeRef === electronBridge) {
+      powerResumeBridgeRef = null
+      powerResumeCleanup = null
+    }
+  }
+  return powerResumeCleanup
+}
+
+/** 同步应用主题模式到 Electron 原生窗口主题（仅接受 light / dark / system）。 */
+export async function setDesktopThemeSource(
+  mode: "light" | "dark" | "system"
+): Promise<void> {
+  if (mode !== "light" && mode !== "dark" && mode !== "system") return
+  const electronBridge = getElectronBridge()
+  if (typeof electronBridge?.window?.setThemeSource === "function") {
+    await electronBridge.window.setThemeSource(mode)
+  }
+}
+
+// 渲染进程加载时自动挂载电源唤醒监听（Electron preload 在首帧前已注入 window.berthDesktop）。
+if (
+  typeof window !== "undefined" &&
+  (window as { berthDesktop?: BerthDesktopBridge }).berthDesktop
+) {
+  try {
+    initDesktopPowerResumeBridge()
+  } catch {
+    // 测试环境中对 detect 模块做部分 mock 时安全跳过自动挂载
+  }
+}
+
+/**
  * 订阅桌面文件拖入事件（Electron 走 `fileDrag.onFileDrop`，非桌面端返回空清理函数）。
  * 返回同步清理函数。
  */
@@ -206,9 +281,8 @@ export function resetBuiltinBrowserAvailabilityCache(): void {
 
 /**
  * 探测当前运行环境是否可用内置浏览器（Q1 决策）：
- * - 远程浏览器：不可用（false）；
- * - Electron 桌面壳：调用 `window.berthDesktop.browser.isAvailable()`，不可用时返回 false；
- * - Tauri 桌面壳：可用（true）。
+ * - 远程浏览器或非 Electron 环境：不可用（false）；
+ * - Electron 桌面壳：调用 `window.berthDesktop.browser.isAvailable()`，不可用时返回 false。
  */
 export async function isBuiltinBrowserAvailable(): Promise<boolean> {
   if (isRemoteBrowser()) return false
@@ -234,7 +308,7 @@ export async function isBuiltinBrowserAvailable(): Promise<boolean> {
       return false
     }
   }
-  return isTauriApp()
+  return false
 }
 
 /** React Hook：同步读取内置浏览器是否可用（Electron 首次异步探测完成前保守返回 false，防止死入口）。 */
@@ -248,7 +322,7 @@ export function useBuiltinBrowserAvailable(): boolean {
         ? cachedElectronBrowserAvailable
         : false
     }
-    return isTauriApp()
+    return false
   })
 
   useEffect(() => {

@@ -193,7 +193,7 @@ function EdgeReserve({ side }: { side: "left" | "right" }) {
         )
   return (
     <div
-      data-tauri-drag-region
+      data-berth-drag-region
       className="h-full shrink-0 ws-strip-line"
       style={{ width }}
     />

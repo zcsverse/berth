@@ -191,7 +191,7 @@ impl Shell for DesktopHostShell {
     }
 }
 
-/// 解析前端静态资源目录：显式参数 > `BERTH_STATIC_DIR` > 可执行文件旁 `out/`。
+/// 解析前端静态资源目录：显式参数 > `BERTH_STATIC_DIR` > 打包态 `../web` > 可执行文件旁 `out/`。
 fn resolve_static_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
@@ -199,10 +199,19 @@ fn resolve_static_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = paths::env_var("STATIC_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("out")))
-        .unwrap_or_else(|| PathBuf::from("out"))
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // 打包态位于 `<Resources>/bin/berth-desktop-host`，前端静态资源在 `<Resources>/web/`
+            if let Some(resources_dir) = exe_dir.parent() {
+                let packaged_web = resources_dir.join("web");
+                if packaged_web.is_dir() {
+                    return packaged_web;
+                }
+            }
+            return exe_dir.join("out");
+        }
+    }
+    PathBuf::from("out")
 }
 
 /// 启动后台 OS 线程阻塞读 `stdin`；父进程退出或被 `SIGKILL` 强杀时，管道写端关闭，
@@ -265,13 +274,20 @@ pub fn run(args: HostArgs) -> Result<(), String> {
     let _log = berth_core::logging::init::init_desktop();
 
     #[cfg(unix)]
-    let host_lock = match berth_core::host_lock::hold(&data_dir) {
-        Some(lock) => lock,
-        None => {
-            return Err(format!(
-                "Another Berth host is already serving {}",
-                data_dir.display()
-            ));
+    let host_lock = {
+        // 若同目录只运行着无界面宿主（无桌面 device socket），桌面宿主优先接管（与旧 berth-gui 一致）。
+        let device_sock = data_dir.join(berth_core::remote::DEVICE_SOCKET);
+        if std::os::unix::net::UnixStream::connect(&device_sock).is_err() {
+            berth_core::host_lock::take_over(&data_dir);
+        }
+        match berth_core::host_lock::hold(&data_dir) {
+            Some(lock) => lock,
+            None => {
+                return Err(format!(
+                    "Another Berth host is already serving {}",
+                    data_dir.display()
+                ));
+            }
         }
     };
 
@@ -353,6 +369,11 @@ pub async fn start_local_desktop_core(
         let shell = shell.clone();
         EventEmitter::host(move |event, payload| shell.emit(event, payload))
     };
+    // 若本机已加入守望节点星型组网，启动入站守护（30s 心跳 + 白名单同步 + IrohNodeListener）。
+    tokio::spawn(berth_core::devices::keep_mesh_inbound_running(
+        data_dir.clone(),
+    ));
+
     let core = Arc::new(Core::new(db, data_dir, emitter, terminals));
     berth_core::services::start(&core);
 
@@ -391,9 +412,13 @@ pub async fn start_local_desktop_core(
     });
 
     let handle =
-        berth_core::remote::host_local_desktop_with_rpc(core.clone(), shell, desktop_rpc)
+        berth_core::remote::host_local_desktop_with_rpc(core.clone(), shell.clone(), desktop_rpc)
             .await
             .map_err(|error| format!("bind local desktop listener: {error}"))?;
+
+    // 启动远程访问服务（如 *:7420）：未开启远程访问或未设密码时自动静默待机，配置变更时热启/重载。
+    tokio::spawn(berth_core::remote::host(core.clone(), shell));
+
     Ok((core, handle))
 }
 

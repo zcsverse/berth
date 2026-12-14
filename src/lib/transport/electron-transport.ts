@@ -141,7 +141,7 @@ export class ElectronTransport implements Transport {
       },
     })
 
-    // 接收同窗口前端事件广播（替代 @tauri-apps/api/event#emit）
+    // 接收同窗口前端事件广播
     this.cleanupFns.push(
       subscribeLocalAppEvent(({ event, payload }) => {
         this.dispatchEvent(event, payload)

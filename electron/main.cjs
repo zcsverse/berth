@@ -10,7 +10,9 @@ const {
   dialog,
   ipcMain,
   nativeImage,
+  nativeTheme,
   net,
+  powerMonitor,
   protocol,
   screen,
   session,
@@ -29,8 +31,12 @@ const {
   TRANSPARENT_1X1_PNG_DATA_URL,
   isTrustedSender,
   validateExternalUrl,
+  shouldGrantPermission,
+  createRenderCrashRecovery,
+  buildAppMenuTemplate,
   createElectronUpdaterProvider,
   createUpdateController,
+  registerPowerMonitorEvents,
   registerNativeIpcHandlers,
 } = require("./native-capabilities.cjs")
 
@@ -59,7 +65,13 @@ let browserManager = null
 let tray = null
 let trayLocale = "en"
 let isQuitting = false
+let quitCleanupDone = false
+let quitCleanupInProgress = false
 let reloadCount = 0
+const renderCrashRecovery = createRenderCrashRecovery({
+  windowMs: 30_000,
+  maxReloads: 3,
+})
 let lastReloadStartedAt = null
 let lastReloadMs = null
 let hostReadyMs = null
@@ -197,22 +209,33 @@ function setTrayLocale(locale) {
   }
 }
 
+function resolveIconPath(names) {
+  const dirs = []
+  if (process.resourcesPath) {
+    dirs.push(path.join(process.resourcesPath, "icons"))
+  }
+  dirs.push(path.join(REPO_ROOT, "src-tauri", "icons"))
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name)
+      if (fs.existsSync(candidate)) {
+        return candidate
+      }
+    }
+  }
+  return null
+}
+
 function createTray() {
   // 无头测试模式下不创建系统托盘，避免 headless 环境告警或阻塞退出。
   if (process.env.BERTH_ELECTRON_SHOW === "0") return
   try {
-    const iconCandidates = [
-      path.join(REPO_ROOT, "src-tauri", "icons", "32x32.png"),
-      path.join(REPO_ROOT, "src-tauri", "icons", "icon.png"),
-    ]
+    const iconPath = resolveIconPath(["32x32.png", "icon.png"])
     let icon = null
-    for (const p of iconCandidates) {
-      if (fs.existsSync(p)) {
-        const img = nativeImage.createFromPath(p)
-        if (!img.isEmpty()) {
-          icon = img.resize({ width: 18, height: 18 })
-          break
-        }
+    if (iconPath) {
+      const img = nativeImage.createFromPath(iconPath)
+      if (!img.isEmpty()) {
+        icon = img.resize({ width: 18, height: 18 })
       }
     }
     if (!icon) {
@@ -239,54 +262,19 @@ function createTray() {
 }
 
 function buildAppMenu() {
-  const template = [
-    {
-      label: "Berth",
-      submenu: [
-        {
-          label: "Reload Window",
-          accelerator: "CmdOrCtrl+R",
-          click: () => {
-            triggerWindowReload()
-          },
-        },
-        {
-          label: "Toggle DevTools",
-          accelerator: "CmdOrCtrl+Shift+I",
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.toggleDevTools()
-            }
-          },
-        },
-        { type: "separator" },
-        {
-          label: "Quit",
-          accelerator: "CmdOrCtrl+Q",
-          click: () => {
-            isQuitting = true
-            app.quit()
-          },
-        },
-      ],
+  const template = buildAppMenuTemplate({
+    platform: process.platform,
+    onReload: () => triggerWindowReload(),
+    onToggleDevTools: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.toggleDevTools()
+      }
     },
-    {
-      label: "Edit",
-      submenu: [
-        { role: "undo" },
-        { role: "redo" },
-        { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        { role: "selectAll" },
-      ],
+    onQuit: () => {
+      isQuitting = true
+      app.quit()
     },
-    {
-      label: "Window",
-      submenu: [{ role: "minimize" }, { role: "close" }],
-    },
-  ]
+  })
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
@@ -420,6 +408,7 @@ function registerIpcHandlers() {
     dialog,
     clipboard,
     nativeImage,
+    nativeTheme,
     Notification,
     getMainWindow: () => mainWindow,
     getHostInfo: () => hostInfo,
@@ -440,24 +429,58 @@ async function createMainWindow() {
     getDisplays: () => screen.getAllDisplays(),
   })
 
+  const windowIconPath = resolveIconPath(["icon.png", "32x32.png"])
+  const isMac = process.platform === "darwin"
+  const shouldShowWindow = process.env.BERTH_ELECTRON_SHOW !== "0"
+
   const win = new BrowserWindow({
     x: initialState.x,
     y: initialState.y,
     width: initialState.width,
     height: initialState.height,
-    show: process.env.BERTH_ELECTRON_SHOW !== "0",
+    minWidth: 400,
+    minHeight: 600,
+    // 使用 ready-to-show 延迟亮窗（配超时兜底），避免首帧闪烁。
+    show: false,
     title: "Berth",
+    // 与前端 CSS --background（暖炭灰 / 暖米色）对齐，避免启动白屏闪烁。
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#201d1a" : "#f5f1ea",
+    ...(windowIconPath ? { icon: windowIconPath } : {}),
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset",
+          // 40px FolderTitleBar 高度下红绿灯（12px 高）垂直居中：y = (40 - 12) / 2 = 14
+          trafficLightPosition: { x: 12, y: 14 },
+        }
+      : {
+          // Linux / Windows 使用前端自定义顶栏与窗口按钮，禁用原生边框避免双标题栏。
+          frame: false,
+        }),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 终端与代码工作区关闭内置拼写检查，降低字典内存占用并避免代码红波浪线。
+      spellcheck: false,
     },
   })
   mainWindow = win
 
-  if (initialState.isMaximized && process.env.BERTH_ELECTRON_SHOW !== "0") {
-    win.maximize()
+  if (shouldShowWindow) {
+    let revealed = false
+    const revealOnce = () => {
+      if (revealed || win.isDestroyed()) return
+      revealed = true
+      clearTimeout(revealFallbackTimer)
+      if (initialState.isMaximized) {
+        win.maximize()
+      }
+      win.show()
+    }
+    const revealFallbackTimer = setTimeout(revealOnce, 1500)
+    win.once("ready-to-show", revealOnce)
+    win.once("closed", () => clearTimeout(revealFallbackTimer))
   }
 
   attachWindowStatePersistence(win, userDataDir, initialState)
@@ -495,6 +518,21 @@ async function createMainWindow() {
 
   // 拒绝 renderer 直接 window.open 弹窗
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+
+  // 仅为可编辑元素弹出原生编辑右键菜单，避免干扰非编辑区域的自定义右键菜单。
+  win.webContents.on("context-menu", (_event, params) => {
+    if (!params?.isEditable) return
+    const editMenu = Menu.buildFromTemplate([
+      { role: "undo" },
+      { role: "redo" },
+      { type: "separator" },
+      { role: "cut" },
+      { role: "copy" },
+      { role: "paste" },
+      { role: "selectAll" },
+    ])
+    editMenu.popup({ window: win })
+  })
 
   const targetUrl = process.env.BERTH_RENDERER_URL || "berth-app://app/"
   const allowedOrigin = new URL(targetUrl).origin
@@ -535,11 +573,42 @@ async function createMainWindow() {
     writeStatusSnapshot({ phase: "did-finish-load" })
   })
 
+  win.webContents.on("render-process-gone", (_event, details) => {
+    const reason = details?.reason || "unknown"
+    const exitCode = details?.exitCode ?? null
+    process.stderr.write(
+      `[electron] main renderer gone (reason=${reason}, exitCode=${exitCode})\n`
+    )
+    writeStatusSnapshot({ phase: "render-process-gone", reason, exitCode })
+    if (isQuitting || win.isDestroyed()) return
+    const decision = renderCrashRecovery.recordAndShouldReload(reason)
+    if (decision.shouldReload) {
+      process.stderr.write(
+        `[electron] auto-reloading renderer after crash (${decision.attempts}/3)\n`
+      )
+      triggerWindowReload()
+    } else if (reason !== "clean-exit") {
+      process.stderr.write(
+        `[electron] renderer crash recovery circuit open (${decision.attempts} crashes in 30s)\n`
+      )
+    }
+  })
+
+  win.on("unresponsive", () => {
+    process.stderr.write("[electron] main window became unresponsive\n")
+  })
+
+  win.on("responsive", () => {
+    process.stderr.write("[electron] main window recovered responsiveness\n")
+  })
+
   // 加载可选的内置浏览器模块
   browserManager = loadOptionalBrowserManager(win)
 
   await win.loadURL(targetUrl)
 }
+
+let shouldBoot = true
 
 // 隔离 Electron userData 目录，绝不污染系统默认或 ~/.berth 目录。
 if (process.env.BERTH_DATA_DIR) {
@@ -547,79 +616,121 @@ if (process.env.BERTH_DATA_DIR) {
     "userData",
     path.join(process.env.BERTH_DATA_DIR, "electron-user-data")
   )
+} else {
+  // 默认单实例锁：再次点击应用图标时拉起已有主窗口，而非重复拉起第二份宿主进程。
+  const gotSingleInstanceLock = app.requestSingleInstanceLock()
+  if (!gotSingleInstanceLock) {
+    shouldBoot = false
+    app.quit()
+  } else {
+    app.on("second-instance", () => {
+      showMainWindow()
+    })
+  }
 }
 
-app.whenReady().then(async () => {
-  try {
-    registerStaticAppProtocol()
-    hostManager = new HostManager({
-      repoRoot: REPO_ROOT,
-      onRestart: async (nextHostInfo) => {
-        hostInfo = nextHostInfo
-        configureHostAuthHeaderInjection()
-        if (desktopRpc) {
-          desktopRpc.updateEndpoint({
-            port: nextHostInfo.port,
-            rpcToken: nextHostInfo.rpcToken,
-          })
+if (shouldBoot) {
+  app.whenReady().then(async () => {
+    try {
+      session.defaultSession.setPermissionRequestHandler(
+        (webContents, permission, callback) => {
+          callback(shouldGrantPermission(webContents, permission, mainWindow))
         }
-        writeStatusSnapshot({ phase: "host-restarted" })
-        // 重新加载渲染进程，确保 preload 读取到新端口的 hostBaseUrl
-        triggerWindowReload()
-      },
-      onCircuitOpen: ({ attempts, windowMs }) => {
+      )
+      app.on("child-process-gone", (_event, details) => {
         process.stderr.write(
-          `[electron] host circuit breaker opened after ${attempts} crashes in ${windowMs}ms\n`
+          `[electron] child process gone (type=${details?.type}, reason=${details?.reason}, exitCode=${details?.exitCode})\n`
         )
-        writeStatusSnapshot({ phase: "host-circuit-open" })
-      },
-    })
-    hostInfo = await hostManager.start()
-    hostReadyMs = Date.now() - STARTED_AT
-    process.stderr.write(
-      `[electron] host ready on 127.0.0.1:${hostInfo.port} (pid=${hostInfo.pid}, ${hostReadyMs}ms)\n`
-    )
-    registerIpcHandlers()
-    buildAppMenu()
-    createTray()
-    await createMainWindow()
-    initDesktopRpc()
-    writeStatusSnapshot({ phase: "ready" })
-  } catch (err) {
-    process.stderr.write(
-      `[electron] fatal startup error: ${err.stack || err}\n`
-    )
-    if (desktopRpc) desktopRpc.close()
-    if (hostManager) await hostManager.stop()
-    app.exit(1)
-  }
-})
+      })
+      registerStaticAppProtocol()
+      hostManager = new HostManager({
+        repoRoot: REPO_ROOT,
+        onRestart: async (nextHostInfo) => {
+          hostInfo = nextHostInfo
+          configureHostAuthHeaderInjection()
+          if (desktopRpc) {
+            desktopRpc.updateEndpoint({
+              port: nextHostInfo.port,
+              rpcToken: nextHostInfo.rpcToken,
+            })
+          }
+          writeStatusSnapshot({ phase: "host-restarted" })
+          // 重新加载渲染进程，确保 preload 读取到新端口的 hostBaseUrl
+          triggerWindowReload()
+        },
+        onCircuitOpen: ({ attempts, windowMs }) => {
+          process.stderr.write(
+            `[electron] host circuit breaker opened after ${attempts} crashes in ${windowMs}ms\n`
+          )
+          writeStatusSnapshot({ phase: "host-circuit-open" })
+        },
+      })
+      hostInfo = await hostManager.start()
+      hostReadyMs = Date.now() - STARTED_AT
+      process.stderr.write(
+        `[electron] host ready on 127.0.0.1:${hostInfo.port} (pid=${hostInfo.pid}, ${hostReadyMs}ms)\n`
+      )
+      registerIpcHandlers()
+      registerPowerMonitorEvents({
+        powerMonitor,
+        getMainWindow: () => mainWindow,
+      })
+      buildAppMenu()
+      createTray()
+      await createMainWindow()
+      initDesktopRpc()
+      writeStatusSnapshot({ phase: "ready" })
+    } catch (err) {
+      process.stderr.write(
+        `[electron] fatal startup error: ${err.stack || err}\n`
+      )
+      if (desktopRpc) desktopRpc.close()
+      if (hostManager) await hostManager.stop()
+      app.exit(1)
+    }
+  })
+}
 
 app.on("activate", () => {
   showMainWindow()
 })
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
   isQuitting = true
-  if (desktopRpc) {
-    desktopRpc.close()
-    desktopRpc = null
-  }
-  if (browserManager && typeof browserManager.dispose === "function") {
-    try {
-      browserManager.dispose()
-    } catch {
-      // ignore
-    }
-    browserManager = null
-  }
-  if (tray && !tray.isDestroyed()) {
-    tray.destroy()
-    tray = null
-  }
-  if (hostManager) {
-    hostManager.stop()
-  }
+  if (quitCleanupDone) return
+  event.preventDefault()
+  if (quitCleanupInProgress) return
+  quitCleanupInProgress = true
+
+  Promise.resolve()
+    .then(async () => {
+      if (desktopRpc) {
+        desktopRpc.close()
+        desktopRpc = null
+      }
+      if (browserManager && typeof browserManager.dispose === "function") {
+        try {
+          browserManager.dispose()
+        } catch {
+          // ignore
+        }
+        browserManager = null
+      }
+      if (tray && !tray.isDestroyed()) {
+        tray.destroy()
+        tray = null
+      }
+      if (hostManager) {
+        await hostManager.stop()
+      }
+    })
+    .catch(() => {
+      // 忽略退出阶段清理异常，确保进程不会卡死在退出流程
+    })
+    .finally(() => {
+      quitCleanupDone = true
+      app.quit()
+    })
 })
 
 app.on("window-all-closed", () => {

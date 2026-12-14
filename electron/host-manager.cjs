@@ -32,6 +32,27 @@ function redactTokens(text, tokens = []) {
 }
 
 /**
+ * 解析前端静态资源目录（供远程访问页与本地回退使用）：
+ * 优先级：显式 `BERTH_STATIC_DIR` > 打包态 `resources/web` > 开发态 `<repoRoot>/out`。
+ */
+function resolveStaticDir(repoRoot) {
+  if (process.env.BERTH_STATIC_DIR) {
+    return process.env.BERTH_STATIC_DIR
+  }
+  if (process.resourcesPath) {
+    const packagedWeb = path.join(process.resourcesPath, "web")
+    if (fs.existsSync(packagedWeb)) {
+      return packagedWeb
+    }
+  }
+  const devOut = path.join(repoRoot, "out")
+  if (fs.existsSync(devOut)) {
+    return devOut
+  }
+  return null
+}
+
+/**
  * 解析 `berth-desktop-host` 可执行文件路径：
  * 优先级：显式 `BERTH_HOST_BIN` > `src-tauri/target/debug/berth-desktop-host` > `src-tauri/target/release/berth-desktop-host`。
  */
@@ -163,8 +184,9 @@ class HostManager {
     if (process.env.BERTH_HOME) {
       args.push("--berth-home", process.env.BERTH_HOME)
     }
-    if (process.env.BERTH_STATIC_DIR) {
-      args.push("--static-dir", process.env.BERTH_STATIC_DIR)
+    const staticDir = resolveStaticDir(this.repoRoot)
+    if (staticDir) {
+      args.push("--static-dir", staticDir)
     }
 
     const child = this.spawnFn(bin, args, {

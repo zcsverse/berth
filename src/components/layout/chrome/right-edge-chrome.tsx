@@ -31,7 +31,7 @@ export function RightEdgeChrome() {
       style={{ width: rightChromeClusterWidth(zoomLevel) }}
     >
       {/* Empty head is a window-drag region; buttons stay flush right. */}
-      <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
+      <div data-berth-drag-region className="h-full min-w-0 flex-1" />
       <div className="flex items-center gap-1 pr-3">
         {auxPanelOpen && (
           <TerminalCommandsMenu className="h-6 w-6 hover:bg-foreground/10 hover:text-foreground/80 dark:hover:bg-foreground/10 [&_svg]:size-3.5" />

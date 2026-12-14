@@ -137,6 +137,18 @@ const bridge = Object.freeze({
   getVersion: () => ipcRenderer.invoke("berth:get-version"),
   exit: (code) => ipcRenderer.invoke("berth:exit", code),
   relaunch: () => ipcRenderer.invoke("berth:relaunch"),
+  onPowerEvent: (handler) => {
+    if (typeof handler !== "function") return () => {}
+    const listener = (_event, payload) => {
+      if (payload && typeof payload.type === "string") {
+        handler(payload)
+      }
+    }
+    ipcRenderer.on("berth:power-event", listener)
+    return () => {
+      ipcRenderer.removeListener("berth:power-event", listener)
+    }
+  },
 
   // 窗口控制
   window: Object.freeze({

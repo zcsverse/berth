@@ -46,7 +46,7 @@ export function paneAtPoint(
 
     // Skip pure window-drag chrome, but keep walking the stack so the parent
     // pane / content host underneath still counts.
-    if (raw.closest("[data-tauri-drag-region]")) {
+    if (raw.closest("[data-berth-drag-region]")) {
       continue
     }
 

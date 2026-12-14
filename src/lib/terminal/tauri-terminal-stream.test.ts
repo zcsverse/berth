@@ -9,17 +9,34 @@ type FakeChannel = {
 
 const channelState = vi.hoisted(() => ({
   channels: [] as FakeChannel[],
+  nextId: 1,
 }))
 
-vi.mock("@tauri-apps/api/core", () => ({
-  Channel: class {
-    onmessage: ((packet: unknown) => void) | null = null
-
-    constructor() {
-      channelState.channels.push(this)
-    }
-  },
-}))
+vi.mock("@/lib/transport/detect", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/transport/detect")>()
+  return {
+    ...actual,
+    getRemoteBrowserBridge: () => ({
+      isRemote: true as const,
+      invoke: async () => null,
+      subscribe: () => () => {},
+      registerTerminalChannel: (handler: (packet: unknown) => void) => {
+        const channel: FakeChannel = { onmessage: handler }
+        channelState.channels.push(channel)
+        const channelId = channelState.nextId++
+        return {
+          channelId,
+          ref: `__CHANNEL__:${channelId}`,
+          dispose: () => {
+            channel.onmessage = null
+          },
+        }
+      },
+      deliverTerminalChannel: () => {},
+      isTerminalChannelAlive: () => true,
+    }),
+  }
+})
 
 function deferred<T>(): {
   promise: Promise<T>

@@ -1,9 +1,9 @@
 // 浏览器经 URL 打开 Berth 时注入（`remote/mod.rs` 插在 <head> 最前，前面接着协议客户端
-// `src/lib/transport/remote-line.js` 的 `createRemoteSession`）：实现 `window.__TAURI_INTERNALS__`，
-// 让桌面前端原样运行。协议对照 tauri 的 core.js / ipc-protocol.js；连接、补发、终端专线都在协议客户端里。
+// `src/lib/transport/remote-line.js` 的 `createRemoteSession`）：实现 `window.__BERTH_REMOTE__`，
+// 让桌面前端通过统一远程桥接运行。连接、补发、终端专线都在协议客户端里。
 // - 会动到宿主桌面的调用（窗口、对话框、打开外部程序、更新重启）在这里改成浏览器行为或空操作。
 ;(function () {
-  if (window.__TAURI_INTERNALS__) return
+  if (window.__BERTH_REMOTE__) return
 
   // Next dev 的热更新 WebSocket 连不上宿主，重连 12 次后会整页重载（约 43 秒一次）。
   // 给它一个永远停在 CONNECTING 的假连接：不触发断线，也就不重载；远端要新代码时手动刷新。
@@ -17,35 +17,52 @@
   Object.assign(window.WebSocket, NativeWebSocket)
   window.WebSocket.prototype = NativeWebSocket.prototype
 
-  const callbacks = new Map()
-  function uid() {
-    return crypto.getRandomValues(new Uint32Array(1))[0]
+  // 终端输出通道注册表：channelId → 回调（接收 `{ index, message }`）
+  const terminalChannels = new Map()
+  let nextChannelId = 1
+  function registerTerminalChannel(handler) {
+    const channelId = nextChannelId++
+    terminalChannels.set(channelId, handler)
+    return {
+      channelId,
+      ref: `__CHANNEL__:${channelId}`,
+      dispose() {
+        terminalChannels.delete(channelId)
+      },
+    }
   }
-  function registerCallback(callback, once) {
-    const id = uid()
-    callbacks.set(id, (data) => {
-      if (once) callbacks.delete(id)
-      return callback && callback(data)
-    })
-    return id
+  function deliverTerminalChannel(channelId, packet) {
+    const handler = terminalChannels.get(channelId)
+    if (handler) handler(packet)
   }
-  function runCallback(id, data) {
-    const callback = callbacks.get(id)
-    if (callback) callback(data)
+  function isTerminalChannelAlive(channelId) {
+    return terminalChannels.has(channelId)
   }
 
-  // 事件名 → (eventId → 回调 id)。
+  // 事件名 → Set<handler>。
   const listeners = new Map()
-  let nextEventId = 1
-  function unlisten(event, eventId) {
-    const ids = listeners.get(event)
-    if (!ids) return
-    const handler = ids.get(eventId)
-    if (handler !== undefined) callbacks.delete(handler)
-    ids.delete(eventId)
-    if (ids.size === 0) {
-      listeners.delete(event)
+  function subscribe(event, handler) {
+    let set = listeners.get(event)
+    const isNew = !set
+    if (!set) {
+      set = new Set()
+      listeners.set(event, set)
+    }
+    set.add(handler)
+    if (isNew) {
       session.setEvents([...listeners.keys()])
+    }
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      const current = listeners.get(event)
+      if (!current) return
+      current.delete(handler)
+      if (current.size === 0) {
+        listeners.delete(event)
+        session.setEvents([...listeners.keys()])
+      }
     }
   }
 
@@ -110,13 +127,13 @@
 
   const session = createRemoteSession({
     base: () => location.origin,
-    deliver: runCallback,
-    alive: (channel) => callbacks.has(channel),
+    deliver: deliverTerminalChannel,
+    alive: isTerminalChannelAlive,
     onEvent(name, payload) {
-      const ids = listeners.get(name)
-      if (!ids) return
-      for (const [id, handler] of ids) {
-        runCallback(handler, { event: name, id, payload })
+      const set = listeners.get(name)
+      if (!set) return
+      for (const handler of [...set]) {
+        handler(payload)
       }
     },
     // 宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出）：界面已不可信，
@@ -139,19 +156,6 @@
 
   // 返回 undefined 表示交给宿主执行。
   function intercept(cmd, args) {
-    if (cmd === "plugin:event|listen") {
-      const eventId = nextEventId++
-      if (!listeners.has(args.event)) {
-        listeners.set(args.event, new Map())
-        session.setEvents([...listeners.keys()])
-      }
-      listeners.get(args.event).set(eventId, args.handler)
-      return eventId
-    }
-    if (cmd === "plugin:event|unlisten") {
-      unlisten(args.event, args.eventId)
-      return null
-    }
     if (BROWSER_UNAVAILABLE.has(cmd)) {
       throw "Not available in the browser; use the Berth desktop app."
     }
@@ -234,20 +238,12 @@
     report("rejection", event.reason)
   )
 
-  window.__TAURI_INTERNALS__ = {
+  window.__BERTH_REMOTE__ = {
+    isRemote: true,
     invoke,
-    transformCallback: registerCallback,
-    unregisterCallback: (id) => callbacks.delete(id),
-    runCallback,
-    callbacks,
-    convertFileSrc: (path) => path,
-    metadata: {
-      currentWindow: { label: "main" },
-      currentWebview: { windowLabel: "main", label: "main" },
-    },
-    plugins: { path: { sep: "/", delimiter: ":" } },
+    subscribe,
+    registerTerminalChannel,
+    deliverTerminalChannel,
+    isTerminalChannelAlive,
   }
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: unlisten }
-  window.isTauri = true
-  window.__BERTH_REMOTE__ = true
 })()

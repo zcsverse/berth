@@ -1,14 +1,17 @@
 /**
- * Tauri TerminalStream: attach via snapshot + raw IPC Channel packets.
+ * 终端流适配器：通过快照 + 统一终端通道原始帧附着到 `berth-terminald`。
  *
- * The desktop client attaches to the Berth-owned `berth-terminald` runtime.
- * Attach captures a sequence-N snapshot, then streams ordered raw frames
- * (Output / Resync / Snapshot / ResizeAck) from `terminal_attach_channel`
- * into the personal-console runtime store.
+ * 附着时先获取序号 N 快照，再通过传输层的终端输出通道接收有序原始帧
+ * （Output / Resync / Snapshot / ResizeAck）。
  */
 
 import type { Transport } from "@/lib/transport/types"
-import { isRemoteBrowser } from "@/lib/transport/detect"
+import {
+  getBaseTransport,
+  isTerminalChannelCapable,
+  type TerminalChannelPacket,
+} from "@/lib/transport"
+import { getRemoteBrowserBridge, isRemoteBrowser } from "@/lib/transport/detect"
 import type {
   TerminalAttachment,
   TerminalHistoryPage,
@@ -23,6 +26,21 @@ import {
   decodeTauriTerminalPacket,
   type TauriTerminalPacketInput,
 } from "./tauri-terminal-packet"
+
+function unwrapTerminalPacketInput(
+  packet: TauriTerminalPacketInput | TerminalChannelPacket
+): TauriTerminalPacketInput {
+  if (
+    packet !== null &&
+    typeof packet === "object" &&
+    "message" in packet &&
+    !(packet instanceof ArrayBuffer) &&
+    !ArrayBuffer.isView(packet)
+  ) {
+    return packet.message
+  }
+  return packet
+}
 
 interface WireSnapshot {
   terminalId: string
@@ -138,13 +156,24 @@ export class TauriTerminalStream implements TerminalStream {
       events.push(event)
     }
 
-    const { Channel } = await import("@tauri-apps/api/core")
-    // Tauri may deliver small raw frames as ArrayBuffer and large ones via
-    // channel fetch as ArrayBufferView/number[]; decode normalizes all of them.
-    const outputChannel = new Channel<TauriTerminalPacketInput>()
-    outputChannel.onmessage = (packet) => {
+    const channelOwner =
+      (isTerminalChannelCapable(transport) ? transport : null) ??
+      (() => {
+        const base = getBaseTransport()
+        return base && isTerminalChannelCapable(base) ? base : null
+      })() ??
+      getRemoteBrowserBridge()
+    if (!channelOwner) {
+      throw new Error(
+        "TerminalStream requires a transport or remote bridge capable of registering terminal channels"
+      )
+    }
+
+    const outputChannel = channelOwner.registerTerminalChannel((packet) => {
       if (detached) return
-      const decoded = decodeTauriTerminalPacket(packet)
+      const decoded = decodeTauriTerminalPacket(
+        unwrapTerminalPacketInput(packet)
+      )
       if (decoded.type === "invalid") {
         events.push({
           type: "resyncRequired",
@@ -185,7 +214,7 @@ export class TauriTerminalStream implements TerminalStream {
         sequence: decoded.sequenceEnd,
         data: decoded.data,
       })
-    }
+    })
 
     const unsubExit = await this.transport
       .subscribe<TerminalEventPayload>(
@@ -215,7 +244,7 @@ export class TauriTerminalStream implements TerminalStream {
       const attachArgs: Record<string, unknown> = {
         terminalId: input.terminalId,
         clientId: input.clientId,
-        onOutput: outputChannel,
+        onOutput: outputChannel.ref,
         frameVersion: SUPPORTED_FRAME_VERSION,
       }
       if (input.viewportOnly) attachArgs.viewportOnly = true
@@ -232,6 +261,7 @@ export class TauriTerminalStream implements TerminalStream {
       snapshot = snapshotFromWire(wire)
     } catch (err) {
       detached = true
+      outputChannel.dispose()
       unsubExit()
       events.fail(err)
       throw err
@@ -329,6 +359,7 @@ export class TauriTerminalStream implements TerminalStream {
         if (detached) return
         detached = true
         events.close()
+        outputChannel.dispose()
         unsubExit()
         try {
           await transport.call("terminal_detach", {

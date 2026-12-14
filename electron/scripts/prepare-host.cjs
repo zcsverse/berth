@@ -9,6 +9,7 @@ const REPO_ROOT = path.resolve(ELECTRON_DIR, "..")
 const BUILD_RESOURCES_DIR = path.join(ELECTRON_DIR, "build-resources")
 const BIN_OUT_DIR = path.join(BUILD_RESOURCES_DIR, "bin")
 const WEB_OUT_DIR = path.join(BUILD_RESOURCES_DIR, "web")
+const ICONS_OUT_DIR = path.join(BUILD_RESOURCES_DIR, "icons")
 
 /**
  * 校验路径绝不触碰真实 ~/.berth 或 ~/.berth-dev 目录。
@@ -253,6 +254,7 @@ function main() {
     fs.rmSync(BUILD_RESOURCES_DIR, { recursive: true, force: true })
     fs.mkdirSync(BIN_OUT_DIR, { recursive: true })
     fs.mkdirSync(WEB_OUT_DIR, { recursive: true })
+    fs.mkdirSync(ICONS_OUT_DIR, { recursive: true })
 
     fs.copyFileSync(hostBinSrc, hostBinDest)
     fs.copyFileSync(cliBinSrc, cliBinDest)
@@ -269,6 +271,14 @@ function main() {
       recursive: true,
       dereference: true,
     })
+
+    // 复制托盘与窗口图标到 resources/icons/，保证打包态可见而非退化为透明占位图。
+    for (const iconName of ["32x32.png", "icon.png"]) {
+      const srcIcon = path.join(REPO_ROOT, "src-tauri", "icons", iconName)
+      if (fs.existsSync(srcIcon)) {
+        fs.copyFileSync(srcIcon, path.join(ICONS_OUT_DIR, iconName))
+      }
+    }
   }
 
   if (opts.json) {

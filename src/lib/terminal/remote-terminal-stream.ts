@@ -1,7 +1,7 @@
 /**
  * Electron / 远程专线 TerminalStream：
  * 通过 `berth-desktop-host` 的 `/__berth/term` WebSocket 专线（由 `remote-line.js` 维护）
- * 接收有序原始终端帧，不依赖 `@tauri-apps/api/core` 的 `Channel`。
+ * 接收有序原始终端帧，基于传输层统一的终端通道注册接口工作。
  */
 
 import type { Transport } from "@/lib/transport/types"

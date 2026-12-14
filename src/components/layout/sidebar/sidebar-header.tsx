@@ -57,7 +57,7 @@ export function SidebarHeader({
     >
       {!mobile && (
         <div
-          data-tauri-drag-region
+          data-berth-drag-region
           className="h-full shrink-0"
           style={{ width: reserve }}
         />
@@ -66,12 +66,12 @@ export function SidebarHeader({
         <>
           <div
             ref={setTabsEl}
-            data-tauri-drag-region
+            data-berth-drag-region
             className={cn("flex min-w-0 flex-1", !hasTabs && "hidden")}
           />
           {hasTabs ? null : (
             <h2
-              data-tauri-drag-region
+              data-berth-drag-region
               className="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold text-sidebar-foreground"
             >
               {title}

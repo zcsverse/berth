@@ -255,7 +255,7 @@ export const ActivityBar = memo(function ActivityBar() {
       className="flex h-full w-12 shrink-0 flex-col items-center border-r border-border/50 ws-chrome-border ws-surface-sidebar select-none"
     >
       <div
-        data-tauri-drag-region
+        data-berth-drag-region
         className="flex h-10 w-full shrink-0 items-center justify-center border-b border-border/50 ws-chrome-border"
       >
         {macTrafficLights ? null : toggleButton}

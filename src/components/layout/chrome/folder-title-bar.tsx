@@ -93,7 +93,7 @@ export function AuxPanelToggleButton({ className }: { className?: string }) {
  * It mirrors the desktop chrome directly (rather than via `AppTitleBar`): the
  * left holds the sidebar toggle (settings sit at the bottom of the sidebar icon column).
  * The right holds shortcut commands and the aux toggle. The empty middle is a
- * full-height `data-tauri-drag-region` filler so the window drags by it — plus a macOS
+ * full-height `data-berth-drag-region` filler so the window drags by it — plus a macOS
  * traffic-light inset and the Windows/Linux caption buttons (`WindowControls`
  * self-nulls elsewhere), exactly like the desktop edges.
  */
@@ -107,7 +107,7 @@ export function FolderTitleBar() {
         clears the OS-drawn lights. */}
       {showMacInset && (
         <div
-          data-tauri-drag-region
+          data-berth-drag-region
           className="h-full shrink-0"
           style={{ width: MAC_TRAFFIC_LIGHT_INSET }}
         />
@@ -117,7 +117,7 @@ export function FolderTitleBar() {
         <SidebarToggleButton />
       </div>
       {/* Empty middle is a full-height window-drag region. */}
-      <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
+      <div data-berth-drag-region className="h-full min-w-0 flex-1" />
       {/* Right cluster: aux panel toggle. Terminal creation is a
         primary-resource action in the resource menu above, never a legacy
         panel toggle. */}

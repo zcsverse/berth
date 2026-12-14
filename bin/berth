@@ -1,6 +1,6 @@
 #!/bin/sh
 # Product command for this checkout: `berth` is the current CLI.
-# Sidecar staging writes src-tauri/binaries/berth after `pnpm tauri:prepare-sidecars`.
+# Staging writes src-tauri/binaries/berth after `npm --prefix electron run prepare:host` or `cargo build -p berth-cli`.
 
 set -eu
 
@@ -16,7 +16,7 @@ done
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd)
 
 # 仓库 CLI 始终配对开发实例，不继承正式版资产、库或终端连接。
-if [ -f "$root/src-tauri/tauri.dev.conf.json" ]; then
+if [ -f "$root/electron/package.json" ]; then
   physical_path() (
     if [ -e "$1" ] && command -v realpath >/dev/null 2>&1; then
       realpath "$1"
@@ -128,5 +128,5 @@ done
 
 printf '%s\n' \
   'berth: current workspace CLI is not built yet.' \
-  'Run `pnpm tauri:prepare-sidecars` in this repository, then retry.' >&2
+  'Run `cargo build --manifest-path src-tauri/Cargo.toml -p berth-cli --bin berth` in this repository, then retry.' >&2
 exit 1

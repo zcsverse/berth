@@ -313,9 +313,9 @@ pub async fn open_or_upgrade(
         );
     }
 
-    // 运行时连接池：schema 已稳定，读并发可以分散到多个连接。
+    // 运行时连接池：schema 已稳定，WAL 模式下读并发可以分散到多个连接，避免突发请求耗尽池。
     let mut opts = ConnectOptions::new(url);
-    opts.max_connections(5)
+    opts.max_connections(10)
         .min_connections(1)
         .connect_timeout(Duration::from_secs(10))
         .idle_timeout(Duration::from_secs(300))

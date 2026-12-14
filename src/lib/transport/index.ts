@@ -1,11 +1,11 @@
 import {
-  assertTauriEnvironment,
-  detectEnvironment,
+  assertBackendHostEnvironment,
+  hasBackendHost,
   isElectronDesktop,
   isRemoteBrowser,
 } from "./detect"
 import type { Transport } from "./types"
-import { TauriTransport } from "./tauri-transport"
+import { RemoteTransport } from "./remote-transport"
 import { ElectronTransport } from "./electron-transport"
 import { installPerfBridge, withPerf } from "@/lib/perf"
 import {
@@ -19,11 +19,20 @@ import {
 } from "./device"
 
 export type { Transport, UnsubscribeFn, CallOptions } from "./types"
-export { isElectronDesktop, isHeadlessHost, isRemoteBrowser } from "./detect"
+export {
+  hasBackendHost,
+  hasNativeShell,
+  isElectronDesktop,
+  isHeadlessHost,
+  isRemoteBrowser,
+} from "./detect"
 export {
   ElectronTransport,
   isTerminalChannelCapable,
+  type TerminalChannelPacket,
+  type TerminalChannelRegistration,
 } from "./electron-transport"
+export { RemoteTransport } from "./remote-transport"
 export {
   isRemoteLiteMode,
   setRemoteLiteMode,
@@ -85,12 +94,12 @@ let _shellTransport: Transport | null = null
 let _baseTransport: Transport | null = null
 
 function createDesktopTransport(): Transport {
-  assertTauriEnvironment()
+  assertBackendHostEnvironment()
   // Install the developer console bridge once (no-op in production / SSR).
   installPerfBridge()
   const base: Transport = isElectronDesktop()
     ? new ElectronTransport()
-    : new TauriTransport()
+    : new RemoteTransport()
   _baseTransport = base
   // Wrap with perf proxy when enabled; returns base unchanged when disabled.
   return withDeviceRouting(withPerf(base))
@@ -180,9 +189,9 @@ export function getTransport(): Transport {
   return _shellTransport
 }
 
+/** 兼容别名：当前环境是否存在 Berth 宿主后端（等价于 `hasBackendHost()`）。 */
 export function isDesktop(): boolean {
-  const env = detectEnvironment()
-  return env === "tauri" || env === "electron"
+  return hasBackendHost()
 }
 
 /**

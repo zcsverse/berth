@@ -1534,3 +1534,20 @@ html[data-berth-tab-dragging="true"] iframe {
     stroke-dashoffset: 0;
   }
 }
+
+/* Electron 无边框 / macOS hiddenInset 窗口拖拽区：
+   将 data-berth-drag-region 映射到 Chromium 原生 -webkit-app-region: drag，
+   并自动把内部交互控件排除为 no-drag，避免点击事件被拖拽拦截。 */
+[data-berth-drag-region] {
+  -webkit-app-region: drag;
+}
+[data-berth-drag-region] button,
+[data-berth-drag-region] a,
+[data-berth-drag-region] input,
+[data-berth-drag-region] select,
+[data-berth-drag-region] textarea,
+[data-berth-drag-region] [role="button"],
+[data-berth-drag-region] [role="tab"],
+[data-berth-drag-region] [data-no-drag] {
+  -webkit-app-region: no-drag;
+}

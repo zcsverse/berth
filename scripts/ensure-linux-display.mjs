@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 //
-// Ensure a Linux display is available for Tauri/GTK when the shell was started
+// Ensure a Linux display is available for Berth/Electron when the shell was started
 // without one (common: SSH + tmux on a machine that already has a local :0).
 //
 // - Import and call ensureLinuxDisplay() to mutate process.env in-place.
@@ -91,7 +91,7 @@ if (isMain) {
   if (result.reason.startsWith("no-display")) {
     console.error(`[ensure-linux-display] ${result.reason}`)
     console.error(
-      "[ensure-linux-display] Tauri/GTK will fail without a display. Export DISPLAY (e.g. :0) or run from a desktop session."
+      "[ensure-linux-display] Berth/Electron will fail without a display. Export DISPLAY (e.g. :0) or run from a desktop session."
     )
   } else {
     log(

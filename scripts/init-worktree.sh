@@ -14,13 +14,13 @@ pnpm install --frozen-lockfile
 echo "🔨 构建 Next.js..."
 pnpm build
 
-# 3. 准备 GUI 自有 sidecar
-echo "⚙️  准备 sidecar 二进制文件..."
-pnpm tauri:prepare-sidecars
+# 3. 准备桌面端宿主与 CLI 二进制文件
+echo "⚙️  准备宿主与 CLI 二进制文件..."
+npm --prefix electron run prepare:host
 
 echo "✅ Worktree 初始化完成！"
 echo ""
 echo "现在可以运行:"
-echo "  - pnpm tauri dev      (开发模式)"
-echo "  - pnpm tauri build    (生产构建)"
-echo "  - cd src-tauri && cargo build  (仅编译 Rust)"
+echo "  - pnpm electron:start        (Electron 开发模式)"
+echo "  - pnpm electron:build:linux  (Linux 生产构建)"
+echo "  - cd src-tauri && cargo build -p berth-desktop-host  (仅编译桌面端宿主)"

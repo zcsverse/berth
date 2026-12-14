@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest"
 import {
-  assertTauriEnvironment,
+  assertBackendHostEnvironment,
   detectEnvironment,
+  getRemoteBrowserBridge,
+  hasBackendHost,
+  hasNativeShell,
   isElectronDesktop,
+  isRemoteBrowser,
 } from "./detect"
 
 describe("detectEnvironment", () => {
@@ -15,17 +19,33 @@ describe("detectEnvironment", () => {
     })
   })
 
-  it("returns tauri when __TAURI_INTERNALS__ is present", () => {
+  it("returns remote when window.__BERTH_REMOTE__ bridge is present", () => {
+    const remoteBridge = {
+      isRemote: true as const,
+      invoke: async () => null,
+      subscribe: () => () => {},
+      registerTerminalChannel: () => ({
+        channelId: 1,
+        ref: "__CHANNEL__:1",
+        dispose: () => {},
+      }),
+      deliverTerminalChannel: () => {},
+      isTerminalChannelAlive: () => false,
+    }
     Object.defineProperty(globalThis, "window", {
       configurable: true,
-      value: { __TAURI_INTERNALS__: {} },
+      value: { __BERTH_REMOTE__: remoteBridge },
     })
-    expect(detectEnvironment()).toBe("tauri")
+    expect(detectEnvironment()).toBe("remote")
+    expect(isRemoteBrowser()).toBe(true)
+    expect(hasBackendHost()).toBe(true)
+    expect(hasNativeShell()).toBe(false)
     expect(isElectronDesktop()).toBe(false)
-    expect(() => assertTauriEnvironment()).not.toThrow()
+    expect(getRemoteBrowserBridge()).toBe(remoteBridge)
+    expect(() => assertBackendHostEnvironment()).not.toThrow()
   })
 
-  it("returns electron when window.berthDesktop is present without __TAURI_INTERNALS__", () => {
+  it("returns electron when window.berthDesktop is present", () => {
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: {
@@ -33,41 +53,72 @@ describe("detectEnvironment", () => {
           isDesktop: true,
           hostBaseUrl: "http://127.0.0.1:41234",
           reloadWindow: async () => {},
-          getVersion: async () => "0.42.4",
+          getVersion: async () => "0.43.0",
           exit: async () => {},
         },
       },
     })
     expect(detectEnvironment()).toBe("electron")
+    expect(isRemoteBrowser()).toBe(false)
+    expect(hasBackendHost()).toBe(true)
+    expect(hasNativeShell()).toBe(true)
     expect(isElectronDesktop()).toBe(true)
-    expect(() => assertTauriEnvironment()).not.toThrow()
+    expect(() => assertBackendHostEnvironment()).not.toThrow()
   })
 
-  it("prefers tauri when both __TAURI_INTERNALS__ and berthDesktop exist", () => {
+  it("ignores legacy __TAURI_INTERNALS__ and returns unsupported without Electron or remote bridge", () => {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { __TAURI_INTERNALS__: {} },
+    })
+    expect(detectEnvironment()).toBe("unsupported")
+    expect(hasBackendHost()).toBe(false)
+    expect(hasNativeShell()).toBe(false)
+    expect(isElectronDesktop()).toBe(false)
+    expect(() => assertBackendHostEnvironment()).toThrow(/desktop app runtime/i)
+  })
+
+  it("prefers remote over electron when both bridges exist", () => {
+    const remoteBridge = {
+      isRemote: true as const,
+      invoke: async () => null,
+      subscribe: () => () => {},
+      registerTerminalChannel: () => ({
+        channelId: 1,
+        ref: "__CHANNEL__:1",
+        dispose: () => {},
+      }),
+      deliverTerminalChannel: () => {},
+      isTerminalChannelAlive: () => false,
+    }
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: {
-        __TAURI_INTERNALS__: {},
+        __BERTH_REMOTE__: remoteBridge,
         berthDesktop: {
           isDesktop: true,
           hostBaseUrl: "http://127.0.0.1:41234",
           reloadWindow: async () => {},
-          getVersion: async () => "0.42.4",
+          getVersion: async () => "0.43.0",
           exit: async () => {},
         },
       },
     })
-    expect(detectEnvironment()).toBe("tauri")
+    expect(detectEnvironment()).toBe("remote")
+    expect(hasBackendHost()).toBe(true)
+    expect(hasNativeShell()).toBe(false)
     expect(isElectronDesktop()).toBe(false)
   })
 
-  it("returns unsupported outside Tauri and Electron without throwing", () => {
+  it("returns unsupported outside Electron and remote browser without throwing", () => {
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: {},
     })
     expect(detectEnvironment()).toBe("unsupported")
+    expect(hasBackendHost()).toBe(false)
+    expect(hasNativeShell()).toBe(false)
     expect(isElectronDesktop()).toBe(false)
-    expect(() => assertTauriEnvironment()).toThrow(/desktop app runtime/i)
+    expect(() => assertBackendHostEnvironment()).toThrow(/desktop app runtime/i)
   })
 })

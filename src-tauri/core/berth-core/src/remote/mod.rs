@@ -3,7 +3,7 @@
 //! 宿主差异只在 [`Shell`]：核心路由表以外的命令、事件来源、前端资源。
 //!
 //! 客户端只有一份：`src/lib/transport/remote-line.js`。浏览器页面里它与 `shim.js` 一起注入
-//! （shim 实现 `__TAURI_INTERNALS__`）；另一台 Berth 由 `src/lib/transport/device.ts` 使用。
+//! （shim 实现 `window.__BERTH_REMOTE__`）；另一台 Berth 由 `src/lib/transport/device.ts` 使用。
 //!
 //! 浏览器经 HTTPS（设置页导入的证书）连上来，命令与事件走 HTTP/2：每个命令一条流，多路复用、
 //! 流控、取消（RST_STREAM）、压缩与「未变」（ETag / 304）都是协议与浏览器自带的。设备 socket 上是

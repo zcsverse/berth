@@ -98,6 +98,13 @@ export interface FileDropEventPayload {
   position?: { x: number; y: number }
 }
 
+/** 系统电源事件负载（由 Electron powerMonitor 推送） */
+export type PowerEventType = "suspend" | "resume" | "unlock-screen"
+
+export interface PowerEventPayload {
+  type: PowerEventType
+}
+
 /** 自动更新状态（与前端 AppUpdateState 对齐） */
 export interface DesktopUpdateState {
   status:
@@ -123,6 +130,7 @@ export interface BerthDesktopBridge {
   getVersion: () => Promise<string>
   exit: (code?: number) => Promise<void>
   relaunch: () => Promise<void>
+  onPowerEvent: (handler: (payload: PowerEventPayload) => void) => () => void
 
   // 窗口控制（替代 windows.rs + @tauri-apps/api/window）
   window: {
@@ -138,7 +146,7 @@ export interface BerthDesktopBridge {
     startResizeDragging: (direction: string) => Promise<void>
     setAlwaysOnTop: (alwaysOnTop: boolean) => Promise<void>
     setTrafficLightPosition: (x: number, y: number) => Promise<void>
-    setThemeSource?: (mode: "light" | "dark" | "system") => Promise<void>
+    setThemeSource: (mode: "light" | "dark" | "system") => Promise<void>
     setTrayLocale: (locale: string) => Promise<void>
     onStateChange: (
       handler: (state: {

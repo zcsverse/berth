@@ -117,9 +117,6 @@ describe("device routing", () => {
 })
 
 const invokeMock = vi.hoisted(() => vi.fn())
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: invokeMock,
-}))
 
 const sessions = vi.hoisted(
   () =>
@@ -165,52 +162,85 @@ describe("device broadcasts", () => {
     expect(wake).toHaveBeenCalledTimes(1)
   })
 
-  it("preserves content-type via berth-content-type across Tauri raw invoke", async () => {
-    const head = new TextEncoder().encode(
-      JSON.stringify({
-        status: 200,
-        headers: [["content-type", "application/json"]],
-      })
-    )
-    const payload = new TextEncoder().encode("{}")
-    const raw = new Uint8Array(4 + head.length + payload.length)
-    new DataView(raw.buffer).setUint32(0, head.length)
-    raw.set(head, 4)
-    raw.set(payload, 4 + head.length)
-    invokeMock.mockResolvedValueOnce(raw.buffer)
-
-    deviceSession(8, async () => 48008)
-    const session = sessions.at(-1)!
-    await session.base()
-    const body = new TextEncoder().encode('{"folderId":1}')
-    const res = await session.request("/__berth/invoke/get_file_tree", {
-      method: "POST",
-      body,
-      headers: {
-        "content-type": "application/json",
-        "berth-call": "p:1",
+  it("preserves content-type via berth-content-type across remote bridge raw invoke", async () => {
+    const originalWindow = globalThis.window
+    const deliverTerminalChannel = vi.fn()
+    const isTerminalChannelAlive = vi.fn(() => true)
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        location: { origin: "https://remote.example" },
+        __BERTH_REMOTE__: {
+          isRemote: true as const,
+          invoke: invokeMock,
+          subscribe: () => () => {},
+          registerTerminalChannel: () => ({
+            channelId: 1,
+            ref: "__CHANNEL__:1",
+            dispose: () => {},
+          }),
+          deliverTerminalChannel,
+          isTerminalChannelAlive,
+        },
       },
     })
+    try {
+      const head = new TextEncoder().encode(
+        JSON.stringify({
+          status: 200,
+          headers: [["content-type", "application/json"]],
+        })
+      )
+      const payload = new TextEncoder().encode("{}")
+      const raw = new Uint8Array(4 + head.length + payload.length)
+      new DataView(raw.buffer).setUint32(0, head.length)
+      raw.set(head, 4)
+      raw.set(payload, 4 + head.length)
+      invokeMock.mockResolvedValueOnce(raw.buffer)
 
-    expect(res.status).toBe(200)
-    expect(invokeMock).toHaveBeenCalledWith(
-      "device_fetch",
-      expect.any(Uint8Array),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "berth-device": "8",
-          "berth-path": "/__berth/invoke/get_file_tree",
-          "berth-method": "POST",
-          "berth-content-type": "application/json",
+      deviceSession(8, async () => 48008)
+      const session = sessions.at(-1)!
+      expect(await session.base()).toBe(`${location.origin}/__berth/device/8`)
+      const body = new TextEncoder().encode('{"folderId":1}')
+      const res = await session.request("/__berth/invoke/get_file_tree", {
+        method: "POST",
+        body,
+        headers: {
+          "content-type": "application/json",
           "berth-call": "p:1",
-        }),
+        },
       })
-    )
-    const passedHeaders = invokeMock.mock.calls.at(-1)?.[2]?.headers as Record<
-      string,
-      string
-    >
-    expect(passedHeaders["content-type"]).toBeUndefined()
+
+      expect(res.status).toBe(200)
+      expect(invokeMock).toHaveBeenCalledWith(
+        "device_fetch",
+        expect.any(Uint8Array),
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            "berth-device": "8",
+            "berth-path": "/__berth/invoke/get_file_tree",
+            "berth-method": "POST",
+            "berth-content-type": "application/json",
+            "berth-call": "p:1",
+          }),
+        })
+      )
+      const passedHeaders = invokeMock.mock.calls.at(-1)?.[2]
+        ?.headers as Record<string, string>
+      expect(passedHeaders["content-type"]).toBeUndefined()
+
+      expect(session.alive(42)).toBe(true)
+      expect(isTerminalChannelAlive).toHaveBeenCalledWith(42)
+      const pkt = { index: 0, message: new ArrayBuffer(0) }
+      session.deliver(42, pkt)
+      expect(deliverTerminalChannel).toHaveBeenCalledWith(42, pkt)
+    } finally {
+      forgetDevice(8)
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: originalWindow,
+      })
+    }
   })
 })
 
@@ -402,7 +432,7 @@ describe("device terminal inventory", () => {
         })
       ).rejects.toThrow("Aborted")
 
-      // 无 __TAURI_INTERNALS__ 时 alive/deliver 安全工作不抛错
+      // 无远程桥接时 alive/deliver 安全工作不抛错
       expect(session.alive(999)).toBe(false)
       expect(() =>
         session.deliver(999, { index: 0, message: new ArrayBuffer(0) })

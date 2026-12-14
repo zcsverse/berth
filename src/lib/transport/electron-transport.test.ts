@@ -50,6 +50,7 @@ function createFullBridge(): BerthDesktopBridge & {
     getVersion: vi.fn(async () => "0.42.4"),
     exit: vi.fn(async () => {}),
     relaunch: vi.fn(async () => {}),
+    onPowerEvent: vi.fn(() => () => {}),
     window: {
       show: vi.fn(async () => {}),
       hide: vi.fn(async () => {}),
@@ -63,6 +64,7 @@ function createFullBridge(): BerthDesktopBridge & {
       startResizeDragging: vi.fn(async () => {}),
       setAlwaysOnTop: vi.fn(async () => {}),
       setTrafficLightPosition: vi.fn(async () => {}),
+      setThemeSource: vi.fn(async () => {}),
       setTrayLocale: vi.fn(async () => {}),
       onStateChange: vi.fn(() => () => {}),
     },

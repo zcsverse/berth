@@ -17,6 +17,7 @@ import type { UnsubscribeFn } from "./types"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
 import {
   getElectronDesktopBridge,
+  getRemoteBrowserBridge,
   isElectronDesktop,
   isRemoteBrowser,
 } from "./detect"
@@ -245,18 +246,21 @@ function localize(
 }
 
 /**
- * 经本机 Rust 发给对方 GUI 的一个请求（`device_fetch`）：回的是 `[u32 头长][{status, headers}][体]`。
- * 远程浏览器里这一步也是调本机宿主的命令，由宿主转给对方。
+ * 经本机宿主转发给对方 GUI 的一个请求（`device_fetch`）：回的是 `[u32 头长][{status, headers}][体]`。
+ * 远程浏览器里通过 `window.__BERTH_REMOTE__` 调本机宿主的命令，由宿主转给对方。
  */
 async function deviceFetch(
   deviceId: number,
   path: string,
   init: RequestInit
 ): Promise<Response> {
-  const { invoke } = await import("@tauri-apps/api/core")
+  const remoteBridge = getRemoteBrowserBridge()
+  if (!remoteBridge) {
+    throw new Error("Remote browser bridge is unavailable for device_fetch")
+  }
   const token = randomUUID()
   const cancel = () => {
-    void invoke("device_fetch_cancel", { token }).catch(() => {})
+    void remoteBridge.invoke("device_fetch_cancel", { token }).catch(() => {})
   }
   init.signal?.addEventListener("abort", cancel, { once: true })
   try {
@@ -266,7 +270,7 @@ async function deviceFetch(
         : init.body
           ? new Uint8Array(init.body as ArrayBufferLike)
           : new Uint8Array()
-    // Tauri 原始字节 invoke 会把 Content-Type 覆写为 application/octet-stream，
+    // 原始字节 invoke 会把 Content-Type 覆写为 application/octet-stream，
     // 用自定义头保留原始类型，由 Rust 端还原后再发给对方 GUI。
     const forwardHeaders: Record<string, string> = {}
     let contentType: string | undefined
@@ -279,7 +283,7 @@ async function deviceFetch(
       }
     }
     if (contentType) forwardHeaders["berth-content-type"] = contentType
-    const raw = await invoke<ArrayBuffer>("device_fetch", body, {
+    const raw = await remoteBridge.invoke<ArrayBuffer>("device_fetch", body, {
       headers: {
         ...forwardHeaders,
         "berth-device": String(deviceId),
@@ -303,17 +307,6 @@ async function deviceFetch(
     init.signal?.removeEventListener("abort", cancel)
   }
 }
-
-/** 页面里 Tauri 的回调表：对方的终端输出交给本机 `Channel`（按包序号排序）。 */
-interface TauriInternals {
-  runCallback(id: number, data: unknown): void
-  callbacks: Map<number, unknown>
-}
-const internals = (): TauriInternals | undefined =>
-  typeof window === "undefined"
-    ? undefined
-    : (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
-        .__TAURI_INTERNALS__
 
 /**
  * 对方宿主自己的事件：它的窗口、设置、更新、它连的设备、它的标签页。与本机无关，不订——
@@ -441,13 +434,18 @@ export function deviceSession(
           )
           return
         }
-        internals()?.runCallback(channel, packet)
+        getRemoteBrowserBridge()?.deliverTerminalChannel(
+          channel,
+          packet as TerminalChannelPacket
+        )
       },
       alive: (channel) => {
         if (isElectronDesktop()) {
           return isElectronTerminalChannelAlive(channel)
         }
-        return internals()?.callbacks.has(channel) ?? false
+        return (
+          getRemoteBrowserBridge()?.isTerminalChannelAlive(channel) ?? false
+        )
       },
       onEvent(name, payload) {
         const handlers = device.listeners.get(name)

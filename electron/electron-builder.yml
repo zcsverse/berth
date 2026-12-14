@@ -4,8 +4,13 @@
 appId: app.berth
 productName: Berth
 copyright: Copyright © Berth Contributors
+afterPack: scripts/after-pack.cjs
 
 asar: true
+# 仅保留中英语言包，避免打入 50+ 个未使用的 Chromium locale 资源（约减少 15-25 MB 体积）。
+electronLanguages:
+  - en
+  - zh_CN
 
 directories:
   output: dist
@@ -36,6 +41,10 @@ extraResources:
       - "**/*"
   - from: build-resources/web
     to: web
+    filter:
+      - "**/*"
+  - from: build-resources/icons
+    to: icons
     filter:
       - "**/*"
 

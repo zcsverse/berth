@@ -46,7 +46,8 @@ function checkout(f) {
     new URL("../bin/berth", import.meta.url),
     join(root, "bin", "berth")
   )
-  writeFileSync(join(root, "src-tauri", "tauri.dev.conf.json"), "{}")
+  mkdirSync(join(root, "electron"), { recursive: true })
+  writeFileSync(join(root, "electron", "package.json"), "{}")
   const cli = join(root, "src-tauri", "binaries", "berth")
   writeFileSync(
     cli,

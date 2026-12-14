@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dev-trial：把 worktree 分支试合并进 dev，在用户常驻的 dev 实例里验证，通过保留、失败回退。
 
-worktree 里不编译；唯一的编译与运行发生在主 checkout（跑 `pnpm tauri dev` 的那份）。
+worktree 里不编译；唯一的编译与运行发生在主 checkout（跑 Electron / berth-desktop-host 的那份）。
 同一时刻只有一个试合并：全局 termd 锁 `dev-trial` 由后台持锁进程持有，直到 keep / rollback / 超时。
 
   dev-trial start <分支>      排队拿锁 → 合并进 dev → 有 CLI 改动则构建 sidecar → 等 GUI 重编
@@ -12,7 +12,7 @@ worktree 里不编译；唯一的编译与运行发生在主 checkout（跑 `pnp
   dev-trial status            当前试合并状态
   dev-trial berth <参数...>   用 dev 实例的 CLI（清掉继承自正式版的 BERTH_* 环境）
   dev-trial cargo <check|test|build> -p <crate> ...
-                              worktree 里的小 crate 检查：全局串行 + 独立 target 目录（不碰 tauri dev 的产物）
+                              worktree 里的小 crate 检查：全局串行 + 独立 target 目录（不碰开发实例的产物）
 
 细则见 docs/verification.md「试合并」。
 """
@@ -31,11 +31,11 @@ from pathlib import Path
 BASE = os.environ.get("DEV_TRIAL_BASE", "dev")
 LOCK = "dev-trial"
 HOLD_TIMEOUT = int(os.environ.get("DEV_TRIAL_TIMEOUT", "1800"))  # 秒：未 keep 即自动回退
-BUILD_WAIT = int(os.environ.get("DEV_TRIAL_BUILD_WAIT", "900"))  # 秒：等 tauri dev 重编
-# worktree 的 cargo 用独立 target：与 tauri dev 共用 target-shared 时，环境变量不同会让 build script
+BUILD_WAIT = int(os.environ.get("DEV_TRIAL_BUILD_WAIT", "900"))  # 秒：等 berth-desktop-host 重编
+# worktree 的 cargo 用独立 target：与开发实例共用 target-shared 时，环境变量不同会让 build script
 # 互相判过期，dev 实例被迫全量重编（2026-10-04 实测）。
 CARGO_TARGET = Path(os.environ.get("DEV_TRIAL_CARGO_TARGET", str(Path.home() / ".cache/berth-worktree-target")))
-GUI_BINARY = Path(os.environ.get("CARGO_TARGET_DIR", str(Path.home() / ".cargo/target-shared"))) / "debug/berth-gui"
+HOST_BINARY = Path(os.environ.get("CARGO_TARGET_DIR", str(Path.home() / ".cargo/target-shared"))) / "debug/berth-desktop-host"
 FINAL = {"kept", "rolled_back", "failed", "error"}
 
 
@@ -52,7 +52,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProces
 
 
 def main_checkout() -> Path:
-    """检出 BASE 分支的那个 worktree，即用户跑 tauri dev 的主 checkout。"""
+    """检出 BASE 分支的那个 worktree，即用户跑开发实例的主 checkout。"""
     # 按脚本所在仓库找（worktree 里的副本也指回同一仓库），不按当前目录：`dev-trial berth` 常在别的目录里调用。
     listing = git(Path(__file__).resolve().parent, "worktree", "list", "--porcelain").stdout
     path = None
@@ -106,9 +106,9 @@ def classify(paths: list[str]) -> dict[str, list[str]]:
     return groups
 
 
-def tauri_dev_running() -> bool:
-    """看 `tauri dev` 进程本身：重编期间 app 进程会被杀掉，不能用它判断。"""
-    out = subprocess.run(["pgrep", "-f", "tauri dev"], capture_output=True)
+def desktop_dev_running() -> bool:
+    """检查 Electron 开发进程或 berth-desktop-host 是否正在运行。"""
+    out = subprocess.run(["pgrep", "-f", "berth-desktop-host|electron"], capture_output=True)
     return out.returncode == 0
 
 
@@ -163,7 +163,7 @@ def hold(branch: str, request: str) -> None:
         write_state(directory, phase="building_cli")
         log = directory / f"cli-build-{request}.log"
         with log.open("w") as handle:
-            built = subprocess.run(["pnpm", "tauri:prepare-sidecars", "--dev"], cwd=main, stdout=handle, stderr=subprocess.STDOUT)
+            built = subprocess.run(["npm", "--prefix", "electron", "run", "prepare:host"], cwd=main, stdout=handle, stderr=subprocess.STDOUT)
         if built.returncode != 0:
             tail = log.read_text()[-1500:]
             write_state(directory, cli_build_log=str(log), cli_build_tail=tail)
@@ -233,8 +233,8 @@ def start(branch: str) -> None:
         die(f"{branch} 不包含最新的稳定 {BASE}：先在自己的 worktree 里 `git rebase $(dev-trial base)`（冲突在 worktree 里解决）再试")
     if active(state) and state.get("branch") == branch:
         die(f"{branch} 已在试合并中：\n{describe(state)}\n用 keep / rollback 结束它")
-    if not tauri_dev_running():
-        print(f"dev-trial: 警告：没有发现运行中的 tauri dev（{GUI_BINARY}），Rust 改动不会被编译和验证", file=sys.stderr)
+    if not desktop_dev_running():
+        print(f"dev-trial: 警告：没有发现运行中的 Electron / berth-desktop-host（{HOST_BINARY}），Rust 改动不会被编译和验证", file=sys.stderr)
 
     request = uuid.uuid4().hex[:12]
     log = directory / f"hold-{request}.log"
@@ -267,17 +267,17 @@ def start(branch: str) -> None:
     if state["phase"] != "merged":
         sys.exit(1)
 
-    if (state.get("changed") or {}).get("rust") and tauri_dev_running():
+    if (state.get("changed") or {}).get("rust") and desktop_dev_running():
         merged_at = state["merged_at"]
-        print(f"等待 tauri dev 重编（最多 {BUILD_WAIT} 秒）…", flush=True)
+        print(f"等待 berth-desktop-host 重编（最多 {BUILD_WAIT} 秒）…", flush=True)
         deadline = time.time() + BUILD_WAIT
         while time.time() < deadline:
-            if GUI_BINARY.exists() and GUI_BINARY.stat().st_mtime > merged_at:
-                print("GUI 已重编完成，dev 实例已重启为新代码。")
+            if HOST_BINARY.exists() and HOST_BINARY.stat().st_mtime > merged_at:
+                print("berth-desktop-host 已重编完成，dev 实例已重启为新代码。")
                 break
             time.sleep(5)
         else:
-            print("没有等到新的 GUI 二进制：多半编译失败。读 dev 终端输出确认（berth terminal capture -t <tauri dev 终端>），失败就 rollback。")
+            print("没有等到新的 berth-desktop-host 二进制：多半编译失败。读 dev 终端输出确认（berth terminal capture -t <dev 终端>），失败就 rollback。")
     print(
         f"\n现在在 dev 实例里验证。结论：\n  {sys.argv[0]} keep {branch}\n  {sys.argv[0]} rollback {branch}\n"
         f"{HOLD_TIMEOUT // 60} 分钟内不 keep 会自动回退。"
@@ -316,8 +316,8 @@ def worktree_cargo(args: list[str]) -> None:
         die("只支持 check / test / build / clippy")
     if not packages:
         die("必须用 -p <crate> 指定小 crate；不允许 workspace 全量")
-    if "berth-gui" in packages:
-        die("berth-gui 只由 tauri dev 编译：用 dev-trial start 在 dev 实例里验证")
+    if "berth-desktop-host" in packages:
+        die("berth-desktop-host 只由开发实例编译：用 dev-trial start 在 dev 实例里验证")
     env = {**os.environ, "CARGO_TARGET_DIR": str(CARGO_TARGET)}
     command = [berth_command(), "lock", "build", "--", "cargo", *args]
     os.execvpe(command[0], command, env)

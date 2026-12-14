@@ -46,10 +46,10 @@ export function AppTitleBar({
         className
       )}
     >
-      <div data-tauri-drag-region className="absolute inset-0" />
+      <div data-berth-drag-region className="absolute inset-0" />
 
       <div
-        data-tauri-drag-region
+        data-berth-drag-region
         className={cn(
           "relative z-10 flex h-full items-center",
           rowPadding,

@@ -1,22 +1,17 @@
 "use client"
 
 import { useEffect, useState, type CSSProperties } from "react"
-import { isDesktopApp } from "@/lib/desktop"
+import { getElectronBridge, isDesktopApp } from "@/lib/desktop"
 import { getCurrentWindow } from "@/lib/platform"
 import { usePlatform } from "@/hooks/use-platform"
 import { WINDOW_CONTROLS_WIDTH } from "@/components/layout/chrome/window-controls"
 
 /**
- * Invisible edge/corner resize handles for undecorated Linux windows.
+ * Linux 无边框窗口的隐形边缘/角缩放热区。
  *
- * Only Linux needs this: macOS keeps native resizing via the overlay title
- * bar, and Windows gets invisible resize borders from Tauri's WndProc hook.
- * Undecorated GTK windows, however, lose edge resizing entirely, so we
- * reproduce it by initiating a window-manager resize drag on mouse-down.
- *
- * Mounted once at the app root; it self-guards and renders nothing unless the
- * current window is a resizable, non-maximized Linux desktop window. Pet
- * windows (resizable: false) therefore get no grips.
+ * macOS（titleBarStyle: "hiddenInset"）与 Windows 均原生支持无边框边缘缩放，
+ * 因此绝不在 macOS/Windows 上渲染透明热区，避免多余透明遮罩拦截边缘点击。
+ * 仅在 Linux 无边框桌面窗口且非最大化、可缩放时挂载。
  */
 
 type ResizeDir =
@@ -43,8 +38,6 @@ const CONTROLS_HEIGHT = "2rem"
 
 async function beginResize(dir: ResizeDir) {
   try {
-    // `ResizeDirection` is a string-union type in @tauri-apps/api; the method
-    // accepts the literal directly (our `ResizeDir` values match it exactly).
     const win = await getCurrentWindow()
     await win?.startResizeDragging(dir)
   } catch (err) {
@@ -97,8 +90,15 @@ export function WindowResizeGrips() {
   const { isLinux } = usePlatform()
   const [enabled, setEnabled] = useState(false)
 
+  // Electron preload 暴露权威的 process.platform（darwin / win32 / linux），
+  // 优先于 navigator UA 判定，确保 macOS 与 Windows 首帧起绝不渲染热区遮罩。
+  const electronPlatform = getElectronBridge()?.platform
+  const isLinuxDesktop =
+    isDesktopApp() &&
+    (electronPlatform ? electronPlatform === "linux" : isLinux)
+
   useEffect(() => {
-    if (!isLinux || !isDesktopApp()) {
+    if (!isLinuxDesktop) {
       return
     }
 
@@ -108,7 +108,7 @@ export function WindowResizeGrips() {
     void getCurrentWindow().then(async (win) => {
       if (disposed || !win) return
 
-      // Non-resizable windows (pet, pet-panel) get no grips.
+      // 不可缩放窗口不挂载缩放热区。
       let resizable = true
       try {
         resizable = await win.isResizable()
@@ -145,9 +145,9 @@ export function WindowResizeGrips() {
       disposed = true
       unlisten?.()
     }
-  }, [isLinux])
+  }, [isLinuxDesktop])
 
-  if (!isLinux || !isDesktopApp() || !enabled) return null
+  if (!isLinuxDesktop || !enabled) return null
 
   return (
     <div aria-hidden className="pointer-events-none fixed inset-0 z-[100]">

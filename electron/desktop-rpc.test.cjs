@@ -13,6 +13,9 @@ const { DesktopRpcClient } = require("./desktop-rpc.cjs")
 const {
   assertTrustedSender,
   validateExternalUrl,
+  shouldGrantPermission,
+  createRenderCrashRecovery,
+  buildAppMenuTemplate,
   parseFileUriList,
   formatFileUriList,
   parseMacPlistPaths,
@@ -21,6 +24,8 @@ const {
   writeClipboardFiles,
   createElectronUpdaterProvider,
   createUpdateController,
+  applyNativeThemeSource,
+  registerPowerMonitorEvents,
   registerNativeIpcHandlers,
 } = require("./native-capabilities.cjs")
 const {
@@ -681,4 +686,243 @@ test("window-state 持久化与越界坐标安全回退", () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test("nativeTheme.themeSource 仅接受 light / dark / system 合法值并受 IPC sender 校验保护", async () => {
+  const mockTheme = { themeSource: "system" }
+
+  assert.equal(applyNativeThemeSource(mockTheme, "dark"), true)
+  assert.equal(mockTheme.themeSource, "dark")
+  assert.equal(applyNativeThemeSource(mockTheme, "light"), true)
+  assert.equal(mockTheme.themeSource, "light")
+  assert.equal(applyNativeThemeSource(mockTheme, "system"), true)
+  assert.equal(mockTheme.themeSource, "system")
+
+  // 非法值被忽略，不覆盖已有 themeSource
+  assert.equal(applyNativeThemeSource(mockTheme, "auto"), false)
+  assert.equal(applyNativeThemeSource(mockTheme, ""), false)
+  assert.equal(applyNativeThemeSource(mockTheme, null), false)
+  assert.equal(applyNativeThemeSource(mockTheme, 123), false)
+  assert.equal(mockTheme.themeSource, "system")
+
+  // 通过 registerNativeIpcHandlers 校验 IPC 通道与 sender 隔离
+  const handlers = new Map()
+  const mockIpcMain = {
+    handle: (channel, fn) => handlers.set(channel, fn),
+  }
+  const fakeWin = {
+    isDestroyed: () => false,
+    webContents: { id: 303 },
+  }
+
+  registerNativeIpcHandlers({
+    ipcMain: mockIpcMain,
+    app: {
+      getVersion: () => "0.42.4",
+      quit: () => {},
+      exit: () => {},
+      relaunch: () => {},
+    },
+    shell: {
+      openExternal: async () => {},
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    },
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+    clipboard: { readBuffer: () => Buffer.alloc(0), writeBuffer: () => {} },
+    nativeImage: { createFromDataURL: () => ({ isEmpty: () => false }) },
+    nativeTheme: mockTheme,
+    Notification: { isSupported: () => false },
+    getMainWindow: () => fakeWin,
+    getHostInfo: () => ({ hostVersion: "0.42.4" }),
+    getBrowserManager: () => null,
+    triggerWindowReload: () => {},
+    setTrayLocale: () => {},
+    stopHostGracefully: async () => {},
+    updateController: createUpdateController(),
+  })
+
+  const setThemeHandler = handlers.get("berth:window-set-theme-source")
+  assert.ok(setThemeHandler)
+
+  await setThemeHandler({ sender: { id: 303 } }, "dark")
+  assert.equal(mockTheme.themeSource, "dark")
+
+  await setThemeHandler({ sender: { id: 303 } }, "invalid-mode")
+  assert.equal(mockTheme.themeSource, "dark")
+
+  await setThemeHandler({ sender: { id: 303 } }, "light")
+  assert.equal(mockTheme.themeSource, "light")
+
+  await assert.rejects(
+    () => setThemeHandler({ sender: { id: 999 } }, "system"),
+    (err) => err.code === "UNAUTHORIZED"
+  )
+  assert.equal(mockTheme.themeSource, "light")
+})
+
+test("powerMonitor 事件转发 suspend / resume / unlock-screen 到主窗口并支持销毁跳过与卸载清理", () => {
+  const mockPowerMonitor = new EventEmitter()
+  const sent = []
+  let destroyed = false
+  let activeWin = {
+    isDestroyed: () => destroyed,
+    webContents: {
+      send: (channel, payload) => {
+        sent.push({ channel, payload })
+      },
+    },
+  }
+
+  const cleanup = registerPowerMonitorEvents({
+    powerMonitor: mockPowerMonitor,
+    getMainWindow: () => activeWin,
+  })
+
+  mockPowerMonitor.emit("suspend")
+  mockPowerMonitor.emit("resume")
+  mockPowerMonitor.emit("unlock-screen")
+
+  assert.deepEqual(sent, [
+    { channel: "berth:power-event", payload: { type: "suspend" } },
+    { channel: "berth:power-event", payload: { type: "resume" } },
+    { channel: "berth:power-event", payload: { type: "unlock-screen" } },
+  ])
+
+  // 窗口已销毁或为空时安全跳过
+  destroyed = true
+  mockPowerMonitor.emit("resume")
+  activeWin = null
+  mockPowerMonitor.emit("unlock-screen")
+  assert.equal(sent.length, 3)
+
+  // 清理后移除全部监听器
+  cleanup()
+  assert.equal(mockPowerMonitor.listenerCount("suspend"), 0)
+  assert.equal(mockPowerMonitor.listenerCount("resume"), 0)
+  assert.equal(mockPowerMonitor.listenerCount("unlock-screen"), 0)
+})
+
+test("shouldGrantPermission 仅对主窗口放行白名单权限，拒绝无关权限与非主窗口", () => {
+  const mainWin = {
+    isDestroyed: () => false,
+    webContents: { id: 10 },
+  }
+
+  assert.equal(
+    shouldGrantPermission({ id: 10 }, "notifications", mainWin),
+    true
+  )
+  assert.equal(
+    shouldGrantPermission({ id: 10 }, "clipboard-read", mainWin),
+    true
+  )
+  assert.equal(
+    shouldGrantPermission({ id: 10 }, "clipboard-sanitized-write", mainWin),
+    true
+  )
+  assert.equal(shouldGrantPermission({ id: 10 }, "fullscreen", mainWin), true)
+  assert.equal(shouldGrantPermission({ id: 10 }, "pointerLock", mainWin), true)
+
+  // 默认拒绝非白名单权限
+  assert.equal(shouldGrantPermission({ id: 10 }, "geolocation", mainWin), false)
+  assert.equal(shouldGrantPermission({ id: 10 }, "media", mainWin), false)
+  assert.equal(shouldGrantPermission({ id: 10 }, "usb", mainWin), false)
+
+  // 非主窗口 webContents 一律拒绝
+  assert.equal(
+    shouldGrantPermission({ id: 99 }, "notifications", mainWin),
+    false
+  )
+  assert.equal(shouldGrantPermission({ id: 10 }, "notifications", null), false)
+})
+
+test("createRenderCrashRecovery 忽略 clean-exit 并在窗口内熔断防止死循环", () => {
+  let now = 1_000
+  const recovery = createRenderCrashRecovery({
+    windowMs: 30_000,
+    maxReloads: 3,
+    nowFn: () => now,
+  })
+
+  assert.deepEqual(recovery.recordAndShouldReload("clean-exit"), {
+    shouldReload: false,
+    attempts: 0,
+  })
+
+  assert.deepEqual(recovery.recordAndShouldReload("crashed"), {
+    shouldReload: true,
+    attempts: 1,
+  })
+  now += 5_000
+  assert.deepEqual(recovery.recordAndShouldReload("oom"), {
+    shouldReload: true,
+    attempts: 2,
+  })
+  now += 5_000
+  assert.deepEqual(recovery.recordAndShouldReload("killed"), {
+    shouldReload: true,
+    attempts: 3,
+  })
+  // 第 4 次在 30s 窗口内触发熔断
+  now += 5_000
+  assert.deepEqual(recovery.recordAndShouldReload("crashed"), {
+    shouldReload: false,
+    attempts: 3,
+  })
+
+  // 滑出 30s 窗口后恢复允许自动重载
+  now += 31_000
+  assert.deepEqual(recovery.recordAndShouldReload("crashed"), {
+    shouldReload: true,
+    attempts: 1,
+  })
+})
+
+test("buildAppMenuTemplate 在 macOS 补齐标准系统角色并保留 Quit/Reload 回调", () => {
+  let reloadCount = 0
+  let devToolsCount = 0
+  let quitCount = 0
+
+  const macMenu = buildAppMenuTemplate({
+    platform: "darwin",
+    onReload: () => {
+      reloadCount += 1
+    },
+    onToggleDevTools: () => {
+      devToolsCount += 1
+    },
+    onQuit: () => {
+      quitCount += 1
+    },
+  })
+
+  const appRoles = macMenu[0].submenu.map((item) => item.role).filter(Boolean)
+  assert.ok(appRoles.includes("about"))
+  assert.ok(appRoles.includes("services"))
+  assert.ok(appRoles.includes("hide"))
+  assert.ok(appRoles.includes("hideOthers"))
+  assert.ok(appRoles.includes("unhide"))
+
+  const windowRoles = macMenu[2].submenu
+    .map((item) => item.role)
+    .filter(Boolean)
+  assert.ok(windowRoles.includes("minimize"))
+  assert.ok(windowRoles.includes("zoom"))
+  assert.ok(windowRoles.includes("togglefullscreen"))
+  assert.ok(windowRoles.includes("front"))
+  assert.ok(windowRoles.includes("close"))
+
+  macMenu[0].submenu.find((i) => i.label === "Reload Window").click()
+  macMenu[0].submenu.find((i) => i.label === "Toggle DevTools").click()
+  macMenu[0].submenu.find((i) => i.label === "Quit").click()
+  assert.equal(reloadCount, 1)
+  assert.equal(devToolsCount, 1)
+  assert.equal(quitCount, 1)
+
+  const linuxMenu = buildAppMenuTemplate({ platform: "linux" })
+  const linuxAppRoles = linuxMenu[0].submenu
+    .map((item) => item.role)
+    .filter(Boolean)
+  assert.equal(linuxAppRoles.includes("hide"), false)
 })

@@ -30,7 +30,7 @@ describe("paneAtPoint", () => {
 
   it("walks past tauri drag regions to the parent pane", () => {
     const pane = el("div", { "data-workspace-pane": "files" }, [
-      el("div", { "data-tauri-drag-region": "" }),
+      el("div", { "data-berth-drag-region": "" }),
     ])
     const drag = pane.firstElementChild as HTMLElement
     const doc = {
@@ -69,7 +69,7 @@ describe("paneAtPoint", () => {
   })
 
   it("returns null when nothing under the point is a pane", () => {
-    const chrome = el("div", { "data-tauri-drag-region": "" })
+    const chrome = el("div", { "data-berth-drag-region": "" })
     const doc = {
       elementsFromPoint: vi.fn(() => [chrome]),
       elementFromPoint: vi.fn(() => chrome),

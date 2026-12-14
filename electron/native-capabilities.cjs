@@ -5,6 +5,15 @@ const path = require("node:path")
 const { fileURLToPath, pathToFileURL } = require("node:url")
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
+const ALLOWED_THEME_SOURCES = new Set(["light", "dark", "system"])
+const POWER_MONITOR_EVENTS = ["suspend", "resume", "unlock-screen"]
+const ALLOWED_MAIN_WINDOW_PERMISSIONS = new Set([
+  "notifications",
+  "clipboard-read",
+  "clipboard-sanitized-write",
+  "fullscreen",
+  "pointerLock",
+])
 
 // 1x1 透明 PNG，用于 webContents.startDrag 未指定图标时的最小合法占位图。
 const TRANSPARENT_1X1_PNG_DATA_URL =
@@ -408,6 +417,47 @@ function resolveLogsDir(app) {
 }
 
 /**
+ * 同步应用主题模式到 Electron nativeTheme.themeSource（仅接受 light / dark / system）。
+ */
+function applyNativeThemeSource(nativeTheme, mode) {
+  if (!nativeTheme || typeof mode !== "string") return false
+  if (!ALLOWED_THEME_SOURCES.has(mode)) return false
+  nativeTheme.themeSource = mode
+  return true
+}
+
+/**
+ * 订阅 Electron powerMonitor 电源事件，并推送给主窗口渲染进程。
+ * 返回清理函数以便卸载或测试收尾。
+ */
+function registerPowerMonitorEvents({ powerMonitor, getMainWindow } = {}) {
+  if (!powerMonitor || typeof powerMonitor.on !== "function") {
+    return () => {}
+  }
+
+  const listeners = POWER_MONITOR_EVENTS.map((type) => {
+    const handler = () => {
+      const win = typeof getMainWindow === "function" ? getMainWindow() : null
+      if (win && !win.isDestroyed() && win.webContents) {
+        win.webContents.send("berth:power-event", { type })
+      }
+    }
+    powerMonitor.on(type, handler)
+    return { type, handler }
+  })
+
+  return () => {
+    for (const { type, handler } of listeners) {
+      if (typeof powerMonitor.off === "function") {
+        powerMonitor.off(type, handler)
+      } else if (typeof powerMonitor.removeListener === "function") {
+        powerMonitor.removeListener(type, handler)
+      }
+    }
+  }
+}
+
+/**
  * 统一注册全部受安全校验保护的原生桌面 IPC 处理器。
  */
 function registerNativeIpcHandlers(deps) {
@@ -418,6 +468,7 @@ function registerNativeIpcHandlers(deps) {
     dialog,
     clipboard,
     nativeImage,
+    nativeTheme,
     Notification,
     getMainWindow,
     getHostInfo,
@@ -531,14 +582,15 @@ function registerNativeIpcHandlers(deps) {
   )
 
   secureHandle("berth:window-set-theme-source", (_event, _win, mode) => {
-    try {
-      const { nativeTheme } = require("electron")
-      if (mode === "light" || mode === "dark" || mode === "system") {
-        nativeTheme.themeSource = mode
+    let targetTheme = nativeTheme
+    if (!targetTheme) {
+      try {
+        targetTheme = require("electron").nativeTheme
+      } catch {
+        targetTheme = null
       }
-    } catch {
-      // 非 Electron 运行时单测环境下忽略
     }
+    applyNativeThemeSource(targetTheme, mode)
   })
 
   secureHandle("berth:window-set-tray-locale", (_event, _win, locale) => {
@@ -714,11 +766,139 @@ function registerNativeIpcHandlers(deps) {
   )
 }
 
+/**
+ * 主窗口默认 session 的显式权限白名单判定：
+ * 仅对主窗口自身放行通知、剪贴板、全屏与指针锁定，默认拒绝摄像头/定位等无关权限。
+ */
+function shouldGrantPermission(webContents, permission, mainWindow) {
+  if (!isTrustedSender(webContents, mainWindow)) {
+    return false
+  }
+  return (
+    typeof permission === "string" &&
+    ALLOWED_MAIN_WINDOW_PERMISSIONS.has(permission)
+  )
+}
+
+/**
+ * 渲染进程崩溃自愈限流器：在滑动时间窗口内最多允许自动重载指定次数，防止 OOM 死循环。
+ */
+function createRenderCrashRecovery(options = {}) {
+  const windowMs = options.windowMs ?? 30_000
+  const maxReloads = options.maxReloads ?? 3
+  const nowFn = options.nowFn || (() => Date.now())
+  let crashTimestamps = []
+
+  return {
+    recordAndShouldReload(reason) {
+      if (reason === "clean-exit") {
+        return { shouldReload: false, attempts: crashTimestamps.length }
+      }
+      const now = nowFn()
+      crashTimestamps = crashTimestamps.filter((ts) => now - ts <= windowMs)
+      if (crashTimestamps.length >= maxReloads) {
+        return { shouldReload: false, attempts: crashTimestamps.length }
+      }
+      crashTimestamps.push(now)
+      return { shouldReload: true, attempts: crashTimestamps.length }
+    },
+    reset() {
+      crashTimestamps = []
+    },
+  }
+}
+
+/**
+ * 构建跨平台应用菜单模板：macOS 补齐标准系统角色（about/hide/hideOthers/unhide/zoom/front/togglefullscreen）。
+ */
+function buildAppMenuTemplate({
+  platform = process.platform,
+  onReload,
+  onToggleDevTools,
+  onQuit,
+} = {}) {
+  const isMac = platform === "darwin"
+  const appSubmenu = [
+    ...(isMac ? [{ role: "about" }, { type: "separator" }] : []),
+    {
+      label: "Reload Window",
+      accelerator: "CmdOrCtrl+R",
+      click: () => {
+        if (typeof onReload === "function") onReload()
+      },
+    },
+    {
+      label: "Toggle DevTools",
+      accelerator: "CmdOrCtrl+Shift+I",
+      click: () => {
+        if (typeof onToggleDevTools === "function") onToggleDevTools()
+      },
+    },
+    ...(isMac
+      ? [
+          { type: "separator" },
+          { role: "services" },
+          { type: "separator" },
+          { role: "hide" },
+          { role: "hideOthers" },
+          { role: "unhide" },
+        ]
+      : []),
+    { type: "separator" },
+    {
+      label: "Quit",
+      accelerator: "CmdOrCtrl+Q",
+      click: () => {
+        if (typeof onQuit === "function") onQuit()
+      },
+    },
+  ]
+
+  const windowSubmenu = isMac
+    ? [
+        { role: "minimize" },
+        { role: "zoom" },
+        { role: "togglefullscreen" },
+        { type: "separator" },
+        { role: "front" },
+        { type: "separator" },
+        { role: "close" },
+      ]
+    : [{ role: "minimize" }, { role: "togglefullscreen" }, { role: "close" }]
+
+  return [
+    {
+      label: "Berth",
+      submenu: appSubmenu,
+    },
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "Window",
+      submenu: windowSubmenu,
+    },
+  ]
+}
+
 module.exports = {
   TRANSPARENT_1X1_PNG_DATA_URL,
+  ALLOWED_MAIN_WINDOW_PERMISSIONS,
   isTrustedSender,
   assertTrustedSender,
   validateExternalUrl,
+  shouldGrantPermission,
+  createRenderCrashRecovery,
+  buildAppMenuTemplate,
   parseFileUriList,
   formatFileUriList,
   parseMacPlistPaths,
@@ -729,5 +909,7 @@ module.exports = {
   createElectronUpdaterProvider,
   createUpdateController,
   resolveLogsDir,
+  applyNativeThemeSource,
+  registerPowerMonitorEvents,
   registerNativeIpcHandlers,
 }

@@ -475,7 +475,7 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
       ) : null}
       {/* 窗口拖动区；手机没有窗口可拖，不额外占宽 */}
       <div
-        data-tauri-drag-region
+        data-berth-drag-region
         className={cn(
           "h-full flex-1 ws-strip-line",
           isMobile ? "min-w-0" : "min-w-10"

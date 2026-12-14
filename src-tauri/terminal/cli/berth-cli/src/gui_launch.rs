@@ -27,7 +27,7 @@ pub(crate) fn try_launch_gui(deadline: Option<Instant>) -> Result<bool, String> 
         spawn_headless_host()?;
     } else {
         let binary = locate_gui_binary()
-            .ok_or("cannot find the berth-gui binary; set BERTH_GUI_BINARY or install the GUI")?;
+            .ok_or("cannot find the Berth desktop binary; set BERTH_GUI_BINARY or install Berth")?;
         spawn_detached(&binary, &[])?;
     }
 
@@ -47,7 +47,7 @@ pub(crate) fn try_launch_gui(deadline: Option<Instant>) -> Result<bool, String> 
 
 /// 无显示器环境下拉起无头宿主：
 /// - 启用 `serve` feature 时直接用当前可执行文件拉起 `berth serve`；
-/// - 关闭 `serve` feature（轻量纯 CLI 构建）时优雅回退到 `berth-gui --headless`。
+/// - 关闭 `serve` feature（轻量纯 CLI 构建）时优雅回退到桌面端 `--headless`。
 /// 不阻塞等待 GUI 控制面 socket（调用方如 `node/tunnel` 自行轮询 `remote.sock`）。
 pub(crate) fn spawn_headless_host() -> Result<(), String> {
     #[cfg(feature = "serve")]
@@ -59,27 +59,46 @@ pub(crate) fn spawn_headless_host() -> Result<(), String> {
     #[cfg(not(feature = "serve"))]
     {
         let binary = locate_gui_binary().ok_or(
-            "cannot find the berth-gui binary; set BERTH_GUI_BINARY or rebuild berth-cli with the `serve` feature",
+            "cannot find the Berth desktop binary; set BERTH_GUI_BINARY or rebuild berth-cli with the `serve` feature",
         )?;
         spawn_detached(&binary, &["--headless"])
     }
 }
 
-/// BERTH_GUI_BINARY → CLI 同目录 sibling → APPIMAGE。
+/// 按优先级定位桌面端可执行文件：
+/// `BERTH_GUI_BINARY` → Electron 打包目录 → 平台默认安装路径 → 同目录旧版 `berth-gui` → `APPIMAGE` / `PATH`。
 fn locate_gui_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(GUI_BINARY_ENV).filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    if let Some(sibling) = std::env::current_exe()
-        .ok()
-        .map(|exe| sibling_gui(&exe))
-        .filter(|path| path.is_file())
-    {
-        return Some(sibling);
+    if let Ok(exe) = std::env::current_exe() {
+        let resolved = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        if let Some(found) = gui_candidates_for_cli(&resolved)
+            .into_iter()
+            .find(|path| path.is_file())
+        {
+            return Some(found);
+        }
+        if resolved != exe {
+            if let Some(found) = gui_candidates_for_cli(&exe)
+                .into_iter()
+                .find(|path| path.is_file())
+            {
+                return Some(found);
+            }
+        }
     }
-    std::env::var_os("APPIMAGE")
+    if let Some(appimage) = std::env::var_os("APPIMAGE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+    {
+        return Some(appimage);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(found) = find_in_path("berth-gui") {
+        return Some(found);
+    }
+    None
 }
 
 /// 没有显示器时是否具备拉起无头宿主的能力。
@@ -97,12 +116,67 @@ pub(crate) fn can_launch_host() -> bool {
     }
 }
 
+/// 根据 CLI 路径生成当前平台的桌面端候选路径列表（按优先级排序）。
+fn gui_candidates_for_cli(cli: &std::path::Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        // 打包后 berth-cli 在 Berth.app/Contents/Resources/bin/，GUI 在 Berth.app/Contents/MacOS/Berth
+        if let Some(contents_dir) = cli.ancestors().nth(3) {
+            push_unique(contents_dir.join("MacOS").join("Berth"));
+        }
+        push_unique(PathBuf::from("/Applications/Berth.app/Contents/MacOS/Berth"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // 打包后 berth-cli 在 /opt/Berth/resources/bin/，GUI 在 /opt/Berth/berth
+        if let Some(app_root) = cli.ancestors().nth(3) {
+            push_unique(app_root.join("berth"));
+        }
+        push_unique(PathBuf::from("/opt/Berth/berth"));
+    }
+
+    #[cfg(windows)]
+    {
+        // 打包后 berth-cli 在 <InstallDir>\resources\bin\，GUI 在 <InstallDir>\Berth.exe
+        if let Some(app_root) = cli.ancestors().nth(3) {
+            push_unique(app_root.join("Berth.exe"));
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        if let Some(app_root) = cli.ancestors().nth(3) {
+            push_unique(app_root.join("berth"));
+        }
+    }
+
+    // 兼容旧版同级 berth-gui 可执行文件
+    push_unique(sibling_gui(cli));
+    candidates
+}
+
 fn sibling_gui(cli: &std::path::Path) -> PathBuf {
     cli.with_file_name(if cfg!(windows) {
         "berth-gui.exe"
     } else {
         "berth-gui"
     })
+}
+
+#[cfg(target_os = "linux")]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Linux 无 X11/Wayland 时不可能启动桌面进程；macOS/Windows 桌面会话由
@@ -221,5 +295,60 @@ mod tests {
         } else {
             assert_eq!(gui, PathBuf::from("/opt/berth/bin/berth-gui"));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_candidates_prefer_bundle_then_applications() {
+        let cli = PathBuf::from("/Users/dev/Berth.app/Contents/Resources/bin/berth");
+        let candidates = gui_candidates_for_cli(&cli);
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/Users/dev/Berth.app/Contents/MacOS/Berth"),
+                PathBuf::from("/Applications/Berth.app/Contents/MacOS/Berth"),
+                PathBuf::from("/Users/dev/Berth.app/Contents/Resources/bin/berth-gui"),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_candidates_prefer_electron_root_then_opt_then_sibling() {
+        let cli = PathBuf::from("/home/dev/Berth/resources/bin/berth");
+        let candidates = gui_candidates_for_cli(&cli);
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/home/dev/Berth/berth"),
+                PathBuf::from("/opt/Berth/berth"),
+                PathBuf::from("/home/dev/Berth/resources/bin/berth-gui"),
+            ]
+        );
+
+        // 在 /opt/Berth 下时不重复添加 /opt/Berth/berth
+        let opt_cli = PathBuf::from("/opt/Berth/resources/bin/berth");
+        let opt_candidates = gui_candidates_for_cli(&opt_cli);
+        assert_eq!(
+            opt_candidates,
+            vec![
+                PathBuf::from("/opt/Berth/berth"),
+                PathBuf::from("/opt/Berth/resources/bin/berth-gui"),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_candidates_prefer_electron_root_then_sibling() {
+        let cli = PathBuf::from(r"C:\Program Files\Berth\resources\bin\berth.exe");
+        let candidates = gui_candidates_for_cli(&cli);
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from(r"C:\Program Files\Berth\Berth.exe"),
+                PathBuf::from(r"C:\Program Files\Berth\resources\bin\berth-gui.exe"),
+            ]
+        );
     }
 }
