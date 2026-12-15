@@ -39,6 +39,10 @@ pub fn normalize(raw: &mut Value) {
 
 /// 插件声明的 `engines.berth` 本 Berth 不满足时的原因；没声明即兼容。
 pub fn incompatibility(raw: &Value) -> Option<String> {
+    incompatibility_for_version(raw, BERTH_VERSION)
+}
+
+fn incompatibility_for_version(raw: &Value, current_version: &str) -> Option<String> {
     let range = raw.pointer("/engines/berth")?;
     let Some(text) = range.as_str() else {
         return Some("engines.berth must be a version range string like \">=0.37\"".into());
@@ -46,9 +50,12 @@ pub fn incompatibility(raw: &Value) -> Option<String> {
     let Ok(requirement) = semver::VersionReq::parse(text) else {
         return Some(format!("engines.berth {text:?} is not a valid version range"));
     };
-    let current = semver::Version::parse(BERTH_VERSION).expect("workspace version is semver");
-    (!requirement.matches(&current))
-        .then(|| format!("requires Berth {text}, this is {BERTH_VERSION}; update Berth"))
+    let current = semver::Version::parse(current_version).expect("workspace version is semver");
+    // semver 规范中 `>=0.37` 默认不匹配带预发布标签的版本（如 `0.43.0-rc.2`）；
+    // 比较插件最低宿主版本要求时剥离 pre-release/build 标签，避免 RC 构建误拒全部插件。
+    let comparable = semver::Version::new(current.major, current.minor, current.patch);
+    (!requirement.matches(&comparable))
+        .then(|| format!("requires Berth {text}, this is {current_version}; update Berth"))
 }
 
 #[cfg(test)]
@@ -82,5 +89,13 @@ mod tests {
         assert!(newer.contains(">=99.0") && newer.contains(BERTH_VERSION));
         assert!(incompatibility(&json!({"engines": {"berth": "soon"}})).is_some());
         assert!(incompatibility(&json!({"engines": {"berth": 1}})).is_some());
+    }
+
+    #[test]
+    fn prerelease_berth_version_satisfies_engines_range() {
+        let req = json!({"engines": {"berth": ">=0.37"}});
+        assert_eq!(incompatibility_for_version(&req, "0.43.0-rc.2"), None);
+        assert_eq!(incompatibility_for_version(&req, "0.37.0-alpha.1"), None);
+        assert!(incompatibility_for_version(&req, "0.36.9-rc.1").is_some());
     }
 }

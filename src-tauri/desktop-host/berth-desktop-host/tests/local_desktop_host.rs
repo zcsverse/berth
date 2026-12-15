@@ -46,8 +46,12 @@ async fn local_desktop_host_handshake_auth_and_stdin_eof_exit() {
     assert!(handshake.port > 0);
     assert_eq!(handshake.bootstrap_token.len(), 64);
     assert_eq!(handshake.rpc_token.len(), 64);
+    assert_eq!(handshake.plugin_token.len(), 64);
     assert_ne!(handshake.bootstrap_token, handshake.rpc_token);
+    assert_ne!(handshake.plugin_token, handshake.bootstrap_token);
+    assert_ne!(handshake.plugin_token, handshake.rpc_token);
     assert!(handshake.rpc_token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(handshake.plugin_token.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(handshake.pid, child.id());
 
     let base = format!("http://127.0.0.1:{}", handshake.port);
@@ -116,6 +120,46 @@ async fn local_desktop_host_handshake_auth_and_stdin_eof_exit() {
         .await
         .expect("authed invoke");
     assert_eq!(authed_invoke.status(), reqwest::StatusCode::OK);
+
+    // 4.2. 即使携带会话凭证，不透明源（Origin: null，沙箱 iframe）发出的请求也必须被拒绝（401）
+    let opaque_invoke = client
+        .post(format!("{base}/__berth/invoke/get_home_directory"))
+        .header("authorization", format!("Bearer {session_token}"))
+        .header("origin", "null")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("opaque origin invoke");
+    assert_eq!(opaque_invoke.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4.5. 本地桌面插件资源路由：缺令牌或错令牌返回 401，有效 pluginToken 放行（不存在的插件返回 404）
+    let unauth_plugin = client
+        .get(format!("{base}/__berth/plugin/-/nonexistent/index.html"))
+        .send()
+        .await
+        .expect("unauth plugin asset");
+    assert_eq!(unauth_plugin.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong_plugin = client
+        .get(format!(
+            "{base}/__berth/plugin/{}/nonexistent/index.html",
+            handshake.rpc_token
+        ))
+        .send()
+        .await
+        .expect("wrong plugin token");
+    assert_eq!(wrong_plugin.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let authed_plugin = client
+        .get(format!(
+            "{base}/__berth/plugin/{}/nonexistent/index.html",
+            handshake.plugin_token
+        ))
+        .send()
+        .await
+        .expect("authed plugin asset");
+    assert_eq!(authed_plugin.status(), reqwest::StatusCode::NOT_FOUND);
 
     // 5. 关闭 stdin 模拟父进程退出/被 SIGKILL：宿主必须在 ≤1s 内退出并释放 host_lock
     let close_at = Instant::now();

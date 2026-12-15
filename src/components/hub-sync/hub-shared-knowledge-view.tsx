@@ -19,26 +19,30 @@ import {
 import { Input } from "@/components/ui/input"
 import { buildHubNoteTabId } from "@/lib/files/file-workspace-tab"
 import { getHubSessionKey } from "@/lib/transport"
-import { useSharedKnowledge, type SharedNoteSummary } from "@/lib/hub-knowledge"
+import {
+  buildKnowledgeFolderTree,
+  useSharedKnowledge,
+  type KnowledgeFolderNode,
+  type SharedNoteSummary,
+} from "@/lib/hub-knowledge"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { cn } from "@/lib/utils"
 import { closeAllHubWorkspaceTabs, openHubNoteTab } from "./hub-workspace-tabs"
 
-interface NoteFolderGroup {
-  folder: string
-  notes: SharedNoteSummary[]
-}
+/** 每层嵌套目录的左缩进增量（px）。 */
+const TREE_INDENT_STEP_PX = 12
+const TREE_BASE_PADDING_PX = 6
 
 /**
  * Hub 显式共享笔记侧栏视图：
  * - 顶栏与本机知识库统一，经 SidebarHeaderActions 提供搜索、新建、刷新；
- * - 列表按 folder 组织为可折叠目录树，单击在主阅读区打开（默认预览态）。
+ * - 列表按 `folder` 的 `/` 路径组织为默认折叠的多层目录树，单击在主阅读区打开（默认预览态）。
  */
 export function HubSharedKnowledgeView() {
   const t = useTranslations("HubSync")
   const [searching, setSearching] = useState(false)
   const [query, setQuery] = useState("")
-  const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(
+  const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(
     () => new Set()
   )
   const { status, canWrite, notes, staleNoteIds, refresh } = useSharedKnowledge(
@@ -58,30 +62,16 @@ export function HubSharedKnowledgeView() {
     }
   }, [sessionKey])
 
-  const { rootNotes, folderGroups } = useMemo(() => {
-    const roots: SharedNoteSummary[] = []
-    const byFolder = new Map<string, SharedNoteSummary[]>()
-    for (const note of notes) {
-      const folder = note.folder?.trim()
-      if (!folder) {
-        roots.push(note)
-      } else {
-        const list = byFolder.get(folder) ?? []
-        list.push(note)
-        byFolder.set(folder, list)
-      }
-    }
-    const groups: NoteFolderGroup[] = Array.from(byFolder.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([folder, items]) => ({ folder, notes: items }))
-    return { rootNotes: roots, folderGroups: groups }
-  }, [notes])
+  const { folders, rootNotes } = useMemo(
+    () => buildKnowledgeFolderTree(notes),
+    [notes]
+  )
 
-  const toggleFolder = (folder: string) => {
-    setCollapsedFolders((prev) => {
+  const toggleFolder = (folderPath: string) => {
+    setExpandedFolders((prev) => {
       const next = new Set(prev)
-      if (next.has(folder)) next.delete(folder)
-      else next.add(folder)
+      if (next.has(folderPath)) next.delete(folderPath)
+      else next.add(folderPath)
       return next
     })
   }
@@ -91,18 +81,22 @@ export function HubSharedKnowledgeView() {
     setQuery("")
   }
 
-  const renderNoteRow = (note: SharedNoteSummary, nested: boolean) => {
+  const renderNoteRow = (note: SharedNoteSummary, depth: number) => {
     const tabId = buildHubNoteTabId(note.id)
     const active = activeFileTabId === tabId
     const stale = staleNoteIds[note.id] !== undefined
+    const paddingLeft =
+      depth === 0
+        ? TREE_BASE_PADDING_PX + 2
+        : TREE_BASE_PADDING_PX + depth * TREE_INDENT_STEP_PX + 14
     return (
       <button
         key={note.id}
         type="button"
         onClick={() => openHubNoteTab(note.id, note.title)}
+        style={{ paddingLeft }}
         className={cn(
           "flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs transition-colors hover:bg-sidebar-accent/70",
-          nested ? "pl-6" : "pl-2",
           active &&
             "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
         )}
@@ -121,6 +115,36 @@ export function HubSharedKnowledgeView() {
           />
         ) : null}
       </button>
+    )
+  }
+
+  const renderFolderNode = (node: KnowledgeFolderNode, depth: number) => {
+    const expanded = Boolean(query) || expandedFolders.has(node.path)
+    const Chevron = expanded ? ChevronDown : ChevronRight
+    const paddingLeft = TREE_BASE_PADDING_PX + depth * TREE_INDENT_STEP_PX
+    return (
+      <section key={node.path} aria-label={node.path}>
+        <button
+          type="button"
+          onClick={() => toggleFolder(node.path)}
+          aria-expanded={expanded}
+          style={{ paddingLeft }}
+          className="flex h-7 w-full items-center gap-1.5 rounded-md pr-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground"
+        >
+          <Chevron className="size-3.5 shrink-0" />
+          <Folder className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{node.name}</span>
+          <span className="shrink-0 text-[0.6875rem] tabular-nums opacity-70">
+            {node.totalNotes}
+          </span>
+        </button>
+        {expanded ? (
+          <div className="flex flex-col gap-0.5">
+            {node.children.map((child) => renderFolderNode(child, depth + 1))}
+            {node.notes.map((note) => renderNoteRow(note, depth + 1))}
+          </div>
+        ) : null}
+      </section>
     )
   }
 
@@ -169,35 +193,8 @@ export function HubSharedKnowledgeView() {
 
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
         <div className="flex flex-col gap-0.5">
-          {folderGroups.map((group) => {
-            const collapsed = !query && collapsedFolders.has(group.folder)
-            const Chevron = collapsed ? ChevronRight : ChevronDown
-            return (
-              <section key={group.folder} aria-label={group.folder}>
-                <button
-                  type="button"
-                  onClick={() => toggleFolder(group.folder)}
-                  aria-expanded={!collapsed}
-                  className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground"
-                >
-                  <Chevron className="size-3.5 shrink-0" />
-                  <Folder className="size-3.5 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">
-                    {group.folder}
-                  </span>
-                  <span className="shrink-0 text-[0.6875rem] tabular-nums opacity-70">
-                    {group.notes.length}
-                  </span>
-                </button>
-                {collapsed ? null : (
-                  <div className="flex flex-col gap-0.5">
-                    {group.notes.map((note) => renderNoteRow(note, true))}
-                  </div>
-                )}
-              </section>
-            )
-          })}
-          {rootNotes.map((note) => renderNoteRow(note, false))}
+          {folders.map((node) => renderFolderNode(node, 0))}
+          {rootNotes.map((note) => renderNoteRow(note, 0))}
         </div>
       </div>
     </div>

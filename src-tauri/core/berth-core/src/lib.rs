@@ -93,6 +93,18 @@ impl Core {
         emitter: event_bridge::EventEmitter,
         terminals: terminal::manager::TerminalManager,
     ) -> Self {
+        // 桌面/远程宿主不把插件脚本 console.log 写往进程 stdout（避免污染握手管道或写满缓冲区阻塞）。
+        berth_plugin_api::set_output_sink(|fd, text| {
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                return;
+            }
+            if fd == 2 {
+                tracing::warn!(target: "berth_plugin_script", "{trimmed}");
+            } else {
+                tracing::info!(target: "berth_plugin_script", "{trimmed}");
+            }
+        });
         let resources = Arc::new(workspace_state::resource::WorkspaceResourceLeaseStore::new());
         let transfer = Arc::new(
             workspace_state::transfer::WorkspaceTransferManager::new_with_resources_from_env(

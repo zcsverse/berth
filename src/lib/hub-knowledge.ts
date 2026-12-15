@@ -113,14 +113,99 @@ export function generateSharedNoteId(): string {
   return `note_${randomUUID()}`
 }
 
-/** 归一化轻量目录路径（去掉首尾 `/` 与重复斜杠）。 */
+/** 归一化轻量目录路径（兼容 `\`，去掉首尾 `/` 与重复斜杠）。 */
 export function normalizeNoteFolder(folder?: string | null): string | null {
   if (!folder) return null
   const segments = folder
+    .replace(/\\/g, "/")
     .split("/")
     .map((s) => s.trim())
     .filter(Boolean)
   return segments.length > 0 ? segments.join("/") : null
+}
+
+/** 知识库侧栏多层目录树节点。 */
+export interface KnowledgeFolderNode {
+  /** 完整归一化路径（例如 `"architecture/sync"`），用作唯一键与展开状态键。 */
+  path: string
+  /** 当前层级目录名（例如 `"sync"`）。 */
+  name: string
+  /** 子目录列表（按目录名排序）。 */
+  children: KnowledgeFolderNode[]
+  /** 直接位于当前目录下的笔记。 */
+  notes: SharedNoteSummary[]
+  /** 当前目录及其所有子目录下的笔记总数。 */
+  totalNotes: number
+}
+
+/** 知识库侧栏多层目录树。 */
+export interface KnowledgeFolderTree {
+  folders: KnowledgeFolderNode[]
+  rootNotes: SharedNoteSummary[]
+}
+
+/** 将扁平笔记摘要列表按 `folder` 的 `/` 路径段构建为多层目录树。 */
+export function buildKnowledgeFolderTree(
+  notes: readonly SharedNoteSummary[]
+): KnowledgeFolderTree {
+  interface MutableNode {
+    path: string
+    name: string
+    children: Map<string, MutableNode>
+    notes: SharedNoteSummary[]
+    totalNotes: number
+  }
+
+  const rootChildren = new Map<string, MutableNode>()
+  const rootNotes: SharedNoteSummary[] = []
+
+  for (const note of notes) {
+    const normalized = normalizeNoteFolder(note.folder)
+    if (!normalized) {
+      rootNotes.push(note)
+      continue
+    }
+    const segments = normalized.split("/")
+    let level = rootChildren
+    let currentPath = ""
+    let leaf: MutableNode | null = null
+    for (const segment of segments) {
+      currentPath = currentPath ? `${currentPath}/${segment}` : segment
+      let node = level.get(segment)
+      if (!node) {
+        node = {
+          path: currentPath,
+          name: segment,
+          children: new Map(),
+          notes: [],
+          totalNotes: 0,
+        }
+        level.set(segment, node)
+      }
+      node.totalNotes += 1
+      leaf = node
+      level = node.children
+    }
+    if (leaf) {
+      leaf.notes.push(note)
+    }
+  }
+
+  const finalize = (map: Map<string, MutableNode>): KnowledgeFolderNode[] =>
+    Array.from(map.values())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((node) => ({
+        path: node.path,
+        name: node.name,
+        children: finalize(node.children),
+        notes: node.notes,
+        totalNotes: node.totalNotes,
+      }))
+
+  return {
+    folders: finalize(rootChildren),
+    rootNotes,
+  }
 }
 
 /** 去重并清洗标签列表。 */

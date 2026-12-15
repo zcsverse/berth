@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Context, Ctx, Function, Module, Runtime, Value as JsValue};
@@ -14,6 +17,20 @@ const PRELUDE: &str = include_str!("prelude.js");
 const BOOTSTRAP: &str = "berth:bootstrap";
 /// 运行被取消时的错误文本（调用方据此回 `cancelled`）。
 pub const CANCELLED: &str = "cancelled";
+/// 插件脚本默认内存上限（128 MiB），防止单个异常插件把桌面宿主进程 OOM 拖垮。
+const DEFAULT_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+/// 插件脚本默认调用栈上限（1 MiB），防止无限递归栈溢出。
+const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
+/// 插件脚本默认 JS 执行超时（30 秒），防止无取消句柄的脚本死循环永久占死线程。
+const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+static OUTPUT_SINK: OnceLock<fn(i32, &str)> = OnceLock::new();
+
+/// 注册插件脚本 `console.log`/`stderr` 的输出接收器（例如桌面宿主重定向到 tracing 日志，避免污染握手 stdout）。
+/// 未注册时默认保持 CLI 行为，直接写进程 stdout/stderr。
+pub fn set_output_sink(sink: fn(i32, &str)) {
+    let _ = OUTPUT_SINK.set(sink);
+}
 
 /// Agent 启动记录的环境变量（JSON）：`berth group hook` 读它。
 pub const LAUNCH_RECORD_ENV: &str = "BERTH_LAUNCH_RECORD";
@@ -21,15 +38,50 @@ pub const LAUNCH_RECORD_ENV: &str = "BERTH_LAUNCH_RECORD";
 /// 运行一段引导模块（宿主写的 ES 模块源码），它把结果 JSON 写进 `globalThis.__berth_result`。
 /// `globals` 是额外注入的字符串全局（如启动数据）。返回解析后的结果；脚本抛错时返回错误文本。
 pub fn run(host: Host, bootstrap: &str, globals: &[(&str, String)]) -> Result<Value, String> {
+    run_with_limits(
+        host,
+        bootstrap,
+        globals,
+        DEFAULT_MEMORY_LIMIT,
+        DEFAULT_MAX_STACK_SIZE,
+        DEFAULT_SCRIPT_TIMEOUT,
+    )
+}
+
+fn run_with_limits(
+    host: Host,
+    bootstrap: &str,
+    globals: &[(&str, String)],
+    memory_limit: usize,
+    max_stack_size: usize,
+    timeout: Duration,
+) -> Result<Value, String> {
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
+    runtime.set_memory_limit(memory_limit);
+    runtime.set_max_stack_size(max_stack_size);
     let root = std::fs::canonicalize(&host.package)
         .map_err(|error| format!("{}: {error}", host.package.display()))?;
     runtime.set_loader(PackageResolver { root: root.clone() }, PackageLoader);
-    // 取消：QuickJS 执行中定期问一次，置位即中断脚本。
-    let cancel = std::sync::Arc::clone(&host.cancel);
-    let interrupt = std::sync::Arc::clone(&cancel);
+    // 取消与单段纯 JS 超时：QuickJS 执行中定期问一次，置位或单段纯 JS 连续耗时超预算即中断；
+    // 宿主 IO（如 http.fetch / process.exec）返回后会重置单段计时，避免误杀合法的长耗时插件。
+    let cancel = Arc::clone(&host.cancel);
+    let interrupt = Arc::clone(&cancel);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_flag = Arc::clone(&timed_out);
+    let started = Instant::now();
+    let js_slice_start_ms = Arc::new(AtomicU64::new(0));
+    let js_slice_check = Arc::clone(&js_slice_start_ms);
+    let timeout_ms = timeout.as_millis() as u64;
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupt.load(std::sync::atomic::Ordering::Relaxed)
+        if interrupt.load(Ordering::Relaxed) {
+            return true;
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if elapsed_ms.saturating_sub(js_slice_check.load(Ordering::Relaxed)) >= timeout_ms {
+            timed_out_flag.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
     })));
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     let statics = json!({
@@ -45,19 +97,27 @@ pub fn run(host: Host, bootstrap: &str, globals: &[(&str, String)]) -> Result<Va
         let result = (|| -> rquickjs::Result<Option<String>> {
             let global = ctx.globals();
             let api = Rc::clone(&host);
+            let js_slice_reset = Arc::clone(&js_slice_start_ms);
             global.set(
                 "__berth_call",
                 Function::new(ctx.clone(), move |method: String, params: String| -> String {
                     let params = serde_json::from_str(&params).unwrap_or(Value::Null);
-                    match api.call(&method, params) {
+                    let response = match api.call(&method, params) {
                         Ok(result) => json!({ "result": result }).to_string(),
                         Err(error) => json!({ "error": { "reason": error.reason.as_str(), "message": error.message, "data": error.data } }).to_string(),
-                    }
+                    };
+                    // 宿主调用完成，重置当前纯 JS 连续执行计时起点。
+                    js_slice_reset.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    response
                 })?,
             )?;
             global.set(
                 "__berth_write",
                 Function::new(ctx.clone(), |fd: i32, text: String| {
+                    if let Some(sink) = OUTPUT_SINK.get() {
+                        sink(fd, &text);
+                        return;
+                    }
                     use std::io::Write;
                     let _ = if fd == 2 {
                         std::io::stderr().write_all(text.as_bytes())
@@ -86,8 +146,11 @@ pub fn run(host: Host, bootstrap: &str, globals: &[(&str, String)]) -> Result<Va
             Module::evaluate(ctx.clone(), BOOTSTRAP, bootstrap)?.finish::<()>()?;
             global.get::<_, Option<String>>("__berth_result")
         })();
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_owned());
+        }
+        if timed_out.load(Ordering::Relaxed) {
+            return Err(format!("script timed out after {}s", timeout.as_secs()));
         }
         match result {
             Ok(Some(text)) => serde_json::from_str(&text).map_err(|error| error.to_string()),
@@ -307,5 +370,71 @@ mod tests {
         assert!(run(host(dir.path(), &[]), &bootstrap, &[])
             .unwrap_err()
             .starts_with("boom"));
+    }
+
+    #[test]
+    fn timeout_interrupts_infinite_loop_without_external_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = import_default(
+            dir.path(),
+            "loop.js",
+            "export default () => { while (true) {} }",
+        );
+        let started = Instant::now();
+        let err = run_with_limits(
+            host(dir.path(), &[]),
+            &bootstrap,
+            &[],
+            DEFAULT_MEMORY_LIMIT,
+            DEFAULT_MAX_STACK_SIZE,
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn memory_limit_rejects_runaway_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = import_default(
+            dir.path(),
+            "oom.js",
+            r#"export default () => { const a = []; while (true) { a.push("x".repeat(1024 * 256)); } }"#,
+        );
+        let err = run_with_limits(
+            host(dir.path(), &[]),
+            &bootstrap,
+            &[],
+            4 * 1024 * 1024,
+            DEFAULT_MAX_STACK_SIZE,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_io_longer_than_js_timeout_is_not_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = import_default(
+            dir.path(),
+            "slow_io.js",
+            r#"export default async () => {
+                const res = await berth.process.exec("sleep", ["0.15"]);
+                return res.code;
+            }"#,
+        );
+        let result = run_with_limits(
+            host(dir.path(), &["process"]),
+            &bootstrap,
+            &[],
+            DEFAULT_MEMORY_LIMIT,
+            DEFAULT_MAX_STACK_SIZE,
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        assert_eq!(result, json!(0));
     }
 }

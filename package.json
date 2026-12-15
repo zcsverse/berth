@@ -1,7 +1,7 @@
 {
   "name": "berth",
   "private": true,
-  "version": "0.43.0-rc.2",
+  "version": "0.43.0",
   "packageManager": "pnpm@11.9.0",
   "scripts": {
     "dev": "next dev --turbopack",
@@ -16,7 +16,7 @@
     "test:ui": "vitest --ui",
     "test:coverage": "vitest run --coverage",
     "perf:budget": "node scripts/perf-budget.mjs",
-    "electron:start": "npm --prefix electron start",
+    "electron:start": "node scripts/electron-dev.mjs",
     "electron:pack:linux": "npm --prefix electron run pack:linux",
     "electron:build:linux": "npm --prefix electron run build:linux",
     "postinstall": "node scripts/sync-pdfjs-assets.mjs && node scripts/sync-docx-editor-assets.mjs && node scripts/sync-pptx-editor-assets.mjs"

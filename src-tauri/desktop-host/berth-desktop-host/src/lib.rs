@@ -11,7 +11,7 @@ use berth_core::event_bridge::EventEmitter;
 use berth_core::platform::{paths, process};
 use berth_core::remote::{
     BrowserStreamSession, DesktopRpcCaller, DesktopRpcHub, InvokeBody, InvokeError, InvokeResponse,
-    LocalDesktopHandle, Pending, Shell,
+    InvokeResponseBody, LocalDesktopHandle, Pending, Shell,
 };
 use berth_core::terminal::manager::TerminalManager;
 use berth_core::Core;
@@ -113,6 +113,8 @@ pub struct HandshakeInfo {
     pub bootstrap_token: String,
     /// DesktopRPC 专用鉴权凭证，仅供 Electron Main 进程建连，严禁下发给任何 Renderer。
     pub rpc_token: String,
+    /// 插件静态资源（`/__berth/plugin/<token>/...`）专用只读凭证。
+    pub plugin_token: String,
     pub pid: u32,
 }
 
@@ -149,11 +151,77 @@ impl Shell for DesktopHostShell {
     fn invoke(
         &self,
         cmd: &str,
-        _body: InvokeBody,
-        _headers: berth_core::remote::HeaderMap,
+        body: InvokeBody,
+        headers: berth_core::remote::HeaderMap,
     ) -> Pending {
-        let message = format!("{cmd} is not handled by berth-desktop-host");
-        Box::pin(async move { InvokeResponse::Err(InvokeError(serde_json::Value::String(message))) })
+        match cmd {
+            // 跨设备请求代理（供远程浏览器经宿主 h2c 隧道转发给其他已连接设备）
+            "device_fetch" => Box::pin(async move {
+                let data = match body {
+                    InvokeBody::Raw(bytes) => bytes,
+                    InvokeBody::Json(_) => Vec::new(),
+                };
+                match berth_core::devices::fetch(&headers, data).await {
+                    Ok(bytes) => InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)),
+                    Err(err) => {
+                        let value = serde_json::to_value(&err)
+                            .unwrap_or_else(|_| serde_json::Value::String(err.to_string()));
+                        InvokeResponse::Err(InvokeError(value))
+                    }
+                }
+            }),
+            // 取消在途的跨设备请求
+            "device_fetch_cancel" => {
+                if let InvokeBody::Json(value) = body {
+                    if let Some(token) = value.get("token").and_then(|v| v.as_str()) {
+                        berth_core::devices::fetch_cancel(token.to_owned());
+                    }
+                }
+                Box::pin(async move {
+                    InvokeResponse::Ok(InvokeResponseBody::Json("null".to_owned()))
+                })
+            }
+            // 远程内置浏览器控制：经 DesktopRPC 转发到 Electron Main 的 browser-manager
+            "browser_action" => {
+                let rpc = self.desktop_rpc.clone();
+                let params = match body {
+                    InvokeBody::Json(value) => value
+                        .get("args")
+                        .cloned()
+                        .unwrap_or(value),
+                    InvokeBody::Raw(_) => serde_json::Value::Null,
+                };
+                Box::pin(async move {
+                    match rpc.browser_action(DesktopRpcCaller::Remote, params, None).await {
+                        Ok(value) => InvokeResponse::Ok(InvokeResponseBody::Json(
+                            value.to_string(),
+                        )),
+                        Err(err) => InvokeResponse::Err(InvokeError(serde_json::Value::String(
+                            err.to_string(),
+                        ))),
+                    }
+                })
+            }
+            // 远程浏览器端查询更新状态时返回空闲态，避免无意义告警
+            "app_update_state" => Box::pin(async move {
+                InvokeResponse::Ok(InvokeResponseBody::Json(
+                    r#"{"seq":0,"status":"idle"}"#.to_owned(),
+                ))
+            }),
+            // 桌面外观/托盘/系统通知命令仅作用于本地壳，远程端安全忽略不打告警
+            "update_appearance_mode"
+            | "set_tray_locale"
+            | "update_traffic_light_position"
+            | "send_notification" => Box::pin(async move {
+                InvokeResponse::Ok(InvokeResponseBody::Json("null".to_owned()))
+            }),
+            _ => {
+                let message = format!("{cmd} is not handled by berth-desktop-host");
+                Box::pin(async move {
+                    InvokeResponse::Err(InvokeError(serde_json::Value::String(message)))
+                })
+            }
+        }
     }
 
     fn listen(&self, event: &str, deliver: Deliver) {
@@ -308,6 +376,7 @@ pub fn run(args: HostArgs) -> Result<(), String> {
             port: handle.port,
             bootstrap_token: handle.bootstrap_token.clone(),
             rpc_token: handle.rpc_token.clone(),
+            plugin_token: handle.plugin_token.clone(),
             pid: std::process::id(),
         };
         let line = serde_json::to_string(&handshake)
@@ -488,5 +557,65 @@ mod tests {
         let err = parse_args(["berth-desktop-host", "--protocol-version", "99"])
             .expect_err("should reject protocol 99");
         assert!(err.contains("unsupported protocol version"));
+    }
+
+    #[tokio::test]
+    async fn desktop_host_shell_handles_all_migrated_shell_commands() {
+        let shell = DesktopHostShell::new(PathBuf::from("out"), Arc::new(DesktopRpcHub::new()));
+        let empty_headers = berth_core::remote::HeaderMap::new();
+
+        // app_update_state 返回标准 idle 状态
+        let resp = shell
+            .invoke("app_update_state", InvokeBody::Json(serde_json::json!({})), empty_headers.clone())
+            .await;
+        match resp {
+            InvokeResponse::Ok(InvokeResponseBody::Json(json)) => {
+                assert!(json.contains(r#""status":"idle""#));
+            }
+            _ => panic!("expected Ok json for app_update_state"),
+        }
+
+        // device_fetch 走 berth_core::devices::fetch（缺 header 返回结构化错误，不再是 not handled）
+        let resp = shell
+            .invoke("device_fetch", InvokeBody::Raw(Vec::new()), empty_headers.clone())
+            .await;
+        match resp {
+            InvokeResponse::Err(InvokeError(val)) => {
+                assert!(!val.to_string().contains("not handled by berth-desktop-host"));
+            }
+            _ => panic!("expected structured error for missing device header"),
+        }
+
+        // device_fetch_cancel & 桌面安全 no-op 均返回 Ok(null)
+        for cmd in [
+            "device_fetch_cancel",
+            "update_appearance_mode",
+            "set_tray_locale",
+            "update_traffic_light_position",
+            "send_notification",
+        ] {
+            let resp = shell
+                .invoke(cmd, InvokeBody::Json(serde_json::json!({})), empty_headers.clone())
+                .await;
+            assert!(
+                matches!(resp, InvokeResponse::Ok(InvokeResponseBody::Json(ref s)) if s == "null"),
+                "expected Ok(null) for {cmd}"
+            );
+        }
+
+        // browser_action 经 DesktopRpcHub 分发（未连接时返回 RPC 错误，不再是 not handled）
+        let resp = shell
+            .invoke(
+                "browser_action",
+                InvokeBody::Json(serde_json::json!({ "args": { "action": "list_tabs" } })),
+                empty_headers,
+            )
+            .await;
+        match resp {
+            InvokeResponse::Err(InvokeError(val)) => {
+                assert!(!val.to_string().contains("not handled by berth-desktop-host"));
+            }
+            _ => panic!("expected rpc error when disconnected"),
+        }
     }
 }

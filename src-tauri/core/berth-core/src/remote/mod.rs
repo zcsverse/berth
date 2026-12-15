@@ -193,20 +193,29 @@ struct LocalDesktopAuth {
     state: Mutex<LocalDesktopAuthState>,
     /// DesktopRPC 专用 32 字节随机十六进制凭证，与 bootstrap/session 严格隔离。
     rpc_token: String,
+    /// 插件页面静态资源（`/__berth/plugin/<token>/...`）专用只读凭证，与 session/rpc 严格隔离。
+    plugin_token: String,
 }
 
 impl LocalDesktopAuth {
-    fn new() -> (Arc<Self>, String, String) {
+    fn new() -> (Arc<Self>, String, String, String) {
         let bootstrap = generate_random_hex_token();
         let rpc_token = generate_random_hex_token();
+        let plugin_token = generate_random_hex_token();
         let auth = Arc::new(Self {
             state: Mutex::new(LocalDesktopAuthState {
                 bootstrap_token: Some(bootstrap.clone()),
                 session_token: None,
             }),
             rpc_token: rpc_token.clone(),
+            plugin_token: plugin_token.clone(),
         });
-        (auth, bootstrap, rpc_token)
+        (auth, bootstrap, rpc_token, plugin_token)
+    }
+
+    /// 校验插件静态资源路径里的本地桌面专用凭证。
+    fn verify_plugin(&self, candidate: &str) -> bool {
+        constant_time_eq(self.plugin_token.as_bytes(), candidate.as_bytes())
     }
 
     /// 校验 DesktopRPC 建连请求头中的专用凭证（`Authorization: Bearer <rpcToken>` 或 `X-Berth-Desktop-Rpc-Token`）。
@@ -289,6 +298,7 @@ pub struct LocalDesktopHandle {
     pub port: u16,
     pub bootstrap_token: String,
     pub rpc_token: String,
+    pub plugin_token: String,
     pub desktop_rpc: Arc<DesktopRpcHub>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -462,7 +472,7 @@ pub async fn host_local_desktop_with_rpc(
 ) -> std::io::Result<LocalDesktopHandle> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let (local_auth, bootstrap_token, rpc_token) = LocalDesktopAuth::new();
+    let (local_auth, bootstrap_token, rpc_token, plugin_token) = LocalDesktopAuth::new();
     let remote = Arc::new(Remote {
         core: core.clone(),
         shell,
@@ -484,6 +494,7 @@ pub async fn host_local_desktop_with_rpc(
         port,
         bootstrap_token,
         rpc_token,
+        plugin_token,
         desktop_rpc,
         shutdown_tx: Some(shutdown_tx),
     })
@@ -1344,25 +1355,33 @@ async fn handle_inner(
     if path == "/__berth/pair" {
         return pair(remote, request, conn).await;
     }
-    // 插件页是不透明源，取自己的资源不带 cookie：靠地址里的令牌鉴权（见 `plugin_token`）。
+    // 插件页是不透明源，取自己的资源不带 cookie：靠地址里的令牌鉴权（本地桌面走专属 plugin_token，远程走 `plugin_token`）。
     if let Some(rest) = path.strip_prefix("/__berth/plugin/") {
         let (token, rest) = rest.split_once('/').unwrap_or((rest, ""));
-        if !trusted && plugin_token(remote).as_deref() != Some(token) {
+        let local_plugin_authed = remote.local_desktop.as_deref().is_some_and(|auth| {
+            conn.peer_ip.is_some_and(|ip| ip.is_loopback()) && auth.verify_plugin(token)
+        });
+        if !trusted && !local_plugin_authed && plugin_token(remote).as_deref() != Some(token) {
             return plain(StatusCode::UNAUTHORIZED, "sign in required");
         }
         if request.method() != Method::GET {
             return plain(StatusCode::METHOD_NOT_ALLOWED, "GET only");
         }
         let headers = request.headers().clone();
-        return plugin_page(&format!("/{rest}"), &headers).await;
+        return plugin_page(token, &format!("/{rest}"), &headers).await;
     }
     // 清单与图标由浏览器不带 cookie 地取（添加到主屏幕），放行；其余都要登录。
     let public = path == "/manifest.webmanifest" || path.starts_with("/icon");
-    let local_desktop_authed = remote
-        .local_desktop
-        .as_deref()
-        .is_some_and(|auth| {
-            conn.peer_ip.is_some_and(|ip| ip.is_loopback()) && auth.verify_session(request.headers())
+    // 沙箱 iframe（不透明源）发出的跨源请求 Origin 恒为 "null"，严禁通过本地桌面会话鉴权。
+    let opaque_origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        == Some("null");
+    let local_desktop_authed = !opaque_origin
+        && remote.local_desktop.as_deref().is_some_and(|auth| {
+            conn.peer_ip.is_some_and(|ip| ip.is_loopback())
+                && auth.verify_session(request.headers())
         });
     let session_id = if trusted {
         None
@@ -1418,11 +1437,11 @@ async fn handle_inner(
             };
             if path == "/__berth/log" {
                 // 浏览器页面的未捕获错误、慢命令：远端（如 iPad/iPhone Safari）没有开发者工具可看。
-                // 手机切后台导致的断线（`… drop … visible=false`）属正常生命周期，降级为 debug 避免刷屏。
+                // 移动端息屏/切后台唤醒重连、断连排队假慢请求属正常传输生命周期，分流到
+                // `berth_core::remote::transport` 的 debug 层（需要排查弱网时可在日志设置按 target 动态开启）。
                 let text = String::from_utf8_lossy(&body);
-                let backgrounded_drop = text.contains(" drop ") && text.contains("visible=false");
-                if backgrounded_drop || crate::logging::is_benign_page_message(&text) {
-                    tracing::debug!("[remote] page: {}", text);
+                if crate::logging::is_remote_lifecycle_page_log(&text) {
+                    tracing::debug!(target: "berth_core::remote::transport", "[remote] page: {}", text);
                 } else {
                     tracing::warn!("[remote] page: {}", text);
                 }
@@ -1736,7 +1755,14 @@ async fn stream_events(page: String, client: Arc<Client>, received: u64, body: m
         }
     }
     if client.disconnect(generation) && ended != "closed" {
-        tracing::warn!("[remote] {page}: event stream {generation} ended: {ended}");
+        if ended == "replay failed" || ended == "takeover" {
+            tracing::debug!(
+                target: "berth_core::remote::transport",
+                "[remote] {page}: event stream {generation} ended: {ended}"
+            );
+        } else {
+            tracing::warn!("[remote] {page}: event stream {generation} ended: {ended}");
+        }
     }
 }
 
@@ -2429,9 +2455,27 @@ async fn serve_terminal(
             }
         }
     }
-    // 页面正常关掉（bye）不必看；其余是断线，带上两个方向各自停了多久
+    // 页面正常关掉（bye / CloseFrame Normal/Away）、新连接顶替（takeover）或对端息屏强断
+    // （Connection reset by peer / Broken pipe）属移动网络正常生命周期，分流到
+    // `berth_core::remote::transport`；其余异常断连保留 warn。
+    let benign_disconnect = ended == "takeover"
+        || ended.contains("code: Away")
+        || ended.contains("code: Normal")
+        || ended.contains("Connection reset by peer")
+        || ended.contains("Broken pipe")
+        || ended.contains("ConnectionReset");
     if bye {
-        tracing::info!("[remote] {client_id}: connection {generation} ended: {ended}");
+        tracing::info!(
+            target: "berth_core::remote::transport",
+            "[remote] {client_id}: connection {generation} ended: {ended}"
+        );
+    } else if benign_disconnect {
+        tracing::debug!(
+            target: "berth_core::remote::transport",
+            "[remote] {client_id}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
+            last_in.elapsed().as_millis(),
+            last_out.elapsed().as_millis()
+        );
     } else {
         tracing::warn!(
             "[remote] {client_id}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
@@ -2896,12 +2940,22 @@ fn plugin_token(remote: &Remote) -> Option<String> {
 
 /// 插件页面资源（docs/plugin-architecture.md §2.4）。与本页同源，所以页面 iframe 不带
 /// allow-same-origin（不透明源，碰不到宿主）；它取自己的资源成了跨源请求，回 CORS 头。
-async fn plugin_page(path: &str, headers: &HeaderMap) -> Response<Body> {
-    // 不透明源下 CSP 的 'self' 不可靠，写明本服务的地址
+async fn plugin_page(token: &str, path: &str, headers: &HeaderMap) -> Response<Body> {
+    // 不透明源下 CSP 的 'self' 不可靠；将允许范围收窄到该插件自身的 `/__berth/plugin/<令牌>/<插件>/` 前缀，
+    // 防止沙箱页把请求发往宿主其他接口（如 `/__berth/invoke/*`）。
+    let plugin_segment = path.trim_start_matches('/').split('/').next().unwrap_or("");
     let origin = headers
         .get(header::HOST)
         .and_then(|host| host.to_str().ok())
-        .map(|host| format!("http://{host} https://{host}"))
+        .map(|host| {
+            if !token.is_empty() && !plugin_segment.is_empty() {
+                format!(
+                    "http://{host}/__berth/plugin/{token}/{plugin_segment}/ https://{host}/__berth/plugin/{token}/{plugin_segment}/"
+                )
+            } else {
+                format!("http://{host} https://{host}")
+            }
+        })
         .unwrap_or_else(|| "'self'".to_owned());
     let path = path.to_owned();
     let asset = tokio::task::spawn_blocking(move || {

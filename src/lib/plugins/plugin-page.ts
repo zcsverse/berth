@@ -1,8 +1,7 @@
 import { readWorkspaceFileBase64 } from "@/lib/api"
 import { openPdfSource, type PdfSource } from "@/lib/pdf/pdf-source"
 import { openUrl } from "@/lib/platform"
-import { getElectronBridge, isElectronApp } from "@/lib/desktop/platform"
-import { isRemoteBrowser } from "@/lib/transport/detect"
+import { getElectronBridge } from "@/lib/desktop/platform"
 import { randomUUID } from "@/lib/utils"
 import {
   callPluginBackend,
@@ -116,45 +115,30 @@ function notifyEditorViews(source: PageHost) {
 }
 
 /**
- * 包内资源的地址：桌面走 `berth-plugin` 协议，远程浏览器走同源的 `/__berth/plugin/<令牌>/`
- * （插件页是不透明源、取资源不带 cookie，靠令牌鉴权；令牌由宿主随 shim 注入）。
+ * 包内资源的地址：桌面（Electron）与远程浏览器统一经宿主 `/__berth/plugin/<令牌>/` 加载
+ * （插件页是不透明源、取资源不带 cookie，靠令牌鉴权；桌面令牌由宿主握手下发到 `window.berthDesktop.pluginToken`，远程由宿主随 shim 注入）。
  */
 export function pluginAssetUrl(plugin: string, path: string): string {
   const rel = [plugin, ...path.split("/")].map(encodeURIComponent).join("/")
+  const electronBridge = getElectronBridge()
+  if (electronBridge) {
+    const token = electronBridge.pluginToken || "-"
+    return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/plugin/${token}/${rel}`
+  }
   const token =
     typeof window === "undefined"
       ? "-"
       : ((window as { __BERTH_PLUGIN_TOKEN__?: string })
           .__BERTH_PLUGIN_TOKEN__ ?? "-")
-  if (isRemoteBrowser() || typeof window === "undefined") {
-    return `/__berth/plugin/${token}/${rel}`
-  }
-  const electronBridge = getElectronBridge()
-  if (electronBridge) {
-    return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/plugin/${token}/${rel}`
-  }
-  const internals = (
-    window as {
-      __TAURI_INTERNALS__?: {
-        convertFileSrc?: (path: string, protocol: string) => string
-      }
-    }
-  ).__TAURI_INTERNALS__
-  // CEF 三平台统一为 `http://berth-plugin.localhost/`
-  const base =
-    internals?.convertFileSrc?.("", "berth-plugin") ??
-    "http://berth-plugin.localhost/"
-  return `${base}${rel}`
+  return `/__berth/plugin/${token}/${rel}`
 }
 
 /**
- * iframe 的 sandbox：桌面协议与主窗口不同源，带 allow-same-origin 页面才能读自己的资源与存储；
- * 远程浏览器或 Electron 经宿主 HTTP 加载时资源与宿主同源，不带 allow-same-origin 以保证隔离。
+ * iframe 的 sandbox：桌面与远程浏览器均经宿主 HTTP `/__berth/plugin/<令牌>/` 加载，
+ * 统一不带 allow-same-origin，以不透明源隔离插件页与主窗口。
  */
 export function pluginFrameSandbox(): string {
-  return isRemoteBrowser() || isElectronApp()
-    ? "allow-scripts"
-    : "allow-scripts allow-same-origin"
+  return "allow-scripts"
 }
 
 /** 宿主主题变量，以 `--berth-*` 交给页面（§2.5）。 */

@@ -890,6 +890,59 @@ function buildAppMenuTemplate({
   ]
 }
 
+function isSameMainFrame(frame, mainFrame) {
+  if (!frame || !mainFrame) return true
+  if (frame === mainFrame) return true
+  if (
+    typeof frame.routingId === "number" &&
+    typeof mainFrame.routingId === "number"
+  ) {
+    const sameProcess =
+      typeof frame.processId !== "number" ||
+      typeof mainFrame.processId !== "number" ||
+      frame.processId === mainFrame.processId
+    return sameProcess && frame.routingId === mainFrame.routingId
+  }
+  return frame.parent == null
+}
+
+/**
+ * 校验是否允许为发往本地宿主（127.0.0.1:<port>）的请求自动注入主窗口会话凭证。
+ * 严格限定仅主窗口 mainFrame 的非插件资源请求，防止嵌套在主窗口内的沙箱插件 iframe
+ * （共享同一 webContentsId，但 frame !== mainFrame 且 Origin/initiator 为 "null"）穿透权限隔离。
+ */
+function shouldInjectHostAuthHeader(details, mainWindow) {
+  if (!details || !mainWindow || mainWindow.isDestroyed?.()) {
+    return false
+  }
+  const webContents = mainWindow.webContents
+  if (!webContents || details.webContentsId !== webContents.id) {
+    return false
+  }
+  if (!isSameMainFrame(details.frame, webContents.mainFrame)) {
+    return false
+  }
+  if (details.initiator === "null") {
+    return false
+  }
+  const headers = details.requestHeaders || {}
+  const origin = headers.Origin ?? headers.origin
+  if (origin === "null") {
+    return false
+  }
+  if (typeof details.url === "string") {
+    try {
+      const parsed = new URL(details.url)
+      if (parsed.pathname.startsWith("/__berth/plugin/")) {
+        return false
+      }
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
 module.exports = {
   TRANSPARENT_1X1_PNG_DATA_URL,
   ALLOWED_MAIN_WINDOW_PERMISSIONS,
@@ -897,6 +950,7 @@ module.exports = {
   assertTrustedSender,
   validateExternalUrl,
   shouldGrantPermission,
+  shouldInjectHostAuthHeader,
   createRenderCrashRecovery,
   buildAppMenuTemplate,
   parseFileUriList,

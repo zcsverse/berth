@@ -27,6 +27,8 @@ import { readWorkspaceFileBase64 } from "@/lib/api"
 import {
   connectPluginPage,
   handlePageCall,
+  pluginAssetUrl,
+  pluginFrameSandbox,
   resolvePagePath,
   type PageHost,
 } from "./plugin-page"
@@ -55,6 +57,35 @@ describe("resolvePagePath", () => {
     expect(() => resolvePagePath("/etc/passwd")).toThrow(/relative/)
     expect(() => resolvePagePath("C:/x")).toThrow(/relative/)
     expect(() => resolvePagePath("")).toThrow()
+  })
+})
+
+describe("pluginAssetUrl & pluginFrameSandbox", () => {
+  afterEach(() => {
+    delete (window as { berthDesktop?: unknown }).berthDesktop
+    delete (window as { __BERTH_PLUGIN_TOKEN__?: unknown })
+      .__BERTH_PLUGIN_TOKEN__
+  })
+
+  it("uses berthDesktop.pluginToken in Electron desktop mode", () => {
+    ;(window as { berthDesktop?: unknown }).berthDesktop = {
+      isDesktop: true,
+      hostBaseUrl: "http://127.0.0.1:41234/",
+      pluginToken: "local-plugin-tok",
+    }
+    expect(pluginAssetUrl("excalidraw", "page/index.html")).toBe(
+      "http://127.0.0.1:41234/__berth/plugin/local-plugin-tok/excalidraw/page/index.html"
+    )
+    expect(pluginFrameSandbox()).toBe("allow-scripts")
+  })
+
+  it("uses __BERTH_PLUGIN_TOKEN__ in remote browser mode", () => {
+    ;(window as { __BERTH_PLUGIN_TOKEN__?: string }).__BERTH_PLUGIN_TOKEN__ =
+      "remote-plugin-tok"
+    expect(pluginAssetUrl("excalidraw", "page/index.html")).toBe(
+      "/__berth/plugin/remote-plugin-tok/excalidraw/page/index.html"
+    )
+    expect(pluginFrameSandbox()).toBe("allow-scripts")
   })
 })
 

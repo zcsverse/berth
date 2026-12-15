@@ -25,7 +25,7 @@ function redactTokens(text, tokens = []) {
   // 兜底脱敏常见 Bearer 头与 JSON 凭证字段
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
   out = out.replace(
-    /("(?:bootstrapToken|sessionToken|rpcToken)"\s*:\s*")[^"]+(")/g,
+    /("(?:bootstrapToken|sessionToken|rpcToken|pluginToken)"\s*:\s*")[^"]+(")/g,
     "$1[REDACTED]$2"
   )
   return out
@@ -136,6 +136,7 @@ class HostManager {
     return [
       this.handshake?.bootstrapToken,
       this.handshake?.rpcToken,
+      this.handshake?.pluginToken,
       this.sessionToken,
     ].filter(Boolean)
   }
@@ -253,6 +254,8 @@ class HostManager {
 
     const rpcToken =
       typeof handshake.rpcToken === "string" ? handshake.rpcToken : ""
+    const pluginToken =
+      typeof handshake.pluginToken === "string" ? handshake.pluginToken : ""
 
     this.hostInfo = {
       hostBaseUrl: baseUrl,
@@ -261,6 +264,7 @@ class HostManager {
       pid: handshake.pid,
       bootstrapToken: handshake.bootstrapToken,
       rpcToken,
+      pluginToken,
       sessionToken: this.sessionToken,
     }
 
@@ -363,6 +367,13 @@ class HostManager {
         settled = true
         clearTimeout(timer)
         rl.close()
+        // 握手后持续消费 stdout，防止子进程（如插件脚本）意外写满 OS 管道缓冲区导致阻塞死锁
+        child.stdout?.on("data", (chunk) => {
+          const text = String(chunk).trim()
+          if (text) {
+            this._log(`[berth-desktop-host:stdout] ${text}`)
+          }
+        })
         try {
           resolve(JSON.parse(line.trim()))
         } catch (err) {

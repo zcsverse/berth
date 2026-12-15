@@ -1,7 +1,7 @@
 //! 页面环境的包内资源（docs/plugin-architecture.md §2.4）：宿主按 `<插件>/<包内路径>` 取文件。
 //! html 在最前面注入桥脚本（`page.js`，即页面里的 `window.berth`），并带上页面 CSP：
 //! 只许加载包内资源与 data / blob，不许联网、不许再嵌 frame。
-//! 桌面经 `berth-plugin` 协议、远程浏览器经 `/__berth/plugin/` 调这里，两处同一份规则。
+//! 桌面（Electron 经本地宿主 HTTP）与远程浏览器统一经 `/__berth/plugin/<令牌>/` 调这里，两处同一份规则。
 
 use std::path::Path;
 

@@ -2,9 +2,10 @@
 
 const { contextBridge, ipcRenderer, webUtils } = require("electron")
 
-// 同步读取本地宿主地址，确保页面初始化首帧即可构造 ElectronTransport；
+// 同步读取本地宿主地址与插件只读资源令牌，确保页面初始化首帧即可构造 ElectronTransport；
 // 明文会话凭证与 rpcToken 均不经过 preload，由 Main 进程自动管理。
 const hostBaseUrl = ipcRenderer.sendSync("berth:get-host-base-url")
+const pluginToken = ipcRenderer.sendSync("berth:get-plugin-token")
 
 const normalizedPlatform =
   process.platform === "darwin" ||
@@ -130,6 +131,7 @@ function ensureFileDropBridgeAttached() {
 const bridge = Object.freeze({
   isDesktop: true,
   hostBaseUrl,
+  pluginToken,
   platform: normalizedPlatform,
 
   // 应用与窗口生命周期

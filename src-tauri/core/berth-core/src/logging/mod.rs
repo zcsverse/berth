@@ -27,12 +27,54 @@ pub fn is_benign_page_message(text: &str) -> bool {
         "ResizeObserver loop",
         // 页面重载时旧页面发起的 invoke 回调找不到接收方
         "Couldn't find callback id",
-        // 页面重载打断在途 IPC，Tauri 自动改用 postMessage
+        // 页面重载打断在途 IPC，旧壳改用 postMessage
         "IPC custom protocol failed",
         // 开发期热更新；真正的错误另有一条
         "[Fast Refresh]",
     ];
     BENIGN.iter().any(|needle| text.contains(needle))
+}
+
+/// 从 `key=123ms` / `key=1` 样式的诊断串里提取无符号整数指标。
+fn extract_metric_u64(text: &str, key: &str) -> Option<u64> {
+    let prefix = format!("{key}=");
+    let rest = text.split(&prefix).nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// 判断远端页面经 `/__berth/log` 上报的消息是否属于正常的移动端/网络生命周期事件
+/// （如 iOS Safari 息屏/切后台冻结 JS 线程后的唤醒重连、断连排队导致的假慢请求）。
+/// 这类事件应路由到 `berth_core::remote::transport` 的 `debug` 层，避免把 `warn` 刷屏。
+pub fn is_remote_lifecycle_page_log(text: &str) -> bool {
+    if is_benign_page_message(text) {
+        return true;
+    }
+    // 明确切到后台后的断连
+    if text.contains(" drop ") && text.contains("visible=false") {
+        return true;
+    }
+    // 移动端息屏/切后台唤醒：事件流静默重启、pong 超时重启、或定时器挂起宽限
+    if text.starts_with("events restart: events silent")
+        || text.starts_with("events restart: no pong")
+        || text.starts_with("commands lag grace")
+    {
+        return true;
+    }
+    // 定时器明显被系统冻结（lag >= 5s）后唤醒触发的断连
+    if text.contains(" drop ") && extract_metric_u64(text, "lag").is_some_and(|lag| lag >= 5_000) {
+        return true;
+    }
+    // 因重连排队或大块数据传输导致的网络耗时：前端等重连/下载花了数秒，但宿主实际处理耗时 < 500ms
+    if text.starts_with("slow ") {
+        let reconnects = extract_metric_u64(text, "reconnects").unwrap_or(0);
+        let host_ms = extract_metric_u64(text, "host").unwrap_or(u64::MAX);
+        let down_bytes = extract_metric_u64(text, "down").unwrap_or(0);
+        if host_ms < 500 && (reconnects > 0 || down_bytes >= 65_536) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `app_metadata` KV key under which the persisted [`LogSettings`] live.
@@ -115,4 +157,47 @@ pub struct LogSettings {
     pub level: LogLevel,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TargetDirective>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_lifecycle_page_logs_are_separated_from_actionable_warnings() {
+        // 正常移动端息屏/唤醒/重连排队：分流到 transport debug 层
+        assert!(is_remote_lifecycle_page_log(
+            "events restart: events silent gen=1 attempts=0"
+        ));
+        assert!(is_remote_lifecycle_page_log(
+            "events restart: no pong gen=2 attempts=0"
+        ));
+        assert!(is_remote_lifecycle_page_log("commands lag grace lag=20405ms"));
+        assert!(is_remote_lifecycle_page_log(
+            "/__berth/term drop close 1006 gen=1 silent=494003ms lag=492417ms visible=true"
+        ));
+        assert!(is_remote_lifecycle_page_log(
+            "slow get_git_head total=8485ms host=3ms up=40B down=0B lag=0ms reconnects=1"
+        ));
+        assert!(is_remote_lifecycle_page_log(
+            "slow read_local_pdf_range total=3576ms host=0ms up=77B down=262144B lag=0ms reconnects=0"
+        ));
+
+        // 真正需要关注的告警：必须保留 warn
+        assert!(!is_remote_lifecycle_page_log(
+            "slow read_account_usage total=6720ms host=6637ms up=15B down=2113B lag=0ms reconnects=0"
+        ));
+        assert!(!is_remote_lifecycle_page_log(
+            "slow read_local_pdf_range total=4500ms host=3200ms up=77B down=262144B lag=0ms reconnects=0"
+        ));
+        assert!(!is_remote_lifecycle_page_log(
+            "slow heavy_cmd total=4200ms host=3800ms up=10B down=10B lag=0ms reconnects=1"
+        ));
+        assert!(!is_remote_lifecycle_page_log(
+            "rejection /workspace TypeError: Cannot read properties of undefined"
+        ));
+        assert!(!is_remote_lifecycle_page_log(
+            "/__berth/term drop close 1006 gen=1 silent=0ms lag=0ms visible=true"
+        ));
+    }
 }

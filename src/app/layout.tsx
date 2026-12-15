@@ -40,13 +40,13 @@ export const metadata: Metadata = {
 // - `http://127.0.0.1:*` 允许 Electron 桌面壳（berth-app://app）访问本地 Rust 宿主（berth-desktop-host）；
 // - `ws: wss:` 兼容远程浏览器（LAN/Tailscale 非 localhost Origin）。
 const APP_CSP = [
-  "default-src 'self' ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:*",
+  "default-src 'self' http://localhost:* http://127.0.0.1:*",
   "script-src 'self' 'unsafe-inline' blob: http://localhost:* http://127.0.0.1:*",
   "style-src 'self' 'unsafe-inline' http://localhost:* http://127.0.0.1:*",
   "font-src 'self' data: http://localhost:* http://127.0.0.1:*",
-  "img-src 'self' asset: http://asset.localhost data: blob: https: http://localhost:* http://127.0.0.1:*",
-  "connect-src 'self' ipc: http://ipc.localhost https://github.com https://api.github.com https://*.githubusercontent.com http://localhost:* http://127.0.0.1:* ws: wss:",
-  "frame-src 'self' https: http://localhost:* http://127.0.0.1:* berth-plugin: http://berth-plugin.localhost",
+  "img-src 'self' data: blob: https: http://localhost:* http://127.0.0.1:*",
+  "connect-src 'self' https://github.com https://api.github.com https://*.githubusercontent.com http://localhost:* http://127.0.0.1:* ws: wss:",
+  "frame-src 'self' https: http://localhost:* http://127.0.0.1:*",
 ].join("; ")
 
 export default async function RootLayout({

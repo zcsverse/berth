@@ -16,7 +16,7 @@ use serde_json::Value;
 pub use ns::editor::{set_desktop, DesktopRender};
 pub use ns::knowledge::{set_knowledge, KnowledgeHost};
 pub use rpc::{ApiError, ApiResult, Cancel, Host, ProjectLookup, Reason};
-pub use script::CANCELLED;
+pub use script::{set_output_sink, CANCELLED};
 
 /// 由插件包 tool.json 建一次运行的 [`Host`]：权限取 `permissions`，`requires` 里有宿主不支持的
 /// 命名空间版本就拒绝运行（§2.3）。

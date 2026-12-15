@@ -79,14 +79,12 @@
 两种环境说同一种消息。页面的「后端」逻辑写成脚本，用 `scripts.run` 调用。
 
 页面环境：
-- 地址：桌面 `http://berth-plugin.localhost/<id>/<包内路径>`（CEF 三平台一致），与主窗口不同源，
-  iframe `sandbox="allow-scripts allow-same-origin"`；远程浏览器经同源的 `/__berth/plugin/<令牌>/<id>/…`，iframe 只给
-  `allow-scripts`（不透明源，取资源不带 cookie，由地址里从登录 session 派生的令牌鉴权；资源响应带 CORS 与
+- 地址：桌面（Electron 经本地宿主 HTTP）与远程浏览器统一经 `/__berth/plugin/<令牌>/<id>/…` 加载，iframe 统一只给
+  `allow-scripts`（不透明源，取资源不带 cookie，由地址里的专属令牌鉴权：桌面由宿主握手下发，远程由登录 session 派生；资源响应带 CORS 与
   `Referrer-Policy: no-referrer`；`localStorage` 由桥换成内存实现）。插件停用后地址即失效。
 - 宿主在 html 的 `<head>` 最前注入桥脚本（`berth-plugin-api/src/page.js`），页面里的 `window.berth` 就是它；
   页面 CSP 只许加载包内资源与 data / blob（声明了 `network` 权限的插件额外放行 `img-src https:`），不许联网请求、不许再嵌 frame。页面脚本必须是包内文件，不能写内联 `<script>`
-  或 `onclick=` 之类的内联事件：CEF 往每个框架注入自己的脚本并把哈希追加进 `script-src`，`'unsafe-inline'` 随之失效，
-  桥脚本靠 CSP 里它自己的哈希放行。
+  或 `onclick=` 之类的内联事件，桥脚本靠 CSP 里它自己的哈希放行。
 - 桥与宿主经 postMessage 说 §2.2 的 JSON-RPC：页面发 `page.hello`，宿主回通知 `page.init`（上下文、主题变量、语言），
   之后 `berth.ready` resolve。宿主发通知 `ui.theme`、`editor.externalChange`、`editor.drop`，调钩子 `editor.render`；
   页面发通知 `editor.change`、`ui.key`（带修饰键的按键，宿主当作自己的快捷键处理；Ctrl/⌘+S 归宿主保存）。

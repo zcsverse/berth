@@ -32,6 +32,7 @@ const {
   isTrustedSender,
   validateExternalUrl,
   shouldGrantPermission,
+  shouldInjectHostAuthHeader,
   createRenderCrashRecovery,
   buildAppMenuTemplate,
   createElectronUpdaterProvider,
@@ -284,7 +285,6 @@ function buildAppMenu() {
  */
 function configureHostAuthHeaderInjection() {
   if (!mainWindow || mainWindow.isDestroyed() || !hostInfo) return
-  const mainWebContentsId = mainWindow.webContents.id
   const { port, sessionToken } = hostInfo
 
   session.defaultSession.webRequest.onBeforeSendHeaders(
@@ -292,7 +292,7 @@ function configureHostAuthHeaderInjection() {
       urls: [`http://127.0.0.1:${port}/*`, `ws://127.0.0.1:${port}/*`],
     },
     (details, callback) => {
-      if (details.webContentsId === mainWebContentsId) {
+      if (shouldInjectHostAuthHeader(details, mainWindow)) {
         details.requestHeaders.Authorization = `Bearer ${sessionToken}`
       }
       callback({ requestHeaders: details.requestHeaders })
@@ -369,6 +369,14 @@ function registerIpcHandlers() {
       return
     }
     event.returnValue = hostInfo ? hostInfo.hostBaseUrl : ""
+  })
+
+  ipcMain.on("berth:get-plugin-token", (event) => {
+    if (!isTrustedSender(event.sender, mainWindow)) {
+      event.returnValue = ""
+      return
+    }
+    event.returnValue = hostInfo ? hostInfo.pluginToken || "" : ""
   })
 
   const stopHostGracefully = async () => {

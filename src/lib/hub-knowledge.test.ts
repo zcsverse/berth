@@ -33,6 +33,7 @@ vi.mock("@/lib/transport", async (importOriginal) => {
 import type { SyncItemHeader } from "@/lib/transport"
 import {
   MAX_SHARED_NOTE_EXCERPT_CHARS,
+  buildKnowledgeFolderTree,
   buildNoteExcerpt,
   createSharedNote,
   deleteSharedNote,
@@ -44,6 +45,7 @@ import {
   updateSharedNote,
   useSharedKnowledge,
   type SharedNoteMeta,
+  type SharedNoteSummary,
 } from "./hub-knowledge"
 
 function makeNoteHeader(
@@ -364,5 +366,53 @@ describe("hub-knowledge", () => {
       )
     ).toBe("stale")
     expect(evaluateNoteDetailFreshness(opened, [], {})).toBe("deleted")
+  })
+
+  it("buildKnowledgeFolderTree 按斜杠构建多层目录树并汇总递归计数", () => {
+    const makeSummary = (
+      id: string,
+      title: string,
+      folder: string | null
+    ): SharedNoteSummary => ({
+      id,
+      revision: 1,
+      seq: 1,
+      title,
+      folder,
+      tags: [],
+      excerpt: null,
+      updatedAt: 1000,
+      updatedBy: "node-a",
+    })
+
+    const tree = buildKnowledgeFolderTree([
+      makeSummary("n1", "Root Note", null),
+      makeSummary("n2", "Sync Protocol", "architecture/sync/v2"),
+      makeSummary("n3", "Arch Overview", "/architecture/"),
+      makeSummary("n4", "Electron Host", "architecture\\desktop\\electron"),
+      makeSummary("n5", "Empty Folder Note", "   /  "),
+    ])
+
+    expect(tree.rootNotes.map((n) => n.id)).toEqual(["n1", "n5"])
+    expect(tree.folders).toHaveLength(1)
+
+    const arch = tree.folders[0]
+    expect(arch.path).toBe("architecture")
+    expect(arch.name).toBe("architecture")
+    expect(arch.totalNotes).toBe(3)
+    expect(arch.notes.map((n) => n.id)).toEqual(["n3"])
+    expect(arch.children.map((c) => c.name)).toEqual(["desktop", "sync"])
+
+    const desktop = arch.children[0]
+    expect(desktop.path).toBe("architecture/desktop")
+    expect(desktop.totalNotes).toBe(1)
+    expect(desktop.children[0].path).toBe("architecture/desktop/electron")
+    expect(desktop.children[0].notes.map((n) => n.id)).toEqual(["n4"])
+
+    const sync = arch.children[1]
+    expect(sync.path).toBe("architecture/sync")
+    expect(sync.totalNotes).toBe(1)
+    expect(sync.children[0].path).toBe("architecture/sync/v2")
+    expect(sync.children[0].notes.map((n) => n.id)).toEqual(["n2"])
   })
 })

@@ -12,6 +12,8 @@ export interface HostHandshake {
   bootstrapToken: string
   /** DesktopRPC 专用鉴权凭证，仅供 Electron Main 进程建连，严禁下发给任何 Renderer */
   rpcToken: string
+  /** 本地桌面插件资源（/__berth/plugin/<token>/...）只读访问令牌，与 session/rpc 严格隔离 */
+  pluginToken?: string
   pid: number
 }
 
@@ -123,6 +125,7 @@ export interface DesktopUpdateState {
 export interface BerthDesktopBridge {
   readonly isDesktop: true
   readonly hostBaseUrl: string
+  readonly pluginToken: string
   readonly platform: "darwin" | "linux" | "win32"
 
   // 应用与窗口生命周期

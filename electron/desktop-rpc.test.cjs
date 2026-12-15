@@ -14,6 +14,7 @@ const {
   assertTrustedSender,
   validateExternalUrl,
   shouldGrantPermission,
+  shouldInjectHostAuthHeader,
   createRenderCrashRecovery,
   buildAppMenuTemplate,
   parseFileUriList,
@@ -108,15 +109,17 @@ function createMockChild(handshakeObj) {
 
 test("redactTokens 脱敏所有显式凭证与 Bearer / JSON 字段", () => {
   const raw =
-    'Authorization: Bearer secret-bearer-12345 {"rpcToken":"rpc-tok-99999","bootstrapToken":"boot-tok-88888"} session=sess-tok-77777'
+    'Authorization: Bearer secret-bearer-12345 {"rpcToken":"rpc-tok-99999","bootstrapToken":"boot-tok-88888","pluginToken":"plugin-tok-66666"} session=sess-tok-77777'
   const out = redactTokens(raw, [
     "boot-tok-88888",
     "sess-tok-77777",
     "rpc-tok-99999",
+    "plugin-tok-66666",
   ])
   assert.equal(out.includes("secret-bearer-12345"), false)
   assert.equal(out.includes("rpc-tok-99999"), false)
   assert.equal(out.includes("boot-tok-88888"), false)
+  assert.equal(out.includes("plugin-tok-66666"), false)
   assert.equal(out.includes("sess-tok-77777"), false)
   assert.equal(out.includes("[REDACTED]"), true)
 })
@@ -142,6 +145,7 @@ test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启�
         port: 40000 + spawnCount,
         bootstrapToken: `boot-secret-token-${spawnCount}`,
         rpcToken: `rpc-secret-token-${spawnCount}`,
+        pluginToken: `plugin-secret-token-${spawnCount}`,
         pid: 1000 + spawnCount,
       })
       children.push(child)
@@ -168,6 +172,7 @@ test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启�
   const info = await manager.start()
   assert.equal(info.port, 40001)
   assert.equal(info.rpcToken, "rpc-secret-token-1")
+  assert.equal(info.pluginToken, "plugin-secret-token-1")
   assert.equal(info.sessionToken, "sess-secret-for-boot-secret-token-1")
 
   // 公开信息绝不含任何 token
@@ -179,6 +184,7 @@ test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启�
     "port",
   ])
   assert.equal("rpcToken" in pub, false)
+  assert.equal("pluginToken" in pub, false)
   assert.equal("sessionToken" in pub, false)
   assert.equal("bootstrapToken" in pub, false)
 
@@ -925,4 +931,97 @@ test("buildAppMenuTemplate 在 macOS 补齐标准系统角色并保留 Quit/Relo
     .map((item) => item.role)
     .filter(Boolean)
   assert.equal(linuxAppRoles.includes("hide"), false)
+})
+
+test("shouldInjectHostAuthHeader 仅放行主窗口 mainFrame，拒绝沙箱 iframe、Origin: null 与插件路径", () => {
+  const mainFrame = { processId: 10, routingId: 1, parent: null }
+  const mainFrameWrapper = { processId: 10, routingId: 1, parent: null }
+  const childFrame = { processId: 10, routingId: 2, parent: mainFrame }
+  const mainWindow = {
+    isDestroyed: () => false,
+    webContents: { id: 42, mainFrame },
+  }
+
+  // 主窗口 mainFrame 访问宿主 API 放行（即使 Electron 返回新的 WebFrameMain 包装对象）
+  assert.equal(
+    shouldInjectHostAuthHeader(
+      {
+        webContentsId: 42,
+        frame: mainFrameWrapper,
+        url: "http://127.0.0.1:41234/__berth/invoke/get_home_directory",
+        requestHeaders: { Origin: "berth-app://app" },
+      },
+      mainWindow
+    ),
+    true
+  )
+
+  // 同 webContentsId 的沙箱插件子 iframe 必须拒绝
+  assert.equal(
+    shouldInjectHostAuthHeader(
+      {
+        webContentsId: 42,
+        frame: childFrame,
+        url: "http://127.0.0.1:41234/__berth/invoke/get_home_directory",
+        requestHeaders: {},
+      },
+      mainWindow
+    ),
+    false
+  )
+
+  // Origin: null 或 initiator: "null" 必须拒绝
+  assert.equal(
+    shouldInjectHostAuthHeader(
+      {
+        webContentsId: 42,
+        frame: mainFrame,
+        url: "http://127.0.0.1:41234/__berth/invoke/get_home_directory",
+        requestHeaders: { Origin: "null" },
+      },
+      mainWindow
+    ),
+    false
+  )
+  assert.equal(
+    shouldInjectHostAuthHeader(
+      {
+        webContentsId: 42,
+        frame: mainFrame,
+        initiator: "null",
+        url: "http://127.0.0.1:41234/__berth/invoke/get_home_directory",
+        requestHeaders: {},
+      },
+      mainWindow
+    ),
+    false
+  )
+
+  // 插件静态资源路径不注入主窗口会话凭证
+  assert.equal(
+    shouldInjectHostAuthHeader(
+      {
+        webContentsId: 42,
+        frame: mainFrame,
+        url: "http://127.0.0.1:41234/__berth/plugin/tok/demo/page/index.html",
+        requestHeaders: {},
+      },
+      mainWindow
+    ),
+    false
+  )
+
+  // 其他 webContents（如内置浏览器 WebContentsView）必须拒绝
+  assert.equal(
+    shouldInjectHostAuthHeader(
+      {
+        webContentsId: 99,
+        frame: mainFrame,
+        url: "http://127.0.0.1:41234/__berth/invoke/get_home_directory",
+        requestHeaders: {},
+      },
+      mainWindow
+    ),
+    false
+  )
 })
