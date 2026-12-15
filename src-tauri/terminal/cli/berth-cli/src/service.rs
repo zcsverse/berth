@@ -419,6 +419,7 @@ fn uninstall() -> Result<(), CliError> {
 
 /// `berth doctor` 的部署检查：只列出有问题的项。
 pub(crate) fn deployment_check() -> Vec<String> {
+    #[allow(unused_mut)]
     let mut problems: Vec<String> = std::env::current_exe()
         .ok()
         .and_then(|exe| loader_problem(&exe))
@@ -471,6 +472,7 @@ fn node_serve_units() -> Vec<String> {
         .collect()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn runs_node_serve(unit: &str) -> bool {
     unit.lines().any(|line| {
         let line = line.trim();

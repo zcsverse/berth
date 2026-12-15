@@ -564,6 +564,195 @@ pub fn prepend_to_path(dir: &std::path::Path) {
     std::env::set_var("PATH", new_path);
 }
 
+#[cfg(any(unix, test))]
+const LOGIN_ENV_START: &[u8] = b"__BERTH_ENV_START__";
+#[cfg(any(unix, test))]
+const LOGIN_ENV_END: &[u8] = b"__BERTH_ENV_END__";
+#[cfg(any(unix, test))]
+const LOGIN_ENV_ALLOW_KEYS: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "NVM_DIR",
+    "FNM_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "PYENV_ROOT",
+    "VOLTA_HOME",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "HOMEBREW_PREFIX",
+];
+
+/// 从登录 shell 输出中提取被 marker 包裹的 `env -0` 白名单键值对，
+/// 免疫 `.zshrc`/`.bashrc` 的 banner 杂输出，且通过外部 `env` 兼容 `zsh`/`bash`/`fish`。
+#[cfg(any(unix, test))]
+fn extract_marked_env(output: &[u8]) -> Option<Vec<(String, String)>> {
+    let start_pos = output
+        .windows(LOGIN_ENV_START.len())
+        .position(|w| w == LOGIN_ENV_START)?;
+    let rest = &output[start_pos + LOGIN_ENV_START.len()..];
+    let end_pos = rest
+        .windows(LOGIN_ENV_END.len())
+        .position(|w| w == LOGIN_ENV_END)?;
+    let payload = &rest[..end_pos];
+    let mut entries = Vec::new();
+    for raw in payload.split(|&b| b == 0) {
+        let Ok(text) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let Some((key, value)) = text.split_once('=') else {
+            continue;
+        };
+        if LOGIN_ENV_ALLOW_KEYS.contains(&key) && !value.is_empty() {
+            entries.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+/// 按优先级合并去重多个冒号分隔的 `PATH` 列表与额外目录。
+#[cfg(any(unix, test))]
+fn merge_unix_paths(primary: Option<&str>, fallback: &str, extra_dirs: &[PathBuf]) -> String {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut out = Vec::<String>::new();
+    let mut push = |segment: &str| {
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    if let Some(p) = primary {
+        for seg in p.split(':') {
+            push(seg);
+        }
+    }
+    for dir in extra_dirs {
+        push(&dir.to_string_lossy());
+    }
+    for seg in fallback.split(':') {
+        push(seg);
+    }
+    out.join(":")
+}
+
+/// macOS / Linux GUI 或系统服务启动时通常只有极简 `PATH`（如 `/usr/bin:/bin:/usr/sbin:/sbin`），
+/// 会导致 `~/.local/bin`、`~/.nvm/...`、`/opt/homebrew/bin` 下的 Agent CLI 找不到。
+/// 此函数在单线程启动阶段（创建 tokio runtime 之前）流式排空 stdout、带 5 秒超时读取用户登录 shell 的
+/// 白名单环境变量（`PATH`、`NVM_DIR`、`CARGO_HOME`、`LANG` 等）并合并去重。
+#[cfg(unix)]
+pub fn ensure_login_shell_env() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const MAX_STDOUT_BYTES: u64 = 1024 * 1024;
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).is_file())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".to_owned()
+            } else {
+                "/bin/sh".to_owned()
+            }
+        });
+
+    let script = "printf '__BERTH_ENV_START__'; env -0; printf '__BERTH_ENV_END__'";
+    let shell_env = Command::new(&shell)
+        .args(["-lic", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            // 独立线程流式排空 stdout，避免 `.zshrc` 输出超过管道缓冲区时发生写满死锁。
+            let reader = child.stdout.take().map(|stdout| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stdout.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+                    buf
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let exited = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            tracing::warn!(
+                                "[PATH] login shell ({shell}) timed out after 5s; falling back to standard user dirs"
+                            );
+                            break false;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break false,
+                }
+            };
+            let buf = reader
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            if exited {
+                extract_marked_env(&buf)
+            } else {
+                None
+            }
+        });
+
+    let mut shell_path: Option<String> = None;
+    let mut imported_vars = 0usize;
+    if let Some(entries) = shell_env {
+        for (key, value) in entries {
+            if key == "PATH" {
+                shell_path = Some(value);
+            } else if std::env::var_os(&key).is_none() {
+                std::env::set_var(&key, &value);
+                imported_vars += 1;
+            }
+        }
+    }
+
+    let mut extra_dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/bin", ".cargo/bin"] {
+            let dir = home.join(rel);
+            if dir.is_dir() {
+                extra_dirs.push(dir);
+            }
+        }
+    }
+    for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        let dir = PathBuf::from(sys);
+        if dir.is_dir() {
+            extra_dirs.push(dir);
+        }
+    }
+
+    let merged = merge_unix_paths(shell_path.as_deref(), &current_path, &extra_dirs);
+    if !merged.is_empty() && merged != current_path {
+        std::env::set_var("PATH", &merged);
+        tracing::info!(
+            "[PATH] merged login shell env (shell={shell}, from_shell={}, path_entries={}, imported_vars={imported_vars})",
+            shell_path.is_some(),
+            merged.split(':').count()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub fn ensure_login_shell_env() {}
+
 /// Return the user-local npm prefix directory (`~/.berth/npm-global/`).
 ///
 /// Used as a fallback when `npm install -g` fails with EACCES because the
@@ -774,5 +963,40 @@ mod tests {
         assert!(!super::is_exec_busy(&std::io::Error::from_raw_os_error(
             libc::ENOENT
         )));
+    }
+
+    #[test]
+    fn login_shell_env_extraction_filters_allowlist_ignores_banner_and_merges_deduped() {
+        let noisy = b"Welcome to fish/zsh!\n__BERTH_ENV_START__PATH=/Users/zcs/.local/bin:/opt/homebrew/bin:/usr/bin\0NVM_DIR=/Users/zcs/.nvm\0SECRET_TOKEN=should-not-import\0LANG=en_US.UTF-8\0__BERTH_ENV_END__\nbye\n";
+        let extracted = super::extract_marked_env(noisy).expect("extracted env");
+        assert_eq!(
+            extracted,
+            vec![
+                (
+                    "PATH".to_owned(),
+                    "/Users/zcs/.local/bin:/opt/homebrew/bin:/usr/bin".to_owned()
+                ),
+                ("NVM_DIR".to_owned(), "/Users/zcs/.nvm".to_owned()),
+                ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+            ]
+        );
+        assert_eq!(super::extract_marked_env(b"no marker here"), None);
+
+        let extracted_path = extracted
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str());
+        let merged = super::merge_unix_paths(
+            extracted_path,
+            "/usr/bin:/bin:/usr/sbin:/sbin",
+            &[
+                std::path::PathBuf::from("/Users/zcs/.local/bin"),
+                std::path::PathBuf::from("/Users/zcs/.cargo/bin"),
+            ],
+        );
+        assert_eq!(
+            merged,
+            "/Users/zcs/.local/bin:/opt/homebrew/bin:/usr/bin:/Users/zcs/.cargo/bin:/bin:/usr/sbin:/sbin"
+        );
     }
 }

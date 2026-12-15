@@ -327,8 +327,6 @@ pub fn run(args: HostArgs) -> Result<(), String> {
     }
 
     paths::reject_known_legacy_operator_envs()?;
-    process::ensure_node_in_path();
-    process::ensure_user_npm_prefix_in_path();
 
     berth_core::instance::set(match paths::env_var("INSTANCE").as_deref() {
         Some("dev") => BuildInstance::Dev,
@@ -338,8 +336,11 @@ pub fn run(args: HostArgs) -> Result<(), String> {
         paths::resolve_effective_data_dir(&default_data_dir(berth_core::instance::current()));
     std::env::set_var("BERTH_DATA_DIR", &data_dir);
 
-    // 日志只写文件与 stderr，绝不污染 stdout 握手通道。
+    // 日志只写文件与 stderr，绝不污染 stdout 握手通道；在多线程 runtime 创建前先补全用户登录 Shell 环境。
     let _log = berth_core::logging::init::init_desktop();
+    process::ensure_login_shell_env();
+    process::ensure_node_in_path();
+    process::ensure_user_npm_prefix_in_path();
 
     #[cfg(unix)]
     let host_lock = {

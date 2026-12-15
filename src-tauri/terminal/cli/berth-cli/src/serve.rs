@@ -130,72 +130,10 @@ pub(crate) fn run_credential_helper() -> ExitCode {
 }
 
 /// 从用户 login shell 导入基础环境（如 `PATH`、`NVM_DIR`、`CARGO_HOME`、`GOPATH`、`LANG`），
-/// 确保 `systemd --user` / `launchd` 启动的 `berth serve` 中终端工具链与 SSH 登录后一致。
-#[cfg(unix)]
+/// 复用 `berth-core` 统一实现，确保无头服务与桌面宿主行为一致。
 pub(crate) fn import_login_shell_env() {
-    use std::process::{Command, Stdio};
-
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_owned());
-    let Ok(output) = Command::new(&shell)
-        .args(["-lc", "env -0"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return;
-    };
-    if !output.status.success() {
-        return;
-    }
-    const ALLOW_KEYS: &[&str] = &[
-        "PATH",
-        "LANG",
-        "LC_ALL",
-        "NVM_DIR",
-        "FNM_DIR",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "GOROOT",
-        "PYENV_ROOT",
-        "VOLTA_HOME",
-        "PNPM_HOME",
-        "BUN_INSTALL",
-        "HOMEBREW_PREFIX",
-    ];
-    for entry in output.stdout.split(|&b| b == 0) {
-        let Ok(text) = std::str::from_utf8(entry) else {
-            continue;
-        };
-        let Some((key, value)) = text.split_once('=') else {
-            continue;
-        };
-        if !ALLOW_KEYS.contains(&key) || value.is_empty() {
-            continue;
-        }
-        if key == "PATH" {
-            // 合并 login shell PATH 与当前 PATH，去重保序。
-            let current = std::env::var("PATH").unwrap_or_default();
-            let mut merged: Vec<&str> = Vec::new();
-            for part in value.split(':').chain(current.split(':')) {
-                if !part.is_empty() && !merged.contains(&part) {
-                    merged.push(part);
-                }
-            }
-            if !merged.is_empty() {
-                std::env::set_var("PATH", merged.join(":"));
-            }
-        } else if std::env::var_os(key).is_none() {
-            std::env::set_var(key, value);
-        }
-    }
+    process::ensure_login_shell_env();
 }
-
-#[cfg(not(unix))]
-pub(crate) fn import_login_shell_env() {}
 
 /// 启动无头宿主并阻塞至收到退出信号。
 pub(crate) fn run() -> Result<(), CliError> {
