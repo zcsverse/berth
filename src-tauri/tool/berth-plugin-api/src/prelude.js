@@ -122,6 +122,12 @@
     knowledge: Object.freeze({
       findSource: (url) => call("knowledge.findSource", { url }),
       addSource: (source) => call("knowledge.addSource", source),
+      listSources: () => call("knowledge.listSources", {}),
+      getSource: (id) => call("knowledge.getSource", { id }),
+      updateSource: (change) => call("knowledge.updateSource", change),
+      deleteSource: (target) => call("knowledge.deleteSource", target),
+      filesDir: () => call("knowledge.filesDir", {}),
+      fileLink: (path, page) => call("knowledge.fileLink", { path, page }),
     }),
     agent: unavailable("agent"),
     scripts: unavailable("scripts"),

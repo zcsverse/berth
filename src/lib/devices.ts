@@ -1,5 +1,5 @@
 /**
- * 设备：可通过 SSH 连接的其他机器（runtime bridge `device.*`，后端 `src-tauri/src/devices.rs`）。
+ * 设备：可通过 SSH 连接的其他机器（runtime bridge `device.*`，后端 `src-tauri/core/berth-core/src/devices.rs`）。
  */
 import { useCallback, useEffect, useRef, useState } from "react"
 import { create } from "zustand"

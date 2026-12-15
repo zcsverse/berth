@@ -1,10 +1,7 @@
 "use client"
 
-import { subscribe } from "@/lib/platform"
-import {
-  isBuiltinBrowserAvailable,
-  isElectronApp,
-} from "@/lib/desktop/platform"
+import { isLocalDesktop, subscribe } from "@/lib/platform"
+import { isBuiltinBrowserAvailable } from "@/lib/desktop/platform"
 import { isRemoteBrowser } from "@/lib/transport/detect"
 import { BROWSER_TAB_PREFIX } from "@/lib/files/file-workspace-tab"
 import { getTransport } from "@/lib/transport"
@@ -339,7 +336,7 @@ export function installBrowserEvents(host: {
       .catch(() => undefined)
   }
 
-  if (isElectronApp()) {
+  if (isLocalDesktop()) {
     void isBuiltinBrowserAvailable().then((available) => {
       if (available) start()
     })

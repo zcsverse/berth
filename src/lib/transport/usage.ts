@@ -2,7 +2,7 @@ import { getTransport, type UnsubscribeFn } from "@/lib/transport"
 
 /**
  * 用量与站点余额的 IPC facade(前端)——声明驱动,与后端同名文件对应:
- * `src-tauri/src/model_provider/usage.rs`(用量)、`model_provider/balance.rs`(站点余额)、
+ * `src-tauri/core/berth-core/src/model_provider/usage.rs`(用量)、`model_provider/balance.rs`(站点余额)、
  * `model_provider/declared.rs`(通用声明式查询)。wire 类型镜像 Rust serde(camelCase)形状。
  */
 

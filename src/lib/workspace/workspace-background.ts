@@ -2,7 +2,7 @@
 //
 // The image bytes live on disk under `~/.berth/backgrounds/` (backend
 // `crate::backgrounds`), read/written through `getTransport().call(...)` so the
-// same code runs in Tauri (`invoke`) and standalone-server (`fetch`) modes —
+// same code runs in local Electron and the remote browser —
 // The lightweight display config (enabled,
 // mask, blur, fill, panel opacity) lives in localStorage via the appearance
 // provider; only the image itself round-trips through here.

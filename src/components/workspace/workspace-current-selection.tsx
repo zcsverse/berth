@@ -1,12 +1,15 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   setCurrentDocumentContext,
   setCurrentWorkspaceTerminal,
 } from "@/lib/api"
-import { isTextFileTab } from "@/lib/files/file-workspace-tab"
-import { fileViewerKindFromTab } from "@/lib/files/file-viewer-definition"
+import { extractAppCommandError } from "@/lib/app-error"
+import { randomUUID } from "@/lib/utils"
+import type { SourceSpan } from "@/pointer"
+import { useReportedSelection } from "@/pointer/reported-selection"
+import { useDocumentContextStore } from "@/stores/document-context-store"
 import { isDesktop } from "@/lib/platform"
 import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
 import {
@@ -19,12 +22,34 @@ import { useConversationPaneShown } from "@/hooks/workspace/use-conversation-pan
 import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useTabStore } from "@/stores/tab-store"
-import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
+
+/** 查看器定位转成宿主的 location：`N:M` 行号、`page:N` 页码，其余带单位前缀。 */
+function spanLocation(span: SourceSpan | undefined): string | undefined {
+  if (!span) return undefined
+  switch (span.unit) {
+    case "lines":
+      return `${span.start}:${span.end}`
+    case "page":
+      return `page:${span.page}`
+    case "office":
+      return `office:${span.paths.join(",")}`.slice(0, 512)
+    case "element":
+      return `element:${span.selector}`.slice(0, 512)
+  }
+}
 
 // 跨工作区挂载串行化 IPC，避免旧实例的迟到清空覆盖新实例的选择。
 let fileQueue: Promise<unknown> = Promise.resolve()
 let terminalQueue: Promise<unknown> = Promise.resolve()
+// 本机窗口和远程页面各自一个实例；宿主据此不让后台页面改写前台页面的状态。
+const CLIENT_ID = randomUUID()
+const client = (hidden: boolean) => ({
+  clientId: CLIENT_ID,
+  clientHidden: hidden,
+  // 焦点决定谁拥有工作区状态；Linux 上被遮挡的窗口仍报告 visible。
+  clientFocused: document.hasFocus(),
+})
 
 /** 文件跟随实际单文件宿主，终端只认 GUI 明确选中项，不猜 daemon active pane。 */
 export function WorkspaceCurrentSelection() {
@@ -107,70 +132,135 @@ export function WorkspaceCurrentSelection() {
             (tab) => tab.id === ref.id
           )
         })[0] ?? null)
-  const editorSuffixes = usePluginViewsStore((state) => state.editorSuffixes)
-  const viewerKind = fileTab
-    ? fileViewerKindFromTab(fileTab, editorSuffixes)
-    : null
-  // 文本型预览直接复用已加载的源缓冲，不触发资源型 Viewer 的正文提取。
-  const editor =
-    fileTab &&
-    isTextFileTab(fileTab) &&
-    !fileTab.loading &&
-    (viewerKind === "text" ||
-      viewerKind === "markdown" ||
-      viewerKind === "html")
-      ? fileTab
-      : null
   const terminal =
     isCurrent && selected?.kind === "primary"
       ? primaryTabs.find((tab) => tab.id === selected.id)
       : null
   const terminalId = terminal?.kind === "terminal" ? terminal.terminalId : null
-  const fileId = editor?.id ?? null
-  const path = editor?.path ?? null
-  const content = editor?.content ?? null
-
-  const lastFile = useRef<{ id: string; path: string; content: string } | null>(
-    null
+  // 「用户正在看什么」只认查看器经 registerDocument 登记的文档，且必须就是可见宿主里的那个 tab。
+  const registered = useDocumentContextStore(
+    (state) => state.current?.document ?? null
   )
+  const document_ =
+    fileTab &&
+    !fileTab.loading &&
+    registered?.path &&
+    registered.path === fileTab.path &&
+    !registered.url
+      ? registered
+      : null
+  const fileId = document_ ? `${document_.kind}|${document_.path}` : null
+  const path = document_?.path ?? null
+  const content = document_?.content ?? null
+  const pointed = useReportedSelection((state) => state.lastSource)
+  const selection = useMemo(
+    () =>
+      path &&
+      pointed?.identity.type === "file" &&
+      pointed.identity.path === path
+        ? { text: pointed.excerpt, location: spanLocation(pointed.span) }
+        : null,
+    [path, pointed]
+  )
+  const lastFile = useRef<{
+    id: string
+    path: string
+    content: string | null
+    kind: string
+    title: string
+    mime: string | null
+    revision: string
+    selection: typeof selection
+  } | null>(null)
+  const committedRevision = useRef<string | null>(null)
   const lastFileEpoch = useRef(-1)
   const fileTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fileSequence = useRef(0)
 
   useEffect(() => {
     if (!isDesktop()) return
-    const next =
-      fileId !== null && path !== null && content !== null
-        ? { id: fileId, path, content }
-        : null
     const previous = lastFile.current
-    if (
-      previous?.id === next?.id &&
-      previous?.path === next?.path &&
-      previous?.content === next?.content &&
-      lastFileEpoch.current === visibilityEpoch
-    )
-      return
     const epochChanged = lastFileEpoch.current !== visibilityEpoch
+    const sameBuffer =
+      previous !== null &&
+      previous.id === fileId &&
+      previous.path === path &&
+      previous.content === content &&
+      !epochChanged
+    const flushPending = terminalId !== null && fileTimer.current !== null
+    const hidden = !visible
+    const sameSelection =
+      previous?.selection?.text === selection?.text &&
+      previous?.selection?.location === selection?.location
+    if (sameBuffer && sameSelection && !flushPending) return
+    if (!previous && !fileId && !epochChanged) return
+    const next =
+      fileId !== null && path !== null && document_ !== null
+        ? {
+            id: fileId,
+            path,
+            content,
+            kind: document_.kind,
+            title: document_.title ?? "",
+            mime: document_.mime ?? null,
+            selection,
+            revision: sameBuffer ? previous.revision : randomUUID(),
+          }
+        : null
     lastFile.current = next
     lastFileEpoch.current = visibilityEpoch
     const sequence = ++fileSequence.current
     if (fileTimer.current !== null) clearTimeout(fileTimer.current)
     const submit = () => {
+      fileTimer.current = null
       fileQueue = fileQueue
         .catch(() => {})
         .then(async () => {
           if (sequence !== fileSequence.current) return
+          // 仅已确认提交的版本可发选区增量；正文仍在防抖或排队时一并补齐。
+          const delta =
+            next !== null && committedRevision.current === next.revision
+          committedRevision.current = null
+          if (!next) {
+            await setCurrentDocumentContext({
+              kind: "",
+              clear: true,
+              ...client(hidden),
+            })
+            return
+          }
+          const request = {
+            kind: next.kind,
+            ...(next.title && { title: next.title }),
+            ...(next.mime && { mime: next.mime }),
+            path: next.path,
+            revision: next.revision,
+            ...client(hidden),
+            ...(next.selection
+              ? { selection: next.selection }
+              : delta && { clearSelection: true }),
+          }
+          if (delta) {
+            try {
+              await setCurrentDocumentContext(request)
+              committedRevision.current = next.revision
+              return
+            } catch (error) {
+              if (
+                extractAppCommandError(error)?.code !== "snapshot_unavailable"
+              )
+                throw error
+              // 宿主失去基线时，只为仍有效的最新选区补交一次完整缓冲。
+              if (sequence !== fileSequence.current) return
+            }
+          }
+          // 没有快照的查看器（干净文本、未抽取的资源）由宿主按类型读源文件。
           await setCurrentDocumentContext(
-            next
-              ? {
-                  scope: "workspace",
-                  kind: "text",
-                  path: next.path,
-                  content: next.content,
-                }
-              : { scope: "workspace", kind: "", clear: true }
+            next.content === null
+              ? { ...request, clearContent: true }
+              : { ...request, content: next.content }
           )
+          committedRevision.current = next.revision
         })
       void fileQueue.catch(() => {})
     }
@@ -180,35 +270,63 @@ export function WorkspaceCurrentSelection() {
       previous?.path === next?.path &&
       next !== null &&
       !epochChanged &&
+      !terminalId &&
+      !next.selection &&
       previous?.content !== next.content
     ) {
       fileTimer.current = setTimeout(submit, 180)
     } else {
       submit()
     }
-  }, [fileId, path, content, visibilityEpoch])
+  }, [
+    fileId,
+    path,
+    content,
+    document_,
+    selection,
+    terminalId,
+    visible,
+    visibilityEpoch,
+  ])
 
+  // 每次全量上报各 tab 组正显示的终端；宿主据此判断调用方终端能否读阅读区，不依赖历史焦点。
+  const visibleTerminalIds = visiblePanes.flatMap((p) => {
+    const ref = projection.activeTabByPane[p]
+    if (ref?.kind !== "primary") return []
+    const tab = primaryTabs.find((t) => t.id === ref.id)
+    return tab?.kind === "terminal" ? [tab.terminalId] : []
+  })
+  const visibleTerminalKey = visibleTerminalIds.join("\u0000")
   const lastTerminal = useRef<string | null>(null)
   const lastTerminalEpoch = useRef(-1)
   const terminalSequence = useRef(0)
   useEffect(() => {
     if (!isDesktop()) return
+    const key = `${terminalId ?? ""}\u0001${visibleTerminalKey}`
     if (
-      lastTerminal.current === terminalId &&
+      lastTerminal.current === key &&
       lastTerminalEpoch.current === visibilityEpoch
     )
       return
-    lastTerminal.current = terminalId
+    lastTerminal.current = key
     lastTerminalEpoch.current = visibilityEpoch
+    const hidden = !visible
+    const visibleIds = visibleTerminalKey
+      ? visibleTerminalKey.split("\u0000")
+      : []
     const sequence = ++terminalSequence.current
     terminalQueue = terminalQueue
       .catch(() => {})
       .then(async () => {
         if (sequence !== terminalSequence.current) return
-        await setCurrentWorkspaceTerminal(terminalId)
+        await setCurrentWorkspaceTerminal(
+          terminalId,
+          visibleIds,
+          client(hidden)
+        )
       })
     void terminalQueue.catch(() => {})
-  }, [terminalId, visibilityEpoch])
+  }, [terminalId, visibleTerminalKey, visible, visibilityEpoch])
 
   useEffect(
     () => () => {
@@ -216,6 +334,7 @@ export function WorkspaceCurrentSelection() {
       if (!isDesktop()) return
       const fileRevision = ++fileSequence.current
       const terminalRevision = ++terminalSequence.current
+      const hidden = document.visibilityState === "hidden"
       lastFile.current = null
       lastFileEpoch.current = -1
       lastTerminal.current = null
@@ -225,9 +344,9 @@ export function WorkspaceCurrentSelection() {
         .then(() => {
           if (fileSequence.current === fileRevision) {
             return setCurrentDocumentContext({
-              scope: "workspace",
               kind: "",
               clear: true,
+              ...client(hidden),
             })
           }
         })
@@ -235,7 +354,7 @@ export function WorkspaceCurrentSelection() {
         .catch(() => {})
         .then(() => {
           if (terminalSequence.current === terminalRevision)
-            return setCurrentWorkspaceTerminal(null)
+            return setCurrentWorkspaceTerminal(null, [], client(hidden))
         })
       void fileQueue.catch(() => {})
       void terminalQueue.catch(() => {})

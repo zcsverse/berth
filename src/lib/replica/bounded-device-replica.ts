@@ -133,7 +133,7 @@ function measureRecordBytes(value: unknown, cursor?: string | null): number {
   }
 }
 
-/** 浏览器 / Tauri WebView 默认的 IndexedDB 持久化适配器。 */
+/** 浏览器 / Electron 默认的 IndexedDB 持久化适配器。 */
 function createIndexedDbAdapter(): ReplicaPersistenceAdapter | null {
   if (typeof indexedDB === "undefined") return null
 

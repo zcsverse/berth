@@ -4,10 +4,10 @@
  *
  * The primary detection path is the typed `not_a_git_repository` error code
  * returned by backend commands wrapped with a filesystem preflight check
- * (see `src-tauri/src/git/repo.rs::ensure_git_repo`). This pattern only
+ * (see `src-tauri/core/berth-core/src/git/repo.rs::ensure_git_repo`). This pattern only
  * applies when an un-preflighted command leaks raw stderr to the client.
  *
- * Only the English form is needed: `src-tauri/src/platform/process.rs` pins
+ * Only the English form is needed: `src-tauri/core/berth-core/src/platform/process.rs` pins
  * `LANG=C.UTF-8` / `LC_ALL=C.UTF-8` on every spawned child process, so git
  * stderr is always English regardless of the system locale.
  */

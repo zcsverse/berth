@@ -1,39 +1,30 @@
-//! Current-document context shared by the reading area and the agent tools.
-//!
-//! The reading area owns the identity of the document that the user is looking
-//! at.  This module keeps that identity scoped to a conversation and resolves a
-//! bounded, text-oriented representation only when the agent asks for it.  The
-//! original path or URL is deliberately preserved in the result so the agent
-//! can use its normal file/web tools for a deeper read instead of receiving a
-//! giant binary blob through MCP.
+//! 阅读区当前文档的工作区快照：查看器登记身份与可选正文，终端 Agent 经
+//! `berth_workspace_context` 按需读取；没有正文时宿主从源文件抽取有界文本。
+//! 结果保留原路径，Agent 可用自己的文件工具深读，不经 MCP 传大块二进制。
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use berth_control_proto::{
-    excerpt_tail, WorkspaceDocumentParams, WorkspaceDocumentRange, WorkspaceDocumentResult,
+    excerpt_tail, WorkspaceContextParams, WorkspaceContextRead, WorkspaceDocumentParams,
+    WorkspaceDocumentRange, WorkspaceDocumentResult, DEFAULT_EXCERPT_BYTES, DEFAULT_EXCERPT_LINES,
     MAX_EXCERPT_BYTES,
 };
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::RwLock;
 
 /// Maximum text sent from a browser/editor snapshot into the backend store.
 /// This is intentionally smaller than the MCP frame limit: the context store
 /// is updated from UI events and must not become an unbounded memory sink.
 pub const MAX_CONTEXT_SNAPSHOT_CHARS: usize = 512 * 1024;
 
-/// Maximum selected excerpt retained for the agent and composer bridge.
-pub const MAX_SELECTED_TEXT_CHARS: usize = 64 * 1024;
-
-/// Maximum text returned by `get_current_document_content`.
+/// 单次抽取（PDF、Office）的正文上限。
 pub const MAX_DOCUMENT_CONTENT_CHARS: usize = 256 * 1024;
-const MAX_STORED_DOCUMENT_CONTEXTS: usize = 64;
+/// 工作区按需读源文件的上限：整份读入才能给出真实行数，正文仍只保留尾部窗口。
+const MAX_WORKSPACE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 const OFFICE_MAX_LINES: &str = "12000";
 const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,26 +40,12 @@ pub struct CurrentDocumentSelection {
     pub location: Option<String>,
 }
 
-/// 文档上下文的作用域；工作区槽独立于会话。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DocumentContextScope {
-    #[default]
-    Conversation,
-    Workspace,
-}
-
 /// UI-to-backend registration payload.  A single shape is used for text,
 /// markdown/html, PDF, Office, image, diff, and live web documents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCurrentDocumentContextRequest {
-    #[serde(default)]
-    pub scope: DocumentContextScope,
-    #[serde(default)]
-    pub conversation_id: i32,
-    /// Remove the conversation's current document instead of registering one.
-    /// This keeps close-tab transitions explicit and prevents stale context.
+    /// 清空工作区当前文档（关闭 tab、切到非文件视图时显式清掉，避免残留）。
     #[serde(default)]
     pub clear: bool,
     pub kind: String,
@@ -97,55 +74,121 @@ pub struct SetCurrentDocumentContextRequest {
     /// compatibility; this flag makes a deliberate clear unambiguous.
     #[serde(default)]
     pub clear_selection: bool,
+    /// 上报的前端实例；配合 `client_hidden` 防止后台页面改写前台页面的状态。
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_hidden: bool,
+    #[serde(default)]
+    pub client_focused: bool,
 }
 
-#[derive(Debug, Clone)]
-struct StoredCurrentDocumentContext {
-    request: SetCurrentDocumentContextRequest,
-    content_truncated: bool,
-    selection_truncated: bool,
+/// 查看器给出的定位：文本行号、PDF 页码，或查看器自定义定位（Office 路径、DOM 元素等）。
+enum WorkspaceSpan {
+    Lines { start: u64, end: u64 },
+    Page(u64),
+    Other(String),
 }
 
-/// Structured result returned by the current-document MCP tool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct CurrentDocumentContent {
-    pub found: bool,
-    pub conversation_id: i32,
-    pub kind: Option<String>,
-    pub title: Option<String>,
-    pub source_path: Option<String>,
-    pub source_url: Option<String>,
-    pub mime: Option<String>,
-    pub selected_text: Option<String>,
-    pub selected_location: Option<String>,
-    pub content: Option<String>,
-    pub content_truncated: bool,
-    pub source_revision: Option<String>,
-    pub note: Option<String>,
-}
+impl WorkspaceSpan {
+    /// `N:M` 为行号，`page:N` 为页码，其余原样保留（有界）。
+    fn parse(location: Option<String>) -> Result<Option<Self>, &'static str> {
+        let Some(location) = location.filter(|l| !l.trim().is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(page) = location.strip_prefix("page:") {
+            return page
+                .parse::<u64>()
+                .ok()
+                .filter(|page| *page > 0)
+                .map(|page| Some(Self::Page(page)))
+                .ok_or("invalid workspace selection page");
+        }
+        if let Some((a, b)) = location.split_once(':') {
+            if let (Ok(start), Ok(end)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                return (start > 0 && start <= end)
+                    .then_some(Some(Self::Lines { start, end }))
+                    .ok_or("invalid workspace selection range");
+            }
+        }
+        if location.len() > 512 {
+            return Err("workspace selection location is too long");
+        }
+        Ok(Some(Self::Other(location)))
+    }
 
-impl CurrentDocumentContent {
-    pub fn not_found(conversation_id: i32, note: impl Into<String>) -> Self {
-        Self {
-            found: false,
-            conversation_id,
-            kind: None,
-            title: None,
-            source_path: None,
-            source_url: None,
-            mime: None,
-            selected_text: None,
-            selected_location: None,
-            content: None,
-            content_truncated: false,
-            source_revision: None,
-            note: Some(note.into()),
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Lines { start, end } => serde_json::json!({"startLine": start, "endLine": end}),
+            Self::Page(page) => serde_json::json!({"page": page}),
+            Self::Other(location) => serde_json::json!({"location": location}),
         }
     }
 }
 
+/// 选区来自查看器而非磁盘；保留半行原文，不按行号重建。
+struct WorkspaceSelection {
+    span: Option<WorkspaceSpan>,
+    text: String,
+    truncated: bool,
+}
+
+impl WorkspaceSelection {
+    fn parse(selection: CurrentDocumentSelection) -> Result<Self, &'static str> {
+        let span = WorkspaceSpan::parse(selection.location)?;
+        let mut text = selection.text;
+        if text.trim().is_empty() {
+            return Err("invalid workspace selection text");
+        }
+        if let Some(WorkspaceSpan::Lines { start, end }) = span {
+            if workspace_line_count(&text) != end - start + 1 {
+                return Err("invalid workspace selection text");
+            }
+        }
+        let mut limit = text
+            .split_inclusive('\n')
+            .take(DEFAULT_EXCERPT_LINES as usize)
+            .map(str::len)
+            .sum::<usize>()
+            .min(DEFAULT_EXCERPT_BYTES);
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let truncated = text.len() > limit;
+        text.truncate(limit);
+        text.shrink_to_fit();
+        Ok(Self {
+            span,
+            text,
+            truncated,
+        })
+    }
+}
+
+/// 文档的身份描述，与查看器类型无关。
+pub(crate) struct WorkspaceMeta {
+    pub kind: String,
+    pub title: String,
+    pub mime: Option<String>,
+}
+
+/// 无文本快照的文档在首次读取时按类型抽取：文本读盘、PDF/Office 走现有抽取器。
+pub(crate) struct WorkspaceExtraction {
+    pub revision: u64,
+    pub path: String,
+    pub kind: String,
+}
+
 struct WorkspaceDocument {
+    kind: String,
+    title: String,
+    mime: Option<String>,
+    /// `false`：尚无正文快照，读取时由宿主抽取；抽取失败的原因记在 `note`。
+    has_body: bool,
+    note: Option<String>,
+    editor_revision: Option<String>,
+    selection: Option<WorkspaceSelection>,
+    context_id: uuid::Uuid,
     source_path: String,
     content: String,
     input_truncated: bool,
@@ -194,10 +237,9 @@ fn workspace_line_count(text: &str) -> u64 {
     text.split_inclusive('\n').count().max(1) as u64
 }
 
-/// 会话级文档注册表；当前工作区使用独立槽位。
+/// 阅读区当前文档；只有一份工作区快照。
 #[derive(Default)]
 pub struct CurrentDocumentContextStore {
-    contexts: RwLock<HashMap<i32, StoredCurrentDocumentContext>>,
     workspace: std::sync::RwLock<WorkspaceDocumentState>,
 }
 
@@ -208,6 +250,146 @@ impl CurrentDocumentContextStore {
 
     /// 提交编辑器缓冲快照，包括未修改与空内容，不读取磁盘。
     pub async fn set_workspace(&self, source_path: String, content: String) {
+        let meta = WorkspaceMeta {
+            kind: "text".into(),
+            title: String::new(),
+            mime: None,
+        };
+        self.commit_workspace(source_path, meta, Some(content), None, None);
+    }
+
+    /// 增量只能改同一份编辑器缓冲的选区；不推进正文快照版本。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_workspace(
+        &self,
+        path: String,
+        meta: WorkspaceMeta,
+        content: Option<String>,
+        clear_content: bool,
+        revision: Option<String>,
+        selection: Option<CurrentDocumentSelection>,
+        clear_selection: bool,
+    ) -> Result<(), WorkspaceDocumentReadError> {
+        use WorkspaceDocumentReadError::{InvalidParams, StaleSnapshot};
+        if revision
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 256)
+            || (clear_selection && selection.is_some())
+        {
+            return Err(InvalidParams("invalid workspace revision or selection"));
+        }
+        let selection = selection
+            .map(WorkspaceSelection::parse)
+            .transpose()
+            .map_err(InvalidParams)?;
+        // 带正文、或明确声明「无快照，由宿主读源文件」时都是整篇提交。
+        if content.is_some() || clear_content {
+            self.commit_workspace(path, meta, content, revision, selection);
+            return Ok(());
+        }
+        if revision.is_none() || (selection.is_none() && !clear_selection) {
+            return Err(InvalidParams(
+                "selection update requires a revision and explicit selection state",
+            ));
+        }
+        let mut workspace = self.workspace.write().expect("workspace document lock");
+        let current = workspace
+            .current
+            .as_mut()
+            .filter(|doc| doc.source_path == path && doc.editor_revision == revision)
+            .ok_or(StaleSnapshot)?;
+        current.selection = selection;
+        current.context_id = uuid::Uuid::new_v4();
+        Ok(())
+    }
+
+    fn commit_workspace(
+        &self,
+        source_path: String,
+        meta: WorkspaceMeta,
+        content: Option<String>,
+        editor_revision: Option<String>,
+        selection: Option<WorkspaceSelection>,
+    ) {
+        let has_body = content.is_some();
+        let body = WorkspaceBody::new(content.unwrap_or_default());
+        let committed_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut workspace = self.workspace.write().expect("workspace document lock");
+        workspace.revision = workspace.revision.saturating_add(1);
+        workspace.current = Some(WorkspaceDocument {
+            kind: meta.kind,
+            title: meta.title,
+            mime: meta.mime,
+            has_body,
+            note: None,
+            editor_revision,
+            selection,
+            context_id: uuid::Uuid::new_v4(),
+            source_path,
+            content: body.content,
+            input_truncated: body.input_truncated,
+            available_start_line: body.available_start_line,
+            first_line_complete: body.first_line_complete,
+            total_lines: body.total_lines,
+            committed_at_ms,
+            revision: workspace.revision,
+        });
+    }
+
+    /// 返回需要抽取正文的当前文档；已抽取或已失败的不再重复。
+    pub(crate) fn workspace_extraction(&self) -> Option<WorkspaceExtraction> {
+        let workspace = self.workspace.read().expect("workspace document lock");
+        let doc = workspace.current.as_ref()?;
+        (!doc.has_body && doc.note.is_none()).then(|| WorkspaceExtraction {
+            revision: doc.revision,
+            path: doc.source_path.clone(),
+            kind: doc.kind.clone(),
+        })
+    }
+
+    /// 抽取在锁外完成；只有文档仍是发起时那一版才写回。不推进快照版本：正文来自同一份源。
+    pub(crate) async fn extract_workspace(&self, job: WorkspaceExtraction) {
+        let (content, truncated, note) = extract_from_path(&job.path, &job.kind).await;
+        let mut workspace = self.workspace.write().expect("workspace document lock");
+        let Some(doc) = workspace
+            .current
+            .as_mut()
+            .filter(|doc| doc.revision == job.revision && !doc.has_body)
+        else {
+            return;
+        };
+        match content {
+            Some(content) => {
+                let body = WorkspaceBody::new(content);
+                doc.has_body = true;
+                doc.content = body.content;
+                doc.input_truncated = body.input_truncated || truncated;
+                doc.available_start_line = body.available_start_line;
+                doc.first_line_complete = body.first_line_complete;
+                doc.total_lines = body.total_lines;
+                doc.note = note;
+            }
+            None => {
+                doc.note = Some(note.unwrap_or_else(|| "no readable text".into()));
+            }
+        }
+    }
+}
+
+/// 正文快照只保留尾部 [`MAX_CONTEXT_SNAPSHOT_CHARS`]，并记录可读起点。
+struct WorkspaceBody {
+    content: String,
+    input_truncated: bool,
+    available_start_line: u64,
+    first_line_complete: bool,
+    total_lines: u64,
+}
+
+impl WorkspaceBody {
+    fn new(content: String) -> Self {
         let total_lines = workspace_line_count(&content);
         let mut start = content.len().saturating_sub(MAX_CONTEXT_SNAPSHOT_CHARS);
         while !content.is_char_boundary(start) {
@@ -224,23 +406,17 @@ impl CurrentDocumentContextStore {
         } else {
             content
         };
-        let committed_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let mut workspace = self.workspace.write().expect("workspace document lock");
-        workspace.revision = workspace.revision.saturating_add(1);
-        workspace.current = Some(WorkspaceDocument {
-            source_path,
+        Self {
             content,
             input_truncated,
             available_start_line,
             first_line_complete,
             total_lines,
-            committed_at_ms,
-            revision: workspace.revision,
-        });
+        }
     }
+}
+
+impl CurrentDocumentContextStore {
 
     /// 窗口隐藏时同步清空当前工作区文档。
     pub fn clear_workspace(&self) {
@@ -249,16 +425,120 @@ impl CurrentDocumentContextStore {
         workspace.current = None;
     }
 
+    pub(crate) fn invalidate_workspace_context(&self) {
+        let mut workspace = self.workspace.write().expect("workspace document lock");
+        if let Some(doc) = workspace.current.as_mut() {
+            doc.context_id = uuid::Uuid::new_v4();
+        }
+    }
+
+    pub(crate) fn workspace_path(&self) -> Option<String> {
+        self.workspace
+            .read()
+            .expect("workspace document lock")
+            .current
+            .as_ref()
+            .map(|doc| doc.source_path.clone())
+    }
+
+    /// 路径校验在锁外进行；读锁内再次核对路径、绑定和选区版本后再取原文。
+    pub(crate) fn workspace_context(
+        &self,
+        checked_path: &str,
+        params: &WorkspaceContextParams,
+    ) -> Result<serde_json::Value, WorkspaceDocumentReadError> {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let workspace = self.workspace.read().expect("workspace document lock");
+        let doc = workspace
+            .current
+            .as_ref()
+            .ok_or(WorkspaceDocumentReadError::NotFound)?;
+        let digest = Sha256::new()
+            .chain_update(doc.context_id.as_bytes())
+            .chain_update(params.target_ref.as_bytes())
+            .finalize();
+        let context_ref = format!("ctx.{digest:x}");
+        if doc.source_path != checked_path
+            || (params.read != WorkspaceContextRead::Metadata
+                && params.context_ref.as_deref() != Some(context_ref.as_str()))
+        {
+            return Err(WorkspaceDocumentReadError::StaleSnapshot);
+        }
+        let mut result = json!({
+            "target": if doc.selection.is_some() { "selection" } else { "document" },
+            "contextRef": context_ref,
+            "document": {
+                "path": doc.source_path,
+                "title": (!doc.title.is_empty()).then_some(&doc.title),
+                "kind": doc.kind,
+                "mime": doc.mime,
+                "snapshotRef": format!("v1.{}.{}", workspace.scope.simple(), workspace.revision),
+                "totalLines": doc.has_body.then_some(doc.total_lines),
+                "selection": doc.selection.as_ref().map(|s| s.span.as_ref().map_or(json!({}), WorkspaceSpan::to_json)),
+                "note": doc.note,
+            },
+        });
+        match params.read {
+            WorkspaceContextRead::Metadata => {}
+            WorkspaceContextRead::Selection => {
+                let selection =
+                    doc.selection
+                        .as_ref()
+                        .ok_or(WorkspaceDocumentReadError::InvalidParams(
+                            "no text selected",
+                        ))?;
+                result["text"] = json!(selection.text);
+                result["truncated"] = json!(selection.truncated);
+            }
+            WorkspaceContextRead::Range => {
+                if !doc.has_body {
+                    return Err(WorkspaceDocumentReadError::InvalidParams(
+                        "this document has no readable text; see document.note",
+                    ));
+                }
+                let range = Self::read_workspace(
+                    &workspace,
+                    WorkspaceDocumentParams {
+                        offset: params.offset,
+                        lines: params.lines,
+                        snapshot_ref: None,
+                    },
+                )?;
+                result["text"] = range.content.into();
+                result["truncated"] = range.truncated.into();
+                result["range"] = json!(range.range.map(|r| json!({
+                    "startLine": r.start_line,
+                    "endLine": r.end_line,
+                    "totalLines": r.total_lines,
+                    "availableStartLine": r.available_start_line,
+                    "startLineComplete": r.start_line_complete,
+                    "endLineComplete": r.end_line_complete,
+                    "nextOffset": r.next_offset,
+                })));
+            }
+        }
+        Ok(result)
+    }
+
     /// 仅读取最近一次提交的 GUI 缓冲，不执行源文件提取。
     pub async fn get_workspace(
         &self,
+        params: WorkspaceDocumentParams,
+    ) -> Result<WorkspaceDocumentResult, WorkspaceDocumentReadError> {
+        let workspace = self.workspace.read().expect("workspace document lock");
+        Self::read_workspace(&workspace, params)
+    }
+
+    fn read_workspace(
+        workspace: &WorkspaceDocumentState,
         params: WorkspaceDocumentParams,
     ) -> Result<WorkspaceDocumentResult, WorkspaceDocumentReadError> {
         let (lines, bytes) = params
             .limits()
             .map_err(WorkspaceDocumentReadError::InvalidParams)?;
         let bytes = bytes.min(MAX_DOCUMENT_CONTENT_CHARS).min(MAX_EXCERPT_BYTES);
-        let workspace = self.workspace.read().expect("workspace document lock");
         let snapshot_ref = format!("v1.{}.{}", workspace.scope.simple(), workspace.revision);
         // 引用比较与正文切片持有同一个读锁，不能检查 A 后又取到 B。
         if params
@@ -271,6 +551,7 @@ impl CurrentDocumentContextStore {
         let current = workspace
             .current
             .as_ref()
+            .filter(|doc| doc.has_body)
             .ok_or(WorkspaceDocumentReadError::NotFound)?;
         let (content, start_line, end_line, start_complete, end_complete, clipped) =
             if let Some(offset) = params.offset {
@@ -348,222 +629,6 @@ impl CurrentDocumentContextStore {
         })
     }
 
-    /// Replace the current document for a conversation.  Truncation happens at
-    /// the boundary so every caller (Tauri, HTTP, and tests) gets the same
-    /// memory and response guarantees.
-    pub async fn set(&self, mut request: SetCurrentDocumentContextRequest) {
-        if request.clear {
-            self.clear(request.conversation_id).await;
-            return;
-        }
-        let mut contexts = self.contexts.write().await;
-        let preserve_existing_fields = (!request.clear_content && request.content.is_none())
-            || (request.selection.is_none() && !request.clear_selection);
-        let existing_fields = if preserve_existing_fields {
-            contexts
-                .get(&request.conversation_id)
-                .filter(|existing| {
-                    same_document(&existing.request, &request)
-                        && (request.revision.is_none()
-                            || existing.request.revision.as_ref() == request.revision.as_ref())
-                })
-                .map(|existing| {
-                    (
-                        existing.request.content.clone(),
-                        existing.content_truncated,
-                        existing.request.selection.clone(),
-                        existing.selection_truncated,
-                    )
-                })
-        } else {
-            None
-        };
-        let (content, content_truncated) = if request.clear_content {
-            (None, false)
-        } else {
-            match request.content.take() {
-                Some(content) => {
-                    let (content, truncated) = truncate_text(content, MAX_CONTEXT_SNAPSHOT_CHARS);
-                    (Some(content), truncated)
-                }
-                None => existing_fields
-                    .as_ref()
-                    .and_then(|(snapshot, truncated, _, _)| {
-                        snapshot
-                            .clone()
-                            .map(|snapshot| (Some(snapshot), *truncated))
-                    })
-                    .unwrap_or((None, false)),
-            }
-        };
-        let (selection, selection_truncated) = if request.clear_selection {
-            (None, false)
-        } else {
-            request
-                .selection
-                .take()
-                .map(|mut selection| {
-                    let (text, truncated) =
-                        truncate_text(std::mem::take(&mut selection.text), MAX_SELECTED_TEXT_CHARS);
-                    selection.text = text;
-                    (Some(selection), truncated)
-                })
-                .or_else(|| {
-                    existing_fields
-                        .as_ref()
-                        .and_then(|(_, _, selection, truncated)| {
-                            selection
-                                .clone()
-                                .map(|selection| (Some(selection), *truncated))
-                        })
-                })
-                .unwrap_or((None, false))
-        };
-
-        // `Some("")` is a valid current snapshot (for example an unsaved empty
-        // editor). Keep it distinct from `None`, which means that the caller
-        // did not provide a snapshot and the source may be read from disk.
-        request.content = content;
-        request.clear_content = false;
-        request.selection = selection;
-        request.clear_selection = false;
-
-        let stored = StoredCurrentDocumentContext {
-            request,
-            content_truncated,
-            selection_truncated,
-        };
-        let conversation_id = stored.request.conversation_id;
-        contexts.insert(conversation_id, stored);
-        if contexts.len() > MAX_STORED_DOCUMENT_CONTEXTS {
-            // This registry is process-local and ephemeral. Keep a hard cap so
-            // abandoned conversations cannot retain one bounded snapshot each
-            // forever; never evict the context that was just updated.
-            if let Some(evicted) = contexts
-                .keys()
-                .copied()
-                .find(|candidate| *candidate != conversation_id)
-            {
-                contexts.remove(&evicted);
-            }
-        }
-    }
-
-    pub async fn clear(&self, conversation_id: i32) {
-        self.contexts.write().await.remove(&conversation_id);
-    }
-
-    pub async fn get(&self, conversation_id: i32) -> CurrentDocumentContent {
-        let Some(stored) = self.contexts.read().await.get(&conversation_id).cloned() else {
-            return CurrentDocumentContent::not_found(
-                conversation_id,
-                "No document is currently associated with this conversation.",
-            );
-        };
-
-        resolve_context(conversation_id, stored).await
-    }
-}
-
-fn same_document(
-    left: &SetCurrentDocumentContextRequest,
-    right: &SetCurrentDocumentContextRequest,
-) -> bool {
-    left.kind == right.kind && left.path == right.path && left.url == right.url
-}
-
-/// Access seam used by the MCP listener.  Keeping it separate from the store
-/// makes the listener testable without bringing up the file readers.
-#[async_trait]
-pub trait CurrentDocumentContentAccess: Send + Sync {
-    async fn get_current_document_content(&self, conversation_id: i32) -> CurrentDocumentContent;
-}
-
-#[async_trait]
-impl CurrentDocumentContentAccess for CurrentDocumentContextStore {
-    async fn get_current_document_content(&self, conversation_id: i32) -> CurrentDocumentContent {
-        self.get(conversation_id).await
-    }
-}
-
-/// A no-op implementation used by old listener unit tests that do not need a
-/// document context. Production always supplies the real store.
-pub struct EmptyCurrentDocumentContentAccess;
-
-#[async_trait]
-impl CurrentDocumentContentAccess for EmptyCurrentDocumentContentAccess {
-    async fn get_current_document_content(&self, conversation_id: i32) -> CurrentDocumentContent {
-        CurrentDocumentContent::not_found(
-            conversation_id,
-            "Current-document context is unavailable in this test/runtime.",
-        )
-    }
-}
-
-async fn resolve_context(
-    conversation_id: i32,
-    stored: StoredCurrentDocumentContext,
-) -> CurrentDocumentContent {
-    let request = stored.request;
-    let mut notes = Vec::new();
-
-    if stored.content_truncated {
-        notes.push("the viewer snapshot was truncated".to_string());
-    }
-    if stored.selection_truncated {
-        notes.push("the selected excerpt was truncated".to_string());
-    }
-
-    let (content, extracted_truncated, extraction_note) = if let Some(content) = request.content {
-        let (content, truncated) = truncate_text(content, MAX_DOCUMENT_CONTENT_CHARS);
-        (Some(content), truncated, None)
-    } else if let Some(path) = request.path.as_deref() {
-        extract_from_path(path, &request.kind).await
-    } else {
-        (
-            None,
-            false,
-            Some("This document has no backend-readable text snapshot.".to_string()),
-        )
-    };
-
-    if extracted_truncated {
-        notes.push("document content was truncated".to_string());
-    }
-    if let Some(note) = extraction_note {
-        notes.push(note);
-    }
-    if request.kind == "web" && content.is_none() && request.url.is_some() {
-        notes.push(
-            "Use the source URL with the agent's web tools when a live-page snapshot is needed."
-                .to_string(),
-        );
-    }
-    if request.kind == "image" && content.is_none() {
-        notes.push(
-            "The original image is available at the source path; visual analysis should use the image input/file tool."
-                .to_string(),
-        );
-    }
-
-    CurrentDocumentContent {
-        found: true,
-        conversation_id,
-        kind: Some(request.kind),
-        title: (!request.title.trim().is_empty()).then_some(request.title),
-        source_path: request.path,
-        source_url: request.url,
-        mime: request.mime,
-        selected_text: request
-            .selection
-            .as_ref()
-            .map(|selection| selection.text.clone()),
-        selected_location: request.selection.and_then(|selection| selection.location),
-        content,
-        content_truncated: extracted_truncated || stored.content_truncated,
-        source_revision: request.revision,
-        note: (!notes.is_empty()).then_some(notes.join("; ")),
-    }
 }
 
 /// Return `(text, truncated)` while preserving valid UTF-8 boundaries.
@@ -605,47 +670,37 @@ async fn extract_from_path(raw_path: &str, kind: &str) -> (Option<String>, bool,
         "image" => (
             None,
             false,
-            Some("Images do not have a text extraction provider.".to_string()),
+            Some(
+                "The original image is at document.path; inspect it with an image-capable file tool."
+                    .to_string(),
+            ),
         ),
         "web" => (
             None,
             false,
             Some("A web document needs a live-page or saved snapshot.".to_string()),
         ),
-        _ => read_text_file_bounded(&path).await,
+        _ => read_workspace_source(&path).await,
     }
 }
 
-async fn read_text_file_bounded(path: &Path) -> (Option<String>, bool, Option<String>) {
-    let file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) => {
-            return (
-                None,
-                false,
-                Some(format!("Unable to read the source file: {error}")),
-            )
-        }
+/// 整份读入文本源文件；超过上限不给正文，免得按截断内容报错行数。
+async fn read_workspace_source(path: &Path) -> (Option<String>, bool, Option<String>) {
+    let read = async {
+        let file = tokio::fs::File::open(path).await?;
+        let mut bytes = Vec::new();
+        file.take(MAX_WORKSPACE_SOURCE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        Ok::<_, std::io::Error>(bytes)
     };
-    let mut bytes = Vec::new();
-    let read_result = file
-        .take((MAX_DOCUMENT_CONTENT_CHARS + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await;
-    if let Err(error) = read_result {
-        return (
-            None,
-            false,
-            Some(format!("Unable to read the source file: {error}")),
-        );
+    match read.await {
+        Ok(bytes) if bytes.len() > MAX_WORKSPACE_SOURCE_BYTES => {
+            (None, false, Some("source file is too large to read".into()))
+        }
+        Ok(bytes) => (Some(String::from_utf8_lossy(&bytes).into_owned()), false, None),
+        Err(error) => (None, false, Some(format!("Unable to read the source file: {error}"))),
     }
-
-    let output_truncated = bytes.len() > MAX_DOCUMENT_CONTENT_CHARS;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let (text, truncated) = truncate_text(text, MAX_DOCUMENT_CONTENT_CHARS);
-    let truncated = truncated || output_truncated;
-    let note = output_truncated.then(|| "source file exceeds the context limit".to_string());
-    (Some(text), truncated, note)
 }
 
 /// Office 文本抽取由启用插件的 `org.berth.extract` 提供（`{file}` / `{maxLines}` 占位）。
@@ -874,83 +929,28 @@ mod tests {
         assert!(note.unwrap().contains("No enabled plugin"));
     }
 
-    #[tokio::test]
-    async fn stores_context_per_conversation_and_truncates_snapshots() {
-        let store = CurrentDocumentContextStore::new();
-        store
-            .set(SetCurrentDocumentContextRequest {
-                scope: DocumentContextScope::Conversation,
-                conversation_id: 7,
-                clear: false,
-                kind: "text".into(),
-                title: "notes.md".into(),
-                path: Some("/tmp/notes.md".into()),
-                url: None,
-                mime: Some("text/markdown".into()),
-                content: Some("x".repeat(MAX_CONTEXT_SNAPSHOT_CHARS + 10)),
-                clear_content: false,
-                revision: Some("dirty".into()),
-                selection: Some(CurrentDocumentSelection {
-                    text: "selected".into(),
-                    location: Some("lines 2-3".into()),
-                }),
-                clear_selection: false,
+    #[test]
+    fn workspace_selection_preserves_utf8_and_bounds_line_budget() {
+        for (text, location, expected) in [
+            (
+                "a".repeat(DEFAULT_EXCERPT_BYTES - 1) + "🧭",
+                "1:1".to_owned(),
+                "a".repeat(DEFAULT_EXCERPT_BYTES - 1),
+            ),
+            ("x\n".repeat(81), "1:81".to_owned(), "x\n".repeat(80)),
+        ] {
+            let selected = WorkspaceSelection::parse(CurrentDocumentSelection {
+                text,
+                location: Some(location),
             })
-            .await;
-
-        let result = store.get(7).await;
-        assert!(result.found);
-        assert!(result.content_truncated);
-        assert_eq!(result.selected_text.as_deref(), Some("selected"));
-        assert!(!store.get(8).await.found);
-
-        store
-            .set(SetCurrentDocumentContextRequest {
-                scope: DocumentContextScope::Conversation,
-                conversation_id: 7,
-                clear: false,
-                kind: "text".into(),
-                title: "notes.md".into(),
-                path: Some("/tmp/notes.md".into()),
-                url: None,
-                mime: Some("text/markdown".into()),
-                content: Some("fresh snapshot".into()),
-                clear_content: false,
-                revision: Some("dirty".into()),
-                selection: None,
-                clear_selection: false,
-            })
-            .await;
-        assert_eq!(
-            store.get(7).await.selected_text.as_deref(),
-            Some("selected")
-        );
-
-        store
-            .set(SetCurrentDocumentContextRequest {
-                scope: DocumentContextScope::Conversation,
-                conversation_id: 7,
-                clear: false,
-                kind: "text".into(),
-                title: "notes.md".into(),
-                path: Some("/tmp/notes.md".into()),
-                url: None,
-                mime: Some("text/markdown".into()),
-                content: None,
-                clear_content: false,
-                revision: Some("dirty".into()),
-                selection: None,
-                clear_selection: true,
-            })
-            .await;
-        assert!(store.get(7).await.selected_text.is_none());
-
-        store.clear(7).await;
-        assert!(!store.get(7).await.found);
+            .unwrap();
+            assert_eq!(selected.text, expected);
+            assert!(selected.truncated);
+        }
     }
 
     #[tokio::test]
-    async fn workspace_buffer_is_independent_of_conversations_and_never_reads_disk() {
+    async fn workspace_buffer_never_reads_disk() {
         let store = CurrentDocumentContextStore::new();
         store
             .set_workspace(
@@ -964,7 +964,6 @@ mod tests {
             .unwrap();
         assert_eq!(first.content, "clean buffer");
         assert_eq!(first.source_path, "/definitely/missing/clean.txt");
-        assert!(!store.get(7).await.found);
 
         store
             .set_workspace("/definitely/missing/dirty.txt".into(), "unsaved\n界".into())
@@ -1318,67 +1317,5 @@ mod tests {
         let (text, truncated) = truncate_text("界".repeat(10), 5);
         assert!(truncated);
         assert!(text.is_char_boundary(text.len()));
-    }
-
-    #[tokio::test]
-    async fn explicit_empty_snapshot_does_not_fall_back_to_disk() {
-        let store = CurrentDocumentContextStore::new();
-        store
-            .set(SetCurrentDocumentContextRequest {
-                scope: DocumentContextScope::Conversation,
-                conversation_id: 9,
-                clear: false,
-                kind: "text".into(),
-                title: "empty.txt".into(),
-                path: Some("/definitely/missing/empty.txt".into()),
-                url: None,
-                mime: Some("text/plain".into()),
-                content: Some(String::new()),
-                clear_content: false,
-                revision: Some("dirty".into()),
-                selection: None,
-                clear_selection: false,
-            })
-            .await;
-
-        let result = store.get(9).await;
-        assert!(result.found);
-        assert_eq!(result.content.as_deref(), Some(""));
-    }
-
-    #[tokio::test]
-    async fn explicit_snapshot_clear_does_not_reuse_previous_viewer_body() {
-        let store = CurrentDocumentContextStore::new();
-        let base = SetCurrentDocumentContextRequest {
-            scope: DocumentContextScope::Conversation,
-            conversation_id: 10,
-            clear: false,
-            kind: "text".into(),
-            title: "notes.txt".into(),
-            path: Some("/definitely/missing/notes.txt".into()),
-            url: None,
-            mime: Some("text/plain".into()),
-            content: Some("old unsaved body".into()),
-            clear_content: false,
-            revision: Some("dirty".into()),
-            selection: None,
-            clear_selection: false,
-        };
-        store.set(base.clone()).await;
-        assert_eq!(
-            store.get(10).await.content.as_deref(),
-            Some("old unsaved body")
-        );
-
-        store
-            .set(SetCurrentDocumentContextRequest {
-                content: None,
-                clear_content: true,
-                revision: Some("saved".into()),
-                ..base
-            })
-            .await;
-
-        assert!(store.get(10).await.content.is_none());
     }
 }

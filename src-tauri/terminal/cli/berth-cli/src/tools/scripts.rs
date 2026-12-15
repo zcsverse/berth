@@ -106,16 +106,32 @@ fn inject_knowledge() {
         let engine = crate::knowledge::network::open().map_err(|e| std::io::Error::other(e.message))?;
         run(engine).map_err(std::io::Error::other)
     }
+    /// 打开同步引擎并在当前线程跑完一个异步操作。
+    fn block_on<T, F: std::future::Future<Output = Result<T, String>>>(
+        run: impl FnOnce(berth_mesh::HubSyncEngine) -> F,
+    ) -> std::io::Result<T> {
+        with_engine(|engine| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(run(engine))
+        })
+    }
     berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
         find_source: Box::new(|url| with_engine(|engine| Ok(sources::find(&engine, url)))),
         add_source: Box::new(|url, title, markdown, meta| {
-            with_engine(|engine| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| e.to_string())?
-                    .block_on(sources::add(&engine, url, title, markdown, meta))
-            })
+            block_on(|engine| async move { sources::add(&engine, url, title, markdown, meta).await })
+        }),
+        list_sources: Box::new(|| block_on(|engine| async move { Ok(sources::list(&engine).await) })),
+        get_source: Box::new(|id| block_on(|engine| async move { sources::get(&engine, id).await })),
+        update_source: Box::new(|id, rev, title, markdown, meta| {
+            block_on(|engine| async move { sources::update(&engine, id, rev, title, markdown, meta).await })
+        }),
+        delete_source: Box::new(|id, rev| block_on(|engine| async move { sources::delete(&engine, id, rev).await })),
+        file_link: Box::new(|path, page| {
+            let dir = crate::hub::resolve_client_data_dir(None).map_err(|e| std::io::Error::other(e.message))?;
+            Ok(sources::file_link(&dir, path, page))
         }),
     });
 }

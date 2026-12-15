@@ -1,5 +1,5 @@
 /**
- * Runtime bridge client: one Tauri command routing method strings to
+ * Runtime bridge client: one host command routing method strings to
  * in-process handlers (knowledge / Berth tasks / collaboration channels).
  */
 

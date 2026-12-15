@@ -18,7 +18,7 @@ import { createRemoteSession, type RemoteSession } from "./remote-line"
 import {
   getElectronDesktopBridge,
   getRemoteBrowserBridge,
-  isElectronDesktop,
+  isLocalDesktop,
   isRemoteBrowser,
 } from "./detect"
 import {
@@ -126,8 +126,7 @@ const NEGATED_ID_KEY =
 const TERMINAL_ID_KEY = /^(terminalId|terminal_id)$/
 
 /**
- * 深拷贝并替换：`onString(文本, 键)` / `onFolderId` 返回新值。字节数组与类实例（如 Tauri
- * `Channel`）原样保留。
+ * 深拷贝并替换：`onString(文本, 键)` / `onFolderId` 返回新值。字节数组与类实例原样保留。
  */
 function mapValue(
   value: unknown,
@@ -402,14 +401,14 @@ export function deviceSession(
           port = fetching
         }
         // 远程浏览器连不到宿主的回环端口：经同源的 `/__berth/device/<id>` 由宿主转过去；
-        // Electron 桌面薄壳无 Tauri `device_fetch`，同样走 `hostBaseUrl + /__berth/device/<id>`
+        // Electron 桌面同样走 `hostBaseUrl + /__berth/device/<id>`
         // （端口仍要先取，`device.connect` 负责把它开起来）
         return port.then((value) => {
           if (isRemoteBrowser()) {
             return `${location.origin}/__berth/device/${deviceId}`
           }
           const electronBridge = getElectronDesktopBridge()
-          if (electronBridge && isElectronDesktop()) {
+          if (electronBridge && isLocalDesktop()) {
             return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/device/${deviceId}`
           }
           return `http://localhost:${value}`
@@ -419,7 +418,7 @@ export function deviceSession(
       async request(path, init) {
         await port
         const electronBridge = getElectronDesktopBridge()
-        if (electronBridge && isElectronDesktop()) {
+        if (electronBridge && isLocalDesktop()) {
           const base = `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/device/${deviceId}`
           const normalizedPath = path.startsWith("/") ? path : `/${path}`
           return fetch(`${base}${normalizedPath}`, init)
@@ -427,7 +426,7 @@ export function deviceSession(
         return deviceFetch(deviceId, path, init)
       },
       deliver: (channel, packet) => {
-        if (isElectronDesktop()) {
+        if (isLocalDesktop()) {
           deliverElectronTerminalChannel(
             channel,
             packet as TerminalChannelPacket
@@ -440,7 +439,7 @@ export function deviceSession(
         )
       },
       alive: (channel) => {
-        if (isElectronDesktop()) {
+        if (isLocalDesktop()) {
           return isElectronTerminalChannelAlive(channel)
         }
         return (

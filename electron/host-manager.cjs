@@ -262,6 +262,7 @@ class HostManager {
       port: handshake.port,
       hostVersion: handshake.hostVersion,
       pid: handshake.pid,
+      logsDir: typeof handshake.logsDir === "string" ? handshake.logsDir : "",
       bootstrapToken: handshake.bootstrapToken,
       rpcToken,
       pluginToken,

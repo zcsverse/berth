@@ -608,13 +608,6 @@ async fn normal_cli_discovers_cross_project_targets_and_measures_warm_latency(
         0,
     );
     assert!(!other["content"].as_str().unwrap().contains("B_ONLY"));
-    let (unavailable, _) = cli(
-        data.path(),
-        harness.socket_path(),
-        &["project", "current-file", "--json"],
-        5,
-    );
-    assert_eq!(unavailable["error"]["kind"], "gui_unavailable");
     let mut list_samples = Vec::new();
     let mut capture_samples = Vec::new();
     for index in 0..35 {

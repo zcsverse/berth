@@ -350,9 +350,12 @@ pub fn expert_input(tool_dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// 只有启动输入、不知道是哪个工具时（pane 里的 `BERTH_LAUNCH_INPUTS`）：任一工具的「专家」项选中的专家。
-pub fn launch_expert_any(tools_root: &Path, inputs: &serde_json::Value) -> Option<String> {
-    std::fs::read_dir(tools_root).ok()?.flatten().find_map(|entry| launch_expert(&entry.path(), inputs))
+/// 只有启动输入、不知道是哪个工具时（pane 里的 `BERTH_LAUNCH_INPUTS`）：任一启用工具的「专家」项选中的专家。
+pub fn launch_expert_any(inputs: &serde_json::Value) -> Option<String> {
+    let root = tools_root();
+    crate::repository::list_tool_asset_ids()
+        .into_iter()
+        .find_map(|id| launch_expert(&root.join(id), inputs))
 }
 
 #[cfg(test)]

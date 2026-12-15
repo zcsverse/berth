@@ -5,6 +5,7 @@ import Image from "next/image"
 import { Download } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { ImagePreviewDialog } from "@/components/ui/image-preview-dialog"
+import { toast } from "@/lib/notify"
 import { downloadImage } from "@/lib/files/image-download"
 import { toErrorMessage } from "@/lib/app-error"
 
@@ -37,7 +38,7 @@ export function UserImageAttachments({
         })
       } catch (err) {
         const message = toErrorMessage(err)
-        window.alert(t("downloadFailed", { message }))
+        toast.error(t("downloadFailed", { message }))
       }
     },
     [t]

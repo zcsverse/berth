@@ -1,15 +1,8 @@
 import { create } from "zustand"
-import { useTabStore } from "@/stores/tab-store"
-import {
-  clearCurrentDocumentContext,
-  setCurrentDocumentContext,
-} from "@/lib/api"
-import type { TabItem } from "@/stores/tab-store"
 
 /**
- * 登记工作区文档并同步到当前会话，供当前文档读取工具使用。
- * `current` 保留为可观察快照；合并、防抖和串行同步状态由模块统一管理。
- * 会话切换通过唯一的 tab-store 订阅，以 0ms 防抖重新同步当前文档。
+ * 阅读区当前文档的唯一登记处：查看器在这里登记，`WorkspaceCurrentSelection`
+ * 订阅 `current` 并上报宿主的工作区快照，本模块自身不调用后端。
  */
 
 // ---------------------------------------------------------------------------
@@ -127,99 +120,14 @@ function mergeDocument(
   }
 }
 
-/** Active left conversation of the current tab layout, null when not one. */
-function activeConversationOf(state: {
-  tabs: readonly TabItem[]
-  activeTabId: string | null
-}): number | null {
-  const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId)
-  return activeTab?.kind === "conversation" ? activeTab.conversationId : null
-}
-
-// ---------------------------------------------------------------------------
-// Module-level orchestration state (the refs it replaces)
-// ---------------------------------------------------------------------------
-
 /** Latest registered document snapshot — not reactive by design. */
 let documentRef: DocumentContextDocument | null = null
-/** Latest committed context; may differ from the store's `current` by the
- * equality bail-out (backend sync must still see the newest commit). */
-let contextRef: RegisteredDocumentContext | null = null
-let syncSequence = 0
-let syncQueue: Promise<unknown> = Promise.resolve()
-let debounceSequence = 0
-let debounceTimer: ReturnType<typeof setTimeout> | null = null
-let previousConversationId = activeConversationOf(useTabStore.getState())
-
-// ---------------------------------------------------------------------------
-// Backend sync (verbatim queue/debounce semantics)
-// ---------------------------------------------------------------------------
-
-async function sync(
-  conversationId: number,
-  context: RegisteredDocumentContext | null
-): Promise<void> {
-  if (!context) {
-    await clearCurrentDocumentContext(conversationId)
-    return
-  }
-  const { document } = context
-  await setCurrentDocumentContext({
-    conversationId,
-    kind: document.kind,
-    title: document.title ?? "",
-    path: document.path ?? null,
-    url: document.url ?? null,
-    mime: document.mime ?? null,
-    content: document.content ?? null,
-    clearContent: document.content == null,
-    revision: document.revision ?? null,
-    selection: null,
-    clearSelection: true,
-  })
-}
-
-// IPC requests cannot be canceled reliably across Tauri and HTTP. Serialize
-// them and skip superseded queued snapshots so a slow old document update
-// cannot become the final backend context after a newer one arrives.
-function enqueueSync(
-  conversationId: number,
-  context: RegisteredDocumentContext | null
-): Promise<unknown> {
-  const sequence = ++syncSequence
-  const operation = syncQueue
-    .catch(() => {})
-    .then(async () => {
-      if (sequence !== syncSequence) return
-      await sync(conversationId, context)
-    })
-  syncQueue = operation
-  return operation
-}
-
-// The renderer may update while a document is loading.  A single debounced
-// sync keeps the service authoritative without turning typing, page text
-// layers, or iframe refreshes into an IPC request per event.
-function scheduleSync(conversationChanged: boolean): void {
-  const sequence = ++debounceSequence
-  if (debounceTimer !== null) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(
-    () => {
-      if (sequence !== debounceSequence) return
-      const conversationId = activeConversationOf(useTabStore.getState())
-      if (!conversationId) return
-      void enqueueSync(conversationId, contextRef).catch(() => {})
-    },
-    conversationChanged ? 0 : 180
-  )
-}
 
 // ---------------------------------------------------------------------------
 // Commit
 // ---------------------------------------------------------------------------
 
 function commit(next: RegisteredDocumentContext | null): void {
-  contextRef = next
   const previous = useDocumentContextStore.getState().current
   if (previous === next) return
   if (
@@ -231,7 +139,6 @@ function commit(next: RegisteredDocumentContext | null): void {
     return
   }
   useDocumentContextStore.setState({ current: next })
-  scheduleSync(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +146,7 @@ function commit(next: RegisteredDocumentContext | null): void {
 // ---------------------------------------------------------------------------
 
 interface DocumentContextState {
-  /** Latest committed context; observable for debugging, not consumed by UI. */
+  /** Latest committed context; consumed by WorkspaceCurrentSelection. */
   current: RegisteredDocumentContext | null
 }
 
@@ -271,43 +178,11 @@ export function clearDocument(documentId?: string): void {
 }
 
 // ---------------------------------------------------------------------------
-// Tab-store reaction
-// ---------------------------------------------------------------------------
-
-function onTabStoreChange(state: {
-  tabs: readonly TabItem[]
-  activeTabId: string | null
-}): void {
-  const conversationId = activeConversationOf(state)
-  if (conversationId !== previousConversationId) {
-    previousConversationId = conversationId
-    // A conversation switch must push the current document context to the
-    // new conversation's backend slot (0ms debounce). `documentRef` and
-    // `contextRef.document` are identical by construction, so unlike the old
-    // provider there is no per-conversation selection state to restore.
-    scheduleSync(true)
-  }
-}
-
-// HMR: a module re-eval must replace the previous subscription instead of
-// leaking it (a stale handler would duplicate backend syncs in dev).
-const hmr = globalThis as { __berthDocumentContextTabSub?: () => void }
-hmr.__berthDocumentContextTabSub?.()
-hmr.__berthDocumentContextTabSub = useTabStore.subscribe(onTabStoreChange)
-
-// ---------------------------------------------------------------------------
 // Test support
 // ---------------------------------------------------------------------------
 
-/** Reset state + module orchestration vars. Used by tests. */
+/** Reset state. Used by tests. */
 export function resetDocumentContextStore(): void {
   documentRef = null
-  contextRef = null
-  syncSequence = 0
-  syncQueue = Promise.resolve()
-  debounceSequence = 0
-  if (debounceTimer !== null) clearTimeout(debounceTimer)
-  debounceTimer = null
-  previousConversationId = activeConversationOf(useTabStore.getState())
   useDocumentContextStore.setState({ current: null })
 }

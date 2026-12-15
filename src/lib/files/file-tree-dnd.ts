@@ -14,8 +14,6 @@
  * useful.
  */
 
-import { detectPlatform } from "@/hooks/use-platform"
-
 /** Private MIME type carrying the JSON {@link FileTreeDragPayload}. Lowercase to
  * match how `DataTransfer.types` normalizes custom types. */
 export const FILE_TREE_DND_MIME = "application/x-berth-tree-entry"
@@ -134,24 +132,14 @@ export type FileTreeDropZone =
   | { kind: "device"; deviceId: number; dir: string }
 
 /**
- * 桌面端 Tauri 原生拖放事件（Over / Drop）的坐标 → 该点下的元素。macOS（窗口点）与
- * Linux（GTK 逻辑像素）报的已是 CSS 像素；只有 Windows 按物理像素报，需除以 DPR（未实测）。
+ * 桌面拖放事件（Electron preload 由 HTML5 拖放事件转发）的坐标 → 该点下的元素。
+ * 坐标取自 `clientX/clientY`，已是 CSS 像素。
  */
-export function cssDropPoint(position: { x: number; y: number }): {
-  x: number
-  y: number
-} {
-  const scale =
-    detectPlatform() === "windows" ? window.devicePixelRatio || 1 : 1
-  return { x: position.x / scale, y: position.y / scale }
-}
-
 export function elementAtDropPosition(position: {
   x: number
   y: number
 }): Element | null {
-  const { x, y } = cssDropPoint(position)
-  return document.elementFromPoint(x, y)
+  return document.elementFromPoint(position.x, position.y)
 }
 
 /**
@@ -178,9 +166,8 @@ export function parseDeviceDropZone(
  * Resolve the drop zone under `element` by walking up to the nearest marked
  * ancestor: a folder row is itself, a file row is its parent directory, blank
  * tree space is the root. The web path passes the DOM event target; the desktop
- * path hit-tests the drop coordinates, because Tauri's webview consumes the
- * HTML5 `drop` before WebKit dispatches it. Returns null when the point isn't
- * over the tree or a composer.
+ * path hit-tests the coordinates of the desktop file-drop event. Returns null
+ * when the point isn't over the tree or a composer.
  */
 export function resolveFileTreeDropZone(
   element: Element | null

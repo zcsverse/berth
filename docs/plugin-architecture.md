@@ -116,7 +116,7 @@
 | `fs` | 脚本 | `fs` | 本机任意路径读写（Agent 插件写会话配置用） |
 | `files` | 两者 | `project.files` | 项目内文件：读、写、列、监听变化、在工作区打开 |
 | `tasks` | 两者 | `tasks` | 项目任务：列、查、建、在任务页打开 |
-| `knowledge` | 两者 | `knowledge` | 知识库搜索、记想法；脚本里 `findSource` / `addSource` 存「来源」 |
+| `knowledge` | 两者 | `knowledge` | 知识库搜索、记想法；脚本里读写「来源」主题：`findSource` / `addSource` / `listSources` / `getSource` / `updateSource` / `deleteSource`（只认这个主题，改删带版本）；原件用 `filesDir` / `fileLink`（本机资料目录与 `berth://file/` 链接） |
 | `agent` | 两者 | `agent` | 把内容作为引用交给当前 Agent（用户确认后发送） |
 | `storage` | 两者 | 无 | 插件自己的键值数据（`$BERTH_HOME/state/<id>/`） |
 | `scripts` | 页面 | 无 | 运行本包脚本，拿返回值 |
@@ -292,6 +292,8 @@
 | 2026-11-26 | agent@1 页面加 `run({ prompt, label? })`：交给后台专家（私聊账本），返回 `{ seq }`；默认专家本机记住，状态条里可换 |
 | 2026-11-26 | `devices@1` 加 `stats(id)`：资源快照，错误码 `device.berthOutdated` / `device.noBerth` / `device.timeout` |
 | 2026-10-30 | 界面两层（§2.5）；`view` 接入点定义第 1 层声明式视图（§4.1，`list` / `detail`，动作 `open-url` / `open-view` / `script` / `copy`；`req.locale` / `refresh` / `dropdown`；`list.dropdown` / `note`；图标名与 `inline` 动作；动作 `clone` / `send-to-agent`）；新增 `http@1` |
+| 2026-12-14 | knowledge@1 加 `listSources` / `getSource` / `updateSource` / `deleteSource`：插件可列出、读取、按版本改删「来源」主题下的文章，`meta` 存插件自己的字段（如论文作者、阅读状态），其他主题的笔记不可见 |
+| 2026-12-14 | knowledge@1 加 `filesDir()` / `fileLink(path, page?)`：插件把原件放进本机资料目录并生成 `berth://file/` 链接，与 `berth knowledge link` 同一实现；smart-search 存 PDF 链接时据此只下载原件 |
 | 2026-12-12 | 新增 `selectionAction` 接入点（划词菜单动作，脚本返回 `{ text, copyText?, meta?, openSettings? }` 由宿主原生面板渲染）；`http@1` 加 `fetchFirst`（并发发出、首个 2xx 立即返回）；内置划词翻译提取为 `translate` 插件 |
 
 ## 8. 与现状的迁移

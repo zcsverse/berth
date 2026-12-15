@@ -14,12 +14,7 @@
 
 import { create } from "zustand"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
-import { isLocalDesktop } from "@/lib/platform"
-import {
-  getTransport,
-  isElectronDesktop,
-  isRemoteBrowser,
-} from "@/lib/transport"
+import { getTransport, isLocalDesktop, isRemoteBrowser } from "@/lib/transport"
 import type {
   TerminalAttachment,
   TerminalHistoryPage,
@@ -203,7 +198,7 @@ interface SessionHandles {
   /** Protocol counter shared synchronously by write + resize for one tenure. */
   inputSequence: number
   /**
-   * Live output cursor kept outside Zustand. Desktop Tauri has no transport
+   * Live output cursor kept outside Zustand. The terminal line has no per-batch
    * ACK to wait for, so publishing this on every batch would re-render the
    * terminal surface without changing anything the UI needs to paint.
    */
@@ -391,8 +386,8 @@ export function __setTerminalStreamForTests(
 }
 
 /**
- * Desktop-only stream factory. Web/remote TerminalConnection was removed with
- * the server product surface; only Tauri IPC remains.
+ * 终端流工厂：本机 Electron 与远程浏览器都走宿主 `/__berth/term` 专线（`remote-line.js`），
+ * 共用同一个 RemoteTerminalStream。
  */
 async function resolveTerminalStream(): Promise<TerminalStream> {
   if (streamOverride) return streamOverride
@@ -405,16 +400,15 @@ async function resolveTerminalStream(): Promise<TerminalStream> {
     )
   }
 
-  if (isElectronDesktop()) {
-    const { RemoteTerminalStream } =
-      await import("@/lib/terminal/remote-terminal-stream")
-    streamCache = new RemoteTerminalStream(transport)
-    return streamCache
-  }
-
-  const { TauriTerminalStream } =
-    await import("@/lib/terminal/tauri-terminal-stream")
-  streamCache = new TauriTerminalStream(transport)
+  const { RemoteTerminalStream } =
+    await import("@/lib/terminal/remote-terminal-stream").catch(
+      (error: unknown) => {
+        // 终端页会接住这个错误自己显示；再交给 window，让远程页 shim 认出旧代码块对不上时整页重载。
+        reportError(error)
+        throw error
+      }
+    )
+  streamCache = new RemoteTerminalStream(transport)
   return streamCache
 }
 
@@ -751,9 +745,9 @@ function ensureWriteQueue(
       }
     },
     {
-      // A terminal has one ordered input lane. Tauri's operation tail and the
-      // RMUX executor already serialize the actual request; opening more
-      // suspended calls only adds queueing and makes the ACK boundary opaque.
+      // A terminal has one ordered input lane. The RMUX executor already
+      // serializes the actual request; opening more suspended calls only adds
+      // queueing and makes the ACK boundary opaque.
       // 远程浏览器例外：一条 WebSocket 保序、宿主按到达顺序逐个执行带输入序号的请求
       // （`remote/mod.rs`），不等上一批回执，省掉每批一次往返。
       maxInFlight: remoteInput ? REMOTE_INPUT_IN_FLIGHT : 1,

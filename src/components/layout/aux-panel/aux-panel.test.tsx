@@ -55,7 +55,7 @@ vi.mock("@/components/workspace/workspace-pane-drop-area", () => ({
     children,
 }))
 
-// 远程浏览器同样带 Tauri shim：isDesktop 为真，靠 isRemoteBrowser 区分
+// 远程浏览器同样带宿主 shim：isDesktop 为真，靠 isRemoteBrowser 区分
 const env = vi.hoisted(() => ({ mobile: false, remote: false }))
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => env.mobile }))
 vi.mock("@/lib/transport", async (importOriginal) => ({
@@ -107,7 +107,7 @@ describe("AuxPanel", () => {
     expect(screen.getByLabelText("Toggle Auxiliary Panel")).toBeInTheDocument()
   })
 
-  it("Tauri 窄窗口保留标题栏：面板 tab 栏不重复放开关", () => {
+  it("桌面窄窗口保留标题栏：面板 tab 栏不重复放开关", () => {
     env.mobile = true
     env.remote = false
     render(<AuxPanel />)

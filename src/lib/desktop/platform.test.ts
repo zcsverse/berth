@@ -3,17 +3,14 @@ import type { BerthDesktopBridge, FileDropEventPayload } from "./platform"
 import {
   emitAppEvent,
   exitApp,
-  getDesktopWindow,
+  getCurrentWindow,
   getElectronBridge,
-  hasBackendHost,
-  hasNativeShell,
   isBuiltinBrowserAvailable,
-  isDesktopApp,
-  isElectronApp,
   resetBuiltinBrowserAvailabilityCache,
   subscribeDesktopFileDrop,
   subscribeLocalAppEvent,
 } from "./platform"
+import { isDesktop, isLocalDesktop } from "../transport/detect"
 
 function createMockBridge(
   overrides: Partial<BerthDesktopBridge> = {}
@@ -98,10 +95,8 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
       configurable: true,
       value: { berthDesktop: bridge },
     })
-    expect(hasBackendHost()).toBe(true)
-    expect(hasNativeShell()).toBe(true)
-    expect(isElectronApp()).toBe(true)
-    expect(isDesktopApp()).toBe(true)
+    expect(isDesktop()).toBe(true)
+    expect(isLocalDesktop()).toBe(true)
     expect(getElectronBridge()).toBe(bridge)
 
     Object.defineProperty(globalThis, "window", {
@@ -121,20 +116,16 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
         },
       },
     })
-    expect(hasBackendHost()).toBe(true)
-    expect(hasNativeShell()).toBe(false)
-    expect(isElectronApp()).toBe(false)
-    expect(isDesktopApp()).toBe(false)
+    expect(isDesktop()).toBe(true)
+    expect(isLocalDesktop()).toBe(false)
     expect(getElectronBridge()).toBeNull()
 
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: {},
     })
-    expect(hasBackendHost()).toBe(false)
-    expect(hasNativeShell()).toBe(false)
-    expect(isElectronApp()).toBe(false)
-    expect(isDesktopApp()).toBe(false)
+    expect(isDesktop()).toBe(false)
+    expect(isLocalDesktop()).toBe(false)
   })
 
   it("wraps Electron window controls via DesktopWindowHandle", async () => {
@@ -164,7 +155,7 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
       },
     })
 
-    const win = await getDesktopWindow()
+    const win = await getCurrentWindow()
     expect(win).not.toBeNull()
     expect(win?.label).toBe("main")
 
@@ -270,7 +261,7 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
       value: {},
     })
 
-    expect(await getDesktopWindow()).toBeNull()
+    expect(await getCurrentWindow()).toBeNull()
     await expect(exitApp(0)).resolves.toBeUndefined()
     const unsub = subscribeDesktopFileDrop(() => {})
     expect(() => unsub()).not.toThrow()

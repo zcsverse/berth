@@ -101,8 +101,9 @@ export function WorkspaceTabShell({
         // button never covers the title).
         "browser-tab-content w-full min-w-0 overflow-hidden rounded-t-lg px-2 pb-1.5",
         compact && "!px-0",
-        // 宽度随内容：不可关的不给关闭按钮留右侧（globals.css 激活 tab 的 padding-right），可关的固定留出。
-        fit && (onClose ? "!pr-7" : "!pr-3"),
+        // 宽度随内容：不可关的不给关闭按钮留右侧（globals.css 激活 tab 的 padding-right），可关的固定留出；
+        // 普通 tab 也随内容，同样固定留出关闭按钮位，激活与否宽度不跳。
+        fit ? (onClose ? "!pr-7" : "!pr-3") : !compact && onClose && "!pr-7",
         active
           ? "bg-background ws-transparent-bg text-foreground"
           : "isolate browser-tab-hover text-muted-foreground hover:text-foreground ws-strip-line"
@@ -116,7 +117,7 @@ export function WorkspaceTabShell({
         <span
           className={cn(
             "whitespace-nowrap",
-            !fit && "min-w-0 flex-1 overflow-hidden browser-tab-label"
+            !fit && "min-w-0 shrink overflow-hidden browser-tab-label"
           )}
         >
           {label}
@@ -177,9 +178,9 @@ export function WorkspaceTabShell({
       data-adjacent-active={adjacentActive}
       className={cn(
         dragRef && "cursor-grab active:cursor-grabbing",
-        // Compact tabs are fixed 40px badges; other tabs share equal width
-        // (`basis-48`, `grow-0`) and `shrink` together (down to `min-w-24`, the
-        // label fades; past that the strip scrolls) once the row fills. Tabs sit flush; `browser-tab-item`
+        // Compact tabs are fixed 40px badges; other tabs size to their title
+        // (VS Code `fit`), capped at `max-w-48`, and `shrink` together (down to
+        // `min-w-24`, the label fades; past that the strip scrolls) once the row fills. Tabs sit flush; `browser-tab-item`
         // draws the hairline separator (globals.css). The active tab is raised
         // (`z-10`) so its reverse-corner seat is never covered by a hovered
         // neighbour's flare.
@@ -188,7 +189,7 @@ export function WorkspaceTabShell({
           ? "shrink-0 basis-10 w-10"
           : fit
             ? "shrink-0"
-            : "min-w-24 shrink basis-48"
+            : "min-w-24 max-w-48 shrink"
       )}
     >
       {/* Reverse (concave) bottom corners — the browser-tab seat (globals.css).

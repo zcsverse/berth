@@ -1,5 +1,5 @@
 /**
- * T1-B 组合回归：真实 TauriTerminalStream × runtime store × sink。
+ * T1-B 组合回归：真实 RemoteTerminalStream × runtime store × sink。
  *
  * 门闩(mock Channel + deferred RPC)控制 resize 响应与输出包的交错顺序,
  * 走真实的 runtime 事件循环 / resize pump / gap-resync 恢复,不在测试里
@@ -11,7 +11,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Terminal } from "@xterm/xterm"
 import type { Transport } from "@/lib/transport/types"
-import { TauriTerminalStream } from "@/lib/terminal/tauri-terminal-stream"
+import { getRemoteBrowserBridge } from "@/lib/transport/detect"
+import { RemoteTerminalStream } from "@/lib/terminal/remote-terminal-stream"
 import {
   createTerminalSnapshotPainter,
   type TerminalSnapshotPainter,
@@ -41,7 +42,8 @@ vi.mock("@/lib/transport/detect", async (importOriginal) => {
       subscribe: () => () => {},
       registerTerminalChannel: (handler: (packet: unknown) => void) => {
         const channel: { onmessage: ((packet: unknown) => void) | null } = {
-          onmessage: handler,
+          onmessage: (packet: unknown) =>
+            handler({ index: 0, message: packet }),
         }
         channelState.channels.push(channel)
         const channelId = channelState.nextId++
@@ -194,7 +196,9 @@ async function setupHarness(options?: {
     },
     isDesktop: () => true,
   } as unknown as Transport
-  __setTerminalStreamForTests(new TauriTerminalStream(transport) as never)
+  __setTerminalStreamForTests(
+    new RemoteTerminalStream(transport, getRemoteBrowserBridge()!) as never
+  )
 
   const actions = useTerminalRuntimeStore.getState()
   await actions.attachTerminal("t1")

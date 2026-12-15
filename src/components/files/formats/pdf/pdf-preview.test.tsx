@@ -87,13 +87,13 @@ vi.mock("@/lib/pdf/pdf-highlight-store", async (importOriginal) => {
   }
 })
 
-vi.mock("pdfjs-dist", () => ({
+vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   AbortException: class AbortException extends Error {},
   AnnotationEditorType: { DISABLE: -1, NONE: 0, INK: 15 },
   AnnotationEditorParamsType: { INK_COLOR: 21, INK_THICKNESS: 22 },
 }))
 
-vi.mock("pdfjs-dist/web/pdf_viewer.mjs", () => {
+vi.mock("pdfjs-dist/legacy/web/pdf_viewer.mjs", () => {
   class MockEventBus {
     private listeners = new Map<string, Set<(event: never) => void>>()
 

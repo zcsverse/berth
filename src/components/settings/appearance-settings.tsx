@@ -22,7 +22,7 @@ import { MobileGeneralSettingsShell } from "./mobile-general-settings-shell"
 import { FontSettingsSection } from "./font-settings-section"
 import { LanguageSection } from "./language-section"
 import { EditorLanguagePacksSection } from "./editor-language-packs-section"
-import { isDesktopApp } from "@/lib/desktop/platform"
+import { isLocalDesktop } from "@/lib/platform"
 import { WorkspaceBackgroundSection } from "./workspace-background-section"
 
 type ThemeMode = "system" | "light" | "dark"
@@ -66,7 +66,7 @@ export function AppearanceSettings() {
                   value={theme ?? "system"}
                   onValueChange={(value) => {
                     setTheme(value as ThemeMode)
-                    if (isDesktopApp()) {
+                    if (isLocalDesktop()) {
                       import("@/lib/api").then((t) =>
                         t.updateAppearanceMode(value).catch(() => {})
                       )

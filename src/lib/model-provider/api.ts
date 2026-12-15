@@ -2,7 +2,7 @@ import { getTransport } from "@/lib/transport"
 
 /**
  * 模型服务商领域(前端)——启动栏两级下拉与设置页共用的绑定/模型发现
- * API。后端领域模块见 `src-tauri/src/model_provider/`。自定义档案是
+ * API。后端领域模块见 `src-tauri/core/berth-core/src/model_provider/`。自定义档案是
  * 全局一份名单；官方行仍绑声明它的 Agent。
  */
 

@@ -22,6 +22,12 @@ export type {
 
 export type TransportEnvironment = "remote" | "electron" | "unsupported"
 
+/** 远程浏览器链路状态（唯一权威源在 `remote/shim.js`）。 */
+export interface RemoteConnectionStatus {
+  offline: boolean
+  stalledMs: number
+}
+
 /** 远程浏览器模式下由宿主 `remote/shim.js` 注入的 `window.__BERTH_REMOTE__` 桥接对象。 */
 export interface BerthRemoteBridge {
   readonly isRemote: true
@@ -43,6 +49,11 @@ export interface BerthRemoteBridge {
     packet: { index: number; message: ArrayBuffer }
   ) => void
   isTerminalChannelAlive: (channelId: number) => boolean
+  subscribeConnectionStatus?: (
+    handler: (status: RemoteConnectionStatus) => void
+  ) => () => void
+  claimConnectionStatusHost?: () => () => void
+  retryConnection?: () => void
 }
 
 export function getElectronDesktopBridge(): BerthDesktopBridge | null {
@@ -91,20 +102,18 @@ export function isRemoteBrowser(): boolean {
   )
 }
 
-/** 当前运行环境是否具备 Berth 宿主后端（本地 Electron 桌面或远程浏览器模式均为 true）。 */
-export function hasBackendHost(): boolean {
+/** 有 Berth 宿主后端：本机 Electron 桌面与远程浏览器（宿主注入的 shim）都为真。 */
+export function isDesktop(): boolean {
   const env = detectEnvironment()
   return env === "electron" || env === "remote"
 }
 
-/** 当前运行环境是否具备本地原生桌面壳能力（仅本地 Electron 桌面壳为 true，排除远程浏览器）。 */
-export function hasNativeShell(): boolean {
+/**
+ * 本机 Electron 桌面窗口（排除远程浏览器）。系统文件框、在文件管理器中显示、窗口控制、重启等
+ * 只能开在宿主桌面上：这类入口按它分流到浏览器替代或不显示。
+ */
+export function isLocalDesktop(): boolean {
   return !isRemoteBrowser() && detectEnvironment() === "electron"
-}
-
-/** 是否运行在 Electron 桌面薄壳内。 */
-export function isElectronDesktop(): boolean {
-  return hasNativeShell()
 }
 
 /** 连接的宿主是无头模式（`berth serve` / `berth-desktop-host --headless`），不具备桌面更新器、托盘与窗口能力。 */
@@ -118,7 +127,7 @@ export function isHeadlessHost(): boolean {
 
 /** 断言当前运行在受支持的宿主环境（本地 Electron 桌面或远程浏览器）。 */
 export function assertBackendHostEnvironment(): void {
-  if (!hasBackendHost()) {
+  if (!isDesktop()) {
     throw new Error(
       "Berth requires the desktop app runtime. Browser/web mode is no longer supported."
     )

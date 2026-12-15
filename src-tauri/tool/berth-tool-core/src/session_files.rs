@@ -9,7 +9,7 @@ use std::time::UNIX_EPOCH;
 use serde_json::{json, Value};
 
 use crate::sessions::{
-    context_items, expand_path, file_extension, json_document_records, load_session_spec,
+    context_items, file_extension, json_document_records, load_session_spec,
     matches_file_pattern, message_record, parse_usage, push_context, record_matches, select_json,
     select_json_with_path, select_relative, session_index_record, value_string, value_text,
     ContextItem, MessageRecord, SessionSpec,
@@ -141,7 +141,7 @@ pub fn startup_context(spec: &SessionSpec, path: &Path) -> (Vec<ContextItem>, Op
 /// 没声明就看全部会话文件，文件名含 id 的排前。候选按修改时间从新到旧，用文件头里的 id 核对，
 /// 没有会话记录的文件按文件名核对。
 pub fn find_session(spec: &SessionSpec, id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
-    let root = expand_path(&spec.path);
+    let root = crate::paths::expand_tilde(&spec.path);
     let extension = file_extension(&spec.storage)?;
     let mut files = Vec::new();
     if root.is_file() {
@@ -534,7 +534,7 @@ pub fn recent_sessions<'a>(
     since_ms: u64,
     keep: impl Fn(&Path) -> bool + 'a,
 ) -> impl Iterator<Item = RecentSession> + 'a {
-    let root = expand_path(&spec.path);
+    let root = crate::paths::expand_tilde(&spec.path);
     let mut files = Vec::new();
     if let Some(extension) = file_extension(&spec.storage) {
         collect_files(&root, &root, extension, spec.files.as_deref(), &mut files);

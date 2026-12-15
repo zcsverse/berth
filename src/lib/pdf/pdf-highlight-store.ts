@@ -3,7 +3,7 @@
  *
  * 复用 Agentero 验证过的 0–1 归一化矩形模型（PdfHighlightRect），
  * 存储走现有工作区文件命令（readFilePreview / createFileTreeEntry /
- * saveFileContent），不新增 Tauri command。
+ * saveFileContent），不新增后端 command。
  * sidecar 为 PDF 同目录独立新文件（<basename>.marks.json），不改动源 PDF。
  */
 

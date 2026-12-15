@@ -18,7 +18,8 @@ for (const entry of ["cmaps", "standard_fonts", "wasm", "iccs"]) {
   fs.cpSync(source, path.join(outputDir, entry), { recursive: true })
 }
 
-const worker = path.join(packageDir, "build", "pdf.worker.min.mjs")
+// 与主线程同用 legacy 构建：Electron 内置 Chromium 缺 pdf.js 依赖的新 API
+const worker = path.join(packageDir, "legacy", "build", "pdf.worker.min.mjs")
 if (!fs.existsSync(worker)) throw new Error("Missing PDF.js worker")
 fs.copyFileSync(worker, path.join(outputDir, "pdf.worker.min.mjs"))
 

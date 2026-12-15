@@ -3,7 +3,7 @@ import { useTranslations } from "next-intl"
 import { paneAtPoint } from "@/hooks/workspace/workspace-tab-drag-hit-test"
 import { readWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { quotePathForShell } from "@/lib/content-reference/serialize"
-import { cssDropPoint, isOwnNativeDrag } from "@/lib/files/file-tree-dnd"
+import { isOwnNativeDrag } from "@/lib/files/file-tree-dnd"
 import { toast } from "@/lib/notify"
 import { subscribeDesktopFileDrop } from "@/lib/desktop/platform"
 import { isDesktop } from "@/lib/transport"
@@ -83,10 +83,8 @@ export function useOsFileDropToTerminals() {
     if (!isDesktop()) return
     let osDrag = false
     const setOver = useWorkspaceLayoutStore.getState().setTreeDropOver
-    const overAt = (position: { x: number; y: number }) => {
-      const { x, y } = cssDropPoint(position)
-      return osDropOverAt(x, y)
-    }
+    const overAt = (position: { x: number; y: number }) =>
+      osDropOverAt(position.x, position.y)
     return subscribeDesktopFileDrop((payload) => {
       switch (payload.type) {
         case "enter": {

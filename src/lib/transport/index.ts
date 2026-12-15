@@ -1,7 +1,6 @@
 import {
   assertBackendHostEnvironment,
-  hasBackendHost,
-  isElectronDesktop,
+  isLocalDesktop,
   isRemoteBrowser,
 } from "./detect"
 import type { Transport } from "./types"
@@ -20,10 +19,9 @@ import {
 
 export type { Transport, UnsubscribeFn, CallOptions } from "./types"
 export {
-  hasBackendHost,
-  hasNativeShell,
-  isElectronDesktop,
+  isDesktop,
   isHeadlessHost,
+  isLocalDesktop,
   isRemoteBrowser,
 } from "./detect"
 export {
@@ -97,7 +95,7 @@ function createDesktopTransport(): Transport {
   assertBackendHostEnvironment()
   // Install the developer console bridge once (no-op in production / SSR).
   installPerfBridge()
-  const base: Transport = isElectronDesktop()
+  const base: Transport = isLocalDesktop()
     ? new ElectronTransport()
     : new RemoteTransport()
   _baseTransport = base
@@ -187,11 +185,6 @@ export function getTransport(): Transport {
     _shellTransport = createDesktopTransport()
   }
   return _shellTransport
-}
-
-/** 兼容别名：当前环境是否存在 Berth 宿主后端（等价于 `hasBackendHost()`）。 */
-export function isDesktop(): boolean {
-  return hasBackendHost()
 }
 
 /**

@@ -499,11 +499,6 @@ export function TerminalView({
       const disposeDeferredInserts = sendDeferredKeyCode229Inserts(term)
       const disposeImeTextarea = clearImeTextareaAfterCommit(term)
 
-      // WebKitGTK 下 xterm 内建滚轮有时滚不动 scrollback。
-      // 在容器捕获阶段强制 scrollLines；alternate-screen 或应用启用 mouse
-      // tracking 时不拦截，滚轮必须作为终端输入交给应用（例如 less、vim、htop）。
-      // 不用 capture+stopPropagation 全盘抢事件，避免与滚动条拖动互相打架；
-      // 仅在有 scrollback、normal screen 且没有 mouse tracking 时自己滚。
       const hostEl = containerRef.current
       termRef.current = term
       const snapshotHooks: {
@@ -519,37 +514,6 @@ export function TerminalView({
         ) => void
       } = {}
 
-      const onHostWheel = (event: WheelEvent) => {
-        if (termRef.current !== term) return
-        if (term.buffer.active.type === "alternate") return
-        if (term.modes.mouseTrackingMode !== "none") return
-        const buffer = term.buffer.active
-        if (buffer.baseY <= 0) return
-        const atTop = buffer.viewportY <= 0
-        const atBottom = buffer.viewportY >= buffer.baseY
-        if (atTop && event.deltaY < 0) return
-        if (atBottom && event.deltaY > 0) return
-
-        event.preventDefault()
-
-        let lineDelta: number
-        // 0 = pixel, 1 = line, 2 = page (DOM_DELTA_*)
-        if (event.deltaMode === 1) {
-          lineDelta = event.deltaY
-        } else if (event.deltaMode === 2) {
-          lineDelta = event.deltaY * term.rows
-        } else {
-          const cell = Math.max(term.options.fontSize ?? 14, 8)
-          lineDelta = event.deltaY / cell
-        }
-        // Prefer integer steps; avoid sub-line trunc→0 chatter that feels like
-        // oscillation when agent output is also adjusting the buffer.
-        const lines =
-          Math.round(lineDelta) ||
-          (event.deltaY > 0 ? 1 : event.deltaY < 0 ? -1 : 0)
-        if (lines !== 0) term.scrollLines(lines)
-      }
-      hostEl.addEventListener("wheel", onHostWheel, { passive: false })
       // 触屏：xterm 没有触摸滚动，这里按行高换算成行数，照 xterm 对滚轮的处理分三路：
       // 应用开了 mouse tracking → 逐行合成滚轮事件交给 xterm 编码成鼠标滚轮报告；
       // 普通屏滚 scrollback（手指下移看更早的行）；其余全屏应用发上下方向键。
@@ -644,7 +608,6 @@ export function TerminalView({
           })
         : null
       const disposeHostWheel = () => {
-        hostEl.removeEventListener("wheel", onHostWheel)
         hostEl.removeEventListener("touchstart", onHostTouchStart)
         hostEl.removeEventListener("touchmove", onHostTouchMove)
         disposeHistoryFollow.dispose()
@@ -1087,9 +1050,7 @@ export function TerminalView({
       )
 
       // Complete the writer callback only after xterm's parser has consumed
-      // the batch. Web uses that callback as its transport ACK; local Tauri
-      // keeps ordering in the Channel/Rust adapter and does not publish a
-      // per-batch ACK into runtime state.
+      // the batch; the terminal stream uses that callback as its transport ACK.
       const outputSink: TerminalOutputSink = (data, onApplied) => {
         if (surfaceDirtyRef.current) requestDirtyRecovery()
         try {

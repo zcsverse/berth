@@ -306,8 +306,7 @@ describe("ElectronTransport", () => {
     await transport.call("restart_app")
     expect(bridge.update?.restart).toHaveBeenCalledTimes(1)
 
-    // 遗留 plugin:* 命令仍安全返回 null 且不走宿主 RPC
-    expect(await transport.call("plugin:window|show")).toBeNull()
+    // 以上桌面命令都在 Electron 内处理，不走宿主 RPC
     expect(mockSession.call).not.toHaveBeenCalled()
 
     transport.destroy()

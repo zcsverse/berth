@@ -1,5 +1,6 @@
 import { act, cleanup, render } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import type { SetCurrentDocumentContextRequest } from "@/lib/types"
 import type { WorkspaceLayoutProjection } from "@/lib/workspace/workspace-layout-projection"
 import type {
   FileWorkspaceTab,
@@ -14,25 +15,53 @@ import type {
   WorkspaceTabRef,
 } from "@/lib/workspace/workspace-tab-placement"
 import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
-import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 import { useTabStore, type TabItem } from "@/stores/tab-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
+import { useDocumentContextStore } from "@/stores/document-context-store"
+import { useReportedSelection } from "@/pointer/reported-selection"
 import { WorkspaceCurrentSelection } from "./workspace-current-selection"
 
 const mocks = vi.hoisted(() => ({
   layout: null as WorkspaceLayoutProjection | null,
   isMobile: false,
   settingsOpen: false,
-  setCurrentDocumentContext: vi.fn(async () => {}),
+  setCurrentDocumentContext: vi.fn<
+    (request: SetCurrentDocumentContextRequest) => Promise<void>
+  >(async () => {}),
   setCurrentWorkspaceTerminal: vi.fn(async () => {}),
+  /** 每次上报附带的客户端标记，单独记录，其余断言只看业务字段。 */
+  clients: [] as {
+    clientId?: string
+    clientHidden?: boolean
+    clientFocused?: boolean
+  }[],
 }))
 
 vi.mock("@/lib/platform", () => ({ isDesktop: () => true }))
 vi.mock("@/lib/api", () => ({
-  setCurrentDocumentContext: mocks.setCurrentDocumentContext,
-  setCurrentWorkspaceTerminal: mocks.setCurrentWorkspaceTerminal,
+  setCurrentDocumentContext: ({
+    clientId,
+    clientHidden,
+    clientFocused,
+    ...request
+  }: SetCurrentDocumentContextRequest) => {
+    mocks.clients.push({ clientId, clientHidden, clientFocused })
+    return mocks.setCurrentDocumentContext(request)
+  },
+  setCurrentWorkspaceTerminal: (
+    terminalId: string | null,
+    visibleIds: string[],
+    client?: { clientId: string; clientHidden: boolean; clientFocused: boolean }
+  ) => {
+    mocks.clients.push({ ...client })
+    return (
+      mocks.setCurrentWorkspaceTerminal as unknown as (
+        ...args: unknown[]
+      ) => Promise<void>
+    )(terminalId, visibleIds)
+  },
 }))
 vi.mock("@/hooks/workspace/use-workspace-layout", () => ({
   useWorkspaceLayoutProjection: () => mocks.layout,
@@ -44,10 +73,11 @@ vi.mock("@/contexts/settings-workspace-context", () => ({
   useSettingsWorkspace: () => ({ isOpen: mocks.settingsOpen }),
 }))
 
+/** 默认是未保存缓冲（查看器会带上正文）；`isDirty=false` 表示由宿主读源文件。 */
 function textTab(
   id: string,
   content: string,
-  isDirty = false
+  isDirty = true
 ): TextFileWorkspaceTab {
   return {
     id,
@@ -162,6 +192,53 @@ function selectLayout(
     fileTabs: WORKSPACE_PANES.flatMap((pane) => fileTabsByPane[pane]),
     activeFileTabId,
   })
+  // 模拟查看器：激活的文件按 file-workspace-panel 的规则登记（未保存才带正文）。
+  const active = WORKSPACE_PANES.flatMap((pane) => fileTabsByPane[pane]).find(
+    (tab) => tab.id === activeFileTabId
+  )
+  useDocumentContextStore.setState({
+    current: active?.path ? { document: documentFor(active) } : null,
+  })
+}
+
+function documentFor(tab: FileWorkspaceTab) {
+  if (tab.kind === "file" && "content" in tab) {
+    return {
+      id: `file:${tab.path}`,
+      kind: tab.previewKind,
+      title: tab.title,
+      path: tab.path,
+      content: tab.isDirty ? tab.content : null,
+    }
+  }
+  return {
+    id: `file:${tab.path}`,
+    kind: "preview" in tab ? tab.preview.kind : tab.kind,
+    title: tab.title,
+    path: tab.path,
+    content: null,
+  }
+}
+
+/** 模拟查看器经 pointer 上报的选区。 */
+function pointAt(
+  path: string,
+  selection: { text: string; startLine: number; endLine: number } | null
+) {
+  useReportedSelection.setState({
+    selection: null,
+    lastSource: selection
+      ? {
+          identity: { type: "file", path },
+          span: {
+            unit: "lines",
+            start: selection.startLine,
+            end: selection.endLine,
+          },
+          excerpt: selection.text,
+        }
+      : null,
+  })
 }
 
 function selectFile(tab: FileWorkspaceTab | null) {
@@ -185,8 +262,10 @@ function selectTerminal(terminalId: string) {
 
 beforeEach(() => {
   vi.useFakeTimers()
+  useReportedSelection.setState({ selection: null, lastSource: null })
   mocks.isMobile = false
   mocks.settingsOpen = false
+  mocks.clients.length = 0
   mocks.setCurrentDocumentContext.mockReset()
   mocks.setCurrentDocumentContext.mockImplementation(async () => {})
   mocks.setCurrentWorkspaceTerminal.mockReset()
@@ -216,16 +295,84 @@ async function flush(ms = 0) {
   })
 }
 
-it("提交 clean 与 dirty 的编辑器缓冲，空文件也是有效快照", async () => {
-  const tab = textTab("notes", "clean-from-GUI")
+it("选区增量绑定已提交的正文；编辑防抖期间选中则立即提交匹配的新正文", async () => {
+  const tab = textTab("draft", "let a = 1")
+  selectFile(tab)
+  render(<WorkspaceCurrentSelection />)
+  await flush()
+  const revision = mocks.setCurrentDocumentContext.mock.calls[0][0].revision
+  expect(revision).toBeTruthy()
+  act(() => pointAt(tab.path, { text: "a", startLine: 1, endLine: 1 }))
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "text",
+    title: "draft",
+    path: tab.path,
+    revision,
+    selection: { text: "a", location: "1:1" },
+  })
+  act(() => pointAt(tab.path, null))
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "text",
+    title: "draft",
+    path: tab.path,
+    revision,
+    clearSelection: true,
+  })
+  act(() => {
+    selectFile(textTab("draft", "let b = 2", true))
+    pointAt(tab.path, { text: "b", startLine: 1, endLine: 1 })
+  })
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "text",
+    title: "draft",
+    path: tab.path,
+    revision: expect.any(String),
+    content: "let b = 2",
+    selection: { text: "b", location: "1:1" },
+  })
+  expect(
+    mocks.setCurrentDocumentContext.mock.calls.at(-1)?.[0].revision
+  ).not.toBe(revision)
+})
+
+it("宿主丢失缓冲后自动补交一次正文和当前选区", async () => {
+  const file = textTab("recover", "unsaved", true)
+  selectFile(file)
+  render(<WorkspaceCurrentSelection />)
+  await flush()
+  const send = mocks.setCurrentDocumentContext
+  send.mockRejectedValueOnce({
+    code: "snapshot_unavailable",
+    message: "workspace editor buffer changed",
+  })
+  act(() => pointAt(file.path, { text: "saved", startLine: 1, endLine: 1 }))
+  await flush()
+  expect(send).toHaveBeenCalledTimes(3)
+  expect(send.mock.calls[1][0].content).toBeUndefined()
+  expect(send.mock.calls[2][0]).toEqual({
+    ...send.mock.calls[1][0],
+    content: "unsaved",
+  })
+  send.mockRejectedValueOnce({ code: "permission_denied", message: "denied" })
+  act(() => pointAt(file.path, null))
+  await flush()
+  expect(send).toHaveBeenCalledTimes(4)
+})
+
+it("clean 文件只交元数据由宿主读源文件，dirty 缓冲带正文，空缓冲也是有效快照", async () => {
+  const tab = textTab("notes", "clean-from-GUI", false)
   selectFile(tab)
   const view = render(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "text",
+    title: "notes",
     path: tab.path,
-    content: "clean-from-GUI",
+    clearContent: true,
+    revision: expect.any(String),
   })
   act(() => selectFile(textTab("notes", "unsaved", true)))
   view.rerender(<WorkspaceCurrentSelection />)
@@ -235,7 +382,7 @@ it("提交 clean 与 dirty 的编辑器缓冲，空文件也是有效快照", as
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
     expect.objectContaining({ content: "unsaved" })
   )
-  act(() => selectFile(textTab("empty", "")))
+  act(() => selectFile(textTab("empty", "", true)))
   view.rerender(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
@@ -256,10 +403,11 @@ it.each(["md", "html"])(
     const view = render(<WorkspaceCurrentSelection />)
     await flush()
     expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-      scope: "workspace",
       kind: "text",
+      title: "preview",
       path: tab.path,
       content: "unsaved-source",
+      revision: expect.any(String),
     })
 
     act(() => useWorkspaceFileStore.setState({ previewFileTabIds: new Set() }))
@@ -270,7 +418,7 @@ it.each(["md", "html"])(
 )
 
 it.each(["pdf", "office", "image"] as const)(
-  "%s 资源预览不提交文本快照，也不触发源文本加载",
+  "%s 资源预览只交元数据，正文由宿主按需抽取",
   async (kind) => {
     const base = textTab("resource", "not-source")
     selectFile({
@@ -293,27 +441,50 @@ it.each(["pdf", "office", "image"] as const)(
     render(<WorkspaceCurrentSelection />)
     await flush()
     expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-      scope: "workspace",
-      kind: "",
-      clear: true,
+      kind,
+      title: "resource",
+      path: `/synthetic/resource.${kind}`,
+      clearContent: true,
+      revision: expect.any(String),
     })
   }
 )
 
-it("不把插件编辑器接管的文件当文本编辑器", async () => {
-  usePluginViewsStore.setState({ editorSuffixes: [".excalidraw"] })
+it("PDF 选区按页上报", async () => {
+  const base = textTab("paper", "")
+  const path = "/synthetic/paper.pdf"
   selectFile({
-    ...textTab("drawing", "{}"),
-    path: "/synthetic/drawing.excalidraw",
+    id: base.id,
+    kind: "file",
+    dataMode: "resource",
+    preview: { kind: "pdf", revision: 1 },
+    folderId: base.folderId,
+    title: base.title,
+    description: null,
+    path,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    readonly: true,
   })
   render(<WorkspaceCurrentSelection />)
   await flush()
-  usePluginViewsStore.setState({ editorSuffixes: [] })
-  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
-    kind: "",
-    clear: true,
-  })
+  act(() =>
+    useReportedSelection.setState({
+      lastSource: {
+        identity: { type: "file", path },
+        span: { unit: "page", page: 3 },
+        excerpt: "abstract",
+      },
+    })
+  )
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      path,
+      selection: { text: "abstract", location: "page:3" },
+    })
+  )
 })
 
 it("中心文件与辅助终端并排时，切到终端保留实际宿主中的 dirty 缓冲", async () => {
@@ -333,15 +504,53 @@ it("中心文件与辅助终端并排时，切到终端保留实际宿主中的 
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
     expect.objectContaining({ path: file.path, content: "unsaved-split" })
   )
-  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null)
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [
+    "split-terminal",
+  ])
 
   act(() => selectLayout({ ...layout, activePane: "conversation" }, file.id))
   view.rerender(<WorkspaceCurrentSelection />)
   await flush(200)
   expect(mocks.setCurrentDocumentContext).toHaveBeenCalledTimes(1)
   expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(
-    "split-terminal"
+    "split-terminal",
+    ["split-terminal"]
   )
+})
+
+it("切回辅助终端时立即提交防抖中的未保存缓冲", async () => {
+  const file = textTab("pending", "saved")
+  const terminal = terminalTab("right")
+  function show(tab: TextFileWorkspaceTab, activePane: WorkspacePane) {
+    selectLayout(
+      {
+        activePane,
+        activeTabByPane: {
+          files: fileRef(tab),
+          conversation: primaryRef(terminal),
+        },
+        fileTabsByPane: { files: [tab] },
+        primaryTabsByPane: { conversation: [terminal] },
+      },
+      tab.id
+    )
+  }
+  show(file, "files")
+  const view = render(<WorkspaceCurrentSelection />)
+  await flush()
+  const dirty = textTab("pending", "draft", true)
+  act(() => show(dirty, "files"))
+  view.rerender(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenCalledTimes(1)
+  act(() => show(dirty, "conversation"))
+  view.rerender(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
+    expect.objectContaining({ content: "draft" })
+  )
+  await flush(200)
+  expect(mocks.setCurrentDocumentContext).toHaveBeenCalledTimes(2)
 })
 
 it.each([null, "closed"])(
@@ -362,7 +571,6 @@ it.each([null, "closed"])(
     render(<WorkspaceCurrentSelection />)
     await flush()
     expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-      scope: "workspace",
       kind: "",
       clear: true,
     })
@@ -410,7 +618,8 @@ it("同 pane 的终端盖住文件时只提交终端，不提交被盖住的 act
     expect.objectContaining({ path: file.path })
   )
   expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(
-    "focused-terminal"
+    "focused-terminal",
+    ["focused-terminal"]
   )
 })
 
@@ -490,7 +699,6 @@ it.each(["closed", "out-of-scope", "loading"])(
     view.rerender(<WorkspaceCurrentSelection />)
     await flush()
     expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-      scope: "workspace",
       kind: "",
       clear: true,
     })
@@ -518,7 +726,6 @@ it("关闭宿主当前文件后不猜另一个文件，等待实际 activeFileTa
   view.rerender(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
@@ -563,7 +770,6 @@ it("Settings 实际遮盖中栏文件时清空，即使文件仍 mounted", async
   view.rerender(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
@@ -591,7 +797,6 @@ it("移动端只在实际挂载文件宿主的分支提交", async () => {
   const view = render(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
@@ -604,15 +809,16 @@ it("移动端只在实际挂载文件宿主的分支提交", async () => {
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
     expect.objectContaining({ path: file.path, content: "mobile-source" })
   )
-  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null)
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [])
 })
 
-it("仅同步当前明确选中的终端，不根据文件或 pane 候选猜终端", async () => {
+it("回到文件时原终端仍可见即可协作，收起面板立即解绑", async () => {
   selectTerminal("synthetic-terminal")
   const view = render(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(
-    "synthetic-terminal"
+    "synthetic-terminal",
+    ["synthetic-terminal"]
   )
   act(() => {
     const file = textTab("focused", "source")
@@ -631,7 +837,33 @@ it("仅同步当前明确选中的终端，不根据文件或 pane 候选猜终�
   })
   view.rerender(<WorkspaceCurrentSelection />)
   await flush()
-  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null)
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [
+    "synthetic-terminal",
+  ])
+  act(() => useAppUiStore.setState({ auxPanelOpen: false }))
+  await flush()
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [])
+})
+
+it("从未聚焦过的终端只要正在旁边显示，也上报为可协作", async () => {
+  const file = textTab("reading", "source")
+  const terminal = terminalTab("launched-terminal")
+  selectLayout(
+    {
+      activeTabByPane: {
+        files: fileRef(file),
+        conversation: primaryRef(terminal),
+      },
+      fileTabsByPane: { files: [file], conversation: [] },
+      primaryTabsByPane: { files: [], conversation: [terminal] },
+    },
+    file.id
+  )
+  render(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [
+    "launched-terminal",
+  ])
 })
 
 it("辅助面板收起时，被盖住的终端不算当前", async () => {
@@ -639,11 +871,12 @@ it("辅助面板收起时，被盖住的终端不算当前", async () => {
   render(<WorkspaceCurrentSelection />)
   await flush()
   expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(
-    "covered-terminal"
+    "covered-terminal",
+    ["covered-terminal"]
   )
   act(() => useAppUiStore.setState({ auxPanelOpen: false }))
   await flush()
-  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null)
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [])
 })
 
 it("移动端辅助面板盖住主区时，主区文件不算当前", async () => {
@@ -659,7 +892,6 @@ it("移动端辅助面板盖住主区时，主区文件不算当前", async () =
   act(() => useAppUiStore.setState({ auxPanelOpen: true }))
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
@@ -676,7 +908,6 @@ it("切选与隐藏立即清空，旧防抖不得反写；OS 失焦不清空", a
   await flush()
   await flush(200)
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
@@ -698,10 +929,41 @@ it("切选与隐藏立即清空，旧防抖不得反写；OS 失焦不清空", a
   act(() => document.dispatchEvent(new Event("visibilitychange")))
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
+})
+
+it("每次上报带同一客户端 id，页面隐藏时标记 clientHidden 交给宿主裁决", async () => {
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true)
+  selectFile(textTab("one", "source"))
+  render(<WorkspaceCurrentSelection />)
+  await flush()
+  const ids = new Set(mocks.clients.map((client) => client.clientId))
+  expect(ids.size).toBe(1)
+  expect([...ids][0]).toBeTruthy()
+  expect(mocks.clients.every((client) => client.clientHidden === false)).toBe(
+    true
+  )
+  expect(mocks.clients.every((client) => client.clientFocused === true)).toBe(
+    true
+  )
+  focus.mockReturnValue(false)
+  mocks.clients.length = 0
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "hidden",
+  })
+  act(() => document.dispatchEvent(new Event("visibilitychange")))
+  await flush()
+  expect(mocks.clients.length).toBeGreaterThan(0)
+  expect(mocks.clients.every((client) => client.clientHidden === true)).toBe(
+    true
+  )
+  expect(mocks.clients.every((client) => client.clientFocused === false)).toBe(
+    true
+  )
+  focus.mockRestore()
 })
 
 it("并排时 OS blur 保留两种投影，页面隐藏清空、再次显示恢复", async () => {
@@ -729,11 +991,10 @@ it("并排时 OS blur 保留两种投影，页面隐藏清空、再次显示恢�
   act(() => window.dispatchEvent(new Event("pagehide")))
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "",
     clear: true,
   })
-  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null)
+  expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(null, [])
 
   act(() => window.dispatchEvent(new Event("pageshow")))
   await flush()
@@ -741,7 +1002,8 @@ it("并排时 OS blur 保留两种投影，页面隐藏清空、再次显示恢�
     expect.objectContaining({ path: file.path, content: "visible-source" })
   )
   expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(
-    "visible-terminal"
+    "visible-terminal",
+    ["visible-terminal"]
   )
 })
 
@@ -827,9 +1089,12 @@ it.each(["file", "terminal"] as const)(
       release()
       await flush()
     }
-    expect(setter).toHaveBeenLastCalledWith(
-      kind === "file" ? { scope: "workspace", kind: "", clear: true } : null
-    )
+    if (kind === "file")
+      expect(setter).toHaveBeenLastCalledWith({
+        kind: "",
+        clear: true,
+      })
+    else expect(setter).toHaveBeenLastCalledWith(null, [])
     view.unmount()
   }
 )
@@ -851,10 +1116,11 @@ it("旧工作区卸载后，迟到的清空不会覆盖新工作区缓冲", asyn
   releaseFirst()
   await flush()
   expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
-    scope: "workspace",
     kind: "text",
+    title: "new",
     path: "/synthetic/new.txt",
     content: "current",
+    revision: expect.any(String),
   })
   newView.unmount()
 })
@@ -876,7 +1142,8 @@ it("旧工作区卸载后，迟到的终端清空不会覆盖新终端", async (
   releaseFirst()
   await flush()
   expect(mocks.setCurrentWorkspaceTerminal).toHaveBeenLastCalledWith(
-    "new-terminal"
+    "new-terminal",
+    ["new-terminal"]
   )
   newView.unmount()
 })

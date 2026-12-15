@@ -20,7 +20,7 @@ import type {
 } from "./terminal-stream"
 import { decodeBase64, EventQueue, snapshotFromWire } from "./terminal-stream"
 import { recordTerminalDroppedBytes } from "./terminal-performance-metrics"
-import { decodeTauriTerminalPacket } from "./tauri-terminal-packet"
+import { decodeTerminalPacket } from "./terminal-packet"
 
 interface WireSnapshot {
   terminalId: string
@@ -152,7 +152,7 @@ export class RemoteTerminalStream implements TerminalStream {
 
     const channel = owner.registerTerminalChannel((packet) => {
       if (detached) return
-      const decoded = decodeTauriTerminalPacket(packet.message)
+      const decoded = decodeTerminalPacket(packet.message)
       if (decoded.type === "invalid") {
         events.push({
           type: "resyncRequired",

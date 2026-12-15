@@ -2,7 +2,7 @@
 
 ## 验证
 
-- 开发态由用户常驻 `pnpm dev` + `pnpm electron:start`（Electron 薄壳拉起 `berth-desktop-host`）；不另起、不杀。
+- 开发态由用户常驻 `pnpm dev` + `pnpm electron:start`（Electron 壳负责窗口、内置浏览器、更新、剪贴板等原生能力，并拉起承载业务的 `berth-desktop-host`）；不另起、不杀。
 - 编译与运行输出：`berth terminal capture -t <dev 终端> --lines 60`。不对 workspace 并行或全量跑 cargo；单 crate 用 `CARGO_BUILD_JOBS=4 cargo check|test -p <crate>`（如 `berth-desktop-host`、`berth-core`、`berth-cli`）。
 - 可以跑：单文件 `pnpm vitest run <file>`、`pnpm exec eslint <file>`、`node --test electron/*.test.cjs`、单 crate `cargo check|test -p <crate>`、pytest。一次一个。
 - 打包与预览：`pnpm build` 静态导出后用 `pnpm electron:pack:linux` / `pnpm electron:build:linux`（由 `electron/scripts/prepare-host.cjs` 准备 `berth-desktop-host`、`berth-cli` 与 `out/`）。
@@ -12,7 +12,7 @@
 ## 红线
 
 - Agent 启动失败不改 Berth，查 `~/.berth/tools/<id>/launch.js`、`launchbar.json`、`experts/`。
-- 不按 Agent id / 品牌名在 Rust 或 React 里分支；扩展契约字段。会话来源用插件 `sessions.json` 声明。
+- 不按 Agent id 在 Rust 或 React 里分支；扩展契约字段。按接口协议（`anthropic` / `gemini` / `openai-chat`）分支不在此列。会话来源用插件 `sessions.json` 声明。
 - 删除模块登记 `docs/REMOVED.md`；平时不读它。
 - 密钥不硬编码，敏感信息经 `src-tauri/core/berth-core/src/platform/keyring_store.rs`。
 - 用户能点到的操作必须走得完，不留死入口。
@@ -25,8 +25,8 @@
 
 - 静态导出：禁止动态路由 `[param]`，用查询参数。
 - 用户可见文本双语：`src/i18n/messages/en.json` + `zh-CN.json`。
-- 调后端走 `src/lib/transport/`，不直接 `fetch` / `invoke`。
-- 模板字符串里 NUL 写 `\u0000`，不写 `\0` / `\x00`（SWC 会压成非法 `\00`，0.38.7 卡启动页）。
+- 调后端走 `src/lib/transport/`，不直接 `fetch`（eslint 把关）；桌面原生能力走 `src/lib/desktop/`，不在别处碰 `window.berthDesktop`。
+- 模板字符串里 NUL 写 `\u0000`，不写 `\0` / `\x00`（SWC 会压成非法 `\00`，0.38.7 卡启动页；eslint 与 `scripts/check-out-js.mjs` 把关）。
 - 侧栏视图选项只放顶栏：`SidebarHeaderTabs` / `SidebarHeaderActions` / `SidebarHeaderButton`。
 - 阅读区页面的工具栏：宽控件（分页、筛选、搜索）用 `FileViewerToolbar`，图标开关用 `FileTabButton`（tab 栏右侧）；不放就不占位。通用文件操作由 `capabilities` 声明，不在 `file-workspace-header.tsx` 按 tab 类型分支。
 - 列表用文件列表行，不用卡片；样式用主题 token。
@@ -36,11 +36,13 @@
 
 ## Rust `src-tauri/`
 
+- `src-tauri/` 是历史目录名，Tauri 壳已移除（桌面壳是 `electron/`）；线上命令形状沿用原 Tauri IPC（camelCase 参数），不改。
+
 - 桌面壳（`electron/`）与 `berth-desktop-host` / 前端的桥接契约以 `electron/contracts.d.ts` 为唯一真源；改接口先改契约。
-- GUI 不启动 `berth` 子进程复用逻辑，不做 GUI → CLI → GUI 回环；CLI 要桌面能力用 `berth-control-proto`。
-- 路径只从 `src-tauri/core/berth-core/src/platform/paths.rs` 取。dev 数据在 `~/.berth-dev`，不拷进 `~/.berth`。
+- Electron / `berth-desktop-host` 不启动 `berth` CLI 子进程复用逻辑，不做 GUI → CLI → GUI 回环；CLI 要桌面能力用 `berth-control-proto`。
+- 路径只从 `src-tauri/core/berth-core/src/platform/paths.rs` 取；Electron 要用的路径由宿主握手下发（如 `logsDir`），不自行推导。dev 数据在 `~/.berth-dev`，不拷进 `~/.berth`。
 - 用户资产（experts、prompts、skills、mcp、memory、tools、plugins、插件 `state/<id>`）只用 `berth_home_dir()` / `plugin_state_dir()`；`core.data_dir` 只放数据库、凭证、日志、socket、组网身份。正式版两者是不同目录，dev 里相同测不出来；`scripts/check-berth-home-paths.sh` 把关。
-- 优先扩展已有 command；不新增 `tmp_*`、`*_v2`、`*_for_<task>`、一次性或无调用方的 command。
+- 优先扩展已有 command；不新增 `tmp_*`、`*_v2`、`*_for_<task>`、一次性或无调用方的 command。新命令在所属领域 `routes!` 登记；前端调用的命令是否有处理方由 `berth-desktop-host` 的 `frontend_commands` 测试校验。
 - 已执行的迁移不改，新增迁移 `m{YYYYMMDD}_{NNN}_{description}.rs`。
 
 ## 终端 `src-tauri/terminal/`

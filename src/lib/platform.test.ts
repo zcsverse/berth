@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("./transport", () => ({
   isDesktop: mocks.isDesktop,
+  // 与 detect.ts 的定义一致：有宿主后端且不是远程浏览器
+  isLocalDesktop: () => mocks.isDesktop() && !mocks.isRemoteBrowser(),
   getTransport: vi.fn(),
 }))
 

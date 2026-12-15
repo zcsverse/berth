@@ -29,6 +29,7 @@ use crate::sessions::{
     NativeConversationPage, NativeConversationPageRequest, NativeFilePageCursor, ParseError,
 };
 // 声明类型与 selector 语义在 berth-tool-core，CLI `berth session last` 共用同一份。
+use berth_tool_core::paths::expand_tilde;
 use berth_tool_core::sessions::*;
 
 impl From<SessionSpecError> for ParseError {
@@ -299,7 +300,7 @@ impl DeclarativeSessionParser {
         validate_spec(storage, &spec)?;
         Ok(Some(Self {
             agent_type,
-            root: expand_path(&spec.path),
+            root: expand_tilde(&spec.path),
             spec,
         }))
     }
@@ -1236,7 +1237,7 @@ pub fn declared_agent_types() -> Vec<AgentType> {
 pub fn declared_session_sources() -> Vec<DeclaredSessionSource> {
     let mut sources = Vec::new();
     for session in declared_sessions() {
-        let root = expand_path(&session.spec.path);
+        let root = expand_tilde(&session.spec.path);
         let is_file = matches!(session.storage, Storage::Sqlite)
             || root.is_file()
             || root.extension().and_then(|value| value.to_str()) == Some("jsonl");

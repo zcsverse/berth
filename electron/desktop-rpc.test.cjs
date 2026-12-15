@@ -28,6 +28,7 @@ const {
   applyNativeThemeSource,
   registerPowerMonitorEvents,
   registerNativeIpcHandlers,
+  resolveLogsDir,
 } = require("./native-capabilities.cjs")
 const {
   loadWindowState,
@@ -147,6 +148,7 @@ test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启�
         rpcToken: `rpc-secret-token-${spawnCount}`,
         pluginToken: `plugin-secret-token-${spawnCount}`,
         pid: 1000 + spawnCount,
+        logsDir: "/fake/data/logs",
       })
       children.push(child)
       return child
@@ -173,6 +175,7 @@ test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启�
   assert.equal(info.port, 40001)
   assert.equal(info.rpcToken, "rpc-secret-token-1")
   assert.equal(info.pluginToken, "plugin-secret-token-1")
+  assert.equal(info.logsDir, "/fake/data/logs")
   assert.equal(info.sessionToken, "sess-secret-for-boot-secret-token-1")
 
   // 公开信息绝不含任何 token
@@ -1024,4 +1027,10 @@ test("shouldInjectHostAuthHeader 仅放行主窗口 mainFrame，拒绝沙箱 ifr
     ),
     false
   )
+})
+
+test("resolveLogsDir 只认宿主握手下发的 logsDir", () => {
+  assert.equal(resolveLogsDir({ logsDir: "/data/logs" }), "/data/logs")
+  assert.throws(() => resolveLogsDir(null))
+  assert.throws(() => resolveLogsDir({ logsDir: "" }))
 })

@@ -76,7 +76,7 @@ function hasUserActivation(): boolean {
 
 /**
  * 在点击手势里同步写入 text/plain + text/html。
- * 不走 ClipboardItem 自定义类型：WebKit / Tauri 会抛 NotAllowedError。
+ * 不走 ClipboardItem 自定义类型：WebKit（Safari）会抛 NotAllowedError。
  */
 function writeViaCopyEvent(plain: string, html: string): boolean {
   if (typeof document === "undefined") return false

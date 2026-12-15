@@ -176,9 +176,9 @@ function parseExternalUrl(rawUrl: string): URL | null {
 
   if (trimmed.startsWith("//")) {
     // Protocol-relative: pin to https rather than the page protocol — the
-    // Tauri page origin (CEF: http://tauri.localhost) would otherwise
-    // downgrade these to plain http, and the desktop opener capability only
-    // allows concrete http(s) URLs.
+    // page origin (`berth-app://app` in Electron, plain http on remote pages)
+    // would otherwise yield a non-https URL; the opener only gets concrete
+    // http(s) URLs.
     try {
       return new URL(`https:${trimmed}`)
     } catch {
@@ -205,8 +205,8 @@ function getAllowedExternalProtocol(rawUrl: string): string | null {
 }
 
 /**
- * True when the current window has no access to the Tauri opener plugin
- * (pure web, or a Tauri window bound to a remote codeg-server).
+ * True when the current window has no Berth host to open URLs through
+ * (plain web page).
  */
 function isWebOpenerEnvironment(): boolean {
   return !isDesktop()
@@ -324,8 +324,12 @@ export function useOpenLinkOrFile() {
             deviceName = name
             cancel = stop
           })
+          // 知识库是全局的，原件标签也钉成全局：切到哪个项目都在
           if (path)
-            await openFilePreview(path, { page: source.page ?? undefined })
+            await openFilePreview(path, {
+              page: source.page ?? undefined,
+              lifetime: "global",
+            })
         } catch (error) {
           toast.error(t("errorFailedOpen"), {
             description:

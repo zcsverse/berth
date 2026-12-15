@@ -1463,7 +1463,7 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
   // the subscription effect below can depend only on `folder` — NOT on fetchLog /
   // refreshBranches / refreshCurrentUser, whose identities change on every branch
   // or author switch. Without this, each filter change would tear down and
-  // re-register all three Tauri listeners (and widen the async-subscribe leak
+  // re-register all three event listeners (and widen the async-subscribe leak
   // window below); with it, the listeners persist across filter changes and
   // always call the latest fetchLog (current branch/author).
   const onGitEventRef = useRef<() => void>(() => {})
@@ -1480,7 +1480,7 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
   // Refresh branches & log on branch change, commit, or push. Keyed on the
   // numeric folder id (not the folder object) so a same-id object replacement
   // from the active-folder context can't churn the subscriptions or open a brief
-  // window where a git event is missed. subscribe() is async (a Tauri IPC round
+  // window where a git event is missed. subscribe() is async (a host round
   // trip), so this effect can be cleaned up before a subscription resolves: the
   // `cancelled` flag both silences a callback that fires after cleanup and makes
   // a listener that RESOLVES after cleanup detach itself immediately, instead of

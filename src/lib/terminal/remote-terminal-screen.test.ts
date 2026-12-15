@@ -4,13 +4,14 @@
  * 区分"字节消费"(sink 收到)与"屏幕状态"(xterm buffer 渲染结果):
  * 确定性 ANSI 标记(每行唯一)在 resize 前/中/后各应用恰好一次——
  * 丢失 = 行缺失,重复 = 行重复,乱序 = 行序错乱。
- * 与 tauri-terminal-stream-composite.test.ts 共用门闩基建,但 sink 是
+ * 与 remote-terminal-stream-composite.test.ts 共用门闩基建,但 sink 是
  * 真实 @xterm/xterm 实例(与 scrollback contract 测试同一模式)。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Terminal } from "@xterm/xterm"
 import type { Transport } from "@/lib/transport/types"
-import { TauriTerminalStream } from "@/lib/terminal/tauri-terminal-stream"
+import { getRemoteBrowserBridge } from "@/lib/transport/detect"
+import { RemoteTerminalStream } from "@/lib/terminal/remote-terminal-stream"
 import {
   __setTerminalStreamForTests,
   resetTerminalRuntimeStore,
@@ -33,7 +34,8 @@ vi.mock("@/lib/transport/detect", async (importOriginal) => {
       subscribe: () => () => {},
       registerTerminalChannel: (handler: (packet: unknown) => void) => {
         const channel: { onmessage: ((packet: unknown) => void) | null } = {
-          onmessage: handler,
+          onmessage: (packet: unknown) =>
+            handler({ index: 0, message: packet }),
         }
         channelState.channels.push(channel)
         const channelId = channelState.nextId++
@@ -170,7 +172,9 @@ describe("T1 screen-state assertions (adapter × runtime × xterm)", () => {
       },
       isDesktop: () => true,
     } as unknown as Transport
-    __setTerminalStreamForTests(new TauriTerminalStream(transport) as never)
+    __setTerminalStreamForTests(
+      new RemoteTerminalStream(transport, getRemoteBrowserBridge()!) as never
+    )
 
     const actions = useTerminalRuntimeStore.getState()
     await actions.attachTerminal("t1")
@@ -267,7 +271,9 @@ describe("T1 screen-state assertions (adapter × runtime × xterm)", () => {
       },
       isDesktop: () => true,
     } as unknown as Transport
-    __setTerminalStreamForTests(new TauriTerminalStream(transport) as never)
+    __setTerminalStreamForTests(
+      new RemoteTerminalStream(transport, getRemoteBrowserBridge()!) as never
+    )
 
     const actions = useTerminalRuntimeStore.getState()
     await actions.attachTerminal("t1")

@@ -928,7 +928,7 @@ pub async fn resolve_workspace_reference(
 
     // Absolute or `~` reference: stat directly, no walk needed.
     let abs_query = if query.starts_with('/') || query.starts_with('~') {
-        Some(expand_home(&query))
+        Some(berth_tool_core::paths::expand_tilde(&query))
     } else if query.len() > 2 && query.as_bytes()[1] == b':' && query.contains(':') && {
         // Windows drive path like `C:/x` or `C:\x`.
         query.as_bytes()[0].is_ascii_alphabetic()
@@ -1038,20 +1038,6 @@ pub async fn resolve_workspace_reference(
     } else {
         suffix
     })
-}
-
-/// Expand a leading `~` using the OS home directory; other prefixes pass
-/// through unchanged (the caller only invokes this for absolute refs).
-fn expand_home(query: &str) -> PathBuf {
-    if query == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(query));
-    }
-    if let Some(rest) = query.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(query)
 }
 
 pub async fn read_file_base64(

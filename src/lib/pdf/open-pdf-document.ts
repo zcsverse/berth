@@ -93,7 +93,7 @@ async function openPdfDocumentAttempt(
 ): Promise<PdfDocumentSession> {
   if (request.signal.aborted) throw new DOMException("Aborted", "AbortError")
   const { getDocument, GlobalWorkerOptions, PDFDataRangeTransport } =
-    await import("pdfjs-dist")
+    await import("pdfjs-dist/legacy/build/pdf.mjs")
   let source: PdfSource
   try {
     source = await openPdfSource(request.file)

@@ -24,6 +24,7 @@ vi.mock("@/lib/plugins/plugin-views", () => ({
 }))
 
 import { readWorkspaceFileBase64 } from "@/lib/api"
+import { runPluginAction } from "@/lib/plugins/plugin-views"
 import {
   connectPluginPage,
   handlePageCall,
@@ -329,6 +330,21 @@ describe("connectPluginPage", () => {
     expect(event.ctrlKey).toBe(true)
     expect(event.target).toBe(frame)
     window.removeEventListener("keydown", seen)
+    connection.dispose()
+  })
+
+  it("replies with the message of plain-object transport errors", async () => {
+    vi.mocked(runPluginAction).mockRejectedValueOnce({
+      code: "task_execution_failed",
+      message: "not a function",
+    })
+    const { posted, fromPage, connection } = mount()
+    fromPage({ id: 7, method: "scripts.run", params: { script: "a.js" } })
+    await vi.waitFor(() => expect(posted).toHaveLength(1))
+    expect(posted[0]).toMatchObject({
+      id: 7,
+      error: { message: "not a function", data: { reason: "internal" } },
+    })
     connection.dispose()
   })
 

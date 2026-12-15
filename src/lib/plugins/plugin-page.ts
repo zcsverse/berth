@@ -1,4 +1,5 @@
 import { readWorkspaceFileBase64 } from "@/lib/api"
+import { toErrorMessage } from "@/lib/app-error"
 import { openPdfSource, type PdfSource } from "@/lib/pdf/pdf-source"
 import { openUrl } from "@/lib/platform"
 import { getElectronBridge } from "@/lib/desktop/platform"
@@ -578,7 +579,8 @@ export function connectPluginPage(
               id,
               error: {
                 code: -32001,
-                message: error instanceof Error ? error.message : String(error),
+                // 传输层报的是 `{ code, message }` 普通对象，不是 Error
+                message: toErrorMessage(error),
                 data: {
                   reason:
                     error instanceof PageError ? error.reason : "internal",

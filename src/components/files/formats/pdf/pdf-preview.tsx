@@ -89,7 +89,7 @@ const MIN_SCALE = 0.1
 const MAX_SCALE = 3
 const SCALE_STEP = 1.2
 
-type PdfViewerModule = typeof import("pdfjs-dist/web/pdf_viewer.mjs")
+type PdfViewerModule = typeof import("pdfjs-dist/legacy/web/pdf_viewer.mjs")
 type PdfViewerInstance = InstanceType<PdfViewerModule["PDFViewer"]>
 type PdfjsModule = typeof import("pdfjs-dist")
 
@@ -178,7 +178,8 @@ export function PdfPreview({
   useEffect(() => {
     installSafeGetComputedStyle()
     let cancelled = false
-    void import("pdfjs-dist")
+    // legacy 构建自带 polyfill（如 Map.getOrInsertComputed），Electron 内置 Chromium 缺这些新 API
+    void import("pdfjs-dist/legacy/build/pdf.mjs")
       .then((pdfjsLib) => {
         ;(
           globalThis as typeof globalThis & {
@@ -186,7 +187,7 @@ export function PdfPreview({
           }
         ).pdfjsLib = pdfjsLib
         pdfjsRef.current = pdfjsLib
-        return import("pdfjs-dist/web/pdf_viewer.mjs")
+        return import("pdfjs-dist/legacy/web/pdf_viewer.mjs")
       })
       .then((module) => {
         if (!cancelled) setViewerModule(module)

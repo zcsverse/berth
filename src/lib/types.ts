@@ -769,12 +769,12 @@ export interface DbConversationDetail {
   } | null
 }
 
-/** Mirrors Rust `ConversationKind` (src-tauri/src/db/entities/conversation.rs).
+/** Mirrors Rust `ConversationKind` (src-tauri/project/berth-project-core/src/entities/conversation.rs).
  *  `loop` rows belong to the Loop Engineering workbench and never appear in
  *  the sidebar list; `delegate` rows nest under their parent's tool-call view. */
 export type ConversationKind = "regular" | "chat" | "loop" | "delegate"
 
-/** Mirrors Rust `FolderKind` (src-tauri/src/db/entities/folder.rs).
+/** Mirrors Rust `FolderKind` (src-tauri/project/berth-project-core/src/entities/folder.rs).
  *  `loop_worktree` is reserved for M2+ — add it here when the variant lands. */
 export type FolderKind = "regular" | "chat"
 
@@ -1440,11 +1440,8 @@ export interface CurrentDocumentSelection {
   location?: string | null
 }
 
-export type SetCurrentDocumentContextRequest = (
-  | { scope?: "conversation"; conversationId: number }
-  | { scope: "workspace"; conversationId?: never }
-) & {
-  /** Clear the document for the selected scope. */
+export type SetCurrentDocumentContextRequest = {
+  /** Clear the workspace's current document. */
   clear?: boolean
   kind: string
   title?: string
@@ -1459,6 +1456,11 @@ export type SetCurrentDocumentContextRequest = (
   selection?: CurrentDocumentSelection | null
   /** Explicitly clear a previous selection instead of preserving it. */
   clearSelection?: boolean
+  /** Reporting page instance; a hidden page cannot overwrite the foreground page's state. */
+  clientId?: string
+  clientHidden?: boolean
+  /** Only the focused page (or the current owner) may take over workspace state. */
+  clientFocused?: boolean
 }
 
 export interface GitPushResult {

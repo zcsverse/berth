@@ -114,6 +114,10 @@ export function useMarkdownLivePreview({
       setExtension(
         m.markdownLivePreview({
           onLinkClick: (url) => {
+            if (/^berth:\/\//i.test(url)) {
+              void context.current.openLinkOrFile(url)
+              return
+            }
             if (isRemote(url)) {
               void openUrl(url.startsWith("//") ? `https:${url}` : url)
               return

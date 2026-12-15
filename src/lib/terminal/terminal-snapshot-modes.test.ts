@@ -1,5 +1,5 @@
 /**
- * 宿主快照（src-tauri/src/terminal/snapshot.rs）对全屏应用的字节约定：
+ * 宿主快照（src-tauri/core/berth-core/src/terminal/snapshot.rs）对全屏应用的字节约定：
  * 普通屏历史 → `?1049h` → 按行定位的全屏内容 → 模式 → 光标。
  * 画到 reset 后的真实 xterm 上，必须回到全屏 + 鼠标/方向键模式，退出后普通屏仍在。
  */

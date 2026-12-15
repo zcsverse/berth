@@ -56,17 +56,17 @@ import {
   type WorkspaceBgFillMode,
 } from "@/lib/workspace/workspace-background"
 
-import { isDesktopApp } from "@/lib/desktop/platform"
+import { isLocalDesktop } from "@/lib/platform"
 
 function syncTrafficLightPosition(zoom: number) {
-  if (!isDesktopApp()) return
+  if (!isLocalDesktop()) return
   import("@/lib/api").then((t) =>
     t.updateTrafficLightPosition(zoom).catch(() => {})
   )
 }
 
 function syncAppearanceMode(mode: string) {
-  if (!isDesktopApp()) return
+  if (!isLocalDesktop()) return
   import("@/lib/api").then((t) => t.updateAppearanceMode(mode).catch(() => {}))
 }
 
@@ -601,7 +601,7 @@ export function AppearanceProvider({
       if (e.key === STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION) {
         void reloadWorkspaceBackgroundImage()
       }
-      // Sync appearance mode to Tauri DB when changed in another window
+      // Sync appearance mode to the backend DB when changed in another window
       if (e.key === "theme") {
         syncAppearanceMode(e.newValue ?? "system")
       }

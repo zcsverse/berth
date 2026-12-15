@@ -22,7 +22,7 @@ vi.mock("@/lib/api", () => ({
   updateGitHubAccounts,
 }))
 
-// openUrl 会动态 import Tauri 插件,jsdom 下不可用
+// openUrl 会动态 import 内置浏览器模块,jsdom 下不可用
 vi.mock("@/lib/platform", () => ({ openUrl: vi.fn() }))
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))

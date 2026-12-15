@@ -67,7 +67,6 @@ import {
 import { isDesktop } from "@/lib/transport"
 import { emitAttachFileToSession } from "@/lib/agent/session-attachment-events"
 import {
-  cssDropPoint,
   isOwnNativeDrag,
   markOwnNativeDrag,
   resolveFileTreeDropZone,
@@ -466,14 +465,12 @@ export function FileTreeTab({
     kind: "file" | "dir"
     parentDir: string
   } | null>(null)
-  // Desktop-only: true once our drag has ended but its source is still retained
-  // for the trailing native DRAG_DROP (which arrives after `dragend`). The next
-  // drag to *enter* the webview evicts the retained source so an unrelated
-  // (also path-less) foreign drop can't replay a cancelled tree drag.
+  // 对方文件改走系统拖动（startFileDrag）后为 true：这次拖动没有 dragend，源要留给随后的桌面
+  // 拖放事件；下一次拖动进入窗口时据此清掉残留的源，免得无关的放下重放它。
   const dragEndedRef = useRef(false)
   // 拖动中的合法放置目录（相对路径；"" = 根），经 DropDirContext 广播给各行高亮；没有落点时为 null。
   const [dropDir, setDropDir] = useState<string | null>(null)
-  // 当前原生拖动是不是系统文件（带路径）；打开的是不是对方项目（Tauri 监听只订一次，按 ref 读）。
+  // 当前原生拖动是不是系统文件（带路径）；打开的是不是对方项目（桌面拖放监听只订一次，按 ref 读）。
   const osDragRef = useRef(false)
   const deviceRootRef = useRef(false)
   useEffect(() => {
@@ -1241,47 +1238,9 @@ export function FileTreeTab({
     [dragDeviceFileOut, folder?.path]
   )
 
-  // 桌面端的放置高亮：WebKit 拖动时不发目标侧的 dragover，但源侧的 `drag` 事件带着光标位置，据此命中。
-  const onEntryDrag = useCallback((clientX: number, clientY: number) => {
-    if (!isDesktop()) return
-    // Some `drag` frames report (0,0) before the cursor is tracked — ignore them
-    // so a stray frame doesn't flicker the highlight off.
-    if (clientX === 0 && clientY === 0) return
-    const src = dragSourceRef.current
-    if (!src) {
-      setDropDir(null)
-      return
-    }
-    const zone = resolveFileTreeDropZone(
-      document.elementFromPoint(clientX, clientY)
-    )
-    setDropDir(
-      zone?.kind === "dir" && canMoveEntry(src, zone.destDir)
-        ? zone.destDir
-        : null
-    )
-    useWorkspaceLayoutStore
-      .getState()
-      .setTreeDropOver(treeDropOverAt(clientX, clientY, src.kind))
-  }, [])
-
   const onEntryDragEnd = useCallback(() => {
-    // On desktop the HTML5 `drop` never fires — Tauri's webview consumes the OS
-    // drop before WebKit dispatches it — so the drag is committed later from the
-    // native DRAG_DROP event, which arrives *after* this `dragend` and still
-    // needs the source. Keep it and mark the drag ended so a subsequent foreign
-    // drag entering the webview evicts the now-stale source (see the DRAG_ENTER
-    // listener) rather than letting an unrelated path-less drop replay it. On
-    // the web the DOM `drop` handler has already committed synchronously by now,
-    // so clearing here just tidies up after a drop or a cancel.
-    if (isDesktop()) {
-      dragEndedRef.current = true
-    } else {
-      dragSourceRef.current = null
-    }
-    // Drop the highlight on any drag end (including cancel). `dragend` fires on
-    // desktop even though `drop` doesn't, and precedes the trailing native
-    // DRAG_DROP; the pending move still reads the retained dragSourceRef.
+    // Chromium 先派发 drop 再派发 dragend：放下时 drop 已同步提交，这里只收尾（含取消）。
+    dragSourceRef.current = null
     setDropDir(null)
     useWorkspaceLayoutStore.getState().setTreeDropOver(null)
   }, [])
@@ -1323,9 +1282,8 @@ export function FileTreeTab({
     [folder?.path, folderId, openFilePreview, t]
   )
 
-  // 网页端放到分栏上：树和插件页自己接的 drop 已 preventDefault，这里只管剩下的。
+  // 树内拖动放到分栏上：树和插件页自己接的 drop 已 preventDefault，这里只管剩下的。
   useEffect(() => {
-    if (isDesktop()) return
     const overAt = (event: DragEvent) => {
       const src = dragSourceRef.current
       return src && !event.defaultPrevented
@@ -1358,18 +1316,13 @@ export function FileTreeTab({
   }, [commitPaneDrop])
 
   const treeDndValue = useMemo<TreeDndHandlers>(
-    () => ({ onEntryDragStart, onEntryDrag, onEntryDragEnd }),
-    [onEntryDragStart, onEntryDrag, onEntryDragEnd]
+    () => ({ onEntryDragStart, onEntryDragEnd }),
+    [onEntryDragStart, onEntryDragEnd]
   )
 
-  // Desktop commit path. Tauri's webview drag-drop handler always reports the
-  // OS drop as handled, so WebKit never dispatches an HTML5 `drop` to the DOM
-  // and the tree/composer `onDrop` handlers (which drive the web path) never
-  // run. Tauri does emit its own drag-drop event for the same gesture, so we
-  // finish an in-flight tree drag here: an internal drag reports no `paths`
-  // (only OS file drops carry paths — those belong to the composer's uploader),
-  // and we hit-test the drop coordinates against the `data-tree-drop-*` markers
-  // to decide between a directory move and a composer insert.
+  // 桌面拖放事件（preload 只转发带系统文件的拖动）的提交：系统文件拖进对方项目即传过去；
+  // 对方文件经 startFileDrag 拖回窗口时路径是自己的缓存，按树内拖动按坐标命中
+  // `data-tree-drop-*` 提交。普通的树内拖动走上面的 DOM drop，不经这里。
   const commitDesktopDrop = useCallback(
     (droppedPaths: string[], position: { x: number; y: number }) => {
       // 自己发起的系统拖动放回窗口：按树内拖动处理，缓存路径不是用户要传的文件。
@@ -1404,8 +1357,7 @@ export function FileTreeTab({
       if (!rootPath) return
       const zone = hit()
       if (!zone) {
-        const point = cssDropPoint(position)
-        const over = treeDropOverAt(point.x, point.y, src.kind)
+        const over = treeDropOverAt(position.x, position.y, src.kind)
         if (over) void commitPaneDrop(over, src.relPath)
         return
       }
@@ -1433,7 +1385,7 @@ export function FileTreeTab({
     },
     [commitPaneDrop, folder?.path, handleMoveEntry, t]
   )
-  // Read at event time so the Tauri listener can subscribe once (below) yet
+  // Read at event time so the desktop file-drop listener can subscribe once (below) yet
   // always see the latest folder / move handler.
   const commitDesktopDropRef = useRef(commitDesktopDrop)
   useEffect(() => {
@@ -1442,12 +1394,7 @@ export function FileTreeTab({
 
   useEffect(() => {
     if (!isDesktop()) return
-    // Which directory zone (relative path; "" = root) the drag is over, or
-    // null. Mirrors commitDesktopDrop's hit-test but for the live highlight:
-    // same authoritative-CSS-pixel scaling (macOS window points already equal
-    // CSS px; elsewhere physical ÷ DPR), and only a *droppable* directory
-    // (canMoveEntry) lights up — hovering a file, the composer, or an invalid
-    // target clears it.
+    // 拖动所在的可放置目录（相对路径；"" = 根），没有则 null；只有 canMoveEntry 允许的目录才高亮。
     const resolveNativeDropDir = (position: {
       x: number
       y: number
@@ -1477,11 +1424,16 @@ export function FileTreeTab({
           // 系统文件的放置提示归 useOsFileDropToTerminals。
           if (osDragRef.current) return
           const src = dragSourceRef.current
-          const point = cssDropPoint(payload.position)
           useWorkspaceLayoutStore
             .getState()
             .setTreeDropOver(
-              src ? treeDropOverAt(point.x, point.y, src.kind) : null
+              src
+                ? treeDropOverAt(
+                    payload.position.x,
+                    payload.position.y,
+                    src.kind
+                  )
+                : null
             )
           break
         }

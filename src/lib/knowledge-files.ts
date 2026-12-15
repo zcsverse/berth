@@ -30,6 +30,11 @@ export function parseKnowledgeFileUri(uri: string): KnowledgeFileRef | null {
   return { nodeId: match[1], path, page: page && page > 0 ? page : null }
 }
 
+/** 正文里第一个原件链接（Markdown 链接或裸链接），没有返回 `null`。 */
+export function findKnowledgeFileUri(markdown: string): string | null {
+  return markdown.match(/berth:\/\/file\/[^\s)>\]]+/i)?.[0] ?? null
+}
+
 /** 原件所在设备不在本机设备列表里（未入同一组网或尚未同步）。 */
 export class KnowledgeFileDeviceUnknown extends Error {}
 

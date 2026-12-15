@@ -272,8 +272,12 @@ function main() {
       dereference: true,
     })
 
-    // 复制托盘与窗口图标到 resources/icons/，保证打包态可见而非退化为透明占位图。
-    for (const iconName of ["32x32.png", "icon.png"]) {
+    // 复制托盘单色模板图标与窗口图标到 resources/icons/，保证打包态可见而非退化为透明占位图。
+    for (const iconName of [
+      "tray-icon-template.png",
+      "32x32.png",
+      "icon.png",
+    ]) {
       const srcIcon = path.join(REPO_ROOT, "src-tauri", "icons", iconName)
       if (fs.existsSync(srcIcon)) {
         fs.copyFileSync(srcIcon, path.join(ICONS_OUT_DIR, iconName))

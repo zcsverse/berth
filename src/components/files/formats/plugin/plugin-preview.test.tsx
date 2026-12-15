@@ -33,6 +33,7 @@ const subscriptions = vi.hoisted(
 )
 vi.mock("@/lib/transport", () => ({
   isDesktop: vi.fn(),
+  isLocalDesktop: () => false,
   isRemoteBrowser: () => false,
   getTransport: () => ({
     subscribe: (event: string, handler: (payload: unknown) => void) => {

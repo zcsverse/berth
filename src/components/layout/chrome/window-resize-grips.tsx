@@ -1,8 +1,8 @@
 "use client"
 
 import { useEffect, useState, type CSSProperties } from "react"
-import { getElectronBridge, isDesktopApp } from "@/lib/desktop"
-import { getCurrentWindow } from "@/lib/platform"
+import { getElectronBridge } from "@/lib/desktop"
+import { getCurrentWindow, isLocalDesktop } from "@/lib/platform"
 import { usePlatform } from "@/hooks/use-platform"
 import { WINDOW_CONTROLS_WIDTH } from "@/components/layout/chrome/window-controls"
 
@@ -94,7 +94,7 @@ export function WindowResizeGrips() {
   // 优先于 navigator UA 判定，确保 macOS 与 Windows 首帧起绝不渲染热区遮罩。
   const electronPlatform = getElectronBridge()?.platform
   const isLinuxDesktop =
-    isDesktopApp() &&
+    isLocalDesktop() &&
     (electronPlatform ? electronPlatform === "linux" : isLinux)
 
   useEffect(() => {

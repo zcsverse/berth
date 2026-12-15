@@ -84,7 +84,7 @@ describe("device routing", () => {
     })
     expect(routed?.deviceId).toBe(4)
     expect(routed?.args.terminalId).toBe("abc.1")
-    // 类实例（Tauri Channel）原样保留，不被深拷贝成普通对象。
+    // 类实例原样保留，不被深拷贝成普通对象。
     expect(routed?.args.onOutput).toBe(channel)
     expect(parseDeviceRef(devicePath(4, "/srv/a"))).toEqual({
       deviceId: 4,

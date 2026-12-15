@@ -1,27 +1,17 @@
-import { isDesktop, getTransport } from "./transport"
-import { isRemoteBrowser } from "./transport/detect"
+import { isDesktop, isLocalDesktop, getTransport } from "./transport"
 import type { UnsubscribeFn } from "./transport/types"
 import {
-  getDesktopWindow,
+  getCurrentWindow,
   getElectronBridge,
   isBuiltinBrowserAvailable,
-  isElectronApp,
-  type DesktopWindowHandle,
 } from "./desktop/platform"
 
 /**
  * Platform-aware API wrappers for the desktop-only product.
+ * 运行环境判断只有两个：`isDesktop`（有宿主后端，含远程浏览器）与 `isLocalDesktop`（本机 Electron 窗口），定义见 `transport/detect.ts`。
  */
 
-export { isDesktop }
-
-/**
- * 本机桌面窗口。远程浏览器里 shim 也让 `isDesktop()` 为真（调用都转发给宿主），但系统文件框、
- * 在文件管理器中显示、重启等只能开在宿主桌面上：这类入口按它分流到浏览器替代或不显示。
- */
-export function isLocalDesktop(): boolean {
-  return isDesktop() && !isRemoteBrowser()
-}
+export { getCurrentWindow, isDesktop, isLocalDesktop }
 
 /**
  * Subscribe to backend events via transport.
@@ -56,7 +46,7 @@ export async function openUrl(
   options?: { external?: boolean }
 ): Promise<void> {
   if (!options?.external && isLocalDesktop() && /^https?:\/\//i.test(url)) {
-    if (isElectronApp() && !(await isBuiltinBrowserAvailable())) {
+    if (!(await isBuiltinBrowserAvailable())) {
       await openExternalUrl(url)
       return
     }
@@ -158,12 +148,4 @@ export async function confirmDialog(message: string): Promise<boolean> {
     return window.confirm(message)
   }
   return false
-}
-
-/**
- * 获取当前桌面窗口句柄（Electron 走 `window.berthDesktop.window`）。
- */
-export async function getCurrentWindow(): Promise<DesktopWindowHandle | null> {
-  if (!isDesktop()) return null
-  return getDesktopWindow()
 }

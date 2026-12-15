@@ -23,9 +23,7 @@ import {
   type IntlLocale,
 } from "@/lib/i18n"
 import { getSystemLanguageSettings } from "@/lib/api"
-import { isDesktopApp } from "@/lib/desktop/platform"
-import { subscribe } from "@/lib/platform"
-import { disposeTauriListener } from "@/lib/tauri-listener"
+import { isLocalDesktop, subscribe } from "@/lib/platform"
 import { AppBootLoading } from "@/components/layout/chrome/app-boot-loading"
 import type { AppLocale, SystemLanguageSettings } from "@/lib/types"
 
@@ -163,20 +161,17 @@ export function AppI18nProvider({
       }
     )
       .then((dispose) => {
-        if (cancelled) {
-          disposeTauriListener(dispose, "I18nProvider.languageSettings")
-          return
-        }
-        unlisten = dispose
+        if (cancelled) dispose()
+        else unlisten = dispose
       })
       .catch(() => {
-        // Ignore when running in non-tauri environment.
+        // 没有后端宿主（如纯静态预览）时订阅失败，忽略。
       })
 
     return () => {
       cancelled = true
       window.removeEventListener("storage", onStorage)
-      disposeTauriListener(unlisten, "I18nProvider.languageSettings")
+      unlisten?.()
     }
   }, [setLanguageSettings])
 
@@ -226,9 +221,9 @@ export function AppI18nProvider({
     persistLanguageCookies(languageSettings, appLocale)
   }, [appLocale, languageSettings, languageSettingsLoaded])
 
-  // 将解析后的语言同步给桌面托盘菜单（Tauri / Electron 均生效）。
+  // 将解析后的语言同步给桌面托盘菜单。
   useEffect(() => {
-    if (!isDesktopApp()) return
+    if (!isLocalDesktop()) return
     void import("@/lib/api")
       .then((t) => t.setTrayLocale(appLocale))
       .catch(() => {

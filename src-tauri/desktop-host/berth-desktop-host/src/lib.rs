@@ -116,20 +116,28 @@ pub struct HandshakeInfo {
     /// 插件静态资源（`/__berth/plugin/<token>/...`）专用只读凭证。
     pub plugin_token: String,
     pub pid: u32,
+    /// 宿主实际写日志的目录（取自 `paths::berth_logs_root`）；Electron 只用它，不自行推导。
+    pub logs_dir: String,
 }
 
 /// 桌面宿主外壳：把 `EventEmitter` 事件分发给本地远程服务，并提供静态资源读取与浏览器投屏桥接。
 struct DesktopHostShell {
     listeners: Mutex<HashMap<String, Vec<Deliver>>>,
     static_dir: PathBuf,
+    dev_renderer_url: Option<String>,
     desktop_rpc: Arc<DesktopRpcHub>,
 }
 
 impl DesktopHostShell {
     fn new(static_dir: PathBuf, desktop_rpc: Arc<DesktopRpcHub>) -> Self {
+        let dev_renderer_url = std::env::var("BERTH_RENDERER_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| v.starts_with("http://") || v.starts_with("https://"));
         Self {
             listeners: Mutex::default(),
             static_dir,
+            dev_renderer_url,
             desktop_rpc,
         }
     }
@@ -236,14 +244,22 @@ impl Shell for DesktopHostShell {
     async fn asset(
         &self,
         path: &str,
-        _query: &str,
-        _headers: &berth_core::remote::HeaderMap,
+        query: &str,
+        headers: &berth_core::remote::HeaderMap,
     ) -> Result<(String, Vec<u8>), String> {
+        if let Some(ref base) = self.dev_renderer_url {
+            return berth_core::remote::assets::from_dev_server(base, path, query, headers).await;
+        }
         berth_core::remote::assets::from_dir(&self.static_dir, path).await
     }
 
     fn headless(&self) -> bool {
         false
+    }
+
+    /// 转发 Next dev server 时 chunk 名不带内容哈希，不能按 immutable 永久缓存。
+    fn dev(&self) -> bool {
+        self.dev_renderer_url.is_some()
     }
 
     fn start_browser_stream(
@@ -379,6 +395,7 @@ pub fn run(args: HostArgs) -> Result<(), String> {
             rpc_token: handle.rpc_token.clone(),
             plugin_token: handle.plugin_token.clone(),
             pid: std::process::id(),
+            logs_dir: paths::berth_logs_root().to_string_lossy().into_owned(),
         };
         let line = serde_json::to_string(&handshake)
             .map_err(|error| format!("serialize handshake: {error}"))?;

@@ -33,7 +33,7 @@ describe("runtime bridge", () => {
     })
   })
 
-  it("wraps the operation payload under the Tauri command argument name", async () => {
+  it("wraps the operation payload under the host command argument name", async () => {
     call.mockResolvedValue({ ok: true, result: {}, meta: {} })
 
     await runtimeBridgeOperation({

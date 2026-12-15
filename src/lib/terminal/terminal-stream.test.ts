@@ -14,13 +14,13 @@ function decode(data: Uint8Array): string {
   return new TextDecoder().decode(data)
 }
 
-describe("Tauri terminal boundary helpers", () => {
+describe("terminal wire boundary helpers", () => {
   it("round-trips binary through encode/decode", () => {
     const input = bytes("hello\0world")
     expect(decode(decodeBase64(encodeBase64(input)))).toBe("hello\0world")
   })
 
-  it("decodes the local Tauri snapshot boundary", () => {
+  it("decodes the wire snapshot boundary", () => {
     const snap = snapshotFromWire({
       terminalId: "t1",
       backendInstanceId: "b1",

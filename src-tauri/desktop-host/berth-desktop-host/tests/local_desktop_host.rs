@@ -53,6 +53,11 @@ async fn local_desktop_host_handshake_auth_and_stdin_eof_exit() {
     assert!(handshake.rpc_token.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(handshake.plugin_token.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(handshake.pid, child.id());
+    // 日志目录由宿主下发，必须落在本次的数据目录下
+    assert_eq!(
+        std::path::Path::new(&handshake.logs_dir),
+        data_dir.join("logs")
+    );
 
     let base = format!("http://127.0.0.1:{}", handshake.port);
     let client = reqwest::Client::new();

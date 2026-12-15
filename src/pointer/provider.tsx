@@ -75,6 +75,7 @@ import type {
   PointerSurfaceMode,
   SourceRef,
 } from "./types"
+import { reportedSelectionRef } from "./reported-selection"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
@@ -233,7 +234,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     [allFolders, activeFolderId]
   )
 
-  const reportedRef = useRef<PointerSelection | null>(null)
   const pluginActionRunRef = useRef<{ gen: number; runId: string | null }>({
     gen: 0,
     runId: null,
@@ -326,8 +326,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   // 菜单一变 pointer 就变，每次都对会互相触发到 React 报更新过深。
   const syncMenuRef = useRef<(() => void) | null>(null)
   const reportSelection = useCallback((selection: PointerSelection | null) => {
-    const had = reportedRef.current
-    reportedRef.current = selection
+    const had = reportedSelectionRef.current
+    reportedSelectionRef.current = selection
     if (!selection && had) syncMenuRef.current?.()
   }, [])
 
@@ -428,7 +428,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         domSelection.rangeCount === 0
       ) {
         if (menu) {
-          if (reportedRef.current?.excerpt.trim()) return
+          if (reportedSelectionRef.current?.excerpt.trim()) return
           closeMenu()
         }
         return
@@ -437,7 +437,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       const text = domSelection.toString().trim()
       if (!text) {
         if (menu) {
-          if (reportedRef.current?.excerpt.trim()) return
+          if (reportedSelectionRef.current?.excerpt.trim()) return
           closeMenu()
         }
         return
@@ -480,7 +480,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         const resolved = resolveContextMenuSelection({
           liveExcerpt: text,
           liveTouchesTarget: true,
-          reported: reportedRef.current,
+          reported: reportedSelectionRef.current,
           onOwnedSurface: isPointerOwnedTarget(checkTarget),
         }) || {
           excerpt: text,
@@ -547,7 +547,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       const selection = resolveContextMenuSelection({
         liveExcerpt: readDomExcerpt(),
         liveTouchesTarget: selectionTouchesTarget(event.target),
-        reported: reportedRef.current,
+        reported: reportedSelectionRef.current,
         onOwnedSurface: isPointerOwnedTarget(event.target),
       })
       if (!shouldInterceptContextMenu(selection)) return
@@ -584,8 +584,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       const excerpt = readDomExcerpt().trim()
       if (!excerpt) {
         if (isPointerOwnedTarget(document.activeElement)) return
-        if (reportedRef.current?.excerpt.trim()) return
-        reportedRef.current = null
+        if (reportedSelectionRef.current?.excerpt.trim()) return
+        reportedSelectionRef.current = null
         if (menu) {
           closeMenu()
         }

@@ -13,11 +13,12 @@ export interface AppUpdateCheckResult {
 
 // ─── Backend-owned update lifecycle ────────────────────────────────────────
 //
-// The backend (tauri-plugin-updater) is the single source of truth for an
+// The Electron main process (electron-updater, `createUpdateController` in
+// `electron/native-capabilities.cjs`) is the single source of truth for an
 // in-flight/completed update. The UI subscribes to `app_update_state` and
 // re-syncs from a snapshot on mount, so progress survives navigating between
 // settings pages, closing the page, or a reload.
-// Mirrors `src-tauri/src/update/state.rs` (camelCase over the wire).
+// Mirrors `DesktopUpdateState` in `electron/contracts.d.ts`.
 
 export type AppUpdateLifecycle =
   | "idle"
@@ -139,23 +140,27 @@ export function normalizeAppUpdateError(error: unknown): AppUpdateErrorInfo {
   const rawMessage = toErrorMessage(error)
   const normalized = rawMessage.toLowerCase()
 
+  // 文本取自 electron-updater（GitHub 源）与 Chromium net 错误；断网时 electron-updater 会把
+  // `net::ERR_*` 包进 "Unable to find latest version" 里，所以网络判断在前。
   if (
-    normalized.includes("latest.json") ||
-    normalized.includes("/releases/latest/download/") ||
-    normalized.includes("could not fetch a valid release json")
+    normalized.includes("net::err_") ||
+    normalized.includes("network") ||
+    normalized.includes("timed out") ||
+    normalized.includes("enotfound") ||
+    normalized.includes("econnrefused") ||
+    normalized.includes("econnreset")
   ) {
-    return { kind: "source_unreachable", rawMessage }
+    return { kind: "network", rawMessage }
   }
 
   if (
-    normalized.includes("error sending request for url") ||
-    normalized.includes("failed to send request") ||
-    normalized.includes("network") ||
-    normalized.includes("timed out") ||
-    normalized.includes("dns") ||
-    normalized.includes("connection refused")
+    normalized.includes("unable to find latest version") ||
+    normalized.includes("no published versions") ||
+    normalized.includes("cannot parse releases feed") ||
+    normalized.includes("in the latest release artifacts") ||
+    normalized.includes("update info")
   ) {
-    return { kind: "network", rawMessage }
+    return { kind: "source_unreachable", rawMessage }
   }
 
   if (

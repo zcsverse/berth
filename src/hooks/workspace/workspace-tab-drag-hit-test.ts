@@ -4,8 +4,9 @@ import type { WorkspacePane } from "@/lib/workspace/workspace-tab-placement"
  * Resolve which workspace pane is under a pointer, for cross-pane tab drops.
  * Tab strips and content areas (`WorkspacePaneDropArea`) are both targets.
  *
- * The empty tab-strip filler is intentionally a Tauri window-drag region so
- * users can still move the window. That chrome must not swallow pane hit-tests
+ * The empty tab-strip filler is intentionally a window-drag region
+ * (`data-berth-drag-region` → `-webkit-app-region: drag`) so users can still
+ * move the window. That chrome must not swallow pane hit-tests
  * during tab drags. The dragging tab itself also follows the pointer and would
  * otherwise pin the source pane forever, so tab chrome is skipped and the stack
  * underneath is used instead.

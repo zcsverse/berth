@@ -33,7 +33,7 @@ export function sourceLinesSpan(
 
 /**
  * DOM / iframe 预览的选区适配：向 pointer 报告出处，并向 document-context
- * 登记当前文档快照（给 get_current_document 用，不投递会话）。
+ * 登记当前文档快照（供工作区上报给终端 Agent）。
  */
 export function PreviewSelectionLayer({
   absolutePath,

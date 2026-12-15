@@ -348,9 +348,6 @@ export class ElectronTransport implements Transport {
     if (desktop.handled) {
       return desktop.value
     }
-    if (command.startsWith("plugin:")) {
-      return null as T
-    }
     return this.session.call<T>(command, args ?? {}, undefined, options?.signal)
   }
 

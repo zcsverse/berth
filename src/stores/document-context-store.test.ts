@@ -1,6 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { TabItem } from "@/stores/tab-store"
-import { useTabStore } from "@/stores/tab-store"
 import {
   clearDocument,
   registerDocument,
@@ -8,52 +6,22 @@ import {
   useDocumentContextStore,
 } from "./document-context-store"
 
-const { setCurrentDocumentContext, clearCurrentDocumentContext } = vi.hoisted(
-  () => ({
-    setCurrentDocumentContext: vi.fn(),
-    clearCurrentDocumentContext: vi.fn(),
-  })
-)
-
-vi.mock("@/lib/api", () => ({
-  setCurrentDocumentContext,
-  clearCurrentDocumentContext,
+const { setCurrentDocumentContext } = vi.hoisted(() => ({
+  setCurrentDocumentContext: vi.fn(),
 }))
 
-function convTab(id: string, conversationId: number): TabItem {
-  return {
-    id,
-    kind: "conversation",
-    folderId: 1,
-    conversationId,
-  } as unknown as TabItem
-}
-
-const CONV_A = convTab("tab-a", 101)
-const CONV_B = convTab("tab-b", 202)
-
-function activateTab(tab: TabItem): void {
-  useTabStore.setState({ tabs: [tab], activeTabId: tab.id })
-}
+vi.mock("@/lib/api", () => ({ setCurrentDocumentContext }))
 
 beforeEach(() => {
-  vi.useFakeTimers()
-  activateTab(CONV_A)
   resetDocumentContextStore()
 })
 
 afterEach(() => {
-  vi.useRealTimers()
   vi.clearAllMocks()
   resetDocumentContextStore()
 })
 
 const get = () => useDocumentContextStore.getState()
-
-/** 推进防抖(180ms)并冲刷同步队列微任务。 */
-async function flushSync(conversationChanged = false): Promise<void> {
-  await vi.advanceTimersByTimeAsync(conversationChanged ? 0 : 200)
-}
 
 it("公开 store 和渲染适配层不再提供文档投递动作或回执", async () => {
   const documentContext = await import("./document-context-store")
@@ -88,21 +56,10 @@ describe("registerDocument", () => {
     expect(get().current).toBeNull()
   })
 
-  it("防抖后同步到后端", async () => {
+  it("登记本身不调用后端（由工作区上报统一负责）", () => {
     registerDocument({ kind: "file", path: "/tmp/a.md", content: "body" })
-    await flushSync()
-    expect(setCurrentDocumentContext).toHaveBeenCalledWith(
-      expect.objectContaining({ conversationId: 101, kind: "file" })
-    )
-  })
-
-  it("相等重复注册不触发第二次同步", async () => {
-    registerDocument({ kind: "file", path: "/tmp/a.md", content: "body" })
-    await flushSync()
-    expect(setCurrentDocumentContext).toHaveBeenCalledTimes(1)
-    registerDocument({ kind: "file", path: "/tmp/a.md", content: "body" })
-    await flushSync()
-    expect(setCurrentDocumentContext).toHaveBeenCalledTimes(1)
+    clearDocument()
+    expect(setCurrentDocumentContext).not.toHaveBeenCalled()
   })
 })
 
@@ -117,24 +74,5 @@ describe("clearDocument", () => {
     registerDocument({ kind: "file", path: "/tmp/a.md", id: "doc-1" })
     clearDocument("doc-other")
     expect(get().current?.document.path).toBe("/tmp/a.md")
-  })
-
-  it("清空后防抖同步走 clear 通道", async () => {
-    registerDocument({ kind: "file", path: "/tmp/a.md" })
-    clearDocument()
-    await flushSync()
-    expect(clearCurrentDocumentContext).toHaveBeenCalledWith(101)
-  })
-})
-
-describe("会话切换(tab store 反应)", () => {
-  it("切换会话把当前文档同步到新会话(0ms 防抖)", async () => {
-    registerDocument({ kind: "file", path: "/tmp/a.md", content: "body" })
-    await flushSync()
-    activateTab(CONV_B)
-    await flushSync(true)
-    expect(setCurrentDocumentContext).toHaveBeenLastCalledWith(
-      expect.objectContaining({ conversationId: 202 })
-    )
   })
 })

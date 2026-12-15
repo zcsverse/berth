@@ -31,6 +31,8 @@ export interface SharedNoteMeta {
   tags: string[]
   /** 简短摘要（严格限制 `<= 200` 字符）。 */
   excerpt?: string
+  /** 原件在资料目录里的相对路径（ADR-003）；有它的来源文章在列表里点开即打开原件。 */
+  file?: string
   updatedAt: number
 }
 
@@ -49,6 +51,8 @@ export interface SharedNoteSummary {
   folder: string | null
   tags: string[]
   excerpt: string | null
+  /** 见 `SharedNoteMeta.file`。 */
+  file?: string
   updatedAt: number
   updatedBy: string
 }
@@ -266,6 +270,9 @@ function headerToSummary(
     folder: normalizeNoteFolder(meta?.folder),
     tags: normalizeNoteTags(meta?.tags),
     excerpt: meta?.excerpt ? (truncateExcerpt(meta.excerpt) ?? null) : null,
+    ...(typeof meta?.file === "string" && meta.file.trim()
+      ? { file: meta.file.trim() }
+      : {}),
     updatedAt: meta?.updatedAt ?? header.updated_at,
     updatedBy: header.updated_by,
   }

@@ -65,7 +65,7 @@ export function extractAppCommandError(error: unknown): AppCommandError | null {
   }
 }
 
-// Must mirror `AppErrorCode::NotAGitRepository` in src-tauri/src/app_error.rs.
+// Must mirror `AppErrorCode::NotAGitRepository` in src-tauri/core/berth-core/src/app_error.rs.
 // If the backend enum ever renames, both sides must change together.
 export const NOT_A_GIT_REPO_CODE = "not_a_git_repository"
 

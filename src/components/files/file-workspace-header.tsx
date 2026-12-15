@@ -7,7 +7,6 @@ import {
   ExternalLink,
   Eye,
   Pencil,
-  Send,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { createPortal } from "react-dom"
@@ -23,9 +22,7 @@ import {
   useOptionalFileViewerRuntime,
   ZoomControls,
 } from "@/components/files/file-viewer-runtime"
-import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { isVirtualPreviewPath } from "@/lib/files/file-open-target"
-import { sourceKindFromTab } from "@/lib/content-reference/source-kind"
 import {
   TAB_TOOLBAR_BUTTON,
   useTabStripActionsEl,
@@ -92,7 +89,6 @@ export function FileTabActionBar({ pane }: { pane: WorkspacePane }) {
     (state) => state.setFileTabEditing
   )
   const { editorWordWrap, setEditorWordWrap } = useEditorFont()
-  const { label: sendLabel, sendFile } = useSendToAgent()
 
   if (!runtime || !slot || !tab || !tabId) return null
 
@@ -109,7 +105,7 @@ export function FileTabActionBar({ pane }: { pane: WorkspacePane }) {
   const canTextZoom = Boolean(isText && capabilities.zoom && !previewing)
   const canWordWrap = Boolean(isText && capabilities.wordWrap && !previewing)
   const canOpenExternally = Boolean(
-    // 远程浏览器也带 Tauri shim（isDesktop 为真），但打开的是宿主机上的应用，手机上不给
+    // 远程浏览器也带宿主 shim（isDesktop 为真），但打开的是宿主机上的应用，手机上不给
     capabilities.openExternal && localPath && isDesktop() && !isRemoteBrowser()
   )
 
@@ -122,24 +118,9 @@ export function FileTabActionBar({ pane }: { pane: WorkspacePane }) {
     })
   }
 
-  // 菜单分三组：常用（发送 / 编辑 / 预览）、显示（文字大小 / 换行）、外部打开；组间加分隔线
+  // 菜单分三组：常用（编辑 / 预览）、显示（文字大小 / 换行）、外部打开；组间加分隔线
   const groups: ReactNode[][] = [
     [
-      localPath && (
-        <DropdownMenuItem
-          key="send"
-          onSelect={() =>
-            void sendFile({
-              kind: sourceKindFromTab(tab, { previewMode: previewing }),
-              absolutePath: localPath,
-              fileName: localPath.split("/").pop() ?? localPath,
-            })
-          }
-        >
-          <Send />
-          {sendLabel}
-        </DropdownMenuItem>
-      ),
       canToggleEditing && (
         <DropdownMenuItem key="edit" onSelect={() => setFileTabEditing(tabId)}>
           {isEditing ? <BookOpen /> : <Pencil />}

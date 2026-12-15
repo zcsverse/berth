@@ -400,20 +400,13 @@ function createUpdateController({ stopHostGracefully, app, provider } = {}) {
 }
 
 /**
- * 解析日志目录路径。
+ * 日志目录只认宿主握手下发的 logsDir（权威来源：Rust `paths::berth_logs_root`）。
  */
-function resolveLogsDir(app) {
-  if (process.env.BERTH_DATA_DIR) {
-    return path.join(process.env.BERTH_DATA_DIR, "logs")
+function resolveLogsDir(hostInfo) {
+  if (hostInfo && typeof hostInfo.logsDir === "string" && hostInfo.logsDir) {
+    return hostInfo.logsDir
   }
-  if (app && typeof app.getPath === "function") {
-    try {
-      return app.getPath("logs")
-    } catch {
-      return path.join(app.getPath("userData"), "logs")
-    }
-  }
-  return path.resolve("logs")
+  throw new Error("berth-desktop-host has not reported its logs directory")
 }
 
 /**
@@ -630,7 +623,9 @@ function registerNativeIpcHandlers(deps) {
   )
 
   secureHandle("berth:opener-open-logs-dir", async () => {
-    const logsDir = resolveLogsDir(app)
+    const logsDir = resolveLogsDir(
+      typeof getHostInfo === "function" ? getHostInfo() : null
+    )
     fs.mkdirSync(logsDir, { recursive: true })
     const errMsg = await shell.openPath(logsDir)
     if (errMsg) {

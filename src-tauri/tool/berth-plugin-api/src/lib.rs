@@ -198,10 +198,18 @@ mod tests {
     }
 
     #[test]
-    fn knowledge_conflict_carries_the_existing_id() {
+    fn knowledge_sources_map_conflicts_and_missing_notes() {
         set_knowledge(KnowledgeHost {
             find_source: Box::new(|_| Ok(None)),
             add_source: Box::new(|url, _, _, _| Ok(Err(format!("note_{url}")))),
+            list_sources: Box::new(|| Ok(vec![json!({ "id": "note_a" })])),
+            get_source: Box::new(|_| Ok(None)),
+            // 版本 1 冲突（当前为 2），版本 2 写成 3；只认 note_a。
+            update_source: Box::new(|id, rev, _, _, _| Ok(if id != "note_a" { Err(None) } else if rev == 2 { Ok(3) } else { Err(Some(2)) })),
+            delete_source: Box::new(|_, _| Ok(Err(None))),
+            file_link: Box::new(|path, page| {
+                Ok(if path.ends_with("a.pdf") { Ok(format!("{}#{page:?}", path.display())) } else { Err("outside".into()) })
+            }),
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -216,13 +224,38 @@ mod tests {
                  await berth.knowledge.addSource({ url: "u", title: "t", markdown: "m" })
                    .catch((error) => [error.reason, error.data.id]),
                  await berth.knowledge.addSource({ url: "u" }).catch((error) => error.reason),
+                 await berth.knowledge.listSources(),
+                 await berth.knowledge.getSource("note_x"),
+                 await berth.knowledge.updateSource({ id: "note_a", baseRev: 2, meta: { status: "已读" } }),
+                 await berth.knowledge.updateSource({ id: "note_a", baseRev: 1 })
+                   .catch((error) => [error.reason, error.data.revision]),
+                 await berth.knowledge.updateSource({ id: "note_a" }).catch((error) => error.reason),
+                 await berth.knowledge.deleteSource({ id: "note_x", baseRev: 1 }).catch((error) => error.reason),
+                 (await berth.knowledge.fileLink("来源/a.pdf", 3)).endsWith("knowledge-files/来源/a.pdf#Some(3)"),
+                 await berth.knowledge.fileLink("b.pdf").catch((error) => error.reason),
+                 await berth.knowledge.fileLink("来源/a.pdf", 0).catch((error) => error.reason),
+                 (await berth.knowledge.filesDir()).endsWith("knowledge-files"),
                ]"#,
         )
         .unwrap();
         let project = Box::new(|| json!({ "root": "/p" }));
         assert_eq!(
             call_script(dir.path(), "main.js", None, &json!(null), project, Default::default()).unwrap(),
-            json!([null, ["conflict", "note_u"], "invalid-params"])
+            json!([
+                null,
+                ["conflict", "note_u"],
+                "invalid-params",
+                [{ "id": "note_a" }],
+                null,
+                { "id": "note_a", "revision": 3 },
+                ["conflict", 2],
+                "invalid-params",
+                "not-found",
+                true,
+                "invalid-params",
+                "invalid-params",
+                true,
+            ])
         );
     }
 

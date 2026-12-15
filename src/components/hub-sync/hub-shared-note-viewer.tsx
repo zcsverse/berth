@@ -1,12 +1,26 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import { Eye, Folder, Pencil, RefreshCw, Save, Tag, Trash2 } from "lucide-react"
-import { FileTabButton } from "@/components/files/file-viewer-runtime"
-import { MessageResponse } from "@/components/ai-elements/message"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Folder, RefreshCw, Tag, Trash2 } from "lucide-react"
+import {
+  FileTabButton,
+  useCtrlWheelZoom,
+} from "@/components/files/file-viewer-runtime"
+import { useMarkdownLivePreview } from "@/components/files/formats/text/use-markdown-live-preview"
+import {
+  viewerFallback,
+  ViewerLoading,
+} from "@/components/files/formats/shared/viewer-states"
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu"
+import { useEditorFont, useZoomLevel } from "@/hooks/use-appearance"
+import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
+import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { getHubSessionKey, hasTextLibrary } from "@/lib/transport"
 import {
   evaluateNoteDetailFreshness,
@@ -23,14 +37,24 @@ import {
   updateHubWorkspaceTabTitle,
 } from "./hub-workspace-tabs"
 
+const LazyCodeEditor = lazy(() =>
+  import("@/components/editor/code-editor").then((m) => ({
+    default: m.CodeEditor,
+  }))
+)
+
+const AUTO_SAVE_DELAY_MS = 2000
+
 /**
  * Hub 共享笔记主阅读区视图：
- * - 打开已有笔记默认进入 Markdown 预览态，顶栏一键切换编辑态；
- * - 新建笔记默认进入编辑态，保存后自动切到新笔记 Tab；
- * - 保留乐观锁冲突检测、离线只读保护与 R17 切域清理。
+ * - 顶部保留极简标题与元信息条（文件夹 / 标签 / 版本号），下方正文复用普通 Markdown
+ *   同款 CodeMirror Live Preview 编辑器（读写一体，不再区分预览态与编辑态）；
+ * - 支持停笔自动保存与 Cmd/Ctrl+S 立即保存，离线或只读权限自动锁为只读；
+ * - 保留乐观锁冲突检测、远端更新提醒与 R17 切域清理。
  */
 export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   const t = useTranslations("HubSync")
+  const tPanel = useTranslations("Folder.fileWorkspacePanel")
   const isNew = tab.noteId === null
   const {
     status,
@@ -45,13 +69,61 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   } = useSharedKnowledge(null)
 
   const [detail, setDetail] = useState<SharedNoteDetail | null>(null)
-  const [editing, setEditing] = useState<boolean>(isNew)
   const [title, setTitle] = useState("")
   const [markdown, setMarkdown] = useState("")
   const [loading, setLoading] = useState(!isNew)
   const [busy, setBusy] = useState(false)
+  const [isComposing, setIsComposing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [conflictRev, setConflictRev] = useState<number | null>(null)
+
+  // 最近一次已加载或已落盘的快照，用于精确判断是否有未保存改动
+  const [savedSnapshot, setSavedSnapshot] = useState({
+    title: "",
+    markdown: "",
+  })
+
+  const viewerContainerRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const { openFilePreview } = useWorkspaceRuntimeActions()
+  const { zoomLevel } = useZoomLevel()
+  const {
+    editorFontStack,
+    editorFontSize,
+    editorLigatures,
+    editorWordWrap,
+    setEditorWordWrap,
+    editorVim,
+  } = useEditorFont()
+  const fileZoom = useWorkspaceFileStore(
+    (state) => state.fileZoomByTab[tab.id] ?? 100
+  )
+  const setFileZoom = useWorkspaceFileStore((state) => state.setFileZoom)
+  const handleWheelZoom = useCallback(
+    (direction: "in" | "out") => {
+      const current =
+        useWorkspaceFileStore.getState().fileZoomByTab[tab.id] ?? 100
+      setFileZoom(tab.id, current + (direction === "in" ? 10 : -10))
+    },
+    [setFileZoom, tab.id]
+  )
+  useCtrlWheelZoom(viewerContainerRef, handleWheelZoom, true)
+
+  const markdownLivePreview = useMarkdownLivePreview({
+    enabled: true,
+    path: null,
+    docDir: null,
+    previewRoot: null,
+    owningFolder: null,
+    openFilePreview,
+  })
 
   // R17：切域 / 换凭据 / 退网 / 撤权时清理所有已打开的 Hub Tab，防止串域残留。
   const sessionKey = status ? getHubSessionKey(status) : null
@@ -70,6 +142,10 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   const syncFormFromDetail = useCallback((next: SharedNoteDetail) => {
     setTitle(next.summary.title)
     setMarkdown(next.body.markdown)
+    setSavedSnapshot({
+      title: next.summary.title,
+      markdown: next.body.markdown,
+    })
   }, [])
 
   const fetchNote = useCallback(
@@ -82,6 +158,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
       try {
         const loaded = await loadNote(noteId)
         if (
+          !mountedRef.current ||
           seq !== loadSeqRef.current ||
           reqSession !== sessionKeyRef.current
         ) {
@@ -94,11 +171,11 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
           updateHubWorkspaceTabTitle(tab.id, loaded.summary.title)
         }
       } catch (err) {
-        if (seq === loadSeqRef.current) {
+        if (mountedRef.current && seq === loadSeqRef.current) {
           setError(toErrorMessage(err))
         }
       } finally {
-        if (seq === loadSeqRef.current) {
+        if (mountedRef.current && seq === loadSeqRef.current) {
           setLoading(false)
         }
       }
@@ -113,19 +190,36 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     }
   }, [fetchNote, tab.noteId, sessionKey, available])
 
+  const isDirty =
+    title !== savedSnapshot.title || markdown !== savedSnapshot.markdown
+
+  const freshness =
+    detail && status
+      ? evaluateNoteDetailFreshness(detail, headers, staleNoteIds)
+      : "fresh"
+
+  const saveInFlightRef = useRef(false)
   const handleSave = useCallback(async () => {
-    if (!canWrite || busy || !title.trim()) return
+    const trimmedTitle = title.trim()
+    if (!canWrite || saveInFlightRef.current || !trimmedTitle) return
+    if (!isNew && !detail) return
+    if (!isNew && !isDirty) return
+
+    saveInFlightRef.current = true
     setBusy(true)
     setError(null)
     setConflictRev(null)
+    const submittedTitle = title
+    const submittedMarkdown = markdown
     try {
       if (isNew) {
         const res = await createNote({
-          title,
-          markdown,
+          title: submittedTitle,
+          markdown: submittedMarkdown,
         })
+        if (!mountedRef.current) return
         if (res.status === "applied") {
-          openHubNoteTab(res.header.id, title.trim())
+          openHubNoteTab(res.header.id, trimmedTitle)
           closeHubWorkspaceTab(tab.id)
         } else {
           setConflictRev(res.conflict.current_rev)
@@ -134,35 +228,126 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
         const res = await updateNote({
           id: detail.summary.id,
           baseRev: detail.summary.revision,
-          title,
-          markdown,
+          title: submittedTitle,
+          markdown: submittedMarkdown,
           baseMeta: detail.rawMeta,
           baseBody: detail.rawBody,
         })
+        if (!mountedRef.current) return
         if (res.status === "applied") {
-          setEditing(false)
-          await fetchNote(res.header.id)
+          // 原地推进版本与快照，不回写编辑器正文，避免吞掉保存期间的新输入
+          setSavedSnapshot({
+            title: submittedTitle,
+            markdown: submittedMarkdown,
+          })
+          setDetail((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  summary: {
+                    ...prev.summary,
+                    title: trimmedTitle,
+                    revision: res.header.revision,
+                    updatedAt: res.header.updated_at,
+                  },
+                  body: {
+                    ...prev.body,
+                    markdown: submittedMarkdown,
+                  },
+                  rawMeta: res.header.meta
+                    ? { ...res.header.meta }
+                    : prev.rawMeta,
+                  rawBody: {
+                    ...prev.rawBody,
+                    markdown: submittedMarkdown,
+                  },
+                }
+              : prev
+          )
+          acknowledgeNoteRefresh(res.header.id)
+          updateHubWorkspaceTabTitle(tab.id, trimmedTitle)
         } else {
           setConflictRev(res.conflict.current_rev)
         }
       }
     } catch (err) {
-      setError(toErrorMessage(err))
+      if (mountedRef.current) {
+        setError(toErrorMessage(err))
+      }
     } finally {
-      setBusy(false)
+      saveInFlightRef.current = false
+      if (mountedRef.current) {
+        setBusy(false)
+      }
     }
   }, [
-    busy,
+    acknowledgeNoteRefresh,
     canWrite,
     createNote,
     detail,
-    fetchNote,
+    isDirty,
     isNew,
     markdown,
     tab.id,
     title,
     updateNote,
   ])
+
+  // 停笔自动保存：与普通 Markdown 文件保持一致的 2s 防抖；IME 组字、冲突或远端变更时暂停
+  useEffect(() => {
+    if (
+      !canWrite ||
+      !isDirty ||
+      busy ||
+      isComposing ||
+      conflictRev != null ||
+      freshness !== "fresh" ||
+      !title.trim()
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      void handleSave()
+    }, AUTO_SAVE_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [
+    busy,
+    canWrite,
+    conflictRev,
+    freshness,
+    handleSave,
+    isComposing,
+    isDirty,
+    title,
+    markdown,
+  ])
+
+  // 窗口失焦时及时保存未落盘改动
+  const latestSaveRef = useRef(handleSave)
+  useEffect(() => {
+    latestSaveRef.current = handleSave
+  }, [handleSave])
+  const canBlurSaveRef = useRef(false)
+  useEffect(() => {
+    canBlurSaveRef.current =
+      canWrite &&
+      isDirty &&
+      !busy &&
+      !isComposing &&
+      conflictRev == null &&
+      freshness === "fresh" &&
+      Boolean(title.trim())
+  }, [busy, canWrite, conflictRev, freshness, isComposing, isDirty, title])
+
+  useEffect(() => {
+    const onBlur = () => {
+      if (canBlurSaveRef.current) {
+        void latestSaveRef.current()
+      }
+    }
+    window.addEventListener("blur", onBlur)
+    return () => window.removeEventListener("blur", onBlur)
+  }, [])
 
   const handleDelete = useCallback(async () => {
     if (!canWrite || busy || !detail) return
@@ -174,55 +359,42 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
         id: detail.summary.id,
         baseRev: detail.summary.revision,
       })
+      if (!mountedRef.current) return
       if (res.status === "applied") {
         closeHubWorkspaceTab(tab.id)
       } else {
         setConflictRev(res.conflict.current_rev)
       }
     } catch (err) {
-      setError(toErrorMessage(err))
+      if (mountedRef.current) {
+        setError(toErrorMessage(err))
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current) {
+        setBusy(false)
+      }
     }
   }, [busy, canWrite, deleteNote, detail, tab.id])
 
-  const handleCancelEdit = useCallback(() => {
-    if (isNew) {
-      closeHubWorkspaceTab(tab.id)
-      return
-    }
-    if (detail) {
-      syncFormFromDetail(detail)
-    }
-    setConflictRev(null)
-    setError(null)
-    setEditing(false)
-  }, [detail, isNew, syncFormFromDetail, tab.id])
-
-  const freshness =
-    detail && status
-      ? evaluateNoteDetailFreshness(detail, headers, staleNoteIds)
-      : "fresh"
-
   const displayTags = detail?.summary.tags ?? []
+  const editorReady = isNew || detail !== null || !loading
+  const isEditorReadOnly = !canWrite || (!isNew && loading && !detail)
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      {!isNew && canWrite && detail ? (
-        <FileTabButton
-          icon={editing ? Eye : Pencil}
-          label={editing ? t("preview") : t("edit")}
-          pressed={editing}
-          onClick={() => {
-            if (editing && detail) {
-              setEditing(false)
-            } else {
-              setEditing(true)
-            }
-          }}
-        />
-      ) : null}
-      {!isNew && tab.noteId && !editing ? (
+    <div
+      ref={viewerContainerRef}
+      className="flex h-full min-h-0 flex-col bg-background"
+      onKeyDown={(event) => {
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          event.key.toLowerCase() === "s"
+        ) {
+          event.preventDefault()
+          void handleSave()
+        }
+      }}
+    >
+      {!isNew && tab.noteId ? (
         <FileTabButton
           icon={RefreshCw}
           label={t("refresh")}
@@ -279,90 +451,94 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
       )}
 
       {loading && !detail && !isNew ? (
-        <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
-          <RefreshCw className="mr-1.5 size-3.5 animate-spin" />
-        </div>
-      ) : editing ? (
-        <div
-          className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 overflow-y-auto px-6 py-5"
-          onKeyDown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "s") {
-              event.preventDefault()
-              void handleSave()
-            }
-          }}
-        >
-          <Input
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder={t("titlePlaceholder")}
-            readOnly={!canWrite || busy}
-            className="h-10 text-base font-semibold"
-          />
-          <textarea
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
-            placeholder={t("markdownPlaceholder")}
-            readOnly={!canWrite || busy}
-            className="min-h-[24rem] flex-1 resize-none rounded-md border border-input bg-background p-3 font-mono text-sm leading-relaxed outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
-          />
-          <div className="flex shrink-0 items-center justify-end gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onClick={handleCancelEdit}
-            >
-              {t("cancel")}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!canWrite || busy || !title.trim()}
-              onClick={() => void handleSave()}
-            >
-              <Save className="mr-1.5 size-3.5" />
-              {t("save")}
-            </Button>
-          </div>
-        </div>
-      ) : detail ? (
-        <article className="mx-auto min-h-0 w-full max-w-3xl flex-1 overflow-y-auto px-6 py-6">
-          <header className="mb-5 space-y-2 border-b border-border/60 pb-4">
-            <h1 className="text-xl font-semibold tracking-tight text-foreground">
-              {detail.summary.title}
-            </h1>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              {detail.summary.folder ? (
-                <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5">
-                  <Folder className="size-3" />
-                  {detail.summary.folder}
-                </span>
-              ) : null}
-              {displayTags.map((tag) => (
+        <ViewerLoading label={tPanel("loadingEditor")} />
+      ) : (
+        <>
+          <header className="shrink-0 border-b border-border/50 px-6 py-3">
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              onCompositionStart={() => setIsComposing(true)}
+              onCompositionEnd={() => setIsComposing(false)}
+              placeholder={t("titlePlaceholder")}
+              readOnly={!canWrite}
+              autoFocus={isNew}
+              className="w-full bg-transparent text-lg font-semibold tracking-tight text-foreground outline-none placeholder:text-muted-foreground/60"
+            />
+            {detail ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                {detail.summary.folder ? (
+                  <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5">
+                    <Folder className="size-3" />
+                    {detail.summary.folder}
+                  </span>
+                ) : null}
+                {displayTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5"
+                  >
+                    <Tag className="size-2.5" />
+                    {tag}
+                  </span>
+                ))}
                 <span
-                  key={tag}
-                  className="inline-flex items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5"
+                  className={cn(
+                    "ml-auto inline-flex items-center gap-1.5 font-mono text-[0.6875rem] text-muted-foreground/80"
+                  )}
                 >
-                  <Tag className="size-2.5" />
-                  {tag}
+                  {busy ? <RefreshCw className="size-3 animate-spin" /> : null}v
+                  {detail.summary.revision}
                 </span>
-              ))}
-              <span
-                className={cn(
-                  "ml-auto font-mono text-[0.6875rem] text-muted-foreground/80"
-                )}
-              >
-                v{detail.summary.revision}
-              </span>
-            </div>
+              </div>
+            ) : null}
           </header>
-          <div className="prose prose-sm dark:prose-invert max-w-none">
-            <MessageResponse>{detail.body.markdown}</MessageResponse>
+
+          <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            {editorReady ? (
+              <ContextMenu>
+                <ContextMenuTrigger asChild>
+                  <div className="h-full min-h-0 min-w-0 max-w-full overflow-hidden">
+                    <Suspense fallback={viewerFallback}>
+                      <LazyCodeEditor
+                        documentId={`hub-note:${tab.id}`}
+                        value={markdown}
+                        appearance={{
+                          fontFamily: editorFontStack,
+                          fontSize:
+                            (editorFontSize * zoomLevel * fileZoom) / 10_000,
+                          fontLigatures: editorLigatures,
+                          wordWrap: editorWordWrap,
+                        }}
+                        capabilities={{
+                          readOnly: isEditorReadOnly,
+                          search: true,
+                          lineNumbers: false,
+                          vim: editorVim,
+                        }}
+                        languageExtension={markdownLivePreview ?? []}
+                        onChange={setMarkdown}
+                        onCompositionChange={setIsComposing}
+                        className="h-full min-h-0 min-w-0 max-w-full overflow-hidden"
+                      />
+                    </Suspense>
+                  </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent>
+                  <ContextMenuItem
+                    onSelect={() => setEditorWordWrap(!editorWordWrap)}
+                  >
+                    {tPanel("toggleWordWrap")}
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
+            ) : (
+              <ViewerLoading label={tPanel("loadingEditor")} />
+            )}
           </div>
-        </article>
-      ) : null}
+        </>
+      )}
     </div>
   )
 }

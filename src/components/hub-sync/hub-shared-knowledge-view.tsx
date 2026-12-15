@@ -16,11 +16,20 @@ import {
   SidebarHeaderActions,
   SidebarHeaderButton,
 } from "@/components/layout/sidebar/sidebar-header"
+import { useOpenLinkOrFile } from "@/components/ai-elements/link-safety"
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu"
 import { Input } from "@/components/ui/input"
 import { buildHubNoteTabId } from "@/lib/files/file-workspace-tab"
 import { getHubSessionKey } from "@/lib/transport"
+import { findKnowledgeFileUri } from "@/lib/knowledge-files"
 import {
   buildKnowledgeFolderTree,
+  loadSharedNote,
   useSharedKnowledge,
   type KnowledgeFolderNode,
   type SharedNoteSummary,
@@ -49,6 +58,20 @@ export function HubSharedKnowledgeView() {
     query ? { query } : null
   )
   const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
+  const openLinkOrFile = useOpenLinkOrFile()
+
+  // 带原件的来源文章：点开直接打开原件，与点正文里的原件链接同一条路；读不到链接时退回打开文章。
+  const openNote = async (note: SharedNoteSummary) => {
+    if (note.file) {
+      const detail = await loadSharedNote(note.id).catch(() => null)
+      const uri = detail ? findKnowledgeFileUri(detail.body.markdown) : null
+      if (uri) {
+        await openLinkOrFile(uri)
+        return
+      }
+    }
+    openHubNoteTab(note.id, note.title)
+  }
 
   // R17：切域 / 同地址换凭据 / 退网 / 撤权时立即清理已打开的共享笔记 Tab。
   const sessionKey = status ? getHubSessionKey(status) : null
@@ -89,11 +112,11 @@ export function HubSharedKnowledgeView() {
       depth === 0
         ? TREE_BASE_PADDING_PX + 2
         : TREE_BASE_PADDING_PX + depth * TREE_INDENT_STEP_PX + 14
-    return (
+    const row = (
       <button
         key={note.id}
         type="button"
-        onClick={() => openHubNoteTab(note.id, note.title)}
+        onClick={() => void openNote(note)}
         style={{ paddingLeft }}
         className={cn(
           "flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs transition-colors hover:bg-sidebar-accent/70",
@@ -115,6 +138,17 @@ export function HubSharedKnowledgeView() {
           />
         ) : null}
       </button>
+    )
+    if (!note.file) return row
+    return (
+      <ContextMenu key={note.id}>
+        <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => openHubNoteTab(note.id, note.title)}>
+            {t("openArticle")}
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
     )
   }
 

@@ -1,6 +1,6 @@
 import type { TerminalSnapshot, TerminalStatus } from "./terminal-stream"
 
-export type TauriTerminalPacket =
+export type TerminalPacket =
   | {
       type: "output"
       sequenceStart: number
@@ -12,7 +12,7 @@ export type TauriTerminalPacket =
   | { type: "resizeAck"; sequence: number; rows: number; cols: number }
   | { type: "invalid" }
 
-export type TauriTerminalPacketInput =
+export type TerminalPacketInput =
   | ArrayBuffer
   | ArrayBufferView
   | ArrayLike<number>
@@ -36,7 +36,7 @@ interface WireInlineSnapshotMeta {
   lastKnownCwd?: string | null
 }
 
-function asUint8Array(packet: TauriTerminalPacketInput): Uint8Array | null {
+function asUint8Array(packet: TerminalPacketInput): Uint8Array | null {
   if (packet instanceof ArrayBuffer) return new Uint8Array(packet)
   if (ArrayBuffer.isView(packet)) {
     return new Uint8Array(packet.buffer, packet.byteOffset, packet.byteLength)
@@ -51,9 +51,9 @@ function asUint8Array(packet: TauriTerminalPacketInput): Uint8Array | null {
   return null
 }
 
-export function decodeTauriTerminalPacket(
-  packet: TauriTerminalPacketInput
-): TauriTerminalPacket {
+export function decodeTerminalPacket(
+  packet: TerminalPacketInput
+): TerminalPacket {
   const bytes = asUint8Array(packet)
   if (!bytes || bytes.byteLength < PACKET_HEADER_BYTES) {
     return { type: "invalid" }

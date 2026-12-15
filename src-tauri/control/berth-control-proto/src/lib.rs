@@ -36,16 +36,10 @@ pub const CAPABILITY_FILE_OPEN: &str = "file.open.v1";
 /// Capability advertised by a server that completes `file.open` waits with an
 /// opened/failed receipt instead of returning after acceptance.
 pub const CAPABILITY_FILE_OPEN_WAIT: &str = "file.open.wait.v1";
-/// 当前工作区文本编辑器缓冲的查询方法。
-pub const METHOD_WORKSPACE_CURRENT_DOCUMENT: &str = "workspace.current_document";
-/// 当前工作区终端绑定的查询方法。
-pub const METHOD_WORKSPACE_CURRENT_TERMINAL: &str = "workspace.current_terminal";
-/// GUI 内存中的当前文本编辑器缓冲能力。
-pub const CAPABILITY_WORKSPACE_CURRENT_DOCUMENT: &str = "workspace.current_document.v1";
-/// 同一文档查询的按行范围与快照守卫扩展，不是另一套读取方法。
-pub const CAPABILITY_WORKSPACE_DOCUMENT_RANGE: &str = "workspace.current_document.range.v1";
-/// GUI 当前终端绑定的发现能力。
-pub const CAPABILITY_WORKSPACE_CURRENT_TERMINAL: &str = "workspace.current_terminal.v1";
+/// 终端 Agent 按绑定查询共享工作区。
+pub const METHOD_WORKSPACE_CONTEXT: &str = "workspace.context";
+/// 支持按终端绑定与上下文版本读取工作区。
+pub const CAPABILITY_WORKSPACE_CONTEXT: &str = "workspace.context.v1";
 /// 知识整理用的会话摘要：项目（含 worktree）在游标之后的 Agent 会话文本。
 pub const METHOD_KNOWLEDGE_DIGEST: &str = "knowledge.digest";
 /// GUI 能按项目读取 Agent 会话并生成知识摘要。
@@ -201,17 +195,10 @@ impl RpcRequest {
         Self::new(id, METHOD_FILE_OPEN, params)
     }
 
-    /// 创建当前 GUI 文本编辑器缓冲的只读查询。
+    /// 查询协作终端对应的工作区描述或摘录。
     #[must_use]
-    pub fn workspace_current_document(id: u64, params: WorkspaceDocumentParams) -> Self {
-        let mut value = serde_json::json!({ "lines": params.lines });
-        if let Some(offset) = params.offset {
-            value["offset"] = serde_json::json!(offset);
-        }
-        if let Some(reference) = params.snapshot_ref {
-            value["snapshot_ref"] = serde_json::json!(reference);
-        }
-        Self::new(id, METHOD_WORKSPACE_CURRENT_DOCUMENT, value)
+    pub fn workspace_context(id: u64, params: WorkspaceContextParams) -> Self {
+        Self::new(id, METHOD_WORKSPACE_CONTEXT, serde_json::json!(params))
     }
 
     /// 创建知识整理会话摘要的只读查询。
@@ -243,12 +230,6 @@ impl RpcRequest {
     /// Builds a [`METHOD_BROWSER_ACTION`] request targeting Berth's built-in browser.
     pub fn browser_action(id: u64, params: serde_json::Value) -> Self {
         Self::new(id, METHOD_BROWSER_ACTION, params)
-    }
-
-    /// 创建当前 GUI 终端绑定的只读查询。
-    #[must_use]
-    pub fn workspace_current_terminal(id: u64) -> Self {
-        Self::new(id, METHOD_WORKSPACE_CURRENT_TERMINAL, serde_json::json!({}))
     }
 
     /// Creates a file open request that waits for the opened/failed receipt.
@@ -576,7 +557,70 @@ pub struct KnowledgeDigestMessage {
     pub text: String,
 }
 
-/// 文档读取参数；终端 capture 仍只接受 [`WorkspaceExcerptParams`] 的尾部预算。
+/// 先读取描述，确认目标后按需获取正文。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceContextRead {
+    /// 不含正文的工作区描述。
+    #[default]
+    Metadata,
+    /// 当前主选区原文。
+    Selection,
+    /// 当前缓冲中的指定行。
+    Range,
+}
+
+/// 只允许从已绑定终端查询当前目标，不接受任意文件路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceContextParams {
+    /// 由 MCP 进程从启动环境取得的终端引用。
+    pub target_ref: String,
+    /// 默认只返回描述。
+    #[serde(default)]
+    pub read: WorkspaceContextRead,
+    /// 读取正文必须携带前次描述中的引用。
+    pub context_ref: Option<String>,
+    /// 指定范围的起始行，从 1 开始。
+    pub offset: Option<u64>,
+    /// 指定范围的行数预算。
+    pub lines: Option<u32>,
+}
+
+impl WorkspaceContextParams {
+    /// CLI 和宿主共用参数约束，宿主另行核验实时绑定。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let binding = TargetBindingRef::decode(&self.target_ref)?;
+        if binding.daemon_instance.is_none() {
+            return Err("workspace context requires a live daemon instance");
+        }
+        match self.read {
+            WorkspaceContextRead::Metadata if self.context_ref.is_some() => {
+                return Err("metadata does not accept contextRef");
+            }
+            WorkspaceContextRead::Metadata => {}
+            _ if !self
+                .context_ref
+                .as_ref()
+                .is_some_and(|r| !r.trim().is_empty() && r.len() <= 256) =>
+            {
+                return Err("use the contextRef from a workspace metadata result");
+            }
+            _ => {}
+        }
+        if self.read == WorkspaceContextRead::Range {
+            if self.offset.unwrap_or_default() == 0 {
+                return Err("range requires a positive offset");
+            }
+            WorkspaceExcerptParams { lines: self.lines }.limits()?;
+        } else if self.offset.is_some() || self.lines.is_some() {
+            return Err("only range accepts offset and lines");
+        }
+        Ok(())
+    }
+}
+
+/// 宿主内部的文档读取参数（[`METHOD_WORKSPACE_CONTEXT`] 的 range 读取复用）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceDocumentParams {
@@ -611,20 +655,10 @@ impl WorkspaceDocumentParams {
                     && revision.parse::<u64>().is_ok_and(|value| value > 0)
             });
             if reference.len() > 96 || !valid {
-                return Err("invalid snapshot ref; use the reference from a current-file result");
+                return Err("invalid snapshot ref");
             }
         }
         WorkspaceExcerptParams { lines: self.lines }.limits()
-    }
-
-    /// 扩展参数必须协商独立能力，旧 GUI 不得忽略它们后返回成功。
-    #[must_use]
-    pub fn required_capability(&self) -> &'static str {
-        if self.offset.is_some() || self.snapshot_ref.is_some() {
-            CAPABILITY_WORKSPACE_DOCUMENT_RANGE
-        } else {
-            CAPABILITY_WORKSPACE_CURRENT_DOCUMENT
-        }
     }
 }
 
@@ -686,7 +720,7 @@ pub fn excerpt_tail(text: &str, lines: u32, max_bytes: usize) -> (String, bool) 
     )
 }
 
-/// [`METHOD_WORKSPACE_CURRENT_DOCUMENT`] 的结果，始终来自 GUI 缓冲。
+/// 工作区文档读取结果，来自宿主内存中的快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDocumentResult {
     /// 当前选中文件的绝对路径。
@@ -725,15 +759,6 @@ pub struct WorkspaceDocumentRange {
     /// 仅在可以无遗漏地按行续读时提供；同快照的下一起始行。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<u64>,
-}
-
-/// [`METHOD_WORKSPACE_CURRENT_TERMINAL`] 的结果。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceTerminalResult {
-    /// GUI 当前选中的终端标签 ID。
-    pub terminal_id: String,
-    /// 带版本的绑定引用，不是权限凭证。
-    pub target_ref: String,
 }
 
 /// 作为单个 CLI 参数传递的有界、不透明目标绑定引用。
@@ -1139,11 +1164,40 @@ mod tests {
     }
 
     #[test]
-    fn workspace_excerpt_and_control_shapes_are_bounded() {
-        let params: WorkspaceExcerptParams = serde_json::from_value(
-            RpcRequest::workspace_current_document(1, WorkspaceDocumentParams::default()).params,
-        )
+    fn workspace_context_requires_a_bound_source_and_guarded_reads() {
+        let target = TargetBindingRef {
+            version: 1,
+            daemon_instance: Some("epoch".into()),
+            session: "project".into(),
+            pane_id: 7,
+            generation: 1,
+        }
+        .encode()
         .unwrap();
+        let mut params: WorkspaceContextParams =
+            serde_json::from_value(serde_json::json!({"targetRef":target})).unwrap();
+        assert!(params.validate().is_ok());
+        params.read = WorkspaceContextRead::Selection;
+        assert!(params.validate().is_err());
+        params.context_ref = Some("ctx.1".into());
+        assert!(params.validate().is_ok());
+        params.read = WorkspaceContextRead::Range;
+        assert!(params.validate().is_err());
+        params.offset = Some(1);
+        assert!(params.validate().is_ok());
+        let request = RpcRequest::workspace_context(2, params.clone());
+        assert_eq!(request.params["contextRef"], "ctx.1");
+        params.lines = Some(MAX_EXCERPT_LINES + 1);
+        assert!(params.validate().is_err());
+        params.lines = None;
+        params.target_ref.clear();
+        assert!(params.validate().is_err());
+    }
+
+    #[test]
+    fn workspace_excerpt_and_control_shapes_are_bounded() {
+        let params: WorkspaceExcerptParams =
+            serde_json::from_value(serde_json::json!({ "lines": null })).unwrap();
         assert_eq!(params.limits(), Ok((80, 8192)));
         assert_eq!(
             WorkspaceExcerptParams { lines: Some(4096) }.limits(),
@@ -1153,10 +1207,6 @@ mod tests {
         assert!(WorkspaceExcerptParams { lines: Some(4097) }
             .limits()
             .is_err());
-        assert_eq!(
-            RpcRequest::workspace_current_terminal(2).method,
-            METHOD_WORKSPACE_CURRENT_TERMINAL
-        );
         let (excerpt, truncated) = excerpt_tail("first\n第二\nlast\n", 2, 7);
         assert_eq!(excerpt, "last\n");
         assert!(truncated);
@@ -1172,27 +1222,19 @@ mod tests {
     fn workspace_document_range_parameters_are_bounded_and_separate_from_terminal() {
         let defaults = WorkspaceDocumentParams::default();
         assert_eq!(defaults.limits(), Ok((80, 8192)));
-        assert_eq!(
-            defaults.required_capability(),
-            CAPABILITY_WORKSPACE_CURRENT_DOCUMENT
-        );
         let reference = format!("v1.{}.42", "a".repeat(32));
         let params = WorkspaceDocumentParams {
             offset: Some(1),
             lines: Some(2),
             snapshot_ref: Some(reference.clone()),
         };
-        assert_eq!(
-            params.required_capability(),
-            CAPABILITY_WORKSPACE_DOCUMENT_RANGE
-        );
         assert_eq!(params.limits(), Ok((2, MAX_EXCERPT_BYTES)));
-        let request = RpcRequest::workspace_current_document(3, params.clone());
+        let value = serde_json::to_value(&params).unwrap();
         assert_eq!(
-            serde_json::from_value::<WorkspaceDocumentParams>(request.params.clone()).unwrap(),
+            serde_json::from_value::<WorkspaceDocumentParams>(value.clone()).unwrap(),
             params
         );
-        assert!(serde_json::from_value::<WorkspaceExcerptParams>(request.params).is_err());
+        assert!(serde_json::from_value::<WorkspaceExcerptParams>(value).is_err());
         for value in [
             serde_json::json!({"offset": -1}),
             serde_json::json!({"offset": 1.5}),

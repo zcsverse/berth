@@ -21,9 +21,6 @@ vi.mock("@/hooks/use-appearance", () => ({
     setEditorWordWrap: vi.fn(),
   }),
 }))
-vi.mock("@/hooks/use-send-to-agent", () => ({
-  useSendToAgent: () => ({ label: "sendToAgent", sendFile: vi.fn() }),
-}))
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
   openPath: vi.fn().mockResolvedValue(undefined),
@@ -172,8 +169,7 @@ describe("阅读区工具栏约定", () => {
     const strip = screen.getByTestId("tab-strip")
     expect(strip.querySelectorAll("button")).toHaveLength(1)
     openMenu()
-    expect(await screen.findByText("sendToAgent")).toBeTruthy()
-    expect(screen.getByText("textZoom")).toBeTruthy()
+    expect(await screen.findByText("textZoom")).toBeTruthy()
     expect(screen.getByText("wordWrap")).toBeTruthy()
     fireEvent.click(screen.getByText("startEditing"))
     expect(useWorkspaceFileStore.getState().editingFileTabIds.has(tab.id)).toBe(
@@ -184,7 +180,7 @@ describe("阅读区工具栏约定", () => {
   it("只读文本没有编辑项；HTML 声明了 sourcePreview 才有预览切换", async () => {
     const view = render(<Surface tab={makeTextTab("/repo/a.md", true)} />)
     openMenu()
-    await screen.findByText("sendToAgent")
+    await screen.findByText("textZoom")
     expect(screen.queryByText("startEditing")).toBeNull()
     expect(screen.queryByText("preview")).toBeNull()
     view.unmount()
@@ -194,19 +190,17 @@ describe("阅读区工具栏约定", () => {
     expect(await screen.findByText("preview")).toBeTruthy()
   })
 
-  it("远程浏览器（手机）不给外部打开：打开的会是宿主机上的应用", async () => {
+  it("远程浏览器（手机）不给外部打开；PDF 没有其他操作时不显示「⋯」", () => {
     env.remote = true
     render(<Surface tab={makePdfTab()} />)
-    openMenu()
-    expect(await screen.findByText("sendToAgent")).toBeTruthy()
-    expect(screen.queryByText("openExternal")).toBeNull()
+    expect(screen.queryByLabelText("moreActions")).toBeNull()
     env.remote = false
   })
 
-  it("PDF：菜单里有发给 Agent 与外部打开（用文件绝对路径），没有文本缩放", async () => {
+  it("PDF：菜单里有外部打开（用文件绝对路径），没有文本缩放", async () => {
     render(<Surface tab={makePdfTab()} />)
     openMenu()
-    expect(await screen.findByText("sendToAgent")).toBeTruthy()
+    expect(await screen.findByText("openExternal")).toBeTruthy()
     expect(screen.queryByText("startEditing")).toBeNull()
     expect(screen.queryByText("textZoom")).toBeNull()
     fireEvent.click(screen.getByText("openExternal"))

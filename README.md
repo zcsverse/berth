@@ -100,7 +100,6 @@ Both you and your agents can drive the workspace from any terminal opened in Ber
 
 ```bash
 berth open docs/report.html:12                            # Open a file in Berth and jump to line 12
-berth project current-file                                # Read the file you are currently viewing
 berth terminal ls                                         # List active terminals
 berth terminal capture -t myproj:3                        # Capture output from another terminal
 berth project . group post main --to <member> --text "…"  # Post a message to an agent in the group

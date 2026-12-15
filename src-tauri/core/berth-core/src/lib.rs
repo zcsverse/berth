@@ -30,7 +30,6 @@ pub mod router;
 pub mod rt;
 pub mod services;
 pub mod sessions;
-pub mod system_resources;
 pub mod terminal;
 pub mod tool;
 pub mod versioned_file_responder;
@@ -53,6 +52,8 @@ pub struct Core {
     /// 主窗口当前的文档 / 终端（CLI `berth` 经控制面查询）。
     pub current_document: Arc<workspace_state::current_document::CurrentDocumentContextStore>,
     pub current_terminal: control::CurrentTerminalSelection,
+    /// 哪个前端拥有上面两份工作区状态（本机窗口或远程页面）。
+    pub workspace_presence: control::WorkspacePresence,
     /// Hub 轻量同步引擎（单机未配置 Hub 时静默保持未启用只读态）。
     pub hub_sync: Arc<berth_mesh::HubSyncEngine>,
     /// 远程访问的监听状态，[`remote::host`] 启动后填入。
@@ -61,7 +62,7 @@ pub struct Core {
 
 /// 插件脚本里的 `berth.knowledge` 来源读写走本进程的同步引擎。脚本跑在阻塞线程上，
 /// 异步写入交给运行时执行、这里同步等结果。
-fn register_knowledge_sources(engine: &Arc<berth_mesh::HubSyncEngine>) {
+fn register_knowledge_sources(engine: &Arc<berth_mesh::HubSyncEngine>, data_dir: &std::path::Path) {
     use berth_project_core::sources;
     fn wait<T: Send + 'static>(
         future: impl std::future::Future<Output = T> + Send + 'static,
@@ -73,8 +74,8 @@ fn register_knowledge_sources(engine: &Arc<berth_mesh::HubSyncEngine>) {
         });
         rx.recv().map_err(std::io::Error::other)
     }
-    let find = engine.clone();
-    let add = engine.clone();
+    let (find, add, list, get, update, delete) =
+        (engine.clone(), engine.clone(), engine.clone(), engine.clone(), engine.clone(), engine.clone());
     berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
         find_source: Box::new(move |url| Ok(sources::find(&find, url))),
         add_source: Box::new(move |url, title, markdown, meta| {
@@ -83,6 +84,35 @@ fn register_knowledge_sources(engine: &Arc<berth_mesh::HubSyncEngine>) {
             wait(async move { sources::add(&engine, &url, &title, &markdown, meta.as_ref()).await })?
                 .map_err(std::io::Error::other)
         }),
+        list_sources: Box::new(move || {
+            let engine = list.clone();
+            wait(async move { sources::list(&engine).await })
+        }),
+        get_source: Box::new(move |id| {
+            let (engine, id) = (get.clone(), id.to_owned());
+            wait(async move { sources::get(&engine, &id).await })?.map_err(std::io::Error::other)
+        }),
+        update_source: Box::new(move |id, rev, title, markdown, meta| {
+            let (engine, id, title, markdown, meta) = (
+                update.clone(),
+                id.to_owned(),
+                title.map(str::to_owned),
+                markdown.map(str::to_owned),
+                meta.cloned(),
+            );
+            wait(async move {
+                sources::update(&engine, &id, rev, title.as_deref(), markdown.as_deref(), meta.as_ref()).await
+            })?
+            .map_err(std::io::Error::other)
+        }),
+        delete_source: Box::new(move |id, rev| {
+            let (engine, id) = (delete.clone(), id.to_owned());
+            wait(async move { sources::delete(&engine, &id, rev).await })?.map_err(std::io::Error::other)
+        }),
+        file_link: {
+            let data_dir = data_dir.to_owned();
+            Box::new(move |path, page| Ok(sources::file_link(&data_dir, path, page)))
+        },
     });
 }
 
@@ -115,7 +145,7 @@ impl Core {
             &data_dir,
             berth_mesh::HubSyncCacheConfig::default(),
         ));
-        register_knowledge_sources(&hub_sync);
+        register_knowledge_sources(&hub_sync, &data_dir);
         Self {
             db,
             data_dir,
@@ -127,6 +157,7 @@ impl Core {
                 workspace_state::current_document::CurrentDocumentContextStore::new(),
             ),
             current_terminal: Default::default(),
+            workspace_presence: Default::default(),
             hub_sync,
             remote: OnceLock::new(),
         }

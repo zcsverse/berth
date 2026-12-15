@@ -12,7 +12,7 @@ vi.mock("./pdf-source", () => ({
   openPdfSource,
 }))
 
-vi.mock("pdfjs-dist", () => ({
+vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: {},
   PDFDataRangeTransport: class {},
   getDocument,

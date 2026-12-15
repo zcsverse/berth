@@ -78,10 +78,23 @@
     setTimeout(() => el.remove(), 4000)
   }
 
-  // 连接卡住或离线时顶部的一条提示（同 mosh）：卡了多少秒，附「重试」按钮跳过退避，收到数据即去掉。
+  // 连接卡住或离线时的唯一状态源：页面底部状态栏可见时由状态栏接管展示，
+  // 尚未挂载或状态栏被隐藏（登录页、首屏加载、手机软键盘弹出）时自动回退到顶部兜底浮层。
   let stallEl = null
   let stallTextEl = null
+  let connectionStatus = {
+    offline: navigator.onLine === false,
+    stalledMs: 0,
+  }
+  const connectionStatusListeners = new Set()
+  let connectionStatusHostCount = 0
   const isZh = () => navigator.language.startsWith("zh")
+  function removeFallbackStallEl() {
+    if (!stallEl) return
+    stallEl.remove()
+    stallEl = null
+    stallTextEl = null
+  }
   function ensureStallEl() {
     if (stallEl) return stallEl
     stallEl = document.createElement("div")
@@ -105,22 +118,71 @@
     document.body.appendChild(stallEl)
     return stallEl
   }
-  function stall(ms) {
-    if (!ms && navigator.onLine !== false) {
-      stallEl?.remove()
-      stallEl = null
-      stallTextEl = null
+  function renderFallbackStall() {
+    if (
+      connectionStatusHostCount > 0 ||
+      (!connectionStatus.offline && connectionStatus.stalledMs === 0)
+    ) {
+      removeFallbackStallEl()
       return
     }
     ensureStallEl()
-    if (navigator.onLine === false) {
+    if (connectionStatus.offline) {
       stallTextEl.textContent = isZh() ? "网络已断开" : "Network offline"
       return
     }
-    const seconds = Math.floor(ms / 1000)
+    const seconds = Math.floor(connectionStatus.stalledMs / 1000)
     stallTextEl.textContent = isZh()
       ? `连接卡顿：${seconds} 秒未响应`
       : `Stalled: no response (${seconds}s)`
+  }
+  function emitConnectionStatus() {
+    const snapshot = { ...connectionStatus }
+    for (const handler of [...connectionStatusListeners]) {
+      try {
+        handler(snapshot)
+      } catch {
+        // 单个订阅方异常不影响其他订阅方与兜底渲染
+      }
+    }
+    renderFallbackStall()
+  }
+  function stall(ms) {
+    const offline = navigator.onLine === false
+    const stalledMs = !offline && ms > 0 ? Math.floor(ms) : 0
+    if (
+      connectionStatus.offline === offline &&
+      connectionStatus.stalledMs === stalledMs
+    ) {
+      return
+    }
+    connectionStatus = { offline, stalledMs }
+    emitConnectionStatus()
+  }
+  function subscribeConnectionStatus(handler) {
+    connectionStatusListeners.add(handler)
+    try {
+      handler({ ...connectionStatus })
+    } catch {
+      // ignore
+    }
+    return () => {
+      connectionStatusListeners.delete(handler)
+    }
+  }
+  function claimConnectionStatusHost() {
+    let active = true
+    connectionStatusHostCount += 1
+    renderFallbackStall()
+    return () => {
+      if (!active) return
+      active = false
+      connectionStatusHostCount = Math.max(0, connectionStatusHostCount - 1)
+      renderFallbackStall()
+    }
+  }
+  function retryConnection() {
+    session.wake()
   }
   window.addEventListener("offline", () => stall(1))
   window.addEventListener("online", () => stall(0))
@@ -245,5 +307,8 @@
     registerTerminalChannel,
     deliverTerminalChannel,
     isTerminalChannelAlive,
+    subscribeConnectionStatus,
+    claimConnectionStatusHost,
+    retryConnection,
   }
 })()

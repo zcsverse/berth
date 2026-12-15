@@ -5,7 +5,6 @@
 //! - `device.*` — 可 SSH 连接的其他设备（`src/devices.rs`）
 //! - `expert.*` — 设置 →「专家」：`catalog` / `save` / `create` / `delete` / `asset`（`berth_tool_core::experts`）；`options`（id 与名字）
 //! - `personal.*` — 个人打卡与提醒（`berth_project_core::tasks::personal::hub`）
-//! - `system.*` — 本机与 Berth 自身的资源占用（`src/system_resources.rs`）
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -94,19 +93,13 @@ pub async fn runtime_bridge_operation(
             };
         }
 
-        // `device.*`、`expert.*`、`personal.*`、`system.*` 是全局的（不属于某个项目），不走下面按项目的分发。
-        if ["device.", "expert.", "personal.", "system."]
+        // `device.*`、`expert.*`、`personal.*` 是全局的（不属于某个项目），不走下面按项目的分发。
+        if ["device.", "expert.", "personal."]
             .iter()
             .any(|prefix| method.starts_with(prefix))
         {
             let started = Instant::now();
-            let outcome = if method.starts_with("system.") {
-                // 扫进程表、磁盘是同步 IO
-                let method = method.clone();
-                tokio::task::spawn_blocking(move || crate::system_resources::dispatch(&method, &params))
-                    .await
-                    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
-            } else if method.starts_with("expert.") {
+            let outcome = if method.starts_with("expert.") {
                 // 读写专家目录是同步 IO：不占 async 运行时的工作线程
                 let method = method.clone();
                 tokio::task::spawn_blocking(move || expert_operation(&method, &params))

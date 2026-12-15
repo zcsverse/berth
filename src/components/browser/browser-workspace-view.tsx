@@ -94,8 +94,8 @@ function resolveThemeSelectionColor(): string {
 
 /**
  * 通用浏览器 Tab 内容区：
- * - 桌面端（Tauri 3 CEF）：挂载原生 Chromium 子 WebView，共享全局登录态，弹窗/拖动/切 Tab 时自动隐藏避免遮挡（何时让位见 `native-occlusion`），让位期间用截图垫住网页区。
- * - 手机/远程端：通过宿主 CEF CDP 画面流展示真实页面并转发点击、滚动与输入，另可在系统浏览器打开。
+ * - 桌面端（Electron WebContentsView，见 `electron/browser-manager.cjs`）：挂载原生 Chromium 子视图，共享全局登录态，弹窗/拖动/切 Tab 时自动隐藏避免遮挡（何时让位见 `native-occlusion`），让位期间用截图垫住网页区。
+ * - 手机/远程端：通过宿主内置浏览器的 CDP 画面流展示真实页面并转发点击、滚动与输入，另可在系统浏览器打开。
  * 视图卸载只隐藏原生 WebView；Tab 关闭时由 `installBrowserEvents` 销毁。
  */
 export function BrowserWorkspaceView({

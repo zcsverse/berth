@@ -14,27 +14,12 @@ import type { FolderDetail } from "@/lib/types"
  * folder's project-management tab so it lands focused.
  *
  * Routing is handled by the transport: `subscribe()` binds to this window's
- * own backend (the local Tauri bus, or the server's WebSocket for web/remote),
+ * own backend (the host event stream, for local Electron and remote browser alike),
  * so only windows talking to the backend that opened the folder react — no
  * manual connection filtering needed. The detail rides on the event, so no
  * extra round-trip is required to apply it.
  */
 export function WorkspaceOpenFolderListener() {
-  // 设备窗口（`src-tauri/src/devices/window.rs`）带 `?folder=<id>` 打开：定位到该项目。
-  useEffect(() => {
-    const folderId = Number(
-      new URLSearchParams(window.location.search).get("folder")
-    )
-    if (!folderId) return
-    void useAppWorkspaceStore
-      .getState()
-      .addFolderToWorkspaceById(folderId)
-      .then((detail) =>
-        useTabStore.getState().activateFolderWorkspace(detail.id)
-      )
-      .catch((err) => console.error("[OpenFolder] ?folder failed:", err))
-  }, [])
-
   useEffect(() => {
     let disposed = false
     let unlisten: (() => void) | undefined

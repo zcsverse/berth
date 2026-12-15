@@ -83,46 +83,10 @@ async fn run(engine: &HubSyncEngine, command: &KnowledgeCommand) -> Result<(), S
     Ok(())
 }
 
-/// 原件链接 `[文件名](berth://file/<node_id>/<资料目录内相对路径>[#page=N])`（ADR-003）。
-/// 身份不存在时建出来，与入网后用的是同一份，链接入网前后都有效。
+/// 原件链接，与插件 `knowledge.fileLink` 同一实现。
 fn source_link(path: &std::path::Path, page: Option<u32>) -> Result<String, CliError> {
-    let root = berth_tool_core::paths::knowledge_files_dir();
-    let outside = || {
-        CliError::user(format!(
-            "{} 不在资料目录 {} 里；先把原件放进去",
-            path.display(),
-            root.display()
-        ))
-    };
-    let file = std::fs::canonicalize(path).map_err(|_| outside())?;
-    let rel = std::fs::canonicalize(&root)
-        .ok()
-        .and_then(|root| file.strip_prefix(root).ok().map(ToOwned::to_owned))
-        .filter(|rel| !rel.as_os_str().is_empty() && file.is_file())
-        .ok_or_else(outside)?;
     let dir = crate::hub::resolve_client_data_dir(None)?;
-    let node = berth_mesh::NodeIdentity::load_or_create(berth_mesh::MeshMembership::identity_path(&dir))
-        .map_err(CliError::from_runtime)?
-        .node_id();
-    let encoded: Vec<String> = rel
-        .components()
-        .map(|part| encode_segment(&part.as_os_str().to_string_lossy()))
-        .collect();
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let anchor = page.filter(|p| *p > 0).map(|p| format!("#page={p}")).unwrap_or_default();
-    Ok(format!("[{name}](berth://file/{node}/{}{anchor})", encoded.join("/")))
-}
-
-/// 百分号编码路径段：保留 RFC 3986 非保留字符，其余（含空格、括号、中文）按 UTF-8 字节编码，
-/// 免得 Markdown 链接被空格或括号截断。
-fn encode_segment(segment: &str) -> String {
-    segment
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+    berth_project_core::sources::file_link(&dir, path, page).map_err(CliError::user)
 }
 
 pub(crate) async fn search(

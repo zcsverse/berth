@@ -8,9 +8,9 @@
 //! 浏览器经 HTTPS（设置页导入的证书）连上来，命令与事件走 HTTP/2：每个命令一条流，多路复用、
 //! 流控、取消（RST_STREAM）、压缩与「未变」（ETag / 304）都是协议与浏览器自带的。设备 socket 上是
 //! 明文 h2c（另一台 Berth 的 Rust 端发起，见 `devices::workspace`）。本服务端：
-//! - `POST /__berth/invoke/<命令>`：请求体与 Tauri IPC 相同（JSON 或原始字节，按 Content-Type）；
+//! - `POST /__berth/invoke/<命令>`：请求体沿用原 Tauri IPC 形状（JSON 或原始字节，按 Content-Type）；
 //!   `Berth-H-<名>` 头去掉前缀后作为 IPC 头。命令先查核心路由表（[`crate::router`]），查不到交给
-//!   [`Shell::invoke`]（桌面是主窗口 webview 的 `on_message`，走 Tauri 自己的命令分发与 ACL）。成功 200、命令出错 422（JSON 错误值）；attach / resize 的
+//!   [`Shell::invoke`]（桌面是 berth-desktop-host 的 `DesktopHostShell`）。成功 200、命令出错 422（JSON 错误值）；attach / resize 的
 //!   快照以 `SNAPSHOT_MIME` 回（ANSI 原始字节不走 base64，gzip 后比 base64 小三成）。
 //!   `Berth-Call: <页面 id>:<调用 id>`：断线后页面用同一 id 重发，执行中的等同一结果、已完成的回放，
 //!   非幂等命令不会执行两次。`Berth-Term: <页面 id>`：终端 attach / resize / detach 落在这一页的终端专线上。
@@ -1047,8 +1047,8 @@ impl Remote {
     }
 
     fn subscribe(self: &Arc<Self>, client: &Client, mut events: HashSet<String>) {
-        // 页面传来的名字不可信：Tauri 对非法事件名（如带 `.` 的终端 id）直接 panic，panic 发生在
-        // 持锁期间会毒化 `hooked`，之后所有页面一订阅就断线。这类名字本机也收不到，丢掉即可。
+        // 页面传来的名字不可信：只收字母数字与 `-/:_`（原 Tauri 壳对 `.` 等字符直接 panic，持锁时
+        // 会毒化 `hooked`）。宿主事件名都在这个字符集内，其余名字本机也收不到，丢掉即可。
         events.retain(|event| {
             event
                 .chars()
@@ -1121,9 +1121,9 @@ fn compact_large_remote_event(event: &str, payload: &str) -> Option<String> {
     .ok()
 }
 
-/// 本机 webview 的源：正式版 CEF 把应用协议挂在 `http://tauri.localhost`（`custom_scheme_url`，
-/// 三平台一致），dev 是 `tauri.conf.json` 的 devUrl。设备页面的事件流与终端专线从这里跨源直连回环端口。
-const WEBVIEW_ORIGINS: &[&str] = &["http://tauri.localhost"];
+/// 本机 webview 的源：正式版 Electron 的应用协议 `berth-app://app`（`electron/main.cjs` 注册），
+/// dev 是 Next dev server。设备页面的事件流与终端专线从这里跨源直连回环端口。
+const WEBVIEW_ORIGINS: &[&str] = &["berth-app://app"];
 const DEV_ORIGIN: &str = "http://localhost:3000";
 
 /// 浏览器带来的 `Origin` 是否可信。没有 `Origin` 的是非浏览器客户端（宿主代发的设备请求、
@@ -2494,7 +2494,14 @@ async fn serve_terminal(
     }
 }
 
-/// 执行一条命令，结果与 Tauri IPC 协议一致：核心路由表优先，其余交给宿主。同步部分立即执行。
+/// 只走页面终端专线（`/__berth/term`）的命令，在路由表之前由远程层处理。
+pub const TERMINAL_LINE_COMMANDS: [&str; 3] = [
+    "terminal_attach_channel",
+    "terminal_resize_attached",
+    "terminal_detach",
+];
+
+/// 执行一条命令，结果沿用原 Tauri IPC 形状：核心路由表优先，其余交给宿主。同步部分立即执行。
 /// 终端 attach / resize / detach 落在 `term`（这一页的终端专线）上。
 fn invoke(
     remote: &Arc<Remote>,
@@ -2514,10 +2521,7 @@ fn invoke(
     } else {
         InvokeBody::Raw(body.to_vec())
     };
-    if matches!(
-        cmd,
-        "terminal_attach_channel" | "terminal_resize_attached" | "terminal_detach"
-    ) {
+    if TERMINAL_LINE_COMMANDS.contains(&cmd) {
         let Some(term) = term else {
             return ready(failure("Terminal calls need the page's terminal line.".into()));
         };
@@ -3564,7 +3568,8 @@ mod tests {
         // 非浏览器客户端不带 Origin。
         assert!(allowed(None, Some("localhost:47001")));
         assert!(allowed(Some("https://192.168.1.5:8443"), Some("192.168.1.5:8443")));
-        assert!(allowed(Some("http://tauri.localhost"), Some("localhost:47001")));
+        assert!(allowed(Some("berth-app://app"), Some("localhost:47001")));
+        assert!(!allowed(Some("http://tauri.localhost"), Some("localhost:47001")));
         assert!(allowed(Some("http://localhost:3000"), Some("127.0.0.1:48001")));
         assert!(allowed(Some("https://berth.example.ts.net"), Some("127.0.0.1:8443")));
         assert!(allowed(Some("https://BERTH.example.ts.net:8443"), None));

@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 
 static HANDLE: OnceLock<Handle> = OnceLock::new();
 
-/// 宿主启动时登记它的运行时（桌面是 Tauri 的 async runtime）。只认第一次。
+/// 宿主启动时登记它的 tokio 运行时（桌面是 berth-desktop-host 建的多线程 runtime）。只认第一次。
 pub fn set_handle(handle: Handle) {
     let _ = HANDLE.set(handle);
 }

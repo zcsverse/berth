@@ -54,7 +54,7 @@ const GITIGNORE_MUTED_CLASS = "text-muted-foreground/55"
 
 /**
  * 拖动中的放置目录（相对路径；`""` = 项目根），没有合法落点时为 null。由树统一判定后广播给各行：
- * 网页端来自容器的 dragover，桌面端来自 Tauri 的 DRAG_OVER（WebKit 不发目标侧事件）。
+ * 树内拖动来自容器的 dragover，系统拖动来自桌面拖放事件。
  */
 export const DropDirContext = createContext<string | null>(null)
 
@@ -110,11 +110,6 @@ export interface TreeDndHandlers {
   /** Begin dragging `node`: stash it as the source and write the drag payload
    *  (so the composer can read a file reference off the same drag). */
   onEntryDragStart: (event: React.DragEvent, node: FileTreeNode) => void
-  /** Fires continuously while dragging the source row (the DOM `drag` event).
-   *  Desktop-only use: WebKit suppresses the target-side dragover, but this
-   *  source-side event still fires with the cursor in CSS px, so the drop-target
-   *  directory highlight is hit-tested from here. No-op on the web. */
-  onEntryDrag: (clientX: number, clientY: number) => void
   /** End the current drag (drop or cancel) — clears the source. */
   onEntryDragEnd: () => void
 }
@@ -241,7 +236,6 @@ export function RenderNode({
               // 对方文件改走系统拖动：HTML5 拖动已取消，不会有 dragend。
               setDragging(!event.defaultPrevented)
             }}
-            onDrag={(event) => dnd.onEntryDrag(event.clientX, event.clientY)}
             onDragEnd={() => {
               setDragging(false)
               dnd.onEntryDragEnd()
@@ -384,7 +378,6 @@ export function RenderNode({
               dnd.onEntryDragStart(event, node)
               setDragging(!event.defaultPrevented)
             },
-            onDrag: (event) => dnd.onEntryDrag(event.clientX, event.clientY),
             onDragEnd: () => {
               setDragging(false)
               dnd.onEntryDragEnd()

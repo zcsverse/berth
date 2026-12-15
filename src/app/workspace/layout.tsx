@@ -393,7 +393,7 @@ const LEFT_ABOVE_STATUS_BAR =
 const RIGHT_ABOVE_STATUS_BAR =
   "data-[side=right]:bottom-[calc(var(--vv-gap,0px)+env(safe-area-inset-bottom)+var(--spacing)*8)]"
 
-// 手机浏览器不挂标题栏（开关已在 tab 栏两端），Tauri 窄窗口保留（拖动与窗口按钮）
+// 手机浏览器不挂标题栏（开关已在 tab 栏两端），桌面窄窗口保留（拖动与窗口按钮）
 function MobileFolderTitleBar() {
   return useInlineMobileChrome() ? null : <FolderTitleBar />
 }

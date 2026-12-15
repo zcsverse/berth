@@ -48,8 +48,8 @@ function indent(depth: number) {
 }
 
 /**
- * 把本机文件树的条目拖进对方目录即传过去。桌面端的放下由文件树按 `data-tree-drop-device` 命中提交
- * （WebKit 收不到 DOM drop），这里的 `onDrop` 是网页端的路径。离线时不接收。
+ * 把本机文件树的条目拖进对方目录即传过去：树内拖动由这里的 `onDrop` 提交；对方文件经系统拖动
+ * 拖回来时由文件树按 `data-tree-drop-device` 命中提交。离线时不接收。
  */
 /** 系统文件拖动中、放下即传到这一行：由 {@link useOsFileDropToDevices} 直接标在 DOM 上，不触发渲染。 */
 const DROP_ACTIVE_ATTR = "data-drop-active"
@@ -85,8 +85,8 @@ export function useDeviceDrop(deviceId: number, live: boolean) {
 }
 
 /**
- * 桌面端：从系统文件管理器拖进来的文件（Tauri 原生拖放带 `paths`）放到设备目录上即传过去。
- * 文件树自己的拖动不带 `paths`，仍由文件树提交；命中方式与它相同（按坐标找 `data-tree-drop-device`）。
+ * 桌面端：从系统文件管理器拖进来的文件（桌面拖放事件带 `paths`）放到设备目录上即传过去。
+ * 树内拖动不经桌面拖放事件；命中方式与它相同（按坐标找 `data-tree-drop-device`）。
  */
 export function useOsFileDropToDevices() {
   const t = useTranslations("Folder.fileTreeTab")

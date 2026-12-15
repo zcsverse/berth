@@ -1,5 +1,5 @@
-//! 核心命令路由表：命令名 → async handler。入参是 Tauri IPC 的参数对象（键为 camelCase），出参与
-//! 错误按 serde 序列化，与 `#[tauri::command]` 的线上形状一致。桌面 invoke 与远程访问先查这里。
+//! 核心命令路由表：命令名 → async handler。入参是参数对象（键为 camelCase），出参与错误按 serde
+//! 序列化；线上形状沿用原 Tauri IPC，前端与远程页面都依赖它，不改。桌面与远程访问先查这里。
 //!
 //! 新命令在所属领域的 `routes` 里用 [`routes!`] 登记一行即可，桌面与远程同时可用。
 
@@ -125,7 +125,7 @@ pub fn register(table: &mut Table, name: &'static str, handler: Handler) {
 }
 
 /// 登记命令：`name(core, arg: Type, ...) => 表达式（Future<Output = Result<T, E>>，E 可序列化）;`。
-/// 参数名按 Tauri 的规则转 camelCase 取值；`core` 是 `Arc<Core>`，不用时照写。要看调用窗口的写
+/// 参数名转 camelCase 取值（沿用原 Tauri IPC 的线上约定）；`core` 是 `Arc<Core>`，不用时照写。要看调用窗口的写
 /// `name(core | caller, ...)`，`caller` 是 [`Caller`]。
 #[macro_export]
 macro_rules! routes {

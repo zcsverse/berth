@@ -36,7 +36,7 @@ export type PdfSource =
       close(): Promise<void>
     }
 
-/** Normalize Tauri binary invoke payloads into a Uint8Array for PDF.js. */
+/** Normalize binary invoke payloads into a Uint8Array for PDF.js. */
 function coercePdfRangeBytes(result: unknown): Uint8Array {
   if (result instanceof Uint8Array) return result
   if (result instanceof ArrayBuffer) return new Uint8Array(result)

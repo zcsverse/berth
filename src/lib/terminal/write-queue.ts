@@ -3,9 +3,9 @@
  *
  * Terminal input must reach the PTY in exactly the order it was typed. The
  * transport calls underneath an attached terminal write give NO cross-call
- * ordering guarantee: Tauri v2 dispatches concurrent `invoke`s on a thread
- * pool (whichever finishes first resolves first), and the web/remote paths are
- * independent HTTP POSTs (unordered, connection-pool-limited). Firing one
+ * ordering guarantee: concurrent host calls may complete in any order
+ * (whichever finishes first resolves first), and the HTTP paths are
+ * independent POSTs (unordered, connection-pool-limited). Firing one
  * fire-and-forget call per keystroke therefore scrambles fast input.
  *
  * This queue restores ordering the way VS Code / xterm.js do it — a single

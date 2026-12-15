@@ -101,7 +101,6 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
 
 ```bash
 berth open docs/report.html:12                            # 在 Berth 里打开文件，跳到第 12 行
-berth project current-file                                # 读取你正在看的文件
 berth terminal ls                                         # 列出终端
 berth terminal capture -t myproj:3                        # 读另一个终端的输出
 berth project . group post main --to <成员> --text "…"     # 给群里的某个 Agent 发消息

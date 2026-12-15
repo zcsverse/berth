@@ -538,18 +538,14 @@ export async function setCurrentDocumentContext(
 }
 
 export async function setCurrentWorkspaceTerminal(
-  terminalId: string | null
+  terminalId: string | null,
+  visibleTerminalIds: string[] = [],
+  client?: { clientId: string; clientHidden: boolean; clientFocused: boolean }
 ): Promise<void> {
-  await getTransport().call("set_current_workspace_terminal", { terminalId })
-}
-
-export async function clearCurrentDocumentContext(
-  conversationId: number
-): Promise<void> {
-  await setCurrentDocumentContext({
-    conversationId,
-    clear: true,
-    kind: "",
+  await getTransport().call("set_current_workspace_terminal", {
+    terminalId,
+    visibleTerminalIds,
+    ...client,
   })
 }
 
@@ -967,9 +963,8 @@ export async function resolveWorktreeFolder(
 // window/tab and can't reach the workspace's React state directly. The
 // backend upserts the folder and emits `folder://open-in-workspace` carrying
 // the FolderDetail through the shared EventEmitter; the transport layer routes
-// that to the right workspace window in every runtime (local Tauri bus, the
-// server's WebSocket broadcaster for web, and the remote server's broadcaster
-// for remote desktop), so only windows talking to this backend react. The
+// that over the host event stream (local Electron and remote browser alike),
+// so only windows talking to this backend react. The
 // workspace subscribes via WorkspaceOpenFolderListener.
 export const FOLDER_OPEN_IN_WORKSPACE_EVENT = "folder://open-in-workspace"
 
@@ -1031,7 +1026,7 @@ export interface WorkspaceOpenFileClaim {
 export async function claimOpenFileRequests(): Promise<
   WorkspaceOpenFileClaim[]
 > {
-  // Tauri 按参数名绑定：command 的第二个形参名是 `request`。
+  // 路由按参数名取值：command 的第二个形参名是 `request`。
   return getTransport().call("workspace_open_file_handoff", {
     request: { operation: "claim" },
   })
@@ -1183,7 +1178,7 @@ export const UPLOAD_MAX_BYTES = 2 * 1024 * 1024
 // i18n_key values the Rust upload layer stamps via `with_i18n` and that
 // the frontend branches on. MUST stay in lockstep with the Rust
 // constants `UPLOAD_I18N_KEY_TOO_LARGE` / `UPLOAD_I18N_KEY_NOT_A_FILE`
-// in `src-tauri/src/app_error.rs`. If either side renames the literal,
+// in `src-tauri/core/berth-core/src/app_error.rs`. If either side renames the literal,
 // the Rust unit test
 // `commands::remote_proxy::tests::upload_i18n_keys_have_expected_values`
 // fails — that's the CI tripwire keeping the two languages aligned.
@@ -1800,7 +1795,7 @@ export interface BackupExportOptions {
 
 /**
  * Subscribe to backup/restore progress. Works in both runtimes: the backend
- * emits through the unified event bridge (Tauri webview + WS broadcaster).
+ * emits through the unified event bridge (host event stream).
  */
 export async function listenBackupProgress(
   handler: (event: BackupProgress) => void

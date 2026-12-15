@@ -56,7 +56,7 @@ const OPEN_TIMEOUT_MAX_SECS: u64 = 600;
 const LONG_ABOUT: &str = "\
 Berth 命令行：与 GUI 同一套功能。
 
-  项目      berth project ls | add | init | current-file
+  项目      berth project ls | add | init
   文件      berth open <路径>:<行号>
   终端      berth terminal ls | create | capture | send | attach | current
   设置      berth provider …（模型服务商）、berth tools …（插件）
@@ -453,25 +453,6 @@ enum GuiCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProjectCommand {
-    /// 读取 GUI 当前可见文本编辑器最后提交的内容。
-    CurrentFile {
-        /// 行数预算（1..=4096，默认80）；不传 offset 时读取尾部。
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4096))]
-        lines: Option<u32>,
-
-        /// 从指定的 1-based 行向前读取。
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        offset: Option<u64>,
-
-        /// 首读返回的快照引用；缓冲变化后明确拒绝续读。
-        #[arg(long)]
-        snapshot_ref: Option<String>,
-
-        /// 输出一个机器可读的 JSON 对象。
-        #[arg(long)]
-        json: bool,
-    },
-
     /// 列出本数据实例里全部已注册项目（无需 GUI；实例为空时先启动一次 Berth GUI）。
     Ls {
         /// 只列出当前打开的项目。
@@ -714,11 +695,6 @@ enum TerminalCommand {
         /// 项目 ID、名称（或唯一前缀）、路径。
         #[arg(short = 's', long = "project")]
         session: String,
-    },
-    /// 查看 GUI 当前选中的可见终端。
-    Current {
-        #[arg(long)]
-        json: bool,
     },
     /// 读取终端末尾的纯文本。
     Capture {
@@ -992,32 +968,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
             command: GuiCommand::Status { json },
         } => {
             return gui_client::status(gui_endpoint, *json)
-                .map_err(|error| CliError::from_gui(error, *json));
-        }
-        Command::Project {
-            command:
-                ProjectCommand::CurrentFile {
-                    lines,
-                    offset,
-                    snapshot_ref,
-                    json,
-                },
-        } => {
-            return gui_client::current_file(
-                gui_endpoint,
-                berth_control_proto::WorkspaceDocumentParams {
-                    lines: *lines,
-                    offset: *offset,
-                    snapshot_ref: snapshot_ref.clone(),
-                },
-                *json,
-            )
-            .map_err(|error| CliError::from_gui(error, *json));
-        }
-        Command::Terminal {
-            command: TerminalCommand::Current { json },
-        } => {
-            return gui_client::current_terminal(gui_endpoint, *json)
                 .map_err(|error| CliError::from_gui(error, *json));
         }
         Command::Provider {
@@ -1372,8 +1322,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     TerminalCommand::Close { target_ref, json } => {
                         workspace_terminal::close(&socket, &target_ref, json).await
                     }
-                    TerminalCommand::Current { .. } | TerminalCommand::Attach { .. } => {
-                        unreachable!("GUI probe and attach are handled before the async runtime")
+                    TerminalCommand::Attach { .. } => {
+                        unreachable!("attach is handled before the async runtime")
                     }
                 }
             })
@@ -1731,15 +1681,14 @@ fn parse_session(value: &str) -> Result<SessionName, CliError> {
 fn expert_brief() -> Option<String> {
     let inputs: serde_json::Value =
         serde_json::from_str(&std::env::var("BERTH_LAUNCH_INPUTS").ok()?).ok()?;
-    let expert =
-        berth_tool_core::paths::launch_expert_any(&berth_tool_core::paths::tools_root(), &inputs)?;
+    let expert = berth_tool_core::paths::launch_expert_any(&inputs)?;
     Some(format!("- 你是专家 `{expert}`\n"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::guide::{documented_commands, parse_documented};
-    use super::{project_label, Cli, Command, ProjectCommand, TerminalCommand};
+    use super::{project_label, Cli, Command, TerminalCommand};
     use clap::Parser;
 
     #[test]
@@ -1832,32 +1781,21 @@ mod tests {
 
     #[test]
     fn invalid_json_mode_arguments_have_one_machine_error() {
-        for args in [
-            &[
-                "berth",
-                "project",
-                "current-file",
-                "--lines",
-                "invalid",
-                "--json",
-            ][..],
-            &[
-                "berth",
-                "terminal",
-                "capture",
-                "--target-ref",
-                "v1.ref",
-                "--lines",
-                "invalid",
-                "--json",
-            ][..],
-        ] {
-            let error = Cli::try_parse_from(args).expect_err("invalid CLI input");
-            let value: serde_json::Value =
-                serde_json::from_str(&super::clap_error_json(&error)).unwrap();
-            assert_eq!(value["error"]["kind"], "invalid_params");
-            assert!(value["error"]["message"].as_str().is_some());
-        }
+        let args = [
+            "berth",
+            "terminal",
+            "capture",
+            "--target-ref",
+            "v1.ref",
+            "--lines",
+            "invalid",
+            "--json",
+        ];
+        let error = Cli::try_parse_from(args).expect_err("invalid CLI input");
+        let value: serde_json::Value =
+            serde_json::from_str(&super::clap_error_json(&error)).unwrap();
+        assert_eq!(value["error"]["kind"], "invalid_params");
+        assert!(value["error"]["message"].as_str().is_some());
     }
 
     #[test]
@@ -1980,26 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn current_file_accepts_bounded_range_and_snapshot_flags_only_for_documents() {
-        assert!(Cli::try_parse_from([
-            "berth",
-            "project",
-            "current-file",
-            "--offset",
-            "1",
-            "--lines",
-            "2",
-            "--snapshot-ref",
-            "v1.snapshot",
-            "--json",
-        ])
-        .is_ok());
-        for offset in ["0", "-1", "18446744073709551616"] {
-            assert!(
-                Cli::try_parse_from(["berth", "project", "current-file", "--offset", offset,])
-                    .is_err()
-            );
-        }
+    fn capture_rejects_document_range_flags() {
         assert!(Cli::try_parse_from([
             "berth",
             "terminal",
@@ -2014,14 +1933,9 @@ mod tests {
 
     #[test]
     fn current_workspace_commands_replace_legacy_pane_commands() {
-        assert!(matches!(
-            Cli::try_parse_from(["berth", "project", "current-file", "--json"])
-                .unwrap()
-                .command,
-            Command::Project {
-                command: ProjectCommand::CurrentFile { json: true, .. }
-            }
-        ));
+        // 当前文件/终端只经 MCP berth_workspace_context，不再有 CLI 入口。
+        assert!(Cli::try_parse_from(["berth", "project", "current-file"]).is_err());
+        assert!(Cli::try_parse_from(["berth", "terminal", "current"]).is_err());
         assert!(matches!(
             Cli::try_parse_from([
                 "berth",

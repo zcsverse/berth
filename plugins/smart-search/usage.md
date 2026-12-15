@@ -11,7 +11,7 @@
 | 库 / 框架 / API 文档 | `c7.js library <库名> [问题]` → `c7.js docs <库 id> "<问题>"` |
 | 读网页正文（Markdown） | `fetch.js <网址>` |
 | 看搜过什么 | `history.js find "<问题>"`、`history.js [--all]`、`history.js show <记录 id>` |
-| 存到知识库「来源」 | `save.js <网址> [--title <标题>] [--query <问题>]` |
+| 存到知识库「来源」 | `save.js <网址> [--title <标题>] [--query <问题>]`；PDF 链接只下载原件到本机资料目录「来源/」，文章里放原件链接，不抓正文 |
 
 规矩：
 

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -18,8 +18,7 @@ use berth_control_proto::{
     decode_frame, encode_response_frame, error_code, validate_request, ErrorKind, FileOpenState,
     GuiStatus, HelloParams, HelloResult, HelloServer, RpcRequest, RpcResponse,
     CAPABILITY_FILE_OPEN, CAPABILITY_FILE_OPEN_WAIT, CAPABILITY_GUI_STATUS, CAPABILITY_PROJECT,
-    CAPABILITY_WORKSPACE_CURRENT_DOCUMENT, CAPABILITY_WORKSPACE_CURRENT_TERMINAL,
-    CAPABILITY_WORKSPACE_DOCUMENT_RANGE, CAPABILITY_KNOWLEDGE_DIGEST, CAPABILITY_AGENT_CHANGED, CAPABILITY_EDITOR_RENDER,
+    CAPABILITY_WORKSPACE_CONTEXT, CAPABILITY_KNOWLEDGE_DIGEST, CAPABILITY_AGENT_CHANGED, CAPABILITY_EDITOR_RENDER,
     CONTROL_WIRE_VERSION,
     MAX_FRAME_BYTES, METHOD_HELLO,
 };
@@ -42,18 +41,93 @@ use crate::Core;
 const GUI_ENDPOINT_ENV: &str = "BERTH_GUI_ENDPOINT";
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 主窗口当前选中的终端标签；只保存 ID，不保存 pane 地址或终端正文。
+/// 主窗口当前显示的终端，给阅读区协作；只存 ID，不存 pane 地址或终端正文。
 #[derive(Default)]
-pub struct CurrentTerminalSelection(RwLock<Option<String>>);
+pub struct CurrentTerminalSelection(RwLock<TerminalSelection>);
+
+#[derive(Clone, Default, PartialEq)]
+pub struct TerminalSelection {
+    /// 各 tab 组当前显示的终端，含聚焦项；每次全量上报，不依赖历史状态。
+    pub visible: Vec<String>,
+}
 
 impl CurrentTerminalSelection {
-    pub fn get(&self) -> Option<String> {
+    pub fn get(&self) -> TerminalSelection {
         self.0.read().expect("terminal selection lock").clone()
     }
 
-    pub fn clear(&self) {
-        *self.0.write().expect("terminal selection lock") = None;
+    /// 返回可见集合是否变化；变化时旧 contextRef 需失效。
+    fn update(&self, next: TerminalSelection) -> bool {
+        let mut selected = self.0.write().expect("terminal selection lock");
+        let changed = next != *selected;
+        *selected = next;
+        changed
     }
+
+    pub fn clear(&self) {
+        self.update(TerminalSelection::default());
+    }
+}
+
+/// owner 转入后台后仍可读的宽限期：覆盖「提问后立刻切走」，长期后台则失效。
+pub const WORKSPACE_HIDDEN_GRACE: Duration = Duration::from_secs(30);
+
+/// 本机窗口与远程页面共用一份工作区状态：最近获得焦点的客户端是 owner。
+/// 按焦点而非可见性判定：Linux 上被遮挡的窗口仍报告 visible，不能借此抢走 owner。
+/// 其他客户端的上报一律忽略；owner 转入后台时只记下时间，宽限期后读取失效。
+#[derive(Default)]
+pub struct WorkspacePresence(RwLock<Presence>);
+
+#[derive(Default)]
+struct Presence {
+    owner: Option<String>,
+    hidden_at: Option<Instant>,
+}
+
+impl WorkspacePresence {
+    /// 返回这次上报是否写入共享状态。未带客户端标识的旧调用方按前台写入。
+    pub fn admit(&self, client_id: Option<&str>, hidden: bool, focused: bool) -> bool {
+        self.admit_at(client_id, hidden, focused, Instant::now())
+    }
+
+    fn admit_at(&self, client_id: Option<&str>, hidden: bool, focused: bool, now: Instant) -> bool {
+        let Some(id) = client_id else { return true };
+        let mut presence = self.0.write().expect("workspace presence lock");
+        let is_owner = presence.owner.as_deref() == Some(id);
+        if hidden {
+            if is_owner && presence.hidden_at.is_none() {
+                presence.hidden_at = Some(now);
+            }
+            return false;
+        }
+        // 没有有效 owner 时（首个客户端、原 owner 已过宽限期）可见客户端直接接管。
+        let vacant = presence.owner.is_none() || !Presence::live(presence.hidden_at, now);
+        if !(focused || is_owner || vacant) {
+            return false;
+        }
+        presence.owner = Some(id.to_owned());
+        presence.hidden_at = None;
+        true
+    }
+
+    pub fn active(&self) -> bool {
+        self.active_at(Instant::now())
+    }
+
+    fn active_at(&self, now: Instant) -> bool {
+        Presence::live(self.0.read().expect("workspace presence lock").hidden_at, now)
+    }
+}
+
+impl Presence {
+    fn live(hidden_at: Option<Instant>, now: Instant) -> bool {
+        hidden_at.is_none_or(|at| now.duration_since(at) < WORKSPACE_HIDDEN_GRACE)
+    }
+}
+
+fn valid_client_id(id: &Option<String>) -> bool {
+    id.as_ref()
+        .is_none_or(|id| !id.is_empty() && id.len() <= 64 && id.trim() == id)
 }
 
 /// 低频同步当前可见终端标签，隐藏时不接受旧的选中状态。
@@ -61,29 +135,53 @@ pub fn set_current_workspace_terminal(
     core: &Core,
     caller: &Caller,
     terminal_id: Option<String>,
+    visible_terminal_ids: Option<Vec<String>>,
+    client_id: Option<String>,
+    client_hidden: Option<bool>,
+    client_focused: Option<bool>,
 ) -> Result<(), crate::app_error::AppCommandError> {
-    let selection = &core.current_terminal;
     if !caller.is_main() {
         return Err(crate::app_error::AppCommandError::permission_denied(
             "only the main window may select a workspace terminal",
         ));
     }
-    let terminal_id = if caller.visible() {
-        terminal_id
-    } else {
-        None
-    };
-    if terminal_id
-        .as_ref()
-        .is_some_and(|id| id.is_empty() || id.len() > 256 || id.trim() != id)
-    {
+    let mut visible = visible_terminal_ids.unwrap_or_default();
+    if let Some(id) = &terminal_id {
+        if !visible.contains(id) {
+            visible.push(id.clone());
+        }
+    }
+    if !valid_client_id(&client_id) {
         return Err(crate::app_error::AppCommandError::invalid_input(
-            "terminal_id must be a non-empty bounded identifier",
+            "client_id must be a non-empty bounded identifier",
         ));
     }
-    *selection.0.write().expect("terminal selection lock") = terminal_id;
-    if !caller.visible() {
-        selection.clear();
+    if !core
+        .workspace_presence
+        .admit(
+            client_id.as_deref(),
+            client_hidden.unwrap_or(false),
+            client_focused.unwrap_or(false),
+        )
+    {
+        return Ok(());
+    }
+    if visible.len() > 16
+        || visible
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 256 || id.trim() != id)
+    {
+        return Err(crate::app_error::AppCommandError::invalid_input(
+            "expected at most 16 non-empty bounded terminal identifiers",
+        ));
+    }
+    let next = if caller.visible() {
+        TerminalSelection { visible }
+    } else {
+        TerminalSelection::default()
+    };
+    if core.current_terminal.update(next) {
+        core.current_document.invalidate_workspace_context();
     }
     Ok(())
 }
@@ -185,9 +283,7 @@ impl ControlContext {
             CAPABILITY_PROJECT.to_owned(),
             CAPABILITY_FILE_OPEN.to_owned(),
             CAPABILITY_FILE_OPEN_WAIT.to_owned(),
-            CAPABILITY_WORKSPACE_CURRENT_DOCUMENT.to_owned(),
-            CAPABILITY_WORKSPACE_DOCUMENT_RANGE.to_owned(),
-            CAPABILITY_WORKSPACE_CURRENT_TERMINAL.to_owned(),
+            CAPABILITY_WORKSPACE_CONTEXT.to_owned(),
             CAPABILITY_KNOWLEDGE_DIGEST.to_owned(),
             CAPABILITY_AGENT_CHANGED.to_owned(),
             CAPABILITY_EDITOR_RENDER.to_owned(),
@@ -348,11 +444,8 @@ async fn dispatch_request(request: &RpcRequest, context: &ControlContext) -> Rpc
         berth_control_proto::METHOD_PROJECT_LIST => handlers::project_list(request, context).await,
         berth_control_proto::METHOD_PROJECT_ADD => handlers::project_add(request, context).await,
         berth_control_proto::METHOD_FILE_OPEN => handlers::file_open(request, context).await,
-        berth_control_proto::METHOD_WORKSPACE_CURRENT_DOCUMENT => {
-            handlers::workspace_current_document(request, context).await
-        }
-        berth_control_proto::METHOD_WORKSPACE_CURRENT_TERMINAL => {
-            handlers::workspace_current_terminal(request, context).await
+        berth_control_proto::METHOD_WORKSPACE_CONTEXT => {
+            handlers::workspace_context(request, context).await
         }
         berth_control_proto::METHOD_KNOWLEDGE_DIGEST => {
             handlers::knowledge_digest(request, context).await
@@ -1005,8 +1098,8 @@ pub async fn workspace_open_file_handoff(
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
-        set_current_workspace_terminal(core | caller, terminal_id: Option<String>) =>
-            async { set_current_workspace_terminal(&core, &caller, terminal_id) };
+        set_current_workspace_terminal(core | caller, terminal_id: Option<String>, visible_terminal_ids: Option<Vec<String>>, client_id: Option<String>, client_hidden: Option<bool>, client_focused: Option<bool>) =>
+            async { set_current_workspace_terminal(&core, &caller, terminal_id, visible_terminal_ids, client_id, client_hidden, client_focused) };
         workspace_open_file_handoff(core | caller, request: OpenFileHandoffRequest) =>
             workspace_open_file_handoff(&caller, request);
         editor_render_complete(core | caller, request_id: u64, image: Option<String>, message: Option<String>) =>
@@ -1022,6 +1115,49 @@ mod tests {
 
     #[cfg(unix)]
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn focused_client_owns_workspace_and_owner_expires_after_grace() {
+        let presence = WorkspacePresence::default();
+        let t0 = Instant::now();
+        assert!(presence.admit_at(None, true, false, t0), "旧调用方照常写入");
+        // 首个可见客户端无需焦点即成为 owner。
+        assert!(presence.admit_at(Some("local"), false, false, t0));
+        // 被遮挡但仍 visible、没有焦点的客户端不能抢走 owner；后台客户端也不能。
+        assert!(!presence.admit_at(Some("remote"), false, false, t0));
+        assert!(!presence.admit_at(Some("remote"), true, false, t0));
+        assert!(presence.active_at(t0));
+        // 获得焦点即接管；原 owner 之后的上报被忽略。
+        assert!(presence.admit_at(Some("remote"), false, true, t0));
+        assert!(!presence.admit_at(Some("local"), false, false, t0));
+        // owner 失焦但仍可见时照常写入。
+        assert!(presence.admit_at(Some("remote"), false, false, t0));
+        // owner 转入后台：不写入，宽限期内可读，过后失效；重复后台上报不顺延。
+        assert!(!presence.admit_at(Some("remote"), true, false, t0));
+        assert!(!presence.admit_at(Some("remote"), true, false, t0 + WORKSPACE_HIDDEN_GRACE / 2));
+        assert!(presence.active_at(t0 + WORKSPACE_HIDDEN_GRACE / 2));
+        assert!(!presence.active_at(t0 + WORKSPACE_HIDDEN_GRACE));
+        // 宽限期内其他未聚焦客户端仍不能接管，过期后可以。
+        assert!(!presence.admit_at(Some("local"), false, false, t0 + WORKSPACE_HIDDEN_GRACE / 2));
+        assert!(presence.admit_at(Some("local"), false, false, t0 + WORKSPACE_HIDDEN_GRACE));
+        assert!(presence.active_at(t0 + WORKSPACE_HIDDEN_GRACE));
+    }
+
+    #[test]
+    fn workspace_terminal_visibility_is_reported_in_full_each_time() {
+        let selection = CurrentTerminalSelection::default();
+        let shown = |visible: &[&str]| TerminalSelection {
+            visible: visible.iter().map(|id| id.to_string()).collect(),
+        };
+        // 首次上报即可协作，不要求先聚焦过（宿主重启后也能恢复）。
+        assert!(selection.update(shown(&["a"])));
+        // 同一集合重复上报不让 contextRef 失效。
+        assert!(!selection.update(shown(&["a"])));
+        assert!(selection.update(shown(&["b"])));
+        assert_eq!(selection.get().visible, ["b"]);
+        selection.clear();
+        assert!(selection.get() == TerminalSelection::default());
+    }
 
     #[test]
     fn dispatch_rejects_unknown_method_and_non_empty_params() {
@@ -1083,9 +1219,7 @@ mod tests {
                 CAPABILITY_PROJECT.to_owned(),
                 CAPABILITY_FILE_OPEN.to_owned(),
                 CAPABILITY_FILE_OPEN_WAIT.to_owned(),
-                CAPABILITY_WORKSPACE_CURRENT_DOCUMENT.to_owned(),
-                CAPABILITY_WORKSPACE_DOCUMENT_RANGE.to_owned(),
-                CAPABILITY_WORKSPACE_CURRENT_TERMINAL.to_owned(),
+                CAPABILITY_WORKSPACE_CONTEXT.to_owned(),
                 CAPABILITY_KNOWLEDGE_DIGEST.to_owned(),
                 CAPABILITY_AGENT_CHANGED.to_owned(),
                 CAPABILITY_EDITOR_RENDER.to_owned(),

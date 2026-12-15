@@ -8,6 +8,7 @@ export async function context() {
   const deps = {
     http: berth.http,
     fs: berth.fs,
+    process: berth.process,
     now: () => Date.now(),
     stateDir: berth.storage.dir,
   }

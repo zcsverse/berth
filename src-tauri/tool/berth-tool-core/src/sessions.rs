@@ -244,7 +244,7 @@ fn query_index_row(index: &SessionIndexSpec, key: &str) -> rusqlite::Result<Opti
         return Ok(None);
     }
     let connection = rusqlite::Connection::open_with_flags(
-        expand_path(&index.path),
+        crate::paths::expand_tilde(&index.path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let mut statement = connection.prepare(&format!(
@@ -545,17 +545,6 @@ pub fn safe_package_path(package: &Path, relative: &str) -> Result<PathBuf, Sess
     Ok(package.join(path))
 }
 
-pub fn expand_path(value: &str) -> PathBuf {
-    if value == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
-    }
-    if let Some(rest) = value.strip_prefix("~/") {
-        return dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(rest);
-    }
-    PathBuf::from(value)
-}
 
 pub fn select_json(root: &Value, selector: &Selector) -> Option<Value> {
     selector

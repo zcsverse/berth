@@ -206,7 +206,7 @@ export function markdownEmbeds() {
   })
 }
 
-// 包自带的 imageBlocks 直接把原始路径塞进 <img src>，Tauri 里本地相对路径加载不到，
+// 包自带的 imageBlocks 直接把原始路径塞进 <img src>，页面源不是文件系统，本地相对路径加载不到，
 // 所以自建：图片以块部件渲染在源码行下方（源码由 inlinePreview 在非活动行隐藏），
 // src 经 resolveImage 异步解析。
 class ImageWidget extends WidgetType {

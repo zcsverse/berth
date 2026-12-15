@@ -4,7 +4,7 @@ import { saveBinaryFile } from "@/lib/api"
 /**
  * Save an inline base64 image to user-chosen disk location.
  *
- * Desktop (Tauri): pops the system "Save As" dialog, then writes the
+ * Local desktop (Electron): pops the system "Save As" dialog, then writes the
  * decoded bytes to the chosen path via the `save_binary_file` command.
  * Web (browser): triggers a Blob download via an `<a download>` link;
  * the browser uses its own download manager / location.

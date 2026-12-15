@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import type { Transport } from "@/lib/transport/types"
 import type { TerminalStreamEvent } from "./terminal-stream"
-import { TauriTerminalStream } from "./tauri-terminal-stream"
+import { getRemoteBrowserBridge } from "@/lib/transport/detect"
+import { RemoteTerminalStream } from "./remote-terminal-stream"
 
 type FakeChannel = {
   onmessage: ((packet: unknown) => void) | null
@@ -21,7 +22,10 @@ vi.mock("@/lib/transport/detect", async (importOriginal) => {
       invoke: async () => null,
       subscribe: () => () => {},
       registerTerminalChannel: (handler: (packet: unknown) => void) => {
-        const channel: FakeChannel = { onmessage: handler }
+        const channel: FakeChannel = {
+          onmessage: (packet: unknown) =>
+            handler({ index: 0, message: packet }),
+        }
         channelState.channels.push(channel)
         const channelId = channelState.nextId++
         return {
@@ -79,7 +83,7 @@ function outputPacket(sequence: number, text: string): Uint8Array {
   return packet
 }
 
-describe("TauriTerminalStream resize barrier", () => {
+describe("RemoteTerminalStream resize barrier", () => {
   it("delivers live output after the attach snapshot boundary", async () => {
     channelState.channels.length = 0
     const transport = {
@@ -96,7 +100,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -137,7 +144,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "Desktop",
@@ -172,7 +182,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -222,7 +235,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -285,7 +301,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -335,7 +354,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -429,7 +451,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -480,7 +505,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",
@@ -530,7 +558,10 @@ describe("TauriTerminalStream resize barrier", () => {
       isDesktop: () => true,
     } as unknown as Transport
 
-    const attachment = await new TauriTerminalStream(transport).attach({
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({
       terminalId: "t1",
       clientId: "c1",
       clientLabel: "test",

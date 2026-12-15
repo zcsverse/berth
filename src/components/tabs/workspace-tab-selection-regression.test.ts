@@ -38,7 +38,7 @@ describe("workspace tab selection wiring", () => {
     expect(fileTabBarSource).toContain("WorkspaceTabStrip")
   })
 
-  it("squeezes tabs Chrome-style down to a min width, then scrolls", () => {
+  it("sizes tabs to their title, squeezes them down to a min width, then scrolls", () => {
     // 1. The tab group shrinks so items trade width fairly…
     expect(stripSource).toContain("flex min-w-0 shrink items-stretch")
     expect(stripSource).not.toContain("flex shrink-0 items-stretch")
@@ -46,7 +46,7 @@ describe("workspace tab selection wiring", () => {
     expect(stripSource).toContain(
       "gap-0 overflow-x-auto overflow-y-hidden pr-2 pt-1.5"
     )
-    expect(shellSource).toContain("min-w-24 shrink basis-48")
+    expect(shellSource).toContain("min-w-24 max-w-48 shrink")
   })
 
   it("swaps the dragged tab for a gap only while dragging", () => {

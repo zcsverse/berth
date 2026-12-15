@@ -18,7 +18,7 @@ export function resolveTerminalScrollback(
   return visible ? normalized : Math.min(normalized, HIDDEN_TERMINAL_SCROLLBACK)
 }
 
-/** 后端 resize 接受的最大网格（`src-tauri/src/terminal/validation.rs` 的 `clamp_grid`）；
+/** 后端 resize 接受的最大网格（`src-tauri/core/berth-core/src/terminal/validation.rs` 的 `clamp_grid`）；
  * 前端按同样上限测量，xterm 与 PTY 尺寸始终一致。 */
 export const MAX_TERMINAL_ROWS = 200
 export const MAX_TERMINAL_COLS = 500

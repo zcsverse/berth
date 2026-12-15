@@ -2,7 +2,7 @@ export type UnsubscribeFn = () => void
 
 /**
  * Optional request tuning for commands that have a longer native deadline.
- * Tauri IPC itself does not impose a client-side timeout, but the option stays
+ * The host transport itself does not impose a client-side timeout, but the option stays
  * at the domain boundary so long-running calls keep one typed call shape.
  */
 export interface CallOptions {
@@ -16,11 +16,11 @@ export interface CallOptions {
 /**
  * The single renderer-to-desktop transport boundary.
  *
- * This is intentionally small: the product has one Tauri runtime, so remote
- * HTTP/WS configuration and reconnect/attach protocols do not belong here.
+ * This is intentionally small: connection setup, reconnect and the terminal
+ * line protocol live in the implementations (`remote-line.js`), not here.
  */
 export interface Transport {
-  /** Invoke a registered Tauri command. */
+  /** Invoke a registered host command. */
   call<T>(
     command: string,
     args?: Record<string, unknown>,
@@ -34,7 +34,7 @@ export interface Transport {
     headers: Record<string, string>
   ): Promise<T>
 
-  /** Subscribe to a Tauri event and return a synchronous cleanup function. */
+  /** Subscribe to a host event and return a synchronous cleanup function. */
   subscribe<T>(
     event: string,
     handler: (payload: T) => void

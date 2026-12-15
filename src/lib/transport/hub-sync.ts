@@ -371,7 +371,7 @@ const VALID_ERROR_CODES = new Set<string>([
 ])
 
 /**
- * 解析后端命令抛出的 Hub 同步错误（兼容 Tauri 结构化对象与 JSON 字符串错误）。
+ * 解析后端命令抛出的 Hub 同步错误（兼容结构化错误对象与 JSON 字符串错误）。
  */
 export function parseHubSyncError(error: unknown): ParsedHubSyncError | null {
   if (!error) return null

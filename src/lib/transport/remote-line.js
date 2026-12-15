@@ -1,7 +1,7 @@
-// 远程访问协议的客户端，唯一实现（协议见 `src-tauri/src/remote/mod.rs` 顶部）。两处使用：
+// 远程访问协议的客户端，唯一实现（协议见 `src-tauri/core/berth-core/src/remote/mod.rs` 顶部）。两处使用：
 // - 浏览器经 URL 打开 Berth：`remote/mod.rs` 把本文件（去掉 `export`）与 `shim.js` 一起注入页面；
 // - 本机 Berth 用对方设备的项目：`./device.ts`（命令经本机 Rust 的 h2c 客户端，事件与终端专线直连）。
-// 不依赖任何模块、不碰页面全局状态（窗口、Tauri 内部接口归调用方），协议只在这里改。
+// 不依赖任何模块、不碰页面全局状态（窗口、桌面桥接归调用方），协议只在这里改。
 //
 // 命令是 HTTP/2 上的 `POST /__berth/invoke/<命令>`（多路复用、流控、取消、压缩、304 都归协议与浏览器），
 // 事件是 SSE `/__berth/events`；终端专线 `/__berth/term` 是一条 WebSocket，只走终端：按键不是一次次
@@ -141,7 +141,7 @@ const DEFLATE = (() => {
   }
 })()
 
-// 与 Tauri IPC 同样的序列化：字节原样发，其余 JSON（Channel 等按 `__TAURI_TO_IPC_KEY__` 取值）。
+// 沿用原 Tauri IPC 的序列化：字节原样发，其余 JSON（Map 转对象、字节数组转数字数组）。
 function serialize(payload) {
   if (
     payload instanceof ArrayBuffer ||
@@ -159,13 +159,6 @@ function serialize(payload) {
     if (value instanceof Map) return Object.fromEntries(value.entries())
     if (value instanceof Uint8Array) return Array.from(value)
     if (value instanceof ArrayBuffer) return Array.from(new Uint8Array(value))
-    if (
-      typeof value === "object" &&
-      value !== null &&
-      "__TAURI_TO_IPC_KEY__" in value
-    ) {
-      return value.__TAURI_TO_IPC_KEY__()
-    }
     return value
   })
   return { json: true, data }
@@ -181,12 +174,9 @@ function toBase64(bytes) {
   })
 }
 
+/** `onOutput` 是 `registerTerminalChannel` 给的 `__CHANNEL__:<id>` 引用。 */
 function channelOfOutput(output) {
-  const ref =
-    typeof output === "string"
-      ? output
-      : output && output.__TAURI_TO_IPC_KEY__()
-  return Number(String(ref).replace("__CHANNEL__:", ""))
+  return Number(String(output).replace("__CHANNEL__:", ""))
 }
 
 function abortError() {
@@ -490,7 +480,7 @@ function muxStreamForBase(base, page, hostOrigin) {
  * - `base()`：宿主地址（`https://host`、`http://localhost:<端口>`，不含路径），可返回 Promise；
  *   事件流与终端专线由它推出，失败按断线退避重试；
  * - `request(path, init)`：发一个 HTTP 请求，返回 `Response`；不给就是 `fetch(base() + path)`；
- * - `deliver(channel, packet)` / `alive(channel)`：终端输出交给 Tauri `Channel` 回调（`{index, message}`）；
+ * - `deliver(channel, packet)` / `alive(channel)`：终端输出交给调用方注册的终端通道回调（`{index, message}`）；
  * - `onEvent(name, payload)`：订阅的事件；
  * - `onReset()`：宿主丢了这一页的状态（重启、掉线太久、断线超过 5 分钟期间有事件、事件溢出）或
  *   登录失效，页面要重拉状态；终端已各自重新同步；

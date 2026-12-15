@@ -2,18 +2,19 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "smart-search",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "engines": {
     "berth": ">=0.38.5"
   },
   "requires": {
     "http": 1,
+    "process": 1,
     "fs": 1,
     "env": 1,
     "storage": 1,
     "knowledge": 1
   },
-  "permissions": ["network", "fs", "knowledge", "agent", "project.files"],
+  "permissions": ["process", "network", "fs", "knowledge", "agent", "project.files"],
   "knowledge": {
     "usage": {
       "kind": "guide",

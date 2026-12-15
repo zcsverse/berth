@@ -707,7 +707,7 @@
 /* Streamdown mermaid: keep diagrams crisp when zoomed.
    The pan/zoom container applies `transform: scale()` together with an inline
    `will-change: transform`. That pins it to a composited layer rasterized once
-   at 1x, and the GPU then upscales that bitmap on zoom — in WKWebView (Tauri)
+   at 1x, and the GPU then upscales that bitmap on zoom — in WKWebView / Safari
    this blurs the whole SVG (shapes + labels), worst at max zoom. Dropping
    will-change lets the browser repaint the SVG vectors at the actual zoom level.
    The component's inline style is not !important, so this rule wins the cascade.
@@ -948,7 +948,7 @@
    overlay). Reserve its footprint (0.5rem offset + 1rem width = 1.5rem) as the
    content's right padding, overriding the default `px-2` right, so the title ends
    left of the button (its tail fades under the reserved zone) instead of sitting
-   under it. Tabs are fixed-width (`grow-0 basis-48`); this padding just carves out
+   under it. Closable tabs already reserve it (`!pr-7` in workspace-tab-shell); this carves out
    the button's column. Non-active tabs don't reserve it: their button only appears
    on hover, where the label widens its fade to clear the button (above); idle
    titles keep the full width and tabs never reflow-widen on hover. General (not

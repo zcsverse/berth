@@ -7,15 +7,12 @@
 import { useEffect, useState } from "react"
 import {
   getElectronDesktopBridge,
-  hasBackendHost,
-  hasNativeShell,
+  isLocalDesktop,
   isRemoteBrowser,
   type BerthDesktopBridge,
   type FileDropEventPayload,
   type PowerEventPayload,
 } from "@/lib/transport/detect"
-
-export { hasBackendHost, hasNativeShell }
 
 export type {
   BerthDesktopBridge,
@@ -36,19 +33,9 @@ export interface LocalAppEventDetail {
   payload: unknown
 }
 
-/** 当前是否运行在 Electron 桌面壳中。 */
-export function isElectronApp(): boolean {
-  return hasNativeShell()
-}
-
-/** 兼容别名：当前是否运行在本地原生桌面壳中（排除远程浏览器，等价于 `hasNativeShell()`）。 */
-export function isDesktopApp(): boolean {
-  return hasNativeShell()
-}
-
 /** 安全获取 Electron Preload 暴露的 `window.berthDesktop` 桥接对象。 */
 export function getElectronBridge(): BerthDesktopBridge | null {
-  return isElectronApp() ? getElectronDesktopBridge() : null
+  return isLocalDesktop() ? getElectronDesktopBridge() : null
 }
 
 /** 统一窗口控制句柄（封装 Electron bridge.window 窗口操作）。 */
@@ -130,7 +117,7 @@ export function createElectronWindowHandle(
 }
 
 /** 获取当前桌面窗口句柄（Electron 走 window.berthDesktop.window，非桌面端返回 null）。 */
-export async function getDesktopWindow(): Promise<DesktopWindowHandle | null> {
+export async function getCurrentWindow(): Promise<DesktopWindowHandle | null> {
   const electronBridge = getElectronBridge()
   if (electronBridge) {
     return createElectronWindowHandle(electronBridge)

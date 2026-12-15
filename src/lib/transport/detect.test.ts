@@ -3,9 +3,8 @@ import {
   assertBackendHostEnvironment,
   detectEnvironment,
   getRemoteBrowserBridge,
-  hasBackendHost,
-  hasNativeShell,
-  isElectronDesktop,
+  isDesktop,
+  isLocalDesktop,
   isRemoteBrowser,
 } from "./detect"
 
@@ -38,9 +37,8 @@ describe("detectEnvironment", () => {
     })
     expect(detectEnvironment()).toBe("remote")
     expect(isRemoteBrowser()).toBe(true)
-    expect(hasBackendHost()).toBe(true)
-    expect(hasNativeShell()).toBe(false)
-    expect(isElectronDesktop()).toBe(false)
+    expect(isDesktop()).toBe(true)
+    expect(isLocalDesktop()).toBe(false)
     expect(getRemoteBrowserBridge()).toBe(remoteBridge)
     expect(() => assertBackendHostEnvironment()).not.toThrow()
   })
@@ -60,9 +58,8 @@ describe("detectEnvironment", () => {
     })
     expect(detectEnvironment()).toBe("electron")
     expect(isRemoteBrowser()).toBe(false)
-    expect(hasBackendHost()).toBe(true)
-    expect(hasNativeShell()).toBe(true)
-    expect(isElectronDesktop()).toBe(true)
+    expect(isDesktop()).toBe(true)
+    expect(isLocalDesktop()).toBe(true)
     expect(() => assertBackendHostEnvironment()).not.toThrow()
   })
 
@@ -72,9 +69,8 @@ describe("detectEnvironment", () => {
       value: { __TAURI_INTERNALS__: {} },
     })
     expect(detectEnvironment()).toBe("unsupported")
-    expect(hasBackendHost()).toBe(false)
-    expect(hasNativeShell()).toBe(false)
-    expect(isElectronDesktop()).toBe(false)
+    expect(isDesktop()).toBe(false)
+    expect(isLocalDesktop()).toBe(false)
     expect(() => assertBackendHostEnvironment()).toThrow(/desktop app runtime/i)
   })
 
@@ -105,9 +101,8 @@ describe("detectEnvironment", () => {
       },
     })
     expect(detectEnvironment()).toBe("remote")
-    expect(hasBackendHost()).toBe(true)
-    expect(hasNativeShell()).toBe(false)
-    expect(isElectronDesktop()).toBe(false)
+    expect(isDesktop()).toBe(true)
+    expect(isLocalDesktop()).toBe(false)
   })
 
   it("returns unsupported outside Electron and remote browser without throwing", () => {
@@ -116,9 +111,8 @@ describe("detectEnvironment", () => {
       value: {},
     })
     expect(detectEnvironment()).toBe("unsupported")
-    expect(hasBackendHost()).toBe(false)
-    expect(hasNativeShell()).toBe(false)
-    expect(isElectronDesktop()).toBe(false)
+    expect(isDesktop()).toBe(false)
+    expect(isLocalDesktop()).toBe(false)
     expect(() => assertBackendHostEnvironment()).toThrow(/desktop app runtime/i)
   })
 })

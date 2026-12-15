@@ -18,11 +18,11 @@ import { useIsMobile } from "@/hooks/use-mobile"
 
 /**
  * 手机浏览器（远程）没有窗口可拖、也没有窗口按钮：不挂标题栏，侧栏 / 辅助面板开关并进 tab 栏，
- * 省下一整行。Tauri 窄窗口同样走手机布局，但标题栏承担拖动与窗口按钮，仍保留。
+ * 省下一整行。桌面窄窗口同样走手机布局，但标题栏承担拖动与窗口按钮，仍保留。
  */
 export function useInlineMobileChrome(): boolean {
   const isMobile = useIsMobile()
-  // 远程页注入了 Tauri shim，isDesktop() 也为真；要看的是有没有原生窗口
+  // 远程页注入了宿主 shim，isDesktop() 也为真；要看的是有没有原生窗口
   return isMobile && !hasNativeWindowChrome()
 }
 

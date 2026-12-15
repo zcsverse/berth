@@ -4,6 +4,14 @@ import nextTs from "eslint-config-next/typescript"
 import eslintConfigPrettier from "eslint-config-prettier"
 import eslintPluginPrettierRecommended from "eslint-plugin-prettier/recommended"
 
+// SWC 压缩会把模板字符串里的 `\0` / `\x00` 压成非法的 `\00`（0.38.7 卡启动页）；
+// 构建后 scripts/check-out-js.mjs 兜底，这里提前到提交时拦。
+const NUL_IN_TEMPLATE = {
+  selector: "TemplateElement[value.raw=/\\\\(0|x00)/]",
+  message:
+    "模板字符串里的 NUL 写 \\u0000，不写 \\0 / \\x00（SWC 会压成非法 \\00）。",
+}
+
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
@@ -68,6 +76,25 @@ const eslintConfig = defineConfig([
     },
   },
   {
+    // 调后端只走 src/lib/transport/（Electron / 远程两套实现在那里分流）。
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: [
+      "src/lib/transport/**",
+      "src/**/*.test.{ts,tsx}",
+      "src/test-setup.ts",
+    ],
+    rules: {
+      "no-restricted-globals": [
+        "error",
+        {
+          name: "fetch",
+          message: "调后端走 src/lib/transport/，不直接 fetch。",
+        },
+      ],
+      "no-restricted-syntax": ["error", NUL_IN_TEMPLATE],
+    },
+  },
+  {
     // Conversation render path: the aggregate workspace hook subscribes to
     // the high-frequency fileTabs slice, so any consumer here would
     // re-render on every keystroke / watcher reload in the file editor.
@@ -81,6 +108,7 @@ const eslintConfig = defineConfig([
     rules: {
       "no-restricted-syntax": [
         "error",
+        NUL_IN_TEMPLATE,
         {
           selector: "CallExpression[callee.name='useWorkspaceContext']",
           message:

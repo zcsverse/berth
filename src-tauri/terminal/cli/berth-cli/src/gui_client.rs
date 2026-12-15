@@ -8,11 +8,9 @@ use std::time::{Duration, Instant};
 use berth_control_proto::{
     decode_frame, encode_frame, EditorRenderParams, EditorRenderResult, ErrorKind, GuiStatus,
     HelloClient, HelloParams, HelloResult, KnowledgeDigestParams, KnowledgeDigestResult,
-    ProjectEntry, RpcError, RpcRequest, RpcResponse, WorkspaceDocumentParams,
-    WorkspaceDocumentResult, WorkspaceTerminalResult, CAPABILITY_AGENT_CHANGED,
+    ProjectEntry, RpcError, RpcRequest, RpcResponse, CAPABILITY_AGENT_CHANGED,
     CAPABILITY_EDITOR_RENDER, CAPABILITY_FILE_OPEN, CAPABILITY_FILE_OPEN_WAIT,
     CAPABILITY_GUI_STATUS, CAPABILITY_KNOWLEDGE_DIGEST, CAPABILITY_PROJECT,
-    CAPABILITY_WORKSPACE_CURRENT_TERMINAL, CAPABILITY_WORKSPACE_DOCUMENT_RANGE,
     CONTROL_WIRE_VERSION, MAX_FRAME_BYTES, RPC_DAEMON_UNAVAILABLE, RPC_INCOMPATIBLE_VERSION,
     RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND,
     RPC_NOT_FOUND, RPC_REJECTED,
@@ -330,62 +328,17 @@ pub(crate) fn status(cli_override: Option<&OsString>, json: bool) -> Result<(), 
     Ok(())
 }
 
-/// `berth project current-file` 仅读取已运行 GUI 的编辑器缓冲。
-pub(crate) fn current_file(
-    cli_override: Option<&OsString>,
-    params: WorkspaceDocumentParams,
-    json: bool,
-) -> Result<(), GuiClientError> {
-    params.limits().map_err(GuiClientError::invalid_params)?;
-    let capability = params.required_capability();
-    let mut session = open_session(capability, cli_override, LaunchPolicy::ProbeOnly, None)?;
-    let result: WorkspaceDocumentResult =
-        session.call_workspace_probe(RpcRequest::workspace_current_document(2, params))?;
-    if capability == CAPABILITY_WORKSPACE_DOCUMENT_RANGE
-        && (result.snapshot_ref.is_none() || result.range.is_none())
-    {
-        return Err(GuiClientError::protocol(
-            "GUI omitted the negotiated document range or snapshot ref",
-        ));
-    }
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&result)
-                .map_err(|error| GuiClientError::protocol(error.to_string()))?
-        );
-    } else {
-        print!("{}", result.content);
-    }
-    Ok(())
-}
-
-/// `berth terminal current` 仅查询已运行 GUI 的终端选择。
-pub(crate) fn current_terminal(
-    cli_override: Option<&OsString>,
-    json: bool,
-) -> Result<(), GuiClientError> {
+/// 共享工作区必须由已运行的 GUI 校验调用终端，不回退到未绑定的文档读取。
+pub(crate) fn workspace_context(
+    params: berth_control_proto::WorkspaceContextParams,
+) -> Result<serde_json::Value, GuiClientError> {
     let mut session = open_session(
-        CAPABILITY_WORKSPACE_CURRENT_TERMINAL,
-        cli_override,
+        berth_control_proto::CAPABILITY_WORKSPACE_CONTEXT,
+        None,
         LaunchPolicy::ProbeOnly,
         None,
     )?;
-    let result: WorkspaceTerminalResult =
-        session.call_workspace_probe(RpcRequest::workspace_current_terminal(2))?;
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&result)
-                .map_err(|error| GuiClientError::protocol(error.to_string()))?
-        );
-    } else {
-        println!(
-            "terminal_id: {}\ntarget_ref: {}",
-            result.terminal_id, result.target_ref
-        );
-    }
-    Ok(())
+    session.call_workspace_probe(RpcRequest::workspace_context(2, params))
 }
 
 /// 摘要要逐个解析会话：读取预算比普通查询宽。
@@ -1156,121 +1109,8 @@ mod tests {
         assert_eq!(status.pid, 123);
     }
 
-    #[cfg(unix)]
-    fn current_file_fixture(
-        params: WorkspaceDocumentParams,
-        capabilities: Vec<String>,
-        result: Option<serde_json::Value>,
-    ) -> Result<(), GuiClientError> {
-        use std::os::unix::net::UnixListener;
-        let dir = tempfile::tempdir().expect("synthetic control directory");
-        let socket = dir.path().join("gui.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let expected = RpcRequest::workspace_current_document(2, params.clone());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let hello: RpcRequest = read_fixture_frame(&mut stream);
-            let response = RpcResponse::success(
-                hello.id,
-                &HelloResult {
-                    wire_version: CONTROL_WIRE_VERSION,
-                    server: berth_control_proto::HelloServer {
-                        name: "synthetic-gui".into(),
-                        version: "test".into(),
-                        pid: 123,
-                    },
-                    capabilities,
-                },
-            )
-            .unwrap();
-            stream.write_all(&encode_frame(&response).unwrap()).unwrap();
-            if let Some(result) = result {
-                let request: RpcRequest = read_fixture_frame(&mut stream);
-                assert_eq!(request, expected);
-                stream
-                    .write_all(
-                        &encode_frame(&RpcResponse::success(request.id, &result).unwrap()).unwrap(),
-                    )
-                    .unwrap();
-            } else {
-                let mut byte = [0];
-                assert_eq!(
-                    stream.read(&mut byte).unwrap(),
-                    0,
-                    "unsupported capability must not send the document request"
-                );
-            }
-        });
-        let result = current_file(Some(&socket.into_os_string()), params, true);
-        server.join().expect("fixture server");
-        result
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn current_file_range_negotiation_preserves_legacy_and_refuses_ignored_parameters() {
-        let old = serde_json::json!({
-            "source_path": "/synthetic/old.txt", "content": "old buffer", "revision": 1,
-            "committed_at_ms": 1, "truncated": false,
-        });
-        let v1 = berth_control_proto::CAPABILITY_WORKSPACE_CURRENT_DOCUMENT;
-        current_file_fixture(
-            WorkspaceDocumentParams::default(),
-            vec![v1.into()],
-            Some(old.clone()),
-        )
-        .unwrap();
-        let params = WorkspaceDocumentParams {
-            offset: Some(1),
-            ..Default::default()
-        };
-        let error = current_file_fixture(params.clone(), vec![v1.into()], None).unwrap_err();
-        assert_eq!(error.exit_code, crate::EXIT_INCOMPATIBLE);
-        let error = current_file_fixture(
-            params.clone(),
-            vec![CAPABILITY_WORKSPACE_DOCUMENT_RANGE.into()],
-            Some(old.clone()),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind, "protocol");
-        let mut new = old;
-        new["snapshot_ref"] = serde_json::json!(format!("v1.{}.1", "b".repeat(32)));
-        new["range"] = serde_json::json!({
-            "start_line": 1, "end_line": 1, "total_lines": 1, "available_start_line": 1,
-            "start_line_complete": true, "end_line_complete": true,
-        });
-        current_file_fixture(
-            params,
-            vec![CAPABILITY_WORKSPACE_DOCUMENT_RANGE.into()],
-            Some(new),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn current_file_invalid_range_is_rejected_before_gui_access_and_stale_is_typed() {
-        let missing: OsString = "/synthetic/absent-gui.sock".into();
-        for params in [
-            WorkspaceDocumentParams {
-                offset: Some(0),
-                ..Default::default()
-            },
-            WorkspaceDocumentParams {
-                snapshot_ref: Some("bad".into()),
-                ..Default::default()
-            },
-            WorkspaceDocumentParams {
-                lines: Some(4097),
-                ..Default::default()
-            },
-        ] {
-            let error = current_file(Some(&missing), params, true).unwrap_err();
-            assert_eq!(error.exit_code, crate::EXIT_USER_ERROR);
-            assert_eq!(error.kind, "invalid_params");
-        }
+    fn stale_snapshot_is_typed() {
         let error = map_rpc_error(RpcError {
             code: berth_control_proto::RPC_STALE_SNAPSHOT,
             message: "changed".into(),

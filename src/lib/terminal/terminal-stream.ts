@@ -1,9 +1,9 @@
 /**
  * Runtime-neutral TerminalStream contract for personal console terminals.
  *
- * The only production adapter is Tauri IPC (`tauri-terminal-stream`).
- * Domain types use Uint8Array for PTY bytes; base64 is confined to wire
- * snapshot fields at the Tauri boundary.
+ * The only production adapter is `RemoteTerminalStream` (host `/__berth/term`
+ * line, shared by local Electron and remote browser). Domain types use
+ * Uint8Array for PTY bytes; base64 is confined to wire snapshot fields.
  */
 
 export type TerminalStatus = "running" | "exited" | "failed"

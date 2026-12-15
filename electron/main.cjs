@@ -27,6 +27,7 @@ const {
   loadWindowState,
   attachWindowStatePersistence,
 } = require("./window-state.cjs")
+const { createTrayIcon } = require("./tray-icon.cjs")
 const {
   TRANSPARENT_1X1_PNG_DATA_URL,
   isTrustedSender,
@@ -65,6 +66,7 @@ let desktopRpc = null
 let browserManager = null
 let tray = null
 let trayLocale = "en"
+let trayThemeListener = null
 let isQuitting = false
 let quitCleanupDone = false
 let quitCleanupInProgress = false
@@ -227,21 +229,21 @@ function resolveIconPath(names) {
   return null
 }
 
+function buildCurrentTrayIcon() {
+  return createTrayIcon({
+    platform: process.platform,
+    shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+    resolveIconPath,
+    nativeImage,
+    fallbackDataUrl: TRANSPARENT_1X1_PNG_DATA_URL,
+  })
+}
+
 function createTray() {
   // 无头测试模式下不创建系统托盘，避免 headless 环境告警或阻塞退出。
   if (process.env.BERTH_ELECTRON_SHOW === "0") return
   try {
-    const iconPath = resolveIconPath(["32x32.png", "icon.png"])
-    let icon = null
-    if (iconPath) {
-      const img = nativeImage.createFromPath(iconPath)
-      if (!img.isEmpty()) {
-        icon = img.resize({ width: 18, height: 18 })
-      }
-    }
-    if (!icon) {
-      icon = nativeImage.createFromDataURL(TRANSPARENT_1X1_PNG_DATA_URL)
-    }
+    const icon = buildCurrentTrayIcon()
     tray = new Tray(icon)
     tray.setToolTip("Berth")
     tray.on("click", () => {
@@ -253,6 +255,18 @@ function createTray() {
         }
       }
     })
+    // 非 macOS 平台没有原生 Template Image 自动反色机制，监听系统深浅色切换同步刷新单色托盘图标。
+    if (process.platform !== "darwin" && !trayThemeListener) {
+      trayThemeListener = () => {
+        if (!tray || tray.isDestroyed()) return
+        try {
+          tray.setImage(buildCurrentTrayIcon())
+        } catch {
+          // 忽略切换主题时的瞬态绘制异常
+        }
+      }
+      nativeTheme.on("updated", trayThemeListener)
+    }
     updateTrayMenu()
   } catch (err) {
     process.stderr.write(
@@ -723,6 +737,10 @@ app.on("before-quit", (event) => {
           // ignore
         }
         browserManager = null
+      }
+      if (trayThemeListener) {
+        nativeTheme.removeListener("updated", trayThemeListener)
+        trayThemeListener = null
       }
       if (tray && !tray.isDestroyed()) {
         tray.destroy()

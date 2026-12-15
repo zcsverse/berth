@@ -15,6 +15,8 @@ export interface HostHandshake {
   /** 本地桌面插件资源（/__berth/plugin/<token>/...）只读访问令牌，与 session/rpc 严格隔离 */
   pluginToken?: string
   pid: number
+  /** 宿主实际日志目录（Rust `paths::berth_logs_root`）；Electron 不自行推导日志路径 */
+  logsDir: string
 }
 
 /** 契约 5：Rust Host <-> Electron Main 双向受控通道（ws://127.0.0.1:<port>/__berth/desktop-rpc） */

@@ -519,6 +519,20 @@ impl TerminalSessionManager {
         Ok(tail)
     }
 
+    /// 共享阅读区只接受本实例唯一、已打开的项目会话，不用 cwd 猜测。
+    pub(crate) async fn session_project_root(&self, session: &str) -> Option<PathBuf> {
+        use berth_project_core::runtime::{classify_session, SessionOwnership};
+        use berth_project_core::service::catalog::{list_catalog, CatalogScope};
+        let (namespace, conn, _) = self.inner.project_database.get()?;
+        let catalog = list_catalog(conn, CatalogScope::All).await.ok()?;
+        match classify_session(session, namespace, &catalog) {
+            SessionOwnership::Project(project) if project.is_open => {
+                Some(PathBuf::from(&project.path))
+            }
+            _ => None,
+        }
+    }
+
     /// 返回 GUI 选中终端的绑定身份，不读取终端正文。
     pub async fn current_binding(
         &self,

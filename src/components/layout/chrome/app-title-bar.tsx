@@ -4,7 +4,7 @@ import type { ReactNode } from "react"
 import { usePlatform } from "@/hooks/use-platform"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
-import { isDesktopApp } from "@/lib/desktop/platform"
+import { isLocalDesktop } from "@/lib/platform"
 import { WindowControls } from "@/components/layout/chrome/window-controls"
 
 interface AppTitleBarProps {
@@ -26,7 +26,7 @@ export function AppTitleBar({
 }: AppTitleBarProps) {
   const { isMac, isWindows, isLinux } = usePlatform()
   const isMobile = useIsMobile()
-  const isDesktopRuntime = isDesktopApp()
+  const isDesktopRuntime = isLocalDesktop()
   const hasDesktopWindowChrome = showWindowControls && isDesktopRuntime
   // Windows and Linux both render custom controls on the right (macOS keeps
   // native traffic lights on the left via the overlay title bar).

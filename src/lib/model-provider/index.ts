@@ -3,7 +3,7 @@
  *
  * 绑定读写、模型列表发现与 cc-switch 导入的 transport 封装。档案按
  * agent 栏(与设置页一致)归属,启动栏两级下拉(服务商 → 默认启动模型)
- * 消费本模块。后端领域模块见 `src-tauri/src/model_provider/`。
+ * 消费本模块。后端领域模块见 `src-tauri/core/berth-core/src/model_provider/`。
  */
 
 export {

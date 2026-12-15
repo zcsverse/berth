@@ -41,6 +41,15 @@ vi.mock("@/contexts/active-folder-context", () => ({
   }),
 }))
 
+vi.mock("@/lib/devices", () => ({
+  localDevice: async () => ({
+    nodeId: "node1",
+    knowledgeFiles: "/home/u/.berth/knowledge-files",
+  }),
+  listDevices: async () => [],
+  pullDeviceFile: vi.fn(),
+}))
+
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
   useWorkspaceRuntimeActions: () => ({
     openFilePreview: mocks.openFilePreview,
@@ -108,6 +117,21 @@ describe("link safety direct opening", () => {
     })
     expect(mocks.openUrl).not.toHaveBeenCalled()
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+  })
+
+  it("opens knowledge originals as global tabs", async () => {
+    render(
+      <LinkSafetyHarness url="berth://file/node1/%E6%9D%A5%E6%BA%90/a.pdf#page=2" />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Trigger link" }))
+
+    await waitFor(() => {
+      expect(mocks.openFilePreview).toHaveBeenCalledWith(
+        "/home/u/.berth/knowledge-files/来源/a.pdf",
+        { page: 2, lifetime: "global" }
+      )
+    })
   })
 
   it("opens markdown file links directly in the workspace", async () => {
@@ -259,7 +283,7 @@ describe("link safety direct opening", () => {
   })
 
   it("opens protocol-relative links on desktop as concrete https URLs", async () => {
-    // The Tauri opener capability only allows http(s) URLs; a raw "//host"
+    // The opener only receives concrete http(s) URLs; a raw "//host"
     // would resolve against the webview's own scheme. The dispatch must
     // canonicalize.
     mocks.isDesktop.mockReturnValue(true)
