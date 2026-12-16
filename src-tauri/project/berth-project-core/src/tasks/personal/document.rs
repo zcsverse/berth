@@ -514,7 +514,7 @@ fn weekly_matches_day(at: &str, weekday: Weekday) -> bool {
         "sun" | "sunday" | "0" | "7" | "周日" => Some(Weekday::Sun),
         _ => None,
     };
-    parsed.map_or(true, |target| target == weekday)
+    parsed.is_none_or(|target| target == weekday)
 }
 
 fn cron_matches_day(expr: &str, day: NaiveDate) -> bool {
@@ -571,7 +571,7 @@ fn cron_field_matches(field: &str, value: u32, min: u32, max: u32) -> bool {
             };
             (single, single)
         };
-        if value >= start && value <= end && (value - start) % step == 0 {
+        if value >= start && value <= end && (value - start).is_multiple_of(step) {
             return true;
         }
     }

@@ -1320,11 +1320,14 @@ mod tests {
             .unwrap();
         let parsed: Value = serde_json::from_str(&reply).unwrap();
         let tools = parsed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 27);
         let mut names = std::collections::HashSet::new();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            assert!(name.starts_with("berth_"), "unexpected tool name: {name}");
+            assert!(
+                name.starts_with("berth_") || name.starts_with("todo_"),
+                "unexpected tool name: {name}"
+            );
             assert!(names.insert(name), "duplicate tool name: {name}");
             assert!(!tool["description"].as_str().unwrap().is_empty());
             assert_eq!(tool["inputSchema"]["type"], "object");

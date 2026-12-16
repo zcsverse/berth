@@ -496,7 +496,7 @@ fn first_line_summary(markdown: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     let cleaned = first
-        .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | ' '))
+        .trim_start_matches(['#', '-', '*', '>', ' '])
         .trim();
     if cleaned.chars().count() <= 120 {
         return cleaned.to_owned();

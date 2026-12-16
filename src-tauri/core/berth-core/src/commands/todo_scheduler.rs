@@ -1024,7 +1024,7 @@ fn first_line_summary(markdown: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     let cleaned = first
-        .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | ' '))
+        .trim_start_matches(['#', '-', '*', '>', ' '])
         .trim();
     truncate_chars(cleaned, 120)
 }
@@ -1079,9 +1079,7 @@ pub fn build_todo_prompt(title: &str, markdown: &str) -> String {
         clean_title.to_owned()
     } else {
         let first_line = user_body.lines().next().unwrap_or_default().trim();
-        if !clean_title.is_empty() && first_line.contains(clean_title) {
-            user_body
-        } else if clean_title.is_empty() {
+        if clean_title.is_empty() || first_line.contains(clean_title) {
             user_body
         } else {
             format!("{clean_title}\n\n{user_body}")
@@ -1547,7 +1545,7 @@ fn cron_field_matches(field: &str, value: u32, min: u32, max: u32) -> bool {
             };
             (single, single)
         };
-        if value >= start && value <= end && (value - start) % step == 0 {
+        if value >= start && value <= end && (value - start).is_multiple_of(step) {
             return true;
         }
     }

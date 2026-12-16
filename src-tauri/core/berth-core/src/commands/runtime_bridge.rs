@@ -410,10 +410,10 @@ fn inject_default_schedule_device(core: &crate::Core, params: &mut Value) {
     if !has_device {
         let (local_id, local_name) = local_device_identity(core);
         sched.insert("device_id".into(), json!(local_id));
-        if !sched
+        if sched
             .get("device_name")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_none_or(|s| s.trim().is_empty())
         {
             sched.insert("device_name".into(), json!(local_name));
         }
