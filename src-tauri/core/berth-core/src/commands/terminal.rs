@@ -62,6 +62,8 @@ fn resolve_agent_launch(
     // 服务商覆盖与远程工作环境上下文均走宿主独立参数通道，不混入 launchbar 选项。
     crate::tool::profile::append_extra_args(&mut argv, &request.provider_injection_args)?;
     crate::tool::profile::append_extra_args(&mut argv, &request.remote_env_injection_args)?;
+    // 定时任务 / 自动化传入的首条提示词等额外参数透传给 `berth tools launch` → 目标 Agent。
+    crate::tool::profile::append_extra_args(&mut argv, &request.agent_extra_args)?;
     let mut env = HashMap::new();
     env.insert("BERTH_LAUNCH_INPUTS".to_string(), payload);
     Ok((Some(executable), argv, env))

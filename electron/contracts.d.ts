@@ -109,6 +109,12 @@ export interface PowerEventPayload {
   type: PowerEventType
 }
 
+/** 宿主热替换/重启后的连接信息变更负载（绝不含 sessionToken / rpcToken） */
+export interface HostChangedPayload {
+  hostBaseUrl: string
+  pluginToken: string
+}
+
 /** 自动更新状态（与前端 AppUpdateState 对齐） */
 export interface DesktopUpdateState {
   status:
@@ -136,6 +142,9 @@ export interface BerthDesktopBridge {
   exit: (code?: number) => Promise<void>
   relaunch: () => Promise<void>
   onPowerEvent: (handler: (payload: PowerEventPayload) => void) => () => void
+  getHostBaseUrl?: () => string
+  getPluginToken?: () => string
+  onHostChanged?: (handler: (payload: HostChangedPayload) => void) => () => void
 
   // 窗口控制（替代 windows.rs + @tauri-apps/api/window）
   window: {

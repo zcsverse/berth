@@ -1,7 +1,7 @@
 // 对方设备上的项目在本机 Berth 里直接用：界面与状态都是本机的，只有属于对方项目的后端调用
 // 经节点隧道发给对方 GUI，只传参数与结果。协议是远程访问的同一份客户端（`./remote-line.js`）：
-// 命令经本机 Rust 的 h2c 客户端（`device_fetch`，webview 对明文 localhost 只有 h1），事件流与终端专线
-// 直连本机为这台设备开的回环端口。
+// 命令经本机 Rust 的 h2c 客户端（`device_fetch`，避免渲染进程/浏览器对明文 HTTP/1.1 的并发限制），
+// 事件流与终端专线经本机宿主 `/__berth/device/<id>`（事件流优先复用宿主 `/__berth/events-ws` 聚合通道）转发。
 //
 // 对方的东西在本机的身份：
 // - 路径 `berth-device://<设备 id><对方绝对路径>`；
@@ -23,6 +23,8 @@ import {
 } from "./detect"
 import {
   deliverElectronTerminalChannel,
+  invokeElectronHost,
+  invokeElectronHostRaw,
   isElectronTerminalChannelAlive,
   type TerminalChannelPacket,
 } from "./electron-transport"
@@ -246,20 +248,26 @@ function localize(
 
 /**
  * 经本机宿主转发给对方 GUI 的一个请求（`device_fetch`）：回的是 `[u32 头长][{status, headers}][体]`。
- * 远程浏览器里通过 `window.__BERTH_REMOTE__` 调本机宿主的命令，由宿主转给对方。
+ * Electron 桌面端经当前活跃的 `ElectronTransport` 调本机宿主，远程浏览器经 `window.__BERTH_REMOTE__` 调本机宿主。
  */
 async function deviceFetch(
   deviceId: number,
   path: string,
   init: RequestInit
 ): Promise<Response> {
-  const remoteBridge = getRemoteBrowserBridge()
-  if (!remoteBridge) {
+  if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError")
+  const useElectronHost = isLocalDesktop()
+  const remoteBridge = useElectronHost ? null : getRemoteBrowserBridge()
+  if (!useElectronHost && !remoteBridge) {
     throw new Error("Remote browser bridge is unavailable for device_fetch")
   }
   const token = randomUUID()
   const cancel = () => {
-    void remoteBridge.invoke("device_fetch_cancel", { token }).catch(() => {})
+    if (useElectronHost) {
+      void invokeElectronHost("device_fetch_cancel", { token }).catch(() => {})
+      return
+    }
+    void remoteBridge!.invoke("device_fetch_cancel", { token }).catch(() => {})
   }
   init.signal?.addEventListener("abort", cancel, { once: true })
   try {
@@ -274,23 +282,36 @@ async function deviceFetch(
     const forwardHeaders: Record<string, string> = {}
     let contentType: string | undefined
     if (init.headers) {
-      for (const [k, v] of Object.entries(
-        init.headers as Record<string, string>
-      )) {
+      const entries =
+        init.headers instanceof Headers
+          ? Array.from(init.headers.entries())
+          : Array.isArray(init.headers)
+            ? init.headers
+            : Object.entries(init.headers as Record<string, string>)
+      for (const [k, v] of entries) {
         if (k.toLowerCase() === "content-type") contentType = v
         else forwardHeaders[k] = v
       }
     }
     if (contentType) forwardHeaders["berth-content-type"] = contentType
-    const raw = await remoteBridge.invoke<ArrayBuffer>("device_fetch", body, {
-      headers: {
-        ...forwardHeaders,
-        "berth-device": String(deviceId),
-        "berth-path": path,
-        "berth-method": init.method ?? "GET",
-        "berth-token": token,
-      },
-    })
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`
+    const headers: Record<string, string> = {
+      ...forwardHeaders,
+      "berth-device": String(deviceId),
+      "berth-path": normalizedPath,
+      "berth-method": init.method ?? "GET",
+      "berth-token": token,
+    }
+    const raw = useElectronHost
+      ? await invokeElectronHostRaw<ArrayBuffer>(
+          "device_fetch",
+          body,
+          headers,
+          init.signal ?? undefined
+        )
+      : await remoteBridge!.invoke<ArrayBuffer>("device_fetch", body, {
+          headers,
+        })
     if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError")
     const bytes = new Uint8Array(raw)
     const len = new DataView(raw).getUint32(0)
@@ -388,41 +409,52 @@ export function deviceSession(
   let port: Promise<number> | null = null
   let stale = false
   let opened = false
+  const ensurePort = () => {
+    if (!port || stale) {
+      stale = false
+      opened = false
+      const fetching = connect()
+      fetching.catch(() => {
+        stale = true
+      })
+      port = fetching
+    }
+    return port
+  }
   const device: Device = {
     session: createRemoteSession({
       base() {
-        if (!port || stale) {
-          stale = false
-          opened = false
-          const fetching = connect()
-          fetching.catch(() => {
-            stale = true
-          })
-          port = fetching
-        }
-        // 远程浏览器连不到宿主的回环端口：经同源的 `/__berth/device/<id>` 由宿主转过去；
-        // Electron 桌面同样走 `hostBaseUrl + /__berth/device/<id>`
-        // （端口仍要先取，`device.connect` 负责把它开起来）
-        return port.then((value) => {
+        // 远程浏览器与 Electron 桌面均经本机宿主的 `/__berth/device/<id>` 转发流式专线
+        // （端口仍要先取，`device.connect` 负责把到对方的回环端口开起来）
+        return ensurePort().then((value) => {
           if (isRemoteBrowser()) {
             return `${location.origin}/__berth/device/${deviceId}`
           }
           const electronBridge = getElectronDesktopBridge()
           if (electronBridge && isLocalDesktop()) {
-            return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/device/${deviceId}`
+            const base =
+              (typeof electronBridge.getHostBaseUrl === "function"
+                ? electronBridge.getHostBaseUrl()
+                : "") || electronBridge.hostBaseUrl
+            return `${base.replace(/\/+$/, "")}/__berth/device/${deviceId}`
           }
           return `http://localhost:${value}`
         })
       },
-      // 端口开着 Rust 那边才有到对方的客户端：先取端口（连不上就随断线重试）。
-      async request(path, init) {
-        await port
+      eventsMuxOrigin() {
         const electronBridge = getElectronDesktopBridge()
         if (electronBridge && isLocalDesktop()) {
-          const base = `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/device/${deviceId}`
-          const normalizedPath = path.startsWith("/") ? path : `/${path}`
-          return fetch(`${base}${normalizedPath}`, init)
+          return (
+            (typeof electronBridge.getHostBaseUrl === "function"
+              ? electronBridge.getHostBaseUrl()
+              : "") || electronBridge.hostBaseUrl
+          )
         }
+        return undefined
+      },
+      // 端口开着 Rust 那边才有到对方的客户端：先确保端口已开（连不上就随断线重试）。
+      async request(path, init) {
+        await ensurePort()
         return deviceFetch(deviceId, path, init)
       },
       deliver: (channel, packet) => {

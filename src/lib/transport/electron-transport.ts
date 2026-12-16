@@ -26,10 +26,21 @@ export interface TerminalChannelRegistration {
   dispose: () => void
 }
 
-/** 当前活跃的 Electron 终端通道分发表，供 device.ts 在 Electron 模式下分发跨设备终端输出。 */
-let activeTerminalChannelRegistry: {
+/** 当前活跃的 ElectronTransport 分发表，供 device.ts 在 Electron 模式下分发跨设备终端输出与转发宿主命令。 */
+let activeElectronHostBridge: {
   deliver: (channelId: number, packet: TerminalChannelPacket) => void
   isAlive: (channelId: number) => boolean
+  invokeRaw: <T>(
+    command: string,
+    body: Uint8Array,
+    headers: Record<string, string>,
+    signal?: AbortSignal
+  ) => Promise<T>
+  invoke: <T>(
+    command: string,
+    args?: Record<string, unknown>,
+    signal?: AbortSignal
+  ) => Promise<T>
 } | null = null
 
 /** 向当前活跃的 ElectronTransport 投递终端通道数据包。 */
@@ -37,12 +48,41 @@ export function deliverElectronTerminalChannel(
   channelId: number,
   packet: TerminalChannelPacket
 ): void {
-  activeTerminalChannelRegistry?.deliver(channelId, packet)
+  activeElectronHostBridge?.deliver(channelId, packet)
 }
 
 /** 查询当前活跃的 ElectronTransport 中指定终端通道是否仍然存活。 */
 export function isElectronTerminalChannelAlive(channelId: number): boolean {
-  return activeTerminalChannelRegistry?.isAlive(channelId) ?? false
+  return activeElectronHostBridge?.isAlive(channelId) ?? false
+}
+
+/** 通过当前活跃的 ElectronTransport 向本机宿主发起原始字节命令调用（如 `device_fetch`）。 */
+export function invokeElectronHostRaw<T>(
+  command: string,
+  body: Uint8Array,
+  headers: Record<string, string>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!activeElectronHostBridge) {
+    return Promise.reject(
+      new Error(`Electron host transport is unavailable for ${command}`)
+    )
+  }
+  return activeElectronHostBridge.invokeRaw<T>(command, body, headers, signal)
+}
+
+/** 通过当前活跃的 ElectronTransport 向本机宿主发起 JSON 命令调用（如 `device_fetch_cancel`）。 */
+export function invokeElectronHost<T>(
+  command: string,
+  args?: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!activeElectronHostBridge) {
+    return Promise.reject(
+      new Error(`Electron host transport is unavailable for ${command}`)
+    )
+  }
+  return activeElectronHostBridge.invoke<T>(command, args, signal)
 }
 
 /** 将 Electron 契约的 DesktopUpdateState 映射为前端 AppUpdateState 格式。 */
@@ -103,6 +143,7 @@ function mapClipboardPaths(
 export class ElectronTransport implements Transport {
   private readonly bridge: BerthDesktopBridge
   private readonly session: RemoteSession
+  private hostBaseUrl: string
   private readonly listeners = new Map<
     string,
     Set<(payload: unknown) => void>
@@ -123,9 +164,13 @@ export class ElectronTransport implements Transport {
       )
     }
     this.bridge = resolved
+    this.hostBaseUrl =
+      (typeof resolved.getHostBaseUrl === "function"
+        ? resolved.getHostBaseUrl()
+        : "") || resolved.hostBaseUrl
     this.session = createRemoteSession({
-      base: () => this.bridge.hostBaseUrl,
-      eventsMuxOrigin: () => this.bridge.hostBaseUrl,
+      base: () => this.hostBaseUrl,
+      eventsMuxOrigin: () => this.hostBaseUrl,
       deliver: (channel, packet) => {
         this.deliverTerminalChannel(channel, packet)
       },
@@ -140,6 +185,17 @@ export class ElectronTransport implements Transport {
         // 界面不弹多余提示文字。
       },
     })
+
+    // 监听开发态宿主二进制热替换/重启事件，无缝切换到新端口与新凭证而不刷新窗口
+    if (typeof this.bridge.onHostChanged === "function") {
+      this.cleanupFns.push(
+        this.bridge.onHostChanged(({ hostBaseUrl }) => {
+          if (!hostBaseUrl || hostBaseUrl === this.hostBaseUrl) return
+          this.hostBaseUrl = hostBaseUrl
+          this.session.reconnect?.()
+        })
+      )
+    }
 
     // 接收同窗口前端事件广播
     this.cleanupFns.push(
@@ -157,16 +213,27 @@ export class ElectronTransport implements Transport {
       )
     }
 
-    const registry = {
+    const hostBridge = {
       deliver: (channelId: number, packet: TerminalChannelPacket) => {
         this.deliverTerminalChannel(channelId, packet)
       },
       isAlive: (channelId: number) => this.isTerminalChannelAlive(channelId),
+      invokeRaw: <T>(
+        command: string,
+        body: Uint8Array,
+        headers: Record<string, string>,
+        signal?: AbortSignal
+      ) => this.session.call<T>(command, body, headers, signal),
+      invoke: <T>(
+        command: string,
+        args?: Record<string, unknown>,
+        signal?: AbortSignal
+      ) => this.session.call<T>(command, args ?? {}, undefined, signal),
     }
-    activeTerminalChannelRegistry = registry
+    activeElectronHostBridge = hostBridge
     this.cleanupFns.push(() => {
-      if (activeTerminalChannelRegistry === registry) {
-        activeTerminalChannelRegistry = null
+      if (activeElectronHostBridge === hostBridge) {
+        activeElectronHostBridge = null
       }
     })
   }

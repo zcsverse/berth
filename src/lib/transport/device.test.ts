@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
+import { ElectronTransport } from "./electron-transport"
 import {
   RESULT_IDS,
   adoptNodeTerminals,
@@ -117,11 +118,13 @@ describe("device routing", () => {
 })
 
 const invokeMock = vi.hoisted(() => vi.fn())
+const sessionCallMock = vi.hoisted(() => vi.fn(async () => null))
 
 const sessions = vi.hoisted(
   () =>
     [] as {
       base: () => Promise<string>
+      eventsMuxOrigin?: () => string | undefined
       request: (path: string, init: RequestInit) => Promise<Response>
       deliver: (channel: number, packet: unknown) => void
       alive: (channel: number) => boolean
@@ -131,6 +134,7 @@ const sessions = vi.hoisted(
 vi.mock("./remote-line", () => ({
   createRemoteSession: (options: {
     base: () => Promise<string>
+    eventsMuxOrigin?: () => string | undefined
     request: (path: string, init: RequestInit) => Promise<Response>
     deliver: (channel: number, packet: unknown) => void
     alive: (channel: number) => boolean
@@ -140,7 +144,7 @@ vi.mock("./remote-line", () => ({
     return {
       open: true,
       setEvents: () => {},
-      call: async () => null,
+      call: sessionCallMock,
       dispose: () => {},
     }
   },
@@ -369,22 +373,18 @@ describe("device terminal inventory", () => {
     expect((await listDeviceTerminals(() => true)).authoritative).toEqual([])
   })
 
-  it("routes device base/request via hostBaseUrl + /__berth/device/<id> in Electron without Tauri invoke", async () => {
+  it("routes device base via /__berth/device/<id> and requests via host device_fetch in Electron", async () => {
     const originalWindow = globalThis.window
     const originalFetch = globalThis.fetch
-    const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) => {
-        if (init?.signal?.aborted) {
-          throw new DOMException("Aborted", "AbortError")
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 })
-      }
-    )
+    const fetchMock = vi.fn()
+    let transport: ElectronTransport | null = null
 
     try {
       Object.defineProperty(globalThis, "window", {
         configurable: true,
         value: {
+          addEventListener: () => {},
+          removeEventListener: () => {},
           berthDesktop: {
             isDesktop: true,
             hostBaseUrl: "http://127.0.0.1:45678",
@@ -396,41 +396,112 @@ describe("device terminal inventory", () => {
       })
       globalThis.fetch = fetchMock as typeof fetch
       invokeMock.mockClear()
+      sessionCallMock.mockReset()
+      sessionCallMock.mockResolvedValue(null)
+
+      transport = new ElectronTransport()
+
+      const head = new TextEncoder().encode(
+        JSON.stringify({
+          status: 200,
+          headers: [["content-type", "application/json"]],
+        })
+      )
+      const payload = new TextEncoder().encode('{"ok":true}')
+      const raw = new Uint8Array(4 + head.length + payload.length)
+      new DataView(raw.buffer).setUint32(0, head.length)
+      raw.set(head, 4)
+      raw.set(payload, 4 + head.length)
+      sessionCallMock.mockResolvedValueOnce(raw.buffer)
 
       deviceSession(55, async () => 50555)
       const session = sessions.at(-1)!
 
-      // base() 走 hostBaseUrl + /__berth/device/55
+      // base() 仍走 hostBaseUrl + /__berth/device/55（供 SSE / WS 流式专线使用）
       expect(await session.base()).toBe(
         "http://127.0.0.1:45678/__berth/device/55"
       )
+      // eventsMuxOrigin() 返回 hostBaseUrl，确保跨设备事件流复用 /__berth/events-ws 聚合通道
+      expect(session.eventsMuxOrigin?.()).toBe("http://127.0.0.1:45678")
 
-      // request() 走 fetch 且保留 AbortSignal，不触发 Tauri invoke
+      // request() 走本机宿主 device_fetch，不再直接 fetch /__berth/device/55/*
       const controller = new AbortController()
-      const res = await session.request("/__berth/call", {
+      const res = await session.request("/__berth/invoke/get_file_tree", {
         method: "POST",
-        body: "{}",
+        body: '{"folderId":1}',
+        headers: {
+          "content-type": "application/json",
+          "berth-call": "p:55",
+        },
         signal: controller.signal,
       })
       expect(res.status).toBe(200)
-      expect(fetchMock).toHaveBeenCalledWith(
-        "http://127.0.0.1:45678/__berth/device/55/__berth/call",
+      expect(await res.json()).toEqual({ ok: true })
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(invokeMock).not.toHaveBeenCalled()
+      expect(sessionCallMock).toHaveBeenCalledTimes(1)
+      const [cmd, passedBody, passedHeaders, passedSignal] =
+        sessionCallMock.mock.calls.at(-1) as [
+          string,
+          Uint8Array,
+          Record<string, string>,
+          AbortSignal,
+        ]
+      expect(cmd).toBe("device_fetch")
+      expect(ArrayBuffer.isView(passedBody)).toBe(true)
+      expect(new TextDecoder().decode(passedBody)).toBe('{"folderId":1}')
+      expect(passedHeaders).toEqual(
         expect.objectContaining({
-          method: "POST",
-          body: "{}",
-          signal: controller.signal,
+          "berth-device": "55",
+          "berth-path": "/__berth/invoke/get_file_tree",
+          "berth-method": "POST",
+          "berth-content-type": "application/json",
+          "berth-call": "p:55",
+          "berth-token": expect.any(String),
         })
       )
-      expect(invokeMock).not.toHaveBeenCalled()
+      expect(passedHeaders["content-type"]).toBeUndefined()
+      expect(passedSignal).toBe(controller.signal)
 
-      // AbortSignal 中止语义保留
+      // 在途 AbortSignal 会触发 device_fetch_cancel 并抛出 AbortError
+      const inFlightController = new AbortController()
+      let rejectInFlight: ((err: unknown) => void) | null = null
+      sessionCallMock.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectInFlight = reject
+          })
+      )
+      const pending = session.request("/__berth/invoke/read_file", {
+        method: "POST",
+        body: "{}",
+        signal: inFlightController.signal,
+      })
+      // 等待 await port 微任务进入 deviceFetch
+      await Promise.resolve()
+      const inFlightToken = (
+        sessionCallMock.mock.calls.at(-1)?.[2] as Record<string, string>
+      )["berth-token"]
+      inFlightController.abort()
+      rejectInFlight?.(new DOMException("Aborted", "AbortError"))
+      await expect(pending).rejects.toThrow("Aborted")
+      expect(sessionCallMock).toHaveBeenCalledWith(
+        "device_fetch_cancel",
+        { token: inFlightToken },
+        undefined,
+        undefined
+      )
+
+      // 已中止的 AbortSignal 直接拒绝，不再发起请求
+      const callsBefore = sessionCallMock.mock.calls.length
       controller.abort()
       await expect(
-        session.request("/__berth/call", {
+        session.request("/__berth/invoke/list_folders", {
           method: "POST",
           signal: controller.signal,
         })
       ).rejects.toThrow("Aborted")
+      expect(sessionCallMock.mock.calls.length).toBe(callsBefore)
 
       // 无远程桥接时 alive/deliver 安全工作不抛错
       expect(session.alive(999)).toBe(false)
@@ -438,8 +509,76 @@ describe("device terminal inventory", () => {
         session.deliver(999, { index: 0, message: new ArrayBuffer(0) })
       ).not.toThrow()
     } finally {
+      transport?.destroy()
       forgetDevice(55)
       globalThis.fetch = originalFetch
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: originalWindow,
+      })
+    }
+  })
+
+  it("ensures connect() completes before device_fetch even when request() runs before base()", async () => {
+    const originalWindow = globalThis.window
+    let transport: ElectronTransport | null = null
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          berthDesktop: {
+            isDesktop: true,
+            hostBaseUrl: "http://127.0.0.1:45678",
+            reloadWindow: async () => {},
+            getVersion: async () => "0.43.0",
+            exit: async () => {},
+          },
+        },
+      })
+      sessionCallMock.mockReset()
+      sessionCallMock.mockResolvedValue(null)
+      transport = new ElectronTransport()
+
+      const head = new TextEncoder().encode(
+        JSON.stringify({ status: 204, headers: [] })
+      )
+      const raw = new Uint8Array(4 + head.length)
+      new DataView(raw.buffer).setUint32(0, head.length)
+      raw.set(head, 4)
+      sessionCallMock.mockResolvedValueOnce(raw.buffer)
+
+      let resolveConnect!: (port: number) => void
+      const connect = vi.fn(
+        () =>
+          new Promise<number>((resolve) => {
+            resolveConnect = resolve
+          })
+      )
+
+      deviceSession(56, connect)
+      const session = sessions.at(-1)!
+
+      // 未调用 base()，直接发 request()：应先触发并等待 connect()
+      const reqPromise = session.request("/__berth/ping", { method: "GET" })
+      expect(connect).toHaveBeenCalledTimes(1)
+      await Promise.resolve()
+      expect(sessionCallMock).not.toHaveBeenCalled()
+
+      // connect() 完成后才真正发 device_fetch，且随后 base() 复用同一端口不重连
+      resolveConnect(50556)
+      const res = await reqPromise
+      expect(res.status).toBe(204)
+      expect(sessionCallMock).toHaveBeenCalledTimes(1)
+      expect(await session.base()).toBe(
+        "http://127.0.0.1:45678/__berth/device/56"
+      )
+      expect(connect).toHaveBeenCalledTimes(1)
+    } finally {
+      transport?.destroy()
+      forgetDevice(56)
       Object.defineProperty(globalThis, "window", {
         configurable: true,
         value: originalWindow,

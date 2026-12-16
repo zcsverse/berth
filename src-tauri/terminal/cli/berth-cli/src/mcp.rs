@@ -164,6 +164,9 @@ async fn handle_tool_call(id: Value, params: Value) -> String {
         "berth_checkpoint_restore" => call_checkpoint_restore(&args).await,
         "berth_context_handoff" => call_context_handoff(&args).await,
         "berth_todo" => call_todo(&args).await,
+        "todo_list" => call_todo_list(&args).await,
+        "todo_read" => call_todo_read(&args).await,
+        "todo_update" => call_todo_update(&args).await,
         "berth_browser" => call_browser(&args).await,
         "berth_office_inspect" => call_office_inspect(&args).await,
         "berth_office_read" => call_office_read(&args).await,
@@ -469,7 +472,9 @@ async fn call_knowledge_note(args: &Value) -> Result<String, String> {
                 .map(|v| v.as_u64().ok_or("baseRev must be an integer")).transpose()?;
             let title = req_str(args, "title")?;
             let markdown = args["markdown"].as_str().ok_or("markdown is required")?;
-            network::save(&engine, id.as_deref(), revision, &title, markdown).await?
+            let folder = args.get("folder")
+                .map(|v| v.as_str().ok_or("folder must be a string")).transpose()?;
+            network::save(&engine, id.as_deref(), revision, &title, folder, markdown).await?
         }
         "delete" => network::delete(
             &engine,
@@ -673,7 +678,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Space-separated search keywords." },
-                    "noteType": { "type": "string", "description": "Optional note type filter." },
+                    "noteType": { "type": "string", "description": "Optional folder filter (includes subfolders)." },
                     "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of results." }
                 },
                 "required": ["query"]
@@ -681,7 +686,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "berth_knowledge_note",
-            "description": "Read, save or delete a knowledge note only on explicit user request. Show by id. Save with title and markdown; pass id and baseRev together to update or delete.",
+            "description": "Read, save or delete a knowledge note only on explicit user request. Show by id. Save with title and markdown, optionally into a folder; pass id and baseRev together to update or delete.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -689,7 +694,8 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "id": { "type": "string" },
                     "baseRev": { "type": "integer", "minimum": 1 },
                     "title": { "type": "string" },
-                    "markdown": { "type": "string" }
+                    "markdown": { "type": "string" },
+                    "folder": { "type": "string", "description": "Folder path, '/'-separated (e.g. \"design/sync\"); created if missing. On update, omit to keep the current folder, \"\" to move out of folders." }
                 },
                 "required": ["action"]
             }
@@ -786,21 +792,127 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "berth_todo",
-            "description": "Manage personal to-dos and daily check-ins. For Hub todos, edit Markdown using the revision from list; pass checked to set an explicit check-in state.",
+            "description": "Manage personal to-dos (legacy unified wrapper; prefer todo_list, todo_read, todo_update for Agent workflows).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "add", "toggle", "remove", "edit"], "description": "Operation to perform." },
+                    "action": { "type": "string", "enum": ["list", "read", "add", "update", "toggle", "remove", "edit"], "description": "Operation to perform." },
+                    "view": { "type": "string", "enum": ["today", "scheduled", "all"], "description": "Optional view filter for list." },
+                    "status": { "type": "string", "enum": ["open", "done", "all"], "description": "Status filter for list, or target status (open|done) for add/update." },
                     "title": { "type": "string", "description": "Todo title (required for add)." },
-                    "kind": { "type": "string", "enum": ["daily", "none", "打卡", "提醒"], "description": "daily/打卡 for daily check-in, none/提醒 for one-time reminder (default reminder)." },
-                    "due": { "type": "string", "description": "Optional YYYY-MM-DD due date for one-time reminders." },
-                    "id": { "type": "string", "description": "Todo ID (required for toggle/remove/edit)." },
-                    "revision": { "type": "integer", "description": "Expected Hub revision for edit or remove." },
-                    "checked": { "type": "boolean", "description": "Desired state for Hub toggle." },
-                    "markdown": { "type": "string", "description": "Markdown for Hub add/edit." },
+                    "kind": { "type": "string", "enum": ["daily", "none", "打卡", "提醒"], "description": "Legacy type alias (default reminder)." },
+                    "due": { "type": ["string", "null"], "description": "Optional YYYY-MM-DD due date (or null to clear)." },
+                    "schedule": { "type": ["object", "null"], "description": "Optional schedule { kind: once|daily|weekly|cron, at, enabled }." },
+                    "last_run": { "type": ["object", "null"], "description": "Optional last_run { at, status: running|success|failed, summary }." },
+                    "project": { "type": ["string", "null"], "description": "Optional associated project path/identifier." },
+                    "id": { "type": "string", "description": "Todo ID (required for read/update/toggle/remove/edit)." },
+                    "revision": { "type": "integer", "description": "Expected Hub revision for edit/remove/update." },
+                    "checked": { "type": "boolean", "description": "Desired state for toggle." },
+                    "markdown": { "type": "string", "description": "Markdown body for add/edit/update." },
+                    "append_log": { "type": ["string", "object"], "description": "Append an execution log entry to the end of the body without modifying original text." },
                     "today": { "type": "string", "description": "Optional YYYY-MM-DD date override." }
                 },
                 "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "todo_list",
+            "description": "List personal todos filtered by view (today, scheduled, or all), status (open, done, all), or project. Returns structured summaries (id, title, status, due, schedule, last_run, project, revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "view": {
+                        "type": "string",
+                        "enum": ["today", "scheduled", "all"],
+                        "description": "View filter: today (due <= today or scheduled today), scheduled (open with due or enabled schedule), or all (default all)."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "done", "all"],
+                        "description": "Optional status filter."
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "Optional project path or identifier filter."
+                    },
+                    "today": {
+                        "type": "string",
+                        "description": "Optional YYYY-MM-DD date override for view calculation."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "todo_read",
+            "description": "Read a single personal todo by id, returning full metadata, complete Markdown body, and rendered Markdown + YAML frontmatter document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Todo ID returned by todo_list."
+                    },
+                    "today": {
+                        "type": "string",
+                        "description": "Optional YYYY-MM-DD date override."
+                    }
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "todo_update",
+            "description": "Update a personal todo's status, last_run, metadata, or append an execution log entry via append_log at the end of the Markdown body without modifying the user's original text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Todo ID to update."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "done"],
+                        "description": "Updated todo status."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Updated todo title."
+                    },
+                    "due": {
+                        "type": ["string", "null"],
+                        "description": "Updated YYYY-MM-DD due date, or null to clear."
+                    },
+                    "schedule": {
+                        "type": ["object", "null"],
+                        "description": "Updated schedule object { kind: once|daily|weekly|cron, at, enabled }, or null to clear."
+                    },
+                    "last_run": {
+                        "type": ["object", "null"],
+                        "description": "Execution run metadata { at, status: running|success|failed, summary }."
+                    },
+                    "project": {
+                        "type": ["string", "null"],
+                        "description": "Associated project path/identifier, or null to clear."
+                    },
+                    "append_log": {
+                        "type": ["string", "object"],
+                        "description": "Append a concise execution log entry to the end of the Markdown body without modifying existing user content."
+                    },
+                    "markdown": {
+                        "type": "string",
+                        "description": "Optional full Markdown body replacement (avoid using when append_log suffices)."
+                    },
+                    "revision": {
+                        "type": "integer",
+                        "description": "Optional optimistic concurrency revision check."
+                    },
+                    "today": {
+                        "type": "string",
+                        "description": "Optional YYYY-MM-DD date override."
+                    }
+                },
+                "required": ["id"]
             }
         }),
         json!({
@@ -955,17 +1067,109 @@ async fn call_todo(args: &Value) -> Result<String, String> {
     use berth_project_core::tasks::personal;
 
     let action = req_str(args, "action")?;
-    let data_dir = crate::hub::resolve_client_data_dir(None).map_err(|e| e.message)?;
-    // 未入网时引擎直接读写本机库（ADR-003），不再读 `personal/*.md`。
-    let engine = berth_mesh::HubSyncEngine::open(&data_dir, Default::default())
-        .map_err(|e| e.to_string())?;
+    let engine = open_todo_engine()?;
     // MCP 没有常驻同步循环。断线后仍允许列出本地缓存。
-    if action == "list" {
+    if matches!(action.as_str(), "list" | "read" | "get") {
         crate::hub::refresh_text_cache(&engine).await?;
     } else {
         engine.sync_once().await.map_err(|e| e.to_string())?;
     }
     let value = personal::hub::run(&engine, &action, args).await?;
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+fn open_todo_engine() -> Result<berth_mesh::HubSyncEngine, String> {
+    let data_dir = crate::hub::resolve_client_data_dir(None).map_err(|e| e.message)?;
+    // 未入网时引擎直接读写本机库（ADR-003）。
+    berth_mesh::HubSyncEngine::open(&data_dir, Default::default()).map_err(|e| e.to_string())
+}
+
+async fn execute_todo_list(
+    engine: &berth_mesh::HubSyncEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw = berth_project_core::tasks::personal::hub::run(engine, "list", args).await?;
+    let items: Vec<Value> = raw["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            json!({
+                "id": item["id"],
+                "title": item["title"],
+                "status": item["status"],
+                "due": item["due"],
+                "schedule": item["schedule"],
+                "last_run": item["last_run"],
+                "project": item["project"],
+                "revision": item["revision"],
+            })
+        })
+        .collect();
+    Ok(json!({
+        "today": raw["today"],
+        "view": raw["view"],
+        "items": items,
+    }))
+}
+
+async fn execute_todo_read(
+    engine: &berth_mesh::HubSyncEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    let _ = req_str(args, "id")?;
+    let raw = berth_project_core::tasks::personal::hub::run(engine, "read", args).await?;
+    Ok(json!({
+        "id": raw["id"],
+        "revision": raw["revision"],
+        "title": raw["title"],
+        "status": raw["status"],
+        "due": raw["due"],
+        "schedule": raw["schedule"],
+        "last_run": raw["last_run"],
+        "project": raw["project"],
+        "markdown": raw["markdown"],
+        "document": raw["document"],
+    }))
+}
+
+async fn execute_todo_update(
+    engine: &berth_mesh::HubSyncEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    let _ = req_str(args, "id")?;
+    let raw = berth_project_core::tasks::personal::hub::run(engine, "update", args).await?;
+    Ok(json!({
+        "id": raw["id"],
+        "revision": raw["revision"],
+        "title": raw["title"],
+        "status": raw["status"],
+        "due": raw["due"],
+        "schedule": raw["schedule"],
+        "last_run": raw["last_run"],
+        "project": raw["project"],
+        "markdown": raw["markdown"],
+    }))
+}
+
+async fn call_todo_list(args: &Value) -> Result<String, String> {
+    let engine = open_todo_engine()?;
+    crate::hub::refresh_text_cache(&engine).await?;
+    let value = execute_todo_list(&engine, args).await?;
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+async fn call_todo_read(args: &Value) -> Result<String, String> {
+    let engine = open_todo_engine()?;
+    crate::hub::refresh_text_cache(&engine).await?;
+    let value = execute_todo_read(&engine, args).await?;
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+async fn call_todo_update(args: &Value) -> Result<String, String> {
+    let engine = open_todo_engine()?;
+    engine.sync_once().await.map_err(|e| e.to_string())?;
+    let value = execute_todo_update(&engine, args).await?;
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
 }
 
@@ -1336,5 +1540,91 @@ mod tests {
         let bad_reply: Value =
             serde_json::from_str(&handle_message(&bad_edit.to_string()).await.unwrap()).unwrap();
         assert_eq!(bad_reply["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_todo_tools_schema_and_end_to_end_workflow() {
+        // 1. 验证 tools/list 暴露了 todo_list / todo_read / todo_update
+        let list_tools_req = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/list",
+            "params": {}
+        });
+        let tools_reply: Value =
+            serde_json::from_str(&handle_message(&list_tools_req.to_string()).await.unwrap())
+                .unwrap();
+        let names: Vec<&str> = tools_reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"todo_list"));
+        assert!(names.contains(&"todo_read"));
+        assert!(names.contains(&"todo_update"));
+
+        // 2. 在隔离临时目录中验证 todo_list / todo_read / todo_update 完整闭环
+        let dir = tempfile::tempdir().unwrap();
+        let engine = berth_mesh::HubSyncEngine::open(dir.path(), Default::default()).unwrap();
+        let today = "2026-12-16";
+
+        let created = berth_project_core::tasks::personal::hub::run(
+            &engine,
+            "add",
+            &json!({
+                "today": today,
+                "title": "排查构建告警",
+                "due": "2026-12-16",
+                "schedule": { "kind": "once", "at": "2026-12-16 10:00", "enabled": true },
+                "project": "/home/demo/Project/berth-dev",
+                "markdown": "原始报错说明：\nwarning: unused variable"
+            }),
+        )
+        .await
+        .unwrap();
+        let todo_id = created["id"].as_str().unwrap().to_owned();
+
+        // todo_list (today) 返回结构化摘要且不包含大段正文
+        let listed = execute_todo_list(&engine, &json!({ "view": "today", "today": today }))
+            .await
+            .unwrap();
+        assert_eq!(listed["view"], "today");
+        let items = listed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], todo_id);
+        assert_eq!(items[0]["title"], "排查构建告警");
+        assert_eq!(items[0]["status"], "open");
+        assert!(items[0].get("markdown").is_none());
+
+        // todo_read 返回完整元数据与原始 Markdown 正文
+        let detail = execute_todo_read(&engine, &json!({ "id": todo_id, "today": today }))
+            .await
+            .unwrap();
+        assert_eq!(detail["markdown"], "原始报错说明：\nwarning: unused variable");
+        assert!(detail["document"].as_str().unwrap().contains("project: /home/demo/Project/berth-dev"));
+
+        // todo_update 回写 status、last_run 并通过 append_log 追加记录而不改动原文
+        let updated = execute_todo_update(
+            &engine,
+            &json!({
+                "id": todo_id,
+                "today": today,
+                "status": "done",
+                "last_run": {
+                    "at": "2026-12-16T10:01:00Z",
+                    "status": "success",
+                    "summary": "已清理未使用的变量"
+                },
+                "append_log": "已清理未使用的变量"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["status"], "done");
+        assert_eq!(updated["last_run"]["status"], "success");
+        let body = updated["markdown"].as_str().unwrap();
+        assert!(body.starts_with("原始报错说明：\nwarning: unused variable"));
+        assert!(body.contains("## Execution Log\n- [2026-12-16T10:01:00Z] success: 已清理未使用的变量"));
     }
 }

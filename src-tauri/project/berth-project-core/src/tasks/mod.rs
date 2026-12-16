@@ -4,6 +4,7 @@
 //! CLI `berth task` 与 GUI 任务视图共用这里；状态只由命令写，步骤进度来自勾选项与带尾注的提交。
 //! 契约见 `.berth/tasks/10-04-task-group/prd.md`。
 
+pub mod global_experts;
 pub mod group;
 mod group_db;
 pub(crate) mod fsutil;
@@ -17,6 +18,7 @@ pub mod session_links;
 mod session_snapshot;
 mod state;
 mod view;
+pub mod workspace_target;
 
 #[cfg(test)]
 mod tests;

@@ -4,6 +4,7 @@
 //!
 //! 由 join / post / spawn / GUI 按需拉起，单实例（文件锁），经 [`kick_now`] 叫醒；10 分钟没有成员在忙就退出。
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -87,8 +88,11 @@ pub(crate) fn ensure_running(ctx: &Ctx) {
     command
         .args(["group", "--workspace"])
         .arg(&ctx.main)
-        .arg("watch")
-        .stdin(Stdio::null());
+        .arg("watch");
+    if berth_project_core::tasks::global_experts::is_global_threads_dir(&ctx.main) {
+        command.arg("--global");
+    }
+    command.stdin(Stdio::null());
     match log.and_then(|log| Some((log.try_clone().ok()?, log))) {
         Some((out, err)) => command.stdout(out).stderr(err),
         None => command.stdout(Stdio::null()).stderr(Stdio::null()),
@@ -102,14 +106,52 @@ pub(crate) fn ensure_running(ctx: &Ctx) {
 }
 
 /// ACP 成员的运行态，按 (群, 成员, 身体) 持久化：它的 Agent 会话 id（下次起进程时恢复）。
-/// 旧版终端成员的记录有更多字段，读时忽略。
+/// 支持 `sessionsByCwd` 按目录记忆会话，兼容旧版单 `sessionId` / `cwd` 字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MemberState {
     pub(crate) session_id: Option<String>,
-    /// 会话开在哪个目录：群目录改了就不再恢复它。旧记录没有。
+    /// 最近一次活跃会话所在目录（向后兼容旧记录）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cwd: Option<String>,
+    /// 按目录记忆的 ACP 会话 id（切目录停旧启新、切回原目录自动 resume）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) sessions_by_cwd: BTreeMap<String, String>,
+}
+
+impl MemberState {
+    /// 获取目标目录可恢复的 `session_id`（优先查 `sessions_by_cwd`，兼容旧记录单 `session_id`）。
+    pub(crate) fn session_for_cwd(&self, cwd: &str) -> Option<String> {
+        if let Some(id) = self.sessions_by_cwd.get(cwd) {
+            return Some(id.clone());
+        }
+        self.session_id
+            .clone()
+            .filter(|_| self.cwd.as_deref().is_none_or(|opened| opened == cwd))
+    }
+
+    /// 记录目标目录的 `session_id`，同时维护兼容字段。
+    pub(crate) fn set_session_for_cwd(&mut self, cwd: &str, session_id: String) {
+        self.sessions_by_cwd
+            .insert(cwd.to_owned(), session_id.clone());
+        self.session_id = Some(session_id);
+        self.cwd = Some(cwd.to_owned());
+    }
+
+    /// 清除单个目录的记忆会话，保留其余目录的 `sessions_by_cwd`。
+    pub(crate) fn clear_session_for_cwd(&mut self, cwd: &str) {
+        self.sessions_by_cwd.remove(cwd);
+        if self.cwd.as_deref().is_none_or(|opened| opened == cwd) {
+            self.session_id = None;
+        }
+    }
+
+    /// 清除所有目录的记忆会话（切换 Agent 时使用）。
+    pub(crate) fn clear_all(&mut self) {
+        self.session_id = None;
+        self.cwd = None;
+        self.sessions_by_cwd.clear();
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -141,6 +183,14 @@ fn inside(path: &Path, root: &Path) -> bool {
     canonical(path).starts_with(canonical(root))
 }
 
+/// 判断 watch 守护进程对应的空间根是否仍有效：全局线程空间直接检查目录存在，项目空间走 `berth_dir`。
+pub(crate) fn is_watch_root_alive(main: &Path) -> bool {
+    if berth_project_core::tasks::global_experts::is_global_threads_dir(main) {
+        return main.is_dir();
+    }
+    berth_project_core::tasks::berth_dir(main).is_ok_and(|dir| dir.is_dir())
+}
+
 /// 后台循环；拿不到单实例锁就直接返回。
 pub(crate) fn run(ctx: &Ctx) {
     // 别处（GUI、另一个 CLI）检查「在不在跑」会瞬间持锁：拿不到时稍等再试，免得两边都以为对方在跑。
@@ -160,7 +210,7 @@ pub(crate) fn run(ctx: &Ctx) {
     let mut last_busy = Instant::now();
     let wake = Wake::bind(ctx);
     let mut acp = crate::acp::Acp::new(crate::acp::cli_launcher());
-    while berth_project_core::tasks::berth_dir(&ctx.main).is_ok_and(|dir| dir.is_dir()) {
+    while is_watch_root_alive(&ctx.main) {
         // ACP 成员一轮进行中不换进程，免得打断它。
         if built.is_some() && exe.and_then(modified) != built && !acp.busy() {
             drop(acp);

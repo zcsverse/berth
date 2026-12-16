@@ -72,7 +72,7 @@ export function WindowControls() {
   if (!showControls || !isLocalDesktop()) return null
 
   return (
-    <div className="flex h-full items-stretch [-webkit-app-region:no-drag]">
+    <div className="flex h-full items-stretch">
       <button
         type="button"
         className={buttonClass}

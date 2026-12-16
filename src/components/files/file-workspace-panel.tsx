@@ -68,6 +68,25 @@ const LazyHubSharedNoteViewer = lazy(() =>
     default: m.HubSharedNoteViewer,
   }))
 )
+const LazyTodoEditorTab = lazy(() =>
+  import("@/components/project-management/berth-tasks/todo-editor-tab").then(
+    (m) => ({
+      default: m.TodoEditorTab,
+    })
+  )
+)
+const LazyGlobalThreadPanel = lazy(() =>
+  import("@/components/project-management/group/global-thread-panel").then(
+    (m) => ({
+      default: m.GlobalThreadPanel,
+    })
+  )
+)
+const LazyExpertEditorTab = lazy(() =>
+  import("@/components/project-management/group/expert-editor").then((m) => ({
+    default: m.ExpertEditor,
+  }))
+)
 const LazyTranscriptReader = lazy(() =>
   import("@/sessions/components/transcript-reader").then((m) => ({
     default: m.TranscriptReader,
@@ -100,7 +119,10 @@ function isTabRendererReady(tab: FileWorkspaceTab): boolean {
     tab.kind === "plugin-page" ||
     tab.kind === "devices" ||
     tab.kind === "browser" ||
-    tab.kind === "hub-note"
+    tab.kind === "hub-note" ||
+    tab.kind === "todo" ||
+    tab.kind === "thread" ||
+    tab.kind === "expert"
   )
     return true
   if (tab.kind === "rich-diff") {
@@ -373,6 +395,38 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     return (
       <Suspense fallback={viewerFallback}>
         <LazyHubSharedNoteViewer key={activeFileTab.id} tab={activeFileTab} />
+      </Suspense>
+    )
+  }
+
+  if (activeFileTab.kind === "todo") {
+    return (
+      <Suspense fallback={viewerFallback}>
+        <LazyTodoEditorTab
+          key={activeFileTab.id}
+          tab={activeFileTab}
+          active={active}
+        />
+      </Suspense>
+    )
+  }
+
+  if (activeFileTab.kind === "thread") {
+    return (
+      <Suspense fallback={viewerFallback}>
+        <LazyGlobalThreadPanel key={activeFileTab.id} tab={activeFileTab} />
+      </Suspense>
+    )
+  }
+
+  if (activeFileTab.kind === "expert") {
+    return (
+      <Suspense fallback={viewerFallback}>
+        <LazyExpertEditorTab
+          key={activeFileTab.id}
+          id={activeFileTab.expertId}
+          onDeleted={() => void closeFileTab(activeFileTab.id)}
+        />
       </Suspense>
     )
   }

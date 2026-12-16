@@ -66,6 +66,21 @@ export const WORKSPACE_TAB_REGISTRY = {
     defaultPane: "files",
     section: "regular",
   },
+  todo: {
+    collection: "file",
+    defaultPane: "files",
+    section: "regular",
+  },
+  thread: {
+    collection: "file",
+    defaultPane: "files",
+    section: "regular",
+  },
+  expert: {
+    collection: "file",
+    defaultPane: "files",
+    section: "regular",
+  },
   conversation: {
     collection: "primary",
     defaultPane: "files",

@@ -417,17 +417,17 @@ impl Session {
         member_state(&self.main, &self.member.group, &self.member.name, &self.target_ref()).unwrap_or_default()
     }
 
-    /// 可恢复的会话：在现在的群目录里开的（旧记录没记目录，照旧恢复）。
+    /// 可恢复的会话：按当前群目录查 `sessionsByCwd`（兼容旧记录单 `sessionId`）。
     fn resumable(&self) -> Option<String> {
         let state = self.state();
         let cwd = self.member.cwd.to_string_lossy();
-        state.session_id.filter(|_| state.cwd.as_deref().is_none_or(|opened| opened == cwd))
+        state.session_for_cwd(&cwd)
     }
 
     fn save(&self, session: &SessionId) {
         let mut state = self.state();
-        state.session_id = Some(session.0.to_string());
-        state.cwd = Some(self.member.cwd.to_string_lossy().into_owned());
+        let cwd = self.member.cwd.to_string_lossy().into_owned();
+        state.set_session_for_cwd(&cwd, session.0.to_string());
         save_state(&self.main, &self.member.group, &self.member.name, &self.target_ref(), &state);
     }
 
@@ -532,7 +532,17 @@ pub fn handed<'a>(events: &'a [Value], member: &str) -> Option<&'a Value> {
 pub(crate) fn forget_session(main: &Path, name: &str, member: &str) {
     let target_ref = format!("{PREFIX}{member}");
     if let Some(mut state) = member_state(main, name, member, &target_ref) {
-        state.session_id = None;
+        state.clear_all();
+        save_state(main, name, member, &target_ref, &state);
+    }
+}
+
+/// 仅清除目标目录的记忆会话，保留其余目录的 `sessionsByCwd`。
+pub(crate) fn forget_session_for_cwd(main: &Path, name: &str, member: &str, cwd: &Path) {
+    let target_ref = format!("{PREFIX}{member}");
+    if let Some(mut state) = member_state(main, name, member, &target_ref) {
+        let cwd_str = cwd.to_string_lossy();
+        state.clear_session_for_cwd(&cwd_str);
         save_state(main, name, member, &target_ref, &state);
     }
 }

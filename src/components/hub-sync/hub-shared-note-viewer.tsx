@@ -1,6 +1,15 @@
 "use client"
 
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useTranslations } from "next-intl"
 import { Folder, RefreshCw, Tag, Trash2 } from "lucide-react"
 import {
@@ -24,6 +33,8 @@ import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { getHubSessionKey, hasTextLibrary } from "@/lib/transport"
 import {
   evaluateNoteDetailFreshness,
+  listKnowledgeFolders,
+  normalizeNoteFolder,
   useSharedKnowledge,
   type SharedNoteDetail,
 } from "@/lib/hub-knowledge"
@@ -60,6 +71,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     status,
     canWrite,
     headers,
+    notes,
     staleNoteIds,
     acknowledgeNoteRefresh,
     loadNote,
@@ -70,6 +82,8 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
 
   const [detail, setDetail] = useState<SharedNoteDetail | null>(null)
   const [title, setTitle] = useState("")
+  // 所在目录（规范化路径，"" = 不在目录里）；输入框失焦 / 回车才提交，避免打字中途自动保存把笔记挪进半截目录
+  const [folder, setFolder] = useState("")
   const [markdown, setMarkdown] = useState("")
   const [loading, setLoading] = useState(!isNew)
   const [busy, setBusy] = useState(false)
@@ -80,8 +94,13 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   // 最近一次已加载或已落盘的快照，用于精确判断是否有未保存改动
   const [savedSnapshot, setSavedSnapshot] = useState({
     title: "",
+    folder: "",
     markdown: "",
   })
+  const folderListId = useId()
+  const folderOptions = useMemo(() => listKnowledgeFolders(notes), [notes])
+  const commitFolder = (raw: string) =>
+    setFolder(normalizeNoteFolder(raw) ?? "")
 
   const viewerContainerRef = useRef<HTMLDivElement>(null)
   const mountedRef = useRef(true)
@@ -141,9 +160,11 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
 
   const syncFormFromDetail = useCallback((next: SharedNoteDetail) => {
     setTitle(next.summary.title)
+    setFolder(next.summary.folder ?? "")
     setMarkdown(next.body.markdown)
     setSavedSnapshot({
       title: next.summary.title,
+      folder: next.summary.folder ?? "",
       markdown: next.body.markdown,
     })
   }, [])
@@ -191,7 +212,9 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
   }, [fetchNote, tab.noteId, sessionKey, available])
 
   const isDirty =
-    title !== savedSnapshot.title || markdown !== savedSnapshot.markdown
+    title !== savedSnapshot.title ||
+    folder !== savedSnapshot.folder ||
+    markdown !== savedSnapshot.markdown
 
   const freshness =
     detail && status
@@ -210,11 +233,13 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     setError(null)
     setConflictRev(null)
     const submittedTitle = title
+    const submittedFolder = folder
     const submittedMarkdown = markdown
     try {
       if (isNew) {
         const res = await createNote({
           title: submittedTitle,
+          folder: submittedFolder,
           markdown: submittedMarkdown,
         })
         if (!mountedRef.current) return
@@ -229,6 +254,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
           id: detail.summary.id,
           baseRev: detail.summary.revision,
           title: submittedTitle,
+          folder: submittedFolder,
           markdown: submittedMarkdown,
           baseMeta: detail.rawMeta,
           baseBody: detail.rawBody,
@@ -238,6 +264,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
           // 原地推进版本与快照，不回写编辑器正文，避免吞掉保存期间的新输入
           setSavedSnapshot({
             title: submittedTitle,
+            folder: submittedFolder,
             markdown: submittedMarkdown,
           })
           setDetail((prev) =>
@@ -247,6 +274,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
                   summary: {
                     ...prev.summary,
                     title: trimmedTitle,
+                    folder: submittedFolder || null,
                     revision: res.header.revision,
                     updatedAt: res.header.updated_at,
                   },
@@ -285,6 +313,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     canWrite,
     createNote,
     detail,
+    folder,
     isDirty,
     isNew,
     markdown,
@@ -319,6 +348,7 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     isComposing,
     isDirty,
     title,
+    folder,
     markdown,
   ])
 
@@ -466,12 +496,37 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
               autoFocus={isNew}
               className="w-full bg-transparent text-lg font-semibold tracking-tight text-foreground outline-none placeholder:text-muted-foreground/60"
             />
-            {detail ? (
+            {detail || (isNew && canWrite) ? (
               <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                {detail.summary.folder ? (
+                {canWrite ? (
+                  // 选已有目录或输入新路径（`/` 分层）；失焦 / 回车提交，Esc 还原
+                  <label className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5">
+                    <Folder className="size-3 shrink-0" />
+                    <input
+                      key={folder}
+                      type="text"
+                      list={folderListId}
+                      defaultValue={folder}
+                      aria-label={t("folder")}
+                      placeholder={t("folder")}
+                      onBlur={(e) => commitFolder(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") e.currentTarget.value = folder
+                        if (e.key === "Enter" || e.key === "Escape")
+                          e.currentTarget.blur()
+                      }}
+                      className="field-sizing-content min-w-12 max-w-80 bg-transparent outline-none placeholder:text-muted-foreground/60"
+                    />
+                    <datalist id={folderListId}>
+                      {folderOptions.map((path) => (
+                        <option key={path} value={path} />
+                      ))}
+                    </datalist>
+                  </label>
+                ) : folder ? (
                   <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5">
                     <Folder className="size-3" />
-                    {detail.summary.folder}
+                    {folder}
                   </span>
                 ) : null}
                 {displayTags.map((tag) => (
@@ -483,14 +538,18 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
                     {tag}
                   </span>
                 ))}
-                <span
-                  className={cn(
-                    "ml-auto inline-flex items-center gap-1.5 font-mono text-[0.6875rem] text-muted-foreground/80"
-                  )}
-                >
-                  {busy ? <RefreshCw className="size-3 animate-spin" /> : null}v
-                  {detail.summary.revision}
-                </span>
+                {detail ? (
+                  <span
+                    className={cn(
+                      "ml-auto inline-flex items-center gap-1.5 font-mono text-[0.6875rem] text-muted-foreground/80"
+                    )}
+                  >
+                    {busy ? (
+                      <RefreshCw className="size-3 animate-spin" />
+                    ) : null}
+                    v{detail.summary.revision}
+                  </span>
+                ) : null}
               </div>
             ) : null}
           </header>

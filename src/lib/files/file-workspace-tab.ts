@@ -142,10 +142,48 @@ export interface HubNoteWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
+/** 个人待办直接编辑面板（全局 Tab，按 todoId 复用）。 */
+export interface TodoWorkspaceTab extends BaseWorkspaceTab {
+  kind: "todo"
+  todoId: string
+  path: null
+  readonly: true
+}
+
+/** 全局 ACP 对话线程面板（全局 Tab，按 threadName 复用，支持多条并行线程）。 */
+export interface ThreadWorkspaceTab extends BaseWorkspaceTab {
+  kind: "thread"
+  threadName: string
+  /** 归属的专家 id（专家专属会话时带入，便于空会话期锁定专家与历史过滤）。 */
+  expertId?: string | null
+  path: null
+  readonly: true
+}
+
+/** 全局专家编辑面板（全局 Tab，按 expertId 复用，无项目时也能直接编辑）。 */
+export interface ExpertWorkspaceTab extends BaseWorkspaceTab {
+  kind: "expert"
+  expertId: string
+  path: null
+  readonly: true
+}
+
 export const BROWSER_TAB_PREFIX = "browser:"
 
 export function buildHubNoteTabId(noteId: string | null): string {
   return noteId ? `hub-note:${noteId}` : "hub-note:new"
+}
+
+export function buildTodoTabId(todoId: string): string {
+  return `todo:${todoId}`
+}
+
+export function buildThreadTabId(threadName: string): string {
+  return `thread:${threadName}`
+}
+
+export function buildExpertTabId(expertId: string): string {
+  return `expert:${expertId}`
 }
 
 export interface WorkspaceFileRef {
@@ -184,6 +222,9 @@ export type FileWorkspaceTab =
   | DevicesWorkspaceTab
   | BrowserWorkspaceTab
   | HubNoteWorkspaceTab
+  | TodoWorkspaceTab
+  | ThreadWorkspaceTab
+  | ExpertWorkspaceTab
 
 export function isTextFileTab(
   tab: FileWorkspaceTab

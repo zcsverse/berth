@@ -40,9 +40,15 @@ async fn run(engine: &HubSyncEngine, command: &KnowledgeCommand) -> Result<(), S
             } else {
                 let mut output = String::new();
                 for hit in hits {
+                    // 有目录时显示为 `目录/标题`，Agent 由此知道已有目录
+                    let title = hit["title"].as_str().unwrap_or_default();
+                    let path = match hit["folder"].as_str() {
+                        Some(folder) => format!("{folder}/{title}"),
+                        None => title.to_owned(),
+                    };
                     let row = format!(
                         "{} [{} v{}] {}\n",
-                        hit["title"].as_str().unwrap_or_default(),
+                        path,
                         hit["id"].as_str().unwrap_or_default(),
                         hit["revision"],
                         super::clip(hit["excerpt"].as_str().unwrap_or_default(), 60)
@@ -70,9 +76,10 @@ async fn run(engine: &HubSyncEngine, command: &KnowledgeCommand) -> Result<(), S
             title,
             id,
             base_rev,
+            folder,
         } => {
             let markdown = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
-            let applied = save(engine, id.as_deref(), *base_rev, title, &markdown).await?;
+            let applied = save(engine, id.as_deref(), *base_rev, title, folder.as_deref(), &markdown).await?;
             super::print_json(&applied)?;
         }
         KnowledgeCommand::Delete { id, base_rev } => {
@@ -98,11 +105,31 @@ pub(crate) async fn search(
     crate::hub::refresh_text_cache(engine).await?;
     let hits = engine.search_knowledge(query)
         .into_iter().rev()
-        .filter(|h| note_type.is_none_or(|t| h.meta["type"].as_str() == Some(t) || h.meta["folder"].as_str() == Some(t)))
+        .filter(|h| note_type.is_none_or(|t| h.meta["type"].as_str() == Some(t) || in_folder(&h.meta, t)))
         .take(limit)
-        .map(|h| json!({"id": h.id, "revision":h.revision,"title":h.meta["title"],"excerpt":h.meta["excerpt"]}))
+        .map(|h| json!({"id": h.id, "revision":h.revision,"title":h.meta["title"],"folder":h.meta["folder"],"excerpt":h.meta["excerpt"]}))
         .collect();
     Ok(hits)
+}
+
+/// 目录路径规范化，与前端 `normalizeNoteFolder` 同一规则：`\` 视作 `/`，去掉首尾与重复分隔、空白段。
+fn normalize_folder(folder: &str) -> Option<String> {
+    let joined = folder
+        .replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// 笔记在该目录或其子目录下（与界面目录筛选一致）。
+fn in_folder(meta: &Value, folder: &str) -> bool {
+    let (Some(note), Some(want)) = (meta["folder"].as_str().and_then(normalize_folder), normalize_folder(folder)) else {
+        return false;
+    };
+    note == want || note.starts_with(&format!("{want}/"))
 }
 
 fn resolve(headers: &[SyncItemHeader], name: &str) -> Result<String, String> {
@@ -142,6 +169,8 @@ pub(crate) async fn save(
     id: Option<&str>,
     base_rev: Option<u64>,
     title: &str,
+    // None：新建不放目录、修改保留原目录；Some(路径) 放入该目录（不存在即新建）；Some("") 移出目录。
+    folder: Option<&str>,
     markdown: &str,
 ) -> Result<Value, String> {
     let title = title.trim();
@@ -175,6 +204,12 @@ pub(crate) async fn save(
         _ => return Err("修改需要同时提供 id 和 baseRev".into()),
     };
     meta["title"] = json!(title);
+    if let (Some(folder), Some(m)) = (folder, meta.as_object_mut()) {
+        match normalize_folder(folder) {
+            Some(path) => m.insert("folder".into(), json!(path)),
+            None => m.remove("folder"),
+        };
+    }
     meta["excerpt"] = json!(markdown.chars().take(200).collect::<String>());
     // 使用服务端时间，避免编辑后仍按原记录的创建时间排序。
     if let Some(m) = meta.as_object_mut() {
@@ -218,6 +253,17 @@ fn mutation_result(result: HubSyncWriteResult) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_paths_normalize_and_match_subfolders() {
+        assert_eq!(normalize_folder(" 设计\\同步// 协议/ ").as_deref(), Some("设计/同步/协议"));
+        assert_eq!(normalize_folder(" / "), None);
+        let meta = json!({"folder": "设计/同步"});
+        assert!(in_folder(&meta, "设计"));
+        assert!(in_folder(&meta, "/设计/同步/"));
+        assert!(!in_folder(&meta, "设"));
+        assert!(!in_folder(&json!({}), "设计"));
+    }
 
     #[test]
     fn same_title_requires_an_id() {

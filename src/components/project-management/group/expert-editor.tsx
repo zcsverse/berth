@@ -32,6 +32,8 @@ import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { useSharedHubAssets, type HubAssetSyncState } from "@/lib/hub-assets"
 import { cn } from "@/lib/utils"
 import { ExpertAvatarPicker } from "./expert-avatar"
+import { ExpertRuntimePanel } from "./expert-settings"
+import { useGlobalExpertRuntimes } from "./group-experts"
 
 // 首屏不带入 streamdown / parse5：仅在打开技能详情时按需加载 markdown 渲染器。
 const LazyMessageResponse = lazy(() =>
@@ -298,6 +300,9 @@ export function ExpertEditor({
   const tHub = useTranslations("HubSync")
   // 侧栏专家页编辑本机的专家。
   const { catalog, loading, error, reload } = useExperts(0)
+  const { entries: runtimeEntries, reload: reloadRuntimes } =
+    useGlobalExpertRuntimes()
+  const runtimeEntry = runtimeEntries.find((entry) => entry.id === id) ?? null
   const {
     hubConfigured,
     canWrite: canWriteHub,
@@ -594,6 +599,13 @@ export function ExpertEditor({
                 ))}
               </ul>
             ) : null}
+            <ExpertRuntimePanel
+              expertId={id}
+              entry={runtimeEntry}
+              onSaved={() => {
+                void reloadRuntimes()
+              }}
+            />
             <div className="flex items-center gap-2">
               <Button
                 size="sm"

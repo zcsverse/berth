@@ -19,6 +19,11 @@ const mocks = vi.hoisted(() => ({
   configs: [] as unknown[],
   agents: [] as unknown[],
   experts: [] as unknown[],
+  runtimes: [] as unknown[],
+  threads: [] as unknown[],
+  createThread: vi.fn(),
+  openThreadTab: vi.fn(),
+  openExpertTab: vi.fn(),
 }))
 // 交接另有实现与测试；这里只看专家栏。
 vi.mock("../group/acp-handoff", () => ({ handoffAcpMember: vi.fn() }))
@@ -75,6 +80,20 @@ vi.mock("@/lib/agent/berth-group", async (original) => ({
   listExpertConfigs: () =>
     Promise.resolve({ ok: true, result: { experts: mocks.configs } }),
   setExpertConfig: (...args: unknown[]) => mocks.settings(...args),
+  listExpertRuntimes: () =>
+    Promise.resolve({ ok: true, result: { experts: mocks.runtimes } }),
+  listGlobalThreads: () =>
+    Promise.resolve({ ok: true, result: { threads: mocks.threads } }),
+  createGlobalThread: (...args: unknown[]) => mocks.createThread(...args),
+}))
+// 打开工作区 Tab 另有测试；这里只看面板调到了哪条线程 / 哪位专家。
+vi.mock("../group/thread-workspace-tabs", async (original) => ({
+  ...(await original<object>()),
+  openThreadTab: (...args: unknown[]) => mocks.openThreadTab(...args),
+  openExpertTab: (...args: unknown[]) => mocks.openExpertTab(...args),
+}))
+vi.mock("@/components/devices/remote-device-version-notice", () => ({
+  RemoteDeviceVersionNotice: () => null,
 }))
 // 只需要 trimSlash；真模块会连带加载整个 workspace-runtime
 vi.mock("@/sessions/project/open-project-session", () => ({
@@ -140,15 +159,42 @@ vi.mock("@/hooks/use-agent-profiles", async (original) => ({
 }))
 import { GroupMembersPanel } from "./group-members-panel"
 import { ChatSettings } from "../group/expert-settings"
+import { useExpertRuntimeStore } from "../group/group-experts"
 import { SidebarHeader } from "@/components/layout/sidebar/sidebar-header"
 
-function renderPanel() {
+function renderPanel(folderId: number | null = 7) {
   return render(
     <NextIntlClientProvider locale="en" messages={en}>
       <SidebarHeader title="Group" />
-      <GroupMembersPanel folderId={7} />
+      <GroupMembersPanel folderId={folderId} />
     </NextIntlClientProvider>
   )
+}
+
+function runtime(id: string, name: string, agent?: string, model?: string) {
+  return {
+    id,
+    name,
+    config: agent ? { agent, inputs: {}, provider: 3, model } : null,
+    source: "global",
+    globalConfig: null,
+    localOverride: null,
+    projectOverride: null,
+  }
+}
+
+function thread(name: string, extra: Record<string, unknown> = {}) {
+  return {
+    name,
+    title: null,
+    cwd: null,
+    members: [],
+    expert: null,
+    status: "idle",
+    updatedAt: 1,
+    lastText: null,
+    ...extra,
+  }
 }
 
 beforeEach(() => {
@@ -182,6 +228,12 @@ beforeEach(() => {
     },
   ]
   mocks.delivery = {}
+  mocks.runtimes = []
+  mocks.threads = []
+  mocks.createThread.mockReset()
+  mocks.openThreadTab.mockReset()
+  mocks.openExpertTab.mockReset()
+  useExpertRuntimeStore.setState({ globalEntries: [], globalLoaded: false })
   useGroupWorkspaceStore.setState({
     folderId: 7,
     group: "main",
@@ -192,35 +244,108 @@ beforeEach(() => {
 })
 
 describe("GroupMembersPanel", () => {
-  it("lists every expert with the agent and model it uses", async () => {
-    mocks.experts = [
-      { id: "agent-1", expert: { name: "Front" } },
-      { id: "dev", expert: { name: "Dev" } },
-      { id: "writer", expert: { name: "Writer" } },
+  it("defaults to the experts tab and lists each expert with its agent and model", async () => {
+    mocks.runtimes = [
+      runtime("dev", "Dev", "tool", "m"),
+      runtime("writer", "Writer"),
     ]
-    mocks.configs = [
-      {
-        id: "dev",
-        name: "Dev",
-        config: { agent: "tool", inputs: {}, provider: 3, model: "m" },
-      },
-      { id: "writer", name: "Writer", config: null },
-    ]
-    mocks.members = [{ ...(mocks.members[0] as object), expertName: "Front" }]
     renderPanel()
-    // 不在群里的专家也列出：配了的显示 Agent · 模型，没配的提示选 Agent。
+    // 顶栏只有专家 / 群组两个标签，默认停在专家。
+    const tabs = screen.getAllByRole("tab")
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["Experts", "Groups"])
     expect(await screen.findByText("Test Agent · m")).toBeVisible()
     expect(screen.getByText("Dev")).toBeVisible()
-    // agent-1 在群里但也还没配。
-    expect(screen.getAllByText("No agent chosen")).toHaveLength(2)
-    expect(
-      [...document.querySelectorAll("[data-member]")].map((row) =>
-        row.getAttribute("data-member")
+    expect(screen.getByText("Writer")).toBeVisible()
+    expect(screen.getByText("No agent chosen")).toBeVisible()
+    // 专家不多于 3 位时不放搜索框。
+    expect(screen.queryByRole("textbox")).toBeNull()
+  })
+
+  it("opens an expert's latest thread, or starts one when it has none", async () => {
+    mocks.runtimes = [
+      runtime("dev", "Dev", "tool"),
+      runtime("writer", "Writer"),
+    ]
+    mocks.threads = [
+      thread("expert-dev-old", { updatedAt: 1, title: "Old" }),
+      thread("expert-dev-new", {
+        updatedAt: 9,
+        title: "Latest",
+        status: "running",
+      }),
+    ]
+    mocks.createThread.mockResolvedValue({
+      ok: true,
+      result: { name: "expert-writer-abc", title: "Writer" },
+    })
+    renderPanel()
+
+    // 会话列表异步加载：等运行中会话的停止按钮出现，再点专家。
+    await screen.findByRole("button", { name: "Stop" })
+    fireEvent.click(screen.getByText("Dev"))
+    await vi.waitFor(() =>
+      expect(mocks.openThreadTab).toHaveBeenCalledWith(
+        "expert-dev-new",
+        "Latest",
+        "dev"
       )
-    ).toEqual(["agent-1", "dev", "writer"])
-    // 点不在群里的专家：首页与它单聊（发消息时后端让它入群）。
+    )
+    expect(mocks.createThread).not.toHaveBeenCalled()
+
     fireEvent.click(screen.getByText("Writer"))
-    expect(useGroupWorkspaceStore.getState().focusedMember).toBe("writer")
+    await vi.waitFor(() =>
+      expect(mocks.openThreadTab).toHaveBeenCalledWith(
+        "expert-writer-abc",
+        "Writer",
+        "writer"
+      )
+    )
+    const [name, title] = mocks.createThread.mock.calls[0] as [string, string]
+    expect(name).toMatch(/^expert-writer-/)
+    expect(title).toBe("Writer")
+  })
+
+  it("searches experts once there are more than three", async () => {
+    mocks.runtimes = [
+      runtime("dev", "Dev", "tool"),
+      runtime("writer", "Writer"),
+      runtime("qa", "QA"),
+      runtime("ops", "Ops"),
+    ]
+    renderPanel()
+    const input = await screen.findByRole("textbox", { name: "Search Agents…" })
+    fireEvent.change(input, { target: { value: "writ" } })
+    expect(screen.getByText("Writer")).toBeVisible()
+    expect(screen.queryByText("Dev")).toBeNull()
+    expect(screen.queryByText("Ops")).toBeNull()
+  })
+
+  it("shows the project's groups on the groups tab when a folder is open", async () => {
+    renderPanel(7)
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Groups" }))
+    fireEvent.click(screen.getByRole("tab", { name: "Groups" }))
+    expect(await screen.findByText("group list")).toBeVisible()
+  })
+
+  it("lists only global multi-agent groups when no folder is open", async () => {
+    mocks.threads = [
+      thread("group-1", { title: "Release crew", updatedAt: 5 }),
+      thread("expert-dev-abc", { title: "Dev chat", updatedAt: 6 }),
+      thread("solo", { title: "Owned", expert: "dev", updatedAt: 7 }),
+    ]
+    renderPanel(null)
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Groups" }))
+    fireEvent.click(screen.getByRole("tab", { name: "Groups" }))
+    // 单专家专属线程不算群组。
+    fireEvent.click(await screen.findByText("Release crew"))
+    expect(screen.queryByText("Dev chat")).toBeNull()
+    expect(screen.queryByText("Owned")).toBeNull()
+    expect(screen.queryByText("group list")).toBeNull()
+    expect(mocks.openThreadTab).toHaveBeenCalledWith(
+      "group-1",
+      "Release crew",
+      null
+    )
   })
 
   it("saves an expert's agent and model from the chat's settings", async () => {
@@ -236,10 +361,6 @@ describe("GroupMembersPanel", () => {
         config: { agent: "tool", inputs: {}, provider: 1, model: "a" },
       },
     ]
-    renderPanel()
-    await screen.findByText("Test Agent · a")
-    // 侧栏行不再展开设置，挪到了单聊顶栏。
-    expect(document.querySelector("[data-member-sessions-toggle]")).toBeNull()
     render(
       <NextIntlClientProvider locale="en" messages={en}>
         <ChatSettings
@@ -256,7 +377,7 @@ describe("GroupMembersPanel", () => {
     const select = document.querySelector<HTMLSelectElement>(
       "[data-expert-settings-agent]"
     )!
-    expect(select.value).toBe("tool")
+    await vi.waitFor(() => expect(select.value).toBe("tool"))
     expect(screen.queryByText("sessions of dev")).toBeNull()
     fireEvent.change(select, { target: { value: "other" } })
     expect(screen.getByText(/starts a new session/)).toBeVisible()
@@ -270,64 +391,6 @@ describe("GroupMembersPanel", () => {
     )
   })
 
-  it("shows the delegation a member is working on under its name", () => {
-    const at = { timestamp_ms: 1_000 }
-    mocks.events = [
-      { ...at, seq: 1, kind: "joined", author: "agent-1" },
-      {
-        ...at,
-        seq: 2,
-        kind: "message",
-        author: "user",
-        to: "agent-1",
-        text: "done one",
-      },
-      {
-        ...at,
-        seq: 3,
-        kind: "message",
-        author: "user",
-        to: "agent-1",
-        text: "do S1",
-      },
-      {
-        ...at,
-        seq: 4,
-        kind: "message",
-        author: "agent-1",
-        to: "user",
-        source: "transcript",
-        reply_to: 2,
-      },
-      {
-        ...at,
-        seq: 5,
-        kind: "system",
-        event: "commits",
-        commits: ["abc1234 feat: x"],
-        head: "abc1234",
-      },
-    ]
-    mocks.delivery = { 2: "delivered", 3: "delivered" }
-    renderPanel()
-    // 已完成的委托不显示，进行中的写在成员名下。
-    const card = document.querySelector("[data-member='agent-1']")!
-    expect(card).toHaveTextContent("↳ do S1")
-    expect(card).not.toHaveTextContent("done one")
-  })
-  it("shows members that are not experts after the experts", async () => {
-    renderPanel()
-    expect(await screen.findByText("Frontend")).toBeVisible()
-    expect(screen.getByText("#agent-1")).toBeVisible()
-    // 成员名不是专家 id（spawn 的 worker、旧成员）：只显示它在用的 Agent。
-    expect(screen.getByText("Test Agent")).toBeVisible()
-    expect(screen.queryByText("other")).not.toBeInTheDocument()
-    expect(mocks.listGroups).not.toHaveBeenCalled()
-    // 点成员：首页切到与它单聊。
-    fireEvent.click(screen.getByText("Frontend"))
-    expect(useGroupWorkspaceStore.getState().focusedMember).toBe("agent-1")
-    expect(mocks.showHome).toHaveBeenCalledTimes(1)
-  })
   it("lists a member's sessions in the chat's settings", () => {
     render(
       <NextIntlClientProvider locale="en" messages={en}>
@@ -349,84 +412,5 @@ describe("GroupMembersPanel", () => {
     expect(screen.queryByText("sessions of agent-1")).toBeNull()
     fireEvent.click(document.querySelector("[data-chat-settings]")!)
     expect(screen.getByText("sessions of agent-1")).toBeVisible()
-  })
-  it("loads checkout members without selecting or opening a group", () => {
-    useGroupWorkspaceStore.setState({ folderId: null, group: null })
-    renderPanel()
-    expect(screen.getByText("Frontend")).toBeVisible()
-    expect(
-      screen.queryByText("Open a group from Tasks to view its Agent members.")
-    ).not.toBeInTheDocument()
-    expect(mocks.readGroup).toHaveBeenCalledWith(7, true)
-    expect(mocks.showHome).not.toHaveBeenCalled()
-  })
-  it("ignores a stale selection from another folder", () => {
-    useGroupWorkspaceStore.setState({ folderId: 8, group: "other" })
-    renderPanel()
-    expect(screen.getByText("Frontend")).toBeVisible()
-    expect(mocks.readGroup).toHaveBeenCalledWith(7, true)
-  })
-  it("jumps to the terminal its session was handed to", async () => {
-    mocks.members = [{ ...(mocks.members[0] as object), handedTo: "t1" }]
-    renderPanel()
-    await screen.findByText("Frontend")
-    // 不用悬停也看得出会话在终端里。
-    expect(screen.getByText(/In terminal ·/)).toBeInTheDocument()
-    fireEvent.click(
-      screen.getByRole("button", { name: "Jump to its terminal" })
-    )
-    expect(mocks.jump).toHaveBeenCalledTimes(1)
-    expect(useGroupWorkspaceStore.getState().previewTabId).toBe("terminal:t1")
-  })
-  it("hides members that left without deleting their linked history", () => {
-    mocks.members = [{ ...(mocks.members[0] as object), leftAt: 5_000 }]
-    mocks.events = [{ author: "agent-1", session_id: "native-1" }]
-    renderPanel()
-    expect(screen.queryByText("Frontend")).not.toBeInTheDocument()
-    expect(mocks.events).toHaveLength(1)
-  })
-  it("searches existing members", () => {
-    // 在群成员多于 3 个才显示搜索框。
-    mocks.members = [
-      ...mocks.members,
-      ...[2, 3, 4].map((n) => ({
-        name: `agent-${n}`,
-        bodies: [{ target_ref: `ref-${n}`, agent: "tool" }],
-        leftAt: null,
-        joined_seq: n,
-      })),
-    ]
-    mocks.panes = [
-      ...mocks.panes,
-      ...[2, 3, 4].map((n) => ({
-        descriptor: { terminalId: `t${n}`, targetRef: `ref-${n}` },
-        state: "idle",
-        since: 0,
-      })),
-    ]
-    useGroupWorkspaceStore.setState({ focusedMember: "agent-1" })
-    renderPanel()
-    expect(screen.getAllByTitle("Show only its messages")[0]).toHaveAttribute(
-      "aria-pressed",
-      "true"
-    )
-    const input = screen.getByRole("textbox", { name: "Search Agents…" })
-    fireEvent.change(input, { target: { value: "missing" } })
-    expect(screen.queryByText("Frontend")).toBeNull()
-    expect(screen.getByText("No matching Agents")).toBeVisible()
-    fireEvent.change(input, { target: { value: "agent-1" } })
-    expect(screen.getByText("Frontend")).toBeVisible()
-    expect(mocks.jump).not.toHaveBeenCalled()
-  })
-  it("lists groups and experts in one column without idle status or lead", () => {
-    mocks.members = [{ ...(mocks.members[0] as object), busy: true }]
-    renderPanel()
-    expect(document.querySelector("[data-member-lead]")).toBeNull()
-    expect(document.querySelector('[data-member-action="lead"]')).toBeNull()
-    expect(screen.queryAllByRole("tab")).toHaveLength(0)
-    expect(screen.getByText("group list")).toBeVisible()
-    expect(screen.getByRole("button", { name: /Experts/ })).toBeVisible()
-    // 空闲的专家不显示状态。
-    expect(screen.queryByText("Idle")).toBeNull()
   })
 })

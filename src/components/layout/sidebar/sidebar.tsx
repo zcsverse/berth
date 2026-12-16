@@ -33,7 +33,6 @@ import {
   pluginSidebarViewId,
   usePluginViewsStore,
 } from "@/lib/plugins/plugin-views"
-import { AuxPanelNoFolderEmpty } from "@/components/layout/aux-panel/aux-panel-no-folder-empty"
 import {
   SettingsSidebar,
   useSettingsTitle,
@@ -258,16 +257,12 @@ export const Sidebar = memo(function Sidebar() {
 
             {currentView === "group" && (
               <div className="flex h-full min-h-0 flex-col overflow-hidden">
-                {mainFolder ? (
-                  <Suspense fallback={tabFallback}>
-                    <LazyGroupPanel
-                      folderId={mainFolder.id}
-                      active={isOpen && currentView === "group"}
-                    />
-                  </Suspense>
-                ) : (
-                  <AuxPanelNoFolderEmpty />
-                )}
+                <Suspense fallback={tabFallback}>
+                  <LazyGroupPanel
+                    folderId={mainFolder?.id ?? null}
+                    active={isOpen && currentView === "group"}
+                  />
+                </Suspense>
               </div>
             )}
 

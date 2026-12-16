@@ -11,6 +11,7 @@ use berth_project_core::service::app_metadata_service;
 
 pub const SYSTEM_LANGUAGE_SETTINGS_KEY: &str = "system_language_settings";
 pub const SYSTEM_TERMINAL_SETTINGS_KEY: &str = "system_terminal_settings";
+pub const GLOBAL_DEFAULT_DIR_SETTINGS_KEY: &str = "global_default_dir";
 pub const LANGUAGE_SETTINGS_UPDATED_EVENT: &str = "app://language-settings-updated";
 pub const TERMINAL_SETTINGS_UPDATED_EVENT: &str = "app://terminal-settings-updated";
 
@@ -144,6 +145,58 @@ pub async fn load_system_terminal_settings(
     })?;
 
     Ok(normalize_terminal_settings(parsed))
+}
+
+/// 读取全局默认运行目录（留空或未设置时回退 `$HOME`）。
+pub async fn load_global_default_dir(conn: &DatabaseConnection) -> (Option<String>, std::path::PathBuf) {
+    let configured = app_metadata_service::get_value(conn, GLOBAL_DEFAULT_DIR_SETTINGS_KEY)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let fallback = dirs::home_dir()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+
+    let resolved = configured
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or(fallback);
+
+    (configured, resolved)
+}
+
+/// 保存全局默认运行目录：留空清除并回退 `$HOME`；非空则校验目录必须存在。
+pub async fn save_global_default_dir(
+    conn: &DatabaseConnection,
+    dir: Option<&str>,
+) -> Result<(Option<String>, std::path::PathBuf), AppCommandError> {
+    let trimmed = dir.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = trimmed {
+        let path = std::path::Path::new(raw);
+        if !path.is_dir() {
+            return Err(AppCommandError::invalid_input(format!(
+                "Directory does not exist: {raw}"
+            )));
+        }
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        app_metadata_service::upsert_value(conn, GLOBAL_DEFAULT_DIR_SETTINGS_KEY, &canonical_str)
+            .await
+            .map_err(AppCommandError::from)?;
+        Ok((Some(canonical_str), canonical))
+    } else {
+        app_metadata_service::upsert_value(conn, GLOBAL_DEFAULT_DIR_SETTINGS_KEY, "")
+            .await
+            .map_err(AppCommandError::from)?;
+        let fallback = dirs::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        Ok((None, fallback))
+    }
 }
 
 pub async fn get_system_language_settings(

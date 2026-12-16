@@ -326,12 +326,12 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum KnowledgeCommand {
-    /// 检索文章：标题、主题、摘要、已缓存正文。每条只给标题和摘要（文本输出 ≤ 2 KB）。
+    /// 检索文章：标题、目录、摘要、已缓存正文。每条只给目录、标题和摘要（文本输出 ≤ 2 KB）。
     Search {
         /// 检索词。
         #[arg(required = true)]
         query: Vec<String>,
-        /// 只看这个主题。
+        /// 只看这个目录（含子目录）。
         #[arg(long = "type")]
         note_type: Option<String>,
         /// 最多几条。
@@ -361,6 +361,9 @@ enum KnowledgeCommand {
         id: Option<String>,
         #[arg(long, requires = "id")]
         base_rev: Option<u64>,
+        /// 所在目录，`/` 分层（如 `设计/同步`），不存在即新建；修改时不给则保留原目录，给空串移出目录。
+        #[arg(long)]
+        folder: Option<String>,
     },
     /// 给资料目录（`$BERTH_HOME/knowledge-files`）里的原件生成知识库链接，写在文章文末。
     Link {

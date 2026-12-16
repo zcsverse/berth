@@ -27,6 +27,9 @@ const MAX_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 pub const USER: &str = "user";
 
 pub fn dir(main: &Path) -> PathBuf {
+    if super::global_experts::is_global_threads_dir(main) {
+        return main.to_path_buf();
+    }
     let dir = local_dir(main).join("groups");
     // 旧布局 `local/channel/` 只迁一次：`groups/` 有了元数据就不再碰它。旧版 berth（未升级的 CLI / 桌面）
     // 找不到账本会重建 `local/channel/`，反复迁移会让两边互相覆盖、每轮多出重复的群。
@@ -367,9 +370,17 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// 群目录：设了用它，否则主项目。
+    /// 群目录：设了用它；未设时全局空间回退 `$HOME`（绝不落到内部账本目录），项目空间回退主项目。
     pub fn dir(&self, main: &Path) -> PathBuf {
-        self.cwd.clone().unwrap_or_else(|| main.to_path_buf())
+        self.cwd.clone().unwrap_or_else(|| {
+            if super::global_experts::is_global_threads_dir(main) {
+                dirs::home_dir()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("/"))
+            } else {
+                main.to_path_buf()
+            }
+        })
     }
 }
 

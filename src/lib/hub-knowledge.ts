@@ -148,6 +148,18 @@ export interface KnowledgeFolderTree {
   rootNotes: SharedNoteSummary[]
 }
 
+/** 现有目录（含各级父目录）的完整路径，排序去重；供编辑器选择所在目录。 */
+export function listKnowledgeFolders(
+  notes: readonly SharedNoteSummary[]
+): string[] {
+  const paths = new Set<string>()
+  for (const note of notes) {
+    const segments = normalizeNoteFolder(note.folder)?.split("/") ?? []
+    segments.forEach((_, i) => paths.add(segments.slice(0, i + 1).join("/")))
+  }
+  return [...paths].sort((a, b) => a.localeCompare(b))
+}
+
 /** 将扁平笔记摘要列表按 `folder` 的 `/` 路径段构建为多层目录树。 */
 export function buildKnowledgeFolderTree(
   notes: readonly SharedNoteSummary[]

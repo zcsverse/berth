@@ -9,10 +9,15 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import { listExpertConfigs, type ExpertConfig } from "@/lib/agent/berth-group"
-import { showProjectHome } from "@/lib/workspace/project-home"
-import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
+import {
+  listExpertConfigs,
+  listExpertRuntimes,
+  type ExpertConfig,
+  type ExpertRuntimeEntry,
+} from "@/lib/agent/berth-group"
+import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import { ExpertCreateForm } from "./expert-editor"
+import { openExpertTab } from "./thread-workspace-tabs"
 
 /**
  * 专家在本空间的配置（用哪个 Agent / 服务商 / 模型）：权威来源是后端 `group.experts`（`groups/experts.json`），
@@ -46,7 +51,90 @@ export function useExpertConfigList(folderId: number) {
   return configs ?? {}
 }
 
-/** 侧栏专家页顶栏「＋」：新建专家，建好后首页打开它的编辑器。 */
+/**
+ * 全局 + 分项目三层合并专家运行配置缓存（权威来源为后端 `expert.runtimeList`）。
+ * 任意全局默认 / 本机覆盖 / 项目覆盖保存或清除后调 `reload` 失效。
+ */
+export const useExpertRuntimeStore = create<{
+  globalEntries: ExpertRuntimeEntry[]
+  globalLoaded: boolean
+  byFolder: Record<number, ExpertRuntimeEntry[]>
+  reloadGlobal: () => Promise<void>
+  reloadFolder: (folderId: number) => Promise<void>
+  reloadAll: () => Promise<void>
+}>((set, get) => ({
+  globalEntries: [],
+  globalLoaded: false,
+  byFolder: {},
+  reloadGlobal: async () => {
+    const response = await listExpertRuntimes()
+    if (response.ok) {
+      set({ globalEntries: response.result.experts, globalLoaded: true })
+    }
+  },
+  reloadFolder: async (folderId) => {
+    const response = await listExpertRuntimes(folderId)
+    if (response.ok) {
+      set((state) => ({
+        byFolder: {
+          ...state.byFolder,
+          [folderId]: response.result.experts,
+        },
+      }))
+    }
+  },
+  reloadAll: async () => {
+    const folderIds = Object.keys(get().byFolder).map(Number)
+    await Promise.all([
+      get().reloadGlobal(),
+      ...folderIds.map((id) => get().reloadFolder(id)),
+    ])
+  },
+}))
+
+registerBackendScopedStoreReset(() => {
+  useExpertConfigs.setState({ byFolder: {} })
+  useExpertRuntimeStore.setState({
+    globalEntries: [],
+    globalLoaded: false,
+    byFolder: {},
+  })
+})
+
+const EMPTY_RUNTIMES: ExpertRuntimeEntry[] = []
+
+/** 读取全局合并后的专家运行配置列表（本机覆盖 > 全局默认）。 */
+export function useGlobalExpertRuntimes() {
+  const entries = useExpertRuntimeStore((state) => state.globalEntries)
+  const loaded = useExpertRuntimeStore((state) => state.globalLoaded)
+  useEffect(() => {
+    void useExpertRuntimeStore.getState().reloadGlobal()
+  }, [])
+  return {
+    entries,
+    loaded,
+    reload: useExpertRuntimeStore.getState().reloadGlobal,
+  }
+}
+
+/** 读取指定作用域（项目或全局）的专家运行配置列表。 */
+export function useExpertRuntimes(folderId?: number | null) {
+  const entries = useExpertRuntimeStore((state) =>
+    folderId != null
+      ? (state.byFolder[folderId] ?? EMPTY_RUNTIMES)
+      : state.globalEntries
+  )
+  useEffect(() => {
+    if (folderId != null) {
+      void useExpertRuntimeStore.getState().reloadFolder(folderId)
+    } else {
+      void useExpertRuntimeStore.getState().reloadGlobal()
+    }
+  }, [folderId])
+  return entries
+}
+
+/** 侧栏专家页顶栏「＋」：新建专家，建好后在中间工作区打开编辑器 Tab。 */
 export function ExpertNewButton() {
   const t = useTranslations("BerthTasks.group.members")
   const [creating, setCreating] = useState(false)
@@ -75,8 +163,7 @@ export function ExpertNewButton() {
   )
 }
 
-/** 首页打开专家编辑器（提示词、skills、记忆…）。 */
-export function openExpertEditor(id: string) {
-  useGroupWorkspaceStore.getState().showExpert(id)
-  showProjectHome()
+/** 在中间工作区打开专家编辑 Tab（无项目依赖）。 */
+export function openExpertEditor(id: string, title?: string | null) {
+  openExpertTab(id, title)
 }

@@ -13,6 +13,12 @@ const updateHubWorkspaceTabTitleMock = vi.fn()
 
 let mockCanWrite = true
 let mockOnline = true
+// 已有笔记的目录，用于下拉候选（稳定引用）
+const MOCK_NOTES = [
+  { id: "n1", folder: "design/sync" },
+  { id: "n2", folder: "归档" },
+  { id: "n3", folder: null },
+]
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
@@ -23,12 +29,20 @@ vi.mock("@/lib/transport", () => ({
   hasTextLibrary: () => true,
 }))
 
-vi.mock("@/lib/hub-knowledge", () => ({
+vi.mock("@/lib/hub-knowledge", async (importOriginal) => ({
+  // 目录相关纯函数用真实实现
+  listKnowledgeFolders: (
+    await importOriginal<typeof import("@/lib/hub-knowledge")>()
+  ).listKnowledgeFolders,
+  normalizeNoteFolder: (
+    await importOriginal<typeof import("@/lib/hub-knowledge")>()
+  ).normalizeNoteFolder,
   evaluateNoteDetailFreshness: () => "fresh",
   useSharedKnowledge: () => ({
     status: { online: mockOnline },
     canWrite: mockCanWrite,
     headers: [],
+    notes: MOCK_NOTES,
     staleNoteIds: {},
     acknowledgeNoteRefresh: acknowledgeNoteRefreshMock,
     loadNote: loadNoteMock,
@@ -154,7 +168,7 @@ describe("HubSharedNoteViewer", () => {
 
     const titleInput = screen.getByDisplayValue("架构笔记") as HTMLInputElement
     expect(titleInput.readOnly).toBe(false)
-    expect(screen.getByText("design")).toBeTruthy()
+    expect(screen.getByDisplayValue("design")).toBeTruthy()
     expect(screen.getByText("sync")).toBeTruthy()
     expect(screen.getByText("v3")).toBeTruthy()
 
@@ -202,11 +216,68 @@ describe("HubSharedNoteViewer", () => {
     const editor = screen.getByTestId("mock-code-editor") as HTMLTextAreaElement
     expect(titleInput.readOnly).toBe(true)
     expect(editor.dataset.readonly).toBe("true")
+    expect(screen.getByText("design")).toBeTruthy()
+    expect(screen.queryByRole("combobox")).toBeNull()
     expect(screen.getByText("offline")).toBeTruthy()
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2500)
     })
     expect(updateNoteMock).not.toHaveBeenCalled()
+  })
+
+  it("改目录失焦后按规范化路径保存，可选已有目录", async () => {
+    vi.useFakeTimers()
+    const { container } = render(<HubSharedNoteViewer tab={SAMPLE_TAB} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const options = [...container.querySelectorAll("datalist option")].map(
+      (o) => (o as HTMLOptionElement).value
+    )
+    expect(options).toEqual(["design", "design/sync", "归档"])
+
+    const folderInput = screen.getByDisplayValue("design") as HTMLInputElement
+    // 打字过程中不保存
+    fireEvent.change(folderInput, { target: { value: "design/s" } })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500)
+    })
+    expect(updateNoteMock).not.toHaveBeenCalled()
+
+    fireEvent.change(folderInput, { target: { value: " design\\新目录/ " } })
+    fireEvent.blur(folderInput)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(updateNoteMock).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "note_1", folder: "design/新目录" })
+    )
+  })
+
+  it("新建笔记可指定目录", async () => {
+    vi.useFakeTimers()
+    createNoteMock.mockResolvedValue({
+      status: "applied",
+      header: { id: "note_new", revision: 1 },
+    })
+    render(
+      <HubSharedNoteViewer
+        tab={{ ...SAMPLE_TAB, id: "hub-note:new", noteId: null }}
+      />
+    )
+    const folderInput = screen.getByRole("combobox") as HTMLInputElement
+    fireEvent.change(folderInput, { target: { value: "归档/2026" } })
+    fireEvent.blur(folderInput)
+    fireEvent.change(screen.getByPlaceholderText("titlePlaceholder"), {
+      target: { value: "新笔记" },
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(createNoteMock).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "新笔记", folder: "归档/2026" })
+    )
   })
 })

@@ -28,6 +28,9 @@ pub struct Expert {
     /// 界面头像（`{"shape", "color"}`，GUI 解释，见 `expert-avatar.tsx`）；原样保存，不当资产。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<Value>,
+    /// 全局默认运行配置（Agent / 模型 / 默认运行目录），不属于资产目录引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Value>,
     /// 开放字段：`"xxx": ["a"]` 对应 `$BERTH_HOME/xxx/a`，新资产类型只加目录，不改这里。
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -341,6 +344,13 @@ pub fn save(
     if let Some(avatar) = &expert.avatar {
         document.insert("avatar".into(), avatar.clone());
     }
+    // 透传全局默认运行配置；若调用方表单未带 runtime，保留磁盘上原有的 runtime 防止意外清空。
+    let runtime = expert.runtime.clone().or_else(|| {
+        read_expert(&path).ok().and_then(|existing| existing.runtime)
+    });
+    if let Some(runtime) = runtime {
+        document.insert("runtime".into(), runtime);
+    }
     document.extend(expert.extra.clone());
     std::fs::create_dir_all(home.join("experts")).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())? + "\n";
@@ -578,5 +588,37 @@ mod tests {
         // 旧校验放过、启动却拒绝的资产，现在两边一致。
         assert_eq!(codes(r#"{"name":"x","skills":["暴食者-skill"]}"#), ["invalid-id"]);
         assert_eq!(catalog(home).unwrap()["invalid"]["skills"], json!(["暴食者-skill"]));
+    }
+
+    #[test]
+    fn runtime_field_passes_issues_and_is_preserved_by_save() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        create(home, "dev", "开发").unwrap();
+
+        let with_runtime: Expert = serde_json::from_str(
+            r#"{
+                "name": "开发",
+                "prompt": "dev",
+                "runtime": {
+                    "agent": "claude",
+                    "model": "sonnet",
+                    "defaultTarget": { "kind": "globalDefault" }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(issues(home, &with_runtime).is_empty());
+
+        save(home, "dev", &with_runtime, None, None).unwrap();
+        let reloaded = read_expert(&home.join("experts/dev.json")).unwrap();
+        assert_eq!(reloaded.runtime, with_runtime.runtime);
+
+        // 再次保存基础信息时若未传 runtime，也应保留原磁盘上的 runtime
+        let without_runtime: Expert = serde_json::from_str(r#"{"name":"开发改名","prompt":"dev"}"#).unwrap();
+        save(home, "dev", &without_runtime, None, None).unwrap();
+        let after = read_expert(&home.join("experts/dev.json")).unwrap();
+        assert_eq!(after.name, "开发改名");
+        assert_eq!(after.runtime, with_runtime.runtime);
     }
 }

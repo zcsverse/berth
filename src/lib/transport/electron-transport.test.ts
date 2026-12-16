@@ -7,12 +7,14 @@ const mockSession = {
   setEvents: vi.fn(),
   log: vi.fn(),
   wake: vi.fn(),
+  reconnect: vi.fn(),
   open: true,
   dispose: vi.fn(),
 }
 
 let capturedOptions: {
   base: () => string | Promise<string>
+  eventsMuxOrigin?: () => string
   deliver: (
     channel: number,
     packet: { index: number; message: ArrayBuffer }
@@ -39,18 +41,41 @@ import {
 
 function createFullBridge(): BerthDesktopBridge & {
   _emitBrowserEvent?: (event: string, payload: unknown) => void
+  _emitHostChanged?: (payload: {
+    hostBaseUrl: string
+    pluginToken: string
+  }) => void
 } {
   let browserEventHandler: ((event: string, payload: unknown) => void) | null =
     null
+  let hostChangedHandler:
+    | ((payload: { hostBaseUrl: string; pluginToken: string }) => void)
+    | null = null
+  let currentHostBaseUrl = "http://127.0.0.1:45678"
+  let currentPluginToken = "plugin-tok-1"
   return {
     isDesktop: true,
     hostBaseUrl: "http://127.0.0.1:45678",
+    pluginToken: "plugin-tok-1",
     platform: "darwin",
     reloadWindow: vi.fn(async () => {}),
     getVersion: vi.fn(async () => "0.42.4"),
     exit: vi.fn(async () => {}),
     relaunch: vi.fn(async () => {}),
     onPowerEvent: vi.fn(() => () => {}),
+    getHostBaseUrl: () => currentHostBaseUrl,
+    getPluginToken: () => currentPluginToken,
+    onHostChanged: vi.fn((handler) => {
+      hostChangedHandler = handler
+      return () => {
+        hostChangedHandler = null
+      }
+    }),
+    _emitHostChanged: (payload) => {
+      currentHostBaseUrl = payload.hostBaseUrl
+      currentPluginToken = payload.pluginToken
+      hostChangedHandler?.(payload)
+    },
     window: {
       show: vi.fn(async () => {}),
       hide: vi.fn(async () => {}),
@@ -308,6 +333,33 @@ describe("ElectronTransport", () => {
 
     // 以上桌面命令都在 Electron 内处理，不走宿主 RPC
     expect(mockSession.call).not.toHaveBeenCalled()
+
+    transport.destroy()
+  })
+
+  it("switches hostBaseUrl and reconnects RemoteSession on berth:host-changed without reloading", () => {
+    const bridge = createFullBridge()
+    const transport = new ElectronTransport(bridge)
+
+    expect(capturedOptions?.base()).toBe("http://127.0.0.1:45678")
+    expect(capturedOptions?.eventsMuxOrigin?.()).toBe("http://127.0.0.1:45678")
+
+    bridge._emitHostChanged?.({
+      hostBaseUrl: "http://127.0.0.1:49999",
+      pluginToken: "plugin-tok-2",
+    })
+
+    expect(capturedOptions?.base()).toBe("http://127.0.0.1:49999")
+    expect(capturedOptions?.eventsMuxOrigin?.()).toBe("http://127.0.0.1:49999")
+    expect(mockSession.reconnect).toHaveBeenCalledTimes(1)
+    expect(bridge.reloadWindow).not.toHaveBeenCalled()
+
+    // 重复推送相同地址不重复重连
+    bridge._emitHostChanged?.({
+      hostBaseUrl: "http://127.0.0.1:49999",
+      pluginToken: "plugin-tok-2",
+    })
+    expect(mockSession.reconnect).toHaveBeenCalledTimes(1)
 
     transport.destroy()
   })

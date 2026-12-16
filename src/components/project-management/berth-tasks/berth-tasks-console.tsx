@@ -1,95 +1,333 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import { FileCog, RefreshCw } from "lucide-react"
 import {
-  SidebarHeaderActions,
-  SidebarHeaderButton,
-  SidebarHeaderTabs,
-} from "@/components/layout/sidebar/sidebar-header"
-import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
-import type { AgentType } from "@/lib/types"
-import { listBerthTasks, type BerthTaskList } from "@/lib/agent/berth-tasks"
-import { spaceTopic, useDataReload } from "@/lib/data-watch"
-import type { RuntimeBridgeError } from "@/lib/runtime-bridge"
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Loader2,
+  X,
+} from "lucide-react"
+import { SidebarHeaderTabs } from "@/components/layout/sidebar/sidebar-header"
+import { PERSONAL_TODOS_TOPIC, useDataReload } from "@/lib/data-watch"
+import { buildTodoTabId } from "@/lib/files/file-workspace-tab"
+import { toast } from "@/lib/notify"
+import {
+  addPersonalTodo,
+  listPersonalTodos,
+  localDay,
+  notifyPersonalTodosChanged,
+  offsetDay,
+  removePersonalTodo,
+  subscribePersonalTodosChanged,
+  updatePersonalTodo,
+  type PersonalTodo,
+  type PersonalTodoList,
+  type TodoView,
+} from "@/lib/todos/personal-todos"
+import {
+  groupAllTodos,
+  groupScheduledTodos,
+  isRecurringSchedule,
+} from "@/lib/todos/todo-grouping"
+import {
+  hasTextLibrary,
+  subscribeHubSyncCatalogSynced,
+  subscribeHubSyncChanges,
+  subscribeHubSyncStatus,
+} from "@/lib/transport"
 import { cn } from "@/lib/utils"
-import { BerthTasksPanel } from "./berth-tasks-panel"
-import { TodayList } from "./today-list"
+import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
+import { formatScheduleSummary } from "./todo-editor-tab"
+import {
+  closeAllTodoTabs,
+  closeTodoTab,
+  openTodoTab,
+} from "./todo-workspace-tabs"
 
 interface BerthTasksConsoleProps {
-  folderId: number
-  selectedAgent?: AgentType
   className?: string
-  /** Launch section is selected and the project surface is visible. */
+  /** 侧栏「待办」处于激活可见状态。 */
   surfaceActive?: boolean
 }
 
-/** 侧栏「待办」的页签；记住上次停在哪页。 */
-type TodoTab = "today" | "items" | "archive"
-const TAB_KEY = "berth.todo.tab"
+const VIEW_STORAGE_KEY = "berth.todo.view"
 
-function initialTab(): TodoTab {
+function initialView(): TodoView {
   const saved =
-    typeof localStorage === "undefined" ? null : localStorage.getItem(TAB_KEY)
-  return saved === "items" || saved === "archive" ? saved : "today"
+    typeof localStorage === "undefined"
+      ? null
+      : localStorage.getItem(VIEW_STORAGE_KEY)
+  return saved === "scheduled" || saved === "all" ? saved : "today"
 }
 
-type LoadState =
-  | { status: "idle" | "loading" }
-  | {
-      status: "ready"
-      tasks: BerthTaskList
-    }
-  | { status: "error"; error: RuntimeBridgeError }
-
 /**
- * 侧栏「待办」：今天（打卡与提醒，个人、不分项目）、事项（本项目从想法到执行）、已归档。
- * 顶栏右侧打开事项模板（Agent 写计划和总结时读它，任务页按它的小节显示）。
+ * 极简统一待办侧栏：
+ * 顶栏三视角（今天 / 计划中 / 全部）+ 顶部常驻一行就地输入框 + 文件列表行。
+ * 点击任意条目直接在中间工作区以独立可编辑 Tab 打开，全程零弹窗。
  */
 export function BerthTasksConsole({
-  folderId,
   className,
   surfaceActive = true,
 }: BerthTasksConsoleProps) {
-  const t = useTranslations("BerthTasks")
-  const workspace = useWorkspaceRuntimeActions()
-  const [state, setState] = useState<LoadState>({ status: "idle" })
-  const [tab, setTab] = useState<TodoTab>(initialTab)
+  const t = useTranslations("BerthTasks.todo")
+  const [view, setView] = useState<TodoView>(initialView)
+  const [data, setData] = useState<PersonalTodoList | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [draftTitle, setDraftTitle] = useState("")
+  const [submitting, setSubmitting] = useState(false)
+  const [doneExpanded, setDoneExpanded] = useState(false)
+
+  const requestSeq = useRef(0)
+  const generationRef = useRef<number | undefined>(undefined)
+
+  const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
+
   const load = useCallback(
-    async (showLoading = true) => {
-      if (showLoading) setState({ status: "loading" })
-      const tasks = await listBerthTasks(folderId)
-      if (!tasks.ok) {
-        setState({ status: "error", error: tasks.error })
-        return
+    async (targetView: TodoView = view) => {
+      const seq = ++requestSeq.current
+      try {
+        const list = await listPersonalTodos({ view: targetView })
+        if (seq !== requestSeq.current) return
+        if (
+          generationRef.current !== undefined &&
+          generationRef.current !== list.generation
+        ) {
+          closeAllTodoTabs()
+        }
+        generationRef.current = list.generation
+        setData(list)
+        setError(null)
+      } catch (cause) {
+        if (seq !== requestSeq.current) return
+        setError(String((cause as Error)?.message ?? cause))
       }
-      setState({
-        status: "ready",
-        tasks: tasks.result,
-      })
     },
-    [folderId]
+    [view]
   )
 
   useEffect(() => {
-    if (!surfaceActive || tab === "today") return
-    const timeout = window.setTimeout(() => void load(false), 0)
-    return () => window.clearTimeout(timeout)
-  }, [load, surfaceActive, tab])
+    if (!surfaceActive) return
+    const subs = [
+      subscribeHubSyncChanges((header) => {
+        if (header.kind === "todo") void load()
+      }),
+      subscribeHubSyncCatalogSynced(() => {
+        void load()
+      }),
+      subscribeHubSyncStatus((status) => {
+        if (
+          !hasTextLibrary(status) ||
+          (generationRef.current != null &&
+            generationRef.current !== status.sessionGeneration)
+        ) {
+          closeAllTodoTabs()
+          setData(null)
+        }
+        void load()
+      }),
+      subscribePersonalTodosChanged(() => {
+        void load()
+      }),
+    ]
+    let mounted = true
+    void Promise.allSettled(
+      subs.filter((s): s is Promise<() => void> => typeof s !== "function")
+    ).then(() => {
+      if (mounted) void load()
+    })
+    return () => {
+      mounted = false
+      for (const sub of subs) {
+        if (typeof sub === "function") {
+          sub()
+        } else {
+          void sub.then((stop) => stop()).catch(() => {})
+        }
+      }
+    }
+  }, [load, surfaceActive])
 
-  const refresh = useCallback(() => load(false), [load])
-  useDataReload(spaceTopic(folderId), refresh, surfaceActive && tab !== "today")
+  // Agent 经 MCP 或调度器回写后推送刷新
+  useDataReload(PERSONAL_TODOS_TOPIC, load, surfaceActive)
 
-  const changeTab = (next: TodoTab) => {
-    setTab(next)
-    localStorage.setItem(TAB_KEY, next)
+  const handleChangeView = (next: TodoView) => {
+    setView(next)
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(VIEW_STORAGE_KEY, next)
+    }
   }
-  const template = state.status === "ready" ? state.tasks.template : undefined
-  const archivedCount =
-    state.status === "ready"
-      ? state.tasks.tasks.filter((task) => task.archived).length
-      : 0
+
+  const today = data?.today ?? localDay()
+  const tomorrow = offsetDay(today, 1)
+  const readonly = Boolean(data?.readonly)
+
+  const handleQuickAdd = async () => {
+    const title = draftTitle.trim()
+    if (!title || readonly || submitting) return
+    setSubmitting(true)
+    try {
+      const due = view === "today" || view === "scheduled" ? today : undefined
+      const created = await addPersonalTodo({
+        title,
+        ...(due ? { due } : {}),
+        generation: data?.generation,
+      })
+      setDraftTitle("")
+      notifyPersonalTodosChanged({ type: "changed", id: created.id })
+      await load()
+    } catch (cause) {
+      toast.error(String((cause as Error)?.message ?? cause))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleToggle = async (todo: PersonalTodo) => {
+    if (readonly) return
+    const nextStatus = todo.status === "done" ? "open" : "done"
+    try {
+      await updatePersonalTodo({
+        id: todo.id,
+        status: nextStatus,
+        generation: data?.generation,
+      })
+      notifyPersonalTodosChanged({ type: "changed", id: todo.id })
+      await load()
+    } catch (cause) {
+      toast.error(String((cause as Error)?.message ?? cause))
+    }
+  }
+
+  const handleRemove = async (todo: PersonalTodo) => {
+    if (readonly) return
+    try {
+      await removePersonalTodo({
+        id: todo.id,
+        revision: todo.revision,
+        generation: data?.generation,
+      })
+      closeTodoTab(todo.id)
+      notifyPersonalTodosChanged({ type: "removed", id: todo.id })
+      await load()
+    } catch (cause) {
+      toast.error(String((cause as Error)?.message ?? cause))
+    }
+  }
+
+  const items = useMemo(() => data?.items ?? [], [data?.items])
+  const scheduledGroups = useMemo(
+    () => (view === "scheduled" ? groupScheduledTodos(items, today) : null),
+    [items, today, view]
+  )
+  const allGroups = useMemo(
+    () => (view === "all" ? groupAllTodos(items) : null),
+    [items, view]
+  )
+
+  const formatDateGroupLabel = (date: string): string => {
+    if (date === today) return t("dueToday")
+    if (date === tomorrow) return t("tomorrow")
+    return date
+  }
+
+  const renderRow = (todo: PersonalTodo) => {
+    const isDone = todo.status === "done"
+    const isSelected = activeFileTabId === buildTodoTabId(todo.id)
+    const overdue = !isDone && todo.due !== null && todo.due < today
+    const scheduleText = formatScheduleSummary(todo.schedule, t)
+    const runStatus = todo.last_run?.status
+    const dueText = todo.due
+      ? todo.due === today
+        ? t("dueToday")
+        : todo.due === tomorrow
+          ? t("tomorrow")
+          : todo.due.slice(5)
+      : null
+
+    return (
+      <li
+        key={todo.id}
+        className={cn(
+          "group flex min-h-7 items-center gap-2 rounded-md px-2 py-1 text-xs transition-colors hover:bg-accent/60",
+          isSelected && "bg-accent text-accent-foreground"
+        )}
+      >
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={isDone}
+          aria-label={todo.title}
+          disabled={readonly}
+          onClick={() => void handleToggle(todo)}
+          className={cn(
+            "grid size-3.5 shrink-0 place-items-center rounded-full border-[1.5px] transition-colors",
+            isDone
+              ? "border-chart-2 bg-chart-2 text-background"
+              : "border-muted-foreground/70 hover:border-foreground"
+          )}
+        >
+          {isDone ? (
+            <Check aria-hidden="true" className="size-2.5" strokeWidth={4} />
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openTodoTab(todo.id, todo.title)}
+          className={cn(
+            "min-w-0 flex-1 truncate text-left",
+            isDone && "text-muted-foreground line-through"
+          )}
+        >
+          {todo.title}
+        </button>
+
+        {/* 右侧轻量状态与时间标记（悬停时切换为删除按钮） */}
+        <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground group-hover:hidden">
+          {runStatus === "running" ? (
+            <Loader2
+              aria-label={t("runRunning")}
+              className="size-3 animate-spin text-primary"
+            />
+          ) : runStatus === "failed" ? (
+            <AlertCircle
+              aria-label={t("runFailed")}
+              className="size-3 text-destructive"
+            />
+          ) : null}
+          {scheduleText ? (
+            <span className="inline-flex items-center gap-0.5 tabular-nums">
+              <Clock aria-hidden="true" className="size-3" />
+              {!isRecurringSchedule(todo.schedule) && dueText
+                ? null
+                : scheduleText}
+            </span>
+          ) : null}
+          {dueText ? (
+            <span className={cn("tabular-nums", overdue && "text-destructive")}>
+              {dueText}
+            </span>
+          ) : null}
+        </span>
+
+        {!readonly ? (
+          <button
+            type="button"
+            aria-label={t("remove")}
+            title={t("remove")}
+            onClick={() => void handleRemove(todo)}
+            className="hidden shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-destructive group-hover:inline-flex"
+          >
+            <X aria-hidden="true" className="size-3.5" />
+          </button>
+        ) : null}
+      </li>
+    )
+  }
 
   return (
     <div
@@ -98,71 +336,112 @@ export function BerthTasksConsole({
         className
       )}
     >
-      <SidebarHeaderTabs<TodoTab>
+      <SidebarHeaderTabs<TodoView>
         tabs={[
-          { id: "today", label: t("todo.today") },
-          { id: "items", label: t("todo.items") },
-          {
-            id: "archive",
-            label: archivedCount
-              ? `${t("todo.archive")} ${archivedCount}`
-              : t("todo.archive"),
-          },
+          { id: "today", label: t("today") },
+          { id: "scheduled", label: t("scheduled") },
+          { id: "all", label: t("all") },
         ]}
-        value={tab}
-        onChange={changeTab}
+        value={view}
+        onChange={handleChangeView}
       />
-      {tab !== "today" && (
-        <SidebarHeaderActions>
-          {template ? (
-            <SidebarHeaderButton
-              icon={FileCog}
-              label={t("todo.template")}
-              onClick={() => workspace.openFilePreview(template)}
-            />
-          ) : null}
-          <SidebarHeaderButton
-            icon={RefreshCw}
-            label={t("refresh")}
-            onClick={() => void load()}
-            disabled={state.status === "loading"}
+
+      {/* 列表顶部常驻一行就地输入框 */}
+      {!readonly ? (
+        <div className="shrink-0 border-b border-border/50 px-2 py-2">
+          <input
+            type="text"
+            value={draftTitle}
+            placeholder={t("quickAddPlaceholder")}
+            aria-label={t("quickAddPlaceholder")}
+            disabled={submitting}
+            onChange={(event) => setDraftTitle(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                void handleQuickAdd()
+              }
+            }}
+            className="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/70"
           />
-        </SidebarHeaderActions>
-      )}
-      <div className="min-h-0 flex-1 space-y-4 overflow-auto px-2 py-3">
-        {tab === "today" ? (
-          <TodayList folderId={folderId} active={surfaceActive} />
-        ) : (
-          <>
-            {state.status === "loading" || state.status === "idle" ? (
-              <p className="text-sm text-muted-foreground">{t("loading")}</p>
+        </div>
+      ) : null}
+
+      <div className="min-h-0 flex-1 overflow-auto px-1.5 py-2">
+        {error ? (
+          <div className="px-2 py-1 text-xs text-destructive">{error}</div>
+        ) : null}
+
+        {view === "today" && items.length > 0 ? (
+          <ul className="space-y-px">{items.map(renderRow)}</ul>
+        ) : null}
+
+        {view === "scheduled" && scheduledGroups ? (
+          <div className="space-y-3">
+            {scheduledGroups.overdue.length > 0 ? (
+              <section className="space-y-0.5">
+                <h3 className="px-2 text-[11px] font-medium text-destructive">
+                  {t("overdue")}
+                </h3>
+                <ul className="space-y-px">
+                  {scheduledGroups.overdue.map(renderRow)}
+                </ul>
+              </section>
             ) : null}
 
-            {state.status === "error" ? (
-              <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
-                <p className="font-medium text-destructive">
-                  {t("errorTitle")}
-                </p>
-                <p className="break-all font-mono text-xs">
-                  {state.error.message}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {t("agentBootstrapHint")}
-                </p>
-              </div>
+            {scheduledGroups.byDate.map((group) => (
+              <section key={group.date} className="space-y-0.5">
+                <h3 className="px-2 text-[11px] font-medium text-muted-foreground">
+                  {formatDateGroupLabel(group.date)}
+                </h3>
+                <ul className="space-y-px">{group.items.map(renderRow)}</ul>
+              </section>
+            ))}
+
+            {scheduledGroups.recurring.length > 0 ? (
+              <section className="space-y-0.5">
+                <h3 className="px-2 text-[11px] font-medium text-muted-foreground">
+                  {t("recurring")}
+                </h3>
+                <ul className="space-y-px">
+                  {scheduledGroups.recurring.map(renderRow)}
+                </ul>
+              </section>
+            ) : null}
+          </div>
+        ) : null}
+
+        {view === "all" && allGroups ? (
+          <div className="space-y-3">
+            {allGroups.open.length > 0 ? (
+              <ul className="space-y-px">{allGroups.open.map(renderRow)}</ul>
             ) : null}
 
-            {state.status === "ready" ? (
-              <BerthTasksPanel
-                folderId={folderId}
-                data={state.tasks}
-                active={surfaceActive}
-                archive={tab === "archive"}
-                onChanged={() => load(false)}
-              />
+            {allGroups.done.length > 0 ? (
+              <section className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => setDoneExpanded((prev) => !prev)}
+                  className="flex w-full items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                >
+                  {doneExpanded ? (
+                    <ChevronDown aria-hidden="true" className="size-3" />
+                  ) : (
+                    <ChevronRight aria-hidden="true" className="size-3" />
+                  )}
+                  <span>
+                    {t("completed", { count: allGroups.done.length })}
+                  </span>
+                </button>
+                {doneExpanded ? (
+                  <ul className="space-y-px">
+                    {allGroups.done.map(renderRow)}
+                  </ul>
+                ) : null}
+              </section>
             ) : null}
-          </>
-        )}
+          </div>
+        ) : null}
       </div>
     </div>
   )

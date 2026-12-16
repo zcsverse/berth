@@ -96,7 +96,7 @@ describe("DiffOverviewPanel + DiffOverviewToolbar", () => {
     useDiffOverviewStatusStore.setState({ byTabId: {} })
   })
 
-  it("splits code and commit 50/50, drives expand/filter from top toolbar, and syncs bottom status", async () => {
+  it("splits code and commit panes, drives expand/filter from top toolbar, and syncs bottom status", async () => {
     const hash = "1111111111111111111111111111111111111111"
     mocks.gitLog.mockResolvedValueOnce({
       entries: [
@@ -199,16 +199,14 @@ describe("DiffOverviewPanel + DiffOverviewToolbar", () => {
     const onCommitAmended = vi.fn().mockResolvedValue(undefined)
     renderOverview({ onCommitAmended })
 
-    // 只有一个清晰的编辑入口（整块提交信息卡片），无冗余编辑按钮
-    const surface = await screen.findByRole("button", {
-      name: tPanel.clickToEditCommitMessage,
+    // 编辑入口只有标题行的铅笔按钮；点正文不会进入编辑
+    const editButton = await screen.findByRole("button", {
+      name: tPanel.editCommitMessage,
     })
-    expect(screen.getByText(tPanel.commitEditableBadge)).toBeTruthy()
-    expect(
-      screen.queryByRole("button", { name: tPanel.editCommitMessage })
-    ).toBeNull()
+    fireEvent.click(screen.getByText("old subject"))
+    expect(screen.queryByLabelText(tPanel.commitMessageInputLabel)).toBeNull()
 
-    fireEvent.click(surface)
+    fireEvent.click(editButton)
     const textarea = screen.getByLabelText(tPanel.commitMessageInputLabel)
     fireEvent.change(textarea, {
       target: { value: "new subject\n\nupdated body" },
@@ -254,9 +252,9 @@ describe("DiffOverviewPanel + DiffOverviewToolbar", () => {
     renderOverview()
 
     await waitFor(() => {
-      expect(screen.getByText(tPanel.commitEditDisabledPushed)).toBeTruthy()
+      expect(mocks.gitLog).toHaveBeenCalled()
     })
-    expect(screen.queryByText(tPanel.commitEditableBadge)).toBeNull()
+    expect(await screen.findByText("pushed commit")).toBeTruthy()
     expect(
       screen.queryByRole("button", { name: tPanel.editCommitMessage })
     ).toBeNull()

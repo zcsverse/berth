@@ -1,26 +1,26 @@
-import { render, screen } from "@testing-library/react"
-import { describe, expect, it, vi } from "vitest"
+import { cleanup, render, screen } from "@testing-library/react"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 vi.mock(
   "@/components/project-management/berth-tasks/berth-tasks-console",
   () => ({
-    BerthTasksConsole: () => <div>dev-task-surface</div>,
+    BerthTasksConsole: () => <div>unified-todo-console</div>,
   })
 )
-
-vi.mock("@/components/project-management/berth-tasks/today-list", () => ({
-  TodayList: () => <div>personal-todos</div>,
-}))
 
 import { BerthTasksPage } from "./berth-tasks"
 
 describe("BerthTasksPage", () => {
-  it("shows personal todos without an active project", () => {
-    render(<BerthTasksPage visible active />)
-    expect(screen.getByText("personal-todos")).toBeTruthy()
+  afterEach(() => {
+    cleanup()
   })
 
-  it("shows the project tasks; schedules live on each task", () => {
+  it("renders the unified todo console regardless of active project", () => {
+    render(<BerthTasksPage visible active />)
+    expect(screen.getByText("unified-todo-console")).toBeTruthy()
+  })
+
+  it("renders the unified todo console when a project is active", () => {
     render(
       <BerthTasksPage
         folderId={7}
@@ -31,6 +31,6 @@ describe("BerthTasksPage", () => {
         onSelectAgent={vi.fn()}
       />
     )
-    expect(screen.getByText("dev-task-surface")).toBeTruthy()
+    expect(screen.getByText("unified-todo-console")).toBeTruthy()
   })
 })

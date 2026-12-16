@@ -1,8 +1,18 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { Loader2, MonitorCog, RefreshCw, SquareTerminal } from "lucide-react"
+import {
+  Folder,
+  Loader2,
+  MonitorCog,
+  RefreshCw,
+  SquareTerminal,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
+import {
+  getGlobalDefaultDir,
+  setGlobalDefaultDir,
+} from "@/lib/agent/berth-group"
 import { toast } from "@/lib/notify"
 
 import { Button } from "@/components/ui/button"
@@ -88,6 +98,41 @@ export function SystemRuntimeSettings() {
   const [processStartLoaded, setProcessStartLoaded] = useState(
     processStartDisableHwAccel !== null
   )
+
+  // 全局默认运行目录（留空回退 $HOME）。
+  const [globalDefaultDirInput, setGlobalDefaultDirInput] = useState("")
+  const [globalDefaultDirResolved, setGlobalDefaultDirResolved] = useState("")
+  const [savingGlobalDir, setSavingGlobalDir] = useState(false)
+
+  useEffect(() => {
+    let mounted = true
+    void getGlobalDefaultDir().then((res) => {
+      if (!mounted || !res.ok) return
+      setGlobalDefaultDirInput(res.result.configured ?? "")
+      setGlobalDefaultDirResolved(res.result.resolved)
+    })
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  const saveGlobalDefaultDir = useCallback(async () => {
+    setSavingGlobalDir(true)
+    try {
+      const trimmed = globalDefaultDirInput.trim()
+      const res = await setGlobalDefaultDir(trimmed || null)
+      if (!res.ok) {
+        toast.error(res.error.message)
+        return
+      }
+      setGlobalDefaultDirInput(res.result.configured ?? "")
+      setGlobalDefaultDirResolved(res.result.resolved)
+    } catch (err) {
+      toast.error(toErrorMessage(err))
+    } finally {
+      setSavingGlobalDir(false)
+    }
+  }, [globalDefaultDirInput])
   const renderingDirty =
     processStartLoaded && persistedDisableHwAccel !== processStartDisableHwAccel
 
@@ -355,6 +400,52 @@ export function SystemRuntimeSettings() {
             )}
           </div>
         )}
+      </section>
+
+      <section className="space-y-3 rounded-xl border bg-card p-4">
+        <div className="flex items-center gap-2">
+          <Folder className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-sm font-semibold">
+            {t("globalDefaultDirTitle")}
+          </h2>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            value={globalDefaultDirInput}
+            placeholder={globalDefaultDirResolved || "$HOME"}
+            aria-label={t("globalDefaultDirTitle")}
+            disabled={savingGlobalDir}
+            onChange={(event) => setGlobalDefaultDirInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                void saveGlobalDefaultDir()
+              }
+            }}
+            className="h-8 min-w-0 flex-1 font-mono text-xs"
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={savingGlobalDir}
+            onClick={() => void saveGlobalDefaultDir()}
+            className="h-8 text-xs"
+          >
+            {savingGlobalDir ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              t("globalDefaultDirSave")
+            )}
+          </Button>
+        </div>
+
+        {globalDefaultDirResolved ? (
+          <div className="truncate font-mono text-[11px] text-muted-foreground">
+            {globalDefaultDirResolved}
+          </div>
+        ) : null}
       </section>
 
       {renderingSectionVisible && (

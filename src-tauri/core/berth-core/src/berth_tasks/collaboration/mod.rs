@@ -38,6 +38,8 @@ pub async fn call(
             .and_then(|main| berth_group::asks(&main))
             .map_err(|error| error.message),
         "group.list" => group::list(&root, &params),
+        "group.threads" => ctx(&root, launch.as_ref())
+            .and_then(|ctx| berth_group::global_threads(&ctx).map_err(|error| error.message)),
         "group.create" | "group.rename" | "group.delete" | "group.settings" => {
             manage(&root, &method, &params, launch.as_ref())
         }
@@ -48,6 +50,7 @@ pub async fn call(
         "group.post" => post(&root, &params, launch.as_ref()),
         "group.approve" => approve(&root, &params, launch.as_ref()),
         "group.member.control" => control(&root, &params, launch.as_ref()),
+        "group.member.settings" => member_settings(&root, &params, launch.as_ref()),
         "group.experts" => ctx(&root, launch.as_ref())
             .and_then(|ctx| berth_group::experts(&ctx, None).map_err(|error| error.message)),
         "group.expert.set" => set_expert(&root, &params, launch.as_ref()),
@@ -59,8 +62,20 @@ pub async fn call(
     .map_err(|error| format!("task worker failed: {error}"))?
 }
 
-/// berth CLI：写给 Agent 粘贴的命令、拉起后台进程都用它。
+/// berth CLI：写给 Agent 粘贴的命令、拉起后台进程都用它；开发态优先取当前可执行文件同级 `berth`。
 fn cli() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    const BIN_NAME: &str = "berth.exe";
+    #[cfg(not(windows))]
+    const BIN_NAME: &str = "berth";
+
+    if let Some(sibling) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(BIN_NAME)))
+        .filter(|p| p.is_file())
+    {
+        return Ok(sibling);
+    }
     crate::terminal::manager::runtime::resolve_cli_binary()
         .ok_or_else(|| "Berth CLI (berth group) is unavailable".to_owned())
 }
@@ -104,11 +119,58 @@ pub async fn routine(
     .map_err(|error| format!("task worker failed: {error}"))?
 }
 
+/// 在指定群键（如全局空间下独立的 `routine-<todo_id>`）静默派发例行消息，不混入日常对话线程列表。
+pub async fn routine_in(
+    space_root: PathBuf,
+    group_name: String,
+    cwd: Option<PathBuf>,
+    member: String,
+    text: String,
+    key: String,
+    launch: CliLaunch,
+) -> Result<Option<u64>, String> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = ctx(&space_root, Some(&launch))?;
+        let seq = berth_group::routine_in(
+            &ctx,
+            &group_name,
+            cwd.as_deref(),
+            &member,
+            &text,
+            &key,
+        )
+        .map_err(|error| error.message)?;
+        if seq.is_some() {
+            group::ensure_watch(&space_root, &ctx.cli, &launch)?;
+        }
+        Ok(seq)
+    })
+    .await
+    .map_err(|error| format!("task worker failed: {error}"))?
+}
+
 /// 例行超时：成员这一轮卡在等审批就停下（[`berth_group::stop_stuck_routine`]），返回是否停了。
 pub async fn stop_stuck_routine(root: PathBuf, member: String, seq: u64, launch: CliLaunch) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
         let ctx = ctx(&root, Some(&launch))?;
         berth_group::stop_stuck_routine(&ctx, &member, seq).map_err(|error| error.message)
+    })
+    .await
+    .map_err(|error| format!("task worker failed: {error}"))?
+}
+
+/// 指定群键的例行超时停顿（用于全局独立 `routine-<todo_id>` 通道）。
+pub async fn stop_stuck_routine_in(
+    space_root: PathBuf,
+    group_name: String,
+    member: String,
+    seq: u64,
+    launch: CliLaunch,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = ctx(&space_root, Some(&launch))?;
+        berth_group::stop_stuck_routine_in(&ctx, &group_name, &member, seq)
+            .map_err(|error| error.message)
     })
     .await
     .map_err(|error| format!("task worker failed: {error}"))?
@@ -158,6 +220,33 @@ fn approve(root: &Path, params: &Value, launch: Option<&CliLaunch>) -> Result<Va
     let request = params.get("request").and_then(Value::as_u64).ok_or("request is required")?;
     let written = berth_group::approve(&ctx, required(params, "name")?, request, text(params, "option").map(str::to_owned))
         .map_err(|error| error.message)?;
+    if let Some(launch) = launch {
+        group::ensure_watch(root, &ctx.cli, launch)?;
+    }
+    Ok(written)
+}
+
+/// 在线切换单个成员的模型 / Agent / 服务商（支持 `session/set_config_option` 不重启切模型）。
+fn member_settings(root: &Path, params: &Value, launch: Option<&CliLaunch>) -> Result<Value, String> {
+    let ctx = ctx(root, launch)?;
+    let inputs = params
+        .get("inputs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let provider = params
+        .get("provider")
+        .and_then(Value::as_i64)
+        .map(|id| (id, text(params, "model").map(str::to_owned)));
+    let written = berth_group::member_settings(
+        &ctx,
+        required(params, "name")?,
+        required(params, "member")?,
+        required(params, "agent")?,
+        inputs,
+        provider,
+    )
+    .map_err(|error| error.message)?;
     if let Some(launch) = launch {
         group::ensure_watch(root, &ctx.cli, launch)?;
     }

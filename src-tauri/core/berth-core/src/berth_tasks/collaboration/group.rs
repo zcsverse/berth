@@ -235,7 +235,11 @@ pub fn ensure_watch(root: &Path, cli: &Path, launch: &CliLaunch) -> Result<Value
         .arg(&launch.socket)
         .args(["group", "--workspace"])
         .arg(&main)
-        .arg("watch")
+        .arg("watch");
+    if berth_project_core::tasks::global_experts::is_global_threads_dir(&main) {
+        command.arg("--global");
+    }
+    command
         .envs(&launch.env)
         .stdin(Stdio::null())
         .stdout(log)

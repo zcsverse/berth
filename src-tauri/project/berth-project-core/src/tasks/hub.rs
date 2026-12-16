@@ -43,6 +43,18 @@ fn space_of(dir: &Path) -> TaskResult<Space> {
 
 /// 空间范围的唯一入口；解析时补齐空间目录骨架。
 pub fn resolve(dir: &Path) -> TaskResult<Scope> {
+    if super::global_experts::is_global_threads_dir(dir) {
+        std::fs::create_dir_all(dir)?;
+        let marker = dir.join(super::global_experts::GLOBAL_THREADS_MARKER);
+        if !marker.is_file() {
+            let _ = std::fs::write(marker, b"");
+        }
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        return Ok(Scope {
+            checkout: canonical.clone(),
+            main: canonical,
+        });
+    }
     let space = space_of(dir)?;
     crate::berth_dir::ensure_space(&space.dir)?;
     let main = space.main.canonicalize().unwrap_or_else(|_| space.main.clone());
@@ -60,11 +72,17 @@ pub fn resolve(dir: &Path) -> TaskResult<Scope> {
 
 /// `dir` 所属空间的主项目（不补骨架；会话归属这类只读用）。
 pub fn main_project(dir: &Path) -> TaskResult<PathBuf> {
+    if super::global_experts::is_global_threads_dir(dir) {
+        return Ok(dir.to_path_buf());
+    }
     space_of(dir).map(|space| space.main)
 }
 
 /// 数据目录：`dir` 所属空间的空间目录。
 pub fn berth_dir(dir: &Path) -> TaskResult<PathBuf> {
+    if super::global_experts::is_global_threads_dir(dir) {
+        return Ok(dir.to_path_buf());
+    }
     space_of(dir).map(|space| space.dir)
 }
 
@@ -81,5 +99,8 @@ pub(crate) fn local_dir(main: &Path) -> PathBuf {
 
 /// 写账本 / 实时状态前的检查：`main` 必须属于某个空间。
 pub(crate) fn require(main: &Path) -> TaskResult<()> {
+    if super::global_experts::is_global_threads_dir(main) {
+        return Ok(());
+    }
     space_of(main).map(drop)
 }

@@ -117,6 +117,7 @@ class HostManager {
     this.logger = options.logger || ((msg) => process.stderr.write(`${msg}\n`))
 
     this.child = null
+    this.binaryPath = null
     this.handshake = null
     this.sessionToken = null
     this.hostInfo = null
@@ -126,6 +127,7 @@ class HostManager {
     this.crashTimestamps = []
     this.restartTimer = null
     this._restarting = false
+    this._hotRestartPromise = null
     this._generation = 0
   }
 
@@ -165,6 +167,13 @@ class HostManager {
     return this.hostInfo ? { ...this.hostInfo } : null
   }
 
+  /**
+   * 返回当前实际拉起的 `berth-desktop-host` 可执行文件绝对路径。
+   */
+  getBinaryPath() {
+    return this.binaryPath
+  }
+
   async start() {
     this.stopping = false
     this.circuitOpen = false
@@ -178,6 +187,7 @@ class HostManager {
   async _spawnAndHandshake() {
     const generation = ++this._generation
     const bin = this.resolveBinFn(this.repoRoot)
+    this.binaryPath = path.resolve(bin)
     const args = ["--local-desktop", "--protocol-version", "1"]
     if (process.env.BERTH_DATA_DIR) {
       args.push("--data-dir", process.env.BERTH_DATA_DIR)
@@ -227,7 +237,7 @@ class HostManager {
       !handshake.port ||
       !handshake.bootstrapToken
     ) {
-      await this.stop()
+      await this._stopChildProcess(child)
       throw new Error("Invalid berth-desktop-host handshake payload")
     }
     this.handshake = handshake
@@ -239,14 +249,14 @@ class HostManager {
       body: JSON.stringify({ bootstrapToken: handshake.bootstrapToken }),
     })
     if (!resp.ok) {
-      await this.stop()
+      await this._stopChildProcess(child)
       throw new Error(
         `Failed to exchange local session token: HTTP ${resp.status}`
       )
     }
     const data = await resp.json()
     if (!data || typeof data.sessionToken !== "string" || !data.sessionToken) {
-      await this.stop()
+      await this._stopChildProcess(child)
       throw new Error("Empty sessionToken returned by berth-desktop-host")
     }
     this.sessionToken = data.sessionToken
@@ -397,19 +407,12 @@ class HostManager {
   }
 
   /**
-   * 优雅停止宿主：关闭 stdin 触发 EOF 退出，绝不触碰外部 termd 进程。
-   * 返回 Promise，等待子进程退出或超时后兜底 SIGKILL。
+   * 仅停止指定（或当前）子进程，不修改 `this.stopping` 状态。
+   * 通过关闭 stdin 触发宿主 EOF 优雅退出，绝不触碰外部 termd 进程。
    */
-  stop() {
-    this.stopping = true
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer)
-      this.restartTimer = null
-    }
-    this._restarting = false
-
-    const child = this.child
-    if (!child || this.exited) {
+  _stopChildProcess(targetChild = this.child) {
+    const child = targetChild
+    if (!child || (child === this.child && this.exited)) {
       return Promise.resolve()
     }
 
@@ -423,12 +426,10 @@ class HostManager {
       }
 
       const killTimer = setTimeout(() => {
-        if (!this.exited) {
-          try {
-            child.kill("SIGKILL")
-          } catch {
-            // ignore
-          }
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // ignore
         }
         done()
       }, this.stopTimeoutMs)
@@ -442,6 +443,69 @@ class HostManager {
         // ignore
       }
     })
+  }
+
+  /**
+   * 开发态二进制热替换：
+   * 平滑停止旧 `berth-desktop-host` 子进程 → 拉起新版二进制并完成握手，
+   * 期间屏蔽旧进程退出触发崩溃重启，且绝不触碰外部 termd 进程。
+   */
+  hotRestart() {
+    if (this._hotRestartPromise) {
+      return this._hotRestartPromise
+    }
+
+    const task = (async () => {
+      try {
+        if (this.stopping) return null
+
+        if (this.restartTimer) {
+          clearTimeout(this.restartTimer)
+          this.restartTimer = null
+        }
+        this._restarting = false
+        this.circuitOpen = false
+        this.crashTimestamps = []
+
+        // 递增 generation，确保旧进程退出回调被忽略，不会误走崩溃重启路径
+        this._generation += 1
+        const prevChild = this.child
+        await this._stopChildProcess(prevChild)
+        if (this.stopping) return null
+
+        const nextInfo = await this._spawnAndHandshake()
+        if (this.stopping) {
+          await this._stopChildProcess(this.child)
+          return null
+        }
+        this._log(
+          `[electron][hot-swap] 新版 berth-desktop-host 已就绪: 127.0.0.1:${nextInfo.port} (pid=${nextInfo.pid})`
+        )
+        return nextInfo
+      } finally {
+        if (this._hotRestartPromise === task) {
+          this._hotRestartPromise = null
+        }
+      }
+    })()
+
+    this._hotRestartPromise = task
+    return task
+  }
+
+  /**
+   * 优雅停止宿主：关闭 stdin 触发 EOF 退出，绝不触碰外部 termd 进程。
+   * 返回 Promise，等待子进程退出或超时后兜底 SIGKILL。
+   */
+  stop() {
+    this.stopping = true
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    this._restarting = false
+
+    return this._stopChildProcess(this.child)
   }
 }
 

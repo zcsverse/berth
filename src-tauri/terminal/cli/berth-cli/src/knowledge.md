@@ -6,15 +6,15 @@
 
 ## 命令
 
-- 检索：`berth knowledge search <词>`（`--type <主题>` 只看一个主题）；读全文与版本号：`berth knowledge show <标题> --json`。
-- 新增：`berth knowledge save --title <标题>`，正文从标准输入传入。修改时同时带 `--id` 和 `--base-rev`（刚读到的版本号）；删除：`berth knowledge delete --id <ID> --base-rev 1`（版本号换成刚读到的值）。冲突时重新读取，不直接覆盖。断线时只读。
+- 检索：`berth knowledge search <词>`（`--type <目录>` 只看该目录及子目录）；读全文与版本号：`berth knowledge show <标题> --json`。
+- 新增：`berth knowledge save --title <标题>`，正文从标准输入传入；`--folder <目录>` 放进目录，`/` 分层（如 `设计/同步`），不存在即新建，修改时不给则保留原目录。修改时同时带 `--id` 和 `--base-rev`（刚读到的版本号）；删除：`berth knowledge delete --id <ID> --base-rev 1`（版本号换成刚读到的值）。冲突时重新读取，不直接覆盖。断线时只读。
 - 原件链接：原件放进本机资料目录 `$BERTH_HOME/knowledge-files/`，`berth knowledge link <文件>` 生成链接（PDF 指定页加 `--page 3`），写在文章文末。公开网页直接写普通链接。
 - 会话摘要：`berth knowledge digest`，本项目的 Agent 会话（只要某时间之后的加 `--since <RFC 3339 时间>`）；`truncated: true` 时用输出的 `next_since` 续读。
 
 ## 文章格式
 
 - 标题说清问题，首段直接给结论；一篇讲一件事。
-- 可选一个主题（检索时的 `--type`）；列表摘要从正文自动生成，不手写。
+- 可选放进一个目录（`--folder`），先 `search` 看已有目录，能归入就不新建；列表摘要从正文自动生成，不手写。
 - 来源写在文末。不粘贴整段对话、全文提取或执行日志；不写密钥与隐私。
 
 ## 整理纪律

@@ -151,6 +151,29 @@ pub fn berth_uploads_root() -> PathBuf {
     berth_app_data_subdir(UPLOADS_DIR_NAME)
 }
 
+/// 应用数据根目录（`BERTH_DATA_DIR` 优先，其次 `BERTH_HOME`，最后 `~/.berth`）。
+fn berth_app_data_root() -> PathBuf {
+    if let Some(data) = std::env::var_os("BERTH_DATA_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(data);
+    }
+    if let Some(home) = std::env::var_os("BERTH_HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(home);
+    }
+    dirs::home_dir()
+        .map(|h| h.join(BERTH_DIR_NAME))
+        .unwrap_or_else(|| PathBuf::from(BERTH_DIR_NAME))
+}
+
+/// 本机专家覆盖配置文件路径：`core.data_dir/experts.local.json`（不同步）。
+pub fn experts_local_path() -> PathBuf {
+    berth_project_core::tasks::global_experts::experts_local_path(&berth_app_data_root())
+}
+
+/// 全局对话线程与全局 routine 账本根目录：`core.data_dir/global/threads/`。
+pub fn global_threads_dir() -> PathBuf {
+    berth_project_core::tasks::global_experts::global_threads_dir(&berth_app_data_root())
+}
+
 /// Root directory for durable CLI Tool Manifests and agent identity dirs.
 ///
 /// Tools are user-editable resources (like `~/.berth/skills/`), so the root

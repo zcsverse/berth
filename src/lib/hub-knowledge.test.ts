@@ -45,6 +45,7 @@ import {
   updateSharedNote,
   useSharedKnowledge,
   type SharedNoteMeta,
+  listKnowledgeFolders,
   type SharedNoteSummary,
 } from "./hub-knowledge"
 
@@ -414,5 +415,20 @@ describe("hub-knowledge", () => {
     expect(sync.totalNotes).toBe(1)
     expect(sync.children[0].path).toBe("architecture/sync/v2")
     expect(sync.children[0].notes.map((n) => n.id)).toEqual(["n2"])
+  })
+})
+
+describe("listKnowledgeFolders", () => {
+  it("lists every folder path with its parents, normalized and deduped", () => {
+    const note = (id: string, folder: string | null) =>
+      ({ id, folder }) as unknown as SharedNoteSummary
+    expect(
+      listKnowledgeFolders([
+        note("a", "设计\\同步/"),
+        note("b", "设计"),
+        note("c", null),
+        note("d", "归档/2026/12"),
+      ])
+    ).toEqual(["归档", "归档/2026", "归档/2026/12", "设计", "设计/同步"])
   })
 })

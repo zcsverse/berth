@@ -41,7 +41,13 @@ import {
 } from "@/lib/files/file-workspace-tab"
 import { fileTabsForFolderScope } from "@/lib/workspace/tab-scope"
 import { installBrowserEvents } from "@/components/browser/browser-actions"
+import { getTerminalSession } from "@/lib/api"
 import { exitApp } from "@/lib/desktop/platform"
+import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-terminal"
+import {
+  notifyPersonalTodosChanged,
+  subscribeTodoRunLaunched,
+} from "@/lib/todos/personal-todos"
 import { resolveFolderWorkspaceChrome } from "@/lib/workspace/folder-workspace-chrome"
 import { workspaceRuntime } from "@/lib/workspace/workspace-runtime"
 import { type WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
@@ -263,6 +269,33 @@ export function WorkspaceRuntimeHost() {
       unsubscribe?.()
     }
   }, [tWorkspace])
+
+  // 定时待办触发拉起终端时，自动在工作区打开对应终端 Tab，保证执行过程全透明。
+  useEffect(() => {
+    let disposed = false
+    let unsubscribe: (() => void) | undefined
+    void subscribeTodoRunLaunched((payload) => {
+      notifyPersonalTodosChanged({ type: "changed", id: payload.todoId })
+      if (!payload.terminalId) return
+      void getTerminalSession(payload.terminalId)
+        .then((descriptor) => {
+          if (disposed) return
+          useTabStore
+            .getState()
+            .openTerminalTab(tabFromDescriptor(descriptor), true)
+        })
+        .catch(() => {})
+    })
+      .then((dispose) => {
+        if (disposed) dispose()
+        else unsubscribe = dispose
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      unsubscribe?.()
+    }
+  }, [])
 
   useEffect(() => {
     if (!persistenceReady.current) return

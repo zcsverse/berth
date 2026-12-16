@@ -23,6 +23,7 @@ pub mod quick_messages;
 pub mod runtime_bridge;
 pub mod system_settings;
 pub mod terminal;
+pub mod todo_scheduler;
 pub mod tool_assets;
 pub mod usage;
 pub mod workspace_files;

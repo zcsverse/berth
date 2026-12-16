@@ -14,7 +14,6 @@ import {
   ChevronRight,
   FileIcon,
   Loader2,
-  Lock,
   MessageSquareText,
   Pencil,
   X,
@@ -472,15 +471,6 @@ export function DiffOverviewPanel({
     commitMeta.entry.pushed !== true
   )
 
-  const editDisabledReason = useMemo(() => {
-    if (context.kind !== "commit" || commitMeta.loading || !commitMeta.entry) {
-      return null
-    }
-    if (commitMeta.entry.pushed === true) return t("commitEditDisabledPushed")
-    if (!commitMeta.isHead) return t("commitEditDisabledNotHead")
-    return null
-  }, [commitMeta.entry, commitMeta.isHead, commitMeta.loading, context.kind, t])
-
   const handleStartEdit = useCallback(() => {
     if (!canEditCommit) return
     setDraftMessage(fullCommitMessage ?? "")
@@ -709,51 +699,48 @@ export function DiffOverviewPanel({
 
   return (
     <SplitView direction="vertical" className="h-full min-h-0">
-      {/* 上半区：改动文件与原地折叠差异代码，默认占 50%，可拖拽分界线调节 */}
+      {/* 上半区：改动文件与原地折叠差异代码，默认占 72%，可拖拽分界线调节 */}
       <SplitPane
         id="diff-overview-files"
         order={1}
-        defaultSize={50}
-        minSize={20}
+        defaultSize={72}
+        minSize={30}
       >
         {filesSection}
       </SplitPane>
 
       <SplitHandle id="diff-overview-split-handle" />
 
-      {/* 下半区：Commit 完整信息与原地修改区，默认占 50%，超出内部滚动 */}
+      {/* 下半区：Commit 完整信息与原地修改区，默认占 28%，超出内部滚动 */}
       <SplitPane
         id="diff-overview-commit"
         order={2}
-        defaultSize={50}
-        minSize={20}
+        defaultSize={28}
+        minSize={12}
       >
         <section
           aria-label={t("commitMessageSectionLabel")}
-          className="flex h-full min-h-0 flex-col bg-muted/15 px-5 py-3.5"
+          className="flex h-full min-h-0 flex-col px-4 py-2.5"
         >
-          <div className="flex shrink-0 items-center justify-between gap-2 pb-2.5">
-            <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-6 shrink-0 items-center justify-between gap-2 pb-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
               <MessageSquareText className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="text-xs font-medium text-foreground/85">
+              <span className="text-xs font-medium text-muted-foreground">
                 {t("commitMessageSectionLabel")}
               </span>
             </div>
-
-            {!editing &&
-              (canEditCommit ? (
-                <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
-                  {t("commitEditableBadge")}
-                </span>
-              ) : editDisabledReason ? (
-                <span
-                  title={editDisabledReason}
-                  className="inline-flex items-center gap-1 text-[11px] text-muted-foreground/80"
-                >
-                  <Lock className="size-3 shrink-0" />
-                  <span className="truncate">{editDisabledReason}</span>
-                </span>
-              ) : null)}
+            {/* 只有 HEAD 且未推送的提交才出现编辑入口；其余提交不显示任何控件 */}
+            {canEditCommit && !editing && (
+              <button
+                type="button"
+                onClick={handleStartEdit}
+                aria-label={t("editCommitMessage")}
+                title={t("editCommitMessage")}
+                className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <Pencil className="size-3.5" />
+              </button>
+            )}
           </div>
 
           {editing ? (
@@ -776,18 +763,13 @@ export function DiffOverviewPanel({
                 }}
                 autoFocus
                 disabled={saving}
-                className="min-h-0 w-full flex-1 resize-none rounded-lg border border-primary/60 bg-background px-4 py-3 font-mono text-[13px] leading-relaxed text-foreground shadow-xs ring-2 ring-primary/15 outline-none"
+                className="min-h-0 w-full flex-1 resize-none rounded-md border border-input bg-background px-3 py-2 font-mono text-[13px] leading-relaxed text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
               />
-              {saveError && (
-                <p className="shrink-0 text-[11px] text-destructive">
+              <div className="flex shrink-0 items-center justify-between gap-2">
+                <p className="min-w-0 truncate text-[11px] text-destructive">
                   {saveError}
                 </p>
-              )}
-              <div className="flex shrink-0 items-center justify-between gap-2 pt-0.5">
-                <span className="text-[11px] text-muted-foreground">
-                  {t("commitEditShortcutHint")}
-                </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
                     disabled={saving}
@@ -803,7 +785,7 @@ export function DiffOverviewPanel({
                     onClick={() => {
                       void handleSaveEdit()
                     }}
-                    className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-2xs hover:bg-primary/90 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                   >
                     {saving ? (
                       <Loader2 className="size-3 animate-spin" />
@@ -815,37 +797,16 @@ export function DiffOverviewPanel({
                 </div>
               </div>
             </div>
-          ) : canEditCommit ? (
-            <button
-              type="button"
-              onClick={handleStartEdit}
-              aria-label={t("clickToEditCommitMessage")}
-              className="group relative flex min-h-0 w-full flex-1 cursor-text flex-col overflow-y-auto rounded-lg border border-border/90 bg-background px-4 py-3.5 text-left shadow-2xs transition-all hover:border-primary/50 hover:bg-accent/15 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <span className="pointer-events-none absolute top-3 right-3 inline-flex items-center gap-1 rounded-md bg-muted/60 px-2 py-0.5 text-[10px] text-muted-foreground transition-colors group-hover:bg-primary/10 group-hover:text-primary">
-                <Pencil className="size-2.5" />
-                <span>{t("clickToEditHint")}</span>
-              </span>
-              {parsedCommitMessage?.subject && (
-                <p className="pr-24 text-[15px] font-semibold leading-snug text-foreground break-words">
-                  {parsedCommitMessage.subject}
-                </p>
-              )}
-              {parsedCommitMessage?.body && (
-                <p className="mt-2.5 text-[13px] leading-relaxed text-foreground/80 whitespace-pre-wrap break-words">
-                  {parsedCommitMessage.body}
-                </p>
-              )}
-            </button>
           ) : (
-            <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border/50 bg-muted/35 px-4 py-3.5">
+            // 可改与只读共用同一份展示样式，正文可正常选中复制
+            <div className="min-h-0 flex-1 overflow-y-auto select-text">
               {parsedCommitMessage?.subject && (
-                <p className="text-[15px] font-semibold leading-snug text-foreground/90 break-words">
+                <p className="text-sm font-medium leading-snug text-foreground break-words">
                   {parsedCommitMessage.subject}
                 </p>
               )}
               {parsedCommitMessage?.body && (
-                <p className="mt-2.5 text-[13px] leading-relaxed text-muted-foreground whitespace-pre-wrap break-words">
+                <p className="mt-2 border-t border-border/50 pt-2 text-[13px] leading-relaxed text-foreground/80 whitespace-pre-wrap break-words">
                   {parsedCommitMessage.body}
                 </p>
               )}

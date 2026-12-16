@@ -85,10 +85,25 @@ fn start_automation_scheduler(core: &Arc<Core>) {
     crate::rt::spawn(async move {
         let _lock = lock;
         let mut state = automations::SchedulerState::default();
+        let mut todo_state = crate::commands::todo_scheduler::TodoSchedulerState::default();
         loop {
             automations::scheduler_tick(&core.db, &core.terminals, core.emitter.clone(), &mut state)
                 .await;
-            let delay = automations::scheduler_sleep(&core.db).await;
+            crate::commands::todo_scheduler::scheduler_tick(
+                &core.db,
+                &core.data_dir,
+                &core.hub_sync,
+                &core.terminals,
+                core.emitter.clone(),
+                &mut todo_state,
+            )
+            .await;
+            let delay = automations::scheduler_sleep(&core.db)
+                .await
+                .min(crate::commands::todo_scheduler::scheduler_sleep(
+                    &core.hub_sync,
+                    &todo_state,
+                ));
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = automations::SCHEDULER_WAKE.notified() => {}

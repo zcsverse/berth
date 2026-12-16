@@ -581,3 +581,66 @@ fn groups_are_created_renamed_configured_and_deleted() {
     crate::delete_group(&ctx, "review").unwrap();
     assert_eq!(group::chat_groups(&project.main).unwrap(), vec!["main".to_owned()]);
 }
+
+#[test]
+fn global_threads_allow_any_existing_dir_and_hide_routines() {
+    let data = tempfile::tempdir().unwrap();
+    let global_root =
+        berth_project_core::tasks::global_experts::ensure_global_threads_dir(data.path()).unwrap();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    let ctx = Ctx::new(&global_root, None, None, PathBuf::from("berth"), None).unwrap();
+
+    // 全局空间解除单项目 in_project 限制，允许任意已存在本机目录并行开线程
+    crate::create_group(&ctx, "thread-1", Some("线程一"), Some(dir_a.path())).unwrap();
+    crate::create_group(&ctx, "thread-2", Some("线程二"), Some(dir_b.path())).unwrap();
+    // 后台定时使用独立 routine-* 命名空间
+    crate::create_group(&ctx, "routine-todo-1", None, Some(dir_a.path())).unwrap();
+
+    // 不存在的目录仍然拒绝
+    assert!(crate::create_group(&ctx, "thread-bad", None, Some(Path::new("/nonexistent/berth-xyz"))).is_err());
+
+    // 全局日常线程列表只展示 thread-*，自动过滤 routine-*
+    let listed = crate::global_threads(&ctx).unwrap();
+    let names: Vec<&str> = listed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"thread-1"));
+    assert!(names.contains(&"thread-2"));
+    assert!(!names.contains(&"routine-todo-1"));
+
+    // 线程中途切换目录记录 group_cwd 事件
+    crate::configure_group(&ctx, "thread-1", Some(Some(dir_b.path()))).unwrap();
+    let events = group::events(&ctx.main, "thread-1").unwrap();
+    assert!(events.iter().any(|e| e["event"] == "group_cwd"));
+
+    // 全局空间下 watch 存活条件必须为 true（不会 0.01 秒退出）
+    assert!(crate::watch::is_watch_root_alive(&ctx.main));
+
+    // 全局空间未传 cwd 创建线程时，默认目录绝不能落到内部账本目录 global_root
+    crate::create_group(&ctx, "thread-default-dir", Some("默认目录"), None).unwrap();
+    let default_cwd = group::settings(&ctx.main, "thread-default-dir")
+        .unwrap()
+        .dir(&ctx.main);
+    assert_ne!(default_cwd, ctx.main);
+}
+
+#[test]
+fn member_state_sessions_by_cwd_remembers_and_clears_per_directory() {
+    let mut state = crate::watch::MemberState::default();
+    state.set_session_for_cwd("/proj/a", "sess-a".into());
+    state.set_session_for_cwd("/proj/b", "sess-b".into());
+
+    assert_eq!(state.session_for_cwd("/proj/a").as_deref(), Some("sess-a"));
+    assert_eq!(state.session_for_cwd("/proj/b").as_deref(), Some("sess-b"));
+    assert_eq!(state.session_for_cwd("/proj/c"), None);
+
+    // 清除单个目录仅忘掉该目录，保留其他目录会话
+    state.clear_session_for_cwd("/proj/b");
+    assert_eq!(state.session_for_cwd("/proj/b"), None);
+    assert_eq!(state.session_for_cwd("/proj/a").as_deref(), Some("sess-a"));
+}

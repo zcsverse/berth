@@ -123,8 +123,17 @@ export function pluginAssetUrl(plugin: string, path: string): string {
   const rel = [plugin, ...path.split("/")].map(encodeURIComponent).join("/")
   const electronBridge = getElectronBridge()
   if (electronBridge) {
-    const token = electronBridge.pluginToken || "-"
-    return `${electronBridge.hostBaseUrl.replace(/\/+$/, "")}/__berth/plugin/${token}/${rel}`
+    const token =
+      (typeof electronBridge.getPluginToken === "function"
+        ? electronBridge.getPluginToken()
+        : "") ||
+      electronBridge.pluginToken ||
+      "-"
+    const base =
+      (typeof electronBridge.getHostBaseUrl === "function"
+        ? electronBridge.getHostBaseUrl()
+        : "") || electronBridge.hostBaseUrl
+    return `${base.replace(/\/+$/, "")}/__berth/plugin/${token}/${rel}`
   }
   const token =
     typeof window === "undefined"

@@ -1451,6 +1451,27 @@ export function createRemoteSession(options) {
       },
       ping,
       wake,
+      // 宿主端点切换（如开发态热替换）：主动放弃旧 WS 并立刻以最新 base() 重连，不走退避等待。
+      reconnect() {
+        if (disposed) return
+        clearTimeout(retryTimer)
+        retryTimer = null
+        clearTimeout(idleTimer)
+        idleTimer = null
+        const prev = socket
+        socket = null
+        line.open = false
+        retryDelay = 0
+        received = 0
+        if (prev instanceof WebSocket) {
+          try {
+            prev.close(4001, "host-changed")
+          } catch {
+            // 已关闭。
+          }
+        }
+        connect()
+      },
       silentSince: () => lastReceivedAt,
       // 进后台：不再 ping，看门狗换回宿主心跳的节奏。
       relax() {
@@ -1730,6 +1751,32 @@ export function createRemoteSession(options) {
       void ping(PROBE_MS)
     }
   }
+  // 宿主端点切换（如开发态热替换）：主动断开旧端口的事件流与终端专线，并立刻按最新 base() 重连。
+  const reconnectAll = () => {
+    if (disposed) return
+    clearTimeout(eventsWatchTimer)
+    eventsWatchTimer = null
+    clearTimeout(eventsRetryTimer)
+    eventsRetryTimer = null
+    if (detachMux) {
+      detachMux()
+      detachMux = null
+    }
+    if (source instanceof EventSource) {
+      source.close()
+    }
+    source = null
+    eventsOpen = false
+    eventsDelay = 0
+    received = 0
+    openEvents()
+    terminalLine.reconnect()
+    if (probing) {
+      wakeProbeSleep?.()
+    } else if (!up) {
+      void ping(PROBE_MS)
+    }
+  }
   document.addEventListener(
     "visibilitychange",
     () => {
@@ -1762,6 +1809,8 @@ export function createRemoteSession(options) {
     log,
     /** 立刻探测并重连（跳过退避等待）。 */
     wake: wakeAll,
+    /** 宿主地址/端口切换后，主动断开旧连接并立刻按最新 base() 重连。 */
+    reconnect: reconnectAll,
     /** 通道追踪诊断快照（连接代次、活跃连接数、在途重连数与耗时）。 */
     diagnostics() {
       return {

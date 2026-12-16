@@ -15,6 +15,9 @@ const readerTypes: WorkspaceTabType[] = [
   "devices",
   "browser",
   "hub-note",
+  "todo",
+  "thread",
+  "expert",
   "conversation",
   "global",
 ]

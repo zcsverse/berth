@@ -1,7 +1,15 @@
 "use client"
 
 import { memo, useEffect } from "react"
-import { BookOpen, GitCompare, Globe, Server } from "lucide-react"
+import {
+  BookOpen,
+  CheckSquare,
+  GitCompare,
+  Globe,
+  MessageSquare,
+  Server,
+  UserCog,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
 import type { FileWorkspaceTab } from "@/hooks/workspace/use-workspace-runtime"
 import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
@@ -88,6 +96,12 @@ export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
           <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         ) : tab.kind === "hub-note" ? (
           <BookOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        ) : tab.kind === "todo" ? (
+          <CheckSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        ) : tab.kind === "thread" ? (
+          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        ) : tab.kind === "expert" ? (
+          <UserCog className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         ) : isDiff ? (
           <GitCompare className="h-3.5 w-3.5 shrink-0 text-orange-500 dark:text-orange-400" />
         ) : (

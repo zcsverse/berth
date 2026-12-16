@@ -524,3 +524,278 @@ export function assignTask(folderId: number, task: string, group: string) {
     }
   )
 }
+
+// ─── 全局专家运行配置、本机覆盖、设备与逻辑目录目标 ────────────────────────
+
+/** 跨设备逻辑目录目标（与后端 `WorkspaceTarget` 一致）。 */
+export type WorkspaceTarget =
+  | { kind: "globalDefault" }
+  | { kind: "project"; name: string; gitRemote?: string | null }
+  | { kind: "localPath"; path: string }
+
+/** 专家运行配置（三层合并：项目覆盖 > 本机覆盖 > 全局默认）。 */
+export interface ExpertRuntimeConfig {
+  agent: string
+  inputs?: Record<string, string | boolean>
+  provider?: number | string | null
+  model?: string | null
+  defaultTarget?: WorkspaceTarget | null
+}
+
+/** 专家运行配置生效来源。 */
+export type ExpertRuntimeSource = "project" | "local" | "global" | null
+
+/** `expert.runtimeList` 单条专家运行配置摘要。 */
+export interface ExpertRuntimeEntry {
+  id: string
+  name: string
+  config: ExpertRuntimeConfig | null
+  source: ExpertRuntimeSource
+  globalConfig: ExpertRuntimeConfig | null
+  localOverride: ExpertRuntimeConfig | null
+  projectOverride: ExpertRuntimeConfig | null
+}
+
+/** `expert.globalDefaultDirGet/Set` 响应。 */
+export interface GlobalDefaultDirResult {
+  configured: string | null
+  resolved: string
+}
+
+/** `expert.devices` 中的单台设备信息。 */
+export interface ExpertDeviceInfo {
+  id: string
+  name: string
+  isLocal: boolean
+  online: boolean
+}
+
+/** `expert.devices` 响应。 */
+export interface ExpertDevicesResult {
+  localDeviceId: string
+  localDeviceName: string
+  devices: ExpertDeviceInfo[]
+}
+
+/** 列出全部专家及其三层运行配置（不传 `folderId` 时只合并全局默认与本机覆盖）。 */
+export function listExpertRuntimes(folderId?: number | null) {
+  return runtimeBridgeOperation<{ experts: ExpertRuntimeEntry[] }>({
+    method: "expert.runtimeList",
+    params: folderId != null ? { folderId } : {},
+  })
+}
+
+/** 保存指定作用域的专家运行配置。 */
+export function saveExpertRuntime(params: {
+  expert: string
+  scope: "global" | "local" | "project"
+  folderId?: number | null
+  agent?: string
+  inputs?: Record<string, string | boolean>
+  provider?: number | string | null
+  model?: string | null
+  defaultTarget?: WorkspaceTarget | null
+}) {
+  return runtimeBridgeOperation<ExpertRuntimeEntry>({
+    method: "expert.runtimeSave",
+    params: {
+      expert: params.expert,
+      scope: params.scope,
+      ...(params.folderId != null ? { folderId: params.folderId } : {}),
+      ...(params.agent !== undefined ? { agent: params.agent } : {}),
+      ...(params.inputs !== undefined ? { inputs: params.inputs } : {}),
+      ...(params.provider !== undefined ? { provider: params.provider } : {}),
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.defaultTarget !== undefined
+        ? { defaultTarget: params.defaultTarget }
+        : {}),
+    },
+  })
+}
+
+/** 一键清除专家本机覆盖，回退到全局默认配置。 */
+export function clearExpertLocalOverride(expert: string) {
+  return runtimeBridgeOperation<{ cleared: boolean }>({
+    method: "expert.runtimeClearLocal",
+    params: { expert },
+  })
+}
+
+/** 一键将项目级专家配置提升为全局默认配置。 */
+export function promoteExpertToGlobal(expert: string, folderId: number) {
+  return runtimeBridgeOperation<ExpertRuntimeEntry>({
+    method: "expert.runtimePromoteToGlobal",
+    params: { expert, folderId },
+  })
+}
+
+/** 读取本机全局默认运行目录配置与实际解析路径。 */
+export function getGlobalDefaultDir() {
+  return runtimeBridgeOperation<GlobalDefaultDirResult>({
+    method: "expert.globalDefaultDirGet",
+    params: {},
+  })
+}
+
+/** 设置本机全局默认运行目录（传 null 或空字符串回退 `$HOME`）。 */
+export function setGlobalDefaultDir(dir: string | null) {
+  return runtimeBridgeOperation<GlobalDefaultDirResult>({
+    method: "expert.globalDefaultDirSet",
+    params: { dir },
+  })
+}
+
+/** 获取本机及已配对设备列表（供定时待办选择执行设备）。 */
+export function listExpertDevices() {
+  return runtimeBridgeOperation<ExpertDevicesResult>({
+    method: "expert.devices",
+    params: {},
+  })
+}
+
+// ─── 全局对话线程（ACP Threads，无项目依赖） ────────────────────────────────
+
+/** 全局对话线程运行状态。 */
+export type GlobalThreadStatus = "running" | "permission" | "error" | "idle"
+
+/** `group.threads` 返回的全局线程摘要。 */
+export interface GlobalThreadSummary {
+  name: string
+  title: string | null
+  cwd: string | null
+  members: string[]
+  expert: string | null
+  status: GlobalThreadStatus
+  updatedAt: number | null
+  lastText: string | null
+}
+
+function callGlobal<T>(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<RuntimeBridgeResponse<T>> {
+  return runtimeBridgeOperation<T>({
+    method,
+    params: { scope: "global", ...params },
+  })
+}
+
+/** 列出所有全局对话线程（按最近活跃排序）。 */
+export function listGlobalThreads() {
+  return callGlobal<{ threads: GlobalThreadSummary[] }>("group.threads")
+}
+
+/** 创建一条全局对话线程。 */
+export function createGlobalThread(
+  name: string,
+  title?: string,
+  cwd?: string | null
+) {
+  return callGlobal<GlobalThreadSummary>("group.create", {
+    name,
+    ...(title ? { title } : {}),
+    ...(cwd ? { cwd } : {}),
+  })
+}
+
+/** 重命名全局对话线程。 */
+export function renameGlobalThread(name: string, title?: string) {
+  return callGlobal<{ renamed: boolean }>("group.rename", {
+    name,
+    ...(title !== undefined ? { title } : {}),
+  })
+}
+
+/** 删除全局对话线程。 */
+export function deleteGlobalThread(name: string) {
+  return callGlobal<{ deleted: boolean }>("group.delete", { name })
+}
+
+/** 热切换全局线程运行目录（保留账本，按 `sessionsByCwd` 自动恢复或新开会话）。 */
+export function setGlobalThreadCwd(name: string, cwd: string | null) {
+  return callGlobal<{ cwd: string | null }>("group.settings", { name, cwd })
+}
+
+/** 读取全局对话线程事件流与成员状态。 */
+export function readGlobalThread(
+  name: string,
+  after = 0,
+  page?: { before: number; limit: number }
+) {
+  return callGlobal<GroupRead>("group.read", {
+    name,
+    after,
+    ...page,
+  })
+}
+
+/** 向全局对话线程发送用户消息。 */
+export function postGlobalThread(
+  name: string,
+  text: string,
+  options?: {
+    to?: string
+    replyTo?: number
+    idempotencyKey?: string
+  }
+) {
+  return callGlobal<GroupEvent>("group.post", {
+    name,
+    author: GROUP_USER,
+    text,
+    ...(options?.to ? { to: options.to } : {}),
+    ...(options?.replyTo != null ? { replyTo: options.replyTo } : {}),
+    ...(options?.idempotencyKey
+      ? { idempotencyKey: options.idempotencyKey }
+      : {}),
+  })
+}
+
+/** 应答全局线程内 ACP 权限审批请求（`option` 为 null 表示拒绝/取消）。 */
+export function approveGlobalPermission(
+  name: string,
+  request: number,
+  option?: string | null
+) {
+  return callGlobal<GroupEvent>("group.approve", {
+    name,
+    request,
+    option: option ?? null,
+  })
+}
+
+/** 控制全局线程内 ACP 成员：`stop` 停止本轮 / `new` 新开会话 / `leave` 移除。 */
+export function controlGlobalMember(
+  name: string,
+  member: string,
+  action: "stop" | "new" | "leave"
+) {
+  return callGlobal<AcpHandoff>("group.member.control", {
+    name,
+    member,
+    action,
+  })
+}
+
+/** 在线修改全局线程内成员的 Agent / 服务商 / 模型设置。 */
+export function setGlobalMemberSettings(
+  name: string,
+  member: string,
+  settings: {
+    agent: string
+    inputs?: Record<string, string | boolean>
+    provider?: number | string | null
+    model?: string | null
+  }
+) {
+  return callGlobal<{ ok?: boolean }>("group.member.settings", {
+    name,
+    member,
+    ...settings,
+  })
+}
+
+/** 查询全局线程待审批列表。 */
+export function listGlobalAsks() {
+  return callGlobal<{ asks: PendingAsk[] }>("group.list", { asks: true })
+}

@@ -22,6 +22,10 @@ const fs = require("node:fs")
 const path = require("node:path")
 const { pathToFileURL } = require("node:url")
 const { HostManager } = require("./host-manager.cjs")
+const {
+  HostBinaryWatcher,
+  shouldWatchHostBinary,
+} = require("./host-watcher.cjs")
 const { DesktopRpcClient } = require("./desktop-rpc.cjs")
 const {
   loadWindowState,
@@ -61,6 +65,7 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow = null
 let hostManager = null
+let hostWatcher = null
 let hostInfo = null
 let desktopRpc = null
 let browserManager = null
@@ -394,6 +399,10 @@ function registerIpcHandlers() {
   })
 
   const stopHostGracefully = async () => {
+    if (hostWatcher) {
+      hostWatcher.close()
+      hostWatcher = null
+    }
     if (desktopRpc) {
       desktopRpc.close()
     }
@@ -651,6 +660,80 @@ if (process.env.BERTH_DATA_DIR) {
   }
 }
 
+/**
+ * 将新版宿主信息生效到 Main 进程各链路，并通知渲染进程无缝重连。
+ */
+function applyUpdatedHostInfo(
+  nextHostInfo,
+  { phase = "host-restarted", reloadWindow = false } = {}
+) {
+  if (!nextHostInfo) return
+  hostInfo = nextHostInfo
+  configureHostAuthHeaderInjection()
+  if (desktopRpc) {
+    desktopRpc.updateEndpoint({
+      port: nextHostInfo.port,
+      rpcToken: nextHostInfo.rpcToken,
+    })
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("berth:host-changed", {
+      hostBaseUrl: nextHostInfo.hostBaseUrl,
+      pluginToken: nextHostInfo.pluginToken || "",
+    })
+  }
+  writeStatusSnapshot({ phase })
+  if (reloadWindow) {
+    triggerWindowReload()
+  }
+}
+
+/**
+ * 仅在开发态且运行 `src-tauri/target/debug/berth-desktop-host` 时启用二进制热替换监听。
+ */
+function initDevHostWatcher() {
+  if (!hostManager) return
+  const binaryPath = hostManager.getBinaryPath()
+  if (
+    !shouldWatchHostBinary({
+      isPackaged: app.isPackaged,
+      binaryPath,
+      repoRoot: REPO_ROOT,
+    })
+  ) {
+    return
+  }
+
+  hostWatcher = new HostBinaryWatcher({
+    binaryPath,
+    onReload: async () => {
+      if (isQuitting || !hostManager) return
+      const startedAt = Date.now()
+      try {
+        const nextHostInfo = await hostManager.hotRestart()
+        if (!nextHostInfo || isQuitting) return
+        applyUpdatedHostInfo(nextHostInfo, {
+          phase: "host-hot-swapped",
+          reloadWindow: false,
+        })
+        const elapsedMs = Date.now() - startedAt
+        process.stderr.write(
+          `[electron][hot-swap] 宿主热替换完成: port=${nextHostInfo.port} pid=${nextHostInfo.pid} elapsedMs=${elapsedMs}\n`
+        )
+      } catch (err) {
+        process.stderr.write(
+          `[electron][hot-swap] 拉起新版 berth-desktop-host 失败（窗口与终端保持运行，待下次构建自动重试）: ${err?.message || err}\n`
+        )
+        writeStatusSnapshot({
+          phase: "host-hot-swap-failed",
+          hotSwapError: String(err?.message || err),
+        })
+      }
+    },
+  })
+  hostWatcher.start()
+}
+
 if (shouldBoot) {
   app.whenReady().then(async () => {
     try {
@@ -668,17 +751,10 @@ if (shouldBoot) {
       hostManager = new HostManager({
         repoRoot: REPO_ROOT,
         onRestart: async (nextHostInfo) => {
-          hostInfo = nextHostInfo
-          configureHostAuthHeaderInjection()
-          if (desktopRpc) {
-            desktopRpc.updateEndpoint({
-              port: nextHostInfo.port,
-              rpcToken: nextHostInfo.rpcToken,
-            })
-          }
-          writeStatusSnapshot({ phase: "host-restarted" })
-          // 重新加载渲染进程，确保 preload 读取到新端口的 hostBaseUrl
-          triggerWindowReload()
+          applyUpdatedHostInfo(nextHostInfo, {
+            phase: "host-restarted",
+            reloadWindow: false,
+          })
         },
         onCircuitOpen: ({ attempts, windowMs }) => {
           process.stderr.write(
@@ -701,11 +777,16 @@ if (shouldBoot) {
       createTray()
       await createMainWindow()
       initDesktopRpc()
+      initDevHostWatcher()
       writeStatusSnapshot({ phase: "ready" })
     } catch (err) {
       process.stderr.write(
         `[electron] fatal startup error: ${err.stack || err}\n`
       )
+      if (hostWatcher) {
+        hostWatcher.close()
+        hostWatcher = null
+      }
       if (desktopRpc) desktopRpc.close()
       if (hostManager) await hostManager.stop()
       app.exit(1)
@@ -726,6 +807,10 @@ app.on("before-quit", (event) => {
 
   Promise.resolve()
     .then(async () => {
+      if (hostWatcher) {
+        hostWatcher.close()
+        hostWatcher = null
+      }
       if (desktopRpc) {
         desktopRpc.close()
         desktopRpc = null

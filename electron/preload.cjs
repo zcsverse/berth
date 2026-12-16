@@ -4,8 +4,35 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron")
 
 // 同步读取本地宿主地址与插件只读资源令牌，确保页面初始化首帧即可构造 ElectronTransport；
 // 明文会话凭证与 rpcToken 均不经过 preload，由 Main 进程自动管理。
-const hostBaseUrl = ipcRenderer.sendSync("berth:get-host-base-url")
-const pluginToken = ipcRenderer.sendSync("berth:get-plugin-token")
+let currentHostBaseUrl = ipcRenderer.sendSync("berth:get-host-base-url")
+let currentPluginToken = ipcRenderer.sendSync("berth:get-plugin-token")
+const hostChangedListeners = new Set()
+
+// 接收 Main 进程在宿主热替换/重启后推送的新连接信息（绝不含敏感会话凭证）
+ipcRenderer.on("berth:host-changed", (_event, payload) => {
+  if (
+    !payload ||
+    typeof payload.hostBaseUrl !== "string" ||
+    !payload.hostBaseUrl
+  ) {
+    return
+  }
+  currentHostBaseUrl = payload.hostBaseUrl
+  if (typeof payload.pluginToken === "string") {
+    currentPluginToken = payload.pluginToken
+  }
+  const normalized = {
+    hostBaseUrl: currentHostBaseUrl,
+    pluginToken: currentPluginToken,
+  }
+  for (const handler of Array.from(hostChangedListeners)) {
+    try {
+      handler(normalized)
+    } catch {
+      // 忽略单个监听器异常，避免影响其他监听器
+    }
+  }
+})
 
 const normalizedPlatform =
   process.platform === "darwin" ||
@@ -130,8 +157,8 @@ function ensureFileDropBridgeAttached() {
 
 const bridge = Object.freeze({
   isDesktop: true,
-  hostBaseUrl,
-  pluginToken,
+  hostBaseUrl: currentHostBaseUrl,
+  pluginToken: currentPluginToken,
   platform: normalizedPlatform,
 
   // 应用与窗口生命周期
@@ -139,6 +166,15 @@ const bridge = Object.freeze({
   getVersion: () => ipcRenderer.invoke("berth:get-version"),
   exit: (code) => ipcRenderer.invoke("berth:exit", code),
   relaunch: () => ipcRenderer.invoke("berth:relaunch"),
+  getHostBaseUrl: () => currentHostBaseUrl,
+  getPluginToken: () => currentPluginToken,
+  onHostChanged: (handler) => {
+    if (typeof handler !== "function") return () => {}
+    hostChangedListeners.add(handler)
+    return () => {
+      hostChangedListeners.delete(handler)
+    }
+  },
   onPowerEvent: (handler) => {
     if (typeof handler !== "function") return () => {}
     const listener = (_event, payload) => {
