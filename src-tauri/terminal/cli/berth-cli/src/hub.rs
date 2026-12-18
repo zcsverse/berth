@@ -715,6 +715,7 @@ fn discover_hub_data_dir_from_proc() -> Option<PathBuf> {
 }
 
 /// 从 `berth hub start ...` 命令行参数数组中提取 `--data-dir` 路径。
+#[cfg(any(target_os = "linux", test))]
 fn extract_hub_data_dir_from_args(args: &[String]) -> Option<PathBuf> {
     let bin = Path::new(args.first()?)
         .file_name()?

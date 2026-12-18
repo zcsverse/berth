@@ -37,6 +37,7 @@ mod service;
 mod session;
 mod shim;
 mod source_capture;
+#[cfg(any(target_os = "linux", test))]
 mod systemd_exec;
 mod task;
 mod tools;

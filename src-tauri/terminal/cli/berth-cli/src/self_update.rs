@@ -3,7 +3,7 @@
 //! 并校验 systemd unit（含 drop-in）实际执行路径是否与本次更新的二进制一致，
 //! 确保运行中的终端与 Agent 会话不断开，同时避免 drop-in 覆盖导致的静默未生效。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::Args;
@@ -123,6 +123,7 @@ pub(crate) fn run(args: SelfUpdateArgs) -> Result<(), CliError> {
 
 /// 判断是否为 `berth self-update` 允许重启的常驻服务单元（仅 `hub` / `serve` / `node` 及其实例，
 /// 严格排除 `berth-termd` 与 `berth-desktop-launch-*` 等桌面瞬态启动单元）。
+#[cfg(any(target_os = "linux", test))]
 fn is_restartable_berth_unit(unit: &str) -> bool {
     let Some(stem) = unit.strip_suffix(".service") else {
         return false;
@@ -140,6 +141,7 @@ fn is_restartable_berth_unit(unit: &str) -> bool {
 
 /// 从 `systemctl list-units --type=service --state=active --no-legend --plain 'berth-*.service'`
 /// 输出中提取待重启服务列表：仅保留 Berth 常驻服务，排除 `termd` 与桌面瞬态单元，保序去重。
+#[cfg(any(target_os = "linux", test))]
 fn parse_restartable_systemd_units(stdout: &str) -> Vec<String> {
     let mut units = Vec::new();
     for unit in stdout.lines().filter_map(|l| l.split_whitespace().next()) {
@@ -151,7 +153,9 @@ fn parse_restartable_systemd_units(stdout: &str) -> Vec<String> {
 }
 
 /// 规范化路径用于比对：优先 `fs::canonicalize`，目标不存在时回退词法规范化。
+#[cfg(any(target_os = "linux", test))]
 fn paths_match(a: &Path, b: &Path) -> bool {
+    use std::path::Component;
     let normalize = |path: &Path| -> PathBuf {
         if let Ok(canonical) = std::fs::canonicalize(path) {
             return canonical;
@@ -174,6 +178,7 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 }
 
 /// 构造 `ExecStart` 与更新目标路径不一致时的醒目告警文案。
+#[cfg(any(target_os = "linux", test))]
 fn format_exec_mismatch_warning(
     unit: &str,
     scope_label: &str,
