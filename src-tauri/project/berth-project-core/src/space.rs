@@ -99,9 +99,19 @@ pub fn dir_of(id: i32) -> Option<PathBuf> {
 /// `dir`（或其祖先）所属的空间：取路径最长的那个成员。未配置或不属于任何空间时为 `None`。
 pub fn of(dir: &Path) -> Option<Space> {
     let config = CONFIG.get()?;
-    let rows = rows(config);
     let canonical = dir.canonicalize().ok();
-    let row = pick(&rows, dir).or_else(|| canonical.as_deref().and_then(|dir| pick(&rows, dir)))?;
+    let find = |rows: &[Row]| {
+        pick(rows, dir)
+            .or_else(|| canonical.as_deref().and_then(|dir| pick(rows, dir)))
+            .cloned()
+    };
+    let (cached, fresh) = rows(config, false);
+    // 缓存没命中时绕过缓存重读一次：刚加进空间的项目立刻可见（缓存只会漏新成员，不会凭空多出）。
+    let row = match find(&cached) {
+        Some(row) => row,
+        None if !fresh => find(&rows(config, true).0)?,
+        None => return None,
+    };
     Some(Space {
         id: row.id,
         main: row.main.clone(),
@@ -118,18 +128,23 @@ fn pick<'a>(rows: &'a [Row], dir: &Path) -> Option<&'a Row> {
 /// 成员表的快照：从库派生，GUI 每几秒为侧栏各项目查一次，缓存一小段时间；成员变动最多晚这么久生效。
 static CACHE: Mutex<Option<(Instant, Vec<Row>)>> = Mutex::new(None);
 
-fn rows(config: &Config) -> Vec<Row> {
+/// 空间成员表（派生自数据库 folder/project），缓存 2 秒；返回值第二项表示是否刚从库里读。
+/// 新增成员靠 [`of`] 的未命中重读生效；移除的成员最多晚 2 秒消失。
+fn rows(config: &Config, refresh: bool) -> (Vec<Row>, bool) {
     const TTL: Duration = Duration::from_secs(2);
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, rows)) = cache.as_ref().filter(|(at, _)| at.elapsed() < TTL) {
-        return rows.clone();
+    if let Some((_, rows)) = cache
+        .as_ref()
+        .filter(|(at, _)| !refresh && at.elapsed() < TTL)
+    {
+        return (rows.clone(), false);
     }
     let rows = query(&config.db_path).unwrap_or_else(|error| {
         eprintln!("berth: 读空间成员失败（{}）：{error}", config.db_path.display());
         Vec::new()
     });
     *cache = Some((Instant::now(), rows.clone()));
-    rows
+    (rows, true)
 }
 
 fn query(db_path: &Path) -> rusqlite::Result<Vec<Row>> {
@@ -208,6 +223,26 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_added_after_the_cache_filled_is_found_at_once() {
+        let first = std::env::temp_dir().join("berth-space-cache-first");
+        let late = std::env::temp_dir().join("berth-space-cache-late");
+        testing::register(&first);
+        assert!(of(&first).is_some(), "填好缓存");
+        // 绕过 testing::register（它会清缓存），模拟宿主另一处刚写入的新项目
+        let conn = rusqlite::Connection::open(&CONFIG.get().unwrap().db_path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute("INSERT INTO folder (path) VALUES (?1)", [late.to_string_lossy()])
+            .unwrap();
+        let folder = conn.last_insert_rowid();
+        conn.execute("INSERT INTO project (main_folder_id) VALUES (?1)", [folder])
+            .unwrap();
+        let id = conn.last_insert_rowid();
+        conn.execute("UPDATE folder SET project_id = ?1 WHERE id = ?2", [id, folder])
+            .unwrap();
+        assert_eq!(of(&late).map(|space| space.id), Some(id as i32));
+    }
 
     fn db(path: &Path) {
         let conn = rusqlite::Connection::open(path).unwrap();

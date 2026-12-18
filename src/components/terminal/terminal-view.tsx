@@ -66,9 +66,11 @@ import {
   useTerminalRuntimeStore,
 } from "@/stores/terminal-runtime-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
+import { bindTerminalOsc52 } from "@/lib/terminal/terminal-osc52"
 import { useTabStore } from "@/stores/tab-store"
 import {
   bindTerminalPointer,
+  copyPlainToClipboard,
   readTerminalSourceIdentity,
   useOptionalPointer,
 } from "@/pointer"
@@ -457,7 +459,9 @@ export function TerminalView({
         logLevel: "off",
         // xterm 滚动条宽度与 FitAddon 的右侧预留都读这个值（默认 14px）；
         // 8px 对齐全局 os-theme-berth 悬停宽度，滑块平时 6px 见 globals.css。
-        overviewRuler: { width: 8 },
+        scrollbar: { width: 8 },
+        // 鼠标跟踪的 TUI 里，macOS 按住 Option 拖动走本地选区（xterm 在 macOS 不认 Shift）
+        macOptionClickForcesSelection: true,
       })
 
       term.loadAddon(fitAddon)
@@ -477,6 +481,10 @@ export function TerminalView({
         getIdentity: () => readTerminalSourceIdentity(terminalId),
         getPointer: () => pointerRef.current,
         isMouseTracking: () => term.modes.mouseTrackingMode !== "none",
+      })
+      bindTerminalOsc52(term, {
+        canWrite: () => isActiveRef.current && isVisibleRef.current,
+        write: copyPlainToClipboard,
       })
       const focusWhenReady = () => {
         requestAnimationFrame(() => {

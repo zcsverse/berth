@@ -28,13 +28,18 @@ test("只落盘 warning/error，按 UTC 日期分文件，宿主未就绪时丢�
   log.write({ level: "info", message: "skip" })
   log.write({ level: "debug", message: "skip" })
   log.write({
+    level: "error",
+    message:
+      "Failed to load resource: the server responded with a status of 422 (Unprocessable Entity)",
+  })
+  log.write({
     level: "warning",
     message: "w1",
     sourceId: "berth-app://app/x.js",
     lineNumber: 7,
   })
   at = new Date("2026-12-18T00:00:01Z")
-  log.write({ level: "error", message: "e1" })
+  log.write({ level: "error", message: "e1\n    at f (x.js:1)" })
   await flush(log)
 
   const day1 = fs.readFileSync(
@@ -49,7 +54,7 @@ test("只落盘 warning/error，按 UTC 日期分文件，宿主未就绪时丢�
     day1,
     "2026-12-17T23:59:00.000Z WARNING w1 (berth-app://app/x.js:7)\n"
   )
-  assert.equal(day2, "2026-12-18T00:00:01.000Z ERROR e1\n")
+  assert.equal(day2, "2026-12-18T00:00:01.000Z ERROR e1\\n    at f (x.js:1)\n")
 })
 
 test("只保留最新 keep 个 renderer 日志，不碰宿主日志", async () => {
@@ -70,4 +75,36 @@ test("只保留最新 keep 个 renderer 日志，不碰宿主日志", async () =
     "renderer.2026-12-03.log",
     "renderer.2026-12-04.log",
   ])
+})
+
+test("连续重复只记一条并补次数，单天写满停写到次日", async () => {
+  const dir = tmpDir()
+  let at = new Date("2026-12-17T10:00:00Z")
+  const log = createRendererLog({
+    getDir: () => dir,
+    maxDayBytes: 200,
+    now: () => at,
+  })
+  for (let i = 0; i < 3; i++) log.write({ level: "warning", message: "same" })
+  log.write({ level: "error", message: "other" })
+  for (let i = 0; i < 20; i++) log.write({ level: "error", message: `n${i}` })
+  at = new Date("2026-12-18T10:00:00Z")
+  log.write({ level: "error", message: "next day" })
+  await flush(log)
+
+  const day1 = fs
+    .readFileSync(path.join(dir, "renderer.2026-12-17.log"), "utf8")
+    .trimEnd()
+    .split("\n")
+  assert.deepEqual(day1.slice(0, 3), [
+    "2026-12-17T10:00:00.000Z WARNING same",
+    "2026-12-17T10:00:00.000Z … 上条重复 2 次",
+    "2026-12-17T10:00:00.000Z ERROR other",
+  ])
+  assert.match(day1.at(-1), /当天渲染日志已达上限/)
+  assert.ok(fs.statSync(path.join(dir, "renderer.2026-12-17.log")).size < 300)
+  assert.equal(
+    fs.readFileSync(path.join(dir, "renderer.2026-12-18.log"), "utf8"),
+    "2026-12-18T10:00:00.000Z ERROR next day\n"
+  )
 })

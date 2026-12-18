@@ -94,7 +94,7 @@ export function SidebarViewNav({ className }: { className?: string }) {
             aria-pressed={active}
           >
             {item.icon}
-            {item.id === "tasks" ? <RunningTasksBadge /> : null}
+            {item.id === "tasks" ? <OpenTasksBadge /> : null}
           </Button>
         )
       })}
@@ -120,10 +120,13 @@ function PluginViewIcon({ src }: { src?: string | null }) {
 }
 
 /** 角标刷新间隔：只读任务文件，不跑 git。 */
-const RUNNING_TASKS_POLL_MS = 10_000
+const OPEN_TASKS_POLL_MS = 10_000
 
-/** 当前项目进行中的任务数（未归档且状态为 in_progress），为 0 时不渲染。 */
-function RunningTasksBadge() {
+/**
+ * 当前项目未完成的任务数（未归档且状态为 in_progress），为 0 时不渲染。
+ * 只读任务文件，不代表有 Agent 在跑，所以用中性色、不叫「运行中」。
+ */
+function OpenTasksBadge() {
   const t = useTranslations("BerthTasks.tasks")
   const remoteLite = useRemoteLiteMode()
   const { activeFolder } = useActiveFolder()
@@ -155,7 +158,7 @@ function RunningTasksBadge() {
         .catch(() => {})
     }
     load()
-    const timer = setInterval(load, RUNNING_TASKS_POLL_MS)
+    const timer = setInterval(load, OPEN_TASKS_POLL_MS)
     document.addEventListener("visibilitychange", load)
     return () => {
       cancelled = true
@@ -168,8 +171,8 @@ function RunningTasksBadge() {
   if (count === 0) return null
   return (
     <span
-      title={t("runningCount", { count })}
-      className="pointer-events-none absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-sky-500 px-0.5 text-[0.625rem] font-semibold leading-none text-white"
+      title={t("openCount", { count })}
+      className="pointer-events-none absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-muted-foreground px-0.5 text-[0.625rem] font-semibold leading-none text-background"
     >
       {count}
     </span>

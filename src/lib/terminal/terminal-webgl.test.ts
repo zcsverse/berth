@@ -7,7 +7,7 @@ import {
 
 function fakeAddon() {
   let lose: (() => void) | null = null
-  let addPage: ((canvas: HTMLCanvasElement) => void) | null = null
+  let removePage: ((canvas: HTMLCanvasElement) => void) | null = null
   const addon = {
     activate: vi.fn(),
     dispose: vi.fn(),
@@ -16,15 +16,14 @@ function fakeAddon() {
       lose = listener
       return { dispose: () => (lose = null) }
     },
-    onAddTextureAtlasCanvas: (
+    onRemoveTextureAtlasCanvas: (
       listener: (canvas: HTMLCanvasElement) => void
     ) => {
-      addPage = listener
-      return { dispose: () => (addPage = null) }
+      removePage = listener
+      return { dispose: () => (removePage = null) }
     },
-    onRemoveTextureAtlasCanvas: () => ({ dispose: () => {} }),
     loseContext: () => lose?.(),
-    addPage: (canvas: HTMLCanvasElement) => addPage?.(canvas),
+    removePage: (canvas: HTMLCanvasElement) => removePage?.(canvas),
   }
   return addon
 }
@@ -160,68 +159,15 @@ describe("createTerminalWebglController", () => {
     expect(a.addons[0].dispose).toHaveBeenCalledTimes(1)
   })
 
-  it("recycles every addon together before the shared atlas merges pages", async () => {
-    const a = setup()
-    const b = setup()
-    a.controller.setVisible(true)
-    b.controller.setVisible(true)
-    await flush()
-    b.controller.setVisible(false)
-    const pages: HTMLCanvasElement[] = []
-    // 默认上限 16 页、预留 2 页：首页之外第 13 页触发；同一页经两个终端各报一次只算一页
-    for (let i = 0; i < 12; i++) {
-      const page = document.createElement("canvas")
-      pages.push(page)
-      a.addons[0].addPage(page)
-      b.addons[0].addPage(page)
-    }
-    await flush()
-    expect(a.addons[0].dispose).not.toHaveBeenCalled()
-
-    a.addons[0].addPage(document.createElement("canvas"))
-    await flush()
-    expect(a.addons[0].dispose).toHaveBeenCalledTimes(1)
-    expect(b.addons[0].dispose).toHaveBeenCalledTimes(1)
-    // 可见的立即换新，隐藏的等再显示
-    expect(a.term.loadAddon).toHaveBeenCalledTimes(2)
-    expect(b.term.loadAddon).toHaveBeenCalledTimes(1)
-    // 换掉的图集页立即交还显存，不等 GC
-    expect(pages.every((page) => page.width === 0 && page.height === 0)).toBe(
-      true
-    )
-  })
-
-  it("loses the GL context explicitly after disposing the addon", async () => {
-    const loseContext = vi.fn()
-    const glCanvas = document.createElement("canvas")
-    const gl = {
-      MAX_TEXTURE_IMAGE_UNITS: 0x8872,
-      canvas: glCanvas,
-      getParameter: () => 16,
-      getExtension: () => ({ loseContext }),
-    }
-    const element = document.createElement("div")
-    const layer = document.createElement("canvas")
-    layer.classList.add("xterm-link-layer")
-    glCanvas.getContext = vi.fn(
-      () => gl
-    ) as unknown as typeof glCanvas.getContext
-    const term = {
-      element,
-      loadAddon: vi.fn(() => element.append(layer, glCanvas)),
-    }
-    const addon = fakeAddon()
-    const controller = createTerminalWebglController(term, {
-      createAddon: () =>
-        Promise.resolve(() => addon as unknown as WebglAddonLike),
-    })
+  it("hands a dropped atlas page back right away instead of waiting for GC", async () => {
+    const { addons, controller } = setup()
     controller.setVisible(true)
     await flush()
-    controller.dispose()
-    expect(addon.dispose).toHaveBeenCalledTimes(1)
-    expect(loseContext).toHaveBeenCalledTimes(1)
-    expect(glCanvas.width).toBe(0)
-    expect(glCanvas.height).toBe(0)
+    const page = document.createElement("canvas")
+    page.width = 512
+    page.height = 512
+    addons[0].removePage(page)
+    expect([page.width, page.height]).toEqual([0, 0])
   })
 
   it("clears every atlas after a suspend-sized timer gap", async () => {

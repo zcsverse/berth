@@ -29,6 +29,7 @@ import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
 import { confirmDialog } from "@/lib/platform"
 import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
+import type { HubAssetKind } from "@/lib/transport"
 import { useSharedHubAssets, type HubAssetSyncState } from "@/lib/hub-assets"
 import { cn } from "@/lib/utils"
 import { ExpertAvatarPicker } from "./expert-avatar"
@@ -95,6 +96,12 @@ interface Draft {
 }
 
 type AssetKind = "skills" | "mcp" | "plugins"
+
+/** 随 Hub 同步的资产类型（插件各设备自己装，不同步）。 */
+const HUB_KIND: Partial<Record<AssetKind, HubAssetKind>> = {
+  skills: "skill",
+  mcp: "mcp",
+}
 const ASSET_KINDS: AssetKind[] = ["skills", "mcp", "plugins"]
 
 /** 一条专家记忆：Agent 能读到的就是这些。`seed` 是预置的，只读。 */
@@ -309,8 +316,10 @@ export function ExpertEditor({
     expertSyncMap,
     promptSyncMap,
     skillSyncMap,
+    mcpSyncMap,
     sharedPrompts,
     hubOnlySkills,
+    hubOnlyMcp,
     applyAsset,
     publishAsset,
     reloadLocal,
@@ -487,13 +496,13 @@ export function ExpertEditor({
     }
   }
 
-  const pullSkillFromHub = useCallback(
-    async (skillId: string) => {
-      setSyncingKey(`pull:skill:${skillId}`)
+  const pullAssetFromHub = useCallback(
+    async (assetKind: HubAssetKind, assetId: string) => {
+      setSyncingKey(`pull:${assetKind}:${assetId}`)
       try {
         await applyAsset({
-          assetKind: "skill",
-          id: skillId,
+          assetKind,
+          id: assetId,
           includeSkills: false,
         })
         await reload()
@@ -508,14 +517,14 @@ export function ExpertEditor({
     [applyAsset, reload]
   )
 
-  const pushSkillToHub = useCallback(
-    async (skillId: string) => {
+  const pushAssetToHub = useCallback(
+    async (assetKind: HubAssetKind, assetId: string) => {
       if (!canWriteHub) return
-      setSyncingKey(`push:skill:${skillId}`)
+      setSyncingKey(`push:${assetKind}:${assetId}`)
       try {
         const res = await publishAsset({
-          assetKind: "skill",
-          id: skillId,
+          assetKind,
+          id: assetId,
           includeSkills: false,
         })
         if (res.writeResult.status === "conflict") {
@@ -532,6 +541,7 @@ export function ExpertEditor({
     [canWriteHub, publishAsset, tHub]
   )
 
+  // 本机候选之外，补上只在 Hub 上的（勾选时先拉下来）。
   const skillCandidates = useMemo(() => {
     const localSkills = catalog?.skills ?? []
     if (!hubConfigured || hubOnlySkills.length === 0) return localSkills
@@ -546,6 +556,17 @@ export function ExpertEditor({
         })),
     ]
   }, [catalog?.skills, hubConfigured, hubOnlySkills])
+  const mcpCandidates = useMemo(() => {
+    const local = (catalog?.mcp ?? []).map((id) => ({ id, description: null }))
+    if (!hubConfigured) return local
+    const seen = new Set(local.map((m) => m.id))
+    return [
+      ...local,
+      ...hubOnlyMcp
+        .filter((h) => !seen.has(h.id))
+        .map((h) => ({ id: h.id, description: null })),
+    ]
+  }, [catalog?.mcp, hubConfigured, hubOnlyMcp])
 
   const sharedWith = selected
     ? (catalog?.experts.filter(
@@ -617,6 +638,17 @@ export function ExpertEditor({
                 ) : null}
                 {t("save")}
               </Button>
+              {canWriteHub && expertSyncState === "local_only" ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={syncingKey !== null}
+                  onClick={() => void pushExpertToHub()}
+                >
+                  <CloudUpload className="mr-1.5 h-3.5 w-3.5" />
+                  {tHub("pushToHub")}
+                </Button>
+              ) : null}
               {hubConfigured && expertSyncState === "diff" ? (
                 <div className="flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
                   <span>{tHub("diffWithHub")}</span>
@@ -815,19 +847,23 @@ export function ExpertEditor({
                   candidates={
                     kind === "skills"
                       ? skillCandidates
-                      : catalog[kind].map((id) => ({ id, description: null }))
+                      : kind === "mcp"
+                        ? mcpCandidates
+                        : catalog[kind].map((id) => ({ id, description: null }))
                   }
                   invalid={catalog.invalid[kind]}
                   usage={usage[kind]}
                   syncStateOf={
-                    kind === "skills" && hubConfigured
-                      ? (id) => skillSyncMap.get(id)?.state ?? "local_only"
+                    hubConfigured && HUB_KIND[kind]
+                      ? (id) =>
+                          (kind === "mcp" ? mcpSyncMap : skillSyncMap).get(id)
+                            ?.state ?? "local_only"
                       : undefined
                   }
                   canWriteHub={canWriteHub}
                   syncingKey={syncingKey}
-                  onPullSkill={kind === "skills" ? pullSkillFromHub : undefined}
-                  onPushSkill={kind === "skills" ? pushSkillToHub : undefined}
+                  onPull={pullAssetFromHub}
+                  onPush={pushAssetToHub}
                   onChange={(items) =>
                     setDraft({
                       ...draft,
@@ -1051,7 +1087,7 @@ function ExpertMemory({ expertId }: { expertId: string }) {
 
 /**
  * 一类资产：左边只列名字，勾选即加入 / 移除（已选的排在前面）；点名字在右边看完整说明。
- * 列表里找不到的已选项（目录里已删除）标红，取消勾选后才能保存。
+ * 列表里找不到的已选项（本机没有）划线标出，照样能保存，启动时跳过。
  */
 function AssetPicker({
   kind,
@@ -1062,8 +1098,8 @@ function AssetPicker({
   syncStateOf,
   canWriteHub = false,
   syncingKey = null,
-  onPullSkill,
-  onPushSkill,
+  onPull,
+  onPush,
   onChange,
 }: {
   kind: AssetKind
@@ -1074,8 +1110,8 @@ function AssetPicker({
   syncStateOf?: (id: string) => HubAssetSyncState
   canWriteHub?: boolean
   syncingKey?: string | null
-  onPullSkill?: (id: string) => Promise<boolean>
-  onPushSkill?: (id: string) => Promise<void>
+  onPull?: (kind: HubAssetKind, id: string) => Promise<boolean>
+  onPush?: (kind: HubAssetKind, id: string) => Promise<void>
   onChange: (items: string[]) => void
 }) {
   const t = useTranslations("ExpertsSettings")
@@ -1084,6 +1120,12 @@ function AssetPicker({
   const [focused, setFocused] = useState<string | null>(selected[0] ?? null)
   const [reloadTick, setReloadTick] = useState(0)
   const needle = query.trim().toLowerCase()
+  const hubKind = syncStateOf ? HUB_KIND[kind] : undefined
+  const pullKey = (id: string) => `pull:${hubKind}:${id}`
+  const pull =
+    hubKind && onPull ? (id: string) => onPull(hubKind, id) : undefined
+  const push =
+    hubKind && onPush ? (id: string) => onPush(hubKind, id) : undefined
   const known = new Set(candidates.map((item) => item.id))
   const rows = [
     ...selected
@@ -1108,8 +1150,8 @@ function AssetPicker({
       return
     }
     const st = syncStateOf?.(id)
-    if (kind === "skills" && st === "hub_only" && onPullSkill) {
-      void onPullSkill(id).then((ok) => {
+    if (st === "hub_only" && pull) {
+      void pull(id).then((ok) => {
         if (ok) {
           onChange([...selected, id])
           setReloadTick((n) => n + 1)
@@ -1154,7 +1196,7 @@ function AssetPicker({
                   checked={selected.includes(item.id)}
                   disabled={
                     (unsafe && !selected.includes(item.id)) ||
-                    syncingKey === `pull:skill:${item.id}`
+                    syncingKey === pullKey(item.id)
                   }
                   onCheckedChange={() => toggle(item.id)}
                   aria-label={item.id}
@@ -1180,7 +1222,7 @@ function AssetPicker({
                 >
                   {item.id}
                 </button>
-                {syncingKey === `pull:skill:${item.id}` ? (
+                {syncingKey === pullKey(item.id) ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
                 ) : syncState === "hub_only" ? (
                   <Cloud
@@ -1221,15 +1263,15 @@ function AssetPicker({
         hubDescription={focusedCandidate?.description ?? null}
         canWriteHub={canWriteHub}
         syncingKey={syncingKey}
-        onPullSkill={
-          onPullSkill
-            ? async (skillId) => {
-                const ok = await onPullSkill(skillId)
+        onPull={
+          pull
+            ? async (assetId) => {
+                const ok = await pull(assetId)
                 if (ok) setReloadTick((n) => n + 1)
               }
             : undefined
         }
-        onPushSkill={onPushSkill}
+        onPush={push}
       />
     </div>
   )
@@ -1245,8 +1287,8 @@ function AssetDetail({
   hubDescription = null,
   canWriteHub = false,
   syncingKey = null,
-  onPullSkill,
-  onPushSkill,
+  onPull,
+  onPush,
 }: {
   kind: AssetKind
   id: string | null
@@ -1256,8 +1298,8 @@ function AssetDetail({
   hubDescription?: string | null
   canWriteHub?: boolean
   syncingKey?: string | null
-  onPullSkill?: (id: string) => Promise<void>
-  onPushSkill?: (id: string) => Promise<void>
+  onPull?: (id: string) => Promise<void>
+  onPush?: (id: string) => Promise<void>
 }) {
   const t = useTranslations("ExpertsSettings")
   const tHub = useTranslations("HubSync")
@@ -1298,30 +1340,33 @@ function AssetDetail({
         <span className="text-xs text-muted-foreground">
           {t("usedBy", { count: usage.get(id) ?? 0 })}
         </span>
-        {kind === "skills" && syncState === "diff" ? (
+        {syncState === "diff" ||
+        (syncState === "local_only" && canWriteHub && onPush) ? (
           <div className="ml-auto flex items-center gap-1.5">
-            <span className="text-xs text-amber-600 dark:text-amber-400">
-              {tHub("diffWithHub")}
-            </span>
-            {onPullSkill ? (
+            {syncState === "diff" ? (
+              <span className="text-xs text-amber-600 dark:text-amber-400">
+                {tHub("diffWithHub")}
+              </span>
+            ) : null}
+            {syncState === "diff" && onPull ? (
               <Button
                 size="sm"
                 variant="outline"
                 className="h-6 px-2 text-xs"
                 disabled={syncingKey !== null}
-                onClick={() => void onPullSkill(id)}
+                onClick={() => void onPull(id)}
               >
                 <CloudDownload className="mr-1 h-3 w-3" />
                 {tHub("pullFromHub")}
               </Button>
             ) : null}
-            {canWriteHub && onPushSkill ? (
+            {canWriteHub && onPush ? (
               <Button
                 size="sm"
                 variant="outline"
                 className="h-6 px-2 text-xs"
                 disabled={syncingKey !== null}
-                onClick={() => void onPushSkill(id)}
+                onClick={() => void onPush(id)}
               >
                 <CloudUpload className="mr-1 h-3 w-3" />
                 {tHub("pushToHub")}
@@ -1329,13 +1374,13 @@ function AssetDetail({
             ) : null}
           </div>
         ) : null}
-        {kind === "skills" && syncState === "hub_only" && onPullSkill ? (
+        {syncState === "hub_only" && onPull ? (
           <Button
             size="sm"
             variant="outline"
             className="ml-auto h-6 px-2 text-xs"
             disabled={syncingKey !== null}
-            onClick={() => void onPullSkill(id)}
+            onClick={() => void onPull(id)}
           >
             <CloudDownload className="mr-1 h-3 w-3" />
             {tHub("pullFromHub")}

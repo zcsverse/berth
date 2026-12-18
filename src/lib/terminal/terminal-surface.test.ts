@@ -76,13 +76,17 @@ describe("followBottomOnHistoryReset", () => {
     return term
   }
 
-  it("xterm alone leaves a scrolled-up viewport at the top after ED3", async () => {
+  // 上游基线：ED3 后回底部 xterm 6.1 自己做；退出全屏程序仍停在旧位置，靠 followBottomOnHistoryReset
+  it("xterm itself follows the bottom after ED3 but not after leaving the alternate screen", async () => {
     const term = await scrolledUpTerm()
     await write(term, piFullRedraw)
-    const buffer = term.buffer.active
-    expect(buffer.baseY).toBeGreaterThan(0)
-    expect(buffer.viewportY).toBe(0)
+    expect(term.buffer.active.viewportY).toBe(term.buffer.active.baseY)
     term.dispose()
+
+    const tui = await scrolledUpTerm()
+    await write(tui, "\x1b[?1049hvim\x1b[?1049l\r\n$ ")
+    expect(tui.buffer.active.viewportY).toBeLessThan(tui.buffer.active.baseY)
+    tui.dispose()
   })
 
   it("returns to following the bottom once the scrollback is cleared", async () => {
@@ -357,7 +361,11 @@ describe("bindTerminalImeWorkarounds (real xterm)", () => {
       addEventListener() {},
       removeEventListener() {},
     }))
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    // jsdom 没有 canvas；xterm 6.1 的 DOM 渲染器用 2D 上下文量字宽，给个最小桩
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      font: "",
+      measureText: (text: string) => ({ width: text.length * 8 }),
+    } as unknown as CanvasRenderingContext2D)
     const host = document.createElement("div")
     document.body.appendChild(host)
     const term = new Terminal()

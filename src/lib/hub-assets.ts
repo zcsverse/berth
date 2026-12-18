@@ -44,6 +44,12 @@ export interface SharedSkillMeta {
   contentHash?: string
 }
 
+export interface SharedMcpMeta {
+  name?: string
+  fileCount?: number
+  contentHash?: string
+}
+
 /** 单条资产与 Hub 的轻量 hash 比对状态（零正文下载）。 */
 export type HubAssetSyncState = "synced" | "diff" | "hub_only" | "local_only"
 
@@ -59,10 +65,41 @@ function computeSyncState(
   return "synced"
 }
 
+type SyncMap<M> = Map<
+  string,
+  { state: HubAssetSyncState; hubHeader?: SyncItemHeader<M> }
+>
+
+/** 本机与 Hub 两边按 id 合并出每项的同步状态。 */
+function buildSyncMap<M extends { contentHash?: string }>(
+  hub: SyncItemHeader<M>[],
+  local: { id: string; contentHash: string | null }[]
+): SyncMap<M> {
+  const map: SyncMap<M> = new Map()
+  const hubById = new Map(hub.map((h) => [h.id, h]))
+  const localById = new Map(local.map((a) => [a.id, a]))
+  for (const id of new Set([...hubById.keys(), ...localById.keys()])) {
+    const item = localById.get(id)
+    const header = hubById.get(id)
+    map.set(id, {
+      state: computeSyncState(item?.contentHash, Boolean(item), header),
+      hubHeader: header,
+    })
+  }
+  return map
+}
+
+function liveSorted<M>(headers: SyncItemHeader<M>[]): SyncItemHeader<M>[] {
+  return headers
+    .filter((h) => !h.deleted)
+    .sort((a, b) => a.id.localeCompare(b.id))
+}
+
 const EMPTY_LOCAL: LocalHubAssetsSnapshot = {
   experts: [],
   prompts: [],
   skills: [],
+  mcp: [],
 }
 
 /**
@@ -81,6 +118,9 @@ export function useSharedHubAssets() {
   const [skillHeaders, setSkillHeaders] = useState<
     SyncItemHeader<SharedSkillMeta>[]
   >([])
+  const [mcpHeaders, setMcpHeaders] = useState<SyncItemHeader<SharedMcpMeta>[]>(
+    []
+  )
   const [localAssets, setLocalAssets] =
     useState<LocalHubAssetsSnapshot>(EMPTY_LOCAL)
   const [loading, setLoading] = useState(true)
@@ -90,7 +130,7 @@ export function useSharedHubAssets() {
   const reloadLocal = useCallback(async () => {
     try {
       const next = await hubSyncListLocalAssets()
-      setLocalAssets(next)
+      setLocalAssets({ ...next, mcp: next.mcp ?? [] })
     } catch {
       // 忽略测试或非桌面环境扫描错误
     }
@@ -99,13 +139,15 @@ export function useSharedHubAssets() {
   const syncAll = useCallback(async () => {
     const seq = ++fetchSeqRef.current
     try {
-      const [nextStatus, experts, prompts, skills, local] = await Promise.all([
-        hubSyncStatus(),
-        hubSyncList<SharedExpertMeta>("expert"),
-        hubSyncList<SharedPromptMeta>("prompt"),
-        hubSyncList<SharedSkillMeta>("skill"),
-        hubSyncListLocalAssets().catch(() => EMPTY_LOCAL),
-      ])
+      const [nextStatus, experts, prompts, skills, mcp, local] =
+        await Promise.all([
+          hubSyncStatus(),
+          hubSyncList<SharedExpertMeta>("expert"),
+          hubSyncList<SharedPromptMeta>("prompt"),
+          hubSyncList<SharedSkillMeta>("skill"),
+          hubSyncList<SharedMcpMeta>("mcp"),
+          hubSyncListLocalAssets().catch(() => EMPTY_LOCAL),
+        ])
       if (seq !== fetchSeqRef.current) return
       const nextSession = getHubSessionKey(nextStatus)
       const sameSession = sessionKeyRef.current === nextSession
@@ -120,7 +162,11 @@ export function useSharedHubAssets() {
       setSkillHeaders((prev) =>
         mergeCatalogSnapshotMonotonic(prev, skills, sameSession)
       )
-      setLocalAssets(local)
+      setMcpHeaders((prev) =>
+        mergeCatalogSnapshotMonotonic(prev, mcp, sameSession)
+      )
+      // 旧宿主不返回 mcp
+      setLocalAssets({ ...local, mcp: local.mcp ?? [] })
     } catch {
       // 离线或未配置时静默保持空态
     } finally {
@@ -166,6 +212,13 @@ export function useSharedHubAssets() {
                 header as SyncItemHeader<SharedSkillMeta>
               )
             )
+          } else if (header.kind === "mcp") {
+            setMcpHeaders((prev) =>
+              mergeSyncHeaderMonotonic(
+                prev,
+                header as SyncItemHeader<SharedMcpMeta>
+              )
+            )
           }
         })
         const offSynced = await subscribeHubSyncCatalogSynced(() => {
@@ -183,94 +236,34 @@ export function useSharedHubAssets() {
   }, [syncAll])
 
   const sharedExperts = useMemo(
-    () =>
-      expertHeaders
-        .filter((h) => !h.deleted)
-        .sort((a, b) => a.id.localeCompare(b.id)),
+    () => liveSorted(expertHeaders),
     [expertHeaders]
   )
   const sharedPrompts = useMemo(
-    () =>
-      promptHeaders
-        .filter((h) => !h.deleted)
-        .sort((a, b) => a.id.localeCompare(b.id)),
+    () => liveSorted(promptHeaders),
     [promptHeaders]
   )
-  const sharedSkills = useMemo(
-    () =>
-      skillHeaders
-        .filter((h) => !h.deleted)
-        .sort((a, b) => a.id.localeCompare(b.id)),
-    [skillHeaders]
-  )
+  const sharedSkills = useMemo(() => liveSorted(skillHeaders), [skillHeaders])
+  const sharedMcp = useMemo(() => liveSorted(mcpHeaders), [mcpHeaders])
 
   const hubConfigured = Boolean(status?.configured)
 
-  const expertSyncMap = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        state: HubAssetSyncState
-        hubHeader?: SyncItemHeader<SharedExpertMeta>
-      }
-    >()
-    const hubById = new Map(sharedExperts.map((h) => [h.id, h]))
-    const localById = new Map(localAssets.experts.map((a) => [a.id, a]))
-    const ids = new Set([...hubById.keys(), ...localById.keys()])
-    for (const id of ids) {
-      const local = localById.get(id)
-      const hub = hubById.get(id)
-      map.set(id, {
-        state: computeSyncState(local?.contentHash, Boolean(local), hub),
-        hubHeader: hub,
-      })
-    }
-    return map
-  }, [localAssets.experts, sharedExperts])
-
-  const promptSyncMap = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        state: HubAssetSyncState
-        hubHeader?: SyncItemHeader<SharedPromptMeta>
-      }
-    >()
-    const hubById = new Map(sharedPrompts.map((h) => [h.id, h]))
-    const localById = new Map(localAssets.prompts.map((a) => [a.id, a]))
-    const ids = new Set([...hubById.keys(), ...localById.keys()])
-    for (const id of ids) {
-      const local = localById.get(id)
-      const hub = hubById.get(id)
-      map.set(id, {
-        state: computeSyncState(local?.contentHash, Boolean(local), hub),
-        hubHeader: hub,
-      })
-    }
-    return map
-  }, [localAssets.prompts, sharedPrompts])
-
-  const skillSyncMap = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        state: HubAssetSyncState
-        hubHeader?: SyncItemHeader<SharedSkillMeta>
-      }
-    >()
-    const hubById = new Map(sharedSkills.map((h) => [h.id, h]))
-    const localById = new Map(localAssets.skills.map((a) => [a.id, a]))
-    const ids = new Set([...hubById.keys(), ...localById.keys()])
-    for (const id of ids) {
-      const local = localById.get(id)
-      const hub = hubById.get(id)
-      map.set(id, {
-        state: computeSyncState(local?.contentHash, Boolean(local), hub),
-        hubHeader: hub,
-      })
-    }
-    return map
-  }, [localAssets.skills, sharedSkills])
+  const expertSyncMap = useMemo(
+    () => buildSyncMap(sharedExperts, localAssets.experts),
+    [localAssets.experts, sharedExperts]
+  )
+  const promptSyncMap = useMemo(
+    () => buildSyncMap(sharedPrompts, localAssets.prompts),
+    [localAssets.prompts, sharedPrompts]
+  )
+  const skillSyncMap = useMemo(
+    () => buildSyncMap(sharedSkills, localAssets.skills),
+    [localAssets.skills, sharedSkills]
+  )
+  const mcpSyncMap = useMemo(
+    () => buildSyncMap(sharedMcp, localAssets.mcp),
+    [localAssets.mcp, sharedMcp]
+  )
 
   const hubOnlyExperts = useMemo(() => {
     const localIds = new Set(localAssets.experts.map((a) => a.id))
@@ -281,6 +274,11 @@ export function useSharedHubAssets() {
     const localIds = new Set(localAssets.skills.map((a) => a.id))
     return sharedSkills.filter((h) => !localIds.has(h.id))
   }, [localAssets.skills, sharedSkills])
+
+  const hubOnlyMcp = useMemo(() => {
+    const localIds = new Set(localAssets.mcp.map((a) => a.id))
+    return sharedMcp.filter((h) => !localIds.has(h.id))
+  }, [localAssets.mcp, sharedMcp])
 
   const publishAsset = useCallback(
     async (params: {
@@ -343,9 +341,11 @@ export function useSharedHubAssets() {
     sharedSkills,
     hubOnlyExperts,
     hubOnlySkills,
+    hubOnlyMcp,
     expertSyncMap,
     promptSyncMap,
     skillSyncMap,
+    mcpSyncMap,
     localAssets,
     publishAsset,
     applyAsset,

@@ -15,6 +15,7 @@ vi.mock("./pdf-source", () => ({
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: {},
   PDFDataRangeTransport: class {},
+  VerbosityLevel: { ERRORS: 0, WARNINGS: 1 },
   getDocument,
 }))
 
@@ -156,6 +157,7 @@ describe("openPdfDocument", () => {
         length: 10,
         disableStream: true,
         rangeChunkSize: 256 * 1024,
+        verbosity: 0,
       })
     )
     // 桌面端照常后台预取；远程浏览器才关

@@ -1266,6 +1266,15 @@ pub struct LocalHubAssetsSnapshot {
     pub experts: Vec<LocalExpertAsset>,
     pub prompts: Vec<LocalPromptAsset>,
     pub skills: Vec<LocalSkillAsset>,
+    pub mcp: Vec<LocalMcpAsset>,
+}
+
+/// 本机 MCP：`mcp/<id>.json` 加可选的同名脚本目录 `mcp/<id>/`。`content_hash` 为空表示目录不能轻量同步（含二进制或超限）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMcpAsset {
+    pub id: String,
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1355,6 +1364,18 @@ fn extract_skill_description(skill_md: &str) -> Option<String> {
 fn collect_skill_text_files(
     skill_dir: &Path,
 ) -> Result<(BTreeMap<String, String>, usize), String> {
+    let collected = collect_text_files(skill_dir, |_| false)?;
+    if collected.0.is_empty() {
+        return Err("Skill 目录为空或无有效文本文件".into());
+    }
+    Ok(collected)
+}
+
+/// 递归收集目录里的纯文本文件（相对路径 → 内容）；`skip` 为 true 的文件名不收录。
+fn collect_text_files(
+    skill_dir: &Path,
+    skip: impl Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, String>, usize), String> {
     let mut files = BTreeMap::new();
     let mut total_bytes = 0usize;
     let mut stack = vec![skill_dir.to_path_buf()];
@@ -1373,14 +1394,18 @@ fn collect_skill_text_files(
             }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == ".git" || name_str == "node_modules" || name_str == ".DS_Store" {
+            if name_str == ".git"
+                || name_str == "node_modules"
+                || name_str == ".DS_Store"
+                || name_str == "__pycache__"
+            {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(path);
                 continue;
             }
-            if !meta.is_file() {
+            if !meta.is_file() || skip(&name_str) {
                 continue;
             }
             let size = meta.len() as usize;
@@ -1411,9 +1436,6 @@ fn collect_skill_text_files(
         }
     }
 
-    if files.is_empty() {
-        return Err("Skill 目录为空或无有效文本文件".into());
-    }
     Ok((files, total_bytes))
 }
 
@@ -1455,11 +1477,113 @@ fn hash_skill_files(files: &BTreeMap<String, String>) -> String {
     short_sha256_hex(hasher)
 }
 
+/// MCP 脚本目录里的运行产物（调用日志等）一直在变，不随配置同步。
+// ponytail: 按扩展名排除运行日志；MCP 有别的运行数据再加，或改成目录里声明同步清单。
+fn is_mcp_runtime_file(name: &str) -> bool {
+    name.ends_with(".jsonl") || name.ends_with(".log") || name.ends_with(".pyc")
+}
+
+/// 读本机 MCP：配置 JSON 与同名目录的文本文件（目录可没有）。
+fn collect_mcp(home: &Path, id: &str) -> Result<(Value, BTreeMap<String, String>), String> {
+    let raw = std::fs::read_to_string(home.join("mcp").join(format!("{id}.json")))
+        .map_err(|err| format!("读取本机 MCP 失败: {err}"))?;
+    let config: Value =
+        serde_json::from_str(&raw).map_err(|err| format!("解析本机 MCP 失败: {err}"))?;
+    let dir = home.join("mcp").join(id);
+    let files = if dir.is_dir() {
+        collect_text_files(&dir, is_mcp_runtime_file)?.0
+    } else {
+        BTreeMap::new()
+    };
+    Ok((config, files))
+}
+
+fn hash_mcp_asset(config: &Value, files: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(serde_json::to_string(config).unwrap_or_default().as_bytes());
+    hasher.update([0]);
+    for (rel, text) in files {
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(text.as_bytes());
+        hasher.update([0]);
+    }
+    short_sha256_hex(hasher)
+}
+
+async fn publish_single_mcp_to_hub(
+    home: &Path,
+    engine: &HubSyncEngine,
+    mcp_id: &str,
+    explicit_base_rev: Option<u64>,
+) -> Result<HubSyncWriteResult, HubSyncCommandError> {
+    let id = validate_asset_id(mcp_id)?;
+    let (config, files) = collect_mcp(home, id).map_err(|message| HubSyncCommandError {
+        code: "hub_error",
+        message,
+    })?;
+    let kind = SyncKind::Custom("mcp".into());
+    let base_rev = resolve_base_rev(engine, &kind, id, explicit_base_rev);
+    let meta = json!({
+        "name": id,
+        "fileCount": files.len(),
+        "contentHash": hash_mcp_asset(&config, &files),
+    });
+    // 私人组网 Hub 可信：配置原样上传（含密钥），与模型服务商同一信任模型。
+    let body = json!({ "config": config, "files": files });
+    engine
+        .put_item(kind, id, base_rev, meta, body)
+        .await
+        .map_err(Into::into)
+}
+
+async fn apply_single_mcp_from_hub(
+    home: &Path,
+    engine: &HubSyncEngine,
+    mcp_id: &str,
+) -> Result<Vec<String>, HubSyncCommandError> {
+    let clean_id = validate_asset_id(mcp_id)?;
+    let read = engine.get_item(SyncKind::Custom("mcp".into()), clean_id).await?;
+    let Some(item) = read.item else {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("Hub 上未找到 MCP: {clean_id}"),
+        });
+    };
+    let Some(config) = item.body.get("config").filter(|value| value.is_object()) else {
+        return Err(HubSyncCommandError {
+            code: "hub_error",
+            message: format!("Hub MCP 数据格式无效: {clean_id}"),
+        });
+    };
+    let mut written = Vec::new();
+    let dir = home.join("mcp").join(clean_id);
+    if let Some(files) = item.body.get("files").and_then(Value::as_object) {
+        for (rel_path, content) in files {
+            let safe_rel = validate_relative_skill_path(rel_path)?;
+            let Some(text) = content.as_str() else {
+                continue;
+            };
+            write_file_atomic(&dir.join(&safe_rel), text.as_bytes())?;
+            written.push(format!("mcp/{clean_id}/{rel_path}"));
+        }
+    }
+    // 脚本先落盘、配置最后写：配置出现时它引用的脚本已经在了。
+    let json = serde_json::to_vec_pretty(config).map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("序列化 MCP 配置失败: {err}"),
+    })?;
+    write_file_atomic(&home.join("mcp").join(format!("{clean_id}.json")), &json)?;
+    written.push(format!("mcp/{clean_id}.json"));
+    Ok(written)
+}
+
 fn sync_kind_for_asset(asset_kind: &str) -> Result<SyncKind, HubSyncCommandError> {
     match asset_kind {
         "expert" => Ok(SyncKind::Expert),
         "prompt" => Ok(SyncKind::Custom("prompt".into())),
         "skill" => Ok(SyncKind::Custom("skill".into())),
+        "mcp" => Ok(SyncKind::Custom("mcp".into())),
         other => Err(HubSyncCommandError {
             code: "hub_error",
             message: format!("不支持的资产类型: {other}"),
@@ -1634,6 +1758,30 @@ pub async fn list_local_assets_core(
             snapshot.skills.sort_by(|a, b| a.id.cmp(&b.id));
         }
 
+        // 4. MCP：mcp/*.json（同名目录随配置一起算）
+        if let Ok(entries) = std::fs::read_dir(base.join("mcp")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if validate_asset_id(id).is_err() {
+                    continue;
+                }
+                let content_hash = collect_mcp(&base, id)
+                    .ok()
+                    .map(|(config, files)| hash_mcp_asset(&config, &files));
+                snapshot.mcp.push(LocalMcpAsset {
+                    id: id.to_string(),
+                    content_hash,
+                });
+            }
+            snapshot.mcp.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+
         snapshot
     })
     .await
@@ -1805,9 +1953,12 @@ pub async fn publish_asset_core(
                 bundled_skills_skipped: Vec::new(),
             })
         }
-        "skill" => {
-            let write_result =
-                publish_single_skill_to_hub(home, engine, &clean_id, base_rev).await?;
+        "skill" | "mcp" => {
+            let write_result = if asset_kind == "mcp" {
+                publish_single_mcp_to_hub(home, engine, &clean_id, base_rev).await?
+            } else {
+                publish_single_skill_to_hub(home, engine, &clean_id, base_rev).await?
+            };
             Ok(PublishHubAssetResult {
                 write_result,
                 bundled_skills_published: Vec::new(),
@@ -1821,7 +1972,7 @@ pub async fn publish_asset_core(
     }
 }
 
-/// 接入 Hub 并在线时，自动将本机独有（Hub 上尚不存在）的专家、提示词与轻量 Skills 登记到 Hub。
+/// 接入 Hub 并在线时，自动将本机独有（Hub 上尚不存在）的专家、提示词、轻量 Skills 与 MCP 登记到 Hub。
 /// - Hub 已有同名条目时绝不静默覆盖（哪怕内容 hash 不同），留给前端通过 `contentHash` 提示差异由用户决定。
 pub async fn reconcile_local_hub_assets(home: &Path, engine: &HubSyncEngine) {
     let status = engine.status();
@@ -1872,6 +2023,19 @@ pub async fn reconcile_local_hub_assets(home: &Path, engine: &HubSyncEngine) {
             false,
         )
         .await;
+    }
+
+    let existing_mcp: std::collections::HashSet<String> = engine
+        .list_catalog(Some(SyncKind::Custom("mcp".into())))
+        .into_iter()
+        .filter(|h| !h.deleted)
+        .map(|h| h.id)
+        .collect();
+    for item in &local.mcp {
+        if item.content_hash.is_none() || existing_mcp.contains(&item.id) {
+            continue;
+        }
+        let _ = publish_single_mcp_to_hub(home, engine, &item.id, None).await;
     }
 
     let existing_experts: std::collections::HashSet<String> = engine
@@ -2004,6 +2168,24 @@ pub async fn apply_asset_core(
                 }
             }
 
+            // 引用的 MCP 本机没有就一起拉下来；本机已有的不动（可能按这台设备调过路径）。
+            for mcp_id in config
+                .get("mcp")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if validate_asset_id(mcp_id).is_err()
+                    || home.join("mcp").join(format!("{mcp_id}.json")).exists()
+                {
+                    continue;
+                }
+                if let Ok(mut paths) = apply_single_mcp_from_hub(home, engine, mcp_id).await {
+                    written_files.append(&mut paths);
+                }
+            }
+
             Ok(ApplyHubAssetResult {
                 asset_kind,
                 id: clean_id,
@@ -2036,8 +2218,12 @@ pub async fn apply_asset_core(
                 skipped_skills: Vec::new(),
             })
         }
-        "skill" => {
-            let written_files = apply_single_skill_from_hub(home, engine, &clean_id).await?;
+        "skill" | "mcp" => {
+            let written_files = if asset_kind == "mcp" {
+                apply_single_mcp_from_hub(home, engine, &clean_id).await?
+            } else {
+                apply_single_skill_from_hub(home, engine, &clean_id).await?
+            };
             Ok(ApplyHubAssetResult {
                 asset_kind,
                 id: clean_id,
@@ -2473,6 +2659,87 @@ mod tests {
         );
 
         hub.shutdown().await.expect("shutdown hub");
+    }
+
+    #[tokio::test]
+    async fn mcp_syncs_with_its_scripts_and_comes_along_with_a_pulled_expert() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use berth_mesh::hub::{HubConfig, HubServer};
+        use berth_mesh::{join_hub, HubSyncCacheConfig};
+
+        let hub_dir = tempfile::tempdir().expect("hub dir");
+        let dev_a_dir = tempfile::tempdir().expect("dev a dir");
+        let dev_b_dir = tempfile::tempdir().expect("dev b dir");
+        let home_a = tempfile::tempdir().expect("home a");
+        let home_b = tempfile::tempdir().expect("home b");
+        let hub = HubServer::start(HubConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            hub_dir.path().to_path_buf(),
+        ))
+        .await
+        .expect("start hub");
+        let token = hub
+            .store()
+            .create_token(Some("mcp-test".into()), Some(3600))
+            .expect("create token")
+            .token;
+        let hub_url = format!("http://{}", hub.api_addr());
+        join_hub(dev_a_dir.path(), &hub_url, &token, "dev-a", "0.42.0")
+            .await
+            .expect("join a");
+        join_hub(dev_b_dir.path(), &hub_url, &token, "dev-b", "0.42.0")
+            .await
+            .expect("join b");
+        let engine_a = HubSyncEngine::open(dev_a_dir.path(), HubSyncCacheConfig::default())
+            .expect("open a");
+        let engine_b = HubSyncEngine::open(dev_b_dir.path(), HubSyncCacheConfig::default())
+            .expect("open b");
+        engine_a.sync_once().await.expect("sync a");
+
+        // 设备 A：带密钥的 MCP 和它的脚本目录（含运行日志与字节码），以及引用它的专家。
+        let a = home_a.path();
+        std::fs::create_dir_all(a.join("mcp/tool/__pycache__")).unwrap();
+        std::fs::create_dir_all(a.join("experts")).unwrap();
+        std::fs::write(
+            a.join("mcp/tool.json"),
+            r#"{"command":"python3","args":["${BERTH_HOME}/mcp/tool/server.py"],"env":{"KEY":"secret"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a.join("mcp/tool/server.py"), "print('hi')\n").unwrap();
+        std::fs::write(a.join("mcp/tool/calls.jsonl"), "{}\n").unwrap();
+        std::fs::write(a.join("mcp/tool/__pycache__/server.pyc"), [0u8, 1, 2]).unwrap();
+        std::fs::write(a.join("mcp/keep.json"), r#"{"command":"a-version"}"#).unwrap();
+        std::fs::write(
+            a.join("experts/dev.json"),
+            r#"{"name":"Dev","mcp":["tool","keep"]}"#,
+        )
+        .unwrap();
+        let local_a = list_local_assets_core(a).await.unwrap();
+        let hash_a = local_a.mcp.iter().find(|m| m.id == "tool").unwrap().content_hash.clone();
+        assert!(hash_a.is_some(), "运行日志和字节码不应让 MCP 无法同步");
+        reconcile_local_hub_assets(a, &engine_a).await;
+
+        // 设备 B：已有按本机调过的 keep，拉专家时只补缺的 tool。
+        let b = home_b.path();
+        std::fs::create_dir_all(b.join("mcp")).unwrap();
+        std::fs::write(b.join("mcp/keep.json"), r#"{"command":"b-version"}"#).unwrap();
+        engine_b.sync_once().await.expect("sync b");
+        let applied = apply_asset_core(b, &engine_b, "expert".into(), "dev".into(), false)
+            .await
+            .unwrap();
+        assert!(applied.written_files.contains(&"mcp/tool.json".to_string()));
+        assert!(std::fs::read_to_string(b.join("mcp/tool.json")).unwrap().contains("secret"));
+        assert_eq!(std::fs::read_to_string(b.join("mcp/tool/server.py")).unwrap(), "print('hi')\n");
+        assert!(!b.join("mcp/tool/calls.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(b.join("mcp/keep.json")).unwrap(),
+            r#"{"command":"b-version"}"#
+        );
+        // 两台设备内容一致：hash 相同，界面显示已同步而不是「与 Hub 不同」。
+        let local_b = list_local_assets_core(b).await.unwrap();
+        assert_eq!(local_b.mcp.iter().find(|m| m.id == "tool").unwrap().content_hash, hash_a);
     }
 
     #[tokio::test]

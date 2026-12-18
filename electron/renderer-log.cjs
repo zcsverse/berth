@@ -5,16 +5,27 @@ const path = require("node:path")
 
 const FILE_RE = /^renderer\.\d{4}-\d{2}-\d{2}\.log$/
 const MAX_MESSAGE = 4000
+const MAX_DAY_BYTES = 10 * 1024 * 1024
 
 /**
  * 主窗口 warning / error 级 console 消息按天（UTC，与宿主 tracing 轮转一致）落盘到
  * `<logsDir>/renderer.YYYY-MM-DD.log`，设置 → 日志页直接可见。
  * 宿主轮转只清理自己前缀的文件，所以每天首次打开时这里自己保留最新 `keep` 个。
+ * 连续相同的消息只记第一条，换消息时补一行重复次数；单天写满 `maxDayBytes` 留一行标记后停写到次日（#20）。
  * ponytail: 宿主握手前（getDir 为空）的消息直接丢弃，早期启动报错仍看 G1 状态快照。
+ * ponytail: 只合并「连续」重复，交替刷屏的两条靠单天上限兜底。
  */
-function createRendererLog({ getDir, keep = 30, now = () => new Date() }) {
+function createRendererLog({
+  getDir,
+  keep = 30,
+  maxDayBytes = MAX_DAY_BYTES,
+  now = () => new Date(),
+}) {
   let stream = null
   let openKey = ""
+  let bytes = 0
+  let last = ""
+  let repeats = 0
 
   // 当天文件算在 keep 里：其余文件只留最新 keep-1 个
   function prune(dir, current) {
@@ -34,16 +45,20 @@ function createRendererLog({ getDir, keep = 30, now = () => new Date() }) {
   function ensureStream(dir, day) {
     const key = `${dir}\u0000${day}`
     if (stream && openKey === key) return stream
+    if (stream) flushRepeats(stream, now().toISOString())
     stream?.end()
     stream = null
     openKey = key
+    last = ""
+    repeats = 0
     try {
       fs.mkdirSync(dir, { recursive: true })
       const name = `renderer.${day}.log`
       prune(dir, name)
-      stream = fs.createWriteStream(path.join(dir, name), {
-        flags: "a",
-      })
+      const file = path.join(dir, name)
+      // 重启后接着算当天已写的量
+      bytes = fs.existsSync(file) ? fs.statSync(file).size : 0
+      stream = fs.createWriteStream(file, { flags: "a" })
       stream.on("error", () => {
         stream = null
       })
@@ -53,23 +68,52 @@ function createRendererLog({ getDir, keep = 30, now = () => new Date() }) {
     return stream
   }
 
+  function emit(out, line) {
+    if (bytes >= maxDayBytes) return
+    const len = Buffer.byteLength(line)
+    if (bytes + len >= maxDayBytes)
+      line = `${now().toISOString()} … 当天渲染日志已达上限，停写到次日\n`
+    bytes += len
+    out.write(line)
+  }
+
+  function flushRepeats(out, stamp) {
+    if (repeats > 0) emit(out, `${stamp} … 上条重复 ${repeats} 次\n`)
+    repeats = 0
+  }
+
   return {
     /** details 即 Electron 35 `console-message` 的事件参数（level/message/sourceId/lineNumber）。 */
     write(details) {
       const level = details?.level
       if (level !== "warning" && level !== "error") return
+      // Chromium 对每个非 2xx 请求打的网络噪音：业务错误走 422，宿主日志已按错误码分级记过
+      if (String(details.message ?? "").startsWith("Failed to load resource:"))
+        return
       const dir = getDir()
       if (!dir) return
       const at = now()
       const out = ensureStream(dir, at.toISOString().slice(0, 10))
       if (!out) return
-      const text = String(details.message ?? "").slice(0, MAX_MESSAGE)
+      // 一条记录一行：堆栈里的换行转义成字面 \n，按行 grep / 解析不被拆散
+      const text = String(details.message ?? "")
+        .slice(0, MAX_MESSAGE)
+        .replace(/\r?\n/g, "\\n")
       const where = details.sourceId
         ? ` (${details.sourceId}:${details.lineNumber ?? 0})`
         : ""
-      out.write(`${at.toISOString()} ${level.toUpperCase()} ${text}${where}\n`)
+      const body = `${level.toUpperCase()} ${text}${where}`
+      const stamp = at.toISOString()
+      if (body === last) {
+        repeats += 1
+        return
+      }
+      flushRepeats(out, stamp)
+      last = body
+      emit(out, `${stamp} ${body}\n`)
     },
     close() {
+      if (stream) flushRepeats(stream, now().toISOString())
       stream?.end()
       stream = null
       openKey = ""

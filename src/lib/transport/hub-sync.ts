@@ -427,7 +427,7 @@ export function isHubSyncOfflineError(error: unknown): boolean {
 }
 
 /** 本机专家 / 提示词 / Skills 轻量摘要快照。 */
-export type HubAssetKind = "expert" | "prompt" | "skill"
+export type HubAssetKind = "expert" | "prompt" | "skill" | "mcp"
 
 export interface LocalExpertAsset {
   id: string
@@ -450,10 +450,17 @@ export interface LocalSkillAsset {
   contentHash: string | null
 }
 
+/** 本机 MCP（配置加同名脚本目录）；`contentHash` 为空表示不能轻量同步。 */
+export interface LocalMcpAsset {
+  id: string
+  contentHash: string | null
+}
+
 export interface LocalHubAssetsSnapshot {
   experts: LocalExpertAsset[]
   prompts: LocalPromptAsset[]
   skills: LocalSkillAsset[]
+  mcp: LocalMcpAsset[]
 }
 
 export interface PublishHubAssetResult {

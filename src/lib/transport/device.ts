@@ -541,10 +541,7 @@ export function deviceSession(
           }
           const electronBridge = getElectronDesktopBridge()
           if (electronBridge && isLocalDesktop()) {
-            const base =
-              (typeof electronBridge.getHostBaseUrl === "function"
-                ? electronBridge.getHostBaseUrl()
-                : "") || electronBridge.hostBaseUrl
+            const base = electronBridge.getHostBaseUrl()
             return `${base.replace(/\/+$/, "")}/__berth/device/${deviceId}`
           }
           return `http://localhost:${value}`
@@ -553,11 +550,7 @@ export function deviceSession(
       eventsMuxOrigin() {
         const electronBridge = getElectronDesktopBridge()
         if (electronBridge && isLocalDesktop()) {
-          return (
-            (typeof electronBridge.getHostBaseUrl === "function"
-              ? electronBridge.getHostBaseUrl()
-              : "") || electronBridge.hostBaseUrl
-          )
+          return electronBridge.getHostBaseUrl()
         }
         return undefined
       },

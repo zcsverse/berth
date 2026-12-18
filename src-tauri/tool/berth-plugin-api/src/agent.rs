@@ -398,7 +398,10 @@ fn load_expert(home: &Path, expert_id: &str) -> Result<Value, String> {
     for (kind, items) in table.asset_refs() {
         let mut group = Vec::new();
         for item in items {
-            let path = resolve(kind, item)?;
+            let path = match experts::resolve_asset(home, kind, item) {
+                Err("missing") if experts::is_device_local(kind) => continue,
+                other => other.map_err(|code| format!("{kind}/{item}: {code}"))?,
+            };
             let mut entry = json!({ "name": item, "path": path.to_string_lossy() });
             if kind == "mcp" {
                 let spec = expand_env(neutral_mcp(read_json(&path)?), home, &id)?;
@@ -959,6 +962,12 @@ mod tests {
         assert_eq!(expert["assets"]["demo"][0]["name"], json!("a"));
         assert!(expert["assets"]["demo"][0]["path"].as_str().unwrap().ends_with("demo/a"));
         assert_eq!(expert["skills"], json!([]));
+
+        // 本机没有的 skill / MCP（别的设备同步来的）启动时跳过，不拒绝启动。
+        write("synced", r#"{"name":"S","skills":["elsewhere"],"mcp":["elsewhere"]}"#);
+        let expert = load_expert(root, "synced").unwrap();
+        assert_eq!(expert["skills"], json!([]));
+        assert_eq!(expert["mcp"], json!({}));
 
         write("typo", r#"{"name":"T","dmeo":["a"]}"#);
         assert!(load_expert(root, "typo").unwrap_err().contains("dmeo/a"));

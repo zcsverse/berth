@@ -509,4 +509,39 @@ describe("BrowserWorkspaceView 文档上下文同步", () => {
     await flush(0)
     expect(mocks.reportSelection).toHaveBeenLastCalledWith(null)
   })
+
+  it("可见但失去 active（切项目 / 分屏点另一侧）时网页与地址栏仍显示", async () => {
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({
+        left: 10,
+        top: 20,
+        width: 800,
+        height: 600,
+      } as DOMRect)
+    const tab = makeBrowserTab()
+    const view = render(<BrowserWorkspaceView tab={tab} visible active />)
+    await flush(0)
+
+    view.rerender(<BrowserWorkspaceView tab={tab} visible active={false} />)
+    await flush(0)
+    const bounds = mocks.browserAction.mock.calls
+      .map(([args]) => args)
+      .filter((args) => args.action === "bounds")
+    expect(bounds.at(-1)).toEqual(
+      expect.objectContaining({ visible: true, width: 800, height: 600 })
+    )
+    expect(screen.getByDisplayValue(tab.url)).toBeTruthy()
+
+    view.rerender(
+      <BrowserWorkspaceView tab={tab} visible={false} active={false} />
+    )
+    await flush(0)
+    const hidden = mocks.browserAction.mock.calls
+      .map(([args]) => args)
+      .filter((args) => args.action === "bounds")
+    expect(hidden.at(-1)).toEqual(expect.objectContaining({ visible: false }))
+    cleanup()
+    rect.mockRestore()
+  })
 })

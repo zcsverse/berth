@@ -1620,23 +1620,22 @@ async fn execute(
         if let InvokeResponse::Err(InvokeError(error)) = &response {
             let message = error.to_string();
             let code = error["code"].as_str().unwrap_or_default();
-            // 预期业务态（非系统故障）不打 warn，避免刷屏：
-            // - 关一个已经不在的终端：要的结果已经达成；
+            // 按错误码分：对象不在/已存在/非 Git 目录/本次 attach 已失效，是调用方要处理的业务态，
+            // 不是系统故障，只记 debug；其余（含参数错误、内部错误）才 warn。另有两类按命令放过：
             // - `terminal_list_sessions` 在按需启动的 termd 尚未拉起时探测；
-            // - 非 Git 目录查 git 状态/日志、普通文件不存在/已存在校验、工作区流未启动探测；
-            // - `device_fetch` 的失败（设备离线 `device.notConnected`、隧道传输错误）：后者由
-            //   `devices::workspace::fetch` 按设备去重记过；这里按命令去重，多台设备交替失败会重复刷屏。
-            let expected_non_error = (code == "terminal_not_found"
-                && matches!(
-                    cmd.as_str(),
-                    "terminal_detach" | "terminal_terminate" | "terminal_remove_record"
-                ))
-                || (code == "terminal_runtime_unavailable" && cmd == "terminal_list_sessions")
-                || (code == "not_a_git_repository" && matches!(cmd.as_str(), "git_status" | "git_log"))
-                || (code == "not_found"
-                    && matches!(cmd.as_str(), "read_file_for_edit" | "get_workspace_snapshot"))
-                || (code == "already_exists" && cmd == "create_file_tree_entry")
+            // - `device_fetch` 的失败（设备离线、隧道传输错误）由 `devices::workspace::fetch` 按设备去重记过。
+            let expected_non_error = matches!(
+                code,
+                "not_found"
+                    | "terminal_not_found"
+                    | "already_exists"
+                    | "not_a_git_repository"
+                    | "terminal_transport_disconnected"
+            ) || (code == "terminal_runtime_unavailable" && cmd == "terminal_list_sessions")
                 || (cmd == "device_fetch" && code != "invalid_input");
+            if expected_non_error {
+                tracing::debug!("[remote] {cmd}: {message}");
+            }
             if !expected_non_error && last.get(&cmd) != Some(&message) {
                 tracing::warn!("[remote] {cmd} failed: {message}");
                 // 命令名来自请求：超量就清空，不让它无界增长

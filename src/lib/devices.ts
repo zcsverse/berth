@@ -242,8 +242,6 @@ export interface DeviceState {
   /** 连不上时 ssh 的错误或 `device.*` 错误码 */
   message: string | null
   keyMissing: boolean
-  /** 实时往返时延（毫秒） */
-  rttMs?: number | null
   /** 当前传输通道（`ssh` / `quic` / `mesh`） */
   transport?: NodeTransportKind | null
   meshPath?: MeshPath
@@ -262,6 +260,8 @@ export const useDeviceSnapshotStore = create<{
   local: LocalDevice | null
   devices: Device[]
   statusOf: (device: Device) => DeviceState
+  /** 各设备最近一次心跳的往返时延（毫秒）；与 statusOf 分开，心跳不惊动只看在线状态的订阅方 */
+  rtt: Record<number, number | null>
   /** 重新检测并返回结果（状态同时写进 store）。 */
   recheck: (device: Device) => Promise<DeviceCheck>
   reload: () => void
@@ -270,6 +270,7 @@ export const useDeviceSnapshotStore = create<{
 }>()(() => ({
   local: null,
   devices: [],
+  rtt: {},
   meshController: null,
   statusOf: () => ({ state: "checking", message: null, keyMissing: false }),
   recheck: async () => ({ ok: false, message: null }),

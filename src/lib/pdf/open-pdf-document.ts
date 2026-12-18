@@ -92,8 +92,12 @@ async function openPdfDocumentAttempt(
   allowRetry: boolean
 ): Promise<PdfDocumentSession> {
   if (request.signal.aborted) throw new DOMException("Aborted", "AbortError")
-  const { getDocument, GlobalWorkerOptions, PDFDataRangeTransport } =
-    await import("pdfjs-dist/legacy/build/pdf.mjs")
+  const {
+    getDocument,
+    GlobalWorkerOptions,
+    PDFDataRangeTransport,
+    VerbosityLevel,
+  } = await import("pdfjs-dist/legacy/build/pdf.mjs")
   let source: PdfSource
   try {
     source = await openPdfSource(request.file)
@@ -159,7 +163,11 @@ async function openPdfDocumentAttempt(
     throw new Error("Unsupported PDF source kind")
   }
 
-  const loadingTask: PDFDocumentLoadingTask = getDocument(documentParams)
+  // 只记错误：默认 WARNINGS 会对每个畸形字形打一行（如 hstem 参数不足），单天把渲染日志撑到几十 MB（#20）
+  const loadingTask: PDFDocumentLoadingTask = getDocument({
+    ...documentParams,
+    verbosity: VerbosityLevel.ERRORS,
+  })
   failRangeLoad = (error) => {
     rangeError = error
     void loadingTask.destroy()

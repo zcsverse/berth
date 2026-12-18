@@ -66,14 +66,14 @@ describe("ActivityBar settings mode", () => {
   })
 })
 
-describe("ActivityBar running tasks badge", () => {
+describe("ActivityBar open tasks badge", () => {
   it("counts unarchived in-progress tasks of the active project", async () => {
     render(
       <NextIntlClientProvider locale="en" messages={en}>
         <ActivityBar />
       </NextIntlClientProvider>
     )
-    const badge = await screen.findByTitle("2 tasks in progress")
+    const badge = await screen.findByTitle("2 open tasks")
     expect(badge.textContent).toBe("2")
   })
 })

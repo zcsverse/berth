@@ -589,7 +589,11 @@ test("createElectronUpdaterProvider 未打包开发态返回 null，打包/注�
     updateInfo: { version: "0.43.0", releaseNotes: "Bug fixes & Electron G4" },
   }
   fakeAutoUpdater.checkForUpdates = async () => nextCheckResult
+  fakeAutoUpdater.getOrCreateDownloadHelper = async () => ({
+    clear: async () => order.push("clear-pending"),
+  })
   fakeAutoUpdater.downloadUpdate = async () => {
+    order.push("download")
     fakeAutoUpdater.emit("download-progress", { percent: 12.4 })
     fakeAutoUpdater.emit("download-progress", { percent: 67.8 })
     fakeAutoUpdater.emit("download-progress", { percent: 100 })
@@ -643,7 +647,14 @@ test("createElectronUpdaterProvider 未打包开发态返回 null，打包/注�
 
   // 重启安装必须先 stopHostGracefully 再 quitAndInstall(false, true)
   await controller.restart()
-  assert.deepEqual(order, ["stop-host", "quitAndInstall:false:true"])
+  // 启动时先清 pending/ 里的旧更新包，下载排在它之后
+  assert.deepEqual(order, [
+    "clear-pending",
+    "download",
+    "download",
+    "stop-host",
+    "quitAndInstall:false:true",
+  ])
 
   // 同版本时返回 idle
   nextCheckResult = { updateInfo: { version: "0.42.4" } }

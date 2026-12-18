@@ -377,6 +377,14 @@ jobs:
           [ -n "$deb" ] || { echo "::error::No .deb bundle found in electron/dist"; exit 1; }
           bash scripts/smoke-release-linux.sh "$deb"
 
+      # 冒烟装好的正式包上跑真实 Electron E2E：正式 CSP、网页 tab 显隐、终端 OSC 52、WebGL 上下文上限
+      - name: E2E test packaged Linux app
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BERTH_E2E_APP=/opt/Berth/berth xvfb-run -a node --test electron/e2e/*.e2e.mjs
+
       - name: Upload Electron bundles
         uses: actions/upload-artifact@v4
         with:

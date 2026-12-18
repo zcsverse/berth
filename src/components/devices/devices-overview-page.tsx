@@ -167,6 +167,7 @@ export function DevicesOverviewPage() {
   const recheck = useDeviceSnapshotStore((s) => s.recheck)
   const reload = useDeviceSnapshotStore((s) => s.reload)
   const meshController = useDeviceSnapshotStore((s) => s.meshController)
+  const rtt = useDeviceSnapshotStore((s) => s.rtt)
   const localFolders = useAppWorkspaceStore((s) => s.folders)
   const selected = useDevicesPanelStore((s) => s.selected) ?? 0
   const metrics = useDeviceMetricsStore((s) => s.byId)
@@ -457,6 +458,7 @@ export function DevicesOverviewPage() {
       : selectedDevice
         ? statusOf(selectedDevice)
         : { state: "offline" as const, message: null, keyMissing: false }
+  const selectedRtt = selectedDevice ? (rtt[selectedDevice.id] ?? null) : null
   // 在线状态以统一设备状态机（statusOf）为唯一权威，不因单次监控拉取失败误判整机离线。
   const selectedOffline = selected !== 0 && selectedState.state === "offline"
   const selectedHealth = useMemo(
@@ -1790,7 +1792,7 @@ export function DevicesOverviewPage() {
                     </span>
                   )}
                   <MeshPathBadge path={selectedState.meshPath} />
-                  {selectedDevice && selectedState.rttMs != null && (
+                  {selectedRtt != null && (
                     <span
                       className={cn(
                         "shrink-0 font-mono text-[11px]",
@@ -1799,7 +1801,7 @@ export function DevicesOverviewPage() {
                           : "text-muted-foreground"
                       )}
                     >
-                      {selectedState.rttMs} ms
+                      {selectedRtt} ms
                     </span>
                   )}
                   {overview?.activeTerminals != null &&

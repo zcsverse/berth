@@ -187,7 +187,8 @@ export function BrowserWorkspaceView({
     recordBrowserHistory(tab.url, tab.title)
   }, [tab.url, tab.title])
 
-  const nativeEligible = !remote && visible && active && !settingsActive
+  // 可见即显示；active 只管快捷键、文档上下文和选区（分屏/切项目时可见但不 active）
+  const nativeEligible = !remote && visible && !settingsActive
   const nativeEligibleRef = useRef(nativeEligible)
   useEffect(() => {
     nativeEligibleRef.current = nativeEligible
@@ -342,7 +343,9 @@ export function BrowserWorkspaceView({
       y: rect?.top ?? 0,
       width: rect?.width ?? 800,
       height: rect?.height ?? 600,
-      visible: Boolean(rect && rect.width >= 4 && rect.height >= 4),
+      visible: Boolean(
+        nativeEligibleRef.current && rect && rect.width >= 4 && rect.height >= 4
+      ),
       seq: nextPlacementSeq(),
     })
       .then(() =>
@@ -781,7 +784,7 @@ export function BrowserWorkspaceView({
   ])
 
   // 视口尺寸、Tab 切换、浮层状态变化时同步原生 WebView bounds / 显隐
-  const hasDownloadBar = !remote && active && latestDownload !== null
+  const hasDownloadBar = !remote && visible && latestDownload !== null
   useEffect(() => {
     if (remote) return
     syncBoundsNow()
@@ -1056,7 +1059,7 @@ export function BrowserWorkspaceView({
       data-pointer-mode="browser"
       className="flex h-full min-h-0 w-full flex-col bg-background"
     >
-      {active && (
+      {visible && (
         <>
           <FileViewerToolbar>
             <div className="relative flex h-full min-w-0 items-center gap-1 px-2">
@@ -1316,7 +1319,7 @@ export function BrowserWorkspaceView({
           />
         </>
       )}
-      {!remote && active && latestDownload && (
+      {!remote && visible && latestDownload && (
         <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 text-xs">
           {latestDownload.state === "completed" && latestDownload.path ? (
             <button
@@ -1373,7 +1376,7 @@ export function BrowserWorkspaceView({
           <RemoteBrowserCanvas
             tabId={tab.id}
             url={tab.url}
-            active={visible && active && !settingsActive}
+            active={visible && !settingsActive}
             refreshSignal={remoteRefresh}
           />
         ) : occluded && frozenFrame ? (

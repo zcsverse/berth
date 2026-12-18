@@ -274,6 +274,16 @@ CARGO_BUILD_JOBS=4 cargo clippy --all-targets --features test-utils -- -D warnin
 CARGO_BUILD_JOBS=4 cargo test --no-default-features --features test-utils --lib
 ```
 
+### 桌面端 E2E（真实 Electron）
+
+覆盖 jsdom 测不到的一类：正式 CSP、原生 WebContentsView 显隐、终端 OSC 52 接系统剪贴板、WebGL 上下文上限。
+用例在 `electron/e2e/`，全部数据目录、socket、HOME 都在临时目录，不碰正式版与 dev 实例；xvfb 下跑，不弹窗、不动本机剪贴板。
+
+```bash
+pnpm build && pnpm test:e2e                      # 仓库里的 out/ + 开发态宿主（Linux，需 xvfb）
+BERTH_E2E_APP=/opt/Berth/berth pnpm test:e2e     # 测已安装的正式包（发布流水线在冒烟后跑这一步）
+```
+
 ### 解析器快照
 
 输出变化时评审：

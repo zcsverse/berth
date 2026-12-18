@@ -452,6 +452,8 @@ describe("device terminal inventory", () => {
           berthDesktop: {
             isDesktop: true,
             hostBaseUrl: "http://127.0.0.1:45678",
+            getHostBaseUrl: () => "http://127.0.0.1:45678",
+            onHostChanged: () => () => {},
             reloadWindow: async () => {},
             getVersion: async () => "0.43.0",
             exit: async () => {},
@@ -596,6 +598,8 @@ describe("device terminal inventory", () => {
           berthDesktop: {
             isDesktop: true,
             hostBaseUrl: "http://127.0.0.1:45678",
+            getHostBaseUrl: () => "http://127.0.0.1:45678",
+            onHostChanged: () => () => {},
             reloadWindow: async () => {},
             getVersion: async () => "0.43.0",
             exit: async () => {},

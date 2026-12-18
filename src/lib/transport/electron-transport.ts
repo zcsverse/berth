@@ -178,10 +178,7 @@ export class ElectronTransport implements Transport {
       )
     }
     this.bridge = resolved
-    this.hostBaseUrl =
-      (typeof resolved.getHostBaseUrl === "function"
-        ? resolved.getHostBaseUrl()
-        : "") || resolved.hostBaseUrl
+    this.hostBaseUrl = resolved.getHostBaseUrl()
     this.session = createRemoteSession({
       base: () => this.hostBaseUrl,
       request: (path, init) =>
@@ -204,15 +201,13 @@ export class ElectronTransport implements Transport {
     })
 
     // 监听开发态宿主二进制热替换/重启事件，无缝切换到新端口与新凭证而不刷新窗口
-    if (typeof this.bridge.onHostChanged === "function") {
-      this.cleanupFns.push(
-        this.bridge.onHostChanged(({ hostBaseUrl }) => {
-          if (!hostBaseUrl || hostBaseUrl === this.hostBaseUrl) return
-          this.hostBaseUrl = hostBaseUrl
-          this.session.reconnect?.()
-        })
-      )
-    }
+    this.cleanupFns.push(
+      this.bridge.onHostChanged(({ hostBaseUrl }) => {
+        if (!hostBaseUrl || hostBaseUrl === this.hostBaseUrl) return
+        this.hostBaseUrl = hostBaseUrl
+        this.session.reconnect?.()
+      })
+    )
 
     // 接收同窗口前端事件广播
     this.cleanupFns.push(

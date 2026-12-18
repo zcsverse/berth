@@ -3,7 +3,9 @@
 //! 并校验 systemd unit（含 drop-in）实际执行路径是否与本次更新的二进制一致，
 //! 确保运行中的终端与 Agent 会话不断开，同时避免 drop-in 覆盖导致的静默未生效。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use clap::Args;

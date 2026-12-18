@@ -105,6 +105,9 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
   const nodeStatusRef = useRef<Record<number, NodeChannelStatus>>({})
   // 各设备上一次确定的在线 / 离线（不含 checking），判断掉线与恢复用
   const settledRef = useRef<Record<number, "online" | "offline">>({})
+  // 心跳 RTT 单独存：每台设备每 5 秒推一次、每次都变，混在 nodeStatus 里会让 statusOf 换引用、
+  // 侧栏整个项目列表跟着重渲（#19）。只有设备面板显示它。
+  const [rtt, setRtt] = useState<Record<number, number | null>>({})
   useEffect(() => {
     let disposed = false
     let unsubscribe: (() => void) | null = null
@@ -125,6 +128,15 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
         else if (before === "offline" && now === "online")
           void runtime.reattachAfterReconnect(payload.deviceId)
       }
+      const nextRtt =
+        "rtt_ms" in payload.status ? (payload.status.rtt_ms ?? null) : null
+      setRtt((prev) =>
+        prev[payload.deviceId] === nextRtt
+          ? prev
+          : { ...prev, [payload.deviceId]: nextRtt }
+      )
+      const before = nodeStatusRef.current[payload.deviceId]
+      if (before && sameLink(before, payload.status)) return
       nodeStatusRef.current = {
         ...nodeStatusRef.current,
         [payload.deviceId]: payload.status,
@@ -199,10 +211,6 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
             }
           : checked
       const state = current?.state ?? "checking"
-      const rttMs =
-        node && (node.state === "online" || node.state === "degraded")
-          ? (node.rtt_ms ?? null)
-          : null
       const transport =
         node && (node.state === "online" || node.state === "degraded")
           ? (node.transport ?? "ssh")
@@ -216,7 +224,6 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
         state,
         message: current?.message ?? null,
         keyMissing: state === "offline" && needsKeySetup(current?.message),
-        rttMs,
         transport,
         meshPath: activeMeshPath(node),
         degraded,
@@ -225,16 +232,27 @@ function useDeviceStatus(devices: Device[], onChanged: () => void) {
     },
     [nodeStatus, status]
   )
-  return { statusOf, recheck }
+  return { statusOf, recheck, rtt }
+}
+
+/** 除 RTT 外的连接状态是否相同（RTT 由 `rtt` 单独跟踪）。 */
+function sameLink(a: NodeChannelStatus, b: NodeChannelStatus) {
+  return (
+    JSON.stringify({ ...a, rtt_ms: undefined }) ===
+    JSON.stringify({ ...b, rtt_ms: undefined })
+  )
 }
 
 /** 探测设备并写入 `useDeviceSnapshotStore`：挂在窗口外壳，切换侧栏视图不卸载、不重复探测。 */
 export function DevicesProvider({ children }: { children: ReactNode }) {
   const { devices, reload } = useDeviceList()
-  const { statusOf, recheck } = useDeviceStatus(devices, reload)
+  const { statusOf, recheck, rtt } = useDeviceStatus(devices, reload)
   useEffect(() => {
     useDeviceSnapshotStore.setState({ devices, statusOf, recheck, reload })
   }, [devices, statusOf, recheck, reload])
+  useEffect(() => {
+    useDeviceSnapshotStore.setState({ rtt })
+  }, [rtt])
   useEffect(() => {
     void localDevice()
       .then((local) => useDeviceSnapshotStore.setState({ local }))
@@ -246,10 +264,6 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     void meshStatus().catch(() => {})
   }, [devices])
   return children
-}
-
-export function useDevices() {
-  return useDeviceSnapshotStore()
 }
 
 /** 打开中心区多机设备面板并选中 `deviceId`。 */

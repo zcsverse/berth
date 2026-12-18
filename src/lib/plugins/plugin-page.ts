@@ -117,22 +117,14 @@ function notifyEditorViews(source: PageHost) {
 
 /**
  * 包内资源的地址：桌面（Electron）与远程浏览器统一经宿主 `/__berth/plugin/<令牌>/` 加载
- * （插件页是不透明源、取资源不带 cookie，靠令牌鉴权；桌面令牌由宿主握手下发到 `window.berthDesktop.pluginToken`，远程由宿主随 shim 注入）。
+ * （插件页是不透明源、取资源不带 cookie，靠令牌鉴权；桌面令牌由宿主握手下发、经 `getPluginToken()` 取当前值，远程由宿主随 shim 注入）。
  */
 export function pluginAssetUrl(plugin: string, path: string): string {
   const rel = [plugin, ...path.split("/")].map(encodeURIComponent).join("/")
   const electronBridge = getElectronBridge()
   if (electronBridge) {
-    const token =
-      (typeof electronBridge.getPluginToken === "function"
-        ? electronBridge.getPluginToken()
-        : "") ||
-      electronBridge.pluginToken ||
-      "-"
-    const base =
-      (typeof electronBridge.getHostBaseUrl === "function"
-        ? electronBridge.getHostBaseUrl()
-        : "") || electronBridge.hostBaseUrl
+    const token = electronBridge.getPluginToken() || "-"
+    const base = electronBridge.getHostBaseUrl()
     return `${base.replace(/\/+$/, "")}/__berth/plugin/${token}/${rel}`
   }
   const token =

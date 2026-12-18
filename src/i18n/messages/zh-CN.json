@@ -3101,7 +3101,7 @@
       "plugins": "Agent 插件包"
     },
     "search": "搜索 {count} 项…",
-    "missing": "目录里已不存在，取消勾选后才能保存",
+    "missing": "本机没有，启动时跳过",
     "usedBy": "{count, plural, =0 {没有专家在用} other {# 个专家在用}}",
     "promptShared": "与 {names} 共用，改动对它们同样生效",
     "promptPlaceholder": "这个专家的提示词（Markdown），保存后写入左侧显示的文件",
@@ -3720,7 +3720,7 @@
       "loading": "正在读取…",
       "abandoned": "已放弃",
       "more": "更多操作",
-      "runningCount": "{count} 个任务进行中",
+      "openCount": "{count} 个任务未完成",
       "ideasTitle": "想法",
       "awaitingPlan": "等你确认",
       "writingPlan": "写计划中",

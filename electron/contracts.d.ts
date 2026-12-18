@@ -142,9 +142,10 @@ export interface BerthDesktopBridge {
   exit: (code?: number) => Promise<void>
   relaunch: () => Promise<void>
   onPowerEvent: (handler: (payload: PowerEventPayload) => void) => () => void
-  getHostBaseUrl?: () => string
-  getPluginToken?: () => string
-  onHostChanged?: (handler: (payload: HostChangedPayload) => void) => () => void
+  /** 宿主当前地址；热替换后会变，`hostBaseUrl` 只是 preload 时的快照。 */
+  getHostBaseUrl: () => string
+  getPluginToken: () => string
+  onHostChanged: (handler: (payload: HostChangedPayload) => void) => () => void
 
   // 窗口控制（替代 windows.rs + @tauri-apps/api/window）
   window: {

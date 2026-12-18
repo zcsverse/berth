@@ -3122,7 +3122,7 @@
       "plugins": "Agent plugin packs"
     },
     "search": "Search {count} items…",
-    "missing": "No longer on disk; uncheck it before saving",
+    "missing": "Not on this device; skipped at launch",
     "usedBy": "{count, plural, =0 {used by no expert} one {used by # expert} other {used by # experts}}",
     "promptShared": "Shared with {names}; edits apply to them too",
     "promptPlaceholder": "This expert's prompt (Markdown), saved to the file shown above",
@@ -3741,7 +3741,7 @@
       "loading": "Loading…",
       "abandoned": "Abandoned",
       "more": "More actions",
-      "runningCount": "{count} tasks in progress",
+      "openCount": "{count} open tasks",
       "ideasTitle": "Ideas",
       "awaitingPlan": "Needs your OK",
       "writingPlan": "Plan in progress",

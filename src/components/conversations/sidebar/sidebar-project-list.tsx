@@ -74,7 +74,6 @@ import {
   openDevicesPanel,
   STATUS_DOT,
   useDeviceErrorText,
-  useDevices,
 } from "@/components/devices/devices"
 import { DEVICES_TAB_ID } from "@/lib/files/file-workspace-tab"
 import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
@@ -189,7 +188,10 @@ export function SidebarProjectList({
   }, [hasProjects, visible])
 
   // ── Devices ────────────────────────────────────────────────────────────────
-  const { devices: allDevices, statusOf, meshController } = useDevices()
+  // 逐字段订阅：store 里的心跳 RTT 每几秒一变，整体订阅会让整个列表跟着重渲（#19）
+  const allDevices = useDeviceSnapshotStore((state) => state.devices)
+  const statusOf = useDeviceSnapshotStore((state) => state.statusOf)
+  const meshController = useDeviceSnapshotStore((state) => state.meshController)
   const homeOver = useAppUiStore((state) => state.projectHomeOver)
   const devicesActive = useWorkspaceLayoutProjection(
     ({ activeWorkspaceTab }) =>

@@ -64,43 +64,19 @@ export function skipUnchangedXtermStyleWrites(host: HTMLElement): void {
   }
 }
 
-type HistoryResetTerminal = Pick<
-  Terminal,
-  "parser" | "onWriteParsed" | "scrollToBottom" | "buffer"
->
+type HistoryResetTerminal = Pick<Terminal, "scrollToBottom" | "buffer">
 
 /**
- * 用户往上翻着时，终端状态突变让「翻到的位置」失去意义，xterm 却保留「用户在往上翻」状态，
- * 视口停在旧处不再跟底部（要按回车才回来）。这里在两种突变后回到跟随底部：
- * - 清 scrollback（ED3 `CSI 3 J`）：Ink（Claude Code 等）、pi、opencode 改尺寸或清屏时整屏
- *   重绘都会发，shell 的 `clear` 也会；不处理时视口停在重绘内容第一行。
- * - 退出全屏程序（vim、less、分页器离开 alternate screen）：不处理时回到进入前翻到的旧位置。
- * 普通输出、清屏（ED2）、改尺寸重排时位置仍有效，不动。
+ * 用户往上翻着时退出全屏程序（vim、less、分页器离开 alternate screen），xterm 回到进入前
+ * 翻到的旧位置、不再跟底部（要按回车才回来）；这里回到跟随底部。
+ * 清 scrollback（ED3 `CSI 3 J`）后回底部由 xterm 6.1 自己处理，不再在这里补。
  */
 export function followBottomOnHistoryReset(
   term: HistoryResetTerminal
 ): IDisposable {
-  let cleared = false
-  const handler = term.parser.registerCsiHandler({ final: "J" }, (params) => {
-    if (params[0] === 3) cleared = true
-    // 交回 xterm 的默认处理，真正清屏仍由它做
-    return false
-  })
-  const parsed = term.onWriteParsed(() => {
-    if (!cleared) return
-    cleared = false
-    term.scrollToBottom()
-  })
-  const bufferChange = term.buffer.onBufferChange((buffer) => {
+  return term.buffer.onBufferChange((buffer) => {
     if (buffer.type === "normal") term.scrollToBottom()
   })
-  return {
-    dispose: () => {
-      handler.dispose()
-      parsed.dispose()
-      bufferChange.dispose()
-    },
-  }
 }
 
 /**

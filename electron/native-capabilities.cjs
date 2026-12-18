@@ -295,6 +295,14 @@ function createElectronUpdaterProvider({ app, log, loader } = {}) {
     autoUpdater.logger = log
   }
 
+  // 已装上的更新包留在缓存 pending/ 里不会自己删（macOS 一份约 150MB），每次启动清掉（#20）；
+  // 缓存根目录的 update.zip 是差分下载的基准，归 electron-updater 管，不动。
+  // ponytail: 下载了但没装的包也一起清，重启后要重新下载；要保留就读 pending/update-info.json 比对版本
+  const pendingCleared = Promise.resolve()
+    .then(() => autoUpdater.getOrCreateDownloadHelper?.())
+    .then((helper) => helper?.clear())
+    .catch(() => {})
+
   return {
     async check() {
       const result = await autoUpdater.checkForUpdates()
@@ -319,6 +327,7 @@ function createElectronUpdaterProvider({ app, log, loader } = {}) {
           onProgress(rounded)
         }
       }
+      await pendingCleared
       autoUpdater.on("download-progress", onDownloadProgress)
       try {
         await autoUpdater.downloadUpdate()

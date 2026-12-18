@@ -128,11 +128,18 @@ pub fn issues(home: &Path, expert: &Expert) -> Vec<AssetIssue> {
             match resolve_asset(home, kind, item) {
                 Ok(path) if kind == "mcp" && !read_json_object(&path) => found.push(issue(kind, item, "bad-mcp")),
                 Ok(_) => {}
+                Err("missing") if is_device_local(kind) => {}
                 Err(code) => found.push(issue(kind, item, code)),
             }
         }
     }
     found
+}
+
+/// skills / mcp / plugins 各设备各装各的：跨设备同步来的专家引用了本机没有的，照样能存、能启动，
+/// 启动时跳过缺的那项（设置页划线标出）。开放字段仍按拼写错误报出。
+pub fn is_device_local(kind: &str) -> bool {
+    matches!(kind, "skills" | "mcp" | "plugins")
 }
 
 fn read_json_object(path: &Path) -> bool {
@@ -300,7 +307,7 @@ pub fn catalog(home: &Path) -> Result<Value, String> {
     }))
 }
 
-/// 保存一个专家。引用的资产必须存在；`expected_modified` 与磁盘不符说明文件在别处被改过，拒绝覆盖。
+/// 保存一个专家。提示词必须存在，引用的资产 id 必须安全（本机没有的照样保存）；`expected_modified` 与磁盘不符说明文件在别处被改过，拒绝覆盖。
 /// `prompt_text` 给出时写入 `prompts/<prompt>.md`；专家还没有提示词就用 `<id>.md`。
 pub fn save(
     home: &Path,
@@ -462,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn save_rejects_missing_assets_and_stale_writes_then_round_trips() {
+    fn save_rejects_unsafe_assets_and_stale_writes_then_round_trips() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         std::fs::create_dir_all(home.join("skills/tdd")).unwrap();
@@ -474,8 +481,9 @@ mod tests {
         assert!(create(home, "../x", "x").is_err());
 
         let mut expert = Expert { name: "开发".into(), prompt: "dev".into(), skills: vec!["tdd".into()], ..Expert::default() };
+        // 本机没有的 MCP 照样能存（跨设备同步来的专家），不安全的 id 仍拒绝。
         expert.mcp = vec!["nope".into()];
-        assert!(save(home, "dev", &expert, None, None).is_err());
+        assert!(issues(home, &expert).is_empty());
         expert.skills.push("../mcp".into());
         expert.mcp = vec!["context7".into()];
         assert!(save(home, "dev", &expert, None, None).is_err());
