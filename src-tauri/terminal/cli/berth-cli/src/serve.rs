@@ -89,8 +89,13 @@ impl Shell for HeadlessShell {
         _body: InvokeBody,
         _headers: berth_core::remote::HeaderMap,
     ) -> Pending {
+        if let Some(resp) = berth_core::remote::remote_desktop_noop(cmd) {
+            return Box::pin(async move { resp });
+        }
         let message = format!("{cmd} is not available on a headless Berth host");
-        Box::pin(async move { InvokeResponse::Err(InvokeError(serde_json::Value::String(message))) })
+        Box::pin(async move {
+            InvokeResponse::Err(InvokeError(serde_json::Value::String(message)))
+        })
     }
 
     fn listen(&self, event: &str, deliver: Deliver) {
@@ -285,5 +290,91 @@ async fn wait_for_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use berth_core::remote::InvokeResponseBody;
+
+    #[tokio::test]
+    async fn headless_shell_matches_desktop_remote_behavior_for_desktop_only_commands() {
+        let shell = HeadlessShell {
+            listeners: Mutex::default(),
+            static_source: StaticSource::Dir(PathBuf::from("out")),
+        };
+        let empty_headers = berth_core::remote::HeaderMap::new();
+
+        // app_update_state 返回空闲态，与桌面宿主远程访问保持一致
+        let resp = shell
+            .invoke(
+                "app_update_state",
+                InvokeBody::Json(serde_json::json!({})),
+                empty_headers.clone(),
+            )
+            .await;
+        match resp {
+            InvokeResponse::Ok(InvokeResponseBody::Json(json)) => {
+                assert!(json.contains(r#""status":"idle""#));
+            }
+            _ => panic!("expected Ok json for app_update_state"),
+        }
+
+        // 外观/托盘/系统通知命令安全忽略返回 Ok(null)
+        for cmd in [
+            "update_appearance_mode",
+            "set_tray_locale",
+            "update_traffic_light_position",
+            "send_notification",
+        ] {
+            let resp = shell
+                .invoke(
+                    cmd,
+                    InvokeBody::Json(serde_json::json!({})),
+                    empty_headers.clone(),
+                )
+                .await;
+            assert!(
+                matches!(resp, InvokeResponse::Ok(InvokeResponseBody::Json(ref s)) if s == "null"),
+                "expected Ok(null) for {cmd}"
+            );
+        }
+
+        // 内置浏览器控制属于纯桌面能力，无头宿主明确报不支持
+        let resp = shell
+            .invoke(
+                "browser_action",
+                InvokeBody::Json(serde_json::json!({})),
+                empty_headers,
+            )
+            .await;
+        match resp {
+            InvokeResponse::Err(InvokeError(val)) => {
+                assert!(val.to_string().contains("not available on a headless Berth host"));
+            }
+            _ => panic!("expected Err for browser_action on headless host"),
+        }
+    }
+
+    #[test]
+    fn headless_core_router_exposes_cross_device_and_workspace_commands() {
+        // 核实无头宿主共享的 berth_core::router 已覆盖跨设备转发与 Project/Tools/Provider/Agent 启动接口
+        for cmd in [
+            "device_fetch",
+            "device_fetch_cancel",
+            "list_all_folder_details",
+            "list_open_folder_details",
+            "open_folder_in_workspace",
+            "tool_assets",
+            "list_model_providers",
+            "launchbar",
+            "terminal_create",
+        ] {
+            assert!(
+                berth_core::router::find(cmd).is_some(),
+                "headless host missing core route `{cmd}`"
+            );
+        }
     }
 }

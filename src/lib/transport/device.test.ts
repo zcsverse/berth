@@ -12,6 +12,7 @@ import {
   devicePath,
   deviceTerminalId,
   forgetDevice,
+  hasRemoteDevices,
   listDeviceTerminals,
   parseDeviceFolderId,
   parseDeviceRef,
@@ -19,6 +20,10 @@ import {
   routeHeaders,
   subscribeDevices,
 } from "./device"
+import { withDeviceRouting } from "./index"
+import type { Transport } from "./types"
+import type { RemoteLiveness } from "./remote-line"
+import type { DeviceLine, DeviceLineHost } from "./device"
 
 describe("device routing", () => {
   it("local calls stay local", () => {
@@ -129,6 +134,7 @@ const sessions = vi.hoisted(
       deliver: (channel: number, packet: unknown) => void
       alive: (channel: number) => boolean
       onEvent: (name: string, payload: unknown) => void
+      liveness?: RemoteLiveness
     }[]
 )
 vi.mock("./remote-line", () => ({
@@ -245,6 +251,64 @@ describe("device broadcasts", () => {
         value: originalWindow,
       })
     }
+  })
+})
+
+describe("device liveness", () => {
+  it("turns node-status into liveness and takes the port only when the host says online", async () => {
+    let handler:
+      | ((payload: { deviceId: number; line?: DeviceLine }) => void)
+      | null = null
+    const host: DeviceLineHost = {
+      watch: vi.fn(async (next) => {
+        handler = next
+        return () => {
+          handler = null
+        }
+      }),
+      reconnect: vi.fn(async () => ({ state: "connecting" as const })),
+    }
+    const connect = vi.fn(async () => 50077)
+    deviceSession(77, connect, host)
+    const { liveness } = sessions.at(-1)!
+    expect(liveness).toBeDefined()
+    const seen: DeviceLine[] = []
+    const off = liveness!.subscribe((line) => seen.push(line))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // 初始状态取自 `device.reconnect { deviceId }`；没 online 不取端口
+    expect(host.reconnect).toHaveBeenCalledWith(77)
+    expect(seen).toEqual([{ state: "connecting" }])
+    expect(connect).not.toHaveBeenCalled()
+
+    // 别的设备的推送不管
+    handler!({ deviceId: 78, line: { state: "online" } })
+    expect(connect).not.toHaveBeenCalled()
+    // online 时取一次端口，重复的 online（心跳推送）不再取
+    handler!({ deviceId: 77, line: { state: "online" } })
+    handler!({ deviceId: 77, line: { state: "online" } })
+    expect(connect).toHaveBeenCalledTimes(1)
+    expect(seen.at(-1)).toEqual({ state: "online" })
+    // 离开 online 端口作废，下次 online 重取（宿主借此重新判定对方 GUI）
+    handler!({
+      deviceId: 77,
+      line: { state: "unavailable", reason: "device.windowUnavailable" },
+    })
+    expect(seen.at(-1)).toEqual({
+      state: "unavailable",
+      reason: "device.windowUnavailable",
+    })
+    handler!({ deviceId: 77, line: { state: "online" } })
+    expect(connect).toHaveBeenCalledTimes(2)
+    // 没有 node-status 的推送（旧宿主）不当状态
+    handler!({ deviceId: 77 })
+    expect(seen).toHaveLength(5)
+
+    // 复核即 `device.reconnect`
+    liveness!.recheck()
+    expect(host.reconnect).toHaveBeenCalledTimes(2)
+    off()
+    expect(handler).toBeNull()
+    forgetDevice(77)
   })
 })
 
@@ -583,6 +647,93 @@ describe("device terminal inventory", () => {
         configurable: true,
         value: originalWindow,
       })
+    }
+  })
+})
+
+describe("withDeviceRouting zero-copy fast path", () => {
+  it("passes original args reference without cloning when no remote devices are registered", async () => {
+    // 清理前面用例注册的设备会话，确保进入无远端设备快路径。
+    forgetDevice(7)
+    expect(hasRemoteDevices()).toBe(false)
+
+    const baseCall = vi.fn(async () => ({ ok: true }))
+    const base: Transport = {
+      call: baseCall as Transport["call"],
+      subscribe: async () => () => {},
+      isDesktop: () => true,
+    }
+    const routed = withDeviceRouting(base)
+    const args = {
+      rootPath: "/home/local/repo",
+      folderId: 3,
+      nested: { items: ["a", "b"] },
+    }
+
+    await routed.call("get_file_tree", args)
+    expect(baseCall).toHaveBeenCalledTimes(1)
+    // 严格校验同一对象引用（零拷贝）
+    expect(baseCall.mock.calls[0]?.[1]).toBe(args)
+  })
+
+  it("returns original args reference when remote devices exist but args have no remote refs", async () => {
+    deviceSession(88, async () => 50088)
+    try {
+      expect(hasRemoteDevices()).toBe(true)
+      const baseCall = vi.fn(async () => ({ ok: true }))
+      const base: Transport = {
+        call: baseCall as Transport["call"],
+        subscribe: async () => () => {},
+        isDesktop: () => true,
+      }
+      const routed = withDeviceRouting(base)
+      const args = {
+        rootPath: "/home/local/repo",
+        folderId: 12,
+        nested: { list: [1, 2, "plain"] },
+      }
+
+      expect(routeArgs(args)).toBeNull()
+      await routed.call("get_file_tree", args)
+      expect(baseCall).toHaveBeenCalledTimes(1)
+      expect(baseCall.mock.calls[0]?.[1]).toBe(args)
+    } finally {
+      forgetDevice(88)
+    }
+  })
+
+  it("routes and rewrites args when hitting remote path or negated folderId", async () => {
+    sessionCallMock.mockReset()
+    sessionCallMock.mockResolvedValue({ ok: true })
+    deviceSession(89, async () => 50089)
+    try {
+      const baseCall = vi.fn(async () => ({ local: true }))
+      const base: Transport = {
+        call: baseCall as Transport["call"],
+        subscribe: async () => () => {},
+        isDesktop: () => true,
+      }
+      const routed = withDeviceRouting(base)
+
+      await routed.call("read_file", {
+        rootPath: devicePath(89, "/srv/app"),
+        folderId: deviceFolderId(89, 15),
+        nested: { terminalId: deviceTerminalId(89, "t-9") },
+      })
+
+      expect(baseCall).not.toHaveBeenCalled()
+      expect(sessionCallMock).toHaveBeenCalledWith(
+        "read_file",
+        {
+          rootPath: "/srv/app",
+          folderId: 15,
+          nested: { terminalId: "t-9" },
+        },
+        undefined,
+        undefined
+      )
+    } finally {
+      forgetDevice(89)
     }
   })
 })

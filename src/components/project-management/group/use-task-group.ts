@@ -219,7 +219,9 @@ function start(feed: GroupFeed): () => void {
   // hook 贴回回答、送达后立即重读
   const stopListening = onAgentChanged(tick)
   const watch = window.setInterval(() => {
-    if (feed.data.name) ensureWatch(feed)
+    if (document.visibilityState === "visible" && feed.data.name) {
+      ensureWatch(feed)
+    }
   }, WATCH_MS)
   if (feed.data.name) ensureWatch(feed)
   document.addEventListener("visibilitychange", tick)

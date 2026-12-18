@@ -73,7 +73,13 @@ const LazyExpertEditor = lazy(() =>
 )
 
 /** 首页下部：群对话；侧栏专家页选中专家时换成它的编辑器。 */
-function HomeGroup({ folderId }: { folderId: number }) {
+function HomeGroup({
+  folderId,
+  visible,
+}: {
+  folderId: number
+  visible: boolean
+}) {
   const expert = useGroupWorkspaceStore((state) => state.expert)
   return (
     <PanelErrorBoundary
@@ -89,7 +95,7 @@ function HomeGroup({ folderId }: { folderId: number }) {
             onDeleted={() => useGroupWorkspaceStore.getState().showExpert(null)}
           />
         ) : (
-          <LazyGroupPanel key={folderId} folderId={folderId} />
+          <LazyGroupPanel key={folderId} folderId={folderId} active={visible} />
         )}
       </Suspense>
     </PanelErrorBoundary>
@@ -100,7 +106,7 @@ function HomeGroup({ folderId }: { folderId: number }) {
  * 没有打开的 tab（或点了 tab 条的「空间」tab）时，中间工作区显示的空间首页。
  * 首页属于项目：选中哪个成员都显示主成员的首页，当前成员只在港湾里标出。
  */
-export function ProjectHome() {
+export function ProjectHome({ visible = true }: { visible?: boolean } = {}) {
   const { activeFolder } = useActiveFolder()
   const main = useAppWorkspaceStore((s) =>
     activeFolder
@@ -114,6 +120,7 @@ export function ProjectHome() {
       key={folder.id}
       folder={folder}
       activeId={activeFolder.id}
+      visible={visible}
     />
   )
 }
@@ -315,10 +322,13 @@ function GitProbe({
 function ProjectHomeBody({
   folder,
   activeId,
+  visible,
 }: {
   folder: NonNullable<ReturnType<typeof useActiveFolder>["activeFolder"]>
   /** 当前选中的成员（港湾里标「当前」）。 */
   activeId: number
+  /** 首页是否当前可见；隐藏时暂停 GitProbe 与群对话订阅，切回再恢复。 */
+  visible: boolean
 }) {
   const t = useTranslations("ProjectHome")
   const gitHeads = useAppWorkspaceStore((s) => s.gitHeads)
@@ -421,9 +431,11 @@ function ProjectHomeBody({
 
   return (
     <div className="@container flex h-full flex-col bg-background">
-      {familyPaths.map((path) => (
-        <GitProbe key={path} path={path} onChange={reportGit} />
-      ))}
+      {/* 首页隐藏时卸载 GitProbe，释放全部 worktree 的 "full" watcher。 */}
+      {visible &&
+        familyPaths.map((path) => (
+          <GitProbe key={path} path={path} onChange={reportGit} />
+        ))}
       <div
         className={cn(
           "shrink-0 overflow-auto border-b",
@@ -554,7 +566,7 @@ function ProjectHomeBody({
       </div>
 
       <div className="min-h-0 flex-1">
-        <HomeGroup folderId={folder.id} />
+        <HomeGroup folderId={folder.id} visible={visible} />
       </div>
     </div>
   )

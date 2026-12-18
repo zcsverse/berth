@@ -25,7 +25,8 @@
 //! - `device.node { deviceId }` → `{ status, overview }`：`overview` 是磁盘缓存里的上次设备概览（没有为
 //!   `null`），同时后台取最新的，取到后写缓存并发 `device://node { deviceId, overview | error }`
 //! - `device.connect { deviceId }` → `{ port }`：到对方 GUI 的本机回环端口（[`workspace`]），对方项目的
-//!   调用经它发出；对方 GUI 未运行报 `device.windowUnavailable`，版本过旧报 `device.berthOutdated`
+//!   调用经它发出；对方 GUI 未运行报 `device.windowUnavailable`，版本过旧报 `device.berthOutdated`，
+//!   隧道不通报 `device.notConnected`。判定记入可达状态（见下）；已判定可用且隧道无故障时直接回端口
 //! - `device.request { deviceId, request }` → 节点请求的转发（`request` 即 `berth_node::api::Request` 的
 //!   JSON，前端只用浏览目录、添加项目）：成功 `{ result }`，节点报错 `{ error: { kind, message, detail? } }`
 //! - `device.transfer { deviceId, source, dest }` → `{ id }`：把本机文件 `source` 传到对方 `dest`（绝对路径），
@@ -40,7 +41,11 @@
 //!   `ssh … <berth> node stats`（`<berth>` 用记下的路径，没有就用 `berth`）。按有没有在线节点连接选路，
 //!   不按操作系统。对方不认识 `stats` 报 `device.berthOutdated`，找不到 berth 报 `device.noBerth`，
 //!   超时 `device.timeout`
-//! - 连接状态变化发 `device://node-status { deviceId, status }`
+//! - 连接状态变化发 `device://node-status { deviceId, status, line }`。`line` 是这台设备的可达状态
+//!   `{ state: online | connecting | offline | unavailable, reason? }`，宿主唯一权威（[`compose_line`]）：
+//!   由节点链路、对方 GUI 判定、隧道故障三层合成，任一层变化都推送；前端会话只读它，不自己探测
+//! - `device.reconnect { deviceId? }` → 带 `deviceId` 时 `{ line }`：没建节点连接就建，立即重连（跳过退避），
+//!   对方 GUI 判定不可用或隧道有故障时后台复核一次，复核结果经 `device://node-status` 推送
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +75,33 @@ use tokio::sync::mpsc::UnboundedSender;
 pub mod remote_env;
 mod workspace;
 pub use workspace::{device_http, fetch, fetch_cancel, proxy_port};
+
+/// 跨设备代理转发路由（桌面宿主与无头宿主 100% 共享）。
+pub(crate) fn routes(table: &mut crate::router::Table) {
+    crate::router::register(table, "device_fetch", |_core, _caller, body, headers| {
+        Box::pin(async move {
+            let data = match body {
+                crate::router::InvokeBody::Raw(bytes) => bytes,
+                crate::router::InvokeBody::Json(_) => Vec::new(),
+            };
+            crate::router::reply_raw(fetch(&headers, data).await)
+        })
+    });
+    crate::router::register(
+        table,
+        "device_fetch_cancel",
+        |_core, _caller, body, _headers| {
+            if let crate::router::InvokeBody::Json(value) = body {
+                if let Some(token) = value.get("token").and_then(|v| v.as_str()) {
+                    fetch_cancel(token.to_owned());
+                }
+            }
+            Box::pin(async move {
+                Ok(crate::router::InvokeResponseBody::Json("null".to_owned()))
+            })
+        },
+    );
+}
 
 use crate::db::AppDatabase;
 use crate::event_bridge::{emit_event, EventEmitter};
@@ -220,18 +252,56 @@ pub async fn dispatch(
             }))
         }
         // 休眠唤醒、网络恢复或用户手动重连：立即重置退避并重探。
+        // 带 `deviceId` 时也是前端设备会话取初始可达状态、传输出错后请宿主复核的入口。
         "device.reconnect" => {
             if let Some(id) = params["deviceId"].as_i64() {
                 let id = id as i32;
-                if let Some(node) = NODES.lock().expect("nodes lock").get(&id).cloned() {
-                    node.data.retry();
+                let existing = NODES.lock().expect("nodes lock").get(&id).cloned();
+                let node = match existing {
+                    Some(node) => Some(node),
+                    None => device::Entity::find_by_id(id)
+                        .one(conn)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .and_then(|row| node(emitter, mount_root, &row)),
+                };
+                let Some(node) = node else {
+                    return Ok(json!({ "line": Line::unavailable("device.notNode") }));
+                };
+                // 唯一闸门：间隔内只回当前状态，不重连、不复核（前端每次快速失败都会来问）。
+                let now = std::time::Instant::now();
+                let allowed = {
+                    let mut last = LAST_RECHECK.lock().expect("last recheck lock");
+                    let allowed = recheck_allowed(last.get(&id).copied(), now);
+                    if allowed {
+                        last.insert(id, now);
+                    }
+                    allowed
+                };
+                if !allowed {
+                    return Ok(json!({ "line": line_of(id, &node) }));
                 }
-            } else {
-                let all: Vec<Arc<Node>> =
-                    NODES.lock().expect("nodes lock").values().cloned().collect();
-                for node in all {
-                    node.data.retry();
-                }
+                node.data.retry();
+                recheck_gui(id, &node);
+                // 只回当前状态、不额外推送：状态没变时推送会让前端立刻重发失败的调用，节奏交给链路心跳与复核结果。
+                return Ok(json!({ "line": line_of(id, &node) }));
+            }
+            let all: Vec<(i32, Arc<Node>)> = NODES
+                .lock()
+                .expect("nodes lock")
+                .iter()
+                .map(|(id, node)| (*id, node.clone()))
+                .collect();
+            // 全局唤醒（visibilitychange / online）不限频，但记下时间戳：紧随其后的单台复核请求不再重复执行。
+            let now = std::time::Instant::now();
+            note_wake(
+                &mut LAST_RECHECK.lock().expect("last recheck lock"),
+                all.iter().map(|(id, _)| *id),
+                now,
+            );
+            for (id, node) in all {
+                node.data.retry();
+                recheck_gui(id, &node);
             }
             Ok(Value::Null)
         }
@@ -294,6 +364,8 @@ pub async fn dispatch(
                 .await
                 .map_err(|error| error.to_string())?;
             NODES.lock().expect("nodes lock").remove(&id);
+            GUIS.lock().expect("guis lock").remove(&id);
+            LAST_RECHECK.lock().expect("last recheck lock").remove(&id);
             let _ = std::fs::remove_dir_all(node_dir(mount_root, id));
             Ok(Value::Null)
         }
@@ -356,6 +428,7 @@ pub async fn dispatch(
                         if let Ok(bytes) = serde_json::to_vec(&overview) {
                             let _ = fresh.cache.put("device", &bytes);
                         }
+                        note_overview(id, &overview);
                         json!({ "deviceId": id, "overview": overview })
                     }
                     Err(error) => json!({ "deviceId": id, "error": error }),
@@ -377,30 +450,7 @@ pub async fn dispatch(
                 .map_err(|error| error.to_string())?
                 .ok_or("device not found")?;
             let node = node(emitter, mount_root, &row).ok_or("device.notNode")?;
-            // 每次现取：设备 socket 只在对方 GUI 运行时才报。
-            let (overview, _) = node
-                .data
-                .request(&Request::Device, &[], OVERVIEW_DEADLINE)
-                .await
-                .map_err(|error| error.to_string())?;
-            if let Ok(bytes) = serde_json::to_vec(&overview) {
-                let _ = node.cache.put("device", &bytes);
-            }
-            // 对方远程访问协议与本机不同（旧版不报 `remote`）：要升级，连上也只会反复失败。
-            if overview["remote"] != berth_node::REMOTE_PROTOCOL {
-                return Err("device.berthOutdated".into());
-            }
-            // 旧版对方不报 `window` 字段：要升级；报了但为空：对方 GUI 没在运行——除非对方能起
-            // 无界面宿主（`hostable`，无显示器的设备），由隧道在首个连接时拉起。
-            match overview.get("window") {
-                None => return Err("device.berthOutdated".into()),
-                Some(window) if window.is_null() && overview["hostable"] != true => {
-                    return Err("device.windowUnavailable".into())
-                }
-                Some(_) => {}
-            }
-            let port = workspace::port(id, &node).await?;
-            Ok(json!({ "port": port }))
+            Ok(json!({ "port": open_line(id, &node).await? }))
         }
         "device.request" => {
             let node = connected(params)?;
@@ -703,6 +753,8 @@ pub(crate) struct Node {
     /// - 失效方：对应流关闭或接收端释放时注销。
     push_sinks: PushSinks,
     cache: Cache,
+    /// 建连时的事件发射器：可达状态变化（[`emit_status`]）经它推送。
+    events: EventEmitter,
 }
 
 impl Node {
@@ -765,6 +817,7 @@ pub(crate) async fn resolve_remote_device(
     if let Ok(bytes) = serde_json::to_vec(&overview) {
         let _ = node.cache.put("device", &bytes);
     }
+    note_overview(row.id, &overview);
     let target_os = overview["os"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -900,7 +953,10 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
         push_sinks,
         cache: Cache::new(node_dir(mount_root, id).join("cache"), CACHE_CAP)
             .with_max_age(berth_node::cache::DEFAULT_MAX_AGE),
+        events: emitter.clone(),
     });
+    // 新的节点会话：旧会话上的 GUI 判定不作数（端口要重新挂到新会话上，见 `workspace::port`）。
+    GUIS.lock().expect("guis lock").remove(&id);
     let mut status = node.data.status();
     let events = emitter.clone();
     let weak_node = Arc::downgrade(&node);
@@ -928,6 +984,7 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
                 client::Status::Offline { error, reason_code, .. } => {
                     if down_since.is_none() {
                         workspace::abort_device_fetches(id);
+                        forget_line_facts(id);
                     }
                     let since = *down_since.get_or_insert_with(std::time::Instant::now);
                     if since.elapsed() >= DOWN_REPORT_AFTER && !down_reported {
@@ -938,6 +995,7 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
                 client::Status::Failed { error, reason_code } => {
                     if down_since.is_none() {
                         workspace::abort_device_fetches(id);
+                        forget_line_facts(id);
                     }
                     down_since.get_or_insert_with(std::time::Instant::now);
                     if !down_reported {
@@ -957,11 +1015,7 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
                 }
                 client::Status::Connecting { .. } => {}
             }
-            emit_event(
-                &events,
-                "device://node-status",
-                json!({ "deviceId": id, "status": current }),
-            );
+            emit_event(&events, "device://node-status", status_payload(id, &current));
             if current.is_online() && !probe_synced_for_online {
                 probe_synced_for_online = true;
                 if let Some(cfg) = load_probe_config(&probe_mount_root, id) {
@@ -1022,6 +1076,218 @@ fn node_json(mount_root: &Path, id: i32) -> Value {
         .get(&id)
         .map_or(Value::Null, |node| node_status(node));
     json!({ "berth": berth, "status": status })
+}
+
+/// 对方 GUI 的判定（可达状态的第二层事实）。
+#[derive(Clone, Debug, PartialEq)]
+enum Gui {
+    /// 没判定过（新会话、节点刚重新上线）：链路在线即按在线报，由前端取端口（`device.connect`）时判定。
+    Unknown,
+    /// `device.connect` / 复核确认对方 GUI 在运行且隧道通。
+    Ready,
+    /// 不可用，带错误码（`device.windowUnavailable` / `device.berthOutdated` / `device.notConnected`）。
+    Unavailable(String),
+}
+
+/// 各设备对方 GUI 的最近判定。派生来源：[`open_line`]（`device.connect` 与复核）、[`note_overview`]（取到概览时）；
+/// 失效方：节点会话新建（[`node`]）、链路断开（[`forget_line_facts`]）、设备删除时清掉。
+static GUIS: LazyLock<Mutex<HashMap<i32, Gui>>> = LazyLock::new(Default::default);
+/// `device.reconnect { deviceId }` 真正执行重连 + 复核的最小间隔（按设备）。
+/// 负载上界：离线 / 不可用的设备不论前端以什么频率调用（每次快速失败都会请求复核），宿主侧最多每 10 秒
+/// 一次节点重连（`retry`）加一次概览（`recheck_gui` → `open_line`）；对方 GUI 启动后，用户最迟在 10 秒内的
+/// 下一次操作即触发复核并恢复。
+const RECHECK_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// 各设备上次真正执行重连 + 复核的时刻。派生来源：`device.reconnect`（单台放行时、全局唤醒时）；
+/// 失效方：设备删除时清掉。
+static LAST_RECHECK: LazyLock<Mutex<HashMap<i32, std::time::Instant>>> =
+    LazyLock::new(Default::default);
+
+/// 单台复核是否放行：从没执行过，或距上次执行已满 [`RECHECK_MIN_INTERVAL`]。
+fn recheck_allowed(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= RECHECK_MIN_INTERVAL)
+}
+
+/// 全局唤醒：给这些设备记下执行时刻（不限频，但刷新时间戳）。
+fn note_wake(
+    last: &mut HashMap<i32, std::time::Instant>,
+    ids: impl IntoIterator<Item = i32>,
+    now: std::time::Instant,
+) {
+    for id in ids {
+        last.insert(id, now);
+    }
+}
+
+/// 正在后台复核 GUI 的设备：同一台只跑一个。与 [`RECHECK_MIN_INTERVAL`] 互补——限频管多久发起一次，
+/// 这里管一次复核（概览 + ping 最长各 30 秒，可能超过 10 秒）还没跑完时不叠第二个。
+static RECHECKING: LazyLock<Mutex<std::collections::HashSet<i32>>> = LazyLock::new(Default::default);
+
+/// 一台设备的可达状态（`device://node-status` 的 `line`）。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Line {
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl Line {
+    fn of(state: &'static str) -> Self {
+        Self { state, reason: None }
+    }
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            state: "unavailable",
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
+/// 三层事实合成可达状态：节点链路（`status`）→ 对方 GUI 判定（`gui`）→ 隧道是否有未恢复的传输故障。
+/// 链路不在线时 GUI 与隧道不看；GUI 判定不可用优先于隧道故障；隧道故障等复核（[`recheck_gui`]）出结果期间报 `connecting`。
+fn compose_line(status: &client::Status, gui: &Gui, tunnel_failing: bool) -> Line {
+    match status {
+        client::Status::Offline { .. } | client::Status::Failed { .. } => Line::of("offline"),
+        client::Status::Connecting { .. } => Line::of("connecting"),
+        client::Status::Online { .. } | client::Status::Degraded { .. } => match gui {
+            Gui::Unavailable(reason) => Line::unavailable(reason),
+            _ if tunnel_failing => Line::of("connecting"),
+            _ => Line::of("online"),
+        },
+    }
+}
+
+fn gui_of(id: i32) -> Gui {
+    GUIS.lock()
+        .expect("guis lock")
+        .get(&id)
+        .cloned()
+        .unwrap_or(Gui::Unknown)
+}
+
+fn line_with(id: i32, status: &client::Status) -> Line {
+    compose_line(status, &gui_of(id), workspace::tunnel_failing(id))
+}
+
+fn line_of(id: i32, node: &Node) -> Line {
+    let status = node.data.status().borrow().clone();
+    line_with(id, &status)
+}
+
+fn status_payload(id: i32, status: &client::Status) -> Value {
+    json!({ "deviceId": id, "status": status, "line": line_with(id, status) })
+}
+
+/// 推一次这台设备的连接与可达状态（GUI 判定或隧道故障变化时；链路变化由 [`node`] 里的状态循环推）。
+fn emit_status(id: i32, node: &Node) {
+    let status = node.data.status().borrow().clone();
+    emit_event(&node.events, "device://node-status", status_payload(id, &status));
+}
+
+/// 可达状态的事实变了（GUI 判定、隧道故障出现或恢复）：这台设备有节点会话就推一次。
+pub(crate) fn line_changed(id: i32) {
+    let node = NODES.lock().expect("nodes lock").get(&id).cloned();
+    if let Some(node) = node {
+        emit_status(id, &node);
+    }
+}
+
+fn set_gui(id: i32, gui: Gui) {
+    let changed = GUIS.lock().expect("guis lock").insert(id, gui.clone()) != Some(gui);
+    if changed {
+        line_changed(id);
+    }
+}
+
+/// 链路断开：对方可能重启或换了版本，GUI 判定与隧道故障都作废，重新上线后重新判定。
+fn forget_line_facts(id: i32) {
+    GUIS.lock().expect("guis lock").remove(&id);
+    workspace::clear_tunnel_failure(id);
+}
+
+/// 概览里对方 GUI 能否用：版本过旧报 `device.berthOutdated`，没在运行（也不能起无界面宿主）报 `device.windowUnavailable`。
+fn gui_of_overview(overview: &Value) -> Result<(), &'static str> {
+    // 对方远程访问协议与本机不同（旧版不报 `remote`）：要升级，连上也只会反复失败。
+    if overview["remote"] != berth_node::REMOTE_PROTOCOL {
+        return Err("device.berthOutdated");
+    }
+    // 旧版对方不报 `window` 字段：要升级；报了但为空：对方 GUI 没在运行——除非对方能起
+    // 无界面宿主（`hostable`，无显示器的设备），由隧道在首个连接时拉起。
+    match overview.get("window") {
+        None => Err("device.berthOutdated"),
+        Some(window) if window.is_null() && overview["hostable"] != true => {
+            Err("device.windowUnavailable")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// 别处取到了概览（设备页、远程环境）：据此更新 GUI 判定。判为可用只把「不可用」撤成「没判定过」，
+/// 隧道是否通由前端随后取端口时（[`open_line`]）确认。
+fn note_overview(id: i32, overview: &Value) {
+    match gui_of_overview(overview) {
+        Err(reason) => set_gui(id, Gui::Unavailable(reason.to_owned())),
+        Ok(()) if matches!(gui_of(id), Gui::Unavailable(_)) => set_gui(id, Gui::Unknown),
+        Ok(()) => {}
+    }
+}
+
+/// 打开到对方 GUI 的线路并判定（`device.connect` 与复核共用）：取概览看 GUI，开本机端口，经隧道 ping 一次。
+/// 已判定可用、隧道无故障且端口已开时直接回端口，不再往返。
+async fn open_line(id: i32, node: &Arc<Node>) -> Result<u16, String> {
+    if gui_of(id) == Gui::Ready && !workspace::tunnel_failing(id) {
+        if let Some(port) = workspace::proxy_port(id) {
+            return Ok(port);
+        }
+    }
+    let overview = match node.data.request(&Request::Device, &[], OVERVIEW_DEADLINE).await {
+        Ok((overview, _)) => overview,
+        Err(error) => {
+            // 隧道已报故障、概览也取不到：不让状态停在等复核的 `connecting`。
+            if workspace::tunnel_failing(id) {
+                set_gui(id, Gui::Unavailable("device.notConnected".into()));
+            }
+            return Err(error.to_string());
+        }
+    };
+    if let Ok(bytes) = serde_json::to_vec(&overview) {
+        let _ = node.cache.put("device", &bytes);
+    }
+    if let Err(reason) = gui_of_overview(&overview) {
+        set_gui(id, Gui::Unavailable(reason.to_owned()));
+        return Err(reason.into());
+    }
+    let port = workspace::port(id, node).await?;
+    if let Err(error) = workspace::ping(id, OVERVIEW_DEADLINE).await {
+        tracing::warn!("[device] 设备 {id} 隧道不通：{error}");
+        set_gui(id, Gui::Unavailable("device.notConnected".into()));
+        return Err("device.notConnected".into());
+    }
+    // ping 通了即隧道已恢复：先清故障再记可用，只推一次最终状态。
+    workspace::clear_tunnel_failure(id);
+    GUIS.lock().expect("guis lock").insert(id, Gui::Ready);
+    line_changed(id);
+    Ok(port)
+}
+
+/// 前端报传输出错 / 唤醒时请宿主复核：链路在线且 GUI 判定不可用或隧道有故障，后台跑一次 [`open_line`]，
+/// 结果经推送到达。同一台只跑一个；判定可用或没判定过且隧道无故障时不跑。
+fn recheck_gui(id: i32, node: &Arc<Node>) {
+    if !node.data.status().borrow().is_online() {
+        return;
+    }
+    if !matches!(gui_of(id), Gui::Unavailable(_)) && !workspace::tunnel_failing(id) {
+        return;
+    }
+    if !RECHECKING.lock().expect("rechecking lock").insert(id) {
+        return;
+    }
+    let node = node.clone();
+    tokio::spawn(async move {
+        if let Err(error) = open_line(id, &node).await {
+            tracing::debug!("[device] 设备 {id} 复核未通过：{error}");
+        }
+        RECHECKING.lock().expect("rechecking lock").remove(&id);
+    });
 }
 
 /// 设备在本机的目录 `remote/<id>`：从设备打开的 SSH 终端的起始目录（建好再返回）。
@@ -2590,6 +2856,93 @@ async fn sync_mesh_peers_into_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_line_layers_link_gui_and_tunnel() {
+        let online = client::Status::Online {
+            rtt_ms: Some(20),
+            transport: client::TransportKind::Ssh,
+            mesh_path: None,
+        };
+        let degraded = client::Status::Degraded {
+            rtt_ms: 900,
+            transport: client::TransportKind::Mesh,
+            mesh_path: None,
+        };
+        let offline = client::Status::Offline {
+            error: "x".into(),
+            reason_code: client::ErrorReason::NetworkUnreachable,
+            attempt: 1,
+            retry_in_ms: 500,
+        };
+        let connecting = client::Status::Connecting { attempt: 0 };
+        let window = Gui::Unavailable("device.windowUnavailable".into());
+        let state = |line: Line| (line.state, line.reason);
+
+        // 链路不在线：GUI 与隧道不看。
+        assert_eq!(state(compose_line(&offline, &window, true)), ("offline", None));
+        assert_eq!(state(compose_line(&connecting, &Gui::Ready, false)), ("connecting", None));
+        // 链路在线：没判定过也按在线报（由前端取端口时判定）。
+        assert_eq!(state(compose_line(&online, &Gui::Unknown, false)), ("online", None));
+        assert_eq!(state(compose_line(&degraded, &Gui::Ready, false)), ("online", None));
+        // GUI 不可用带原因码，优先于隧道故障。
+        assert_eq!(
+            state(compose_line(&online, &window, true)),
+            ("unavailable", Some("device.windowUnavailable".into()))
+        );
+        // 隧道故障等复核：connecting。
+        assert_eq!(state(compose_line(&online, &Gui::Ready, true)), ("connecting", None));
+        assert_eq!(
+            serde_json::to_value(compose_line(&online, &Gui::Unknown, false)).unwrap(),
+            json!({ "state": "online" })
+        );
+    }
+
+    #[test]
+    fn recheck_allowed_throttles_per_interval() {
+        let start = std::time::Instant::now();
+        // 从没执行过：放行
+        assert!(recheck_allowed(None, start));
+        // 间隔内：拒绝
+        assert!(!recheck_allowed(Some(start), start + Duration::from_secs(3)));
+        assert!(!recheck_allowed(Some(start), start + RECHECK_MIN_INTERVAL - Duration::from_millis(1)));
+        // 满间隔：放行
+        assert!(recheck_allowed(Some(start), start + RECHECK_MIN_INTERVAL));
+        assert!(recheck_allowed(Some(start), start + Duration::from_secs(60)));
+        // 全局唤醒刷新时间戳后，紧随其后的单台请求按新时间戳拒绝
+        let woke = start + Duration::from_secs(30);
+        assert!(recheck_allowed(Some(start), woke));
+        assert!(!recheck_allowed(Some(woke), woke + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn global_wake_refreshes_recheck_timestamps() {
+        let mut last: HashMap<i32, std::time::Instant> = HashMap::new();
+        let old = std::time::Instant::now();
+        last.insert(1, old);
+        let woke = old + Duration::from_secs(20);
+        note_wake(&mut last, [1, 2], woke);
+        assert_eq!(last[&1], woke);
+        assert!(!recheck_allowed(last.get(&1).copied(), woke + Duration::from_secs(1)));
+        assert!(!recheck_allowed(last.get(&2).copied(), woke + Duration::from_secs(1)));
+        assert!(recheck_allowed(last.get(&3).copied(), woke));
+    }
+
+    #[test]
+    fn gui_of_overview_reads_window_hostable_and_protocol() {
+        let remote = berth_node::REMOTE_PROTOCOL;
+        assert_eq!(gui_of_overview(&json!({ "remote": remote, "window": {} })), Ok(()));
+        assert_eq!(
+            gui_of_overview(&json!({ "remote": remote, "window": null })),
+            Err("device.windowUnavailable")
+        );
+        assert_eq!(
+            gui_of_overview(&json!({ "remote": remote, "window": null, "hostable": true })),
+            Ok(())
+        );
+        assert_eq!(gui_of_overview(&json!({ "remote": remote })), Err("device.berthOutdated"));
+        assert_eq!(gui_of_overview(&json!({ "window": {} })), Err("device.berthOutdated"));
+    }
 
     #[test]
     fn ssh_config_hosts_skips_patterns_and_comments() {

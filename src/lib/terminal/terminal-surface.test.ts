@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { Terminal } from "@xterm/xterm"
 import {
   bindMobileKeyboardPan,
+  bindTerminalImeWorkarounds,
   clearImeTextareaAfterCommit,
   followBottomOnHistoryReset,
   keyboardPanOffset,
@@ -301,6 +302,7 @@ describe("clearImeTextareaAfterCommit", () => {
   function setup() {
     vi.useFakeTimers()
     const textarea = document.createElement("textarea")
+    document.body.appendChild(textarea)
     const clear = clearImeTextareaAfterCommit({ textarea })
     const fire = (type: string) => textarea.dispatchEvent(new Event(type))
     return { textarea, clear, fire }
@@ -330,5 +332,162 @@ describe("clearImeTextareaAfterCommit", () => {
     vi.advanceTimersByTime(100)
     expect(textarea.value).toBe("你好")
     clear.dispose()
+  })
+})
+
+describe("bindTerminalImeWorkarounds (real xterm)", () => {
+  const MAC_CHROMIUM = { isLinux: false, isWebKit: false, isTouch: false }
+  const WIN_CHROMIUM = { isLinux: false, isWebKit: false, isTouch: true }
+  const LINUX_CHROMIUM = { isLinux: true, isWebKit: false, isTouch: false }
+  const LINUX_WEBKIT = { isLinux: true, isWebKit: true, isTouch: false }
+  const IOS = { isLinux: false, isWebKit: true, isTouch: true }
+
+  const cleanups: Array<() => void> = []
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0)) cleanup()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  function mount(env: Parameters<typeof bindTerminalImeWorkarounds>[1]) {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+    }))
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const term = new Terminal()
+    term.open(host)
+    const sent: string[] = []
+    term.onData((data) => sent.push(data))
+    const textarea = term.textarea!
+    // textarea 上能收到哪些事件（被宿主捕获阶段拦下就收不到）
+    const reached: string[] = []
+    for (const type of ["keydown", "compositionstart", "compositionend"])
+      textarea.addEventListener(type, (event) =>
+        reached.push(`${type}:${(event as KeyboardEvent).key ?? ""}`)
+      )
+    const ime = bindTerminalImeWorkarounds(term, env)
+    cleanups.push(() => {
+      ime.dispose()
+      term.dispose()
+      host.remove()
+    })
+    const key = (type: string, keyCode: number, k: string) =>
+      textarea.dispatchEvent(
+        new KeyboardEvent(type, { keyCode, key: k, bubbles: true })
+      )
+    // 浏览器先改 textarea 值再派发 input
+    const input = (inputType: string, data: string, isComposing = false) => {
+      textarea.value += data
+      textarea.dispatchEvent(
+        new InputEvent("input", {
+          inputType,
+          data,
+          isComposing,
+          bubbles: true,
+          composed: true,
+        })
+      )
+    }
+    const composition = (type: string, data = "") =>
+      textarea.dispatchEvent(
+        new CompositionEvent(type, { data, bubbles: true })
+      )
+    return { sent, textarea, reached, key, input, composition }
+  }
+
+  const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  it.each([
+    ["macOS", MAC_CHROMIUM],
+    ["Windows", WIN_CHROMIUM],
+    ["Linux", LINUX_CHROMIUM],
+  ])(
+    "leaves %s Chromium to xterm: 229 keydown and composition reach it, textarea is not cleared",
+    async (_name, env) => {
+      const t = mount(env)
+      // macOS 拼音每个新词首字母：keydown 229 / 不在组合中 / 单字符 key
+      t.key("keydown", 229, "n")
+      t.composition("compositionstart")
+      t.input("insertCompositionText", "你", true)
+      t.composition("compositionend", "你")
+      await tick(60)
+      expect(t.reached).toEqual([
+        "keydown:n",
+        "compositionstart:",
+        "compositionend:",
+      ])
+      expect(t.sent.join("")).toBe("你")
+      expect(t.textarea.value).toBe("你")
+    }
+  )
+
+  it("mounts only the Linux workaround on Linux WebKit", async () => {
+    const t = mount(LINUX_WEBKIT)
+    t.key("keydown", 229, "n")
+    t.composition("compositionstart")
+    t.input("insertFromComposition", "你")
+    t.composition("compositionend", "你")
+    await tick(60)
+    expect(t.reached).toEqual([])
+    expect(t.sent).toEqual(["你"])
+    // iOS 的清空补丁没挂
+    expect(t.textarea.value).toBe("你")
+  })
+
+  it("mounts both iOS workarounds on WebKit with touch", async () => {
+    const t = mount(IOS)
+    t.key("keydown", 229, "/")
+    t.input("insertText", "/")
+    t.key("keyup", 191, "/")
+    t.composition("compositionstart")
+    t.input("insertCompositionText", "你", true)
+    t.composition("compositionend", "你")
+    await tick(60)
+    // 229 被拦下，组合事件交给 xterm
+    expect(t.reached).toEqual(["compositionstart:", "compositionend:"])
+    expect(t.sent.join("")).toBe("/你")
+    expect(t.textarea.value).toBe("")
+  })
+
+  it("iOS: key rollover does not drop the 229 symbol", async () => {
+    const t = mount(IOS)
+    t.key("keydown", 65, "a")
+    t.key("keydown", 229, "，")
+    t.key("keyup", 65, "a")
+    t.key("keydown", 66, "b")
+    t.input("insertText", "，")
+    t.key("keyup", 66, "b")
+    t.key("keyup", 188, "，")
+    await tick()
+    expect(t.sent.join("")).toBe("ab，")
+  })
+
+  it("iOS: a non-insertText input after the 229 keydown is sent exactly once", async () => {
+    const t = mount(IOS)
+    t.key("keydown", 229, "。")
+    t.input("insertFromComposition", "。")
+    t.key("keyup", 190, "。")
+    await tick()
+    expect(t.sent).toEqual(["。"])
+  })
+
+  it("iOS: a 229 keydown right after compositionend cancels the textarea clear", async () => {
+    const t = mount(IOS)
+    t.composition("compositionstart")
+    t.input("insertCompositionText", "测试", true)
+    t.composition("compositionend", "测试")
+    await tick(48)
+    t.key("keydown", 229, "，")
+    await tick(20)
+    expect(t.textarea.value).toBe("测试")
+    t.input("insertText", "，")
+    await tick()
+    expect(t.sent.join("")).toBe("测试，")
   })
 })

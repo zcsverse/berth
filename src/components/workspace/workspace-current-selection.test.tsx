@@ -3,9 +3,19 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { SetCurrentDocumentContextRequest } from "@/lib/types"
 import type { WorkspaceLayoutProjection } from "@/lib/workspace/workspace-layout-projection"
 import type {
+  BrowserWorkspaceTab,
+  DevicesWorkspaceTab,
   FileWorkspaceTab,
+  HubNoteWorkspaceTab,
   TextFileWorkspaceTab,
+  TranscriptWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
+import {
+  buildHubNoteTabId,
+  buildTranscriptTabId,
+  DEVICES_TAB_ID,
+} from "@/lib/files/file-workspace-tab"
+import { resolveWorkspaceTabContext } from "@/lib/files/workspace-context-registry"
 import {
   WORKSPACE_PANES,
   workspaceTabRefEqual,
@@ -19,7 +29,10 @@ import { useAppUiStore } from "@/stores/app-ui-store"
 import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 import { useTabStore, type TabItem } from "@/stores/tab-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
-import { useDocumentContextStore } from "@/stores/document-context-store"
+import {
+  registerDocument,
+  useDocumentContextStore,
+} from "@/stores/document-context-store"
 import { useReportedSelection } from "@/pointer/reported-selection"
 import { WorkspaceCurrentSelection } from "./workspace-current-selection"
 
@@ -1146,4 +1159,223 @@ it("旧工作区卸载后，迟到的终端清空不会覆盖新终端", async (
     ["new-terminal"]
   )
   newView.unmount()
+})
+
+it("放行 browser / hub-note / transcript / non-document 上报，切 tab 时正确清理且不串页", async () => {
+  const browserTab: BrowserWorkspaceTab = {
+    id: "browser:1",
+    kind: "browser",
+    url: "https://example.com/guide",
+    folderId: null,
+    title: "Guide",
+    description: null,
+    path: null,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    readonly: true,
+  }
+  const hubNoteTab: HubNoteWorkspaceTab = {
+    id: buildHubNoteTabId("note-9"),
+    kind: "hub-note",
+    noteId: "note-9",
+    folderId: null,
+    title: "Team Note",
+    description: null,
+    path: null,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    readonly: true,
+  }
+  const transcriptTab: TranscriptWorkspaceTab = {
+    id: buildTranscriptTabId(77),
+    kind: "transcript",
+    conversationId: 77,
+    agentType: "claude_code",
+    folderId: 1,
+    title: "Debug session",
+    description: null,
+    path: null,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    readonly: true,
+  }
+  const devicesTab: DevicesWorkspaceTab = {
+    id: DEVICES_TAB_ID,
+    kind: "devices",
+    folderId: null,
+    title: "Devices",
+    description: null,
+    path: null,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    readonly: true,
+  }
+
+  // 1. browser tab 上报 url 与页面正文
+  selectFile(browserTab)
+  registerDocument({
+    ...resolveWorkspaceTabContext(browserTab).document,
+    content: "Rendered guide body",
+  })
+  const view = render(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "browser",
+    title: "Guide",
+    url: "https://example.com/guide",
+    content: "Rendered guide body",
+    revision: expect.any(String),
+  })
+
+  // 2. 切到 hub-note 时若 store 还是旧 browser 文档，先清空不串页；登记后立即上报
+  act(() => {
+    selectFile(hubNoteTab)
+    useDocumentContextStore.setState({
+      current: {
+        document: {
+          ...resolveWorkspaceTabContext(browserTab).document,
+          content: "Stale browser body",
+        },
+      },
+    })
+  })
+  view.rerender(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "",
+    clear: true,
+  })
+
+  act(() => {
+    registerDocument({
+      id: "hub-note:note-9",
+      kind: "hub-note",
+      title: "Team Note",
+      path: null,
+      url: null,
+      mime: "text/markdown",
+      content: "# Shared markdown",
+      revision: "2",
+    })
+  })
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "hub-note",
+    title: "Team Note",
+    mime: "text/markdown",
+    content: "# Shared markdown",
+    revision: expect.any(String),
+  })
+
+  // 3. 切到 transcript tab
+  act(() => {
+    selectFile(transcriptTab)
+    registerDocument({
+      id: "transcript:77",
+      kind: "transcript",
+      title: "Debug session",
+      path: null,
+      url: null,
+      mime: "text/markdown",
+      content: "# Debug session\nTurns: 4",
+      revision: "1:4",
+    })
+  })
+  view.rerender(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "transcript",
+    title: "Debug session",
+    mime: "text/markdown",
+    content: "# Debug session\nTurns: 4",
+    revision: expect.any(String),
+  })
+
+  // 4. 切到 devices (non-document) tab
+  act(() => {
+    selectFile(devicesTab)
+    registerDocument(resolveWorkspaceTabContext(devicesTab).document)
+  })
+  view.rerender(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "non-document",
+    title: "Devices",
+    clearContent: true,
+    revision: expect.any(String),
+  })
+
+  // 5. 关闭 tab 后立即清空
+  act(() => selectFile(null))
+  view.rerender(<WorkspaceCurrentSelection />)
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith({
+    kind: "",
+    clear: true,
+  })
+  view.unmount()
+})
+
+it("浏览器 URL 选区按 url 匹配上报，不同 URL 不串选区", async () => {
+  const browserTab: BrowserWorkspaceTab = {
+    id: "browser:2",
+    kind: "browser",
+    url: "https://example.com/article",
+    folderId: null,
+    title: "Article",
+    description: null,
+    path: null,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+    readonly: true,
+  }
+  selectFile(browserTab)
+  registerDocument({
+    ...resolveWorkspaceTabContext(browserTab).document,
+    mime: "text/markdown",
+    content: "# Article\n\nBody paragraph",
+    revision: "1",
+  })
+  const view = render(<WorkspaceCurrentSelection />)
+  await flush()
+
+  // 不同 URL 的选区不会串到当前网页
+  act(() =>
+    useReportedSelection.setState({
+      lastSource: {
+        identity: { type: "url", url: "https://example.com/other" },
+        excerpt: "wrong page",
+      },
+    })
+  )
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenCalledTimes(1)
+
+  // 同 URL 的网页划选增量上报
+  act(() =>
+    useReportedSelection.setState({
+      lastSource: {
+        identity: {
+          type: "url",
+          url: "https://example.com/article",
+          title: "Article",
+        },
+        excerpt: "Body paragraph",
+      },
+    })
+  )
+  await flush()
+  expect(mocks.setCurrentDocumentContext).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      kind: "browser",
+      url: "https://example.com/article",
+      selection: { text: "Body paragraph", location: undefined },
+    })
+  )
+  view.unmount()
 })

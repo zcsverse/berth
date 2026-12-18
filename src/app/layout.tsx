@@ -12,6 +12,7 @@ import { AppearanceProvider } from "@/components/appearance-provider"
 import { ClipboardFallbackInit } from "@/components/clipboard-fallback-init"
 import { ProviderAlertWatcher } from "@/components/model-provider/provider-alert-watcher"
 import { WindowResizeGrips } from "@/components/layout/chrome/window-resize-grips"
+import { appCsp } from "./layout-csp"
 
 export const viewport: Viewport = {
   width: "device-width",
@@ -36,18 +37,7 @@ export const metadata: Metadata = {
   },
 }
 
-// 生产 HTML 通过 `<meta>` 声明统一 CSP：
-// - `http://127.0.0.1:*` 允许 Electron 桌面壳（berth-app://app）访问本地 Rust 宿主（berth-desktop-host）；
-// - `ws: wss:` 兼容远程浏览器（LAN/Tailscale 非 localhost Origin）。
-const APP_CSP = [
-  "default-src 'self' http://localhost:* http://127.0.0.1:*",
-  "script-src 'self' 'unsafe-inline' blob: http://localhost:* http://127.0.0.1:*",
-  "style-src 'self' 'unsafe-inline' http://localhost:* http://127.0.0.1:*",
-  "font-src 'self' data: http://localhost:* http://127.0.0.1:*",
-  "img-src 'self' data: blob: https: http://localhost:* http://127.0.0.1:*",
-  "connect-src 'self' https://github.com https://api.github.com https://*.githubusercontent.com http://localhost:* http://127.0.0.1:* ws: wss:",
-  "frame-src 'self' https: http://localhost:* http://127.0.0.1:*",
-].join("; ")
+const APP_CSP = appCsp(process.env.NODE_ENV !== "production")
 
 export default async function RootLayout({
   children,
@@ -61,9 +51,7 @@ export default async function RootLayout({
   return (
     <html lang={initialLocale} suppressHydrationWarning>
       <head>
-        {process.env.NODE_ENV === "production" && (
-          <meta httpEquiv="Content-Security-Policy" content={APP_CSP} />
-        )}
+        <meta httpEquiv="Content-Security-Policy" content={APP_CSP} />
       </head>
       <body>
         {/* CSS-only dark background: applies before JS executes, preventing white flash in dark mode */}

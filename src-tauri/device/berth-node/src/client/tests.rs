@@ -304,6 +304,34 @@ async fn a_rejecting_node_is_not_retried_until_asked() {
     assert!(matches!(*client.status().borrow(), Status::Failed { .. }));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_node_without_berth_is_not_retried_until_asked() {
+    let connects = Arc::new(AtomicUsize::new(0));
+    let counter = connects.clone();
+    let connector: Connector = Box::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            Err(io::Error::other(
+                "bash: line 1: exec: /home/u/.local/bin/berth: cannot execute: No such file or directory",
+            ))
+        })
+    });
+    let (client, _pushes) = Client::start(connector);
+    let status = wait_for(&client, |s| matches!(s, Status::Failed { .. })).await;
+    assert!(matches!(
+        status,
+        Status::Failed {
+            reason_code: ErrorReason::BerthNotInstalled,
+            ..
+        }
+    ));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(connects.load(Ordering::Relaxed), 1);
+    client.retry();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(connects.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn probe_finds_berth_outside_path_and_node_command_quotes_it() {
     let home = std::env::temp_dir().join(format!("berth-probe-{}", std::process::id()));

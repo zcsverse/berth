@@ -1,3 +1,4 @@
+import { renderHook } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import {
   buildAgentPaneRows,
@@ -5,6 +6,7 @@ import {
   interruptKeyFor,
   paneAgentState,
   paneFolderId,
+  sameTerminalDescriptor,
 } from "@/lib/terminal/agent-panes"
 import type { AgentProfileSummary } from "@/lib/transport/launchbar"
 import type { TerminalAgentSignal, TerminalDescriptor } from "@/lib/types"
@@ -156,6 +158,37 @@ describe("agent panes", () => {
     expect(interruptKeyFor("missing", agents)).toBe("Escape")
     expect(interruptKeyFor(null, agents)).toBe("Escape")
   })
+
+  it("compares descriptors shallowly without replacing descriptor reference when unchanged", () => {
+    const a = pane("a", "working", {
+      launchInputs: { expert: "dev", model: "claude" },
+    })
+    const same = pane("a", "working", {
+      launchInputs: { expert: "dev", model: "claude" },
+    })
+    const diffSignal = pane("a", "working", {
+      agentSignal: {
+        ...a.agentSignal!,
+        notification: "need input",
+      },
+    })
+    const diffInputs = pane("a", "working", {
+      launchInputs: { expert: "dev", model: "gpt" },
+    })
+
+    expect(sameTerminalDescriptor(a, same)).toBe(true)
+    expect(sameTerminalDescriptor(a, diffSignal)).toBe(false)
+    expect(sameTerminalDescriptor(a, diffInputs)).toBe(false)
+
+    const first = buildAgentPaneRows([a], [], 1_000)
+    const second = buildAgentPaneRows([same], first, 2_000)
+    expect(second).toBe(first)
+    expect(second[0].descriptor).toBe(a)
+
+    const third = buildAgentPaneRows([diffInputs], first, 3_000)
+    expect(third).not.toBe(first)
+    expect(third[0].descriptor).toBe(diffInputs)
+  })
 })
 
 describe("seen attention", () => {
@@ -165,5 +198,119 @@ describe("seen attention", () => {
     vi.resetModules()
     const reloaded = await import("@/lib/terminal/agent-panes")
     expect(reloaded.useAgentPaneStore.getState().seen).toEqual({ t1: 6_000 })
+  })
+})
+
+describe("agent panes polling", () => {
+  it("0 终端时暂停 10s 轮询，事件唤醒且有运行态终端后恢复轮询并在后台跳过", async () => {
+    vi.useFakeTimers()
+    vi.resetModules()
+
+    const handlers = new Map<string, Set<() => void>>()
+    const deviceLineWatchers = new Set<() => void>()
+    const fetchTerminalInventory = vi.fn<() => Promise<TerminalDescriptor[]>>()
+    fetchTerminalInventory.mockResolvedValue([])
+
+    vi.doMock("@/lib/terminal/terminal-inventory-query", () => ({
+      fetchTerminalInventory,
+    }))
+    vi.doMock("@/lib/platform", () => ({
+      subscribe: vi.fn(async (event: string, handler: () => void) => {
+        let set = handlers.get(event)
+        if (!set) {
+          set = new Set()
+          handlers.set(event, set)
+        }
+        set.add(handler)
+        return () => set?.delete(handler)
+      }),
+    }))
+    vi.doMock("@/lib/transport/device", () => ({
+      subscribeDevices: vi.fn(() => () => {}),
+      watchDeviceLines: vi.fn((watcher: () => void) => {
+        deviceLineWatchers.add(watcher)
+        return () => deviceLineWatchers.delete(watcher)
+      }),
+    }))
+
+    const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState"
+    )
+    const setHidden = (hidden: boolean) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      })
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => (hidden ? "hidden" : "visible"),
+      })
+      document.dispatchEvent(new Event("visibilitychange"))
+    }
+
+    try {
+      const mod = await import("@/lib/terminal/agent-panes")
+      const { unmount } = renderHook(() => mod.useAttentionCount())
+
+      // 首次挂载拉取一次，返回 0 终端
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(1)
+
+      // 0 终端且上次拉取成功：推进 30s 不应触发周期轮询
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(1)
+
+      // 设备上线事件唤醒拉取，仍为 0 终端，继续保持暂停
+      for (const watcher of deviceLineWatchers) watcher()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(2)
+
+      // terminal://inventory-changed 唤醒并返回运行态终端：恢复 10s 兜底轮询
+      fetchTerminalInventory.mockResolvedValue([pane("t1", "working")])
+      for (const handler of handlers.get("terminal://inventory-changed") ??
+        []) {
+        handler()
+      }
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(3)
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(4)
+
+      // 页面切后台（document.hidden = true）：跳过当次轮询
+      setHidden(true)
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(4)
+
+      // 切回前台且终端归零：立刻拉取一次并重新暂停 10s 轮询
+      fetchTerminalInventory.mockResolvedValue([])
+      setHidden(false)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(5)
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(5)
+
+      unmount()
+    } finally {
+      if (originalHidden) {
+        Object.defineProperty(document, "hidden", originalHidden)
+      } else {
+        delete (document as unknown as Record<string, unknown>).hidden
+      }
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility)
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState
+      }
+      vi.doUnmock("@/lib/terminal/terminal-inventory-query")
+      vi.doUnmock("@/lib/platform")
+      vi.doUnmock("@/lib/transport/device")
+      vi.useRealTimers()
+    }
   })
 })

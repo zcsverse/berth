@@ -45,7 +45,13 @@ import { deviceOf } from "@/lib/transport/device"
  * 其他成员（spawn 的 worker、旧成员）是群里与它相关的消息。群聊不指定收件人、只记进群。
  * 调用方按 folderId 加 key 重建。
  */
-export function GroupPanel({ folderId }: { folderId: number }) {
+export function GroupPanel({
+  folderId,
+  active = true,
+}: {
+  folderId: number
+  active?: boolean
+}) {
   const t = useTranslations("BerthTasks.group")
   // 侧栏选中的群；私聊时下面读的是私聊账本，这里仍是群（切回群聊、侧栏高亮用）。
   const chat = useSelectedGroup(folderId)
@@ -71,9 +77,9 @@ export function GroupPanel({ folderId }: { folderId: number }) {
     experts.some((expert) => expert.id === member)
   const dmExpert = storedFocus && isExpert(storedFocus) ? storedFocus : null
   const dm = useExpertDm(folderId, dmExpert)
-  // 私聊账本还没建好：先不读（不把群的时间线当私聊显示）。
+  // 私聊账本还没建好或宿主不可见：暂停群订阅与轮询。
   const pendingDm = dmExpert != null && dm == null
-  const group = useTaskGroup(folderId, !pendingDm, dm ?? undefined)
+  const group = useTaskGroup(folderId, active && !pendingDm, dm ?? undefined)
   const name = pendingDm ? null : group.name
   useEffect(() => {
     if (name && !dmExpert)

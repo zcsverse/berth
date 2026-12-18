@@ -1,7 +1,7 @@
 //! Client for the local GUI control socket.
 
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -180,7 +180,9 @@ pub(crate) fn resolve_gui_endpoint(cli_override: Option<&OsString>) -> io::Resul
 /// One hello-negotiated control connection.
 #[derive(Debug)]
 pub(crate) struct GuiControlSession {
-    stream: BlockingLocalStream,
+    /// 复用同一 BufReader 贯穿握手与后续所有请求，避免丢弃预读缓冲中的下一帧字节。
+    reader: BufReader<BlockingLocalStream>,
+    next_id: u64,
 }
 
 impl GuiControlSession {
@@ -190,7 +192,7 @@ impl GuiControlSession {
         endpoint: &LocalEndpoint,
         required_capability: &str,
     ) -> Result<Self, GuiClientError> {
-        let mut stream = connect_blocking(endpoint, GUI_CONNECT_TIMEOUT).map_err(|error| {
+        let stream = connect_blocking(endpoint, GUI_CONNECT_TIMEOUT).map_err(|error| {
             GuiClientError::unavailable(format!(
                 "GUI control socket is unavailable at '{}': {error}",
                 endpoint_display(endpoint)
@@ -207,6 +209,7 @@ impl GuiControlSession {
                 GuiClientError::protocol(format!("failed to configure GUI write timeout: {error}"))
             })?;
 
+        let mut reader = BufReader::new(stream);
         let hello = RpcRequest::hello(
             1,
             HelloParams {
@@ -218,8 +221,8 @@ impl GuiControlSession {
                 capabilities: Vec::new(),
             },
         );
-        write_frame(&mut stream, &hello)?;
-        let hello_response: RpcResponse = read_frame(&mut stream, GUI_CONNECT_TIMEOUT)?;
+        write_frame(reader.get_mut(), &hello)?;
+        let hello_response: RpcResponse = read_frame(&mut reader, GUI_CONNECT_TIMEOUT)?;
         ensure_response_id(&hello_response, 1)?;
         let hello_result: HelloResult = decode_response(hello_response)?;
         if hello_result.wire_version != CONTROL_WIRE_VERSION {
@@ -237,7 +240,14 @@ impl GuiControlSession {
                 "GUI control server does not advertise {required_capability}"
             )));
         }
-        Ok(Self { stream })
+        Ok(Self { reader, next_id: 2 })
+    }
+
+    /// 分配连接内单调递增的请求 ID（1 已用于 `berth.hello`）。
+    pub(crate) fn next_request_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1).max(2);
+        id
     }
 
     /// Sends one request and returns the typed result.
@@ -245,11 +255,29 @@ impl GuiControlSession {
         &mut self,
         request: RpcRequest,
     ) -> Result<T, GuiClientError> {
+        self.call_with_budget(request, GUI_CONNECT_TIMEOUT)
+    }
+
+    /// 以指定超时预算发送单条请求并解码结果。
+    pub(crate) fn call_with_budget<T: serde::de::DeserializeOwned>(
+        &mut self,
+        request: RpcRequest,
+        budget: Duration,
+    ) -> Result<T, GuiClientError> {
         let id = request.id;
-        write_frame(&mut self.stream, &request)?;
-        let response: RpcResponse = read_frame(&mut self.stream, GUI_CONNECT_TIMEOUT)?;
+        write_frame(self.reader.get_mut(), &request)?;
+        let response: RpcResponse = read_frame(&mut self.reader, budget)?;
         ensure_response_id(&response, id)?;
         decode_response(response)
+    }
+
+    fn send_and_recv_raw(
+        &mut self,
+        request: &RpcRequest,
+        budget: Duration,
+    ) -> Result<RpcResponse, RawCallError> {
+        write_frame_raw(self.reader.get_mut(), request)?;
+        read_frame_raw(&mut self.reader, budget)
     }
 
     pub(crate) fn call_workspace_probe<T: serde::de::DeserializeOwned>(
@@ -258,6 +286,90 @@ impl GuiControlSession {
     ) -> Result<T, GuiClientError> {
         self.call(request)
             .map_err(GuiClientError::for_workspace_probe)
+    }
+}
+
+/// 区分传输断连与协议/超时异常，用于长连接决定是否自动重连重试一次。
+#[derive(Debug)]
+enum RawCallError {
+    /// 写/读遇到断连或 EOF，复用连接时可丢弃并重连重试一次。
+    TransportBroken(GuiClientError),
+    /// 超时或帧损坏，连接状态已不可信，丢弃连接但不重试。
+    ConnectionDirty(GuiClientError),
+}
+
+impl RawCallError {
+    fn into_client_error(self) -> GuiClientError {
+        match self {
+            Self::TransportBroken(err) | Self::ConnectionDirty(err) => err,
+        }
+    }
+}
+
+/// 可复用的 GUI 控制面长连接：首次调用完成 `berth.hello` 握手，
+/// 后续请求复用同一条 socket 与 `BufReader`；若复用连接遇传输断连，自动重连重试一次。
+#[derive(Debug)]
+pub(crate) struct GuiControlConnection {
+    cli_override: Option<OsString>,
+    required_capability: &'static str,
+    session: Option<GuiControlSession>,
+}
+
+impl GuiControlConnection {
+    pub(crate) fn new(
+        cli_override: Option<OsString>,
+        required_capability: &'static str,
+    ) -> Self {
+        Self {
+            cli_override,
+            required_capability,
+            session: None,
+        }
+    }
+
+    /// 复用连接执行 `browser.action`；若复用旧连接时遇断连，丢弃旧连接并重连重试一次。
+    pub(crate) fn call_browser_action(
+        &mut self,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, GuiClientError> {
+        let budget = browser_action_budget(&params);
+        if let Some(session) = self.session.as_mut() {
+            let id = session.next_request_id();
+            let request = RpcRequest::browser_action(id, params.clone());
+            match session.send_and_recv_raw(&request, budget) {
+                Ok(response) => {
+                    if let Err(err) = ensure_response_id(&response, id) {
+                        self.session = None;
+                        return Err(err);
+                    }
+                    return decode_response(response);
+                }
+                Err(RawCallError::TransportBroken(_)) => {
+                    // 复用连接已断开，丢弃旧连接后向下走重连重试一次。
+                    self.session = None;
+                }
+                Err(RawCallError::ConnectionDirty(err)) => {
+                    self.session = None;
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut session = open_session(
+            self.required_capability,
+            self.cli_override.as_ref(),
+            LaunchPolicy::ProbeOnly,
+            None,
+        )?;
+        let id = session.next_request_id();
+        let request = RpcRequest::browser_action(id, params);
+        let response = match session.send_and_recv_raw(&request, budget) {
+            Ok(response) => response,
+            Err(err) => return Err(err.into_client_error()),
+        };
+        ensure_response_id(&response, id)?;
+        self.session = Some(session);
+        decode_response(response)
     }
 }
 
@@ -356,13 +468,10 @@ pub(crate) fn knowledge_digest(
         LaunchPolicy::ProbeOnly,
         None,
     )?;
-    write_frame(
-        &mut session.stream,
-        &RpcRequest::knowledge_digest(2, params),
-    )?;
-    let response: RpcResponse = read_frame(&mut session.stream, KNOWLEDGE_DIGEST_BUDGET)?;
-    ensure_response_id(&response, 2)?;
-    decode_response(response)
+    session.call_with_budget(
+        RpcRequest::knowledge_digest(2, params),
+        KNOWLEDGE_DIGEST_BUDGET,
+    )
 }
 
 /// 渲染的总等待：窗口侧最多等 30 秒，再留出写文件与回帧的时间。
@@ -378,10 +487,7 @@ pub(crate) fn editor_render(
         LaunchPolicy::ProbeOnly,
         None,
     )?;
-    write_frame(&mut session.stream, &RpcRequest::editor_render(2, params))?;
-    let response: RpcResponse = read_frame(&mut session.stream, EDITOR_RENDER_BUDGET)?;
-    ensure_response_id(&response, 2)?;
-    decode_response(response)
+    session.call_with_budget(RpcRequest::editor_render(2, params), EDITOR_RENDER_BUDGET)
 }
 
 
@@ -389,19 +495,28 @@ pub(crate) fn editor_render(
 pub(crate) fn browser_action(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, GuiClientError> {
+    browser_action_with_endpoint(None, params)
+}
+
+/// 控制已运行 Berth 桌面端的内置通用浏览器（支持显式指定控制面端点）。
+pub(crate) fn browser_action_with_endpoint(
+    cli_override: Option<&OsString>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, GuiClientError> {
     let mut session = open_session(
         berth_control_proto::CAPABILITY_BROWSER,
-        None,
+        cli_override,
         LaunchPolicy::ProbeOnly,
         None,
     )?;
+    let budget = browser_action_budget(&params);
+    session.call_with_budget(RpcRequest::browser_action(2, params), budget)
+}
+
+fn browser_action_budget(params: &serde_json::Value) -> Duration {
     // 宿主侧把 timeoutMs 限在 30s 内，渲染等待之后还有逐次 eval 与快照（最多约 8s）。
     let timeout_ms = params["timeoutMs"].as_u64().unwrap_or(10_000).min(30_000);
-    let budget = Duration::from_millis(timeout_ms) + Duration::from_secs(10);
-    write_frame(&mut session.stream, &RpcRequest::browser_action(2, params))?;
-    let response: RpcResponse = read_frame(&mut session.stream, budget)?;
-    ensure_response_id(&response, 2)?;
-    decode_response(response)
+    Duration::from_millis(timeout_ms) + Duration::from_secs(10)
 }
 
 /// Agent hook 之后唤醒 GUI 立即刷新；GUI 没开就算了，不拉起。
@@ -555,9 +670,9 @@ pub(crate) fn open(
         target.line,
         remaining.as_millis() as u64,
     );
-    write_frame(&mut session.stream, &request)?;
+    write_frame(session.reader.get_mut(), &request)?;
     let response: RpcResponse =
-        read_frame(&mut session.stream, remaining).map_err(|error| match error.exit_code {
+        read_frame(&mut session.reader, remaining).map_err(|error| match error.exit_code {
             // 预算用尽：操作可能已开始，结果未知。
             crate::EXIT_GUI_UNAVAILABLE => GuiClientError::timed_out(error.message),
             // 请求已发出后的连接异常：结果同样未知。
@@ -636,51 +751,130 @@ fn write_frame<T: serde::Serialize>(
     stream: &mut BlockingLocalStream,
     value: &T,
 ) -> Result<(), GuiClientError> {
+    write_frame_raw(stream, value).map_err(RawCallError::into_client_error)
+}
+
+fn write_frame_raw<T: serde::Serialize>(
+    stream: &mut BlockingLocalStream,
+    value: &T,
+) -> Result<(), RawCallError> {
     let frame = encode_frame(value).map_err(|error| {
-        GuiClientError::protocol(format!("failed to encode control frame: {error}"))
+        RawCallError::ConnectionDirty(GuiClientError::protocol(format!(
+            "failed to encode control frame: {error}"
+        )))
     })?;
     stream
         .write_all(&frame)
         .and_then(|_| stream.flush())
-        .map_err(|error| map_io_error("write control frame", error))
+        .map_err(|error| {
+            let timed_out = matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            );
+            let mapped = map_io_error("write control frame", error);
+            if timed_out {
+                RawCallError::ConnectionDirty(mapped)
+            } else {
+                RawCallError::TransportBroken(mapped)
+            }
+        })
 }
 
 /// 读取一帧；`budget` 是本次读取的总预算（wait 模式传剩余 deadline，
 /// 常规请求传连接超时）。
 fn read_frame<T: serde::de::DeserializeOwned>(
-    stream: &mut BlockingLocalStream,
+    reader: &mut BufReader<BlockingLocalStream>,
     budget: Duration,
 ) -> Result<T, GuiClientError> {
+    read_frame_raw(reader, budget).map_err(RawCallError::into_client_error)
+}
+
+fn read_frame_raw<T: serde::de::DeserializeOwned>(
+    reader: &mut BufReader<BlockingLocalStream>,
+    budget: Duration,
+) -> Result<T, RawCallError> {
+    let frame = read_raw_frame_from_buf_reader(reader, budget, |reader, remaining| {
+        reader
+            .get_mut()
+            .set_read_timeout(Some(remaining))
+            .map_err(|error| {
+                GuiClientError::protocol(format!("failed to configure GUI read timeout: {error}"))
+            })
+    })?;
+    decode_frame(&frame).map_err(|error| {
+        RawCallError::ConnectionDirty(GuiClientError::protocol(format!(
+            "invalid GUI control frame: {error}"
+        )))
+    })
+}
+
+/// 使用 `BufReader` 分块读取到换行符，复用缓冲区避免丢失连续多帧中的预读字节，
+/// 且仅在缓冲区为空、即将发起底层读系统调用前更新 socket 读超时。
+fn read_raw_frame_from_buf_reader<S, F>(
+    reader: &mut BufReader<S>,
+    budget: Duration,
+    mut configure_timeout: F,
+) -> Result<Vec<u8>, RawCallError>
+where
+    S: Read,
+    F: FnMut(&mut BufReader<S>, Duration) -> Result<(), GuiClientError>,
+{
     let mut frame = Vec::with_capacity(256);
     let deadline = Instant::now() + budget;
     loop {
-        let mut byte = [0_u8; 1];
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(GuiClientError::unavailable(
-                "timed out waiting for GUI control response",
-            ));
+        if reader.buffer().is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RawCallError::ConnectionDirty(GuiClientError::unavailable(
+                    "timed out waiting for GUI control response",
+                )));
+            }
+            configure_timeout(reader, remaining).map_err(RawCallError::ConnectionDirty)?;
         }
-        stream.set_read_timeout(Some(remaining)).map_err(|error| {
-            GuiClientError::protocol(format!("failed to configure GUI read timeout: {error}"))
-        })?;
-        let count = stream
-            .read(&mut byte)
-            .map_err(|error| map_io_error("read control frame", error))?;
-        if count == 0 {
-            return Err(GuiClientError::protocol(
+
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let timed_out = matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                );
+                let mapped = map_io_error("read control frame", error);
+                return Err(if timed_out {
+                    RawCallError::ConnectionDirty(mapped)
+                } else {
+                    RawCallError::TransportBroken(mapped)
+                });
+            }
+        };
+
+        if buf.is_empty() {
+            return Err(RawCallError::TransportBroken(GuiClientError::protocol(
                 "GUI control server closed before completing a frame",
-            ));
+            )));
         }
-        frame.push(byte[0]);
-        if frame.len() > MAX_FRAME_BYTES {
-            return Err(GuiClientError::protocol("GUI control frame exceeds 1 MiB"));
+
+        if let Some(newline_pos) = buf.iter().position(|&byte| byte == b'\n') {
+            let take = newline_pos + 1;
+            if frame.len().saturating_add(take) > MAX_FRAME_BYTES {
+                return Err(RawCallError::ConnectionDirty(GuiClientError::protocol(
+                    "GUI control frame exceeds 1 MiB",
+                )));
+            }
+            frame.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(frame);
         }
-        if byte[0] == b'\n' {
-            return decode_frame(&frame).map_err(|error| {
-                GuiClientError::protocol(format!("invalid GUI control frame: {error}"))
-            });
+
+        let take = buf.len();
+        if frame.len().saturating_add(take) > MAX_FRAME_BYTES {
+            return Err(RawCallError::ConnectionDirty(GuiClientError::protocol(
+                "GUI control frame exceeds 1 MiB",
+            )));
         }
+        frame.extend_from_slice(buf);
+        reader.consume(take);
     }
 }
 
@@ -1273,5 +1467,157 @@ mod tests {
                 return decode_frame(&frame).expect("fixture decode");
             }
         }
+    }
+
+    #[test]
+    fn buf_reader_frame_reads_chunked_multiple_frames_and_rejects_oversized() {
+        let payload = b"{\"id\":1}\r\n{\"id\":2,\"payload\":\"chunked-body-data\"}\n";
+        let mut reader = BufReader::with_capacity(6, io::Cursor::new(&payload[..]));
+        let mut timeout_updates = 0usize;
+
+        let first = read_raw_frame_from_buf_reader(&mut reader, Duration::from_secs(1), |_, _| {
+            timeout_updates += 1;
+            Ok(())
+        })
+        .expect("first frame");
+        assert_eq!(first, b"{\"id\":1}\r\n");
+
+        let second = read_raw_frame_from_buf_reader(&mut reader, Duration::from_secs(1), |_, _| {
+            timeout_updates += 1;
+            Ok(())
+        })
+        .expect("second frame");
+        assert_eq!(second, b"{\"id\":2,\"payload\":\"chunked-body-data\"}\n");
+        assert!(timeout_updates > 0);
+
+        let eof = read_raw_frame_from_buf_reader(&mut reader, Duration::from_secs(1), |_, _| {
+            Ok(())
+        });
+        assert!(matches!(eof, Err(RawCallError::TransportBroken(_))));
+
+        // 恰好 MAX_FRAME_BYTES 字节（含末尾 \n）应允许通过。
+        let mut exact = vec![b'x'; MAX_FRAME_BYTES - 1];
+        exact.push(b'\n');
+        let mut exact_reader = BufReader::with_capacity(4096, io::Cursor::new(exact.clone()));
+        let got = read_raw_frame_from_buf_reader(&mut exact_reader, Duration::from_secs(1), |_, _| {
+            Ok(())
+        })
+        .expect("exact max frame must succeed");
+        assert_eq!(got, exact);
+
+        // 超过 MAX_FRAME_BYTES 字节应返回 ConnectionDirty。
+        let mut oversized = vec![b'y'; MAX_FRAME_BYTES];
+        oversized.push(b'\n');
+        let mut oversized_reader = BufReader::with_capacity(4096, io::Cursor::new(oversized));
+        let err =
+            read_raw_frame_from_buf_reader(&mut oversized_reader, Duration::from_secs(1), |_, _| {
+                Ok(())
+            });
+        assert!(matches!(err, Err(RawCallError::ConnectionDirty(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gui_control_connection_reuses_session_and_reconnects_once_on_disconnect() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("gui-reuse.sock");
+        let listener = UnixListener::bind(&socket).expect("fixture listener");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let hello_count = Arc::new(AtomicUsize::new(0));
+        let accept_counter = Arc::clone(&accept_count);
+        let hello_counter = Arc::clone(&hello_count);
+
+        let server = thread::spawn(move || {
+            // 第 1 条连接：处理 hello + 2 次 browser.action 后主动关闭连接。
+            {
+                let (mut stream, _) = listener.accept().expect("first accept");
+                accept_counter.fetch_add(1, Ordering::SeqCst);
+                let hello: RpcRequest = read_fixture_frame(&mut stream);
+                assert_eq!(hello.method, berth_control_proto::METHOD_HELLO);
+                hello_counter.fetch_add(1, Ordering::SeqCst);
+                let hello_resp = RpcResponse::success(
+                    hello.id,
+                    &HelloResult {
+                        wire_version: CONTROL_WIRE_VERSION,
+                        server: berth_control_proto::HelloServer {
+                            name: "berth-gui".into(),
+                            version: "test".into(),
+                            pid: 42,
+                        },
+                        capabilities: vec![berth_control_proto::CAPABILITY_BROWSER.into()],
+                    },
+                )
+                .unwrap();
+                stream.write_all(&encode_frame(&hello_resp).unwrap()).unwrap();
+
+                for step in 1..=2 {
+                    let req: RpcRequest = read_fixture_frame(&mut stream);
+                    assert_eq!(req.method, berth_control_proto::METHOD_BROWSER_ACTION);
+                    let resp =
+                        RpcResponse::success(req.id, &serde_json::json!({ "step": step })).unwrap();
+                    stream.write_all(&encode_frame(&resp).unwrap()).unwrap();
+                }
+                // 主动断开第 1 条连接，触发客户端下一次调用重连。
+            }
+
+            // 第 2 条连接：处理重连后的 hello + 第 3 次 browser.action。
+            {
+                let (mut stream, _) = listener.accept().expect("second accept");
+                accept_counter.fetch_add(1, Ordering::SeqCst);
+                let hello: RpcRequest = read_fixture_frame(&mut stream);
+                assert_eq!(hello.method, berth_control_proto::METHOD_HELLO);
+                hello_counter.fetch_add(1, Ordering::SeqCst);
+                let hello_resp = RpcResponse::success(
+                    hello.id,
+                    &HelloResult {
+                        wire_version: CONTROL_WIRE_VERSION,
+                        server: berth_control_proto::HelloServer {
+                            name: "berth-gui".into(),
+                            version: "test".into(),
+                            pid: 42,
+                        },
+                        capabilities: vec![berth_control_proto::CAPABILITY_BROWSER.into()],
+                    },
+                )
+                .unwrap();
+                stream.write_all(&encode_frame(&hello_resp).unwrap()).unwrap();
+
+                let req: RpcRequest = read_fixture_frame(&mut stream);
+                assert_eq!(req.method, berth_control_proto::METHOD_BROWSER_ACTION);
+                let resp =
+                    RpcResponse::success(req.id, &serde_json::json!({ "step": 3 })).unwrap();
+                stream.write_all(&encode_frame(&resp).unwrap()).unwrap();
+            }
+        });
+
+        let mut conn = GuiControlConnection::new(
+            Some(socket.into_os_string()),
+            berth_control_proto::CAPABILITY_BROWSER,
+        );
+        let r1 = conn
+            .call_browser_action(serde_json::json!({ "action": "list", "payload": {} }))
+            .expect("call 1");
+        assert_eq!(r1["step"], 1);
+        let r2 = conn
+            .call_browser_action(serde_json::json!({ "action": "nav_state", "payload": {} }))
+            .expect("call 2");
+        assert_eq!(r2["step"], 2);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert_eq!(hello_count.load(Ordering::SeqCst), 1);
+
+        // 等待服务端关闭第 1 条连接后再次调用，应自动重连并重试一次成功。
+        let r3 = conn
+            .call_browser_action(serde_json::json!({ "action": "fetch_image", "payload": {} }))
+            .expect("call 3 after reconnect");
+        assert_eq!(r3["step"], 3);
+
+        server.join().expect("fixture server");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        assert_eq!(hello_count.load(Ordering::SeqCst), 2);
     }
 }

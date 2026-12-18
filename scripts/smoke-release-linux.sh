@@ -4,7 +4,7 @@
 #   1. 真实安装 .deb，验证 dpkg 依赖与安装后的 Electron 主程序路径；
 #   2. 验证内置 resources/bin/berth-desktop-host 与 resources/bin/berth-cli 可执行，并跑 berth-cli --version；
 #   3. 在隔离目录与 xvfb 下真实启动 Electron（--no-sandbox），等待 berth-desktop-host 就绪与 DesktopRPC 建连；
-#   4. 断言无致命启动异常、宿主熔断或渲染层脚本致命错误。
+#   4. 断言无致命启动异常、宿主熔断或渲染层脚本致命错误，且主窗口在正式 CSP 下能编译 WASM。
 #
 # 用法：scripts/smoke-release-linux.sh <deb 路径>
 set -euo pipefail
@@ -144,6 +144,13 @@ if [ -f "$tmp/status.json" ]; then
     dump_diagnostics
     exit 1
   fi
+fi
+
+# 首屏不一定渲染代码块，直接看主进程在主窗口里做的 WASM 编译探测（Shiki 依赖 'wasm-unsafe-eval'）
+if ! grep -Eq '"wasmProbe": "ok"' "$tmp/status.json" 2>/dev/null; then
+  echo "smoke: main window cannot compile WebAssembly under the app CSP" >&2
+  dump_diagnostics
+  exit 1
 fi
 
 echo "smoke: PASS — Electron shell, berth-desktop-host, berth-cli, and DesktopRPC verified"

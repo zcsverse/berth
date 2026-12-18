@@ -5,6 +5,35 @@ use crate::workspace_state::current_document::{
     CurrentDocumentContextStore, SetCurrentDocumentContextRequest,
 };
 
+/// 允许无本地磁盘路径登记的阅读区虚拟/在线视图类型。
+const VIRTUAL_DOCUMENT_KINDS: &[&str] = &[
+    "browser",
+    "hub-note",
+    "transcript",
+    "task",
+    "todo",
+    "thread",
+    "expert",
+    "plugin-page",
+    "non-document",
+];
+
+/// 校验虚拟/在线视图上报的 URL：长度有界、无 NUL，并禁止 `file:` 协议绕过本地文件隔离。
+fn validate_virtual_url(raw: &str) -> Result<String, AppCommandError> {
+    if raw.len() > 4096 || raw.contains('\0') {
+        return Err(AppCommandError::invalid_input(
+            "workspace source url must be bounded and valid",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("file:") {
+        return Err(AppCommandError::invalid_input(
+            "workspace source url scheme is not allowed",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 pub async fn set_current_document_context_core(
     store: &CurrentDocumentContextStore,
     request: SetCurrentDocumentContextRequest,
@@ -13,20 +42,44 @@ pub async fn set_current_document_context_core(
         store.clear_workspace();
         return Ok(());
     }
-    // 任意查看器都可登记，只要有本地源路径；网页这类只有 URL 的不进工作区槽。
-    if request.kind.trim().is_empty() || request.kind.len() > 32 || request.url.is_some() {
+    if request.kind.trim().is_empty() || request.kind.len() > 32 {
         return Err(AppCommandError::invalid_input(
-            "current document requires a local kind and path",
+            "current document requires a bounded kind",
         ));
     }
-    let path = request
-        .path
-        .filter(|path| {
-            path.len() <= 4096 && !path.contains('\0') && std::path::Path::new(path).is_absolute()
-        })
-        .ok_or_else(|| {
-            AppCommandError::invalid_input("workspace source path must be absolute and bounded")
-        })?;
+    let (path, url) = match request.path {
+        Some(path) if !path.trim().is_empty() => {
+            // 有本地磁盘路径的文档：严格校验绝对路径，且不允许同时携带 url。
+            if request.url.is_some() {
+                return Err(AppCommandError::invalid_input(
+                    "local document must not specify a url",
+                ));
+            }
+            if path.len() > 4096
+                || path.contains('\0')
+                || !std::path::Path::new(&path).is_absolute()
+            {
+                return Err(AppCommandError::invalid_input(
+                    "workspace source path must be absolute and bounded",
+                ));
+            }
+            (path, None)
+        }
+        _ => {
+            // 无本地磁盘路径的虚拟/在线阅读页：仅放行白名单类型，存入空路径槽位，绝不读本地磁盘。
+            if !VIRTUAL_DOCUMENT_KINDS.contains(&request.kind.as_str()) {
+                return Err(AppCommandError::invalid_input(
+                    "workspace source path must be absolute and bounded",
+                ));
+            }
+            let url = request
+                .url
+                .as_deref()
+                .map(validate_virtual_url)
+                .transpose()?;
+            (String::new(), url)
+        }
+    };
     store
         .update_workspace(
             path,
@@ -34,6 +87,7 @@ pub async fn set_current_document_context_core(
                 kind: request.kind,
                 title: request.title.chars().take(512).collect(),
                 mime: request.mime.filter(|mime| mime.len() <= 128),
+                url,
             },
             request.content,
             request.clear_content,
@@ -128,6 +182,8 @@ mod tests {
             context_ref: None,
             offset: None,
             lines: None,
+            query: None,
+            max_matches: None,
         };
         let meta = store.workspace_context(path, &params).unwrap();
         assert!(meta.get("text").is_none());
@@ -203,6 +259,8 @@ mod tests {
                         context_ref: None,
                         offset: None,
                         lines: None,
+                        query: None,
+                        max_matches: None,
                     },
                 )
                 .unwrap()
@@ -216,6 +274,8 @@ mod tests {
                     context_ref: Some(context_ref.into()),
                     offset: Some(2),
                     lines: Some(1),
+                    query: None,
+                    max_matches: None,
                 },
             )
         };
@@ -277,6 +337,8 @@ mod tests {
                     context_ref: Some(m["contextRef"].as_str().unwrap().into()),
                     offset: Some(20_000),
                     lines: Some(1),
+                    query: None,
+                    max_matches: None,
                 },
             )
             .unwrap();
@@ -370,5 +432,129 @@ mod tests {
                 .await,
             Err(WorkspaceDocumentReadError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn browser_and_virtual_views_support_metadata_selection_range_and_search() {
+        use berth_control_proto::{WorkspaceContextParams, WorkspaceContextRead};
+
+        let store = CurrentDocumentContextStore::new();
+
+        // 1. browser（带 url + content + selection）：metadata/selection/range/search 全通。
+        set_current_document_context_core(
+            &store,
+            request(serde_json::json!({
+                "kind": "browser",
+                "title": "Berth Docs",
+                "url": "https://berth.example.com/guide",
+                "revision": "page-1",
+                "content": "# Overview\nIntro line\n## Security\nStrict isolation keeps secrets safe.\n",
+                "selection": { "text": "Strict isolation", "location": "4:4" }
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(store.workspace_extraction().is_none());
+        assert_eq!(store.workspace_target(), Some((String::new(), "browser".into())));
+
+        let mut params = WorkspaceContextParams {
+            target_ref: "pane-a".into(),
+            read: WorkspaceContextRead::Metadata,
+            context_ref: None,
+            offset: None,
+            lines: None,
+            query: None,
+            max_matches: None,
+        };
+        let meta = store.workspace_context("", &params).unwrap();
+        assert_eq!(meta["target"], "selection");
+        assert_eq!(meta["document"]["kind"], "browser");
+        assert_eq!(meta["document"]["url"], "https://berth.example.com/guide");
+        assert!(meta["document"]["path"].is_null());
+        assert_eq!(meta["document"]["totalLines"], 4);
+        assert_eq!(meta["document"]["selectionPreview"], "Strict isolation");
+        let outline = meta["document"]["outline"].as_array().unwrap();
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0], serde_json::json!({"label": "Overview", "line": 1}));
+        assert_eq!(outline[1], serde_json::json!({"label": "Security", "line": 3}));
+
+        let ctx_ref = meta["contextRef"].as_str().unwrap().to_owned();
+        params.context_ref = Some(ctx_ref.clone());
+
+        params.read = WorkspaceContextRead::Selection;
+        assert_eq!(
+            store.workspace_context("", &params).unwrap()["text"],
+            "Strict isolation"
+        );
+
+        params.read = WorkspaceContextRead::Range;
+        params.offset = Some(3);
+        params.lines = Some(2);
+        assert_eq!(
+            store.workspace_context("", &params).unwrap()["text"],
+            "## Security\nStrict isolation keeps secrets safe.\n"
+        );
+
+        params.read = WorkspaceContextRead::Search;
+        params.offset = None;
+        params.lines = None;
+        params.query = Some("isolation".into());
+        let search = store.workspace_context("", &params).unwrap();
+        assert_eq!(search["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(search["matches"][0]["line"], 4);
+
+        // 2. hub-note（无 path 有 content）：正常登记并读取。
+        set_current_document_context_core(
+            &store,
+            request(serde_json::json!({
+                "kind": "hub-note",
+                "title": "Design Note",
+                "revision": "note-1",
+                "content": "# Design\nShared context note\n"
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(store.workspace_extraction().is_none());
+        params.read = WorkspaceContextRead::Metadata;
+        params.context_ref = None;
+        params.query = None;
+        let note_meta = store.workspace_context("", &params).unwrap();
+        assert_eq!(note_meta["document"]["kind"], "hub-note");
+        assert_eq!(note_meta["document"]["title"], "Design Note");
+        assert!(note_meta["document"]["path"].is_null());
+        assert!(note_meta["document"].get("url").is_none());
+        assert_eq!(note_meta["document"]["outline"][0]["label"], "Design");
+
+        params.read = WorkspaceContextRead::Range;
+        params.context_ref = Some(note_meta["contextRef"].as_str().unwrap().into());
+        params.offset = Some(1);
+        params.lines = Some(2);
+        assert_eq!(
+            store.workspace_context("", &params).unwrap()["text"],
+            "# Design\nShared context note\n"
+        );
+
+        // 3. 拒绝 file:// URL、带 NUL 或超长 URL，防止绕过本地文件隔离。
+        for bad_url in [
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "  file:/etc/passwd",
+            "https://example.com/\0bad",
+            &format!("https://example.com/{}", "a".repeat(4096)),
+        ] {
+            let err = set_current_document_context_core(
+                &store,
+                request(serde_json::json!({
+                    "kind": "browser",
+                    "title": "Blocked",
+                    "url": bad_url,
+                    "content": "should fail"
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, AppErrorCode::InvalidInput, "url={bad_url}");
+        }
     }
 }

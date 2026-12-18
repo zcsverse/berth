@@ -368,6 +368,40 @@ impl PaneOutputState {
             .collect()
     }
 
+    fn poll_cursor_batch_bounded(
+        &self,
+        cursor: &mut OutputCursor,
+        passthrough_floor_sequence: u64,
+        limit: usize,
+        max_bytes: usize,
+        already_has_items: bool,
+        initial_bytes: usize,
+    ) -> (Vec<OutputCursorItem>, bool) {
+        let mut items = Vec::new();
+        let mut total_bytes = initial_bytes;
+        for _ in 0..limit {
+            if already_has_items || !items.is_empty() {
+                if let Some(next_len) = self.ring.peek_next_event_len(cursor) {
+                    if total_bytes.saturating_add(next_len) > max_bytes {
+                        return (items, true);
+                    }
+                }
+            }
+            let Some(item) = self.poll_cursor(cursor, passthrough_floor_sequence) else {
+                break;
+            };
+            let is_gap = matches!(item, OutputCursorItem::Gap(_));
+            if let OutputCursorItem::Event(ref event) = item {
+                total_bytes = total_bytes.saturating_add(event.bytes().len());
+            }
+            items.push(item);
+            if is_gap {
+                break;
+            }
+        }
+        (items, false)
+    }
+
     fn attach_passthroughs(
         &self,
         item: OutputCursorItem,
@@ -724,6 +758,12 @@ impl PaneOutputNotifier {
     }
 }
 
+enum FastRecvStep {
+    Item(OutputCursorItem),
+    ByteLimited,
+    Empty,
+}
+
 impl PaneOutputReceiver {
     pub(crate) fn notifier(&self) -> PaneOutputNotifier {
         PaneOutputNotifier(Arc::clone(&self.inner))
@@ -795,6 +835,40 @@ impl PaneOutputReceiver {
         }
     }
 
+    fn try_recv_fast_bounded(
+        &mut self,
+        has_existing_items: bool,
+        total_bytes: usize,
+        max_bytes: usize,
+    ) -> FastRecvStep {
+        loop {
+            let fast = match self.fast_rx.as_mut() {
+                Some(rx) => match rx.try_recv() {
+                    Ok(fast) => fast,
+                    Err(TryRecvError::Empty) => return FastRecvStep::Empty,
+                    Err(TryRecvError::Disconnected) => {
+                        self.disable_fast_rx();
+                        return FastRecvStep::Empty;
+                    }
+                },
+                None => return FastRecvStep::Empty,
+            };
+            if fast.epoch != self.inner.fast_epoch.load(Ordering::Acquire) {
+                continue;
+            }
+            if fast.sequence != self.cursor.next_sequence() {
+                continue;
+            }
+            if has_existing_items && total_bytes.saturating_add(fast.bytes.len()) > max_bytes {
+                // 不推进游标，未返回的事件仍保留在 ring 中，后续拉取可无缝接续。
+                return FastRecvStep::ByteLimited;
+            }
+            if let Some(item) = self.accept_fast_item(fast) {
+                return FastRecvStep::Item(item);
+            }
+        }
+    }
+
     fn accept_fast_item(&mut self, fast: FastPaneOutput) -> Option<OutputCursorItem> {
         if fast.epoch != self.inner.fast_epoch.load(Ordering::Acquire) {
             return None;
@@ -845,12 +919,13 @@ impl PaneOutputReceiver {
         Ok(state.poll_cursor(&mut self.cursor, self.passthrough_floor_sequence))
     }
 
-    pub(crate) fn try_recv_batch_guarded(
+    pub(crate) fn try_recv_batch_guarded_bounded(
         &mut self,
         limit: usize,
-    ) -> Result<Vec<OutputCursorItem>, ()> {
+        max_bytes: usize,
+    ) -> Result<(Vec<OutputCursorItem>, bool), ()> {
         let Some(expected_generation) = self.expected_generation else {
-            return Ok(self.try_recv_batch(limit));
+            return Ok(self.try_recv_batch_bounded(limit, max_bytes));
         };
         // 同一 output state 锁串行化 respawn 的 set_generation 与读取，
         // 已存在的旧订阅也不能在换代后读到新进程的 ring 内容。
@@ -862,7 +937,55 @@ impl PaneOutputReceiver {
         if self.inner.generation.load(Ordering::SeqCst) != expected_generation {
             return Err(());
         }
-        Ok(state.poll_cursor_batch(&mut self.cursor, self.passthrough_floor_sequence, limit))
+        Ok(state.poll_cursor_batch_bounded(
+            &mut self.cursor,
+            self.passthrough_floor_sequence,
+            limit,
+            max_bytes,
+            false,
+            0,
+        ))
+    }
+
+    pub(crate) fn try_recv_batch_bounded(
+        &mut self,
+        limit: usize,
+        max_bytes: usize,
+    ) -> (Vec<OutputCursorItem>, bool) {
+        let mut items = Vec::new();
+        let mut total_bytes = 0usize;
+        for _ in 0..limit {
+            match self.try_recv_fast_bounded(!items.is_empty(), total_bytes, max_bytes) {
+                FastRecvStep::Item(item) => {
+                    if let OutputCursorItem::Event(ref event) = item {
+                        total_bytes = total_bytes.saturating_add(event.bytes().len());
+                    }
+                    items.push(item);
+                }
+                FastRecvStep::ByteLimited => return (items, true),
+                FastRecvStep::Empty => break,
+            }
+        }
+
+        let remaining = limit.saturating_sub(items.len());
+        if remaining == 0 {
+            return (items, false);
+        }
+        let (mut retained, byte_limited) = self
+            .inner
+            .state
+            .lock()
+            .expect("pane output state mutex must not be poisoned")
+            .poll_cursor_batch_bounded(
+                &mut self.cursor,
+                self.passthrough_floor_sequence,
+                remaining,
+                max_bytes,
+                !items.is_empty(),
+                total_bytes,
+            );
+        items.append(&mut retained);
+        (items, byte_limited)
     }
 
     pub(crate) fn try_recv_batch(&mut self, limit: usize) -> Vec<OutputCursorItem> {

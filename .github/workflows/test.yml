@@ -51,7 +51,7 @@ jobs:
         run: pnpm test
 
       - name: Electron unit tests (node --test)
-        run: node --test electron/desktop-rpc.test.cjs electron/browser-manager.test.cjs
+        run: node --test electron/desktop-rpc.test.cjs electron/browser-manager.test.cjs electron/renderer-log.test.cjs
 
       - name: Static export build
         run: pnpm build

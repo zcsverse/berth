@@ -3,8 +3,8 @@
 //!
 //! 本机每台设备一个回环端口，接到的每条连接作为一条隧道流经这台设备唯一的节点会话
 //! （[`super::Node`]，[`Request::Connect`] 等）送到对方 `berth node`，再接到对方 GUI 的设备 socket
-//! （`remote::DEVICE_SOCKET`）。命令由这里的 h2c 客户端发（[`fetch`]，所有调用多路复用在
-//! 一条流上；webview 对明文 localhost 只有 h1，同主机 6 个连接不够用），事件流与终端专线由页面直连
+//! （`remote::DEVICE_SOCKET`）。命令由这里的 h2c 客户端发（[`fetch`]，到对方这一段多路复用在
+//! 一条流上；页面到本机宿主这一段仍是 HTTP/1.1，见 `device.ts` 的 `deviceFetch`），事件流与终端专线由页面直连
 //! 端口。会话自带优先级与基于时延的拥塞控制：终端专线插队，命令与事件普通，其余只用空闲带宽
 //! （S3 实测，见任务 11-01-device-window）；有按键时文件传输再让路一会儿。隧道自带 zstd，这条线上不再 gzip。
 
@@ -213,8 +213,32 @@ fn classify_stream_lane(head: &[u8], forced_lane: Option<Lane>) -> Lane {
     }
 }
 
-/// 各设备最近一次 [`fetch`] 传输错误（只记变化）。
+/// 各设备最近一次 [`fetch`] 传输错误（只记变化）；有记录即隧道有未恢复的故障，计入可达状态
+/// （`super::compose_line`）。派生来源：[`fetch`] 的传输错误；失效方：之后任一次 [`fetch`] 成功、
+/// 复核 ping 通（`super::open_line`）、节点链路断开（`super::forget_line_facts`）。
 static FETCH_FAILURES: LazyLock<Mutex<HashMap<i32, String>>> = LazyLock::new(Mutex::default);
+
+/// 这台设备的隧道是否有未恢复的传输故障。
+pub(super) fn tunnel_failing(device: i32) -> bool {
+    FETCH_FAILURES.lock().expect("fetch failures").contains_key(&device)
+}
+
+/// 清掉隧道故障记录（不推送，由调用方决定）；返回之前是否有记录。
+pub(super) fn clear_tunnel_failure(device: i32) -> bool {
+    FETCH_FAILURES.lock().expect("fetch failures").remove(&device).is_some()
+}
+
+/// 经普通道 h2c 向对方 GUI 发一次 `GET /__berth/ping`，`deadline` 内拿到任何 HTTP 响应即隧道通。
+pub(super) async fn ping(device: i32, deadline: Duration) -> Result<(), String> {
+    let (port, http) =
+        device_lane_endpoint(device, Lane::Normal).ok_or_else(|| "device.notConnected".to_owned())?;
+    http.get(format!("http://127.0.0.1:{port}/__berth/ping"))
+        .timeout(deadline)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|error| error.without_url().to_string())
+}
 
 struct ActiveFetch {
     device: i32,
@@ -312,20 +336,29 @@ pub async fn fetch(
             // 断线期间探测每几秒失败一次：同一设备错误没变就不重复记，成功后清掉。
             // 错误文本里带 URL（每个路径不同），按去掉 URL 的文本判断是否变化。
             let message = error.without_url().to_string();
-            let mut last = FETCH_FAILURES.lock().expect("fetch failures");
-            if last.get(&device) != Some(&message) {
-                tracing::warn!(
-                    "[device] 设备 {device} 请求 {path} 传输失败（{lane:?}，{}ms）：{message}",
-                    started.elapsed().as_millis()
-                );
-                last.insert(device, message.clone());
+            let appeared = {
+                let mut last = FETCH_FAILURES.lock().expect("fetch failures");
+                let previous = last.get(&device).cloned();
+                if previous.as_ref() != Some(&message) {
+                    tracing::warn!(
+                        "[device] 设备 {device} 请求 {path} 传输失败（{lane:?}，{}ms）：{message}",
+                        started.elapsed().as_millis()
+                    );
+                    last.insert(device, message.clone());
+                }
+                previous.is_none()
+            };
+            // 故障出现：可达状态转 `connecting`，等前端请宿主复核（`device.reconnect`）。
+            if appeared {
+                super::line_changed(device);
             }
             return Err(AppCommandError::task_execution_failed(message));
         }
         Err(_) => return Err(AppCommandError::task_execution_failed("aborted")),
     };
-    if FETCH_FAILURES.lock().expect("fetch failures").remove(&device).is_some() {
+    if clear_tunnel_failure(device) {
         tracing::info!("[device] 设备 {device} 请求恢复");
+        super::line_changed(device);
     }
     let head = serde_json::to_vec(&serde_json::json!({ "status": status, "headers": headers }))
         .unwrap_or_default();

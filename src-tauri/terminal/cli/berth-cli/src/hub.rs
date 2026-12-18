@@ -241,7 +241,8 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
         },
         HubCommand::Token { command } => run_token_command(command),
         HubCommand::Devices { data_dir, json } => {
-            let data_dir = resolve_hub_data_dir(data_dir)?;
+            let data_dir = resolve_hub_query_data_dir(data_dir)?;
+            ensure_hub_query_state_exists(&data_dir)?;
             let store = open_store(&data_dir)?;
             let devices = store
                 .list_devices()
@@ -309,7 +310,7 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
             Ok(())
         }
         HubCommand::Status { data_dir, json } => {
-            let data_dir = resolve_hub_data_dir(data_dir)?;
+            let data_dir = resolve_hub_query_data_dir(data_dir)?;
             let process_state = hub_process_state(&data_dir)
                 .map_err(|e| CliError::user(format!("inspect hub process: {e}")))?;
             let summary = HubStore::read_summary(&data_dir)
@@ -319,10 +320,7 @@ pub(crate) fn run(command: HubCommand) -> Result<(), CliError> {
                 && !matches!(process_state, "starting" | "running")
                 && !data_dir.join(HUB_IDENTITY_FILE).is_file()
             {
-                return Err(CliError::not_found(format!(
-                    "no hub state in {}",
-                    data_dir.display()
-                )));
+                return Err(no_hub_state_error(&data_dir));
             }
             let summary = summary.unwrap_or_default();
 
@@ -614,6 +612,137 @@ pub(crate) fn resolve_client_data_dir(explicit: Option<PathBuf>) -> Result<PathB
     }
 }
 
+fn no_hub_state_error(data_dir: &Path) -> CliError {
+    CliError::not_found(format!(
+        "no hub state in {} (if your Hub uses a custom directory, pass `--data-dir <path>`)",
+        data_dir.display()
+    ))
+}
+
+/// 只读检查指定目录是否存在 Hub 进程或已初始化的状态/身份文件，避免 `open_store` 凭空创建空目录。
+fn ensure_hub_query_state_exists(data_dir: &Path) -> Result<(), CliError> {
+    let running = matches!(
+        hub_process_state(data_dir)
+            .map_err(|e| CliError::user(format!("inspect hub process: {e}")))?,
+        "starting" | "running"
+    );
+    let has_summary = HubStore::read_summary(data_dir)
+        .map_err(|e| CliError::user(format!("read hub state: {e}")))?
+        .is_some();
+    if !running && !has_summary && !data_dir.join(HUB_IDENTITY_FILE).is_file() {
+        return Err(no_hub_state_error(data_dir));
+    }
+    Ok(())
+}
+
+/// 专用于 `berth hub status` / `berth hub devices` 的数据目录解析：
+/// 1. 显式传入 `--data-dir` 最高优先；
+/// 2. 默认目录已有运行中进程或状态/身份文件时直接返回默认目录；
+/// 3. 否则尝试自动发现本机运行中 Hub 的自定义 `--data-dir`（进程参数 / systemd unit）；
+/// 4. 仍未发现则回落默认目录。
+fn resolve_hub_query_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    let default_dir = resolve_hub_data_dir(None)?;
+    Ok(resolve_hub_query_data_dir_with_discover(
+        None,
+        default_dir,
+        discover_running_hub_data_dir,
+    ))
+}
+
+fn resolve_hub_query_data_dir_with_discover(
+    explicit: Option<PathBuf>,
+    default_dir: PathBuf,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if ensure_hub_query_state_exists(&default_dir).is_ok() {
+        return default_dir;
+    }
+    discover().unwrap_or(default_dir)
+}
+
+/// 自动发现本机运行中 Hub 使用的自定义 `--data-dir`（优先 `/proc`，回退 systemd unit）。
+fn discover_running_hub_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = discover_hub_data_dir_from_proc() {
+            return Some(dir);
+        }
+        for scope_args in [&["--user"][..], &[][..]] {
+            if let Some(info) = crate::systemd_exec::show_unit_exec(scope_args, "berth-hub.service")
+            {
+                if let Some(dir) = extract_hub_data_dir_from_args(&info.argv) {
+                    return Some(dir);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_hub_data_dir_from_proc() -> Option<PathBuf> {
+    let self_pid = std::process::id();
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        if let Some(dir) = extract_hub_data_dir_from_args(&args) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// 从 `berth hub start ...` 命令行参数数组中提取 `--data-dir` 路径。
+fn extract_hub_data_dir_from_args(args: &[String]) -> Option<PathBuf> {
+    let bin = Path::new(args.first()?)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    if bin != "berth" && bin != "berth.exe" && !bin.starts_with("berth-headless") {
+        return None;
+    }
+
+    // 定位 `hub start` 子命令位置，遇到 `--` 即停止。
+    let rest = args.get(1..)?;
+    let before_sep = rest.split(|a| a == "--").next().unwrap_or(rest);
+    let pos = before_sep.windows(2).position(|w| w[0] == "hub" && w[1] == "start")?;
+
+    let mut found = None;
+    let mut iter = before_sep[pos + 2..].iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            if let Some(val) = iter.next().filter(|v| !v.is_empty()) {
+                found = Some(PathBuf::from(val));
+            }
+        } else if let Some(val) = arg.strip_prefix("--data-dir=").filter(|v| !v.is_empty()) {
+            found = Some(PathBuf::from(val));
+        }
+    }
+    found
+}
+
 fn resolve_hub_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
     if let Some(dir) = explicit {
         return Ok(dir);
@@ -860,5 +989,151 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.exit_code, crate::EXIT_TARGET_NOT_FOUND);
+    }
+
+    #[test]
+    fn hub_status_and_devices_error_hint_custom_data_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let missing_dir = root.path().join("missing-hub");
+
+        let status_err = run(HubCommand::Status {
+            data_dir: Some(missing_dir.clone()),
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(status_err.exit_code, crate::EXIT_TARGET_NOT_FOUND);
+        assert!(status_err.message.contains("--data-dir"));
+        assert!(!missing_dir.exists());
+
+        let devices_err = run(HubCommand::Devices {
+            data_dir: Some(missing_dir.clone()),
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(devices_err.exit_code, crate::EXIT_TARGET_NOT_FOUND);
+        assert!(devices_err.message.contains("--data-dir"));
+        assert!(!missing_dir.exists());
+    }
+
+    #[test]
+    fn resolve_hub_query_data_dir_priority_and_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        let default_empty = root.path().join("default-empty");
+        let default_with_state = root.path().join("default-active");
+        let discovered_custom = root.path().join("custom-hub");
+        let explicit_dir = root.path().join("explicit-hub");
+
+        // 1. 显式传入 --data-dir 时始终最高优先（不触发自动发现）
+        let mut called = false;
+        let resolved = resolve_hub_query_data_dir_with_discover(
+            Some(explicit_dir.clone()),
+            default_empty.clone(),
+            || {
+                called = true;
+                Some(discovered_custom.clone())
+            },
+        );
+        assert_eq!(resolved, explicit_dir);
+        assert!(!called);
+
+        // 2. 默认目录已有身份文件/状态时直接返回默认目录（不触发自动发现）
+        fs::create_dir_all(&default_with_state).unwrap();
+        fs::write(default_with_state.join(HUB_IDENTITY_FILE), b"id").unwrap();
+        let resolved = resolve_hub_query_data_dir_with_discover(
+            None,
+            default_with_state.clone(),
+            || {
+                called = true;
+                Some(discovered_custom.clone())
+            },
+        );
+        assert_eq!(resolved, default_with_state);
+        assert!(!called);
+
+        // 3. 默认目录无状态时，自动发现运行中 Hub 的自定义目录
+        let resolved = resolve_hub_query_data_dir_with_discover(
+            None,
+            default_empty.clone(),
+            || Some(discovered_custom.clone()),
+        );
+        assert_eq!(resolved, discovered_custom);
+
+        // 4. 默认目录无状态且未发现任何运行中 Hub 时回落默认目录
+        let resolved = resolve_hub_query_data_dir_with_discover(
+            None,
+            default_empty.clone(),
+            || None,
+        );
+        assert_eq!(resolved, default_empty);
+    }
+
+    #[test]
+    fn extract_hub_data_dir_from_args_handles_both_flag_forms() {
+        let args_separate: Vec<String> = [
+            "/usr/local/bin/berth",
+            "hub",
+            "start",
+            "--bind",
+            "0.0.0.0:7443",
+            "--data-dir",
+            "/srv/berth-hub",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            extract_hub_data_dir_from_args(&args_separate),
+            Some(PathBuf::from("/srv/berth-hub"))
+        );
+
+        let args_equals: Vec<String> = [
+            "berth",
+            "hub",
+            "start",
+            "--data-dir=/var/lib/berth/hub-custom",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            extract_hub_data_dir_from_args(&args_equals),
+            Some(PathBuf::from("/var/lib/berth/hub-custom"))
+        );
+
+        // 非 hub start 进程或非 berth 二进制不匹配
+        let other_cmd: Vec<String> = ["berth", "hub", "status", "--data-dir", "/srv/hub"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(extract_hub_data_dir_from_args(&other_cmd), None);
+
+        let other_bin: Vec<String> = ["berth-termd", "hub", "start", "--data-dir", "/srv/hub"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(extract_hub_data_dir_from_args(&other_bin), None);
+    }
+
+    #[test]
+    fn extract_hub_data_dir_from_systemd_exec_handles_structured_and_plain() {
+        let structured = "\
+ExecStart={ path=/usr/local/bin/berth ; argv[]=/usr/local/bin/berth hub start --bind 0.0.0.0:7443 --data-dir /srv/custom-hub ; ignore_errors=no }
+";
+        let info = crate::systemd_exec::parse_systemd_show(structured);
+        assert_eq!(
+            extract_hub_data_dir_from_args(&info.argv),
+            Some(PathBuf::from("/srv/custom-hub"))
+        );
+
+        let plain_override = "\
+ExecStart=/usr/bin/berth hub start --data-dir /old/dir
+ExecStart=
+ExecStart=\"/opt/berth/berth\" hub start --data-dir=\"/var/lib/my hub\"
+";
+        let info = crate::systemd_exec::parse_systemd_show(plain_override);
+        assert_eq!(
+            extract_hub_data_dir_from_args(&info.argv),
+            Some(PathBuf::from("/var/lib/my hub"))
+        );
     }
 }

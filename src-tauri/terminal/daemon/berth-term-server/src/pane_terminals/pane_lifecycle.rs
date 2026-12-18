@@ -383,7 +383,7 @@ impl HandlerState {
             self.clear_marked_pane_if_id(pane_id);
             let _ = self.options.remove_session(&session_name);
             let _ = self.environment.remove_session(&session_name);
-            self.remove_session_terminals(
+            let removed_terminals = self.remove_session_terminals(
                 &session_name,
                 current_runtime_owner.as_ref(),
                 next_runtime_owner.as_ref(),
@@ -397,6 +397,7 @@ impl HandlerState {
                 session_destroyed: true,
                 removed_session_id: Some(removed_session.id().as_u32()),
                 removed_pane_ids: vec![pane_id],
+                removed_terminals,
             });
         }
 
@@ -421,7 +422,7 @@ impl HandlerState {
             self.clear_marked_pane_if_id(*pane_id);
         }
 
-        let mut removed_terminals = match self
+        let removed_terminals = match self
             .terminals
             .remove_pane_batch(&runtime_session_name, committed_outcome.removed_pane_ids())
         {
@@ -445,7 +446,8 @@ impl HandlerState {
             return Err(error);
         }
         removed_outputs.abort_output_readers();
-        terminate_removed_terminals(&mut removed_terminals);
+        // 仅移出终端，终止子进程延后至调用方释放 HandlerState 锁后执行。
+        let detached_terminals = removed_terminals.into_values().collect();
         self.remove_pane_lifecycles(committed_outcome.removed_pane_ids());
 
         self.synchronize_session_group_from(&session_name)?;
@@ -473,6 +475,7 @@ impl HandlerState {
             session_destroyed: false,
             removed_session_id: None,
             removed_pane_ids,
+            removed_terminals: detached_terminals,
         })
     }
 
@@ -647,14 +650,6 @@ impl HandlerState {
         self.sync_pane_lifecycle_dimensions_for_session(&session_name);
 
         Ok(RespawnPaneResponse { target })
-    }
-}
-
-fn terminate_removed_terminals(
-    terminals: &mut std::collections::HashMap<PaneId, crate::pane_terminal_process::PaneTerminal>,
-) {
-    for terminal in terminals.values_mut() {
-        terminal.terminate_with_bounded_grace();
     }
 }
 

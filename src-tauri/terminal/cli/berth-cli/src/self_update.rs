@@ -1,8 +1,9 @@
 //! `berth self-update`：单二进制原子升级并校验 SHA256。
-//! 升级完成后若已安装 `berth-serve` 或 `berth-hub` 系统服务，平滑重启对应服务，严禁杀掉独立的 `berth-termd` 守护进程，
-//! 确保运行中的终端与 Agent 会话不断开。
+//! 升级完成后自动发现并平滑重启本机运行中的 Berth 系统服务（严格排除独立的 `berth-termd` 守护进程），
+//! 并校验 systemd unit（含 drop-in）实际执行路径是否与本次更新的二进制一致，
+//! 确保运行中的终端与 Agent 会话不断开，同时避免 drop-in 覆盖导致的静默未生效。
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::Args;
@@ -115,33 +116,154 @@ pub(crate) fn run(args: SelfUpdateArgs) -> Result<(), CliError> {
     println!("Updated {}", current_exe.display());
 
     if !args.no_restart {
-        restart_serve_only_if_active();
+        restart_active_services(&current_exe);
     }
     Ok(())
 }
 
-/// 仅在 `berth-serve` / `berth-hub` 系统服务处于活动状态时平滑重启它；绝不触碰 `berth-termd`。
-fn restart_serve_only_if_active() {
+/// 判断是否为 `berth self-update` 允许重启的常驻服务单元（仅 `hub` / `serve` / `node` 及其实例，
+/// 严格排除 `berth-termd` 与 `berth-desktop-launch-*` 等桌面瞬态启动单元）。
+fn is_restartable_berth_unit(unit: &str) -> bool {
+    let Some(stem) = unit.strip_suffix(".service") else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    if lower.contains("termd") || lower.starts_with("berth-desktop") {
+        return false;
+    }
+    ["berth-hub", "berth-serve", "berth-node"].iter().any(|prefix| {
+        lower == *prefix
+            || lower.starts_with(&format!("{prefix}@"))
+            || lower.starts_with(&format!("{prefix}-"))
+    })
+}
+
+/// 从 `systemctl list-units --type=service --state=active --no-legend --plain 'berth-*.service'`
+/// 输出中提取待重启服务列表：仅保留 Berth 常驻服务，排除 `termd` 与桌面瞬态单元，保序去重。
+fn parse_restartable_systemd_units(stdout: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    for unit in stdout.lines().filter_map(|l| l.split_whitespace().next()) {
+        if is_restartable_berth_unit(unit) && !units.iter().any(|existing| existing == unit) {
+            units.push(unit.to_owned());
+        }
+    }
+    units
+}
+
+/// 规范化路径用于比对：优先 `fs::canonicalize`，目标不存在时回退词法规范化。
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let normalize = |path: &Path| -> PathBuf {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            return canonical;
+        }
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(c.as_os_str());
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    normalize(a) == normalize(b)
+}
+
+/// 构造 `ExecStart` 与更新目标路径不一致时的醒目告警文案。
+fn format_exec_mismatch_warning(
+    unit: &str,
+    scope_label: &str,
+    exec_path: &Path,
+    current_exe: &Path,
+    drop_in_paths: &[PathBuf],
+) -> String {
+    let mut msg = format!(
+        "WARNING: systemd service `{unit}` ({scope_label}) executes `{}` instead of updated binary `{}`.\n\
+         Skipped restart for `{unit}` so this conflict is not silently masked.",
+        exec_path.display(),
+        current_exe.display()
+    );
+    if !drop_in_paths.is_empty() {
+        let joined = drop_in_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        msg.push_str(&format!("\n  Drop-in override file(s): {joined}"));
+    }
+    let reload_hint = if scope_label == "user" {
+        format!("systemctl --user daemon-reload && systemctl --user restart {unit}")
+    } else {
+        format!("sudo systemctl daemon-reload && sudo systemctl restart {unit}")
+    };
+    msg.push_str(&format!(
+        "\n  Update ExecStart to `{}` and run: {reload_hint}",
+        current_exe.display()
+    ));
+    msg
+}
+
+#[cfg(target_os = "linux")]
+fn list_active_berth_systemd_units(scope_args: &[&str]) -> Vec<String> {
+    let output = Command::new("systemctl")
+        .args(scope_args)
+        .args([
+            "list-units",
+            "--type=service",
+            "--state=active",
+            "--no-legend",
+            "--plain",
+            "berth-*.service",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            parse_restartable_systemd_units(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 自动发现并平滑重启本机运行中的 Berth 系统服务；严格排除 `berth-termd`。
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn restart_active_services(current_exe: &Path) {
     #[cfg(target_os = "linux")]
     {
-        for (scope_args, unit) in [
-            (&["--user"][..], "berth-serve.service"),
-            (&["--user"][..], "berth-hub.service"),
-            (&[][..], "berth-hub.service"),
-        ] {
-            let active = Command::new("systemctl")
-                .args(scope_args)
-                .args(["is-active", "--quiet", unit])
-                .stdin(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if active {
+        for (scope_label, scope_args) in [("user", &["--user"][..]), ("system", &[][..])] {
+            for unit in list_active_berth_systemd_units(scope_args) {
+                if let Some(info) = crate::systemd_exec::show_unit_exec(scope_args, &unit) {
+                    if let Some(exec_path) = info.exec_path.as_deref() {
+                        if !paths_match(exec_path, current_exe) {
+                            eprintln!(
+                                "{}",
+                                format_exec_mismatch_warning(
+                                    &unit,
+                                    scope_label,
+                                    exec_path,
+                                    current_exe,
+                                    &info.drop_in_paths,
+                                )
+                            );
+                            continue;
+                        }
+                    }
+                }
+
                 let status = Command::new("systemctl")
                     .args(scope_args)
-                    .args(["restart", unit])
+                    .args(["restart", &unit])
+                    .stdin(Stdio::null())
                     .status();
                 if status.is_ok_and(|s| s.success()) {
-                    println!("Restarted {unit} (berth-termd left untouched).");
+                    println!("Restarted {unit} ({scope_label}; berth-termd left untouched).");
+                } else {
+                    eprintln!("Warning: failed to restart {unit} ({scope_label}).");
                 }
             }
         }
@@ -149,7 +271,7 @@ fn restart_serve_only_if_active() {
     #[cfg(target_os = "macos")]
     {
         let uid = unsafe { libc::getuid() };
-        for label in ["com.berth.serve", "com.berth.hub"] {
+        for label in ["com.berth.serve", "com.berth.hub", "com.berth.node"] {
             let target = format!("gui/{uid}/{label}");
             let active = Command::new("launchctl")
                 .args(["print", &target])
@@ -159,10 +281,14 @@ fn restart_serve_only_if_active() {
                 .status()
                 .is_ok_and(|s| s.success());
             if active {
-                let _ = Command::new("launchctl")
+                let status = Command::new("launchctl")
                     .args(["kickstart", "-k", &target])
                     .status();
-                println!("Restarted {label} (berth-termd left untouched).");
+                if status.is_ok_and(|s| s.success()) {
+                    println!("Restarted {label} (berth-termd left untouched).");
+                } else {
+                    eprintln!("Warning: failed to restart {label}.");
+                }
             }
         }
     }
@@ -236,5 +362,74 @@ mod tests {
             sha256_file(&path).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn parse_restartable_systemd_units_includes_node_and_excludes_termd() {
+        let sample = "\
+berth-hub.service     loaded active running Berth Hub
+berth-node.service    loaded active running Berth Node
+berth-serve.service   loaded active running Berth Headless Host
+berth-termd.service   loaded active running Berth Terminal Daemon
+berth-desktop-launch-17974.service loaded active running Berth Desktop Launcher
+berth-termd@dev.service loaded active running Berth Dev Termd
+berth-TERMD-custom.service loaded active running Uppercase Termd
+berth-hub@eu.service  loaded active running Berth Hub EU
+berth-hub.service     loaded active running Duplicate
+other-daemon.service  loaded active running Unrelated
+berth-hub.socket      loaded active listening Socket Unit
+";
+        let units = parse_restartable_systemd_units(sample);
+        assert_eq!(
+            units,
+            vec![
+                "berth-hub.service",
+                "berth-node.service",
+                "berth-serve.service",
+                "berth-hub@eu.service",
+            ]
+        );
+    }
+
+    #[test]
+    fn paths_match_handles_symlinks_and_missing_paths() {
+        // 真实文件 + 符号链接场景
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real_bin = dir.path().join("berth-real");
+            let link_bin = dir.path().join("berth-link");
+            std::fs::write(&real_bin, b"bin").unwrap();
+            std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+            assert!(paths_match(&link_bin, &real_bin));
+        }
+
+        // 不存在文件的词法回退比对
+        assert!(paths_match(
+            Path::new("/usr/local/bin/./berth"),
+            Path::new("/usr/local/bin/berth")
+        ));
+        assert!(!paths_match(
+            Path::new("/opt/old/berth"),
+            Path::new("/usr/local/bin/berth")
+        ));
+    }
+
+    #[test]
+    fn format_exec_mismatch_warning_lists_service_paths_and_drop_ins() {
+        let warning = format_exec_mismatch_warning(
+            "berth-hub.service",
+            "user",
+            Path::new("/opt/old/berth"),
+            Path::new("/home/u/.local/bin/berth"),
+            &[PathBuf::from(
+                "/home/u/.config/systemd/user/berth-hub.service.d/override.conf",
+            )],
+        );
+        assert!(warning.contains("berth-hub.service"));
+        assert!(warning.contains("/opt/old/berth"));
+        assert!(warning.contains("/home/u/.local/bin/berth"));
+        assert!(warning.contains("override.conf"));
+        assert!(warning.contains("systemctl --user daemon-reload"));
     }
 }

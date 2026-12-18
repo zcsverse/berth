@@ -46,8 +46,9 @@ const TODO_RUN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const OBSERVATION_GRACE: Duration = Duration::from_secs(120);
 /// 有运行中待办任务时的对账间隔（2 秒快速感知 agent_signal 的 working -> idle 跃迁）。
 const SETTLE_INTERVAL: Duration = Duration::from_secs(2);
-/// 无近期待办或等待外部 MCP 写入时的轻量扫描上限。
-const POLL_CAP: Duration = Duration::from_secs(30);
+/// 无活跃待办、HubSync 未配置/只读或下一次到期较远时的兜底休眠上限（与 `automations` 的 600 秒一致）。
+/// 待办变更由 `HubSyncEngineEvent::Change(Todo)` 与 `SCHEDULER_WAKE` 立即唤醒，不依赖短间隔轮询。
+const IDLE_RECONCILE: Duration = Duration::from_secs(600);
 /// 观测到 working 后，持续 idle 满 4 秒即判定执行完成。
 const IDLE_AFTER_WORKING: Duration = Duration::from_secs(12);
 /// 未观测到 working 时，距启动满 20 秒且持续 idle 满 5 秒即判定执行完成。
@@ -136,7 +137,7 @@ pub fn scheduler_sleep(engine: &HubSyncEngine, state: &TodoSchedulerState) -> Du
     }
     let status = engine.status();
     if (!status.configured && !status.local) || status.unauthorized || status.readonly {
-        return POLL_CAP;
+        return IDLE_RECONCILE;
     }
 
     let now_local = Local::now();
@@ -167,8 +168,8 @@ pub fn scheduler_sleep(engine: &HubSyncEngine, state: &TodoSchedulerState) -> Du
         Some(next) => (next - now_utc)
             .to_std()
             .unwrap_or(Duration::ZERO)
-            .clamp(Duration::from_secs(1), POLL_CAP),
-        None => POLL_CAP,
+            .clamp(Duration::from_secs(1), IDLE_RECONCILE),
+        None => IDLE_RECONCILE,
     }
 }
 
@@ -256,6 +257,32 @@ pub async fn scheduler_tick(
     }
 }
 
+/// 按数据目录缓存本机稳定设备 ID，避免每次调度 tick 同步读盘。
+/// 仅缓存成功读到的非空值；文件尚不存在或为空时不缓存，允许后续重试。
+static LOCAL_DEVICE_ID_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn read_cached_local_device_id(app_data_dir: &std::path::Path) -> Option<String> {
+    if let Some(cached) = LOCAL_DEVICE_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(app_data_dir)
+        .cloned()
+    {
+        return Some(cached);
+    }
+    let path = app_data_dir.join("local-device-id");
+    let loaded = std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    LOCAL_DEVICE_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(app_data_dir.to_path_buf(), loaded.clone());
+    Some(loaded)
+}
+
 /// 读取当前本机稳定设备 ID（与 `runtime_bridge::local_device_identity` 同一来源）。
 fn resolve_local_device_id(engine: &HubSyncEngine, app_data_dir: &std::path::Path) -> Option<String> {
     if let Some(node_id) = engine.status().node_id {
@@ -263,11 +290,7 @@ fn resolve_local_device_id(engine: &HubSyncEngine, app_data_dir: &std::path::Pat
             return Some(node_id);
         }
     }
-    let path = app_data_dir.join("local-device-id");
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    read_cached_local_device_id(app_data_dir)
 }
 
 /// 纯函数：判断定时待办是否应在本机执行（`schedule.device_id` 存在且不等于本机时跳过）。
@@ -2477,6 +2500,91 @@ mod tests {
                 PathBuf::from("/home/demo/.local/bin"),
                 PathBuf::from("/usr/bin"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_sleep_uses_long_idle_reconcile_and_short_settle_when_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = HubSyncEngine::open(dir.path(), Default::default()).unwrap();
+        let mut state = TodoSchedulerState::default();
+
+        // 无任何定时待办时返回 600s 长休眠，不再击穿 automations 空闲休眠
+        assert_eq!(scheduler_sleep(&engine, &state), IDLE_RECONCILE);
+
+        // 添加一条遥远未来的定时待办，休眠上限仍为 600s
+        let far_future = (Local::now() + ChronoDuration::hours(5))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let schedule = TodoSchedule {
+            kind: ScheduleKind::Once,
+            at: far_future,
+            enabled: true,
+            agent_id: None,
+            expert: None,
+            mode: None,
+            member: None,
+            device_id: None,
+            device_name: None,
+        };
+        personal_hub::run(
+            &engine,
+            "add",
+            &json!({
+                "today": "2026-12-16",
+                "title": "远期定时待办",
+                "schedule": schedule.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scheduler_sleep(&engine, &state), IDLE_RECONCILE);
+
+        // 存在活跃运行中的待办时，切换到 2s 结算间隔
+        state.active.insert(
+            "todo-1".into(),
+            ActiveTodoRun {
+                backend: TodoRunBackend::Terminal {
+                    terminal_id: "term-1".into(),
+                    unavailable_since: None,
+                    saw_working: false,
+                    idle_since: None,
+                    attention_since: None,
+                },
+                window_key: "once:2026-12-16".into(),
+                started_at: Utc::now(),
+                schedule_kind: ScheduleKind::Once,
+                original_schedule: schedule,
+            },
+        );
+        assert_eq!(scheduler_sleep(&engine, &state), SETTLE_INTERVAL);
+    }
+
+    #[test]
+    fn resolve_local_device_id_retries_until_present_then_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = HubSyncEngine::open(dir.path(), Default::default()).unwrap();
+
+        // 文件尚不存在时返回 None，且不写入负缓存
+        assert_eq!(resolve_local_device_id(&engine, dir.path()), None);
+
+        // 写入空内容仍允许继续重试
+        let id_path = dir.path().join("local-device-id");
+        std::fs::write(&id_path, "   \n").unwrap();
+        assert_eq!(resolve_local_device_id(&engine, dir.path()), None);
+
+        // 写入有效设备 ID 后读取成功并进入缓存
+        std::fs::write(&id_path, "dev-node-42\n").unwrap();
+        assert_eq!(
+            resolve_local_device_id(&engine, dir.path()).as_deref(),
+            Some("dev-node-42")
+        );
+
+        // 删除底层文件后仍直接命中缓存，证明后续 tick 不再同步读盘
+        std::fs::remove_file(&id_path).unwrap();
+        assert_eq!(
+            resolve_local_device_id(&engine, dir.path()).as_deref(),
+            Some("dev-node-42")
         );
     }
 }

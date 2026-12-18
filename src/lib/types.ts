@@ -1689,12 +1689,15 @@ export type TerminalStatus = "running" | "exited" | "failed"
 
 export interface TerminalDescriptor {
   terminalId: string
+  /** 空串 = 未知（旧节点概览不带，见 `adoptNodeTerminals`）；这样的 tab 不持久化（`primaryTabInvalidField`）。 */
   backendInstanceId: string
   folderId: number | null
   /** 旧宿主缺少此字段时归属未证明，不能按 cwd 或标题补成项目终端。 */
   ownership?: "project" | "legacy_unresolved" | "independent"
   title: string
+  /** 空串 = 未知，语义同 `backendInstanceId`。 */
   initialCwd: string
+  /** 空串 = 未知，语义同 `backendInstanceId`。 */
   shell: string
   status: TerminalStatus
   processId: number | null

@@ -44,6 +44,7 @@ import type {
   PrimaryTabsChanged,
   TerminalDescriptor,
 } from "@/lib/types"
+import type { PrimaryTab } from "@/lib/workspace/primary-tabs"
 
 /**
  * Workspace tab state as a Zustand store. Replaces the former single
@@ -438,9 +439,38 @@ function isPersistableTab(
   // （`transport/device.ts` 的负 id）；重启后从侧栏重新打开。不属于项目的对方终端照常保存
   // （`terminal_id` 没有外键）。
   if (deviceOf(tab.folderId)) return false
+  // 不满足后端校验的项（如字段未知的对方终端）也只在内存里：后端任一项不合法就整批拒绝。
   return (
-    isTerminalTab(tab) || (isConversationTab(tab) && tab.conversationId != null)
+    (isTerminalTab(tab) ||
+      (isConversationTab(tab) && tab.conversationId != null)) &&
+    buildPersistItems([tab]).every((item) => !primaryTabInvalidField(item))
   )
+}
+
+const utf8 = new TextEncoder()
+
+/**
+ * 镜像 `src-tauri/core/berth-core/src/db/service/primary_tab_service.rs::validate_tab`：
+ * 返回第一个不合法的字段名（与后端错误里的 `field=` 一致），合法返回 `null`。
+ * 两边任一改动都要同步。长度按 UTF-8 字节数（Rust `String::len`）。
+ */
+function primaryTabInvalidField(item: PrimaryTab): string | null {
+  const blank = (value: string | null | undefined) => !value?.trim()
+  const tooLong = (value: string | null | undefined, max: number) =>
+    value != null && utf8.encode(value).length > max
+  if (item.kind === "conversation") {
+    if (blank(item.id)) return "id"
+    if (tooLong(item.title, 1024)) return "title"
+    return null
+  }
+  if (blank(item.id)) return "id"
+  if (blank(item.terminalId)) return "terminal_id"
+  if (blank(item.backendInstanceId)) return "backend_instance_id"
+  if (blank(item.initialCwd)) return "initial_cwd"
+  if (blank(item.shell)) return "shell"
+  if (tooLong(item.title, 1024)) return "title"
+  if (tooLong(item.agentType, 256)) return "agent_type"
+  return null
 }
 
 function persistableTabs(

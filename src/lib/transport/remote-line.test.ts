@@ -140,9 +140,30 @@ describe("remote line", () => {
     const second = remote.call("terminal_list_sessions", {})
     await flush()
     const again = http.calls()[1]
-    expect(header(again, "if-none-match")).toBe('"ab"')
+    expect(header(again, "berth-if-none-match")).toBe('"ab"')
     again.resolve(new Response(null, { status: 304 }))
     await expect(second).resolves.toEqual([{ terminalId: "t" }])
+  })
+
+  it("a failed log upload marks the line down and waits instead of retrying in a tight loop", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    // 先通一次（真实页面里线路是通的，失败才会进死循环）
+    const first = remote.call("terminal_list_sessions", {})
+    await flush()
+    http.calls()[0].resolve(json([]))
+    await first
+    expect(remote.open).toBe(true)
+    remote.log("hello")
+    await flush()
+    const logs = () => http.sent.filter((s) => s.path === "/__berth/log")
+    expect(logs()).toHaveLength(1)
+    logs()[0].reject(new TypeError("Failed to fetch"))
+    for (let i = 0; i < 20; i++) await flush()
+    // 实测宿主停机 0.4 秒内重发 415 次；现在判断线路断开、等它恢复
+    expect(logs()).toHaveLength(1)
+    expect(remote.open).toBe(false)
+    remote.dispose()
   })
 
   it("dispose ends pending calls and stops reconnecting", async () => {
@@ -178,7 +199,7 @@ describe("remote line", () => {
 
     void remote.call("read_file_base64", { path: "/a.png" })
     await flush()
-    expect(header(http.calls()[1], "if-none-match")).toBeUndefined()
+    expect(header(http.calls()[1], "berth-if-none-match")).toBeUndefined()
   })
 
   it("AC-013: 2 MB JSON 响应命中内存 ETag 缓存并在二次请求携带 if-none-match 命中 304", async () => {
@@ -193,7 +214,7 @@ describe("remote line", () => {
     const second = remote.call("get_workspace_snapshot", { path: "/repo" })
     await flush()
     const again = http.calls()[1]
-    expect(header(again, "if-none-match")).toBe('"2mb"')
+    expect(header(again, "berth-if-none-match")).toBe('"2mb"')
     again.resolve(new Response(null, { status: 304 }))
     await expect(second).resolves.toBe(twoMb)
   })
@@ -236,7 +257,7 @@ describe("remote line", () => {
     const result = session(reloaded).call("plugin_views", { request })
     await flush()
     const again = reloaded.calls()[0]
-    expect(header(again, "if-none-match")).toBe(etag)
+    expect(header(again, "berth-if-none-match")).toBe(etag)
     again.resolve(new Response(null, { status: 304 }))
     await expect(result).resolves.toBe(body)
   }
@@ -983,5 +1004,313 @@ describe("remote line", () => {
     }
 
     remote.dispose()
+  })
+
+  it("多个 session 复用同一个 250ms 全局 lag 采样器，并在全部 dispose 后停止", async () => {
+    vi.useFakeTimers()
+    vi.resetModules()
+    const { createRemoteSession: freshCreate } = await import("./remote-line")
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval")
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval")
+    try {
+      const make = () =>
+        freshCreate({
+          base: () => "https://host",
+          request: fakeRequest().request,
+          deliver: () => {},
+          alive: () => true,
+          onEvent: () => {},
+          onReset: () => {},
+          notice: () => {},
+        })
+      const s1 = make()
+      const s2 = make()
+      const lagCalls = setIntervalSpy.mock.calls.filter(
+        ([, delay]) => delay === 250
+      )
+      expect(lagCalls).toHaveLength(1)
+      const lagTimerId =
+        setIntervalSpy.mock.results[
+          setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 250)
+        ]?.value
+
+      s1.dispose()
+      expect(clearIntervalSpy).not.toHaveBeenCalledWith(lagTimerId)
+
+      s2.dispose()
+      expect(clearIntervalSpy).toHaveBeenCalledWith(lagTimerId)
+    } finally {
+      setIntervalSpy.mockRestore()
+      clearIntervalSpy.mockRestore()
+    }
+  })
+
+  it("全局 lag 采样器在 document.hidden 时暂停，切回可见时恢复", async () => {
+    vi.useFakeTimers()
+    vi.resetModules()
+    const { createRemoteSession: freshCreate } = await import("./remote-line")
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval")
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval")
+    const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState"
+    )
+    const setHidden = (hidden: boolean) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      })
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => (hidden ? "hidden" : "visible"),
+      })
+      document.dispatchEvent(new Event("visibilitychange"))
+    }
+    try {
+      const remote = freshCreate({
+        base: () => "https://host",
+        request: fakeRequest().request,
+        deliver: () => {},
+        alive: () => true,
+        onEvent: () => {},
+        onReset: () => {},
+        notice: () => {},
+      })
+      const lagCalls = () =>
+        setIntervalSpy.mock.calls.filter(([, delay]) => delay === 250)
+      expect(lagCalls()).toHaveLength(1)
+      const firstLagTimerId =
+        setIntervalSpy.mock.results[
+          setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 250)
+        ]?.value
+
+      setHidden(true)
+      expect(clearIntervalSpy).toHaveBeenCalledWith(firstLagTimerId)
+
+      const countBeforeShow = lagCalls().length
+      setHidden(false)
+      expect(lagCalls().length).toBeGreaterThan(countBeforeShow)
+
+      const clearCountBeforeDispose = clearIntervalSpy.mock.calls.length
+      remote.dispose()
+      expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(
+        clearCountBeforeDispose
+      )
+    } finally {
+      if (originalHidden) {
+        Object.defineProperty(document, "hidden", originalHidden)
+      } else {
+        delete (document as unknown as Record<string, unknown>).hidden
+      }
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility)
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState
+      }
+      setIntervalSpy.mockRestore()
+      clearIntervalSpy.mockRestore()
+    }
+  })
+
+  it("仅在传入 options.stall 回调时才创建 1000ms 定时器", () => {
+    vi.useFakeTimers()
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval")
+    try {
+      const withoutStall = session(fakeRequest())
+      expect(
+        setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000)
+      ).toHaveLength(0)
+
+      const withStall = session(fakeRequest(), { stall: vi.fn() })
+      expect(
+        setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000)
+      ).toHaveLength(1)
+
+      withoutStall.dispose()
+      withStall.dispose()
+    } finally {
+      setIntervalSpy.mockRestore()
+    }
+  })
+
+  it("本机回环连接跳过每 2s 的 HTTP /__berth/ping，仍保留 WS 自身连接与重连", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http, {
+      base: () => "http://127.0.0.1:43210",
+      isLoopback: true,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    FakeEventSource.all[0].hello(false)
+    FakeSocket.all[0].open(false)
+    expect(remote.open).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(http.pings()).toHaveLength(0)
+    expect(FakeSocket.all[0].sent).toContain("ping")
+
+    // WS 断开后仍按原有重连逻辑新建连接
+    FakeSocket.all[0].drop()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(FakeSocket.all.length).toBeGreaterThanOrEqual(2)
+
+    remote.dispose()
+  })
+
+  describe("liveness：通断由外部权威（宿主的设备可达状态）给出", () => {
+    type LineState = "online" | "connecting" | "offline" | "unavailable"
+    function fakeLiveness() {
+      let cb: ((line: { state: LineState; reason?: string }) => void) | null =
+        null
+      const recheck = vi.fn()
+      return {
+        liveness: {
+          subscribe(next: (line: { state: LineState }) => void) {
+            cb = next
+            return () => {
+              cb = null
+            }
+          },
+          recheck,
+        },
+        push: (state: LineState, reason?: string) => cb?.({ state, reason }),
+        recheck,
+      }
+    }
+
+    it("不发命令线 HTTP ping、不退避探测；online 前不建事件流与终端专线，调用排队", async () => {
+      vi.useFakeTimers()
+      const http = fakeRequest()
+      const line = fakeLiveness()
+      const remote = session(http, { liveness: line.liveness })
+      const pending = remote.call("create_file", { path: "/x" })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(http.sent).toHaveLength(0)
+      expect(FakeSocket.all).toHaveLength(0)
+      expect(FakeEventSource.all).toHaveLength(0)
+
+      line.push("connecting")
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(http.sent).toHaveLength(0)
+
+      line.push("online")
+      await vi.advanceTimersByTimeAsync(0)
+      expect(remote.open).toBe(true)
+      expect(FakeSocket.all).toHaveLength(1)
+      expect(FakeEventSource.all).toHaveLength(1)
+      const [call] = http.calls()
+      call.resolve(json(true))
+      await expect(pending).resolves.toBe(true)
+
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(http.pings()).toHaveLength(0)
+      expect(line.recheck).not.toHaveBeenCalled()
+      remote.dispose()
+    })
+
+    it("offline / unavailable：新发与排队的调用立即失败并带错误码", async () => {
+      const http = fakeRequest()
+      const line = fakeLiveness()
+      const remote = session(http, { liveness: line.liveness })
+      line.push("connecting")
+      const queued = remote.call("create_file", {})
+      await flush()
+      expect(http.calls()).toHaveLength(0)
+
+      line.push("unavailable", "device.windowUnavailable")
+      await expect(queued).rejects.toMatchObject({
+        code: "device.windowUnavailable",
+        message: "device.windowUnavailable",
+      })
+      await expect(remote.call("create_file", {})).rejects.toMatchObject({
+        code: "device.windowUnavailable",
+      })
+      line.push("offline")
+      await expect(remote.call("list_folders", {})).rejects.toMatchObject({
+        code: "device.notConnected",
+      })
+      expect(http.sent).toHaveLength(0)
+      remote.dispose()
+    })
+
+    it("unavailable 时连续调用快速失败，每个 tick 只请一次复核；权威报 online 后新调用放行", async () => {
+      vi.useFakeTimers()
+      const http = fakeRequest()
+      const line = fakeLiveness()
+      const remote = session(http, { liveness: line.liveness })
+      line.push("connecting")
+      // 排队中被拒的调用也请复核
+      const queued = [1, 2].map(() => remote.call("create_file", {}))
+      line.push("unavailable", "device.windowUnavailable")
+      await Promise.allSettled(queued)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(line.recheck).toHaveBeenCalledTimes(1)
+
+      const burst = [1, 2, 3].map(() => remote.call("read_file", { p: 1 }))
+      for (const call of burst)
+        await expect(call).rejects.toMatchObject({
+          code: "device.windowUnavailable",
+        })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(line.recheck).toHaveBeenCalledTimes(2)
+
+      // 下一个 tick 再失败，再请一次（限频归宿主）
+      await expect(remote.call("read_file", { p: 2 })).rejects.toBeDefined()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(line.recheck).toHaveBeenCalledTimes(3)
+      expect(http.sent).toHaveLength(0)
+
+      line.push("online")
+      const next = remote.call("create_file", { path: "/y" })
+      await vi.advanceTimersByTimeAsync(0)
+      http.calls()[0].resolve(json(true))
+      await expect(next).resolves.toBe(true)
+      expect(line.recheck).toHaveBeenCalledTimes(3)
+      remote.dispose()
+    })
+
+    it("online 时传输出错只请权威复核，不 ping、不自己退避；它再报 online 后同 id 重发", async () => {
+      vi.useFakeTimers()
+      const http = fakeRequest()
+      const line = fakeLiveness()
+      const remote = session(http, { liveness: line.liveness })
+      line.push("online")
+      const pending = remote.call("create_file", { path: "/x" })
+      await vi.advanceTimersByTimeAsync(0)
+      http.calls()[0].reject(new TypeError("network"))
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(line.recheck).toHaveBeenCalledTimes(1)
+      expect(http.pings()).toHaveLength(0)
+      expect(http.calls()).toHaveLength(1)
+
+      line.push("online")
+      await vi.advanceTimersByTimeAsync(0)
+      const [first, resent] = http.calls()
+      expect(header(resent, "berth-call")).toBe(header(first, "berth-call"))
+      resent.resolve(json(true))
+      await expect(pending).resolves.toBe(true)
+      remote.dispose()
+    })
+
+    it("终端专线：权威报不通时断了不重连，报 online 立即重连", async () => {
+      vi.useFakeTimers()
+      const http = fakeRequest()
+      const line = fakeLiveness()
+      const remote = session(http, { liveness: line.liveness })
+      line.push("online")
+      await vi.advanceTimersByTimeAsync(0)
+      FakeSocket.all[0].open(false)
+
+      line.push("offline")
+      FakeSocket.all[0].drop()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(FakeSocket.all).toHaveLength(1)
+
+      line.push("online")
+      await vi.advanceTimersByTimeAsync(0)
+      expect(FakeSocket.all).toHaveLength(2)
+      remote.dispose()
+    })
   })
 })

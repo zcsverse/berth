@@ -3,10 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { useMarkAttentionSeen } from "@/lib/terminal/agent-panes"
-import { bindLinuxWebKitTerminalIme } from "@/lib/terminal/linux-webkit-ime"
 import { createPredictiveEcho } from "@/lib/terminal/predictive-echo"
 import { openUrl } from "@/lib/platform"
-import { isRemoteBrowser, useRemoteLiteMode } from "@/lib/transport"
+import { isNetworkTerminal, useRemoteLiteMode } from "@/lib/transport"
 import type { TerminalSnapshot } from "@/lib/terminal/terminal-stream"
 import {
   recordTerminalDroppedBytes,
@@ -18,9 +17,8 @@ import {
 } from "@/lib/terminal/terminal-performance-metrics"
 import {
   bindMobileKeyboardPan,
-  clearImeTextareaAfterCommit,
+  bindTerminalImeWorkarounds,
   followBottomOnHistoryReset,
-  sendDeferredKeyCode229Inserts,
   skipUnchangedXtermStyleWrites,
   waitForTerminalFont,
 } from "@/lib/terminal/terminal-surface"
@@ -492,12 +490,11 @@ export function TerminalView({
           }
         })
       }
-      const disposeLinuxWebKitIme = bindLinuxWebKitTerminalIme(term, {
+      const imeWorkarounds = bindTerminalImeWorkarounds(term, {
         isLinux: detectPlatform() === "linux",
         isWebKit: isWebKitEngine(),
+        isTouch: navigator.maxTouchPoints > 0,
       })
-      const disposeDeferredInserts = sendDeferredKeyCode229Inserts(term)
-      const disposeImeTextarea = clearImeTextareaAfterCommit(term)
 
       const hostEl = containerRef.current
       termRef.current = term
@@ -1132,8 +1129,8 @@ export function TerminalView({
         return true
       })
 
-      // 远程浏览器：按键回显要等一个往返，先在本地画出预测（见 predictive-echo.ts）。
-      const predictiveEcho = isRemoteBrowser()
+      // 终端过网络（远程浏览器或设备终端）：按键回显要等一个往返，先在本地画出预测（见 predictive-echo.ts）。
+      const predictiveEcho = isNetworkTerminal(terminalId)
         ? createPredictiveEcho(term)
         : null
       const onDataDisposable = term.onData((typed: string) => {
@@ -1213,9 +1210,7 @@ export function TerminalView({
         if (resizeRetryTimer !== null) clearTimeout(resizeRetryTimer)
         requestDirtyRecoveryRef.current = null
         disposeHostWheel()
-        disposeLinuxWebKitIme()
-        disposeDeferredInserts.dispose()
-        disposeImeTextarea.dispose()
+        imeWorkarounds.dispose()
         disposePointer()
         webgl.dispose()
         term.dispose()
@@ -1250,9 +1245,7 @@ export function TerminalView({
         if (resizeRetryTimer !== null) clearTimeout(resizeRetryTimer)
         requestDirtyRecoveryRef.current = null
         disposeHostWheel()
-        disposeLinuxWebKitIme()
-        disposeDeferredInserts.dispose()
-        disposeImeTextarea.dispose()
+        imeWorkarounds.dispose()
         disposePointer()
         webgl.dispose()
         webglRef.current = null
@@ -1358,10 +1351,11 @@ export function TerminalView({
         // 只设 visibility 时它仍算「在屏幕上」，DOM 渲染器每秒改几百次行（实测 Agent 输出时
         // 页面进程 57% → 9%）。显示时 xterm 自动整屏重绘。
         contentVisibility: isVisible ? "visible" : "hidden",
-        // Interaction only on the focused tile; others remain viewable.
-        pointerEvents: isActive ? "auto" : "none",
+        // 可见即可交互：点击未选中的平铺终端直接拿到原生焦点（外层据此选中），
+        // 不等选中后再异步 focus，免得这期间敲的键丢失。
+        pointerEvents: isVisible ? "auto" : "none",
       }}
-      aria-hidden={!isActive}
+      aria-hidden={!isVisible}
       data-terminal-mode="attach"
       data-terminal-surface="true"
       data-terminal-status={attachStatus ?? ""}

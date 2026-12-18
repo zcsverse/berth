@@ -452,15 +452,22 @@ impl Actor {
                 End::Lost(error) => {
                     self.attempt += 1;
                     self.pending_ping = None;
-                    let delay = backoff(self.attempt);
                     let reason_code = classify_error(&error);
-                    let _ = self.status.send(Status::Offline {
-                        error,
-                        reason_code,
-                        attempt: self.attempt,
-                        retry_in_ms: delay.as_millis() as u64,
-                    });
-                    Some(delay)
+                    // 对方没装 berth：再等也一样，每次自动重试却都是一次完整 SSH 握手（实测每 15 秒
+                    // 一次、永不停）。按拒绝处理；装好后由用户操作、唤醒或设置页经 `retry` 再试。
+                    if reason_code == ErrorReason::BerthNotInstalled {
+                        let _ = self.status.send(Status::Failed { error, reason_code });
+                        None
+                    } else {
+                        let delay = backoff(self.attempt);
+                        let _ = self.status.send(Status::Offline {
+                            error,
+                            reason_code,
+                            attempt: self.attempt,
+                            retry_in_ms: delay.as_millis() as u64,
+                        });
+                        Some(delay)
+                    }
                 }
                 End::Rejected(error) => {
                     self.pending_ping = None;

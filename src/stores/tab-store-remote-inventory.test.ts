@@ -149,6 +149,42 @@ describe("device terminal tabs", () => {
     }
   })
 
+  // 后端 `validate_tab` 任一项不合法整批拒绝：字段未知的对方终端只留内存，不拖垮其余 tab。
+  it("leaves device terminals with unknown fields out of the save payload", async () => {
+    const broken = deviceTerminalId(3, "t-broken")
+    vi.useFakeTimers()
+    try {
+      useTabStore.getState().applyTerminalInventory([descriptor("a")], [])
+      useTabStore.getState().hydrate()
+      await vi.waitFor(() =>
+        expect(useTabStore.getState().tabsHydrated).toBe(true)
+      )
+      useTabStore.setState({
+        rawTabs: [
+          ...useTabStore.getState().rawTabs,
+          remoteTerminal(broken, {
+            folderId: null,
+            backendInstanceId: "",
+            shell: "",
+          }) as never,
+        ],
+      })
+
+      useTabStore.getState().runSaveEffect()
+      await vi.runAllTimersAsync()
+      expect(api.savePrimaryTabs).toHaveBeenCalledOnce()
+      const saved = (
+        api.savePrimaryTabs.mock.calls[0][0] as { terminalId?: string }[]
+      ).map((item) => item.terminalId)
+      expect(saved).toEqual(["a", free])
+      expect(useTabStore.getState().rawTabs.map((tab) => tab.id)).toContain(
+        `terminal:${broken}`
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("drops them once that device's inventory is authoritative", async () => {
     useTabStore.getState().applyTerminalInventory([descriptor("a")], [])
     useTabStore.getState().hydrate()

@@ -1,4 +1,9 @@
 import type { IDisposable, Terminal } from "@xterm/xterm"
+import {
+  bindLinuxWebKitTerminalIme,
+  isLinuxWebKitImeEnvironment,
+  type LinuxWebKitTerminalImeTarget,
+} from "./linux-webkit-ime"
 
 const DEFAULT_FONT_READY_TIMEOUT_MS = 1500
 
@@ -208,43 +213,62 @@ type DeferredInsertTerminal = {
  * `_keyDownSeen`（到 keyup 才清）被 xterm 忽略——字符两头落空。长按弹出的符号、拼音选字走
  * 组合事件，xterm 在 compositionend 发送，不受影响。
  *
- * 这里在宿主元素捕获阶段（先于 xterm 挂在 textarea 上的监听）接管这一种：拦下那个 keydown，
- * 等紧随的 insertText 到来自己发一次，并拦下 xterm 的 input 处理，恰好一次。只认「单字符
- * key」：桌面键盘不是 229，Android Gboard 的 229 是 `Unidentified`（退格靠 xterm 比对），都不动。
+ * 这里在宿主元素捕获阶段（先于 xterm 挂在 textarea 上的监听）接管这一种：拦下那个 keydown
+ * （xterm 不再起差异比对），之后这个字符只由这里发：紧随的非组合 `input` 只要带 data
+ * （insertText 之外也认，如 insertFromComposition），就拦下它自己发一次。期间进入组合
+ * （compositionstart 或组合中的 input）就放手，由 xterm 的组合路径在 compositionend 发送。
+ * 只认「单字符 key」：Android Gboard 的 229 是 `Unidentified`（退格靠 xterm 比对），不动。
+ *
+ * 只在 iOS（WebKit + 触屏）挂：macOS Chromium 拼音输入法每个新词首字母也是
+ * keydown 229 / 不在组合中 / 单字符 key，桌面 Chromium 交还 xterm 的 CompositionHelper。
  */
 export function sendDeferredKeyCode229Inserts(
   term: DeferredInsertTerminal
 ): IDisposable {
   const host = term.element
   if (!host) return { dispose: () => {} }
-  let pending = false
+  // 等待 input 的那个键；只由它自己的 keyup、紧随的 input 或组合开始清掉，
+  // 别的键的 keydown / keyup（连打重叠）不动它。
+  let pending: { key: string; code: string } | null = null
 
   const onKeyDown = (event: KeyboardEvent) => {
-    pending =
-      event.keyCode === 229 && !event.isComposing && event.key.length === 1
-    if (pending) event.stopPropagation()
+    if (event.keyCode !== 229 || event.isComposing || event.key.length !== 1) {
+      return
+    }
+    pending = { key: event.key, code: event.code }
+    event.stopPropagation()
   }
   const onInput = (event: Event) => {
     if (!pending) return
-    pending = false
+    pending = null
     const input = event as InputEvent
-    if (input.inputType !== "insertText" || input.isComposing || !input.data) {
-      return
-    }
+    // 组合中交给 xterm 的组合路径；没有 data 说明没插入字符，也没有可丢的。
+    if (input.isComposing || !input.data) return
     event.stopPropagation()
     term.input(input.data)
   }
-  const onKeyUp = () => {
-    pending = false
+  const onCompositionStart = () => {
+    pending = null
+  }
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (
+      pending &&
+      (event.key === pending.key ||
+        (!!event.code && event.code === pending.code))
+    ) {
+      pending = null
+    }
   }
 
   host.addEventListener("keydown", onKeyDown, true)
   host.addEventListener("input", onInput, true)
+  host.addEventListener("compositionstart", onCompositionStart, true)
   host.addEventListener("keyup", onKeyUp, true)
   return {
     dispose: () => {
       host.removeEventListener("keydown", onKeyDown, true)
       host.removeEventListener("input", onInput, true)
+      host.removeEventListener("compositionstart", onCompositionStart, true)
       host.removeEventListener("keyup", onKeyUp, true)
     },
   }
@@ -271,18 +295,59 @@ export function clearImeTextareaAfterCommit(term: {
     cancel()
     timer = setTimeout(() => {
       timer = null
-      textarea.value = ""
+      if (textarea.value !== "") textarea.value = ""
     }, 50)
   }
+  // 取消监听挂在 document 捕获阶段：宿主上的捕获监听（如 sendDeferredKeyCode229Inserts）
+  // 会 stopPropagation，挂在 textarea 上就收不到。
+  const doc = textarea.ownerDocument
+  const onCancelEvent = (event: Event) => {
+    if (event.target === textarea) cancel()
+  }
   textarea.addEventListener("compositionend", onCompositionEnd)
-  textarea.addEventListener("keydown", cancel)
-  textarea.addEventListener("compositionstart", cancel)
+  doc.addEventListener("keydown", onCancelEvent, true)
+  doc.addEventListener("compositionstart", onCancelEvent, true)
   return {
     dispose: () => {
       cancel()
       textarea.removeEventListener("compositionend", onCompositionEnd)
-      textarea.removeEventListener("keydown", cancel)
-      textarea.removeEventListener("compositionstart", cancel)
+      doc.removeEventListener("keydown", onCancelEvent, true)
+      doc.removeEventListener("compositionstart", onCancelEvent, true)
+    },
+  }
+}
+
+export type TerminalImeEnvironment = {
+  isLinux: boolean
+  isWebKit: boolean
+  /** `navigator.maxTouchPoints > 0` */
+  isTouch: boolean
+}
+
+/**
+ * 终端 IME 补丁的唯一入口：按内核 + 输入方式决定挂哪些。
+ * - Linux WebKitGTK：`bindLinuxWebKitTerminalIme`；
+ * - iOS（WebKit + 触屏；iPadOS Safari 的 UA 冒充 macOS，所以不按平台名判断，iOS 上所有浏览器都是
+ *   WebKit）：`sendDeferredKeyCode229Inserts` + `clearImeTextareaAfterCommit`；
+ * - 桌面 Chromium（Electron，任意 OS）一个都不挂，交给 xterm 自己的 CompositionHelper。
+ */
+export function bindTerminalImeWorkarounds(
+  term: LinuxWebKitTerminalImeTarget &
+    DeferredInsertTerminal & {
+      textarea?: HTMLTextAreaElement
+    },
+  env: TerminalImeEnvironment
+): IDisposable {
+  if (isLinuxWebKitImeEnvironment(env)) {
+    return { dispose: bindLinuxWebKitTerminalIme(term, env) }
+  }
+  if (!env.isWebKit || !env.isTouch) return { dispose: () => {} }
+  const inserts = sendDeferredKeyCode229Inserts(term)
+  const textarea = clearImeTextareaAfterCommit(term)
+  return {
+    dispose: () => {
+      inserts.dispose()
+      textarea.dispose()
     },
   }
 }

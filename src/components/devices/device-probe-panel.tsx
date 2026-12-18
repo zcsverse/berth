@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo } from "react"
+import { useMemo, type ReactNode } from "react"
 import { BarChart2, Eye, SlidersHorizontal } from "lucide-react"
 import { useTranslations } from "next-intl"
 import {
@@ -47,7 +47,7 @@ export function MeshPathBadge({ path }: { path?: MeshPath }) {
 
 export interface DeviceProbeCardProps {
   name: string
-  subtitle?: string | null
+  subtitle?: ReactNode
   meshPath?: MeshPath
   isLocal?: boolean
   selected: boolean

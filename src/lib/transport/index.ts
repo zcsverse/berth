@@ -10,6 +10,7 @@ import { installPerfBridge, withPerf } from "@/lib/perf"
 import {
   deviceCall,
   deviceSession,
+  hasRemoteDevices,
   parseDeviceRef,
   routeArgs,
   routeHeaders,
@@ -31,6 +32,7 @@ export {
   type TerminalChannelRegistration,
 } from "./electron-transport"
 export { RemoteTransport } from "./remote-transport"
+export { isNetworkTerminal } from "./terminal-network"
 export {
   isRemoteLiteMode,
   setRemoteLiteMode,
@@ -127,10 +129,13 @@ export function connectDevice(deviceId: number): void {
 const LOCAL_STATE_COMMANDS = new Set(["list_primary_tabs", "save_primary_tabs"])
 
 /** 指向对方的调用发给那台设备（见 `./device`），其余照旧走本机。 */
-function withDeviceRouting(base: Transport): Transport {
+export function withDeviceRouting(base: Transport): Transport {
   return {
     async call(command, args, options) {
       if (LOCAL_STATE_COMMANDS.has(command))
+        return base.call(command, args, options)
+      // 无已注册/已连接远端设备且未显式指定目标设备时，走本机零拷贝快路径跳过参数扫描。
+      if (!options?.device && !hasRemoteDevices())
         return base.call(command, args, options)
       const routed = routeArgs(args)
       // 设备 0 是本机：设备级调用传 0 与不传一样，按参数路由。

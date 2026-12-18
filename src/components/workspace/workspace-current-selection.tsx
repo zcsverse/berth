@@ -10,6 +10,7 @@ import { randomUUID } from "@/lib/utils"
 import type { SourceSpan } from "@/pointer"
 import { useReportedSelection } from "@/pointer/reported-selection"
 import { useDocumentContextStore } from "@/stores/document-context-store"
+import { workspaceTabContextDocumentId } from "@/lib/files/workspace-context-registry"
 import { isDesktop } from "@/lib/platform"
 import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
 import {
@@ -137,34 +138,57 @@ export function WorkspaceCurrentSelection() {
       ? primaryTabs.find((tab) => tab.id === selected.id)
       : null
   const terminalId = terminal?.kind === "terminal" ? terminal.terminalId : null
-  // 「用户正在看什么」只认查看器经 registerDocument 登记的文档，且必须就是可见宿主里的那个 tab。
+  // 「用户正在看什么」只认查看器经 registerDocument 登记的文档，且必须与可见宿主里的当前 tab 身份一致。
   const registered = useDocumentContextStore(
     (state) => state.current?.document ?? null
   )
+  const expectedDocId = fileTab ? workspaceTabContextDocumentId(fileTab) : null
+  const registeredMatchesTab =
+    registered !== null &&
+    expectedDocId !== null &&
+    (registered.id
+      ? registered.id === expectedDocId
+      : fileTab !== null &&
+        fileTab.path !== null &&
+        registered.path === fileTab.path)
   const document_ =
-    fileTab &&
-    !fileTab.loading &&
-    registered?.path &&
-    registered.path === fileTab.path &&
-    !registered.url
-      ? registered
-      : null
-  const fileId = document_ ? `${document_.kind}|${document_.path}` : null
+    fileTab && !fileTab.loading && registeredMatchesTab ? registered : null
+  const docId = document_
+    ? [
+        document_.id ?? "",
+        document_.kind,
+        document_.path ?? "",
+        document_.url ?? "",
+      ].join("|")
+    : null
   const path = document_?.path ?? null
+  const url = document_?.url ?? null
+  const title = document_?.title ?? ""
+  const mime = document_?.mime ?? null
   const content = document_?.content ?? null
   const pointed = useReportedSelection((state) => state.lastSource)
-  const selection = useMemo(
-    () =>
+  const selection = useMemo(() => {
+    if (!pointed) return null
+    if (
       path &&
-      pointed?.identity.type === "file" &&
+      pointed.identity.type === "file" &&
       pointed.identity.path === path
-        ? { text: pointed.excerpt, location: spanLocation(pointed.span) }
-        : null,
-    [path, pointed]
-  )
+    ) {
+      return { text: pointed.excerpt, location: spanLocation(pointed.span) }
+    }
+    if (
+      url &&
+      pointed.identity.type === "url" &&
+      pointed.identity.url === url
+    ) {
+      return { text: pointed.excerpt, location: spanLocation(pointed.span) }
+    }
+    return null
+  }, [path, pointed, url])
   const lastFile = useRef<{
     id: string
-    path: string
+    path: string | null
+    url: string | null
     content: string | null
     kind: string
     title: string
@@ -183,8 +207,11 @@ export function WorkspaceCurrentSelection() {
     const epochChanged = lastFileEpoch.current !== visibilityEpoch
     const sameBuffer =
       previous !== null &&
-      previous.id === fileId &&
+      previous.id === docId &&
       previous.path === path &&
+      previous.url === url &&
+      previous.title === title &&
+      previous.mime === mime &&
       previous.content === content &&
       !epochChanged
     const flushPending = terminalId !== null && fileTimer.current !== null
@@ -193,16 +220,17 @@ export function WorkspaceCurrentSelection() {
       previous?.selection?.text === selection?.text &&
       previous?.selection?.location === selection?.location
     if (sameBuffer && sameSelection && !flushPending) return
-    if (!previous && !fileId && !epochChanged) return
+    if (!previous && !docId && !epochChanged) return
     const next =
-      fileId !== null && path !== null && document_ !== null
+      docId !== null && document_ !== null
         ? {
-            id: fileId,
+            id: docId,
             path,
+            url,
             content,
             kind: document_.kind,
-            title: document_.title ?? "",
-            mime: document_.mime ?? null,
+            title,
+            mime,
             selection,
             revision: sameBuffer ? previous.revision : randomUUID(),
           }
@@ -233,7 +261,8 @@ export function WorkspaceCurrentSelection() {
             kind: next.kind,
             ...(next.title && { title: next.title }),
             ...(next.mime && { mime: next.mime }),
-            path: next.path,
+            ...(next.path !== null && { path: next.path }),
+            ...(next.url !== null && { url: next.url }),
             revision: next.revision,
             ...client(hidden),
             ...(next.selection
@@ -254,7 +283,7 @@ export function WorkspaceCurrentSelection() {
               if (sequence !== fileSequence.current) return
             }
           }
-          // 没有快照的查看器（干净文本、未抽取的资源）由宿主按类型读源文件。
+          // 没有快照的查看器（干净文本、未抽取的资源、兜底元数据）由宿主按类型处理。
           await setCurrentDocumentContext(
             next.content === null
               ? { ...request, clearContent: true }
@@ -268,6 +297,7 @@ export function WorkspaceCurrentSelection() {
     if (
       previous?.id === next?.id &&
       previous?.path === next?.path &&
+      previous?.url === next?.url &&
       next !== null &&
       !epochChanged &&
       !terminalId &&
@@ -279,8 +309,11 @@ export function WorkspaceCurrentSelection() {
       submit()
     }
   }, [
-    fileId,
+    docId,
     path,
+    url,
+    title,
+    mime,
     content,
     document_,
     selection,

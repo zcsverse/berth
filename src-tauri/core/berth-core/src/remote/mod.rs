@@ -76,8 +76,9 @@ pub use desktop_rpc::{
     DesktopRpcRequest, DesktopRpcResponse, DesktopRpcStreamFrame,
 };
 pub use shell::{
-    BrowserStreamControl, BrowserStreamFrame, BrowserStreamSession, HeaderMap, InvokeBody,
-    InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell,
+    remote_desktop_noop, BrowserStreamControl, BrowserStreamFrame, BrowserStreamSession, HeaderMap,
+    InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody, Pending, Shell,
+    REMOTE_DESKTOP_NOOP_COMMANDS,
 };
 
 pub mod listen;
@@ -646,6 +647,23 @@ impl Remote {
             .insert(hash, session_id.to_owned());
     }
 
+    /// 是否存在仍在线的非受信任浏览器连接（含终端专线与聚合 WS），用于决定是否需要定期查库同步撤销状态。
+    /// 已断线但尚在 `CLIENT_TTL` 宽限期内的客户端不计入，避免无活跃浏览器时每 1.5s 空转查库。
+    fn has_active_browser_session(&self) -> bool {
+        let has_c = {
+            let clients = self.clients.lock().expect("remote clients");
+            clients.values().any(|client| {
+                !client.trusted.load(Ordering::Relaxed)
+                    && client
+                        .disconnected_at
+                        .lock()
+                        .expect("client disconnected_at")
+                        .is_none()
+            })
+        };
+        has_c || !self.ws_mux_revokers.lock().expect("ws_mux_revokers").is_empty()
+    }
+
     fn register_ws_revoker(&self, session_id: Option<String>) -> Arc<Notify> {
         let notify = Arc::new(Notify::new());
         self.ws_mux_revokers
@@ -658,8 +676,35 @@ impl Remote {
     fn unregister_ws_revoker(&self, notify: &Arc<Notify>) {
         self.ws_mux_revokers
             .lock()
-            .expect("ws_mux_revokers")
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|(_, existing)| !Arc::ptr_eq(existing, notify));
+    }
+}
+
+/// 聚合事件 / 浏览器流 WebSocket 撤销通知器的 RAII 守卫：
+/// 无论正常退出、提前 return、任务取消还是 panic，Drop 时都会自动注销，避免泄漏 `ws_mux_revokers`。
+struct WsRevokerGuard {
+    remote: Arc<Remote>,
+    notify: Arc<Notify>,
+}
+
+impl WsRevokerGuard {
+    fn new(remote: &Arc<Remote>, session_id: Option<String>) -> Self {
+        let notify = remote.register_ws_revoker(session_id);
+        Self {
+            remote: remote.clone(),
+            notify,
+        }
+    }
+
+    fn notify(&self) -> &Arc<Notify> {
+        &self.notify
+    }
+}
+
+impl Drop for WsRevokerGuard {
+    fn drop(&mut self) {
+        self.remote.unregister_ws_revoker(&self.notify);
     }
 }
 
@@ -853,15 +898,7 @@ async fn reap(remote: Arc<Remote>) {
 async fn sync_sessions_loop(remote: Arc<Remote>) {
     loop {
         tokio::time::sleep(SESSION_SYNC_INTERVAL).await;
-        let has_browser = {
-            let clients = remote.clients.lock().expect("remote clients");
-            let has_c = clients
-                .values()
-                .any(|client| !client.trusted.load(Ordering::Relaxed));
-            drop(clients);
-            has_c || !remote.ws_mux_revokers.lock().expect("ws_mux_revokers").is_empty()
-        };
-        if has_browser {
+        if remote.has_active_browser_session() {
             remote.refresh_sessions(&remote.core.db.conn).await;
         }
     }
@@ -1199,6 +1236,19 @@ fn allowed_local_desktop_origin(origin: &str) -> bool {
         || origin.starts_with("http://localhost:")
 }
 
+/// 本机桌面页面的 CORS 预检应答（Origin 已校验）。允许的头固定为 `*, Authorization`：命令请求带
+/// `berth-h-*`、`if-none-match` 等随调用变化的头组合，回显请求头时缓存只覆盖那一种组合，换一种就再预检一次。
+/// `*` 只对不带凭据的请求生效（渲染进程的 fetch / EventSource 都不带凭据），`Authorization` 不受 `*` 覆盖，单列。
+fn local_preflight() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, HEAD, OPTIONS")
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*, Authorization")
+        .header(header::ACCESS_CONTROL_MAX_AGE, "7200")
+        .body(empty())
+        .unwrap_or_default()
+}
+
 fn attach_local_desktop_cors(response: &mut Response<Body>, origin: &str) {
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         return;
@@ -1285,25 +1335,7 @@ async fn handle(remote: &Arc<Remote>, request: Request<Incoming>, conn: ConnInfo
         && request.uri().path().starts_with("/__berth/")
     {
         if let Some(origin) = local_cors_origin.as_deref() {
-            let req_headers = request
-                .headers()
-                .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or(
-                    "Content-Type, Authorization, X-Berth-Local-Session, Berth-Call, Berth-Term, If-None-Match",
-                )
-                .to_owned();
-            let mut resp = Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, HEAD, OPTIONS")
-                .header(
-                    header::ACCESS_CONTROL_ALLOW_HEADERS,
-                    HeaderValue::from_str(&req_headers)
-                        .unwrap_or_else(|_| HeaderValue::from_static("Content-Type, Authorization")),
-                )
-                .header(header::ACCESS_CONTROL_MAX_AGE, "600")
-                .body(empty())
-                .unwrap_or_default();
+            let mut resp = local_preflight();
             attach_local_desktop_cors(&mut resp, origin);
             return resp;
         }
@@ -1591,7 +1623,9 @@ async fn execute(
             // 预期业务态（非系统故障）不打 warn，避免刷屏：
             // - 关一个已经不在的终端：要的结果已经达成；
             // - `terminal_list_sessions` 在按需启动的 termd 尚未拉起时探测；
-            // - 非 Git 目录查 git 状态/日志、对端设备离线、普通文件不存在/已存在校验、工作区流未启动探测。
+            // - 非 Git 目录查 git 状态/日志、普通文件不存在/已存在校验、工作区流未启动探测；
+            // - `device_fetch` 的失败（设备离线 `device.notConnected`、隧道传输错误）：后者由
+            //   `devices::workspace::fetch` 按设备去重记过；这里按命令去重，多台设备交替失败会重复刷屏。
             let expected_non_error = (code == "terminal_not_found"
                 && matches!(
                     cmd.as_str(),
@@ -1602,7 +1636,7 @@ async fn execute(
                 || (code == "not_found"
                     && matches!(cmd.as_str(), "read_file_for_edit" | "get_workspace_snapshot"))
                 || (code == "already_exists" && cmd == "create_file_tree_entry")
-                || (cmd == "device_fetch" && error["message"] == "device.notConnected");
+                || (cmd == "device_fetch" && code != "invalid_input");
             if !expected_non_error && last.get(&cmd) != Some(&message) {
                 tracing::warn!("[remote] {cmd} failed: {message}");
                 // 命令名来自请求：超量就清空，不让它无界增长
@@ -1963,8 +1997,8 @@ async fn serve_browser_stream_ws(
     mut session: BrowserStreamSession,
     mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
 ) {
-    let revoker = remote.register_ws_revoker(session_id);
-    let revoked = revoker.notified();
+    let revoker_guard = WsRevokerGuard::new(remote, session_id);
+    let revoked = revoker_guard.notify().notified();
     tokio::pin!(revoked);
     revoked.as_mut().enable();
 
@@ -2083,8 +2117,8 @@ async fn serve_events_ws(
     session_id: Option<String>,
     mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
 ) {
-    let revoker = remote.register_ws_revoker(session_id.clone());
-    let revoked = revoker.notified();
+    let revoker_guard = WsRevokerGuard::new(remote, session_id.clone());
+    let revoked = revoker_guard.notify().notified();
     tokio::pin!(revoked);
     revoked.as_mut().enable();
 
@@ -2163,7 +2197,6 @@ async fn serve_events_ws(
     for (_, handle) in streams.drain() {
         handle.abort();
     }
-    remote.unregister_ws_revoker(&revoker);
 }
 
 async fn forward_host_events_ws(
@@ -2538,6 +2571,14 @@ fn invoke(
             _ => forget_channels(term, &body),
         }
     }
+    let content_type = if json {
+        JSON_MIME
+    } else {
+        "application/octet-stream"
+    };
+    headers
+        .entry(header::CONTENT_TYPE)
+        .or_insert(HeaderValue::from_static(content_type));
     if let Some(handler) = crate::router::find(cmd) {
         let pending = handler(
             remote.core.clone(),
@@ -2552,12 +2593,6 @@ fn invoke(
             }
         });
     }
-    let content_type = if json {
-        JSON_MIME
-    } else {
-        "application/octet-stream"
-    };
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     remote.shell.invoke(cmd, body, headers)
 }
 
@@ -3057,6 +3092,9 @@ async fn background_image(request: &Request<Incoming>) -> Response<Body> {
     }
 }
 
+/// 与 `If-None-Match` 同义的自定义头（`remote-line.js` 的 `run` 发它）。
+const BERTH_IF_NONE_MATCH: &str = "berth-if-none-match";
+
 /// 统一出口：ETag / 304、缓存头、按需 gzip。`immutable` 是内容永不变的静态资源的路径：
 /// 永久缓存，压缩结果按路径留着，同一资源不再重复压缩。
 fn respond(
@@ -3074,10 +3112,13 @@ fn respond(
     } else {
         "no-cache"
     };
+    // 页面跨源调用（Electron、开发态）用 `berth-if-none-match`：脚本设标准 `If-None-Match` 会让
+    // 浏览器按 `no-store` 发请求，连预检缓存一起跳过，每次轮询都多一个 OPTIONS（实测）。
     let matched = status == StatusCode::OK
-        && request
-            .get(header::IF_NONE_MATCH)
-            .is_some_and(|value| value.as_bytes() == etag.as_bytes());
+        && [header::IF_NONE_MATCH.as_str(), BERTH_IF_NONE_MATCH]
+            .iter()
+            .filter_map(|name| request.get(*name))
+            .any(|value| value.as_bytes() == etag.as_bytes());
     let builder = Response::builder()
         .header(header::ETAG, &etag)
         .header(header::CACHE_CONTROL, cache);
@@ -3562,6 +3603,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn respond_answers_304_for_either_etag_header() {
+        let fresh = respond(&HeaderMap::new(), StatusCode::OK, "application/json", Bytes::from_static(b"{}"), None);
+        let etag = fresh.headers()[header::ETAG].clone();
+        for name in ["if-none-match", BERTH_IF_NONE_MATCH] {
+            let mut request = HeaderMap::new();
+            request.insert(HeaderName::from_static(name), etag.clone());
+            let response = respond(&request, StatusCode::OK, "application/json", Bytes::from_static(b"{}"), None);
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{name}");
+        }
+    }
+
+    #[test]
+    fn local_preflight_allows_fixed_headers_for_two_hours() {
+        let mut response = local_preflight();
+        attach_local_desktop_cors(&mut response, "berth-app://app");
+        let headers = response.headers();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_HEADERS], "*, Authorization");
+        assert_eq!(headers[header::ACCESS_CONTROL_MAX_AGE], "7200");
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "berth-app://app");
+    }
+
+    #[test]
     fn origin_allowed_only_trusts_same_origin_webview_and_cert_names() {
         let certs = ["berth.example.ts.net".to_owned()];
         let allowed = |origin, host| origin_allowed(origin, host, &certs);
@@ -3861,5 +3925,93 @@ mod tests {
 
         // 其他事件不受影响
         assert!(compact_large_remote_event("other://event", &large).is_none());
+    }
+
+    async fn test_remote() -> (Arc<Remote>, tempfile::TempDir) {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(
+            db,
+            tmp.path().to_path_buf(),
+            crate::event_bridge::EventEmitter::host(|_, _| {}),
+            TerminalManager::new(),
+        ));
+        let remote = Arc::new(Remote {
+            core,
+            shell: Arc::new(DummyShell),
+            clients: Mutex::default(),
+            hooked: Mutex::default(),
+            session: std::sync::RwLock::default(),
+            salt: std::sync::RwLock::default(),
+            sessions: std::sync::RwLock::default(),
+            last_touch: Mutex::default(),
+            login_guard: Mutex::default(),
+            ws_mux_revokers: Mutex::default(),
+            local_desktop: None,
+            desktop_rpc: None,
+        });
+        (remote, tmp)
+    }
+
+    #[tokio::test]
+    async fn ws_revoker_guard_unregisters_on_drop_and_panic() {
+        let (remote, _tmp) = test_remote().await;
+        assert!(remote.ws_mux_revokers.lock().unwrap().is_empty());
+        assert!(!remote.has_active_browser_session());
+
+        // 正常离开作用域时自动注销
+        {
+            let _guard = WsRevokerGuard::new(&remote, Some("sess-1".into()));
+            assert_eq!(remote.ws_mux_revokers.lock().unwrap().len(), 1);
+            assert!(remote.has_active_browser_session());
+        }
+        assert!(remote.ws_mux_revokers.lock().unwrap().is_empty());
+        assert!(!remote.has_active_browser_session());
+
+        // panic 栈展开时也必须自动注销，不泄漏
+        let remote_for_panic = remote.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = WsRevokerGuard::new(&remote_for_panic, Some("sess-2".into()));
+            assert_eq!(remote_for_panic.ws_mux_revokers.lock().unwrap().len(), 1);
+            panic!("simulated handler panic");
+        }));
+        assert!(caught.is_err());
+        assert!(remote.ws_mux_revokers.lock().unwrap().is_empty());
+        assert!(!remote.has_active_browser_session());
+    }
+
+    #[tokio::test]
+    async fn has_active_browser_session_ignores_disconnected_and_trusted_clients() {
+        let (remote, _tmp) = test_remote().await;
+        assert!(!remote.has_active_browser_session());
+
+        // 1. 已断线（在 CLIENT_TTL 宽限期内）的非受信任客户端不触发 has_browser
+        let disconnected_browser = Arc::new(Client::new(false));
+        assert!(disconnected_browser.disconnected_at.lock().unwrap().is_some());
+        remote
+            .clients
+            .lock()
+            .unwrap()
+            .insert("browser-1".into(), disconnected_browser.clone());
+        assert!(!remote.has_active_browser_session());
+
+        // 2. 在线的受信任设备 socket 客户端不触发 has_browser
+        let trusted_client = Arc::new(Client::new(false));
+        trusted_client.trusted.store(true, Ordering::Relaxed);
+        *trusted_client.disconnected_at.lock().unwrap() = None;
+        remote
+            .clients
+            .lock()
+            .unwrap()
+            .insert("device-1".into(), trusted_client);
+        assert!(!remote.has_active_browser_session());
+
+        // 3. 非受信任客户端变为在线（disconnected_at == None）时触发 has_browser
+        *disconnected_browser.disconnected_at.lock().unwrap() = None;
+        assert!(remote.has_active_browser_session());
+
+        // 4. 再次断线后立即恢复为 false
+        *disconnected_browser.disconnected_at.lock().unwrap() = Some(Instant::now());
+        assert!(!remote.has_active_browser_session());
     }
 }

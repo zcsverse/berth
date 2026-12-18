@@ -4,6 +4,7 @@ const { spawn } = require("node:child_process")
 const fs = require("node:fs")
 const path = require("node:path")
 const readline = require("node:readline")
+const { devHostBinaries } = require("./host-watcher.cjs")
 
 const HANDSHAKE_TIMEOUT_MS = 10_000
 const DEFAULT_RESTART_WINDOW_MS = 30_000
@@ -54,7 +55,7 @@ function resolveStaticDir(repoRoot) {
 
 /**
  * 解析 `berth-desktop-host` 可执行文件路径：
- * 优先级：显式 `BERTH_HOST_BIN` > `src-tauri/target/debug/berth-desktop-host` > `src-tauri/target/release/berth-desktop-host`。
+ * 优先级：显式 `BERTH_HOST_BIN` > 打包资源 > 开发态 debug（`devHostBinaries`：`CARGO_TARGET_DIR` 优先）> `src-tauri/target/release`。
  */
 function resolveHostBinary(repoRoot) {
   if (process.env.BERTH_HOST_BIN) {
@@ -69,13 +70,7 @@ function resolveHostBinary(repoRoot) {
     )
   }
   candidates.push(
-    path.join(
-      repoRoot,
-      "src-tauri",
-      "target",
-      "debug",
-      `berth-desktop-host${ext}`
-    ),
+    ...devHostBinaries(repoRoot),
     path.join(
       repoRoot,
       "src-tauri",

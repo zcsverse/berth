@@ -1034,3 +1034,56 @@ test("resolveLogsDir 只认宿主握手下发的 logsDir", () => {
   assert.throws(() => resolveLogsDir(null))
   assert.throws(() => resolveLogsDir({ logsDir: "" }))
 })
+
+test("DesktopRpcClient.isBackpressured 准确反映 ws.bufferedAmount 并透传给 browser.streamStart", async () => {
+  const { MockWebSocket, instances } = createMockWebSocketClass()
+  let receivedOptions = null
+
+  const mockBrowserManager = {
+    isAvailable: () => true,
+    startStream: async (_streamId, _params, _sendFrame, options) => {
+      receivedOptions = options
+    },
+    stopStream: async () => {},
+  }
+
+  const client = new DesktopRpcClient({
+    port: 41234,
+    rpcToken: "rpc-backpressure-token",
+    WebSocketImpl: MockWebSocket,
+    logger: () => {},
+    getBrowserManager: () => mockBrowserManager,
+  })
+
+  // 未连接时不误报背压
+  assert.equal(client.isBackpressured(), false)
+
+  client.connect()
+  const ws = instances[0]
+  ws.bufferedAmount = 0
+  ws.simulateOpen()
+
+  assert.equal(client.isBackpressured(1024), false)
+  ws.bufferedAmount = 1024
+  assert.equal(client.isBackpressured(1024), false)
+  ws.bufferedAmount = 1025
+  assert.equal(client.isBackpressured(1024), true)
+
+  // browser.streamStart 应将 isBackpressured 回调传给 browserManager.startStream
+  ws.simulateMessage({
+    type: "request",
+    id: "req-stream-bp",
+    caller: "remote",
+    method: "browser.streamStart",
+    params: { tabId: "browser:main", fps: 6 },
+  })
+  await new Promise((r) => setTimeout(r, 15))
+
+  assert.ok(receivedOptions)
+  assert.equal(typeof receivedOptions.isBackpressured, "function")
+  assert.equal(receivedOptions.isBackpressured(1024), true)
+  ws.bufferedAmount = 100
+  assert.equal(receivedOptions.isBackpressured(1024), false)
+
+  client.close()
+})

@@ -32,6 +32,7 @@ const {
   attachWindowStatePersistence,
 } = require("./window-state.cjs")
 const { createTrayIcon } = require("./tray-icon.cjs")
+const { createRendererLog } = require("./renderer-log.cjs")
 const {
   TRANSPARENT_1X1_PNG_DATA_URL,
   isTrustedSender,
@@ -86,6 +87,9 @@ let hostReadyMs = null
 let domReadyMs = null
 let didFinishLoadMs = null
 const consoleErrors = []
+// 冒烟门禁（scripts/smoke-release-linux.sh）：主窗口能否在正式 CSP 下编译 WASM（Shiki 依赖）
+let wasmProbe = null
+const rendererLog = createRendererLog({ getDir: () => hostInfo?.logsDir || "" })
 
 function resolveStaticDir() {
   if (process.env.BERTH_STATIC_DIR) {
@@ -115,6 +119,7 @@ function writeStatusSnapshot(extra = {}) {
     lastReloadMs,
     consoleErrorCount: consoleErrors.length,
     consoleErrors: consoleErrors.slice(-20),
+    wasmProbe,
     ...extra,
   }
   try {
@@ -126,26 +131,57 @@ function writeStatusSnapshot(extra = {}) {
 
 function registerStaticAppProtocol() {
   const staticDir = resolveStaticDir()
-  protocol.handle("berth-app", (request) => {
+  const resolvedStaticRoot = path.resolve(staticDir)
+  // 静态资源目录在运行期只读，缓存文件存在性避免每次请求重复 stat
+  const fileExistsCache = new Map()
+  const MAX_EXISTS_CACHE_ENTRIES = 2048
+  const isExistingFile = async (filePath) => {
+    const cached = fileExistsCache.get(filePath)
+    if (cached !== undefined) return cached
+    let ok = false
+    try {
+      const st = await fs.promises.stat(filePath)
+      ok = st.isFile()
+    } catch {
+      ok = false
+    }
+    if (fileExistsCache.size >= MAX_EXISTS_CACHE_ENTRIES) {
+      fileExistsCache.clear()
+    }
+    fileExistsCache.set(filePath, ok)
+    return ok
+  }
+
+  protocol.handle("berth-app", async (request) => {
     const url = new URL(request.url)
-    let relPath = decodeURIComponent(url.pathname)
+    let relPath
+    try {
+      relPath = decodeURIComponent(url.pathname)
+    } catch {
+      return new Response("Bad Request", { status: 400 })
+    }
     if (relPath === "/" || relPath === "") {
       relPath = "/index.html"
     }
     const candidates = [
-      path.join(staticDir, relPath),
-      path.join(staticDir, `${relPath}.html`),
-      path.join(staticDir, relPath, "index.html"),
+      path.join(resolvedStaticRoot, relPath),
+      path.join(resolvedStaticRoot, `${relPath}.html`),
+      path.join(resolvedStaticRoot, relPath, "index.html"),
     ]
     for (const candidate of candidates) {
       const normalized = path.normalize(candidate)
-      if (!normalized.startsWith(staticDir)) continue
-      if (fs.existsSync(normalized) && fs.statSync(normalized).isFile()) {
+      if (
+        normalized !== resolvedStaticRoot &&
+        !normalized.startsWith(resolvedStaticRoot + path.sep)
+      ) {
+        continue
+      }
+      if (await isExistingFile(normalized)) {
         return net.fetch(pathToFileURL(normalized).toString())
       }
     }
-    const fallback = path.join(staticDir, "index.html")
-    if (fs.existsSync(fallback)) {
+    const fallback = path.join(resolvedStaticRoot, "index.html")
+    if (await isExistingFile(fallback)) {
       return net.fetch(pathToFileURL(fallback).toString())
     }
     return new Response("Not Found", { status: 404 })
@@ -308,7 +344,12 @@ function configureHostAuthHeaderInjection() {
 
   session.defaultSession.webRequest.onBeforeSendHeaders(
     {
-      urls: [`http://127.0.0.1:${port}/*`, `ws://127.0.0.1:${port}/*`],
+      // localhost 是 device_fetch 的独立连接池（electron-transport.ts `hostRequestBase`）
+      urls: [
+        `http://127.0.0.1:${port}/*`,
+        `ws://127.0.0.1:${port}/*`,
+        `http://localhost:${port}/*`,
+      ],
     },
     (details, callback) => {
       if (shouldInjectHostAuthHeader(details, mainWindow)) {
@@ -579,10 +620,10 @@ async function createMainWindow() {
     }
   })
 
-  win.webContents.on("console-message", (_event, level, message) => {
-    // level 3 = error
-    if (level >= 3) {
-      consoleErrors.push(message)
+  win.webContents.on("console-message", (details) => {
+    rendererLog.write(details)
+    if (details.level === "error") {
+      consoleErrors.push(details.message)
       writeStatusSnapshot()
     }
   })
@@ -602,6 +643,18 @@ async function createMainWindow() {
       lastReloadStartedAt = null
     }
     writeStatusSnapshot({ phase: "did-finish-load" })
+    if (process.env.BERTH_G1_STATUS_FILE) {
+      // 最小合法模块（魔数 + 版本）；CSP 缺 'wasm-unsafe-eval' 时 compile 会被拒
+      win.webContents
+        .executeJavaScript(
+          "WebAssembly.compile(new Uint8Array([0,97,115,109,1,0,0,0])).then(() => 'ok', (e) => String(e))"
+        )
+        .then(
+          (result) => (wasmProbe = result),
+          (error) => (wasmProbe = String(error))
+        )
+        .finally(() => writeStatusSnapshot())
+    }
   })
 
   win.webContents.on("render-process-gone", (_event, details) => {
@@ -640,6 +693,14 @@ async function createMainWindow() {
 }
 
 let shouldBoot = true
+
+// 现场排障：显式设 BERTH_DEBUG_PORT 才开 Chrome 调试协议（CDP），只监听回环地址。
+// 调试端口等于本机任意进程可完全控制窗口，所以只认环境变量，不做界面开关。
+const debugPort = Number(process.env.BERTH_DEBUG_PORT)
+if (Number.isInteger(debugPort) && debugPort > 0 && debugPort < 65536) {
+  app.commandLine.appendSwitch("remote-debugging-port", String(debugPort))
+  app.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1")
+}
 
 // 隔离 Electron userData 目录，绝不污染系统默认或 ~/.berth 目录。
 if (process.env.BERTH_DATA_DIR) {
@@ -689,7 +750,7 @@ function applyUpdatedHostInfo(
 }
 
 /**
- * 仅在开发态且运行 `src-tauri/target/debug/berth-desktop-host` 时启用二进制热替换监听。
+ * 仅在开发态且运行 cargo debug 产物（`devHostBinaries`）时启用二进制热替换监听。
  */
 function initDevHostWatcher() {
   if (!hostManager) return
@@ -807,6 +868,7 @@ app.on("before-quit", (event) => {
 
   Promise.resolve()
     .then(async () => {
+      rendererLog.close()
       if (hostWatcher) {
         hostWatcher.close()
         hostWatcher = null

@@ -286,4 +286,62 @@ describe("BerthTasksConsole", () => {
     await user.click(screen.getByRole("button", { name: "Completed (1)" }))
     expect(screen.getByText("Finished task")).toBeVisible()
   })
+
+  it("coalesces single quick-add refresh to one personal.list call", async () => {
+    const user = userEvent.setup()
+    runtimeBridgeOperation.mockImplementation(async ({ method, params }) => {
+      if (method === "personal.add") {
+        return {
+          ok: true,
+          result: {
+            id: "new-once",
+            title: params.title,
+            status: "open",
+            due: params.due ?? null,
+            schedule: null,
+            last_run: null,
+            project: null,
+            markdown: "",
+          },
+          meta: null,
+        }
+      }
+      return {
+        ok: true,
+        result: {
+          today: "2026-12-16",
+          view: params.view ?? "today",
+          items: [],
+          readonly: false,
+          generation: 1,
+        },
+        meta: null,
+      }
+    })
+
+    renderConsole()
+    const input = await screen.findByPlaceholderText("New to-do")
+    await waitFor(() =>
+      expect(
+        runtimeBridgeOperation.mock.calls.filter(
+          ([arg]) => arg.method === "personal.list"
+        )
+      ).toHaveLength(1)
+    )
+    runtimeBridgeOperation.mockClear()
+
+    await user.type(input, "Single refresh{Enter}")
+    await waitFor(() =>
+      expect(
+        runtimeBridgeOperation.mock.calls.filter(
+          ([arg]) => arg.method === "personal.list"
+        )
+      ).toHaveLength(1)
+    )
+    expect(
+      runtimeBridgeOperation.mock.calls.filter(
+        ([arg]) => arg.method === "personal.add"
+      )
+    ).toHaveLength(1)
+  })
 })

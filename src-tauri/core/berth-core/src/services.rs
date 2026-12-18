@@ -86,28 +86,194 @@ fn start_automation_scheduler(core: &Arc<Core>) {
         let _lock = lock;
         let mut state = automations::SchedulerState::default();
         let mut todo_state = crate::commands::todo_scheduler::TodoSchedulerState::default();
+        let mut hub_rx = core.hub_sync.subscribe();
+        let mut hub_rx_open = true;
+        let mut deadlines = SchedulerDeadlines::new(tokio::time::Instant::now());
         loop {
-            automations::scheduler_tick(&core.db, &core.terminals, core.emitter.clone(), &mut state)
+            let now = tokio::time::Instant::now();
+            if deadlines.automation_due(now) {
+                automations::scheduler_tick(
+                    &core.db,
+                    &core.terminals,
+                    core.emitter.clone(),
+                    &mut state,
+                )
                 .await;
-            crate::commands::todo_scheduler::scheduler_tick(
-                &core.db,
-                &core.data_dir,
-                &core.hub_sync,
-                &core.terminals,
-                core.emitter.clone(),
-                &mut todo_state,
-            )
-            .await;
-            let delay = automations::scheduler_sleep(&core.db)
-                .await
-                .min(crate::commands::todo_scheduler::scheduler_sleep(
+                let delay = automations::scheduler_sleep(&core.db).await;
+                deadlines.set_automation_after(tokio::time::Instant::now(), delay);
+            }
+            let now = tokio::time::Instant::now();
+            if deadlines.todo_due(now) {
+                crate::commands::todo_scheduler::scheduler_tick(
+                    &core.db,
+                    &core.data_dir,
+                    &core.hub_sync,
+                    &core.terminals,
+                    core.emitter.clone(),
+                    &mut todo_state,
+                )
+                .await;
+                let delay = crate::commands::todo_scheduler::scheduler_sleep(
                     &core.hub_sync,
                     &todo_state,
-                ));
+                );
+                deadlines.set_todo_after(tokio::time::Instant::now(), delay);
+            }
+            let next_wake = deadlines.next_wake();
             tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = automations::SCHEDULER_WAKE.notified() => {}
+                _ = tokio::time::sleep_until(next_wake) => {}
+                _ = automations::SCHEDULER_WAKE.notified() => {
+                    deadlines.wake_all(tokio::time::Instant::now());
+                }
+                event = hub_rx.recv(), if hub_rx_open => {
+                    match event {
+                        Ok(ev) => {
+                            if should_wake_todo_on_hub_event(&ev) {
+                                deadlines.wake_todo(tokio::time::Instant::now());
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            deadlines.wake_todo(tokio::time::Instant::now());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            hub_rx_open = false;
+                        }
+                    }
+                }
             }
         }
     });
+}
+
+/// 维护 `automations` 与 `todo_scheduler` 各自独立的下次到期时间，
+/// 避免待办处于 2 秒活跃结算时把 `automations` 也拉到高频查库。
+#[derive(Debug, Clone, Copy)]
+struct SchedulerDeadlines {
+    next_automation: tokio::time::Instant,
+    next_todo: tokio::time::Instant,
+}
+
+impl SchedulerDeadlines {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            next_automation: now,
+            next_todo: now,
+        }
+    }
+
+    fn automation_due(&self, now: tokio::time::Instant) -> bool {
+        now >= self.next_automation
+    }
+
+    fn todo_due(&self, now: tokio::time::Instant) -> bool {
+        now >= self.next_todo
+    }
+
+    fn set_automation_after(&mut self, now: tokio::time::Instant, delay: std::time::Duration) {
+        self.next_automation = now + delay;
+    }
+
+    fn set_todo_after(&mut self, now: tokio::time::Instant, delay: std::time::Duration) {
+        self.next_todo = now + delay;
+    }
+
+    fn next_wake(&self) -> tokio::time::Instant {
+        self.next_automation.min(self.next_todo)
+    }
+
+    fn wake_all(&mut self, now: tokio::time::Instant) {
+        self.next_automation = now;
+        self.next_todo = now;
+    }
+
+    fn wake_todo(&mut self, now: tokio::time::Instant) {
+        self.next_todo = now;
+    }
+}
+
+/// 判断 HubSync 广播事件是否需要立即唤醒待办调度器。
+fn should_wake_todo_on_hub_event(event: &berth_mesh::HubSyncEngineEvent) -> bool {
+    match event {
+        berth_mesh::HubSyncEngineEvent::Change(header) => {
+            header.kind == berth_mesh::protocol::SyncKind::Todo
+        }
+        berth_mesh::HubSyncEngineEvent::CatalogSynced { .. }
+        | berth_mesh::HubSyncEngineEvent::Status(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn scheduler_deadlines_decouple_todo_settle_from_automation_idle() {
+        let t0 = tokio::time::Instant::now();
+        let mut d = SchedulerDeadlines::new(t0);
+        assert!(d.automation_due(t0));
+        assert!(d.todo_due(t0));
+
+        // automations 空闲休眠 600s，todo 处于 2s 活跃结算
+        d.set_automation_after(t0, Duration::from_secs(600));
+        d.set_todo_after(t0, Duration::from_secs(2));
+        assert_eq!(d.next_wake(), t0 + Duration::from_secs(2));
+
+        // 2s 后仅 todo 到期，automations 不应被拉起
+        let t2 = t0 + Duration::from_secs(2);
+        assert!(!d.automation_due(t2));
+        assert!(d.todo_due(t2));
+
+        // HubSync Todo 变更仅唤醒 todo，不打扰 automations
+        d.set_todo_after(t2, Duration::from_secs(600));
+        let t10 = t0 + Duration::from_secs(10);
+        d.wake_todo(t10);
+        assert!(!d.automation_due(t10));
+        assert!(d.todo_due(t10));
+
+        // SCHEDULER_WAKE 同时唤醒两者
+        d.set_todo_after(t10, Duration::from_secs(600));
+        let t20 = t0 + Duration::from_secs(20);
+        d.wake_all(t20);
+        assert!(d.automation_due(t20));
+        assert!(d.todo_due(t20));
+    }
+
+    #[test]
+    fn hub_event_filter_only_wakes_todo_for_relevant_events() {
+        let todo_header = berth_mesh::protocol::SyncItemHeader {
+            kind: berth_mesh::protocol::SyncKind::Todo,
+            id: "t-1".into(),
+            revision: 1,
+            seq: 1,
+            meta: serde_json::json!({}),
+            updated_at: 0,
+            updated_by: "node-a".into(),
+            deleted: false,
+        };
+        assert!(should_wake_todo_on_hub_event(
+            &berth_mesh::HubSyncEngineEvent::Change(todo_header)
+        ));
+
+        let provider_header = berth_mesh::protocol::SyncItemHeader {
+            kind: berth_mesh::protocol::SyncKind::Provider,
+            id: "p-1".into(),
+            revision: 1,
+            seq: 2,
+            meta: serde_json::json!({}),
+            updated_at: 0,
+            updated_by: "node-a".into(),
+            deleted: false,
+        };
+        assert!(!should_wake_todo_on_hub_event(
+            &berth_mesh::HubSyncEngineEvent::Change(provider_header)
+        ));
+
+        assert!(should_wake_todo_on_hub_event(
+            &berth_mesh::HubSyncEngineEvent::CatalogSynced {
+                latest_seq: 3,
+                count: 1,
+            }
+        ));
+    }
 }

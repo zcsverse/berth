@@ -83,30 +83,86 @@ export function BerthTasksConsole({
 
   const requestSeq = useRef(0)
   const generationRef = useRef<number | undefined>(undefined)
+  const mountedRef = useRef(true)
+  const surfaceActiveRef = useRef(surfaceActive)
+  const inFlightRef = useRef(false)
+  const dirtyRef = useRef(false)
+  const scheduledRef = useRef(false)
+  const pendingViewRef = useRef<TodoView>(view)
 
   const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
 
-  const load = useCallback(
-    async (targetView: TodoView = view) => {
-      const seq = ++requestSeq.current
-      try {
-        const list = await listPersonalTodos({ view: targetView })
-        if (seq !== requestSeq.current) return
-        if (
-          generationRef.current !== undefined &&
-          generationRef.current !== list.generation
-        ) {
-          closeAllTodoTabs()
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    surfaceActiveRef.current = surfaceActive
+  }, [surfaceActive])
+
+  const flushLoad = useCallback(async () => {
+    scheduledRef.current = false
+    if (
+      !mountedRef.current ||
+      !surfaceActiveRef.current ||
+      inFlightRef.current
+    ) {
+      return
+    }
+    inFlightRef.current = true
+    try {
+      do {
+        dirtyRef.current = false
+        const targetView = pendingViewRef.current
+        const seq = ++requestSeq.current
+        try {
+          const list = await listPersonalTodos({ view: targetView })
+          if (!mountedRef.current || seq !== requestSeq.current) continue
+          // 请求在途期间若视角已切换，跳过旧视角渲染直接补拉最新视角
+          if (dirtyRef.current && pendingViewRef.current !== targetView) {
+            continue
+          }
+          if (
+            generationRef.current !== undefined &&
+            generationRef.current !== list.generation
+          ) {
+            closeAllTodoTabs()
+          }
+          generationRef.current = list.generation
+          setData(list)
+          setError(null)
+        } catch (cause) {
+          if (!mountedRef.current || seq !== requestSeq.current) continue
+          setError(String((cause as Error)?.message ?? cause))
         }
-        generationRef.current = list.generation
-        setData(list)
-        setError(null)
-      } catch (cause) {
-        if (seq !== requestSeq.current) return
-        setError(String((cause as Error)?.message ?? cause))
+      } while (
+        mountedRef.current &&
+        surfaceActiveRef.current &&
+        dirtyRef.current
+      )
+    } finally {
+      inFlightRef.current = false
+    }
+  }, [])
+
+  // 微任务合并 + in-flight 去重：同一批次多次刷新合并为 1 次，在途期间仅标脏并在结束后补拉 1 次
+  const load = useCallback(
+    (targetView: TodoView = view) => {
+      pendingViewRef.current = targetView
+      if (inFlightRef.current) {
+        dirtyRef.current = true
+        return
       }
+      if (scheduledRef.current) return
+      scheduledRef.current = true
+      queueMicrotask(() => {
+        void flushLoad()
+      })
     },
-    [view]
+    [flushLoad, view]
   )
 
   useEffect(() => {
@@ -178,7 +234,6 @@ export function BerthTasksConsole({
       })
       setDraftTitle("")
       notifyPersonalTodosChanged({ type: "changed", id: created.id })
-      await load()
     } catch (cause) {
       toast.error(String((cause as Error)?.message ?? cause))
     } finally {
@@ -196,7 +251,6 @@ export function BerthTasksConsole({
         generation: data?.generation,
       })
       notifyPersonalTodosChanged({ type: "changed", id: todo.id })
-      await load()
     } catch (cause) {
       toast.error(String((cause as Error)?.message ?? cause))
     }
@@ -212,7 +266,6 @@ export function BerthTasksConsole({
       })
       closeTodoTab(todo.id)
       notifyPersonalTodosChanged({ type: "removed", id: todo.id })
-      await load()
     } catch (cause) {
       toast.error(String((cause as Error)?.message ?? cause))
     }

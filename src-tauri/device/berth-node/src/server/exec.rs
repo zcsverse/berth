@@ -41,28 +41,52 @@ pub async fn open_exec(
     if spec.argv.is_empty() {
         return Err(ApiError::new("invalid", "argv must not be empty"));
     }
-    let cwd = scope.resolve(&spec.cwd, false)?;
-    if !cwd.is_dir() {
-        return Err(ApiError::new(
-            "invalid",
-            format!("cwd is not a directory: {}", cwd.display()),
-        ));
-    }
-    let watch_root = scope.resolve(&spec.watch_root, false)?;
-    if !watch_root.is_dir() {
-        return Err(ApiError::new(
-            "invalid",
-            format!("watch_root is not a directory: {}", watch_root.display()),
-        ));
-    }
+    let watch_enabled = !spec.watch_root.trim().is_empty();
+    let (cwd, watch_root) = if watch_enabled {
+        let cwd = scope.resolve(&spec.cwd, false)?;
+        if !cwd.is_dir() {
+            return Err(ApiError::new(
+                "invalid",
+                format!("cwd is not a directory: {}", cwd.display()),
+            ));
+        }
+        let watch_root = scope.resolve(&spec.watch_root, false)?;
+        if !watch_root.is_dir() {
+            return Err(ApiError::new(
+                "invalid",
+                format!("watch_root is not a directory: {}", watch_root.display()),
+            ));
+        }
+        (cwd, Some(watch_root))
+    } else {
+        // 运维 / 跨设备 CLI 执行模式（`watch_root` 为空）：已通过 controller 权限校验，
+        // 允许在不依赖已注册项目目录的节点上执行诊断命令或 `berth terminal`，跳过目录快照。
+        let cwd = if spec.cwd.trim().is_empty() {
+            dirs::home_dir()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/"))
+        } else {
+            PathBuf::from(&spec.cwd)
+        };
+        if !cwd.is_dir() {
+            return Err(ApiError::new(
+                "invalid",
+                format!("cwd is not a directory: {}", cwd.display()),
+            ));
+        }
+        (cwd, None)
+    };
 
-    // 执行前采集 watch_root 轻量快照（路径 -> (size, mtime_ns)）。
-    let watch_for_before = watch_root.clone();
-    let before_snap = tokio::task::spawn_blocking(move || snapshot_watch_root(&watch_for_before))
-        .await
-        .unwrap_or_default();
+    // 仅在启用目录追踪时采集 watch_root 轻量快照（路径 -> (size, mtime_ns)）。
+    let before_snap = match watch_root.clone() {
+        Some(root) => tokio::task::spawn_blocking(move || snapshot_watch_root(&root))
+            .await
+            .unwrap_or_default(),
+        None => HashMap::new(),
+    };
 
-    let mut cmd = Command::new(&spec.argv[0]);
+    let program = resolve_exec_program(&spec.argv[0]);
+    let mut cmd = Command::new(&program);
     cmd.args(&spec.argv[1..])
         .current_dir(&cwd)
         .stdin(Stdio::piped())
@@ -108,7 +132,7 @@ async fn run_exec_session(
     exec_side: tokio::io::DuplexStream,
     mut child: tokio::process::Child,
     cwd: PathBuf,
-    watch_root: PathBuf,
+    watch_root: Option<PathBuf>,
     before_snap: HashMap<String, (u64, i64)>,
     argv: Vec<String>,
     data_dir: PathBuf,
@@ -205,12 +229,16 @@ async fn run_exec_session(
         Err(_) => (-1, None),
     };
 
-    // 执行后扫描 watch_root 并对比差异。
-    let watch_for_after = watch_root.clone();
-    let after_snap = tokio::task::spawn_blocking(move || snapshot_watch_root(&watch_for_after))
-        .await
-        .unwrap_or_default();
-    let (changed_paths, truncated_changes) = diff_snapshots(&before_snap, &after_snap);
+    // 仅在启用目录追踪时扫描 watch_root 并对比差异。
+    let (changed_paths, truncated_changes) = match watch_root {
+        Some(root) => {
+            let after_snap = tokio::task::spawn_blocking(move || snapshot_watch_root(&root))
+                .await
+                .unwrap_or_default();
+            diff_snapshots(&before_snap, &after_snap)
+        }
+        None => (Vec::new(), false),
+    };
 
     // 追加审计日志。
     let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -231,6 +259,36 @@ async fn run_exec_session(
         .await;
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+/// 当远端命令为 `berth` 时优先解析本机已安装的 `berth` 可执行路径，
+/// 避免 systemd / 无头服务最小化 `PATH` 下找不到 `~/.local/bin/berth`。
+fn resolve_exec_program(raw: &str) -> String {
+    if raw != "berth" {
+        return raw.to_owned();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let is_berth_cli = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "berth" || n == "berth.exe");
+        if is_berth_cli && exe.is_file() {
+            return exe.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for candidate in crate::client::BERTH_CANDIDATES {
+            let expanded = if let Some(rest) = candidate.strip_prefix("$HOME/") {
+                home.join(rest)
+            } else {
+                PathBuf::from(candidate)
+            };
+            if expanded.is_file() {
+                return expanded.to_string_lossy().into_owned();
+            }
+        }
+    }
+    raw.to_owned()
 }
 
 /// 把子进程的一路输出逐块转成帧，读完或对端不收时结束。
@@ -484,5 +542,48 @@ mod tests {
         let (paths, truncated) = diff_snapshots(&before, &after);
         assert!(truncated);
         assert!(paths.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_exec_allows_empty_watch_root_for_controller_ops_and_audits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        // 即使节点尚未注册任何项目，controller 运维命令仍可执行并留存审计日志
+        let empty_scope = Scope::new(Vec::<PathBuf>::new());
+        let mut duplex = open_exec(
+            &empty_scope,
+            data.clone(),
+            RemoteExecSpec {
+                cwd: String::new(),
+                argv: vec!["sh".into(), "-c".into(), "printf 'ops-ok'".into()],
+                env: vec![],
+                pty_size: None,
+                watch_root: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut exit_info = None;
+        while let Some(frame) = exec_frame::read_frame(&mut duplex).await.unwrap() {
+            match frame {
+                ExecFrame::Stdout(bytes) => stdout.extend_from_slice(&bytes),
+                ExecFrame::Exit(exit) => {
+                    exit_info = Some(exit);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(String::from_utf8(stdout).unwrap(), "ops-ok");
+        let exit = exit_info.expect("expected exit frame");
+        assert_eq!(exit.exit_code, 0);
+        assert!(exit.changed_paths.is_empty());
+        assert!(!exit.truncated_changes);
+
+        let audit = fs::read_to_string(data.join("logs/remote-exec-audit.jsonl")).unwrap();
+        assert!(audit.contains("ops-ok"));
     }
 }

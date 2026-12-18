@@ -151,6 +151,21 @@ impl Drop for PaneTerminal {
     }
 }
 
+/// 在阻塞线程池中逐个终止并释放已移出的 pane 终端，避免持有全局 `HandlerState` 锁
+/// 或阻塞 Tokio async worker 线程。
+pub(crate) async fn terminate_pane_terminals_blocking(mut terminals: Vec<PaneTerminal>) {
+    if terminals.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for terminal in &mut terminals {
+            terminal.terminate_with_bounded_grace();
+        }
+        drop(terminals);
+    })
+    .await;
+}
+
 pub(crate) fn open_pane_terminal(
     geometry: PaneGeometry,
     profile: TerminalProfile,

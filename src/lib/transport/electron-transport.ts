@@ -140,6 +140,20 @@ function mapClipboardPaths(
   })
 }
 
+const DEVICE_FETCH_PATH = "/__berth/invoke/device_fetch"
+
+/**
+ * `device_fetch` 在整个远程往返期间占着一个连接。Chromium 按主机名分 HTTP/1.1 连接池（每个 6 个），
+ * 把它发到 `localhost`（同一宿主、同一端口），远端慢或掉线时本机 RPC 不再排在它后面。
+ * 取消请求（`device_fetch_cancel`）仍走 `127.0.0.1`，不被挡住。
+ * ponytail: 设备流量自身仍共用 6 个连接；不够再把命令通道迁到多路复用（WS / h2）。
+ */
+export function hostRequestBase(base: string, path: string): string {
+  return path === DEVICE_FETCH_PATH
+    ? base.replace("://127.0.0.1:", "://localhost:")
+    : base
+}
+
 export class ElectronTransport implements Transport {
   private readonly bridge: BerthDesktopBridge
   private readonly session: RemoteSession
@@ -170,7 +184,10 @@ export class ElectronTransport implements Transport {
         : "") || resolved.hostBaseUrl
     this.session = createRemoteSession({
       base: () => this.hostBaseUrl,
+      request: (path, init) =>
+        fetch(`${hostRequestBase(this.hostBaseUrl, path)}${path}`, init),
       eventsMuxOrigin: () => this.hostBaseUrl,
+      isLoopback: true,
       deliver: (channel, packet) => {
         this.deliverTerminalChannel(channel, packet)
       },

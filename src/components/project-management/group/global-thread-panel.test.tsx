@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -397,5 +397,148 @@ describe("GlobalThreadPanel", () => {
         })
       )
     )
+  })
+
+  it("pauses polling while hidden and resumes with incremental seq cursor when visible again", async () => {
+    vi.useFakeTimers()
+    try {
+      const readCalls: Array<{ name: string; after: number }> = []
+      runtimeBridgeOperation.mockImplementation(async ({ method, params }) => {
+        if (method === "expert.globalDefaultDirGet") {
+          return {
+            ok: true,
+            result: { configured: null, resolved: "/home/tester" },
+            meta: null,
+          }
+        }
+        if (method === "group.threads") {
+          return { ok: true, result: { threads: [] }, meta: null }
+        }
+        if (method === "group.read") {
+          readCalls.push({
+            name: String(params.name),
+            after: Number(params.after ?? 0),
+          })
+          if (Number(params.after ?? 0) === 0) {
+            return {
+              ok: true,
+              result: {
+                name: params.name,
+                events: [
+                  {
+                    schema_version: 1,
+                    seq: 1,
+                    timestamp_ms: 1000,
+                    kind: "message",
+                    author: "architect",
+                    text: "Initial reply",
+                  },
+                ],
+                nextAfter: 1,
+                members: [
+                  {
+                    name: "architect",
+                    bodies: [],
+                    joined_seq: 1,
+                    joined_at: 1000,
+                    leftAt: null,
+                    busy: true,
+                  },
+                ],
+                delivery: {},
+              },
+              meta: null,
+            }
+          }
+          // 增量轮询：返回 seq=2 新事件
+          return {
+            ok: true,
+            result: {
+              name: params.name,
+              events:
+                Number(params.after) < 2
+                  ? [
+                      {
+                        schema_version: 1,
+                        seq: 2,
+                        timestamp_ms: 2000,
+                        kind: "message",
+                        author: "architect",
+                        text: "Incremental reply",
+                      },
+                    ]
+                  : [],
+              nextAfter: 2,
+              members: [
+                {
+                  name: "architect",
+                  bodies: [],
+                  joined_seq: 1,
+                  joined_at: 1000,
+                  leftAt: null,
+                  busy: true,
+                },
+              ],
+              delivery: {},
+            },
+            meta: null,
+          }
+        }
+        return { ok: true, result: {}, meta: null }
+      })
+
+      const { rerender } = render(
+        <NextIntlClientProvider locale="en" messages={en}>
+          <GlobalThreadPanel tab={SAMPLE_TAB} visible={true} />
+        </NextIntlClientProvider>
+      )
+
+      // 首次全量加载（after = 0）
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10)
+      })
+      expect(readCalls).toEqual([
+        { name: "expert-architect-11111111", after: 0 },
+      ])
+      expect(screen.getByText("Initial reply")).toBeVisible()
+
+      // 可见且 busy 时，1500ms 后以 after = 1 增量拉取
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500)
+      })
+      expect(readCalls).toEqual([
+        { name: "expert-architect-11111111", after: 0 },
+        { name: "expert-architect-11111111", after: 1 },
+      ])
+      expect(screen.getByText("Incremental reply")).toBeVisible()
+
+      // 切到隐藏态：即使经过多个轮询周期也不再发 group.read
+      rerender(
+        <NextIntlClientProvider locale="en" messages={en}>
+          <GlobalThreadPanel tab={SAMPLE_TAB} visible={false} />
+        </NextIntlClientProvider>
+      )
+      const countWhenHidden = readCalls.length
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4500)
+      })
+      expect(readCalls.length).toBe(countWhenHidden)
+
+      // 恢复可见：按需增量刷新一次（after = 2）
+      rerender(
+        <NextIntlClientProvider locale="en" messages={en}>
+          <GlobalThreadPanel tab={SAMPLE_TAB} visible={true} />
+        </NextIntlClientProvider>
+      )
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10)
+      })
+      expect(readCalls.at(-1)).toEqual({
+        name: "expert-architect-11111111",
+        after: 2,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

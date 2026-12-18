@@ -434,35 +434,16 @@ pub async fn read_all_with_providers(
                     if !force && now - cached.fetched_at_ms < NETWORK_CACHE_TTL_MS {
                         return cached.state;
                     }
+                    // 过期但有旧值：先回旧值，后台刷新，新值经事件推送（见 `read_cached_declaration`）
+                    if let (false, Some(emitter)) = (force, emitter) {
+                        let (conn, emitter) = (conn.clone(), emitter.clone());
+                        tokio::spawn(async move {
+                            refresh_provider(&conn, &row, Some(&emitter)).await;
+                        });
+                        return cached.state;
+                    }
                 }
-                let guard = match InFlightGuard::acquire_or_follow(&cache_key) {
-                    InFlightSlot::Leader(guard) => guard,
-                    InFlightSlot::Follower(rx) => return wait_in_flight(&cache_key, rx).await,
-                };
-                let api_key = super::secrets::load_api_key(conn, &row)
-                    .await
-                    .unwrap_or_default();
-                let discovery = super::secrets::load_discovery(conn, &row)
-                    .await
-                    .ok()
-                    .flatten()
-                    .or_else(|| row.discovery_json.clone());
-                let url = provider_balance_url(&row.api_url, discovery.as_deref());
-                let key = provider_balance_key(&api_key, discovery.as_deref());
-                let mut state = match super::balance::query(&url, &key).await {
-                    Ok(state) => state,
-                    Err(reason) => UsageState::new(&cache_key, UsageStatus::Error)
-                        .with_diagnostic("error", reason),
-                };
-                state.subject = cache_key.clone();
-                state.label = Some(row.name.clone());
-                state.provider_id = Some(row.id);
-                let cooldown = cooldown_from_state(&state);
-                let merged = cache_put(&cache_key, state, cooldown);
-                if let Some(emitter) = emitter {
-                    emit_event(emitter, EVENT_PROVIDER_USAGE_UPDATED, &merged);
-                }
-                guard.finish(merged)
+                refresh_provider(conn, &row, emitter).await
             });
 
             states.extend(join_all(provider_tasks).await);
@@ -473,6 +454,44 @@ pub async fn read_all_with_providers(
 }
 
 /// 按声明类型走不同 TTL（纯本地快照 15s / 含网络请求 5m）并始终尊重 429/401 冷却期与单飞共享。
+/// 查一个钉到状态栏的服务商余额，写缓存并推送；同一服务商并发只查一次。
+async fn refresh_provider(
+    conn: &DatabaseConnection,
+    row: &berth_project_core::entities::model_provider::Model,
+    emitter: Option<&EventEmitter>,
+) -> UsageState {
+    let cache_key = format!("provider:{}", row.id);
+    let guard = match InFlightGuard::acquire_or_follow(&cache_key) {
+        InFlightSlot::Leader(guard) => guard,
+        InFlightSlot::Follower(rx) => return wait_in_flight(&cache_key, rx).await,
+    };
+    let api_key = super::secrets::load_api_key(conn, row)
+        .await
+        .unwrap_or_default();
+    let discovery = super::secrets::load_discovery(conn, row)
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| row.discovery_json.clone());
+    let url = provider_balance_url(&row.api_url, discovery.as_deref());
+    let key = provider_balance_key(&api_key, discovery.as_deref());
+    let mut state = match super::balance::query(&url, &key).await {
+        Ok(state) => state,
+        Err(reason) => {
+            UsageState::new(&cache_key, UsageStatus::Error).with_diagnostic("error", reason)
+        }
+    };
+    state.subject = cache_key.clone();
+    state.label = Some(row.name.clone());
+    state.provider_id = Some(row.id);
+    let cooldown = cooldown_from_state(&state);
+    let merged = cache_put(&cache_key, state, cooldown);
+    if let Some(emitter) = emitter {
+        emit_event(emitter, EVENT_PROVIDER_USAGE_UPDATED, &merged);
+    }
+    guard.finish(merged)
+}
+
 async fn read_cached_declaration(
     subject: &str,
     declaration: &UsageDeclaration,
@@ -493,7 +512,27 @@ async fn read_cached_declaration(
         if !force && now - cached.fetched_at_ms < ttl {
             return cached.state;
         }
+        // 过期但有旧值：先回旧值，后台刷新，新值经 `provider-usage:updated` 推送。
+        // 状态栏 5 分钟轮询一次、TTL 也是 5 分钟，原来几乎每次都同步等网络（实测 3–8 秒，一直占着本机连接）。
+        // 没有推送通道（无 emitter）或强制刷新时照旧同步等。
+        if let (false, Some(emitter)) = (force, emitter) {
+            let (subject, declaration, emitter) =
+                (subject.to_owned(), declaration.clone(), emitter.clone());
+            tokio::spawn(async move {
+                refresh_declaration(&subject, &declaration, Some(&emitter)).await;
+            });
+            return cached.state;
+        }
     }
+    refresh_declaration(subject, declaration, emitter).await
+}
+
+/// 按声明拉一次用量，写缓存并推送；同一主体并发只拉一次。
+async fn refresh_declaration(
+    subject: &str,
+    declaration: &UsageDeclaration,
+    emitter: Option<&EventEmitter>,
+) -> UsageState {
     let guard = match InFlightGuard::acquire_or_follow(subject) {
         InFlightSlot::Leader(guard) => guard,
         InFlightSlot::Follower(rx) => return wait_in_flight(subject, rx).await,
@@ -1479,6 +1518,38 @@ mod tests {
             &serde_json::json!({"usage": {"unknownField": 1}})
         )
         .is_err());
+    }
+
+    /// 过期但有旧值时立即回旧值，后台刷新完经事件推送（不再同步等网络）。
+    #[tokio::test]
+    async fn stale_cache_returns_immediately_and_refreshes_in_background() {
+        let key = format!("test-swr-{}", now_ms());
+        let mut old = UsageState::new(&key, UsageStatus::Ready);
+        old.plan_type = Some("old".into());
+        quota_cache().lock().unwrap().insert(
+            key.clone(),
+            CachedQuota {
+                state: old,
+                fetched_at_ms: now_ms() - 60 * 60 * 1000,
+                cooldown_until_ms: None,
+            },
+        );
+        let events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = events.clone();
+        let emitter = EventEmitter::host(move |name, _| sink.lock().unwrap().push(name.into()));
+        let declaration: UsageDeclaration =
+            serde_json::from_value(serde_json::json!({ "path": "${home}/.berth-test-missing.json" }))
+                .unwrap();
+
+        let state = read_cached_declaration(&key, &declaration, false, Some(&emitter)).await;
+        assert_eq!(state.plan_type.as_deref(), Some("old"));
+        for _ in 0..200 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(*events.lock().unwrap(), [EVENT_PROVIDER_USAGE_UPDATED]);
     }
 
     /// 回归测试：并发等待同一 subject 的单飞拉取时，后到调用应收到首飞的真实结果而非假的 Missing。

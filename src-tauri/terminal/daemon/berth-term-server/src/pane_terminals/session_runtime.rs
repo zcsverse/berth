@@ -208,14 +208,14 @@ impl HandlerState {
         session_name: &SessionName,
         current_runtime_owner: Option<&SessionName>,
         next_runtime_owner: Option<&SessionName>,
-    ) -> Result<bool, TerminalError> {
+    ) -> Result<Vec<crate::pane_terminal_process::PaneTerminal>, TerminalError> {
         let Some(current_runtime_owner) = current_runtime_owner else {
             self.remove_window_link_session_slots(session_name);
-            return Ok(false);
+            return Ok(Vec::new());
         };
         if current_runtime_owner != session_name {
             self.remove_window_link_session_slots(session_name);
-            return Ok(true);
+            return Ok(Vec::new());
         }
 
         if let Some(next_runtime_owner) = next_runtime_owner {
@@ -225,7 +225,7 @@ impl HandlerState {
             self.rename_window_link_runtime_session(session_name, next_runtime_owner);
             self.remove_window_link_session_slots(session_name);
             self.sync_pane_lifecycle_dimensions_for_session(next_runtime_owner);
-            return Ok(true);
+            return Ok(Vec::new());
         }
 
         self.transfer_linked_window_runtimes_before_session_removal(session_name)?;
@@ -244,16 +244,17 @@ impl HandlerState {
         let _ = self.attached_terminal_pixels.remove(session_name);
         self.auto_named_windows
             .retain(|(tracked_session, _)| tracked_session != session_name);
-        let mut removed_terminals = self.terminals.remove_session(session_name);
-        if let Some(panes) = removed_terminals.as_mut() {
-            for terminal in panes.values_mut() {
-                terminal.terminate_with_bounded_grace();
-            }
-            for pane_id in panes.keys() {
-                self.remove_pane_lifecycle(*pane_id);
+        // 仅在持有锁期间移出终端并清理元数据，实际终止子进程留待释放锁后在 spawn_blocking 中执行。
+        let removed_terminals = self.terminals.remove_session(session_name);
+        let mut detached = Vec::new();
+        if let Some(panes) = removed_terminals {
+            detached.reserve(panes.len());
+            for (pane_id, terminal) in panes {
+                self.remove_pane_lifecycle(pane_id);
+                detached.push(terminal);
             }
         }
-        Ok(removed_terminals.is_some())
+        Ok(detached)
     }
 
     fn transfer_linked_window_runtimes_before_session_removal(

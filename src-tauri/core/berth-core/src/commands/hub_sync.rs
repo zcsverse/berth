@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -189,27 +189,152 @@ pub fn schedule_local_device_projects_reconcile(core: &crate::Core) {
     );
 }
 
+/// single-flight + dirty 合并门控：
+/// 同一时刻最多运行一个任务；运行期间收到新触发仅记录最新待补跑请求（`dirty`），
+/// 当前轮结束后自动补跑一轮，避免并发双跑引发乐观锁 409 冲突。
+struct SingleFlightGate<T> {
+    state: Mutex<SingleFlightState<T>>,
+}
+
+struct SingleFlightState<T> {
+    running: bool,
+    pending: Option<T>,
+}
+
+impl<T: Send + 'static> SingleFlightGate<T> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SingleFlightState {
+                running: false,
+                pending: None,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+    }
+
+    /// 触发一次执行：若已有任务在跑则合并为 `pending` 立即返回 `false`；
+    /// 否则抢占运行权并异步循环消化直到无待补跑请求，返回 `true`。
+    fn trigger<F, Fut>(self: &Arc<Self>, req: T, mut run: F) -> bool
+    where
+        F: FnMut(T) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.running {
+                guard.pending = Some(req);
+                return false;
+            }
+            guard.running = true;
+        }
+
+        let gate = Arc::clone(self);
+        crate::rt::spawn(async move {
+            /// 防止单轮执行 panic 或被取消时永久卡死 `running = true`。
+            struct RunningGuard<T> {
+                gate: Arc<SingleFlightGate<T>>,
+                armed: bool,
+            }
+            impl<T> Drop for RunningGuard<T> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let mut guard = self
+                            .gate
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.running = false;
+                        guard.pending = None;
+                    }
+                }
+            }
+
+            let mut running_guard = RunningGuard {
+                gate: Arc::clone(&gate),
+                armed: true,
+            };
+            let mut current = req;
+            loop {
+                run(current).await;
+                let next = {
+                    let mut guard = gate
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(pending) = guard.pending.take() {
+                        Some(pending)
+                    } else {
+                        guard.running = false;
+                        running_guard.armed = false;
+                        None
+                    }
+                };
+                match next {
+                    Some(pending) => current = pending,
+                    None => break,
+                }
+            }
+        });
+        true
+    }
+}
+
+struct ReconcileRequest {
+    conn: sea_orm::DatabaseConnection,
+    data_dir: PathBuf,
+    engine: Arc<HubSyncEngine>,
+    emitter: Option<EventEmitter>,
+}
+
+static RECONCILE_GATE: LazyLock<Arc<SingleFlightGate<ReconcileRequest>>> =
+    LazyLock::new(|| Arc::new(SingleFlightGate::new()));
+
+async fn run_reconcile_once(req: ReconcileRequest) {
+    let ReconcileRequest {
+        conn,
+        data_dir,
+        engine,
+        emitter,
+    } = req;
+    if let Err(err) = reconcile_local_device_projects(&conn, &data_dir, &engine).await {
+        tracing::debug!("[hub_sync] 本机项目自动对齐跳过或失败: {err}");
+    }
+    // 专家、提示词、Skills 的权威目录是 BERTH_HOME，不是应用数据目录
+    reconcile_local_hub_assets(&crate::platform::paths::berth_home_dir(), &engine).await;
+    if let Some(emitter) = emitter {
+        if let Err(err) =
+            crate::model_provider::hub_sync::reconcile(&conn, &data_dir, &engine, &emitter).await
+        {
+            tracing::debug!("[hub_sync] 共享模型服务商自动对齐跳过或失败: {err}");
+        }
+    }
+}
+
 fn spawn_reconcile_task(
     conn: sea_orm::DatabaseConnection,
     data_dir: PathBuf,
     engine: Arc<HubSyncEngine>,
     emitter: Option<EventEmitter>,
 ) {
-    crate::rt::spawn(async move {
-        if let Err(err) = reconcile_local_device_projects(&conn, &data_dir, &engine).await {
-            tracing::debug!("[hub_sync] 本机项目自动对齐跳过或失败: {err}");
-        }
-        // 专家、提示词、Skills 的权威目录是 BERTH_HOME，不是应用数据目录
-        reconcile_local_hub_assets(&crate::platform::paths::berth_home_dir(), &engine).await;
-        if let Some(emitter) = emitter {
-            if let Err(err) =
-                crate::model_provider::hub_sync::reconcile(&conn, &data_dir, &engine, &emitter)
-                    .await
-            {
-                tracing::debug!("[hub_sync] 共享模型服务商自动对齐跳过或失败: {err}");
-            }
-        }
-    });
+    let _ = RECONCILE_GATE.trigger(
+        ReconcileRequest {
+            conn,
+            data_dir,
+            engine,
+            emitter,
+        },
+        run_reconcile_once,
+    );
 }
 
 /// 本机项目自动对齐结果统计（用于诊断与幂等性验证）。
@@ -248,68 +373,77 @@ pub async fn reconcile_local_device_projects(
         .await
         .map_err(|err| HubSyncClientError::Mesh(berth_mesh::MeshError::Hub(err.to_string())))?;
 
-    let mut desired: HashMap<String, (DeviceProjectMeta, DeviceProjectBody)> = HashMap::new();
-    // O01：本机已注册但当前磁盘暂不可访问（如外接盘卸载）的目录，跳过上传但绝不误判为移除而发删除。
-    let mut temporarily_unavailable: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    for folder in folders {
-        if folder.id <= 0
-            || folder.kind == berth_project_core::entities::folder::FolderKind::Chat
-        {
-            continue;
-        }
-        let project_path = Path::new(&folder.path);
-        if !project_path.is_dir() {
-            temporarily_unavailable.insert(device_project_item_id(
-                &membership.node_id,
-                &folder.path,
-            ));
-            continue;
-        }
-        let canonical_path = project_path
-            .canonicalize()
-            .unwrap_or_else(|_| project_path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let item_id = device_project_item_id(&membership.node_id, &canonical_path);
-        let display_name = folder
-            .project
-            .as_ref()
-            .map(|p| p.name.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&folder.name)
-            .to_owned();
-        let space_name = folder
-            .project
-            .as_ref()
-            .map(|p| p.name.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let is_main = Some(folder.is_main());
-        let pinned = Some(
-            folder
+    // 遍历项目目录的 is_dir / canonicalize / 读取 .git/config 均为同步 I/O，迁入阻塞线程池。
+    let node_id = membership.node_id.clone();
+    let device_name = membership.device_name.clone();
+    let (desired, temporarily_unavailable) = tokio::task::spawn_blocking(move || {
+        let mut desired: HashMap<String, (DeviceProjectMeta, DeviceProjectBody)> = HashMap::new();
+        // O01：本机已注册但当前磁盘暂不可访问（如外接盘卸载）的目录，跳过上传但绝不误判为移除而发删除。
+        let mut temporarily_unavailable: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for folder in folders {
+            if folder.id <= 0
+                || folder.kind == berth_project_core::entities::folder::FolderKind::Chat
+            {
+                continue;
+            }
+            let project_path = Path::new(&folder.path);
+            if !project_path.is_dir() {
+                temporarily_unavailable.insert(device_project_item_id(&node_id, &folder.path));
+                continue;
+            }
+            let canonical_path = project_path
+                .canonicalize()
+                .unwrap_or_else(|_| project_path.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            let item_id = device_project_item_id(&node_id, &canonical_path);
+            let display_name = folder
                 .project
                 .as_ref()
-                .is_some_and(|p| p.pinned_at.is_some()),
-        );
-        let meta = DeviceProjectMeta {
-            name: display_name,
-            node_id: membership.node_id.clone(),
-            device_name: membership.device_name.clone(),
-            git_remote: read_sanitized_git_remote(project_path),
-            space_name,
-            is_main,
-            pinned,
-            updated_at: unix_now_millis(),
-        };
-        let body = DeviceProjectBody {
-            path: canonical_path,
-            folder_id: Some(folder.id),
-            project_id: folder.project_id,
-            branch: folder.git_branch,
-        };
-        desired.insert(item_id, (meta, body));
-    }
+                .map(|p| p.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&folder.name)
+                .to_owned();
+            let space_name = folder
+                .project
+                .as_ref()
+                .map(|p| p.name.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let is_main = Some(folder.is_main());
+            let pinned = Some(
+                folder
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.pinned_at.is_some()),
+            );
+            let meta = DeviceProjectMeta {
+                name: display_name,
+                node_id: node_id.clone(),
+                device_name: device_name.clone(),
+                git_remote: read_sanitized_git_remote(project_path),
+                space_name,
+                is_main,
+                pinned,
+                updated_at: unix_now_millis(),
+            };
+            let body = DeviceProjectBody {
+                path: canonical_path,
+                folder_id: Some(folder.id),
+                project_id: folder.project_id,
+                branch: folder.git_branch,
+            };
+            desired.insert(item_id, (meta, body));
+        }
+        (desired, temporarily_unavailable)
+    })
+    .await
+    .map_err(|err| {
+        HubSyncClientError::Mesh(berth_mesh::MeshError::Hub(format!(
+            "扫描本机项目目录失败: {err}"
+        )))
+    })?;
 
     let own_prefix = format!("{}:", membership.node_id);
     let existing: HashMap<String, SyncItemHeader> = engine
@@ -901,12 +1035,20 @@ async fn publish_provider_core(
         enabled: resolved_enabled,
     };
 
-    let envelope = encrypt_provider_payload(&item_id, &passphrase, &secret_payload).map_err(
-        |message| HubSyncCommandError {
-            code: "hub_error",
-            message,
-        },
-    )?;
+    // Argon2id 密钥派生属 CPU 密集型计算，迁入阻塞线程池避免卡住 Tokio worker。
+    let item_id_for_enc = item_id.clone();
+    let envelope = tokio::task::spawn_blocking(move || {
+        encrypt_provider_payload(&item_id_for_enc, &passphrase, &secret_payload)
+    })
+    .await
+    .map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("加密服务商载荷任务失败: {err}"),
+    })?
+    .map_err(|message| HubSyncCommandError {
+        code: "hub_error",
+        message,
+    })?;
 
     let meta_val = serde_json::to_value(&meta).map_err(|err| HubSyncCommandError {
         code: "hub_error",
@@ -950,13 +1092,20 @@ async fn apply_provider_core(
             code: "hub_error",
             message: format!("解析服务商加密信封失败: {err}"),
         })?;
-    let payload =
-        decrypt_provider_payload(&id, &passphrase, &envelope).map_err(|message| {
-            HubSyncCommandError {
-                code: "hub_error",
-                message,
-            }
-        })?;
+    // Argon2id 密钥派生属 CPU 密集型计算，迁入阻塞线程池避免卡住 Tokio worker。
+    let id_for_dec = id.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        decrypt_provider_payload(&id_for_dec, &passphrase, &envelope)
+    })
+    .await
+    .map_err(|err| HubSyncCommandError {
+        code: "hub_error",
+        message: format!("解密服务商载荷任务失败: {err}"),
+    })?
+    .map_err(|message| HubSyncCommandError {
+        code: "hub_error",
+        message,
+    })?;
 
     let primary_model = payload.models.first().cloned();
     let saved = if let Some(existing_id) = local_provider_id {
@@ -2675,5 +2824,96 @@ mod tests {
         // 配置文件损坏时安全回退为空集，不阻塞启动。
         std::fs::write(dir.path().join(HUB_SHARED_FOLDERS_FILE), "{broken json").unwrap();
         assert!(load_shared_folder_ids(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_flight_gate_coalesces_concurrent_triggers_and_reruns_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let gate = Arc::new(SingleFlightGate::<usize>::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let run_count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let first_started = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let second_done = Arc::new(Notify::new());
+
+        let make_runner = || {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let run_count = Arc::clone(&run_count);
+            let observed = Arc::clone(&observed);
+            let first_started = Arc::clone(&first_started);
+            let release_first = Arc::clone(&release_first);
+            let second_done = Arc::clone(&second_done);
+            move |req: usize| {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let run_count = Arc::clone(&run_count);
+                let observed = Arc::clone(&observed);
+                let first_started = Arc::clone(&first_started);
+                let release_first = Arc::clone(&release_first);
+                let second_done = Arc::clone(&second_done);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    observed.lock().unwrap().push(req);
+                    let nth = run_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if nth == 1 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    if nth == 2 {
+                        second_done.notify_one();
+                    }
+                }
+            }
+        };
+
+        assert!(gate.trigger(1, make_runner()));
+        first_started.notified().await;
+
+        // 运行期间连续触发 3 次：全部合并为 dirty，只保留最新一次，不并发双跑。
+        assert!(!gate.trigger(2, make_runner()));
+        assert!(!gate.trigger(3, make_runner()));
+        assert!(!gate.trigger(4, make_runner()));
+
+        release_first.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), second_done.notified())
+            .await
+            .expect("dirty rerun should complete");
+
+        // 等待门控循环退出并清空 running 标志，避免多线程运行时下的竞态。
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while gate.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gate should become idle");
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(run_count.load(Ordering::SeqCst), 2);
+        assert_eq!(*observed.lock().unwrap(), vec![1, 4]);
+
+        // 空闲后再次触发应能正常启动新一轮。
+        let third_done = Arc::new(Notify::new());
+        let third_done_clone = Arc::clone(&third_done);
+        let run_count_clone = Arc::clone(&run_count);
+        assert!(gate.trigger(5, move |_| {
+            let third_done = Arc::clone(&third_done_clone);
+            let run_count = Arc::clone(&run_count_clone);
+            async move {
+                run_count.fetch_add(1, Ordering::SeqCst);
+                third_done.notify_one();
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), third_done.notified())
+            .await
+            .expect("third run should complete");
+        assert_eq!(run_count.load(Ordering::SeqCst), 3);
     }
 }

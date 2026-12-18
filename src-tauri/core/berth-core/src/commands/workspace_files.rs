@@ -285,6 +285,10 @@ pub struct DirectoryEntry {
 }
 
 pub async fn list_directory_entries(path: String) -> Result<Vec<DirectoryEntry>, AppCommandError> {
+    run_file_io(move || list_directory_entries_blocking(path)).await
+}
+
+fn list_directory_entries_blocking(path: String) -> Result<Vec<DirectoryEntry>, AppCommandError> {
     let root = PathBuf::from(&path);
     if !root.is_dir() {
         return Err(AppCommandError::io_error("Path is not a directory").with_detail(path));
@@ -371,6 +375,10 @@ pub struct DirectoryItem {
 pub async fn list_directory_with_files(
     path: String,
 ) -> Result<Vec<DirectoryItem>, AppCommandError> {
+    run_file_io(move || list_directory_with_files_blocking(path)).await
+}
+
+fn list_directory_with_files_blocking(path: String) -> Result<Vec<DirectoryItem>, AppCommandError> {
     let root = PathBuf::from(&path);
     if !root.is_dir() {
         return Err(AppCommandError::io_error("Path is not a directory").with_detail(path));
@@ -517,6 +525,13 @@ pub(crate) fn gitignored(root: &Path, relative_paths: &[String]) -> Vec<bool> {
 }
 
 pub async fn get_file_tree(
+    path: String,
+    max_depth: Option<usize>,
+) -> Result<Vec<FileTreeNode>, AppCommandError> {
+    run_file_io(move || get_file_tree_blocking(path, max_depth)).await
+}
+
+fn get_file_tree_blocking(
     path: String,
     max_depth: Option<usize>,
 ) -> Result<Vec<FileTreeNode>, AppCommandError> {

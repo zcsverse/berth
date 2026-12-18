@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { TokensResult } from "shiki"
 import {
   RESULT_CACHE_MAX,
@@ -7,6 +7,11 @@ import {
   highlight,
   resolveLanguage,
 } from "./code-highlighter"
+
+// css 语法加载失败：用来验证失败只报一次、之后不再重试。
+vi.mock("shiki/langs/css.mjs", () => {
+  throw new Error("grammar unavailable")
+})
 
 function highlighted(source: string, language: string): Promise<TokensResult> {
   return new Promise((resolve) => {
@@ -56,5 +61,24 @@ describe("code highlighter", () => {
     expect(highlight("x = 0", "py")).not.toBeNull()
     expect(highlight("x = 1", "py")).toBeNull()
     expect(highlight(`x = ${RESULT_CACHE_MAX}`, "py")).not.toBeNull()
+  })
+
+  it("reports a failed grammar load once and then stops retrying", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+    const callback = vi.fn()
+    expect(highlight("a { color: red }", "css", callback)).toBeNull()
+    await vi.waitFor(() => expect(error).toHaveBeenCalledTimes(1))
+    // 之后的渲染直接返回 null（纯文本），不再加载、不再报错。
+    for (let i = 0; i < 5; i++) {
+      expect(highlight(`b${i} { color: blue }`, "css", callback)).toBeNull()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(error).toHaveBeenCalledTimes(1)
+    expect(callback).not.toHaveBeenCalled()
+    // 其他语言不受影响。
+    expect(
+      (await highlighted("let a = 1", "js")).tokens.flat().length
+    ).toBeGreaterThan(1)
+    error.mockRestore()
   })
 })

@@ -38,6 +38,13 @@ use crate::event_bridge::EventEmitter;
 use crate::terminal::error::{TerminalError, TerminalErrorCode};
 use crate::terminal::protocol::{TerminalSnapshot, TerminalStatus};
 
+/// 默认 termd 端点；它的路径同时是 `backend_instance_id`（见 `with_endpoint`）。
+/// 设备概览据此给出与对方 GUI `terminal_list_sessions` 相同的值，两处必须同源。
+pub(super) fn default_endpoint() -> PathBuf {
+    default_endpoint_path()
+        .unwrap_or_else(|_| std::env::temp_dir().join("berth-termd-default.sock"))
+}
+
 /// Shared Berth terminal manager backed by the bundled Berth terminal daemon.
 #[derive(Clone)]
 pub struct TerminalSessionManager {
@@ -57,9 +64,7 @@ impl TerminalSessionManager {
     /// Creates a Berth-backed manager with adapter limits.
     #[must_use]
     pub fn with_limits(limits: TerminalLimits) -> Self {
-        let endpoint = default_endpoint_path()
-            .unwrap_or_else(|_| std::env::temp_dir().join("berth-termd-default.sock"));
-        Self::with_endpoint(limits, endpoint)
+        Self::with_endpoint(limits, default_endpoint())
     }
 
     #[cfg(all(test, unix))]

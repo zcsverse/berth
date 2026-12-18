@@ -323,6 +323,18 @@ impl OutputRing {
         Some(OutputCursorItem::Event(event))
     }
 
+    /// 窥探游标指向的下一条保留事件的字节长度；若游标落后（存在缺口）或已到末尾则返回 `None`。
+    #[must_use]
+    pub fn peek_next_event_len(&self, cursor: &OutputCursor) -> Option<usize> {
+        let next = cursor.next_sequence();
+        let oldest = self.oldest_sequence();
+        if next < oldest || next >= self.next_sequence {
+            return None;
+        }
+        let offset = usize::try_from(next.saturating_sub(oldest)).ok()?;
+        self.events.get(offset).map(|event| event.bytes().len())
+    }
+
     /// Polls up to `limit` items for `cursor` from one retained-ring snapshot.
     ///
     /// A lag gap is returned only as the first item. Once the cursor is inside
@@ -346,6 +358,42 @@ impl OutputRing {
             }
         }
         items
+    }
+
+    /// 在单个 retained-ring 快照上按事件数上限 `limit` 与累计字节上限 `max_bytes` 拉取一批输出。
+    ///
+    /// 返回 `(items, byte_limited)`：
+    /// - 批次第 1 条事件即使超过 `max_bytes` 仍会返回，避免游标无法推进；
+    /// - 后续事件若会使累计字节数超过 `max_bytes`，则不推进游标、提前截断并标记 `byte_limited = true`。
+    pub fn poll_cursor_batch_bounded(
+        &self,
+        cursor: &mut OutputCursor,
+        limit: usize,
+        max_bytes: usize,
+    ) -> (Vec<OutputCursorItem>, bool) {
+        let mut items = Vec::new();
+        let mut total_bytes = 0usize;
+        for _ in 0..limit {
+            if !items.is_empty() {
+                if let Some(next_len) = self.peek_next_event_len(cursor) {
+                    if total_bytes.saturating_add(next_len) > max_bytes {
+                        return (items, true);
+                    }
+                }
+            }
+            let Some(item) = self.poll_cursor(cursor) else {
+                break;
+            };
+            let is_gap = matches!(item, OutputCursorItem::Gap(_));
+            if let OutputCursorItem::Event(ref event) = item {
+                total_bytes = total_bytes.saturating_add(event.bytes().len());
+            }
+            items.push(item);
+            if is_gap {
+                break;
+            }
+        }
+        (items, false)
     }
 
     /// Returns the oldest retained event sequence, or the next sequence if empty.
@@ -792,5 +840,39 @@ mod tests {
         assert_eq!(gap.missed_range(), 0..2);
         assert_eq!(gap.newest_sequence(), 1);
         assert!(gap.recent_snapshot().is_empty());
+    }
+
+    #[test]
+    fn poll_cursor_batch_bounded_truncates_without_advancing_deferred_events() {
+        let mut ring = OutputRing::new(8, 128);
+        let mut cursor = OutputCursor::new(0);
+        ring.push(vec![b'a'; 6]);
+        ring.push(vec![b'b'; 6]);
+        ring.push(vec![b'c'; 6]);
+
+        // 上限 10 字节：仅应返回第 1 条（6 字节），第 2 条不提前推进游标。
+        let (first, limited) = ring.poll_cursor_batch_bounded(&mut cursor, 8, 10);
+        assert!(limited);
+        assert_eq!(first.len(), 1);
+        assert_eq!(cursor.next_sequence(), 1);
+
+        // 上限 12 字节：应完整接续返回第 2、3 条（共 12 字节），且不再截断。
+        let (rest, limited) = ring.poll_cursor_batch_bounded(&mut cursor, 8, 12);
+        assert!(!limited);
+        assert_eq!(rest.len(), 2);
+        assert_eq!(cursor.next_sequence(), 3);
+
+        // 单条超过上限的事件作为批次第 1 条仍需推进，避免死循环。
+        ring.push(vec![b'd'; 20]);
+        ring.push(vec![b'e'; 2]);
+        let (oversized, limited) = ring.poll_cursor_batch_bounded(&mut cursor, 8, 10);
+        assert!(limited);
+        assert_eq!(oversized.len(), 1);
+        assert_eq!(cursor.next_sequence(), 4);
+
+        let (tail, limited) = ring.poll_cursor_batch_bounded(&mut cursor, 8, 10);
+        assert!(!limited);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(cursor.next_sequence(), 5);
     }
 }

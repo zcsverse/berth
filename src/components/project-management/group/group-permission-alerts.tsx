@@ -103,26 +103,48 @@ export function GroupPermissionAlerts() {
     ])
   )
   const key = ids.join(",")
+  const watchersRef = useRef<Map<number, () => void>>(new Map())
+
   useEffect(() => {
-    const stops = key
-      .split(",")
-      .filter(Boolean)
-      .map(Number)
-      .map((folderId) =>
-        watchAsks(folderId, (ask) => {
-          const folder = useAppWorkspaceStore
-            .getState()
-            .allFolders.find((item) => item.id === folderId)
-          return {
-            message: tRef.current("waiting", {
-              member: ask.member,
-              project: folder?.project?.name ?? folder?.name ?? "",
-            }),
-            open: tRef.current("open"),
-          }
-        })
-      )
-    return () => stops.forEach((stop) => stop())
+    const watchers = watchersRef.current
+    const nextIds = new Set(key.split(",").filter(Boolean).map(Number))
+
+    // 仅清理被移除的 folderId 订阅
+    for (const [folderId, stop] of watchers) {
+      if (!nextIds.has(folderId)) {
+        stop()
+        watchers.delete(folderId)
+      }
+    }
+
+    // 仅为新增的 folderId 启动 watchAsks + listPendingAsks
+    for (const folderId of nextIds) {
+      if (watchers.has(folderId)) continue
+      const stop = watchAsks(folderId, (ask) => {
+        const folder = useAppWorkspaceStore
+          .getState()
+          .allFolders.find((item) => item.id === folderId)
+        return {
+          message: tRef.current("waiting", {
+            member: ask.member,
+            project: folder?.project?.name ?? folder?.name ?? "",
+          }),
+          open: tRef.current("open"),
+        }
+      })
+      watchers.set(folderId, stop)
+    }
   }, [key])
+
+  // 组件卸载时统一清理全部订阅
+  useEffect(() => {
+    const watchers = watchersRef.current
+    return () => {
+      for (const stop of watchers.values()) {
+        stop()
+      }
+      watchers.clear()
+    }
+  }, [])
   return null
 }

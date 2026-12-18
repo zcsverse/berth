@@ -11,6 +11,7 @@ const { PassThrough } = require("node:stream")
 const {
   HostBinaryWatcher,
   shouldWatchHostBinary,
+  devHostBinaries,
 } = require("./host-watcher.cjs")
 const { HostManager } = require("./host-manager.cjs")
 
@@ -422,4 +423,30 @@ test("HostManager.hotRestart 平滑停止旧进程、不误触发崩溃重启、
   assert.equal(recovered.pluginToken, "plugin-token-4")
 
   await manager.stop()
+})
+
+test("devHostBinaries 优先 CARGO_TARGET_DIR，热替换监听同样认它", () => {
+  const repoRoot = "/workspace/berth-dev"
+  const shared = "/home/u/.cargo/target-shared/debug/berth-desktop-host"
+  const local = "/workspace/berth-dev/src-tauri/target/debug/berth-desktop-host"
+  const env = { CARGO_TARGET_DIR: "/home/u/.cargo/target-shared" }
+  assert.deepEqual(devHostBinaries(repoRoot, env, "linux"), [shared, local])
+  assert.deepEqual(devHostBinaries(repoRoot, {}, "linux"), [local])
+  // 相对路径按 src-tauri/ 解析
+  assert.deepEqual(
+    devHostBinaries(repoRoot, { CARGO_TARGET_DIR: "../out-target" }, "linux"),
+    ["/workspace/berth-dev/out-target/debug/berth-desktop-host", local]
+  )
+  for (const binaryPath of [shared, local]) {
+    assert.equal(
+      shouldWatchHostBinary({
+        isPackaged: false,
+        binaryPath,
+        repoRoot,
+        platform: "linux",
+        env,
+      }),
+      true
+    )
+  }
 })

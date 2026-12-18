@@ -33,6 +33,9 @@ describe("ConversationDetailPanel cross-pane primary tabs", () => {
     expect(source).toContain("isVisible={paneVisible && !hidden}")
     expect(source).toContain("workspaceTabRefEqual(activeWorkspaceTab, tabRef)")
     expect(source).toContain("selectWorkspaceTab(tabRef)")
+    // 点击与键盘 Tab 切入走同一个选中入口
+    expect(source).toContain("onPointerDownCapture={select}")
+    expect(source).toContain("onFocusCapture={select}")
     expect(source).not.toContain("activePrimaryPane === pane")
     expect(source).not.toContain(
       "const active = inScope && tab.id === activeTabId"

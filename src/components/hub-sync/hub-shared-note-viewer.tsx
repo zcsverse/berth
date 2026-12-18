@@ -27,6 +27,7 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
+import { useDocumentContext } from "@/contexts/document-context"
 import { useEditorFont, useZoomLevel } from "@/hooks/use-appearance"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -38,7 +39,10 @@ import {
   useSharedKnowledge,
   type SharedNoteDetail,
 } from "@/lib/hub-knowledge"
-import type { HubNoteWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import {
+  buildHubNoteTabId,
+  type HubNoteWorkspaceTab,
+} from "@/lib/files/file-workspace-tab"
 import { toErrorMessage } from "@/lib/app-error"
 import { cn } from "@/lib/utils"
 import {
@@ -63,9 +67,16 @@ const AUTO_SAVE_DELAY_MS = 2000
  * - 支持停笔自动保存与 Cmd/Ctrl+S 立即保存，离线或只读权限自动锁为只读；
  * - 保留乐观锁冲突检测、远端更新提醒与 R17 切域清理。
  */
-export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
+export function HubSharedNoteViewer({
+  tab,
+  active = true,
+}: {
+  tab: HubNoteWorkspaceTab
+  active?: boolean
+}) {
   const t = useTranslations("HubSync")
   const tPanel = useTranslations("Folder.fileWorkspacePanel")
+  const { registerDocument } = useDocumentContext()
   const isNew = tab.noteId === null
   const {
     status,
@@ -215,6 +226,41 @@ export function HubSharedNoteViewer({ tab }: { tab: HubNoteWorkspaceTab }) {
     title !== savedSnapshot.title ||
     folder !== savedSnapshot.folder ||
     markdown !== savedSnapshot.markdown
+
+  // 笔记加载完成或正文变化时，按与宿主一致的 id 登记完整 Markdown 正文上下文。
+  useEffect(() => {
+    if (!active) return
+    if (!isNew && loading && !detail) return
+    const effectiveTitle = title.trim() || detail?.summary.title || tab.title
+    const revision = detail
+      ? isDirty
+        ? `${detail.summary.revision}:dirty`
+        : `${detail.summary.revision}:${detail.summary.updatedAt}`
+      : isNew
+        ? "new"
+        : null
+    registerDocument({
+      id: buildHubNoteTabId(tab.noteId),
+      kind: "hub-note",
+      title: effectiveTitle,
+      path: null,
+      url: null,
+      mime: "text/markdown",
+      content: markdown,
+      revision,
+    })
+  }, [
+    active,
+    detail,
+    isDirty,
+    isNew,
+    loading,
+    markdown,
+    registerDocument,
+    tab.noteId,
+    tab.title,
+    title,
+  ])
 
   const freshness =
     detail && status

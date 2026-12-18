@@ -37,6 +37,7 @@ import {
   deliverElectronTerminalChannel,
   isElectronTerminalChannelAlive,
   isTerminalChannelCapable,
+  hostRequestBase,
 } from "./electron-transport"
 
 function createFullBridge(): BerthDesktopBridge & {
@@ -195,6 +196,35 @@ describe("ElectronTransport", () => {
 
     transport.destroy()
     expect(mockSession.dispose).toHaveBeenCalledTimes(1)
+  })
+
+  it("sends device_fetch through the localhost pool and everything else through 127.0.0.1", async () => {
+    const fetchMock = vi.fn<(url: string) => Promise<Response>>(
+      async () => new Response(null)
+    )
+    vi.stubGlobal("fetch", fetchMock)
+    try {
+      new ElectronTransport(bridge)
+      const request = (
+        capturedOptions as unknown as {
+          request: (path: string, init: RequestInit) => Promise<Response>
+        }
+      ).request
+      await request("/__berth/invoke/device_fetch", {})
+      await request("/__berth/invoke/device_fetch_cancel", {})
+      await request("/__berth/invoke/list_projects", {})
+      expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+        "http://localhost:45678/__berth/invoke/device_fetch",
+        "http://127.0.0.1:45678/__berth/invoke/device_fetch_cancel",
+        "http://127.0.0.1:45678/__berth/invoke/list_projects",
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    // 宿主地址不是 127.0.0.1 时原样使用
+    expect(
+      hostRequestBase("http://[::1]:1", "/__berth/invoke/device_fetch")
+    ).toBe("http://[::1]:1")
   })
 
   it("manages event subscriptions, local app events and browser events", async () => {

@@ -262,6 +262,42 @@ describe("terminal-runtime-store personal console", () => {
     expect(fake.writes.map((write) => write.sequence)).toEqual([1, 2])
   })
 
+  it("本机终端与设备终端都一次发出所有分块、不等回执，输入顺序不变", async () => {
+    for (const terminalId of ["t1", deviceTerminalId(2, "t1")]) {
+      resetTerminalRuntimeStore()
+      const fake = fakeStream()
+      const pending: Array<() => void> = []
+      const stream: TerminalStream = {
+        async attach(input) {
+          const attachment = await fake.stream.attach(input)
+          const write = attachment.write
+          attachment.write = async (sequence, data) => {
+            await write(sequence, data)
+            await new Promise<void>((resolve) => pending.push(resolve))
+          }
+          return attachment
+        },
+      }
+      __setTerminalStreamForTests(stream)
+      const actions = useTerminalRuntimeStore.getState()
+      await actions.attachTerminal(terminalId)
+
+      // 超过单块上限（32 KiB）拆成两块：第一块未回执时第二块已发出。
+      const paste = "a".repeat(32 * 1024) + "b"
+      actions.sendInput(terminalId, paste)
+      actions.sendInput(terminalId, "c")
+      await tick()
+      expect(fake.writes.map((write) => write.sequence)).toEqual([1, 2])
+      expect(pending).toHaveLength(2)
+
+      for (const resolve of pending.splice(0)) resolve()
+      await tick()
+      expect(fake.writes.map((write) => write.sequence)).toEqual([1, 2, 3])
+      expect(fake.writes.map((write) => write.data).join("")).toBe(paste + "c")
+      for (const resolve of pending.splice(0)) resolve()
+    }
+  })
+
   it("forwards raw terminal control sequences unchanged", async () => {
     const fake = fakeStream()
     __setTerminalStreamForTests(fake.stream)

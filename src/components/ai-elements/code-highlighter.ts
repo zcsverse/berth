@@ -71,9 +71,26 @@ export function resolveLanguage(language: string): string | null {
 
 let highlighter: Promise<HighlighterCore> | null = null
 const grammars = new Map<string, Promise<void>>()
+// 加载失败的目标（引擎记 ENGINE，语法记语言 id）：失败的 promise 留在缓存里不再重试，
+// 只在失败时报一次错；之后 highlight 直接返回 null（调用方按纯文本显示）。
+const ENGINE = "engine"
+const failed = new Set<string>()
+
+function rememberFailure(target: string, promise: Promise<unknown>): void {
+  // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then)
+  promise.catch((error) => {
+    failed.add(target)
+    console.error("Failed to load code highlighter:", target, error)
+  })
+}
+
+function loadFailed(language: string | null): boolean {
+  return failed.has(ENGINE) || (language !== null && failed.has(language))
+}
 
 function getHighlighter(): Promise<HighlighterCore> {
-  highlighter ??= Promise.all([
+  if (highlighter) return highlighter
+  highlighter = Promise.all([
     import("shiki/core"),
     import("shiki/engine/oniguruma"),
   ]).then(([{ createHighlighterCore }, { createOnigurumaEngine }]) =>
@@ -86,6 +103,7 @@ function getHighlighter(): Promise<HighlighterCore> {
       engine: createOnigurumaEngine(import("shiki/wasm")),
     })
   )
+  rememberFailure(ENGINE, highlighter)
   return highlighter
 }
 
@@ -97,8 +115,7 @@ async function load(language: string | null): Promise<HighlighterCore> {
       loading = GRAMMARS[language]().then((mod) =>
         core.loadLanguage(mod.default)
       )
-      // 加载失败不留在表里，下次再试。
-      loading.catch(() => grammars.delete(language))
+      rememberFailure(language, loading)
       grammars.set(language, loading)
     }
     await loading
@@ -142,6 +159,7 @@ export function highlight(
     remember(key, cached)
     return cached
   }
+  if (loadFailed(id)) return null
   let callbacks = waiting.get(key)
   const started = callbacks !== undefined
   if (!callbacks) {
@@ -161,7 +179,10 @@ export function highlight(
       for (const notify of waiting.get(key) ?? []) notify(result)
     })
     // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then)
-    .catch((error) => console.error("Failed to highlight code:", error))
+    .catch((error) => {
+      // 加载失败已在 rememberFailure 报过，这里只报高亮本身的错。
+      if (!loadFailed(id)) console.error("Failed to highlight code:", error)
+    })
     .finally(() => waiting.delete(key))
   return null
 }

@@ -25,7 +25,7 @@ use berth_control_proto::{
 #[cfg(unix)]
 use berth_term_ipc::connect_blocking;
 use berth_term_ipc::{endpoint_for_label, LocalEndpoint, LocalListener, LocalStream, PeerIdentity};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 mod handlers;
 pub mod open_targets;
@@ -343,11 +343,14 @@ async fn accept_loop(bound: BoundControl, context: ControlContext) {
     }
 }
 
-async fn handle_connection(mut stream: LocalStream, peer: PeerIdentity, context: ControlContext) {
+async fn handle_connection(stream: LocalStream, peer: PeerIdentity, context: ControlContext) {
     if !peer_is_authorized(&peer) {
         tracing::warn!(peer = ?peer, "rejected GUI control peer from another user");
         return;
     }
+
+    // 复用同一 BufReader 贯穿整个连接生命周期，避免多次请求间丢失已预读缓冲字节。
+    let mut stream = BufReader::new(stream);
 
     let hello = match read_request(&mut stream).await {
         Ok(Some(request)) => request,
@@ -359,12 +362,12 @@ async fn handle_connection(mut stream: LocalStream, peer: PeerIdentity, context:
     };
 
     if let Err(kind) = validate_request(&hello) {
-        let _ = send_error(&mut stream, hello.id, kind, "invalid hello request").await;
+        let _ = send_error(stream.get_mut(), hello.id, kind, "invalid hello request").await;
         return;
     }
     if hello.method != METHOD_HELLO {
         let _ = send_error(
-            &mut stream,
+            stream.get_mut(),
             hello.id,
             ErrorKind::MethodNotFound,
             "first control request must be berth.hello",
@@ -377,7 +380,7 @@ async fn handle_connection(mut stream: LocalStream, peer: PeerIdentity, context:
         Ok(params) => params,
         Err(error) => {
             let _ = send_error(
-                &mut stream,
+                stream.get_mut(),
                 hello.id,
                 ErrorKind::InvalidParams,
                 format!("invalid hello parameters: {error}"),
@@ -388,7 +391,7 @@ async fn handle_connection(mut stream: LocalStream, peer: PeerIdentity, context:
     };
     if hello_params.wire_version != CONTROL_WIRE_VERSION {
         let _ = send_error(
-            &mut stream,
+            stream.get_mut(),
             hello.id,
             ErrorKind::IncompatibleVersion,
             format!(
@@ -407,7 +410,7 @@ async fn handle_connection(mut stream: LocalStream, peer: PeerIdentity, context:
             return;
         }
     };
-    if send_response(&mut stream, &hello_response).await.is_err() {
+    if send_response(stream.get_mut(), &hello_response).await.is_err() {
         return;
     }
 
@@ -415,7 +418,7 @@ async fn handle_connection(mut stream: LocalStream, peer: PeerIdentity, context:
         match read_request(&mut stream).await {
             Ok(Some(request)) => {
                 let response = dispatch_request(&request, &context).await;
-                if send_response(&mut stream, &response).await.is_err() {
+                if send_response(stream.get_mut(), &response).await.is_err() {
                     return;
                 }
             }
@@ -478,8 +481,10 @@ async fn dispatch_request(request: &RpcRequest, context: &ControlContext) -> Rpc
     }
 }
 
-async fn read_request(stream: &mut LocalStream) -> Result<Option<RpcRequest>, ControlIoError> {
-    let frame = tokio::time::timeout(CONTROL_IO_TIMEOUT, read_frame(stream))
+async fn read_request<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<RpcRequest>, ControlIoError> {
+    let frame = tokio::time::timeout(CONTROL_IO_TIMEOUT, read_frame(reader))
         .await
         .map_err(|_| ControlIoError::Timeout)??;
     let Some(frame) = frame else {
@@ -490,33 +495,35 @@ async fn read_request(stream: &mut LocalStream) -> Result<Option<RpcRequest>, Co
         .map_err(ControlIoError::Frame)
 }
 
-async fn read_frame(stream: &mut LocalStream) -> Result<Option<Vec<u8>>, ControlIoError> {
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, ControlIoError> {
     let mut frame = Vec::with_capacity(256);
-    loop {
-        let mut byte = [0_u8; 1];
-        let count = stream.read(&mut byte).await.map_err(ControlIoError::Io)?;
-        if count == 0 {
-            if frame.is_empty() {
-                return Ok(None);
-            }
-            return Err(ControlIoError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "control peer closed before newline delimiter",
-            )));
-        }
-        frame.push(byte[0]);
-        if frame.len() > MAX_FRAME_BYTES {
-            return Err(ControlIoError::Frame(
-                berth_control_proto::FrameError::TooLarge {
-                    actual: frame.len(),
-                    maximum: MAX_FRAME_BYTES,
-                },
-            ));
-        }
-        if byte[0] == b'\n' {
-            return Ok(Some(frame));
-        }
+    // 多允许读 1 字节以区分“恰好达到上限”和“超过上限”。
+    let limit = (MAX_FRAME_BYTES + 1) as u64;
+    let count = reader
+        .take(limit)
+        .read_until(b'\n', &mut frame)
+        .await
+        .map_err(ControlIoError::Io)?;
+    if count == 0 {
+        return Ok(None);
     }
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err(ControlIoError::Frame(
+            berth_control_proto::FrameError::TooLarge {
+                actual: frame.len(),
+                maximum: MAX_FRAME_BYTES,
+            },
+        ));
+    }
+    if !frame.ends_with(b"\n") {
+        return Err(ControlIoError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "control peer closed before newline delimiter",
+        )));
+    }
+    Ok(Some(frame))
 }
 
 async fn send_response(
@@ -1301,5 +1308,86 @@ mod tests {
 
         let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir(&root);
+    }
+
+    #[test]
+    fn read_frame_handles_chunked_multiple_frames_crlf_and_eof() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            // 连续两帧（含 \r\n 与 \n）经小缓冲 BufReader 分块读取，不应丢弃预读字节。
+            let payload = b"{\"id\":1}\r\n{\"id\":2,\"body\":\"0123456789abcdef\"}\n";
+            let mut reader = BufReader::with_capacity(7, std::io::Cursor::new(&payload[..]));
+
+            let first = read_frame(&mut reader).await.expect("first frame");
+            assert_eq!(first, Some(b"{\"id\":1}\r\n".to_vec()));
+
+            let second = read_frame(&mut reader).await.expect("second frame");
+            assert_eq!(
+                second,
+                Some(b"{\"id\":2,\"body\":\"0123456789abcdef\"}\n".to_vec())
+            );
+
+            let eof = read_frame(&mut reader).await.expect("clean eof");
+            assert_eq!(eof, None);
+
+            // 缺少换行符直接 EOF 必须报错。
+            let mut partial = BufReader::new(std::io::Cursor::new(&b"{\"partial\":true}"[..]));
+            let err = read_frame(&mut partial)
+                .await
+                .expect_err("partial frame before eof must fail");
+            assert!(matches!(
+                err,
+                ControlIoError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        });
+    }
+
+    #[test]
+    fn read_frame_enforces_max_frame_bytes_boundary() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            // 恰好 MAX_FRAME_BYTES 字节（含末尾 \n）应允许通过。
+            let mut exact = vec![b'a'; MAX_FRAME_BYTES - 1];
+            exact.push(b'\n');
+            let mut exact_reader = BufReader::new(std::io::Cursor::new(exact.clone()));
+            let frame = read_frame(&mut exact_reader)
+                .await
+                .expect("exact max frame must succeed");
+            assert_eq!(frame, Some(exact));
+
+            // 超过 MAX_FRAME_BYTES 字节（即使无换行或带换行）都应返回 TooLarge。
+            let mut oversized = vec![b'b'; MAX_FRAME_BYTES];
+            oversized.push(b'\n');
+            let mut oversized_reader = BufReader::new(std::io::Cursor::new(oversized));
+            let err = read_frame(&mut oversized_reader)
+                .await
+                .expect_err("oversized frame must fail");
+            assert!(matches!(
+                err,
+                ControlIoError::Frame(berth_control_proto::FrameError::TooLarge {
+                    actual,
+                    maximum,
+                }) if actual == MAX_FRAME_BYTES + 1 && maximum == MAX_FRAME_BYTES
+            ));
+
+            let endless = vec![b'c'; MAX_FRAME_BYTES + 64];
+            let mut endless_reader = BufReader::new(std::io::Cursor::new(endless));
+            let err = read_frame(&mut endless_reader)
+                .await
+                .expect_err("oversized unterminated frame must fail");
+            assert!(matches!(
+                err,
+                ControlIoError::Frame(berth_control_proto::FrameError::TooLarge {
+                    actual,
+                    maximum,
+                }) if actual == MAX_FRAME_BYTES + 1 && maximum == MAX_FRAME_BYTES
+            ));
+        });
     }
 }

@@ -99,6 +99,18 @@ fn electron_desktop_commands() -> BTreeSet<String> {
     quoted_case_labels(&text[start..end])
 }
 
+/// 允许仅存在于 `DesktopHostShell::invoke` 的纯桌面壳原生命令白名单：
+/// 除这些强依赖本地窗口/托盘/通知/内置浏览器/桌面更新器的命令外，
+/// 任何业务命令都必须登记到 `berth_core::router`，以确保桌面宿主与无头宿主 100% 一致。
+const DESKTOP_ONLY_SHELL_COMMANDS: &[&str] = &[
+    "app_update_state",
+    "browser_action",
+    "send_notification",
+    "set_tray_locale",
+    "update_appearance_mode",
+    "update_traffic_light_position",
+];
+
 fn host_shell_commands() -> BTreeSet<String> {
     let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
         .expect("read desktop-host lib.rs");
@@ -108,10 +120,35 @@ fn host_shell_commands() -> BTreeSet<String> {
     let body = &text[start..];
     let body = &body[body.find("fn invoke(").expect("Shell::invoke")..];
     let body = &body[..body.find("is not handled by berth-desktop-host").expect("fallback arm")];
-    body.lines()
-        .filter_map(|line| line.trim().strip_prefix('"'))
-        .filter_map(|rest| rest.split_once("\" =>").map(|(name, _)| name.to_owned()))
-        .collect()
+    let mut commands = BTreeSet::new();
+    // 复用 berth_core::remote::remote_desktop_noop 时，将其声明的纯桌面壳静默命令一并纳入统计
+    if body.contains("remote_desktop_noop(") {
+        commands.extend(
+            berth_core::remote::REMOTE_DESKTOP_NOOP_COMMANDS
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
+    }
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("//") {
+            continue;
+        }
+        // 支持单分支 `"cmd" =>` 以及多模式合并 `"cmd_a" | "cmd_b" =>` 或换行的 `| "cmd_b"`
+        let candidate = line.trim_start_matches('|').trim_start();
+        if let Some(rest) = candidate.strip_prefix('"') {
+            if let Some(name) = rest.split('"').next() {
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    commands.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    commands
 }
 
 #[test]
@@ -137,6 +174,53 @@ fn every_frontend_transport_command_has_a_handler() {
         "以下前端命令在 Electron / 终端专线 / core router / DesktopHostShell 中都没有处理方：\n{}",
         missing.join("\n")
     );
+}
+
+#[test]
+fn desktop_host_shell_only_handles_pure_desktop_commands() {
+    let shell = host_shell_commands();
+    let whitelist: BTreeSet<String> = DESKTOP_ONLY_SHELL_COMMANDS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let router: BTreeSet<String> = berth_core::router::names().map(str::to_owned).collect();
+
+    assert!(
+        !shell.is_empty(),
+        "解析失效：未在 DesktopHostShell::invoke 中解析到任何命令"
+    );
+
+    // 1. 严禁往 DesktopHostShell::invoke 塞入白名单之外的业务命令（防止桌面与无头漂移）
+    let unexpected: Vec<String> = shell.difference(&whitelist).cloned().collect();
+    assert!(
+        unexpected.is_empty(),
+        "以下非纯桌面壳命令不得写在 DesktopHostShell::invoke 中，请统一下沉到 berth_core::router：\n{}",
+        unexpected.join("\n")
+    );
+
+    // 2. DesktopHostShell::invoke 与 berth_core::router 不得重复注册同一命令
+    let duplicated: Vec<String> = shell.intersection(&router).cloned().collect();
+    assert!(
+        duplicated.is_empty(),
+        "以下命令同时存在于 DesktopHostShell::invoke 与 berth_core::router，请删除壳层重复分支：\n{}",
+        duplicated.join("\n")
+    );
+
+    // 3. REMOTE_DESKTOP_NOOP_COMMANDS 声明与 remote_desktop_noop 实现保持一致，防清单漂移
+    for &cmd in berth_core::remote::REMOTE_DESKTOP_NOOP_COMMANDS {
+        assert!(
+            berth_core::remote::remote_desktop_noop(cmd).is_some(),
+            "REMOTE_DESKTOP_NOOP_COMMANDS 中的 `{cmd}` 未被 remote_desktop_noop 处理"
+        );
+    }
+
+    // 4. 跨设备代理转发命令必须留在核心路由表，保证桌面宿主与无头宿主共享
+    for shared in ["device_fetch", "device_fetch_cancel"] {
+        assert!(
+            router.contains(shared),
+            "跨设备代理命令 `{shared}` 必须注册在 berth_core::router 中"
+        );
+    }
 }
 
 #[test]

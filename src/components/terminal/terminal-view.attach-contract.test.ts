@@ -219,6 +219,23 @@ describe("TerminalView renderer contract", () => {
     )
   })
 
+  it("lets every visible terminal take pointer focus, not only the active one", () => {
+    // 未选中但可见的终端点击要直接拿到原生焦点，否则选中前敲的键会丢。
+    expect(terminalViewSource).toMatch(
+      /pointerEvents: isVisible \? "auto" : "none"/
+    )
+    expect(terminalViewSource).toMatch(/aria-hidden=\{!isVisible\}/)
+    expect(terminalViewSource).toMatch(/bindTerminalImeWorkarounds\(term, \{/)
+  })
+
+  it("enables predictive echo for every terminal that goes over the network", () => {
+    // 本机打开的设备终端同样要等往返；按终端判断，不按页面环境。
+    expect(terminalViewSource).toMatch(
+      /const predictiveEcho = isNetworkTerminal\(terminalId\)\s*\?\s*createPredictiveEcho\(term\)/
+    )
+    expect(terminalViewSource).not.toMatch(/isRemoteBrowser\(\)/)
+  })
+
   it("keeps xterm's own scrollbar as the only terminal scroll owner", () => {
     // 外部滚动条与 xterm 双向同步时，清 scrollback 的 TUI 会把视口回写到第 0 行。
     expect(terminalViewSource).not.toMatch(/<ScrollArea/)

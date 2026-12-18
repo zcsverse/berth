@@ -3,6 +3,7 @@
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
+const { cargoTargetDirs } = require("../host-watcher.cjs")
 
 const ELECTRON_DIR = path.resolve(__dirname, "..")
 const REPO_ROOT = path.resolve(ELECTRON_DIR, "..")
@@ -70,7 +71,7 @@ function getProfileOrder(profile) {
 
 /**
  * 解析 berth-desktop-host 二进制路径：
- * 优先级：BERTH_HOST_BIN > target/<triple>/<profile> > target/<profile>。
+ * 优先级：BERTH_HOST_BIN > 各 cargo 产物根（`cargoTargetDirs`）下 <triple>/<profile> > <profile>。
  */
 function resolveHostBinary(profile, target) {
   const ext = isWindowsTarget(target) ? ".exe" : ""
@@ -84,28 +85,15 @@ function resolveHostBinary(profile, target) {
 
   const order = getProfileOrder(profile)
   const candidates = []
-  for (const dir of order) {
-    if (target) {
-      candidates.push(
-        path.join(
-          REPO_ROOT,
-          "src-tauri",
-          "target",
-          target,
-          dir,
-          `berth-desktop-host${ext}`
+  for (const root of cargoTargetDirs(REPO_ROOT)) {
+    for (const dir of order) {
+      if (target) {
+        candidates.push(
+          path.join(root, target, dir, `berth-desktop-host${ext}`)
         )
-      )
+      }
+      candidates.push(path.join(root, dir, `berth-desktop-host${ext}`))
     }
-    candidates.push(
-      path.join(
-        REPO_ROOT,
-        "src-tauri",
-        "target",
-        dir,
-        `berth-desktop-host${ext}`
-      )
-    )
   }
 
   for (const candidate of candidates) {
@@ -120,7 +108,7 @@ function resolveHostBinary(profile, target) {
 
 /**
  * 解析伴随打包的 berth-cli 二进制路径：
- * 优先级：BERTH_CLI_BIN > target[/<triple>]/<profile>/berth > binaries/berth-cli-<triple> > binaries/berth-cli。
+ * 优先级：BERTH_CLI_BIN > 各 cargo 产物根（`cargoTargetDirs`）[/<triple>]/<profile>/berth > binaries/berth-cli-<triple> > binaries/berth-cli。
  */
 function resolveCliBinary(profile, target) {
   const ext = isWindowsTarget(target) ? ".exe" : ""
@@ -134,15 +122,13 @@ function resolveCliBinary(profile, target) {
 
   const order = getProfileOrder(profile)
   const candidates = []
-  for (const dir of order) {
-    if (target) {
-      candidates.push(
-        path.join(REPO_ROOT, "src-tauri", "target", target, dir, `berth${ext}`)
-      )
+  for (const root of cargoTargetDirs(REPO_ROOT)) {
+    for (const dir of order) {
+      if (target) {
+        candidates.push(path.join(root, target, dir, `berth${ext}`))
+      }
+      candidates.push(path.join(root, dir, `berth${ext}`))
     }
-    candidates.push(
-      path.join(REPO_ROOT, "src-tauri", "target", dir, `berth${ext}`)
-    )
   }
 
   const effectiveTarget = target || inferHostRustTriple()

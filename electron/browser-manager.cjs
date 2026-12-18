@@ -1,5 +1,15 @@
 "use strict"
 
+const {
+  DEFAULT_IMAGE_MAX_BYTES,
+  DEFAULT_IMAGE_TIMEOUT_MS,
+  isBlockedPrivateHost,
+  validateImageFetchUrl,
+  decodeDataImageUrl,
+  fetchImageWithSession,
+  buildExtractArticleScript,
+} = require("./article-extractor.cjs")
+
 const DEFAULT_PARTITION = "persist:berth-browser"
 const DEFAULT_URL = "https://www.google.com"
 const DEFAULT_EVAL_TIMEOUT_MS = 10_000
@@ -10,6 +20,11 @@ const DEFAULT_AUTO_SLEEP_MS = 10 * 60 * 1000
 const DEFAULT_SLEEP_CHECK_INTERVAL_MS = 30_000
 const DEFAULT_SCROLL_CAPTURE_TIMEOUT_MS = 1_000
 const DEFAULT_DIRTY_CHECK_TIMEOUT_MS = 1_500
+// 脏表单豁免指数退避：60s -> 120s -> 240s -> 300s 上限
+const DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS = 60_000
+const DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS = 300_000
+// 投屏流 WS 背压阈值（2 MiB）
+const DEFAULT_STREAM_BACKPRESSURE_BYTES = 2 * 1024 * 1024
 
 // 读取页面当前滚动位置（只读、零副作用）
 const READ_SCROLL_SCRIPT = `(() => ({
@@ -64,7 +79,10 @@ const CONTROL_ACTIONS = new Set([
   "forward",
   "reload",
   "stop",
+  "nav_state",
   "snapshot",
+  "extract_article",
+  "fetch_image",
   "console",
   "click",
   "fill",
@@ -98,7 +116,9 @@ const SNAPSHOT_SCRIPT = `(() => {
   for (const prev of document.querySelectorAll("[data-berth-ref]")) prev.removeAttribute("data-berth-ref");
   const sel = "a[href],button,input:not([type='hidden']),textarea,select,[role='button'],[role='link'],[role='tab'],[role='checkbox'],[role='menuitem'],[contenteditable='true']";
   const elements = [];
+  const pendingRefs = [];
   let seq = 1;
+  // 第一步：只读遍历收集可见元素与几何/样式信息，避免读写交错触发强制回流
   for (const el of document.querySelectorAll(sel)) {
     if (elements.length >= 80) break;
     const st = window.getComputedStyle(el), r = el.getBoundingClientRect();
@@ -109,13 +129,15 @@ const SNAPSHOT_SCRIPT = `(() => {
     const href = tag === "a" && el.href && el.href.startsWith("http") ? el.href : "";
     if (!label && !href && tag !== "input" && tag !== "textarea" && tag !== "select") continue;
     const refId = "e" + seq++;
-    el.setAttribute("data-berth-ref", refId);
+    pendingRefs.push([el, refId]);
     const item = { ref: refId, role };
     if (label) item.text = label;
     if (href) item.href = href;
     if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
     elements.push(item);
   }
+  // 第二步：循环结束后统一批量写入 data-berth-ref，消除 Layout Thrashing
+  for (const [el, refId] of pendingRefs) el.setAttribute("data-berth-ref", refId);
   return { url, title, text, links, inputs, elements };
 })()`
 
@@ -292,10 +314,27 @@ function createBrowserManager({
   blockedOrigins = [],
   hostBaseUrl = "",
   sleepPolicy: initialSleepPolicy = {},
+  dirtyExemptionInitialBackoffMs = DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS,
+  dirtyExemptionMaxBackoffMs = DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS,
 } = {}) {
   const { WebContentsView, session } = injectedElectron || require("electron")
   const emitEvent =
     typeof sendBrowserEvent === "function" ? sendBrowserEvent : () => {}
+
+  const dirtyBackoffInitialMs =
+    typeof dirtyExemptionInitialBackoffMs === "number" &&
+    Number.isFinite(dirtyExemptionInitialBackoffMs) &&
+    dirtyExemptionInitialBackoffMs > 0
+      ? Math.round(dirtyExemptionInitialBackoffMs)
+      : DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS
+  const dirtyBackoffMaxMs = Math.max(
+    dirtyBackoffInitialMs,
+    typeof dirtyExemptionMaxBackoffMs === "number" &&
+      Number.isFinite(dirtyExemptionMaxBackoffMs) &&
+      dirtyExemptionMaxBackoffMs > 0
+      ? Math.round(dirtyExemptionMaxBackoffMs)
+      : DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS
+  )
 
   let disposed = false
   let nextAgentTabSeq = 1
@@ -307,6 +346,14 @@ function createBrowserManager({
   const tabs = new Map()
   const webContentsToTab = new Map()
   const streams = new Map()
+  // 按 tabId 共享抓帧管线，避免多路观看同一 Tab 时重复 capturePage() 与 JPEG 编码
+  const tabPipelines = new Map()
+
+  const resetDirtyExemptionBackoff = (entry) => {
+    if (!entry) return
+    entry.dirtyExemptionUntil = 0
+    entry.dirtyExemptionBackoffMs = 0
+  }
 
   const computeCheckInterval = (idleTimeoutMs, requestedInterval) => {
     if (
@@ -529,6 +576,7 @@ function createBrowserManager({
     if (nextVisible) {
       entry.lastActiveAt = Date.now()
       entry.hiddenAt = null
+      resetDirtyExemptionBackoff(entry)
       // 显示时通过 addChildView 将该视图提到 Z-order 顶部
       if (win?.contentView?.addChildView)
         win.contentView.addChildView(entry.view)
@@ -569,6 +617,8 @@ function createBrowserManager({
 
     const onNavigated = (_event, nextUrl) => {
       if (typeof nextUrl === "string" && nextUrl) entry.url = nextUrl
+      entry.navigationRevision += 1
+      resetDirtyExemptionBackoff(entry)
       emitEvent("browser://navigated", { tabId: entry.tabId, url: entry.url })
       emitNavState(entry)
     }
@@ -589,13 +639,18 @@ function createBrowserManager({
       if (entry.pendingScrollRestore) void restoreScrollPosition(entry)
     })
 
-    // 主进程直接收集 warn(2) / error(3)，零页面侵入
-    wc.on?.("console-message", (_event, level, message) => {
-      const normalized = level >= 3 ? "error" : level === 2 ? "warn" : null
+    // 主进程直接收集 warning / error，零页面侵入
+    wc.on?.("console-message", (details) => {
+      const normalized =
+        details.level === "error"
+          ? "error"
+          : details.level === "warning"
+            ? "warn"
+            : null
       if (!normalized) return
       entry.consoleLogs.push({
         level: normalized,
-        text: String(message || "").slice(0, 2000),
+        text: String(details.message || "").slice(0, 2000),
         at: Date.now(),
       })
       if (entry.consoleLogs.length > MAX_CONSOLE_LOGS) entry.consoleLogs.shift()
@@ -792,6 +847,7 @@ function createBrowserManager({
       entry.sleeping = false
       entry.sleptAt = null
       entry.lastActiveAt = Date.now()
+      resetDirtyExemptionBackoff(entry)
       const targetVisible =
         opts.visible !== undefined ? Boolean(opts.visible) : true
       applyBoundsAndVisibility(entry, {
@@ -849,8 +905,24 @@ function createBrowserManager({
           continue
         const idleSince = entry.hiddenAt ?? entry.lastActiveAt
         if (now - idleSince < sleepPolicy.idleTimeoutMs) continue
+        // 脏表单豁免退避期内跳过 JS 注入检查，避免每 30s 唤醒已降频渲染进程
+        if (entry.dirtyExemptionUntil > now) continue
         const exemption = await getAutoSleepExemption(entry)
-        if (exemption !== null) continue
+        if (exemption !== null) {
+          if (
+            exemption === "dirty-form" ||
+            exemption === "dirty-form-uncertain"
+          ) {
+            const nextBackoff =
+              entry.dirtyExemptionBackoffMs > 0
+                ? Math.min(entry.dirtyExemptionBackoffMs * 2, dirtyBackoffMaxMs)
+                : dirtyBackoffInitialMs
+            entry.dirtyExemptionBackoffMs = nextBackoff
+            entry.dirtyExemptionUntil = Date.now() + nextBackoff
+          }
+          continue
+        }
+        resetDirtyExemptionBackoff(entry)
         await sleepTab(entry, { reason: "auto" })
       }
     } finally {
@@ -895,6 +967,7 @@ function createBrowserManager({
         existing.url = url
         existing.scrollPosition = { x: 0, y: 0 }
         existing.pendingScrollRestore = null
+        resetDirtyExemptionBackoff(existing)
       }
       if (existing.sleeping) {
         if (visible || urlChanged) {
@@ -951,7 +1024,10 @@ function createBrowserManager({
       hiddenAt: visible ? null : now,
       activeDownloads: 0,
       activeAutomationOps: 0,
+      navigationRevision: 0,
       transitioning: false,
+      dirtyExemptionUntil: 0,
+      dirtyExemptionBackoffMs: 0,
     }
     tabs.set(tabId, entry)
     const view = attachViewToEntry(entry, win)
@@ -1047,6 +1123,7 @@ function createBrowserManager({
       caller === "cli" ||
       caller === "plugin" ||
       act === "snapshot" ||
+      act === "extract_article" ||
       act === "eval" ||
       act === "click" ||
       act === "fill"
@@ -1208,9 +1285,15 @@ function createBrowserManager({
               canGoForward: false,
               isLoading: false,
               sleeping: true,
+              url: entry.url,
+              navigationRevision: entry.navigationRevision,
             }
           }
-          return getNavState(entry.view.webContents)
+          return {
+            ...getNavState(entry.view.webContents),
+            url: entry.view.webContents.getURL?.() || entry.url,
+            navigationRevision: entry.navigationRevision,
+          }
         }
         case "devtools": {
           const entry = await ensureAwake(requireTab(args.tabId))
@@ -1299,6 +1382,38 @@ function createBrowserManager({
             args.timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
             "browser snapshot"
           )
+        }
+        case "extract_article": {
+          const entry = await ensureAwake(requireTab(args.tabId))
+          const script = buildExtractArticleScript({
+            includeCleanHtml: args.includeCleanHtml,
+            maxTextChars: args.maxTextChars,
+          })
+          const extracted = await withTimeout(
+            entry.view.webContents.executeJavaScript(script, true),
+            args.timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
+            "browser extract_article"
+          )
+          return {
+            ...(extracted && typeof extracted === "object" ? extracted : {}),
+            tabId: entry.tabId,
+            navigationRevision: entry.navigationRevision,
+          }
+        }
+        case "fetch_image": {
+          const entry = await ensureAwake(requireTab(args.tabId))
+          const wc = entry.view.webContents
+          const targetSession = wc.session || browserSession
+          const currentPageUrl = wc.getURL?.() || entry.url
+          return await fetchImageWithSession({
+            session: targetSession,
+            url: args.url,
+            referer: currentPageUrl,
+            maxBytes: args.maxBytes,
+            timeoutMs: args.timeoutMs,
+            allowTempFile: Boolean(args.allowTempFile),
+            preferTempFile: Boolean(args.preferTempFile),
+          })
         }
         case "click": {
           const entry = await ensureAwake(requireTab(args.tabId))
@@ -1428,7 +1543,153 @@ function createBrowserManager({
     }
   }
 
-  async function startStream(streamId, params = {}, sendFrame) {
+  /** 根据订阅者集合动态同步该 tabId 共享管线的采样间隔与画质。 */
+  const syncPipelineParams = (pipeline) => {
+    let maxFps = 1
+    let maxQuality = 35
+    for (const sub of pipeline.subscribers.values()) {
+      if (sub.fps > maxFps) maxFps = sub.fps
+      if (sub.quality > maxQuality) maxQuality = sub.quality
+    }
+    pipeline.quality = maxQuality
+    const nextIntervalMs = Math.max(50, Math.round(1000 / maxFps))
+    if (pipeline.intervalMs !== nextIntervalMs || !pipeline.timer) {
+      if (pipeline.timer) {
+        clearInterval(pipeline.timer)
+        pipeline.timer = null
+      }
+      pipeline.intervalMs = nextIntervalMs
+      pipeline.timer = setInterval(() => {
+        void pipeline.captureAndPush()
+      }, nextIntervalMs)
+      pipeline.timer.unref?.()
+    }
+  }
+
+  /** 判断订阅者当前是否处于 WS 发送背压状态。 */
+  const isSubscriberBackpressured = (sub) => {
+    if (typeof sub.isBackpressured !== "function") return false
+    try {
+      return Boolean(sub.isBackpressured(DEFAULT_STREAM_BACKPRESSURE_BYTES))
+    } catch {
+      return false
+    }
+  }
+
+  /** 获取或创建按 tabId 共享的抓帧管线。 */
+  const getOrCreateTabPipeline = (tabId) => {
+    const existing = tabPipelines.get(tabId)
+    if (existing) return existing
+
+    const pipeline = {
+      tabId,
+      subscribers: new Map(),
+      intervalMs: 0,
+      quality: 75,
+      timer: null,
+      inFlight: false,
+      stopped: false,
+      lastFrameBuf: null,
+      lastFrameBase64: null,
+      stop: () => {
+        pipeline.stopped = true
+        if (pipeline.timer) {
+          clearInterval(pipeline.timer)
+          pipeline.timer = null
+        }
+      },
+      captureAndPush: async () => {
+        if (
+          pipeline.stopped ||
+          disposed ||
+          pipeline.inFlight ||
+          pipeline.subscribers.size === 0
+        ) {
+          return
+        }
+        const current = tabs.get(tabId)
+        if (!current || !current.view) {
+          const ids = Array.from(pipeline.subscribers.keys())
+          for (const sid of ids) await stopStream(sid)
+          return
+        }
+
+        // 所有订阅者均处于背压状态时直接跳帧，避免无意义的截屏与编码开销
+        let hasReadySubscriber = false
+        for (const sub of pipeline.subscribers.values()) {
+          if (!isSubscriberBackpressured(sub)) {
+            hasReadySubscriber = true
+            break
+          }
+        }
+        if (!hasReadySubscriber) return
+
+        pipeline.inFlight = true
+        try {
+          const image = await current.view.webContents.capturePage()
+          if (pipeline.stopped || disposed || pipeline.subscribers.size === 0) {
+            return
+          }
+          const rawJpeg = image.toJPEG(pipeline.quality)
+          const jpegBuf = Buffer.isBuffer(rawJpeg)
+            ? rawJpeg
+            : Buffer.from(rawJpeg)
+          // 使用 Buffer.equals 按字节比对，画面未变时避免整帧 base64 编码与字符串比对
+          const unchanged =
+            pipeline.lastFrameBuf !== null &&
+            pipeline.lastFrameBuf.equals(jpegBuf)
+
+          const targets = []
+          for (const sub of pipeline.subscribers.values()) {
+            if (isSubscriberBackpressured(sub)) continue
+            if (!unchanged || sub.forceAllFrames || !sub.hasReceivedFrame) {
+              targets.push(sub)
+            }
+          }
+
+          if (!unchanged) {
+            pipeline.lastFrameBuf = jpegBuf
+            pipeline.lastFrameBase64 = null
+          }
+          if (targets.length === 0) return
+
+          // 仅在画面变化且至少存在一个未背压接收方时才编码 base64，多路订阅共享同一份字符串
+          if (pipeline.lastFrameBase64 === null) {
+            pipeline.lastFrameBase64 = jpegBuf.toString("base64")
+          }
+          const base64 = pipeline.lastFrameBase64
+
+          for (const sub of targets) {
+            sub.seq += 1
+            sub.hasReceivedFrame = true
+            try {
+              sub.sendFrame(
+                {
+                  tabId,
+                  mime: "image/jpeg",
+                  data: base64,
+                  width: current.bounds.width,
+                  height: current.bounds.height,
+                  url: current.url,
+                  title: current.title,
+                  seq: sub.seq,
+                },
+                false
+              )
+            } catch {}
+          }
+        } catch {
+        } finally {
+          pipeline.inFlight = false
+        }
+      },
+    }
+
+    tabPipelines.set(tabId, pipeline)
+    return pipeline
+  }
+
+  async function startStream(streamId, params = {}, sendFrame, options = {}) {
     if (disposed) throw new Error("BrowserManager has been disposed")
     if (!streamId) throw new Error("streamId is required")
     if (typeof sendFrame !== "function")
@@ -1450,70 +1711,75 @@ function createBrowserManager({
     const fps = Math.max(1, Math.min(15, Number(params.fps) || 6))
     const quality = Math.max(35, Math.min(95, Math.round(params.quality ?? 75)))
     const forceAllFrames = Boolean(params.forceAllFrames)
-    const intervalMs = Math.max(50, Math.round(1000 / fps))
+    const isBackpressured =
+      typeof options?.isBackpressured === "function"
+        ? options.isBackpressured
+        : typeof params.isBackpressured === "function"
+          ? params.isBackpressured
+          : null
 
-    let stopped = false,
-      inFlight = false,
-      lastFrameData = null,
-      seq = 0
-
-    const captureAndPush = async () => {
-      if (stopped || disposed || inFlight) return
-      const current = tabs.get(tabId)
-      if (!current || !current.view) {
-        await stopStream(streamId)
-        return
-      }
-      inFlight = true
-      try {
-        const image = await current.view.webContents.capturePage()
-        if (stopped || disposed) return
-        const base64 = image.toJPEG(quality).toString("base64")
-        if (!forceAllFrames && lastFrameData === base64) return
-        lastFrameData = base64
-        seq += 1
-        sendFrame(
-          {
-            tabId,
-            mime: "image/jpeg",
-            data: base64,
-            width: current.bounds.width,
-            height: current.bounds.height,
-            url: current.url,
-            title: current.title,
-            seq,
-          },
-          false
-        )
-      } catch {
-      } finally {
-        inFlight = false
-      }
+    const subscriber = {
+      streamId,
+      tabId: entry.tabId,
+      fps,
+      quality,
+      forceAllFrames,
+      isBackpressured,
+      sendFrame,
+      seq: 0,
+      hasReceivedFrame: false,
     }
 
-    const timer = setInterval(() => {
-      void captureAndPush()
-    }, intervalMs)
-    timer.unref?.()
-    streams.set(streamId, {
-      timer,
-      tabId: entry.tabId,
-      sendFrame,
-      stop: () => {
-        stopped = true
-        clearInterval(timer)
-      },
-    })
-    await captureAndPush()
+    const pipeline = getOrCreateTabPipeline(entry.tabId)
+    pipeline.subscribers.set(streamId, subscriber)
+    streams.set(streamId, subscriber)
+    syncPipelineParams(pipeline)
+
+    // 已有缓存帧时直接向新订阅者回放首帧，避免重复 capturePage()
+    if (pipeline.lastFrameBuf !== null) {
+      if (!isSubscriberBackpressured(subscriber)) {
+        if (pipeline.lastFrameBase64 === null) {
+          pipeline.lastFrameBase64 = pipeline.lastFrameBuf.toString("base64")
+        }
+        subscriber.seq += 1
+        subscriber.hasReceivedFrame = true
+        try {
+          subscriber.sendFrame(
+            {
+              tabId: entry.tabId,
+              mime: "image/jpeg",
+              data: pipeline.lastFrameBase64,
+              width: entry.bounds.width,
+              height: entry.bounds.height,
+              url: entry.url,
+              title: entry.title,
+              seq: subscriber.seq,
+            },
+            false
+          )
+        } catch {}
+      }
+    } else {
+      await pipeline.captureAndPush()
+    }
   }
 
   async function stopStream(streamId) {
-    const stream = streams.get(streamId)
-    if (!stream) return
+    const subscriber = streams.get(streamId)
+    if (!subscriber) return
     streams.delete(streamId)
-    stream.stop()
+    const pipeline = tabPipelines.get(subscriber.tabId)
+    if (pipeline) {
+      pipeline.subscribers.delete(streamId)
+      if (pipeline.subscribers.size === 0) {
+        pipeline.stop()
+        tabPipelines.delete(subscriber.tabId)
+      } else {
+        syncPipelineParams(pipeline)
+      }
+    }
     try {
-      stream.sendFrame({ tabId: stream.tabId, stopped: true }, true)
+      subscriber.sendFrame({ tabId: subscriber.tabId, stopped: true }, true)
     } catch {}
   }
 
@@ -1524,7 +1790,8 @@ function createBrowserManager({
       clearInterval(sleepSweepTimer)
       sleepSweepTimer = null
     }
-    for (const stream of streams.values()) stream.stop()
+    for (const pipeline of tabPipelines.values()) pipeline.stop()
+    tabPipelines.clear()
     streams.clear()
     const win = getWindow()
     for (const entry of tabs.values()) destroyView(win, entry.view)
@@ -1545,10 +1812,21 @@ function createBrowserManager({
 module.exports = {
   DEFAULT_PARTITION,
   DEFAULT_AUTO_SLEEP_MS,
+  DEFAULT_IMAGE_MAX_BYTES,
+  DEFAULT_IMAGE_TIMEOUT_MS,
+  DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS,
+  DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS,
+  DEFAULT_STREAM_BACKPRESSURE_BYTES,
+  SNAPSHOT_SCRIPT,
   CONTROL_ACTIONS,
   REMOTE_ACTIONS,
   normalizeBrowserUrl,
   resolveBrowserSelector,
   isHostExcluded,
+  isBlockedPrivateHost,
+  validateImageFetchUrl,
+  decodeDataImageUrl,
+  fetchImageWithSession,
+  buildExtractArticleScript,
   createBrowserManager,
 }

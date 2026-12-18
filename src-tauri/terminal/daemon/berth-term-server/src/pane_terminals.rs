@@ -187,13 +187,15 @@ pub(crate) struct KilledPaneHookContext {
     pub(crate) window_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct KilledPaneResult {
     pub(crate) response: KillPaneResponse,
     pub(crate) hook_context: KilledPaneHookContext,
     pub(crate) session_destroyed: bool,
     pub(crate) removed_session_id: Option<u32>,
     pub(crate) removed_pane_ids: Vec<PaneId>,
+    /// 已从 `PaneTerminalStore` 移出、待在释放 `HandlerState` 锁后于 `spawn_blocking` 中终止的终端。
+    pub(crate) removed_terminals: Vec<crate::pane_terminal_process::PaneTerminal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -97,6 +97,33 @@ pub enum InvokeResponse {
     Err(InvokeError),
 }
 
+/// 远程访问下无需本地桌面壳即可静默响应的纯桌面壳命令清单（唯一真源，供宿主与防漂移测试共用）。
+pub const REMOTE_DESKTOP_NOOP_COMMANDS: &[&str] = &[
+    "app_update_state",
+    "update_appearance_mode",
+    "set_tray_locale",
+    "update_traffic_light_position",
+    "send_notification",
+];
+
+/// 处理远程访问下无需本地桌面壳即可静默响应的桌面命令；非此类命令返回 `None`。
+pub fn remote_desktop_noop(cmd: &str) -> Option<InvokeResponse> {
+    match cmd {
+        // 远程浏览器查询桌面更新器状态时返回空闲态，避免无意义告警
+        "app_update_state" => Some(InvokeResponse::Ok(InvokeResponseBody::Json(
+            r#"{"seq":0,"status":"idle"}"#.to_owned(),
+        ))),
+        // 桌面外观/托盘/红绿灯/系统通知命令仅作用于本地壳，远程端安全忽略
+        "update_appearance_mode"
+        | "set_tray_locale"
+        | "update_traffic_light_position"
+        | "send_notification" => Some(InvokeResponse::Ok(InvokeResponseBody::Json(
+            "null".to_owned(),
+        ))),
+        _ => None,
+    }
+}
+
 pub type Pending = Pin<Box<dyn Future<Output = InvokeResponse> + Send>>;
 
 #[async_trait::async_trait]

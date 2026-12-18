@@ -7,6 +7,7 @@ use super::super::{
 };
 use crate::hook_runtime::PendingInlineHookFormat;
 use crate::pane_io::AttachControl;
+use crate::pane_terminal_process::terminate_pane_terminals_blocking;
 use crate::pane_terminals::HandlerState;
 use crate::terminal::validate_process_command;
 
@@ -225,6 +226,7 @@ impl RequestHandler {
             session_destroyed,
             removed_subscription_keys,
             removed_pane_ids,
+            removed_terminals,
         ) = {
             let mut state = self.state.lock().await;
             let removed_subscription_keys = state
@@ -269,6 +271,7 @@ impl RequestHandler {
                         result.session_destroyed,
                         removed_subscription_keys,
                         result.removed_pane_ids,
+                        result.removed_terminals,
                     )
                 }
                 Err(error) => (
@@ -278,9 +281,13 @@ impl RequestHandler {
                     false,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 ),
             }
         };
+
+        // 释放全局 HandlerState 锁后再在阻塞线程池中终止子进程。
+        terminate_pane_terminals_blocking(removed_terminals).await;
 
         if !removed_pane_ids.is_empty() {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);

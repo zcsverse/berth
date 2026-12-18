@@ -6,6 +6,7 @@ const { EventEmitter } = require("node:events")
 const {
   DEFAULT_PARTITION,
   DEFAULT_AUTO_SLEEP_MS,
+  SNAPSHOT_SCRIPT,
   createBrowserManager,
   normalizeBrowserUrl,
   resolveBrowserSelector,
@@ -17,6 +18,8 @@ function createMockEnv({
   mainUrl = "berth-app://app/",
   hostBaseUrl = "http://127.0.0.1:45678",
   sleepPolicy,
+  dirtyExemptionInitialBackoffMs,
+  dirtyExemptionMaxBackoffMs,
 } = {}) {
   let nextWcId = 100
   const createdViews = []
@@ -58,6 +61,7 @@ function createMockEnv({
       this.scrollPosition = { x: 0, y: 0 }
       this.restoredScrolls = []
       this.dirtyFormResult = null // 默认 null（无法判断），测试可设为 { dirty: false } / { dirty: true } / "throw"
+      this.dirtyFormCheckCount = 0
 
       this.navigationHistory = {
         canGoBack: () => this.historyIndex > 0,
@@ -180,6 +184,7 @@ function createMockEnv({
         }
       }
       if (s.includes("window.onbeforeunload") && s.includes("defaultChecked")) {
+        this.dirtyFormCheckCount += 1
         if (this.dirtyFormResult === "throw") throw new Error("CSP blocked")
         if (this.dirtyFormResult !== null) return this.dirtyFormResult
       }
@@ -251,6 +256,8 @@ function createMockEnv({
     mainWindow,
     hostBaseUrl,
     sleepPolicy,
+    dirtyExemptionInitialBackoffMs,
+    dirtyExemptionMaxBackoffMs,
     sendBrowserEvent: (event, payload) => events.push({ event, payload }),
     electron: {
       WebContentsView: MockWebContentsView,
@@ -357,6 +364,8 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
     canGoBack: true,
     canGoForward: false,
     isLoading: false,
+    url: "https://example.com/docs",
+    navigationRevision: 2,
   })
 
   await manager.handleAction("back", { tabId: "browser:t1" })
@@ -365,6 +374,8 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
     canGoBack: false,
     canGoForward: true,
     isLoading: false,
+    url: "https://example.com/",
+    navigationRevision: 2,
   })
 
   await manager.handleAction("forward", { tabId: "browser:t1" })
@@ -554,10 +565,10 @@ test("Phase 3：截图、受控 JS 注入、Console、Click/Fill、权限边界�
   })
   const wc = createdViews[0].webContents
 
-  // Console 事件收集（忽略 info=1，保留 warn=2 与 error=3）
-  wc.emit("console-message", {}, 1, "ignored info")
-  wc.emit("console-message", {}, 2, "warn msg")
-  wc.emit("console-message", {}, 3, "error msg")
+  // Console 事件收集（忽略 info，保留 warning 与 error）
+  wc.emit("console-message", { level: "info", message: "ignored info" })
+  wc.emit("console-message", { level: "warning", message: "warn msg" })
+  wc.emit("console-message", { level: "error", message: "error msg" })
   const logs = await manager.handleAction("console", { tabId: "browser:main" })
   assert.equal(logs.length, 2)
   assert.equal(logs[0].level, "warn")
@@ -1134,4 +1145,244 @@ test("R11 安全豁免白名单：5 类场景均不得被自动销毁", async ()
   assert.equal(byId.get("t:dirty").webContents.isDestroyed(), false)
 
   manager.dispose()
+})
+
+test("P0-7：startStream 按 tabId 共享抓帧管线、Buffer.equals 跳重与 WS 背压丢帧", async () => {
+  const { manager, createdViews } = createMockEnv()
+
+  await manager.handleAction("open", {
+    tabId: "browser:shared",
+    url: "https://example.com/live",
+    width: 960,
+    height: 600,
+    visible: true,
+  })
+  const wc = createdViews[0].webContents
+
+  // 1. 画面不变时：两路订阅共享同一管线与单次 capturePage()，且只编码一次 base64
+  wc.fixedFrame = "static-scene"
+  let jpegCalls = 0
+  let base64Calls = 0
+  const origCapture = wc.capturePage.bind(wc)
+  wc.capturePage = async () => {
+    const img = await origCapture()
+    return {
+      toJPEG: (q) => {
+        jpegCalls += 1
+        const buf = img.toJPEG(q)
+        const origToString = buf.toString.bind(buf)
+        buf.toString = (...args) => {
+          if (args[0] === "base64") base64Calls += 1
+          return origToString(...args)
+        }
+        return buf
+      },
+    }
+  }
+
+  const frames1 = []
+  const frames2 = []
+  await manager.startStream(
+    "s-1",
+    { tabId: "browser:shared", fps: 15, quality: 75 },
+    (payload, done) => frames1.push({ payload, done })
+  )
+  await manager.startStream(
+    "s-2",
+    { tabId: "browser:shared", fps: 10, quality: 70 },
+    (payload, done) => frames2.push({ payload, done })
+  )
+
+  // s-2 加入时直接复用缓存首帧，不触发第二次 capturePage / base64
+  assert.equal(frames1.length, 1)
+  assert.equal(frames2.length, 1)
+  assert.equal(frames1[0].payload.data, frames2[0].payload.data)
+  assert.equal(wc.frameCounter, 1)
+  assert.equal(jpegCalls, 1)
+  assert.equal(base64Calls, 1)
+
+  // 等待多轮定时采帧，画面字节不变：capturePage 继续轮询，但 Buffer.equals 命中后绝不重编 base64 或推帧
+  await new Promise((r) => setTimeout(r, 160))
+  assert.ok(wc.frameCounter >= 2)
+  assert.equal(frames1.length, 1)
+  assert.equal(frames2.length, 1)
+  assert.equal(base64Calls, 1, "画面未变化时不得重复执行 toString('base64')")
+
+  // 2. 画面变化时：两路同时收到新帧，但只编码一次 base64
+  wc.fixedFrame = "scene-2"
+  await new Promise((r) => setTimeout(r, 100))
+  assert.equal(frames1.length, 2)
+  assert.equal(frames2.length, 2)
+  assert.equal(frames1[1].payload.data, frames2[1].payload.data)
+  assert.equal(base64Calls, 2)
+
+  // 3. 背压丢帧：仅 s-3 处于背压时跳过 s-3 且不影响 s-1；全部背压时连 capturePage 都跳过
+  let bp1 = false
+  let bp3 = true
+  await manager.stopStream("s-2")
+  await manager.stopStream("s-1")
+
+  const bpFramesA = []
+  const bpFramesB = []
+  wc.fixedFrame = null // 每帧递增
+  await manager.startStream(
+    "bp-a",
+    { tabId: "browser:shared", fps: 15 },
+    (payload, done) => bpFramesA.push({ payload, done }),
+    { isBackpressured: () => bp1 }
+  )
+  await manager.startStream(
+    "bp-b",
+    { tabId: "browser:shared", fps: 15 },
+    (payload, done) => bpFramesB.push({ payload, done }),
+    { isBackpressured: () => bp3 }
+  )
+
+  await new Promise((r) => setTimeout(r, 120))
+  assert.ok(bpFramesA.length >= 2, "未背压订阅者应持续收帧")
+  assert.equal(bpFramesB.length, 0, "背压中的订阅者应跳帧")
+
+  // 全部订阅者背压时跳过 capturePage
+  bp1 = true
+  const capturesBeforeFullBp = wc.frameCounter
+  await new Promise((r) => setTimeout(r, 160))
+  assert.equal(
+    wc.frameCounter,
+    capturesBeforeFullBp,
+    "全部订阅者背压时应直接跳过 capturePage()"
+  )
+
+  // 解除背压后恢复推帧
+  bp3 = false
+  await new Promise((r) => setTimeout(r, 120))
+  assert.ok(bpFramesB.length >= 1, "解除背压后应恢复推帧")
+
+  await manager.stopStream("bp-a")
+  await manager.stopStream("bp-b")
+  manager.dispose()
+})
+
+test("P1-8：sweepIdleTabs 脏表单豁免指数退避，且在激活或导航时重置", async () => {
+  const { manager, createdViews } = createMockEnv({
+    sleepPolicy: {
+      enabled: true,
+      idleTimeoutMs: 25,
+      checkIntervalMs: 15,
+    },
+    dirtyExemptionInitialBackoffMs: 80,
+    dirtyExemptionMaxBackoffMs: 320,
+  })
+
+  await manager.handleAction("open", {
+    tabId: "browser:dirty-backoff",
+    url: "https://example.com/form",
+    width: 800,
+    height: 600,
+    visible: false,
+  })
+  const wc = createdViews[0].webContents
+  wc.dirtyFormResult = { dirty: true, reason: "input-value" }
+
+  // 首次超闲置阈值后执行 1 次脏表单检查，随后在 80ms 退避窗口内不再重复注入 JS
+  await new Promise((r) => setTimeout(r, 70))
+  assert.equal(wc.dirtyFormCheckCount, 1, "退避窗口内不应每 15ms 重复注入检查")
+
+  // 等待超过首次 80ms 退避，应触发第 2 次检查并进入 160ms 退避窗口
+  await new Promise((r) => setTimeout(r, 70))
+  assert.equal(wc.dirtyFormCheckCount, 2)
+
+  // 在 160ms 二级退避窗口内保持静止
+  await new Promise((r) => setTimeout(r, 90))
+  assert.equal(
+    wc.dirtyFormCheckCount,
+    2,
+    "指数退避至 160ms 后窗口内不应触发第 3 次检查"
+  )
+
+  // 发生导航后退避应立即重置，并在表单变干净后正常进入自动休眠
+  wc.dirtyFormResult = { dirty: false }
+  wc.emit("did-navigate", {}, "https://example.com/submitted")
+
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(wc.isDestroyed(), true, "导航重置退避且表单变干净后应自动休眠")
+
+  // 再测激活重置：新建一个脏表单 Tab，进入退避后激活再隐藏应重置退避
+  await manager.handleAction("open", {
+    tabId: "browser:dirty-activate",
+    url: "https://example.com/form2",
+    width: 800,
+    height: 600,
+    visible: false,
+  })
+  const wc2 = createdViews[1].webContents
+  wc2.dirtyFormResult = { dirty: true, reason: "textarea-value" }
+
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(wc2.dirtyFormCheckCount, 1)
+
+  // 激活后表单变干净再切后台，应按正常 idleTimeoutMs 检查并休眠（不等 80ms 退避）
+  await manager.handleAction("bounds", {
+    tabId: "browser:dirty-activate",
+    visible: true,
+  })
+  wc2.dirtyFormResult = { dirty: false }
+  await manager.handleAction("bounds", {
+    tabId: "browser:dirty-activate",
+    visible: false,
+  })
+
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(wc2.isDestroyed(), true, "激活重置退避后应按正常超时自动休眠")
+
+  manager.dispose()
+})
+
+test("P1-9：SNAPSHOT_SCRIPT 先只读收集再批量 setAttribute，消除 Layout Thrashing", () => {
+  const { JSDOM } = require("jsdom")
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <main>
+        <a href="https://example.com/1">Link One</a>
+        <button aria-label="Submit">Submit</button>
+        <input type="text" placeholder="Search" />
+        <button style="display:none">Hidden</button>
+        <a href="https://example.com/2">Link Two</a>
+      </main>
+    </body></html>`,
+    { url: "https://example.com/", runScripts: "outside-only" }
+  )
+
+  const ops = []
+  const origGetRect = dom.window.Element.prototype.getBoundingClientRect
+  const origSetAttr = dom.window.Element.prototype.setAttribute
+
+  dom.window.Element.prototype.getBoundingClientRect = function (...args) {
+    ops.push("read:rect")
+    const rect = origGetRect.apply(this, args)
+    // JSDOM 默认宽高为 0，这里模拟可见元素非零几何尺寸
+    return { ...rect, width: 100, height: 24 }
+  }
+  dom.window.Element.prototype.setAttribute = function (name, value) {
+    if (name === "data-berth-ref") ops.push(`write:${value}`)
+    return origSetAttr.call(this, name, value)
+  }
+
+  const snap = dom.window.eval(SNAPSHOT_SCRIPT)
+  assert.equal(snap.elements.length, 4)
+
+  const firstWriteIdx = ops.findIndex((op) => op.startsWith("write:"))
+  const lastReadIdx = ops.lastIndexOf("read:rect")
+  assert.ok(firstWriteIdx > 0, "应存在 data-berth-ref 写入")
+  assert.ok(
+    lastReadIdx < firstWriteIdx,
+    `所有只读几何查询应在首次 setAttribute 之前完成，实际序列: ${ops.join(",")}`
+  )
+
+  // 验证 DOM 上已批量写好 data-berth-ref
+  const marked = dom.window.document.querySelectorAll("[data-berth-ref]")
+  assert.equal(marked.length, 4)
+  assert.equal(marked[0].getAttribute("data-berth-ref"), "e1")
+  assert.equal(marked[3].getAttribute("data-berth-ref"), "e4")
+
+  dom.window.close()
 })

@@ -22,7 +22,12 @@ use crate::pane_terminals::{
 enum PaneWindowOutcome {
     Resized(WindowTarget, Vec<SessionName>),
     Killed(SessionName, KilledWindowResult),
-    ClosedSession(SessionName, Vec<PaneId>, QueuedLifecycleEvent),
+    ClosedSession(
+        SessionName,
+        Vec<PaneId>,
+        QueuedLifecycleEvent,
+        Vec<crate::pane_terminal_process::PaneTerminal>,
+    ),
 }
 
 impl RequestHandler {
@@ -162,12 +167,13 @@ impl RequestHandler {
                                     session_name
                                 )));
                             }
-                            let (pane_ids, event) =
+                            let (pane_ids, event, removed_terminals) =
                                 remove_session_locked(&mut state, &session_name)?;
                             Ok(PaneWindowOutcome::ClosedSession(
                                 session_name,
                                 pane_ids,
                                 event,
+                                removed_terminals,
                             ))
                         } else {
                             let killed = state.kill_window(window, false)?;
@@ -202,7 +208,14 @@ impl RequestHandler {
             Ok(PaneWindowOutcome::Killed(session_name, killed)) => {
                 self.finish_kill_window(session_name, killed).await
             }
-            Ok(PaneWindowOutcome::ClosedSession(session_name, pane_ids, event)) => {
+            Ok(PaneWindowOutcome::ClosedSession(
+                session_name,
+                pane_ids,
+                event,
+                removed_terminals,
+            )) => {
+                crate::pane_terminal_process::terminate_pane_terminals_blocking(removed_terminals)
+                    .await;
                 self.exit_attached_session(&session_name).await;
                 self.cancel_session_silence_timers(&session_name).await;
                 self.forget_pane_snapshot_coalescers(&pane_ids);

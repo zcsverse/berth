@@ -4514,7 +4514,23 @@
     "agentExcerpt": "Page text excerpt:",
     "remoteInputPlaceholder": "Type into page…",
     "remoteSendEnter": "Send & Enter",
-    "remoteBackspace": "Backspace"
+    "remoteBackspace": "Backspace",
+    "saveToSource": "Save to Sources",
+    "saveSourceTitle": "Save to Sources",
+    "saveSourceFolder": "Folder",
+    "saveSourceFolderPlaceholder": "e.g. Learning/Sources",
+    "saveSourceDownloadImages": "Download images",
+    "saveSourceArchiveOriginal": "Save offline original",
+    "saveSourceCancel": "Cancel",
+    "saveSourceSubmit": "Save",
+    "saveSourceClose": "Close",
+    "saveSourcePageChanged": "Page changed during capture; save aborted.",
+    "saveSourceUnchanged": "Already up to date; no duplicate created.",
+    "saveSourceConflict": "An existing note for this URL has changed.",
+    "saveSourceSaveAsNew": "Save as New",
+    "saveSourceUpdateExisting": "Update Existing",
+    "saveSourcePartial": "Saved with warnings.",
+    "saveSourceImagesSummary": "Images: {succeeded} / {total}"
   },
   "Office": {
     "toolbar": {

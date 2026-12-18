@@ -814,3 +814,103 @@ fn from_sequence_marks_gap_when_ahead_of_server_watermark() {
     assert!(receiver.cursor().missed_events() > 0);
     assert_eq!(receiver.cursor().next_sequence(), 1);
 }
+
+#[tokio::test]
+async fn cursor_batch_truncates_by_byte_budget_and_resumes_without_loss() {
+    let handler = RequestHandler::new();
+    let chunk_size = 2 * 1024 * 1024; // 2 MiB，每批上限 4 MiB 最多容纳 2 条
+    let sender = pane_output_channel_with_limits(16, 16 * 1024 * 1024);
+    let receiver = sender.subscribe();
+    let id = handler.insert_test_output_subscription(1, test_pane(1), receiver);
+
+    sender.send(vec![b'a'; chunk_size]);
+    sender.send(vec![b'b'; chunk_size]);
+    sender.send(vec![b'c'; chunk_size]);
+
+    let first = handler
+        .handle_pane_output_cursor(
+            1,
+            PaneOutputCursorRequest {
+                subscription_id: id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    let Response::PaneOutputCursor(first) = first else {
+        panic!("expected cursor batch, got {first:?}");
+    };
+    assert!(first.limited, "达到字节上限时应标记 limited=true");
+    assert_eq!(first.events.len(), 2);
+    assert_eq!(first.events[0].sequence, 0);
+    assert_eq!(first.events[0].bytes.len(), chunk_size);
+    assert_eq!(first.events[1].sequence, 1);
+    assert_eq!(first.events[1].bytes.len(), chunk_size);
+    assert_eq!(first.cursor.next_sequence, 2);
+
+    let second = handler
+        .handle_pane_output_cursor(
+            1,
+            PaneOutputCursorRequest {
+                subscription_id: id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    let Response::PaneOutputCursor(second) = second else {
+        panic!("expected resumed cursor batch, got {second:?}");
+    };
+    assert!(!second.limited);
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].sequence, 2);
+    assert_eq!(second.events[0].bytes.len(), chunk_size);
+    assert!(second.events[0].bytes.iter().all(|&b| b == b'c'));
+    assert_eq!(second.cursor.next_sequence, 3);
+}
+
+#[tokio::test]
+async fn cursor_batch_advances_single_oversized_event_without_stalling() {
+    let handler = RequestHandler::new();
+    let oversized_len = super::MAX_CURSOR_BATCH_BYTES + 1024;
+    let sender = pane_output_channel_with_limits(8, oversized_len * 2);
+    let receiver = sender.subscribe_for_start(PaneOutputSubscriptionStart::Oldest, true);
+    let id = handler.insert_test_output_subscription(1, test_pane(1), receiver);
+
+    sender.send(vec![b'x'; oversized_len]);
+    sender.send(b"tail-after-oversized".to_vec());
+
+    let first = handler
+        .handle_pane_output_cursor(
+            1,
+            PaneOutputCursorRequest {
+                subscription_id: id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    let Response::PaneOutputCursor(first) = first else {
+        panic!("expected cursor batch, got {first:?}");
+    };
+    assert!(first.limited, "后续仍有事件被字节上限截断应标记 limited=true");
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].sequence, 0);
+    assert_eq!(first.events[0].bytes.len(), oversized_len);
+    assert_eq!(first.cursor.next_sequence, 1);
+
+    let second = handler
+        .handle_pane_output_cursor(
+            1,
+            PaneOutputCursorRequest {
+                subscription_id: id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    let Response::PaneOutputCursor(second) = second else {
+        panic!("expected tail cursor batch, got {second:?}");
+    };
+    assert!(!second.limited);
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].sequence, 1);
+    assert_eq!(second.events[0].bytes, b"tail-after-oversized");
+    assert_eq!(second.cursor.next_sequence, 2);
+}

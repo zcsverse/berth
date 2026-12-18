@@ -129,6 +129,120 @@ const LAG_RECORD_MS = 200
 // 若静默期间主线程阻塞超过该阈值，给予一次宽限探测再决定是否判死，避免主线程卡顿引发假断线重连雪崩。
 const LAG_GRACE_THRESHOLD_MS = DEAD_MS / 2
 
+// 模块级共享主线程卡顿采样器：多 session 复用单个 250ms 定时器，页面切后台时暂停。
+const sharedLagStalls = []
+let sharedLagRefCount = 0
+let sharedLagTimer = null
+let sharedLagTickAt = 0
+let sharedLagVisibilityInstalled = false
+
+function isDocumentHidden() {
+  return (
+    typeof document !== "undefined" &&
+    (Boolean(document.hidden) || document.visibilityState === "hidden")
+  )
+}
+
+function startSharedLagTimer() {
+  if (
+    sharedLagTimer !== null ||
+    sharedLagRefCount === 0 ||
+    isDocumentHidden()
+  ) {
+    return
+  }
+  sharedLagTickAt = performance.now()
+  sharedLagTimer = setInterval(() => {
+    const now = performance.now()
+    const late = now - sharedLagTickAt - LAG_TICK_MS
+    sharedLagTickAt = now
+    if (late < LAG_RECORD_MS) return
+    sharedLagStalls.push([now, late])
+    if (sharedLagStalls.length > 32) sharedLagStalls.shift()
+  }, LAG_TICK_MS)
+}
+
+function stopSharedLagTimer() {
+  if (sharedLagTimer !== null) {
+    clearInterval(sharedLagTimer)
+    sharedLagTimer = null
+  }
+}
+
+function onSharedLagVisibilityChange() {
+  if (sharedLagRefCount === 0) return
+  if (isDocumentHidden()) {
+    stopSharedLagTimer()
+  } else {
+    startSharedLagTimer()
+  }
+}
+
+function acquireSharedLagSampler() {
+  sharedLagRefCount += 1
+  if (sharedLagRefCount === 1) {
+    sharedLagStalls.length = 0
+    sharedLagTickAt = performance.now()
+    if (!sharedLagVisibilityInstalled && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onSharedLagVisibilityChange)
+      sharedLagVisibilityInstalled = true
+    }
+    startSharedLagTimer()
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    sharedLagRefCount = Math.max(0, sharedLagRefCount - 1)
+    if (sharedLagRefCount === 0) {
+      stopSharedLagTimer()
+      sharedLagStalls.length = 0
+      if (sharedLagVisibilityInstalled && typeof document !== "undefined") {
+        document.removeEventListener(
+          "visibilitychange",
+          onSharedLagVisibilityChange
+        )
+        sharedLagVisibilityInstalled = false
+      }
+    }
+  }
+}
+
+// `since` 之后最长的卡顿（含此刻仍在卡的部分）。
+function worstLag(since) {
+  let worst =
+    sharedLagTimer !== null
+      ? Math.max(0, performance.now() - sharedLagTickAt - LAG_TICK_MS)
+      : 0
+  for (const [at, late] of sharedLagStalls) {
+    if (at > since) worst = Math.max(worst, late)
+  }
+  return Math.round(worst)
+}
+
+function isLoopbackUrl(raw) {
+  try {
+    const fallback = typeof location !== "undefined" ? location.href : undefined
+    const parsed = raw
+      ? new URL(raw, fallback)
+      : fallback
+        ? new URL(fallback)
+        : null
+    if (!parsed) return false
+    // `/__berth/device/<id>` 经本机宿主代理到远端设备，不属于纯本机回环。
+    if (parsed.pathname.startsWith("/__berth/device/")) return false
+    const host = parsed.hostname.toLowerCase()
+    return (
+      host === "127.0.0.1" ||
+      host === "localhost" ||
+      host === "::1" ||
+      host === "[::1]"
+    )
+  } catch {
+    return false
+  }
+}
+
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 // 能解 deflate-raw 就让宿主压缩终端输出（iOS Safari 16.4+、WebKitGTK）。
@@ -486,7 +600,14 @@ function muxStreamForBase(base, page, hostOrigin) {
  *   登录失效，页面要重拉状态；终端已各自重新同步；
  * - `onState(open, error)`：线路通断；
  * - `notice(text)`：给用户的一句提示；
- * - `stall(ms)`：前台时每秒一次，线路已卡住多久（未到 STALL_SHOW_MS 为 0）。
+ * - `stall(ms)`：前台时每秒一次，线路已卡住多久（未到 STALL_SHOW_MS 为 0）；
+ * - `liveness`（可选）：线路通断由别处（如本机宿主的设备可达状态）权威给出，本会话不自己探测。
+ *   `subscribe(cb)` 返回退订函数，`cb({ state, reason? })` 的 `state` 为 `online` / `connecting` /
+ *   `offline` / `unavailable`；`recheck()` 请对方复核（传输出错、调用因不通快速失败时调用，同一 tick 合并一次；
+ *   结果仍经 `cb` 到达，限频归对方）。给了它：
+ *   不发命令线 HTTP ping、不退避探测；`online` 才放行调用、建事件流与终端专线；`connecting` 时调用排队
+ *   （沿用原超时）；`offline` / `unavailable` 时新发与排队的调用立即以带 `code`（`reason`，缺省
+ *   `device.notConnected`）的错误失败，事件流与终端专线断了不重连，等到 `online` 立即重连。
  */
 export function createRemoteSession(options) {
   const page = safeRandomUUID()
@@ -589,37 +710,53 @@ export function createRemoteSession(options) {
   }
   // 最近一次转入后台的时刻：期间挂起的调用不算慢（手机锁屏动辄几分钟）。
   let hiddenAt = 0
-  const foreground = () => document.visibilityState === "visible"
-  // 主线程卡顿：每 LAG_TICK_MS 一跳，晚到的部分记成一次卡顿（结束时刻、时长）。断线日志带上
-  // 自上次收到数据以来最长的一次，区分是页面卡住没处理数据，还是线路上真的没数据。
-  const stalls = []
-  let tickAt = performance.now()
+  const foreground = () => !isDocumentHidden()
   // dispose 之后：定时器与全局监听全部撤掉，不再重连 / 探测，调用一律中止。
   let disposed = false
   const life = new AbortController()
   const intervals = []
-  intervals.push(
-    setInterval(() => {
-      const now = performance.now()
-      const late = now - tickAt - LAG_TICK_MS
-      tickAt = now
-      if (late < LAG_RECORD_MS) return
-      stalls.push([now, late])
-      if (stalls.length > 32) stalls.shift()
-    }, LAG_TICK_MS)
-  )
-  // `since` 之后最长的卡顿（含此刻仍在卡的部分）。
-  function worstLag(since) {
-    let worst = Math.max(0, performance.now() - tickAt - LAG_TICK_MS)
-    for (const [at, late] of stalls)
-      if (at > since) worst = Math.max(worst, late)
-    return Math.round(worst)
+  // 复用模块级全局主线程卡顿采样器，避免多 session 各自挂起 250ms 定时器。
+  const releaseLagSampler = acquireSharedLagSampler()
+  // 本机回环判断：显式传入 `options.isLoopback` 优先；否则在直连（无自定义 `request`）且目标为回环地址时跳过每 2s HTTP ping。
+  const isLoopbackSession = () => {
+    if (typeof options.isLoopback === "boolean") return options.isLoopback
+    if (options.request) return false
+    if (resolvedBaseOrigin) return isLoopbackUrl(resolvedBaseOrigin)
+    try {
+      const value = options.base()
+      if (typeof value === "string") return isLoopbackUrl(value)
+    } catch {
+      // 忽略，按非回环处理
+    }
+    return false
+  }
+
+  // 线路通断的外部权威（见文档 `liveness`）；没有时本会话自己探测。
+  const liveness = options.liveness ?? null
+  // 外部给出的最近状态；`lineError` 是 offline / unavailable 时调用失败用的错误，其余为 null。
+  let lineState = null
+  let lineError = null
+  // 排队等线路、要在 offline / unavailable 时立即失败的调用。
+  const failers = new Set()
+  // 调用因 offline / unavailable 快速失败时请权威复核（对方 GUI 后启动，用户再点一下就能恢复）；
+  // 同一 tick 里多个调用失败只请一次。频率由权威把关（宿主 `device.reconnect` 按设备 10 秒限频）。
+  let recheckQueued = false
+  function lineFailed(error) {
+    if (liveness && !recheckQueued && !disposed) {
+      recheckQueued = true
+      setTimeout(() => {
+        recheckQueued = false
+        if (!disposed) liveness.recheck()
+      }, 0)
+    }
+    return error
   }
 
   // —— 命令线的通断：收到宿主的任何回音（命令结果、ping、事件）即为通 ——
+  // 有 `liveness` 时只有它报 `online` 才算通；建会话时先当作断着，调用等它的第一个状态。
   let up = false
   let lastContact = performance.now()
-  let lostAt = null
+  let lostAt = liveness ? performance.now() : null
   let commandLagGraceUsed = false
   let commandsGen = 0
   let commandsAttempts = 0
@@ -630,6 +767,7 @@ export function createRemoteSession(options) {
     lastContact = performance.now()
     commandLagGraceUsed = false
     if (up) return
+    if (liveness && lineState?.state !== "online") return
     up = true
     commandsGen += 1
     const outage = lostAt === null ? 0 : Math.round(performance.now() - lostAt)
@@ -646,41 +784,63 @@ export function createRemoteSession(options) {
     for (const resolve of waiters.splice(0)) resolve()
     flushPendingResizes()
   }
+  // 日志里的原因：Error 带名字，结构化错误取 code / message，其余 JSON（不再出现 `[object Object]`）。
+  function reasonText(reason) {
+    if (reason instanceof Error) return `${reason.name}: ${reason.message}`
+    if (reason && typeof reason === "object") {
+      if (typeof reason.code === "string") return reason.code
+      if (typeof reason.message === "string") return reason.message
+      try {
+        return JSON.stringify(reason)
+      } catch {
+        return String(reason)
+      }
+    }
+    return String(reason)
+  }
   function down(reason) {
     if (!up && lostAt !== null) return
     if (up) {
       const silent = Math.round(performance.now() - lastContact)
       log(
-        `commands drop ${reason} gen=${commandsGen} silent=${silent}ms lag=${worstLag(lastContact)}ms visible=${foreground()}`
+        `commands drop ${reasonText(reason)} gen=${commandsGen} silent=${silent}ms lag=${worstLag(lastContact)}ms visible=${foreground()}`
       )
     }
     up = false
     lostAt = performance.now()
     options.onState?.(false, reason)
-    void probe()
+    // 有外部权威时只请它复核，结果经 `liveness` 回来；不自己退避探测。
+    if (liveness) liveness.recheck()
+    else void probe()
   }
   // 等线路恢复：没通时退避探测，通了一起放行；可选 `timeoutMs` 用于只读查询在断线重连窗口内有界快速失败。
-  function online(timeoutMs) {
+  // `failFast`（调用用）：外部权威报 offline / unavailable 时立即以 `lineError` 失败，排着的也一样。
+  function online(timeoutMs, failFast = false) {
     if (up || disposed) return Promise.resolve()
+    if (failFast && lineError) return Promise.reject(lineFailed(lineError))
     return new Promise((resolve, reject) => {
       let timer = null
-      const onUp = () => {
+      const settle = (error) => {
         if (timer !== null) {
           clearTimeout(timer)
           timer = null
         }
-        resolve()
+        const idx = waiters.indexOf(onUp)
+        if (idx !== -1) waiters.splice(idx, 1)
+        failers.delete(settle)
+        if (error) reject(error)
+        else resolve()
       }
+      const onUp = () => settle()
       waiters.push(onUp)
+      if (failFast && liveness) failers.add(settle)
       if (typeof timeoutMs === "number" && timeoutMs > 0) {
-        timer = setTimeout(() => {
-          timer = null
-          const idx = waiters.indexOf(onUp)
-          if (idx !== -1) waiters.splice(idx, 1)
-          reject(offlineTimeoutError(timeoutMs))
-        }, timeoutMs)
+        timer = setTimeout(
+          () => settle(offlineTimeoutError(timeoutMs)),
+          timeoutMs
+        )
       }
-      void probe()
+      if (!liveness) void probe()
     })
   }
   let probing = false
@@ -701,7 +861,7 @@ export function createRemoteSession(options) {
     })
   }
   async function probe() {
-    if (probing) return
+    if (probing || liveness) return
     probing = true
     let delay = 0
     while (!up && !disposed) {
@@ -772,6 +932,9 @@ export function createRemoteSession(options) {
   }
   async function flushLog() {
     while (outbox.length) {
+      // 外部权威报不通时先等它报通，不发必失败的请求。
+      if (liveness && !up) await online()
+      if (disposed) return
       try {
         await request("/__berth/log", {
           method: "POST",
@@ -779,8 +942,11 @@ export function createRemoteSession(options) {
           body: encoder.encode(outbox[0]),
         })
         outbox.shift()
-      } catch {
+      } catch (error) {
         if (disposed) return
+        // 与命令一样判线路断开再等：只 `await online()` 时线路仍标着通，立即返回，
+        // 宿主停机期间成了空转重发（实测 0.4 秒 415 次）。
+        down(error)
         await online()
       }
     }
@@ -862,7 +1028,7 @@ export function createRemoteSession(options) {
     for (;;) {
       if (call.signal?.aborted || disposed) throw abortError()
       if (!up && lostAt !== null) {
-        await online(readOfflineTimeout)
+        await online(readOfflineTimeout, true)
         if (call.signal?.aborted || disposed) throw abortError()
       }
       const cached = call.key
@@ -880,7 +1046,10 @@ export function createRemoteSession(options) {
           {
             method: "POST",
             body: call.body,
-            headers: cached ? { ...head, "if-none-match": cached.etag } : head,
+            // 不用标准 If-None-Match：脚本设它会让请求按 no-store 发、跳过预检缓存（宿主 `respond` 两者都认）
+            headers: cached
+              ? { ...head, "berth-if-none-match": cached.etag }
+              : head,
             signal: attempt.signal,
           }
         )
@@ -890,7 +1059,7 @@ export function createRemoteSession(options) {
         // 网络错误或判死中止：线路恢复后用同一 id 重发。原因（如对方版本过旧）交给调用方显示。
         down(error)
         call.reconnects += 1
-        await online(readOfflineTimeout)
+        await online(readOfflineTimeout, true)
         continue
       } finally {
         inflight.delete(attempt)
@@ -971,7 +1140,8 @@ export function createRemoteSession(options) {
   function syncSubscriptions() {
     clearTimeout(subscribeTimer)
     subscribeTimer = setTimeout(() => {
-      // 失败不重试：事件流重连后的 hello 会重订。
+      // 失败不重试：事件流重连后的 hello 会重订。外部权威报不通时不发（必失败）。
+      if (liveness && !up) return
       request(`/__berth/subscribe?client=${page}`, {
         method: "POST",
         body: encoder.encode(JSON.stringify(events)),
@@ -1162,8 +1332,10 @@ export function createRemoteSession(options) {
     // 只记一连串重试里的第一次（上次连上后 eventsDelay 归零），否则断着时每次退避都刷一行
     if (reason !== "events closed" && eventsDelay === 0)
       log(
-        `events restart: ${reason} gen=${eventsGen} attempts=${eventsAttempts}`
+        `events restart: ${reasonText(reason)} gen=${eventsGen} attempts=${eventsAttempts}`
       )
+    // 外部权威报不通：不排重连，等它报 `online`（`applyLine`）立即重建。
+    if (liveness && lineState?.state !== "online") return
     const delay = jitterDelay(eventsDelay)
     eventsDelay = nextBackoffDelay(eventsDelay)
     eventsRetryTimer = setTimeout(() => {
@@ -1374,6 +1546,8 @@ export function createRemoteSession(options) {
       const channel = channelOf(payload.terminalId, payload.clientId)
       if (channel === undefined) return Promise.reject(NOT_ATTACHED)
       const state = terminals.get(channel)
+      // 外部权威报 offline / unavailable：不排队，立即失败。
+      if (lineError && !up) return Promise.reject(lineFailed(lineError))
       // 断线或终端专线重连期间，只保留最新一次 (cols, rows)，待链路恢复后合并发送一次最终尺寸。
       if ((!up && lostAt !== null) || terminalLine.isReconnecting()) {
         if (disposed) return Promise.reject(abortError())
@@ -1596,7 +1770,7 @@ export function createRemoteSession(options) {
       if (wasOpen) {
         const silent = Math.round(performance.now() - lastReceivedAt)
         log(
-          `/__berth/term drop ${reason} gen=${wsGen} silent=${silent}ms lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
+          `/__berth/term drop ${reasonText(reason)} gen=${wsGen} silent=${silent}ms lag=${worstLag(lastReceivedAt)}ms visible=${foreground()}`
         )
       }
       clearTimeout(idleTimer)
@@ -1612,6 +1786,8 @@ export function createRemoteSession(options) {
       // 单飞保护：已有连接或已排程重连定时器时不再重复调度。
       if (disposed || socket !== null || retryTimer !== null) return
       if (lostAt === null) lostAt = performance.now()
+      // 外部权威报不通：不排重连，等它报 `online` 时 `wake` 立即重连。
+      if (liveness && lineState?.state !== "online") return
       const delay = jitterDelay(retryDelay)
       retryDelay = nextBackoffDelay(retryDelay)
       retryTimer = setTimeout(() => {
@@ -1663,7 +1839,8 @@ export function createRemoteSession(options) {
       ping()
       if (socket === ws) watchdog(ws, PROBE_MS, "probe")
     }
-    connect()
+    // 有外部权威时等它第一次报 `online` 再连（`applyLine` 调 `wake`）。
+    if (!liveness) connect()
     return line
   }
 
@@ -1673,14 +1850,17 @@ export function createRemoteSession(options) {
   }
 
   const terminalLine = createTerminalLine()
-  openEvents()
+  if (!liveness) openEvents()
 
   // 前台探测命令线：DEAD_MS 没回音判死（没通时由 `probe` 退避探测）。
   // 若期间主线程发生明显卡顿，给予一次宽限探测避免假断线重连雪崩。
+  // 本机回环地址跳过每 2s 的 HTTP `GET /__berth/ping`，保留 WS 自身连接状态与重连逻辑。
   intervals.push(
     setInterval(() => {
       if (!foreground()) return
       terminalLine.ping()
+      // 本机回环、或通断由外部权威给出时不发命令线 HTTP ping。
+      if (liveness || isLoopbackSession()) return
       if (pinging || !up) return
       pinging = true
       const startedAt = performance.now()
@@ -1705,20 +1885,23 @@ export function createRemoteSession(options) {
     }, PING_MS)
   )
   // 后台期间不探测、页面也可能被挂起，没收到数据不算卡：从回到前台起算。
+  // 仅在调用方实际传入 `options.stall` 回调时创建 1000ms 定时器，未传时不空跑。
   let visibleAt = performance.now()
-  intervals.push(
-    setInterval(() => {
-      if (!foreground() || !options.stall) return
-      const now = performance.now()
-      // 终端专线只在有终端挂着时算：没有终端时它被代理重置、重连，用户什么也没少
-      const since =
-        terminals.size > 0
-          ? Math.min(lastContact, terminalLine.silentSince())
-          : lastContact
-      const silent = now - Math.max(since, visibleAt)
-      options.stall(silent >= STALL_SHOW_MS ? Math.round(silent) : 0)
-    }, 1000)
-  )
+  if (typeof options.stall === "function") {
+    intervals.push(
+      setInterval(() => {
+        if (!foreground()) return
+        const now = performance.now()
+        // 终端专线只在有终端挂着时算：没有终端时它被代理重置、重连，用户什么也没少
+        const since =
+          terminals.size > 0
+            ? Math.min(lastContact, terminalLine.silentSince())
+            : lastContact
+        const silent = now - Math.max(since, visibleAt)
+        options.stall(silent >= STALL_SHOW_MS ? Math.round(silent) : 0)
+      }, 1000)
+    )
+  }
   // 页面真正关掉（刷新、关标签页；进 bfcache 不算）：告诉宿主立即丢弃这一页，不等它超时。
   window.addEventListener(
     "pagehide",
@@ -1732,6 +1915,8 @@ export function createRemoteSession(options) {
   )
   const wakeAll = () => {
     if (disposed) return
+    // 通断归外部权威：不在线时什么也不连（唤醒后的复核由调用方向权威发起，如设备会话的 `device.reconnect`）。
+    if (liveness && lineState?.state !== "online") return
     terminalLine.wake()
     window.__BERTH_EVENTS_MUX__?.wake()
     if (window.__BERTH_EVENTS_MUX_BY_ORIGIN__) {
@@ -1739,17 +1924,21 @@ export function createRemoteSession(options) {
         mux.wake()
       }
     }
-    if (!source) {
-      clearTimeout(eventsRetryTimer)
-      eventsRetryTimer = null
-      eventsDelay = 0
-      openEvents()
-    }
+    resumeEvents()
+    if (liveness) return
     if (probing) {
       wakeProbeSleep?.()
     } else {
       void ping(PROBE_MS)
     }
+  }
+  // 事件流没连着就立即重建（不等退避）。
+  function resumeEvents() {
+    if (source) return
+    clearTimeout(eventsRetryTimer)
+    eventsRetryTimer = null
+    eventsDelay = 0
+    openEvents()
   }
   // 宿主端点切换（如开发态热替换）：主动断开旧端口的事件流与终端专线，并立刻按最新 base() 重连。
   const reconnectAll = () => {
@@ -1773,7 +1962,7 @@ export function createRemoteSession(options) {
     terminalLine.reconnect()
     if (probing) {
       wakeProbeSleep?.()
-    } else if (!up) {
+    } else if (!up && !liveness) {
       void ping(PROBE_MS)
     }
   }
@@ -1791,6 +1980,51 @@ export function createRemoteSession(options) {
     { signal: life.signal }
   )
   window.addEventListener("online", wakeAll, { signal: life.signal })
+
+  // 外部权威的状态到达（推送或复核结果）：`online` 放行排队的调用与 resize、立即重建事件流与专线；
+  // `offline` / `unavailable` 让新发与排队的调用立即失败；`connecting` 只把命令线标为断着、调用排队。
+  let lineNotice = null
+  function applyLine(next) {
+    if (disposed || !next || typeof next.state !== "string") return
+    const was = lineState?.state
+    lineState = { state: next.state, reason: next.reason ?? null }
+    if (next.state === "online") {
+      lineError = null
+      lineNotice = null
+      contact()
+      if (was !== "online") {
+        resumeEvents()
+        terminalLine.wake()
+      }
+      return
+    }
+    if (up) {
+      up = false
+      log(`commands line ${next.state} gen=${commandsGen}`)
+    }
+    if (lostAt === null) lostAt = performance.now()
+    const failed = next.state === "offline" || next.state === "unavailable"
+    if (failed) {
+      const code = next.reason || "device.notConnected"
+      const error = new Error(code)
+      error.code = code
+      lineError = error
+      if (failers.size > 0) lineFailed(error)
+      for (const fail of [...failers]) fail(error)
+      for (const state of terminals.values()) rejectPendingResize(state, error)
+    } else {
+      lineError = null
+    }
+    // 同一状态重复推送（心跳 RTT 变化也会推）不再通知；首次连接中不带原因（界面不提示）。
+    const notice = failed
+      ? lineError
+      : next.reason || (commandsGen > 0 ? next.state : null)
+    const key = `${next.state}:${failed ? lineError.code : notice}`
+    if (key === lineNotice) return
+    lineNotice = key
+    options.onState?.(false, notice)
+  }
+  const unsubscribeLine = liveness ? liveness.subscribe(applyLine) : null
 
   return {
     /** 发一条命令（`payload` 按 Tauri IPC 序列化）；终端命令落在专线上；`signal` 中止即取消。 */
@@ -1843,6 +2077,8 @@ export function createRemoteSession(options) {
     dispose() {
       if (disposed) return
       disposed = true
+      unsubscribeLine?.()
+      releaseLagSampler()
       for (const id of intervals) clearInterval(id)
       life.abort()
       clearTimeout(subscribeTimer)

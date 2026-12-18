@@ -10,31 +10,48 @@ const DEFAULT_MAX_STABILITY_WAIT_MS = 15_000
 
 /**
  * 判断当前是否应启用开发态 `berth-desktop-host` 二进制热替换监听：
- * 仅在非打包态且当前实际运行的二进制路径为 `src-tauri/target/debug/berth-desktop-host(.exe)` 时启用。
+ * 仅在非打包态且当前实际运行的是 cargo debug 产物（`devHostBinaries`）时启用。
  */
+/**
+ * cargo 产物根目录，按优先级：`CARGO_TARGET_DIR`（相对路径按 `src-tauri/` 解析，与
+ * `scripts/build-headless.mjs` 一致）> `src-tauri/target`。开发态宿主解析、热替换监听与
+ * 打包（`scripts/prepare-host.cjs`）都只认这一份。
+ */
+function cargoTargetDirs(repoRoot, env = process.env) {
+  const srcTauri = path.resolve(repoRoot, "src-tauri")
+  const dirs = [env.CARGO_TARGET_DIR, "target"].filter(Boolean)
+  return [...new Set(dirs.map((dir) => path.resolve(srcTauri, dir)))]
+}
+
+/** 开发态 cargo 产出的 debug 宿主二进制（按 `cargoTargetDirs` 的优先级）。 */
+function devHostBinaries(
+  repoRoot,
+  env = process.env,
+  platform = process.platform
+) {
+  const ext = platform === "win32" ? ".exe" : ""
+  return cargoTargetDirs(repoRoot, env).map((dir) =>
+    path.join(dir, "debug", `berth-desktop-host${ext}`)
+  )
+}
+
 function shouldWatchHostBinary({
   isPackaged,
   binaryPath,
   repoRoot,
   platform = process.platform,
+  env = process.env,
 }) {
   if (isPackaged) return false
   if (typeof binaryPath !== "string" || !binaryPath.trim()) return false
   if (typeof repoRoot !== "string" || !repoRoot.trim()) return false
 
-  const ext = platform === "win32" ? ".exe" : ""
-  const expectedDebugBin = path.resolve(
-    repoRoot,
-    "src-tauri",
-    "target",
-    "debug",
-    `berth-desktop-host${ext}`
+  const norm = (p) =>
+    platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p)
+  const resolvedBin = norm(binaryPath)
+  return devHostBinaries(repoRoot, env, platform).some(
+    (bin) => norm(bin) === resolvedBin
   )
-  const resolvedBin = path.resolve(binaryPath)
-  if (platform === "win32") {
-    return resolvedBin.toLowerCase() === expectedDebugBin.toLowerCase()
-  }
-  return resolvedBin === expectedDebugBin
 }
 
 /**
@@ -281,5 +298,7 @@ class HostBinaryWatcher {
 module.exports = {
   HostBinaryWatcher,
   shouldWatchHostBinary,
+  cargoTargetDirs,
+  devHostBinaries,
   probeExecutableFingerprint,
 }

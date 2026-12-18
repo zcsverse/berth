@@ -1,14 +1,19 @@
-//! `berth mesh`：客户端一键入网、退网与状态查看。
+//! `berth mesh`：客户端一键入网、退网、状态查看与跨设备运维。
 //! - `berth mesh join <hub_url> --token <token> [--name <name>]`：凭入网令牌注册到守望节点并持久化 `mesh_membership.json`
 //! - `berth mesh leave`：退出组网（删除 `mesh_membership.json`，保留 `mesh_identity.key`）
-//! - `berth mesh status`：查看本机 `NodeId`、Hub 地址、中继地址及同网设备在线情况
+//! - `berth mesh status`：查看本机 `NodeId`、角色（`controller`/`member`、是否 Hub 宿主机）、同网设备在线情况及基础资源概览
+//! - `berth mesh exec --device <设备> [--timeout <秒>] -- <命令...>`：由 `controller` 在远端节点执行非交互诊断命令
+//! - `berth mesh update [<设备> | --all]`：由 `controller` 远程触发节点平滑升级（`berth self-update`）
 
 use std::path::PathBuf;
 
-use berth_mesh::{join_hub, HubClient, MeshMembership, NodeIdentity};
+use berth_mesh::{join_hub, MeshMembership};
 use berth_project_core::instance::{default_data_dir, BuildInstance};
 use clap::Subcommand;
 
+use crate::mesh_ops::{
+    self, UpdateTarget, DEFAULT_EXEC_TIMEOUT_SECS,
+};
 use crate::CliError;
 
 #[derive(Subcommand, Debug)]
@@ -39,8 +44,44 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         force: bool,
     },
-    /// 查看本机入网状态与同网设备列表。
+    /// 查看本机入网状态、角色与同网设备列表（附基础资源概览）。
     Status {
+        /// Berth 数据目录。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 以 JSON 格式输出。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 由管理端（controller）在目标在线节点执行非交互运维命令（带超时、输出截断与审计日志）。
+    Exec {
+        /// 目标设备名、完整 NodeId 或唯一前缀。
+        #[arg(long)]
+        device: String,
+        /// 超时时间（秒，默认 30）。
+        #[arg(long, default_value_t = DEFAULT_EXEC_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
+        /// Berth 数据目录。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 以 JSON 格式输出。
+        #[arg(long)]
+        json: bool,
+        /// 要在远端执行的命令与参数（放在 `--` 之后）。
+        #[arg(last = true, required = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// 由管理端（controller）远程触发目标节点或全部在线节点执行 `berth self-update`。
+    Update {
+        /// 目标设备名、完整 NodeId 或唯一前缀（与 `--all` 二选一）。
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
+        device: Option<String>,
+        /// 升级全部在线远端节点。
+        #[arg(long, conflicts_with = "device")]
+        all: bool,
+        /// 指定目标版本号（缺省为最新 Release）。
+        #[arg(long)]
+        version: Option<String>,
         /// Berth 数据目录。
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -127,95 +168,182 @@ pub(crate) fn run(command: MeshCommand) -> Result<(), CliError> {
             Ok(())
         }
         MeshCommand::Status { data_dir, json } => {
-            let data_dir = resolve_mesh_data_dir(data_dir)?;
-            let membership = MeshMembership::load(&data_dir)
-                .map_err(|e| CliError::user(format!("load mesh membership: {e}")))?;
-            let Some(membership) = membership else {
-                let local_node_id = NodeIdentity::load(MeshMembership::identity_path(&data_dir))
-                    .ok()
-                    .map(|id| id.node_id().to_string());
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "joined": false,
-                            "node_id": local_node_id,
-                            "peers": [],
-                        }))
-                        .expect("serialize status")
-                    );
-                } else {
-                    println!("joined: false");
-                    if let Some(id) = local_node_id {
-                        println!("node_id: {id}");
-                    }
-                }
-                return Ok(());
-            };
-
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| CliError::user(format!("tokio runtime: {e}")))?;
 
-            let peers_result = runtime.block_on(async {
-                let client = HubClient::new(&membership.hub_url)?;
-                client.peers(&membership.device_credential).await
-            });
+            let snapshot = runtime.block_on(mesh_ops::fetch_mesh_devices(data_dir, true))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "joined": snapshot.joined,
+                        "node_id": snapshot.local_node_id,
+                        "device_name": snapshot.local_device_name,
+                        "role": snapshot.local_role,
+                        "hub_host": snapshot.hub_host,
+                        "hub_url": snapshot.hub_url,
+                        "relay_url": snapshot.relay_url,
+                        "hub_error": snapshot.hub_error,
+                        "peers": snapshot.devices,
+                    }))
+                    .expect("serialize status")
+                );
+                return Ok(());
+            }
 
-            match peers_result {
-                Ok(resp) => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "joined": true,
-                                "node_id": membership.node_id,
-                                "device_name": membership.device_name,
-                                "hub_url": membership.hub_url,
-                                "relay_url": resp.relay_url,
-                                "peers": resp.peers,
-                            }))
-                            .expect("serialize status")
-                        );
-                    } else {
-                        println!("joined:    true");
-                        println!("node_id:   {}", membership.node_id);
-                        println!("name:      {}", membership.device_name);
-                        println!("hub_url:   {}", membership.hub_url);
-                        println!("relay_url: {}", resp.relay_url);
-                        println!("peers:     {}", resp.peers.len());
-                        for p in &resp.peers {
-                            let state = if p.online { "online" } else { "offline" };
-                            println!("  {}\t{}\t{}", p.node_id, p.name, state);
-                        }
+            if !snapshot.joined {
+                println!("joined:   false");
+                if let Some(id) = snapshot.local_node_id {
+                    println!("node_id:  {id}");
+                }
+                if snapshot.hub_host {
+                    println!("hub_host: true");
+                }
+                return Ok(());
+            }
+
+            println!("joined:    true");
+            if let Some(id) = &snapshot.local_node_id {
+                println!("node_id:   {id}");
+            }
+            if let Some(name) = &snapshot.local_device_name {
+                println!("name:      {name}");
+            }
+            println!(
+                "role:      {}{}",
+                snapshot.local_role,
+                if snapshot.hub_host { " (hub-host)" } else { "" }
+            );
+            if let Some(hub_url) = &snapshot.hub_url {
+                println!("hub_url:   {hub_url}");
+            }
+            if let Some(relay_url) = &snapshot.relay_url {
+                println!("relay_url: {relay_url}");
+            }
+            if let Some(err) = &snapshot.hub_error {
+                println!("hub_error: {err}");
+                return Ok(());
+            }
+            println!("peers:     {}", snapshot.devices.len());
+            for d in &snapshot.devices {
+                let state = if d.online { "online" } else { "offline" };
+                let self_tag = if d.is_self { " (self)" } else { "" };
+                let stats_text = d
+                    .stats
+                    .as_ref()
+                    .map(|s| format!("\t{}", s.format_compact()))
+                    .unwrap_or_default();
+                println!(
+                    "  {}\t{}{}\t{}\t{}\t{}/{}\tv{}{}",
+                    d.node_id, d.name, self_tag, state, d.role, d.os, d.arch, d.version, stats_text
+                );
+            }
+            Ok(())
+        }
+        MeshCommand::Exec {
+            device,
+            timeout,
+            data_dir,
+            json,
+            cmd,
+        } => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::user(format!("tokio runtime: {e}")))?;
+
+            let output = runtime.block_on(mesh_ops::run_remote_exec(
+                &device, cmd, timeout, data_dir,
+            ))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).expect("serialize exec output")
+                );
+            } else {
+                if !output.stdout.is_empty() {
+                    print!("{}", output.stdout);
+                    if !output.stdout.ends_with('\n') {
+                        println!();
                     }
                 }
-                Err(err) => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "joined": true,
-                                "node_id": membership.node_id,
-                                "device_name": membership.device_name,
-                                "hub_url": membership.hub_url,
-                                "relay_url": membership.relay_url,
-                                "hub_error": err.to_string(),
-                                "peers": [],
-                            }))
-                            .expect("serialize status")
-                        );
-                    } else {
-                        println!("joined:    true");
-                        println!("node_id:   {}", membership.node_id);
-                        println!("hub_url:   {}", membership.hub_url);
-                        println!("relay_url: {}", membership.relay_url);
-                        println!("hub_error: {err}");
+                if !output.stderr.is_empty() {
+                    eprint!("{}", output.stderr);
+                    if !output.stderr.ends_with('\n') {
+                        eprintln!();
                     }
                 }
             }
-            Ok(())
+            if output.exit_code == 0 {
+                Ok(())
+            } else {
+                let code = (output.exit_code & 0xff) as u8;
+                Err(CliError::silent(if code == 0 { 1 } else { code }))
+            }
+        }
+        MeshCommand::Update {
+            device,
+            all,
+            version,
+            data_dir,
+            json,
+        } => {
+            let target = if all {
+                UpdateTarget::All
+            } else {
+                UpdateTarget::Single(device.expect("clap requires device or --all"))
+            };
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::user(format!("tokio runtime: {e}")))?;
+
+            let results = runtime.block_on(mesh_ops::run_remote_update(target, version, data_dir))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&results).expect("serialize update results")
+                );
+            } else if results.is_empty() {
+                println!("(no remote peer devices to update)");
+            } else {
+                for r in &results {
+                    match r.status {
+                        "updated" => {
+                            println!(
+                                "{}\t{}\tupdated{}",
+                                r.device_name,
+                                r.device_node_id,
+                                r.output
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("\t{s}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        other => {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                r.device_name,
+                                r.device_node_id,
+                                other,
+                                r.error.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+            }
+            let any_failed = results.iter().any(|r| r.status == "failed");
+            if any_failed {
+                Err(CliError::silent(1))
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -228,7 +356,7 @@ fn default_device_name() -> String {
         .unwrap_or_else(|| "berth-node".to_owned())
 }
 
-fn resolve_mesh_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+pub(crate) fn resolve_mesh_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
     if let Some(dir) = explicit {
         return Ok(dir);
     }
@@ -300,6 +428,65 @@ mod tests {
                 command: MeshCommand::Leave { .. }
             }
         ));
+
+        let exec = Cli::try_parse_from([
+            "berth",
+            "mesh",
+            "exec",
+            "--device",
+            "gpu-box",
+            "--timeout",
+            "15",
+            "--",
+            "uname",
+            "-a",
+        ])
+        .expect("parse mesh exec");
+        assert!(matches!(
+            exec.command,
+            Command::Mesh {
+                command: MeshCommand::Exec {
+                    ref device,
+                    timeout: 15,
+                    ref cmd,
+                    ..
+                }
+            } if device == "gpu-box" && cmd == &vec!["uname".to_owned(), "-a".to_owned()]
+        ));
+
+        let update_one =
+            Cli::try_parse_from(["berth", "mesh", "update", "gpu-box", "--version", "0.44.0"])
+                .expect("parse mesh update single");
+        assert!(matches!(
+            update_one.command,
+            Command::Mesh {
+                command: MeshCommand::Update {
+                    device: Some(ref d),
+                    all: false,
+                    version: Some(ref v),
+                    ..
+                }
+            } if d == "gpu-box" && v == "0.44.0"
+        ));
+
+        let update_all = Cli::try_parse_from(["berth", "mesh", "update", "--all", "--json"])
+            .expect("parse mesh update all");
+        assert!(matches!(
+            update_all.command,
+            Command::Mesh {
+                command: MeshCommand::Update {
+                    device: None,
+                    all: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        // 既不传 device 也不传 --all 时拒绝
+        assert!(Cli::try_parse_from(["berth", "mesh", "update"]).is_err());
+        // 同时传 device 与 --all 时拒绝
+        assert!(Cli::try_parse_from(["berth", "mesh", "update", "gpu-box", "--all"]).is_err());
     }
 
     #[test]

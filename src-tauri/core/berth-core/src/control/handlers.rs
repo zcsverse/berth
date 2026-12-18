@@ -372,16 +372,18 @@ pub async fn workspace_context(request: &RpcRequest, context: &ControlContext) -
         .ok_or_else(|| rejected("workspace project is unavailable"))?;
     let store = (deps.host.current_document)()
         .ok_or_else(|| internal("workspace document store is unavailable"))?;
-    let path = store
-        .workspace_path()
+    let (path, _kind) = store
+        .workspace_target()
         .ok_or_else(|| not_found("no visible text document"))?;
-    // 终端所属项目之外，只额外放行用户自己的资料目录（知识库原件）。
-    let roots = [root, crate::platform::paths::knowledge_files_dir()];
-    if !shared_workspace_file(&roots, std::path::Path::new(&path)).await {
-        return Err(rejected("document is unavailable for workspace sharing"));
-    }
-    if let Some(job) = store.workspace_extraction() {
-        store.extract_workspace(job).await;
+    if !path.is_empty() {
+        // 本地磁盘文件必须严格做根目录与敏感文件隔离校验；空 path 仅代表纯内存/在线快照，绝不触碰磁盘。
+        let roots = [root, crate::platform::paths::knowledge_files_dir()];
+        if !shared_workspace_file(&roots, std::path::Path::new(&path)).await {
+            return Err(rejected("document is unavailable for workspace sharing"));
+        }
+        if let Some(job) = store.workspace_extraction() {
+            store.extract_workspace(job).await;
+        }
     }
     let result = store
         .workspace_context(&path, &params)

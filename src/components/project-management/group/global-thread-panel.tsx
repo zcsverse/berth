@@ -42,6 +42,7 @@ import {
   GROUP_USER,
   listGlobalThreads,
   memberLabel,
+  mergeGroupEvents,
   pendingPermissions,
   postGlobalThread,
   readGlobalThread,
@@ -89,7 +90,13 @@ function statusDot(status: GlobalThreadStatus) {
  * 2. 消息流：`MessageResponse` 正文 Markdown 突出 + `StepGroup` 默认折叠 + `group_cwd` 细分隔线 + 底部 `Confirmation` 内联审批；
  * 3. 输入框底栏：`[ 目录 ▾ ]` + `[ 模型 ▾ ]` + `[ 停止 / 发送 ]`。
  */
-export function GlobalThreadPanel({ tab }: { tab: ThreadWorkspaceTab }) {
+export function GlobalThreadPanel({
+  tab,
+  visible = true,
+}: {
+  tab: ThreadWorkspaceTab
+  visible?: boolean
+}) {
   const t = useTranslations("BerthTasks.threads")
   const formatter = useFormatter()
   const now = useNow({ updateInterval: 60_000 })
@@ -125,8 +132,31 @@ export function GlobalThreadPanel({ tab }: { tab: ThreadWorkspaceTab }) {
   const [modelAgentId, setModelAgentId] = useState<string>("")
   const [error, setError] = useState<string | null>(null)
 
+  const [docVisible, setDocVisible] = useState(
+    () =>
+      typeof document === "undefined" || document.visibilityState === "visible"
+  )
+
   const bottomRef = useRef<HTMLDivElement>(null)
-  const loadSeqRef = useRef(0)
+  const cursorRef = useRef(0)
+  const cursorThreadRef = useRef(activeThreadName)
+  const epochRef = useRef(0)
+  const inFlightRef = useRef<Promise<void> | null>(null)
+  const inFlightEpochRef = useRef(0)
+  const againRef = useRef(false)
+  const membersSnapshotRef = useRef("")
+
+  useEffect(() => {
+    if (typeof document === "undefined") return
+    const onVisibilityChange = () => {
+      setDocVisible(document.visibilityState === "visible")
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange)
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibilityChange)
+  }, [])
+
+  const isVisible = visible && docVisible
 
   useEffect(() => {
     let mounted = true
@@ -143,40 +173,105 @@ export function GlobalThreadPanel({ tab }: { tab: ThreadWorkspaceTab }) {
     if (res.ok) setAllThreads(res.result.threads)
   }, [])
 
-  const load = useCallback(async () => {
-    const seq = ++loadSeqRef.current
-    const response = await readGlobalThread(activeThreadName, 0)
-    if (seq !== loadSeqRef.current) return
+  const readOnce = useCallback(async (threadName: string, epoch: number) => {
+    const after = cursorThreadRef.current === threadName ? cursorRef.current : 0
+    const response = await readGlobalThread(threadName, after)
+    if (epoch !== epochRef.current) return
     if (!response.ok) {
       setError(response.error.message)
       return
     }
     setError(null)
-    setEvents(response.result.events)
-    setMembers(response.result.members)
+    const incoming = response.result.events
+    const nextMembers = response.result.members
 
-    const lastCwdEvent = [...response.result.events]
+    // 按当前最大 seq / nextAfter 推进增量游标。
+    let maxSeq = after
+    if (typeof response.result.nextAfter === "number") {
+      maxSeq = Math.max(maxSeq, response.result.nextAfter)
+    }
+    for (const ev of incoming) {
+      if (ev.seq > maxSeq) maxSeq = ev.seq
+    }
+    cursorThreadRef.current = threadName
+    cursorRef.current = maxSeq
+
+    if (after === 0) {
+      setEvents((prev) =>
+        prev.length === 0 && incoming.length === 0 ? prev : incoming
+      )
+    } else if (incoming.length > 0) {
+      setEvents((prev) => {
+        const prevBySeq = new Map(prev.map((ev) => [ev.seq, ev]))
+        const changed = incoming.some((ev) => {
+          const existing = prevBySeq.get(ev.seq)
+          return !existing || JSON.stringify(existing) !== JSON.stringify(ev)
+        })
+        return changed ? mergeGroupEvents(prev, incoming) : prev
+      })
+    }
+
+    const membersSnapshot = JSON.stringify(nextMembers)
+    if (membersSnapshotRef.current !== membersSnapshot) {
+      membersSnapshotRef.current = membersSnapshot
+      setMembers(nextMembers)
+    }
+
+    const lastCwdEvent = [...incoming]
       .reverse()
       .find((ev) => ev.kind === "system" && ev.event === "group_cwd" && ev.cwd)
-    const memberCwd = response.result.members
+    const memberCwd = nextMembers
       .flatMap((m) => m.bodies)
       .find((b) => b.cwd)?.cwd
-    const nextCwd = lastCwdEvent?.cwd ?? memberCwd ?? null
+    const nextCwd =
+      lastCwdEvent?.cwd ?? (after === 0 ? memberCwd : null) ?? null
     if (nextCwd) setCurrentCwd(nextCwd)
-  }, [activeThreadName])
+  }, [])
+
+  // 合并同线程并发刷新：在途时再触发则记一次补读，避免请求重叠。
+  const load = useCallback(() => {
+    const threadName = activeThreadName
+    const epoch = epochRef.current
+    if (inFlightRef.current && inFlightEpochRef.current === epoch) {
+      againRef.current = true
+      return inFlightRef.current
+    }
+    const promise = (async () => {
+      do {
+        againRef.current = false
+        await readOnce(threadName, epoch)
+      } while (againRef.current && epoch === epochRef.current)
+    })().finally(() => {
+      if (inFlightRef.current === promise) {
+        inFlightRef.current = null
+      }
+    })
+    inFlightRef.current = promise
+    inFlightEpochRef.current = epoch
+    return promise
+  }, [activeThreadName, readOnce])
 
   const reloadAll = useCallback(async () => {
     await Promise.all([load(), loadThreadsList()])
   }, [load, loadThreadsList])
 
   useEffect(() => {
+    // 切换活跃会话时重置游标为 0，确保新会话走全量加载并丢弃旧会话在途响应。
+    if (cursorThreadRef.current !== activeThreadName) {
+      cursorThreadRef.current = activeThreadName
+      cursorRef.current = 0
+      membersSnapshotRef.current = ""
+      epochRef.current += 1
+      againRef.current = false
+    }
     const timer = window.setTimeout(() => {
       void reloadAll()
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [reloadAll])
+  }, [activeThreadName, reloadAll])
 
-  useDataReload(GLOBAL_THREADS_TOPIC, reloadAll, true)
+  // 隐藏时退订推送，切回可见或页面恢复前台时自动按需增量刷新一次。
+  useDataReload(GLOBAL_THREADS_TOPIC, reloadAll, visible)
 
   const busyMembers = useMemo(
     () => members.filter((member) => Boolean(member.busy)),
@@ -185,12 +280,12 @@ export function GlobalThreadPanel({ tab }: { tab: ThreadWorkspaceTab }) {
   const hasBusy = busyMembers.length > 0
 
   useEffect(() => {
-    if (!hasBusy) return
+    if (!isVisible || !hasBusy) return
     const timer = window.setInterval(() => {
       void load()
     }, 1500)
     return () => window.clearInterval(timer)
-  }, [hasBusy, load])
+  }, [isVisible, hasBusy, load])
 
   const currentThreadSummary = useMemo(
     () => allThreads.find((item) => item.name === activeThreadName) ?? null,

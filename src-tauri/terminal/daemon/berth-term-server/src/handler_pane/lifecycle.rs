@@ -32,6 +32,7 @@ enum PaneExitPlan {
         target: PaneTarget,
         window_destroyed: bool,
         removed_pane_ids: Vec<berth_term_engine::PaneId>,
+        removed_terminals: Vec<crate::pane_terminal_process::PaneTerminal>,
         pane_event: super::super::QueuedLifecycleEvent,
         output: ExitedPaneOutput,
     },
@@ -40,6 +41,7 @@ enum PaneExitPlan {
         session_name: berth_term_proto::SessionName,
         target: PaneTarget,
         removed_pane_ids: Vec<berth_term_engine::PaneId>,
+        removed_terminals: Vec<crate::pane_terminal_process::PaneTerminal>,
         pane_event: super::super::QueuedLifecycleEvent,
         session_event: super::super::QueuedLifecycleEvent,
         output: ExitedPaneOutput,
@@ -208,22 +210,27 @@ impl RequestHandler {
                             let _ = state.options.remove_session(target.session_name());
                             let _ = state.environment.remove_session(target.session_name());
                             let _ = state.hooks.remove_session(target.session_name());
-                            if let Err(error) = state.remove_session_terminals(
+                            let removed_terminals = match state.remove_session_terminals(
                                 target.session_name(),
                                 current_runtime_owner.as_ref(),
                                 next_runtime_owner.as_ref(),
                             ) {
-                                warn!(
-                                    session = %target.session_name(),
-                                    pane_id = event.pane_id.as_u32(),
-                                    "failed to remove exited pane runtime state: {error}"
-                                );
-                            }
+                                Ok(terminals) => terminals,
+                                Err(error) => {
+                                    warn!(
+                                        session = %target.session_name(),
+                                        pane_id = event.pane_id.as_u32(),
+                                        "failed to remove exited pane runtime state: {error}"
+                                    );
+                                    Vec::new()
+                                }
+                            };
                             Some(PaneExitPlan::RemoveSession {
                                 runtime_session_name,
                                 session_name: target.session_name().clone(),
                                 target,
                                 removed_pane_ids: vec![event.pane_id],
+                                removed_terminals,
                                 pane_event,
                                 session_event,
                                 output,
@@ -246,6 +253,7 @@ impl RequestHandler {
                                         target,
                                         window_destroyed: result.response.window_destroyed,
                                         removed_pane_ids: result.removed_pane_ids,
+                                        removed_terminals: result.removed_terminals,
                                         pane_event,
                                         output,
                                     })
@@ -324,9 +332,12 @@ impl RequestHandler {
                 target,
                 window_destroyed,
                 removed_pane_ids,
+                removed_terminals,
                 pane_event,
                 output,
             } => {
+                crate::pane_terminal_process::terminate_pane_terminals_blocking(removed_terminals)
+                    .await;
                 self.retain_removed_pane_output(
                     &runtime_session_name,
                     event.pane_id,
@@ -357,10 +368,13 @@ impl RequestHandler {
                 session_name,
                 target,
                 removed_pane_ids,
+                removed_terminals,
                 pane_event,
                 session_event,
                 output,
             } => {
+                crate::pane_terminal_process::terminate_pane_terminals_blocking(removed_terminals)
+                    .await;
                 self.retain_removed_pane_output(
                     &runtime_session_name,
                     event.pane_id,

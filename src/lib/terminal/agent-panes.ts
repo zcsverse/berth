@@ -6,9 +6,9 @@ import { useShallow } from "zustand/react/shallow"
 import { AGENT_CHANGED_EVENT } from "@/lib/api"
 import { subscribe } from "@/lib/platform"
 import { fetchTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
-import { subscribeDevices } from "@/lib/transport/device"
+import { subscribeDevices, watchDeviceLines } from "@/lib/transport/device"
 import type { AgentProfileSummary } from "@/lib/transport/launchbar"
-import type { TerminalDescriptor } from "@/lib/types"
+import type { TerminalAgentSignal, TerminalDescriptor } from "@/lib/types"
 
 /** 协作总览里一个 pane 的状态；`exited` 来自 pane 进程退出，优先于协议状态。 */
 export type PaneAgentState = "working" | "idle" | "attention" | "exited"
@@ -22,9 +22,11 @@ export interface AgentPaneRow {
 
 export const DEFAULT_INTERRUPT_KEY = "Escape"
 const TERMINAL_INVENTORY_CHANGED_EVENT = "terminal://inventory-changed"
+const DEVICE_NODE_EVENT = "device://node"
 /**
- * 兜底轮询：本机与各设备的清单变化由 `terminal://inventory-changed`、Agent hook 由 `agent.changed` 即时唤醒；
- * 不报 hook 的 Agent 状态来自 OSC `agent_signal` 与最近输出时间，没有事件，只能靠它，不宜放慢。
+ * 兜底轮询：本机与各设备的清单变化由 `terminal://inventory-changed`、Agent hook 由 `agent.changed`、
+ * 设备上线由 `watchDeviceLines` / `device://node` 即时唤醒；
+ * 仅在存在运行态终端或上次拉取失败时启用 10s 兜底轮询（0 终端且拉取成功时暂停轮询）。
  */
 const POLL_MS = 10_000
 
@@ -62,6 +64,66 @@ export function countAttention(
   ).length
 }
 
+function sameAgentSignal(
+  a: TerminalAgentSignal | null | undefined,
+  b: TerminalAgentSignal | null | undefined
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.state === b.state &&
+    a.notification === b.notification &&
+    a.stateChangedAt === b.stateChangedAt &&
+    a.progressState === b.progressState &&
+    a.progress === b.progress
+  )
+}
+
+function sameLaunchInputs(
+  a: Record<string, unknown> | null | undefined,
+  b: Record<string, unknown> | null | undefined
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 轻量字段浅比较两个终端描述符，替代 `JSON.stringify`，无变化时保留原引用。 */
+export function sameTerminalDescriptor(
+  a: TerminalDescriptor,
+  b: TerminalDescriptor
+): boolean {
+  if (a === b) return true
+  return (
+    a.terminalId === b.terminalId &&
+    a.backendInstanceId === b.backendInstanceId &&
+    a.folderId === b.folderId &&
+    a.ownership === b.ownership &&
+    a.title === b.title &&
+    a.initialCwd === b.initialCwd &&
+    a.shell === b.shell &&
+    a.status === b.status &&
+    a.processId === b.processId &&
+    a.createdAt === b.createdAt &&
+    a.exitedAt === b.exitedAt &&
+    a.agentId === b.agentId &&
+    a.foregroundCommand === b.foregroundCommand &&
+    a.cwd === b.cwd &&
+    a.tail === b.tail &&
+    a.targetRef === b.targetRef &&
+    sameAgentSignal(a.agentSignal, b.agentSignal) &&
+    sameLaunchInputs(a.launchInputs, b.launchInputs)
+  )
+}
+
 /**
  * 由本轮描述符与上一轮结果得出行。协议层 attention 用 termd 的变化时间；
  * 兜底层 working / idle 没有时间戳，取本端第一次观察到该状态的时刻。
@@ -89,7 +151,7 @@ export function buildAgentPaneRows(
     return prior &&
       prior.state === state &&
       prior.since === since &&
-      JSON.stringify(prior.descriptor) === JSON.stringify(descriptor)
+      sameTerminalDescriptor(prior.descriptor, descriptor)
       ? prior
       : { descriptor, state, since }
   })
@@ -142,19 +204,26 @@ useAgentPaneStore.subscribe((state, previous) => {
 
 let refCount = 0
 let timer: number | null = null
+let lastFetchSucceeded = false
 let stopListening: (() => void) | null = null
 
-/** Agent hook 报告变化时立即回调（`agent.changed` 唤醒）；返回同步的取消函数。 */
-export function onAgentChanged(handler: () => void): () => void {
+function isPageVisible(): boolean {
+  return (
+    typeof document === "undefined" ||
+    (!document.hidden && document.visibilityState !== "hidden")
+  )
+}
+
+function subscribeAsyncEvent(event: string, handler: () => void): () => void {
   let disposed = false
   let dispose: (() => void) | null = null
-  void subscribe<unknown>(AGENT_CHANGED_EVENT, handler)
+  void subscribe<unknown>(event, handler)
     .then((unsubscribe) => {
       if (disposed) unsubscribe()
       else dispose = unsubscribe
     })
     .catch(() => {
-      // 订阅不上只剩轮询。
+      // 订阅不上时保留兜底轮询与显式刷新。
     })
   return () => {
     disposed = true
@@ -162,46 +231,77 @@ export function onAgentChanged(handler: () => void): () => void {
   }
 }
 
+/**
+ * 按当前已知终端状态同步 10s 周期定时器：
+ * - 上次拉取成功且无运行态终端（含 0 终端）时暂停轮询，依赖事件唤醒；
+ * - 存在运行态终端或上次拉取失败时启用 10s 兜底轮询。
+ */
+function syncPollingTimer(): void {
+  if (refCount === 0) {
+    if (timer != null) {
+      window.clearInterval(timer)
+      timer = null
+    }
+    return
+  }
+  const rows = useAgentPaneStore.getState().rows
+  const hasRunning = rows.some((row) => row.descriptor.status === "running")
+  const needPoll = !lastFetchSucceeded || hasRunning
+  if (needPoll) {
+    if (timer == null) {
+      timer = window.setInterval(tick, POLL_MS)
+    }
+  } else if (timer != null) {
+    window.clearInterval(timer)
+    timer = null
+  }
+}
+
+/** Agent hook 报告变化时立即回调（`agent.changed` 唤醒）；返回同步的取消函数。 */
+export function onAgentChanged(handler: () => void): () => void {
+  return subscribeAsyncEvent(AGENT_CHANGED_EVENT, handler)
+}
+
 function tick(): void {
-  if (refCount === 0 || document.visibilityState !== "visible") return
+  if (refCount === 0 || !isPageVisible()) return
   fetchTerminalInventory()
     .then((all) => {
       if (refCount === 0) return
+      lastFetchSucceeded = true
       const polledAt = Date.now()
       useAgentPaneStore.setState((state) => ({
         polledAt,
         rows: buildAgentPaneRows(all, state.rows, polledAt),
       }))
+      syncPollingTimer()
     })
     .catch(() => {
+      if (refCount === 0) return
+      lastFetchSucceeded = false
       // 保留上一轮结果；下一轮重试。
+      syncPollingTimer()
     })
 }
 
 function onVisibility(): void {
-  if (document.visibilityState === "visible") tick()
+  if (isPageVisible()) tick()
 }
 
 function acquire(): () => void {
   refCount += 1
   if (refCount === 1) {
+    lastFetchSucceeded = false
     tick()
-    timer = window.setInterval(tick, POLL_MS)
+    syncPollingTimer()
     const stopLocal = onAgentChanged(tick)
-    let disposedInventory = false
-    let disposeInventory: (() => void) | null = null
-    void subscribe<unknown>(TERMINAL_INVENTORY_CHANGED_EVENT, tick)
-      .then((unsubscribe) => {
-        if (disposedInventory) unsubscribe()
-        else disposeInventory = unsubscribe
-      })
-      .catch(() => {})
-    const stopInventory = () => {
-      disposedInventory = true
-      disposeInventory?.()
-    }
-    // 清单含各设备的终端：设备上 hook 报告变化、终端增删同样唤醒（事件不带路径，不按项目过滤）。
-    // 旧版设备不发清单事件，靠兜底轮询。
+    const stopInventory = subscribeAsyncEvent(
+      TERMINAL_INVENTORY_CHANGED_EVENT,
+      tick
+    )
+    const stopNode = subscribeAsyncEvent(DEVICE_NODE_EVENT, tick)
+    const stopDeviceLines = watchDeviceLines(() => tick())
+    // 清单含各设备的终端：设备上 hook 报告变化、终端增删与设备上线同样唤醒（事件不带路径，不按项目过滤）。
+    // 旧版设备不发清单事件，存在运行态终端时靠兜底轮询。
     const stopDevices = [
       AGENT_CHANGED_EVENT,
       TERMINAL_INVENTORY_CHANGED_EVENT,
@@ -209,6 +309,8 @@ function acquire(): () => void {
     stopListening = () => {
       stopLocal()
       stopInventory()
+      stopNode()
+      stopDeviceLines()
       for (const stop of stopDevices) stop()
     }
     document.addEventListener("visibilitychange", onVisibility)
@@ -218,6 +320,7 @@ function acquire(): () => void {
     if (refCount !== 0) return
     if (timer != null) window.clearInterval(timer)
     timer = null
+    lastFetchSucceeded = false
     stopListening?.()
     stopListening = null
     document.removeEventListener("visibilitychange", onVisibility)

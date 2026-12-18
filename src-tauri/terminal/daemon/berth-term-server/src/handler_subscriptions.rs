@@ -21,6 +21,8 @@ use crate::pane_io::{PaneOutputNotifier, PaneOutputReceiver, PaneOutputSender};
 // Keep lag diagnostics well below the detached RPC frame cap after bincode
 // overhead and the rest of the response envelope are added.
 const MAX_LAG_RECENT_BYTES: usize = 64 * 1024;
+/// 单次 cursor 批次返回的最大输出字节数（4 MiB），避免多条大输出拼接后撑爆 8 MiB IPC 帧上限导致断连。
+const MAX_CURSOR_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const EXITED_PANE_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const EXITED_PANE_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 // 远小于订阅过期 TTL（300s），等待中的订阅不会被其他连接的过期清理带走。
@@ -348,7 +350,7 @@ impl RequestHandler {
         request: PaneOutputCursorRequest,
     ) -> (Response, Option<PaneOutputNotifier>) {
         let now = Instant::now();
-        let (items, cursor, limit, notifier) = {
+        let (items, byte_limited, cursor, limit, notifier) = {
             let mut subscriptions = self
                 .subscriptions
                 .lock()
@@ -391,23 +393,24 @@ impl RequestHandler {
                 );
             };
 
-            let items = match receiver.try_recv_batch_guarded(limit) {
-                Ok(items) => items,
-                Err(()) => {
-                    subscriptions.remove_subscription(request.subscription_id);
-                    return (
-                        Response::Error(ErrorResponse {
-                            error: TerminalError::pane_binding_invalid(
-                                berth_term_proto::PaneBindingFailure::StaleGeneration,
-                            ),
-                        }),
-                        None,
-                    );
-                }
-            };
+            let (items, byte_limited) =
+                match receiver.try_recv_batch_guarded_bounded(limit, MAX_CURSOR_BATCH_BYTES) {
+                    Ok(result) => result,
+                    Err(()) => {
+                        subscriptions.remove_subscription(request.subscription_id);
+                        return (
+                            Response::Error(ErrorResponse {
+                                error: TerminalError::pane_binding_invalid(
+                                    berth_term_proto::PaneBindingFailure::StaleGeneration,
+                                ),
+                            }),
+                            None,
+                        );
+                    }
+                };
             let cursor = cursor_dto(receiver.cursor());
             let notifier = items.is_empty().then(|| receiver.notifier());
-            (items, cursor, limit, notifier)
+            (items, byte_limited, cursor, limit, notifier)
         };
 
         let mut events = Vec::new();
@@ -434,7 +437,7 @@ impl RequestHandler {
         let response = Response::PaneOutputCursor(PaneOutputCursorResponse {
             subscription_id: request.subscription_id,
             cursor,
-            limited: events.len() == limit,
+            limited: events.len() == limit || byte_limited,
             events,
         });
         (response, notifier)

@@ -47,7 +47,6 @@ import {
   MEM_THRESHOLDS,
   metricValueToneClass,
   percentOf,
-  toRelativeAge,
   type HealthReason,
 } from "@/components/devices/device-health"
 import {
@@ -69,6 +68,7 @@ import {
   MetricChart,
   type MetricChartLabels,
 } from "@/components/devices/metric-chart"
+import { RelativeAge } from "@/components/devices/relative-age"
 import {
   addDevice,
   deviceCandidates,
@@ -186,7 +186,6 @@ export function DevicesOverviewPage() {
   const [overviewView, setOverviewView] = useState<"cards" | "table">("cards")
   const [detailExpanded, setDetailExpanded] = useState(false)
   const detailSectionRef = useRef<HTMLDivElement | null>(null)
-  const [now, setNow] = useState(() => Date.now())
   const [overview, setOverview] = useState<NodeOverview | null>(null)
   const [addingDevice, setAddingDevice] = useState(false)
   const [meshPanelOpen, setMeshPanelOpen] = useState(false)
@@ -243,22 +242,6 @@ export function DevicesOverviewPage() {
   const allIds = useMemo(() => [0, ...devices.map((d) => d.id)], [devices])
   const pollerRef = useRef<DevicePollerController | null>(null)
 
-  // 1 秒轻量时钟，驱动读数新鲜度与趋势图右边界（页面隐藏时暂停）
-  useEffect(() => {
-    const tick = () => {
-      if (!document.hidden) setNow(Date.now())
-    }
-    const timer = window.setInterval(tick, 1000)
-    const onVisibility = () => {
-      if (!document.hidden) setNow(Date.now())
-    }
-    document.addEventListener("visibilitychange", onVisibility)
-    return () => {
-      window.clearInterval(timer)
-      document.removeEventListener("visibilitychange", onVisibility)
-    }
-  }, [])
-
   // 每台设备独立车道轮询：本机 3s / 远程弱网 8s，失败指数退避至 60s，窗口隐藏自动暂停
   useEffect(() => {
     const poller = createDevicePoller({
@@ -266,9 +249,7 @@ export function DevicesOverviewPage() {
       normalIntervalMs: isRemoteBrowser() ? REMOTE_POLL_MS : NORMAL_POLL_MS,
       fetchOne: (id) => deviceStats(id),
       onSuccess: (id, stats) => {
-        const ts = Date.now()
-        useDeviceMetricsStore.getState().recordSuccess(id, stats, ts)
-        setNow(ts)
+        useDeviceMetricsStore.getState().recordSuccess(id, stats, Date.now())
       },
       onError: (id, err) => {
         useDeviceMetricsStore.getState().recordError(id, toErrorMessage(err))
@@ -323,8 +304,15 @@ export function DevicesOverviewPage() {
 
     const pullAllSnapshots = () => {
       if (document.hidden) return
+      const { devices: latestDevices, statusOf: latestStatusOf } =
+        useDeviceSnapshotStore.getState()
       for (const id of allIds) {
         if (inFlight.has(id)) continue
+        // 跳过已知离线设备，避免每 12 秒发送必然超时的盲探针请求
+        if (id !== 0) {
+          const dev = latestDevices.find((item) => item.id === id)
+          if (!dev || latestStatusOf(dev).state === "offline") continue
+        }
         inFlight.add(id)
         void fetchDeviceProbeSnapshot(id)
           .then((snap) => {
@@ -406,25 +394,6 @@ export function DevicesOverviewPage() {
       cancelled = true
     }
   }, [addingDevice])
-
-  const formatAge = useCallback(
-    (at: number) => {
-      const age = toRelativeAge(now - at)
-      switch (age.unit) {
-        case "justNow":
-          return t("age.justNow")
-        case "seconds":
-          return t("age.secondsAgo", { count: age.value })
-        case "minutes":
-          return t("age.minutesAgo", { count: age.value })
-        case "hours":
-          return t("age.hoursAgo", { hours: age.value, minutes: age.minutes })
-        case "days":
-          return t("age.daysAgo", { days: age.value, hours: age.hours })
-      }
-    },
-    [now, t]
-  )
 
   const formatReason = useCallback(
     (reason: HealthReason) => {
@@ -1317,11 +1286,13 @@ export function DevicesOverviewPage() {
                   ? STATUS_DOT.checking
                   : levelDotClass(health.level)
               const subtitle =
-                isOffline && m?.lastOkAt
-                  ? t("age.lastSeen", { age: formatAge(m.lastOkAt) })
-                  : isLocal
-                    ? `${local?.os ?? ""} ${local?.arch ?? ""}`.trim()
-                    : dev!.target
+                isOffline && m?.lastOkAt ? (
+                  <RelativeAge at={m.lastOkAt} mode="lastSeen" />
+                ) : isLocal ? (
+                  `${local?.os ?? ""} ${local?.arch ?? ""}`.trim()
+                ) : (
+                  dev!.target
+                )
 
               return (
                 <DeviceProbeCard
@@ -1486,9 +1457,7 @@ export function DevicesOverviewPage() {
                           )}
                           {isOffline && m?.lastOkAt ? (
                             <span>
-                              {t("age.lastSeen", {
-                                age: formatAge(m.lastOkAt),
-                              })}
+                              <RelativeAge at={m.lastOkAt} mode="lastSeen" />
                             </span>
                           ) : (
                             <span>
@@ -1626,15 +1595,15 @@ export function DevicesOverviewPage() {
                               />
                             </div>
                             <div className="truncate font-mono text-[10px] text-muted-foreground">
-                              {isOffline && m?.lastOkAt
-                                ? t("age.lastSeen", {
-                                    age: formatAge(m.lastOkAt),
-                                  })
-                                : s
-                                  ? `${s.os} · ${s.arch}`
-                                  : isLocal
-                                    ? `${local?.os ?? ""} ${local?.arch ?? ""}`
-                                    : dev!.target}
+                              {isOffline && m?.lastOkAt ? (
+                                <RelativeAge at={m.lastOkAt} mode="lastSeen" />
+                              ) : s ? (
+                                `${s.os} · ${s.arch}`
+                              ) : isLocal ? (
+                                `${local?.os ?? ""} ${local?.arch ?? ""}`
+                              ) : (
+                                dev!.target
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1847,11 +1816,10 @@ export function DevicesOverviewPage() {
                   />
                   {selectedMetric?.lastOkAt && (
                     <span className="font-mono text-[11px] text-muted-foreground">
-                      {selectedOffline
-                        ? t("age.lastSeen", {
-                            age: formatAge(selectedMetric.lastOkAt),
-                          })
-                        : formatAge(selectedMetric.lastOkAt)}
+                      <RelativeAge
+                        at={selectedMetric.lastOkAt}
+                        mode={selectedOffline ? "lastSeen" : "age"}
+                      />
                     </span>
                   )}
                 </div>
@@ -2105,7 +2073,7 @@ export function DevicesOverviewPage() {
                         currentDisplay={`${selectedMetric.stats.cpu.percent.toFixed(1)}%`}
                         level={selectedHealth.cpuLevel}
                         points={cpuSeries}
-                        now={now}
+                        now={selectedMetric.lastOkAt ?? 0}
                         thresholds={CPU_THRESHOLDS}
                         formatValue={(v) => `${v.toFixed(0)}%`}
                         labels={chartLabels}
@@ -2117,7 +2085,7 @@ export function DevicesOverviewPage() {
                         currentDisplay={`${selectedHealth.memPct.toFixed(0)}%`}
                         level={selectedHealth.memLevel}
                         points={memSeries}
-                        now={now}
+                        now={selectedMetric.lastOkAt ?? 0}
                         thresholds={MEM_THRESHOLDS}
                         formatValue={(v) => `${v.toFixed(0)}%`}
                         labels={chartLabels}
@@ -2141,7 +2109,7 @@ export function DevicesOverviewPage() {
                           selectedMetric.rxBps + selectedMetric.txBps
                         )}
                         points={netSeries}
-                        now={now}
+                        now={selectedMetric.lastOkAt ?? 0}
                         accentColor="#38bdf8"
                         formatValue={(v) => fmtRate(v)}
                         labels={chartLabels}

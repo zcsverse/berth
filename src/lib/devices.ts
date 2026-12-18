@@ -215,6 +215,10 @@ export interface NodeTerminal {
   cwd: string | null
   agentId: string | null
   status: "running" | "exited"
+  /** 与对方 `terminal_list_sessions` 同值；旧节点不带。 */
+  backendInstanceId?: string
+  /** pane 的 shell；旧节点不带，termd 没报时为 null。 */
+  shell?: string | null
 }
 
 export interface DeviceCheck {

@@ -20,6 +20,7 @@ mod knowledge;
 mod mcp;
 mod member;
 mod mesh;
+mod mesh_ops;
 #[cfg(unix)]
 mod node;
 mod project;
@@ -35,14 +36,16 @@ mod serve;
 mod service;
 mod session;
 mod shim;
+mod source_capture;
+mod systemd_exec;
 mod task;
 mod tools;
 mod workspace_terminal;
 use attach_client::{attach_terminal_with_initial_bytes, connect, AttachTransition};
 
-const EXIT_USER_ERROR: u8 = 2;
+pub(crate) const EXIT_USER_ERROR: u8 = 2;
 const EXIT_DAEMON_UNAVAILABLE: u8 = 3;
-const EXIT_TARGET_NOT_FOUND: u8 = 4;
+pub(crate) const EXIT_TARGET_NOT_FOUND: u8 = 4;
 pub(crate) const EXIT_GUI_UNAVAILABLE: u8 = 5;
 pub(crate) const EXIT_INCOMPATIBLE: u8 = 6;
 pub(crate) const EXIT_REJECTED: u8 = 7;
@@ -171,6 +174,12 @@ enum Command {
         command: BrowserCommand,
     },
 
+    /// 来源归档：将内置浏览器当前或指定标签页归档到知识库。
+    Source {
+        #[command(subcommand)]
+        command: SourceCommand,
+    },
+
     /// 查询本机 Berth GUI 控制服务。
     #[command(hide = true)]
     Gui {
@@ -189,6 +198,9 @@ enum Command {
     /// 终端：列出、新建（含启动 Agent）、读写、远程接入（用 `项目:编号` 或 target_ref 指定）。
     #[command(display_order = 3)]
     Terminal {
+        /// 目标组网设备名、完整 NodeId 或唯一前缀（缺省操作本机；跨设备需 controller 权限）。
+        #[arg(long, global = true)]
+        device: Option<String>,
         #[command(subcommand)]
         command: TerminalCommand,
     },
@@ -409,7 +421,10 @@ enum BrowserCommand {
     },
 }
 
-fn run_browser_command(command: BrowserCommand) -> Result<(), CliError> {
+fn run_browser_command(
+    command: BrowserCommand,
+    gui: Option<&std::ffi::OsString>,
+) -> Result<(), CliError> {
     let payload = match command {
         BrowserCommand::Open { url } => serde_json::json!({ "action": "open", "url": url }),
         BrowserCommand::List => serde_json::json!({ "action": "list" }),
@@ -425,12 +440,85 @@ fn run_browser_command(command: BrowserCommand) -> Result<(), CliError> {
             "timeoutMs": timeout_ms
         }),
     };
-    let result = gui_client::browser_action(payload).map_err(|e| CliError::user(e.message))?;
+    let result =
+        gui_client::browser_action_with_endpoint(gui, payload).map_err(|e| CliError::user(e.message))?;
     println!(
         "{}",
         serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
     );
     Ok(())
+}
+
+#[derive(Debug, Subcommand)]
+enum SourceCommand {
+    /// 抓取当前激活或指定内置浏览器标签页并归档到知识库。
+    Capture {
+        /// 目标标签页：默认 `active`（当前激活页），或指定 `tabId`。
+        #[arg(long, default_value = "active")]
+        target: String,
+        /// 归档到的知识库目录（如 `reading/rust`）。
+        #[arg(long)]
+        folder: Option<String>,
+        /// 不归档离线 HTML 原件。
+        #[arg(long)]
+        no_archive: bool,
+        /// 不下载并落盘文章图片。
+        #[arg(long)]
+        no_images: bool,
+        /// 跳过去重检查，直接按新笔记归档。
+        #[arg(long)]
+        no_dedup: bool,
+        /// 显式更新指定知识库笔记 ID（需配合 `--base-rev`）。
+        #[arg(long)]
+        note_id: Option<String>,
+        /// 乐观锁基础版本号（配合 `--note-id` 或 `--on-conflict update`）。
+        #[arg(long)]
+        base_rev: Option<i64>,
+        /// 同 URL 正文变化时的冲突策略：conflict | save_as_new | update。
+        #[arg(long, value_parser = ["conflict", "save_as_new", "update"])]
+        on_conflict: Option<String>,
+        /// 以 JSON 格式输出轻量归档回执。
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn run_source_command(
+    gui_endpoint: Option<&OsString>,
+    command: SourceCommand,
+) -> Result<(), CliError> {
+    match command {
+        SourceCommand::Capture {
+            target,
+            folder,
+            no_archive,
+            no_images,
+            no_dedup,
+            note_id,
+            base_rev,
+            on_conflict,
+            json,
+        } => {
+            let parsed_conflict = on_conflict
+                .as_deref()
+                .map(source_capture::CaptureConflictPolicy::parse)
+                .transpose()
+                .map_err(|msg| {
+                    source_capture::SourceCaptureError::invalid_params(msg).into_cli_error(json)
+                })?;
+            let options = source_capture::SourceCaptureOptions {
+                target,
+                folder,
+                archive_original: !no_archive,
+                download_images: !no_images,
+                deduplicate: !no_dedup,
+                note_id,
+                base_rev,
+                on_conflict: parsed_conflict,
+            };
+            source_capture::run_cli_capture(gui_endpoint, options, json)
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -939,7 +1027,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
         return mcp::run(command);
     }
     if let Command::Browser { command } = cli.command {
-        return run_browser_command(command);
+        return run_browser_command(command, cli.gui.as_ref());
+    }
+    if let Command::Source { command } = cli.command {
+        return run_source_command(cli.gui.as_ref(), command);
     }
     if let Command::Node { command } = &cli.command {
         // stats 不经 unix 的 node 模块：Windows 设备靠这一次性命令当探针。
@@ -1234,9 +1325,18 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 | TerminalCommand::Create { json: true, .. }
                 | TerminalCommand::Capture { json: true, .. }
                 | TerminalCommand::Send { json: true, .. }
-                | TerminalCommand::Close { json: true, .. }
+                | TerminalCommand::Close { json: true, .. },
+            ..
         }
     );
+    // 传入 `--device` 时直接走跨设备 mesh 通道，不连接本机 termd。
+    if let Command::Terminal {
+        device: Some(ref device),
+        ref command,
+    } = cli.command
+    {
+        return run_remote_terminal(device, command, terminal_json);
+    }
     let socket = resolve_endpoint(cli.socket_name.as_deref(), cli.socket_path.as_deref())
         .map(LocalEndpoint::into_path)
         .map_err(|error| {
@@ -1249,6 +1349,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Attach { session }
         | Command::Terminal {
+            device: None,
             command: TerminalCommand::Attach { session },
         } => attach(&socket, &session),
         Command::Lock {
@@ -1256,7 +1357,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
             release,
             command,
         } => lock(&socket, &name, release, &command),
-        Command::Terminal { command } => {
+        Command::Terminal {
+            device: None,
+            command,
+        } => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1373,6 +1477,7 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         | Command::RemoteExec(_)
         | Command::Mcp { .. }
         | Command::Browser { .. }
+        | Command::Source { .. }
         | Command::Service { .. }
         | Command::Hub { .. }
         | Command::Mesh { .. }
@@ -1629,6 +1734,185 @@ fn lock(socket: &Path, name: &str, release: bool, command: &[String]) -> Result<
     }
 }
 
+/// 将 `TerminalCommand` 编码为可在目标组网节点执行的远程终端子命令参数数组；
+/// 返回 `(子命令参数, 是否交互模式)`。
+fn build_remote_terminal_args(command: &TerminalCommand) -> (Vec<String>, bool) {
+    let mut args = Vec::new();
+    match command {
+        TerminalCommand::Ls { project, json } => {
+            args.push("ls".to_owned());
+            if let Some(p) = project {
+                args.push("--project".to_owned());
+                args.push(p.clone());
+            }
+            if *json {
+                args.push("--json".to_owned());
+            }
+            (args, false)
+        }
+        TerminalCommand::Create {
+            project,
+            agent,
+            input,
+            inputs_file,
+            provider_id,
+            model_id,
+            cwd,
+            json,
+        } => {
+            args.push("create".to_owned());
+            args.push("--project".to_owned());
+            args.push(project.clone());
+            if let Some(a) = agent {
+                args.push("--agent".to_owned());
+                args.push(a.clone());
+            }
+            for item in input {
+                args.push("--input".to_owned());
+                args.push(item.clone());
+            }
+            if let Some(file) = inputs_file {
+                args.push("--inputs-file".to_owned());
+                args.push(file.to_string_lossy().into_owned());
+            }
+            if let Some(pid) = provider_id {
+                args.push("--provider-id".to_owned());
+                args.push(pid.to_string());
+            }
+            if let Some(mid) = model_id {
+                args.push("--model-id".to_owned());
+                args.push(mid.clone());
+            }
+            if let Some(dir) = cwd {
+                args.push("--cwd".to_owned());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+            if *json {
+                args.push("--json".to_owned());
+            }
+            (args, false)
+        }
+        TerminalCommand::Attach { session } => {
+            args.push("attach".to_owned());
+            args.push("-s".to_owned());
+            args.push(session.clone());
+            (args, true)
+        }
+        TerminalCommand::Capture {
+            target_ref,
+            lines,
+            json,
+        } => {
+            args.push("capture".to_owned());
+            args.push("-t".to_owned());
+            args.push(target_ref.clone());
+            if let Some(n) = lines {
+                args.push("--lines".to_owned());
+                args.push(n.to_string());
+            }
+            if *json {
+                args.push("--json".to_owned());
+            }
+            (args, false)
+        }
+        TerminalCommand::Send {
+            target_ref,
+            text,
+            key,
+            paste,
+            json,
+        } => {
+            args.push("send".to_owned());
+            args.push("-t".to_owned());
+            args.push(target_ref.clone());
+            if let Some(t) = text {
+                args.push("--text".to_owned());
+                args.push(t.clone());
+            }
+            if *paste {
+                args.push("--paste".to_owned());
+            }
+            if let Some(k) = key {
+                args.push("--key".to_owned());
+                args.push(k.clone());
+            }
+            if *json {
+                args.push("--json".to_owned());
+            }
+            (args, false)
+        }
+        TerminalCommand::Close { target_ref, json } => {
+            args.push("close".to_owned());
+            args.push("-t".to_owned());
+            args.push(target_ref.clone());
+            if *json {
+                args.push("--json".to_owned());
+            }
+            (args, false)
+        }
+    }
+}
+
+/// 经 mesh 通道转发带 `--device` 的终端子命令到目标在线节点。
+fn run_remote_terminal(
+    device: &str,
+    command: &TerminalCommand,
+    json: bool,
+) -> Result<(), CliError> {
+    let (sub_args, interactive) = build_remote_terminal_args(command);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| terminal_runtime_error(error, json))?;
+    let result = runtime.block_on(mesh_ops::run_remote_terminal_cli(
+        device,
+        sub_args,
+        interactive,
+    ));
+    if interactive {
+        runtime.shutdown_background();
+    }
+    let output = result.map_err(|err| {
+        if json && err.json_message.is_none() {
+            let kind = if err.exit_code == EXIT_REJECTED {
+                "forbidden"
+            } else if err.exit_code == EXIT_TARGET_NOT_FOUND {
+                "not_found"
+            } else {
+                "remote_error"
+            };
+            CliError {
+                exit_code: err.exit_code,
+                json_message: Some(
+                    serde_json::json!({
+                        "error": { "kind": kind, "message": err.message }
+                    })
+                    .to_string(),
+                ),
+                message: err.message,
+            }
+        } else {
+            err
+        }
+    })?;
+
+    if !interactive {
+        if !output.stdout.is_empty() {
+            print!("{}", output.stdout);
+        }
+        if !output.stderr.is_empty() {
+            eprint!("{}", output.stderr);
+        }
+    }
+    if output.exit_code == 0 {
+        Ok(())
+    } else {
+        let code = (output.exit_code & 0xff) as u8;
+        Err(CliError::silent(if code == 0 { 1 } else { code }))
+    }
+}
+
 fn attach(socket: &Path, session: &str) -> Result<(), CliError> {
     let target = {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1845,6 +2129,7 @@ mod tests {
                                 json: parsed_json,
                                 ..
                             },
+                        ..
                     } => {
                         assert_eq!(text.as_deref(), Some(literal));
                         assert!(key.is_none());
@@ -1952,10 +2237,169 @@ mod tests {
             .unwrap()
             .command,
             Command::Terminal {
-                command: TerminalCommand::Send { text: Some(_), .. }
+                command: TerminalCommand::Send { text: Some(_), .. },
+                ..
             }
         ));
         assert!(Cli::try_parse_from(["berth", "send-keys", "-t", "work", "Enter"]).is_err());
         assert!(Cli::try_parse_from(["berth", "capture-pane", "-t", "work"]).is_err());
+    }
+
+    #[test]
+    fn terminal_subcommands_accept_device_flag_and_encode_remote_args() {
+        let cases: Vec<(&[&str], Vec<&str>, bool)> = vec![
+            (
+                &["berth", "terminal", "--device", "macmini", "ls", "--project", "codeg", "--json"],
+                vec!["ls", "--project", "codeg", "--json"],
+                false,
+            ),
+            (
+                &["berth", "terminal", "ls", "--device", "macmini"],
+                vec!["ls"],
+                false,
+            ),
+            (
+                &["berth", "terminal", "--device", "gpu-box", "create", "--project", "app", "--agent", "claude", "--json"],
+                vec!["create", "--project", "app", "--agent", "claude", "--json"],
+                false,
+            ),
+            (
+                &["berth", "terminal", "--device", "gpu-box", "capture", "-t", "app:1", "--lines", "80"],
+                vec!["capture", "-t", "app:1", "--lines", "80"],
+                false,
+            ),
+            (
+                &["berth", "terminal", "--device", "gpu-box", "send", "-t", "app:1", "--text", "ls", "--key", "Enter"],
+                vec!["send", "-t", "app:1", "--text", "ls", "--key", "Enter"],
+                false,
+            ),
+            (
+                &["berth", "terminal", "--device", "gpu-box", "close", "-t", "app:1", "--json"],
+                vec!["close", "-t", "app:1", "--json"],
+                false,
+            ),
+            (
+                &["berth", "terminal", "--device", "gpu-box", "attach", "-s", "app"],
+                vec!["attach", "-s", "app"],
+                true,
+            ),
+        ];
+
+        for (argv, expected_remote, expected_interactive) in cases {
+            let cli = Cli::try_parse_from(argv).expect("parse terminal --device");
+            match cli.command {
+                Command::Terminal {
+                    device: Some(_),
+                    command,
+                } => {
+                    let (remote_args, interactive) = super::build_remote_terminal_args(&command);
+                    let expected: Vec<String> =
+                        expected_remote.into_iter().map(str::to_owned).collect();
+                    assert_eq!(remote_args, expected);
+                    assert_eq!(interactive, expected_interactive);
+                }
+                other => panic!("expected Command::Terminal with device, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn source_capture_cli_parses_defaults_and_all_flags() {
+        let default_cli =
+            Cli::try_parse_from(["berth", "source", "capture"]).expect("parse default capture");
+        match default_cli.command {
+            Command::Source {
+                command:
+                    super::SourceCommand::Capture {
+                        target,
+                        folder,
+                        no_archive,
+                        no_images,
+                        no_dedup,
+                        note_id,
+                        base_rev,
+                        on_conflict,
+                        json,
+                    },
+            } => {
+                assert_eq!(target, "active");
+                assert!(folder.is_none());
+                assert!(!no_archive);
+                assert!(!no_images);
+                assert!(!no_dedup);
+                assert!(note_id.is_none());
+                assert!(base_rev.is_none());
+                assert!(on_conflict.is_none());
+                assert!(!json);
+            }
+            other => panic!("expected Command::Source Capture, got {other:?}"),
+        }
+
+        let full_cli = Cli::try_parse_from([
+            "berth",
+            "source",
+            "capture",
+            "--target",
+            "browser:t9",
+            "--folder",
+            "reading/rust",
+            "--no-archive",
+            "--no-images",
+            "--no-dedup",
+            "--note-id",
+            "note-123",
+            "--base-rev",
+            "4",
+            "--on-conflict",
+            "update",
+            "--json",
+        ])
+        .expect("parse full capture flags");
+        match full_cli.command {
+            Command::Source {
+                command:
+                    super::SourceCommand::Capture {
+                        target,
+                        folder,
+                        no_archive,
+                        no_images,
+                        no_dedup,
+                        note_id,
+                        base_rev,
+                        on_conflict,
+                        json,
+                    },
+            } => {
+                assert_eq!(target, "browser:t9");
+                assert_eq!(folder.as_deref(), Some("reading/rust"));
+                assert!(no_archive);
+                assert!(no_images);
+                assert!(no_dedup);
+                assert_eq!(note_id.as_deref(), Some("note-123"));
+                assert_eq!(base_rev, Some(4));
+                assert_eq!(on_conflict.as_deref(), Some("update"));
+                assert!(json);
+            }
+            other => panic!("expected Command::Source Capture, got {other:?}"),
+        }
+
+        // 验证 --help 正常渲染所有核心参数
+        let help_err = Cli::try_parse_from(["berth", "source", "capture", "--help"])
+            .expect_err("help should return DisplayHelp");
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help_text = help_err.to_string();
+        for flag in [
+            "--target",
+            "--folder",
+            "--no-archive",
+            "--no-images",
+            "--no-dedup",
+            "--note-id",
+            "--base-rev",
+            "--on-conflict",
+            "--json",
+        ] {
+            assert!(help_text.contains(flag), "missing {flag} in help output");
+        }
     }
 }

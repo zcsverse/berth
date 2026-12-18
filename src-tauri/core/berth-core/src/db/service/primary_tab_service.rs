@@ -43,27 +43,48 @@ fn parse_agent_type(value: &str) -> Result<AgentType, DbError> {
         .map_err(|_| DbError::Validation("invalid_primary_tab".to_string()))
 }
 
-fn validate_tab(tab: &PrimaryTab) -> Result<(), DbError> {
+/// 保存前的逐项校验。前端 `src/stores/tab-store.ts::primaryTabInvalidField` 镜像这里的规则
+/// （不合法的项不进保存批次），两边任一改动都要同步。
+/// 错误只带下标与字段名，不带路径、标题等用户内容。
+fn validate_tab(index: usize, tab: &PrimaryTab) -> Result<(), DbError> {
+    if let Some(field) = invalid_field(tab) {
+        return Err(DbError::Validation(format!(
+            "invalid_primary_tab: index={index} field={field}"
+        )));
+    }
+    Ok(())
+}
+
+fn invalid_field(tab: &PrimaryTab) -> Option<&'static str> {
     match tab {
         PrimaryTab::Conversation(tab) => {
-            if tab.id.trim().is_empty() || tab.title.len() > 1024 {
-                return Err(DbError::Validation("invalid_primary_tab".to_string()));
+            if tab.id.trim().is_empty() {
+                return Some("id");
+            }
+            if tab.title.len() > 1024 {
+                return Some("title");
             }
         }
         PrimaryTab::Terminal(tab) => {
-            if tab.id.trim().is_empty()
-                || tab.terminal_id.trim().is_empty()
-                || tab.backend_instance_id.trim().is_empty()
-                || tab.initial_cwd.trim().is_empty()
-                || tab.shell.trim().is_empty()
-                || tab.title.len() > 1024
-                || tab.agent_type.as_ref().is_some_and(|t| t.len() > 256)
-            {
-                return Err(DbError::Validation("invalid_primary_tab".to_string()));
+            let blank = [
+                ("id", &tab.id),
+                ("terminal_id", &tab.terminal_id),
+                ("backend_instance_id", &tab.backend_instance_id),
+                ("initial_cwd", &tab.initial_cwd),
+                ("shell", &tab.shell),
+            ];
+            if let Some((field, _)) = blank.iter().find(|(_, value)| value.trim().is_empty()) {
+                return Some(*field);
+            }
+            if tab.title.len() > 1024 {
+                return Some("title");
+            }
+            if tab.agent_type.as_ref().is_some_and(|t| t.len() > 256) {
+                return Some("agent_type");
             }
         }
     }
-    Ok(())
+    None
 }
 
 fn row_to_tab(row: primary_tab::Model) -> Result<PrimaryTab, DbError> {
@@ -219,8 +240,8 @@ async fn replace_all_tabs<C: ConnectionTrait>(
     items: Vec<PrimaryTab>,
 ) -> Result<(), DbError> {
     let mut keys = HashSet::with_capacity(items.len());
-    for item in &items {
-        validate_tab(item)?;
+    for (index, item) in items.iter().enumerate() {
+        validate_tab(index, item)?;
         if !keys.insert(item.id().to_string()) {
             return Err(DbError::Validation("duplicate_primary_tab".to_string()));
         }
@@ -631,6 +652,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_tab_error_names_index_and_field() {
+        let db = fresh_in_memory_db().await;
+        let mut broken = make_terminal_tab("t2", None);
+        if let PrimaryTab::Terminal(t) = &mut broken {
+            t.backend_instance_id = String::new();
+            t.initial_cwd = "/secret/path".to_string();
+        }
+        let items = vec![
+            make_terminal_tab("t0", None),
+            make_conversation_tab("c1", seed_folder(&db, "/repo/valid").await),
+            broken,
+        ];
+        let err = match save_all_tabs_cas(&db.conn, items, 0).await {
+            Err(err) => err,
+            Ok(_) => panic!("blank backend_instance_id must fail validation"),
+        };
+        match err {
+            DbError::Validation(msg) => {
+                assert_eq!(msg, "invalid_primary_tab: index=2 field=backend_instance_id");
+            }
+            other => panic!("expected Validation, got {:?}", other),
+        }
+        assert_eq!(get_tabs_version(&db.conn).await.expect("version"), 0);
     }
 
     #[tokio::test]

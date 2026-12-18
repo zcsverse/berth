@@ -4514,7 +4514,23 @@
     "agentExcerpt": "页面正文摘录：",
     "remoteInputPlaceholder": "向页面输入文字…",
     "remoteSendEnter": "发送并回车",
-    "remoteBackspace": "退格"
+    "remoteBackspace": "退格",
+    "saveToSource": "保存到来源",
+    "saveSourceTitle": "保存到来源",
+    "saveSourceFolder": "目录",
+    "saveSourceFolderPlaceholder": "例如：学习路线/来源",
+    "saveSourceDownloadImages": "下载图片",
+    "saveSourceArchiveOriginal": "保存离线原件",
+    "saveSourceCancel": "取消",
+    "saveSourceSubmit": "保存",
+    "saveSourceClose": "关闭",
+    "saveSourcePageChanged": "采集过程中页面已切换，已中止保存。",
+    "saveSourceUnchanged": "已是最新版本，未新增副本。",
+    "saveSourceConflict": "同来源 URL 已有笔记且正文已变更。",
+    "saveSourceSaveAsNew": "另存为新版本",
+    "saveSourceUpdateExisting": "更新原笔记",
+    "saveSourcePartial": "已保存，但存在部分失败或告警。",
+    "saveSourceImagesSummary": "图片：{succeeded} / {total}"
   },
   "Office": {
     "toolbar": {

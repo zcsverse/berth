@@ -59,7 +59,9 @@ static ROUTES: LazyLock<Table> = LazyLock::new(|| {
     let mut table = Table::new();
     crate::commands::routes(&mut table);
     crate::control::routes(&mut table);
+    crate::devices::routes(&mut table);
     crate::git::routes(&mut table);
+    crate::knowledge::routes(&mut table);
     crate::remote::routes(&mut table);
     table
 });
@@ -254,17 +256,20 @@ mod tests {
             // model_provider / usage
             "list_model_providers",
             "read_account_usage",
-            // git
+            // git / knowledge
             "git_status",
+            "capture_web_source",
             // folder_commands / folders / conversations / workspace_files / workspace_state
             "list_folder_commands",
             "get_folder",
             "list_all_conversations",
             "get_home_directory",
             "start_workspace_state_stream",
-            // current_document / control / remote
+            // current_document / control / devices / remote
             "set_current_document_context",
             "set_current_workspace_terminal",
+            "device_fetch",
+            "device_fetch_cancel",
             "get_remote_access",
             // system_settings / primary_tabs / logging / quick_messages
             "get_system_language_settings",
@@ -307,5 +312,36 @@ mod tests {
         };
         let assets: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(assets["experts"][0]["id"], "probe");
+    }
+
+    #[tokio::test]
+    async fn device_fetch_routes_dispatch_from_core_router() {
+        let data = tempfile::tempdir().unwrap();
+        let core = core(data.path()).await;
+
+        // 缺少 berth-device 请求头时返回结构化参数错误，而不是未找到路由
+        let err = dispatch_request(
+            &core,
+            Caller::main(),
+            "device_fetch",
+            InvokeBody::Raw(Vec::new()),
+            HeaderMap::new(),
+        )
+        .expect("device_fetch route registered")
+        .await
+        .expect_err("missing berth-device header should error");
+        assert_eq!(err["code"], "invalid_input");
+
+        // device_fetch_cancel 安全返回 null
+        let ok = dispatch(
+            &core,
+            Caller::main(),
+            "device_fetch_cancel",
+            json!({ "token": "nonexistent-token" }),
+        )
+        .expect("device_fetch_cancel route registered")
+        .await
+        .expect("device_fetch_cancel should succeed");
+        assert!(matches!(ok, InvokeResponseBody::Json(ref s) if s == "null"));
     }
 }

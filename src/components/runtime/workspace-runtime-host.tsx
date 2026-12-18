@@ -159,6 +159,121 @@ function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
 
 // 与 Rust `windows::QUIT_REQUESTED_EVENT` 同步。
 const QUIT_REQUESTED_EVENT = "app://quit-requested"
+const FILE_READER_PERSIST_DEBOUNCE_MS = 150
+
+export interface FileReaderMetaSnapshot {
+  fileTabs: readonly FileWorkspaceTab[]
+  activeFileTabId: string | null
+  activeTabIdByScope: Readonly<Record<string, string>>
+}
+
+function persistedTabMetaEqual(
+  a: FileWorkspaceTab,
+  b: FileWorkspaceTab
+): boolean {
+  if (a === b) return true
+  if (a.kind !== b.kind) return false
+  if (a.kind === "file" && b.kind === "file") {
+    return (
+      a.path === b.path &&
+      a.folderId === b.folderId &&
+      a.lifetime === b.lifetime &&
+      a.openedInFolderId === b.openedInFolderId &&
+      (a.dataMode === "resource" || a.readonly) ===
+        (b.dataMode === "resource" || b.readonly)
+    )
+  }
+  if (a.kind === "transcript" && b.kind === "transcript") {
+    return (
+      a.conversationId === b.conversationId &&
+      a.agentType === b.agentType &&
+      a.title === b.title &&
+      a.folderId === b.folderId
+    )
+  }
+  if (a.kind === "task" && b.kind === "task") {
+    return (
+      a.taskDirName === b.taskDirName &&
+      a.title === b.title &&
+      a.folderId === b.folderId
+    )
+  }
+  if (a.kind === "browser" && b.kind === "browser") {
+    return a.id === b.id && a.url === b.url && a.title === b.title
+  }
+  return true
+}
+
+function activeByScopeMetaEqual(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>
+): boolean {
+  if (a === b) return true
+  let countA = 0
+  for (const key in a) {
+    if (key === "none") continue
+    countA += 1
+    if (a[key] !== b[key]) return false
+  }
+  let countB = 0
+  for (const key in b) {
+    if (key === "none") continue
+    countB += 1
+  }
+  return countA === countB
+}
+
+/**
+ * 判断文件阅读区可持久化元数据是否发生变化：
+ * 忽略正文 `content`、`isDirty`、`saveState` 等高频编辑字段，避免击键触发全量序列化。
+ */
+export function hasFileReaderMetaChanged(
+  prev: FileReaderMetaSnapshot | null,
+  next: FileReaderMetaSnapshot
+): boolean {
+  if (!prev) return true
+  if (prev.activeFileTabId !== next.activeFileTabId) return true
+  if (
+    !activeByScopeMetaEqual(prev.activeTabIdByScope, next.activeTabIdByScope)
+  ) {
+    return true
+  }
+  if (prev.fileTabs === next.fileTabs) return false
+  if (prev.fileTabs.length !== next.fileTabs.length) return true
+  for (let i = 0; i < next.fileTabs.length; i += 1) {
+    if (!persistedTabMetaEqual(prev.fileTabs[i], next.fileTabs[i])) return true
+  }
+  return false
+}
+
+/**
+ * 判断 `useWorkspaceFileStore` 变更是否影响分栏折叠判定：
+ * 仅关注激活 tab id 以及各 tab 的 id / 顺序 / 作用域相关元数据，编辑正文击键零开销跳过。
+ */
+export function hasSplitRelevantFileStateChanged(
+  prev: Pick<FileReaderMetaSnapshot, "fileTabs" | "activeFileTabId">,
+  next: Pick<FileReaderMetaSnapshot, "fileTabs" | "activeFileTabId">
+): boolean {
+  if (prev.activeFileTabId !== next.activeFileTabId) return true
+  if (prev.fileTabs === next.fileTabs) return false
+  if (prev.fileTabs.length !== next.fileTabs.length) return true
+  for (let i = 0; i < next.fileTabs.length; i += 1) {
+    const a = prev.fileTabs[i]
+    const b = next.fileTabs[i]
+    if (a === b) continue
+    if (
+      a.id !== b.id ||
+      a.kind !== b.kind ||
+      a.folderId !== b.folderId ||
+      a.path !== b.path ||
+      a.lifetime !== b.lifetime ||
+      a.openedInFolderId !== b.openedInFolderId
+    ) {
+      return true
+    }
+  }
+  return false
+}
 
 function hasDirtyFileTabs(): boolean {
   return useWorkspaceFileStore
@@ -189,8 +304,10 @@ export function WorkspaceRuntimeHost() {
     (state) => state.activeFileTabId
   )
   const persistenceReady = useRef(false)
-  // 编辑内容不进持久化：打字时序列化结果不变，不重复同步写 localStorage
+  // 编辑内容不进持久化：用元数据浅对比短路，打字时不触发序列化与写 localStorage
   const persistedStateRef = useRef<string | null>(null)
+  const lastPersistedMetaRef = useRef<FileReaderMetaSnapshot | null>(null)
+  const persistTimerRef = useRef<number | null>(null)
   const fileTabsRef = useRef(fileTabs)
   const activeFileTabIdRef = useRef(activeFileTabId)
   const activeScopeRef = useRef<number | null>(activeFolderId)
@@ -297,20 +414,21 @@ export function WorkspaceRuntimeHost() {
     }
   }, [])
 
-  useEffect(() => {
-    if (!persistenceReady.current) return
-    // 读 store 当前值而非闭包：恢复 effect 与本 effect 同一次提交执行，闭包里仍是
-    // 首帧的空列表；StrictMode 重跑恢复时会读到被写回的空状态，tab 全部丢失。
-    const current = useWorkspaceFileStore.getState()
+  const flushPersistFileReaderState = useRef(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current)
+      persistTimerRef.current = null
+    }
+    const latest = useWorkspaceFileStore.getState()
     const activeByFolder = Object.fromEntries(
-      Object.entries(current.activeTabIdByScope).filter(
+      Object.entries(latest.activeTabIdByScope).filter(
         ([key]) => key !== "none"
       )
     )
     const serialized = JSON.stringify(
       serializeFileReaderState(
-        current.fileTabs,
-        current.activeFileTabId,
+        latest.fileTabs,
+        latest.activeFileTabId,
         activeByFolder
       )
     )
@@ -321,7 +439,49 @@ export function WorkspaceRuntimeHost() {
     } catch {
       // 持久化失败不影响当前阅读状态。
     }
+  })
+
+  useEffect(() => {
+    if (!persistenceReady.current) return
+    // 读 store 当前值而非闭包：恢复 effect 与本 effect 同一次提交执行，闭包里仍是
+    // 首帧的空列表；StrictMode 重跑恢复时会读到被写回的空状态，tab 全部丢失。
+    const current = useWorkspaceFileStore.getState()
+    const snapshot: FileReaderMetaSnapshot = {
+      fileTabs: current.fileTabs,
+      activeFileTabId: current.activeFileTabId,
+      activeTabIdByScope: current.activeTabIdByScope,
+    }
+    if (!hasFileReaderMetaChanged(lastPersistedMetaRef.current, snapshot)) {
+      return
+    }
+    const isInitialSync = lastPersistedMetaRef.current === null
+    lastPersistedMetaRef.current = snapshot
+
+    if (isInitialSync) {
+      flushPersistFileReaderState.current()
+      return
+    }
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current)
+    }
+    persistTimerRef.current = window.setTimeout(
+      () => flushPersistFileReaderState.current(),
+      FILE_READER_PERSIST_DEBOUNCE_MS
+    )
   }, [activeFileTabId, fileTabs])
+
+  // 卸载或页面刷新前，若存在防抖中的元数据持久化任务，立即落盘
+  useEffect(() => {
+    const flushPending = () => {
+      if (persistTimerRef.current === null) return
+      flushPersistFileReaderState.current()
+    }
+    window.addEventListener("beforeunload", flushPending)
+    return () => {
+      window.removeEventListener("beforeunload", flushPending)
+      flushPending()
+    }
+  }, [])
 
   useEffect(() => {
     const changed = previousPaneRef.current !== activePane
@@ -433,7 +593,10 @@ export function WorkspaceRuntimeHost() {
     const unsubscribers = [
       useWorkspaceLayoutStore.subscribe(persistSplitFold),
       useTabStore.subscribe(persistSplitFold),
-      useWorkspaceFileStore.subscribe(persistSplitFold),
+      useWorkspaceFileStore.subscribe((state, prevState) => {
+        if (!hasSplitRelevantFileStateChanged(prevState, state)) return
+        persistSplitFold()
+      }),
       useAppWorkspaceStore.subscribe(persistSplitFold),
     ]
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe())

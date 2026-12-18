@@ -9,7 +9,7 @@ import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { useDocumentContext } from "@/contexts/document-context"
 import { useOptionalPointer } from "@/pointer"
 import { sourceKindFromTab } from "@/lib/content-reference"
-import { findOwningFolder } from "@/lib/files/file-open-target"
+import { resolveWorkspaceTabContext } from "@/lib/files/workspace-context-registry"
 import { parseFileTabId } from "@/lib/files/file-tab-id"
 import {
   useWorkspaceRuntimeActions,
@@ -188,83 +188,20 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     })
   }, [activeFileTab, isTextPreviewMode])
 
-  // Register the active left-pane document through the single document
-  // context seam. Clean text files are re-read from disk by the provider;
-  // dirty buffers and synthetic diffs carry their current snapshot.
+  // 通过穷举注册表解析阅读区当前 Tab 的文档上下文，消除隐式 return null 漏口。
   const currentDocumentContext = useMemo(() => {
     if (!activeFileTab) return null
-    const owningFolder =
-      activeFileTab.kind === "file"
-        ? findOwningFolder(activeFileTab.path, allFolders)
-        : null
-
-    if (isTextFileTab(activeFileTab)) {
-      return {
-        id: `file:${activeFileTab.path}`,
-        kind: contentSourceKind ?? activeFileTab.previewKind,
-        title: activeFileTab.title,
-        path: activeFileTab.path,
-        displayPath: owningFolder?.relPath ?? activeFileTab.path,
-        mime: null,
-        content: activeFileTab.isDirty ? activeFileTab.content : null,
-        revision: activeFileTab.isDirty
-          ? "dirty"
-          : activeFileTab.mtimeMs === null
-            ? null
-            : String(activeFileTab.mtimeMs),
-      }
-    }
-
-    if (isResourceFileTab(activeFileTab)) {
-      return {
-        id: `file:${activeFileTab.path}`,
-        kind: activeFileTab.preview.kind,
-        title: activeFileTab.title,
-        path: activeFileTab.path,
-        displayPath: owningFolder?.relPath ?? activeFileTab.path,
-        mime: null,
-        content: null,
-        revision: String(activeFileTab.preview.revision),
-      }
-    }
-
-    if (activeFileTab.kind === "diff" || activeFileTab.kind === "rich-diff") {
-      const content =
-        activeFileTab.kind === "diff"
-          ? activeFileTab.content
-          : [
-              "=== Original ===",
-              activeFileTab.originalContent ?? "",
-              "",
-              "=== Modified ===",
-              activeFileTab.modifiedContent ?? activeFileTab.content,
-            ].join("\n")
-      return {
-        id: `diff:${activeFileTab.id}`,
-        kind: activeFileTab.kind,
-        title: activeFileTab.title,
-        path: activeFileTab.path,
-        displayPath: activeFileTab.path,
-        mime: "text/plain",
-        content,
-        revision: null,
-      }
-    }
-
-    return null
+    return resolveWorkspaceTabContext(activeFileTab, {
+      allFolders,
+      contentSourceKind,
+    }).document
   }, [activeFileTab, allFolders, contentSourceKind])
 
   useEffect(() => {
     if (!active) return
     if (currentDocumentContext) registerDocument(currentDocumentContext)
     else clearDocument()
-  }, [
-    active,
-    activeFileTab?.kind,
-    clearDocument,
-    currentDocumentContext,
-    registerDocument,
-  ])
+  }, [active, clearDocument, currentDocumentContext, registerDocument])
 
   // ponytail: rich-diff tab 的 kind 不是 file，这里恒为 null，diff 选区实际从不上报；
   // 待 diff 模块拆分时按 tab.path + folder 解析出绝对路径再修。
@@ -356,6 +293,7 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
         <LazyTranscriptReader
           key={activeFileTab.id}
           conversationId={activeFileTab.conversationId}
+          active={active}
         />
       </Suspense>
     )
@@ -394,7 +332,11 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
   if (activeFileTab.kind === "hub-note") {
     return (
       <Suspense fallback={viewerFallback}>
-        <LazyHubSharedNoteViewer key={activeFileTab.id} tab={activeFileTab} />
+        <LazyHubSharedNoteViewer
+          key={activeFileTab.id}
+          tab={activeFileTab}
+          active={active}
+        />
       </Suspense>
     )
   }
@@ -414,7 +356,11 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
   if (activeFileTab.kind === "thread") {
     return (
       <Suspense fallback={viewerFallback}>
-        <LazyGlobalThreadPanel key={activeFileTab.id} tab={activeFileTab} />
+        <LazyGlobalThreadPanel
+          key={activeFileTab.id}
+          tab={activeFileTab}
+          visible={visible}
+        />
       </Suspense>
     )
   }

@@ -160,35 +160,12 @@ impl Shell for DesktopHostShell {
         &self,
         cmd: &str,
         body: InvokeBody,
-        headers: berth_core::remote::HeaderMap,
+        _headers: berth_core::remote::HeaderMap,
     ) -> Pending {
+        if let Some(resp) = berth_core::remote::remote_desktop_noop(cmd) {
+            return Box::pin(async move { resp });
+        }
         match cmd {
-            // 跨设备请求代理（供远程浏览器经宿主 h2c 隧道转发给其他已连接设备）
-            "device_fetch" => Box::pin(async move {
-                let data = match body {
-                    InvokeBody::Raw(bytes) => bytes,
-                    InvokeBody::Json(_) => Vec::new(),
-                };
-                match berth_core::devices::fetch(&headers, data).await {
-                    Ok(bytes) => InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)),
-                    Err(err) => {
-                        let value = serde_json::to_value(&err)
-                            .unwrap_or_else(|_| serde_json::Value::String(err.to_string()));
-                        InvokeResponse::Err(InvokeError(value))
-                    }
-                }
-            }),
-            // 取消在途的跨设备请求
-            "device_fetch_cancel" => {
-                if let InvokeBody::Json(value) = body {
-                    if let Some(token) = value.get("token").and_then(|v| v.as_str()) {
-                        berth_core::devices::fetch_cancel(token.to_owned());
-                    }
-                }
-                Box::pin(async move {
-                    InvokeResponse::Ok(InvokeResponseBody::Json("null".to_owned()))
-                })
-            }
             // 远程内置浏览器控制：经 DesktopRPC 转发到 Electron Main 的 browser-manager
             "browser_action" => {
                 let rpc = self.desktop_rpc.clone();
@@ -210,19 +187,6 @@ impl Shell for DesktopHostShell {
                     }
                 })
             }
-            // 远程浏览器端查询更新状态时返回空闲态，避免无意义告警
-            "app_update_state" => Box::pin(async move {
-                InvokeResponse::Ok(InvokeResponseBody::Json(
-                    r#"{"seq":0,"status":"idle"}"#.to_owned(),
-                ))
-            }),
-            // 桌面外观/托盘/系统通知命令仅作用于本地壳，远程端安全忽略不打告警
-            "update_appearance_mode"
-            | "set_tray_locale"
-            | "update_traffic_light_position"
-            | "send_notification" => Box::pin(async move {
-                InvokeResponse::Ok(InvokeResponseBody::Json("null".to_owned()))
-            }),
             _ => {
                 let message = format!("{cmd} is not handled by berth-desktop-host");
                 Box::pin(async move {
@@ -593,20 +557,12 @@ mod tests {
             _ => panic!("expected Ok json for app_update_state"),
         }
 
-        // device_fetch 走 berth_core::devices::fetch（缺 header 返回结构化错误，不再是 not handled）
-        let resp = shell
-            .invoke("device_fetch", InvokeBody::Raw(Vec::new()), empty_headers.clone())
-            .await;
-        match resp {
-            InvokeResponse::Err(InvokeError(val)) => {
-                assert!(!val.to_string().contains("not handled by berth-desktop-host"));
-            }
-            _ => panic!("expected structured error for missing device header"),
-        }
+        // device_fetch / device_fetch_cancel 已统一收口进 berth_core::router，不再由 DesktopHostShell 重复处理
+        assert!(berth_core::router::find("device_fetch").is_some());
+        assert!(berth_core::router::find("device_fetch_cancel").is_some());
 
-        // device_fetch_cancel & 桌面安全 no-op 均返回 Ok(null)
+        // 桌面外观/托盘/系统通知在远程端安全返回 Ok(null)
         for cmd in [
-            "device_fetch_cancel",
             "update_appearance_mode",
             "set_tray_locale",
             "update_traffic_light_position",

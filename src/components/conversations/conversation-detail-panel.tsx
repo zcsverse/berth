@@ -178,6 +178,9 @@ export const ConversationDetailPanel = memo(function ConversationDetailPanel({
       </Suspense>
     ) : null
 
+    const select =
+      paneVisible && !active ? () => selectWorkspaceTab(tabRef) : undefined
+
     return (
       <div
         key={tab.id}
@@ -190,9 +193,9 @@ export const ConversationDetailPanel = memo(function ConversationDetailPanel({
         )}
         aria-hidden={!paneVisible}
         inert={!paneVisible || undefined}
-        onPointerDownCapture={
-          paneVisible && !active ? () => selectWorkspaceTab(tabRef) : undefined
-        }
+        // 点击或键盘 Tab 切入都同步选中（焦点已由原生事件给到里面的元素）
+        onPointerDownCapture={select}
+        onFocusCapture={select}
       >
         {view}
       </div>

@@ -316,12 +316,13 @@ pub async fn list_project_session_overview(
         .ok_or_else(|| AppCommandError::not_found("Folder not found"))?;
     let limit = limit.unwrap_or(50).clamp(1, 500) as usize;
     let mut overview = tokio::task::spawn_blocking(move || {
-        project_session_overview(std::path::Path::new(&folder.path), limit)
+        project_session_overview(std::path::Path::new(&folder.path), limit, since_ms)
     })
     .await
     .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
     .map_err(AppCommandError::task_execution_failed)?;
 
+    // 保留返回后的边界过滤，确保在并发修改或边界时间戳下语义严格一致。
     if let Some(since) = since_ms {
         overview.items.retain(|item| item.updated_at >= since);
     }

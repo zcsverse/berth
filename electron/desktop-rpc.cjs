@@ -12,6 +12,8 @@ const ALLOWED_ERROR_CODES = new Set([
 
 const DEFAULT_INITIAL_RETRY_MS = 250
 const DEFAULT_MAX_RETRY_MS = 5_000
+// 默认 WebSocket 发送缓冲区背压阈值（2 MiB）
+const DEFAULT_BACKPRESSURE_THRESHOLD_BYTES = 2 * 1024 * 1024
 
 /**
  * 构造带规范错误码的 RPC 错误对象。
@@ -189,6 +191,22 @@ class DesktopRpcClient {
       this.retryTimer = null
       this.connect()
     }, delay)
+  }
+
+  /**
+   * 检查当前 WebSocket 发送队列是否超过背压阈值（字节）。
+   * 未连接时返回 false，已连接且 bufferedAmount 超过阈值时返回 true。
+   */
+  isBackpressured(thresholdBytes = DEFAULT_BACKPRESSURE_THRESHOLD_BYTES) {
+    if (!this.ws || this.ws.readyState !== 1) return false
+    const limit =
+      typeof thresholdBytes === "number" &&
+      Number.isFinite(thresholdBytes) &&
+      thresholdBytes >= 0
+        ? thresholdBytes
+        : DEFAULT_BACKPRESSURE_THRESHOLD_BYTES
+    const buffered = Number(this.ws.bufferedAmount)
+    return Number.isFinite(buffered) && buffered > limit
   }
 
   _send(message) {
@@ -423,12 +441,18 @@ class DesktopRpcClient {
             "Missing required param: action"
           )
         }
-        const payload =
+        let payload
+        if (
           params.payload &&
           typeof params.payload === "object" &&
           !Array.isArray(params.payload)
-            ? params.payload
-            : {}
+        ) {
+          payload = params.payload
+        } else {
+          // 兼容 CLI / MCP 扁平传参（{ action, tabId, ... }）
+          const { action: _action, ...rest } = params
+          payload = rest
+        }
         return await bm.handleAction(action, payload, caller)
       }
 
@@ -446,17 +470,25 @@ class DesktopRpcClient {
             : reqId
         this.activeStreams.set(reqId, streamId)
         try {
-          await bm.startStream(streamId, params, (payload, done) => {
-            this._send({
-              type: "stream",
-              id: reqId,
-              payload,
-              ...(done ? { done: true } : {}),
-            })
-            if (done) {
-              this.activeStreams.delete(reqId)
+          await bm.startStream(
+            streamId,
+            params,
+            (payload, done) => {
+              this._send({
+                type: "stream",
+                id: reqId,
+                payload,
+                ...(done ? { done: true } : {}),
+              })
+              if (done) {
+                this.activeStreams.delete(reqId)
+              }
+            },
+            {
+              isBackpressured: (thresholdBytes) =>
+                this.isBackpressured(thresholdBytes),
             }
-          })
+          )
           return { streamId }
         } catch (err) {
           this.activeStreams.delete(reqId)
@@ -500,4 +532,8 @@ class DesktopRpcClient {
   }
 }
 
-module.exports = { DesktopRpcClient, createRpcError }
+module.exports = {
+  DesktopRpcClient,
+  createRpcError,
+  DEFAULT_BACKPRESSURE_THRESHOLD_BYTES,
+}

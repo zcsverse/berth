@@ -18,6 +18,7 @@ use berth_term_proto::{
 use crate::format_runtime::{render_runtime_template, RuntimeFormatContext};
 #[cfg(windows)]
 use crate::pane_terminals::{CompletedDeferredInitialPane, DeferredInitialPaneSpawn};
+use crate::pane_terminal_process::{terminate_pane_terminals_blocking, PaneTerminal};
 use crate::pane_terminals::{HandlerState, InitialPaneSpawnOptions};
 use crate::terminal::{parse_environment_assignments, validate_process_command};
 
@@ -735,10 +736,11 @@ impl RequestHandler {
             self.cancel_session_silence_timers(session_name).await;
         }
 
-        let (response, queued_session_closed, removed_pane_ids) = {
+        let (response, queued_session_closed, removed_pane_ids, removed_terminals) = {
             let mut state = self.state.lock().await;
             let mut queued_events = Vec::new();
             let mut removed_pane_ids = Vec::new();
+            let mut removed_terminals = Vec::new();
 
             for session_name in &sessions_to_remove {
                 if !state.sessions.contains_session(session_name) {
@@ -757,23 +759,34 @@ impl RequestHandler {
                 }
             }
 
+            let mut remove_error = None;
             for session_name in &sessions_to_remove {
                 match remove_session_locked(&mut state, session_name) {
-                    Ok((pane_ids, event)) => {
+                    Ok((pane_ids, event, terminals)) => {
                         removed_pane_ids.extend(pane_ids);
                         queued_events.push(event);
+                        removed_terminals.extend(terminals);
                     }
                     Err(TerminalError::SessionNotFound(_)) => {}
-                    Err(error) => return Response::Error(ErrorResponse { error }),
+                    Err(error) => {
+                        remove_error = Some(error);
+                        break;
+                    }
                 }
             }
 
-            (
-                Response::KillSession(KillSessionResponse { existed: true }),
-                queued_events,
-                removed_pane_ids,
-            )
+            let response = match remove_error {
+                Some(error) => Response::Error(ErrorResponse { error }),
+                None => Response::KillSession(KillSessionResponse { existed: true }),
+            };
+            (response, queued_events, removed_pane_ids, removed_terminals)
         };
+
+        // 释放全局 HandlerState 锁后再在阻塞线程池中终止子进程，避免阻塞其他会话操作。
+        terminate_pane_terminals_blocking(removed_terminals).await;
+        if !matches!(response, Response::KillSession(_)) {
+            return response;
+        }
 
         if !removed_pane_ids.is_empty() {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
@@ -974,7 +987,7 @@ fn destroy_unattached_candidate_sessions(
 pub(in crate::handler) fn remove_session_locked(
     state: &mut HandlerState,
     session_name: &SessionName,
-) -> Result<(Vec<PaneId>, QueuedLifecycleEvent), TerminalError> {
+) -> Result<(Vec<PaneId>, QueuedLifecycleEvent, Vec<PaneTerminal>), TerminalError> {
     let current_runtime_owner = state.sessions.runtime_owner(session_name);
     let next_runtime_owner = state.sessions.runtime_owner_transfer_target(session_name);
     let removed_session = state.sessions.remove_session(session_name)?;
@@ -990,7 +1003,7 @@ pub(in crate::handler) fn remove_session_locked(
     let _ = state.options.remove_session(session_name);
     let _ = state.environment.remove_session(session_name);
     let _ = state.hooks.remove_session(session_name);
-    state.remove_session_terminals(
+    let removed_terminals = state.remove_session_terminals(
         session_name,
         current_runtime_owner.as_ref(),
         next_runtime_owner.as_ref(),
@@ -1004,7 +1017,7 @@ pub(in crate::handler) fn remove_session_locked(
         .into_iter()
         .filter(|pane_id| !surviving_pane_ids.contains(pane_id))
         .collect();
-    Ok((retired_pane_ids, event))
+    Ok((retired_pane_ids, event, removed_terminals))
 }
 
 fn session_pane_ids(session: &berth_term_engine::Session) -> Vec<PaneId> {

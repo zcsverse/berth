@@ -2,6 +2,7 @@
 //! `berth_workspace_context` 按需读取；没有正文时宿主从源文件抽取有界文本。
 //! 结果保留原路径，Agent 可用自己的文件工具深读，不经 MCP 传大块二进制。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use berth_control_proto::{
     excerpt_tail, WorkspaceContextParams, WorkspaceContextRead, WorkspaceDocumentParams,
     WorkspaceDocumentRange, WorkspaceDocumentResult, DEFAULT_EXCERPT_BYTES, DEFAULT_EXCERPT_LINES,
-    MAX_EXCERPT_BYTES,
+    DEFAULT_SEARCH_MATCHES, MAX_EXCERPT_BYTES, MAX_SEARCH_MATCHES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,20 @@ const MAX_WORKSPACE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const OFFICE_MAX_LINES: &str = "12000";
 const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_EXTRACTOR_STDERR_BYTES: u64 = 16 * 1024;
+/// 轻量大纲最多返回的条目数。
+const MAX_OUTLINE_ITEMS: usize = 40;
+/// 单条大纲标题的最大字符数。
+const MAX_OUTLINE_LABEL_CHARS: usize = 120;
+/// `metadata` 中直接内联短选区预览的最大字符数。
+const MAX_SELECTION_PREVIEW_CHARS: usize = 300;
+/// 版本级解析缓存容量（LRU）。
+const MAX_PARSE_CACHE_ENTRIES: usize = 8;
+/// 关键词搜索命中行的前后上下文行数。
+const SEARCH_CONTEXT_RADIUS: usize = 2;
+/// 探测未知二进制文件的前缀字节数。
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+/// 非文档面板的默认提示说明。
+const NON_DOCUMENT_NOTE: &str = "The active workspace tab is not a document panel.";
 
 /// A location hint supplied by a viewer (line range, page number, or an
 /// application-specific DOM/path locator).
@@ -170,6 +185,64 @@ pub(crate) struct WorkspaceMeta {
     pub kind: String,
     pub title: String,
     pub mime: Option<String>,
+    pub url: Option<String>,
+}
+
+/// 轻量文档大纲条目（1-based 行号与截断后的标题文本）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct WorkspaceOutlineItem {
+    pub label: String,
+    pub line: u64,
+}
+
+/// 版本级解析缓存键：同一文档与同一修订号不重复解析正文和大纲。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParseCacheKey {
+    doc_key: String,
+    revision: String,
+}
+
+/// 缓存的正文与大纲解析结果。
+#[derive(Debug, Clone)]
+struct CachedParsedDocument {
+    content: Option<String>,
+    input_truncated: bool,
+    note: Option<String>,
+    outline: Vec<WorkspaceOutlineItem>,
+    file_size: Option<u64>,
+}
+
+/// 小容量 LRU 解析缓存（最多 [`MAX_PARSE_CACHE_ENTRIES`] 条）。
+#[derive(Default)]
+struct WorkspaceParseCache {
+    entries: VecDeque<(ParseCacheKey, CachedParsedDocument)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl WorkspaceParseCache {
+    fn get(&mut self, key: &ParseCacheKey) -> Option<CachedParsedDocument> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            self.hits = self.hits.saturating_add(1);
+            let entry = self.entries.remove(pos)?;
+            let value = entry.1.clone();
+            self.entries.push_back(entry);
+            Some(value)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    fn put(&mut self, key: ParseCacheKey, value: CachedParsedDocument) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= MAX_PARSE_CACHE_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value));
+    }
 }
 
 /// 无文本快照的文档在首次读取时按类型抽取：文本读盘、PDF/Office 走现有抽取器。
@@ -177,17 +250,21 @@ pub(crate) struct WorkspaceExtraction {
     pub revision: u64,
     pub path: String,
     pub kind: String,
+    pub editor_revision: Option<String>,
 }
 
 struct WorkspaceDocument {
     kind: String,
     title: String,
     mime: Option<String>,
+    url: Option<String>,
     /// `false`：尚无正文快照，读取时由宿主抽取；抽取失败的原因记在 `note`。
     has_body: bool,
     note: Option<String>,
     editor_revision: Option<String>,
     selection: Option<WorkspaceSelection>,
+    outline: Vec<WorkspaceOutlineItem>,
+    file_size: Option<u64>,
     context_id: uuid::Uuid,
     source_path: String,
     content: String,
@@ -241,6 +318,7 @@ fn workspace_line_count(text: &str) -> u64 {
 #[derive(Default)]
 pub struct CurrentDocumentContextStore {
     workspace: std::sync::RwLock<WorkspaceDocumentState>,
+    parse_cache: std::sync::Mutex<WorkspaceParseCache>,
 }
 
 impl CurrentDocumentContextStore {
@@ -254,6 +332,7 @@ impl CurrentDocumentContextStore {
             kind: "text".into(),
             title: String::new(),
             mime: None,
+            url: None,
         };
         self.commit_workspace(source_path, meta, Some(content), None, None);
     }
@@ -282,8 +361,12 @@ impl CurrentDocumentContextStore {
             .map(WorkspaceSelection::parse)
             .transpose()
             .map_err(InvalidParams)?;
-        // 带正文、或明确声明「无快照，由宿主读源文件」时都是整篇提交。
-        if content.is_some() || clear_content {
+        // 带正文、明确声明「无快照，由宿主读源文件」、非文档面板，或无本地路径虚拟视图元数据提交时整篇提交。
+        if content.is_some()
+            || clear_content
+            || meta.kind == "non-document"
+            || (path.is_empty() && selection.is_none() && !clear_selection)
+        {
             self.commit_workspace(path, meta, content, revision, selection);
             return Ok(());
         }
@@ -296,7 +379,12 @@ impl CurrentDocumentContextStore {
         let current = workspace
             .current
             .as_mut()
-            .filter(|doc| doc.source_path == path && doc.editor_revision == revision)
+            .filter(|doc| {
+                doc.source_path == path
+                    && doc.kind == meta.kind
+                    && doc.url == meta.url
+                    && doc.editor_revision == revision
+            })
             .ok_or(StaleSnapshot)?;
         current.selection = selection;
         current.context_id = uuid::Uuid::new_v4();
@@ -311,8 +399,33 @@ impl CurrentDocumentContextStore {
         editor_revision: Option<String>,
         selection: Option<WorkspaceSelection>,
     ) {
-        let has_body = content.is_some();
-        let body = WorkspaceBody::new(content.unwrap_or_default());
+        let is_non_document = meta.kind == "non-document";
+        let has_body = !is_non_document && content.is_some();
+        let body = WorkspaceBody::new(if is_non_document {
+            String::new()
+        } else {
+            content.unwrap_or_default()
+        });
+        let outline = if has_body {
+            self.resolve_outline_cached(
+                &meta.kind,
+                &source_path,
+                meta.url.as_deref(),
+                &meta.title,
+                editor_revision.as_deref(),
+                &body.content,
+                body.available_start_line,
+            )
+        } else {
+            Vec::new()
+        };
+        let note = if is_non_document {
+            Some(NON_DOCUMENT_NOTE.to_owned())
+        } else if source_path.is_empty() && !has_body {
+            Some("No text snapshot is available for this view.".to_owned())
+        } else {
+            None
+        };
         let committed_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -323,10 +436,13 @@ impl CurrentDocumentContextStore {
             kind: meta.kind,
             title: meta.title,
             mime: meta.mime,
+            url: meta.url,
             has_body,
-            note: None,
+            note,
             editor_revision,
             selection,
+            outline,
+            file_size: None,
             context_id: uuid::Uuid::new_v4(),
             source_path,
             content: body.content,
@@ -339,20 +455,122 @@ impl CurrentDocumentContextStore {
         });
     }
 
-    /// 返回需要抽取正文的当前文档；已抽取或已失败的不再重复。
+    /// 带正文提交时按 `(doc_key, revision)` 复用已提取的大纲，避免同版本重复扫描。
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_outline_cached(
+        &self,
+        kind: &str,
+        source_path: &str,
+        url: Option<&str>,
+        title: &str,
+        editor_revision: Option<&str>,
+        content: &str,
+        available_start_line: u64,
+    ) -> Vec<WorkspaceOutlineItem> {
+        let Some(rev) = editor_revision else {
+            return extract_outline(kind, source_path, content, available_start_line);
+        };
+        let Some(doc_key) = workspace_cache_doc_key(kind, source_path, url, title) else {
+            return extract_outline(kind, source_path, content, available_start_line);
+        };
+        let key = ParseCacheKey {
+            doc_key,
+            revision: rev.to_owned(),
+        };
+        if let Some(cached) = self.parse_cache.lock().expect("parse cache lock").get(&key) {
+            return cached.outline;
+        }
+        let outline = extract_outline(kind, source_path, content, available_start_line);
+        self.parse_cache.lock().expect("parse cache lock").put(
+            key,
+            CachedParsedDocument {
+                content: None,
+                input_truncated: false,
+                note: None,
+                outline: outline.clone(),
+                file_size: None,
+            },
+        );
+        outline
+    }
+
+    /// 返回需要抽取正文的当前文档；已抽取、已失败、非文档面板或无本地路径的虚拟视图不再触发读盘抽取。
     pub(crate) fn workspace_extraction(&self) -> Option<WorkspaceExtraction> {
         let workspace = self.workspace.read().expect("workspace document lock");
         let doc = workspace.current.as_ref()?;
-        (!doc.has_body && doc.note.is_none()).then(|| WorkspaceExtraction {
+        (!doc.has_body
+            && doc.note.is_none()
+            && doc.kind != "non-document"
+            && !doc.source_path.is_empty())
+        .then(|| WorkspaceExtraction {
             revision: doc.revision,
             path: doc.source_path.clone(),
             kind: doc.kind.clone(),
+            editor_revision: doc.editor_revision.clone(),
         })
     }
 
-    /// 抽取在锁外完成；只有文档仍是发起时那一版才写回。不推进快照版本：正文来自同一份源。
+    /// 抽取在锁外完成；优先命中 `(doc_key, revision)` 解析缓存，避免同版本重复读盘/子进程抽取。
+    /// 只有文档仍是发起时那一版才写回；不推进快照版本：正文来自同一份源。
     pub(crate) async fn extract_workspace(&self, job: WorkspaceExtraction) {
-        let (content, truncated, note) = extract_from_path(&job.path, &job.kind).await;
+        if job.path.is_empty() {
+            return;
+        }
+        let file_meta = tokio::fs::metadata(&job.path).await.ok();
+        let file_size = file_meta.as_ref().map(|m| m.len());
+        let cache_rev = job.editor_revision.clone().or_else(|| {
+            file_meta.as_ref().map(|m| {
+                let mtime_ns = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("fs:{}:{mtime_ns}", m.len())
+            })
+        });
+        let cache_key = cache_rev.map(|revision| ParseCacheKey {
+            doc_key: format!("{}:{}", job.kind, job.path),
+            revision,
+        });
+
+        let cached = cache_key.as_ref().and_then(|key| {
+            self.parse_cache
+                .lock()
+                .expect("parse cache lock")
+                .get(key)
+        });
+
+        let (content, truncated, note, cached_outline, resolved_size) = if let Some(entry) = cached
+        {
+            (
+                entry.content,
+                entry.input_truncated,
+                entry.note,
+                Some(entry.outline),
+                entry.file_size.or(file_size),
+            )
+        } else {
+            let (content, truncated, note) = extract_from_path(&job.path, &job.kind).await;
+            let outline = content.as_deref().map(|text| {
+                let body = WorkspaceBody::new(text.to_owned());
+                extract_outline(&job.kind, &job.path, &body.content, body.available_start_line)
+            });
+            if let Some(key) = cache_key {
+                self.parse_cache.lock().expect("parse cache lock").put(
+                    key,
+                    CachedParsedDocument {
+                        content: content.clone(),
+                        input_truncated: truncated,
+                        note: note.clone(),
+                        outline: outline.clone().unwrap_or_default(),
+                        file_size,
+                    },
+                );
+            }
+            (content, truncated, note, outline, file_size)
+        };
+
         let mut workspace = self.workspace.write().expect("workspace document lock");
         let Some(doc) = workspace
             .current
@@ -361,21 +579,32 @@ impl CurrentDocumentContextStore {
         else {
             return;
         };
+        doc.file_size = resolved_size;
         match content {
             Some(content) => {
                 let body = WorkspaceBody::new(content);
+                let outline = cached_outline.unwrap_or_else(|| {
+                    extract_outline(&doc.kind, &doc.source_path, &body.content, body.available_start_line)
+                });
                 doc.has_body = true;
                 doc.content = body.content;
                 doc.input_truncated = body.input_truncated || truncated;
                 doc.available_start_line = body.available_start_line;
                 doc.first_line_complete = body.first_line_complete;
                 doc.total_lines = body.total_lines;
+                doc.outline = outline;
                 doc.note = note;
             }
             None => {
                 doc.note = Some(note.unwrap_or_else(|| "no readable text".into()));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_cache_stats(&self) -> (u64, u64, usize) {
+        let cache = self.parse_cache.lock().expect("parse cache lock");
+        (cache.hits, cache.misses, cache.entries.len())
     }
 }
 
@@ -432,13 +661,14 @@ impl CurrentDocumentContextStore {
         }
     }
 
-    pub(crate) fn workspace_path(&self) -> Option<String> {
+    /// 返回当前工作区文档的 `(source_path, kind)`，供控制面决定路径放行与降级。
+    pub(crate) fn workspace_target(&self) -> Option<(String, String)> {
         self.workspace
             .read()
             .expect("workspace document lock")
             .current
             .as_ref()
-            .map(|doc| doc.source_path.clone())
+            .map(|doc| (doc.source_path.clone(), doc.kind.clone()))
     }
 
     /// 路径校验在锁外进行；读锁内再次核对路径、绑定和选区版本后再取原文。
@@ -466,23 +696,70 @@ impl CurrentDocumentContextStore {
         {
             return Err(WorkspaceDocumentReadError::StaleSnapshot);
         }
+        let is_non_document = doc.kind == "non-document";
+        let target = if is_non_document {
+            "non-document"
+        } else if doc.selection.is_some() {
+            "selection"
+        } else {
+            "document"
+        };
+        let path_value = if doc.source_path.is_empty() {
+            serde_json::Value::Null
+        } else {
+            json!(doc.source_path)
+        };
+        let note = doc
+            .note
+            .as_deref()
+            .or_else(|| is_non_document.then_some(NON_DOCUMENT_NOTE));
+        let mut document = json!({
+            "path": path_value,
+            "title": (!doc.title.is_empty()).then_some(&doc.title),
+            "kind": doc.kind,
+            "mime": doc.mime,
+            "snapshotRef": format!("v1.{}.{}", workspace.scope.simple(), workspace.revision),
+            "totalLines": doc.has_body.then_some(doc.total_lines),
+            "selection": doc.selection.as_ref().map(|s| s.span.as_ref().map_or(json!({}), WorkspaceSpan::to_json)),
+            "note": note,
+        });
+        if let Some(obj) = document.as_object_mut() {
+            if let Some(url) = doc.url.as_deref() {
+                obj.insert("url".into(), json!(url));
+            }
+            if !doc.outline.is_empty() {
+                obj.insert("outline".into(), json!(doc.outline));
+            }
+            if let Some(preview) = doc
+                .selection
+                .as_ref()
+                .filter(|s| !s.truncated && s.text.chars().count() <= MAX_SELECTION_PREVIEW_CHARS)
+                .map(|s| s.text.as_str())
+            {
+                obj.insert("selectionPreview".into(), json!(preview));
+            }
+            let file_size = doc.file_size.or_else(|| {
+                (!is_non_document && !doc.source_path.is_empty())
+                    .then(|| std::fs::metadata(&doc.source_path).ok().map(|m| m.len()))
+                    .flatten()
+            });
+            if let Some(size) = file_size {
+                obj.insert("fileSize".into(), json!(size));
+            }
+        }
         let mut result = json!({
-            "target": if doc.selection.is_some() { "selection" } else { "document" },
+            "target": target,
             "contextRef": context_ref,
-            "document": {
-                "path": doc.source_path,
-                "title": (!doc.title.is_empty()).then_some(&doc.title),
-                "kind": doc.kind,
-                "mime": doc.mime,
-                "snapshotRef": format!("v1.{}.{}", workspace.scope.simple(), workspace.revision),
-                "totalLines": doc.has_body.then_some(doc.total_lines),
-                "selection": doc.selection.as_ref().map(|s| s.span.as_ref().map_or(json!({}), WorkspaceSpan::to_json)),
-                "note": doc.note,
-            },
+            "document": document,
         });
         match params.read {
             WorkspaceContextRead::Metadata => {}
             WorkspaceContextRead::Selection => {
+                if is_non_document {
+                    return Err(WorkspaceDocumentReadError::InvalidParams(
+                        "the active workspace tab is not a document panel",
+                    ));
+                }
                 let selection =
                     doc.selection
                         .as_ref()
@@ -493,6 +770,11 @@ impl CurrentDocumentContextStore {
                 result["truncated"] = json!(selection.truncated);
             }
             WorkspaceContextRead::Range => {
+                if is_non_document {
+                    return Err(WorkspaceDocumentReadError::InvalidParams(
+                        "the active workspace tab is not a document panel",
+                    ));
+                }
                 if !doc.has_body {
                     return Err(WorkspaceDocumentReadError::InvalidParams(
                         "this document has no readable text; see document.note",
@@ -517,6 +799,34 @@ impl CurrentDocumentContextStore {
                     "endLineComplete": r.end_line_complete,
                     "nextOffset": r.next_offset,
                 })));
+            }
+            WorkspaceContextRead::Search => {
+                if is_non_document {
+                    return Err(WorkspaceDocumentReadError::InvalidParams(
+                        "the active workspace tab is not a document panel",
+                    ));
+                }
+                if !doc.has_body {
+                    return Err(WorkspaceDocumentReadError::InvalidParams(
+                        "this document has no readable text; see document.note",
+                    ));
+                }
+                let query = params
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .ok_or(WorkspaceDocumentReadError::InvalidParams(
+                        "search requires a non-empty query",
+                    ))?;
+                let max_matches = params
+                    .max_matches
+                    .unwrap_or(DEFAULT_SEARCH_MATCHES)
+                    .clamp(1, MAX_SEARCH_MATCHES);
+                let (matches, truncated) = search_workspace_content(doc, query, max_matches);
+                result["query"] = json!(query);
+                result["matches"] = json!(matches);
+                result["truncated"] = json!(truncated);
             }
         }
         Ok(result)
@@ -631,6 +941,176 @@ impl CurrentDocumentContextStore {
 
 }
 
+/// 生成解析缓存文档键：有本地路径时用 `kind:path`，无路径时用 `kind + url/title` 组合防碰撞。
+fn workspace_cache_doc_key(
+    kind: &str,
+    source_path: &str,
+    url: Option<&str>,
+    title: &str,
+) -> Option<String> {
+    if !source_path.is_empty() {
+        Some(format!("{kind}:{source_path}"))
+    } else if let Some(url) = url.filter(|u| !u.is_empty()) {
+        Some(format!("{kind}:url:{url}"))
+    } else if !title.is_empty() {
+        Some(format!("{kind}:title:{title}"))
+    } else {
+        None
+    }
+}
+
+/// 提取轻量文档大纲（最多 40 项，单条标题 ≤ 120 字符，带 1-based 行号）。
+fn extract_outline(
+    kind: &str,
+    path: &str,
+    content: &str,
+    available_start_line: u64,
+) -> Vec<WorkspaceOutlineItem> {
+    let is_markdown_like = matches!(
+        kind,
+        "markdown"
+            | "md"
+            | "web"
+            | "html"
+            | "browser"
+            | "hub-note"
+            | "transcript"
+            | "task"
+            | "todo"
+            | "thread"
+            | "expert"
+            | "plugin-page"
+    ) || is_markdown_or_html_path(path);
+    let is_paged_or_office = matches!(kind, "pdf" | "office");
+    if !is_markdown_like && !is_paged_or_office {
+        return Vec::new();
+    }
+
+    let mut items = Vec::new();
+    let mut in_fence = false;
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if is_markdown_like && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let label = if is_paged_or_office {
+            parse_page_or_sheet_marker(trimmed).or_else(|| parse_markdown_heading(trimmed))
+        } else {
+            parse_markdown_heading(trimmed)
+        };
+        if let Some(label) = label {
+            items.push(WorkspaceOutlineItem {
+                label: truncate_outline_label(label),
+                line: available_start_line + idx as u64,
+            });
+            if items.len() >= MAX_OUTLINE_ITEMS {
+                break;
+            }
+        }
+    }
+    items
+}
+
+fn is_markdown_or_html_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "mdx" | "markdown" | "html" | "htm"
+            )
+        })
+}
+
+/// 仅提取 `#` / `##` / `###` 三级标题，避免把代码注释或深层子项当成噪音。
+fn parse_markdown_heading(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("### ")
+        .or_else(|| line.strip_prefix("## "))
+        .or_else(|| line.strip_prefix("# "))?;
+    let cleaned = rest.trim().trim_end_matches('#').trim();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// 识别 PDF/Office 抽取文本中的页码或 Sheet 标记行（如 `--- Page 1 ---` / `=== Sheet1 ===`）。
+fn parse_page_or_sheet_marker(line: &str) -> Option<&str> {
+    let inner = line
+        .strip_prefix("---")
+        .and_then(|s| s.strip_suffix("---"))
+        .or_else(|| line.strip_prefix("===").and_then(|s| s.strip_suffix("===")))?;
+    let cleaned = inner.trim();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn truncate_outline_label(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let prefix: String = chars.by_ref().take(MAX_OUTLINE_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        let shortened: String = prefix
+            .chars()
+            .take(MAX_OUTLINE_LABEL_CHARS.saturating_sub(1))
+            .collect();
+        format!("{shortened}…")
+    } else {
+        prefix
+    }
+}
+
+/// 在当前文档正文中大小写不敏感匹配 `query`，返回最多 `max_matches` 处有界上下文窗口。
+fn search_workspace_content(
+    doc: &WorkspaceDocument,
+    query: &str,
+    max_matches: usize,
+) -> (Vec<serde_json::Value>, bool) {
+    let needle = query.to_lowercase();
+    let lines: Vec<&str> = doc.content.lines().collect();
+    let mut matches = Vec::new();
+    let mut used_bytes: usize = 0;
+    let mut truncated = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.to_lowercase().contains(&needle) {
+            continue;
+        }
+        if matches.len() >= max_matches {
+            truncated = true;
+            break;
+        }
+        let start_idx = idx.saturating_sub(SEARCH_CONTEXT_RADIUS);
+        let end_idx = (idx + SEARCH_CONTEXT_RADIUS).min(lines.len().saturating_sub(1));
+        let mut snippet = lines[start_idx..=end_idx].join("\n");
+        let remaining = MAX_EXCERPT_BYTES.saturating_sub(used_bytes);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        if snippet.len() > remaining {
+            let mut end = remaining;
+            while end > 0 && !snippet.is_char_boundary(end) {
+                end -= 1;
+            }
+            snippet.truncate(end);
+            truncated = true;
+        }
+        used_bytes += snippet.len();
+        matches.push(serde_json::json!({
+            "line": doc.available_start_line + idx as u64,
+            "startLine": doc.available_start_line + start_idx as u64,
+            "endLine": doc.available_start_line + end_idx as u64,
+            "snippet": snippet,
+        }));
+        if truncated {
+            break;
+        }
+    }
+    (matches, truncated)
+}
+
 /// Return `(text, truncated)` while preserving valid UTF-8 boundaries.
 fn truncate_text(mut text: String, limit: usize) -> (String, bool) {
     if text.len() <= limit {
@@ -665,6 +1145,7 @@ async fn extract_from_path(raw_path: &str, kind: &str) -> (Option<String>, bool,
     }
 
     match kind {
+        "non-document" => (None, false, Some(NON_DOCUMENT_NOTE.to_owned())),
         "office" => extract_with_plugin(&path).await,
         "pdf" => extract_with_pdftotext(&path).await,
         "image" => (
@@ -684,7 +1165,7 @@ async fn extract_from_path(raw_path: &str, kind: &str) -> (Option<String>, bool,
     }
 }
 
-/// 整份读入文本源文件；超过上限不给正文，免得按截断内容报错行数。
+/// 整份读入文本源文件；超过上限或为二进制文件时不给正文，保留原路径供文件工具处理。
 async fn read_workspace_source(path: &Path) -> (Option<String>, bool, Option<String>) {
     let read = async {
         let file = tokio::fs::File::open(path).await?;
@@ -698,9 +1179,23 @@ async fn read_workspace_source(path: &Path) -> (Option<String>, bool, Option<Str
         Ok(bytes) if bytes.len() > MAX_WORKSPACE_SOURCE_BYTES => {
             (None, false, Some("source file is too large to read".into()))
         }
+        Ok(bytes) if looks_like_binary(&bytes) => (
+            None,
+            false,
+            Some(
+                "Binary file cannot be extracted as text; inspect document.path with an appropriate file tool."
+                    .into(),
+            ),
+        ),
         Ok(bytes) => (Some(String::from_utf8_lossy(&bytes).into_owned()), false, None),
         Err(error) => (None, false, Some(format!("Unable to read the source file: {error}"))),
     }
+}
+
+/// 检查前 8 KiB 是否包含 NUL 字节，识别无法直接抽取正文的未知二进制文件。
+fn looks_like_binary(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    bytes[..sample_len].contains(&0)
 }
 
 /// Office 文本抽取由启用插件的 `org.berth.extract` 提供（`{file}` / `{maxLines}` 占位）。
@@ -1317,5 +1812,492 @@ mod tests {
         let (text, truncated) = truncate_text("界".repeat(10), 5);
         assert!(truncated);
         assert!(text.is_char_boundary(text.len()));
+    }
+
+    fn meta_params() -> WorkspaceContextParams {
+        WorkspaceContextParams {
+            target_ref: "pane-test".into(),
+            read: WorkspaceContextRead::Metadata,
+            context_ref: None,
+            offset: None,
+            lines: None,
+            query: None,
+            max_matches: None,
+        }
+    }
+
+    #[test]
+    fn outline_extracts_markdown_pdf_and_ignores_code_noise() {
+        let store = CurrentDocumentContextStore::new();
+        let long_title = "标".repeat(150);
+        let md = format!(
+            "# 顶层标题\n正文\n```bash\n# 代码块里的注释不应进入大纲\n```\n## 二级标题\n### {long_title}\n#### 四级忽略\n"
+        );
+        store
+            .update_workspace(
+                "/synthetic/guide.md".into(),
+                WorkspaceMeta {
+                    kind: "markdown".into(),
+                    title: "Guide".into(),
+                    mime: Some("text/markdown".into()),
+                    url: None,
+                },
+                Some(md),
+                false,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        let meta = store
+            .workspace_context("/synthetic/guide.md", &meta_params())
+            .unwrap();
+        let outline = meta["document"]["outline"].as_array().unwrap();
+        assert_eq!(outline.len(), 3);
+        assert_eq!(outline[0], serde_json::json!({"label": "顶层标题", "line": 1}));
+        assert_eq!(outline[1], serde_json::json!({"label": "二级标题", "line": 6}));
+        assert_eq!(outline[2]["line"], 7);
+        assert_eq!(
+            outline[2]["label"].as_str().unwrap().chars().count(),
+            MAX_OUTLINE_LABEL_CHARS
+        );
+
+        // 超过 40 个标题时截断至 40 条。
+        let many_headings: String = (1..=50).map(|i| format!("## Section {i}\n")).collect();
+        let bounded = extract_outline("markdown", "/synthetic/many.md", &many_headings, 1);
+        assert_eq!(bounded.len(), MAX_OUTLINE_ITEMS);
+
+        // PDF / Office 提取页码与 Sheet 标记行。
+        let pdf_text = "--- Page 1 ---\nIntro\n=== Page 2 ===\n## Summary\n";
+        let pdf_outline = extract_outline("pdf", "/synthetic/paper.pdf", pdf_text, 1);
+        assert_eq!(pdf_outline.len(), 3);
+        assert_eq!(pdf_outline[0].label, "Page 1");
+        assert_eq!(pdf_outline[0].line, 1);
+        assert_eq!(pdf_outline[1].label, "Page 2");
+        assert_eq!(pdf_outline[1].line, 3);
+        assert_eq!(pdf_outline[2].label, "Summary");
+        assert_eq!(pdf_outline[2].line, 4);
+
+        // 普通代码文件中的 `#` 注释不生成大纲噪音。
+        store
+            .update_workspace(
+                "/synthetic/script.py".into(),
+                WorkspaceMeta {
+                    kind: "text".into(),
+                    title: "script.py".into(),
+                    mime: Some("text/x-python".into()),
+                    url: None,
+                },
+                Some("# python comment\ndef main():\n    pass\n".into()),
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let py_meta = store
+            .workspace_context("/synthetic/script.py", &meta_params())
+            .unwrap();
+        assert!(py_meta["document"].get("outline").is_none());
+    }
+
+    #[test]
+    fn selection_preview_inlines_only_short_selections() {
+        let store = CurrentDocumentContextStore::new();
+        store
+            .update_workspace(
+                "/synthetic/a.md".into(),
+                WorkspaceMeta {
+                    kind: "markdown".into(),
+                    title: "A".into(),
+                    mime: None,
+                    url: None,
+                },
+                Some("hello short world".into()),
+                false,
+                Some("r1".into()),
+                Some(CurrentDocumentSelection {
+                    text: "short".into(),
+                    location: Some("1:1".into()),
+                }),
+                false,
+            )
+            .unwrap();
+        let meta = store
+            .workspace_context("/synthetic/a.md", &meta_params())
+            .unwrap();
+        assert_eq!(meta["document"]["selectionPreview"], "short");
+
+        let long_sel = "x".repeat(MAX_SELECTION_PREVIEW_CHARS + 1);
+        store
+            .update_workspace(
+                "/synthetic/a.md".into(),
+                WorkspaceMeta {
+                    kind: "markdown".into(),
+                    title: "A".into(),
+                    mime: None,
+                    url: None,
+                },
+                Some(long_sel.clone()),
+                false,
+                Some("r2".into()),
+                Some(CurrentDocumentSelection {
+                    text: long_sel,
+                    location: Some("1:1".into()),
+                }),
+                false,
+            )
+            .unwrap();
+        let meta = store
+            .workspace_context("/synthetic/a.md", &meta_params())
+            .unwrap();
+        assert!(meta["document"].get("selectionPreview").is_none());
+    }
+
+    #[test]
+    fn workspace_search_matches_case_insensitively_with_bounded_windows() {
+        let store = CurrentDocumentContextStore::new();
+        let body = (1..=10)
+            .map(|i| match i {
+                3 => "Line 3: Alpha Beta".to_owned(),
+                7 => "Line 7: ALPHA gamma".to_owned(),
+                9 => "Line 9: alpha delta".to_owned(),
+                _ => format!("Line {i}: filler"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        store
+            .update_workspace(
+                "/synthetic/notes.txt".into(),
+                WorkspaceMeta {
+                    kind: "text".into(),
+                    title: "notes.txt".into(),
+                    mime: None,
+                    url: None,
+                },
+                Some(body),
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let meta = store
+            .workspace_context("/synthetic/notes.txt", &meta_params())
+            .unwrap();
+        let ctx_ref = meta["contextRef"].as_str().unwrap().to_owned();
+        let search = store
+            .workspace_context(
+                "/synthetic/notes.txt",
+                &WorkspaceContextParams {
+                    target_ref: "pane-test".into(),
+                    read: WorkspaceContextRead::Search,
+                    context_ref: Some(ctx_ref),
+                    offset: None,
+                    lines: None,
+                    query: Some("alpha".into()),
+                    max_matches: Some(2),
+                },
+            )
+            .unwrap();
+        assert_eq!(search["query"], "alpha");
+        assert_eq!(search["truncated"], true);
+        let matches = search["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["line"], 3);
+        assert_eq!(matches[0]["startLine"], 1);
+        assert_eq!(matches[0]["endLine"], 5);
+        assert!(matches[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Line 3: Alpha Beta"));
+        assert_eq!(matches[1]["line"], 7);
+        assert_eq!(matches[1]["startLine"], 5);
+        assert_eq!(matches[1]["endLine"], 9);
+    }
+
+    #[tokio::test]
+    async fn parse_cache_hits_same_revision_invalidates_on_change_and_bounds_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, "# V1\nbody v1\n").unwrap();
+        let path = file.to_string_lossy().to_string();
+        let store = CurrentDocumentContextStore::new();
+
+        // 首次抽取：未命中缓存。
+        store
+            .update_workspace(
+                path.clone(),
+                WorkspaceMeta {
+                    kind: "markdown".into(),
+                    title: "doc.md".into(),
+                    mime: None,
+                    url: None,
+                },
+                None,
+                true,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .extract_workspace(store.workspace_extraction().unwrap())
+            .await;
+        let (hits, misses, len) = store.parse_cache_stats();
+        assert_eq!((hits, misses, len), (0, 1, 1));
+
+        // 改写磁盘内容但保持相同 revision，再次切回时命中缓存、零重复读盘解析。
+        std::fs::write(&file, "# DiskChanged\n").unwrap();
+        store
+            .update_workspace(
+                path.clone(),
+                WorkspaceMeta {
+                    kind: "markdown".into(),
+                    title: "doc.md".into(),
+                    mime: None,
+                    url: None,
+                },
+                None,
+                true,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .extract_workspace(store.workspace_extraction().unwrap())
+            .await;
+        let (hits, misses, _) = store.parse_cache_stats();
+        assert_eq!((hits, misses), (1, 1));
+        let meta_cached = store.workspace_context(&path, &meta_params()).unwrap();
+        assert_eq!(meta_cached["document"]["outline"][0]["label"], "V1");
+
+        // revision 变化后缓存失效，重新从磁盘解析最新标题。
+        store
+            .update_workspace(
+                path.clone(),
+                WorkspaceMeta {
+                    kind: "markdown".into(),
+                    title: "doc.md".into(),
+                    mime: None,
+                    url: None,
+                },
+                None,
+                true,
+                Some("rev-2".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .extract_workspace(store.workspace_extraction().unwrap())
+            .await;
+        let (hits, misses, _) = store.parse_cache_stats();
+        assert_eq!((hits, misses), (1, 2));
+        let meta_fresh = store.workspace_context(&path, &meta_params()).unwrap();
+        assert_eq!(meta_fresh["document"]["outline"][0]["label"], "DiskChanged");
+
+        // 超过 8 条时按 LRU 淘汰，总条目数不超过 MAX_PARSE_CACHE_ENTRIES。
+        for i in 0..12 {
+            store
+                .update_workspace(
+                    format!("/synthetic/cap-{i}.md"),
+                    WorkspaceMeta {
+                        kind: "markdown".into(),
+                        title: format!("cap-{i}.md"),
+                        mime: None,
+                        url: None,
+                    },
+                    Some(format!("# Heading {i}\n")),
+                    false,
+                    Some("r1".into()),
+                    None,
+                    false,
+                )
+                .unwrap();
+        }
+        let (_, _, len) = store.parse_cache_stats();
+        assert_eq!(len, MAX_PARSE_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn non_document_image_and_binary_degrade_gracefully_with_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CurrentDocumentContextStore::new();
+
+        // 1. non-document：返回明确元信息而不报错。
+        store
+            .update_workspace(
+                String::new(),
+                WorkspaceMeta {
+                    kind: "non-document".into(),
+                    title: "Terminal".into(),
+                    mime: None,
+                    url: None,
+                },
+                None,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(store.workspace_extraction().is_none());
+        let non_doc = store.workspace_context("", &meta_params()).unwrap();
+        assert_eq!(non_doc["target"], "non-document");
+        assert_eq!(non_doc["document"]["kind"], "non-document");
+        assert_eq!(non_doc["document"]["title"], "Terminal");
+        assert!(non_doc["document"]["path"].is_null());
+        assert!(non_doc["document"]["note"].as_str().unwrap().contains("not a document"));
+
+        // 2. 本地图片：metadata 返回 kind/title/path/mime/fileSize，不报错。
+        let img = dir.path().join("diagram.png");
+        std::fs::write(&img, [0x89, b'P', b'N', b'G', 0, 1, 2, 3]).unwrap();
+        let img_path = img.to_string_lossy().to_string();
+        store
+            .update_workspace(
+                img_path.clone(),
+                WorkspaceMeta {
+                    kind: "image".into(),
+                    title: "diagram.png".into(),
+                    mime: Some("image/png".into()),
+                    url: None,
+                },
+                None,
+                true,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .extract_workspace(store.workspace_extraction().unwrap())
+            .await;
+        let img_meta = store.workspace_context(&img_path, &meta_params()).unwrap();
+        assert_eq!(img_meta["document"]["kind"], "image");
+        assert_eq!(img_meta["document"]["mime"], "image/png");
+        assert_eq!(img_meta["document"]["fileSize"], 8);
+        assert!(img_meta["document"]["totalLines"].is_null());
+
+        // 3. 未知二进制文件：不输出乱码，返回 fileSize 与降级说明。
+        let bin = dir.path().join("archive.bin");
+        std::fs::write(&bin, [0x50, 0x4b, 0x00, 0x03, 0x04]).unwrap();
+        let bin_path = bin.to_string_lossy().to_string();
+        store
+            .update_workspace(
+                bin_path.clone(),
+                WorkspaceMeta {
+                    kind: "binary".into(),
+                    title: "archive.bin".into(),
+                    mime: Some("application/octet-stream".into()),
+                    url: None,
+                },
+                None,
+                true,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .extract_workspace(store.workspace_extraction().unwrap())
+            .await;
+        let bin_meta = store.workspace_context(&bin_path, &meta_params()).unwrap();
+        assert_eq!(bin_meta["document"]["kind"], "binary");
+        assert_eq!(bin_meta["document"]["fileSize"], 5);
+        assert!(bin_meta["document"]["totalLines"].is_null());
+        assert!(bin_meta["document"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("Binary file"));
+    }
+
+    #[test]
+    fn virtual_document_cache_keys_isolate_distinct_urls_and_titles() {
+        let store = CurrentDocumentContextStore::new();
+
+        // 两个不同网页复用同一个 revision 时，大纲缓存键按 url 隔离，不会互相串台。
+        store
+            .update_workspace(
+                String::new(),
+                WorkspaceMeta {
+                    kind: "browser".into(),
+                    title: "Docs".into(),
+                    mime: Some("text/html".into()),
+                    url: Some("https://docs.example.com/a".into()),
+                },
+                Some("# Page A\nbody a\n".into()),
+                false,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        let meta_a = store.workspace_context("", &meta_params()).unwrap();
+        assert_eq!(meta_a["document"]["url"], "https://docs.example.com/a");
+        assert!(meta_a["document"]["path"].is_null());
+        assert_eq!(meta_a["document"]["outline"][0]["label"], "Page A");
+
+        store
+            .update_workspace(
+                String::new(),
+                WorkspaceMeta {
+                    kind: "browser".into(),
+                    title: "Docs".into(),
+                    mime: Some("text/html".into()),
+                    url: Some("https://docs.example.com/b".into()),
+                },
+                Some("# Page B\nbody b\n".into()),
+                false,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        let meta_b = store.workspace_context("", &meta_params()).unwrap();
+        assert_eq!(meta_b["document"]["url"], "https://docs.example.com/b");
+        assert_eq!(meta_b["document"]["outline"][0]["label"], "Page B");
+
+        // 两个无 path 的共享笔记复用同一 revision 时，按 title 隔离缓存键，且永不触发读盘抽取。
+        store
+            .update_workspace(
+                String::new(),
+                WorkspaceMeta {
+                    kind: "hub-note".into(),
+                    title: "Note Alpha".into(),
+                    mime: None,
+                    url: None,
+                },
+                Some("# Alpha Heading\nalpha\n".into()),
+                false,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(store.workspace_extraction().is_none());
+        let note_a = store.workspace_context("", &meta_params()).unwrap();
+        assert_eq!(note_a["document"]["outline"][0]["label"], "Alpha Heading");
+        assert!(note_a["document"].get("url").is_none());
+
+        store
+            .update_workspace(
+                String::new(),
+                WorkspaceMeta {
+                    kind: "hub-note".into(),
+                    title: "Note Beta".into(),
+                    mime: None,
+                    url: None,
+                },
+                Some("# Beta Heading\nbeta\n".into()),
+                false,
+                Some("rev-1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        let note_b = store.workspace_context("", &meta_params()).unwrap();
+        assert_eq!(note_b["document"]["outline"][0]["label"], "Beta Heading");
     }
 }

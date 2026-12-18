@@ -64,6 +64,12 @@ pub const MAX_EXCERPT_LINES: u32 = 4096;
 pub const DEFAULT_EXCERPT_BYTES: usize = 8 * 1024;
 /// 工作区摘录的 UTF-8 字节硬上限。
 pub const MAX_EXCERPT_BYTES: usize = 256 * 1024;
+/// 工作区关键词搜索默认返回的最大命中数。
+pub const DEFAULT_SEARCH_MATCHES: usize = 5;
+/// 工作区关键词搜索允许请求的最大命中数。
+pub const MAX_SEARCH_MATCHES: usize = 20;
+/// 工作区关键词搜索查询串的最大字符数。
+pub const MAX_SEARCH_QUERY_CHARS: usize = 200;
 /// Maximum encoded size of one newline-delimited frame, including newline.
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
@@ -568,6 +574,9 @@ pub enum WorkspaceContextRead {
     Selection,
     /// 当前缓冲中的指定行。
     Range,
+    /// 在当前文档正文中按关键词搜索命中窗口。
+    #[serde(rename = "search")]
+    Search,
 }
 
 /// 只允许从已绑定终端查询当前目标，不接受任意文件路径。
@@ -585,6 +594,12 @@ pub struct WorkspaceContextParams {
     pub offset: Option<u64>,
     /// 指定范围的行数预算。
     pub lines: Option<u32>,
+    /// `read == "search"` 时的搜索关键词。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// `read == "search"` 时的最大命中数（默认 5，上限 20）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_matches: Option<usize>,
 }
 
 impl WorkspaceContextParams {
@@ -615,6 +630,24 @@ impl WorkspaceContextParams {
             WorkspaceExcerptParams { lines: self.lines }.limits()?;
         } else if self.offset.is_some() || self.lines.is_some() {
             return Err("only range accepts offset and lines");
+        }
+        if self.read == WorkspaceContextRead::Search {
+            let query = self
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or("search requires a non-empty query")?;
+            if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+                return Err("search query is too long");
+            }
+            if let Some(max) = self.max_matches {
+                if max == 0 || max > MAX_SEARCH_MATCHES {
+                    return Err("maxMatches must be between 1 and 20");
+                }
+            }
+        } else if self.query.is_some() || self.max_matches.is_some() {
+            return Err("only search accepts query and maxMatches");
         }
         Ok(())
     }
@@ -1190,6 +1223,30 @@ mod tests {
         params.lines = Some(MAX_EXCERPT_LINES + 1);
         assert!(params.validate().is_err());
         params.lines = None;
+        // search 模式必须提供 contextRef 与非空且有界的 query，maxMatches 在 1..=20 内。
+        params.offset = None;
+        params.read = WorkspaceContextRead::Search;
+        assert!(params.validate().is_err());
+        params.query = Some("   ".into());
+        assert!(params.validate().is_err());
+        params.query = Some("a".repeat(MAX_SEARCH_QUERY_CHARS + 1));
+        assert!(params.validate().is_err());
+        params.query = Some("keyword".into());
+        assert!(params.validate().is_ok());
+        params.max_matches = Some(0);
+        assert!(params.validate().is_err());
+        params.max_matches = Some(MAX_SEARCH_MATCHES + 1);
+        assert!(params.validate().is_err());
+        params.max_matches = Some(10);
+        assert!(params.validate().is_ok());
+        let search_req = RpcRequest::workspace_context(3, params.clone());
+        assert_eq!(search_req.params["read"], "search");
+        assert_eq!(search_req.params["query"], "keyword");
+        assert_eq!(search_req.params["maxMatches"], 10);
+        params.read = WorkspaceContextRead::Selection;
+        assert!(params.validate().is_err());
+        params.query = None;
+        params.max_matches = None;
         params.target_ref.clear();
         assert!(params.validate().is_err());
     }

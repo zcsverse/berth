@@ -14,7 +14,11 @@
 
 import { create } from "zustand"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
-import { getTransport, isLocalDesktop, isRemoteBrowser } from "@/lib/transport"
+import {
+  getTransport,
+  isLocalDesktop,
+  isNetworkTerminal,
+} from "@/lib/transport"
 import type {
   TerminalAttachment,
   TerminalHistoryPage,
@@ -188,8 +192,6 @@ export interface TerminalRuntimeState {
 // ---------------------------------------------------------------------------
 
 const MAX_REMOTE_INPUT_OPERATION_BYTES = 32 * 1024
-/** 远程浏览器同时在途的输入批数。 */
-const REMOTE_INPUT_IN_FLIGHT = 64
 const MAX_PENDING_OUTPUT_BYTES = 2 * 1024 * 1024
 
 interface SessionHandles {
@@ -697,8 +699,6 @@ function ensureWriteQueue(
 ): WriteQueue {
   const h = ensureHandles(terminalId)
   if (h.writeQueue) return h.writeQueue
-  const remoteInput = isRemoteBrowser()
-
   const queue = createWriteQueue(
     async (batch) => {
       const session = getSession(get, terminalId)
@@ -709,7 +709,7 @@ function ensureWriteQueue(
       const generation = h.attachGeneration
       const bytes = stringToBytes(batch)
       try {
-        // 序号一次排好：多批同时在途时各块的序号仍按输入顺序。
+        // 序号一次排好，各块按输入顺序一次发出。
         const chunks: [number, Uint8Array][] = []
         for (
           let offset = 0;
@@ -727,13 +727,9 @@ function ensureWriteQueue(
             ),
           ])
         }
-        if (remoteInput) {
-          await Promise.all(
-            chunks.map(([seq, chunk]) => attachment.write(seq, chunk))
-          )
-        } else {
-          for (const [seq, chunk] of chunks) await attachment.write(seq, chunk)
-        }
+        await Promise.all(
+          chunks.map(([seq, chunk]) => attachment.write(seq, chunk))
+        )
       } catch (err) {
         if (!isCurrentAttachment(terminalId, h, attachment, generation)) {
           throw err
@@ -745,12 +741,8 @@ function ensureWriteQueue(
       }
     },
     {
-      // A terminal has one ordered input lane. The RMUX executor already
-      // serializes the actual request; opening more suspended calls only adds
-      // queueing and makes the ACK boundary opaque.
-      // 远程浏览器例外：一条 WebSocket 保序、宿主按到达顺序逐个执行带输入序号的请求
-      // （`remote/mod.rs`），不等上一批回执，省掉每批一次往返。
-      maxInFlight: remoteInput ? REMOTE_INPUT_IN_FLIGHT : 1,
+      // 写入不等往返：`remote-line.js` 同步分配偏移、在终端专线 WS 上按序发出后即返回，
+      // 回执与断线补发靠偏移。maxInFlight 取默认 1，期间键入的字节合并进下一批。
       canSend: () => {
         const session = getSession(get, terminalId)
         return Boolean(
@@ -1150,9 +1142,8 @@ export const useTerminalRuntimeStore = create<TerminalRuntimeState>(
           }
 
           const { clientId, clientLabel } = get()
-          // 远程终端（跨设备代理或远程浏览器）默认启用首屏优先模式，避免大历史阻塞 attaching。
-          const isRemoteTerminal =
-            terminalId.startsWith("berth-device://") || isRemoteBrowser()
+          // 终端过网络（设备终端或远程浏览器）默认启用首屏优先模式，避免大历史阻塞 attaching。
+          const isRemoteTerminal = isNetworkTerminal(terminalId)
           // 非新建视图重挂且当前屏幕完好时携带上次水位尝试增量续传；`sequence_gap` 强制回退快照修复。
           const canResume =
             !options?.freshSnapshot &&

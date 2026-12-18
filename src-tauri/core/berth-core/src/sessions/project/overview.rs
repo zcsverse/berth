@@ -68,12 +68,15 @@ pub fn session_group_link(
 }
 
 /// `project_path` 所在项目的会话，最近活动在前，最多 `limit` 条。
+/// `since_ms` 透传给 `recent_sessions` 提前按文件 mtime 剪枝历史会话。
 pub fn project_session_overview(
     project_path: &Path,
     limit: usize,
+    since_ms: Option<u64>,
 ) -> Result<ProjectSessionOverview, String> {
     let main = main_project(project_path).map_err(|error| error.to_string())?;
     let links = session_links(&main).map_err(|error| error.to_string())?;
+    let min_updated_at = since_ms.unwrap_or(0);
     let mut specs = HashMap::new();
     let mut rows = Vec::new();
     for agent in berth_tool_core::repository::list_tool_asset_ids() {
@@ -82,8 +85,8 @@ pub fn project_session_overview(
             continue;
         };
         // 各 Agent 取够 limit + 1 条就停，合并后仍能判断 has_more。
-        for session in
-            recent_sessions(&spec, 0, |cwd| links.group_of(cwd).is_some()).take(limit + 1)
+        for session in recent_sessions(&spec, min_updated_at, |cwd| links.group_of(cwd).is_some())
+            .take(limit + 1)
         {
             rows.push((agent.clone(), session));
         }
@@ -92,10 +95,15 @@ pub fn project_session_overview(
     rows.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at));
     let has_more = rows.len() > limit;
     rows.truncate(limit);
+    // 按 agent 去重预构建映射，避免每条会话重复读取解析 tool.json。
+    let agent_types = resolve_agent_types(
+        rows.iter().map(|(agent, _)| agent.as_str()),
+        agent_type_of,
+    );
     // 列出的会话已知文件位置：登记给声明式 reader，点开时不必在整个会话目录里按 id 查找。
     for (agent, session) in &rows {
-        if let (Some(agent_type), Some(id)) = (agent_type_of(agent), &session.session_id) {
-            crate::sessions::declarative::remember_source_locator(agent_type, id, &session.path);
+        if let (Some(Some(agent_type)), Some(id)) = (agent_types.get(agent), &session.session_id) {
+            crate::sessions::declarative::remember_source_locator(*agent_type, id, &session.path);
         }
     }
     let items = rows
@@ -126,6 +134,20 @@ pub fn project_session_overview(
     Ok(ProjectSessionOverview { items, has_more })
 }
 
+/// 按 agent 去重预解析 `AgentType`，包含 `None` 结果以防未知工具重复读盘。
+fn resolve_agent_types<'a>(
+    agents: impl IntoIterator<Item = &'a str>,
+    mut resolver: impl FnMut(&str) -> Option<crate::models::AgentType>,
+) -> HashMap<String, Option<crate::models::AgentType>> {
+    let mut resolved = HashMap::new();
+    for agent in agents {
+        if !resolved.contains_key(agent) {
+            resolved.insert(agent.to_owned(), resolver(agent));
+        }
+    }
+    resolved
+}
+
 /// 工具声明的 `projectType` 对应的会话身份；未声明或未知时为 `None`。
 fn agent_type_of(agent: &str) -> Option<crate::models::AgentType> {
     let asset = berth_tool_core::repository::load_tool_asset(agent).ok()??;
@@ -135,4 +157,36 @@ fn agent_type_of(agent: &str) -> Option<crate::models::AgentType> {
         .as_str()?
         .to_owned();
     crate::models::agent::parse_known_agent_type(&project_type)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_agent_types_deduplicates_lookup_per_agent() {
+        let mut calls: HashMap<String, usize> = HashMap::new();
+        let claude_type = crate::models::agent::parse_known_agent_type("claude_code")
+            .expect("claude_code agent type");
+        let codex_type =
+            crate::models::agent::parse_known_agent_type("codex").expect("codex agent type");
+        let resolved = resolve_agent_types(
+            ["claude", "codex", "claude", "unknown", "unknown", "codex"],
+            |agent| {
+                *calls.entry(agent.to_owned()).or_insert(0) += 1;
+                match agent {
+                    "claude" => Some(claude_type),
+                    "codex" => Some(codex_type),
+                    _ => None,
+                }
+            },
+        );
+
+        assert_eq!(calls.get("claude"), Some(&1));
+        assert_eq!(calls.get("codex"), Some(&1));
+        assert_eq!(calls.get("unknown"), Some(&1));
+        assert_eq!(resolved.get("claude"), Some(&Some(claude_type)));
+        assert_eq!(resolved.get("codex"), Some(&Some(codex_type)));
+        assert_eq!(resolved.get("unknown"), Some(&None));
+    }
 }

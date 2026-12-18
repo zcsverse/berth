@@ -1,10 +1,12 @@
 //! Remote daemon operations and terminal descriptor discovery.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
+use futures::future::join_all;
 use berth_project_core::runtime::{classify_session, project_session_key, SessionOwnership};
 use berth_project_core::service::catalog::{list_catalog, CatalogEntry, CatalogScope};
 use berth_term_sdk::berth::{
@@ -133,6 +135,18 @@ pub(super) struct ScannedTerminal {
     pub(super) remote: RemoteDescriptor,
 }
 
+/// 扫描中途 session / pane 已退出时返回 true，调用方跳过该条目而非拖垮整次扫描。
+fn is_vanished_target_error(error: &berth_term_sdk::berth::TerminalError) -> bool {
+    matches!(
+        error,
+        berth_term_sdk::berth::TerminalError::PaneNotFound { .. }
+            | berth_term_sdk::berth::TerminalError::Protocol {
+                source: ProtocolError::SessionNotFound(_) | ProtocolError::PaneNotFound { .. },
+                ..
+            }
+    )
+}
+
 /// 扫描 daemon 上属于本实例的终端：项目 session 按 catalog 归属，独立终端只收
 /// `berth-terminal-` 前缀，Foreign 跳过。终端 id = 窗口名（空则 `window-<id>`）。
 pub(super) async fn scan_terminals(
@@ -140,43 +154,85 @@ pub(super) async fn scan_terminals(
     namespace: &str,
     projects: &[CatalogEntry],
 ) -> Result<Vec<ScannedTerminal>, berth_term_sdk::berth::TerminalError> {
-    let mut result = Vec::new();
-    // Agent 工具 id（= 命令名）；只在有 pane 需要按前台进程识别时读一次 tool.json。
-    // ponytail: 每次扫描重读，tool.json 多或轮询更密时再按目录 mtime 缓存。
-    let mut agent_ids: Option<HashSet<String>> = None;
-    for session_name in terminal.list_sessions().await? {
-        let (folder_id, ownership) =
-            match classify_session(session_name.as_str(), namespace, projects) {
-                SessionOwnership::Project(project) => {
-                    (Some(project.id), TerminalOwnership::Project)
-                }
-                SessionOwnership::Foreign => continue,
-                SessionOwnership::LegacyUnresolved => (None, TerminalOwnership::LegacyUnresolved),
-                SessionOwnership::Independent => {
-                    if !session_name.as_str().starts_with("berth-terminal-") {
-                        continue;
+    let owned_sessions: Vec<(SessionName, Option<i32>, TerminalOwnership)> = terminal
+        .list_sessions()
+        .await?
+        .into_iter()
+        .filter_map(|session_name| {
+            let (folder_id, ownership) =
+                match classify_session(session_name.as_str(), namespace, projects) {
+                    SessionOwnership::Project(project) => {
+                        (Some(project.id), TerminalOwnership::Project)
                     }
-                    (None, TerminalOwnership::Independent)
-                }
+                    SessionOwnership::Foreign => return None,
+                    SessionOwnership::LegacyUnresolved => {
+                        (None, TerminalOwnership::LegacyUnresolved)
+                    }
+                    SessionOwnership::Independent => {
+                        if !session_name.as_str().starts_with("berth-terminal-") {
+                            return None;
+                        }
+                        (None, TerminalOwnership::Independent)
+                    }
+                };
+            Some((session_name, folder_id, ownership))
+        })
+        .collect();
+
+    // 并发拉取各 session 的 window 列表，`join_all` 保持原有 session 顺序；
+    // 扫描中途消失的 session 静默跳过，不拖垮整次扫描。
+    let session_windows = join_all(owned_sessions.into_iter().map(
+        |(session_name, folder_id, ownership)| async move {
+            let session = match terminal.session(session_name.clone()).await {
+                Ok(session) => Arc::new(session),
+                Err(error) if is_vanished_target_error(&error) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
             };
-        let session = terminal.session(session_name.clone()).await?;
-        // One list-windows per session returns the real window list: request
-        // count grows with live windows (previously every slot 0..256 issued
-        // an exists → full ListWindows), and sparse/high-index windows are
-        // enumerated exactly.
-        for entry in session.windows().await? {
+            let windows = match session.windows().await {
+                Ok(windows) => windows,
+                Err(error) if is_vanished_target_error(&error) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            Ok(windows
+                .into_iter()
+                .map(|entry| {
+                    (
+                        Arc::clone(&session),
+                        session_name.clone(),
+                        folder_id,
+                        ownership,
+                        entry,
+                    )
+                })
+                .collect::<Vec<_>>())
+        },
+    ))
+    .await;
+
+    let mut window_tasks = Vec::new();
+    for windows in session_windows {
+        window_tasks.extend(windows?);
+    }
+
+    // 并发拉取各 window 的 panes 与 pane 详情，`join_all` 保持原 `(session, window)` 顺序。
+    let scanned_entries = join_all(window_tasks.into_iter().map(
+        |(session, session_name, folder_id, ownership, entry)| async move {
             let window_index = entry.index;
             let window = session.window(window_index);
-            let panes = window.panes().await?;
+            let panes = match window.panes().await {
+                Ok(panes) => panes,
+                Err(error) if is_vanished_target_error(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let Some(window_pane) = panes
                 .iter()
                 .find(|pane| pane.active)
                 .or_else(|| panes.first())
             else {
-                continue;
+                return Ok(None);
             };
             let target = TerminalTarget {
-                session: session_name.clone(),
+                session: session_name,
                 window_index,
                 pane_index: window_pane.target.pane_index,
             };
@@ -185,30 +241,41 @@ pub(super) async fn scan_terminals(
                 .clone()
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| format!("window-{}", entry.id.as_u32()));
-            let mut remote =
+            let remote =
                 match describe_remote_target(terminal, &target, &terminal_id, window_pane.id).await
                 {
                     Ok(remote) => remote,
-                    // 列出后、读详情前 pane 已退出：跳过它，不让一个消失的 pane 拖垮整次扫描。
-                    Err(berth_term_sdk::berth::TerminalError::PaneNotFound { .. }) => continue,
+                    // 列出后、读详情前 pane/session 已退出：跳过它，不让一个消失的 pane 拖垮整次扫描。
+                    Err(error) if is_vanished_target_error(&error) => return Ok(None),
                     Err(error) => return Err(error),
                 };
-            if remote.agent_id.is_none() {
-                if let Some(command) = remote.foreground_command.as_deref() {
-                    remote.agent_id = agent_ids
-                        .get_or_insert_with(list_agent_ids)
-                        .contains(command)
-                        .then(|| command.to_owned());
-                }
-            }
-            result.push(ScannedTerminal {
+            Ok(Some(ScannedTerminal {
                 terminal_id,
                 folder_id,
                 ownership,
                 target,
                 remote,
-            });
+            }))
+        },
+    ))
+    .await;
+
+    let mut result = Vec::with_capacity(scanned_entries.len());
+    // Agent 工具 id（= 命令名）；按目录与 tool.json 的 mtime 缓存，只在需要按前台进程识别时按需读取。
+    let mut agent_ids: Option<HashSet<String>> = None;
+    for scanned in scanned_entries {
+        let Some(mut scanned) = scanned? else {
+            continue;
+        };
+        if scanned.remote.agent_id.is_none() {
+            if let Some(command) = scanned.remote.foreground_command.as_deref() {
+                scanned.remote.agent_id = agent_ids
+                    .get_or_insert_with(list_agent_ids)
+                    .contains(command)
+                    .then(|| command.to_owned());
+            }
         }
+        result.push(scanned);
     }
     Ok(result)
 }
@@ -294,10 +361,15 @@ pub struct OverviewTerminal {
     pub cwd: Option<String>,
     pub agent_id: Option<String>,
     pub status: TerminalStatus,
+    /// 与对方 GUI `terminal_list_sessions` 的 `backendInstanceId` 同值（默认 termd 端点路径）。
+    /// 新增字段：旧节点不带，消费方按未知处理。
+    pub backend_instance_id: String,
+    /// pane 的 shell；termd 没报时为 `None`（不编空串）。
+    pub shell: Option<String>,
 }
 
-impl From<ScannedTerminal> for OverviewTerminal {
-    fn from(scanned: ScannedTerminal) -> Self {
+impl OverviewTerminal {
+    fn new(scanned: ScannedTerminal, backend_instance_id: &str) -> Self {
         let remote = scanned.remote;
         Self {
             terminal_id: scanned.terminal_id,
@@ -308,6 +380,8 @@ impl From<ScannedTerminal> for OverviewTerminal {
             cwd: remote.cwd,
             agent_id: remote.agent_id,
             status: remote.status,
+            backend_instance_id: backend_instance_id.to_owned(),
+            shell: Some(remote.shell).filter(|shell| !shell.is_empty()),
         }
     }
 }
@@ -326,7 +400,15 @@ pub async fn overview_terminals(
         .await
         .ok()?
         .ok()?;
-    Some(scanned.into_iter().map(OverviewTerminal::from).collect())
+    let backend_instance_id = super::terminal_manager::default_endpoint()
+        .to_string_lossy()
+        .into_owned();
+    Some(
+        scanned
+            .into_iter()
+            .map(|scanned| OverviewTerminal::new(scanned, &backend_instance_id))
+            .collect(),
+    )
 }
 
 async fn describe_remote_target(
@@ -402,13 +484,84 @@ async fn describe_remote_pane(
     })
 }
 
+/// 文件/目录元数据指纹（mtime + 字节长度），用于判断 `tools/` 与 `tool.json` 是否变更。
+type FileStamp = Option<(SystemTime, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// `list_agent_ids` 缓存：派生自 `tools/` 目录、`$BERTH_HOME/plugins.json` 与各工具 `tool.json`；
+/// 任一路径或元数据指纹变化即重建，保证工具增删改与启停即时生效。
+struct AgentIdsCache {
+    tools_root: PathBuf,
+    tools_root_stamp: FileStamp,
+    plugins_state_path: PathBuf,
+    plugins_state_stamp: FileStamp,
+    manifest_stamps: Vec<(PathBuf, FileStamp)>,
+    ids: HashSet<String>,
+}
+
+static AGENT_IDS_CACHE: LazyLock<Mutex<Option<AgentIdsCache>>> = LazyLock::new(|| Mutex::new(None));
+
+/// `tool_display_name` 缓存：派生自对应 `tools/<id>/tool.json`；按 `(tool_id, path)` 与 mtime/len 校验。
+type ToolDisplayNameCache = HashMap<(String, PathBuf), (FileStamp, String)>;
+static TOOL_DISPLAY_NAME_CACHE: LazyLock<Mutex<ToolDisplayNameCache>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// 前台进程名按 Agent 工具 id 匹配：契约约定工具目录名即命令名；launch `program`
 /// 统一是 `berth-cli`（经 launch.js），不能用来匹配。
 fn list_agent_ids() -> HashSet<String> {
-    crate::tool::profile::list_agent_profiles()
+    let tools_root = berth_tool_core::paths::tools_root();
+    let tools_root_stamp = file_stamp(&tools_root);
+    let plugins_state_path = crate::platform::paths::berth_home_dir().join("plugins.json");
+    let plugins_state_stamp = file_stamp(&plugins_state_path);
+
+    {
+        let guard = AGENT_IDS_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cache) = guard.as_ref() {
+            if cache.tools_root == tools_root
+                && cache.tools_root_stamp == tools_root_stamp
+                && cache.plugins_state_path == plugins_state_path
+                && cache.plugins_state_stamp == plugins_state_stamp
+                && cache
+                    .manifest_stamps
+                    .iter()
+                    .all(|(path, stamp)| file_stamp(path) == *stamp)
+            {
+                return cache.ids.clone();
+            }
+        }
+    }
+
+    let manifest_stamps = berth_tool_core::repository::list_installed_tool_asset_ids()
+        .into_iter()
+        .filter_map(|id| berth_tool_core::repository::tool_asset_file_path(&id).ok())
+        .map(|path| {
+            let stamp = file_stamp(&path);
+            (path, stamp)
+        })
+        .collect();
+    let ids: HashSet<String> = crate::tool::profile::list_agent_profiles()
         .into_iter()
         .map(|profile| profile.id)
-        .collect()
+        .collect();
+
+    let mut guard = AGENT_IDS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(AgentIdsCache {
+        tools_root,
+        tools_root_stamp,
+        plugins_state_path,
+        plugins_state_stamp,
+        manifest_stamps,
+        ids: ids.clone(),
+    });
+    ids
 }
 
 /// 旧 daemon 不认识 `pane_agent_state`，展开为空串，此时不报告状态。
@@ -487,11 +640,34 @@ pub(super) fn resolve_process_name(command: Option<&[String]>, shell: &str) -> S
 
 /// 标签名取插件 `tool.json` 的 `identity.name`；读不到时用工具 id。不按 Agent 名分支。
 fn tool_display_name(tool_id: &str) -> String {
-    crate::tool::profile::load_agent_profile(tool_id)
+    let Ok(manifest_path) = berth_tool_core::repository::tool_asset_file_path(tool_id) else {
+        return tool_id.to_owned();
+    };
+    let stamp = file_stamp(&manifest_path);
+    let key = (tool_id.to_owned(), manifest_path);
+
+    {
+        let guard = TOOL_DISPLAY_NAME_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_stamp, cached_name)) = guard.get(&key) {
+            if *cached_stamp == stamp {
+                return cached_name.clone();
+            }
+        }
+    }
+
+    let resolved = crate::tool::profile::load_agent_profile(tool_id)
         .ok()
         .flatten()
         .map(|profile| profile.name)
-        .unwrap_or_else(|| tool_id.to_owned())
+        .unwrap_or_else(|| tool_id.to_owned());
+
+    let mut guard = TOOL_DISPLAY_NAME_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key, (stamp, resolved.clone()));
+    resolved
 }
 
 /// Build a human label for GUI tabs / descriptors without changing the wire
@@ -624,7 +800,8 @@ mod overview_tests {
                 cwd: Some("/tmp".into()),
             },
         };
-        let json = serde_json::to_value(OverviewTerminal::from(scanned)).expect("json");
+        let json =
+            serde_json::to_value(OverviewTerminal::new(scanned, "/run/berth-termd.sock")).expect("json");
         assert_eq!(
             json,
             serde_json::json!({
@@ -636,7 +813,56 @@ mod overview_tests {
                 "cwd": "/tmp",
                 "agentId": "codex",
                 "status": "exited",
+                "backendInstanceId": "/run/berth-termd.sock",
+                "shell": "zsh",
             })
         );
+    }
+
+    #[test]
+    fn tool_display_name_and_agent_ids_cache_invalidate_on_change() {
+        let lock = crate::tool::path::TEST_ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let tools_dir = home.path().join("tools");
+        let demo_dir = tools_dir.join("demo-agent");
+        std::fs::create_dir_all(&demo_dir).expect("mkdir");
+        let manifest_path = demo_dir.join("tool.json");
+
+        let write_manifest = |name: &str| {
+            let content = serde_json::json!({
+                "protocol": crate::tool::asset::TOOL_ASSET_PROTOCOL,
+                "id": "demo-agent",
+                "identity": { "name": name },
+                "extensions": {
+                    "org.berth.agent": {}
+                }
+            });
+            std::fs::write(&manifest_path, serde_json::to_vec_pretty(&content).unwrap())
+                .expect("write manifest");
+        };
+
+        temp_env::with_var("BERTH_HOME", Some(home.path()), || {
+            write_manifest("Demo Alpha");
+            assert_eq!(tool_display_name("demo-agent"), "Demo Alpha");
+            assert!(list_agent_ids().contains("demo-agent"));
+
+            // 修改显示名（长度变化确保同秒内也能触发指纹变更）
+            write_manifest("Demo Beta Renamed");
+            assert_eq!(tool_display_name("demo-agent"), "Demo Beta Renamed");
+
+            // 停用插件：plugins.json 变更应使 list_agent_ids 立即失效
+            std::fs::write(
+                home.path().join("plugins.json"),
+                r#"{"version":1,"plugins":{"demo-agent":{"enabled":false}}}"#,
+            )
+            .expect("write plugins.json");
+            assert!(!list_agent_ids().contains("demo-agent"));
+
+            // 删除工具目录：tool_display_name 回退为工具 id
+            std::fs::remove_dir_all(&demo_dir).expect("rm tool dir");
+            assert_eq!(tool_display_name("demo-agent"), "demo-agent");
+        });
     }
 }

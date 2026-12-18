@@ -5,6 +5,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  BookmarkPlus,
   ChevronDown,
   ChevronUp,
   Code2,
@@ -26,6 +27,8 @@ import {
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { BrowserWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import { workspaceTabContextDocumentId } from "@/lib/files/workspace-context-registry"
+import { useDocumentContext } from "@/contexts/document-context"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import {
@@ -49,6 +52,7 @@ import {
   type BrowserConsoleEntry,
   type BrowserContextMenuEvent,
   type BrowserDownloadEvent,
+  type BrowserExtractedArticle,
   type BrowserNavState,
   type BrowserNavStateEvent,
   type BrowserScreenshotResult,
@@ -60,10 +64,19 @@ import {
   searchBrowserHistory,
   type BrowserHistoryEntry,
 } from "./browser-history"
+import { BrowserSaveSourceDialog } from "./browser-save-source-dialog"
 import { RemoteBrowserCanvas } from "./remote-browser-canvas"
 
 function isHttpUrl(raw?: string | null): raw is string {
   return Boolean(raw && /^https?:\/\//i.test(raw.trim()))
+}
+
+const ARTICLE_EXTRACT_DEBOUNCE_MS = 300
+
+/** 判断当前浏览器地址是否可提取正文（排除空地址与 `about:blank`）。 */
+function isExtractableBrowserUrl(raw?: string | null): boolean {
+  const trimmed = (raw ?? "").trim()
+  return Boolean(trimmed) && trimmed.toLowerCase() !== "about:blank"
 }
 
 /** 读取 Berth 当前主题的 `--selection` 颜色并转为标准 rgb/rgba，避免部分网页不识别 oklch。 */
@@ -111,11 +124,18 @@ export function BrowserWorkspaceView({
   const tPointer = useTranslations("Pointer")
   const remote = isRemoteBrowser()
   const { isActive: settingsActive } = useSettingsWorkspace()
+  const { registerDocument } = useDocumentContext()
   const { send: sendToAgent } = useSendToAgent()
   const pointer = useOptionalPointer()
   const pointerRef = useRef(pointer)
   const sendToAgentRef = useRef(sendToAgent)
   const browserMenuOwnedRef = useRef(false)
+  const browserSelectionOwnedRef = useRef(false)
+  const activeRef = useRef(active)
+  const extractSeqRef = useRef(0)
+  useEffect(() => {
+    activeRef.current = active
+  }, [active])
   useEffect(() => {
     pointerRef.current = pointer
     if (!pointer?.isMenuOpen) {
@@ -140,10 +160,12 @@ export function BrowserWorkspaceView({
     canGoForward: false,
     isLoading: false,
   })
+  const [nativeReady, setNativeReady] = useState(false)
   const [devtoolsOpen, setDevtoolsOpen] = useState(false)
   const [zoomPercent, setZoomPercent] = useState(100)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState("")
+  const [saveSourceOpen, setSaveSourceOpen] = useState(false)
   const [latestDownload, setLatestDownload] =
     useState<BrowserDownloadEvent | null>(null)
   // 让位期间垫在网页区的最后一帧（原生 WebView 隐藏后这里否则是空白）
@@ -310,6 +332,7 @@ export function BrowserWorkspaceView({
     const el = viewportRef.current
     const rect = el?.getBoundingClientRect()
     mountedNativeRef.current = true
+    setNativeReady(false)
     lastBoundsKeyRef.current = null
     void browserAction({
       action: "open",
@@ -327,14 +350,18 @@ export function BrowserWorkspaceView({
           browserAction<BrowserNavState>({
             action: "nav_state",
             tabId: tab.id,
-          }).then((state) => {
-            if (!mountedNativeRef.current) return
-            setNavState({
-              canGoBack: Boolean(state.canGoBack),
-              canGoForward: Boolean(state.canGoForward),
-              isLoading: Boolean(state.isLoading),
+          })
+            .then((state) => {
+              if (!mountedNativeRef.current) return
+              setNavState({
+                canGoBack: Boolean(state.canGoBack),
+                canGoForward: Boolean(state.canGoForward),
+                isLoading: Boolean(state.isLoading),
+              })
             })
-          }),
+            .finally(() => {
+              if (mountedNativeRef.current) setNativeReady(true)
+            }),
           browserAction<{ percent: number }>({
             action: "zoom",
             tabId: tab.id,
@@ -360,6 +387,7 @@ export function BrowserWorkspaceView({
 
     return () => {
       mountedNativeRef.current = false
+      setNativeReady(false)
       lastBoundsKeyRef.current = null
       if (boundsRafRef.current !== null) {
         window.cancelAnimationFrame(boundsRafRef.current)
@@ -410,6 +438,10 @@ export function BrowserWorkspaceView({
       if (!activePointer) return
       const text = (payload.text ?? "").trim()
       if (!text) {
+        if (browserSelectionOwnedRef.current) {
+          browserSelectionOwnedRef.current = false
+          activePointer.reportSelection(null)
+        }
         if (browserMenuOwnedRef.current) {
           browserMenuOwnedRef.current = false
           activePointer.closeMenu()
@@ -445,6 +477,8 @@ export function BrowserWorkspaceView({
           excerpt: text,
         },
       }
+      browserSelectionOwnedRef.current = true
+      activePointer.reportSelection(selection)
       browserMenuOwnedRef.current = true
       activePointer.showMenu(
         selection,
@@ -642,6 +676,109 @@ export function BrowserWorkspaceView({
       unlistenContextMenu?.()
     }
   }, [remote, t, tPointer, tab.id])
+
+  // 切离浏览器 Tab 时立即清理本视图持有的网页选区，避免切换页面后残留旧选区
+  useEffect(() => {
+    if (!active && browserSelectionOwnedRef.current) {
+      browserSelectionOwnedRef.current = false
+      pointerRef.current?.reportSelection(null)
+    }
+  }, [active])
+
+  // 前台激活且页面加载完成后，防抖提取正文并登记到统一阅读区上下文
+  const contextDocumentId = workspaceTabContextDocumentId(tab)
+  useEffect(() => {
+    if (
+      remote ||
+      !nativeReady ||
+      !active ||
+      navState.isLoading ||
+      !isExtractableBrowserUrl(tab.url)
+    ) {
+      extractSeqRef.current += 1
+      return
+    }
+    const requestSeq = ++extractSeqRef.current
+    const timer = window.setTimeout(() => {
+      void browserAction<BrowserExtractedArticle>({
+        action: "extract_article",
+        tabId: tab.id,
+        includeCleanHtml: false,
+      })
+        .then((article) => {
+          // 切页、失活或已有更新请求时丢弃过期响应，避免覆盖新页面上下文
+          if (requestSeq !== extractSeqRef.current || !activeRef.current) return
+          if (!article || typeof article !== "object") return
+          const resolvedUrl = (
+            article.url ||
+            tabMetaRef.current.url ||
+            ""
+          ).trim()
+          if (!isExtractableBrowserUrl(resolvedUrl)) return
+          const resolvedTitle =
+            (article.title || tabMetaRef.current.title || "").trim() ||
+            resolvedUrl
+          const markdown =
+            typeof article.markdown === "string" ? article.markdown : ""
+          const revision =
+            typeof article.navigationRevision === "number"
+              ? String(article.navigationRevision)
+              : null
+
+          registerDocument({
+            id: contextDocumentId,
+            kind: "browser",
+            title: resolvedTitle,
+            path: null,
+            url: resolvedUrl,
+            mime: "text/markdown",
+            content: markdown,
+            revision,
+          })
+
+          const selectionText =
+            typeof article.selection === "string"
+              ? article.selection.trim()
+              : ""
+          if (selectionText) {
+            browserSelectionOwnedRef.current = true
+            pointerRef.current?.reportSelection({
+              excerpt: selectionText,
+              editable: false,
+              source: {
+                identity: {
+                  type: "url",
+                  url: resolvedUrl,
+                  ...(resolvedTitle ? { title: resolvedTitle } : {}),
+                },
+                excerpt: selectionText,
+              },
+            })
+          } else if (browserSelectionOwnedRef.current) {
+            browserSelectionOwnedRef.current = false
+            pointerRef.current?.reportSelection(null)
+          }
+        })
+        .catch(() => {
+          // 远程无头模式或 extract_article 不可用时静默降级，保留宿主登记的基础 title + url
+        })
+    }, ARTICLE_EXTRACT_DEBOUNCE_MS)
+
+    return () => {
+      window.clearTimeout(timer)
+      extractSeqRef.current += 1
+    }
+  }, [
+    active,
+    contextDocumentId,
+    nativeReady,
+    navState.isLoading,
+    registerDocument,
+    remote,
+    tab.id,
+    tab.title,
+    tab.url,
+  ])
 
   // 视口尺寸、Tab 切换、浮层状态变化时同步原生 WebView bounds / 显隐
   const hasDownloadBar = !remote && active && latestDownload !== null
@@ -908,6 +1045,7 @@ export function BrowserWorkspaceView({
     }
   }
 
+  const canSaveSource = !remote && isExtractableBrowserUrl(tab.url)
   const btnClass = cn(
     FILE_TOOLBAR_BUTTON,
     "text-muted-foreground hover:text-foreground"
@@ -1063,6 +1201,18 @@ export function BrowserWorkspaceView({
                   </div>
                 )}
               </form>
+              {!remote && (
+                <button
+                  type="button"
+                  className={btnClass}
+                  disabled={!canSaveSource}
+                  title={t("saveToSource")}
+                  aria-label={t("saveToSource")}
+                  onClick={() => setSaveSourceOpen(true)}
+                >
+                  <BookmarkPlus className="size-3.5" />
+                </button>
+              )}
               {!remote && zoomPercent !== 100 && (
                 <button
                   type="button"
@@ -1236,6 +1386,16 @@ export function BrowserWorkspaceView({
           />
         ) : null}
       </div>
+      {!remote && (
+        <BrowserSaveSourceDialog
+          open={saveSourceOpen}
+          onOpenChange={setSaveSourceOpen}
+          tabId={tab.id}
+          pageTitle={tab.title}
+          pageUrl={tab.url}
+          getCurrentUrl={() => tabMetaRef.current.url}
+        />
+      )}
     </div>
   )
 }
