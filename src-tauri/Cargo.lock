@@ -483,7 +483,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "berth-cli"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "async-trait",
  "berth-control-proto",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "berth-control-proto"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "berth-core"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "berth-desktop-host"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "async-trait",
  "berth-core",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "berth-group"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "agent-client-protocol",
  "berth-project-core",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "berth-mesh"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "base64 0.22.1",
  "berth-node",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "berth-node"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "berth-plugin-api"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "base64 0.22.1",
  "berth-tool-core",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "berth-project-core"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "async-trait",
  "berth-mesh",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "berth-provider-proxy"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "bytes",
  "http",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "berth-remote-env"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "async-trait",
  "berth-node",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-engine"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "berth-term-proto",
  "chrono",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-ipc"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "berth-term-os",
  "libc",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-os"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "berth-term-types",
  "libc",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-proto"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "berth-term-types",
  "bincode",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-pty"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "berth-term-os",
  "berth-term-types",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-sdk"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "berth-term-ipc",
  "berth-term-os",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "berth-term-server"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "async-recursion",
  "berth-control-proto",
@@ -851,14 +851,14 @@ dependencies = [
 
 [[package]]
 name = "berth-term-types"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "berth-tool-core"
-version = "0.43.4"
+version = "0.43.5"
 dependencies = [
  "dirs",
  "rusqlite",

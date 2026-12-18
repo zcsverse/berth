@@ -15,7 +15,8 @@
 //! 3. **Phase 3** — `LogHub::set_emitter`, once `AppState` exists: starts
 //!    `logs://appended` delivery to the viewer.
 
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_appender::rolling::Rotation;
@@ -174,7 +175,68 @@ fn init_file_writer(dir: &Path, prefix: &str) -> Option<(NonBlocking, WorkerGuar
             return None;
         }
     };
-    Some(tracing_appender::non_blocking(appender))
+    Some(tracing_appender::non_blocking(DailyCap::new(
+        appender,
+        dir,
+        prefix,
+        MAX_DAY_BYTES,
+    )))
+}
+
+/// 单天日志文件上限（#20）。按份数的保留由 `max_log_files` 管，这里防的是某一天被刷屏撑大。
+const MAX_DAY_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 包住滚动文件：当天写满 `cap` 记一行说明后丢弃到次日（UTC，与 tracing-appender 换文件同一天界）。
+/// 计数起点取当天文件已有大小，重启不清零。
+struct DailyCap<W> {
+    inner: W,
+    dir: PathBuf,
+    prefix: String,
+    cap: u64,
+    day: Option<chrono::NaiveDate>,
+    bytes: u64,
+}
+
+impl<W: Write> DailyCap<W> {
+    fn new(inner: W, dir: &Path, prefix: &str, cap: u64) -> Self {
+        Self {
+            inner,
+            dir: dir.to_path_buf(),
+            prefix: prefix.to_string(),
+            cap,
+            day: None,
+            bytes: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for DailyCap<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let now = chrono::Utc::now();
+        let today = now.date_naive();
+        if self.day != Some(today) {
+            self.day = Some(today);
+            let file = format!("{}.{}.log", self.prefix, today.format("%Y-%m-%d"));
+            self.bytes = std::fs::metadata(self.dir.join(file)).map_or(0, |m| m.len());
+        }
+        if self.bytes >= self.cap {
+            return Ok(buf.len());
+        }
+        self.inner.write_all(buf)?;
+        self.bytes += buf.len() as u64;
+        if self.bytes >= self.cap {
+            let note = format!(
+                "{{\"timestamp\":\"{}\",\"level\":\"WARN\",\"fields\":{{\"message\":\"daily log cap reached, dropping until next day\"}},\"target\":\"berth_core::logging\"}}\n",
+                now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            );
+            self.inner.write_all(note.as_bytes())?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Build and install the subscriber. `file_dir` is `None` for `berth-mcp`
@@ -351,6 +413,23 @@ pub async fn apply_persisted_level(conn: &sea_orm::DatabaseConnection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_cap_stops_writing_after_cap_with_one_note() {
+        let dir = std::env::temp_dir().join("berth-daily-cap-test-nonexistent");
+        let mut w = DailyCap::new(Vec::new(), &dir, "berth", 100);
+        for _ in 0..3 {
+            w.write_all(&[b'a'; 60]).unwrap();
+        }
+        let out = String::from_utf8(w.inner).unwrap();
+        // 前两次写入完整落盘，越线时补一行说明，第三次丢弃
+        let (kept, rest) = out.split_at(120);
+        assert_eq!(kept, "a".repeat(120));
+        assert!(rest.starts_with("{\"timestamp\""), "{rest}");
+        assert!(rest.contains("daily log cap reached"));
+        assert_eq!(rest.lines().count(), 1);
+        assert!(!rest.contains('\u{0}') && !rest.contains("aaa"));
+    }
     use crate::logging::TargetDirective;
 
     #[test]

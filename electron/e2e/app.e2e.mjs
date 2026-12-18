@@ -210,6 +210,56 @@ test("终端 OSC 52 写入系统剪贴板（#14）", async () => {
   })
 })
 
+test("输入法预览层贴着光标、单行，行尾不竖排（#21）", async () => {
+  await newTerminal()
+  await page.locator(".xterm:visible").first().click()
+  const cdp = await page.context().newCDPSession(page)
+  const compose = async (text) => {
+    await cdp.send("Input.imeSetComposition", {
+      text,
+      selectionStart: text.length,
+      selectionEnd: text.length,
+    })
+    await page.waitForTimeout(100)
+    return page.evaluate(() => {
+      const view = document.querySelector(".composition-view.active")
+      // xterm 把单元格高度写进行内 height；CSS 若把它覆盖成 auto，实际高度会大于它
+      const cell = parseFloat(view.style.height)
+      const box = view.getBoundingClientRect()
+      const left = parseFloat(view.style.left)
+      return {
+        left,
+        width: box.width,
+        height: box.height,
+        cell,
+        lineEnd: left + parseFloat(view.style.maxWidth),
+        offset: box.left - view.offsetParent.getBoundingClientRect().left,
+      }
+    })
+  }
+  const cancel = async () => {
+    await cdp.send("Input.insertText", { text: "" })
+    await page.keyboard.press("Control+U")
+  }
+
+  const mid = await compose("nihao")
+  // 短拼音不被拉到右边缘：宽度只够这几个字，位置就在光标列
+  assert.ok(mid.width < mid.lineEnd - mid.left - 1, JSON.stringify(mid))
+  assert.ok(Math.abs(mid.offset - mid.left) < 1, JSON.stringify(mid))
+  assert.ok(mid.height <= mid.cell * 1.5, JSON.stringify(mid))
+  await cancel()
+
+  // 光标推到离行尾两格左右再输入：仍是一行，超出部分由 xterm 自己从左侧裁掉
+  const cellWidth = mid.width / 5
+  const cols = Math.round((mid.lineEnd - mid.left) / cellWidth)
+  await page.keyboard.type("x".repeat(Math.max(cols - 2, 1)))
+  const end = await compose("zhongwenshurufa")
+  assert.ok(end.height <= end.cell * 1.5, JSON.stringify(end))
+  assert.ok(end.width <= end.lineEnd - end.left + 1, JSON.stringify(end))
+  await cancel()
+  await cdp.detach()
+})
+
 test("卸载的终端立即释放 WebGL 上下文，可见终端始终是活的 WebGL（xterm.js#6068）", async () => {
   // 每页 WebGL 上下文约 16 个上限，超出浏览器会挤掉最老的（可能正是可见终端）。
   // 卸载后若只等 GC 回收，上下文会越积越多；这里断言任一时刻活着的上下文不超过挂着的终端数。

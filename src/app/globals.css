@@ -425,26 +425,6 @@
   color: var(--foreground);
 }
 
-/* 输入法预览层（拼音选字前）：xterm 默认不换行、父层没宽度，长拼音撑出屏幕。让 helpers 铺满
-   终端宽度，预览层从光标列（xterm 行内 left）延伸到右边缘并折行；行内 height 只有一行高，放开。 */
-[data-terminal-surface="true"] .xterm .xterm-helpers {
-  left: 0;
-  right: 0;
-}
-
-/* 隐藏 textarea 组合期间与预览层同位同宽：同样折行，插入点不越过右边缘（iOS 会跟着平移整页）。 */
-[data-terminal-surface="true"] .xterm .xterm-helper-textarea {
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-[data-terminal-surface="true"] .xterm .composition-view {
-  right: 0;
-  height: auto !important;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
 [data-workspace-bg="on"] .ws-surface {
   background-color: color-mix(
     in oklch,
