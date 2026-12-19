@@ -1635,7 +1635,9 @@
         "pasteMultiline": "当前程序不支持多行粘贴",
         "select": "选择",
         "selectHint": "长按文字选择并拷贝",
-        "done": "完成"
+        "done": "完成",
+        "openKeys": "展开终端按键栏",
+        "closeKeys": "收起终端按键栏"
       },
       "inputNormal": "普通",
       "inputInsert": "输入",

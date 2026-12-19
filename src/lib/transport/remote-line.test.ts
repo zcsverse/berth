@@ -100,7 +100,7 @@ function session(
   http: ReturnType<typeof fakeRequest>,
   overrides: Partial<Parameters<typeof createRemoteSession>[0]> = {}
 ) {
-  return createRemoteSession({
+  const remote = createRemoteSession({
     base: () => "https://host",
     request: http.request,
     deliver: () => {},
@@ -110,6 +110,7 @@ function session(
     notice: () => {},
     ...overrides,
   })
+  return remote
 }
 
 describe("remote line", () => {
@@ -120,6 +121,7 @@ describe("remote line", () => {
     vi.stubGlobal("EventSource", FakeEventSource)
   })
   afterEach(() => {
+    vi.restoreAllMocks()
     vi.useRealTimers()
     vi.unstubAllGlobals()
   })
@@ -414,17 +416,469 @@ describe("remote line", () => {
     expect(again.inputs()).toHaveLength(1)
   })
 
+  it("keys and resizes issued before the host finishes attaching wait for it instead of being dropped", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    const remote = session(http)
+    await vi.advanceTimersByTimeAsync(0)
+    const line = FakeSocket.all[0]
+    line.open(true)
+    const attached = remote.call("terminal_attach_channel", {
+      terminalId: "t",
+      clientId: "c",
+      onOutput: "__CHANNEL__:7",
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const [attach] = http.calls()
+
+    // 宿主还在 attach（中继上实测 3 秒多）：按键与 resize 都不能先到。
+    await remote.call("terminal_write_attached_raw", new Uint8Array([97]), {
+      "x-berth-terminal-id": "t",
+      "x-berth-client-id": "c",
+    })
+    const resized = remote.call("terminal_resize_attached", {
+      terminalId: "t",
+      clientId: "c",
+      rows: 30,
+      cols: 100,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(line.inputs()).toHaveLength(0)
+    const resizes = () =>
+      http
+        .calls()
+        .filter((c) => c.path === "/__berth/invoke/terminal_resize_attached")
+    expect(resizes()).toHaveLength(0)
+
+    attach.resolve(json({}))
+    await attached
+    await vi.advanceTimersByTimeAsync(0)
+    expect(line.inputs()).toHaveLength(1)
+    expect(resizes()).toHaveLength(1)
+    resizes()[0].resolve(json(null))
+    await expect(resized).resolves.toBeNull()
+  })
+
+  describe("commands ride the page's own WebSocket when the page talks to its host directly", () => {
+    const FAKE = {
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ] as const,
+    }
+    const decoder = new TextDecoder()
+    type Sent = { id: number; m: string; p: string; h: Record<string, string> }
+    function requests(socket: FakeSocket): Sent[] {
+      return socket.sent
+        .filter((d): d is Uint8Array => d instanceof Uint8Array)
+        .map((frame) => {
+          const view = new DataView(frame.buffer, frame.byteOffset)
+          const len = view.getUint32(4)
+          return {
+            id: view.getUint32(0),
+            ...JSON.parse(decoder.decode(frame.subarray(8, 8 + len))),
+          }
+        })
+    }
+    /** 宿主回应：按 `chunks` 块切开（首块带状态与头）。 */
+    function reply(
+      socket: FakeSocket,
+      id: number,
+      status: number,
+      body: string,
+      chunks = 1
+    ) {
+      const bytes = new TextEncoder().encode(body)
+      const head = new TextEncoder().encode(
+        JSON.stringify({ "content-type": "application/json" })
+      )
+      const size = Math.ceil(bytes.length / chunks)
+      for (let i = 0; i < chunks; i++) {
+        const first = i === 0
+        const part = bytes.subarray(i * size, (i + 1) * size)
+        const frame = new Uint8Array(
+          5 + (first ? 6 + head.length : 0) + part.length
+        )
+        const view = new DataView(frame.buffer)
+        view.setUint32(0, id)
+        view.setUint8(4, (first ? 1 : 0) | (i === chunks - 1 ? 2 : 0))
+        let at = 5
+        if (first) {
+          view.setUint16(5, status)
+          view.setUint32(7, head.length)
+          frame.set(head, 11)
+          at = 11 + head.length
+        }
+        frame.set(part, at)
+        socket.receive(frame.buffer)
+      }
+    }
+    async function direct() {
+      vi.resetModules()
+      const fresh = await import("./remote-line")
+      const fetched: string[] = []
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          fetched.push(url)
+          return url.endsWith("/__berth/ping")
+            ? new Response(null, { status: 204 })
+            : new Response('"via http"', {
+                headers: { "content-type": "application/json" },
+              })
+        })
+      )
+      const remote = fresh.createRemoteSession({
+        base: () => "https://host",
+        deliver: () => {},
+        alive: () => true,
+        onEvent: () => {},
+        onReset: () => {},
+        notice: () => {},
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      const rpcs = () =>
+        FakeSocket.all.filter((s) => s.url.includes("/__berth/rpc"))
+      return { remote, fetched, rpcs }
+    }
+    const invokes = (socket: FakeSocket, cmd: string) =>
+      requests(socket).filter((r) => r.p === `/__berth/invoke/${cmd}`)
+
+    it("goes over HTTP until the host's first frame, then over the WebSocket with responses reassembled from chunks", async () => {
+      vi.useFakeTimers(FAKE)
+      const { remote, fetched, rpcs } = await direct()
+      expect(rpcs()).toHaveLength(1)
+      expect(rpcs()[0].url).toMatch(/^wss:\/\/host\/__berth\/rpc\?client=/)
+
+      await expect(remote.call("early", {})).resolves.toBe("via http")
+      expect(fetched.some((u) => u.endsWith("/__berth/invoke/early"))).toBe(
+        true
+      )
+
+      rpcs()[0].open(true)
+      const value = remote.call("later", { a: 1 })
+      await vi.advanceTimersByTimeAsync(0)
+      const [sent] = invokes(rpcs()[0], "later")
+      expect(sent.m).toBe("POST")
+      expect(sent.h["berth-call"]).toMatch(/:\d+$/)
+      reply(rpcs()[0], sent.id, 200, '{"rows":[1,2,3],"name":"x"}', 3)
+      await expect(value).resolves.toEqual({ rows: [1, 2, 3], name: "x" })
+      expect(fetched.some((u) => u.endsWith("/__berth/invoke/later"))).toBe(
+        false
+      )
+      remote.dispose()
+    })
+
+    it("once the WebSocket carries commands it is their only liveness check: no HTTP ping rides on top, its pongs keep the line up", async () => {
+      vi.useFakeTimers(FAKE)
+      const { remote, fetched, rpcs } = await direct()
+      const line = rpcs()[0]
+      line.open(true)
+      const pingsBefore = fetched.filter((u) =>
+        u.endsWith("/__berth/ping")
+      ).length
+      const answer = setInterval(() => line.receive('{"pong":true}'), 300)
+      await vi.advanceTimersByTimeAsync(20000)
+      clearInterval(answer)
+      expect(requests(line).filter((r) => r.p === "/__berth/ping")).toEqual([])
+      expect(fetched.filter((u) => u.endsWith("/__berth/ping"))).toHaveLength(
+        pingsBefore
+      )
+      expect(remote.open).toBe(true)
+      remote.dispose()
+    })
+
+    it("a page log carries a call id, so the copy re-sent after a takeover is recorded once", async () => {
+      vi.useFakeTimers(FAKE)
+      const { remote, rpcs } = await direct()
+      rpcs()[0].open(true)
+      remote.log("hello")
+      await vi.advanceTimersByTimeAsync(0)
+      const [sent] = requests(rpcs()[0]).filter((r) => r.p === "/__berth/log")
+      expect(sent.h["berth-call"]).toMatch(/:\d+$/)
+      remote.dispose()
+    })
+
+    it("a stalled command line is raced by a standby; the call in flight is re-sent there under the same call id", async () => {
+      vi.useFakeTimers(FAKE)
+      const { remote, rpcs } = await direct()
+      const old = rpcs()[0]
+      old.open(true)
+      const value = remote.call("slow_one", {})
+      await vi.advanceTimersByTimeAsync(0)
+      const [first] = invokes(old, "slow_one")
+
+      // 线路 ping 4 秒多没回音：另开备用，旧的不拆。
+      await vi.advanceTimersByTimeAsync(6100)
+      expect(rpcs()).toHaveLength(2)
+      const standby = rpcs()[1]
+      standby.open(true)
+      const [again] = invokes(standby, "slow_one")
+      expect(again.h["berth-call"]).toBe(first.h["berth-call"])
+      // 旧连接晚到的回应不再算数。
+      reply(old, first.id, 200, '"stale"')
+      reply(standby, again.id, 200, '"fresh"')
+      await expect(value).resolves.toBe("fresh")
+      remote.dispose()
+    })
+
+    it("when the command line is lost outright, the call in flight is retried over HTTP", async () => {
+      vi.useFakeTimers(FAKE)
+      const { remote, fetched, rpcs } = await direct()
+      rpcs()[0].open(true)
+      const value = remote.call("lost_one", {})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(invokes(rpcs()[0], "lost_one")).toHaveLength(1)
+      rpcs()[0].drop()
+      await vi.advanceTimersByTimeAsync(3000)
+      await expect(value).resolves.toBe("via http")
+      expect(fetched.some((u) => u.endsWith("/__berth/invoke/lost_one"))).toBe(
+        true
+      )
+      remote.dispose()
+    })
+  })
+
+  describe("the events stream races a standby too, and stalled lines hedge together", () => {
+    const FAKE = {
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ] as const,
+    }
+    const byUrl = (part: string) =>
+      FakeSocket.all.filter((s) => s.url.includes(part))
+    async function lines() {
+      const closed: FakeSocket[] = []
+      vi.spyOn(FakeSocket.prototype, "close").mockImplementation(function (
+        this: FakeSocket
+      ) {
+        closed.push(this)
+      })
+      // 事件复用连接挂在 window 上跨会话共享：每个用例从干净的开始。
+      const w = window as unknown as Record<string, unknown>
+      delete w.__BERTH_EVENTS_MUX_BY_ORIGIN__
+      delete w.__BERTH_EVENTS_MUX__
+      vi.resetModules()
+      const fresh = await import("./remote-line")
+      const events: unknown[] = []
+      fresh.createRemoteSession({
+        base: () => "https://host",
+        eventsMuxOrigin: "https://host",
+        request: fakeRequest({ pong: true }).request,
+        deliver: () => {},
+        alive: () => true,
+        onEvent: (_name, payload) => events.push(payload),
+        onReset: () => {},
+        notice: () => {},
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      const [term] = byUrl("/__berth/term")
+      term.open(true)
+      const [mux] = byUrl("/__berth/events-ws")
+      mux.onopen?.()
+      const stream = JSON.parse(mux.sent[0] as string).stream
+      mux.receive(JSON.stringify({ stream, type: "hello", resumed: true }))
+      mux.receive(
+        JSON.stringify({ stream, type: "event", id: 1, data: { e: "x", p: 1 } })
+      )
+      return { term, mux, stream, closed, events }
+    }
+
+    it("a stalled events socket opens a standby, which takes over and reopens the streams from what was received", async () => {
+      vi.useFakeTimers(FAKE)
+      const { term, mux, stream, closed, events } = await lines()
+      // 终端线一直有回音，只有事件线卡住。
+      const answer = setInterval(() => term.receive('{"pong":true}'), 500)
+      await vi.advanceTimersByTimeAsync(1900)
+      expect(byUrl("/__berth/events-ws")).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1200)
+      const [, standby] = byUrl("/__berth/events-ws")
+      expect(standby).toBeDefined()
+      expect(closed).not.toContain(mux)
+
+      standby.onopen?.()
+      expect(closed).toContain(mux)
+      expect(JSON.parse(standby.sent[0] as string)).toMatchObject({
+        op: "open",
+        stream,
+        received: 1,
+      })
+      // 接管后旧连接再来的不收；宿主在新连接上从 received 起续。
+      mux.receive(
+        JSON.stringify({ stream, type: "event", id: 2, data: { e: "x", p: 9 } })
+      )
+      standby.receive(JSON.stringify({ stream, type: "hello", resumed: true }))
+      standby.receive(
+        JSON.stringify({ stream, type: "event", id: 2, data: { e: "x", p: 2 } })
+      )
+      await vi.advanceTimersByTimeAsync(100)
+      expect(events).toEqual([1, 2])
+      // 旧连接的 close 不再触发重连。
+      mux.drop()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(byUrl("/__berth/events-ws")).toHaveLength(2)
+      clearInterval(answer)
+    })
+
+    it("when the terminal line hedges, the events socket that is also waiting on a pong hedges with it", async () => {
+      vi.useFakeTimers(FAKE)
+      const { mux } = await lines()
+      // 第一次 ping（1s）事件线回了，第二次（2s）没回；终端线一直没回。
+      await vi.advanceTimersByTimeAsync(1500)
+      mux.receive('{"pong":true}')
+      await vi.advanceTimersByTimeAsync(1600)
+      // 3s：终端线已等 2 秒开了备用；事件线才等 1 秒，自己还要再等 1 秒——跟着一起开。
+      expect(byUrl("/__berth/term")).toHaveLength(2)
+      expect(byUrl("/__berth/events-ws")).toHaveLength(2)
+    })
+  })
+
+  describe("a stalled terminal line races a standby connection", () => {
+    const FAKE = {
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ] as const,
+    }
+    function frame(channel: number, index: number) {
+      const buffer = new ArrayBuffer(10)
+      const view = new DataView(buffer)
+      view.setUint8(0, 1)
+      view.setUint32(1, channel)
+      view.setUint32(5, index)
+      view.setUint8(9, 65 + index)
+      return buffer
+    }
+    async function attachedLine() {
+      const http = fakeRequest()
+      const delivered: number[] = []
+      const closed: FakeSocket[] = []
+      const closeArgs = new Map<FakeSocket, unknown[]>()
+      vi.spyOn(FakeSocket.prototype, "close").mockImplementation(function (
+        this: FakeSocket,
+        ...args: unknown[]
+      ) {
+        closed.push(this)
+        closeArgs.set(this, args)
+      })
+      // 新的模块实例：卡顿采样器是模块级的，前面没销毁的会话会留下已失效假时钟里的计时器。
+      vi.resetModules()
+      const fresh = await import("./remote-line")
+      const remote = fresh.createRemoteSession({
+        base: () => "https://host",
+        request: http.request,
+        deliver: (_channel, packet) => delivered.push(packet.index),
+        alive: () => true,
+        onEvent: () => {},
+        onReset: () => {},
+        notice: () => {},
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      const old = FakeSocket.all[0]
+      old.open(true)
+      const attached = remote.call("terminal_attach_channel", {
+        terminalId: "t",
+        clientId: "c",
+        onOutput: "__CHANNEL__:7",
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      http.calls()[0].resolve(json({}))
+      await attached
+      old.receive(frame(7, 0))
+      return { remote, old, delivered, closed, closeArgs }
+    }
+    const type = (remote: ReturnType<typeof session>) =>
+      remote.call("terminal_write_attached_raw", new Uint8Array([97]), {
+        "x-berth-terminal-id": "t",
+        "x-berth-client-id": "c",
+      })
+
+    it("the standby takes over without tearing the old line first; frames the old line delivered meanwhile are not repeated", async () => {
+      vi.useFakeTimers(FAKE)
+      const { remote, old, delivered, closed, closeArgs } = await attachedLine()
+      await type(remote)
+
+      // ping 2 秒没回音：另开备用，旧的不拆。
+      await vi.advanceTimersByTimeAsync(1900)
+      expect(FakeSocket.all).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1200)
+      expect(FakeSocket.all).toHaveLength(2)
+      const standby = FakeSocket.all[1]
+      expect(standby.url).toContain("received=1")
+      expect(closed).not.toContain(old)
+
+      // 备用握手期间旧连接又送到一帧；宿主接管后从 received=1 起补发，那一帧会再来一次。
+      old.receive(frame(7, 1))
+      standby.open(true)
+      expect(closed).toContain(old)
+      // 页面主动关的带上原因：宿主据此把它当正常断开，不再记成异常
+      expect(closeArgs.get(old)).toEqual([1000, "replaced"])
+      standby.receive(frame(7, 1))
+      standby.receive(frame(7, 2))
+      old.receive(frame(7, 9))
+      expect(delivered).toEqual([0, 1, 2])
+      // 没确认的按键在接管的连接上补发。
+      expect(standby.inputs()).toHaveLength(1)
+      // 接管后旧连接的 close 不触发重连。
+      old.drop()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(FakeSocket.all).toHaveLength(2)
+    })
+
+    it("the old line answering first closes the standby and keeps going", async () => {
+      vi.useFakeTimers(FAKE)
+      const { old, delivered, closed } = await attachedLine()
+      await vi.advanceTimersByTimeAsync(6100)
+      const standby = FakeSocket.all[1]
+      old.receive('{"pong":true}')
+      expect(closed).toContain(standby)
+      expect(closed).not.toContain(old)
+      old.receive(frame(7, 1))
+      standby.open(true)
+      expect(delivered).toEqual([0, 1])
+      // 恢复后的卡顿照样能再开备用。
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(FakeSocket.all).toHaveLength(3)
+    })
+
+    it("the old line dying while the standby is in flight waits for the standby instead of opening a third", async () => {
+      vi.useFakeTimers(FAKE)
+      await attachedLine()
+      await vi.advanceTimersByTimeAsync(6100)
+      expect(FakeSocket.all).toHaveLength(2)
+      FakeSocket.all[0].drop()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(FakeSocket.all).toHaveLength(2)
+      // 备用也不成：超时后按常规重连。
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(FakeSocket.all).toHaveLength(3)
+    })
+  })
+
   it("a stalled terminal line rides out a relay hiccup; keys typed in it are not dropped as stale", async () => {
     vi.useFakeTimers()
     const http = fakeRequest()
     const remote = session(http)
     await vi.advanceTimersByTimeAsync(0)
     FakeSocket.all[0].open()
-    void remote.call("terminal_attach_channel", {
+    const attached = remote.call("terminal_attach_channel", {
       terminalId: "t",
       clientId: "c",
       onOutput: "__CHANNEL__:7",
     })
+    await vi.advanceTimersByTimeAsync(0)
+    http.calls()[0].resolve(json({}))
+    await attached
     await remote.call("terminal_write_attached_raw", new Uint8Array([97]), {
       "x-berth-terminal-id": "t",
       "x-berth-client-id": "c",
@@ -439,6 +893,65 @@ describe("remote line", () => {
     expect(FakeSocket.all).toHaveLength(2)
     FakeSocket.all[1].open(true)
     expect(FakeSocket.all[1].inputs()).toHaveLength(1)
+  })
+
+  it("a host that completes the handshake but never sends its first frame is a failed connect: backoff grows until it does", async () => {
+    vi.useFakeTimers()
+    const http = fakeRequest()
+    session(http)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // 握手成功、没有首帧：CONNECT_MS 内判建连失败（以前要等 15 秒判死，且握手一成功退避就归零）
+    FakeSocket.all[0].onopen?.()
+    await vi.advanceTimersByTimeAsync(9999)
+    expect(FakeSocket.all).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(2)
+    expect(FakeSocket.all).toHaveLength(2)
+
+    FakeSocket.all[1].onopen?.()
+    await vi.advanceTimersByTimeAsync(10000)
+    // 第二次失败后退避：不立即再连
+    await vi.advanceTimersByTimeAsync(100)
+    expect(FakeSocket.all).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(FakeSocket.all).toHaveLength(3)
+
+    // 首帧到了才算连上：之后再断，第一次重连立即发起
+    FakeSocket.all[2].open(true)
+    FakeSocket.all[2].drop()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(FakeSocket.all).toHaveLength(4)
+  })
+
+  it("a long outage stretches the retry interval past the short-blip cap", async () => {
+    // 断线时长按 performance.now() 算：假时钟也要接管它
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    })
+    const http = fakeRequest()
+    session(http)
+    // 宿主不在：每条专线一建就断；记下每次建连的时刻
+    const startedAt: number[] = []
+    for (let t = 0; t < 180000; t += 50) {
+      await vi.advanceTimersByTimeAsync(50)
+      while (startedAt.length < FakeSocket.all.length) {
+        startedAt.push(t)
+        FakeSocket.all[startedAt.length - 1].drop()
+      }
+    }
+    const gaps = startedAt.slice(1).map((at, i) => at - startedAt[i])
+    const early = gaps.filter((_, i) => startedAt[i + 1] < 50000)
+    // 前一分钟：短抖动的上限（3s ± 25%）内
+    expect(Math.max(...early)).toBeLessThanOrEqual(3800)
+    // 断了几分钟：间隔放宽，但不超过长上限（15s ± 25%）
+    expect(gaps[gaps.length - 1]).toBeGreaterThan(5000)
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(18800)
   })
 
   it("reports how long the line has been silent once it stalls, and clears on data", async () => {
@@ -1116,16 +1629,15 @@ describe("remote line", () => {
   it("仅在传入 options.stall 回调时才创建 1000ms 定时器", () => {
     vi.useFakeTimers()
     const setIntervalSpy = vi.spyOn(globalThis, "setInterval")
+    // 探测也是每秒一次：比较两个会话各自建的 1000ms 定时器数。
+    const perSecond = () =>
+      setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000).length
     try {
       const withoutStall = session(fakeRequest())
-      expect(
-        setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000)
-      ).toHaveLength(0)
+      const probeOnly = perSecond()
 
       const withStall = session(fakeRequest(), { stall: vi.fn() })
-      expect(
-        setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000)
-      ).toHaveLength(1)
+      expect(perSecond() - probeOnly).toBe(probeOnly + 1)
 
       withoutStall.dispose()
       withStall.dispose()
@@ -1134,7 +1646,7 @@ describe("remote line", () => {
     }
   })
 
-  it("本机回环连接跳过每 2s 的 HTTP /__berth/ping，仍保留 WS 自身连接与重连", async () => {
+  it("本机回环连接跳过定时 HTTP /__berth/ping，仍保留 WS 自身连接与重连", async () => {
     vi.useFakeTimers()
     const http = fakeRequest()
     const remote = session(http, {

@@ -1,6 +1,6 @@
 {
   "name": "berth",
-  "version": "0.43.5",
+  "version": "0.43.6",
   "private": true,
   "description": "Berth AI Workspace Desktop (Electron)",
   "homepage": "https://github.com/zcsverse/berth",

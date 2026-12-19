@@ -37,6 +37,7 @@ Berth 是一个面向本地与自托管环境的项目工作台：项目是容�
 Next 使用 `output: "export"`，生产前端输出到 `out/`：
 - 桌面模式由 Tauri `frontendDist` 内嵌加载；
 - 远程浏览器访问由 `berth-core/src/remote/mod.rs` 注入 `src/lib/transport/remote-line.js`、`src-tauri/core/berth-core/src/remote/shim.js` 以及 `window.__BERTH_HOST_HEADLESS__` 标记（`src/lib/transport/detect.ts` 的 `isRemoteBrowser()` / `isHeadlessHost()`）；未注入 shim 的裸浏览器仍被判为 `unsupported`。
+  页面到宿主三条 WebSocket，页面自己判活：终端专线 `/__berth/term`、命令线 `/__berth/rpc`（首帧到达前与被拦时退回 HTTP `/__berth/invoke`）、事件流 `/__berth/events-ws`（被拦时退回 SSE）。前台每秒 `ping`，2 秒没回音另开备用连接竞速、先通的接管（宿主按 `received` 续传、命令与日志按 `Berth-Call` 去重），一条开备用时其余也在等回音的一起开；15 秒没回音判死重连。阈值与实测依据见 `remote-line.js` 头部常量注释。
 
 ## 3. 仓库结构
 

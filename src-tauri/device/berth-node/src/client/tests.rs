@@ -305,6 +305,53 @@ async fn a_rejecting_node_is_not_retried_until_asked() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_connect_that_hangs_or_times_out_is_unresponsive_not_port_blocked() {
+    // 建连卡满 CONNECT_TIMEOUT：客户端自己知道是超时，不再因文本含 `timed out` 被标成端口被拦。
+    let hang: Connector = Box::new(|| Box::pin(std::future::pending()));
+    let (client, _pushes) = Client::start(hang);
+    let status = wait_for(&client, |s| matches!(s, Status::Offline { .. })).await;
+    assert!(matches!(
+        status,
+        Status::Offline {
+            reason_code: ErrorReason::Unresponsive,
+            ..
+        }
+    ));
+
+    // 连接器报 TimedOut（如 QUIC 超时）：同样按错误类型给原因码。
+    let timed_out: Connector = Box::new(|| {
+        Box::pin(async { Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out")) })
+    });
+    let (client, _pushes) = Client::start(timed_out);
+    let status = wait_for(&client, |s| matches!(s, Status::Offline { .. })).await;
+    assert!(matches!(
+        status,
+        Status::Offline {
+            reason_code: ErrorReason::Unresponsive,
+            ..
+        }
+    ));
+
+    // SSH 的错误输出只有文本：照旧按文本归类。
+    let refused: Connector = Box::new(|| {
+        Box::pin(async {
+            Err(io::Error::other(
+                "ssh: connect to host 10.0.0.2 port 22: Connection refused",
+            ))
+        })
+    });
+    let (client, _pushes) = Client::start(refused);
+    let status = wait_for(&client, |s| matches!(s, Status::Offline { .. })).await;
+    assert!(matches!(
+        status,
+        Status::Offline {
+            reason_code: ErrorReason::PortBlocked,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_node_without_berth_is_not_retried_until_asked() {
     let connects = Arc::new(AtomicUsize::new(0));
     let counter = connects.clone();

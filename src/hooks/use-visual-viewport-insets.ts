@@ -32,6 +32,20 @@ export function useVisualViewportInsets(enabled: boolean): void {
     // 满高按宽度记：转屏后重新量。
     let fullHeight = 0
     let fullWidth = 0
+    let lastTop = ""
+    let lastGap = ""
+    const applyInsets = (topPx: number, gapPx: number) => {
+      const nextTop = `${Math.max(0, topPx)}px`
+      const nextGap = `${Math.max(0, gapPx)}px`
+      if (nextTop !== lastTop) {
+        lastTop = nextTop
+        root.style.setProperty("--vv-top", nextTop)
+      }
+      if (nextGap !== lastGap) {
+        lastGap = nextGap
+        root.style.setProperty("--vv-gap", nextGap)
+      }
+    }
     const sync = () => {
       if (viewport.width !== fullWidth) {
         fullWidth = viewport.width
@@ -40,14 +54,12 @@ export function useVisualViewportInsets(enabled: boolean): void {
       fullHeight = Math.max(fullHeight, viewport.height)
       setSoftKeyboardOpen(fullHeight - viewport.height > KEYBOARD_MIN_HEIGHT)
       const gap = window.innerHeight - viewport.height - viewport.offsetTop
-      root.style.setProperty("--vv-top", `${Math.max(0, viewport.offsetTop)}px`)
-      root.style.setProperty("--vv-gap", `${Math.max(0, gap)}px`)
+      applyInsets(viewport.offsetTop, gap)
     }
     const onFocusOut = (event: FocusEvent) => {
       if (!isTextInput(event.target) || isTextInput(event.relatedTarget)) return
       setSoftKeyboardOpen(false)
-      root.style.setProperty("--vv-top", "0px")
-      root.style.setProperty("--vv-gap", "0px")
+      applyInsets(0, 0)
     }
     sync()
     document.addEventListener("focusout", onFocusOut)

@@ -140,14 +140,34 @@ const JSON_MIME: &str = "application/json";
 const SNAPSHOT_MIME: &str = "application/x-berth-snapshot";
 /// 注入页面的脚本：协议客户端（与本机 Berth 连对方设备共用一份，去掉 `export` 成页面内函数）
 /// 加上 `shim.js`，包在一个函数作用域里。
-static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    const LINE: &str = include_str!("../../../../../src/lib/transport/remote-line.js");
+fn build_shim(line: &str, shim: &str) -> String {
     format!(
         "(function(){{\n{}\n{}\n}})()",
-        LINE.replacen("export function createRemoteSession", "function createRemoteSession", 1),
-        include_str!("shim.js")
+        line.replacen("export function createRemoteSession", "function createRemoteSession", 1),
+        shim
+    )
+}
+
+static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    build_shim(
+        include_str!("../../../../../src/lib/transport/remote-line.js"),
+        include_str!("shim.js"),
     )
 });
+
+/// 页面要注入的脚本。dev（转发 Next dev server）下每次从源码读：改 `remote-line.js` / `shim.js`
+/// 后刷新页面即生效，不必重编宿主；读不到（源码不在编译时的位置）用编进二进制的那份。
+fn shim(dev: bool) -> std::borrow::Cow<'static, str> {
+    if dev {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = std::fs::read_to_string(root.join("../../../src/lib/transport/remote-line.js"));
+        let shim = std::fs::read_to_string(root.join("src/remote/shim.js"));
+        if let (Ok(line), Ok(shim)) = (line, shim) {
+            return std::borrow::Cow::Owned(build_shim(&line, &shim));
+        }
+    }
+    std::borrow::Cow::Borrowed(SHIM.as_str())
+}
 /// 设备 socket 在数据目录下的文件名（`berth node` 的设备视图按同名报给对方）。
 #[cfg(unix)]
 pub const DEVICE_SOCKET: &str = "remote.sock";
@@ -368,6 +388,8 @@ struct Client {
     session_id: Mutex<Option<String>>,
     /// 是否已被主动撤销。
     revoked: AtomicBool,
+    /// 页面从哪来（`100.64.0.10 iOS Safari`）：页面日志带上它，多设备同时连着时分得清。
+    peer: Mutex<Option<String>>,
 }
 
 /// 页面的调用：页面 id 内调用 id 唯一；断线后页面用同一 id 重发。
@@ -927,6 +949,7 @@ impl Client {
             disconnected_at: Mutex::new(Some(Instant::now())),
             session_id: Mutex::new(None),
             revoked: AtomicBool::new(false),
+            peer: Mutex::new(None),
         }
     }
 
@@ -1081,6 +1104,25 @@ impl Remote {
             .entry(id.to_owned())
             .or_insert_with(|| Arc::new(Client::new(id.ends_with("/term"))))
             .clone()
+    }
+
+    /// 页面的线路连上时记下它从哪来；第一次见或换了来源（换网络、换设备）记一条。
+    fn note_page(&self, page: &str, ip: Option<IpAddr>, headers: &HeaderMap) {
+        let ua = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .map(short_agent)
+            .unwrap_or("?");
+        // 没有 IP 的是经设备 socket（`remote.sock`）连上的另一台 Berth
+        let label = format!("{} {ua}", ip.map_or_else(|| "socket".to_owned(), |ip| ip.to_string()));
+        let client = self.client(page);
+        let mut peer = client.peer.lock().expect("client peer");
+        if peer.as_deref() == Some(label.as_str()) {
+            return;
+        }
+        // 与页面的 drop / reconnected 同级：日志默认只留 warn，记成 info 就看不到了
+        tracing::warn!("[remote] page {} connected from {label}", short_id(page));
+        *peer = Some(label);
     }
 
     fn subscribe(self: &Arc<Self>, client: &Client, mut events: HashSet<String>) {
@@ -1442,19 +1484,28 @@ async fn handle_inner(
     match path.as_str() {
         "/__berth/events" => return events(remote, &request, &query, trusted, session_id),
         "/__berth/events-ws" => return events_ws(remote, request, trusted, session_id),
+        "/__berth/rpc" => {
+            if let Some(page) = query.get("client") {
+                remote.note_page(page, conn.peer_ip, request.headers());
+            }
+            return rpc_ws(remote, request, session_id);
+        }
         "/__berth/browser-stream" => {
             return browser_stream_ws(remote, request, &query, session_id);
         }
         "/__berth/term" => {
             return match query.get("client") {
-                Some(client) => upgrade(
+                Some(client) => {
+                    remote.note_page(client, conn.peer_ip, request.headers());
+                    upgrade(
                     remote,
                     request,
                     format!("{client}/term"),
                     query.get("received").and_then(|value| value.parse().ok()).unwrap_or(0),
                     (query.get("z").is_some_and(|value| value == "1"), trusted),
                     session_id,
-                ),
+                    )
+                }
                 None => plain(StatusCode::BAD_REQUEST, "client is required"),
             };
         }
@@ -1464,24 +1515,11 @@ async fn handle_inner(
             if request.method() != Method::POST {
                 return plain(StatusCode::METHOD_NOT_ALLOWED, "POST only");
             }
+            let headers = request.headers().clone();
             let Some(body) = read_body(request, 1024 * 1024).await else {
                 return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
             };
-            if path == "/__berth/log" {
-                // 浏览器页面的未捕获错误、慢命令：远端（如 iPad/iPhone Safari）没有开发者工具可看。
-                // 移动端息屏/切后台唤醒重连、断连排队假慢请求属正常传输生命周期，分流到
-                // `berth_core::remote::transport` 的 debug 层（需要排查弱网时可在日志设置按 target 动态开启）。
-                let text = String::from_utf8_lossy(&body);
-                if crate::logging::is_remote_lifecycle_page_log(&text) {
-                    tracing::debug!(target: "berth_core::remote::transport", "[remote] page: {}", text);
-                } else {
-                    tracing::warn!("[remote] page: {}", text);
-                }
-            } else if let Some(client) = query.get("client") {
-                let events: HashSet<String> = serde_json::from_slice(&body).unwrap_or_default();
-                remote.subscribe(&remote.client(client), events);
-            }
-            return empty_response(StatusCode::NO_CONTENT);
+            return log_or_subscribe(remote, &headers, &path, &query, &body);
         }
         _ => {}
     }
@@ -1516,6 +1554,7 @@ async fn handle_inner(
                     bytes,
                     plugin_token(remote).as_deref().unwrap_or("-"),
                     remote.shell.headless(),
+                    remote.shell.dev(),
                 );
             }
             // 正式版的 chunk 名带内容哈希；dev 的不一定，永久缓存会拿到旧代码。
@@ -1535,17 +1574,15 @@ async fn handle_inner(
 }
 
 fn query<B>(request: &Request<B>) -> HashMap<String, String> {
-    request
-        .uri()
-        .query()
-        .map(|query| {
-            query
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect()
-        })
-        .unwrap_or_default()
+    parse_query(request.uri().query().unwrap_or_default())
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
 }
 
 async fn read_body(request: Request<Incoming>, limit: usize) -> Option<Bytes> {
@@ -1568,6 +1605,16 @@ async fn call(remote: &Arc<Remote>, request: Request<Incoming>, cmd: String) -> 
             &format!("The request body exceeds {MAX_BODY_BYTES} bytes."),
         );
     };
+    call_buffered(remote, headers, body, cmd).await
+}
+
+/// 命令的执行与回应（HTTP 与命令线 WebSocket 共用）：请求体已读完。
+async fn call_buffered(
+    remote: &Arc<Remote>,
+    headers: HeaderMap,
+    body: Bytes,
+    cmd: String,
+) -> Response<Body> {
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let json = text(header::CONTENT_TYPE.as_str()).is_some_and(|value| value.starts_with(JSON_MIME));
     let term = text("berth-term").map(|page| remote.client(&format!("{page}/term")));
@@ -1580,11 +1627,7 @@ async fn call(remote: &Arc<Remote>, request: Request<Incoming>, cmd: String) -> 
         }
     }
     let run = execute(remote.clone(), term, cmd, json, forwarded, body);
-    let call = text("berth-call").and_then(|value| {
-        let (page, id) = value.rsplit_once(':')?;
-        Some((page.to_owned(), id.parse::<u64>().ok()?))
-    });
-    let reply = match call {
+    let reply = match call_id(&headers) {
         Some((page, id)) => once(remote.client(&page), id, run).await,
         None => Arc::new(run.await),
     };
@@ -1600,6 +1643,296 @@ async fn call(remote: &Arc<Remote>, request: Request<Incoming>, cmd: String) -> 
             .insert(HeaderName::from_static("server-timing"), timing);
     }
     response
+}
+
+/// 日志里的页面 id：取 uuid 前 8 位，其后的线路后缀（`/term`）保留。
+fn short_id(id: &str) -> String {
+    let (page, line) = id.split_once('/').map_or((id, None), |(page, line)| (page, Some(line)));
+    let page: String = page.chars().take(8).collect();
+    match line {
+        Some(line) => format!("{page}/{line}"),
+        None => page,
+    }
+}
+
+/// User-Agent 缩成「系统 浏览器」（只为看出是哪台设备）。
+fn short_agent(ua: &str) -> &'static str {
+    let os = [
+        ("iPhone", "iOS"),
+        ("iPad", "iPadOS"),
+        ("Android", "Android"),
+        ("Macintosh", "macOS"),
+        ("Windows", "Windows"),
+        ("Linux", "Linux"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| ua.contains(needle))
+    .map(|(_, name)| name);
+    let browser = [
+        ("Electron/", "Electron"),
+        ("Edg/", "Edge"),
+        ("Firefox/", "Firefox"),
+        ("CriOS/", "Chrome"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| ua.contains(needle))
+    .map(|(_, name)| name);
+    match (os, browser) {
+        (Some("iOS"), Some("Chrome")) => "iOS Chrome",
+        (Some("iOS"), _) => "iOS Safari",
+        (Some("iPadOS"), _) => "iPadOS Safari",
+        (Some("Android"), _) => "Android Chrome",
+        (Some("macOS"), Some("Electron")) => "macOS Electron",
+        (Some("macOS"), Some("Chrome" | "Edge")) => "macOS Chrome",
+        (Some("macOS"), Some("Firefox")) => "macOS Firefox",
+        (Some("macOS"), _) => "macOS Safari",
+        (Some("Windows"), Some("Firefox")) => "Windows Firefox",
+        (Some("Windows"), Some("Electron")) => "Windows Electron",
+        (Some("Windows"), _) => "Windows Chrome",
+        (Some("Linux"), Some("Electron")) => "Linux Electron",
+        (Some("Linux"), Some("Firefox")) => "Linux Firefox",
+        (Some("Linux"), _) => "Linux Chrome",
+        _ => "other",
+    }
+}
+
+/// `Berth-Call: <页面 id>:<调用 id>`。
+fn call_id(headers: &HeaderMap) -> Option<(String, u64)> {
+    let (page, id) = headers.get("berth-call")?.to_str().ok()?.rsplit_once(':')?;
+    Some((page.to_owned(), id.parse().ok()?))
+}
+
+/// `POST /__berth/subscribe`、`POST /__berth/log`（HTTP 与命令线 WebSocket 共用）。
+/// 日志带 `Berth-Call` 时同一 id 只记一次：断线重发（含备用连接接管后重发）不重复记。
+fn log_or_subscribe(
+    remote: &Arc<Remote>,
+    headers: &HeaderMap,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &[u8],
+) -> Response<Body> {
+    if path == "/__berth/log" {
+        // 哪个页面、从哪来：`page 8118d3a5 100.64.0.10 iOS Safari: …`（旧页面不带 id，只有 `page: …`）
+        let mut who = String::new();
+        if let Some((page, id)) = call_id(headers) {
+            let client = remote.client(&page);
+            if !client.calls.lock().expect("client calls").seen.insert(id) {
+                return empty_response(StatusCode::NO_CONTENT);
+            }
+            who = format!(" {}", short_id(&page));
+            let peer = client.peer.lock().expect("client peer").clone();
+            if let Some(peer) = peer {
+                who = format!("{who} {peer}");
+            }
+        }
+        // 浏览器页面的未捕获错误、慢命令：远端（如 iPad/iPhone Safari）没有开发者工具可看。
+        // 移动端息屏/切后台唤醒重连、断连排队假慢请求属正常传输生命周期，分流到
+        // `berth_core::remote::transport` 的 debug 层（需要排查弱网时可在日志设置按 target 动态开启）。
+        let text = String::from_utf8_lossy(body);
+        if crate::logging::is_remote_lifecycle_page_log(&text) {
+            tracing::debug!(target: "berth_core::remote::transport", "[remote] page{who}: {text}");
+        } else {
+            tracing::warn!("[remote] page{who}: {text}");
+        }
+    } else if let Some(client) = query.get("client") {
+        let events: HashSet<String> = serde_json::from_slice(body).unwrap_or_default();
+        remote.subscribe(&remote.client(client), events);
+    }
+    empty_response(StatusCode::NO_CONTENT)
+}
+
+/// 命令线 WebSocket 上一块回应的大小：多条回应轮流发，小回应不排在大文件后面（同 h2 的多路复用）。
+const RPC_CHUNK: usize = 64 * 1024;
+const RPC_FIRST: u8 = 1;
+const RPC_LAST: u8 = 2;
+
+/// `GET /__berth/rpc`：命令线 WebSocket。页面自己管这条连接（判活、卡住时另开备用竞速），
+/// 不像 h2 那样由浏览器管、卡住了页面拆不掉。帧（大端，二进制）：
+/// - 页面 → 宿主 `[u32 请求号][u32 头长][{"m","p","h"} JSON][请求体]`：`p` 是 `/__berth/invoke/<命令>`、
+///   `/__berth/ping`、`/__berth/log`、`/__berth/subscribe?…`，与同名 HTTP 接口同义（`h` 即请求头）；
+/// - 宿主 → 页面 `[u32 请求号][u8 标志][…]`：标志 1 = 首块，其后 `[u16 状态][u32 头长][头 JSON]`；
+///   2 = 末块；其余字节是回应体的一段。
+///
+/// 文本：宿主连上先发 `{"resumed":true}`（这条线没有续传状态，只作「宿主在服务」的首帧），空闲 15 秒
+/// 发 `{}`；页面发 `ping` 回 `{"pong":true}`。断线时在途请求由页面在新连接上用同一 `Berth-Call` 重发。
+fn rpc_ws(remote: &Arc<Remote>, request: Request<Incoming>, session_id: Option<String>) -> Response<Body> {
+    let Some(key) = request.headers().get(header::SEC_WEBSOCKET_KEY) else {
+        return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    let remote = remote.clone();
+    tokio::spawn(async move {
+        let upgraded = match hyper::upgrade::on(request).await {
+            Ok(upgraded) => upgraded,
+            Err(error) => {
+                tracing::warn!("[remote] rpc: upgrade failed after 101: {error}");
+                return;
+            }
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BODY_BYTES))
+            .max_frame_size(Some(MAX_BODY_BYTES));
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        serve_rpc(&remote, session_id, socket).await;
+    });
+    switching_protocols(accept)
+}
+
+/// 一条待发的回应：首块带状态与头。
+struct RpcOut {
+    id: u32,
+    head: Option<Vec<u8>>,
+    body: Bytes,
+    sent: usize,
+}
+
+impl RpcOut {
+    async fn new(id: u32, response: Response<Body>) -> Self {
+        let (parts, body) = response.into_parts();
+        let headers: serde_json::Map<String, serde_json::Value> = parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.into())))
+            .collect();
+        let headers = serde_json::to_vec(&headers).unwrap_or_default();
+        let mut head = Vec::with_capacity(6 + headers.len());
+        head.extend_from_slice(&parts.status.as_u16().to_be_bytes());
+        head.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        head.extend_from_slice(&headers);
+        let body = body.collect().await.map(|body| body.to_bytes()).unwrap_or_default();
+        Self { id, head: Some(head), body, sent: 0 }
+    }
+
+    /// 下一块；`true` 表示发完了。
+    fn next_frame(&mut self) -> (Vec<u8>, bool) {
+        let end = (self.sent + RPC_CHUNK).min(self.body.len());
+        let last = end == self.body.len();
+        let head = self.head.take();
+        let flags = if head.is_some() { RPC_FIRST } else { 0 } | if last { RPC_LAST } else { 0 };
+        let mut frame = Vec::with_capacity(5 + head.as_ref().map_or(0, Vec::len) + end - self.sent);
+        frame.extend_from_slice(&self.id.to_be_bytes());
+        frame.push(flags);
+        if let Some(head) = head {
+            frame.extend_from_slice(&head);
+        }
+        frame.extend_from_slice(&self.body[self.sent..end]);
+        self.sent = end;
+        (frame, last)
+    }
+}
+
+/// 解出一个请求帧并执行；坏帧回 400。
+async fn rpc_request(remote: Arc<Remote>, frame: Bytes) -> (u32, Response<Body>) {
+    #[derive(Deserialize)]
+    struct Head {
+        m: String,
+        p: String,
+        #[serde(default)]
+        h: HashMap<String, String>,
+    }
+    let parsed = (|| {
+        let id = u32::from_be_bytes(frame.get(0..4)?.try_into().ok()?);
+        let len = u32::from_be_bytes(frame.get(4..8)?.try_into().ok()?) as usize;
+        let head = frame.get(8..8usize.checked_add(len)?)?;
+        Some((id, serde_json::from_slice::<Head>(head).ok(), frame.slice(8 + len..)))
+    })();
+    let Some((id, head, body)) = parsed else {
+        return (0, plain(StatusCode::BAD_REQUEST, "malformed frame"));
+    };
+    let Some(head) = head else {
+        return (id, plain(StatusCode::BAD_REQUEST, "malformed frame"));
+    };
+    let mut headers = HeaderMap::new();
+    for (name, value) in &head.h {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            headers.insert(name, value);
+        }
+    }
+    let (path, query) = head.p.split_once('?').unwrap_or((head.p.as_str(), ""));
+    let post = head.m.eq_ignore_ascii_case("POST");
+    let response = if let Some(cmd) = path.strip_prefix("/__berth/invoke/") {
+        match (post, urlencoding::decode(cmd)) {
+            (false, _) => plain(StatusCode::METHOD_NOT_ALLOWED, "POST only"),
+            (true, Ok(cmd)) => call_buffered(&remote, headers, body, cmd.into_owned()).await,
+            (true, Err(_)) => plain(StatusCode::BAD_REQUEST, "invalid command"),
+        }
+    } else {
+        match path {
+            "/__berth/ping" => empty_response(StatusCode::NO_CONTENT),
+            "/__berth/subscribe" | "/__berth/log" if post => {
+                log_or_subscribe(&remote, &headers, path, &parse_query(query), &body)
+            }
+            "/__berth/subscribe" | "/__berth/log" => plain(StatusCode::METHOD_NOT_ALLOWED, "POST only"),
+            _ => plain(StatusCode::NOT_FOUND, "unknown endpoint"),
+        }
+    };
+    (id, response)
+}
+
+async fn serve_rpc(
+    remote: &Arc<Remote>,
+    session_id: Option<String>,
+    mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+) {
+    // 改密码 / 撤销会话：关掉连接，页面重连时过不了鉴权，命令回退到 HTTP 拿到 401 回登录页
+    let revoker_guard = WsRevokerGuard::new(remote, session_id);
+    let revoked = revoker_guard.notify().notified();
+    tokio::pin!(revoked);
+    revoked.as_mut().enable();
+    if socket.send(Message::Text("{\"resumed\":true}".into())).await.is_err() {
+        return;
+    }
+    // 执行在单独的任务里（`once` 另起任务执行）：连接断了这里一并中止，结果留给重发。
+    let mut running = tokio::task::JoinSet::new();
+    let mut outgoing: VecDeque<RpcOut> = VecDeque::new();
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut revoked => {
+                let _ = socket.close(None).await;
+                break;
+            }
+            incoming = socket.next() => match incoming {
+                Some(Ok(Message::Binary(frame))) => {
+                    running.spawn(rpc_request(remote.clone(), frame));
+                }
+                Some(Ok(Message::Text(text))) if text.as_str() == "ping" => {
+                    if socket.send(Message::Text("{\"pong\":true}".into())).await.is_err() {
+                        break;
+                    }
+                    heartbeat.reset();
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            Some(Ok((id, response))) = running.join_next(), if !running.is_empty() => {
+                outgoing.push_back(RpcOut::new(id, response).await);
+            }
+            // 轮转：每条回应一次一块
+            _ = std::future::ready(()), if !outgoing.is_empty() => {
+                let Some(mut out) = outgoing.pop_front() else { continue };
+                let (frame, last) = out.next_frame();
+                if socket.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+                if !last {
+                    outgoing.push_back(out);
+                }
+                heartbeat.reset();
+            }
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Text("{}".into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    running.abort_all();
 }
 
 async fn execute(
@@ -1624,10 +1957,13 @@ async fn execute(
             // 不是系统故障，只记 debug；其余（含参数错误、内部错误）才 warn。另有两类按命令放过：
             // - `terminal_list_sessions` 在按需启动的 termd 尚未拉起时探测；
             // - `device_fetch` 的失败（设备离线、隧道传输错误）由 `devices::workspace::fetch` 按设备去重记过。
+            // 终端「已不在」的几种码与前端 `isTerminalGoneError`（terminal-record-cleanup.ts）一致，改一处须同改另一处
             let expected_non_error = matches!(
                 code,
                 "not_found"
                     | "terminal_not_found"
+                    | "terminal_instance_expired"
+                    | "terminal_exited"
                     | "already_exists"
                     | "not_a_git_repository"
                     | "terminal_transport_disconnected"
@@ -1712,6 +2048,7 @@ fn events(
 
 /// 事件流的一条连接：先补发页面没收到的，再接着发队列；空闲时心跳。
 async fn stream_events(page: String, client: Arc<Client>, received: u64, body: mpsc::Sender<Bytes>, deflate: bool) {
+    let short = short_id(&page);
     let (generation, resumed, missing) = client.connect(received);
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
@@ -1781,7 +2118,7 @@ async fn stream_events(page: String, client: Arc<Client>, received: u64, body: m
             }
             if started.elapsed() > SLOW_SEND {
                 tracing::warn!(
-                    "[remote] {page}: slow event send {bytes} bytes in {}ms",
+                    "[remote] {short}: slow event send {bytes} bytes in {}ms",
                     started.elapsed().as_millis()
                 );
             }
@@ -1791,10 +2128,10 @@ async fn stream_events(page: String, client: Arc<Client>, received: u64, body: m
         if ended == "replay failed" || ended == "takeover" {
             tracing::debug!(
                 target: "berth_core::remote::transport",
-                "[remote] {page}: event stream {generation} ended: {ended}"
+                "[remote] {short}: event stream {generation} ended: {ended}"
             );
         } else {
-            tracing::warn!("[remote] {page}: event stream {generation} ended: {ended}");
+            tracing::warn!("[remote] {short}: event stream {generation} ended: {ended}");
         }
     }
 }
@@ -2076,8 +2413,12 @@ fn events_ws(
     let accept = derive_accept_key(key.as_bytes());
     let remote = remote.clone();
     tokio::spawn(async move {
-        let Ok(upgraded) = hyper::upgrade::on(request).await else {
-            return;
+        let upgraded = match hyper::upgrade::on(request).await {
+            Ok(upgraded) => upgraded,
+            Err(error) => {
+                tracing::warn!("[remote] events-ws: upgrade failed after 101: {error}");
+                return;
+            }
         };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_BODY_BYTES))
@@ -2371,10 +2712,21 @@ fn upgrade(
         return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
     };
     let accept = derive_accept_key(key.as_bytes());
+    // 先备好这一页的状态再回 101：页面把握手成功当作宿主在服务，回了 101 却发不出首帧会让它空等。
+    let client = remote.client(&client_id);
+    client.deflate.store(deflate, Ordering::Relaxed);
+    client.trusted.store(trusted, Ordering::Relaxed);
+    client.set_session_id(session_id);
     let remote = remote.clone();
+    let accepted = Instant::now();
     tokio::spawn(async move {
-        let Ok(upgraded) = hyper::upgrade::on(request).await else {
-            return;
+        let short = short_id(&client_id);
+        let upgraded = match hyper::upgrade::on(request).await {
+            Ok(upgraded) => upgraded,
+            Err(error) => {
+                tracing::warn!("[remote] {short}: upgrade failed after 101: {error}");
+                return;
+            }
         };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_BODY_BYTES))
@@ -2382,10 +2734,13 @@ fn upgrade(
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        let client = remote.client(&client_id);
-        client.deflate.store(deflate, Ordering::Relaxed);
-        client.trusted.store(trusted, Ordering::Relaxed);
-        client.set_session_id(session_id);
+        // 回 101 到开始服务之间不该有等待；慢了说明宿主运行时或锁被占（页面那头记 `drop no hello`）
+        if accepted.elapsed() > SLOW_SEND {
+            tracing::warn!(
+                "[remote] {short}: serve started {}ms after 101",
+                accepted.elapsed().as_millis()
+            );
+        }
         serve_terminal(&remote, &client_id, client, received, socket).await;
     });
     switching_protocols(accept)
@@ -2399,6 +2754,7 @@ async fn serve_terminal(
     received: u64,
     mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
 ) {
+    let short = short_id(client_id);
     let (generation, resumed, missing) = client.connect(received);
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
@@ -2471,7 +2827,7 @@ async fn serve_terminal(
                     // 一次发送卡住期间读循环不转、pong 也回不去：页面久收不到数据就断线重连
                     if started.elapsed() > SLOW_SEND {
                         tracing::warn!(
-                            "[remote] {client_id}: slow send {bytes} bytes in {}ms",
+                            "[remote] {short}: slow send {bytes} bytes in {}ms",
                             started.elapsed().as_millis()
                         );
                     }
@@ -2494,23 +2850,25 @@ async fn serve_terminal(
         || ended.contains("code: Away")
         || ended.contains("code: Normal")
         || ended.contains("Connection reset by peer")
+        // 对端没发关闭帧就断（tungstenite 的 ResetWithoutClosingHandshake）：与 RST 同类，页面那头另记 drop
+        || ended.contains("without closing handshake")
         || ended.contains("Broken pipe")
         || ended.contains("ConnectionReset");
     if bye {
         tracing::info!(
             target: "berth_core::remote::transport",
-            "[remote] {client_id}: connection {generation} ended: {ended}"
+            "[remote] {short}: connection {generation} ended: {ended}"
         );
     } else if benign_disconnect {
         tracing::debug!(
             target: "berth_core::remote::transport",
-            "[remote] {client_id}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
+            "[remote] {short}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
             last_in.elapsed().as_millis(),
             last_out.elapsed().as_millis()
         );
     } else {
         tracing::warn!(
-            "[remote] {client_id}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
+            "[remote] {short}: connection {generation} ended: {ended} last_in={}ms last_out={}ms",
             last_in.elapsed().as_millis(),
             last_out.elapsed().as_millis()
         );
@@ -2945,7 +3303,7 @@ fn failure(message: String) -> InvokeResponse {
 }
 
 /// 把 shim 插在 `<head>` 最前：先于页面所有脚本执行。插件资源令牌与无头标记一并交给前端。
-fn inject_shim(html: Vec<u8>, plugin_token: &str, headless: bool) -> Vec<u8> {
+fn inject_shim(html: Vec<u8>, plugin_token: &str, headless: bool, dev: bool) -> Vec<u8> {
     let text = String::from_utf8_lossy(&html);
     let Some(head) = text.find("<head") else {
         return html;
@@ -2954,14 +3312,15 @@ fn inject_shim(html: Vec<u8>, plugin_token: &str, headless: bool) -> Vec<u8> {
         return html;
     };
     let at = head + close + 1;
-    let mut injected = String::with_capacity(text.len() + SHIM.len() + 64);
+    let script = shim(dev);
+    let mut injected = String::with_capacity(text.len() + script.len() + 64);
     injected.push_str(&text[..at]);
     injected.push_str("<script>window.__BERTH_PLUGIN_TOKEN__=");
     injected.push_str(&serde_json::to_string(plugin_token).unwrap_or_default());
     injected.push_str(";window.__BERTH_HOST_HEADLESS__=");
     injected.push_str(if headless { "true" } else { "false" });
     injected.push(';');
-    injected.push_str(&SHIM);
+    injected.push_str(&script);
     injected.push_str("</script>");
     injected.push_str(&text[at..]);
     injected.into_bytes()
@@ -3703,6 +4062,16 @@ mod tests {
     }
 
     #[test]
+    fn dev_reads_the_injected_script_from_source_and_matches_the_built_in_copy() {
+        // 源码路径错了会退回内嵌那份、dev 热加载静默失效：两份必须同源（测试时源码与内嵌一致）
+        let std::borrow::Cow::Owned(from_disk) = super::shim(true) else {
+            panic!("dev 下应从源码读注入脚本");
+        };
+        assert_eq!(from_disk, *super::SHIM);
+        assert!(matches!(super::shim(false), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
     fn a_reconnect_replays_what_the_page_missed() {
         let client = Client::new(true);
         let (first, resumed, _) = client.connect(0);
@@ -3950,6 +4319,145 @@ mod tests {
             desktop_rpc: None,
         });
         (remote, tmp)
+    }
+
+    fn rpc_frame(id: u32, method: &str, path: &str, body: &[u8]) -> Bytes {
+        let head = serde_json::json!({ "m": method, "p": path, "h": { "content-type": JSON_MIME } }).to_string();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&(head.len() as u32).to_be_bytes());
+        frame.extend_from_slice(head.as_bytes());
+        frame.extend_from_slice(body);
+        frame.into()
+    }
+
+    #[tokio::test]
+    async fn rpc_frames_reach_the_same_handlers_as_http() {
+        let (remote, _tmp) = test_remote().await;
+        let (id, response) = rpc_request(remote.clone(), rpc_frame(7, "GET", "/__berth/ping", b"")).await;
+        assert_eq!((id, response.status()), (7, StatusCode::NO_CONTENT));
+        let (id, response) =
+            rpc_request(remote.clone(), rpc_frame(8, "POST", "/__berth/invoke/dummy_command", b"{}")).await;
+        assert_eq!((id, response.status()), (8, StatusCode::OK));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"null");
+        let (_, response) =
+            rpc_request(remote.clone(), rpc_frame(9, "GET", "/__berth/invoke/dummy_command", b"")).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let (_, response) = rpc_request(remote, Bytes::from_static(&[0, 0, 0, 1, 0, 0, 0, 99])).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// 收集测试期间记下的日志消息。
+    fn logged_messages(body: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::prelude::*;
+        struct Record(Arc<Mutex<Vec<String>>>);
+        struct Message<'a>(&'a mut String);
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Record {
+            fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                let mut text = String::new();
+                event.record(&mut Message(&mut text));
+                self.0.lock().unwrap().push(text);
+            }
+        }
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Record(messages.clone()));
+        tracing::subscriber::with_default(subscriber, body);
+        let out = messages.lock().unwrap().clone();
+        out
+    }
+
+    #[tokio::test]
+    async fn page_logs_say_which_page_and_device_they_came_from_and_a_resent_copy_is_recorded_once() {
+        let (remote, _tmp) = test_remote().await;
+        let page = "8118d3a5-db60-4c98-b3ae-6eab6c64e39c";
+        let mut ua = HeaderMap::new();
+        ua.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1",
+            ),
+        );
+        let mut call = HeaderMap::new();
+        call.insert("berth-call", HeaderValue::from_str(&format!("{page}:5")).unwrap());
+        let no_query = HashMap::new();
+        let phone = Some("100.64.0.10".parse().unwrap());
+        let messages = logged_messages(|| {
+            remote.note_page(page, phone, &ua);
+            // 同一页面的另一条线路连上：来源没变不再记
+            remote.note_page(page, phone, &ua);
+            // 备用连接接管后同一条日志重发一次
+            log_or_subscribe(&remote, &call, "/__berth/log", &no_query, b"hello");
+            log_or_subscribe(&remote, &call, "/__berth/log", &no_query, b"hello");
+            // 没带 id 的（旧页面）照记
+            log_or_subscribe(&remote, &HeaderMap::new(), "/__berth/log", &no_query, b"old");
+            // 换了网络
+            remote.note_page(page, Some("100.64.0.13".parse().unwrap()), &ua);
+        });
+        assert_eq!(
+            messages,
+            [
+                "[remote] page 8118d3a5 connected from 100.64.0.10 iOS Safari",
+                "[remote] page 8118d3a5 100.64.0.10 iOS Safari: hello",
+                "[remote] page: old",
+                "[remote] page 8118d3a5 connected from 100.64.0.13 iOS Safari",
+            ]
+        );
+    }
+
+    #[test]
+    fn short_ids_and_agents_keep_logs_readable() {
+        assert_eq!(short_id("8118d3a5-db60-4c98-b3ae-6eab6c64e39c/term"), "8118d3a5/term");
+        assert_eq!(short_id("8118d3a5-db60"), "8118d3a5");
+        assert_eq!(
+            short_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"),
+            "macOS Chrome"
+        );
+        assert_eq!(
+            short_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) AppleWebKit/605.1.15 CriOS/131.0 Mobile Safari/604.1"),
+            "iOS Chrome"
+        );
+        assert_eq!(short_agent("curl/8.0"), "other");
+    }
+
+    #[tokio::test]
+    async fn rpc_responses_go_out_in_turns_so_a_small_one_is_not_stuck_behind_a_big_one() {
+        let big = vec![b'x'; RPC_CHUNK * 3 + 10];
+        let mut queue: VecDeque<RpcOut> = VecDeque::new();
+        queue.push_back(RpcOut::new(1, respond(&HeaderMap::new(), StatusCode::OK, "application/octet-stream", big.clone().into(), None)).await);
+        queue.push_back(RpcOut::new(2, respond(&HeaderMap::new(), StatusCode::OK, JSON_MIME, Bytes::from_static(b"[]"), None)).await);
+        // 与 `serve_rpc` 的发送分支同样轮转
+        let mut order = Vec::new();
+        let mut bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+        while let Some(mut out) = queue.pop_front() {
+            let (frame, last) = out.next_frame();
+            let id = u32::from_be_bytes(frame[0..4].try_into().unwrap());
+            let flags = frame[4];
+            let mut at = 5;
+            if flags & RPC_FIRST != 0 {
+                assert_eq!(u16::from_be_bytes(frame[5..7].try_into().unwrap()), 200);
+                let len = u32::from_be_bytes(frame[7..11].try_into().unwrap()) as usize;
+                let head: serde_json::Value = serde_json::from_slice(&frame[11..11 + len]).unwrap();
+                assert!(head["etag"].is_string());
+                at = 11 + len;
+            }
+            assert_eq!(flags & RPC_LAST != 0, last);
+            bodies.entry(id).or_default().extend_from_slice(&frame[at..]);
+            order.push(id);
+            if !last {
+                queue.push_back(out);
+            }
+        }
+        assert_eq!(order, [1, 2, 1, 1, 1]);
+        assert_eq!(bodies[&1], big);
+        assert_eq!(bodies[&2], b"[]");
     }
 
     #[tokio::test]

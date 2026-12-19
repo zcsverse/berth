@@ -89,8 +89,10 @@ pub enum ErrorReason {
     SshAuthFailed,
     /// 网络不可达或 DNS 解析失败。
     NetworkUnreachable,
-    /// 端口被拒或连接超时。
+    /// 端口被拒或连接超时（SSH 报的）。
     PortBlocked,
+    /// 对端在时限内没有回应：建连超时、心跳无回音、写不出去。由出错处直接给出，不按文本猜。
+    Unresponsive,
     /// 远端未安装 `berth`。
     BerthNotInstalled,
     /// 远端协议或 `berth` 版本不兼容。
@@ -382,8 +384,8 @@ impl Drop for CancelOnDrop {
 
 /// 字节流结束的原因。
 enum End {
-    /// 断了，退避后重连。
-    Lost(String),
+    /// 断了，退避后重连。原因码出错处知道就直接给，不知道（如 SSH 的错误输出）再按文本归类。
+    Lost(String, Option<ErrorReason>),
     /// 唤醒探活超时：旧流已半开失效，跳过退避立即重建。
     ReconnectNow,
     /// 对方拒绝，不自动重连。
@@ -392,6 +394,18 @@ enum End {
     Upgraded(Link),
     /// 句柄已 drop。
     Closed,
+}
+
+impl End {
+    fn unresponsive(error: &str) -> Self {
+        End::Lost(error.to_owned(), Some(ErrorReason::Unresponsive))
+    }
+
+    /// 连接器 / 字节流的 IO 错误：超时类给出原因码，其余按文本归类（SSH 的错误输出只有文本）。
+    fn io(error: &io::Error) -> Self {
+        let reason = (error.kind() == io::ErrorKind::TimedOut).then_some(ErrorReason::Unresponsive);
+        End::Lost(error.to_string(), reason)
+    }
 }
 
 struct Actor {
@@ -449,10 +463,10 @@ impl Actor {
                     self.pending_ping = None;
                     continue;
                 }
-                End::Lost(error) => {
+                End::Lost(error, reason_code) => {
                     self.attempt += 1;
                     self.pending_ping = None;
-                    let reason_code = classify_error(&error);
+                    let reason_code = reason_code.unwrap_or_else(|| classify_error(&error));
                     // 对方没装 berth：再等也一样，每次自动重试却都是一次完整 SSH 握手（实测每 15 秒
                     // 一次、永不停）。按拒绝处理；装好后由用户操作、唤醒或设置页经 `retry` 再试。
                     if reason_code == ErrorReason::BerthNotInstalled {
@@ -517,8 +531,8 @@ impl Actor {
         };
         match link {
             Ok(Ok(link)) => self.serve(link).await,
-            Ok(Err(error)) => End::Lost(error.to_string()),
-            Err(_) => End::Lost("connection timed out".into()),
+            Ok(Err(error)) => End::io(&error),
+            Err(_) => End::unresponsive("connection timed out"),
         }
     }
 
@@ -536,7 +550,7 @@ impl Actor {
                 .as_ref()
                 .map(|reason| reason.lock().expect("reason lock").clone())
                 .filter(|reason| !reason.is_empty());
-            End::Lost(reason.unwrap_or_else(|| fallback.to_owned()))
+            End::Lost(reason.unwrap_or_else(|| fallback.to_owned()), None)
         };
         self.session.connect();
         let mut decoder = Decoder::awaiting_handshake();
@@ -586,7 +600,7 @@ impl Actor {
                 _ = ping.tick() => {
                     let heard = self.session.last_heard().unwrap_or(started).max(started);
                     if now().duration_since(heard) > DEAD_AFTER {
-                        break End::Lost("no response from node".into());
+                        break End::unresponsive("no response from node");
                     }
                     let token = random_u64();
                     self.pending_ping = Some((token, now()));
@@ -611,7 +625,7 @@ impl Actor {
             let frame = match decoder.next_frame() {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return None,
-                Err(error) => return Some(End::Lost(error.to_string())),
+                Err(error) => return Some(End::Lost(error.to_string(), None)),
             };
             match self.session.handle(now(), frame) {
                 Ok(()) => {
@@ -651,7 +665,7 @@ impl Actor {
                 Err(
                     error @ (crate::ProtoError::Rejected(_) | crate::ProtoError::Version { .. }),
                 ) => return Some(End::Rejected(error.to_string())),
-                Err(error) => return Some(End::Lost(error.to_string())),
+                Err(error) => return Some(End::Lost(error.to_string(), None)),
             }
         }
     }
@@ -663,13 +677,13 @@ impl Actor {
             wrote = true;
             match tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(&bytes)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => return Some(End::Lost(error.to_string())),
-                Err(_) => return Some(End::Lost("write timed out".into())),
+                Ok(Err(error)) => return Some(End::io(&error)),
+                Err(_) => return Some(End::unresponsive("write timed out")),
             }
         }
         if wrote {
             if let Err(error) = writer.flush().await {
-                return Some(End::Lost(error.to_string()));
+                return Some(End::io(&error));
             }
         }
         None

@@ -18,6 +18,7 @@ import {
 import {
   bindMobileKeyboardPan,
   bindTerminalImeWorkarounds,
+  bindTouchTapFocus,
   followBottomOnHistoryReset,
   skipUnchangedXtermStyleWrites,
   waitForTerminalFont,
@@ -54,7 +55,7 @@ import { detectPlatform, isWebKitEngine } from "@/hooks/use-platform"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { sanitizeTerminalPaste } from "@/lib/content-reference/serialize"
 import {
-  MOBILE_TERMINAL_KEYS_HEIGHT,
+  MOBILE_TERMINAL_KEYS_HEIGHT_PX,
   MobileTerminalKeys,
   MobileTerminalSelectSheet,
 } from "@/components/terminal/mobile-terminal-keys"
@@ -487,9 +488,12 @@ export function TerminalView({
         write: copyPlainToClipboard,
       })
       const focusWhenReady = () => {
+        // 手机端不做非用户手势的自动聚焦：切 Tab 时避免与收起中的软键盘冲突或制造假聚焦。
+        if (isMobileRef.current) return
         requestAnimationFrame(() => {
           if (
             !cancelled &&
+            !isMobileRef.current &&
             isActiveRef.current &&
             isVisibleRef.current &&
             termRef.current === term
@@ -519,14 +523,10 @@ export function TerminalView({
         ) => void
       } = {}
 
-      // 触屏：xterm 没有触摸滚动，这里按行高换算成行数，照 xterm 对滚轮的处理分三路：
-      // 应用开了 mouse tracking → 逐行合成滚轮事件交给 xterm 编码成鼠标滚轮报告；
-      // 普通屏滚 scrollback（手指下移看更早的行）；其余全屏应用发上下方向键。
-      let touchY: number | null = null
-      let touchMoved = false
-      let touchRemainder = 0
-      // 双指捏合调字号（同 Termius / Blink）：按设置里的字号档位走，指距每变 PINCH_STEP 倍
-      // 走一档；写回终端字号设置（按设备保存），字号变化照常触发 resize。
+      // 单指触摸滚动由 xterm 6.1 自带的 Gesture（含惯性滚动、mouse tracking 滚轮、
+      // alternate screen 方向键）负责，这里只保留双指捏合调字号（同 Termius / Blink）：
+      // 按设置里的字号档位走，指距每变 PINCH_STEP 倍走一档；双指事件 stopPropagation，
+      // 避免冒泡给 document 上的 xterm Gesture 在捏合时顺带滚动终端。
       const PINCH_STEP = 1.15
       let pinch: { distance: number; index: number } | null = null
       const spread = (touches: TouchList) =>
@@ -535,87 +535,64 @@ export function TerminalView({
           touches[0].clientY - touches[1].clientY
         )
       const onHostTouchStart = (event: TouchEvent) => {
-        touchY = event.touches.length === 1 ? event.touches[0].clientY : null
-        touchMoved = false
-        touchRemainder = 0
+        if (event.touches.length !== 2) {
+          pinch = null
+          return
+        }
+        event.stopPropagation()
         const index = FONT_SIZES.indexOf(terminalSizeRef.current)
-        const distance = event.touches.length === 2 ? spread(event.touches) : 0
+        const distance = spread(event.touches)
         pinch = distance > 0 && index >= 0 ? { distance, index } : null
       }
       const onHostTouchMove = (event: TouchEvent) => {
-        if (pinch && event.touches.length === 2) {
-          // 不让页面自己缩放
-          event.preventDefault()
-          const steps = Math.round(
-            Math.log(spread(event.touches) / pinch.distance) /
-              Math.log(PINCH_STEP)
-          )
-          const size =
-            FONT_SIZES[
-              Math.min(Math.max(pinch.index + steps, 0), FONT_SIZES.length - 1)
-            ]
-          if (size !== terminalSizeRef.current)
-            setTerminalFontSizeRef.current(size)
-          return
-        }
-        if (touchY === null || event.touches.length !== 1) return
-        const y = event.touches[0].clientY
-        // 小于几像素当作点按（聚焦终端、弹键盘），不滚
-        if (!touchMoved && Math.abs(y - touchY) < 6) return
-        touchMoved = true
+        if (!pinch || event.touches.length !== 2) return
+        // 不让页面自己缩放，也不让 xterm Gesture 把捏合当滚动
         event.preventDefault()
-        const rowHeight = hostEl.clientHeight / Math.max(term.rows, 1)
-        touchRemainder += (touchY - y) / rowHeight
-        touchY = y
-        const lines = Math.trunc(touchRemainder)
-        if (lines === 0) return
-        touchRemainder -= lines
-        if (term.modes.mouseTrackingMode !== "none" && term.element) {
-          const touch = event.touches[0]
-          for (let i = 0; i < Math.abs(lines); i++)
-            term.element.dispatchEvent(
-              new WheelEvent("wheel", {
-                bubbles: true,
-                cancelable: true,
-                clientX: touch.clientX,
-                clientY: touch.clientY,
-                deltaMode: WheelEvent.DOM_DELTA_LINE,
-                deltaY: Math.sign(lines),
-              })
-            )
-          return
-        }
-        if (term.buffer.active.type === "normal") {
-          term.scrollLines(lines)
-          return
-        }
-        const arrow = term.modes.applicationCursorKeysMode
-          ? lines < 0
-            ? "\u001bOA"
-            : "\u001bOB"
-          : lines < 0
-            ? "\u001b[A"
-            : "\u001b[B"
-        getTerminalRuntimeActions().sendInput(
-          terminalId,
-          arrow.repeat(Math.abs(lines))
+        event.stopPropagation()
+        const steps = Math.round(
+          Math.log(spread(event.touches) / pinch.distance) /
+            Math.log(PINCH_STEP)
         )
+        const size =
+          FONT_SIZES[
+            Math.min(Math.max(pinch.index + steps, 0), FONT_SIZES.length - 1)
+          ]
+        if (size !== terminalSizeRef.current)
+          setTerminalFontSizeRef.current(size)
+      }
+      const onHostTouchEnd = (event: TouchEvent) => {
+        if (event.touches.length < 2) pinch = null
       }
       hostEl.addEventListener("touchstart", onHostTouchStart, { passive: true })
       hostEl.addEventListener("touchmove", onHostTouchMove, { passive: false })
+      hostEl.addEventListener("touchend", onHostTouchEnd, { passive: true })
+      hostEl.addEventListener("touchcancel", onHostTouchEnd, { passive: true })
       const disposeHistoryFollow = followBottomOnHistoryReset(term)
+      const disposeTouchTapFocus = bindTouchTapFocus({
+        host: hostEl,
+        term,
+        isSoftKeyboardOpen: () => useAppUiStore.getState().softKeyboardOpen,
+      })
       const disposeKeyboardPan = hostEl.parentElement
         ? bindMobileKeyboardPan({
             host: hostEl,
             frame: hostEl.parentElement,
             term,
             isEnabled: () => isMobileRef.current,
+            isSoftKeyboardOpen: () => useAppUiStore.getState().softKeyboardOpen,
+            bottomInsetPx: () =>
+              isMobileRef.current && useAppUiStore.getState().softKeyboardOpen
+                ? MOBILE_TERMINAL_KEYS_HEIGHT_PX
+                : 0,
           })
         : null
       const disposeHostWheel = () => {
         hostEl.removeEventListener("touchstart", onHostTouchStart)
         hostEl.removeEventListener("touchmove", onHostTouchMove)
+        hostEl.removeEventListener("touchend", onHostTouchEnd)
+        hostEl.removeEventListener("touchcancel", onHostTouchEnd)
         disposeHistoryFollow.dispose()
+        disposeTouchTapFocus.dispose()
         disposeKeyboardPan?.dispose()
       }
 
@@ -911,7 +888,21 @@ export function TerminalView({
       // tile mode). Preview only changes xterm's local grid; PTY resize is
       // reserved for the transaction's final commit or ordinary external
       // geometry changes.
+      let lastObservedWidth = hostEl.clientWidth
       const onObservedResize = () => {
+        const nextWidth = hostEl.clientWidth
+        const widthChanged = nextWidth > 0 && nextWidth !== lastObservedWidth
+        if (nextWidth > 0) lastObservedWidth = nextWidth
+        // 手机软键盘开合只改高度不改宽度：跳过 resize，交由 bindMobileKeyboardPan 平移露出光标，
+        // 避免与 frame ResizeObserver 竞态触发 SIGWINCH 整屏重绘。
+        if (
+          !widthChanged &&
+          isMobileRef.current &&
+          (disposeKeyboardPan?.isPinned() ||
+            useAppUiStore.getState().softKeyboardOpen)
+        ) {
+          return
+        }
         if (layoutTransaction?.isPreviewing()) {
           schedulePreviewLocalFit()
         } else if (cancelRestorePending) {
@@ -1287,10 +1278,19 @@ export function TerminalView({
       const surfaceWasDirty = surfaceDirtyRef.current
       if (surfaceWasDirty) requestDirtyRecoveryRef.current?.()
       const el = containerRef.current
-      if (!surfaceWasDirty && el && el.clientWidth > 0 && el.clientHeight > 0) {
+      const keyboardHoldingHeight =
+        isMobileRef.current && useAppUiStore.getState().softKeyboardOpen
+      if (
+        !surfaceWasDirty &&
+        !keyboardHoldingHeight &&
+        el &&
+        el.clientWidth > 0 &&
+        el.clientHeight > 0
+      ) {
         requestResize()
       }
-      if (isActive) {
+      // 手机端切 Tab 不自动抢焦点：让正在收起的软键盘干净落下，需要输入再点终端唤起。
+      if (isActive && !isMobileRef.current) {
         termRef.current?.focus()
       }
     })
@@ -1385,15 +1385,7 @@ export function TerminalView({
           ) : null}
         </div>
       )}
-      <div
-        className="relative min-h-0 w-full min-w-0 overflow-hidden"
-        // 手机额外键行在终端下方，不压住最后一行（输入行）。
-        style={{
-          height: showMobileKeys
-            ? `calc(100% - ${MOBILE_TERMINAL_KEYS_HEIGHT})`
-            : "100%",
-        }}
-      >
+      <div className="relative h-full min-h-0 w-full min-w-0 overflow-hidden">
         <div
           ref={containerRef}
           data-pointer-mode="terminal"
@@ -1411,7 +1403,7 @@ export function TerminalView({
         )}
       </div>
       {showMobileKeys && (
-        <div className="absolute inset-x-0 bottom-0 z-10">
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10">
           <MobileTerminalKeys
             terminalId={terminalId}
             ctrlArmed={mobileCtrl}

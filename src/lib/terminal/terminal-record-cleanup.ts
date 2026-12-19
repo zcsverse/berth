@@ -7,6 +7,7 @@ function terminalErrorCode(error: unknown): string | null {
   return extractAppCommandError(error)?.code ?? null
 }
 
+// 与宿主远程层的失败日志分级（remote/mod.rs `expected_non_error`）一致，改一处须同改另一处
 export function isTerminalGoneError(error: unknown): boolean {
   const code = terminalErrorCode(error)
   return (

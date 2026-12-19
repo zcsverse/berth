@@ -73,6 +73,12 @@ pub fn is_remote_lifecycle_page_log(text: &str) -> bool {
         if host_ms < 500 && (reconnects > 0 || down_bytes >= 65_536) {
             return true;
         }
+        // 大半时间在等断线恢复：断线本身已由 drop / reconnected 记过；宿主快、也没在等线路却慢的才留 warn
+        let total = extract_metric_u64(text, "total").unwrap_or(0);
+        let wait = extract_metric_u64(text, "wait").unwrap_or(0);
+        if host_ms < 500 && wait * 2 >= total {
+            return true;
+        }
     }
     false
 }
@@ -182,6 +188,9 @@ mod tests {
         assert!(is_remote_lifecycle_page_log(
             "slow read_local_pdf_range total=3576ms host=0ms up=77B down=262144B lag=0ms reconnects=0"
         ));
+        assert!(is_remote_lifecycle_page_log(
+            "slow launchbar total=5300ms wait=5200ms host=11ms up=2B down=10B lag=0ms reconnects=0"
+        ));
 
         // 真正需要关注的告警：必须保留 warn
         assert!(!is_remote_lifecycle_page_log(
@@ -192,6 +201,14 @@ mod tests {
         ));
         assert!(!is_remote_lifecycle_page_log(
             "slow heavy_cmd total=4200ms host=3800ms up=10B down=10B lag=0ms reconnects=1"
+        ));
+        // 没在等断线、宿主也快，却慢：线路排队 / 重传，要查
+        assert!(!is_remote_lifecycle_page_log(
+            "slow terminal_list_sessions total=5944ms wait=0ms host=0ms up=2B down=7072B lag=0ms reconnects=0"
+        ));
+        // 宿主收了连接却不回首帧
+        assert!(!is_remote_lifecycle_page_log(
+            "/__berth/term drop no hello gen=2 silent=10001ms lag=0ms visible=true attempts=1"
         ));
         assert!(!is_remote_lifecycle_page_log(
             "rejection /workspace TypeError: Cannot read properties of undefined"

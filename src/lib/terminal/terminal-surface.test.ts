@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm"
 import {
   bindMobileKeyboardPan,
   bindTerminalImeWorkarounds,
+  bindTouchTapFocus,
   clearImeTextareaAfterCommit,
   followBottomOnHistoryReset,
   keyboardPanOffset,
@@ -224,6 +225,108 @@ describe("bindMobileKeyboardPan", () => {
     keyboardHeight = 300
     setFrame({ width: 390, height: 300 })
     expect(host.style.height).toBe("")
+    pan.dispose()
+  })
+
+  it("uses injected isSoftKeyboardOpen and bottomInsetPx when innerHeight shrinks with the keyboard", () => {
+    let resize = () => {}
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resize = callback
+        }
+        observe() {}
+        disconnect() {}
+      }
+    )
+    // 模拟 Android 浏览器同时缩 innerHeight 与 visualViewport.height（差值为 0）
+    vi.stubGlobal("visualViewport", { height: window.innerHeight })
+    const frame = document.createElement("div")
+    const host = document.createElement("div")
+    frame.appendChild(host)
+    let size = { width: 390, height: 600 }
+    Object.defineProperty(frame, "clientWidth", { get: () => size.width })
+    Object.defineProperty(frame, "clientHeight", { get: () => size.height })
+    const term = {
+      rows: 30,
+      buffer: { active: { cursorY: 29 } },
+      onCursorMove: () => ({ dispose() {} }),
+    } as unknown as Parameters<typeof bindMobileKeyboardPan>[0]["term"]
+    let keyboardOpen = false
+    const pan = bindMobileKeyboardPan({
+      host,
+      frame,
+      term,
+      isEnabled: () => true,
+      isSoftKeyboardOpen: () => keyboardOpen,
+      bottomInsetPx: () => (keyboardOpen ? 36 : 0),
+    })
+    resize()
+    expect(pan.isPinned()).toBe(false)
+
+    keyboardOpen = true
+    size = { width: 390, height: 300 }
+    resize()
+    expect(pan.isPinned()).toBe(true)
+    expect(host.style.height).toBe("600px")
+    // overflow = 600 - (300 - 36) = 336，cursorY=29 * 20 = 580，被夹在 336
+    expect(host.style.transform).toBe("translateY(-336px)")
+
+    keyboardOpen = false
+    size = { width: 390, height: 600 }
+    resize()
+    expect(pan.isPinned()).toBe(false)
+    expect(host.style.height).toBe("")
+    pan.dispose()
+  })
+
+  it("does not record a half-screen height as full height when mounted while the keyboard is open", () => {
+    let resize = () => {}
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resize = callback
+        }
+        observe() {}
+        disconnect() {}
+      }
+    )
+    const frame = document.createElement("div")
+    const host = document.createElement("div")
+    frame.appendChild(host)
+    let size = { width: 390, height: 300 }
+    Object.defineProperty(frame, "clientWidth", { get: () => size.width })
+    Object.defineProperty(frame, "clientHeight", { get: () => size.height })
+    const term = {
+      rows: 30,
+      buffer: { active: { cursorY: 28 } },
+      onCursorMove: () => ({ dispose() {} }),
+    } as unknown as Parameters<typeof bindMobileKeyboardPan>[0]["term"]
+    let keyboardOpen = true
+    const pan = bindMobileKeyboardPan({
+      host,
+      frame,
+      term,
+      isEnabled: () => true,
+      isSoftKeyboardOpen: () => keyboardOpen,
+    })
+
+    // 首次测量时键盘正开着：不把 300px 当满高，也不强行钉高
+    resize()
+    expect(pan.isPinned()).toBe(false)
+    expect(host.style.height).toBe("")
+
+    // 键盘收起恢复满屏 600px 后记录真正满高，下次再弹键盘正常钉高 600px
+    keyboardOpen = false
+    size = { width: 390, height: 600 }
+    resize()
+    keyboardOpen = true
+    size = { width: 390, height: 300 }
+    resize()
+    expect(pan.isPinned()).toBe(true)
+    expect(host.style.height).toBe("600px")
     pan.dispose()
   })
 })
@@ -497,5 +600,169 @@ describe("bindTerminalImeWorkarounds (real xterm)", () => {
     t.input("insertText", "，")
     await tick()
     expect(t.sent.join("")).toBe("测试，")
+  })
+})
+
+describe("bindTouchTapFocus", () => {
+  type Point = { clientX: number; clientY: number }
+
+  function touchList(points: Point[]) {
+    const list = points.map((point, index) => ({
+      identifier: index,
+      clientX: point.clientX,
+      clientY: point.clientY,
+      pageX: point.clientX,
+      pageY: point.clientY,
+      target: document.body,
+    }))
+    return Object.assign(list, {
+      item: (index: number) => list[index] ?? null,
+    })
+  }
+
+  function touchEvent(
+    type: "touchstart" | "touchmove" | "touchend" | "touchcancel",
+    touches: Point[],
+    changedTouches: Point[] = touches
+  ) {
+    const event = new Event(type, { bubbles: true, cancelable: true })
+    const active = touchList(touches)
+    Object.defineProperty(event, "touches", { value: active })
+    Object.defineProperty(event, "targetTouches", { value: active })
+    Object.defineProperty(event, "changedTouches", {
+      value: touchList(changedTouches),
+    })
+    return event
+  }
+
+  function setup(keyboardOpen = false) {
+    const host = document.createElement("div")
+    const textarea = document.createElement("textarea")
+    host.appendChild(textarea)
+    document.body.appendChild(host)
+    let softKeyboardOpen = keyboardOpen
+    const calls: string[] = []
+    const term = {
+      textarea,
+      focus: vi.fn(() => {
+        calls.push("focus")
+        textarea.focus()
+      }),
+      blur: vi.fn(() => {
+        calls.push("blur")
+        textarea.blur()
+      }),
+    }
+    const disposable = bindTouchTapFocus({
+      host,
+      term,
+      isSoftKeyboardOpen: () => softKeyboardOpen,
+    })
+    return {
+      host,
+      textarea,
+      term,
+      calls,
+      setKeyboardOpen: (open: boolean) => {
+        softKeyboardOpen = open
+      },
+      dispose: () => {
+        disposable.dispose()
+        host.remove()
+      },
+    }
+  }
+
+  it("focuses the terminal on a single-finger tap", () => {
+    const ctx = setup()
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [{ clientX: 50, clientY: 80 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchend", [], [{ clientX: 52, clientY: 81 }])
+    )
+    expect(ctx.calls).toEqual(["focus"])
+    ctx.dispose()
+  })
+
+  it("blurs then focuses when already focused while the soft keyboard is closed", () => {
+    const ctx = setup(false)
+    ctx.textarea.focus()
+    expect(document.activeElement).toBe(ctx.textarea)
+
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [{ clientX: 50, clientY: 80 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchend", [], [{ clientX: 50, clientY: 80 }])
+    )
+    expect(ctx.calls).toEqual(["blur", "focus"])
+    ctx.dispose()
+  })
+
+  it("keeps focus without blurring when the soft keyboard is already open", () => {
+    const ctx = setup(true)
+    ctx.textarea.focus()
+
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [{ clientX: 50, clientY: 80 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchend", [], [{ clientX: 50, clientY: 80 }])
+    )
+    expect(ctx.calls).toEqual([])
+    ctx.dispose()
+  })
+
+  it("ignores touch drags beyond the tap slop threshold", () => {
+    const ctx = setup()
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [{ clientX: 50, clientY: 80 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchmove", [{ clientX: 50, clientY: 92 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchend", [], [{ clientX: 50, clientY: 92 }])
+    )
+    expect(ctx.calls).toEqual([])
+    ctx.dispose()
+  })
+
+  it("ignores multi-touch gestures such as pinch-to-zoom", () => {
+    const ctx = setup()
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [{ clientX: 50, clientY: 80 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [
+        { clientX: 50, clientY: 80 },
+        { clientX: 120, clientY: 80 },
+      ])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent(
+        "touchend",
+        [{ clientX: 50, clientY: 80 }],
+        [{ clientX: 120, clientY: 80 }]
+      )
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchend", [], [{ clientX: 50, clientY: 80 }])
+    )
+    expect(ctx.calls).toEqual([])
+    ctx.dispose()
+  })
+
+  it("stops responding after dispose", () => {
+    const ctx = setup()
+    ctx.dispose()
+    ctx.host.dispatchEvent(
+      touchEvent("touchstart", [{ clientX: 50, clientY: 80 }])
+    )
+    ctx.host.dispatchEvent(
+      touchEvent("touchend", [], [{ clientX: 50, clientY: 80 }])
+    )
+    expect(ctx.calls).toEqual([])
   })
 })

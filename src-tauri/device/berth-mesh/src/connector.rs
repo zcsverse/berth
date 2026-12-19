@@ -3,9 +3,10 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use berth_node::client::{Connector, Link, MeshPath};
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, RemoteInfo, SendStream};
 use iroh::{Endpoint, EndpointAddr, RelayUrl};
 use tokio::task::JoinHandle;
 
@@ -128,16 +129,27 @@ pub fn iroh_connector(endpoint: Endpoint, target: impl Into<EndpointAddr>) -> Co
         let endpoint = endpoint.clone();
         let target_addr = target_addr.clone();
         Box::pin(async move {
+            // 建连前 iroh 记得的对端地址：建连卡住或失败时一并记下，判断是不是旧路径失效后没切换
+            let known = endpoint
+                .remote_info(target_addr.id)
+                .await
+                .map(|info| known_addrs(&info));
+            let mut attempt = ConnectAttempt::new(target_addr.id.fmt_short().to_string(), known);
             let conn = endpoint
                 .connect(target_addr, ALPN_BERTH_MESH)
                 .await
-                .map_err(|err| io::Error::new(io::ErrorKind::ConnectionRefused, err.to_string()))?;
+                .map_err(|err| {
+                    let kind = error_kind(&err, io::ErrorKind::ConnectionRefused);
+                    attempt.failed(io::Error::new(kind, err.to_string()))
+                })?;
 
-            let (send, recv) = conn
-                .open_bi()
-                .await
-                .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, format_connection_error(&err)))?;
+            attempt.stage = "open_bi";
+            let (send, recv) = conn.open_bi().await.map_err(|err| {
+                let kind = error_kind(&err, io::ErrorKind::BrokenPipe);
+                attempt.failed(io::Error::new(kind, format_connection_error(&err)))
+            })?;
 
+            attempt.succeeded();
             Ok(link_from_connection(conn, send, recv))
         })
     })
@@ -151,6 +163,100 @@ pub fn iroh_connector_with_relay(
 ) -> Connector {
     let target = PeerTarget::new(target_node_id).with_relay(relay_url);
     iroh_connector(endpoint, target)
+}
+
+/// 建连超过这么久即使成功也记一条：正常经中继也在 1–2 秒内。
+const SLOW_CONNECT: Duration = Duration::from_secs(3);
+
+/// 一次建连的观测：卡在哪一步、多久、当时已知的对端地址。
+/// 建连被上层超时取消时 future 直接被 drop，由 `Drop` 记下「卡在哪一步被放弃」。
+struct ConnectAttempt {
+    peer: String,
+    known: Option<String>,
+    stage: &'static str,
+    started: Instant,
+    finished: bool,
+}
+
+impl ConnectAttempt {
+    fn new(peer: String, known: Option<String>) -> Self {
+        Self {
+            peer,
+            known,
+            stage: "connect",
+            started: Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn known(&self) -> &str {
+        self.known.as_deref().unwrap_or("none")
+    }
+
+    fn failed(&mut self, error: io::Error) -> io::Error {
+        self.finished = true;
+        tracing::warn!(
+            "[mesh] {} 建连失败于 {}（{}ms）：{error}；已知地址：{}",
+            self.peer,
+            self.stage,
+            self.started.elapsed().as_millis(),
+            self.known()
+        );
+        error
+    }
+
+    fn succeeded(&mut self) {
+        self.finished = true;
+        if self.started.elapsed() > SLOW_CONNECT {
+            tracing::warn!(
+                "[mesh] {} 建连慢：{}ms；已知地址：{}",
+                self.peer,
+                self.started.elapsed().as_millis(),
+                self.known()
+            );
+        }
+    }
+}
+
+impl Drop for ConnectAttempt {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(
+                "[mesh] {} 建连卡在 {}，{}ms 后被放弃；已知地址：{}",
+                self.peer,
+                self.stage,
+                self.started.elapsed().as_millis(),
+                self.known()
+            );
+        }
+    }
+}
+
+fn known_addrs(info: &RemoteInfo) -> String {
+    let addrs: Vec<String> = info
+        .addrs()
+        .map(|addr| format!("{:?}/{:?}", addr.addr(), addr.usage()))
+        .collect();
+    if addrs.is_empty() {
+        "none".to_owned()
+    } else {
+        addrs.join(", ")
+    }
+}
+
+/// 错误链里有 QUIC 超时（对端在时限内没回应）就标成 `TimedOut`，上层据此给出原因码，不再按文本猜。
+fn error_kind(err: &(dyn std::error::Error + 'static), fallback: io::ErrorKind) -> io::ErrorKind {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if matches!(
+            error.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TimedOut)
+        ) {
+            return io::ErrorKind::TimedOut;
+        }
+        current = error.source();
+    }
+    fallback
 }
 
 fn format_connection_error(err: &ConnectionError) -> String {
@@ -168,5 +274,22 @@ fn format_connection_error(err: &ConnectionError) -> String {
         }
         ConnectionError::TimedOut => "connection timed out".to_owned(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quic_timeout_is_reported_as_timed_out_other_errors_keep_their_kind() {
+        assert_eq!(
+            error_kind(&ConnectionError::TimedOut, io::ErrorKind::BrokenPipe),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            error_kind(&ConnectionError::LocallyClosed, io::ErrorKind::BrokenPipe),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

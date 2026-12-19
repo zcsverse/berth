@@ -142,6 +142,7 @@ export type NodeErrorReason =
   | "ssh_auth_failed"
   | "network_unreachable"
   | "port_blocked"
+  | "unresponsive"
   | "berth_not_installed"
   | "version_mismatch"
   | "host_not_running"

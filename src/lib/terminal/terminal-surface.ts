@@ -125,16 +125,28 @@ export function bindMobileKeyboardPan(options: {
   frame: HTMLElement
   term: KeyboardPanTerminal
   isEnabled: () => boolean
-}): IDisposable {
-  const { host, frame, term, isEnabled } = options
+  /** 软键盘是否弹起；由调用方传入 `useVisualViewportInsets` 维护的单一权威状态，缺省回退 visualViewport 差值。 */
+  isSoftKeyboardOpen?: () => boolean
+  /** 键盘弹起时底部悬浮键栏占用的像素高度，扣除后确保最底行光标也不被键栏遮挡。 */
+  bottomInsetPx?: () => number
+}): IDisposable & { isPinned: () => boolean } {
+  const {
+    host,
+    frame,
+    term,
+    isEnabled,
+    isSoftKeyboardOpen = softKeyboardOpen,
+    bottomInsetPx,
+  } = options
   let full: { width: number; height: number } | null = null
   let pinned = false
 
   const pan = () => {
     if (!pinned || !full) return
+    const inset = Math.max(0, bottomInsetPx?.() ?? 0)
     const offset = keyboardPanOffset({
       fullHeight: full.height,
-      visibleHeight: frame.clientHeight,
+      visibleHeight: Math.max(0, frame.clientHeight - inset),
       rows: term.rows,
       cursorY: term.buffer.active.cursorY,
     })
@@ -149,9 +161,12 @@ export function bindMobileKeyboardPan(options: {
   const onFrameResize = () => {
     const width = frame.clientWidth
     const height = frame.clientHeight
+    const keyboardOpen = isSoftKeyboardOpen()
+    // 软键盘已弹起时首次测量的终端看到的是半屏高度，不能错记成满高；等键盘收起后再记基准。
+    if (isEnabled() && keyboardOpen && !full) return
     if (
       !isEnabled() ||
-      !softKeyboardOpen() ||
+      !keyboardOpen ||
       !full ||
       width !== full.width ||
       height >= full.height
@@ -169,10 +184,110 @@ export function bindMobileKeyboardPan(options: {
   observer.observe(frame)
   const cursor = term.onCursorMove(pan)
   return {
+    isPinned: () => pinned,
     dispose: () => {
       observer.disconnect()
       cursor.dispose()
       unpin()
+    },
+  }
+}
+
+/** 触屏轻点允许的最大手指位移（与触摸滚动的 6px 死区对齐）。 */
+const TOUCH_TAP_SLOP_PX = 6
+
+type TouchTapFocusTerminal = {
+  textarea?: HTMLTextAreaElement
+  focus: () => void
+  blur: () => void
+}
+
+/**
+ * 触屏轻点终端时同步唤起软键盘。
+ * 1. xterm 6.1 的 Gesture 在 document 的 `touchstart` 上对 `.xterm-screen` 内的触摸调用了
+ *    `preventDefault()`，移动浏览器因此不再合成 `mousedown`，而 xterm 仅在 `mousedown` 里
+ *    调用 `focus()`，导致点在终端主体区域时无法弹起软键盘；
+ * 2. 页面打开/切 tab 自动 `term.focus()` 或 Android 返回键收起键盘后，`term.textarea` 仍是
+ *    `activeElement` 但软键盘已收起；此时直接再调 `focus()` 在移动浏览器上为空操作，需在
+ *    `touchend` 用户手势内先 `blur()` 再 `focus()` 重新唤起（键盘已弹起时则不 `blur()`，
+ *    避免闪烁或打断正在进行的 IME 组合）。
+ */
+export function bindTouchTapFocus(options: {
+  host: HTMLElement
+  term: TouchTapFocusTerminal
+  isSoftKeyboardOpen: () => boolean
+}): IDisposable {
+  const { host, term, isSoftKeyboardOpen } = options
+  let start: { x: number; y: number } | null = null
+  let moved = false
+  let multiTouch = false
+
+  const reset = () => {
+    start = null
+    moved = false
+    multiTouch = false
+  }
+
+  const onTouchStart = (event: TouchEvent) => {
+    if (event.touches.length === 1 && !multiTouch) {
+      const touch = event.touches[0]
+      start = { x: touch.clientX, y: touch.clientY }
+      moved = false
+      return
+    }
+    multiTouch = true
+    start = null
+  }
+
+  const onTouchMove = (event: TouchEvent) => {
+    if (event.touches.length > 1) {
+      multiTouch = true
+      start = null
+      return
+    }
+    if (!start || moved) return
+    const touch = event.touches[0]
+    if (!touch) return
+    if (
+      Math.abs(touch.clientX - start.x) >= TOUCH_TAP_SLOP_PX ||
+      Math.abs(touch.clientY - start.y) >= TOUCH_TAP_SLOP_PX
+    ) {
+      moved = true
+    }
+  }
+
+  const onTouchEnd = (event: TouchEvent) => {
+    // 多指松开过程中还有手指留在屏幕上，等全部抬起再复位。
+    if (event.touches.length > 0) return
+    const end = event.changedTouches[0]
+    const isTap =
+      !multiTouch &&
+      start !== null &&
+      !moved &&
+      (!end ||
+        (Math.abs(end.clientX - start.x) < TOUCH_TAP_SLOP_PX &&
+          Math.abs(end.clientY - start.y) < TOUCH_TAP_SLOP_PX))
+    reset()
+    if (!isTap) return
+
+    const textarea = term.textarea
+    const alreadyFocused =
+      !!textarea && textarea.ownerDocument.activeElement === textarea
+    if (alreadyFocused && isSoftKeyboardOpen()) return
+    if (alreadyFocused) term.blur()
+    term.focus()
+  }
+
+  host.addEventListener("touchstart", onTouchStart, { passive: true })
+  host.addEventListener("touchmove", onTouchMove, { passive: true })
+  host.addEventListener("touchend", onTouchEnd, { passive: true })
+  host.addEventListener("touchcancel", reset, { passive: true })
+  return {
+    dispose: () => {
+      host.removeEventListener("touchstart", onTouchStart)
+      host.removeEventListener("touchmove", onTouchMove)
+      host.removeEventListener("touchend", onTouchEnd)
+      host.removeEventListener("touchcancel", reset)
     },
   }
 }
@@ -255,7 +370,7 @@ export function sendDeferredKeyCode229Inserts(
  * 组合期间 xterm 把它摆到光标处、宽度等于预览层，`white-space: nowrap` 下插入点跑到右边缘
  * 以外，iOS 为让插入点可见把整页往右平移。这里在每次组合结束、xterm 发完（它在
  * compositionend 后 `setTimeout(0)` 读值）之后清空；其间有按键就跳过这次，免得打乱 xterm
- * 对 229 按键「记旧值、比新值」的差异发送。折行见 globals.css 的 `.xterm-helper-textarea`。
+ * 对 229 按键「记旧值、比新值」的差异发送。
  */
 export function clearImeTextareaAfterCommit(term: {
   textarea?: HTMLTextAreaElement

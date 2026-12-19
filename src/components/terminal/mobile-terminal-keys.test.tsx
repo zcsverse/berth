@@ -131,7 +131,29 @@ describe("MobileTerminalKeys", () => {
     vi.useRealTimers()
   })
 
-  it("with the keyboard down the Ctrl slot becomes Enter; the menu keys fit before paste", async () => {
+  it("the collapsed corner button opens the bar on a touch tap (no click), and a swipe over it does not", () => {
+    render(
+      <MobileTerminalKeys
+        terminalId="t1"
+        ctrlArmed={false}
+        onCtrlArmedChange={() => {}}
+        keyboardOpen={false}
+        {...noop}
+      />
+    )
+    const at = (x: number) => [{ clientX: x, clientY: 10 }]
+    const open = screen.getByRole("button", { name: "openKeys" })
+    fireEvent.touchStart(open, { touches: at(50) })
+    fireEvent.touchEnd(open, { changedTouches: at(120) })
+    expect(screen.queryByRole("button", { name: "Tab" })).toBeNull()
+
+    fireEvent.touchStart(open, { touches: at(50) })
+    const tapped = fireEvent.touchEnd(open, { changedTouches: at(51) })
+    expect(tapped).toBe(false)
+    expect(screen.getByRole("button", { name: "Tab" })).toBeTruthy()
+  })
+
+  it("collapses to a corner button when the keyboard is closed, expands on tap, and keeps a stable key layout", async () => {
     const user = userEvent.setup()
     render(
       <MobileTerminalKeys
@@ -142,12 +164,18 @@ describe("MobileTerminalKeys", () => {
         {...noop}
       />
     )
-    expect(screen.queryByRole("button", { name: "Ctrl" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Tab" })).toBeNull()
+    await user.click(screen.getByRole("button", { name: "openKeys" }))
+
     await user.click(screen.getByRole("button", { name: "enter" }))
     expect(decode(sendInput.mock.calls[0][1])).toBe("\r")
+    expect(screen.getByRole("button", { name: "Ctrl" })).toBeTruthy()
 
-    const labels = screen.getAllByRole("button").map((b) => b.textContent)
-    expect(labels.slice(0, 8)).toEqual([
+    const labels = screen
+      .getAllByRole("button")
+      .map((b) => b.textContent)
+      .filter(Boolean)
+    expect(labels.slice(0, 9)).toEqual([
       "Esc",
       "Tab",
       "^C",
@@ -156,7 +184,11 @@ describe("MobileTerminalKeys", () => {
       "←",
       "→",
       "⏎",
+      "Ctrl",
     ])
+
+    await user.click(screen.getByRole("button", { name: "closeKeys" }))
+    expect(screen.queryByRole("button", { name: "Tab" })).toBeNull()
   })
 
   it("Ctrl arms the modifier instead of sending; any key disarms it", async () => {
