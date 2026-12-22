@@ -6,6 +6,7 @@
 // 测打包产物：BERTH_E2E_APP=<Electron 可执行文件> xvfb-run -a node --test electron/e2e/*.e2e.mjs
 // 全部数据目录、socket、HOME 都在临时目录里，不碰本机的正式版与开发实例。
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -301,4 +302,79 @@ test("卸载的终端立即释放 WebGL 上下文，可见终端始终是活的 
     []
   )
   assert.deepEqual(pageErrors, [])
+})
+
+test("宿主崩溃自动重启后，文件树仍会随磁盘变化更新", async () => {
+  await selectProject(projA)
+  const hostUrl = () =>
+    page.evaluate(() => window.berthDesktop.getHostBaseUrl())
+  const before = await hostUrl()
+  const mainPid = await app.evaluate(() => process.pid)
+  execFileSync("pkill", ["-KILL", "-P", String(mainPid), "-f", "desktop-host"])
+  for (let i = 0; i < 100 && (await hostUrl()) === before; i++) {
+    await page.waitForTimeout(100)
+  }
+  assert.notEqual(await hostUrl(), before)
+  // 等重新登记完成再写文件：测的是之后的变化能否送到，而不是启动时的那次扫描
+  await page.waitForTimeout(3_000)
+  writeFileSync(join(projA, "after-restart.ts"), "export {}\n")
+  await page
+    .getByText("after-restart.ts", { exact: true })
+    .first()
+    .waitFor({ timeout: 10_000 })
+})
+
+// 放最后：确认退出后应用就没了
+test("有未保存内容时，重载与退出先弹确认；取消后宿主仍在", async () => {
+  const answer = (choice) =>
+    app.evaluate(({ dialog }, value) => {
+      globalThis.leaveAsked = 0
+      dialog.showMessageBoxSync = () => {
+        globalThis.leaveAsked += 1
+        return value
+      }
+    }, choice)
+  const asked = () => app.evaluate(() => globalThis.leaveAsked)
+  const markDirty = () =>
+    page.evaluate(() => {
+      window.leaveMarker = true
+      window.addEventListener("beforeunload", (event) => event.preventDefault())
+    })
+  const stillSamePage = () => page.evaluate(() => window.leaveMarker === true)
+  const hostAlive = () =>
+    page.evaluate(() =>
+      fetch(window.berthDesktop.getHostBaseUrl(), { mode: "no-cors" }).then(
+        () => true,
+        () => false
+      )
+    )
+
+  await markDirty()
+  await answer(0)
+  await page.evaluate(() => window.berthDesktop.reloadWindow())
+  await page.waitForTimeout(500)
+  assert.equal(await asked(), 1)
+  assert.equal(await stillSamePage(), true)
+
+  await answer(1)
+  const reloaded = page.waitForEvent("load")
+  // 重载会中断这次调用自己的返回
+  await page.evaluate(() => void window.berthDesktop.reloadWindow())
+  await reloaded
+  assert.equal(await asked(), 1)
+  assert.equal(await stillSamePage(), false)
+
+  await markDirty()
+  await answer(0)
+  await app.evaluate(({ app: main }) => main.quit())
+  await page.waitForTimeout(1_000)
+  assert.equal(await asked(), 1)
+  assert.equal(await stillSamePage(), true)
+  assert.equal(await hostAlive(), true)
+
+  await answer(1)
+  const closed = app.waitForEvent("close", { timeout: 20_000 })
+  await app.evaluate(({ app: main }) => main.quit()).catch(() => {})
+  await closed
+  app = null
 })

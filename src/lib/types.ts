@@ -1301,10 +1301,6 @@ export interface AvailableTerminalShells {
   resolved_shell: string
 }
 
-export interface SystemRenderingSettings {
-  disable_hardware_acceleration: boolean
-}
-
 export type {
   LogLevel,
   LogRecord,

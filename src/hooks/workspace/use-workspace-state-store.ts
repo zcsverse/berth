@@ -8,6 +8,11 @@ import {
   type WorkspaceColdStartHashes,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import {
+  HOST_EVENTS_LOST_EVENT,
+  HOST_REPLACED_EVENT,
+  subscribeLocalAppEvent,
+} from "@/lib/desktop/platform"
 import { subscribe } from "@/lib/platform"
 import {
   boundedDeviceReplica,
@@ -549,6 +554,7 @@ class WorkspaceStateStore {
     // 尚未启动或启动失败时，没有后端 stream 可同步。
     if (!this.started) return
     if (this.resyncInFlight) return this.resyncInFlight
+    const lifecycleId = this.lifecycleId
 
     const run = async () => {
       this.patchState((prev) => ({
@@ -579,6 +585,8 @@ class WorkspaceStateStore {
           }
         }
       } catch (error) {
+        // 期间已重新启动：结果由新一轮负责，旧请求的失败不算数
+        if (!this.isLifecycleCurrent(lifecycleId)) return
         // resync 失败的原始错误要在控制台留底，否则 degraded 只剩一行字符串。
         console.error(
           "[workspace-state] resync failed:",
@@ -631,6 +639,28 @@ class WorkspaceStateStore {
     })
 
     return this.restarting
+  }
+
+  /**
+   * 宿主进程换了：旧宿主上的监听已随进程消失，在新宿主上重新登记。
+   * 不发 stop——新宿主没有本页的登记，发了会减掉其他页面在同一目录上的引用。
+   */
+  hostReplaced = () => {
+    if (!this.started && !this.starting) return
+    this.lifecycleId += 1
+    this.started = false
+    this.hasBaselineSnapshot = false
+    this.resyncInFlight = null
+    this.unlisten?.()
+    this.unlisten = null
+    if (this.tokenCount > 0) {
+      void this.ensureStarted(this.lifecycleId)
+      return
+    }
+    // Warm 池里保活的流也没了：等再次打开时重新启动
+    leaveWarmPool(this)
+    this.cancelPendingShutdown()
+    this.scheduleEviction()
   }
 
   private ensureStarted = async (lifecycleId: number) => {
@@ -995,6 +1025,16 @@ function deleteStore(normalizedRootPath: string, store: WorkspaceStateStore) {
     stores.delete(normalizedRootPath)
   }
 }
+
+subscribeLocalAppEvent(({ event }) => {
+  if (event === HOST_REPLACED_EVENT) {
+    for (const store of [...stores.values()]) store.hostReplaced()
+  } else if (event === HOST_EVENTS_LOST_EVENT) {
+    for (const store of stores.values()) {
+      void store.requestResync("events_lost")
+    }
+  }
+})
 
 /** 显式驱逐指定工作区的无订阅 store，立即关闭后端流并释放缓存。 */
 export function evictWorkspaceStateStore(rootPath: string): Promise<void> {

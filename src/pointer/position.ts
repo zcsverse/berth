@@ -22,10 +22,6 @@ export interface ComputeMenuPositionOptions {
   gap?: number
   /** Preferred vertical placement. Default is 'above'. */
   preferredPlacement?: "above" | "below"
-  /** 不因空间不足翻到另一侧。原生 WebView 下方会被挡住。 */
-  forcePlacement?: "above" | "below"
-  /** 菜单顶边不得高于此值，避免盖住窗口 Tab 栏。 */
-  minTop?: number
 }
 
 export interface MenuPosition {
@@ -61,7 +57,6 @@ export function computeMenuPosition(
   const margin = options.margin ?? DEFAULT_MARGIN
   const gap = options.gap ?? DEFAULT_GAP
   const preferredPlacement = options.preferredPlacement ?? "above"
-  const forcePlacement = options.forcePlacement
 
   // 1. 水平定位：以锚点水平中心为基准，向内平移收敛
   const anchorCenterX = (anchor.left + anchor.right) / 2
@@ -74,9 +69,7 @@ export function computeMenuPosition(
   const neededHeight = size.height + gap
 
   let placement: "above" | "below"
-  if (forcePlacement) {
-    placement = forcePlacement
-  } else if (preferredPlacement === "above") {
+  if (preferredPlacement === "above") {
     if (roomAbove >= neededHeight) {
       placement = "above"
     } else if (roomBelow >= neededHeight) {
@@ -97,10 +90,7 @@ export function computeMenuPosition(
   const rawTop =
     placement === "above" ? anchor.top - gap - size.height : anchor.bottom + gap
 
-  let top = clamp(rawTop, margin, viewport.height - size.height - margin)
-  if (options.minTop != null) {
-    top = Math.max(top, options.minTop)
-  }
+  const top = clamp(rawTop, margin, viewport.height - size.height - margin)
 
   return { left, top, placement }
 }

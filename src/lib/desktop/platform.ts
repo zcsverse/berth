@@ -125,14 +125,6 @@ export async function getCurrentWindow(): Promise<DesktopWindowHandle | null> {
   return null
 }
 
-/** 退出桌面应用（Electron 走 window.berthDesktop.exit，非桌面端安全忽略）。 */
-export async function exitApp(code = 0): Promise<void> {
-  const electronBridge = getElectronBridge()
-  if (electronBridge) {
-    await electronBridge.exit(code)
-  }
-}
-
 /**
  * 订阅桌面端电源状态事件（suspend / resume / unlock-screen）。
  * 非 Electron 桌面端返回空清理函数。
@@ -238,6 +230,11 @@ export async function emitAppEvent(
     })
   )
 }
+
+/** 本地宿主进程换了一个（崩溃重启、开发态热替换）：旧宿主内存里的登记全部作废，需要重新登记。 */
+export const HOST_REPLACED_EVENT = "host://replaced"
+/** 与本地宿主重连时有事件没能补发：登记还在或已重新登记，补拉一次状态即可。 */
+export const HOST_EVENTS_LOST_EVENT = "host://events-lost"
 
 /** 订阅同窗口前端广播事件（配合 `emitAppEvent` 在 Electron / Web 模式下工作）。 */
 export function subscribeLocalAppEvent(

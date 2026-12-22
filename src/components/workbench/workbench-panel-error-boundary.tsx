@@ -1,6 +1,7 @@
 "use client"
 
 import { Component, type ReactNode } from "react"
+import { reportChunkLoadError } from "@/lib/chunk-load-error"
 
 type WorkbenchPanelErrorBoundaryProps = {
   children: ReactNode
@@ -23,8 +24,9 @@ export class WorkbenchPanelErrorBoundary extends Component<
     return { hasError: true }
   }
 
-  componentDidCatch() {
+  componentDidCatch(error: Error) {
     // 面板渲染错误已由 getDerivedStateFromError 隔离
+    reportChunkLoadError(error)
   }
 
   componentDidUpdate(prevProps: WorkbenchPanelErrorBoundaryProps) {

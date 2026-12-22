@@ -8,6 +8,11 @@ import {
   type WorkspaceStateView,
 } from "@/hooks/workspace/use-workspace-state-store"
 import * as api from "@/lib/api"
+import {
+  emitAppEvent,
+  HOST_EVENTS_LOST_EVENT,
+  HOST_REPLACED_EVENT,
+} from "@/lib/desktop/platform"
 import * as platform from "@/lib/platform"
 import { boundedDeviceReplica } from "@/lib/replica/bounded-device-replica"
 import type {
@@ -239,6 +244,65 @@ describe("workspace state store full/paths token machine", () => {
 
     store.release(fullToken)
     store.release(pathsToken)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
+  })
+})
+
+describe("host replacement", () => {
+  it("re-registers active directories on the new host without sending stop", async () => {
+    const store = getWorkspaceStateStore("/host/active")
+    const token = store.acquire("full")
+    await drain()
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenCalledTimes(1)
+
+    void emitAppEvent(HOST_REPLACED_EVENT)
+    await drain()
+
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenCalledTimes(2)
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+    expect(store.getSnapshot().health).toBe("healthy")
+
+    store.release(token)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
+    expect(mockedApi.stopWorkspaceStateStream).toHaveBeenCalledTimes(1)
+  })
+
+  it("starts a warm directory afresh when it is opened again", async () => {
+    const store = getWorkspaceStateStore("/host/warm")
+    const token = store.acquire("full")
+    await drain()
+    store.release(token)
+    mockedApi.startWorkspaceStateStream.mockClear()
+
+    void emitAppEvent(HOST_REPLACED_EVENT)
+    await drain()
+    expect(mockedApi.startWorkspaceStateStream).not.toHaveBeenCalled()
+
+    const again = store.acquire("full")
+    await drain()
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenCalledTimes(1)
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+    store.release(again)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
+  })
+
+  it("pulls the state once when events were lost", async () => {
+    const store = getWorkspaceStateStore("/host/lost")
+    const token = store.acquire("full")
+    await drain()
+    mockedApi.getWorkspaceSnapshot.mockClear()
+
+    void emitAppEvent(HOST_EVENTS_LOST_EVENT)
+    await drain()
+
+    // 其他用例留下的 store 也会补拉，只看本目录
+    expect(
+      mockedApi.getWorkspaceSnapshot.mock.calls.filter(
+        ([root]) => root === "/host/lost"
+      )
+    ).toHaveLength(1)
+    expect(mockedApi.startWorkspaceStateStream).toHaveBeenCalledTimes(1)
+    store.release(token)
     await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   })
 })

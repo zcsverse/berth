@@ -2,7 +2,6 @@ export {
   BERTH_SOURCE_HTML_ATTR,
   BERTH_SOURCE_MIME,
   BERTH_SOURCE_VERSION,
-  type PointerMenuExtraAction,
   type PointerSelection,
   type PointerSelectionAction,
   type PointerSelectionActionContext,

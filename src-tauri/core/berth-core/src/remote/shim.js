@@ -281,13 +281,17 @@
     )
     // dev 前端改过代码：本页没有热更新（见上方 WebSocket），按需加载的新代码块与旧模块对不上。
     // 手机唤醒时网络未就绪或 chunk 已换代，按需加载会 `Failed to load chunk`，同样重载。
-    // 整页重载拿新代码；60 秒内只重载一次，真有 bug 时不至于循环刷新。
+    // 整页重载拿新代码；60 秒内只重载一次，真有 bug 时不至于循环刷新。有未保存内容时不自动重载
+    // （iOS Safari 不弹离开确认，会直接丢掉），由用户在错误面板里点重试。
     if (
       text.includes("module factory is not available") ||
       text.includes("Failed to load chunk")
     ) {
       const last = Number(sessionStorage.getItem("berth-stale-reload") || 0)
-      if (Date.now() - last > 60000) {
+      const unsaved = !window.dispatchEvent(
+        new Event("beforeunload", { cancelable: true })
+      )
+      if (!unsaved && Date.now() - last > 60000) {
         sessionStorage.setItem("berth-stale-reload", String(Date.now()))
         location.reload()
       }

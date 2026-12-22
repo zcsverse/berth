@@ -93,11 +93,9 @@ describe("PreviewSelectionLayer contextmenu 坐标", () => {
     dispatch(source, frameMessage("contextmenu", { clientX: 30, clientY: 42 }))
 
     expect(showMenu).toHaveBeenCalledTimes(1)
-    const [selection, position, options] = showMenu.mock.calls[0]
+    const [selection, position] = showMenu.mock.calls[0]
     expect(selection.excerpt).toBe("selected text")
     expect(position).toEqual({ x: 130, y: 242 })
-    // 关键契约：不强制朝向、不传 minTop —— 胶囊锚在选区旁
-    expect(options).toBeUndefined()
     rectSpy.mockRestore()
   })
 

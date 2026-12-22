@@ -3,17 +3,18 @@
 // Workspace-shell external-change watcher for open file tabs.
 //
 // A file tab is identified by its absolute path; folder association is
-// DERIVED here: the watcher subscribes to the per-root workspace FS stream
-// of each open file's parent directory — regardless of which
+// DERIVED here: the watcher subscribes (paths-only) to the workspace FS stream
+// of each open file's owning folder root — regardless of which
 // folder/conversation is active and whether the (lazy) aux file tree is
-// mounted. Tabs outside every registered folder get no live stream; they are
+// mounted. One stream per project, shared with the file tree, instead of one
+// per parent directory. Tabs outside every registered folder get no live stream; they are
 // covered by the activation-time freshness pass at the bottom of this hook
 // (plus the provider's save pre-verify and the backend's etag CAS).
 //
 // Performance model (the load-bearing part):
 //   • The subscription effect depends ONLY on `watchSignature`, a
-//     collision-safe JSON string of the sorted parent directories derived from
-//     the open tabs' paths. Keystrokes churn `fileTabs` every render, but the
+//     collision-safe JSON string of the sorted owning folder roots derived
+//     from the open tabs' paths. Keystrokes churn `fileTabs` every render, but the
 //     signature string stays identical, so subscriptions are never torn
 //     down/rebuilt on typing — and the backend stream never restarts.
 //   • Resource tabs advance once per delivered workspace-resource envelope
@@ -29,7 +30,6 @@ import {
   isVirtualPreviewPath,
   joinRootRel,
   normalizeAbsPath,
-  splitAbsPath,
 } from "@/lib/files/file-open-target"
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { getWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
@@ -116,8 +116,8 @@ export function useOpenFileTabsWatch({
   enqueueExternalConflict,
   consumeSelfWriteEcho,
 }: UseOpenFileTabsWatchParams): void {
-  // Collision-safe, stable-by-value signature of the smallest roots needed by
-  // open file tabs: one parent directory per file, deduplicated. JSON encoding
+  // Collision-safe, stable-by-value signature of the roots needed by open file
+  // tabs: one owning folder root per project, deduplicated. JSON encoding
   // (not join) means no path content can forge a separator. Recomputed per
   // render (cheap O(tabs × folders)); the effect only re-runs when the
   // resulting directory set changes.
@@ -125,9 +125,8 @@ export function useOpenFileTabsWatch({
     const watchRoots = new Set<string>()
     for (const tab of fileTabs) {
       if (tab.kind !== "file" || !tab.path) continue
-      if (!findOwningFolder(tab.path, allFolders)) continue
-      const location = splitAbsPath(tab.path)
-      if (location) watchRoots.add(location.rootPath)
+      const owner = findOwningFolder(tab.path, allFolders)
+      if (owner) watchRoots.add(owner.rootPath)
     }
     const entries = [...watchRoots].sort()
     return JSON.stringify(entries)
@@ -139,9 +138,9 @@ export function useOpenFileTabsWatch({
 
     const subscriptions = targets.map((rootPath) => {
       const store = getWorkspaceStateStore(rootPath)
-      // Paths-only: tab watching consumes changed_paths exclusively. The
-      // backend watches only this parent directory, so an unopened part of the
-      // project never needs a workspace-wide watcher.
+      // Paths-only: tab watching consumes changed_paths exclusively, so this
+      // never triggers a tree walk or `git status`. The backend watches the
+      // whole project at any depth (one registration shared with the tree).
       const token = store.acquire("paths")
 
       // Per-root drainer: coalesces text paths via queueMicrotask and a single

@@ -10,11 +10,17 @@ import { PanelErrorBoundary } from "./panel-error-boundary"
 const mocks = vi.hoisted(() => ({
   overview: null as NodeOverview | null,
   localVersion: "0.39.1",
+  confirm: vi.fn(async () => false),
 }))
 
 vi.mock("@/lib/devices", async (original) => ({
   ...(await original<object>()),
   useDeviceOverview: () => mocks.overview,
+}))
+
+vi.mock("@/lib/platform", async (original) => ({
+  ...(await original<object>()),
+  confirmDialog: mocks.confirm,
 }))
 
 vi.mock("@/lib/updater", () => ({
@@ -71,6 +77,40 @@ describe("PanelErrorBoundary", () => {
     )
     fireEvent.click(document.querySelector("[data-panel-error-retry]")!)
     expect(screen.getByText("Recovered panel")).toBeTruthy()
+  })
+
+  it("hands a failed code chunk to the page and asks before a retry drops unsaved edits", async () => {
+    const chunkError = Object.assign(new Error("Failed to load chunk /a.js"), {
+      name: "ChunkLoadError",
+    })
+    // jsdom 没有 reportError
+    const reported = vi.fn()
+    vi.stubGlobal("reportError", reported)
+    const onBeforeUnload = (event: Event) => event.preventDefault()
+    window.addEventListener("beforeunload", onBeforeUnload)
+    const onRender = vi.fn(() => {
+      throw chunkError
+    })
+    const Chunk = () => onRender()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <PanelErrorBoundary>
+          <Chunk />
+        </PanelErrorBoundary>
+      </NextIntlClientProvider>
+    )
+    expect(reported).toHaveBeenCalledWith(chunkError)
+
+    onRender.mockClear()
+    await act(async () => {
+      fireEvent.click(document.querySelector("[data-panel-error-retry]")!)
+    })
+    expect(mocks.confirm).toHaveBeenCalledWith(en.PanelError.reloadUnsaved)
+    // 只重新渲染会立刻再报同一个错：代码块失败时不走这条路
+    expect(onRender).not.toHaveBeenCalled()
+
+    vi.unstubAllGlobals()
+    window.removeEventListener("beforeunload", onBeforeUnload)
   })
 
   it("automatically clears the error state when resetKey changes", () => {

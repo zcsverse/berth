@@ -84,7 +84,7 @@ describe("useOpenFileTabsWatch", () => {
 
     expect(subscriber).toBeTruthy()
     // 断言存在后非空调用：赋值在 mock 回调里，TS 窄化为 null 报不可调用
-    subscriber!({ changed_paths: ["app.ts"] })
+    subscriber!({ changed_paths: ["src/app.ts"] })
 
     await waitFor(() => {
       expect(closeFileTab).toHaveBeenCalledWith("t1")
@@ -137,11 +137,64 @@ describe("useOpenFileTabsWatch", () => {
 
     expect(subscriber).toBeTruthy()
     // 断言存在后非空调用：赋值在 mock 回调里，TS 窄化为 null 报不可调用
-    subscriber!({ changed_paths: ["app.ts"] })
+    subscriber!({ changed_paths: ["src/app.ts"] })
 
     await waitFor(() => {
       expect(markTabsStale).toHaveBeenCalledWith("/repo/src/app.ts")
     })
     expect(closeFileTab).not.toHaveBeenCalled()
+  })
+
+  it("tabs anywhere in one project share a single paths-only stream on the project root", async () => {
+    let subscriber:
+      | ((envelope: { changed_paths: string[]; kind?: string }) => void)
+      | null = null
+    const acquire = vi.fn(() => 1)
+    const getStore = vi
+      .spyOn(workspaceStateStore, "getWorkspaceStateStore")
+      .mockReturnValue({
+        acquire,
+        release: vi.fn(),
+        subscribeEnvelopes: vi.fn((cb) => {
+          subscriber = cb
+          return () => {}
+        }),
+      } as never)
+
+    const shallow = textTabFixture("t1", "/repo/README.md")
+    const deep = textTabFixture("t2", "/repo/src/lib/deep/x.ts")
+    const outside = textTabFixture("t3", "/elsewhere/y.ts")
+    const markTabsStaleBatch = vi.fn()
+    const tabs = [shallow, deep, outside]
+
+    renderHook(() =>
+      useOpenFileTabsWatch({
+        fileTabs: tabs,
+        fileTabsRef: { current: tabs },
+        activeFileTabIdRef: { current: "t1" },
+        activeFileTab: shallow,
+        allFolders: [{ id: 1, path: "/repo" }],
+        openFilePreview: vi.fn(),
+        closeFileTab: vi.fn(),
+        bumpResourceRevision: vi.fn(),
+        applyExternalReload: vi.fn(),
+        markTabsStale: vi.fn(),
+        markTabsStaleBatch,
+        rejectFileTab: vi.fn(),
+        enqueueExternalConflict: vi.fn(),
+        consumeSelfWriteEcho: vi.fn(() => false),
+      })
+    )
+
+    // 不按父目录各起一条：整个项目一条，且只要变更路径
+    expect(getStore.mock.calls).toEqual([["/repo"]])
+    expect(acquire).toHaveBeenCalledWith("paths")
+
+    subscriber!({ changed_paths: ["src/lib/deep/x.ts"] })
+    await waitFor(() => {
+      expect(markTabsStaleBatch).toHaveBeenCalledWith([
+        "/repo/src/lib/deep/x.ts",
+      ])
+    })
   })
 })

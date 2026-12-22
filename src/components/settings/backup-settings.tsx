@@ -238,7 +238,7 @@ export function BackupSettings() {
         externalMode,
       })
       toast.success(t("restore.staged"))
-      await relaunchApp()
+      if (!(await relaunchApp())) setRestoring(false)
     } catch (err) {
       toast.error(localize(err))
       setRestoring(false)

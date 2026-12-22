@@ -22,7 +22,6 @@ const mocks = vi.hoisted(() => {
     browserAction: vi.fn<(args: BrowserActionRequest) => Promise<unknown>>(),
     reportSelection: vi.fn(),
     showMenu: vi.fn(),
-    closeMenu: vi.fn(),
     toastError: vi.fn(),
     emit(event: string, payload: unknown) {
       for (const handler of listeners.get(event) ?? []) {
@@ -95,10 +94,8 @@ vi.mock("@/components/files/file-viewer-runtime", () => ({
 vi.mock("@/pointer", () => ({
   copyPlainToClipboard: vi.fn(async () => true),
   useOptionalPointer: () => ({
-    isMenuOpen: false,
     reportSelection: mocks.reportSelection,
     showMenu: mocks.showMenu,
-    closeMenu: mocks.closeMenu,
   }),
 }))
 
@@ -185,7 +182,6 @@ describe("BrowserWorkspaceView 文档上下文同步", () => {
     mocks.browserAction.mockImplementation(defaultActionHandler)
     mocks.reportSelection.mockReset()
     mocks.showMenu.mockReset()
-    mocks.closeMenu.mockReset()
     mocks.toastError.mockReset()
     globalThis.ResizeObserver = class {
       observe() {}

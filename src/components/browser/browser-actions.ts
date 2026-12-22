@@ -70,31 +70,6 @@ export interface BrowserActionRequest {
   maxBytes?: number
 }
 
-export interface BrowserSelectionEvent {
-  tabId: string
-  text: string
-  rect: {
-    left: number
-    top: number
-    right: number
-    bottom: number
-  }
-  url?: string
-  title?: string
-}
-
-export interface BrowserContextMenuEvent {
-  tabId: string
-  x: number
-  y: number
-  selectionText?: string
-  linkUrl?: string | null
-  srcUrl?: string | null
-  isEditable?: boolean
-  url?: string
-  title?: string
-}
-
 export interface BrowserNavState {
   canGoBack: boolean
   canGoForward: boolean

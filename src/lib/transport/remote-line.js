@@ -1135,6 +1135,15 @@ export function createRemoteSession(options) {
   // 2) 断线期间排着的同一小请求合并，避免重连后集中补发几十条相同轮询。
   // 带 signal 的不合并（一方取消不能连带另一方）。
   const inflightCoalesce = new Map()
+  // 慢日志里的命令名：一个命令名下分很多种请求的，带上具体是哪种才能定位。
+  function callLabel(cmd, payload, headers) {
+    // runtime_bridge_operation：带方法名
+    if (payload?.args?.method) return `${cmd}:${payload.args.method}`
+    // device_fetch：带转发到对方的路径（不含查询参数）
+    const path = headers?.["berth-path"]
+    if (cmd === "device_fetch" && path) return `${cmd}:${path.split("?")[0]}`
+    return cmd
+  }
   function ipc(cmd, payload, headers, signal, term) {
     if (signal?.aborted) return Promise.reject(abortError())
     const { json, data } = serialize(payload)
@@ -1156,8 +1165,7 @@ export function createRemoteSession(options) {
     const promise = run({
       id: nextCallId++,
       cmd,
-      // runtime_bridge_operation 一个命令名下几十个方法：慢日志带上方法名才能定位。
-      label: payload?.args?.method ? `${cmd}:${payload.args.method}` : cmd,
+      label: callLabel(cmd, payload, headers),
       key,
       readOnly,
       json,
@@ -1972,7 +1980,9 @@ export function createRemoteSession(options) {
         const message = JSON.parse(event.data)
         if (message.pong) {
           pingAt = null
-          cancelStandby("old answered")
+          // 备用 WS 已发出就不撤：宿主一收到它就接管、踢掉旧连接（这个 pong 是之前在途的），
+          // 撤了两条都没。等它的 resumed 首帧接管；还没建 socket 时撤掉是安全的。
+          if (!standby?.ws) cancelStandby("old answered")
           return
         }
         if (message.resumed === undefined) return

@@ -697,7 +697,7 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
       expect(queryByRole("toolbar")).toBeNull()
     })
 
-    it("opens unified menu on right-click with selection in editor and plain terminal modes", async () => {
+    it("opens unified menu on right-click with selection in read-only editor and plain terminal modes", async () => {
       function SurfacesHarness() {
         const pointer = usePointer()
         useEffect(() => {
@@ -754,6 +754,27 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
         ).not.toBeNull()
       })
       expect(getByText("Copy content and source")).not.toBeNull()
+    })
+
+    it("leaves right-click in editable content to the native edit menu", () => {
+      const { getByText, queryByRole } = renderWithProvider(
+        <div data-pointer-mode="editor">
+          <div contentEditable suppressContentEditableWarning>
+            editable text
+          </div>
+        </div>
+      )
+      const node = getByText("editable text")
+      // jsdom 不实现 isContentEditable
+      Object.defineProperty(node, "isContentEditable", { value: true })
+      selectElementText(node)
+      const event = new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+      })
+      fireEvent(node, event)
+      expect(event.defaultPrevented).toBe(false)
+      expect(queryByRole("toolbar")).toBeNull()
     })
 
     it("passes plain right-click through in mouse-tracking terminal and opens menu on Shift+right-click", async () => {
@@ -818,9 +839,9 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
     })
   })
 
-  describe("browser mode bridge & extraActions", () => {
-    it("opens browser selection pill with native occluder and closes via closeMenu()", async () => {
-      function BrowserSelectionHarness() {
+  describe("showMenu bridge", () => {
+    it("opens selection pill with native occluder and closes on Escape", async () => {
+      function BridgeHarness() {
         const pointer = usePointer()
         return (
           <>
@@ -840,22 +861,18 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
                       excerpt: "Browser selected sentence",
                     },
                   },
-                  { x: 240, y: 180 },
-                  { mode: "browser", minTop: 48 }
+                  { x: 240, y: 180 }
                 )
               }
             >
               trigger-browser-selection
-            </button>
-            <button type="button" onClick={() => pointer.closeMenu()}>
-              close-browser-selection
             </button>
           </>
         )
       }
 
       const { getByText, getByRole, queryByRole } = renderWithProvider(
-        <BrowserSelectionHarness />
+        <BridgeHarness />
       )
 
       fireEvent.click(getByText("trigger-browser-selection"))
@@ -871,143 +888,10 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
       expect(getByText("Copy content and source")).not.toBeNull()
       expect(getByText("Translate")).not.toBeNull()
 
-      fireEvent.click(getByText("close-browser-selection"))
+      fireEvent.keyDown(document, { key: "Escape" })
       await waitFor(() => {
         expect(queryByRole("toolbar")).toBeNull()
       })
-    })
-
-    it("renders browser context menu extraActions without copy buttons when selection is empty", async () => {
-      const onBack = vi.fn()
-      const onForward = vi.fn()
-      const onReload = vi.fn()
-      const onInspect = vi.fn()
-
-      function BrowserContextHarness() {
-        const pointer = usePointer()
-        return (
-          <button
-            type="button"
-            onClick={() =>
-              pointer.showMenu(
-                { excerpt: "", editable: false, source: null },
-                { x: 320, y: 240 },
-                {
-                  mode: "browser",
-                  extraActions: [
-                    { id: "back", label: "Back", onSelect: onBack },
-                    {
-                      id: "forward",
-                      label: "Forward",
-                      disabled: true,
-                      onSelect: onForward,
-                    },
-                    { id: "reload", label: "Reload", onSelect: onReload },
-                    {
-                      id: "inspect",
-                      label: "Inspect element",
-                      onSelect: onInspect,
-                    },
-                  ],
-                }
-              )
-            }
-          >
-            open-browser-context
-          </button>
-        )
-      }
-
-      const { getByText, getByRole, queryByText, queryByRole } =
-        renderWithProvider(<BrowserContextHarness />)
-
-      fireEvent.click(getByText("open-browser-context"))
-      await waitFor(() => {
-        expect(
-          getByRole("toolbar", { name: "Selection Actions" })
-        ).not.toBeNull()
-      })
-
-      expect(queryByText("Copy content")).toBeNull()
-      expect(queryByText("Translate")).toBeNull()
-      expect(getByText("Back")).not.toBeNull()
-      expect(getByText("Reload")).not.toBeNull()
-
-      // 禁用项不触发回调也不关闭菜单
-      fireEvent.click(getByRole("button", { name: "Forward" }))
-      expect(onForward).not.toHaveBeenCalled()
-      expect(getByRole("toolbar", { name: "Selection Actions" })).not.toBeNull()
-
-      // 点击有效项触发回调并关闭菜单
-      fireEvent.click(getByRole("button", { name: "Inspect element" }))
-      expect(onInspect).toHaveBeenCalledTimes(1)
-      await waitFor(() => {
-        expect(queryByRole("toolbar")).toBeNull()
-      })
-    })
-
-    it("combines selection actions and browser link extraActions in one unified pill", async () => {
-      const onOpenInNewTab = vi.fn()
-      const onCopyLink = vi.fn()
-
-      function BrowserLinkSelectionHarness() {
-        const pointer = usePointer()
-        return (
-          <button
-            type="button"
-            onClick={() =>
-              pointer.showMenu(
-                {
-                  excerpt: "Read docs",
-                  editable: false,
-                  source: {
-                    identity: { type: "url", url: "https://example.com" },
-                    excerpt: "Read docs",
-                  },
-                },
-                { x: 200, y: 200 },
-                {
-                  mode: "browser",
-                  extraActions: [
-                    {
-                      id: "open-tab",
-                      label: "Open in new tab",
-                      onSelect: onOpenInNewTab,
-                    },
-                    {
-                      id: "copy-link",
-                      label: "Copy link",
-                      onSelect: onCopyLink,
-                    },
-                  ],
-                }
-              )
-            }
-          >
-            open-link-selection
-          </button>
-        )
-      }
-
-      const { getByText, getByRole } = renderWithProvider(
-        <BrowserLinkSelectionHarness />
-      )
-
-      fireEvent.click(getByText("open-link-selection"))
-      await waitFor(() => {
-        expect(
-          getByRole("toolbar", { name: "Selection Actions" })
-        ).not.toBeNull()
-      })
-
-      expect(getByText("Copy content")).not.toBeNull()
-      expect(getByText("Copy content and source")).not.toBeNull()
-      expect(getByText("Translate")).not.toBeNull()
-      expect(getByText("Open in new tab")).not.toBeNull()
-      expect(getByText("Copy link")).not.toBeNull()
-
-      fireEvent.click(getByRole("button", { name: "Open in new tab" }))
-      expect(onOpenInNewTab).toHaveBeenCalledTimes(1)
     })
   })
 })

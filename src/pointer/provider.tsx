@@ -68,11 +68,9 @@ import {
   type SelectionActionPanelState,
 } from "./selection-action-panel"
 import type {
-  PointerMenuExtraAction,
   PointerSelection,
   PointerSelectionAction,
   PointerSelectionActionContext,
-  PointerSurfaceMode,
   SourceRef,
 } from "./types"
 import { reportedSelectionRef } from "./reported-selection"
@@ -96,10 +94,6 @@ type PointerMenuState = {
   anchor: MenuAnchor
   selection: PointerSelection
   pluginAction: PluginSelectionPanelRun | null
-  forcePlacement?: "above" | "below"
-  minTop?: number
-  mode?: PointerSurfaceMode
-  extraActions?: PointerMenuExtraAction[]
 }
 
 function estimateMenuSize(hasPluginAction: boolean, hasActionPanel: boolean) {
@@ -165,23 +159,13 @@ function parsePluginSelectionResult(raw: unknown): {
 interface PointerContextValue {
   reportSelection: (selection: PointerSelection | null) => void
   copySource: (ref: SourceRef) => Promise<boolean>
-  /** 在父页面弹出菜单（给没有 DOM 右键的原生 WebView / CEF 浏览器桥接用）。 */
+  /** 在父页面弹出菜单（给右键事件不冒泡到父页面的沙箱 iframe 预览用）。 */
   showMenu: (
     selection: PointerSelection,
-    position: { x: number; y: number },
-    options?: {
-      forcePlacement?: "above" | "below"
-      minTop?: number
-      mode?: PointerSurfaceMode
-      extraActions?: PointerMenuExtraAction[]
-    }
+    position: { x: number; y: number }
   ) => void
-  /** 关闭当前浮动菜单（供外部桥接在选区清空或滚动时主动收起）。 */
-  closeMenu: () => void
   /** 注册通用选区动作（如 PDF 高亮）；返回注销函数。 */
   registerSelectionAction: (action: PointerSelectionAction) => () => void
-  /** 原生 WebView 菜单打开时需要锁住子视图命中。 */
-  isMenuOpen: boolean
 }
 
 const PointerContext = createContext<PointerContextValue | null>(null)
@@ -358,18 +342,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   )
 
   const showMenu = useCallback(
-    (
-      selection: PointerSelection,
-      position: { x: number; y: number },
-      options?: {
-        forcePlacement?: "above" | "below"
-        minTop?: number
-        mode?: PointerSurfaceMode
-        extraActions?: PointerMenuExtraAction[]
-      }
-    ) => {
-      const hasExtra = Boolean(options?.extraActions?.length)
-      if (!shouldInterceptContextMenu(selection) && !hasExtra) return
+    (selection: PointerSelection, position: { x: number; y: number }) => {
+      if (!shouldInterceptContextMenu(selection)) return
       setActionPanel(null)
       setMenu({
         anchor: {
@@ -380,10 +354,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         },
         selection,
         pluginAction: null,
-        forcePlacement: options?.forcePlacement,
-        minTop: options?.minTop,
-        mode: options?.mode,
-        extraActions: options?.extraActions,
       })
     },
     []
@@ -497,7 +467,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
           },
           selection: resolved,
           pluginAction: null,
-          mode: targetMode,
         })
       } catch {
         // ignore getBoundingClientRect errors
@@ -543,6 +512,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       ) {
         return
       }
+      // 可编辑区交给系统编辑菜单（剪切 / 粘贴 / 全选只有它有）；xterm 的隐藏 textarea 不算。
+      if (mode !== "terminal" && isEditableTarget(event.target)) return
 
       const selection = resolveContextMenuSelection({
         liveExcerpt: readDomExcerpt(),
@@ -552,9 +523,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       })
       if (!shouldInterceptContextMenu(selection)) return
       if (!selection) return
-      if (mode === "editor" || isEditableTarget(event.target)) {
-        selection.editable = true
-      }
 
       event.preventDefault()
       event.stopPropagation()
@@ -567,7 +535,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         },
         selection,
         pluginAction: null,
-        mode,
       })
     }
 
@@ -754,18 +721,9 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       reportSelection,
       copySource,
       showMenu,
-      closeMenu,
       registerSelectionAction,
-      isMenuOpen: Boolean(menu),
     }),
-    [
-      closeMenu,
-      copySource,
-      menu,
-      registerSelectionAction,
-      reportSelection,
-      showMenu,
-    ]
+    [copySource, registerSelectionAction, reportSelection, showMenu]
   )
 
   const items = menu ? pointerMenuItems(menu.selection) : null
@@ -806,11 +764,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       const calculated = computeMenuPosition(
         menu.anchor,
         { width, height },
-        { width: window.innerWidth, height: window.innerHeight },
-        {
-          forcePlacement: menu.forcePlacement,
-          minTop: menu.minTop,
-        }
+        { width: window.innerWidth, height: window.innerHeight }
       )
       setPos(calculated)
     }
@@ -825,10 +779,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     menu?.anchor.top,
     menu?.anchor.right,
     menu?.anchor.bottom,
-    menu?.forcePlacement,
-    menu?.minTop,
     menu?.pluginAction,
-    menu?.extraActions?.length,
     actionPanel,
     items?.copySource,
     pluginSelectionActions.length,
@@ -842,11 +793,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     return computeMenuPosition(
       menu.anchor,
       estimateMenuSize(Boolean(menu.pluginAction), Boolean(activeAction)),
-      { width: window.innerWidth, height: window.innerHeight },
-      {
-        forcePlacement: menu.forcePlacement,
-        minTop: menu.minTop,
-      }
+      { width: window.innerWidth, height: window.innerHeight }
     )
   }, [menu, pos, activeAction])
 
@@ -1020,33 +967,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
           >
             {action.icon}
             <span className="shrink-0 whitespace-nowrap">{action.label}</span>
-          </button>
-        ),
-      })
-    }
-
-    for (const extra of menu?.extraActions ?? []) {
-      pills.push({
-        key: `extra:${extra.id}`,
-        node: (
-          <button
-            type="button"
-            disabled={extra.disabled}
-            className={cn(
-              "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              extra.disabled
-                ? "text-muted-foreground/50 cursor-not-allowed"
-                : "text-popover-foreground hover:bg-accent hover:text-accent-foreground cursor-pointer"
-            )}
-            onClick={() => {
-              if (extra.disabled) return
-              closeMenu()
-              extra.onSelect()
-            }}
-            title={extra.label}
-          >
-            {extra.icon}
-            <span className="shrink-0 whitespace-nowrap">{extra.label}</span>
           </button>
         ),
       })

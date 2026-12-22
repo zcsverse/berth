@@ -59,7 +59,6 @@ import type {
   RemoteAccessStatus,
   RemotePairingInfo,
   RemoteSessionInfo,
-  SystemRenderingSettings,
   SystemTerminalSettings,
   GitCredentials,
   GitDetectResult,
@@ -278,16 +277,6 @@ export async function getAvailableTerminalShells(): Promise<AvailableTerminalShe
 
 export async function probeTerminalShellPath(path: string): Promise<boolean> {
   return getTransport().call("probe_terminal_shell_path", { path })
-}
-
-export async function getSystemRenderingSettings(): Promise<SystemRenderingSettings> {
-  return getTransport().call("get_system_rendering_settings")
-}
-
-export async function updateSystemRenderingSettings(
-  settings: SystemRenderingSettings
-): Promise<SystemRenderingSettings> {
-  return getTransport().call("update_system_rendering_settings", { settings })
 }
 
 export {

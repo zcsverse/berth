@@ -40,24 +40,6 @@ describe("computeMenuPosition", () => {
     expect(pos.placement).toBe("above")
   })
 
-  it("respects minTop so the menu cannot cover a tab strip", () => {
-    const anchor = { left: 400, top: 80, right: 600, bottom: 80 }
-    const pos = computeMenuPosition(anchor, menuSize, viewport, {
-      forcePlacement: "above",
-      minTop: 40,
-    })
-    expect(pos.top).toBeGreaterThanOrEqual(40)
-  })
-
-  it("can force above even when there is not enough room", () => {
-    const anchor = { left: 400, top: 10, right: 600, bottom: 30 }
-    const pos = computeMenuPosition(anchor, menuSize, viewport, {
-      forcePlacement: "above",
-    })
-    expect(pos.placement).toBe("above")
-    expect(pos.top).toBe(12)
-  })
-
   it("flips menu below anchor when there is not enough room above", () => {
     // Selection near the top: top = 10, bottom = 30
     const anchor = { left: 400, top: 10, right: 600, bottom: 30 }

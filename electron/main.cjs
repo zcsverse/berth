@@ -33,6 +33,7 @@ const {
 } = require("./window-state.cjs")
 const { createTrayIcon } = require("./tray-icon.cjs")
 const { createRendererLog } = require("./renderer-log.cjs")
+const { createLeaveGuard } = require("./leave-guard.cjs")
 const {
   TRANSPARENT_1X1_PNG_DATA_URL,
   isTrustedSender,
@@ -90,6 +91,12 @@ const consoleErrors = []
 // 冒烟门禁（scripts/smoke-release-linux.sh）：主窗口能否在正式 CSP 下编译 WASM（Shiki 依赖）
 let wasmProbe = null
 const rendererLog = createRendererLog({ getDir: () => hostInfo?.logsDir || "" })
+const leaveGuard = createLeaveGuard({
+  getWindow: () => mainWindow,
+  showWindow: () => showMainWindow(),
+  dialog,
+  getLocale: () => trayLocale,
+})
 
 function resolveStaticDir() {
   if (process.env.BERTH_STATIC_DIR) {
@@ -197,7 +204,8 @@ function showMainWindow() {
   mainWindow.focus()
 }
 
-function triggerWindowReload() {
+async function triggerWindowReload() {
+  if (!(await leaveGuard.confirmLeave())) return
   if (!mainWindow || mainWindow.isDestroyed()) return
   lastReloadStartedAt = Date.now()
   reloadCount += 1
@@ -489,6 +497,7 @@ function registerIpcHandlers() {
     setTrayLocale,
     stopHostGracefully,
     updateController,
+    confirmLeave: () => leaveGuard.confirmLeave(),
     onRequestQuit: () => {
       isQuitting = true
     },
@@ -586,6 +595,12 @@ async function createMainWindow() {
       event.preventDefault()
       win.hide()
     }
+  })
+
+  leaveGuard.attach(win, {
+    onCancel: () => {
+      isQuitting = false
+    },
   })
 
   // 拒绝 renderer 直接 window.open 弹窗
@@ -859,12 +874,19 @@ app.on("activate", () => {
   showMainWindow()
 })
 
-app.on("before-quit", (event) => {
+app.on("before-quit", async (event) => {
   isQuitting = true
   if (quitCleanupDone) return
   event.preventDefault()
   if (quitCleanupInProgress) return
   quitCleanupInProgress = true
+
+  // 先问未保存再清理：清理会停宿主、撤托盘，之后窗口再被页面拦下就成了没有后台的空壳。
+  if (!(await leaveGuard.confirmLeave())) {
+    isQuitting = false
+    quitCleanupInProgress = false
+    return
+  }
 
   Promise.resolve()
     .then(async () => {

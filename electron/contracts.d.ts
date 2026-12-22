@@ -140,7 +140,8 @@ export interface BerthDesktopBridge {
   reloadWindow: () => Promise<void>
   getVersion: () => Promise<string>
   exit: (code?: number) => Promise<void>
-  relaunch: () => Promise<void>
+  /** 有未保存内容且用户取消时返回 false，应用不重启。 */
+  relaunch: () => Promise<boolean>
   onPowerEvent: (handler: (payload: PowerEventPayload) => void) => () => void
   /** 宿主当前地址；热替换后会变，`hostBaseUrl` 只是 preload 时的快照。 */
   getHostBaseUrl: () => string
@@ -205,7 +206,8 @@ export interface BerthDesktopBridge {
     getState: () => Promise<DesktopUpdateState>
     check: () => Promise<DesktopUpdateState>
     perform: () => Promise<void>
-    restart: () => Promise<void>
+    /** 有未保存内容且用户取消时返回 false，应用不重启。 */
+    restart: () => Promise<boolean>
   }
 
   // 内置浏览器（G3 未就绪时返回 unavailable；G4 由 browser-manager.cjs 完整实现）

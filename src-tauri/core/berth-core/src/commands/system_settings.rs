@@ -1,11 +1,9 @@
 use sea_orm::DatabaseConnection;
 
 use crate::app_error::AppCommandError;
-use crate::models::SystemRenderingSettings;
 use crate::models::{
     AvailableTerminalShells, SystemLanguageSettings, SystemTerminalSettings, TerminalShellOption,
 };
-use crate::platform::preferences;
 use crate::terminal::manager::resolve_shell;
 use berth_project_core::service::app_metadata_service;
 
@@ -268,25 +266,6 @@ pub async fn update_system_terminal_settings(
     Ok(normalized)
 }
 
-pub async fn get_system_rendering_settings() -> Result<SystemRenderingSettings, AppCommandError> {
-    let prefs = preferences::load();
-    Ok(SystemRenderingSettings {
-        disable_hardware_acceleration: prefs.disable_hardware_acceleration,
-    })
-}
-
-pub async fn update_system_rendering_settings(
-    settings: SystemRenderingSettings,
-) -> Result<SystemRenderingSettings, AppCommandError> {
-    let mut prefs = preferences::load();
-    prefs.disable_hardware_acceleration = settings.disable_hardware_acceleration;
-    preferences::save(&prefs).map_err(|err| {
-        AppCommandError::io_error("Failed to persist rendering settings")
-            .with_detail(err.to_string())
-    })?;
-    Ok(settings)
-}
-
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
@@ -296,7 +275,5 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         probe_terminal_shell_path(core, path: String) => probe_terminal_shell_path(path);
         update_system_language_settings(core, settings: SystemLanguageSettings) => update_system_language_settings(&core, settings);
         update_system_terminal_settings(core, settings: SystemTerminalSettings) => update_system_terminal_settings(&core, settings);
-        get_system_rendering_settings(core) => get_system_rendering_settings();
-        update_system_rendering_settings(core, settings: SystemRenderingSettings) => update_system_rendering_settings(settings);
     }
 }

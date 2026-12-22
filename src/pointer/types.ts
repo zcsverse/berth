@@ -58,15 +58,6 @@ export type SourcePayload = {
 
 export type PointerSurfaceMode = "reading" | "browser" | "editor" | "terminal"
 
-/** 由宿主 surface（如浏览器右键）按需注入到统一菜单中的附加动作。 */
-export type PointerMenuExtraAction = {
-  id: string
-  label: string
-  icon?: ReactNode
-  disabled?: boolean
-  onSelect: () => void
-}
-
 export type PointerSelection = {
   source: SourceRef | null
   excerpt: string

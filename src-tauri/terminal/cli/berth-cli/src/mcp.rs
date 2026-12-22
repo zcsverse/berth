@@ -983,19 +983,22 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "berth_browser",
-            "description": "Control Berth's built-in Chromium universal browser (shared login session across projects): open tabs, list open tabs, snapshot readable page text & links, inspect console errors, click/fill elements in visible tabs, or fetch rendered pages behind JS/login walls.",
+            "description": "Control Berth's built-in Chromium universal browser (shared login session across projects): open tabs, list open tabs, snapshot readable page text, links & interactive refs (including visible iframes), inspect console errors, click/fill elements and upload files in visible tabs, answer alert/confirm/prompt dialogs, or fetch rendered pages behind JS/login walls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click", "fill", "fetch_rendered", "close"],
+                        "enum": ["open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click", "fill", "upload_file", "handle_dialog", "fetch_rendered", "close"],
                         "description": "Browser operation to execute."
                     },
                     "tabId": { "type": "string", "description": "Target browser tab ID (from `list`). Omit for `open` to open a new tab; the returned tabId is usable immediately." },
                     "url": { "type": "string", "description": "URL or search query (for `open`, `navigate`, `fetch_rendered`)." },
-                    "selector": { "type": "string", "description": "CSS selector (for `click`, `fill`)." },
+                    "selector": { "type": "string", "description": "Target for `click` / `fill`: a ref from `snapshot` (`@e12` in the top page, `@f1:e3` inside iframe `f1` listed under `frames`), or a CSS selector in the top page. Refs expire on the next `snapshot`." },
                     "text": { "type": "string", "description": "Text to input (for `fill`)." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute local file paths to put into the file input (for `upload_file`, target via `selector`)." },
+                    "accept": { "type": "boolean", "description": "For `handle_dialog`: true (default) presses OK, false presses Cancel. When `open` / `navigate` / `click` / `fill` / `upload_file` returns `dialog`, the page is blocked until you answer it." },
+                    "promptText": { "type": "string", "description": "Text to enter into a `prompt` dialog (for `handle_dialog`)." },
                     "timeoutMs": { "type": "integer", "description": "Optional timeout in milliseconds." }
                 },
                 "required": ["action"]

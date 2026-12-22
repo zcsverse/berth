@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BerthDesktopBridge } from "./detect"
-import { emitAppEvent } from "@/lib/desktop/platform"
+import {
+  emitAppEvent,
+  HOST_EVENTS_LOST_EVENT,
+  HOST_REPLACED_EVENT,
+  subscribeLocalAppEvent,
+} from "@/lib/desktop/platform"
 
 const mockSession = {
   call: vi.fn(),
@@ -62,7 +67,7 @@ function createFullBridge(): BerthDesktopBridge & {
     reloadWindow: vi.fn(async () => {}),
     getVersion: vi.fn(async () => "0.42.4"),
     exit: vi.fn(async () => {}),
-    relaunch: vi.fn(async () => {}),
+    relaunch: vi.fn(async () => true),
     onPowerEvent: vi.fn(() => () => {}),
     getHostBaseUrl: () => currentHostBaseUrl,
     getPluginToken: () => currentPluginToken,
@@ -126,7 +131,7 @@ function createFullBridge(): BerthDesktopBridge & {
         version: "0.43.0",
       })),
       perform: vi.fn(async () => {}),
-      restart: vi.fn(async () => {}),
+      restart: vi.fn(async () => true),
     },
     browser: {
       isAvailable: vi.fn(async () => true),
@@ -358,7 +363,7 @@ describe("ElectronTransport", () => {
     await transport.call("perform_app_update")
     expect(bridge.update?.perform).toHaveBeenCalledTimes(1)
 
-    await transport.call("restart_app")
+    await expect(transport.call("restart_app")).resolves.toBe(true)
     expect(bridge.update?.restart).toHaveBeenCalledTimes(1)
 
     // 以上桌面命令都在 Electron 内处理，不走宿主 RPC
@@ -373,6 +378,8 @@ describe("ElectronTransport", () => {
 
     expect(capturedOptions?.base()).toBe("http://127.0.0.1:45678")
     expect(capturedOptions?.eventsMuxOrigin?.()).toBe("http://127.0.0.1:45678")
+    const localEvents: string[] = []
+    const stop = subscribeLocalAppEvent(({ event }) => localEvents.push(event))
 
     bridge._emitHostChanged?.({
       hostBaseUrl: "http://127.0.0.1:49999",
@@ -384,13 +391,19 @@ describe("ElectronTransport", () => {
     expect(mockSession.reconnect).toHaveBeenCalledTimes(1)
     expect(bridge.reloadWindow).not.toHaveBeenCalled()
 
+    expect(localEvents).toEqual([HOST_REPLACED_EVENT])
+    capturedOptions?.onReset()
+    expect(localEvents).toEqual([HOST_REPLACED_EVENT, HOST_EVENTS_LOST_EVENT])
+
     // 重复推送相同地址不重复重连
     bridge._emitHostChanged?.({
       hostBaseUrl: "http://127.0.0.1:49999",
       pluginToken: "plugin-tok-2",
     })
     expect(mockSession.reconnect).toHaveBeenCalledTimes(1)
+    expect(localEvents).toHaveLength(2)
 
+    stop()
     transport.destroy()
   })
 })

@@ -147,6 +147,49 @@ describe("remote line", () => {
     await expect(second).resolves.toEqual([{ terminalId: "t" }])
   })
 
+  it("a slow device_fetch is logged with the path it forwards, not just the command name", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    })
+    // 假时钟从 0 起：页面「最近一次隐藏」也是 0，先走一段，免得这次调用被当成隐藏期间发出
+    await vi.advanceTimersByTimeAsync(1000)
+    const http = fakeRequest({ pong: true })
+    // 新的模块实例：卡顿采样器是模块级的，前面的会话会留下已失效假时钟里的计时器。
+    vi.resetModules()
+    const fresh = await import("./remote-line")
+    const remote = fresh.createRemoteSession({
+      base: () => "https://host",
+      request: http.request,
+      deliver: () => {},
+      alive: () => true,
+      onEvent: () => {},
+      onReset: () => {},
+      notice: () => {},
+    })
+    const pending = remote.call("device_fetch", new Uint8Array(), {
+      "berth-path": "/__berth/invoke/terminal_list_sessions?x=1",
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(3500)
+    http.calls()[0].resolve(new Response(new Uint8Array(4)))
+    await pending
+    await vi.advanceTimersByTimeAsync(0)
+    const logs = http.sent.filter((s) => s.path === "/__berth/log")
+    const text = await Promise.all(
+      logs.map((s) => new Response(s.init.body).text())
+    )
+    expect(text.join("\n")).toContain(
+      "slow device_fetch:/__berth/invoke/terminal_list_sessions total="
+    )
+    remote.dispose()
+  })
+
   it("a failed log upload marks the line down and waits instead of retrying in a tight loop", async () => {
     const http = fakeRequest()
     const remote = session(http)
@@ -835,20 +878,27 @@ describe("remote line", () => {
       expect(FakeSocket.all).toHaveLength(2)
     })
 
-    it("the old line answering first closes the standby and keeps going", async () => {
+    it("a pong on the old line after the standby went out does not close the standby: the host has already handed the page to it", async () => {
       vi.useFakeTimers(FAKE)
       const { old, delivered, closed } = await attachedLine()
       await vi.advanceTimersByTimeAsync(6100)
+      expect(FakeSocket.all).toHaveLength(2)
       const standby = FakeSocket.all[1]
+      // 旧连接上在途的 pong 晚到；宿主收到备用时已接管，随即以 1006 断掉旧连接。
       old.receive('{"pong":true}')
-      expect(closed).toContain(standby)
-      expect(closed).not.toContain(old)
+      expect(closed).not.toContain(standby)
       old.receive(frame(7, 1))
+      old.drop()
+      await vi.advanceTimersByTimeAsync(1000)
+      // 不另开第三条，等备用接管
+      expect(FakeSocket.all).toHaveLength(2)
       standby.open(true)
-      expect(delivered).toEqual([0, 1])
-      // 恢复后的卡顿照样能再开备用。
-      await vi.advanceTimersByTimeAsync(8000)
-      expect(FakeSocket.all).toHaveLength(3)
+      standby.receive(frame(7, 1))
+      standby.receive(frame(7, 2))
+      expect(delivered).toEqual([0, 1, 2])
+      // 接管后线路照常，不触发重连。
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(FakeSocket.all).toHaveLength(2)
     })
 
     it("the old line dying while the standby is in flight waits for the standby instead of opening a third", async () => {

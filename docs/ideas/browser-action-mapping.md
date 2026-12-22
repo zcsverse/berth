@@ -11,7 +11,7 @@
 | Z-order / 遮罩 | `raise_browser_overlays` 平台补丁 | `contentView.addChildView(view)` + `setVisible` | 淘汰平台补丁 |
 | 截图 / 输入 / 推流 | 手写 CDP JSON-RPC 桥接 + 离屏坐标 `(-20000, 0)` | `capturePage()`、`sendInputEvent()`、`insertText()` | 淘汰 CDP 协议层 |
 | Console 收集 | 页面注入 `console.error/warn` monkey-patch | 主进程监听 `webContents.on("console-message")` | 零页面侵入 |
-| 右键菜单 | 页面注入 `contextmenu` + `Runtime.addBinding` | 主进程监听 `webContents.on("context-menu")` | 零页面侵入 |
+| 右键菜单 | 页面注入 `contextmenu` + `Runtime.addBinding` | 不做（不在主窗口画菜单盖住网页） | 零页面侵入 |
 | 选区主题色 | 页面注入 `window.__berthSetSelectionColor` | `webContents.insertCSS()` | 极简原生 API |
 | 线程同步 | `with_cef_webview` + oneshot + 2s 超时包装 | Main 进程单线程直接调用 | 零同步样板 |
 
@@ -40,10 +40,12 @@
 | 15 | `theme_selection` | UI | Phase 2 | `insertCSS("::selection { background-color: ... }")` + `removeInsertedCSS` 替换旧样式 | 仅 `main` |
 | 16 | `screenshot` | UI（遮罩垫底）, Remote | Phase 3 | `webContents.capturePage()` → `toJPEG(quality)`，返回 `{ dataUrl, width, height, url, title }` | `main`, `remote` |
 | 17 | `eval` | 桌面内部受控调用 | Phase 3 | `webContents.executeJavaScript(js, true)` + `timeoutMs` 超时保护 | 仅 `main` |
-| 18 | `snapshot` | UI（发给 Agent）, CLI/MCP, Provider | Phase 3 | `executeJavaScript(SNAPSHOT_SCRIPT)` 提取正文、链接、表单与 `@eN` 可交互引用 | 全部 |
+| 18 | `snapshot` | UI（发给 Agent）, CLI/MCP, Provider | Phase 3 | `executeJavaScript(SNAPSHOT_SCRIPT)` 提取正文、链接、表单与 `@eN` 可交互引用；可见子 frame 放进 `frames[]`，引用带前缀 `@fN:eM` | 全部 |
 | 19 | `console` | UI（发给 Agent）, CLI/MCP | Phase 3 | 返回主进程 `console-message` 缓冲的最近 100 条 `error`/`warn` 日志 | 全部 |
-| 20 | `click` | CLI/MCP | Phase 3 | 解析 `@eN` / CSS selector 并执行点击（CLI/plugin 仅允许对可见 Tab 操作） | 全部 |
-| 21 | `fill` | CLI/MCP | Phase 3 | 解析 `@eN` / CSS selector 并设置值与派发 `input`/`change`（CLI/plugin 仅允许对可见 Tab 操作） | 全部 |
+| 20 | `click` | CLI/MCP | Phase 3 | 解析 `@eN` / `@fN:eM` / CSS selector 并执行点击（CLI/plugin 仅允许对可见 Tab 操作） | 全部 |
+| 21 | `fill` | CLI/MCP | Phase 3 | 解析 `@eN` / `@fN:eM` / CSS selector，经原型 value setter 设值（兼容 React 受控组件）并派发 `input`/`change`/`blur`（CLI/plugin 仅允许对可见 Tab 操作） | 全部 |
+| 21a | `upload_file` | CLI/MCP | #22 | 主进程读绝对路径的普通文件（总量 ≤ 50MB），在目标 frame 用 `DataTransfer` 填进 `<input type=file>` 并派发 `input`/`change`，不弹系统文件框；仅可见 Tab | 全部 |
+| 21b | `handle_dialog` | CLI/MCP | #22 | Agent 操作过的 Tab 挂 CDP 监听 `Page.javascriptDialogOpening`；`open`/`navigate`/`click`/`fill`/`upload_file` 遇弹窗立即带回 `dialog`，答复前拒绝页面脚本类动作，经 `Page.handleJavaScriptDialog` 确认/取消/填 prompt；原生对话框照常弹给用户 | 全部 |
 | 22 | `fetch_rendered` | CLI/MCP, Provider | Phase 3 | 创建临时隐藏隔离 `WebContentsView` 加载 URL，就绪后抓取 `snapshot` 并立即销毁 | 全部 |
 | 23 | `mouse` | Remote | Phase 3 | `webContents.sendInputEvent()` 支持 `click` 与 `wheel` | `main`, `remote` |
 | 24 | `input` | Remote | Phase 3 | `webContents.insertText()` + `sendInputEvent({ type: "keyDown" / "keyUp" })` | `main`, `remote` |
@@ -60,7 +62,6 @@
 | `browser://open-tab` | `setWindowOpenHandler` 拦截弹窗 / CLI `open` 无 `tabId` | `{ url, tabId? }` |
 | `browser://closed` | 非 `main` 调用方执行 `close` | `{ tabId }` |
 | `browser://download` | 隔离 `session` 的 `will-download` 及其 `done` | `{ tabId, id, fileName, path, state }` |
-| `browser://contextmenu` | `webContents.on("context-menu")` | `{ tabId, x, y, selectionText, linkUrl, srcUrl, isEditable, url, title }` |
 
 ---
 

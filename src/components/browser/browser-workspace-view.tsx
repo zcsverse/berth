@@ -11,7 +11,6 @@ import {
   Code2,
   Download,
   ExternalLink,
-  Link2,
   Loader2,
   RefreshCw,
   Send,
@@ -36,27 +35,19 @@ import {
   FileTabButton,
   FileViewerToolbar,
 } from "@/components/files/file-viewer-runtime"
-import {
-  copyPlainToClipboard,
-  useOptionalPointer,
-  type PointerMenuExtraAction,
-  type PointerSelection,
-} from "@/pointer"
+import { useOptionalPointer } from "@/pointer"
 import {
   browserAction,
   nextPlacementSeq,
   normalizeBrowserUrl,
-  openBrowserTab,
   reduceBrowserDownloadEvent,
   updateBrowserTabMeta,
   type BrowserConsoleEntry,
-  type BrowserContextMenuEvent,
   type BrowserDownloadEvent,
   type BrowserExtractedArticle,
   type BrowserNavState,
   type BrowserNavStateEvent,
   type BrowserScreenshotResult,
-  type BrowserSelectionEvent,
   type BrowserSnapshot,
 } from "./browser-actions"
 import {
@@ -66,10 +57,6 @@ import {
 } from "./browser-history"
 import { BrowserSaveSourceDialog } from "./browser-save-source-dialog"
 import { RemoteBrowserCanvas } from "./remote-browser-canvas"
-
-function isHttpUrl(raw?: string | null): raw is string {
-  return Boolean(raw && /^https?:\/\//i.test(raw.trim()))
-}
 
 const ARTICLE_EXTRACT_DEBOUNCE_MS = 300
 
@@ -121,15 +108,12 @@ export function BrowserWorkspaceView({
   active: boolean
 }) {
   const t = useTranslations("Browser")
-  const tPointer = useTranslations("Pointer")
   const remote = isRemoteBrowser()
   const { isActive: settingsActive } = useSettingsWorkspace()
   const { registerDocument } = useDocumentContext()
   const { send: sendToAgent } = useSendToAgent()
   const pointer = useOptionalPointer()
   const pointerRef = useRef(pointer)
-  const sendToAgentRef = useRef(sendToAgent)
-  const browserMenuOwnedRef = useRef(false)
   const browserSelectionOwnedRef = useRef(false)
   const activeRef = useRef(active)
   const extractSeqRef = useRef(0)
@@ -138,13 +122,7 @@ export function BrowserWorkspaceView({
   }, [active])
   useEffect(() => {
     pointerRef.current = pointer
-    if (!pointer?.isMenuOpen) {
-      browserMenuOwnedRef.current = false
-    }
   }, [pointer])
-  useEffect(() => {
-    sendToAgentRef.current = sendToAgent
-  }, [sendToAgent])
 
   const [address, setAddress] = useState(tab.url)
   const [addressFocused, setAddressFocused] = useState(false)
@@ -194,10 +172,6 @@ export function BrowserWorkspaceView({
     nativeEligibleRef.current = nativeEligible
   }, [nativeEligible])
 
-  const navStateRef = useRef(navState)
-  useEffect(() => {
-    navStateRef.current = navState
-  }, [navState])
   const tabMetaRef = useRef({ url: tab.url, title: tab.title })
   useEffect(() => {
     tabMetaRef.current = { url: tab.url, title: tab.title }
@@ -427,258 +401,6 @@ export function BrowserWorkspaceView({
     })
     return () => observer.disconnect()
   }, [remote, tab.id])
-
-  // 订阅 CEF 子 WebView 的非编辑区划词事件与右键上下文事件，统一桥接至 PointerProvider
-  useEffect(() => {
-    if (remote) return
-    let disposed = false
-    let unlistenSelection: (() => void) | null = null
-    let unlistenContextMenu: (() => void) | null = null
-
-    void subscribe<BrowserSelectionEvent>("browser://selection", (payload) => {
-      if (disposed || payload.tabId !== tab.id) return
-      const activePointer = pointerRef.current
-      if (!activePointer) return
-      const text = (payload.text ?? "").trim()
-      if (!text) {
-        if (browserSelectionOwnedRef.current) {
-          browserSelectionOwnedRef.current = false
-          activePointer.reportSelection(null)
-        }
-        if (browserMenuOwnedRef.current) {
-          browserMenuOwnedRef.current = false
-          activePointer.closeMenu()
-        }
-        return
-      }
-      if (!nativeEligibleRef.current) return
-      const vpRect = viewportRef.current?.getBoundingClientRect()
-      if (!vpRect || vpRect.width <= 0 || vpRect.height <= 0) return
-
-      const anchorX = Math.max(
-        vpRect.left + 12,
-        Math.min(
-          vpRect.right - 12,
-          vpRect.left + (payload.rect.left + payload.rect.right) / 2
-        )
-      )
-      const anchorY = Math.max(
-        vpRect.top + 8,
-        Math.min(vpRect.bottom - 8, vpRect.top + payload.rect.top)
-      )
-      const pageUrl = payload.url || tabMetaRef.current.url
-      const pageTitle = payload.title || tabMetaRef.current.title
-      const selection: PointerSelection = {
-        excerpt: text,
-        editable: false,
-        source: {
-          identity: {
-            type: "url",
-            url: pageUrl,
-            ...(pageTitle ? { title: pageTitle } : {}),
-          },
-          excerpt: text,
-        },
-      }
-      browserSelectionOwnedRef.current = true
-      activePointer.reportSelection(selection)
-      browserMenuOwnedRef.current = true
-      activePointer.showMenu(
-        selection,
-        { x: anchorX, y: anchorY },
-        { mode: "browser", minTop: vpRect.top + 8 }
-      )
-    })
-      .then((fn) => {
-        if (disposed) fn()
-        else unlistenSelection = fn
-      })
-      .catch(() => undefined)
-
-    void subscribe<BrowserContextMenuEvent>(
-      "browser://contextmenu",
-      (payload) => {
-        if (disposed || payload.tabId !== tab.id) return
-        if (!nativeEligibleRef.current) return
-        const activePointer = pointerRef.current
-        const vpRect = viewportRef.current?.getBoundingClientRect()
-        if (
-          !activePointer ||
-          !vpRect ||
-          vpRect.width <= 0 ||
-          vpRect.height <= 0
-        ) {
-          return
-        }
-
-        const selectionText = (payload.selectionText ?? "").trim()
-        const linkUrl = isHttpUrl(payload.linkUrl)
-          ? payload.linkUrl.trim()
-          : null
-        const pageUrl = payload.url || tabMetaRef.current.url
-        const pageTitle = payload.title || tabMetaRef.current.title
-        const selection: PointerSelection = selectionText
-          ? {
-              excerpt: selectionText,
-              editable: Boolean(payload.isEditable),
-              source: {
-                identity: {
-                  type: "url",
-                  url: pageUrl,
-                  ...(pageTitle ? { title: pageTitle } : {}),
-                },
-                excerpt: selectionText,
-              },
-            }
-          : {
-              excerpt: "",
-              editable: Boolean(payload.isEditable),
-              source: null,
-            }
-
-        const extraActions: PointerMenuExtraAction[] = []
-        if (linkUrl) {
-          extraActions.push(
-            {
-              id: "browser-open-in-new-tab",
-              label: t("openInNewTab"),
-              icon: (
-                <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              ),
-              onSelect: () => {
-                openBrowserTab(linkUrl)
-              },
-            },
-            {
-              id: "browser-copy-link",
-              label: t("copyLink"),
-              icon: (
-                <Link2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              ),
-              onSelect: () => {
-                void copyPlainToClipboard(linkUrl).then((ok) => {
-                  if (!ok) toast.error(tPointer("copyFailed"))
-                })
-              },
-            }
-          )
-        }
-        if (selectionText) {
-          extraActions.push({
-            id: "browser-send-selection-to-agent",
-            label: t("sendSelectionToAgent"),
-            icon: (
-              <Send className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-            ),
-            onSelect: () => {
-              const header = t("agentPage", {
-                title: pageTitle || pageUrl,
-                url: pageUrl,
-              })
-              void sendToAgentRef
-                .current(`${header}\n\n${selectionText}`)
-                .catch((error) => {
-                  toast.error(String((error as Error)?.message ?? error))
-                })
-            },
-          })
-        }
-        if (!linkUrl && !selectionText) {
-          const currentNav = navStateRef.current
-          extraActions.push(
-            {
-              id: "browser-back",
-              label: t("back"),
-              icon: (
-                <ArrowLeft className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              ),
-              disabled: !currentNav.canGoBack,
-              onSelect: () => {
-                void browserAction({ action: "back", tabId: tab.id }).catch(
-                  () => undefined
-                )
-              },
-            },
-            {
-              id: "browser-forward",
-              label: t("forward"),
-              icon: (
-                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              ),
-              disabled: !currentNav.canGoForward,
-              onSelect: () => {
-                void browserAction({ action: "forward", tabId: tab.id }).catch(
-                  () => undefined
-                )
-              },
-            },
-            {
-              id: "browser-reload",
-              label: t("reload"),
-              icon: (
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              ),
-              onSelect: () => {
-                void browserAction({ action: "reload", tabId: tab.id }).catch(
-                  () => undefined
-                )
-              },
-            }
-          )
-        }
-        extraActions.push({
-          id: "browser-inspect",
-          label: t("inspectElement"),
-          icon: (
-            <Code2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          ),
-          onSelect: () => {
-            void browserAction<{ open: boolean }>({
-              action: "devtools",
-              tabId: tab.id,
-              mode: "open",
-            })
-              .then((res) => {
-                setDevtoolsOpen(Boolean(res?.open ?? true))
-              })
-              .catch((error) => {
-                toast.error(String((error as Error)?.message ?? error))
-              })
-          },
-        })
-
-        const anchorX = Math.max(
-          vpRect.left + 8,
-          Math.min(vpRect.right - 8, vpRect.left + payload.x)
-        )
-        const anchorY = Math.max(
-          vpRect.top + 8,
-          Math.min(vpRect.bottom - 8, vpRect.top + payload.y)
-        )
-        browserMenuOwnedRef.current = true
-        activePointer.showMenu(
-          selection,
-          { x: anchorX, y: anchorY },
-          {
-            mode: "browser",
-            minTop: vpRect.top + 8,
-            extraActions,
-          }
-        )
-      }
-    )
-      .then((fn) => {
-        if (disposed) fn()
-        else unlistenContextMenu = fn
-      })
-      .catch(() => undefined)
-
-    return () => {
-      disposed = true
-      unlistenSelection?.()
-      unlistenContextMenu?.()
-    }
-  }, [remote, t, tPointer, tab.id])
 
   // 切离浏览器 Tab 时立即清理本视图持有的网页选区，避免切换页面后残留旧选区
   useEffect(() => {

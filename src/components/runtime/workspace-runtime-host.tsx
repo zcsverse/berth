@@ -1,8 +1,6 @@
 "use client"
 
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react"
-import { useTranslations } from "next-intl"
-import { confirmDialog, isDesktop, subscribe } from "@/lib/platform"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore } from "@/stores/tab-store"
@@ -42,7 +40,6 @@ import {
 import { fileTabsForFolderScope } from "@/lib/workspace/tab-scope"
 import { installBrowserEvents } from "@/components/browser/browser-actions"
 import { getTerminalSession } from "@/lib/api"
-import { exitApp } from "@/lib/desktop/platform"
 import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-terminal"
 import {
   notifyPersonalTodosChanged,
@@ -157,8 +154,6 @@ function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
   }
 }
 
-// 与 Rust `windows::QUIT_REQUESTED_EVENT` 同步。
-const QUIT_REQUESTED_EVENT = "app://quit-requested"
 const FILE_READER_PERSIST_DEBOUNCE_MS = 150
 
 export interface FileReaderMetaSnapshot {
@@ -287,7 +282,6 @@ function hasDirtyFileTabs(): boolean {
  * all file and surface mutations are performed by the headless runtime.
  */
 export function WorkspaceRuntimeHost() {
-  const tWorkspace = useTranslations("Folder.workspaceContext")
   const { activeFolder, activeFolderId } = useActiveFolder()
   const folders = useAppWorkspaceStore((state) => state.allFolders)
   const actions = useWorkspaceRuntimeActions()
@@ -352,40 +346,17 @@ export function WorkspaceRuntimeHost() {
     persistenceReady.current = true
   }, [])
 
-  // 未保存内容不持久化：reload 前让 webview 弹确认框；退出（托盘「退出」、
-  // 无托盘平台的关闭按钮）由宿主发 quit-requested，确认后再退出。
+  // 未保存内容不持久化：这里是「有没有未保存」的唯一判断。浏览器自己弹确认框；
+  // 桌面端重载、退出、重启由 Electron 派发同名事件来问，再弹框（electron/leave-guard.cjs）。
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       if (!hasDirtyFileTabs()) return
-      // WebKitGTK 只认 returnValue，单调 preventDefault 不弹框。
       event.preventDefault()
       event.returnValue = ""
     }
     window.addEventListener("beforeunload", onBeforeUnload)
     return () => window.removeEventListener("beforeunload", onBeforeUnload)
   }, [])
-
-  useEffect(() => {
-    if (!isDesktop()) return
-    let disposed = false
-    let unsubscribe: (() => void) | undefined
-    void subscribe(QUIT_REQUESTED_EVENT, async () => {
-      if (
-        hasDirtyFileTabs() &&
-        !(await confirmDialog(tWorkspace("confirmQuitWithDirtyTabs")))
-      ) {
-        return
-      }
-      await exitApp(0)
-    }).then((dispose) => {
-      if (disposed) dispose()
-      else unsubscribe = dispose
-    })
-    return () => {
-      disposed = true
-      unsubscribe?.()
-    }
-  }, [tWorkspace])
 
   // 定时待办触发拉起终端时，自动在工作区打开对应终端 Tab，保证执行过程全透明。
   useEffect(() => {
@@ -625,9 +596,9 @@ export function WorkspaceRuntimeHost() {
   }, [activeFileTab])
 
   const autoPreview = useOfficeAutoPreview()
-  // Office auto-preview is the only runtime feature that needs a project-wide
-  // path stream. Without it, open-file tabs subscribe to their own parent
-  // directories below; do not keep an idle active-folder watcher alive.
+  // Office auto-preview needs the active folder's path stream even with no tab
+  // open there; open-file tabs subscribe to their own folders below. Do not
+  // keep an idle active-folder watcher alive otherwise.
   const watchStore = useWorkspaceStateStore(
     autoPreview ? (activeFolder?.path ?? null) : null,
     "paths"

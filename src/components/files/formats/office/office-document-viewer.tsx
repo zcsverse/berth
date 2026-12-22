@@ -327,8 +327,8 @@ export function OfficeDocumentViewer({
     }
   }, [activeSheet, format, relPath, reloadTick, rootPath])
 
-  // 文件变更热刷新监听与未保存冲突保护
-  const { subscribeEnvelopes } = useWorkspaceStateStore(rootPath)
+  // 文件变更热刷新监听与未保存冲突保护（只要变更路径：不扫树、不跑 git）
+  const { subscribeEnvelopes } = useWorkspaceStateStore(rootPath, "paths")
   useEffect(() => {
     if (!rootPath || !relPath) return
     const target = normalizeComparePath(relPath)

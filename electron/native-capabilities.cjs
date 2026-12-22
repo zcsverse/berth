@@ -479,6 +479,7 @@ function registerNativeIpcHandlers(deps) {
     setTrayLocale,
     stopHostGracefully,
     updateController,
+    confirmLeave = async () => true,
     onRequestQuit,
   } = deps
 
@@ -490,9 +491,7 @@ function registerNativeIpcHandlers(deps) {
   }
 
   // 应用与窗口生命周期
-  secureHandle("berth:reload-window", () => {
-    triggerWindowReload()
-  })
+  secureHandle("berth:reload-window", () => triggerWindowReload())
 
   secureHandle("berth:get-version", () => {
     const info = typeof getHostInfo === "function" ? getHostInfo() : null
@@ -512,12 +511,14 @@ function registerNativeIpcHandlers(deps) {
   })
 
   secureHandle("berth:relaunch", async () => {
+    if (!(await confirmLeave())) return false
     if (typeof onRequestQuit === "function") onRequestQuit()
     if (typeof stopHostGracefully === "function") {
       await stopHostGracefully()
     }
     app.relaunch()
     app.exit(0)
+    return true
   })
 
   // 窗口控制
@@ -732,9 +733,11 @@ function registerNativeIpcHandlers(deps) {
   secureHandle("berth:update-get-state", () => updateController.getState())
   secureHandle("berth:update-check", () => updateController.check())
   secureHandle("berth:update-perform", () => updateController.perform())
-  secureHandle("berth:update-restart", () => {
+  secureHandle("berth:update-restart", async () => {
+    if (!(await confirmLeave())) return false
     if (typeof onRequestQuit === "function") onRequestQuit()
-    return updateController.restart()
+    await updateController.restart()
+    return true
   })
 
   // 内置浏览器插槽（委托给可选的 browser-manager.cjs）

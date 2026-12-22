@@ -461,6 +461,14 @@ impl RouteSink {
             || self.extra_prefixes.iter().any(|p| path.starts_with(p))
     }
 
+    /// 这条路径的变动要不要投递：`node_modules` / `target` / `.git` 对象库等在这里丢掉。
+    /// 内核递归时它们是事件的大头，丢在分发处不克隆事件、不占通道（通道满会退化成整树刷新）。
+    fn accepts(&self, path: &Path) -> bool {
+        self.extra_prefixes.iter().any(|p| path.starts_with(p))
+            || (path.starts_with(&self.root_canonical)
+                && !is_ignored_watch_path(path, &self.root_canonical))
+    }
+
     fn try_send(&self, event: notify::Event) {
         match self.event_tx.try_send(event) {
             Ok(()) => {}
@@ -553,7 +561,9 @@ impl WatchPool {
                 for sink in &sinks {
                     if event.paths.iter().any(|p| sink.matches(p)) {
                         routed = true;
-                        sink.try_send(event.clone());
+                        if event.paths.iter().any(|p| sink.accepts(p)) {
+                            sink.try_send(event.clone());
+                        }
                     }
                 }
                 if !routed {
@@ -992,30 +1002,65 @@ fn is_real_directory(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 只收集浅层文件树已经物化的目录。
-///
-/// watcher 不得再独立执行 DFS：文件树请求本身有深度上限且是用户可见数据，
-/// 额外遍历会在大仓库中提前发现所有普通目录。后续创建的目录由
-/// [`update_workspace_watch_tree_for_event`] 逐个加入。
-fn collect_workspace_watch_directories(root: &Path, tree: &[FileTreeNode]) -> Vec<PathBuf> {
-    fn collect(nodes: &[FileTreeNode], root: &Path, result: &mut Vec<PathBuf>) {
-        for node in nodes {
-            let FileTreeNode::Dir { path, children, .. } = node else {
+/// FSEvents（macOS）与 ReadDirectoryChangesW（Windows）由内核递归：每个根只登记一次，没有逐目录
+/// 登记的开销，也没有「新目录登记前子目录已建好」的竞态。inotify（Linux）只能逐目录登记。
+const NATIVE_RECURSIVE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+/// inotify 每个根最多登记这么多目录：给其他项目与其他程序留出配额（默认每用户 65536）。
+/// ponytail: 由浅到深登记，超出后更深的目录收不到事件，只能等整树刷新；真遇到再按访问热度挑目录。
+const MAX_WATCH_DIRS_PER_ROOT: usize = 16_384;
+
+/// `start`（含）以下要监听的目录，任意深度，跳过 `node_modules` / `target` / `.git` 对象库等：
+/// 监听范围与文件树显示几层无关。由浅到深，最多 `limit` 个，够数就停：登记不下的不必遍历
+/// （家目录有十几万个目录），名额也先给浅层目录。`entries` 给出时顺带收集 `start` 以下的
+/// 全部条目（不含 `start`），最多比批次上限多一条（再多批次本就溢出成整树刷新）。不跟随软链接。
+fn walk_watch_directories(
+    root: &Path,
+    start: &Path,
+    limit: usize,
+    mut entries: Option<&mut Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    let mut directories = vec![start.to_path_buf()];
+    let mut next = 0;
+    while next < directories.len() {
+        let children = std::fs::read_dir(&directories[next]);
+        next += 1;
+        for entry in children.into_iter().flatten().filter_map(Result::ok) {
+            let path = entry.path();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if is_dir && should_skip_workspace_watch_directory(&path, root) {
                 continue;
-            };
-            let directory = root.join(path);
-            if is_real_directory(&directory)
-                && !should_skip_workspace_watch_directory(&directory, root)
-            {
-                result.push(directory);
-                collect(children, root, result);
+            }
+            if let Some(found) = entries.as_deref_mut() {
+                if found.len() <= WATCH_MAX_CHANGED_PATHS {
+                    found.push(path.clone());
+                }
+            }
+            if is_dir {
+                if directories.len() >= limit {
+                    return directories;
+                }
+                directories.push(path);
             }
         }
     }
-
-    let mut directories = vec![root.to_path_buf()];
-    collect(tree, root, &mut directories);
     directories
+}
+
+/// 遍历时多取一个，用来分辨「刚好等于上限」与「还有登记不下的」。
+const WATCH_WALK_LIMIT: usize = MAX_WATCH_DIRS_PER_ROOT + 1;
+
+/// 登记一个根的工作树监听：内核递归的平台登记一次根目录，inotify 逐个登记全部目录。
+fn register_workspace_tree_watches(
+    handle: &SharedWorkspaceWatchHandle,
+    root: &Path,
+) -> Result<(), notify::Error> {
+    if NATIVE_RECURSIVE {
+        register_workspace_watch_path(handle, root, root, RecursiveMode::Recursive)?;
+        return Ok(());
+    }
+    let directories = walk_watch_directories(root, root, WATCH_WALK_LIMIT, None);
+    register_workspace_watch_paths(handle, root, &directories)?;
+    Ok(())
 }
 
 fn canonical_workspace_watch_directory(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -1045,6 +1090,9 @@ fn register_workspace_watch_path(
     if guard.held_paths.contains_key(&path) {
         return Ok(false);
     }
+    if mode == RecursiveMode::NonRecursive && guard.held_paths.len() >= MAX_WATCH_DIRS_PER_ROOT {
+        return Err(watch_limit_error());
+    }
 
     // 锁序：handle Mutex → pool.control（单向，见 WatchPool 的锁纪律）。
     guard.pool.acquire(&path, mode)?;
@@ -1052,18 +1100,46 @@ fn register_workspace_watch_path(
     Ok(true)
 }
 
+/// 逐个登记目录。第一个失败上抛（根目录都登记不上，这条流只能降级）；之后某个目录自身登记不上
+/// （没有读权限、刚被删）只跳过它；配额满才停下并记一条，已登记的照常工作。
 fn register_workspace_watch_paths(
     handle: &SharedWorkspaceWatchHandle,
     root: &Path,
     paths: &[PathBuf],
 ) -> Result<usize, notify::Error> {
     let mut registered = 0;
-    for path in paths {
-        if register_workspace_watch_path(handle, root, path, RecursiveMode::NonRecursive)? {
-            registered += 1;
+    // 遍历已截断：即使中途跳过了几个、没撞上登记上限，也要告警
+    let mut incomplete = (paths.len() > MAX_WATCH_DIRS_PER_ROOT).then(watch_limit_error);
+    for (index, path) in paths.iter().enumerate() {
+        match register_workspace_watch_path(handle, root, path, RecursiveMode::NonRecursive) {
+            Ok(true) => registered += 1,
+            Ok(false) => {}
+            Err(error) if index == 0 => return Err(error),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    notify::ErrorKind::Io(_) | notify::ErrorKind::PathNotFound
+                ) =>
+            {
+                tracing::debug!("[workspace-state-watch] 跳过 {}：{error}", path.display());
+            }
+            Err(error) => {
+                incomplete = Some(error);
+                break;
+            }
         }
     }
+    if let Some(error) = incomplete {
+        tracing::warn!(
+            "[workspace-state-watch] {} 只登记了 {registered} 个目录，其余收不到变更：{error}",
+            root.display()
+        );
+    }
     Ok(registered)
+}
+
+fn watch_limit_error() -> notify::Error {
+    notify::Error::generic("workspace watch directory limit reached")
 }
 
 /// 注册 Git 状态所需的少量元数据，不递归监听 `.git/objects` 或 reflog。
@@ -1071,6 +1147,10 @@ fn register_normal_git_watch_paths(
     handle: &SharedWorkspaceWatchHandle,
     root: &Path,
 ) -> Result<(), notify::Error> {
+    // 内核递归的平台：根目录的监听已覆盖 `.git`，不要的部分在分发时丢掉
+    if NATIVE_RECURSIVE {
+        return Ok(());
+    }
     let dot_git = root.join(".git");
     if !is_real_directory(&dot_git) {
         return Ok(());
@@ -1125,13 +1205,15 @@ fn unregister_workspace_watch_subtree(handle: &SharedWorkspaceWatchHandle, path:
     }
 }
 
-/// 目录创建或移动后，仅把新目录加入非递归 watcher；目录删除或移出时释放旧注册。
+/// 目录删除或移出时释放旧注册；inotify 下目录创建或移入时把它整棵子树登记上，返回子树里已有
+/// 条目的补发事件——`mkdir -p`、解压、checkout 在新目录登记前就建好了子目录、写进了文件，
+/// 这些变动 inotify 不会再报。内核递归的平台不用登记，也没有这个竞态。
 fn update_workspace_watch_tree_for_event(
     handle: &SharedWorkspaceWatchHandle,
     root: &Path,
     dropped_events: &AtomicBool,
     event: &notify::Event,
-) {
+) -> Option<notify::Event> {
     let should_update_directories = matches!(
         event.kind,
         EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
@@ -1149,14 +1231,18 @@ fn update_workspace_watch_tree_for_event(
         }
     }
 
-    if should_update_directories {
+    let mut discovered = Vec::new();
+    if should_update_directories && !NATIVE_RECURSIVE {
         for path in &event.paths {
-            if !path.starts_with(root) || !is_real_directory(path) {
+            if !path.starts_with(root)
+                || !is_real_directory(path)
+                || should_skip_workspace_watch_directory(path, root)
+            {
                 continue;
             }
-            if let Err(error) =
-                register_workspace_watch_path(handle, root, path, RecursiveMode::NonRecursive)
-            {
+            let directories =
+                walk_watch_directories(root, path, WATCH_WALK_LIMIT, Some(&mut discovered));
+            if let Err(error) = register_workspace_watch_paths(handle, root, &directories) {
                 tracing::info!(
                     "[workspace-state-watch] directory watch extension failed for {} ({}): {}",
                     root.display(),
@@ -1168,6 +1254,12 @@ fn update_workspace_watch_tree_for_event(
             }
         }
     }
+    (!discovered.is_empty()).then(|| {
+        discovered.into_iter().fold(
+            notify::Event::new(EventKind::Create(notify::event::CreateKind::Any)),
+            notify::Event::add_path,
+        )
+    })
 }
 
 /// A directory outside the working tree that holds git metadata for a linked
@@ -1626,13 +1718,16 @@ async fn run_workspace_watch_event_loop(
         if batch.is_empty() {
             match event_rx.recv().await {
                 Some(event) => {
-                    update_workspace_watch_tree_for_event(
+                    let discovered = update_workspace_watch_tree_for_event(
                         &watcher,
                         &root_canonical,
                         &dropped_events,
                         &event,
                     );
                     batch.ingest_event(&root_canonical, git_watch_dirs, event);
+                    if let Some(discovered) = discovered {
+                        batch.ingest_event(&root_canonical, git_watch_dirs, discovered);
+                    }
                     if !batch.is_empty() {
                         batch_started_at = Some(Instant::now());
                     }
@@ -1642,13 +1737,16 @@ async fn run_workspace_watch_event_loop(
         } else {
             match tokio::time::timeout(debounce, event_rx.recv()).await {
                 Ok(Some(event)) => {
-                    update_workspace_watch_tree_for_event(
+                    let discovered = update_workspace_watch_tree_for_event(
                         &watcher,
                         &root_canonical,
                         &dropped_events,
                         &event,
                     );
                     batch.ingest_event(&root_canonical, git_watch_dirs, event);
+                    if let Some(discovered) = discovered {
+                        batch.ingest_event(&root_canonical, git_watch_dirs, discovered);
+                    }
                 }
                 Ok(None) => {
                     flush_watch_batch(
@@ -1680,13 +1778,16 @@ async fn run_workspace_watch_event_loop(
         }
 
         while let Ok(next_event) = event_rx.try_recv() {
-            update_workspace_watch_tree_for_event(
+            let discovered = update_workspace_watch_tree_for_event(
                 &watcher,
                 &root_canonical,
                 &dropped_events,
                 &next_event,
             );
             batch.ingest_event(&root_canonical, git_watch_dirs, next_event);
+            if let Some(discovered) = discovered {
+                batch.ingest_event(&root_canonical, git_watch_dirs, discovered);
+            }
         }
 
         if dropped_events.swap(false, Ordering::AcqRel) {
@@ -1763,24 +1864,11 @@ async fn refresh_tree_git_snapshots(
             None
         }
     };
+    // 工作树目录起流时已全部登记；这里只补 Git 元数据（起流时可能还不是仓库）。
     if let Some(watcher) = watcher {
-        let watch_paths = refreshed_tree
-            .as_ref()
-            .map(|tree| collect_workspace_watch_directories(root_canonical, tree));
         let root_canonical_owned = root_canonical.to_path_buf();
         let root_display_owned = root_display.to_owned();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Some(paths) = watch_paths {
-                if let Err(error) =
-                    register_workspace_watch_paths(&watcher, &root_canonical_owned, &paths)
-                {
-                    tracing::info!(
-                        "[workspace-state-watch] upgrade directory watches failed for {}: {}",
-                        root_display_owned,
-                        error
-                    );
-                }
-            }
             if let Err(error) = register_normal_git_watch_paths(&watcher, &root_canonical_owned) {
                 tracing::info!(
                     "[workspace-state-watch] upgrade Git metadata watches failed for {}: {}",
@@ -1964,7 +2052,6 @@ pub async fn start_workspace_state_stream_core(
         (Vec::new(), Vec::new())
     };
 
-    let initial_watch_paths = collect_workspace_watch_directories(&root_canonical, &initial_tree);
     let state = Arc::new(Mutex::new(WorkspaceStateCore::new(
         root_path.clone(),
         initial_tree,
@@ -2000,16 +2087,11 @@ pub async fn start_workspace_state_stream_core(
                 .ok_or_else(|| AppCommandError::task_execution_failed("Failed to create watcher"))?,
         );
         let root_canonical_owned = root_canonical.clone();
-        let watch_paths_owned = initial_watch_paths;
         let git_watch_dirs_owned = git_watch_dirs.clone();
         let root_path_owned = root_path.clone();
         let dropped_events_owned = Arc::clone(&dropped_events);
         tokio::task::spawn_blocking(move || {
-            register_workspace_watch_paths(
-                &active_watcher,
-                &root_canonical_owned,
-                &watch_paths_owned,
-            )?;
+            register_workspace_tree_watches(&active_watcher, &root_canonical_owned)?;
             if let Err(err) =
                 register_normal_git_watch_paths(&active_watcher, &root_canonical_owned)
             {
@@ -2050,7 +2132,7 @@ pub async fn start_workspace_state_stream_core(
             guard.degraded = true;
         }
     } else {
-        // 工作树只监听根目录和已物化的浅层目录；后续新目录按事件逐个加入。
+        // 工作树任意深度都在监听（见 `register_workspace_tree_watches`），与文件树显示几层无关。
         // linked worktree 的外部 Git 元数据目录不含 object store，继续使用
         // 递归 watch，并通过同一 handle 管理生命周期。
         let state_for_task = Arc::clone(&state);
@@ -2968,53 +3050,72 @@ mod tests {
     }
 
     #[test]
-    fn workspace_watch_directories_follow_only_the_materialized_tree() {
+    fn watch_directories_cover_every_depth_but_skip_generated_dirs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
         for relative in [
-            "src/nested",
-            "not-materialized/deep",
+            "src/nested/deeper/deepest",
             "node_modules/.pnpm/package",
             "target/debug",
+            ".git/objects/pack",
+            ".git/refs/heads",
         ] {
             std::fs::create_dir_all(root.join(relative)).expect("create test directory");
         }
+        std::fs::write(root.join("src/nested/a.txt"), b"a").expect("write file");
 
-        let tree = vec![FileTreeNode::Dir {
-            name: "src".to_string(),
-            path: "src".to_string(),
-            children: vec![FileTreeNode::Dir {
-                name: "nested".to_string(),
-                path: "src/nested".to_string(),
-                children: Vec::new(),
-                link_target: None,
-                is_repo: false,
-                ignored: false,
-            }],
-            link_target: None,
-            is_repo: false,
-            ignored: false,
-        }];
-        let directories = collect_workspace_watch_directories(&root, &tree);
+        let mut directories = walk_watch_directories(&root, &root, WATCH_WALK_LIMIT, None);
+        directories.sort();
+        // 监听范围与文件树显示几层无关：第 4 层也要在
+        assert!(directories.contains(&root.join("src/nested/deeper/deepest")));
+        assert!(directories.contains(&root.join(".git/refs/heads")));
+        for skipped in ["node_modules", "target", ".git/objects"] {
+            assert!(
+                !directories
+                    .iter()
+                    .any(|path| path.starts_with(root.join(skipped))),
+                "{skipped} must not be watched"
+            );
+        }
+        assert!(!directories.contains(&root.join("src/nested/a.txt")));
+
+        // 顺带收集条目：不含起点本身
+        let mut entries = Vec::new();
+        walk_watch_directories(
+            &root,
+            &root.join("src/nested"),
+            WATCH_WALK_LIMIT,
+            Some(&mut entries),
+        );
+        entries.sort();
         assert_eq!(
-            directories,
-            vec![root.clone(), root.join("src"), root.join("src/nested")]
-        );
-        assert!(
-            !directories
-                .iter()
-                .any(|path| path.ends_with("not-materialized")),
-            "watch registration must not perform a second disk walk"
-        );
-        assert!(
-            !directories
-                .iter()
-                .any(|path| path.ends_with("node_modules")),
-            "generated directories must not be materialized into the tree"
+            entries,
+            vec![
+                root.join("src/nested/a.txt"),
+                root.join("src/nested/deeper"),
+                root.join("src/nested/deeper/deepest"),
+            ]
         );
     }
 
     #[test]
+    fn watch_directories_stop_at_the_limit_and_prefer_shallow_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+        for top in ["a", "b", "c"] {
+            std::fs::create_dir_all(root.join(top).join("1/2/3")).expect("create directories");
+        }
+
+        let mut directories = walk_watch_directories(&root, &root, 4, None);
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![root.clone(), root.join("a"), root.join("b"), root.join("c")]
+        );
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn normal_git_watch_paths_skip_object_store() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
@@ -3045,7 +3146,30 @@ mod tests {
     }
 
     #[test]
-    fn workspace_watch_directory_registration_adds_one_created_directory() {
+    #[cfg(target_os = "linux")]
+    fn an_unreadable_directory_does_not_stop_the_rest_from_registering() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+        let locked = root.join("locked");
+        let open = root.join("open");
+        std::fs::create_dir(&locked).expect("create locked");
+        std::fs::create_dir(&open).expect("create open");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("lock directory");
+
+        let pool = WatchPool::new_shared().expect("create shared pool");
+        let handle = Arc::new(Mutex::new(WorkspaceWatchHandle::new_for_tests(pool)));
+        register_workspace_watch_paths(&handle, &root, &[root.clone(), locked, open.clone()])
+            .expect("register");
+
+        assert!(handle.lock().unwrap().held_paths.contains_key(&open));
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn a_created_directory_registers_its_whole_subtree_and_replays_what_is_already_inside() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
 
@@ -3056,36 +3180,49 @@ mod tests {
         register_workspace_watch_paths(&handle, &root, std::slice::from_ref(&root))
             .expect("register root");
 
+        // `mkdir -p src/new/deep && echo > src/new/deep/f.txt`：事件到时子树早已建好
         let created = root.join("src");
-        std::fs::create_dir_all(&created).expect("create directory");
+        std::fs::create_dir_all(created.join("new/deep")).expect("create directories");
+        std::fs::create_dir_all(created.join("node_modules/pkg")).expect("create ignored");
+        std::fs::write(created.join("new/deep/f.txt"), b"x").expect("write file");
         let dropped_events = AtomicBool::new(false);
         let create_event = notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
             .add_path(created.clone());
-        update_workspace_watch_tree_for_event(&handle, &root, &dropped_events, &create_event);
+        let replay =
+            update_workspace_watch_tree_for_event(&handle, &root, &dropped_events, &create_event)
+                .expect("subtree entries are replayed");
 
         {
             let guard = handle.lock().expect("watcher lock");
-            let paths = &guard.held_paths;
-            assert_eq!(
-                paths.len(),
-                2,
-                "a create event must not trigger a subtree walk"
-            );
+            for watched in [
+                &root,
+                &created,
+                &created.join("new"),
+                &created.join("new/deep"),
+            ] {
+                assert!(
+                    guard.held_paths.contains_key(watched),
+                    "{watched:?} must be watched"
+                );
+            }
+            assert!(!guard.held_paths.contains_key(&created.join("node_modules")));
             assert!(!dropped_events.load(Ordering::Acquire));
         }
+        assert!(matches!(replay.kind, EventKind::Create(_)));
+        assert!(replay.paths.contains(&created.join("new/deep/f.txt")));
 
-        let nested = created.join("new");
-        std::fs::create_dir_all(&nested).expect("create nested directory");
-        let nested_event = notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
-            .add_path(nested.clone());
-        update_workspace_watch_tree_for_event(&handle, &root, &dropped_events, &nested_event);
-        assert!(handle
-            .lock()
-            .expect("watcher lock")
-            .held_paths
-            .contains_key(&nested));
+        // 已登记的目录再收到事件：不重复登记，没有新条目可补
+        let again = update_workspace_watch_tree_for_event(
+            &handle,
+            &root,
+            &dropped_events,
+            &notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(created.join("new/deep")),
+        );
+        assert!(again.is_some_and(|event| event.paths == [created.join("new/deep/f.txt")]));
 
-        std::fs::remove_dir(&nested).expect("remove nested directory");
+        let nested = created.join("new/deep");
+        std::fs::remove_dir_all(&nested).expect("remove nested directory");
         let remove_event = notify::Event::new(EventKind::Remove(notify::event::RemoveKind::Folder))
             .add_path(nested.clone());
         update_workspace_watch_tree_for_event(&handle, &root, &dropped_events, &remove_event);
@@ -3094,6 +3231,80 @@ mod tests {
             .expect("watcher lock")
             .held_paths
             .contains_key(&nested));
+    }
+
+    /// 真实 watcher 端到端：此前深于文件树两层的变动、`mkdir -p` 建出的目录都收不到事件。
+    #[tokio::test]
+    async fn deep_changes_and_directories_created_in_one_go_reach_the_stream() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+        std::fs::create_dir_all(root.join("a/b/c/d")).expect("create directories");
+        std::fs::write(root.join("a/b/c/d/deep.txt"), b"0").expect("write file");
+        std::fs::write(root.join("top.txt"), b"0").expect("write file");
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let emitter = EventEmitter::host(move |name, payload| {
+            if name != "folder://workspace-state-event" {
+                return;
+            }
+            let paths = payload
+                .get("changed_paths")
+                .and_then(|paths| paths.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str().map(str::to_owned));
+            sink.lock().expect("seen lock").extend(paths);
+        });
+        let root_display = root.to_string_lossy().to_string();
+        start_workspace_state_stream_core(emitter, root_display.clone(), true)
+            .await
+            .expect("start stream");
+
+        let expect_event = |path: &'static str| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if seen
+                        .lock()
+                        .expect("seen lock")
+                        .iter()
+                        .any(|seen| seen == path)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("no event for {path}: {:?}", seen.lock().expect("seen lock"));
+            }
+        };
+
+        std::fs::write(root.join("a/b/c/d/deep.txt"), b"1").expect("modify deep file");
+        expect_event("a/b/c/d/deep.txt").await;
+
+        // 原子写：写临时文件再改名覆盖
+        std::fs::write(root.join(".top.tmp"), b"1").expect("write temp");
+        std::fs::rename(root.join(".top.tmp"), root.join("top.txt")).expect("rename");
+        expect_event("top.txt").await;
+
+        std::fs::create_dir_all(root.join("n1/n2")).expect("mkdir -p");
+        std::fs::write(root.join("n1/n2/fresh.txt"), b"x").expect("write in new directory");
+        expect_event("n1/n2/fresh.txt").await;
+        // 之后写进新目录的也收得到（新目录已在监听）
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::fs::write(root.join("n1/n2/later.txt"), b"x").expect("write later");
+        expect_event("n1/n2/later.txt").await;
+
+        std::fs::remove_file(root.join("a/b/c/d/deep.txt")).expect("remove deep file");
+        seen.lock().expect("seen lock").clear();
+        expect_event("a/b/c/d/deep.txt").await;
+
+        stop_workspace_state_stream_core(root_display, true)
+            .await
+            .expect("stop stream");
     }
 
     mod watch_pool {
@@ -3137,6 +3348,31 @@ mod tests {
 
         fn file_event(path: &Path) -> notify::Event {
             notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.to_path_buf())
+        }
+
+        #[tokio::test]
+        async fn ignored_paths_are_dropped_at_dispatch() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
+            let pool = WatchPool::new_shared().expect("pool");
+            let mut route = add_test_route(&pool, &root, vec![]);
+
+            for ignored in [
+                "node_modules/pkg/index.js",
+                "target/debug/app",
+                ".git/objects/ab/cd",
+            ] {
+                pool.dispatch(Ok(file_event(&root.join(ignored))));
+                assert!(
+                    route.rx.try_recv().is_err(),
+                    "{ignored} must not reach the stream"
+                );
+            }
+
+            for kept in ["src/main.rs", ".git/index", ".git/refs/heads/main"] {
+                pool.dispatch(Ok(file_event(&root.join(kept))));
+                assert!(route.rx.try_recv().is_ok(), "{kept} must reach the stream");
+            }
         }
 
         #[tokio::test]

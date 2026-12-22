@@ -13,7 +13,12 @@ import {
 } from "./detect"
 import { createRemoteSession, type RemoteSession } from "./remote-line"
 import type { CallOptions, Transport, UnsubscribeFn } from "./types"
-import { subscribeLocalAppEvent } from "@/lib/desktop/platform"
+import {
+  emitAppEvent,
+  HOST_EVENTS_LOST_EVENT,
+  HOST_REPLACED_EVENT,
+  subscribeLocalAppEvent,
+} from "@/lib/desktop/platform"
 
 export interface TerminalChannelPacket {
   index: number
@@ -193,7 +198,8 @@ export class ElectronTransport implements Transport {
         this.dispatchEvent(name, payload)
       },
       onReset: () => {
-        // 本地宿主重连或状态重置时，由业务层事件流或终端重同步恢复，不强制刷新页面。
+        // 不刷新页面：终端各自重新 attach，工作区状态由订阅方补拉。
+        void emitAppEvent(HOST_EVENTS_LOST_EVENT)
       },
       notice: () => {
         // 界面不弹多余提示文字。
@@ -206,6 +212,7 @@ export class ElectronTransport implements Transport {
         if (!hostBaseUrl || hostBaseUrl === this.hostBaseUrl) return
         this.hostBaseUrl = hostBaseUrl
         this.session.reconnect?.()
+        void emitAppEvent(HOST_REPLACED_EVENT)
       })
     )
 
@@ -405,12 +412,11 @@ export class ElectronTransport implements Transport {
 
       case "restart_app":
       case "app_update_restart": {
-        if (typeof this.bridge.update?.restart === "function") {
-          await this.bridge.update.restart()
-        } else {
-          await this.bridge.relaunch?.()
-        }
-        return { handled: true, value: null as T }
+        const restarting =
+          typeof this.bridge.update?.restart === "function"
+            ? await this.bridge.update.restart()
+            : await this.bridge.relaunch()
+        return { handled: true, value: restarting as T }
       }
 
       default:

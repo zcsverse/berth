@@ -66,7 +66,8 @@ export function startAppUpdate(): Promise<AppUpdateState> {
 }
 
 /** Relaunch into the freshly-installed bytes. */
-export function restartApp(): Promise<void> {
+/** 返回 false 表示用户因未保存内容取消，应用不会重启。 */
+export function restartApp(): Promise<boolean> {
   return getTransport().call("restart_app")
 }
 
@@ -119,14 +120,9 @@ export async function checkAppUpdate(): Promise<AppUpdateCheckResult> {
   return { currentVersion: "unknown", update: null }
 }
 
-export async function relaunchApp(): Promise<void> {
-  const electronBridge = getElectronBridge()
-  if (!electronBridge) return
-  if (typeof electronBridge.relaunch === "function") {
-    await electronBridge.relaunch()
-  } else if (typeof electronBridge.update?.restart === "function") {
-    await electronBridge.update.restart()
-  }
+/** 返回 false 表示没有重启：非桌面端，或用户因未保存内容取消。 */
+export async function relaunchApp(): Promise<boolean> {
+  return (await getElectronBridge()?.relaunch()) ?? false
 }
 
 export async function closeAppUpdate(

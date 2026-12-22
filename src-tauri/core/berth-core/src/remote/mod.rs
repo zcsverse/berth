@@ -1113,8 +1113,17 @@ impl Remote {
             .and_then(|value| value.to_str().ok())
             .map(short_agent)
             .unwrap_or("?");
-        // 没有 IP 的是经设备 socket（`remote.sock`）连上的另一台 Berth
-        let label = format!("{} {ua}", ip.map_or_else(|| "socket".to_owned(), |ip| ip.to_string()));
+        // 没有 IP 的是经设备 socket（`remote.sock`）连上的另一台 Berth；远程浏览器经它中转时带着中转机名
+        let from = match ip {
+            Some(ip) => ip.to_string(),
+            None => headers
+                .get(VIA_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(via_name)
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| "socket".to_owned(), |name| format!("via {name}")),
+        };
+        let label = format!("{from} {ua}");
         let client = self.client(page);
         let mut peer = client.peer.lock().expect("client peer");
         if peer.as_deref() == Some(label.as_str()) {
@@ -1656,6 +1665,17 @@ fn short_id(id: &str) -> String {
 }
 
 /// User-Agent 缩成「系统 浏览器」（只为看出是哪台设备）。
+/// 远程浏览器经本机转到另一台设备的线路上，标明是哪台机器转来的（只用于对方日志）。
+const VIA_HEADER: &str = "berth-via";
+
+/// 主机名只留字母数字与 `-._`，截到 64 字符：拼进握手头、写进日志都安全。
+fn via_name(host: &str) -> String {
+    host.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .take(64)
+        .collect()
+}
+
 fn short_agent(ua: &str) -> &'static str {
     let os = [
         ("iPhone", "iOS"),
@@ -2196,9 +2216,19 @@ fn device_ws(request: Request<Incoming>, port: u16, path: &str, query: &str) -> 
         return plain(StatusCode::BAD_REQUEST, "websocket upgrade required");
     };
     let accept = derive_accept_key(key.as_bytes());
+    // 带上浏览器的 UA 与本机名：对方日志里分得清是哪台设备转来的哪个页面（`Remote::note_page`）。
+    // 头值已由 hyper 校验不含换行；主机名只留安全字符。
+    let agent = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|ua| format!("User-Agent: {ua}\r\n"))
+        .unwrap_or_default();
+    let via = via_name(&sysinfo::System::host_name().unwrap_or_default());
     let head = format!(
         "GET {path}{query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\n\
-         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\
+         {agent}{VIA_HEADER}: {via}\r\n\r\n"
     );
     tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -4400,6 +4430,12 @@ mod tests {
             log_or_subscribe(&remote, &HeaderMap::new(), "/__berth/log", &no_query, b"old");
             // 换了网络
             remote.note_page(page, Some("100.64.0.13".parse().unwrap()), &ua);
+            // 经另一台 Berth 中转（设备 socket，没有 IP）：标明中转机，主机名里的怪字符去掉
+            let mut relayed = ua.clone();
+            relayed.insert(VIA_HEADER, HeaderValue::from_static("kkp GA;x"));
+            remote.note_page("d3422a7e-0000", None, &relayed);
+            // 旧版本中转不带：照旧记成 socket
+            remote.note_page("ed849999-0000", None, &HeaderMap::new());
         });
         assert_eq!(
             messages,
@@ -4408,6 +4444,8 @@ mod tests {
                 "[remote] page 8118d3a5 100.64.0.10 iOS Safari: hello",
                 "[remote] page: old",
                 "[remote] page 8118d3a5 connected from 100.64.0.13 iOS Safari",
+                "[remote] page d3422a7e connected from via kkpGAx iOS Safari",
+                "[remote] page ed849999 connected from socket ?",
             ]
         );
     }

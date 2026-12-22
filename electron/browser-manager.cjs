@@ -1,5 +1,7 @@
 "use strict"
 
+const fs = require("node:fs")
+const path = require("node:path")
 const {
   DEFAULT_IMAGE_MAX_BYTES,
   DEFAULT_IMAGE_TIMEOUT_MS,
@@ -86,9 +88,43 @@ const CONTROL_ACTIONS = new Set([
   "console",
   "click",
   "fill",
+  "upload_file",
+  "handle_dialog",
   "fetch_rendered",
   "close",
 ])
+
+// 页面弹着原生对话框时，在页面里执行的脚本全部卡住，这些动作要先 handle_dialog
+const PAGE_SCRIPT_ACTIONS = new Set([
+  "snapshot",
+  "extract_article",
+  "click",
+  "fill",
+  "upload_file",
+])
+
+// 一次 upload_file 读进内存再交给页面的总字节上限
+// ponytail: 文件内容经 executeJavaScript 字符串传入，大文件改走 CDP DOM.setFileInputFiles（跨域 iframe 需另挂子 target）
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+const UPLOAD_MIME = {
+  pdf: "application/pdf",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  txt: "text/plain",
+  csv: "text/csv",
+  json: "application/json",
+  zip: "application/zip",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
 
 // 远程 Web 客户端额外允许投屏交互，但仍禁止 eval / bounds / devtools
 const REMOTE_ACTIONS = new Set([
@@ -138,8 +174,14 @@ const SNAPSHOT_SCRIPT = `(() => {
   }
   // 第二步：循环结束后统一批量写入 data-berth-ref，消除 Layout Thrashing
   for (const [el, refId] of pendingRefs) el.setAttribute("data-berth-ref", refId);
-  return { url, title, text, links, inputs, elements };
+  // visible 只用于丢弃 display:none 的 iframe（其 innerText 仍会吐出隐藏文本）
+  return { url, title, text, links, inputs, elements, visible: innerWidth > 0 && innerHeight > 0 };
 })()`
+
+// 子 frame 最多收几个、每个保留多少正文；广告 iframe 多的页面可能挤掉业务 frame
+// ponytail: 按出现顺序截断，真遇到被挤掉再按可交互元素数排序
+const MAX_SNAPSHOT_FRAMES = 8
+const FRAME_TEXT_CHARS = 8_000
 
 /** 规范化用户输入 URL，并强制仅允许 http/https 协议。 */
 function normalizeBrowserUrl(raw) {
@@ -169,15 +211,102 @@ function normalizeBrowserUrl(raw) {
   return parsed.toString()
 }
 
-/** 将 @e12 / ref=e12 短编号解析为属性选择器，其余原样保留。 */
-function resolveBrowserSelector(selector) {
+/**
+ * 解析 click / fill 的目标：@e12 / ref=e12 指主文档，@f2:e5 指快照里第 2 个子 frame；
+ * 其余按 CSS 选择器在主文档查找。
+ */
+function resolveBrowserTarget(selector) {
   const trimmed = String(selector || "").trim()
-  const refId = trimmed.startsWith("@")
-    ? trimmed.slice(1)
-    : trimmed.startsWith("ref=")
-      ? trimmed.slice(4)
-      : null
-  return refId && /^e\d+$/.test(refId) ? `[data-berth-ref="${refId}"]` : trimmed
+  const m = /^(?:@|ref=)(?:(f\d+):)?(e\d+)$/.exec(trimmed)
+  return m
+    ? { frameId: m[1] ?? null, selector: `[data-berth-ref="${m[2]}"]` }
+    : { frameId: null, selector: trimmed }
+}
+
+function buildClickScript(selector) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, error: "element not found" };
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return { ok: false, error: "element is disabled" };
+    el.scrollIntoView({ block: "center" }); el.click();
+    return { ok: true, tag: el.tagName, text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 120) };
+  })()`
+}
+
+/**
+ * 填值走原型链上的 value setter：React 在元素实例上挂了记录旧值的 setter，
+ * 直接 el.value = x 会让它以为值没变，input 事件被吞、提交时仍是旧值。
+ * 最后 blur 一次，让依赖失焦校验 / 同步隐藏域的表单库（EasyUI、Layui）跟上。
+ */
+function buildFillScript(selector, text) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, error: "element not found" };
+    if (el.disabled) return { ok: false, error: "element is disabled" };
+    const text = ${JSON.stringify(String(text ?? ""))};
+    el.scrollIntoView({ block: "center" }); el.focus();
+    if (el.isContentEditable) {
+      el.textContent = text;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    } else if ("value" in el) {
+      let proto = Object.getPrototypeOf(el), desc;
+      while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, "value"))) proto = Object.getPrototypeOf(proto);
+      if (desc && desc.set) desc.set.call(el, text); else el.value = text;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    el.blur();
+    return { ok: true };
+  })()`
+}
+
+/** 读出要上传的本地文件；只收绝对路径的普通文件，总大小受 MAX_UPLOAD_BYTES 限制。 */
+async function readUploadFiles(paths) {
+  const list = Array.isArray(paths) ? paths : [paths]
+  if (!list.length || list.some((p) => typeof p !== "string" || !p.trim()))
+    throw new Error("paths is required")
+  const files = []
+  let total = 0
+  for (const raw of list) {
+    const file = raw.trim()
+    if (!path.isAbsolute(file))
+      throw new Error(`path must be absolute: ${file}`)
+    const stat = await fs.promises.stat(file)
+    if (!stat.isFile()) throw new Error(`not a regular file: ${file}`)
+    total += stat.size
+    if (total > MAX_UPLOAD_BYTES)
+      throw new Error(`upload exceeds ${MAX_UPLOAD_BYTES} bytes`)
+    const name = path.basename(file)
+    const ext = path.extname(name).slice(1).toLowerCase()
+    files.push({
+      name,
+      type: UPLOAD_MIME[ext] || "",
+      data: (await fs.promises.readFile(file)).toString("base64"),
+    })
+  }
+  return files
+}
+
+/** 用 DataTransfer 把文件放进 <input type=file>，跨域 iframe 里也能用，不弹系统文件框。 */
+function buildUploadScript(selector, files) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, error: "element not found" };
+    if (el.tagName !== "INPUT" || el.type !== "file") return { ok: false, error: "element is not a file input" };
+    if (el.disabled) return { ok: false, error: "element is disabled" };
+    const files = ${JSON.stringify(files)};
+    if (files.length > 1 && !el.multiple) return { ok: false, error: "input accepts a single file" };
+    const dt = new DataTransfer();
+    for (const f of files) {
+      const bin = atob(f.data), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      dt.items.add(new File([bytes], f.name, { type: f.type }));
+    }
+    el.files = dt.files;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true, files: files.map((f) => f.name) };
+  })()`
 }
 
 /** 校验选区主题色，拒绝可能逃逸 CSS 的字符。 */
@@ -370,11 +499,10 @@ function createBrowserManager({
     )
   }
 
+  // 默认不自动销毁隐藏 Tab，只降频：唤醒靠重新加载，会丢导航历史与页面内状态，
+  // 而脏表单检测认不出受控输入框（React 会同步 defaultValue）、富文本和 addEventListener 注册的 beforeunload。
   const sleepPolicy = {
-    enabled:
-      initialSleepPolicy.enabled !== undefined
-        ? Boolean(initialSleepPolicy.enabled)
-        : true,
+    enabled: Boolean(initialSleepPolicy.enabled),
     idleTimeoutMs:
       typeof initialSleepPolicy.idleTimeoutMs === "number" &&
       Number.isFinite(initialSleepPolicy.idleTimeoutMs) &&
@@ -654,20 +782,6 @@ function createBrowserManager({
         at: Date.now(),
       })
       if (entry.consoleLogs.length > MAX_CONSOLE_LOGS) entry.consoleLogs.shift()
-    })
-
-    wc.on?.("context-menu", (_event, params = {}) => {
-      emitEvent("browser://contextmenu", {
-        tabId: entry.tabId,
-        x: params.x ?? 0,
-        y: params.y ?? 0,
-        selectionText: params.selectionText || "",
-        linkUrl: params.linkURL || null,
-        srcUrl: params.srcURL || null,
-        isEditable: Boolean(params.isEditable),
-        url: entry.url,
-        title: entry.title,
-      })
     })
 
     win.contentView?.addChildView?.(view)
@@ -1032,8 +1146,18 @@ function createBrowserManager({
     tabs.set(tabId, entry)
     const view = attachViewToEntry(entry, win)
     applyBoundsAndVisibility(entry, { x, y, width, height, visible })
-    await view.webContents.loadURL(url)
-    return { tabId, url, reused: false }
+    if (!args.watchDialogs) {
+      await view.webContents.loadURL(url)
+      return { tabId, url, reused: false }
+    }
+    watchDialogs(entry)
+    const loaded = await raceDialog(entry, view.webContents.loadURL(url))
+    return {
+      tabId,
+      url,
+      reused: false,
+      ...(loaded?.dialog ? { dialog: loaded.dialog } : {}),
+    }
   }
 
   const closeTab = async (tabId) => {
@@ -1066,14 +1190,135 @@ function createBrowserManager({
       view.setBounds?.({ x: 0, y: 0, width: 1280, height: 900 })
       view.setVisible?.(false)
       await withTimeout(wc.loadURL(url), timeoutMs, "fetch_rendered loadURL")
-      return await withTimeout(
+      const { visible: _visible, ...snap } = await withTimeout(
         wc.executeJavaScript(SNAPSHOT_SCRIPT, true),
         5_000,
         "fetch_rendered snapshot"
       )
+      return snap
     } finally {
       destroyView(null, view)
     }
+  }
+
+  /**
+   * 主文档快照外，再对每个可见子 frame 跑同一脚本，ref 加 frame 前缀（f1:e3）。
+   * frame 对象按本次快照记在 entry 上，click / fill 凭前缀找回；下次快照整体替换。
+   */
+  async function snapshotTab(entry, timeoutMs) {
+    const wc = entry.view.webContents
+    const { visible: _mainVisible, ...main } = await withTimeout(
+      wc.executeJavaScript(SNAPSHOT_SCRIPT, true),
+      timeoutMs,
+      "browser snapshot"
+    )
+    const children = (wc.mainFrame?.framesInSubtree ?? []).filter(
+      (frame) => frame !== wc.mainFrame && !frame.detached
+    )
+    const results = await Promise.allSettled(
+      children.map((frame) =>
+        withTimeout(
+          frame.executeJavaScript(SNAPSHOT_SCRIPT, true),
+          timeoutMs,
+          "browser snapshot frame"
+        )
+      )
+    )
+    entry.snapshotFrames = new Map()
+    const frames = []
+    results.forEach((result, index) => {
+      const snap = result.status === "fulfilled" ? result.value : null
+      if (!snap?.visible || frames.length >= MAX_SNAPSHOT_FRAMES) return
+      if (!snap.elements?.length && !snap.text) return
+      const id = `f${frames.length + 1}`
+      entry.snapshotFrames.set(id, children[index])
+      frames.push({
+        id,
+        url: snap.url,
+        title: snap.title,
+        text: String(snap.text || "").slice(0, FRAME_TEXT_CHARS),
+        inputs: snap.inputs,
+        elements: (snap.elements || []).map((el) => ({
+          ...el,
+          ref: `${id}:${el.ref}`,
+        })),
+      })
+    })
+    return frames.length ? { ...main, frames } : main
+  }
+
+  /**
+   * 给 Agent 操作的 tab 挂 CDP，记下页面弹出的 alert / confirm / prompt。
+   * 原生对话框照常弹给用户；Page.enable 不等返回——新建的 webContents 还没有渲染进程，
+   * 等它会卡住，而命令会在渲染进程起来后生效，赶得上加载期间的弹窗。
+   */
+  function watchDialogs(entry) {
+    const wc = entry.view?.webContents
+    if (!wc?.debugger || entry.dialogWatchWc === wc) return
+    entry.dialogWatchWc = wc
+    entry.pendingDialog = null
+    try {
+      if (!wc.debugger.isAttached()) wc.debugger.attach("1.3")
+    } catch (err) {
+      entry.dialogWatchWc = null
+      console.warn(`[browser] 挂载弹窗监听失败 ${entry.tabId}: ${err.message}`)
+      return
+    }
+    wc.debugger.on("message", (_event, method, params) => {
+      if (entry.dialogWatchWc !== wc) return
+      if (method === "Page.javascriptDialogOpening") {
+        entry.pendingDialog = {
+          type: params.type,
+          message: params.message,
+          ...(params.type === "prompt"
+            ? { defaultPrompt: params.defaultPrompt || "" }
+            : {}),
+        }
+        entry.onDialog?.(entry.pendingDialog)
+      } else if (method === "Page.javascriptDialogClosed") {
+        entry.pendingDialog = null
+      }
+    })
+    wc.debugger.on("detach", () => {
+      if (entry.dialogWatchWc !== wc) return
+      entry.dialogWatchWc = null
+      entry.pendingDialog = null
+    })
+    wc.debugger.sendCommand("Page.enable").catch((err) => {
+      console.warn(`[browser] Page.enable 失败 ${entry.tabId}: ${err.message}`)
+    })
+  }
+
+  /**
+   * 页面弹窗会让触发它的脚本 / 加载一直挂着；弹窗先出现就立即把它返回给 Agent，
+   * 被挂住的那次调用在 handle_dialog 之后自行结束。
+   */
+  async function raceDialog(entry, work) {
+    let notify
+    const opened = new Promise((resolve) => (notify = resolve))
+    entry.onDialog = notify
+    try {
+      return await Promise.race([
+        work,
+        opened.then((dialog) => ({ ok: true, dialog })),
+      ])
+    } finally {
+      if (entry.onDialog === notify) entry.onDialog = null
+    }
+  }
+
+  /** 在主文档或快照记下的子 frame 里执行脚本；frame 已被导航替换时让 Agent 重新快照。 */
+  function runInTarget(entry, frameId, script, timeoutMs, label) {
+    if (!frameId)
+      return withTimeout(
+        entry.view.webContents.executeJavaScript(script, true),
+        timeoutMs,
+        label
+      )
+    const frame = entry.snapshotFrames?.get(frameId)
+    if (!frame || frame.detached)
+      throw new Error(`frame ${frameId} is gone; take a new snapshot`)
+    return withTimeout(frame.executeJavaScript(script, true), timeoutMs, label)
   }
 
   async function handleAction(action, payload = {}, caller = "main") {
@@ -1087,7 +1332,7 @@ function createBrowserManager({
       if (!CONTROL_ACTIONS.has(act))
         throw new Error(`Unsupported browser action for ${caller}: ${act}`)
       if (
-        (act === "click" || act === "fill") &&
+        (act === "click" || act === "fill" || act === "upload_file") &&
         !requireTab(args.tabId).visible
       ) {
         throw new Error(
@@ -1102,6 +1347,7 @@ function createBrowserManager({
           ...args,
           tabId: generatedId,
           visible: false,
+          watchDialogs: true,
         })
         emitEvent("browser://open-tab", {
           tabId: opened.tabId,
@@ -1113,6 +1359,14 @@ function createBrowserManager({
         const res = await closeTab(requireTab(args.tabId).tabId)
         emitEvent("browser://closed", { tabId: res.closed })
         return res
+      }
+      const target =
+        typeof args.tabId === "string" ? tabs.get(args.tabId) : null
+      if (target?.pendingDialog && PAGE_SCRIPT_ACTIONS.has(act)) {
+        const { type, message } = target.pendingDialog
+        throw new Error(
+          `Page is showing a ${type} dialog (${JSON.stringify(message)}); answer it with handle_dialog first`
+        )
       }
     } else if (caller === "remote" && !REMOTE_ACTIONS.has(act)) {
       throw new Error(`Unsupported browser action for remote: ${act}`)
@@ -1126,7 +1380,8 @@ function createBrowserManager({
       act === "extract_article" ||
       act === "eval" ||
       act === "click" ||
-      act === "fill"
+      act === "fill" ||
+      act === "upload_file"
     const trackedTab =
       isAutomationOp && typeof args.tabId === "string"
         ? tabs.get(args.tabId)
@@ -1254,8 +1509,16 @@ function createBrowserManager({
             })
             return { url }
           }
-          await entry.view.webContents.loadURL(url)
-          return { url }
+          if (caller !== "cli" && caller !== "plugin") {
+            await entry.view.webContents.loadURL(url)
+            return { url }
+          }
+          watchDialogs(entry)
+          const loaded = await raceDialog(
+            entry,
+            entry.view.webContents.loadURL(url)
+          )
+          return { url, ...(loaded?.dialog ? { dialog: loaded.dialog } : {}) }
         }
         case "back":
         case "forward": {
@@ -1377,10 +1640,9 @@ function createBrowserManager({
           return requireTab(args.tabId).consoleLogs.slice()
         case "snapshot": {
           const entry = await ensureAwake(requireTab(args.tabId))
-          return await withTimeout(
-            entry.view.webContents.executeJavaScript(SNAPSHOT_SCRIPT, true),
-            args.timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
-            "browser snapshot"
+          return await snapshotTab(
+            entry,
+            args.timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS
           )
         }
         case "extract_article": {
@@ -1418,45 +1680,75 @@ function createBrowserManager({
         case "click": {
           const entry = await ensureAwake(requireTab(args.tabId))
           if (!args.selector) throw new Error("selector is required")
-          const selJson = JSON.stringify(resolveBrowserSelector(args.selector))
-          const script = `(() => {
-            const el = document.querySelector(${selJson});
-            if (!el) return { ok: false, error: "element not found" };
-            if (el.disabled || el.getAttribute("aria-disabled") === "true") return { ok: false, error: "element is disabled" };
-            el.scrollIntoView({ block: "center" }); el.click();
-            return { ok: true, tag: el.tagName, text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 120) };
-          })()`
-          return await withTimeout(
-            entry.view.webContents.executeJavaScript(script, true),
-            args.timeoutMs ?? 5_000,
-            "browser click"
+          const target = resolveBrowserTarget(args.selector)
+          if (caller === "cli" || caller === "plugin") watchDialogs(entry)
+          return await raceDialog(
+            entry,
+            runInTarget(
+              entry,
+              target.frameId,
+              buildClickScript(target.selector),
+              args.timeoutMs ?? 5_000,
+              "browser click"
+            )
           )
         }
         case "fill": {
           const entry = await ensureAwake(requireTab(args.tabId))
           if (!args.selector) throw new Error("selector is required")
-          const selJson = JSON.stringify(resolveBrowserSelector(args.selector))
-          const txtJson = JSON.stringify(String(args.text ?? ""))
-          const script = `(() => {
-            const el = document.querySelector(${selJson});
-            if (!el) return { ok: false, error: "element not found" };
-            if (el.disabled) return { ok: false, error: "element is disabled" };
-            el.scrollIntoView({ block: "center" }); el.focus();
-            if ("value" in el) {
-              el.value = ${txtJson};
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-            } else if (el.isContentEditable) {
-              el.textContent = ${txtJson};
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-            }
-            return { ok: true };
-          })()`
-          return await withTimeout(
-            entry.view.webContents.executeJavaScript(script, true),
-            args.timeoutMs ?? 5_000,
-            "browser fill"
+          const target = resolveBrowserTarget(args.selector)
+          if (caller === "cli" || caller === "plugin") watchDialogs(entry)
+          return await raceDialog(
+            entry,
+            runInTarget(
+              entry,
+              target.frameId,
+              buildFillScript(target.selector, args.text),
+              args.timeoutMs ?? 5_000,
+              "browser fill"
+            )
           )
+        }
+        case "upload_file": {
+          const entry = await ensureAwake(requireTab(args.tabId))
+          if (!args.selector) throw new Error("selector is required")
+          const target = resolveBrowserTarget(args.selector)
+          const files = await readUploadFiles(args.paths)
+          if (caller === "cli" || caller === "plugin") watchDialogs(entry)
+          return await raceDialog(
+            entry,
+            runInTarget(
+              entry,
+              target.frameId,
+              buildUploadScript(target.selector, files),
+              args.timeoutMs ?? 15_000,
+              "browser upload_file"
+            )
+          )
+        }
+        case "handle_dialog": {
+          const entry = requireTab(args.tabId)
+          if (
+            !entry.pendingDialog ||
+            entry.dialogWatchWc !== entry.view?.webContents
+          )
+            throw new Error("No dialog is open on this tab")
+          const dialog = entry.pendingDialog
+          await entry.view.webContents.debugger.sendCommand(
+            "Page.handleJavaScriptDialog",
+            {
+              accept: args.accept !== false,
+              ...(typeof args.promptText === "string"
+                ? { promptText: args.promptText }
+                : {}),
+            }
+          )
+          entry.pendingDialog = null
+          return {
+            ok: true,
+            handled: dialog.type,
+            accepted: args.accept !== false,
+          }
         }
         case "screenshot": {
           let entry = tabs.get(args.tabId)
@@ -1821,7 +2113,10 @@ module.exports = {
   CONTROL_ACTIONS,
   REMOTE_ACTIONS,
   normalizeBrowserUrl,
-  resolveBrowserSelector,
+  resolveBrowserTarget,
+  buildFillScript,
+  buildUploadScript,
+  readUploadFiles,
   isHostExcluded,
   isBlockedPrivateHost,
   validateImageFetchUrl,

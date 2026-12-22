@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { BerthDesktopBridge, FileDropEventPayload } from "./platform"
 import {
   emitAppEvent,
-  exitApp,
   getCurrentWindow,
   getElectronBridge,
   isBuiltinBrowserAvailable,
@@ -22,7 +21,7 @@ function createMockBridge(
     reloadWindow: vi.fn(async () => {}),
     getVersion: vi.fn(async () => "0.43.0"),
     exit: vi.fn(async () => {}),
-    relaunch: vi.fn(async () => {}),
+    relaunch: vi.fn(async () => true),
     onPowerEvent: vi.fn(() => () => {}),
     window: {
       show: vi.fn(async () => {}),
@@ -67,7 +66,7 @@ function createMockBridge(
       getState: vi.fn(async () => ({ status: "idle" as const })),
       check: vi.fn(async () => ({ status: "idle" as const })),
       perform: vi.fn(async () => {}),
-      restart: vi.fn(async () => {}),
+      restart: vi.fn(async () => true),
     },
     browser: {
       isAvailable: vi.fn(async () => false),
@@ -176,7 +175,7 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
     expect(offState).toHaveBeenCalledTimes(1)
   })
 
-  it("delegates exitApp and subscribeDesktopFileDrop to Electron bridge", async () => {
+  it("delegates subscribeDesktopFileDrop to Electron bridge", async () => {
     const dropHandlers: Array<(payload: FileDropEventPayload) => void> = []
     const offDrop = vi.fn()
     const bridge = createMockBridge()
@@ -188,9 +187,6 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
       configurable: true,
       value: { berthDesktop: bridge },
     })
-
-    await exitApp(0)
-    expect(bridge.exit).toHaveBeenCalledWith(0)
 
     const received: FileDropEventPayload[] = []
     const unsub = subscribeDesktopFileDrop((payload) => received.push(payload))
@@ -262,7 +258,6 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
     })
 
     expect(await getCurrentWindow()).toBeNull()
-    await expect(exitApp(0)).resolves.toBeUndefined()
     const unsub = subscribeDesktopFileDrop(() => {})
     expect(() => unsub()).not.toThrow()
   })

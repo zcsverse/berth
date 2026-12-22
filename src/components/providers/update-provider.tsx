@@ -154,8 +154,8 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const restart = useCallback(async () => {
     setIsRestarting(true)
     try {
-      await restartApp()
       // Success: the app is relaunching; stay busy until it does.
+      if ((await restartApp()) === false) setIsRestarting(false)
     } catch (err) {
       setIsRestarting(false)
       const { rawMessage } = normalizeAppUpdateError(err)

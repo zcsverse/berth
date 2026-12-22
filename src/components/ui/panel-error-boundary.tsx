@@ -5,6 +5,8 @@ import { AlertTriangle, RotateCcw } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { RemoteDeviceVersionNotice } from "@/components/devices/remote-device-version-notice"
 import { Button } from "@/components/ui/button"
+import { isChunkLoadError, reportChunkLoadError } from "@/lib/chunk-load-error"
+import { confirmDialog } from "@/lib/platform"
 
 type PanelErrorBoundaryProps = {
   children: ReactNode
@@ -34,6 +36,19 @@ function PanelErrorFallback({
   const t = useTranslations("PanelError")
   const detail = error.message?.trim() || String(error)
 
+  const handleRetry = async () => {
+    if (!isChunkLoadError(error)) {
+      onRetry()
+      return
+    }
+    // iOS Safari 重载时不弹 beforeunload 确认框，所以先问一次有没有未保存内容
+    const unsaved = !window.dispatchEvent(
+      new Event("beforeunload", { cancelable: true })
+    )
+    if (unsaved && !(await confirmDialog(t("reloadUnsaved")))) return
+    window.location.reload()
+  }
+
   return (
     <div
       role="alert"
@@ -61,7 +76,7 @@ function PanelErrorFallback({
             variant="outline"
             size="sm"
             data-panel-error-retry
-            onClick={onRetry}
+            onClick={() => void handleRetry()}
             className="h-7 gap-1.5 px-2.5 text-xs"
           >
             <RotateCcw aria-hidden="true" className="size-3" />
@@ -92,6 +107,7 @@ export class PanelErrorBoundary extends Component<
       ? `[PanelErrorBoundary:${this.props.label}]`
       : "[PanelErrorBoundary]"
     console.error(tag, error, info.componentStack)
+    reportChunkLoadError(error)
   }
 
   componentDidUpdate(prevProps: PanelErrorBoundaryProps) {

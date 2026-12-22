@@ -552,6 +552,43 @@ test("剪贴板文件路径编解码（Linux text/uri-list 与 macOS NSFilenames
   ])
 })
 
+test("重启前先问未保存：取消则不停宿主、不标记退出，返回 false", async () => {
+  const handlers = new Map()
+  const order = []
+  let allow = false
+  const fakeWin = {
+    isDestroyed: () => false,
+    webContents: { id: 303, isDestroyed: () => false },
+  }
+  registerNativeIpcHandlers({
+    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+    app: {
+      relaunch: () => order.push("relaunch"),
+      exit: () => order.push("exit"),
+    },
+    getMainWindow: () => fakeWin,
+    confirmLeave: async () => allow,
+    onRequestQuit: () => order.push("quitting"),
+    stopHostGracefully: async () => order.push("stop-host"),
+    updateController: { restart: async () => order.push("update-restart") },
+  })
+  const invoke = (channel) => handlers.get(channel)({ sender: { id: 303 } })
+  assert.equal(await invoke("berth:relaunch"), false)
+  assert.equal(await invoke("berth:update-restart"), false)
+  assert.deepEqual(order, [])
+  allow = true
+  assert.equal(await invoke("berth:update-restart"), true)
+  assert.equal(await invoke("berth:relaunch"), true)
+  assert.deepEqual(order, [
+    "quitting",
+    "update-restart",
+    "quitting",
+    "stop-host",
+    "relaunch",
+    "exit",
+  ])
+})
+
 test("更新重启前先优雅关闭 Host，再 relaunch + exit", async () => {
   const order = []
   const controller = createUpdateController({

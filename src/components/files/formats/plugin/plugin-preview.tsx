@@ -150,8 +150,8 @@ export function PluginPreview({
   }, [cacheKey, html, script])
 
   // 文件变更驱动刷新：共享的 per-root workspace-state store（refcounted），
-  // 不新增文件 watcher。rootPath 即 watch 目标所在目录。
-  const { subscribeEnvelopes } = useWorkspaceStateStore(rootPath)
+  // 不新增文件 watcher。rootPath 即 watch 目标所在目录；只要变更路径，不扫树、不跑 git。
+  const { subscribeEnvelopes } = useWorkspaceStateStore(rootPath, "paths")
   useEffect(() => {
     if (!rootPath || !path) return
     const target = normalizeComparePath(path)

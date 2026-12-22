@@ -17,7 +17,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `reading` | 文档预览、PDF、对话气泡 | 宿主自由选词 | 开启 | 复制 / 发给 Agent / `selectionAction` |
 | `browser` | CEF 浏览器非输入区 | 网页正常交互 | 开启（~100ms 桥接） | 新标签打开/复制链接/后退/刷新/检查元素 + 通用动作 |
-| `editor` | 代码编辑器、输入框 | 编辑器原生选词 | 关闭 | 剪切/复制/粘贴/全选 + 通用动作 |
+| `editor` | 代码编辑器、输入框 | 编辑器原生选词 | 关闭 | 可编辑：系统编辑菜单；只读：通用动作 |
 | `terminal`（普通屏） | `mouseTrackingMode === "none"` | xterm 自由选词 | 关闭 | 复制/粘贴/清屏/发给 Agent/`selectionAction` |
 | `terminal`（全屏鼠标追踪） | `mouseTrackingMode !== "none"` | 默认直通 TUI；`Shift`+拖拽强制选词 | 关闭 | 默认直通 TUI；`Shift`+右键强制呼出统一菜单 |
 

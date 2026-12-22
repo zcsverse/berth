@@ -1,13 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import {
-  Folder,
-  Loader2,
-  MonitorCog,
-  RefreshCw,
-  SquareTerminal,
-} from "lucide-react"
+import { Folder, Loader2, RefreshCw, SquareTerminal } from "lucide-react"
 import { useTranslations } from "next-intl"
 import {
   getGlobalDefaultDir,
@@ -26,16 +20,11 @@ import {
 } from "@/components/ui/select"
 import {
   getAvailableTerminalShells,
-  getSystemRenderingSettings,
   getSystemTerminalSettings,
   probeTerminalShellPath,
-  updateSystemRenderingSettings,
   updateSystemTerminalSettings,
 } from "@/lib/api"
 import type { AvailableTerminalShells, TerminalShellOption } from "@/lib/types"
-import { usePlatform } from "@/hooks/use-platform"
-import { relaunchApp } from "@/lib/updater"
-import { isLocalDesktop } from "@/lib/platform"
 import { toErrorMessage } from "@/lib/app-error"
 
 const TERMINAL_SHELL_OPTION_SYSTEM = "system"
@@ -56,33 +45,16 @@ function resolveSelectedShellId(
   return matched?.id ?? TERMINAL_SHELL_OPTION_CUSTOM
 }
 
-// Captured the first time the rendering section loads: represents the value
-// the running webview process was launched with. Survives Settings surface
-// remounts so the "Restart now" banner doesn't vanish if the user navigates
-// away and back without restarting.
-let processStartDisableHwAccel: boolean | null = null
-
 export function SystemRuntimeSettings() {
   const t = useTranslations("SystemRuntimeSettings")
   // Backend-driven shell label keys are dynamic strings, so widen `t`
   // for that single call site rather than casting at every use.
   const tDynamic = t as unknown as (key: string) => string
-  const { isWindows } = usePlatform()
-
-  // 硬件加速开关当前只在 Windows 暴露（通过 CEF `--disable-gpu` 生效）。
-  const renderingSectionVisible = isWindows
 
   const [loadingTerminal, setLoadingTerminal] = useState(true)
   const [terminalLoadError, setTerminalLoadError] = useState<string | null>(
     null
   )
-  const [loadingRendering, setLoadingRendering] = useState(
-    renderingSectionVisible
-  )
-  const [renderingLoadError, setRenderingLoadError] = useState<string | null>(
-    null
-  )
-
   const [savingTerminal, setSavingTerminal] = useState(false)
   const [availableShells, setAvailableShells] =
     useState<AvailableTerminalShells | null>(null)
@@ -91,13 +63,6 @@ export function SystemRuntimeSettings() {
   )
   const [customShellPath, setCustomShellPath] = useState<string>("")
   const [customPathExists, setCustomPathExists] = useState<boolean | null>(null)
-
-  const [disableHwAccel, setDisableHwAccel] = useState(false)
-  const [savingRendering, setSavingRendering] = useState(false)
-  const [persistedDisableHwAccel, setPersistedDisableHwAccel] = useState(false)
-  const [processStartLoaded, setProcessStartLoaded] = useState(
-    processStartDisableHwAccel !== null
-  )
 
   // 全局默认运行目录（留空回退 $HOME）。
   const [globalDefaultDirInput, setGlobalDefaultDirInput] = useState("")
@@ -133,8 +98,6 @@ export function SystemRuntimeSettings() {
       setSavingGlobalDir(false)
     }
   }, [globalDefaultDirInput])
-  const renderingDirty =
-    processStartLoaded && persistedDisableHwAccel !== processStartDisableHwAccel
 
   const loadTerminalSettings = useCallback(async () => {
     setLoadingTerminal(true)
@@ -170,35 +133,9 @@ export function SystemRuntimeSettings() {
     }
   }, [])
 
-  const loadRenderingSettings = useCallback(async () => {
-    if (!renderingSectionVisible) return
-
-    setLoadingRendering(true)
-    setRenderingLoadError(null)
-    try {
-      const settings = await getSystemRenderingSettings()
-      const value = settings.disable_hardware_acceleration
-      setDisableHwAccel(value)
-      setPersistedDisableHwAccel(value)
-      if (processStartDisableHwAccel === null) {
-        processStartDisableHwAccel = value
-        setProcessStartLoaded(true)
-      }
-    } catch (err) {
-      setRenderingLoadError(toErrorMessage(err))
-      console.error("[Settings] load rendering settings failed:", err)
-    } finally {
-      setLoadingRendering(false)
-    }
-  }, [renderingSectionVisible])
-
   useEffect(() => {
     void loadTerminalSettings()
   }, [loadTerminalSettings])
-
-  useEffect(() => {
-    void loadRenderingSettings()
-  }, [loadRenderingSettings])
 
   const persistTerminalShell = useCallback(
     async (defaultShell: string | null) => {
@@ -257,35 +194,6 @@ export function SystemRuntimeSettings() {
     if (!trimmed) return
     void persistTerminalShell(trimmed)
   }, [customShellPath, persistTerminalShell])
-
-  const saveRenderingSettings = useCallback(
-    async (next: boolean, prev: boolean) => {
-      setSavingRendering(true)
-      try {
-        const result = await updateSystemRenderingSettings({
-          disable_hardware_acceleration: next,
-        })
-        setDisableHwAccel(result.disable_hardware_acceleration)
-        setPersistedDisableHwAccel(result.disable_hardware_acceleration)
-      } catch (err) {
-        setDisableHwAccel(prev)
-        const message = toErrorMessage(err)
-        toast.error(t("renderingSaveFailed", { message }))
-      } finally {
-        setSavingRendering(false)
-      }
-    },
-    [t]
-  )
-
-  const restartNow = useCallback(async () => {
-    try {
-      await relaunchApp()
-    } catch (err) {
-      const message = toErrorMessage(err)
-      toast.error(t("restartFailed", { message }))
-    }
-  }, [t])
 
   const loadState = (
     loading: boolean,
@@ -447,58 +355,6 @@ export function SystemRuntimeSettings() {
           </div>
         ) : null}
       </section>
-
-      {renderingSectionVisible && (
-        <section className="rounded-xl border bg-card p-4 space-y-4">
-          <div className="flex items-center gap-2">
-            <MonitorCog className="h-4 w-4 text-muted-foreground" />
-            <h2 className="text-sm font-semibold">{t("renderingTitle")}</h2>
-          </div>
-
-          <p className="text-xs text-muted-foreground leading-5">
-            {t("renderingDescription")}
-          </p>
-
-          {loadState(loadingRendering, renderingLoadError, () => {
-            void loadRenderingSettings()
-          })}
-
-          {!loadingRendering && !renderingLoadError && (
-            <label className="inline-flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={disableHwAccel}
-                disabled={savingRendering}
-                onChange={(event) => {
-                  const next = event.target.checked
-                  const prev = disableHwAccel
-                  setDisableHwAccel(next)
-                  saveRenderingSettings(next, prev)
-                }}
-              />
-              {t("disableHardwareAcceleration")}
-            </label>
-          )}
-
-          {!loadingRendering && !renderingLoadError && renderingDirty && (
-            <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 px-3 py-2 text-xs">
-              <span className="text-muted-foreground">
-                {t("restartRequired")}
-              </span>
-              {isLocalDesktop() && (
-                <Button
-                  size="sm"
-                  onClick={restartNow}
-                  disabled={savingRendering}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  {t("restartNow")}
-                </Button>
-              )}
-            </div>
-          )}
-        </section>
-      )}
     </>
   )
 }

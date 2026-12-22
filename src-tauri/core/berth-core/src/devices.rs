@@ -744,6 +744,14 @@ type PushSinks = Arc<Mutex<HashMap<u64, UnboundedSender<(Push, Vec<u8>)>>>>;
 /// 节点断开多久才记 warn：更短的断开会自己连上，不值得看。
 const DOWN_REPORT_AFTER: Duration = Duration::from_secs(10);
 
+/// 已经断开时的又一轮重连（Connecting → Offline）：离线设备每约 35 秒一轮，状态日志不记。
+fn is_reconnect_churn(down: bool, status: &client::Status) -> bool {
+    down && matches!(
+        status,
+        client::Status::Connecting { .. } | client::Status::Offline { .. }
+    )
+}
+
 /// 一台节点设备：唯一的节点连接与设备概览的磁盘缓存。
 pub(crate) struct Node {
     berth: String,
@@ -973,10 +981,13 @@ fn node(emitter: &EventEmitter, mount_root: &Path, row: &device::Model) -> Optio
         loop {
             let current = status.borrow_and_update().clone();
             // 状态种类变化记 info（在线时 RTT 每次心跳都变，不记）；降级界面上看得到，不升 warn。
+            // 断开期间每轮重连都在 Connecting / Offline 间切一次，不记（断开与恢复另有 warn）。
             let state = std::mem::discriminant(&current);
             if last_state != Some(state) {
                 last_state = Some(state);
-                tracing::info!("[device] 设备 {id} 节点连接：{current:?}");
+                if !is_reconnect_churn(down_since.is_some(), &current) {
+                    tracing::info!("[device] 设备 {id} 节点连接：{current:?}");
+                }
             }
             // warn 只报真断开：断开超过 DOWN_REPORT_AFTER 才报（重启时旧进程一两秒后才放开 mesh 身份、
             // 偶发丢一次心跳都会很快连上）；每次重连失败都会更新状态，届时再判。报过的断开恢复时再报一条，带断了多久。
@@ -2856,6 +2867,30 @@ async fn sync_mesh_peers_into_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offline_device_logs_its_first_drop_and_its_return_but_not_every_retry() {
+        let connecting = client::Status::Connecting { attempt: 3 };
+        let offline = client::Status::Offline {
+            error: "connection timed out".into(),
+            reason_code: client::ErrorReason::Unresponsive,
+            attempt: 3,
+            retry_in_ms: 15_000,
+        };
+        let online = client::Status::Online {
+            rtt_ms: Some(20),
+            transport: client::TransportKind::Mesh,
+            mesh_path: None,
+        };
+        // 刚断开（还没记下断开时刻）：记
+        assert!(!is_reconnect_churn(false, &offline));
+        assert!(!is_reconnect_churn(false, &connecting));
+        // 断开期间的每轮重连：不记
+        assert!(is_reconnect_churn(true, &connecting));
+        assert!(is_reconnect_churn(true, &offline));
+        // 恢复：记
+        assert!(!is_reconnect_churn(true, &online));
+    }
 
     #[test]
     fn compose_line_layers_link_gui_and_tunnel() {

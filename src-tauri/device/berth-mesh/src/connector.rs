@@ -168,6 +168,17 @@ pub fn iroh_connector_with_relay(
 /// 建连超过这么久即使成功也记一条：正常经中继也在 1–2 秒内。
 const SLOW_CONNECT: Duration = Duration::from_secs(3);
 
+/// 正在连续建连失败的对端 → 卡在哪一步。离线的对端每轮重连都失败（约 35 秒一轮），
+/// 同一步只记第一次，卡的步骤变了再记；连上即清掉，下次断开重新记。
+static FAILING: std::sync::LazyLock<Mutex<std::collections::HashMap<String, &'static str>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// 这次失败要不要记：同一对端连续卡在同一步的只记第一次。
+fn first_failure_at(peer: &str, stage: &'static str) -> bool {
+    let mut failing = FAILING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    failing.insert(peer.to_owned(), stage) != Some(stage)
+}
+
 /// 一次建连的观测：卡在哪一步、多久、当时已知的对端地址。
 /// 建连被上层超时取消时 future 直接被 drop，由 `Drop` 记下「卡在哪一步被放弃」。
 struct ConnectAttempt {
@@ -195,8 +206,11 @@ impl ConnectAttempt {
 
     fn failed(&mut self, error: io::Error) -> io::Error {
         self.finished = true;
+        if !first_failure_at(&self.peer, self.stage) {
+            return error;
+        }
         tracing::warn!(
-            "[mesh] {} 建连失败于 {}（{}ms）：{error}；已知地址：{}",
+            "[mesh] {} 建连失败于 {}（{}ms）：{error}；已知地址：{}（同样的失败连上前不再记）",
             self.peer,
             self.stage,
             self.started.elapsed().as_millis(),
@@ -207,6 +221,10 @@ impl ConnectAttempt {
 
     fn succeeded(&mut self) {
         self.finished = true;
+        FAILING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.peer);
         if self.started.elapsed() > SLOW_CONNECT {
             tracing::warn!(
                 "[mesh] {} 建连慢：{}ms；已知地址：{}",
@@ -220,9 +238,9 @@ impl ConnectAttempt {
 
 impl Drop for ConnectAttempt {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.finished && first_failure_at(&self.peer, self.stage) {
             tracing::warn!(
-                "[mesh] {} 建连卡在 {}，{}ms 后被放弃；已知地址：{}",
+                "[mesh] {} 建连卡在 {}，{}ms 后被放弃；已知地址：{}（同样的失败连上前不再记）",
                 self.peer,
                 self.stage,
                 self.started.elapsed().as_millis(),
@@ -291,5 +309,25 @@ mod tests {
             error_kind(&ConnectionError::LocallyClosed, io::ErrorKind::BrokenPipe),
             io::ErrorKind::BrokenPipe
         );
+    }
+}
+
+#[cfg(test)]
+mod failure_log_tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_failing_at_the_same_stage_is_logged_once_until_it_connects() {
+        let peer = "failure-log-test-peer";
+        assert!(first_failure_at(peer, "connect"));
+        // 每轮重连都卡在同一步：不再记
+        assert!(!first_failure_at(peer, "connect"));
+        assert!(!first_failure_at(peer, "connect"));
+        // 卡的步骤变了：记
+        assert!(first_failure_at(peer, "open_bi"));
+        // 连上后清掉，下次断开重新记
+        let mut attempt = ConnectAttempt::new(peer.to_owned(), None);
+        attempt.succeeded();
+        assert!(first_failure_at(peer, "connect"));
     }
 }
