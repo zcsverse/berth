@@ -1,7 +1,5 @@
 pub mod agent_setting;
 pub mod app_metadata;
-pub mod automation;
-pub mod automation_run;
 pub mod conversation;
 pub mod delegation_outcome;
 pub mod device;

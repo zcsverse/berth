@@ -11,7 +11,6 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useDocumentContext } from "@/contexts/document-context"
 import type { DocumentContextDocument } from "@/contexts/document-context"
 
-import { bindPdfReadingSelection } from "./pdf-reading-selection"
 import { findPdfPageNumber, readDomExcerpt } from "../capture"
 import { useOptionalPointer } from "../provider"
 import type { SourceIdentity, SourceRef, SourceSpan } from "../types"
@@ -295,11 +294,6 @@ export function PreviewSelectionLayer({
       document.removeEventListener("selectionchange", onSelectionChange)
     }
   }, [enabled, syncFromSelection])
-
-  useEffect(() => {
-    if (!enabled || !container) return
-    return bindPdfReadingSelection(container)
-  }, [container, enabled])
 
   useEffect(() => {
     if (!enabled) return

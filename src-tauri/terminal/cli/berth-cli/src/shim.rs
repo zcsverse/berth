@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,34 +46,6 @@ pub(crate) fn uninstall() -> io::Result<PathBuf> {
     Ok(destination)
 }
 
-pub(crate) fn diagnose(gui_override: Option<&std::ffi::OsString>) -> io::Result<Vec<String>> {
-    let executable = env::current_exe()?;
-    let destination = shim_path()?;
-    let shim_status = match fs::symlink_metadata(&destination) {
-        Ok(_) => "ok",
-        Err(error) if error.kind() == io::ErrorKind::NotFound => "missing",
-        Err(error) => return Err(error),
-    };
-    let shim_dir = destination
-        .parent()
-        .ok_or_else(|| io::Error::other("shim path has no parent directory"))?;
-    Ok(vec![
-        format!("cli: {}", executable.display()),
-        format!("shim: {shim_status} ({})", destination.display()),
-        format!("daemon: builtin ({})", executable.display()),
-        crate::gui_launch::probe_gui_socket(gui_override),
-        format!(
-            "path: {} ({})",
-            if dir_on_path(shim_dir) {
-                "on"
-            } else {
-                "missing"
-            },
-            shim_dir.display()
-        ),
-    ])
-}
-
 fn shim_path() -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -90,20 +61,6 @@ fn shim_path() -> io::Result<PathBuf> {
             .ok_or_else(|| io::Error::other("HOME is not set"))?;
         Ok(PathBuf::from(home).join(SHIM_DIR).join("berth"))
     }
-}
-
-fn dir_on_path(dir: &Path) -> bool {
-    path_contains_dir(&env::var_os("PATH").unwrap_or_default(), dir)
-}
-
-fn path_contains_dir(path_value: &OsStr, dir: &Path) -> bool {
-    let expected = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    env::split_paths(path_value).any(|entry| {
-        fs::canonicalize(&entry)
-            .ok()
-            .map(|canonical| canonical == expected)
-            .unwrap_or_else(|| entry == dir)
-    })
 }
 
 fn remove_existing(path: &Path) -> io::Result<()> {
@@ -182,12 +139,5 @@ mod tests {
     #[test]
     fn shell_quote_handles_apostrophes() {
         assert_eq!(super::shell_quote("a'b"), "'a'\\''b'");
-    }
-
-    #[test]
-    fn path_contains_dir_matches_joined_entries() {
-        let dir = std::env::temp_dir();
-        let path_value = std::env::join_paths(std::iter::once(dir.as_os_str())).expect("join PATH");
-        assert!(super::path_contains_dir(&path_value, &dir));
     }
 }

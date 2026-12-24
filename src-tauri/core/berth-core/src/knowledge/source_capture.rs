@@ -7,6 +7,7 @@
 //! 4. 无脚本离线 HTML 原件归档与 `berth knowledge link` 同源链接关联；
 //! 5. 写入标准 YAML Frontmatter 并经 `HubSyncEngine` 入库，返回不含正文的轻量回执。
 
+use crate::call_steps::TimedSend;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -1073,7 +1074,7 @@ async fn fetch_image_safe(
         check_dns_public(&current).await?;
         let resp = client
             .get(current.clone())
-            .send()
+            .timed_send()
             .await
             .map_err(|e| format!("HTTP 请求失败: {e}"))?;
 

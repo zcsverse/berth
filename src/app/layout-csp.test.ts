@@ -31,6 +31,9 @@ describe("app CSP configuration", () => {
     expect(scriptSrc).toContain("blob:")
     expect(scriptSrc).not.toContain("'unsafe-eval'")
     expect(directive(prod, "style-src")).toContain("'unsafe-inline'")
+    expect(directive(prod, "media-src")).toEqual(
+      expect.arrayContaining(["'self'", "data:", "blob:"])
+    )
     expect(directive(prod, "connect-src")).toEqual(
       expect.arrayContaining(["ws:", "wss:"])
     )

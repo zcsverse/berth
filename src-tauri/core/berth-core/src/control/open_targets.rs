@@ -401,6 +401,8 @@ mod tests {
 
     #[test]
     fn enqueue_targets_registers_pending_entries_for_files_and_folders() {
+        // 登记表是进程级的，与 pending 的测试共用一把锁。
+        let _guard = pending::tests::isolated();
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path().join("ws-folder");
         std::fs::create_dir(&dir).expect("create dir");

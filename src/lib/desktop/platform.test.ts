@@ -251,6 +251,28 @@ describe("DesktopPlatform (src/lib/desktop/platform.ts)", () => {
     expect(await isBuiltinBrowserAvailable()).toBe(true)
   })
 
+  it("远程网页端：宿主的桌面应用在运行才可用，无头宿主不可用", async () => {
+    const remote = (
+      invoke: () => Promise<unknown>,
+      extra: Record<string, unknown> = {}
+    ) =>
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: { __BERTH_REMOTE__: { isRemote: true, invoke }, ...extra },
+      })
+    const ok = vi.fn(async () => ({ tabs: [] }))
+    remote(ok)
+    expect(await isBuiltinBrowserAvailable()).toBe(true)
+    remote(async () => {
+      throw new Error("UNAVAILABLE")
+    })
+    expect(await isBuiltinBrowserAvailable()).toBe(false)
+    ok.mockClear()
+    remote(ok, { __BERTH_HOST_HEADLESS__: true })
+    expect(await isBuiltinBrowserAvailable()).toBe(false)
+    expect(ok).not.toHaveBeenCalled()
+  })
+
   it("returns safe no-ops and null outside Electron", async () => {
     Object.defineProperty(globalThis, "window", {
       configurable: true,

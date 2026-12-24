@@ -1,8 +1,10 @@
 # Berth 共享工作区：终端 Agent 与阅读区、文件树双向协作
 
+> 2026-12-22 起读取部分已改为「现问现答」：Agent 用 `berth_list` 拿到正在看的内容和可读文件路径，再用自带工具去读，不再有 `berth_workspace_context`、`contextRef`、终端可见性限制与敏感文件过滤。下文涉及这些的段落只作历史记录，现状以 `control/content.rs` 为准。
+
 状态：第一阶段已实现阅读区读取（文本、PDF、Office、图片、全局 tab）；已用开发版窗口与独立 MCP 测试进程验证读取，PDF 选区的模型自然语言触发待验收。适用范围：桌面端、本地工作区、右侧辅助面板中的终端 Agent。
 
-**当前可用范围**：启用 Berth MCP 并使用对应版本的 CLI 和宿主后，在阅读区打开任意文件（文本、PDF、Office、图片，含全局 tab）并选中一段，问同屏终端里的 Agent「我选中的这段是什么？」。工具 `berth_workspace_context` 默认仅返回描述（路径、类型、`totalLines`、选区位置：行号 / 页码 / 元素）；支持 selection、range 两种按需正文查询。没有正文的文件由宿主从源文件按需抽取（文本整份读入，上限 16MiB；PDF 用 `pdftotext`；Office 走插件），图片只给路径和说明。共享范围是终端所属项目加 Berth 的 `knowledge-files` 目录，敏感文件黑名单与真实路径检查不变。协作只认调用方终端当前是否显示在工作区；切回文件不解除协作，收起面板或切换目标时解绑。本机窗口与远程页面共用一份状态，以最近在前台上报的页面为准，后台页面不能改写；该页面转入后台后宽限 30 秒再失效，覆盖提问后立刻切走的用法。旧的 CLI `berth project current-file` / `berth terminal current`、控制方法 `workspace.current_document` / `workspace.current_terminal`、按会话保存的文档上下文都已删除，只保留这一个入口。Pi 新会话默认直接暴露读取工具；其他接入方依赖工具说明与 MCP 初始化指令，尚未实现提交时自动固定快照。终端引用用于匹配，不是独立身份凭据。
+**当前可用范围**：启用 Berth MCP 并使用对应版本的 CLI 和宿主后，在阅读区打开任意文件（文本、PDF、Office、图片，含全局 tab）并选中一段，问同屏终端里的 Agent「我选中的这段是什么？」。工具 `berth_workspace_context` 默认仅返回描述（路径、类型、`totalLines`、选区位置：行号 / 页码 / 元素）；支持 selection、range 两种按需正文查询。没有正文的文件由宿主从源文件按需抽取（文本整份读入，上限 16MiB；PDF 用 `pdftotext`；Office 走插件），图片只给路径和说明。共享范围是终端所属项目加 Berth 的 `knowledge-files` 目录，敏感文件黑名单与真实路径检查不变。调用方终端没显示在主窗口时，只能读自己项目里的文件（返回 `terminalVisible: false`）；资料库文件和网页等未落盘内容要求终端正显示在主窗口。本机窗口与远程页面共用一份状态，以最近在前台上报的页面为准，后台页面不能改写；该页面转入后台后宽限 30 秒再失效，覆盖提问后立刻切走的用法。旧的 CLI `berth project current-file` / `berth terminal current`、控制方法 `workspace.current_document` / `workspace.current_terminal`、按会话保存的文档上下文都已删除，只保留这一个入口。Pi 新会话默认直接暴露读取工具；其他接入方依赖工具说明与 MCP 初始化指令，尚未实现提交时自动固定快照。终端引用用于匹配，不是独立身份凭据。
 
 **尚未实现**：文件树目标、可视范围、Agent 无焦点高亮、提交钩子和跟随模式。下文描述目标设计，不代表所有示例字段都已上线。
 
@@ -141,7 +143,7 @@ MCP 是按需调用，**不能保证每个模型都调用，也不能还原按 E
 
 ## 5. 展示链路：让 Agent 指给用户看
 
-扩展现有 `berth_open_file`，保留 path、line 的旧用法。新展示请求示例：
+扩展现有 `berth open`（原 MCP `berth_open_file`），保留 path、line 的旧用法。新展示请求示例：
 
 ```json
 {

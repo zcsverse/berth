@@ -28,6 +28,15 @@
         "<command-name>",
         "This session is being continued from a previous conversation",
         "[Request interrupted"
+      ],
+      "morePrefixes": [
+        "<local-command-stderr>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+        "<task-notification>",
+        "<teammate-message",
+        "<fork-boilerplate>",
+        "[berth] 还没有提交本次结果"
       ]
     }
   },
@@ -170,6 +179,169 @@
     "ExitPlanMode": {
       "kind": "think",
       "text": "/plan"
+    },
+    "SendMessage": {
+      "kind": "delegate",
+      "title": "/to",
+      "text": "/message"
+    },
+    "TaskStop": {
+      "kind": "command"
+    },
+    "EnterPlanMode": {
+      "kind": "think"
+    },
+    "PowerShell": {
+      "kind": "command",
+      "command": "/command",
+      "title": "/description"
     }
+  },
+  "log": {
+    "types": [
+      "/type",
+      "/attachment/type",
+      "/subtype"
+    ],
+    "rows": [
+      {
+        "when": {
+          "/type": "user",
+          "/isCompactSummary": "true"
+        },
+        "as": "summary",
+        "text": "/message/content"
+      },
+      {
+        "when": {
+          "/type": "system",
+          "/subtype": "compact_boundary"
+        },
+        "as": "ignore"
+      },
+      {
+        "when": {
+          "/type": "user",
+          "/isMeta": false,
+          "/message/content": {
+            "prefix": [
+              "<command-name>",
+              "<command-message>"
+            ]
+          }
+        },
+        "as": "user",
+        "text": "/message/content"
+      },
+      {
+        "when": {
+          "/type": "attachment",
+          "/attachment/type": "queued_command",
+          "/attachment/commandMode": "prompt",
+          "/attachment/origin/kind": "human"
+        },
+        "as": "user",
+        "text": "/attachment/prompt"
+      },
+      {
+        "when": {
+          "/type": "attachment",
+          "/attachment/type": "queued_command",
+          "/attachment/commandMode": "prompt",
+          "/attachment/origin/kind": false,
+          "/attachment/isMeta": false
+        },
+        "as": "user",
+        "text": "/attachment/prompt"
+      },
+      {
+        "when": {
+          "/type": "attachment",
+          "/attachment/type": "queued_command"
+        },
+        "as": "note",
+        "text": "/attachment/prompt"
+      },
+      {
+        "when": {
+          "/type": "system",
+          "/subtype": [
+            "informational",
+            "away_summary",
+            "scheduled_task_fire",
+            "local_command"
+          ]
+        },
+        "as": "note",
+        "text": "/content"
+      }
+    ],
+    "marks": [
+      {
+        "text": "",
+        "failed": false
+      }
+    ],
+    "children": {
+      "files": "**/subagents/{@path.name}",
+      "parent": "@path.parent.parent.name"
+    },
+    "ignore": [
+      "file-history-snapshot",
+      "file-history-delta",
+      "mode",
+      "permission-mode",
+      "cost-state",
+      "atis-latch",
+      "last-prompt",
+      "ai-title",
+      "agent-name",
+      "session-owner",
+      "call-started",
+      "queue-operation",
+      "tools-used",
+      "api-request",
+      "api-request-blob",
+      "api-request-route",
+      "api-request-shape",
+      "worktree-state",
+      "relocated",
+      "fork-context-ref",
+      "data-flow-records",
+      "system/stop_hook_summary",
+      "system/turn_duration",
+      "attachment/total_tokens_reminder",
+      "attachment/environment",
+      "attachment/silent_turn_reminder",
+      "attachment/prompt_snapshot",
+      "attachment/edited_text_file",
+      "attachment/date",
+      "attachment/mcp_instructions_delta",
+      "attachment/model",
+      "attachment/agent_listing_delta",
+      "attachment/session_context",
+      "attachment/credential_org",
+      "attachment/remote_session_change",
+      "attachment/skill_listing",
+      "attachment/language",
+      "attachment/nested_memory",
+      "attachment/instructions",
+      "attachment/auto_mode",
+      "attachment/hook_success",
+      "attachment/hook_additional_context",
+      "attachment/compact_file_reference",
+      "attachment/file",
+      "attachment/deferred_tools_record",
+      "attachment/deferred_tools_delta",
+      "attachment/critical_system_reminder",
+      "attachment/command_permissions",
+      "attachment/plan_mode",
+      "attachment/plan_mode_exit",
+      "attachment/plan_file_reference",
+      "attachment/task_status",
+      "attachment/invoked_skills",
+      "attachment/session_cron_carry",
+      "attachment/thinking_drop"
+    ]
   }
 }

@@ -474,9 +474,11 @@ mod tests {
         let mut checked = 0;
         for entry in std::fs::read_dir(&root).unwrap().flatten() {
             let dir = entry.path();
-            let Ok(bytes) = std::fs::read(dir.join("tool.json")) else {
+            // 只在本机用的插件也可以放在这个目录，不归仓库管。
+            if !crate::plugins::tracked_by_git(&dir) {
                 continue;
-            };
+            }
+            let bytes = std::fs::read(dir.join("tool.json")).unwrap();
             let mut raw: Value = serde_json::from_slice(&bytes).unwrap();
             crate::manifest::normalize(&mut raw);
             let findings: Vec<_> = check_package(&dir, &raw)

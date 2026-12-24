@@ -5,9 +5,7 @@ import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/contexts/tab-context"
-import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useTabStore } from "@/stores/tab-store"
-import type { AgentType } from "@/lib/types"
 import { getTerminalSession, getRuntimeCapabilities } from "@/lib/api"
 import { extractAppCommandError } from "@/lib/app-error"
 import {
@@ -18,8 +16,7 @@ import { isTerminalTab, type TerminalTab } from "@/lib/workspace/primary-tabs"
 import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 
 /**
- * Handles `/workspace?folderId=X&conversationId=Y&agent=Z` and
- * `/workspace?terminalId=<id>` URLs.
+ * Handles `/workspace?terminalId=<id>` URLs.
  * Runs once after both folders and tabs have hydrated.
  * Terminal links never auto-create a shell.
  */
@@ -28,7 +25,6 @@ export function DeepLinkBootstrap() {
   const foldersHydrated = useAppWorkspaceStore((s) => s.foldersHydrated)
   const tabsHydrated = useTabStore((s) => s.tabsHydrated)
   const { openTerminalTab } = useTabActions()
-  const { openTranscriptTab } = useWorkspaceRuntimeActions()
   const ranRef = useRef(false)
 
   useEffect(() => {
@@ -40,9 +36,6 @@ export function DeepLinkBootstrap() {
 
     const params = new URLSearchParams(window.location.search)
     const rawTerminalId = params.get("terminalId")
-    const rawFolderId = params.get("folderId")
-    const rawConversationId = params.get("conversationId")
-    const rawAgent = params.get("agent") as AgentType | null
 
     const clearDeepLinkParams = (keys: string[]) => {
       try {
@@ -51,14 +44,6 @@ export function DeepLinkBootstrap() {
         const qs = next.toString()
         const url = qs ? `/workspace?${qs}` : "/workspace"
         window.history.replaceState({}, "", url)
-      } catch {
-        /* ignore */
-      }
-    }
-
-    const clearUrl = () => {
-      try {
-        window.history.replaceState({}, "", "/workspace")
       } catch {
         /* ignore */
       }
@@ -78,66 +63,8 @@ export function DeepLinkBootstrap() {
           clearDeepLinkParams(["terminalId"])
         }
       })()
-      return
     }
-
-    if (!rawFolderId && !rawConversationId) return
-
-    void (async () => {
-      try {
-        const folderId = rawFolderId ? Number(rawFolderId) : null
-        const conversationId = rawConversationId
-          ? Number(rawConversationId)
-          : null
-
-        if (folderId == null || !Number.isFinite(folderId)) return
-        if (conversationId == null || !Number.isFinite(conversationId)) return
-        if (!rawAgent) return
-
-        // Read at run time: this effect fires once when hydration completes,
-        // and getState() sees exactly the lists as of that moment.
-        const { folders, addFolderToWorkspaceById, conversations } =
-          useAppWorkspaceStore.getState()
-
-        let folder = folders.find((f) => f.id === folderId)
-        if (!folder) {
-          try {
-            folder = await addFolderToWorkspaceById(folderId)
-          } catch (err) {
-            console.error("[DeepLinkBootstrap] open folder failed:", err)
-            toast.error("Unable to open linked folder")
-            return
-          }
-        }
-
-        const conversation = conversations.find(
-          (c) =>
-            c.id === conversationId &&
-            c.folder_id === folderId &&
-            c.agent_type === rawAgent
-        )
-        if (!conversation) {
-          toast.error("Linked conversation not found")
-          return
-        }
-
-        openTranscriptTab({
-          folderId,
-          conversationId,
-          agentType: rawAgent,
-          title: conversation.title ?? String(conversationId),
-        })
-      } finally {
-        clearUrl()
-      }
-    })()
-  }, [
-    foldersHydrated,
-    tabsHydrated,
-    openTerminalTab,
-    openTranscriptTab,
-    tTerminal,
-  ])
+  }, [foldersHydrated, tabsHydrated, openTerminalTab, tTerminal])
 
   return null
 }

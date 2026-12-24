@@ -1,3 +1,4 @@
+use crate::call_steps::TimedSend;
 use std::path::{Path, PathBuf};
 
 use futures_util::stream::{self, StreamExt};
@@ -96,7 +97,7 @@ async fn bounded_get(url: &str, max: usize) -> Result<Vec<u8>, AppCommandError> 
     }
     let response = reqwest::Client::new()
         .get(url)
-        .send()
+        .timed_send()
         .await
         .map_err(|error| err(AppErrorCode::NetworkError, error.to_string()))?
         .error_for_status()
@@ -182,7 +183,7 @@ async fn npm_metadata(package_name: &str) -> Result<NpmPackMetadata, AppCommandE
     }
     let response: serde_json::Value = reqwest::Client::new()
         .get(npm_package_url(package_name)?)
-        .send()
+        .timed_send()
         .await
         .map_err(|error| err(AppErrorCode::NetworkError, error.to_string()))?
         .error_for_status()
@@ -278,7 +279,7 @@ async fn search_npm(query: &str) -> Result<Vec<LanguagePackEntry>, AppCommandErr
             ("text", format!("keywords:berth-language-pack {query}")),
             ("size", "20".to_string()),
         ])
-        .send()
+        .timed_send()
         .await
         .map_err(|error| err(AppErrorCode::NetworkError, error.to_string()))?
         .error_for_status()

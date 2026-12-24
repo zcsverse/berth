@@ -228,46 +228,4 @@ describe("LAUNCHBAR_COMPONENTS.select", () => {
     await user.click(screen.getByRole("option", { name: /Claude 3\.7 Sonnet/ }))
     expect(handleChange).toHaveBeenCalledWith("claude-3-7-sonnet")
   })
-
-  it("exposes inspect on non-empty options when onInspect is provided", async () => {
-    const { render, screen } = await import("@testing-library/react")
-    const { default: userEvent } = await import("@testing-library/user-event")
-    const { NextIntlClientProvider } = await import("next-intl")
-    const en = (await import("@/i18n/messages/en.json")).default
-
-    const handleChange = vi.fn()
-    const handleInspect = vi.fn()
-    const item = {
-      id: "session",
-      component: "select" as const,
-      label: "Session",
-      optionsFrom: "projectSessions" as const,
-      options: [
-        { value: "", label: "New session" },
-        { value: "sess-1", label: "Yesterday" },
-      ],
-    }
-
-    const SelectComponent = LAUNCHBAR_COMPONENTS.select
-    render(
-      <NextIntlClientProvider locale="en" messages={en}>
-        <SelectComponent
-          item={item}
-          value={null}
-          onChange={handleChange}
-          onInspect={handleInspect}
-        />
-      </NextIntlClientProvider>
-    )
-
-    const user = userEvent.setup()
-    await user.click(screen.getByRole("combobox", { name: "Session" }))
-    expect(
-      screen.getByRole("option", { name: "New session" })
-    ).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "View" })).toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: "View" }))
-    expect(handleChange).toHaveBeenCalledWith("sess-1")
-    expect(handleInspect).toHaveBeenCalledWith("sess-1")
-  })
 })

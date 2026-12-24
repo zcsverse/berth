@@ -15,22 +15,8 @@ describe("BerthTasksPage", () => {
     cleanup()
   })
 
-  it("renders the unified todo console regardless of active project", () => {
+  it("renders the unified todo console", () => {
     render(<BerthTasksPage visible active />)
-    expect(screen.getByText("unified-todo-console")).toBeTruthy()
-  })
-
-  it("renders the unified todo console when a project is active", () => {
-    render(
-      <BerthTasksPage
-        folderId={7}
-        folderPath="/repo"
-        visible
-        active
-        selectedAgent="claude_code"
-        onSelectAgent={vi.fn()}
-      />
-    )
     expect(screen.getByText("unified-todo-console")).toBeTruthy()
   })
 })

@@ -85,10 +85,7 @@ import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/stores/tab-store"
 import { useExperts, type ExpertEntry } from "../group/expert-editor"
-import {
-  useExpertConfigs,
-  useGlobalExpertRuntimes,
-} from "../group/group-experts"
+import { useGlobalExpertRuntimes } from "../group/group-experts"
 import {
   MiniCalendar,
   nextMondayFrom,
@@ -229,36 +226,14 @@ export function TodoEditorTab({
   const [dueOpen, setDueOpen] = useState(false)
   const [scheduleOpen, setScheduleOpen] = useState(false)
 
-  // 根据待办关联的项目目录匹配 folderId，读取同源项目群组 ACP 专家成员列表。
-  const selectedFolderId = useMemo(() => {
-    if (!todo?.project) return null
-    return (
-      projectFolders.find((folder) => folder.path === todo.project)?.id ?? null
-    )
-  }, [projectFolders, todo?.project])
-
-  const folderExpertConfigs = useExpertConfigs((state) =>
-    selectedFolderId != null ? state.byFolder[selectedFolderId] : undefined
+  // 配好 Agent 的专家。
+  const expertIds = useMemo(
+    () =>
+      globalRuntimes
+        .filter((entry) => entry.config?.agent)
+        .map((entry) => entry.id),
+    [globalRuntimes]
   )
-  useEffect(() => {
-    if (selectedFolderId != null) {
-      void useExpertConfigs.getState().reload(selectedFolderId)
-    }
-  }, [selectedFolderId])
-
-  // 合并全局已配置 ACP 专家 + 当前选定项目内的群组 ACP 成员（无需先选项目即可直选全局专家）。
-  const groupMemberIds = useMemo(() => {
-    const set = new Set<string>()
-    for (const entry of globalRuntimes) {
-      if (entry.config?.agent) set.add(entry.id)
-    }
-    if (folderExpertConfigs) {
-      for (const id of Object.keys(folderExpertConfigs)) {
-        if (folderExpertConfigs[id]) set.add(id)
-      }
-    }
-    return [...set]
-  }, [folderExpertConfigs, globalRuntimes])
 
   // 最新可保存的本地草稿与已落盘基线，避免闭包读到旧值。
   const todoRef = useRef<PersonalTodo | null>(null)
@@ -702,7 +677,7 @@ export function TodoEditorTab({
             agents={agents}
             experts={experts}
             globalRuntimes={globalRuntimes}
-            groupMemberIds={groupMemberIds}
+            expertIds={expertIds}
             folders={projectFolders}
             devices={devices}
             localDeviceId={localDeviceId}
@@ -896,7 +871,7 @@ function SchedulePopover({
   agents,
   experts,
   globalRuntimes,
-  groupMemberIds,
+  expertIds,
   folders,
   devices,
   localDeviceId,
@@ -915,7 +890,7 @@ function SchedulePopover({
   agents: readonly AgentProfileSummary[]
   experts: readonly ExpertEntry[]
   globalRuntimes: readonly ExpertRuntimeEntry[]
-  groupMemberIds: readonly string[]
+  expertIds: readonly string[]
   folders: readonly FolderDetail[]
   devices: readonly ExpertDeviceInfo[]
   localDeviceId: string
@@ -1343,13 +1318,13 @@ function SchedulePopover({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent position="popper" align="start">
-                  {groupMemberIds.length > 0 || memberId ? (
+                  {expertIds.length > 0 || memberId ? (
                     <>
                       <SelectGroup>
                         <SelectLabel className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                          {t("groupMembers")}
+                          {t("experts")}
                         </SelectLabel>
-                        {groupMemberIds.map((id) => (
+                        {expertIds.map((id) => (
                           <SelectItem
                             key={id}
                             value={`member:${id}`}
@@ -1359,7 +1334,7 @@ function SchedulePopover({
                               .name || id}
                           </SelectItem>
                         ))}
-                        {memberId && !groupMemberIds.includes(memberId) ? (
+                        {memberId && !expertIds.includes(memberId) ? (
                           <SelectItem
                             value={`member:${memberId}`}
                             className="text-xs"

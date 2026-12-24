@@ -2,8 +2,8 @@
  * 每设备有界本地持久化镜像（Bounded Local Replica）。
  *
  * 缓存契约：
- * - 派生来源：远端/本机权威数据库与服务端响应（项目列表 `folders`、会话概览 `session_overview`、
- *   近期活跃转录 `transcript`、工作区目录/Git 摘要 `workspace_digest`、任务/群组摘要 `tasks_groups`）。
+ * - 派生来源：远端/本机权威数据库与服务端响应（项目列表 `folders`、
+ *   工作区目录/Git 摘要 `workspace_digest`、任务/群组摘要 `tasks_groups`）。
  *   本地镜像为只读投影副本，原地 UPSERT，严禁写入代码源文件或二进制大文件。
  * - 失效与淘汰方：
  *   1. 远端增量/全量同步响应到达时原地覆盖更新；
@@ -16,17 +16,10 @@
 import { deviceOf } from "@/lib/transport/device"
 
 /** 允许进入有界镜像的结构化热数据命名空间白名单。 */
-export type ReplicaNamespace =
-  | "folders"
-  | "session_overview"
-  | "transcript"
-  | "workspace_digest"
-  | "tasks_groups"
+export type ReplicaNamespace = "folders" | "workspace_digest" | "tasks_groups"
 
 const ALLOWED_NAMESPACES = new Set<string>([
   "folders",
-  "session_overview",
-  "transcript",
   "workspace_digest",
   "tasks_groups",
 ])

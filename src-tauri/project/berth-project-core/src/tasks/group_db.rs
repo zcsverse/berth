@@ -1,7 +1,7 @@
-//! 群记录库 `<空间目录>/local/groups/group.db`（SQLite，WAL，0600）：每个群的事件按 seq 存一行。
+//! 群记录库 `group.db`（SQLite，WAL，0600）：每个群的事件按 seq 存一行。
 //! 会被过滤的字段（群、seq、时间、类型、作者、收件人、任务、引用、幂等键）单独成列并建索引；
 //! `json` 列只存原样事件、只整行取出，不在它上面做文本搜索。追加在 IMMEDIATE 事务里分配 seq，
-//! GUI / CLI / watch 多进程并发写由 SQLite 串行化。旧的 `<群>.jsonl` 首次打开时一次性导入，原文件改名 `.jsonl.imported` 留底。
+//! GUI 与 watch 多进程并发写由 SQLite 串行化。
 
 use std::fs;
 use std::path::Path;
@@ -40,7 +40,7 @@ pub(super) fn open(dir: &Path) -> TaskResult<Connection> {
     fs::create_dir_all(dir)?;
     let path = dir.join("group.db");
     let fresh = !path.exists();
-    let mut conn = Connection::open(&path).map_err(db_error)?;
+    let conn = Connection::open(&path).map_err(db_error)?;
     #[cfg(unix)]
     if fresh {
         use std::os::unix::fs::PermissionsExt;
@@ -50,7 +50,6 @@ pub(super) fn open(dir: &Path) -> TaskResult<Connection> {
     let _ = fresh;
     conn.busy_timeout(Duration::from_secs(10)).map_err(db_error)?;
     conn.execute_batch(SCHEMA).map_err(db_error)?;
-    import_jsonl(dir, &mut conn)?;
     Ok(conn)
 }
 
@@ -81,39 +80,6 @@ fn insert(conn: &Connection, name: &str, event: &Map<String, Value>) -> TaskResu
         ],
     )
     .map_err(db_error)?;
-    Ok(())
-}
-
-/// `<群>.jsonl` 整份在一个事务里导入（按原 seq，重复导入被主键忽略），提交后改名留底。
-fn import_jsonl(dir: &Path, conn: &mut Connection) -> TaskResult<()> {
-    for entry in fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "jsonl") {
-            continue;
-        }
-        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        // 别的进程等锁时已导完并改名。
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let mut next = 0u64;
-        for line in content.lines().filter(|line| !line.trim().is_empty()) {
-            let Ok(Value::Object(mut event)) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(next + 1);
-            next = next.max(seq);
-            event.insert("seq".into(), json!(seq));
-            insert(&tx, &name, &event)?;
-        }
-        tx.commit().map_err(db_error)?;
-        fs::rename(&path, path.with_extension("jsonl.imported"))?;
-    }
     Ok(())
 }
 
@@ -200,16 +166,6 @@ pub(super) fn page(
         .query_row("SELECT COALESCE(MAX(seq), 0) FROM events WHERE grp = ?1", [name], |row| row.get(0))
         .map_err(db_error)?;
     Ok((events, last as u64, more))
-}
-
-pub(super) fn exists(dir: &Path, name: &str) -> bool {
-    dir.join("group.db").is_file()
-        && open(dir)
-            .and_then(|conn| {
-                conn.query_row("SELECT EXISTS (SELECT 1 FROM events WHERE grp = ?1)", [name], |row| row.get(0))
-                    .map_err(db_error)
-            })
-            .unwrap_or(false)
 }
 
 pub(super) fn remove(dir: &Path, name: &str) -> TaskResult<()> {

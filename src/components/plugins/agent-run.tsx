@@ -1,40 +1,43 @@
 "use client"
 
-import { useCallback } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { useTranslations } from "next-intl"
 import { X } from "lucide-react"
 import { create } from "zustand"
-import { toast } from "@/lib/notify"
-import {
-  controlAcpMember,
-  ensureGroupWatch,
-  listExpertConfigs,
-  openExpertDm,
-  PROJECT_GROUP,
-  postToMember,
-} from "@/lib/agent/berth-group"
-import { showProjectHome } from "@/lib/workspace/project-home"
-import { cn } from "@/lib/utils"
-import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
-import { useExperts } from "@/components/project-management/group/expert-editor"
-import { deviceOf } from "@/lib/transport/device"
-import { useExpertConfigList } from "@/components/project-management/group/group-experts"
+import { Confirmation } from "@/components/ai-elements/confirmation"
+import { useGlobalExpertRuntimes } from "@/components/project-management/group/group-experts"
 import { delegationProgress } from "@/components/project-management/group/group-model"
-import { GroupPermissions } from "@/components/project-management/group/group-permissions"
-import { useTaskGroup } from "@/components/project-management/group/use-task-group"
+import {
+  buildExpertThreadName,
+  openThreadTab,
+} from "@/components/project-management/group/thread-workspace-tabs"
+import {
+  approveGlobalPermission,
+  controlGlobalMember,
+  createGlobalThread,
+  listExpertRuntimes,
+  pendingPermissions,
+  postGlobalThread,
+  readGlobalThread,
+  type GroupRead,
+} from "@/lib/agent/berth-group"
+import { GLOBAL_THREADS_TOPIC, useDataReload } from "@/lib/data-watch"
+import { toast } from "@/lib/notify"
+import { deviceOf } from "@/lib/transport/device"
+import { cn } from "@/lib/utils"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
-/** 插件 `agent.run` 发出的一次委托：发进专家私聊账本的那条消息。 */
+/** 插件 `agent.run` 发出的一次委托：专家的一条对话，在项目目录里做。 */
 interface AgentRun {
   folderId: number
   plugin: string
   expert: string
-  /** 私聊账本的群键。 */
-  group: string
+  thread: string
   seq: number
   label: string
 }
 
-/** 本次打开 Berth 期间插件发出的委托；只给状态条用，权威记录在私聊账本里。 */
+/** 本次打开 Berth 期间插件发出的委托；只给状态条用，权威记录在对话里。 */
 const useAgentRuns = create<{ runs: AgentRun[] }>(() => ({ runs: [] }))
 
 /** 每个空间「交给 Agent」默认发给哪位专家：本机偏好，存 localStorage。 */
@@ -58,17 +61,17 @@ function setTarget(folderId: number, expert: string) {
 
 /** 发给谁：记住的那位（仍配着 Agent），否则第一位配了 Agent 的专家；都没有为 null。 */
 async function targetExpert(folderId: number) {
-  const response = await listExpertConfigs(folderId)
+  const response = await listExpertRuntimes()
   if (!response.ok) throw new Error(response.error.message)
   const ready = response.result.experts
-    .filter((entry) => entry.config)
+    .filter((entry) => entry.config?.agent)
     .map((entry) => entry.id)
   const stored = storedTarget(folderId)
   return stored && ready.includes(stored) ? stored : (ready[0] ?? null)
 }
 
 /**
- * 插件页的 `agent.run`：把请求发进默认专家的私聊（后台 ACP 成员接活，不碰终端），
+ * 插件页的 `agent.run`：给默认专家开一条对话，在项目目录里做（后台 ACP，不碰终端），
  * 进度与审批显示在该插件页底部的 {@link AgentRunStrip}。
  */
 export function useRunAgent(folderId: number | null, plugin: string) {
@@ -77,38 +80,31 @@ export function useRunAgent(folderId: number | null, plugin: string) {
     async (input: { prompt: string; label?: string }) => {
       const text = input.prompt.trim()
       if (!text) throw new Error("prompt is required")
-      if (folderId == null) throw new Error(t("noProject"))
+      const cwd = useAppWorkspaceStore
+        .getState()
+        .allFolders.find((folder) => folder.id === folderId)?.path
+      if (folderId == null || !cwd) throw new Error(t("noProject"))
+      // 对话跑在本机，目录在另一台设备上的项目做不了。
+      if (deviceOf(folderId) !== 0) throw new Error(t("localOnly"))
       const expert = await targetExpert(folderId)
       if (!expert) {
         toast.error(t("noExpert"))
         throw new Error(t("noExpert"))
       }
-      const dm = await openExpertDm(folderId, expert)
-      if (!dm.ok) throw new Error(dm.error.message)
-      const posted = await postToMember(folderId, dm.result.name, expert, text)
+      const label = input.label?.trim() || text.split("\n")[0].slice(0, 60)
+      const thread = buildExpertThreadName(expert)
+      const created = await createGlobalThread(thread, label, cwd)
+      if (!created.ok) throw new Error(created.error.message)
+      const posted = await postGlobalThread(thread, text, { to: expert })
       if (!posted.ok) throw new Error(posted.error.message)
-      void ensureGroupWatch(folderId).catch(() => {})
-      const run: AgentRun = {
-        folderId,
-        plugin,
-        expert,
-        group: dm.result.name,
-        seq: posted.result.seq,
-        label: input.label?.trim() || text.split("\n")[0].slice(0, 60),
-      }
-      useAgentRuns.setState((state) => ({ runs: [...state.runs, run] }))
-      return { seq: run.seq }
+      const seq = posted.result.seq
+      useAgentRuns.setState((state) => ({
+        runs: [...state.runs, { folderId, plugin, expert, thread, seq, label }],
+      }))
+      return { seq }
     },
     [folderId, plugin, t]
   )
-}
-
-/** 首页切到项目群并聚焦该专家。 */
-export function showExpert(folderId: number, expert: string) {
-  const store = useGroupWorkspaceStore.getState()
-  store.selectGroup(folderId, PROJECT_GROUP)
-  store.setFocusedMember(expert)
-  showProjectHome()
 }
 
 /** 插件页底部：该插件最近一次委托的进度、它的审批、改默认专家；没有委托时不占位置。 */
@@ -125,20 +121,30 @@ export function AgentRunStrip({
         .filter((item) => item.folderId === folderId && item.plugin === plugin)
         .slice(-1)[0]
   )
-  return run ? <RunStatus key={`${run.group}:${run.seq}`} run={run} /> : null
+  return run ? <RunStatus key={run.thread} run={run} /> : null
 }
 
 function RunStatus({ run }: { run: AgentRun }) {
   const t = useTranslations("AgentRun")
-  const group = useTaskGroup(run.folderId, true, run.group)
-  const { catalog } = useExperts(deviceOf(run.folderId))
-  const configs = useExpertConfigList(run.folderId)
-  const progress = delegationProgress(group.events, group.delivery)(run.seq)
-  const state = progress?.state ?? "queued"
+  const { entries } = useGlobalExpertRuntimes()
+  const [read, setRead] = useState<GroupRead | null>(null)
+  const refresh = useCallback(async () => {
+    const response = await readGlobalThread(run.thread)
+    if (response.ok) setRead(response.result)
+  }, [run.thread])
+  useEffect(() => {
+    const timer = window.setTimeout(() => void refresh(), 0)
+    return () => window.clearTimeout(timer)
+  }, [refresh])
+  useDataReload(GLOBAL_THREADS_TOPIC, refresh, true)
+
+  const events = read?.events ?? []
+  const state =
+    delegationProgress(events, read?.delivery ?? {})(run.seq)?.state ?? "queued"
   const working = state === "working" || state === "queued"
   const nameOf = (id: string) =>
-    catalog?.experts.find((entry) => entry.id === id)?.expert.name || id
-  const ready = Object.keys(configs).filter((id) => configs[id])
+    entries.find((entry) => entry.id === id)?.name || id
+  const ready = entries.filter((entry) => entry.config?.agent)
   const dismiss = () =>
     useAgentRuns.setState((current) => ({
       runs: current.runs.filter((item) => item !== run),
@@ -148,13 +154,24 @@ function RunStatus({ run }: { run: AgentRun }) {
       data-agent-run={run.seq}
       className="shrink-0 border-t border-border/60 bg-background text-xs"
     >
-      <GroupPermissions
-        folderId={run.folderId}
-        group={run.group}
-        events={group.events}
-        members={group.members}
-        onAnswered={group.refresh}
-      />
+      {pendingPermissions(events).map((ask) => (
+        <Confirmation
+          key={ask.seq}
+          className="mx-3 mt-1.5"
+          toolName={ask.text || nameOf(run.expert)}
+          input={ask.input}
+          options={ask.options}
+          onSelect={async (optionId) => {
+            const response = await approveGlobalPermission(
+              run.thread,
+              ask.seq,
+              optionId
+            )
+            if (!response.ok) toast.error(response.error.message)
+            await refresh()
+          }}
+        />
+      ))}
       <div className="flex min-w-0 items-center gap-2 px-3 py-1.5">
         <span
           aria-hidden="true"
@@ -181,7 +198,7 @@ function RunStatus({ run }: { run: AgentRun }) {
         <button
           type="button"
           className="shrink-0 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-          onClick={() => showExpert(run.folderId, run.expert)}
+          onClick={() => openThreadTab(run.thread, run.label, run.expert)}
         >
           {t("view")}
         </button>
@@ -190,12 +207,9 @@ function RunStatus({ run }: { run: AgentRun }) {
             type="button"
             className="shrink-0 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
             onClick={() =>
-              void controlAcpMember(
-                run.folderId,
-                run.group,
-                run.expert,
-                "stop"
-              ).then(group.refresh)
+              void controlGlobalMember(run.thread, run.expert, "stop").then(
+                refresh
+              )
             }
           >
             {t("stop")}
@@ -209,9 +223,9 @@ function RunStatus({ run }: { run: AgentRun }) {
             className="shrink-0 rounded border-0 bg-transparent px-1 py-0.5 text-muted-foreground hover:bg-accent"
             onChange={(event) => setTarget(run.folderId, event.target.value)}
           >
-            {ready.map((id) => (
-              <option key={id} value={id}>
-                {t("sendTo", { name: nameOf(id) })}
+            {ready.map((entry) => (
+              <option key={entry.id} value={entry.id}>
+                {t("sendTo", { name: entry.name || entry.id })}
               </option>
             ))}
           </select>

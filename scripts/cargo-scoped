@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 在独立的 systemd scope 里跑 cargo，参数原样透传：scripts/cargo-scoped test -p berth-core
+#
+# systemd-oomd 按 cgroup 整组击杀。cargo 若留在 Agent 终端的 scope 里，编译把内存压力顶高时
+# 会连 Agent 对话一起被杀；分开后，占用最高的编译 scope 才是首选目标。
+# 没有可用的 systemd 用户实例（macOS、容器、CI）时直接跑 cargo。
+set -eu
+
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+
+scope=(systemd-run --user --scope --quiet --collect)
+
+# 可缓存的编译（主要是第三方依赖）由 sccache 常驻服务启动 rustc，算在服务所在的 scope 上，
+# 而服务留在第一个用到它的终端里。把它也移进自己的 scope（做法同 berth-term-os/src/scope.rs）。
+isolate_sccache() {
+  local pid
+  sccache --start-server >/dev/null 2>&1 || true # 已在运行时会报错，忽略
+  for pid in $(pgrep -u "$UID" -x sccache); do
+    # 同名的还有客户端进程，只移服务
+    grep -qz '^SCCACHE_START_SERVER=1$' "/proc/$pid/environ" 2>/dev/null || continue
+    grep -q '/berth-sccache-' "/proc/$pid/cgroup" 2>/dev/null && continue
+    busctl --user --timeout=2 call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' \
+      "berth-sccache-$pid.scope" fail 2 PIDs au 1 "$pid" \
+      CollectMode s inactive-or-failed 0 >/dev/null 2>&1 || true
+  done
+}
+
+if command -v systemd-run >/dev/null 2>&1 && "${scope[@]}" true >/dev/null 2>&1; then
+  if [[ "${RUSTC_WRAPPER:-}" == *sccache ]]; then isolate_sccache; fi
+  exec "${scope[@]}" --unit="berth-cargo-$$" cargo "$@"
+fi
+exec cargo "$@"

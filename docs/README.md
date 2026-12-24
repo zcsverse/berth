@@ -2,12 +2,12 @@
 
 Berth 是一个以**项目 × Agent**为主线的本地桌面工作台。项目是容器，Agent
 通过 `berth-termd` 管理的原生 CLI / PTY 在项目目录中工作；Berth 负责读取历史、
-选择资产与启动参数，并把文件、Git、任务和知识产出收回同一个工作区。
+选择资产与启动参数，并把文件、Git 和知识产出收回同一个工作区。
 
 ## 产品循环
 
 ```text
-读  tools/<id>/sessions.json → Rust sessions domain → transcript 文件页
+读  tools/<id>/sessions.json → Rust sessions domain → 会话列表 → 启动栏继续
 配  tool.json + launchbar.json + provider / expert 用户资产
 跑  typed inputs → launch.js → berth-term-sdk → termd → PTY
 收  文件 / Git / Trellis tasks / Automation / Knowledge

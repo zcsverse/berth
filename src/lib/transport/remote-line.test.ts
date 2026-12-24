@@ -16,9 +16,9 @@ class FakeSocket {
     this.sent.push(data)
   }
   close() {}
-  open(resumed = false) {
+  open(resumed = false, from?: number) {
     this.onopen?.()
-    this.onmessage?.({ data: JSON.stringify({ resumed }) })
+    this.onmessage?.({ data: JSON.stringify({ resumed, from }) })
   }
   receive(data: ArrayBuffer | string) {
     this.onmessage?.({ data })
@@ -49,9 +49,9 @@ class FakeEventSource {
   close() {
     this.readyState = FakeEventSource.CLOSED
   }
-  hello(resumed: boolean) {
+  hello(resumed: boolean, from?: number) {
     for (const listener of this.listeners.get("hello") ?? [])
-      listener({ data: JSON.stringify({ resumed }) })
+      listener({ data: JSON.stringify({ resumed, from }) })
   }
   event(id: number, e: string, p: unknown) {
     this.onmessage?.({
@@ -145,6 +145,23 @@ describe("remote line", () => {
     expect(header(again, "berth-if-none-match")).toBe('"ab"')
     again.resolve(new Response(null, { status: 304 }))
     await expect(second).resolves.toEqual([{ terminalId: "t" }])
+  })
+
+  it("the caller learns the call id; merged reads share one", async () => {
+    const http = fakeRequest()
+    const remote = session(http)
+    const ids: string[] = []
+    const onCall = (id: string) => ids.push(id)
+    for (let n = 0; n < 2; n++)
+      void remote.call("terminal_list_sessions", {}, {}, undefined, onCall)
+    void remote.call("save_file", {}, {}, undefined, onCall)
+    await flush()
+    const short = http
+      .calls()
+      .map((call) => header(call, "berth-call"))
+      .map((id) => id.replace(/^(.{8})[^:]*/, "$1"))
+    expect(short).toHaveLength(2)
+    expect(ids).toEqual([short[0], short[0], short[1]])
   })
 
   it("a slow device_fetch is logged with the path it forwards, not just the command name", async () => {
@@ -1114,6 +1131,34 @@ describe("remote line", () => {
     ])
   })
 
+  it("after a host restart both lines count from what the new host says, so the next drop resumes", async () => {
+    vi.useFakeTimers()
+    session(fakeRequest({ pong: true }))
+    await vi.advanceTimersByTimeAsync(0)
+    const [line] = FakeSocket.all
+    const [events] = FakeEventSource.all
+    line.open(false, 0)
+    events.hello(false, 0)
+    line.receive(new ArrayBuffer(20))
+    line.receive(new ArrayBuffer(20))
+    events.event(5, "a", 1)
+    // 宿主重启：新宿主从 0 计数，之后只发了一条就又断线
+    line.drop()
+    events.close()
+    events.onerror?.()
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(FakeSocket.all[1].url).toContain("received=2")
+    FakeSocket.all[1].open(false, 0)
+    FakeSocket.all[1].receive(new ArrayBuffer(20))
+    FakeEventSource.all[1].hello(false, 0)
+    FakeSocket.all[1].drop()
+    FakeEventSource.all[1].close()
+    FakeEventSource.all[1].onerror?.()
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(FakeSocket.all[2].url).toContain("received=1")
+    expect(FakeEventSource.all[2].url).toContain("received=0")
+  })
+
   it("a reconnect the host cannot resume (resumed=false) makes the page re-pull", async () => {
     vi.useFakeTimers()
     const onReset = vi.fn()
@@ -1236,8 +1281,9 @@ describe("remote line", () => {
     historyReq.resolve(json({ ansiBase64: "", linesReturned: 0 }))
     await historyPromise
 
-    const contextPromise = remote.call("set_current_document_context", {
-      request: { conversationId: 1, kind: "diff", content: "x" },
+    const contextPromise = remote.call("content_query_complete", {
+      requestId: 1,
+      result: { content: "x" },
     })
     await vi.advanceTimersByTimeAsync(0)
     const contextReq = http.calls()[3]
@@ -1768,6 +1814,41 @@ describe("remote line", () => {
       await vi.advanceTimersByTimeAsync(20_000)
       expect(http.pings()).toHaveLength(0)
       expect(line.recheck).not.toHaveBeenCalled()
+      remote.dispose()
+    })
+
+    it("经设备隧道的终端线卡住时不开备用（同一条设备连接，新开的一样慢），到 15 秒才判死重连", async () => {
+      vi.useFakeTimers({
+        toFake: [
+          "setTimeout",
+          "clearTimeout",
+          "setInterval",
+          "clearInterval",
+          "performance",
+        ],
+      })
+      // 新的模块实例：卡顿采样器是模块级的，别的用例留下的计时器会让页面看起来一直卡着。
+      vi.resetModules()
+      const fresh = await import("./remote-line")
+      const line = fakeLiveness()
+      const remote = fresh.createRemoteSession({
+        base: () => "https://host",
+        request: fakeRequest().request,
+        deliver: () => {},
+        alive: () => true,
+        onEvent: () => {},
+        onReset: () => {},
+        notice: () => {},
+        liveness: line.liveness,
+      })
+      line.push("online")
+      await vi.advanceTimersByTimeAsync(0)
+      const [term] = FakeSocket.all
+      term.open(true)
+      await vi.advanceTimersByTimeAsync(13_000)
+      expect(FakeSocket.all).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(4_000)
+      expect(FakeSocket.all).toHaveLength(2)
       remote.dispose()
     })
 

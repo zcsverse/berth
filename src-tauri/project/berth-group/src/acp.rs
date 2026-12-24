@@ -1,8 +1,8 @@
-//! 群成员的 ACP 进程（任务 11-16-acp-group）：群组运行时（`berth group watch`）用官方 crate
+//! 群成员的 ACP 进程：群组运行时（`berth group watch`）用官方 crate
 //! `agent-client-protocol` 起插件给的适配器，发消息、收流式回答，答完写回群账本。
 //!
 //! - ACP 成员在账本里是 `joined`，`target_ref` 为 `acp:<成员>`，不占终端；
-//! - 空间里每个群各自的成员：每个 (群, 成员) 一个线程 + 一个适配器进程（独立进程组，crate 负责整组回收），
+//! - 每个群各自的成员：每个 (群, 成员) 一个线程 + 一个适配器进程（独立进程组，crate 负责整组回收），
 //!   一条会话（规则 4：会话 = 专家 × 群），Agent 在群目录运行；群目录改了，下一条消息起新进程、开新会话；
 //! - 会话 id 在第一次发出 prompt 时才记下：从没发过 prompt 的会话不恢复；
 //! - 恢复优先 `session/resume`，否则 `session/load`（重放的 update 丢弃，不入账）；只有 -32002 才新建并在群里写明；
@@ -74,6 +74,26 @@ pub struct Joined {
     pub provider: Option<(i64, Option<String>)>,
 }
 
+fn tool_file(agent: &str, file: &str) -> Option<Value> {
+    let path = berth_tool_core::paths::tools_root().join(agent).join(file);
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// 启动输入去掉选服务商 / 模型的项（`optionsFrom` 为 `providerVendor` / `providerModels`，GUI 把所选值同时放进去）：
+/// 剩下的变了才须重启 Agent，服务商与模型由运行时按会话的 model 配置项决定能否不重启切换。
+fn launch_inputs(agent: &str, inputs: &Value) -> Value {
+    let mut inputs = inputs.clone();
+    let items = tool_file(agent, "launchbar.json").and_then(|launchbar| launchbar["items"].as_array().cloned());
+    if let (Some(map), Some(items)) = (inputs.as_object_mut(), items) {
+        for item in items.iter().filter(|item| matches!(item["optionsFrom"].as_str(), Some("providerVendor" | "providerModels"))) {
+            if let Some(id) = item["id"].as_str() {
+                map.remove(id);
+            }
+        }
+    }
+    inputs
+}
+
 /// `berth tools launch` 的参数（脚本之后）。
 fn launch_args(member: &Joined) -> Vec<String> {
     let inputs = if member.inputs.is_object() { member.inputs.clone() } else { json!({}) };
@@ -94,7 +114,12 @@ pub type Launcher = Box<dyn Fn(&Ctx, &Joined) -> Result<Spec, String>>;
 pub fn cli_launcher() -> Launcher {
     Box::new(|ctx, member| {
         let script = berth_tool_core::paths::tools_root().join(&member.agent).join("launch.js");
-        let output = Command::new(&ctx.cli)
+        let mut command = Command::new(&ctx.cli);
+        // 定时待办的对话没人在旁边：插件据此取无人值守的启动项。
+        if let Some(todo) = member.group.strip_prefix(crate::ROUTINE_PREFIX) {
+            command.env("BERTH_TODO_ID", todo);
+        }
+        let output = command
             .args(["tools", "launch"])
             .arg(&script)
             .args(launch_args(member))
@@ -195,8 +220,8 @@ impl Acp {
             return false;
         };
         if worker.member.agent != joined.agent
-            || crate::spawn::launch_inputs(&joined.agent, &worker.member.inputs)
-                != crate::spawn::launch_inputs(&joined.agent, &joined.inputs)
+            || launch_inputs(&joined.agent, &worker.member.inputs)
+                != launch_inputs(&joined.agent, &joined.inputs)
         {
             return false;
         }
@@ -219,7 +244,7 @@ impl Acp {
         let since = *self.since.entry(name.to_owned()).or_insert_with(|| events.last().map_or(0, group::seq));
         let present = group::members(events);
         let settings = group::settings(&ctx.main, name).ok();
-        let dir = settings.as_ref().map_or_else(|| ctx.main.clone(), |settings| settings.dir(&ctx.main));
+        let dir = settings.as_ref().map_or_else(|| ctx.main.clone(), group::Settings::dir);
         // 移出群的：断开连接即停掉进程（crate 杀整个进程组），正在答的那轮标为中断。
         // 群目录改了：同样停掉，下一条消息在新目录起进程、开新会话（旧会话不再恢复）。
         self.workers.retain(|(group, member), worker| {
@@ -485,7 +510,7 @@ fn notice(member: &str, event: &str, reply_to: Option<u64>, text: &str) -> Value
 }
 
 /// 运行时刚起来：上一个运行时没正常退出（被杀、崩溃）时留下的 live 文件说明那一轮没答完，
-/// 补记中断并清掉，群页不会一直显示「正在回答」。`acp/<群>/<成员>.live.json`；旧版直接放在 `acp/` 下的是 `main` 群的。
+/// 补记中断并清掉，群页不会一直显示「正在回答」。`acp/<群>/<成员>.live.json`。
 fn recover_interrupted(main: &Path) {
     let root = group::runtime_dir(main).join("acp");
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -493,13 +518,8 @@ fn recover_interrupted(main: &Path) {
     };
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            files.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|file| (name.clone(), file.path())));
-        } else {
-            files.push((group::MAIN_GROUP.to_owned(), path));
-        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        files.extend(std::fs::read_dir(entry.path()).into_iter().flatten().flatten().map(|file| (name.clone(), file.path())));
     }
     for (name, path) in files {
         let Some(member) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".live.json"))
@@ -537,6 +557,15 @@ pub(crate) fn forget_session(main: &Path, name: &str, member: &str) {
     }
 }
 
+/// 交给成员进程：它的运行态文件。成员没有终端，在它里面跑的 `berth` 靠这个知道自己是哪个会话。
+const MEMBER_STATE_ENV: &str = "BERTH_MEMBER_STATE";
+
+/// 当前进程所在的群成员正在用的会话；不在成员里为 `None`。
+pub fn own_session() -> Option<String> {
+    let path = std::env::var_os(MEMBER_STATE_ENV).filter(|path| !path.is_empty())?;
+    serde_json::from_slice::<super::watch::MemberState>(&std::fs::read(path).ok()?).ok()?.session_id
+}
+
 /// 仅清除目标目录的记忆会话，保留其余目录的 `sessionsByCwd`。
 pub(crate) fn forget_session_for_cwd(main: &Path, name: &str, member: &str, cwd: &Path) {
     let target_ref = format!("{PREFIX}{member}");
@@ -556,6 +585,18 @@ pub fn live(main: &Path, name: &str, member: &str) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(live_path(main, name, member)).ok()?).ok()
 }
 
+/// 正在回答的成员各自的会话。
+pub fn live_sessions(main: &Path) -> Vec<String> {
+    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries(group::runtime_dir(main).join("acp"))
+        .flat_map(|group| entries(group.path()).map(move |file| (group.file_name(), file.file_name())))
+        .filter_map(|(name, file)| {
+            let member = file.to_str()?.strip_suffix(".live.json")?;
+            member_state(main, name.to_str()?, member, &format!("{PREFIX}{member}"))?.session_id
+        })
+        .collect()
+}
+
 /// 适配器推来的东西：会话更新，或一个审批请求（附上应答它的函数）。
 enum Incoming {
     Update(SessionNotification),
@@ -569,7 +610,8 @@ async fn run(session: &Session, spec: Spec, rx: UnboundedReceiver<Cmd>) -> Resul
         .args(spec.argv.iter().skip(1).cloned())
         .envs(spec.env)
         .env("BERTH_TARGET_REF", "")
-        .env("BERTH_AGENT_TTY", "");
+        .env("BERTH_AGENT_TTY", "")
+        .env(MEMBER_STATE_ENV, group::member_state_path(&session.main, &session.member.group, &session.member.name, &session.target_ref()).to_string_lossy());
     let (in_tx, in_rx) = unbounded::<Incoming>();
     let updates = in_tx.clone();
     let permissions = in_tx;

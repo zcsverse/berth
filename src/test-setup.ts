@@ -7,7 +7,7 @@ import "@testing-library/jest-dom/vitest"
 if (typeof document !== "undefined" && !document.elementFromPoint) {
   document.elementFromPoint = () => null
 }
-if (typeof globalThis !== "undefined" && typeof PointerEvent === "undefined") {
+if (typeof MouseEvent !== "undefined" && typeof PointerEvent === "undefined") {
   // jsdom 还不实现 PointerEvent；pointer 适配器用 pointerdown 取选区。
   class PointerEventPolyfill extends MouseEvent {
     pointerId: number

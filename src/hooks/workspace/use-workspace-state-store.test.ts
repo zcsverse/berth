@@ -36,6 +36,19 @@ vi.mock("@/lib/platform", () => ({
   subscribe: vi.fn(async () => () => {}),
 }))
 
+const line = vi.hoisted(() => ({
+  open: new Set<number>(),
+  watchers: new Set<() => void>(),
+}))
+vi.mock("@/lib/transport/device", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport/device")>()),
+  deviceLineState: (id: number) => ({ open: line.open.has(id), error: null }),
+  watchDeviceLines: (watcher: () => void) => {
+    line.watchers.add(watcher)
+    return () => line.watchers.delete(watcher)
+  },
+}))
+
 const mockedApi = api as unknown as {
   startWorkspaceStateStream: ReturnType<typeof vi.fn>
   stopWorkspaceStateStream: ReturnType<typeof vi.fn>
@@ -305,6 +318,114 @@ describe("host replacement", () => {
     store.release(token)
     await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
   })
+})
+
+describe("directories on another device", () => {
+  const root = (name: string) => `berth-device://4/srv/${name}`
+  const startsOf = (path: string) =>
+    mockedApi.startWorkspaceStateStream.mock.calls.filter(
+      ([called]) => called === path
+    ).length
+  const lineChanged = (open: boolean) => {
+    if (open) line.open.add(4)
+    else line.open.delete(4)
+    for (const watcher of line.watchers) watcher()
+  }
+
+  it("registers once the device connects after failing at launch", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {})
+    mockedApi.startWorkspaceStateStream.mockRejectedValueOnce(
+      Object.assign(new Error("device.notConnected"), {
+        code: "device.notConnected",
+      })
+    )
+    const store = getWorkspaceStateStore(root("launch"))
+    const token = store.acquire("full")
+    await drain()
+    expect(store.getSnapshot().health).toBe("degraded")
+
+    lineChanged(false)
+    await drain()
+    expect(startsOf(root("launch"))).toBe(1)
+
+    lineChanged(true)
+    await drain()
+    expect(startsOf(root("launch"))).toBe(2)
+    expect(store.getSnapshot().health).toBe("healthy")
+
+    // 已登记的不重复登记
+    lineChanged(true)
+    await drain()
+    expect(startsOf(root("launch"))).toBe(2)
+    store.release(token)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
+    errorLog.mockRestore()
+  })
+
+  it("re-registers only when that device lost the registration", async () => {
+    const store = getWorkspaceStateStore(root("reset"))
+    const token = store.acquire("full")
+    await drain()
+
+    // 登记还在：只补拉
+    void emitAppEvent(HOST_EVENTS_LOST_EVENT, { deviceId: 4 })
+    await drain()
+    expect(startsOf(root("reset"))).toBe(1)
+
+    // 对方重启过：登记没了
+    mockedApi.getWorkspaceSnapshot.mockRejectedValueOnce({
+      code: "not_found",
+      message: "Workspace stream is not running for this root",
+    })
+    void emitAppEvent(HOST_EVENTS_LOST_EVENT, { deviceId: 4 })
+    await drain()
+    expect(startsOf(root("reset"))).toBe(2)
+    expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+    expect(store.getSnapshot().health).toBe("healthy")
+
+    // 本机宿主换了不影响对方设备上的登记
+    void emitAppEvent(HOST_REPLACED_EVENT)
+    await drain()
+    expect(startsOf(root("reset"))).toBe(2)
+    store.release(token)
+    await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
+  })
+})
+
+it("re-registers when the restarted device already has its own stream at the same seq", async () => {
+  const path = "berth-device://4/srv/shared"
+  const store = getWorkspaceStateStore(path)
+  mockedApi.startWorkspaceStateStream.mockResolvedValueOnce({
+    ...fullSnapshot(path, 1),
+    stream_id: "old",
+  })
+  mockedApi.getWorkspaceSnapshot.mockResolvedValueOnce({
+    ...fullSnapshot(path, 1),
+    stream_id: "old",
+  })
+  const token = store.acquire("full")
+  await drain()
+
+  const added = { kind: "file", name: "new.txt", path: "new.txt" }
+  const restarted = {
+    ...fullSnapshot(path, 1),
+    stream_id: "new",
+    tree_snapshot: [added],
+  }
+  mockedApi.startWorkspaceStateStream.mockResolvedValueOnce(restarted)
+  mockedApi.getWorkspaceSnapshot.mockResolvedValue({
+    ...restarted,
+    full: false,
+    tree_snapshot: null,
+    git_snapshot: null,
+  })
+  void emitAppEvent(HOST_EVENTS_LOST_EVENT, { deviceId: 4 })
+  await drain()
+
+  expect(store.getSnapshot().tree).toEqual([added])
+  expect(mockedApi.stopWorkspaceStateStream).not.toHaveBeenCalled()
+  store.release(token)
+  await vi.advanceTimersByTimeAsync(WARM_KEEP_ALIVE_MS + 100)
 })
 
 it("does not resync a directory whose stream failed to start", async () => {

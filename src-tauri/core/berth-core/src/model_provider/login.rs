@@ -18,6 +18,7 @@
 //! }]
 //! ```
 
+use crate::call_steps::step;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -310,7 +311,8 @@ pub async fn run_package_command(
         return Err(format!("invalid agent id: {agent_id}"));
     }
     let package = crate::tool::path::cli_tools_directory().join(agent_id);
-    run_command(&command_argv(agent_id, command)?, &package).await
+    // 都是经 `berth tools run` 跑的，按插件记才看得出慢的是哪个
+    step(format!("plugin {agent_id}"), run_command(&command_argv(agent_id, command)?, &package)).await
 }
 
 async fn run_command(argv: &[String], cwd: &std::path::Path) -> Result<Value, String> {

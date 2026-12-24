@@ -1,6 +1,7 @@
 "use client"
 
 import { useCallback } from "react"
+import { showSettingsView } from "@/components/layout/sidebar/views"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useWorkbenchLayout } from "@/hooks/workspace/use-workbench-layout"
@@ -18,6 +19,8 @@ export function useOpenWorkbenchPanel() {
   const openSettingsTab = useCallback(() => {
     useAppUiStore.setState({ projectHomeOver: null })
     openGlobalTab(SETTINGS_GLOBAL_TAB_ID)
+    // 设置本来就激活时，侧栏可能已换成别的视图
+    showSettingsView()
   }, [openGlobalTab])
 
   const openWorkbenchPanel = useCallback(

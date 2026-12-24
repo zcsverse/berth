@@ -1,12 +1,11 @@
 //! Locate and launch the desktop GUI binary when the control socket is down.
 //! 没有显示器时直接以当前 `berth` 二进制拉起 `berth serve` 无头宿主。
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use berth_term_ipc::{connect_blocking, endpoint_for_label, LocalEndpoint};
+use berth_term_ipc::{connect_blocking, endpoint_for_label};
 
 const GUI_BINARY_ENV: &str = "BERTH_GUI_BINARY";
 const LAUNCH_TIMEOUT_ENV: &str = "BERTH_GUI_LAUNCH_TIMEOUT_MS";
@@ -234,28 +233,6 @@ fn parse_launch_timeout(raw: Option<&str>) -> Duration {
     raw.and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_LAUNCH_TIMEOUT)
-}
-
-/// doctor 用的 GUI socket 探测（只探测，不拉起）。
-pub(crate) fn probe_gui_socket(cli_override: Option<&OsString>) -> String {
-    let endpoint: LocalEndpoint = match crate::gui_client::resolve_gui_endpoint(cli_override) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return format!("invalid: {error}"),
-    };
-    let display = {
-        #[cfg(windows)]
-        {
-            endpoint.as_pipe_name().to_string_lossy().into_owned()
-        }
-        #[cfg(not(windows))]
-        {
-            endpoint.as_path().display().to_string()
-        }
-    };
-    match connect_blocking(&endpoint, PROBE_TIMEOUT) {
-        Ok(_) => format!("gui socket: {display} (reachable)"),
-        Err(error) => format!("gui socket: {display} (unreachable: {error})"),
-    }
 }
 
 #[cfg(test)]

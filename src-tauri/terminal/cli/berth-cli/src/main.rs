@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 
 mod attach_client;
 mod daemon;
+mod doctor;
 mod group;
 mod gui_client;
 mod gui_launch;
@@ -35,11 +36,12 @@ mod self_update;
 mod serve;
 mod service;
 mod session;
+mod session_log;
 mod shim;
 mod source_capture;
 #[cfg(any(target_os = "linux", test))]
 mod systemd_exec;
-mod task;
+mod todo;
 mod tools;
 mod workspace_terminal;
 use attach_client::{attach_terminal_with_initial_bytes, connect, AttachTransition};
@@ -63,15 +65,14 @@ Berth 命令行：与 GUI 同一套功能。
   项目      berth project ls | add | init
   文件      berth open <路径>:<行号>
   终端      berth terminal ls | create | capture | send | attach | current
+  待办      berth todo list | read | create | update | append-log | delete
   设置      berth provider …（模型服务商）、berth tools …（插件）
   其他      berth guide（Agent 说明）、berth doctor（诊断）
 
 单个项目（<项目> 用 ID、名称、路径，`.` 是当前目录所在项目）：
-  任务      berth project <项目> task create | list | show | start | assign | finish | reopen
-  群组      berth project <项目> group who | read | post | spawn | join --acp
   会话      berth project <项目> session ls | show | last
   成员      berth project <项目> member ls（检出来自 git）
-  记忆      berth project <项目> knowledge search | show | save | delete | for | lint | digest | root | inbox
+  记忆      berth project <项目> knowledge search | show | save | delete | link | digest
 
 常用：
   berth terminal ls --project codeg           列出终端
@@ -188,7 +189,7 @@ enum Command {
         command: GuiCommand,
     },
 
-    /// 项目：列出、添加，读取 GUI 当前文件；berth project <项目> knowledge|task|group|session …
+    /// 项目：列出、添加，读取 GUI 当前文件；berth project <项目> knowledge|session|member …
     /// 操作单个项目（项目用 ID、名称、路径，`.` 是当前目录所在项目）。
     #[command(display_order = 1)]
     Project {
@@ -282,15 +283,40 @@ enum Command {
     #[command(hide = true)]
     UninstallShim,
 
-    /// 诊断 CLI、shim 与 daemon 的位置。
+    /// 检查安装、运行、配置、设备与日志，并看一眼窗口（截图、最近操作），只读。
+    ///
+    /// 用 `--gui <控制 socket>` 只看本机的另一个 Berth（如开发版）。
     #[command(display_order = 11)]
-    Doctor,
+    Doctor {
+        /// 检查另一台组网设备（名称或 node_id）。
+        #[arg(long)]
+        device: Option<String>,
+        /// 只看这个时刻前后 5 分钟的日志：`14:32`（本地时间）或 RFC 3339。
+        #[arg(long)]
+        at: Option<String>,
+        /// 不检查，只按时间列出慢或失败的命令：前面的点击、宿主里的步骤、期间的日志。
+        #[arg(long, conflicts_with = "json")]
+        trace: bool,
+        /// 不检查，只列宿主此刻在执行的命令、监听的目录、连着的页面与设备。
+        #[arg(long, conflicts_with_all = ["json", "trace", "at"])]
+        state: bool,
+        /// 只列含有这段文字的（命令名、控件名、设备、调用编号都行）；`--trace` 时快的命令也列。
+        #[arg(long)]
+        find: Option<String>,
+        /// 只列至少用了这么多毫秒的命令。
+        #[arg(long, requires = "trace")]
+        min_ms: Option<u64>,
+        /// 不看窗口。查另一台设备时由发起方带上，截图和操作记录不离开那台机器。
+        #[arg(long, hide = true)]
+        no_ui: bool,
+        /// 输出一个机器可读的 JSON 对象。
+        #[arg(long)]
+        json: bool,
+    },
 
-    /// 群组：成员、收发消息、派发 worker（与 GUI 群组视图一致）。
-    /// 写作 `berth project <项目> group`。
+    /// 内部命令：专家对话的后台进程（`watch`）与 Agent 的 hook（`hook <事件>`）。
     #[command(name = "group", disable_help_flag = true, hide = true)]
     Group {
-        /// 子命令与参数（`berth group --help` 列出全部子命令）。
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<OsString>,
     },
@@ -302,25 +328,14 @@ enum Command {
         command: member::MemberCommand,
     },
 
-    /// 专家：`ls` 列出全部专家与它们在项目群里的终端，`show <id>` 看一个专家的终端。写作 `berth project <项目> expert`。
-    #[command(hide = true)]
-    Expert {
-        /// 子命令与参数（`ls` / `show <id>`）。
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
-        args: Vec<OsString>,
-    },
-
     /// 打印 Agent 用的 Berth 说明（命令清单 + 规则 + 主题列表）。内置部分随 CLI 发布；
     /// `~/.berth/guides/<主题>.md` 是用户补充，附在内置之后。
     #[command(display_order = 10)]
     Guide {
         /// 只看某个主题，如 `knowledge`（知识库怎么读写）；`berth guide` 末尾列出全部主题。
         topic: Option<String>,
-        /// 只打印命令清单：Agent 启动器把它注入系统提示词。
-        #[arg(long, conflicts_with = "topic")]
-        brief: bool,
         /// 检查用户补充里写的 berth 命令当前 CLI 能否解析；有问题退出码 1。
-        #[arg(long, conflicts_with_all = ["topic", "brief"])]
+        #[arg(long, conflicts_with = "topic")]
         check: bool,
     },
 
@@ -332,9 +347,12 @@ enum Command {
         command: KnowledgeCommand,
     },
 
-    /// 任务：建任务写 prd、分配到群、开工、完成（与 GUI 任务页一致）。写作 `berth project <项目> task`。
-    #[command(hide = true)]
-    Task(task::TaskArgs),
+    /// 个人待办：列出、读、新建、修改、追加执行记录、删除。输出 JSON。
+    #[command(display_order = 6)]
+    Todo {
+        #[command(subcommand)]
+        command: todo::TodoCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -694,19 +712,34 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 当前项目（各群目录与子目录）的会话，最近活动在前；列：最后活动、Agent、会话 id、所属群、来源（Berth / 外部 / 未知）
-    /// 与是否在跑、首条用户发言。
+    /// 当前项目（主项目与各 worktree，含已删的）的会话，最近活动在前；列：最后活动、Agent、会话 id、工作目录名、是否在跑、
+    /// 首条用户发言。
     #[command(visible_alias = "ls")]
     List {
         /// 只看这个工具 id 的会话。
         #[arg(long)]
         agent: Option<String>,
-        /// 只看这个群（群名或群目录名）的会话。
+        /// 只看这个工作目录（目录名）的会话。
         #[arg(long)]
-        group: Option<String>,
-        /// 只看在跑的会话（当前在群的成员绑定的会话）。
+        checkout: Option<String>,
+        /// 只看在跑的会话（终端里的 Agent 或专家对话正在用的）。
         #[arg(long)]
         live: bool,
+        /// 查全部项目，不只当前项目。
+        #[arg(long, conflicts_with_all = ["checkout", "live"])]
+        all: bool,
+        /// 只看出现过这些词的会话（空格隔开的词要在同一条消息或同一次调用里），并给出命中的一句。
+        #[arg(long, conflicts_with_all = ["checkout", "live"])]
+        grep: Option<String>,
+        /// 只看用过这个工具的会话（工具名的一部分即可）。
+        #[arg(long, conflicts_with_all = ["checkout", "live"])]
+        tool: Option<String>,
+        /// 最后活动不早于这个时间：`14:32`、`2026-12-23` 或 RFC 3339。
+        #[arg(long, conflicts_with_all = ["checkout", "live"])]
+        since: Option<String>,
+        /// 最后活动早于这个时间。
+        #[arg(long, conflicts_with_all = ["checkout", "live"])]
+        until: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
@@ -739,6 +772,9 @@ enum SessionCommand {
         /// 不看 --tail / --user-only / --grep / --max-bytes。
         #[arg(long, conflicts_with = "context")]
         messages: bool,
+        /// 改为整理好的全文：短会话直接输出，长会话输出目录与各文件路径（目录、完整对话、每次调用的参数与返回）。
+        #[arg(long, conflicts_with_all = ["context", "messages", "user_only", "tail", "grep"])]
+        open: bool,
         #[arg(long)]
         json: bool,
     },
@@ -900,7 +936,7 @@ impl CliError {
 }
 
 /// 作用于单个项目的命令：写成 berth project <项目> <命令> …
-const PROJECT_SCOPED: [&str; 6] = ["knowledge", "task", "group", "session", "expert", "member"];
+const PROJECT_SCOPED: [&str; 3] = ["knowledge", "session", "member"];
 
 /// berth [选项] project <项目> <项目级命令> … → (`<项目>`, 去掉 `project <项目>` 的 argv)。
 /// 其他形式原样返回、项目为 `None`。项目级命令都按当前目录找项目，调用方切到项目目录后照常解析。
@@ -929,6 +965,8 @@ fn main() -> ExitCode {
     // 隐藏终端守护进程入口：跳过 CLI 的实例数据库与项目作用域解析，避免常驻进程多做初始化。
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     if daemon::should_run_as_daemon(&raw_args) {
+        // 守护进程的环境是之后所有终端的底子；拉起它的可能是某个 Agent 会话里的 berth。
+        berth_term_os::launch_env::leave_pane();
         return daemon::run_from_args(raw_args.into_iter().skip(1));
     }
     // git 凭证助手（askpass 脚本以 --credential-helper 参数调用）：stdout 是协议通道。
@@ -936,7 +974,7 @@ fn main() -> ExitCode {
     if raw_args.iter().any(|arg| arg == OsStr::new("--credential-helper")) {
         return serve::run_credential_helper();
     }
-    // 任务、群组、知识库按空间存放；拿不到库（没装 GUI 的机器）时沿用仓库里的 `.berth/`。
+    // 会话归属、单机知识库按空间算；拿不到库（没装 GUI 的机器）时沿用仓库里的 `.berth/`。
     if let Ok(instance) = project::resolve_instance(false) {
         berth_project_core::space::configure(&instance);
     }
@@ -1056,6 +1094,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Tools { command } = cli.command {
         return tools::run(command);
     }
+    if let Command::Todo { command } = cli.command {
+        return todo::run(command);
+    }
     // GUI 控制面命令不连接终端 daemon。
     let gui_endpoint = cli.gui.as_ref();
     match &cli.command {
@@ -1128,15 +1169,39 @@ fn run(cli: Cli) -> Result<(), CliError> {
             command:
                 SessionCommand::List {
                     agent,
-                    group,
+                    checkout,
                     live,
+                    all,
+                    grep,
+                    tool,
+                    since,
+                    until,
                     limit,
                     json,
                 },
         } => {
+            if *all || [grep, tool, since, until].iter().any(|option| option.is_some()) {
+                let time = |text: &Option<String>| text.as_deref().map(session_log::parse_time).transpose();
+                let found = session_log::find(&session_log::Query {
+                    words: grep.clone(),
+                    agent: agent.clone(),
+                    project: (!all).then(std::env::current_dir).transpose().map_err(CliError::from_runtime)?,
+                    since: time(since)?,
+                    until: time(until)?,
+                    tool: tool.clone(),
+                    limit: Some(*limit),
+                    own: tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()
+                        .and_then(|runtime| runtime.block_on(crate::workspace_terminal::own_session())),
+                })?;
+                println!("{}", if *json { found.json().to_string() } else { found.render() });
+                return Ok(());
+            }
             let options = session::ListOptions {
                 agent: agent.clone(),
-                group: group.clone(),
+                checkout: checkout.clone(),
                 live: *live,
                 limit: *limit,
             };
@@ -1153,9 +1218,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     max_bytes,
                     context,
                     messages,
+                    open,
                     json,
                 },
         } => {
+            if *open {
+                println!("{}", session_log::open(id, agent.as_deref(), *json)?);
+                return Ok(());
+            }
             let options = session::ShowOptions {
                 tail: *tail,
                 user_only: *user_only,
@@ -1210,14 +1280,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
     }
 
     if let Command::Member { command } = &cli.command {
-        // 只读终端库存给检出标在跑的 Agent：与 group 同一端点规则，端点不存在时不连。
-        let explicit = cli.socket_path.is_some()
-            || cli.socket_name.is_some()
-            || std::env::var_os("BERTH").is_some();
-        let socket = resolve_endpoint(cli.socket_name.as_deref(), cli.socket_path.as_deref())
-            .ok()
-            .map(LocalEndpoint::into_path)
-            .filter(|path| explicit || path.exists());
+        // 只读终端库存给检出标在跑的 Agent：与 `berth terminal` 同一端点规则，端点不存在时不连。
+        let socket = default_socket(cli.socket_name.as_deref(), cli.socket_path.as_deref());
         return member::run(command.clone(), socket.as_deref());
     }
 
@@ -1229,31 +1293,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
     }
 
     match &cli.command {
-        Command::Group { .. } | Command::Expert { .. } => {
-            // `berth project . expert …` 由 group 子命令的 expert 实现（同一套群账本与终端探测）。
-            let args: Vec<OsString> = match &cli.command {
-                Command::Expert { args } => std::iter::once(OsString::from("expert"))
-                    .chain(args.iter().cloned())
-                    .collect(),
-                Command::Group { args } => args.clone(),
-                _ => unreachable!(),
-            };
-            // 与 `berth terminal` 同一规则：显式指定（`-S` / `-L`）或在 Berth 终端里用它的端点，
-            // 否则用默认端点（SSH 进来的外部 shell 也能当场送达）。默认端点与数据实例由同一套
-            // 环境决定（dev 实例经 `bin/berth` 设 `BERTH_TMPDIR` / `BERTH_DATA_DIR`），终端引用
-            // 带实例键，别的实例的成员由 `foreign` 跳过。默认端点不存在（无 termd 的服务器）
-            // 时不连，消息排队。
-            let explicit = cli.socket_path.is_some()
-                || cli.socket_name.is_some()
-                || std::env::var_os("BERTH").is_some();
-            let socket = resolve_endpoint(cli.socket_name.as_deref(), cli.socket_path.as_deref())
-                .ok()
-                .map(LocalEndpoint::into_path)
-                .filter(|path| explicit || path.exists());
-            std::process::exit(group::run(&args, socket, gui_endpoint));
-        }
-        Command::Task(args) => {
-            std::process::exit(task::run(args));
+        Command::Group { args } => {
+            let socket = default_socket(cli.socket_name.as_deref(), cli.socket_path.as_deref());
+            std::process::exit(group::run(args, socket, gui_endpoint));
         }
         Command::Guide { check: true, .. } => {
             let problems = guide::check();
@@ -1272,26 +1314,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
             print!("{}", guide::topic(topic).map_err(CliError::user)?);
             return Ok(());
         }
-        Command::Guide { brief, .. } => {
-            // 在任务 worktree 里启动的 Agent 额外知道自己的任务与项目群。
-            let cwd = std::env::current_dir().ok();
-            let task = cwd
-                .as_deref()
-                .and_then(group::brief_lines)
-                .unwrap_or_default();
-            let expert = expert_brief().unwrap_or_default();
-            let text = include_str!("brief.md").replace(
-                "{berth}",
-                &format!("{}{task}{expert}", guide::space_brief_line()),
-            );
-            print!("{}", guide::with_supplement("brief", &tools::brief(&text)));
-            if !brief {
-                print!(
-                    "\n{}",
-                    guide::with_supplement("guide", include_str!("guide.md"))
-                );
-                print!("{}", guide::topic_index());
-            }
+        Command::Guide { .. } => {
+            print!("{}{}", guide::space_line(), expert_line().unwrap_or_default());
+            println!();
+            print!("{}", guide::overview());
             return Ok(());
         }
         Command::InstallShim => {
@@ -1304,17 +1330,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
             println!("removed {}", path.display());
             return Ok(());
         }
-        Command::Doctor => {
-            for line in shim::diagnose(gui_endpoint).map_err(CliError::from_runtime)? {
-                println!("{line}");
-            }
-            for line in guide::check() {
-                println!("guide: {line}");
-            }
-            for line in service::deployment_check() {
-                println!("deploy: {line}");
-            }
-            return Ok(());
+        Command::Doctor { device, at, trace, state, find, min_ms, no_ui, json } => {
+            let options = doctor::Options { device: device.clone(), at: at.clone(), gui: gui_endpoint.cloned(), no_ui: *no_ui };
+            let look = match (trace, state) {
+                (true, _) => doctor::Look::Trace(doctor::Filter { find: find.clone(), min_ms: *min_ms }),
+                (_, true) => doctor::Look::State { find: find.clone() },
+                _ if find.is_some() => return Err(CliError::user("--find needs --trace or --state")),
+                _ => doctor::Look::Check { json: *json },
+            };
+            return doctor::run(options, look);
         }
         _ => {}
     }
@@ -1417,7 +1441,16 @@ fn run(cli: Cli) -> Result<(), CliError> {
                         target_ref,
                         lines,
                         json,
-                    } => workspace_terminal::capture(&socket, &target_ref, lines, json).await,
+                    } => {
+                        let screen =
+                            workspace_terminal::capture(&socket, &target_ref, lines, json).await?;
+                        if json {
+                            println!("{screen}");
+                        } else {
+                            print!("{}", screen["content"].as_str().unwrap_or_default());
+                        }
+                        Ok(())
+                    }
                     TerminalCommand::Send {
                         target_ref,
                         text,
@@ -1425,10 +1458,19 @@ fn run(cli: Cli) -> Result<(), CliError> {
                         paste,
                         json,
                     } => {
-                        workspace_terminal::send(&socket, &target_ref, text, key, paste, json).await
+                        workspace_terminal::send(&socket, &target_ref, text, key, paste, json)
+                            .await?;
+                        if json {
+                            println!("{}", serde_json::json!({ "sent": true }));
+                        }
+                        Ok(())
                     }
                     TerminalCommand::Close { target_ref, json } => {
-                        workspace_terminal::close(&socket, &target_ref, json).await
+                        workspace_terminal::close(&socket, &target_ref, json).await?;
+                        if json {
+                            println!("{}", serde_json::json!({ "closed": true }));
+                        }
+                        Ok(())
                     }
                     TerminalCommand::Attach { .. } => {
                         unreachable!("attach is handled before the async runtime")
@@ -1453,15 +1495,14 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         Command::Attach { .. }
         | Command::Lock { .. }
         | Command::Group { .. }
-        | Command::Expert { .. }
-        | Command::Member { .. }
-        | Command::Task(..) => {
+        | Command::Member { .. } => {
             unreachable!("attach and lock are handled before creating the async runtime")
         }
         Command::InstallShim
         | Command::UninstallShim
-        | Command::Doctor
+        | Command::Doctor { .. }
         | Command::Guide { .. }
+        | Command::Todo { .. }
         | Command::Knowledge { .. } => {
             unreachable!("shim commands are handled before connecting to the daemon")
         }
@@ -1490,6 +1531,16 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
             unreachable!("serve/remote commands are handled before connecting to the daemon")
         }
     }
+}
+
+/// 成员列表与专家对话后台进程用的 termd 端点，与 `berth terminal` 同一规则：显式指定（`-S` / `-L`）或在 Berth
+/// 终端里用它的端点，否则用默认端点；默认端点不存在（无 termd 的服务器）时不连。
+fn default_socket(name: Option<&OsStr>, path: Option<&Path>) -> Option<PathBuf> {
+    let explicit = name.is_some() || path.is_some() || std::env::var_os("BERTH").is_some();
+    resolve_endpoint(name, path)
+        .ok()
+        .map(LocalEndpoint::into_path)
+        .filter(|path| explicit || path.exists())
 }
 
 fn parse_project_scope(value: &str) -> Result<berth_control_proto::ProjectScope, CliError> {
@@ -1966,7 +2017,7 @@ fn parse_session(value: &str) -> Result<SessionName, CliError> {
 }
 
 /// 启动栏选了专家时（pane 环境里的 `BERTH_LAUNCH_INPUTS`）：专家名。规矩放专家提示词或项目 AGENTS.md。
-fn expert_brief() -> Option<String> {
+fn expert_line() -> Option<String> {
     let inputs: serde_json::Value =
         serde_json::from_str(&std::env::var("BERTH_LAUNCH_INPUTS").ok()?).ok()?;
     let expert = berth_tool_core::paths::launch_expert_any(&inputs)?;
@@ -1995,8 +2046,8 @@ mod tests {
             (Some("codeg".into()), "berth -L s knowledge search x".into())
         );
         assert_eq!(
-            split("berth project . task list"),
-            (Some(".".into()), "berth task list".into())
+            split("berth project . session ls"),
+            (Some(".".into()), "berth session ls".into())
         );
         assert_eq!(
             split("berth project . member ls"),
@@ -2006,7 +2057,7 @@ mod tests {
         for line in [
             "berth project ls",
             "berth project codeg terminal ls",
-            "berth knowledge search project x task",
+            "berth knowledge search project x session",
         ] {
             assert_eq!(split(line), (None, line.into()));
         }
@@ -2016,22 +2067,13 @@ mod tests {
     #[test]
     fn documented_commands_parse() {
         const SOURCES: &[(&str, &str)] = &[
-            ("brief.md", include_str!("brief.md")),
-            ("guide.md", include_str!("guide.md")),
-            ("knowledge.md", include_str!("knowledge.md")),
             ("plugins.md", include_str!("plugins.md")),
             ("main.rs", include_str!("main.rs")),
-            ("task.rs", include_str!("task.rs")),
-            ("group/mod.rs", include_str!("group/mod.rs")),
-            (
-                "berth-group/watch.rs",
-                include_str!("../../../../project/berth-group/src/watch.rs"),
-            ),
             ("tools/describe.rs", include_str!("tools/describe.rs")),
         ];
         let mut checked = 0;
         let mut invalid = Vec::new();
-        for (file, text) in SOURCES {
+        for (file, text) in SOURCES.iter().copied().chain(berth_tool_core::builtin::skill_files()) {
             for command in documented_commands(text) {
                 checked += 1;
                 if let Err(error) = parse_documented(&command) {
@@ -2222,7 +2264,7 @@ mod tests {
 
     #[test]
     fn current_workspace_commands_replace_legacy_pane_commands() {
-        // 当前文件/终端只经 MCP berth_workspace_context，不再有 CLI 入口。
+        // 当前文件只经 MCP berth_list，不再有 CLI 入口。
         assert!(Cli::try_parse_from(["berth", "project", "current-file"]).is_err());
         assert!(Cli::try_parse_from(["berth", "terminal", "current"]).is_err());
         assert!(matches!(

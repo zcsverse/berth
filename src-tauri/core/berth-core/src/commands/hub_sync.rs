@@ -376,7 +376,7 @@ pub async fn reconcile_local_device_projects(
     // 遍历项目目录的 is_dir / canonicalize / 读取 .git/config 均为同步 I/O，迁入阻塞线程池。
     let node_id = membership.node_id.clone();
     let device_name = membership.device_name.clone();
-    let (desired, temporarily_unavailable) = tokio::task::spawn_blocking(move || {
+    let (desired, temporarily_unavailable) = crate::rt::spawn_blocking(move || {
         let mut desired: HashMap<String, (DeviceProjectMeta, DeviceProjectBody)> = HashMap::new();
         // O01：本机已注册但当前磁盘暂不可访问（如外接盘卸载）的目录，跳过上传但绝不误判为移除而发删除。
         let mut temporarily_unavailable: std::collections::HashSet<String> =
@@ -1037,7 +1037,7 @@ async fn publish_provider_core(
 
     // Argon2id 密钥派生属 CPU 密集型计算，迁入阻塞线程池避免卡住 Tokio worker。
     let item_id_for_enc = item_id.clone();
-    let envelope = tokio::task::spawn_blocking(move || {
+    let envelope = crate::rt::spawn_blocking(move || {
         encrypt_provider_payload(&item_id_for_enc, &passphrase, &secret_payload)
     })
     .await
@@ -1094,7 +1094,7 @@ async fn apply_provider_core(
         })?;
     // Argon2id 密钥派生属 CPU 密集型计算，迁入阻塞线程池避免卡住 Tokio worker。
     let id_for_dec = id.clone();
-    let payload = tokio::task::spawn_blocking(move || {
+    let payload = crate::rt::spawn_blocking(move || {
         decrypt_provider_payload(&id_for_dec, &passphrase, &envelope)
     })
     .await
@@ -1627,7 +1627,7 @@ pub async fn list_local_assets_core(
     home: &Path,
 ) -> Result<LocalHubAssetsSnapshot, HubSyncCommandError> {
     let base = home.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let mut snapshot = LocalHubAssetsSnapshot::default();
 
         // 1. 专家：experts/*.json

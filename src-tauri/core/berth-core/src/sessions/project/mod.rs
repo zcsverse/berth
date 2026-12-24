@@ -6,7 +6,6 @@
 
 mod cursor;
 mod discovery;
-mod overview;
 mod provider;
 mod query;
 mod reconcile;
@@ -16,8 +15,6 @@ pub use cursor::{
     clamp_project_agent_session_page_limit, ProjectAgentSessionCursor, ProjectAgentSessionDbCursor,
 };
 pub use discovery::forget_project_index;
-pub use overview::session_group_link;
-pub use overview::{project_session_overview, ProjectSessionOverview};
 pub use provider::build_agent_parser;
 pub use query::list_project_agent_sessions_core;
 pub use reconcile::{reconcile_project_agent_session_page, ProjectAgentSessionDbIdentity};

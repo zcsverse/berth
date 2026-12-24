@@ -31,7 +31,10 @@ import { createAndOpenFolderTerminal } from "@/lib/terminal/create-and-open-prim
 import { deviceOf } from "@/lib/transport/device"
 import type { UsageState } from "@/lib/transport/usage"
 import { cn } from "@/lib/utils"
-import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
+import {
+  useStatusBarLaunchStore,
+  type LaunchPreset,
+} from "@/stores/agent-launch-store"
 import {
   PANE_POPOVER_FIT,
   TAB_TOOLBAR_BUTTON,
@@ -51,6 +54,7 @@ export function AgentLaunchShelfContent({
   workingDirectory,
   folderId,
   expert,
+  session,
   onClose,
   prepareLaunch,
   launch,
@@ -60,6 +64,7 @@ export function AgentLaunchShelfContent({
   workingDirectory: string
   folderId?: number | null
   expert?: string | null
+  session?: LaunchPreset["session"]
   onClose: () => void
   prepareLaunch?: () => Promise<Record<string, string | boolean>>
   launch?: (choice: AgentLaunchChoice) => Promise<void>
@@ -82,13 +87,13 @@ export function AgentLaunchShelfContent({
     handleRemoteEnvChange,
     handleVendorChange,
     handleModelChange,
-    handleInspectSession,
     handleLaunchCli,
   } = useLaunchbar({
     workingDirectory,
     folderId,
     agentId,
     expert,
+    session,
     onLaunched: onClose,
     prepareLaunch,
     launch,
@@ -164,11 +169,6 @@ export function AgentLaunchShelfContent({
                     inline
                     value={value}
                     onChange={onChange}
-                    onInspect={
-                      item.optionsFrom === "projectSessions"
-                        ? (next) => void handleInspectSession(next)
-                        : undefined
-                    }
                   />
                 </div>
               </div>
@@ -345,6 +345,7 @@ export function AgentLaunchForm({
   workingDirectory,
   folderId,
   expert,
+  session,
   onClose,
 }: {
   agentId: string
@@ -352,6 +353,8 @@ export function AgentLaunchForm({
   folderId?: number | null
   /** 预选的专家（启动栏 `optionsFrom: "experts"` 那一项）。 */
   expert?: string | null
+  /** 要继续的会话（启动栏 `optionsFrom: "projectSessions"` 那一项）。 */
+  session?: LaunchPreset["session"]
   onClose: () => void
 }) {
   return (
@@ -363,6 +366,7 @@ export function AgentLaunchForm({
         workingDirectory={workingDirectory}
         folderId={folderId}
         expert={expert}
+        session={session}
         onClose={onClose}
       />
     </div>
@@ -425,11 +429,12 @@ export function AgentLaunchMenu() {
               />
             </div>
             <AgentLaunchForm
-              key={agentId}
+              key={`${agentId}:${preset?.session?.id ?? ""}`}
               agentId={agentId}
               workingDirectory={preset?.workingDirectory ?? target?.path ?? ""}
               folderId={preset?.folderId ?? target?.id ?? null}
               expert={preset?.expert ?? null}
+              session={preset?.session}
               onClose={closeLaunchShelf}
             />
           </div>

@@ -3,10 +3,8 @@ import {
   buildExpertTabId,
   buildHubNoteTabId,
   buildPluginPageTabId,
-  buildTaskTabId,
   buildThreadTabId,
   buildTodoTabId,
-  buildTranscriptTabId,
   DEVICES_TAB_ID,
   type BrowserWorkspaceTab,
   type DevicesWorkspaceTab,
@@ -17,11 +15,9 @@ import {
   type PluginPageWorkspaceTab,
   type ResourceFileWorkspaceTab,
   type RichDiffWorkspaceTab,
-  type TaskWorkspaceTab,
   type TextFileWorkspaceTab,
   type ThreadWorkspaceTab,
   type TodoWorkspaceTab,
-  type TranscriptWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
 import {
   resolveWorkspaceTabContext,
@@ -29,8 +25,8 @@ import {
 } from "@/lib/files/workspace-context-registry"
 import {
   registerDocument,
+  registeredDocument,
   resetDocumentContextStore,
-  useDocumentContextStore,
 } from "@/stores/document-context-store"
 
 const BASE = {
@@ -91,27 +87,6 @@ const ALL_TABS: FileWorkspaceTab[] = [
     modifiedContent: "const x = 2",
     readonly: true,
   } satisfies RichDiffWorkspaceTab,
-  {
-    ...BASE,
-    id: buildTranscriptTabId(42),
-    kind: "transcript",
-    conversationId: 42,
-    agentType: "claude_code",
-    folderId: 1,
-    title: "Fix build",
-    path: null,
-    readonly: true,
-  } satisfies TranscriptWorkspaceTab,
-  {
-    ...BASE,
-    id: buildTaskTabId(1, "task-01"),
-    kind: "task",
-    folderId: 1,
-    taskDirName: "task-01",
-    title: "Task 01",
-    path: null,
-    readonly: true,
-  } satisfies TaskWorkspaceTab,
   {
     ...BASE,
     id: buildPluginPageTabId("monitor", "overview"),
@@ -185,8 +160,8 @@ afterEach(() => {
 })
 
 describe("resolveWorkspaceTabContext", () => {
-  it("覆盖全部 13 种 FileWorkspaceTab 变体且无一遗漏", () => {
-    expect(ALL_TABS).toHaveLength(13)
+  it("覆盖全部 11 种 FileWorkspaceTab 变体且无一遗漏", () => {
+    expect(ALL_TABS).toHaveLength(11)
     const folders = [{ id: 1, path: "/repo" }]
 
     for (const tab of ALL_TABS) {
@@ -290,7 +265,7 @@ describe("resolveWorkspaceTabContext", () => {
     })
   })
 
-  it("browser / hub-note / transcript 等 live-provider 兜底不会擦除子组件已登记正文", () => {
+  it("browser / hub-note 等 live-provider 兜底不会擦除子组件已登记正文", () => {
     const hubNoteTab = ALL_TABS.find(
       (tab): tab is HubNoteWorkspaceTab => tab.kind === "hub-note"
     )!
@@ -313,7 +288,7 @@ describe("resolveWorkspaceTabContext", () => {
     expect(hostFallback.strategy).toBe("live-provider")
     registerDocument(hostFallback.document)
 
-    const current = useDocumentContextStore.getState().current?.document
+    const current = registeredDocument("hub-note:note-123")
     expect(current).toEqual({
       id: "hub-note:note-123",
       kind: "hub-note",
@@ -358,9 +333,7 @@ describe("resolveWorkspaceTabContext", () => {
         title: "Example Docs - Updated",
       }).document
     )
-    expect(useDocumentContextStore.getState().current?.document.content).toBe(
-      "Page A text"
-    )
+    expect(registeredDocument(browserTab.id)?.content).toBe("Page A text")
 
     // 导航到新 URL：清除旧页面正文，避免串页
     registerDocument(
@@ -370,7 +343,7 @@ describe("resolveWorkspaceTabContext", () => {
         title: "Other Page",
       }).document
     )
-    const afterNav = useDocumentContextStore.getState().current?.document
+    const afterNav = registeredDocument(browserTab.id)
     expect(afterNav?.url).toBe("https://example.com/other")
     expect(afterNav?.content).toBeNull()
   })

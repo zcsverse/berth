@@ -1,20 +1,18 @@
 //! `berth guide`：给 Agent 的操作说明，两层拼在一起。
 //!
-//! - 内置：随 CLI 发布（`brief.md`、`guide.md`、`knowledge.md`、`plugins.md`，以及插件接口类型
+//! - 内置：随 CLI 发布（内置 skill `berth` 的各个文件、`plugins.md`，以及插件接口类型
 //!   `plugins/berth-plugin.d.ts`），最直白的命令、格式与步骤，与 CLI 版本一致。
 //! - 用户补充：`~/.berth/guides/<主题>.md`（可没有），原样附在内置之后，用来优化 Agent 行为、补充理解；
-//!   与内置冲突时以内置为准。只有用户补充的文件也是一个主题。`brief.md` / `guide.md` 补充
-//!   `berth guide --brief` / `berth guide`。
+//!   与内置冲突时以内置为准。只有用户补充的文件也是一个主题。`guide.md` 补充 `berth guide`。
 
 use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::{Cli, Command};
+use crate::Cli;
 
-/// 内置主题（不含 brief / guide 本身）。
-const BUILTIN: &[(&str, &str)] = &[
-    ("knowledge", include_str!("knowledge.md")),
+/// 内置主题里不属于 skill 的；其余来自 [`berth_tool_core::builtin::skill_files`]。
+const EXTRA: &[(&str, &str)] = &[
     ("plugins", include_str!("plugins.md")),
     // 接口签名只有这一份：与插件仓库、官方插件引用的是同一个文件
     (
@@ -23,7 +21,15 @@ const BUILTIN: &[(&str, &str)] = &[
     ),
 ];
 /// 补充默认输出、不作为主题列出的文件名。
-const DEFAULT_PARTS: [&str; 2] = ["brief", "guide"];
+const DEFAULT_PART: &str = "guide";
+
+/// 全部内置主题：skill 里除入口外的每个文件，加上 [`EXTRA`]。
+fn builtin() -> impl Iterator<Item = (&'static str, &'static str)> {
+    berth_tool_core::builtin::skill_files()
+        .filter(|(file, _)| *file != "SKILL.md")
+        .filter_map(|(file, text)| Some((file.strip_suffix(".md")?, text)))
+        .chain(EXTRA.iter().copied())
+}
 
 fn user_dir() -> PathBuf {
     berth_tool_core::paths::berth_home_dir().join("guides")
@@ -38,7 +44,7 @@ fn supplement(topic: &str) -> Option<(PathBuf, String)> {
 }
 
 /// 内置文本后面附上 `topic` 的用户补充。
-pub(crate) fn with_supplement(topic: &str, builtin: &str) -> String {
+fn with_supplement(topic: &str, builtin: &str) -> String {
     match supplement(topic) {
         Some((path, text)) => format!(
             "{}\n\n## 用户补充（{}；与上文冲突时以上文为准）\n\n{text}\n",
@@ -59,15 +65,15 @@ fn topics() -> Vec<(String, &'static str)> {
             let name = entry.file_name().to_string_lossy().into_owned();
             name.strip_suffix(".md").map(str::to_owned)
         })
-        .filter(|name| !DEFAULT_PARTS.contains(&name.as_str()))
+        .filter(|name| name != DEFAULT_PART)
         .collect::<Vec<_>>();
-    names.extend(BUILTIN.iter().map(|(name, _)| (*name).to_owned()));
+    names.extend(builtin().map(|(name, _)| name.to_owned()));
     names.sort();
     names.dedup();
     names
         .into_iter()
         .map(|name| {
-            let builtin = BUILTIN.iter().any(|(topic, _)| *topic == name);
+            let builtin = builtin().any(|(topic, _)| topic == name);
             let source = match (builtin, supplement(&name).is_some()) {
                 (true, true) => "内置 + 用户补充",
                 (true, false) => "内置",
@@ -78,19 +84,30 @@ fn topics() -> Vec<(String, &'static str)> {
         .collect()
 }
 
-/// `berth guide --brief` 的 `{berth}` 行：按当前目录是否属于空间提示 Agent 怎么读写数据。
-pub(crate) fn space_brief_line() -> &'static str {
+/// 内置 skill 入口的正文（去掉 frontmatter）。
+fn skill_body() -> &'static str {
+    let (_, skill) = berth_tool_core::builtin::skill_files()
+        .next()
+        .expect("builtin skill has an entry file");
+    skill
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map_or(skill, |(_, body)| body.trim_start())
+}
+
+/// `berth guide` 开头：按当前目录是否属于空间提示 Agent 怎么读写数据。
+pub(crate) fn space_line() -> &'static str {
     if std::env::current_dir()
         .is_ok_and(|cwd| berth_project_core::tasks::main_project(&cwd).is_ok())
     {
-        "- 本项目属于一个空间：任务、群组在空间目录，知识库入网后全局共用，只用 `berth project . task` / `group` / `knowledge` 读写；代码仓库里旧的 `.berth/` 不再使用\n"
+        "- 本项目属于一个空间：知识库入网后全局共用，只用 `berth project . knowledge` 读写；代码仓库里旧的 `.berth/` 不再使用\n"
     } else {
-        "- 本项目不属于任何空间：需要任务或单机知识库时请用户在 Berth 里把它加进空间，不要自己创建\n"
+        "- 本项目不属于任何空间：需要单机知识库时请用户在 Berth 里把它加进空间，不要自己创建\n"
     }
 }
 
 /// 主题列表，附在 `berth guide` 末尾。
-pub(crate) fn topic_index() -> String {
+fn topic_index() -> String {
     let mut text = format!(
         "\n## 主题\n\n`berth guide <主题>` 阅读；用户补充放在 {}/<主题>.md。\n\n",
         user_dir().display()
@@ -101,12 +118,16 @@ pub(crate) fn topic_index() -> String {
     text
 }
 
+/// `berth guide`：入口、待办与终端、主题列表。
+pub(crate) fn overview() -> String {
+    let todos = builtin().find(|(name, _)| *name == "todos").map_or("", |(_, text)| text);
+    let text = with_supplement(DEFAULT_PART, &format!("{}\n{todos}", skill_body()));
+    format!("{text}{}", topic_index())
+}
+
 /// `berth guide <主题>`
 pub(crate) fn topic(name: &str) -> Result<String, String> {
-    let builtin = BUILTIN
-        .iter()
-        .find(|(topic, _)| *topic == name)
-        .map(|(_, text)| *text);
+    let builtin = builtin().find(|(topic, _)| *topic == name).map(|(_, text)| text);
     match (builtin, supplement(name)) {
         (Some(text), _) => Ok(with_supplement(name, text)),
         (None, Some((_, text))) => Ok(format!("{text}\n")),
@@ -224,7 +245,7 @@ pub(crate) fn parse_documented(command: &str) -> Result<(), String> {
     .into_iter()
     .map(|arg| arg.to_string_lossy().into_owned())
     .collect::<Vec<_>>();
-    // 正文里只提命令名（如 `berth task`、`berth terminal send`）时允许缺子命令 / 参数；带了参数就必须完整。
+    // 正文里只提命令名（如 `berth todo`、`berth terminal send`）时允许缺子命令 / 参数；带了参数就必须完整。
     let bare = argv.iter().all(|arg| {
         arg.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-') && !arg.starts_with('-')
     });
@@ -239,18 +260,7 @@ pub(crate) fn parse_documented(command: &str) -> Result<(), String> {
         }
         _ => Err(error.to_string()),
     };
-    let cli = match Cli::try_parse_from(&argv) {
-        Ok(cli) => cli,
-        Err(error) => return accept(error),
-    };
-    if let Command::Group { args } = cli.command {
-        let mut inner = vec![std::ffi::OsString::from("berth group")];
-        inner.extend(args);
-        if let Err(error) = crate::group::GroupArgs::try_parse_from(inner) {
-            return accept(error);
-        }
-    }
-    Ok(())
+    Cli::try_parse_from(&argv).map(drop).or_else(accept)
 }
 
 #[cfg(test)]
@@ -259,6 +269,10 @@ mod tests {
 
     #[test]
     fn user_supplements_follow_builtin_and_add_topics() {
+        let _lock = berth_tool_core::paths::TEST_ENV_LOCK
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("BERTH_HOME");
         std::env::set_var("BERTH_HOME", home.path());
@@ -270,7 +284,7 @@ mod tests {
             "用 `berth project . knowledge nope`\n",
         )
         .unwrap();
-        std::fs::write(guides.join("brief.md"), "").unwrap();
+        std::fs::write(guides.join("guide.md"), "").unwrap();
 
         let knowledge = topic("knowledge").unwrap();
         assert!(knowledge.starts_with("# 知识库"));
@@ -281,17 +295,25 @@ mod tests {
         assert_eq!(
             names,
             [
+                ("devices".to_owned(), "内置"),
+                ("doctor".to_owned(), "内置"),
                 ("knowledge".to_owned(), "内置 + 用户补充"),
+                ("office".to_owned(), "内置"),
                 ("plugin-api".to_owned(), "内置"),
                 ("plugins".to_owned(), "内置"),
-                ("review".to_owned(), "用户")
+                ("review".to_owned(), "用户"),
+                ("sessions".to_owned(), "内置"),
+                ("todos".to_owned(), "内置"),
             ]
         );
         assert!(topic("plugin-api")
             .unwrap()
             .contains("declare module \"berth\""));
+        let overview = overview();
+        assert!(overview.starts_with("# Berth\n"));
+        assert!(overview.contains("## 待办") && overview.contains("- office（内置）"));
         // 空补充当作没有。
-        assert_eq!(with_supplement("brief", "x"), "x");
+        assert_eq!(with_supplement("guide", "x"), "x");
         let problems = check();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("review.md"));

@@ -21,11 +21,15 @@
           "label": "接受编辑"
         },
         {
+          "value": "auto",
+          "label": "自动审查"
+        },
+        {
           "value": "bypassPermissions",
           "label": "绕过权限"
         }
       ],
-      "unattended": "bypassPermissions"
+      "unattended": "auto"
     },
     {
       "id": "effort",
@@ -59,9 +63,7 @@
       "component": "select",
       "label": "服务商",
       "optionsFrom": "providerVendor",
-      "protocols": [
-        "claude"
-      ]
+      "protocols": ["claude"]
     },
     {
       "id": "model",

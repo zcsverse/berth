@@ -11,8 +11,6 @@ import {
   type BranchDiffOptions,
   type PluginPageTabOptions,
   type ReadonlyTextPreviewOptions,
-  type TaskTabOptions,
-  type TranscriptTabOptions,
   type WorkingTreeDiffOptions,
   type WorkspaceFileOpenOptions,
   type WorkspaceRuntimeDependencies,
@@ -38,8 +36,6 @@ export interface BoundWorkspaceRuntimeActions {
     options?: WorkspaceFileOpenOptions
   ) => Promise<void>
   openReadonlyTextPreview: (options: ReadonlyTextPreviewOptions) => void
-  openTranscriptTab: (options: TranscriptTabOptions) => void
-  openTaskTab: (options: TaskTabOptions) => void
   openPluginPageTab: (options: PluginPageTabOptions) => void
   reloadOpenFileBackground: (path: string) => Promise<void>
   bumpResourceRevision: (path: string) => void
@@ -173,10 +169,6 @@ export function useWorkspaceRuntimeActions(options?: {
         workspaceRuntime.openFilePreview(path, options, deps),
       openReadonlyTextPreview: (options: ReadonlyTextPreviewOptions) =>
         workspaceRuntime.openReadonlyTextPreview(options, deps),
-      openTranscriptTab: (options: TranscriptTabOptions) =>
-        workspaceRuntime.openTranscriptTab(options, deps),
-      openTaskTab: (options: TaskTabOptions) =>
-        workspaceRuntime.openTaskTab(options, deps),
       openPluginPageTab: (options: PluginPageTabOptions) =>
         workspaceRuntime.openPluginPageTab(options, deps),
       reloadOpenFileBackground: (path: string) =>

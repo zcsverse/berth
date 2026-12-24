@@ -12,19 +12,19 @@ use crate::models::background::BackgroundAsset;
 // ─── core ops (filesystem) ──────────────────────────────────────────────
 
 pub async fn background_read_core() -> Result<Option<BackgroundAsset>, AppCommandError> {
-    tokio::task::spawn_blocking(backgrounds::read_background)
+    crate::rt::spawn_blocking(backgrounds::read_background)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
 }
 
 pub async fn background_set_core(image_base64: String) -> Result<(), AppCommandError> {
-    tokio::task::spawn_blocking(move || backgrounds::set_background(&image_base64))
+    crate::rt::spawn_blocking(move || backgrounds::set_background(&image_base64))
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
 }
 
 pub async fn background_clear_core() -> Result<(), AppCommandError> {
-    tokio::task::spawn_blocking(backgrounds::clear_background)
+    crate::rt::spawn_blocking(backgrounds::clear_background)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
 }

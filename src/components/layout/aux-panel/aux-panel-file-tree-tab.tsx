@@ -610,7 +610,9 @@ export function FileTreeTab({
     setGitSubmodulePaths(new Set())
     if (!folder?.path || !hasGitmodules) return
 
-    void readFilePreview(folder.path, ".gitmodules")
+    void readFilePreview(folder.path, ".gitmodules", {
+      expectedError: "not_found",
+    })
       .then((result) => {
         if (!canceled) setGitSubmodulePaths(parseGitmodulePaths(result.content))
       })

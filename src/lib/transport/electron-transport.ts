@@ -433,7 +433,13 @@ export class ElectronTransport implements Transport {
     if (desktop.handled) {
       return desktop.value
     }
-    return this.session.call<T>(command, args ?? {}, undefined, options?.signal)
+    return this.session.call<T>(
+      command,
+      args ?? {},
+      undefined,
+      options?.signal,
+      options?.onCall
+    )
   }
 
   async callRaw<T>(

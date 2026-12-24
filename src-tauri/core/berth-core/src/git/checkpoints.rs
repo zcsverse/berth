@@ -5,6 +5,7 @@
 //! - 包含所有已追踪修改与未忽略的新建文件（遵循 `.gitignore`，绝不打包/删除 `node_modules`/`target`）；
 //! - 恢复前默认自动创建一份 `auto: before restore` 备份点，保证回滚本身也可撤销。
 
+use crate::call_steps::TimedOutput;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,7 +100,7 @@ async fn run_git(
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
-    cmd.output().await.map_err(AppCommandError::io)
+    cmd.timed_output().await.map_err(AppCommandError::io)
 }
 
 async fn resolve_repo_root(path: &str) -> Result<PathBuf, AppCommandError> {

@@ -36,7 +36,11 @@ import {
   type PluginView,
 } from "@/lib/plugins/plugin-views"
 import { workspaceTabKey } from "@/lib/workspace/workspace-tab-placement"
-import { createTask } from "@/lib/agent/berth-tasks"
+import {
+  addPersonalTodo,
+  notifyPersonalTodosChanged,
+} from "@/lib/todos/personal-todos"
+import { openTodoTab } from "@/components/project-management/berth-tasks/todo-workspace-tabs"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import {
   looksLikeBrowserUrl,
@@ -73,7 +77,7 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
   const tTabs = useTranslations("Folder.tabs")
   const homeOver = useAppUiStore((state) => state.projectHomeOver)
   const homeShown = activeKey === "" || homeOver === activeKey
-  // 「空间」tab（软件图标）：固定在条首、不可关闭，点它切到空间首页（群对话）；设置激活时首页盖在设置上，设置 tab 留着。
+  // 「空间」tab（软件图标）：固定在条首、不可关闭，点它切到空间首页；设置激活时首页盖在设置上，设置 tab 留着。
   const showHome = showProjectHome
   // 与 Agent tab 同一外壳的图标 tab，固定在条首；尾部带全部标签菜单。新建文件跟在最后一个 tab 后面。
   const homeTab = (tabListMenu: ReactNode) => (
@@ -173,14 +177,14 @@ function NewFileMenuRow({
 }
 
 /** 在当前项目根目录新建文件并打开：输入完整文件名，或点预设类型。 */
-function NewFileButton() {
+export function NewFileButton() {
   const t = useTranslations("Folder.fileTreeTab")
   const { activeFolder } = useActiveFolder()
-  const { openFilePreview, openTaskTab } = useWorkspaceRuntimeActions()
+  const { openFilePreview } = useWorkspaceRuntimeActions()
   const [open, setOpen] = useState(false)
   const [name, setName] = useState("")
   const [creating, setCreating] = useState(false)
-  // 点了「待办」但还没写：输入框改成写想法，回车记成待办
+  // 点了「待办」但还没写：输入框改成写待办标题，回车新建
   const [todoMode, setTodoMode] = useState(false)
   const input = useRef<HTMLInputElement>(null)
   const { trackTrigger, content: paneContent } = usePaneBoundary()
@@ -243,23 +247,18 @@ function NewFileButton() {
     )
   }
 
-  // 待办：写的那句话就是想法原话（也作标题），建成「想法」后在任务页打开；不写不建
+  // 待办：写的那句话就是标题，建好后打开它；不写不建
   const createTodo = async () => {
-    const idea = name.trim()
-    if (!idea) return
-    const title = idea.split("\n")[0].slice(0, 60)
+    const title = name.trim()
+    if (!title) return
     setCreating(true)
     try {
-      const response = await createTask(activeFolder.id, { title, idea })
-      if (!response.ok) throw new Error(response.error.message)
+      const todo = await addPersonalTodo({ title })
       setOpen(false)
       setName("")
       setTodoMode(false)
-      openTaskTab({
-        folderId: activeFolder.id,
-        taskDirName: response.result.taskDirName,
-        title,
-      })
+      notifyPersonalTodosChanged({ type: "changed", id: todo.id })
+      openTodoTab(todo.id, todo.title)
     } catch (error) {
       toast.error(t("toasts.createFailed"), {
         description: toErrorMessage(error),

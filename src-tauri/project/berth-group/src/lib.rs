@@ -1,15 +1,13 @@
-//! 空间群组：消息收发、ACP 成员、派发 worker（`berth group` 与 GUI 群组视图共用）。
+//! 全局专家对话：消息收发与 ACP 成员。
 //!
-//! 账本在 `berth_project_core::tasks::group`（`<空间目录>/local/groups/`）。一个空间可以有多个群（`main` 为默认群），
-//! 每个群有自己的目录（主项目或某个 worktree），成员的 Agent 在群目录里运行；worktree 的 checkout 记录不是群。
-//! 群成员是 ACP 成员：由每个主项目一个的后台进程 `berth group watch`（[`watch`]、[`acp`]）起适配器收发；
+//! 账本在 `berth_project_core::tasks::group`（`<数据目录>/global/threads/`），一个对话在账本里叫一个群，
+//! 有自己的目录，成员的 Agent 在群目录里运行。定时待办发给专家的消息在 `routine-<待办 id>` 群里，不列进对话。
+//! 群成员是 ACP 成员：由后台进程 `berth group watch`（[`watch`]、[`acp`]）起适配器收发；
 //! 终端里的 Agent 不进群，`berth group hook` 只把它的状态写回终端（[`hook`]）。
 
 pub mod acp;
 mod deliver;
 mod hook;
-mod identity;
-mod spawn;
 mod watch;
 
 #[cfg(test)]
@@ -18,43 +16,26 @@ mod tests;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use berth_project_core::tasks::{self, group, TaskError, TaskResult};
+use berth_project_core::tasks::{global_experts, group, TaskError, TaskResult};
 use serde_json::{json, Value};
 
 pub use hook::{signal as hook_signal, Hook};
-pub use spawn::SpawnRequest;
-pub use watch::brief_lines;
 
 /// 一次调用的上下文。
 pub struct Ctx {
-    /// 空间的主项目：群与运行态按它解析到空间目录。
+    /// 全局线程目录：账本与运行态都在这里。
     pub main: PathBuf,
     /// termd 端点：后台进程按它定实例（锁、叫醒 socket），拉起时也传给它。
     pub socket: Option<PathBuf>,
     pub gui: Option<OsString>,
     /// berth CLI 可执行文件：拉起后台进程、运行插件的 `acp(ctx)` 都用它。
     pub cli: PathBuf,
-    /// 调用方所在终端（`BERTH_TARGET_REF`）；GUI 等不在终端里的调用方为 `None`。
-    pub caller: Option<String>,
 }
 
 impl Ctx {
-    pub fn new(
-        workspace: &Path,
-        socket: Option<PathBuf>,
-        gui: Option<OsString>,
-        cli: PathBuf,
-        caller: Option<String>,
-    ) -> TaskResult<Self> {
-        let main = tasks::resolve(workspace)?.main;
-        group::prepare(&main)?;
-        Ok(Self {
-            main,
-            socket,
-            gui,
-            cli,
-            caller,
-        })
+    pub fn new(root: &Path, socket: Option<PathBuf>, gui: Option<OsString>, cli: PathBuf) -> TaskResult<Self> {
+        // 叫醒 socket 按这个路径取名：宿主与后台进程要得到同一个。
+        Ok(Self { main: root.canonicalize()?, socket, gui, cli })
     }
 }
 
@@ -87,142 +68,37 @@ fn required(value: &str, flag: &str) -> TaskResult<String> {
     Ok(value.to_owned())
 }
 
-/// 群名解析：聊天群（`main`、新建的）原样；worktree 的目录名或 checkout 键（旧写法）→ 目录是它的群，没有就是 `main`。
-fn resolve(ctx: &Ctx, name: &str) -> TaskResult<String> {
+/// 现有的群与它的全部事件。
+fn existing(ctx: &Ctx, name: &str) -> TaskResult<(String, Vec<Value>)> {
+    let name = chat_group(ctx, name)?;
+    let events = group::events(&ctx.main, &name)?;
+    Ok((name, events))
+}
+
+fn chat_group(ctx: &Ctx, name: &str) -> TaskResult<String> {
     let name = group::validate_name(name)?;
-    if group::is_chat_group(&ctx.main, &name)? {
-        return Ok(name);
+    if !group::is_chat_group(&ctx.main, &name)? {
+        return Err(TaskError::new("not_found", format!("Group not found: {name}")));
     }
-    let (_, env) = group::project_group(&ctx.main, &name)?;
-    Ok(group_at(&ctx.main, Path::new(&env.worktree))?.unwrap_or_else(|| group::MAIN_GROUP.to_owned()))
-}
-
-/// 目录是 `dir` 的群（第一个）。
-pub(crate) fn group_at(main: &Path, dir: &Path) -> TaskResult<Option<String>> {
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    for name in group::chat_groups(main)? {
-        let settings = group::settings(main, &name)?;
-        // 私聊不是哪个目录的群。
-        if settings.dm.is_some() {
-            continue;
-        }
-        let cwd = settings.dir(main);
-        if cwd.canonicalize().unwrap_or(cwd) == dir {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
-}
-
-/// 目录是 `dir` 的群；没有就建一个，群名取目录名（重名编号）。`spawn --group <worktree>` 用。
-pub(crate) fn group_for_dir(ctx: &Ctx, dir: &Path) -> TaskResult<String> {
-    if let Some(name) = group_at(&ctx.main, dir)? {
-        return Ok(name);
-    }
-    let base = group::validate_name(&dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
-        .unwrap_or_else(|_| "group".to_owned());
-    let taken = group::meta(&ctx.main)?;
-    let name = std::iter::once(base.clone())
-        .chain((2..).map(|n| format!("{base}-{n}")))
-        .find(|candidate| taken["groups"].get(candidate).is_none())
-        .unwrap_or(base);
-    group::create(&ctx.main, &name)?;
-    group::set_cwd(&ctx.main, &name, Some(dir))?;
     Ok(name)
 }
 
-fn existing(ctx: &Ctx, name: &str) -> TaskResult<(String, Value, Vec<Value>)> {
-    let name = group::validate_name(name)?;
-    // 内部键照读那个账本（旧版 worktree 群只读保留）；目录名指向目录是它的群。
-    let name = if group::info(&ctx.main, &name)?.is_some() && group::has_ledger(&ctx.main, &name) {
-        name
-    } else {
-        resolve(ctx, &name)?
-    };
-    let info = group::info(&ctx.main, &name)?
-        .ok_or_else(|| TaskError::new("not_found", format!("Channel not found: {name}")))?;
-    let events = group::events(&ctx.main, &name)?;
-    Ok((name, info, events))
-}
-
-/// 写操作只进聊天群（见 [`resolve`]）；旧版 worktree 群只读。
-fn project_existing(ctx: &Ctx, name: &str) -> TaskResult<(String, Value, Vec<Value>)> {
-    let name = resolve(ctx, name)?;
-    existing(ctx, &name)
-}
-
-/// 本项目的目录（主目录与各 worktree）。
-fn project_dirs(main: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = group::envs(main)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(_, env)| PathBuf::from(env.worktree))
-        .collect();
-    dirs.push(main.to_path_buf());
-    dirs
-}
-
-/// `path` 是本项目的目录之一。
-pub(crate) fn in_project(main: &Path, path: &Path) -> bool {
-    let path = path.canonicalize().ok();
-    path.is_some() && project_dirs(main).iter().any(|dir| dir.canonicalize().ok() == path)
-}
-
-/// 空间启动预设（`<空间目录>/presets.json`）摘要，配合 `spawn --preset`。
-pub fn presets(ctx: &Ctx) -> TaskResult<Value> {
-    spawn::list_presets(&ctx.main)
-}
-
-/// `after` 之后的事件；`to` 只看发给它和发给所有人的。
-pub fn read(ctx: &Ctx, name: &str, after: u64, to: Option<&str>) -> TaskResult<Value> {
-    let (name, _, _) = existing(ctx, name)?;
-    group::read(&ctx.main, &name, after, None, 500, to)
-}
-
-/// 群成员：Agent、目录、会话 id、是否正在回答、会话是否交给了终端。
-pub fn who(ctx: &Ctx, name: &str) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
-    Ok(who_rows(ctx, &name, &events))
-}
-
-/// 群列表：各群的键、显示名、目录与在群成员（`main` 在前）。
-pub fn groups(ctx: &Ctx) -> TaskResult<Value> {
-    let rows = group::chat_groups(&ctx.main)?
-        .into_iter()
-        .map(|name| {
-            let settings = group::settings(&ctx.main, &name)?;
-            let members: Vec<String> =
-                group::members(&group::events(&ctx.main, &name)?).into_iter().map(|member| member.name).collect();
-            Ok(json!({
-                "name": name, "title": settings.title, "cwd": settings.dir(&ctx.main), "members": members, "dm": settings.dm,
-            }))
-        })
-        .collect::<TaskResult<Vec<Value>>>()?;
-    Ok(json!({ "groups": rows }))
-}
-
-/// 群目录校验：全局线程空间允许任意已存在的本机目录；项目空间须属于主项目或 worktree。
-fn group_dir(ctx: &Ctx, cwd: &Path) -> TaskResult<PathBuf> {
-    if berth_project_core::tasks::global_experts::is_global_threads_dir(&ctx.main) {
-        if !cwd.is_dir() {
-            return Err(TaskError::new(
-                "invalid_input",
-                format!("Directory does not exist: {}", cwd.display()),
-            ));
-        }
-        return Ok(cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()));
-    }
-    if !in_project(&ctx.main, cwd) {
-        return Err(TaskError::new("invalid_input", format!("{} is not a directory of this project", cwd.display())));
+/// 群目录校验：已存在的本机目录。
+fn group_dir(cwd: &Path) -> TaskResult<PathBuf> {
+    if !cwd.is_dir() {
+        return Err(TaskError::new("invalid_input", format!("Directory does not exist: {}", cwd.display())));
     }
     Ok(cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()))
 }
 
-/// 全局日常对话线程列表（自动过滤 `routine-*` 后台定时与 `main`，按最近活跃倒序排序）。
+/// 定时待办专用对话的名字前缀，后面是待办 id。
+const ROUTINE_PREFIX: &str = "routine-";
+
+/// 日常对话列表（不含 `routine-*` 后台定时），最近活跃在前。
 pub fn global_threads(ctx: &Ctx) -> TaskResult<Value> {
-    let mut rows: Vec<(String, Value)> = Vec::new();
+    let mut rows: Vec<(Option<u64>, Value)> = Vec::new();
     for name in group::chat_groups(&ctx.main)? {
-        if name == group::MAIN_GROUP || name.starts_with("routine-") {
+        if name.starts_with(ROUTINE_PREFIX) {
             continue;
         }
         let settings = group::settings(&ctx.main, &name)?;
@@ -231,7 +107,7 @@ pub fn global_threads(ctx: &Ctx) -> TaskResult<Value> {
             .into_iter()
             .map(|member| member.name)
             .collect();
-        let expert = members.first().cloned().or(settings.dm.clone());
+        let expert = members.first().cloned();
         let has_live = members
             .iter()
             .any(|m| acp::live(&ctx.main, &name, m).is_some());
@@ -254,10 +130,7 @@ pub fn global_threads(ctx: &Ctx) -> TaskResult<Value> {
         } else {
             "idle"
         };
-        let updated_at = last_event
-            .and_then(|e| text(e, "ts"))
-            .unwrap_or("")
-            .to_owned();
+        let updated_at = last_event.and_then(|e| e["timestamp_ms"].as_u64());
         let last_text = events
             .iter()
             .rev()
@@ -267,11 +140,11 @@ pub fn global_threads(ctx: &Ctx) -> TaskResult<Value> {
             .to_owned();
 
         rows.push((
-            updated_at.clone(),
+            updated_at,
             json!({
                 "name": name,
                 "title": settings.title,
-                "cwd": settings.dir(&ctx.main),
+                "cwd": settings.dir(),
                 "members": members,
                 "expert": expert,
                 "status": status,
@@ -280,38 +153,15 @@ pub fn global_threads(ctx: &Ctx) -> TaskResult<Value> {
             }),
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|b| std::cmp::Reverse(b.0));
     let threads: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
     Ok(json!({ "threads": threads }))
 }
 
-/// 与专家私聊的账本（群键 `dm-<专家>`，群条目记 `dm`）：没有就建，返回群键。它和群一样收发、按专家配置入群，
-/// 只是不在群列表里显示（GUI 按 `dm` 过滤），消息不进任何群。
-pub fn dm(ctx: &Ctx, expert: &str) -> TaskResult<Value> {
-    let all = all_experts()?;
-    let (id, _) = find_expert(&all, expert)?;
-    let name = group::validate_name(&format!("dm-{id}"))?;
-    match group::info(&ctx.main, &name)? {
-        None => match group::create_dm(&ctx.main, &name, id) {
-            Err(error) if error.code != "already_exists" => return Err(error),
-            _ => {}
-        },
-        Some(entry) if entry.get("dm").and_then(Value::as_str) != Some(id.as_str()) => {
-            return Err(TaskError::new("already_exists", format!("Group already exists: {name}")));
-        }
-        Some(_) => {}
-    }
-    Ok(json!({ "name": name }))
-}
-
-/// 新建群：`name` 是群键（也是 CLI 里的名字），`cwd` 缺省主项目。
+/// 新建群：`name` 是群键，`cwd` 缺省 `$HOME`。
 pub fn create_group(ctx: &Ctx, name: &str, title: Option<&str>, cwd: Option<&Path>) -> TaskResult<Value> {
     let name = group::validate_name(name)?;
-    // checkout 记录与群共用 groups.json 的键。
-    if group::info(&ctx.main, &name)?.is_some() {
-        return Err(TaskError::new("already_exists", format!("Group already exists: {name}")));
-    }
-    let cwd = cwd.map(|cwd| group_dir(ctx, cwd)).transpose()?;
+    let cwd = cwd.map(group_dir).transpose()?;
     group::create(&ctx.main, &name)?;
     group::set_cwd(&ctx.main, &name, cwd.as_deref())?;
     group::set_title(&ctx.main, &name, title.map(str::trim).filter(|title| !title.is_empty()))?;
@@ -326,26 +176,23 @@ pub fn rename_group(ctx: &Ctx, name: &str, title: Option<&str>) -> TaskResult<Va
     Ok(json!({ "name": name, "title": title }))
 }
 
-/// 删除群（`main` 不能删）：成员进程停掉，账本与运行态删掉，在 `retired` 留一行。
+/// 删除群：成员进程停掉，账本与运行态删掉。
 pub fn delete_group(ctx: &Ctx, name: &str) -> TaskResult<Value> {
     let name = chat_group(ctx, name)?;
-    if name == group::MAIN_GROUP {
-        return Err(TaskError::new("invalid_input", "The default group cannot be deleted"));
-    }
     group::remove(&ctx.main, &name)?;
     let _ = std::fs::remove_dir_all(group::runtime_dir(&ctx.main).join("acp").join(&name));
     watch::kick_now(ctx);
     Ok(json!({ "name": name, "deleted": true }))
 }
 
-/// 改群目录（`Some(None)` 改回主项目）。改了在群里记一条，成员下一条消息在新目录开新会话。
+/// 改群目录（`Some(None)` 改回缺省目录）。改了在群里记一条，成员下一条消息在新目录开新会话。
 pub fn configure_group(ctx: &Ctx, name: &str, cwd: Option<Option<&Path>>) -> TaskResult<Value> {
     let name = chat_group(ctx, name)?;
-    let cwd = cwd.map(|cwd| cwd.map(|cwd| group_dir(ctx, cwd)).transpose()).transpose()?;
+    let cwd = cwd.map(|cwd| cwd.map(group_dir).transpose()).transpose()?;
     if let Some(cwd) = cwd {
-        let before = group::settings(&ctx.main, &name)?.dir(&ctx.main);
+        let before = group::settings(&ctx.main, &name)?.dir();
         group::set_cwd(&ctx.main, &name, cwd.as_deref())?;
-        let after = group::settings(&ctx.main, &name)?.dir(&ctx.main);
+        let after = group::settings(&ctx.main, &name)?.dir();
         if before != after {
             group::append(
                 &ctx.main,
@@ -355,62 +202,26 @@ pub fn configure_group(ctx: &Ctx, name: &str, cwd: Option<Option<&Path>>) -> Tas
             watch::kick_now(ctx);
         }
     }
-    Ok(json!({ "name": name, "cwd": group::settings(&ctx.main, &name)?.dir(&ctx.main) }))
+    Ok(json!({ "name": name, "cwd": group::settings(&ctx.main, &name)?.dir() }))
 }
 
-/// `join --cwd`：核对群目录，不一致时报错并说明群在哪个目录运行。
-pub fn check_dir(ctx: &Ctx, name: &str, cwd: &Path) -> TaskResult<()> {
-    let name = resolve(ctx, name)?;
-    let dir = group::settings(&ctx.main, &name)?.dir(&ctx.main);
-    let same = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if same(cwd) != same(&dir) {
-        return Err(TaskError::new(
-            "invalid_input",
-            format!("Group {name} runs in {}; use `berth group settings --cwd` or a group in {}", dir.display(), cwd.display()),
-        ));
-    }
-    Ok(())
-}
-
-/// 管理操作只认聊天群的键。
-fn chat_group(ctx: &Ctx, name: &str) -> TaskResult<String> {
-    let name = group::validate_name(name)?;
-    if !group::is_chat_group(&ctx.main, &name)? {
-        return Err(TaskError::new("not_found", format!("Group not found: {name}")));
-    }
-    Ok(name)
-}
-
-/// ACP 成员入群：不占终端，由群组运行时按插件的 `acp(ctx)` 起适配器收发（docs/agent-contracts.md「群组 ACP 模式」）。
-/// 插件须在 `tool.json` 声明 `contributes.agent.acp: true`；Agent 在群目录运行（规则 4）。
-/// `inputs` 是启动栏的选择（含 `expert`），`provider` 是服务商档案 id 与模型，每次起适配器都按它们启动。
-/// `as_name` 不给时成员名取所选专家的 id（规则 3），没选专家报错；同群已有同名成员一律拒绝。
-pub fn join_acp(
+/// ACP 成员入群，成员名是专家 id：不占终端，由群组运行时按插件的 `acp(ctx)` 起适配器收发
+/// （docs/agent-contracts.md「群组 ACP 模式」）。插件须在 `tool.json` 声明 `contributes.agent.acp: true`；
+/// Agent 在群目录运行。`inputs` 是启动栏的选择（含 `expert`），`provider` 是服务商档案 id 与模型，每次起适配器都按它们启动。
+fn join_acp(
     ctx: &Ctx,
     name: &str,
-    as_name: Option<&str>,
+    author: &str,
     agent: &str,
     inputs: serde_json::Map<String, Value>,
     provider: Option<(i64, Option<String>)>,
-) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
-    let author = match as_name.map(str::trim).filter(|as_name| !as_name.is_empty()) {
-        Some(as_name) => as_name.to_owned(),
-        None => spawn::expert_of(agent, &Value::Object(inputs.clone()))
-            .ok_or_else(|| TaskError::new("invalid_input", "choose an expert: group members are experts"))?,
-    };
-    if author == group::USER {
-        return Err(TaskError::new("invalid_input", format!("{} is reserved for the user", group::USER)));
-    }
-    if group::members(&events).iter().any(|member| member.name == author) {
-        return Err(TaskError::new("conflict", format!("{author} is already a member")));
-    }
+) -> TaskResult<()> {
     acp_agent(agent)?;
     // 记下入群时的群目录（显示、交给终端用）；运行时总按群当前的目录起进程。
-    let cwd = group::settings(&ctx.main, &name)?.dir(&ctx.main);
-    let written = group::append(
+    let cwd = group::settings(&ctx.main, name)?.dir();
+    group::append(
         &ctx.main,
-        &name,
+        name,
         json!({
             "kind": "joined", "author": author, "target_ref": format!("{}{author}", acp::PREFIX),
             "agent": agent, "cwd": cwd.canonicalize().unwrap_or(cwd), "expert": inputs.get("expert"),
@@ -419,7 +230,7 @@ pub fn join_acp(
         }),
     )?;
     watch::ensure_running(ctx);
-    Ok(written)
+    Ok(())
 }
 
 /// 能以 ACP 成员入群的插件：已启用且 `tool.json` 声明 `agent.acp`。
@@ -447,7 +258,7 @@ pub fn member_settings(
     mut inputs: serde_json::Map<String, Value>,
     provider: Option<(i64, Option<String>)>,
 ) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
+    let (name, events) = existing(ctx, name)?;
     let present = group::members(&events)
         .into_iter()
         .find(|m| m.name == member)
@@ -482,7 +293,7 @@ pub fn member_settings(
 /// 服务商与会话 id。`terminal` 是打开它的终端，可先交接、开好终端后再带上（再交接一次）。
 /// `return` 交回群里，下一条消息起新进程接着同一会话（含终端里聊的）。同一会话同一时刻只在一处打开。
 pub fn control(ctx: &Ctx, name: &str, member: &str, action: &str, terminal: Option<String>) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
+    let (name, events) = existing(ctx, name)?;
     let target_ref = format!("{}{member}", acp::PREFIX);
     let Some(present) = group::members(&events).into_iter().find(|m| m.name == member && m.body(&target_ref).is_some())
     else {
@@ -512,7 +323,7 @@ pub fn control(ctx: &Ctx, name: &str, member: &str, action: &str, terminal: Opti
         }
         "stop" => json!({"kind": "system", "event": "acp_stop", "author": group::USER, "to": member}),
         "new" => {
-            let current_dir = group::settings(&ctx.main, &name)?.dir(&ctx.main);
+            let current_dir = group::settings(&ctx.main, &name)?.dir();
             acp::forget_session_for_cwd(&ctx.main, &name, member, &current_dir);
             json!({"kind": "system", "event": "acp_new", "author": group::USER, "to": member})
         }
@@ -529,13 +340,8 @@ pub fn control(ctx: &Ctx, name: &str, member: &str, action: &str, terminal: Opti
     Ok(written)
 }
 
-/// 例行发群：到点以用户身份发给 `member`（专家不在群里先入群），带 `source: routine`（不进别人的群上下文）；`key` 幂等。
-/// 成员正在回答时不发，返回 `None`。
-pub fn routine(ctx: &Ctx, member: &str, text: &str, key: &str) -> TaskResult<Option<u64>> {
-    routine_in(ctx, group::MAIN_GROUP, None, member, text, key)
-}
-
-/// 在指定群键（如全局空间下的独立 `routine-<todo_id>`）静默派发例行消息，不混入日常对话线程列表。
+/// 例行消息：到点以用户身份发给 `member`（没有这个群就建，专家不在群里先入群），带 `source: routine`
+/// （不进别人的群上下文）；`key` 幂等。成员正在回答时不发，返回 `None`。
 pub fn routine_in(
     ctx: &Ctx,
     group_name: &str,
@@ -546,14 +352,14 @@ pub fn routine_in(
 ) -> TaskResult<Option<u64>> {
     let name = group::validate_name(group_name)?;
     if group::info(&ctx.main, &name)?.is_none() {
-        let validated_cwd = cwd.map(|c| group_dir(ctx, c)).transpose()?;
+        let validated_cwd = cwd.map(group_dir).transpose()?;
         group::create(&ctx.main, &name)?;
         if let Some(dir) = validated_cwd {
             group::set_cwd(&ctx.main, &name, Some(&dir))?;
         }
     } else if let Some(target_cwd) = cwd {
-        let validated = group_dir(ctx, target_cwd)?;
-        let before = group::settings(&ctx.main, &name)?.dir(&ctx.main);
+        let validated = group_dir(target_cwd)?;
+        let before = group::settings(&ctx.main, &name)?.dir();
         if before != validated {
             group::set_cwd(&ctx.main, &name, Some(&validated))?;
             group::append(
@@ -564,7 +370,7 @@ pub fn routine_in(
         }
     }
     let events = group::events(&ctx.main, &name)?;
-    // 专家还不在群里就按三层合并后的专家配置入群（与发消息同一规则）。
+    // 专家还不在群里就按专家配置入群（与发消息同一规则）。
     admit(ctx, &name, &events, &[Some(member.to_owned())])?;
     let events = group::events(&ctx.main, &name)?;
     if !group::members(&events).iter().any(|present| present.name == member) {
@@ -584,12 +390,7 @@ pub fn routine_in(
     Ok(Some(group::seq(&written)))
 }
 
-/// 例行那条消息（`seq`）这一轮的结局（默认查 `main` 群）。
-pub fn routine_outcome(main: &Path, member: &str, seq: u64) -> TaskResult<Option<Result<String, String>>> {
-    routine_outcome_in(main, group::MAIN_GROUP, member, seq)
-}
-
-/// 指定群键的例行消息结局（供全局独立 `routine-<todo_id>` 通道使用）。
+/// 例行那条消息（`seq`）这一轮的结局；还没结束为 `None`。
 pub fn routine_outcome_in(
     main: &Path,
     group_name: &str,
@@ -611,19 +412,6 @@ pub fn routine_outcome_in(
                 _ => None,
             }
         }))
-}
-
-/// 例行连续失败：在群里告诉用户（与成员通知同形，`event: routine_failed`）。
-pub fn routine_failed(main: &Path, member: &str, text: &str) -> TaskResult<()> {
-    group::append(
-        main,
-        group::MAIN_GROUP,
-        json!({
-            "kind": "message", "source": "transcript", "event": "routine_failed", "author": member,
-            "to": group::USER, "text": text,
-        }),
-    )?;
-    Ok(())
 }
 
 /// 还没应答、那一轮也还没结束的审批请求（与群页 `pendingPermissions` 同一规则）。
@@ -650,7 +438,7 @@ pub fn pending_permissions(events: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// 空间里各群还在等用户应答的审批：`[{group, seq, member, text, dm}]`，供全局提醒。只读，不补建群：
+/// 各群还在等用户应答的审批：`[{group, seq, member, text}]`，供全局提醒。只读：
 /// 只看有成员正在一轮里（`acp/<群>/<成员>.live.json`）的群，空闲时不读账本。
 pub fn asks(main: &Path) -> TaskResult<Value> {
     let mut rows = Vec::new();
@@ -662,14 +450,13 @@ pub fn asks(main: &Path) -> TaskResult<Value> {
             .flatten()
             .flatten()
             .any(|file| file.file_name().to_string_lossy().ends_with(".live.json"));
-        if !answering || !group::has_ledger(main, &name) {
+        if !answering || !group::is_chat_group(main, &name)? {
             continue;
         }
         let events = group::events_shared(main, &name)?;
-        let dm = group::info(main, &name)?.and_then(|entry| entry.get("dm").cloned());
         for ask in pending_permissions(&events) {
             rows.push(json!({
-                "group": name, "seq": group::seq(ask), "member": ask["author"], "text": ask["text"], "dm": dm,
+                "group": name, "seq": group::seq(ask), "member": ask["author"], "text": ask["text"],
             }));
         }
     }
@@ -678,11 +465,6 @@ pub fn asks(main: &Path) -> TaskResult<Value> {
 
 /// 例行超时：成员这一轮（回答 `seq`）卡在等审批时停下这一轮（同 `control stop`），成员回到空闲、
 /// 之后的例行照常发；返回是否停了。正在输出的不动（不是卡在审批，可能只是任务长）。
-pub fn stop_stuck_routine(ctx: &Ctx, member: &str, seq: u64) -> TaskResult<bool> {
-    stop_stuck_routine_in(ctx, group::MAIN_GROUP, member, seq)
-}
-
-/// 指定群键的例行超时停顿（供全局独立 `routine-<todo_id>` 通道使用）。
 pub fn stop_stuck_routine_in(ctx: &Ctx, group_name: &str, member: &str, seq: u64) -> TaskResult<bool> {
     let events = group::events(&ctx.main, group_name)?;
     let stuck = pending_permissions(&events).iter().any(|ask| {
@@ -696,7 +478,7 @@ pub fn stop_stuck_routine_in(ctx: &Ctx, group_name: &str, member: &str, seq: u64
 
 /// 应答 ACP 成员的审批请求（`permission` 事件的 seq）；`option` 为 None 即取消。
 pub fn approve(ctx: &Ctx, name: &str, request: u64, option: Option<String>) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
+    let (name, events) = existing(ctx, name)?;
     let asked = events
         .iter()
         .find(|event| group::seq(event) == request && text(event, "event") == Some("permission"))
@@ -716,37 +498,7 @@ pub fn approve(ctx: &Ctx, name: &str, request: u64, option: Option<String>) -> T
     Ok(written)
 }
 
-/// 派发 worker：在目标项目群目录启动 Agent，任务仅作为上下文。
-pub fn spawn(ctx: &Ctx, request: SpawnRequest) -> TaskResult<Value> {
-    spawn::spawn(ctx, request)
-}
-
-/// 向主管申请变更契约。
-pub fn change(
-    ctx: &Ctx,
-    name: &str,
-    as_name: &str,
-    to: &str,
-    text: &str,
-) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
-    let author = identity::author(as_name)?;
-    let to = required(to, "--to")?;
-    let text = format!(
-        "[变更申请 · 基于 rev {}] {}",
-        group::spec_rev(&events),
-        required(text, "--text")?
-    );
-    let mut written = group::append(
-        &ctx.main,
-        &name,
-        json!({"kind": "message", "author": author, "to": to, "text": text, "intent": "change"}),
-    )?;
-    written["doorbell"] = deliver::doorbell(ctx, &name, &to);
-    Ok(written)
-}
-
-/// 后台进程主循环：ACP 成员收发、记 git 动作。
+/// 后台进程主循环：ACP 成员收发。
 pub fn watch(ctx: &Ctx) {
     watch::run(ctx);
 }
@@ -761,9 +513,9 @@ pub fn post(
     reply_to: Option<u64>,
     idempotency_key: Option<String>,
 ) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
-    let author = identity::author(author)?;
-    let text = required(text, "--text")?;
+    let (name, events) = existing(ctx, name)?;
+    let author = required(author, "author")?;
+    let text = required(text, "text")?;
     let to = to.filter(|to| !to.trim().is_empty());
     let recipients = match to {
         None if author == group::USER => recipients(&events, &text, reply_to),
@@ -794,53 +546,22 @@ pub fn post(
     Ok(first.unwrap_or_default())
 }
 
-/// 推断本机 `app_data_dir`（用于读取 `experts.local.json`）：
-/// 优先从全局线程空间根上溯两级（`data_dir/global/threads`），其次 `BERTH_DATA_DIR`，最后 `berth_home_dir()`。
-fn local_app_data_dir(main: &Path) -> PathBuf {
-    if berth_project_core::tasks::global_experts::is_global_threads_dir(main) {
-        if let Some(data_dir) = main.parent().and_then(Path::parent) {
-            return data_dir.to_path_buf();
-        }
-    }
-    if let Some(dir) = std::env::var_os("BERTH_DATA_DIR").filter(|s| !s.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    berth_tool_core::paths::berth_home_dir()
+/// 专家的运行配置（本机覆盖 > 全局默认）。本机覆盖在数据目录里，线程目录是它下面的 `global/threads`。
+fn expert_config(main: &Path, expert_id: &str) -> Option<global_experts::ExpertRuntimeConfig> {
+    let data_dir = main.parent().and_then(Path::parent).unwrap_or(main);
+    global_experts::resolve_expert_runtime(&berth_tool_core::paths::berth_home_dir(), data_dir, expert_id).effective
 }
 
-/// 解析某专家的三层合并运行配置（项目覆盖 > 本机覆盖 > 全局默认）。
-fn resolved_expert_config(
-    main: &Path,
-    project_configs: &serde_json::Map<String, Value>,
-    expert_id: &str,
-) -> berth_project_core::tasks::global_experts::ResolvedExpertRuntime {
-    let home = berth_tool_core::paths::berth_home_dir();
-    let app_data = local_app_data_dir(main);
-    let proj_override = if berth_project_core::tasks::global_experts::is_global_threads_dir(main) {
-        None
-    } else {
-        project_configs.get(expert_id)
-    };
-    berth_project_core::tasks::global_experts::resolve_expert_runtime(
-        &home,
-        &app_data,
-        expert_id,
-        proj_override,
-    )
-}
-
-/// 收件人是专家、还不在群：按三层合并配置（项目 > 本机 > 全局）自动入群，再投递。
+/// 收件人是专家、还不在群：按专家配置自动入群，再投递。
 fn admit(ctx: &Ctx, name: &str, events: &[Value], recipients: &[Option<String>]) -> TaskResult<()> {
     let present: Vec<String> = group::members(events).into_iter().map(|member| member.name).collect();
-    let project_configs = group::expert_configs(&ctx.main)?;
     let experts = all_experts()?;
     let mut joins = Vec::new();
     for to in recipients.iter().flatten() {
         if present.contains(to) || !experts.iter().any(|(id, _)| id == to) {
             continue;
         }
-        let resolved = resolved_expert_config(&ctx.main, &project_configs, to);
-        let config = resolved.effective.filter(|c| c.agent.as_deref().is_some_and(|a| !a.is_empty())).ok_or_else(|| {
+        let config = expert_config(&ctx.main, to).filter(|c| c.agent.as_deref().is_some_and(|a| !a.is_empty())).ok_or_else(|| {
             TaskError::new("invalid_input", format!("Choose an Agent for {to} on the Experts page first"))
         })?;
         joins.push((to, config));
@@ -853,7 +574,7 @@ fn admit(ctx: &Ctx, name: &str, events: &[Value], recipients: &[Option<String>])
             inputs.entry(key).or_insert_with(|| json!(to));
         }
         let provider = config.provider.map(|id| (id, config.model.clone()));
-        join_acp(ctx, name, Some(to), agent, inputs, provider)?;
+        join_acp(ctx, name, to, agent, inputs, provider)?;
     }
     Ok(())
 }
@@ -873,154 +594,7 @@ fn recipients(events: &[Value], text: &str, reply_to: Option<u64>) -> Vec<Option
     vec![replied]
 }
 
-pub fn spec(
-    ctx: &Ctx,
-    name: &str,
-    author: &str,
-    note: &str,
-    task: &str,
-) -> TaskResult<Value> {
-    let (name, _, events) = project_existing(ctx, name)?;
-    let author = identity::author(author)?;
-    let note = required(note, "--note")?;
-    let task = tasks::show(&ctx.main, Some(task))?.task_dir_name;
-    let rev = group::spec_rev(&events) + 1;
-    let mut written = group::append(
-        &ctx.main,
-        &name,
-        json!({"kind": "spec", "author": author, "rev": rev, "task": task, "note": note}),
-    )?;
-    let prd = berth_project_core::tasks::berth_dir(&ctx.main)?.join("tasks").join(&task).join("prd.md");
-    // 通知所有在岗成员按新契约继续（与 post --to 同一送达）。
-    let mut notified = Vec::new();
-    for member in group::members(&events) {
-        if member.name == author {
-            continue;
-        }
-        let text = format!(
-            "契约已更新到 rev {rev}（{}）：{note}\n按新契约继续。",
-            prd.display()
-        );
-        group::append(
-            &ctx.main,
-            &name,
-            json!({"kind": "message", "author": author, "to": member.name, "text": text}),
-        )?;
-        notified.push(json!({"to": member.name, "doorbell": deliver::doorbell(ctx, &name, &member.name)}));
-    }
-    written["notified"] = json!(notified);
-    Ok(written)
-}
-
-/// 专家（`$BERTH_HOME/experts`）、它在本空间的配置（`config`，未配置为 null）与以它入群的成员（各群的，带 `group`）；
-/// `id` 给定时只看它。
-pub fn experts(ctx: &Ctx, id: Option<&str>) -> TaskResult<Value> {
-    let all = all_experts()?;
-    let configs = group::expert_configs(&ctx.main)?;
-    let mut rows: Vec<Value> = Vec::new();
-    for name in group::chat_groups(&ctx.main)? {
-        let events = group::events(&ctx.main, &name)?;
-        for mut row in who_rows(ctx, &name, &events)["participants"].as_array().cloned().unwrap_or_default() {
-            row["group"] = json!(name);
-            rows.push(row);
-        }
-    }
-    let members = |expert: &str| -> Vec<Value> { rows.iter().filter(|row| row["expert"] == expert).cloned().collect() };
-    let Some(id) = id else {
-        let rows: Vec<Value> = all
-            .iter()
-            .map(|(id, name)| {
-                let resolved = resolved_expert_config(&ctx.main, &configs, id);
-                json!({
-                    "id": id,
-                    "name": name,
-                    "config": resolved.effective,
-                    "source": resolved.source,
-                    "globalConfig": resolved.global_config,
-                    "localOverride": resolved.local_override,
-                    "projectOverride": resolved.project_override,
-                    "members": members(id).len()
-                })
-            })
-            .collect();
-        return Ok(json!({ "experts": rows }));
-    };
-    let (id, name) = find_expert(&all, id)?;
-    let resolved = resolved_expert_config(&ctx.main, &configs, id);
-    Ok(json!({
-        "id": id,
-        "name": name,
-        "config": resolved.effective,
-        "source": resolved.source,
-        "globalConfig": resolved.global_config,
-        "localOverride": resolved.local_override,
-        "projectOverride": resolved.project_override,
-        "members": members(id)
-    }))
-}
-
 fn all_experts() -> TaskResult<Vec<(String, String)>> {
     berth_tool_core::paths::experts(&berth_tool_core::paths::berth_home_dir())
         .map_err(|message| TaskError::new("invalid_input", message))
-}
-
-fn find_expert<'a>(all: &'a [(String, String)], id: &str) -> TaskResult<&'a (String, String)> {
-    all.iter()
-        .find(|(expert, _)| expert == id)
-        .ok_or_else(|| TaskError::new("not_found", format!("No expert {id} (see `expert ls`)")))
-}
-
-/// 专家页「Agent / 模型」：存进本空间的专家配置（所有群共用），并对它已在的每个群记 `acp_settings`
-/// （[`member_settings`]，下一条消息切换）。在终端里打开着的群跳过，交回后再存一次才生效。
-/// `inputs` 是该 Agent 启动栏的选择，专家项由这里按启动栏填上。返回配置与已切换的群。
-pub fn set_expert(
-    ctx: &Ctx,
-    expert: &str,
-    agent: &str,
-    mut inputs: serde_json::Map<String, Value>,
-    provider: Option<(i64, Option<String>)>,
-) -> TaskResult<Value> {
-    let (expert, _) = find_expert(&all_experts()?, expert.trim())?.clone();
-    acp_agent(agent)?;
-    let key = berth_tool_core::paths::expert_input(&berth_tool_core::paths::tools_root().join(agent))
-        .ok_or_else(|| TaskError::new("invalid_input", format!("{agent} has no expert option in its launchbar")))?;
-    inputs.insert(key, json!(expert));
-    let config = json!({
-        "agent": agent, "inputs": inputs, "provider": provider.as_ref().map(|(id, _)| id),
-        "model": provider.as_ref().and_then(|(_, model)| model.as_ref()),
-    });
-    group::set_expert_config(&ctx.main, &expert, Some(config.clone()))?;
-    let mut groups = Vec::new();
-    for name in group::chat_groups(&ctx.main)? {
-        match member_settings(ctx, &name, &expert, agent, inputs.clone(), provider.clone()) {
-            Ok(_) => groups.push(name),
-            // 不在这个群，或会话在终端里。
-            Err(error) if matches!(error.code, "not_found" | "conflict") => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(json!({ "expert": expert, "config": config, "groups": groups }))
-}
-
-/// 群 `name` 在群的成员（`berth group who`、专家列表）。
-pub fn who_rows(ctx: &Ctx, name: &str, events: &[Value]) -> Value {
-    let rows: Vec<Value> = group::members(events)
-        .into_iter()
-        .filter_map(|member| {
-            let joined = acp::joined(events, name, &member)?;
-            let target_ref = format!("{}{}", acp::PREFIX, member.name);
-            Some(json!({
-                "name": member.name,
-                "label": member.label,
-                "joined_at": member.joined_at,
-                "agent": joined.agent,
-                "cwd": joined.cwd,
-                "expert": joined.inputs.get("expert"),
-                "session_id": group::bound_session_in(&ctx.main, name, events, &target_ref),
-                "busy": acp::live(&ctx.main, name, &member.name).is_some(),
-                "handed": acp::handed(events, &member.name).map(|event| event["terminal"].clone()),
-            }))
-        })
-        .collect();
-    json!({ "participants": rows })
 }

@@ -1,0 +1,201 @@
+{
+ "messages": [
+  {
+   "id": "m1",
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "<user_input mode=\"act\">把 a.txt 的 1 改成 2</user_input>"
+    }
+   ],
+   "ts": 1767323041000
+  },
+  {
+   "id": "m2",
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "<mode_notice>注入的说明</mode_notice>"
+    }
+   ],
+   "ts": 1767323042000
+  },
+  {
+   "id": "m3",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "thinking": "…"
+    },
+    {
+     "type": "tool_use",
+     "id": "c1",
+     "name": "run_commands",
+     "input": {
+      "commands": [
+       "ls"
+      ]
+     }
+    }
+   ],
+   "ts": 1767323043000
+  },
+  {
+   "id": "m4",
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "c1",
+     "content": "[{\"query\":\"ls\",\"result\":\"a.txt\",\"success\":true}]"
+    }
+   ],
+   "ts": 1767323044000
+  },
+  {
+   "id": "m6",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "c2",
+     "name": "editor",
+     "input": {
+      "path": "/tmp/p/a.txt",
+      "old_text": "1",
+      "new_text": "2"
+     }
+    }
+   ],
+   "ts": 1767323046000
+  },
+  {
+   "id": "m7",
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "c2",
+     "content": "[{\"query\":\"a.txt\",\"result\":\"ok\",\"success\":true}]"
+    }
+   ],
+   "ts": 1767323047000
+  },
+  {
+   "id": "m8",
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "<user_input mode=\"act\">再提交一次</user_input>"
+    }
+   ],
+   "ts": 1767323048000
+  },
+  {
+   "id": "m9",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "c3",
+     "name": "run_commands",
+     "input": {
+      "commands": [
+       "git commit -am 改成2"
+      ]
+     }
+    }
+   ],
+   "ts": 1767323049000
+  },
+  {
+   "id": "m10",
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "c3",
+     "content": [
+      {
+       "query": "git commit -am 改成2",
+       "result": "[dev 1a2b3c4] 改成2",
+       "success": true
+      }
+     ]
+    }
+   ],
+   "ts": 1767323050000
+  },
+  {
+   "id": "m11",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "c4",
+     "name": "run_commands",
+     "input": {
+      "commands": [
+       "cat missing"
+      ]
+     }
+    }
+   ],
+   "ts": 1767323051000
+  },
+  {
+   "id": "m12",
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "c4",
+     "content": "[{\"query\":\"cat missing\",\"result\":\"No such file\",\"success\":false}]"
+    }
+   ],
+   "ts": 1767323052000
+  },
+  {
+   "id": "m13",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "c5",
+     "name": "spawn_agent",
+     "input": {
+      "task": "检查 a.txt"
+     }
+    }
+   ],
+   "ts": 1767323053000
+  },
+  {
+   "id": "m14",
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "c5",
+     "content": "没问题"
+    }
+   ],
+   "ts": 1767323054000
+  },
+  {
+   "id": "m16",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "改好了"
+    }
+   ],
+   "ts": 1767323056000
+  }
+ ]
+}

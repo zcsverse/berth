@@ -197,4 +197,45 @@ describe("useOpenFileTabsWatch", () => {
       ])
     })
   })
+
+  it("a root containing other projects is not watched as a whole", async () => {
+    const getStore = vi
+      .spyOn(workspaceStateStore, "getWorkspaceStateStore")
+      .mockReturnValue({
+        acquire: vi.fn(() => 1),
+        release: vi.fn(),
+        subscribeEnvelopes: vi.fn(() => () => {}),
+      } as never)
+
+    const inHome = textTabFixture("t1", "/home/me/.app/notes/a.ts")
+    const inProject = textTabFixture("t2", "/home/me/repo/src/x.ts")
+    const tabs = [inHome, inProject]
+
+    renderHook(() =>
+      useOpenFileTabsWatch({
+        fileTabs: tabs,
+        fileTabsRef: { current: tabs },
+        activeFileTabIdRef: { current: "t1" },
+        activeFileTab: inHome,
+        allFolders: [
+          { id: 1, path: "/home/me" },
+          { id: 2, path: "/home/me/repo" },
+        ],
+        openFilePreview: vi.fn(),
+        closeFileTab: vi.fn(),
+        bumpResourceRevision: vi.fn(),
+        applyExternalReload: vi.fn(),
+        markTabsStale: vi.fn(),
+        markTabsStaleBatch: vi.fn(),
+        rejectFileTab: vi.fn(),
+        enqueueExternalConflict: vi.fn(),
+        consumeSelfWriteEcho: vi.fn(() => false),
+      })
+    )
+
+    expect(getStore.mock.calls).toEqual([
+      ["/home/me/.app/notes"],
+      ["/home/me/repo"],
+    ])
+  })
 })

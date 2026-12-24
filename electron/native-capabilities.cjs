@@ -1,5 +1,6 @@
 "use strict"
 
+const { execFile } = require("node:child_process")
 const fs = require("node:fs")
 const path = require("node:path")
 const { fileURLToPath, pathToFileURL } = require("node:url")
@@ -150,66 +151,102 @@ function formatMacPlistPaths(paths) {
   )
 }
 
+/** 系统原始格式在 Electron 剪贴板里的类型名。 */
+function nativeClipboardFormat(format) {
+  return `electron application/osclipboard;format="${format}"`
+}
+
+/** 读一种格式；系统标准类型直接叫原名，其余走原始格式。做法取自 Orca 的 clipboard-formats。 */
+async function readClipboardFormat(items, format) {
+  for (const type of [format, nativeClipboardFormat(format)]) {
+    const item = items.find((entry) => entry.types.includes(type))
+    if (!item) continue
+    return Buffer.from(await (await item.getType(type)).arrayBuffer())
+  }
+  return Buffer.alloc(0)
+}
+
 /**
  * 从系统剪贴板读取文件路径列表（macOS NSFilenamesPboardType / Linux text/uri-list）。
  */
-function readClipboardFiles(clipboard, platform = process.platform) {
+async function readClipboardFiles(clipboard, platform = process.platform) {
   if (!clipboard) return []
+  const items = await clipboard.read()
+  const read = (format) => readClipboardFormat(items, format)
   if (platform === "darwin") {
-    const buf = clipboard.readBuffer("NSFilenamesPboardType")
-    if (buf && buf.length > 0) {
-      const parsed = parseMacPlistPaths(buf.toString("utf8"))
-      if (parsed.length > 0) return parsed
-    }
-    const fileUrl = clipboard.read("public.file-url")
-    return parseFileUriList(fileUrl)
+    const plist = await read("NSFilenamesPboardType")
+    const parsed = parseMacPlistPaths(plist.toString("utf8"))
+    if (parsed.length > 0) return parsed
+    return parseFileUriList((await read("public.file-url")).toString("utf8"))
   }
   if (platform === "win32") {
-    const buf = clipboard.readBuffer("FileNameW")
-    if (buf && buf.length > 0) {
-      const text = buf.toString("ucs2").replace(/\0+$/, "")
-      if (text) return [text]
-    }
+    const text = (await read("FileNameW")).toString("ucs2").replace(/\0+$/, "")
+    if (text) return [text]
   }
   // Linux 及兜底：优先读 text/uri-list，其次 x-special/gnome-copied-files
-  const uriBuf = clipboard.readBuffer("text/uri-list")
-  if (uriBuf && uriBuf.length > 0) {
-    const parsed = parseFileUriList(uriBuf.toString("utf8"))
+  for (const format of ["text/uri-list", "x-special/gnome-copied-files"]) {
+    const parsed = parseFileUriList((await read(format)).toString("utf8"))
     if (parsed.length > 0) return parsed
-  }
-  const gnomeBuf = clipboard.readBuffer("x-special/gnome-copied-files")
-  if (gnomeBuf && gnomeBuf.length > 0) {
-    return parseFileUriList(gnomeBuf.toString("utf8"))
   }
   return []
 }
 
 /**
- * 将文件路径列表写入系统剪贴板。
+ * 将文件路径列表写入系统剪贴板。各格式放进同一次写入：分开写后一次会清掉前一次。
  */
-function writeClipboardFiles(clipboard, paths, platform = process.platform) {
+async function writeClipboardFiles(
+  { clipboard, ClipboardItem },
+  paths,
+  platform = process.platform
+) {
   if (!clipboard || !Array.isArray(paths)) return
   const normalized = paths
     .filter((p) => typeof p === "string" && p.trim())
     .map((p) => path.resolve(p))
   if (normalized.length === 0) return
 
+  const formats = {}
   if (platform === "darwin") {
-    const plist = formatMacPlistPaths(normalized)
-    clipboard.writeBuffer("NSFilenamesPboardType", Buffer.from(plist, "utf8"))
-    return
+    formats.NSFilenamesPboardType = formatMacPlistPaths(normalized)
+  } else {
+    const uriList = formatFileUriList(normalized)
+    if (!uriList) return
+    formats["text/uri-list"] = `${uriList}\r\n`
+    if (platform === "linux") {
+      formats["x-special/gnome-copied-files"] =
+        `copy\n${uriList.replace(/\r\n/g, "\n")}`
+    }
   }
+  await clipboard.write([
+    new ClipboardItem(
+      Object.fromEntries(
+        Object.entries(formats).map(([format, text]) => [
+          nativeClipboardFormat(format),
+          new Blob([text]),
+        ])
+      )
+    ),
+  ])
+}
 
-  const uriList = formatFileUriList(normalized)
-  if (!uriList) return
-  clipboard.writeBuffer("text/uri-list", Buffer.from(`${uriList}\r\n`, "utf8"))
-  if (platform === "linux") {
-    const gnomePayload = `copy\n${uriList.replace(/\r\n/g, "\n")}`
-    clipboard.writeBuffer(
-      "x-special/gnome-copied-files",
-      Buffer.from(gnomePayload, "utf8")
-    )
-  }
+/** 经 osascript 发 macOS 通知；内容作为参数传入，不拼进脚本。 */
+function sendMacNotification(title, body) {
+  execFile(
+    "osascript",
+    [
+      "-e",
+      "on run argv",
+      "-e",
+      "display notification (item 2 of argv) with title (item 1 of argv)",
+      "-e",
+      "end run",
+      title,
+      typeof body === "string" ? body : "",
+    ],
+    (error) => {
+      if (error) console.warn(`[electron] osascript 通知失败：${error.message}`)
+    }
+  )
 }
 
 /**
@@ -459,6 +496,20 @@ function registerPowerMonitorEvents({ powerMonitor, getMainWindow } = {}) {
   }
 }
 
+/** 窗口画面（含内置网页）写成只有本人能读的 PNG；文件由调用方指定，必须还不存在。 */
+async function captureWindow(win, file) {
+  const unavailable = (message) =>
+    Object.assign(new Error(message), { code: "UNAVAILABLE" })
+  if (!win || win.isDestroyed()) throw unavailable("Berth has no window open")
+  // 不替用户把窗口弹出来：截到的必须是眼前的样子。
+  if (!win.isVisible() || win.isMinimized())
+    throw unavailable("the Berth window is hidden or minimized")
+  const image = await win.webContents.capturePage()
+  if (image.isEmpty()) throw unavailable("the Berth window has nothing drawn")
+  await fs.promises.writeFile(file, image.toPNG(), { mode: 0o600, flag: "wx" })
+  return image.getSize()
+}
+
 /**
  * 统一注册全部受安全校验保护的原生桌面 IPC 处理器。
  */
@@ -469,18 +520,22 @@ function registerNativeIpcHandlers(deps) {
     shell,
     dialog,
     clipboard,
+    ClipboardItem,
     nativeImage,
     nativeTheme,
     Notification,
     getMainWindow,
     getHostInfo,
     getBrowserManager,
+    getBrowserFeatures,
     triggerWindowReload,
     setTrayLocale,
     stopHostGracefully,
     updateController,
     confirmLeave = async () => true,
     onRequestQuit,
+    platform = process.platform,
+    sendFallbackNotification = sendMacNotification,
   } = deps
 
   const secureHandle = (channel, handler) => {
@@ -643,7 +698,8 @@ function registerNativeIpcHandlers(deps) {
     }
   })
 
-  // 系统对话框
+  // 系统对话框。不给起始目录时 Electron 43 起总是打开「下载」，这里接着上次选的目录。
+  let lastDialogDir
   secureHandle("berth:dialog-open", async (_event, win, options = {}) => {
     const opts = options && typeof options === "object" ? options : {}
     const properties = [opts.directory ? "openDirectory" : "openFile"]
@@ -653,7 +709,7 @@ function registerNativeIpcHandlers(deps) {
     const result = await dialog.showOpenDialog(win, {
       title: typeof opts.title === "string" ? opts.title : undefined,
       defaultPath:
-        typeof opts.defaultPath === "string" ? opts.defaultPath : undefined,
+        typeof opts.defaultPath === "string" ? opts.defaultPath : lastDialogDir,
       filters: Array.isArray(opts.filters) ? opts.filters : undefined,
       properties,
     })
@@ -664,6 +720,7 @@ function registerNativeIpcHandlers(deps) {
     ) {
       return null
     }
+    lastDialogDir = path.dirname(result.filePaths[0])
     return opts.multiple ? result.filePaths : result.filePaths[0]
   })
 
@@ -672,12 +729,13 @@ function registerNativeIpcHandlers(deps) {
     const result = await dialog.showSaveDialog(win, {
       title: typeof opts.title === "string" ? opts.title : undefined,
       defaultPath:
-        typeof opts.defaultPath === "string" ? opts.defaultPath : undefined,
+        typeof opts.defaultPath === "string" ? opts.defaultPath : lastDialogDir,
       filters: Array.isArray(opts.filters) ? opts.filters : undefined,
     })
     if (result.canceled || !result.filePath) {
       return null
     }
+    lastDialogDir = path.dirname(result.filePath)
     return result.filePath
   })
 
@@ -710,7 +768,7 @@ function registerNativeIpcHandlers(deps) {
   })
 
   secureHandle("berth:file-clipboard-write", (_event, _win, paths) => {
-    writeClipboardFiles(clipboard, paths)
+    return writeClipboardFiles({ clipboard, ClipboardItem }, paths)
   })
 
   // 系统通知
@@ -724,6 +782,11 @@ function registerNativeIpcHandlers(deps) {
       const notification = new Notification({
         title,
         body: typeof body === "string" ? body : undefined,
+      })
+      // Electron 42 起 macOS 系统通知要求正式签名，临时签名的安装包会走到这里
+      notification.once?.("failed", (_failed, error) => {
+        console.warn(`[electron] 系统通知发送失败：${error}`)
+        if (platform === "darwin") sendFallbackNotification(title, body)
       })
       notification.show()
     }
@@ -771,6 +834,28 @@ function registerNativeIpcHandlers(deps) {
       return await bm.handleAction(action, safePayload, "main")
     }
   )
+
+  // 单独的通道：密码只给主界面，Agent / 远程走的 browser-action 碰不到
+  secureHandle("berth:browser-passwords", (_event, _win, command, args) => {
+    const features = getBrowserFeatures?.()
+    if (!features) {
+      const err = new Error("Embedded browser is not available")
+      err.code = "UNAVAILABLE"
+      throw err
+    }
+    return features.passwords(command, args)
+  })
+
+  // 回答网页的提问（权限、登录框、证书）同样只给主界面，免得 Agent 替用户点允许
+  secureHandle("berth:browser-page", (_event, _win, command, args) => {
+    const features = getBrowserFeatures?.()
+    if (!features) {
+      const err = new Error("Embedded browser is not available")
+      err.code = "UNAVAILABLE"
+      throw err
+    }
+    return features.page(command, args)
+  })
 }
 
 /**
@@ -951,6 +1036,7 @@ function shouldInjectHostAuthHeader(details, mainWindow) {
 }
 
 module.exports = {
+  captureWindow,
   TRANSPARENT_1X1_PNG_DATA_URL,
   ALLOWED_MAIN_WINDOW_PERMISSIONS,
   isTrustedSender,

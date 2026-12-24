@@ -476,7 +476,10 @@ async fn describe_remote_pane(
         pane_id,
         generation,
         agent_id: command.and_then(|cmd| berth_tool_core::paths::launch_tool_id(cmd)),
-        session_id: command.and_then(|cmd| berth_tool_core::paths::launch_session_id(cmd)),
+        // Agent 自己上报的在前（`插件 会话 进程号`）：新开的、中途换过的会话，启动命令里都没有。
+        session_id: pane_info
+            .and_then(|pane| pane.agent.session.split(' ').nth(1).map(str::to_owned))
+            .or_else(|| command.and_then(|cmd| berth_tool_core::paths::launch_session_id(cmd))),
         launch_inputs: command.and_then(|cmd| berth_tool_core::paths::launch_inputs(cmd)),
         agent_signal: pane_info.and_then(|pane| agent_signal(&pane.agent)),
         foreground_command: pane_info.and_then(|pane| pane.foreground_command.clone()),

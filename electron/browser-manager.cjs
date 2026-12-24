@@ -11,9 +11,15 @@ const {
   fetchImageWithSession,
   buildExtractArticleScript,
 } = require("./article-extractor.cjs")
+const { buildBrowserContextMenu } = require("./browser-context-menu.cjs")
 
 const DEFAULT_PARTITION = "persist:berth-browser"
 const DEFAULT_URL = "https://www.google.com"
+// 网页刚建出时的地址；真正的地址由主进程校验后加载
+const GUEST_BLANK_URL = "about:blank"
+const GUEST_MOUNT_TIMEOUT_MS = 10_000
+// 隐藏网页在一次操作结束后继续出画面的时长
+const PAINT_LINGER_MS = 1_000
 const DEFAULT_EVAL_TIMEOUT_MS = 10_000
 const MAX_FETCH_TIMEOUT_MS = 30_000
 const MAX_CONSOLE_LOGS = 100
@@ -94,6 +100,21 @@ const CONTROL_ACTIONS = new Set([
   "close",
 ])
 
+// 网页还没接上也能做的动作（open 自己会等）
+const UNMOUNTED_ACTIONS = new Set([
+  "open",
+  "close",
+  "list",
+  "bounds",
+  "pin",
+  "console",
+  "attach_guest",
+  "list_guests",
+])
+
+// 截图与输入要求网页正在出画面（Agent 的动作另由 activeAutomationOps 判断）
+const PAINTED_ACTIONS = new Set(["screenshot", "mouse", "input"])
+
 // 页面弹着原生对话框时，在页面里执行的脚本全部卡住，这些动作要先 handle_dialog
 const PAGE_SCRIPT_ACTIONS = new Set([
   "snapshot",
@@ -133,7 +154,71 @@ const REMOTE_ACTIONS = new Set([
   "screenshot",
   "mouse",
   "input",
+  "streamControl",
 ])
+
+// CDP 修饰键位（远程端沿用）→ sendInputEvent 的名字
+const INPUT_MODIFIERS = [
+  [1, "alt"],
+  [2, "control"],
+  [4, "meta"],
+  [8, "shift"],
+]
+
+/** 远程投屏的一条鼠标/键盘指令 → 要依次发给网页的输入事件。 */
+function toInputEvents(control) {
+  const modifiers = INPUT_MODIFIERS.filter(
+    ([bit]) => (control.modifiers ?? 0) & bit
+  ).map(([, name]) => name)
+  if (control.type === "key") {
+    const { key } = control
+    // DOM 的方向键叫 ArrowUp，sendInputEvent 叫 Up；空格同理
+    const keyCode = key === " " ? "Space" : key.replace(/^Arrow/, "")
+    if (control.kind === "up") return [{ type: "keyUp", keyCode, modifiers }]
+    const text = key === "Enter" ? "\r" : control.text
+    // Ctrl/Meta 组合键是快捷键，不能再产生文字
+    const typed = text && !((control.modifiers ?? 0) & 6)
+    return [
+      { type: "keyDown", keyCode, modifiers },
+      ...(typed ? [{ type: "char", keyCode: text, modifiers }] : []),
+    ]
+  }
+  const at = {
+    x: Math.max(0, Math.round(control.x ?? 0)),
+    y: Math.max(0, Math.round(control.y ?? 0)),
+    modifiers,
+  }
+  if (control.kind === "wheel")
+    return [
+      {
+        ...at,
+        type: "mouseWheel",
+        // 与 DOM 的滚动方向相反
+        deltaX: -Math.round(control.deltaX ?? 0),
+        deltaY: -Math.round(control.deltaY ?? 0),
+        canScroll: true,
+      },
+    ]
+  const held = control.buttons ?? 0
+  if (control.kind === "move") {
+    if (held & 1) modifiers.push("leftButtonDown")
+    return [{ ...at, type: "mouseMove" }]
+  }
+  const press = {
+    ...at,
+    button: ["middle", "right"].includes(control.button)
+      ? control.button
+      : "left",
+    clickCount: Math.max(1, control.clickCount ?? 1),
+  }
+  if (control.kind === "down") return [{ ...press, type: "mouseDown" }]
+  if (control.kind === "up") return [{ ...press, type: "mouseUp" }]
+  return [
+    { ...at, type: "mouseMove" },
+    { ...press, type: "mouseDown" },
+    { ...press, type: "mouseUp" },
+  ]
+}
 
 // 提取页面正文、链接、输入控件与 @eN 可交互引用的快照脚本
 const SNAPSHOT_SCRIPT = `(() => {
@@ -378,6 +463,30 @@ function navigateHistory(wc, direction) {
   }
 }
 
+/**
+ * 打开地址，等加载完。加载被打断（停止、关标签、改开别的地址、转成下载）不算失败；
+ * 断网、域名错误等照常抛出。打断时 loadURL 也会 reject（ERR_ABORTED / ERR_FAILED），
+ * 与真失败的区别是没有主框架的 did-fail-load。
+ */
+async function loadPage(entry, url) {
+  const wc = entry.view.webContents
+  let failed = false
+  const onFail = (_event, _code, _description, _url, isMainFrame) => {
+    if (isMainFrame) failed = true
+  }
+  wc.on?.("did-fail-load", onFail)
+  entry.blockedRedirect = false
+  try {
+    await wc.loadURL(url)
+  } catch (error) {
+    if (entry.blockedRedirect || failed) throw error
+    if (error?.code !== "ERR_ABORTED" && error?.code !== "ERR_FAILED")
+      throw error
+  } finally {
+    if (!wc.isDestroyed?.()) wc.off?.("did-fail-load", onFail)
+  }
+}
+
 /** 规范化用户排除休眠的站点主机名列表。 */
 function normalizeExcludeHosts(hosts) {
   if (!Array.isArray(hosts)) return []
@@ -416,15 +525,10 @@ function isHostExcluded(rawUrl, excludeHosts) {
   return false
 }
 
-function destroyView(win, view) {
-  if (!view) return
-  try {
-    if (win && !win.isDestroyed?.()) win.contentView?.removeChildView?.(view)
-  } catch {}
+function destroyView(view) {
   try {
     const wc = view?.webContents
     if (wc && !wc.isDestroyed?.()) {
-      if (wc.isDevToolsOpened?.()) wc.closeDevTools?.()
       if (typeof wc.close === "function") wc.close()
       else wc.destroy?.()
     }
@@ -432,7 +536,8 @@ function destroyView(win, view) {
 }
 
 /**
- * 创建内置浏览器管理器（基于 Electron 官方 WebContentsView）。
+ * 创建内置浏览器管理器。网页是主窗口里的 `<webview>`：本模块决定何时要、何时不要，
+ * 由渲染端固定层（src/components/browser/browser-guest-layer.tsx）建出并贴到面板上。
  * 严格实现 electron/contracts.d.ts 中的 BrowserManagerApi。
  */
 function createBrowserManager({
@@ -442,11 +547,16 @@ function createBrowserManager({
   partition = DEFAULT_PARTITION,
   blockedOrigins = [],
   hostBaseUrl = "",
+  getLocale = () => "",
   sleepPolicy: initialSleepPolicy = {},
+  // 网页里唯一的 Berth 脚本（识别登录表单、填充密码）；与网页脚本隔离，只在顶层页面运行
+  guestPreload,
+  onGuestAttached = () => {},
   dirtyExemptionInitialBackoffMs = DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS,
   dirtyExemptionMaxBackoffMs = DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS,
 } = {}) {
-  const { WebContentsView, session } = injectedElectron || require("electron")
+  const { WebContentsView, webContents, session, Menu, clipboard } =
+    injectedElectron || require("electron")
   const emitEvent =
     typeof sendBrowserEvent === "function" ? sendBrowserEvent : () => {}
 
@@ -474,6 +584,7 @@ function createBrowserManager({
 
   const tabs = new Map()
   const webContentsToTab = new Map()
+  const injectingInput = new WeakSet()
   const streams = new Map()
   // 按 tabId 共享抓帧管线，避免多路观看同一 Tab 时重复 capturePage() 与 JPEG 编码
   const tabPipelines = new Map()
@@ -608,19 +719,49 @@ function createBrowserManager({
   }
   browserSession?.on?.("will-download", onWillDownload)
 
-  // 严格安全隔离：独立 partition、零 preload、禁止 nodeIntegration、强制沙箱与上下文隔离
+  // 严格安全隔离：独立 partition、不带 preload、禁止 nodeIntegration、强制沙箱与上下文隔离
+  const isolatedPreferences = {
+    partition,
+    preload: undefined,
+    nodeIntegration: false,
+    contextIsolation: true,
+    sandbox: true,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+  }
   const createIsolatedView = () =>
-    new WebContentsView({
-      webPreferences: {
-        partition,
-        preload: undefined,
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-      },
+    new WebContentsView({ webPreferences: { ...isolatedPreferences } })
+
+  // `<webview>` 的参数由渲染端写，一律不信：只放行本分区的空白页，安全设置强制覆盖
+  // （做法取自 Orca 的 browser-webview-host-policy）。地址之后由主进程校验并加载。
+  const admittedGuests = new WeakSet()
+  const onWillAttachWebview = (event, webPreferences, params) => {
+    if (
+      disposed ||
+      webPreferences.partition !== partition ||
+      params.src !== GUEST_BLANK_URL
+    ) {
+      event.preventDefault()
+      return
+    }
+    delete params.preload
+    delete webPreferences.preloadURL
+    delete webPreferences.additionalArguments
+    Object.assign(webPreferences, isolatedPreferences, {
+      preload: guestPreload,
+      nodeIntegrationInSubFrames: false,
+      enableBlinkFeatures: "",
+      disableBlinkFeatures: "",
+      // 网页全屏只铺满自己的区域，不带着主窗口一起全屏
+      disableHtmlFullscreenWindowResize: true,
+      transparent: false,
     })
+  }
+  const hostContents = getWindow()?.webContents
+  hostContents?.on?.("will-attach-webview", onWillAttachWebview)
+  hostContents?.on?.("did-attach-webview", (_event, guest) => {
+    admittedGuests.add(guest)
+  })
 
   const requireTab = (tabId) => {
     if (!tabId || typeof tabId !== "string" || !tabId.trim())
@@ -671,43 +812,91 @@ function createBrowserManager({
     } catch {}
   }
 
-  const applyBoundsAndVisibility = (
-    entry,
-    { x, y, width, height, visible }
-  ) => {
-    const win = getWindow()
-    if (
-      typeof x === "number" &&
-      typeof y === "number" &&
-      typeof width === "number" &&
-      typeof height === "number"
-    ) {
+  const needsPaint = (entry) =>
+    entry.paintHolds > 0 || hasActiveStream(entry.tabId)
+
+  // 主窗口收进托盘后，主界面和网页都停止出画面；关掉后台降频才会继续（窗口本身不显示）。
+  // 已经停下的要先开再关才会被唤醒。做法取自 Orca 的 withPaintingWhileHidden。
+  const setPainting = (contents, painting, throttle) => {
+    if (!contents || contents.isDestroyed?.()) return
+    contents.setBackgroundThrottling?.(painting || throttle)
+    if (painting) contents.setBackgroundThrottling?.(false)
+  }
+  let hostPainting = false
+  const syncPainting = (entry) => {
+    const painting = needsPaint(entry)
+    if (painting !== entry.painting) {
+      entry.painting = painting
+      setPainting(entry.view?.webContents, painting, !entry.visible)
+    }
+    const anyPainting = Array.from(tabs.values()).some((tab) => tab.painting)
+    if (anyPainting === hostPainting) return
+    hostPainting = anyPainting
+    setPainting(getWindow()?.webContents, anyPainting, true)
+  }
+
+  /** 渲染端固定层应有的状态；每次发完整的一份，重复收到无副作用。 */
+  const guestState = (entry) => ({
+    tabId: entry.tabId,
+    mounted: true,
+    // 没显示在界面上也要照常出画面（截图、推流、Agent 操作）；否则渲染端不排版它
+    paint: needsPaint(entry),
+    width: entry.bounds.width,
+    height: entry.bounds.height,
+  })
+  const syncGuest = (entry) => {
+    syncPainting(entry)
+    if (entry.view || entry.settleMount)
+      emitEvent("browser://guest", guestState(entry))
+  }
+
+  /** 让隐藏网页保持出画面，直到调用返回的函数；稍后才放开，连续操作不来回切。 */
+  const holdPaint = (entry) => {
+    entry.paintHolds += 1
+    if (entry.paintHolds === 1) syncGuest(entry)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      setTimeout(() => {
+        entry.paintHolds -= 1
+        if (entry.paintHolds > 0) return
+        if (tabs.get(entry.tabId) === entry) syncGuest(entry)
+        else syncPainting(entry)
+      }, PAINT_LINGER_MS).unref?.()
+    }
+  }
+
+  /** 画面的逻辑尺寸：可见网页的大小由界面布局决定，以截到的图为准。 */
+  const frameSize = (entry, image) => {
+    const size = image.getSize?.()
+    return size?.width > 0 && size?.height > 0
+      ? { width: size.width, height: size.height }
+      : { width: entry.bounds.width, height: entry.bounds.height }
+  }
+
+  /** 记下显隐与隐藏时用的尺寸；真正的位置由渲染端 CSS 决定。 */
+  const applyPlacement = (entry, { width, height, visible }) => {
+    if (typeof width === "number" && typeof height === "number") {
       entry.bounds = {
-        x: Math.round(x),
-        y: Math.round(y),
         width: Math.max(0, Math.round(width)),
         height: Math.max(0, Math.round(height)),
       }
-      entry.view?.setBounds?.(entry.bounds)
     }
-    const nextVisible = Boolean(
-      visible && entry.bounds.width >= 4 && entry.bounds.height >= 4
-    )
-    if (!entry.view) {
+    if (entry.sleeping) {
       entry.visible = false
       return
     }
-    entry.visible = nextVisible
-    entry.view.setVisible?.(nextVisible)
+    entry.visible = Boolean(
+      visible && entry.bounds.width >= 4 && entry.bounds.height >= 4
+    )
     // FR-010 背景降频：非活跃 Tab 自动开启后台降频，切回活跃 Tab 时立即恢复
-    entry.view.webContents?.setBackgroundThrottling?.(!nextVisible)
-    if (nextVisible) {
+    if (!entry.painting)
+      entry.view?.webContents.setBackgroundThrottling?.(!entry.visible)
+    if (entry.visible) {
       entry.lastActiveAt = Date.now()
       entry.hiddenAt = null
       resetDirtyExemptionBackoff(entry)
-      // 显示时通过 addChildView 将该视图提到 Z-order 顶部
-      if (win?.contentView?.addChildView)
-        win.contentView.addChildView(entry.view)
     } else if (entry.hiddenAt === null) {
       entry.hiddenAt = Date.now()
     }
@@ -722,26 +911,90 @@ function createBrowserManager({
       })
   }
 
-  const attachViewToEntry = (entry, win) => {
-    const view = createIsolatedView()
-    const wc = view.webContents
-    entry.view = view
-    entry.selectionCssKey = null
-    if (wc?.id !== undefined) webContentsToTab.set(wc.id, entry.tabId)
-
-    // 拦截弹窗：合法外链通知前端开新 Tab，绝不弹出原生新窗口
-    wc.setWindowOpenHandler?.(({ url: targetUrl }) => {
-      if (isUrlAllowed(targetUrl))
-        emitEvent("browser://open-tab", { url: targetUrl })
-      return { action: "deny" }
+  /** 请渲染端建出网页并等它接上；期间的其他操作等同一个 `entry.mounting`。 */
+  const mountGuest = (entry) => {
+    const mounting = new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => entry.settleMount?.(new Error("Browser page did not attach")),
+        GUEST_MOUNT_TIMEOUT_MS
+      )
+      entry.settleMount = (error) => {
+        clearTimeout(timer)
+        entry.settleMount = null
+        entry.mounting = null
+        if (error) reject(error)
+        else resolve()
+      }
     })
+    entry.mounting = mounting
+    syncGuest(entry)
+    return mounting
+  }
+
+  /** 不再要这个网页：渲染端移除 `<webview>`，网页随之销毁。 */
+  const unmountGuest = (entry) => {
+    const wc = entry.view?.webContents
+    if (wc?.id !== undefined) webContentsToTab.delete(wc.id)
+    if (wc && !wc.isDestroyed?.() && wc.isDevToolsOpened?.())
+      wc.closeDevTools?.()
+    entry.view = null
+    entry.selectionCssKey = null
+    emitEvent("browser://guest", { tabId: entry.tabId, mounted: false })
+    entry.settleMount?.(new Error("Browser tab was closed"))
+  }
+
+  /** 系统原生右键菜单；网页开出的小窗口也用它。 */
+  const installContextMenu = (wc, onNavigated) => {
+    wc.on?.("context-menu", (_event, params) => {
+      Menu.buildFromTemplate(
+        buildBrowserContextMenu({
+          wc,
+          params,
+          locale: getLocale(),
+          canOpenLink: isUrlAllowed,
+          openLink: (url) => emitEvent("browser://open-tab", { url }),
+          navigate: (direction) => {
+            navigateHistory(wc, direction)
+            onNavigated()
+          },
+          writeText: (text) => void clipboard.writeText(text),
+        })
+      ).popup({
+        window: getWindow(),
+        ...(params.frame ? { frame: params.frame } : {}),
+        sourceType: params.menuSourceType,
+      })
+    })
+  }
+
+  const attachGuest = (entry, wc) => {
+    entry.view = { webContents: wc }
+    entry.selectionCssKey = null
+    setPainting(wc, entry.painting, !entry.visible)
+    // 主界面重载会连网页一起销毁：当作休眠，下次用到时按地址重新加载
+    wc.once?.("destroyed", () => {
+      if (wc.id !== undefined) webContentsToTab.delete(wc.id)
+      if (entry.view?.webContents !== wc) return
+      entry.view = null
+      entry.selectionCssKey = null
+      entry.pendingDialog = null
+      entry.dialogWatchWc = null
+      entry.visible = false
+      entry.sleeping = true
+      entry.sleptAt = Date.now()
+    })
+    if (wc?.id !== undefined) webContentsToTab.set(wc.id, entry.tabId)
+    onGuestAttached(wc)
 
     // 导航与重定向防自嵌套拦截
     const guardNav = (event, targetUrl) => {
       if (!isUrlAllowed(targetUrl)) event.preventDefault?.()
     }
     wc.on?.("will-navigate", guardNav)
-    wc.on?.("will-redirect", guardNav)
+    wc.on?.("will-redirect", (event, targetUrl) => {
+      guardNav(event, targetUrl)
+      if (!isUrlAllowed(targetUrl)) entry.blockedRedirect = true
+    })
 
     const onNavigated = (_event, nextUrl) => {
       if (typeof nextUrl === "string" && nextUrl) entry.url = nextUrl
@@ -784,8 +1037,9 @@ function createBrowserManager({
       if (entry.consoleLogs.length > MAX_CONSOLE_LOGS) entry.consoleLogs.shift()
     })
 
-    win.contentView?.addChildView?.(view)
-    return view
+    installContextMenu(wc, () => emitNavState(entry))
+
+    entry.settleMount?.()
   }
 
   /**
@@ -898,11 +1152,8 @@ function createBrowserManager({
             }
           } catch {}
         }
-        if (wc.id !== undefined) webContentsToTab.delete(wc.id)
       }
-      destroyView(getWindow(), entry.view)
-      entry.view = null
-      entry.selectionCssKey = null
+      unmountGuest(entry)
       entry.visible = false
       entry.sleeping = true
       entry.sleptAt = Date.now()
@@ -924,11 +1175,10 @@ function createBrowserManager({
   }
 
   const wakeTab = async (entry, opts = {}) => {
+    if (entry.mounting) await entry.mounting
     if (!entry.sleeping && entry.view) {
-      if (opts.x !== undefined || opts.visible !== undefined) {
-        applyBoundsAndVisibility(entry, {
-          x: opts.x,
-          y: opts.y,
+      if (opts.width !== undefined || opts.visible !== undefined) {
+        applyPlacement(entry, {
           width: opts.width,
           height: opts.height,
           visible:
@@ -945,12 +1195,24 @@ function createBrowserManager({
         scrollY: entry.scrollPosition.y,
       }
     }
-    const win = getWindow()
-    if (!win) throw new Error("Main window is not available")
+    if (!getWindow()) throw new Error("Main window is not available")
     entry.transitioning = true
+    entry.sleeping = false
+    applyPlacement(entry, {
+      width: opts.width ?? entry.bounds.width,
+      height: opts.height ?? entry.bounds.height,
+      visible: opts.visible !== undefined ? Boolean(opts.visible) : true,
+    })
+    const releasePaint = holdPaint(entry)
     try {
-      const view = attachViewToEntry(entry, win)
-      const wc = view.webContents
+      try {
+        await mountGuest(entry)
+      } catch (error) {
+        entry.sleeping = true
+        entry.visible = false
+        throw error
+      }
+      const wc = entry.view.webContents
       if (entry.zoomFactor !== 1) wc.setZoomFactor?.(entry.zoomFactor)
       if (
         !opts.skipScrollRestore &&
@@ -958,21 +1220,11 @@ function createBrowserManager({
       ) {
         entry.pendingScrollRestore = { ...entry.scrollPosition }
       }
-      entry.sleeping = false
       entry.sleptAt = null
       entry.lastActiveAt = Date.now()
       resetDirtyExemptionBackoff(entry)
-      const targetVisible =
-        opts.visible !== undefined ? Boolean(opts.visible) : true
-      applyBoundsAndVisibility(entry, {
-        x: opts.x ?? entry.bounds.x,
-        y: opts.y ?? entry.bounds.y,
-        width: opts.width ?? entry.bounds.width,
-        height: opts.height ?? entry.bounds.height,
-        visible: targetVisible,
-      })
       if (!opts.skipLoadUrl) {
-        await wc.loadURL(entry.url)
+        await loadPage(entry, entry.url)
         if (entry.pendingScrollRestore) await restoreScrollPosition(entry)
       }
       const status = {
@@ -986,11 +1238,13 @@ function createBrowserManager({
       emitEvent("browser://sleep-changed", status)
       return status
     } finally {
+      releasePaint()
       entry.transitioning = false
     }
   }
 
   const ensureAwake = async (entry, opts = {}) => {
+    if (entry.mounting) await entry.mounting
     if (entry.sleeping || !entry.view) {
       await wakeTab(entry, { visible: entry.visible, ...opts })
     }
@@ -1068,13 +1322,12 @@ function createBrowserManager({
     const height = Number.isFinite(args.height)
       ? Math.max(0, Math.round(args.height))
       : 600
-    const x = Number.isFinite(args.x) ? Math.round(args.x) : 0
-    const y = Number.isFinite(args.y) ? Math.round(args.y) : 0
     const visible = args.visible !== undefined ? Boolean(args.visible) : true
     const seq = typeof args.seq === "number" ? args.seq : null
 
     const existing = tabs.get(tabId)
     if (existing) {
+      if (existing.mounting) await existing.mounting
       if (typeof args.pinned === "boolean") existing.pinned = args.pinned
       const urlChanged = Boolean(args.url && existing.url !== url)
       if (urlChanged) {
@@ -1087,8 +1340,6 @@ function createBrowserManager({
         if (visible || urlChanged) {
           if (seq !== null && seq >= existing.lastSeq) existing.lastSeq = seq
           await wakeTab(existing, {
-            x,
-            y,
             width,
             height,
             visible,
@@ -1096,26 +1347,19 @@ function createBrowserManager({
           })
         } else if (seq === null || seq >= existing.lastSeq) {
           if (seq !== null) existing.lastSeq = seq
-          applyBoundsAndVisibility(existing, {
-            x,
-            y,
-            width,
-            height,
-            visible: false,
-          })
+          applyPlacement(existing, { width, height, visible: false })
         }
         return { tabId, url: existing.url, reused: true }
       }
-      if (urlChanged) await existing.view.webContents.loadURL(url)
+      if (urlChanged) await loadPage(existing, url)
       if (seq === null || seq >= existing.lastSeq) {
         if (seq !== null) existing.lastSeq = seq
-        applyBoundsAndVisibility(existing, { x, y, width, height, visible })
+        applyPlacement(existing, { width, height, visible })
       }
       return { tabId, url: existing.url, reused: true }
     }
 
-    const win = getWindow()
-    if (!win) throw new Error("Main window is not available")
+    if (!getWindow()) throw new Error("Main window is not available")
 
     const now = Date.now()
     const entry = {
@@ -1123,7 +1367,7 @@ function createBrowserManager({
       view: null,
       url,
       title: "",
-      bounds: { x, y, width, height },
+      bounds: { width, height },
       visible: false,
       lastSeq: seq ?? 0,
       consoleLogs: [],
@@ -1142,21 +1386,33 @@ function createBrowserManager({
       transitioning: false,
       dirtyExemptionUntil: 0,
       dirtyExemptionBackoffMs: 0,
+      paintHolds: 0,
+      painting: false,
+      mounting: null,
+      settleMount: null,
     }
     tabs.set(tabId, entry)
-    const view = attachViewToEntry(entry, win)
-    applyBoundsAndVisibility(entry, { x, y, width, height, visible })
-    if (!args.watchDialogs) {
-      await view.webContents.loadURL(url)
-      return { tabId, url, reused: false }
-    }
-    watchDialogs(entry)
-    const loaded = await raceDialog(entry, view.webContents.loadURL(url))
-    return {
-      tabId,
-      url,
-      reused: false,
-      ...(loaded?.dialog ? { dialog: loaded.dialog } : {}),
+    applyPlacement(entry, { width, height, visible })
+    const releasePaint = holdPaint(entry)
+    try {
+      try {
+        await mountGuest(entry)
+      } catch (error) {
+        // 还没接上就被关掉不算失败
+        if (tabs.get(tabId) !== entry) return { tabId, url, reused: false }
+        tabs.delete(tabId)
+        unmountGuest(entry)
+        throw error
+      }
+      if (!args.watchDialogs) {
+        await loadPage(entry, url)
+        return { tabId, url, reused: false }
+      }
+      watchDialogs(entry)
+      const loaded = await loadForAgent(entry, url, args.timeoutMs)
+      return { tabId, url, reused: false, ...loaded }
+    } finally {
+      releasePaint()
     }
   }
 
@@ -1166,10 +1422,8 @@ function createBrowserManager({
       if (stream.tabId === tabId) await stopStream(streamId)
     }
     if (entry) {
-      if (entry.view?.webContents?.id !== undefined)
-        webContentsToTab.delete(entry.view.webContents.id)
-      destroyView(getWindow(), entry.view)
       tabs.delete(tabId)
+      unmountGuest(entry)
     }
     return { closed: tabId }
   }
@@ -1197,7 +1451,7 @@ function createBrowserManager({
       )
       return snap
     } finally {
-      destroyView(null, view)
+      destroyView(view)
     }
   }
 
@@ -1307,6 +1561,33 @@ function createBrowserManager({
     }
   }
 
+  /**
+   * Agent 打开 / 跳转网页：到时还没加载完也算已打开，标 `loading` 返回，
+   * 不当失败——否则 Agent 会把已经生效的动作再做一遍。
+   */
+  async function loadForAgent(entry, url, timeoutMs) {
+    const ms = Math.min(
+      Number(timeoutMs) || DEFAULT_EVAL_TIMEOUT_MS,
+      MAX_FETCH_TIMEOUT_MS
+    )
+    let timer
+    const slow = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ loading: true }), ms)
+    })
+    try {
+      const loaded = await Promise.race([
+        raceDialog(entry, loadPage(entry, url)),
+        slow,
+      ])
+      return {
+        ...(loaded?.dialog ? { dialog: loaded.dialog } : {}),
+        ...(loaded?.loading ? { loading: true } : {}),
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /** 在主文档或快照记下的子 frame 里执行脚本；frame 已被导航替换时让 Agent 重新快照。 */
   function runInTarget(entry, frameId, script, timeoutMs, label) {
     if (!frameId)
@@ -1326,6 +1607,14 @@ function createBrowserManager({
     const args = payload && typeof payload === "object" ? payload : {}
     const act = String(action || "").trim()
     if (!act) throw new Error("Browser action is required")
+    // 标签 id 都带 `browser:` 前缀；Agent 常把它当成类型名省掉
+    if (
+      caller !== "main" &&
+      typeof args.tabId === "string" &&
+      !tabs.has(args.tabId) &&
+      tabs.has(`browser:${args.tabId}`)
+    )
+      args.tabId = `browser:${args.tabId}`
 
     // 按 caller 强制执行最小权限边界
     if (caller === "cli" || caller === "plugin") {
@@ -1372,6 +1661,11 @@ function createBrowserManager({
       throw new Error(`Unsupported browser action for remote: ${act}`)
     }
 
+    // 网页还没接上时，除关闭与摆放外都等它接上
+    const addressed = typeof args.tabId === "string" && tabs.get(args.tabId)
+    if (addressed?.mounting && !UNMOUNTED_ACTIONS.has(act))
+      await addressed.mounting
+
     // 追踪活跃自动化操作，期间 R11 豁免自动休眠
     const isAutomationOp =
       caller === "cli" ||
@@ -1387,9 +1681,26 @@ function createBrowserManager({
         ? tabs.get(args.tabId)
         : null
     if (trackedTab) trackedTab.activeAutomationOps += 1
+    const paintedTab =
+      trackedTab || (PAINTED_ACTIONS.has(act) && tabs.get(args.tabId))
+    const releasePaint = paintedTab ? holdPaint(paintedTab) : null
 
     try {
       switch (act) {
+        case "attach_guest": {
+          const entry = tabs.get(args.tabId)
+          const wc = webContents.fromId(args.webContentsId)
+          if (!entry?.settleMount || !wc || !admittedGuests.has(wc))
+            return { attached: false }
+          attachGuest(entry, wc)
+          return { attached: true }
+        }
+        case "list_guests":
+          return {
+            guests: Array.from(tabs.values())
+              .filter((entry) => !entry.sleeping)
+              .map(guestState),
+          }
         case "open":
           return await openOrReuseTab(args)
         case "close": {
@@ -1421,8 +1732,6 @@ function createBrowserManager({
         case "wake": {
           const entry = requireTab(args.tabId)
           return await wakeTab(entry, {
-            x: args.x,
-            y: args.y,
             width: args.width,
             height: args.height,
             visible: args.visible !== undefined ? Boolean(args.visible) : true,
@@ -1479,17 +1788,13 @@ function createBrowserManager({
             nextHeight >= 4
           ) {
             await wakeTab(entry, {
-              x: args.x,
-              y: args.y,
               width: args.width,
               height: args.height,
               visible: true,
             })
             return { visible: entry.visible, accepted: true, woke: true }
           }
-          applyBoundsAndVisibility(entry, {
-            x: args.x,
-            y: args.y,
+          applyPlacement(entry, {
             width: args.width,
             height: args.height,
             visible: nextVisible,
@@ -1510,15 +1815,11 @@ function createBrowserManager({
             return { url }
           }
           if (caller !== "cli" && caller !== "plugin") {
-            await entry.view.webContents.loadURL(url)
+            await loadPage(entry, url)
             return { url }
           }
           watchDialogs(entry)
-          const loaded = await raceDialog(
-            entry,
-            entry.view.webContents.loadURL(url)
-          )
-          return { url, ...(loaded?.dialog ? { dialog: loaded.dialog } : {}) }
+          return { url, ...(await loadForAgent(entry, url, args.timeoutMs)) }
         }
         case "back":
         case "forward": {
@@ -1775,8 +2076,7 @@ function createBrowserManager({
           )
           return {
             dataUrl: `data:image/jpeg;base64,${image.toJPEG(quality).toString("base64")}`,
-            width: entry.bounds.width,
-            height: entry.bounds.height,
+            ...frameSize(entry, image),
             url: entry.url,
             title: entry.title,
           }
@@ -1819,9 +2119,29 @@ function createBrowserManager({
           if (typeof args.text === "string" && args.text.length > 0)
             await wc.insertText?.(args.text)
           if (typeof args.key === "string" && args.key.length > 0) {
+            injectingInput.add(wc)
             wc.sendInputEvent?.({ type: "keyDown", keyCode: args.key })
             wc.sendInputEvent?.({ type: "keyUp", keyCode: args.key })
+            injectingInput.delete(wc)
           }
+          return { ok: true }
+        }
+        case "streamControl": {
+          const entry = await ensureAwake(requireTab(args.tabId))
+          const wc = entry.view.webContents
+          const control = args.control ?? {}
+          if (control.type === "resize") resizeForViewer(entry, control)
+          else if (control.type === "refresh") {
+            const pipeline = tabPipelines.get(entry.tabId)
+            if (pipeline) pipeline.lastFrameBuf = null
+            await pipeline?.captureAndPush()
+          } else if (control.type === "insertText")
+            await wc.insertText?.(String(control.text ?? ""))
+          else if (control.type === "mouse" || control.type === "key") {
+            injectingInput.add(wc)
+            for (const event of toInputEvents(control)) wc.sendInputEvent(event)
+            injectingInput.delete(wc)
+          } else throw new Error(`Unsupported stream control: ${control.type}`)
           return { ok: true }
         }
         case "fetch_rendered":
@@ -1830,9 +2150,17 @@ function createBrowserManager({
           throw new Error(`Unsupported browser action: ${act}`)
       }
     } finally {
+      releasePaint?.()
       if (trackedTab && trackedTab.activeAutomationOps > 0)
         trackedTab.activeAutomationOps -= 1
     }
+  }
+
+  /** 本机没在看这个网页时，按远程那边的面板大小排版；正在看就不动它。 */
+  const resizeForViewer = (entry, { width, height }) => {
+    if (entry.visible || !(width >= 4) || !(height >= 4)) return
+    applyPlacement(entry, { width, height, visible: false })
+    syncGuest(entry)
   }
 
   /** 根据订阅者集合动态同步该 tabId 共享管线的采样间隔与画质。 */
@@ -1883,6 +2211,7 @@ function createBrowserManager({
       stopped: false,
       lastFrameBuf: null,
       lastFrameBase64: null,
+      lastFrameSize: null,
       stop: () => {
         pipeline.stopped = true
         if (pipeline.timer) {
@@ -1942,6 +2271,7 @@ function createBrowserManager({
           if (!unchanged) {
             pipeline.lastFrameBuf = jpegBuf
             pipeline.lastFrameBase64 = null
+            pipeline.lastFrameSize = frameSize(current, image)
           }
           if (targets.length === 0) return
 
@@ -1960,8 +2290,7 @@ function createBrowserManager({
                   tabId,
                   mime: "image/jpeg",
                   data: base64,
-                  width: current.bounds.width,
-                  height: current.bounds.height,
+                  ...pipeline.lastFrameSize,
                   url: current.url,
                   title: current.title,
                   seq: sub.seq,
@@ -2000,6 +2329,7 @@ function createBrowserManager({
       })
     }
     const entry = await ensureAwake(requireTab(tabId), { visible: false })
+    resizeForViewer(entry, params)
     const fps = Math.max(1, Math.min(15, Number(params.fps) || 6))
     const quality = Math.max(35, Math.min(95, Math.round(params.quality ?? 75)))
     const forceAllFrames = Boolean(params.forceAllFrames)
@@ -2025,6 +2355,7 @@ function createBrowserManager({
     const pipeline = getOrCreateTabPipeline(entry.tabId)
     pipeline.subscribers.set(streamId, subscriber)
     streams.set(streamId, subscriber)
+    syncGuest(entry)
     syncPipelineParams(pipeline)
 
     // 已有缓存帧时直接向新订阅者回放首帧，避免重复 capturePage()
@@ -2041,8 +2372,7 @@ function createBrowserManager({
               tabId: entry.tabId,
               mime: "image/jpeg",
               data: pipeline.lastFrameBase64,
-              width: entry.bounds.width,
-              height: entry.bounds.height,
+              ...pipeline.lastFrameSize,
               url: entry.url,
               title: entry.title,
               seq: subscriber.seq,
@@ -2060,6 +2390,8 @@ function createBrowserManager({
     const subscriber = streams.get(streamId)
     if (!subscriber) return
     streams.delete(streamId)
+    const entry = tabs.get(subscriber.tabId)
+    if (entry) syncGuest(entry)
     const pipeline = tabPipelines.get(subscriber.tabId)
     if (pipeline) {
       pipeline.subscribers.delete(streamId)
@@ -2085,8 +2417,7 @@ function createBrowserManager({
     for (const pipeline of tabPipelines.values()) pipeline.stop()
     tabPipelines.clear()
     streams.clear()
-    const win = getWindow()
-    for (const entry of tabs.values()) destroyView(win, entry.view)
+    for (const entry of tabs.values()) unmountGuest(entry)
     tabs.clear()
     webContentsToTab.clear()
     browserSession?.removeListener?.("will-download", onWillDownload)
@@ -2097,6 +2428,11 @@ function createBrowserManager({
     handleAction,
     startStream,
     stopStream,
+    tabIdOf: (webContentsId) => webContentsToTab.get(webContentsId) ?? null,
+    webContentsIdOf: (tabId) => tabs.get(tabId)?.view?.webContents?.id ?? null,
+    isInjectingInput: (wc) => injectingInput.has(wc),
+    isUrlAllowed,
+    attachPopup: (wc) => installContextMenu(wc, () => {}),
     dispose,
   }
 }

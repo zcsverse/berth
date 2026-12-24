@@ -912,8 +912,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         // `git_branch` column is always null today — branch state is resolved by
         // git-head polling (`applyGitHead`) — so unconditionally writing it here
         // would clobber the polled branch name with null and make the selector
-        // flash "no branch" until the next poll (up to 10s). Mirrors the same
-        // null-guard the `folder://changed` handler already applies.
+        // flash "no branch" until the next poll (up to 10s).
         if (detail.git_branch != null) {
           const nextBranches = new Map(branches)
           nextBranches.set(id, detail.git_branch)

@@ -83,6 +83,21 @@ pub fn is_remote_lifecycle_page_log(text: &str) -> bool {
     false
 }
 
+/// 远程页面连接、掉线、重连、慢命令的 target：照常写进日志文件，不在终端显示；
+/// 由 `berth doctor --trace` 列出（解析在 berth-cli `doctor/remote.rs`）。
+pub const REMOTE_PAGE_TARGET: &str = "berth_core::remote::page";
+
+/// 页面上报的是线路状况（掉线、重连、备用连接、慢命令），不是页面自己的错误。
+pub fn is_remote_line_page_log(text: &str) -> bool {
+    if text.starts_with("slow ") {
+        return true;
+    }
+    let mut words = text.split(' ');
+    let line = words.next().unwrap_or_default();
+    (matches!(line, "commands" | "events" | "events-ws") || line.starts_with("/__berth/"))
+        && matches!(words.next(), Some("drop" | "hedge" | "reconnected" | "line"))
+}
+
 /// `app_metadata` KV key under which the persisted [`LogSettings`] live.
 pub const LOGGING_LEVEL_KEY: &str = "logging.level";
 
@@ -168,6 +183,22 @@ pub struct LogSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_reports_are_told_apart_from_page_errors() {
+        for line in [
+            "slow launchbar total=5300ms wait=0ms host=11ms",
+            "/__berth/term drop close 1006 gen=1 silent=9762ms lag=0ms visible=true attempts=0",
+            "events-ws hedge won gen=2 connect=348ms old=stalled",
+            "commands reconnected gen=7 after 7574ms attempts=0",
+            "commands line offline gen=6",
+        ] {
+            assert!(is_remote_line_page_log(line), "{line}");
+        }
+        for error in ["error /workspace Mozilla/5.0 null is not an object", "commands failed", ""] {
+            assert!(!is_remote_line_page_log(error), "{error}");
+        }
+    }
 
     #[test]
     fn remote_lifecycle_page_logs_are_separated_from_actionable_warnings() {

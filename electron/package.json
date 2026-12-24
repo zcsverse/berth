@@ -1,6 +1,6 @@
 {
   "name": "berth",
-  "version": "0.43.7",
+  "version": "0.44.0",
   "private": true,
   "description": "Berth AI Workspace Desktop (Electron)",
   "homepage": "https://github.com/zcsverse/berth",
@@ -17,7 +17,7 @@
     "electron-updater": "^6.3.9"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
+    "electron": "45.6.1",
     "electron-builder": "^25.1.8",
     "playwright-core": "^1.65.2"
   }

@@ -1,11 +1,11 @@
 //! 项目 token 用量（首页「Token 用量」）：本项目全部 Agent 会话里每次请求报回的用量，按天 × Agent × 模型汇总。
-//! 会话范围与侧栏「会话」视图一致（主 checkout 与各群目录）；单个文件的汇总按 mtime 缓存，没变的文件不重读。
+//! 会话范围与 `berth session list` 一致（主项目与各 worktree）；单个文件的汇总按 mtime 缓存，没变的文件不重读。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use berth_project_core::tasks::{main_project, session_links::session_links};
+use berth_project_core::tasks::{checkouts::checkouts, main_project};
 use berth_tool_core::session_files::{appended_records, readable_spec, recent_sessions, records};
 use berth_tool_core::sessions::{
     parse_usage, record_matches, select_json, select_relative, value_string, SessionSpec, Usage,
@@ -76,7 +76,7 @@ pub fn project_token_usage(
     static SCAN: Mutex<()> = Mutex::new(());
     let _scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     let main = main_project(project_path).map_err(|error| error.to_string())?;
-    let links = session_links(&main).map_err(|error| error.to_string())?;
+    let checkouts = checkouts(&main).map_err(|error| error.to_string())?;
     let today = Local::now().date_naive();
     let first = today - chrono::Days::new(u64::from(days.max(1) - 1));
     // 文件 mtime 早于起始日前一天的会话不可能有这段时间的请求
@@ -87,7 +87,7 @@ pub fn project_token_usage(
         let Ok(spec) = readable_spec(&agent) else {
             continue;
         };
-        for session in recent_sessions(&spec, since_ms, |cwd| links.group_of(cwd).is_some()) {
+        for session in recent_sessions(&spec, since_ms, |cwd| checkouts.of(cwd).is_some()) {
             for ((date, model), value) in file_usage(&spec, &session.path, session.updated_at)
                 .totals
                 .iter()

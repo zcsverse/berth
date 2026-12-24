@@ -11,6 +11,7 @@ use crate::watch::{save_state, MemberState};
 use crate::Ctx;
 
 const MEMBER: &str = "fake";
+const GROUP: &str = "chat";
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -29,12 +30,9 @@ impl Fixture {
     fn new(env: &[(&str, &str)]) -> Self {
         crate::tests::fake_home();
         let tmp = tempfile::tempdir().unwrap();
-        let main = tmp.path().join("proj");
+        let main = tmp.path().join("threads");
         std::fs::create_dir(&main).unwrap();
-        let data = berth_project_core::space::testing::register(&main);
-        berth_project_core::berth_dir::ensure_space(&data).unwrap();
-        group::prepare(&main).unwrap();
-        group::create(&main, group::MAIN_GROUP).unwrap();
+        group::create(&main, GROUP).unwrap();
         let state = tmp.path().join("agent");
         std::fs::create_dir(&state).unwrap();
         let mut spec_env: Vec<(String, String)> = vec![("FAKE_DIR".into(), state.display().to_string())];
@@ -51,7 +49,7 @@ impl Fixture {
         });
         group::append(
             &main,
-            group::MAIN_GROUP,
+            GROUP,
             json!({"kind": "joined", "author": MEMBER, "target_ref": format!("{PREFIX}{MEMBER}"),
                    "agent": "fake", "cwd": main, "collect": true}),
         )
@@ -60,11 +58,11 @@ impl Fixture {
     }
 
     fn ctx(&self) -> Ctx {
-        Ctx { main: self.main.clone(), socket: None, gui: None, cli: PathBuf::from("berth"), caller: None }
+        Ctx { main: self.main.clone(), socket: None, gui: None, cli: PathBuf::from("berth") }
     }
 
     fn events(&self) -> Vec<Value> {
-        group::events(&self.main, group::MAIN_GROUP).unwrap()
+        group::events(&self.main, GROUP).unwrap()
     }
 
     fn tick(&mut self) {
@@ -76,7 +74,7 @@ impl Fixture {
     fn post(&mut self, text: &str) -> u64 {
         let written = group::append(
             &self.main,
-            group::MAIN_GROUP,
+            GROUP,
             json!({"kind": "message", "author": group::USER, "to": MEMBER, "text": text}),
         )
         .unwrap();
@@ -152,7 +150,7 @@ fn permission_waits_for_the_users_option() {
     assert_eq!(ask["options"][1]["kind"], "allow_always");
     group::append(
         &fx.main,
-        group::MAIN_GROUP,
+        GROUP,
         json!({"kind": "system", "event": "permission_reply", "author": group::USER, "reply_to": group::seq(&ask), "option": "a2"}),
     )
     .unwrap();
@@ -169,11 +167,11 @@ fn cancel_ends_the_turn() {
     }
     std::thread::sleep(Duration::from_millis(300));
     // 进行中的一轮：群页读到的过程里已有流式片段
-    assert_eq!(super::live(&fx.main, group::MAIN_GROUP, MEMBER), Some(json!({"ask": seq, "lines": [{"text": "waiting"}]})));
-    fx.acp.cancel(&(group::MAIN_GROUP.into(), MEMBER.into()));
+    assert_eq!(super::live(&fx.main, GROUP, MEMBER), Some(json!({"ask": seq, "lines": [{"text": "waiting"}]})));
+    fx.acp.cancel(&(GROUP.into(), MEMBER.into()));
     let answer = fx.answer(seq);
     assert_eq!(answer["text"], "waiting\n\n（已取消）");
-    assert_eq!(super::live(&fx.main, group::MAIN_GROUP, MEMBER), None);
+    assert_eq!(super::live(&fx.main, GROUP, MEMBER), None);
 }
 
 #[test]
@@ -215,7 +213,7 @@ fn resume_is_preferred_when_declared() {
 fn missing_session_starts_over_and_says_so() {
     let mut fx = Fixture::new(&[]);
     let state = MemberState { session_id: Some("s-gone".into()), cwd: None, ..Default::default() };
-    save_state(&fx.main, group::MAIN_GROUP, MEMBER, &format!("{PREFIX}{MEMBER}"), &state);
+    save_state(&fx.main, GROUP, MEMBER, &format!("{PREFIX}{MEMBER}"), &state);
     let seq = fx.post("say again");
     fx.system("context_lost");
     assert_eq!(fx.answer(seq)["text"], "again");
@@ -225,7 +223,7 @@ fn missing_session_starts_over_and_says_so() {
 fn other_restore_errors_are_reported_not_hidden() {
     let mut fx = Fixture::new(&[("FAKE_LOAD_FAIL", "1")]);
     let state = MemberState { session_id: Some("s-any".into()), cwd: None, ..Default::default() };
-    save_state(&fx.main, group::MAIN_GROUP, MEMBER, &format!("{PREFIX}{MEMBER}"), &state);
+    save_state(&fx.main, GROUP, MEMBER, &format!("{PREFIX}{MEMBER}"), &state);
     let seq = fx.post("say x");
     let failed = fx.system("turn_failed");
     assert_eq!(failed["reply_to"], json!(seq));
@@ -237,9 +235,22 @@ fn stop_cancels_the_running_turn() {
     let mut fx = Fixture::new(&[]);
     let seq = fx.post("wait");
     let main = fx.main.clone();
-    fx.wait("streaming", |_| super::live(&main, group::MAIN_GROUP, MEMBER).is_some_and(|live| live["lines"] != json!([])));
-    crate::control(&fx.ctx(), group::MAIN_GROUP, MEMBER, "stop", None).unwrap();
+    fx.wait("streaming", |_| super::live(&main, GROUP, MEMBER).is_some_and(|live| live["lines"] != json!([])));
+    crate::control(&fx.ctx(), GROUP, MEMBER, "stop", None).unwrap();
     assert_eq!(fx.answer(seq)["text"], "waiting\n\n（已取消）");
+}
+
+/// 成员里跑的 `berth` 认得出自己的会话，换了新会话也跟着变。
+#[test]
+fn a_member_knows_its_own_session() {
+    let mut fx = Fixture::new(&[]);
+    let first = fx.post("own");
+    assert_eq!(fx.answer(first)["text"], "known");
+    crate::control(&fx.ctx(), GROUP, MEMBER, "new", None).unwrap();
+    fx.tick();
+    let second = fx.post("own");
+    assert_eq!(fx.answer(second)["text"], "known");
+    assert_eq!(fx.log().matches("new ").count(), 2, "{}", fx.log());
 }
 
 #[test]
@@ -247,7 +258,7 @@ fn new_session_forgets_the_context() {
     let mut fx = Fixture::new(&[]);
     let first = fx.post("say one");
     fx.answer(first);
-    crate::control(&fx.ctx(), group::MAIN_GROUP, MEMBER, "new", None).unwrap();
+    crate::control(&fx.ctx(), GROUP, MEMBER, "new", None).unwrap();
     fx.tick();
     let recall = fx.post("recall");
     // 新会话里什么都想不起来：空回答记成「没有回答」。
@@ -260,13 +271,13 @@ fn leave_stops_the_process_and_rejoining_resumes_the_session() {
     let mut fx = Fixture::new(&[]);
     let first = fx.post("say one");
     fx.answer(first);
-    crate::control(&fx.ctx(), group::MAIN_GROUP, MEMBER, "leave", None).unwrap();
+    crate::control(&fx.ctx(), GROUP, MEMBER, "leave", None).unwrap();
     fx.tick();
     assert!(fx.acp.workers.is_empty());
-    assert!(crate::control(&fx.ctx(), group::MAIN_GROUP, MEMBER, "stop", None).is_err());
+    assert!(crate::control(&fx.ctx(), GROUP, MEMBER, "stop", None).is_err());
     group::append(
         &fx.main,
-        group::MAIN_GROUP,
+        GROUP,
         json!({"kind": "joined", "author": MEMBER, "target_ref": format!("{PREFIX}{MEMBER}"),
                "agent": "fake", "cwd": fx.main, "collect": true}),
     )
@@ -280,12 +291,12 @@ fn a_new_runtime_closes_turns_left_open_by_a_killed_one() {
     let mut fx = Fixture::new(&[]);
     let seq = fx.post("wait");
     let main = fx.main.clone();
-    fx.wait("streaming", |_| super::live(&main, group::MAIN_GROUP, MEMBER).is_some());
+    fx.wait("streaming", |_| super::live(&main, GROUP, MEMBER).is_some());
     // 上一个运行时被杀：线程不收尾，live 文件留着（这里只模拟文件还在）
     std::mem::forget(std::mem::replace(&mut fx.acp, Acp::new(Box::new(|_, _| Err("no".into())))));
     fx.tick();
     assert_eq!(fx.system("turn_interrupted")["reply_to"], json!(seq));
-    assert_eq!(super::live(&fx.main, group::MAIN_GROUP, MEMBER), None);
+    assert_eq!(super::live(&fx.main, GROUP, MEMBER), None);
 }
 
 #[test]
@@ -293,7 +304,7 @@ fn joined_records_inputs_and_provider_and_old_records_keep_their_expert() {
     let at = |mut event: Value| {
         event["seq"] = json!(1);
         let events = [event];
-        super::joined(&events, group::MAIN_GROUP, &group::members(&events)[0]).unwrap()
+        super::joined(&events, GROUP, &group::members(&events)[0]).unwrap()
     };
     let base = json!({"kind": "joined", "author": MEMBER, "target_ref": format!("{PREFIX}{MEMBER}"), "agent": "pi", "cwd": "/p"});
     let mut new = base.clone();
@@ -316,23 +327,23 @@ fn handoff_parks_the_member_until_it_is_returned_then_resumes_the_session() {
     let mut fx = Fixture::new(&[]);
     let ctx = fx.ctx();
     // 还没有会话：没有可交给终端的。
-    assert!(crate::control(&ctx, group::MAIN_GROUP, MEMBER, "handoff", None).is_err());
+    assert!(crate::control(&ctx, GROUP, MEMBER, "handoff", None).is_err());
     let first = fx.post("say one");
     fx.answer(first);
-    let handed = crate::control(&ctx, group::MAIN_GROUP, MEMBER, "handoff", None).unwrap();
+    let handed = crate::control(&ctx, GROUP, MEMBER, "handoff", None).unwrap();
     assert!(handed["session"].as_str().is_some_and(|id| id.starts_with("s-")), "{handed}");
     assert_eq!(handed["agent"], "fake");
     fx.tick();
     assert!(fx.acp.workers.is_empty());
     // 开好终端后带上它；在终端期间停止 / 新会话被拒，消息留着不投。
-    crate::control(&ctx, group::MAIN_GROUP, MEMBER, "handoff", Some("term-1".into())).unwrap();
+    crate::control(&ctx, GROUP, MEMBER, "handoff", Some("term-1".into())).unwrap();
     assert_eq!(super::handed(&fx.events(), MEMBER).unwrap()["terminal"], "term-1");
-    assert!(crate::control(&ctx, group::MAIN_GROUP, MEMBER, "new", None).is_err());
+    assert!(crate::control(&ctx, GROUP, MEMBER, "new", None).is_err());
     let recall = fx.post("recall");
     fx.tick();
     assert!(fx.acp.workers.is_empty());
-    crate::control(&ctx, group::MAIN_GROUP, MEMBER, "return", None).unwrap();
-    assert!(crate::control(&ctx, group::MAIN_GROUP, MEMBER, "return", None).is_err());
+    crate::control(&ctx, GROUP, MEMBER, "return", None).unwrap();
+    assert!(crate::control(&ctx, GROUP, MEMBER, "return", None).is_err());
     assert_eq!(fx.answer(recall)["text"], "say one");
     assert!(fx.log().contains("load "), "{}", fx.log());
 }
@@ -354,7 +365,7 @@ fn changing_the_group_dir_starts_a_new_session_there() {
     fx.answer(first);
     let other = fx.main.parent().unwrap().join("other");
     std::fs::create_dir(&other).unwrap();
-    group::set_cwd(&fx.main, group::MAIN_GROUP, Some(&other)).unwrap();
+    group::set_cwd(&fx.main, GROUP, Some(&other)).unwrap();
     // 进程停掉；下一条消息在新目录开新会话，旧会话不再恢复。
     fx.tick();
     assert!(fx.acp.workers.is_empty());
@@ -403,7 +414,7 @@ fn each_group_has_its_own_session_for_the_same_member() {
 fn settings(fx: &Fixture, agent: &str, provider: i64, model: &str) {
     group::append(
         &fx.main,
-        group::MAIN_GROUP,
+        GROUP,
         json!({"kind": "system", "event": "acp_settings", "author": group::USER, "to": MEMBER,
                "agent": agent, "inputs": {"provider": provider.to_string(), "model": model}, "provider": provider, "model": model}),
     )
@@ -436,7 +447,7 @@ fn an_unlisted_model_restarts_and_loads_the_session_and_a_new_agent_starts_over(
     let log = fx.log();
     assert!(log.contains("load s-") && !log.contains("model "), "{log}");
     // 换 Agent：会话由 member_settings 清掉，这里同样清掉后开新会话。
-    super::forget_session(&fx.main, group::MAIN_GROUP, MEMBER);
+    super::forget_session(&fx.main, GROUP, MEMBER);
     settings(&fx, "other", 2, "z");
     let again = fx.post("recall");
     assert_eq!(fx.answer(again)["event"], "turn_empty");

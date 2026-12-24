@@ -1,3 +1,4 @@
+use crate::call_steps::TimedOutput;
 use std::path::{Path, PathBuf};
 
 use sea_orm::DatabaseConnection;
@@ -362,7 +363,7 @@ pub async fn get_remote_url_by_name(repo_path: &str, remote_name: &str) -> Optio
     let output = crate::platform::process::tokio_command("git")
         .args(["remote", "get-url", remote_name])
         .current_dir(repo_path)
-        .output()
+        .timed_output()
         .await
         .ok()?;
 

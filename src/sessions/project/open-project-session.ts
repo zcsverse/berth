@@ -3,11 +3,12 @@
 import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
-import { useWorkspaceRuntimeDependencies } from "@/hooks/workspace/use-workspace-runtime"
 import { resolveProjectAgentSession } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import type { LaunchbarConfig } from "@/components/launchbar/types"
 import { deviceOf } from "@/lib/transport/device"
-import { workspaceRuntime } from "@/lib/workspace/workspace-runtime"
+import { launchbar } from "@/lib/transport/launchbar"
+import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore } from "@/stores/tab-store"
 
@@ -17,7 +18,7 @@ export const trimSlash = (path: string) => path.replace(/[\\/]+$/, "")
  * 目录对应的成员 id：还没登记的 worktree 先现读一次项目成员（自动登记）；
  * 仍不在项目里（如 worktree 已删）就归当前成员。
  */
-export async function folderIdFor(path: string, sourceFolderId: number) {
+async function folderIdFor(path: string, sourceFolderId: number) {
   const find = () =>
     useAppWorkspaceStore
       .getState()
@@ -28,15 +29,26 @@ export async function folderIdFor(path: string, sourceFolderId: number) {
   return find()?.id ?? sourceFolderId
 }
 
+/** 插件启动栏声明了会话项（`optionsFrom: "projectSessions"`）才能继续会话。 */
+async function canContinueSession(agent: string, device: number) {
+  const response = await launchbar({ type: "load", agent }, device)
+  if (response.type !== "file") return false
+  const config = response.file.config as LaunchbarConfig | null
+  return (
+    Array.isArray(config?.items) &&
+    config.items.some((item) => item.optionsFrom === "projectSessions")
+  )
+}
+
 /**
- * 按工具 id + 会话 id 打开项目里的 Agent 会话（tab 放在会话目录所属的项目里）；失败时弹提示。
- * 给了 `onUnavailable` 时打不开（原会话已被清理等）改调它，不弹提示。
+ * 按工具 id + 会话 id 继续项目里的 Agent 会话：切到会话目录所属的项目，打开启动栏并选好这个会话；失败时弹提示。
+ * 给了 `onUnavailable` 时继续不了（原会话已被清理、插件没声明等）改调它，不弹提示。
  */
 export function useOpenProjectSession(sourceFolderId: number) {
   const t = useTranslations("Folder.sessionsView")
-  // 会话是那台设备上的 Agent 写的：工具 id → projectType 按那台的 profile 认。
-  const { agents } = useAgentProfiles(deviceOf(sourceFolderId))
-  const workspaceDeps = useWorkspaceRuntimeDependencies()
+  // 会话是那台设备上的 Agent 写的：工具 id → projectType、启动栏都按那台的认。
+  const device = deviceOf(sourceFolderId)
+  const { agents } = useAgentProfiles(device)
   return async (
     session: {
       agent: string
@@ -47,12 +59,12 @@ export function useOpenProjectSession(sourceFolderId: number) {
     onUnavailable?: () => void
   ) => {
     const projectType = agents.find((a) => a.id === session.agent)?.projectType
-    if (!projectType) {
-      if (onUnavailable) onUnavailable()
-      else toast(t("cannotOpenAgent"))
-      return
-    }
     try {
+      if (!projectType || !(await canContinueSession(session.agent, device))) {
+        if (onUnavailable) onUnavailable()
+        else toast(t("cannotOpenAgent"))
+        return
+      }
       const result = await resolveProjectAgentSession({
         folderId: await folderIdFor(session.cwd, sourceFolderId),
         agentType: projectType,
@@ -64,23 +76,22 @@ export function useOpenProjectSession(sourceFolderId: number) {
         else toast.error(t("sourceUnavailable"))
         return
       }
-      // 会话 tab 按项目归属显示：会话在别的群目录时先切到那个项目，再在它的范围里打开。
+      // 终端按项目归属显示：会话在别的群目录时先切到那个项目，再在它的目录里启动。
       const target = conversation.folder_id
       if (target !== useAppWorkspaceStore.getState().activeFolderId)
         useTabStore.getState().activateFolderWorkspace(target)
-      workspaceRuntime.openTranscriptTab(
-        {
-          folderId: target,
-          conversationId: conversation.id,
-          agentType: conversation.agent_type,
-          title: conversation.title ?? session.title ?? session.sessionId,
+      useStatusBarLaunchStore.getState().openLaunchShelf(session.agent, {
+        folderId: target,
+        workingDirectory:
+          useAppWorkspaceStore
+            .getState()
+            .allFolders.find((folder) => folder.id === target)?.path ??
+          session.cwd,
+        session: {
+          id: session.sessionId,
+          title: conversation.title ?? session.title ?? null,
         },
-        {
-          ...workspaceDeps,
-          scope: target,
-          folders: useAppWorkspaceStore.getState().allFolders,
-        }
-      )
+      })
     } catch (error) {
       if (onUnavailable) onUnavailable()
       else toast.error(t("openFailed", { error: toErrorMessage(error) }))

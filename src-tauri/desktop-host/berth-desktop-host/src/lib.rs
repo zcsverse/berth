@@ -348,6 +348,7 @@ pub fn run(args: HostArgs) -> Result<(), String> {
         .build()
         .map_err(|error| format!("tokio runtime: {error}"))?;
     berth_core::rt::set_handle(runtime.handle().clone());
+    berth_core::rt::watch_stalls(runtime.handle().clone());
 
     let result = runtime.block_on(async move {
         let (_core, mut handle) = start_local_desktop_core(data_dir, static_dir).await?;
@@ -436,6 +437,16 @@ pub async fn start_local_desktop_core(
             rpc.browser_action(DesktopRpcCaller::Cli, params, None)
                 .await
                 .map_err(|error| error.to_string())
+        })
+    }));
+
+    let rpc_for_capture = desktop_rpc.clone();
+    berth_core::control::register_window_capture(Arc::new(move |params| {
+        let rpc = rpc_for_capture.clone();
+        Box::pin(async move {
+            rpc.window_capture(DesktopRpcCaller::Cli, params, None)
+                .await
+                .map_err(|error| error.message)
         })
     }));
 

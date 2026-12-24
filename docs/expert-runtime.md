@@ -129,7 +129,11 @@ modelPicker，**不**改 `CLAUDE_CONFIG_DIR`。
 出错即拒绝保存或启动（环境变量是否存在只能在启动时判断）。MCP 敏感值只能写成完整的
 `$ENV_NAME`；变量缺失应阻止本次启动，禁止明文密钥和旧 `secretRef`。
 
-插件拿到的 MCP 是中性格式（`ctx.expert.mcp`、`ctx.assets.mcp[].spec`）：宿主去掉说明字段（`name`、`description`、
+Berth 自己的 MCP（`mcp/berth.json`）由宿主给每个 Agent 都带上，选不选专家、专家列没列都一样；插件挂 `ctx.mcp`
+（专家的加 Berth 的）即可，不自己读 `mcp/`。Hermes 没有会话级 MCP 参数，清单里如实报告没接入。启动时不注入 Berth 用法：
+多步操作写在内置 skill `skills/berth/SKILL.md`，MCP 的 `instructions` 只给路径，Agent 用到时自己读。
+
+插件拿到的 MCP 是中性格式（`ctx.mcp`、`ctx.assets.mcp[].spec`）：宿主去掉说明字段（`name`、`description`、
 `_` 开头的键，含 `env` 内的），没写 `type` 时按 `url` → `http`、否则 `stdio` 补上。定义文件可以照常写说明；
 转成各 Agent 自己的配置归插件。
 
@@ -156,5 +160,5 @@ $BERTH_HOME/mcp/expert-memory.json        # 读写工具
 ```
 
 只存离开项目还成立的方法、偏好和经验。它和项目记忆（知识库 `.berth/knowledge`）互不联动：知识库主要给用户看，
-Agent 只在用户指定时才读。插件把索引注入提示词并报告，做不到时靠工具的 `memory_index`。选了专家时插件隔离
+Agent 只在用户指定时才读。宿主读好索引（`ctx.memory`），插件把它注入提示词并报告，做不到时靠工具的 `memory_index`。选了专家时插件隔离
 自家原生记忆，隔离不了的如实报告。

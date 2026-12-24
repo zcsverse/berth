@@ -27,7 +27,6 @@ import {
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import {
   buildPluginPageTabId,
-  buildTaskTabId,
   isResourceFileTab,
   isTextFileTab,
   type BaseWorkspaceTab,
@@ -63,7 +62,7 @@ import {
   type WorkspaceExternalConflict,
   type WorkspaceFileRuntimeContext,
 } from "@/lib/workspace/workspace-file-runtime"
-import type { AgentType, FileEditContent } from "@/lib/types"
+import type { FileEditContent } from "@/lib/types"
 import { projectName } from "@/lib/workspace/projects"
 
 export type { WorkspaceExternalConflict } from "@/lib/workspace/workspace-file-runtime"
@@ -102,14 +101,6 @@ export interface WorkspaceRuntimeActions {
   ) => Promise<void>
   openReadonlyTextPreview: (
     options: ReadonlyTextPreviewOptions,
-    deps: WorkspaceRuntimeDependencies
-  ) => void
-  openTranscriptTab: (
-    options: TranscriptTabOptions,
-    deps: WorkspaceRuntimeDependencies
-  ) => void
-  openTaskTab: (
-    options: TaskTabOptions,
     deps: WorkspaceRuntimeDependencies
   ) => void
   openPluginPageTab: (
@@ -223,19 +214,6 @@ export interface ReadonlyTextPreviewOptions {
   content: string
   folderId?: number
   lifetime?: "global" | "project"
-}
-
-export interface TranscriptTabOptions {
-  conversationId: number
-  folderId: number
-  agentType: AgentType
-  title: string
-}
-
-export interface TaskTabOptions {
-  folderId: number
-  taskDirName: string
-  title: string
 }
 
 export interface PluginPageTabOptions {
@@ -797,54 +775,6 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
           previous.has(tab.id) ? previous : new Set(previous).add(tab.id)
         )
     }
-  }
-
-  const openTranscriptTab = (
-    options: TranscriptTabOptions,
-    deps: WorkspaceRuntimeDependencies
-  ): void => {
-    const id = `transcript:${options.conversationId}`
-    const existing = currentTab(id)
-    if (!existing) {
-      useWorkspaceFileStore.getState().insertFileTab({
-        id,
-        kind: "transcript",
-        conversationId: options.conversationId,
-        agentType: options.agentType,
-        folderId: options.folderId,
-        title: options.title,
-        description: options.title,
-        path: null,
-        readonly: true,
-        loading: false,
-        saveState: "idle",
-        saveError: null,
-      })
-    }
-    activateLayoutTab(id, deps)
-  }
-
-  const openTaskTab = (
-    options: TaskTabOptions,
-    deps: WorkspaceRuntimeDependencies
-  ): void => {
-    const id = buildTaskTabId(options.folderId, options.taskDirName)
-    if (!currentTab(id)) {
-      useWorkspaceFileStore.getState().insertFileTab({
-        id,
-        kind: "task",
-        folderId: options.folderId,
-        taskDirName: options.taskDirName,
-        title: options.title,
-        description: options.taskDirName,
-        path: null,
-        readonly: true,
-        loading: false,
-        saveState: "idle",
-        saveError: null,
-      })
-    }
-    activateLayoutTab(id, deps)
   }
 
   const openPluginPageTab = (
@@ -1415,8 +1345,6 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
     reorderFileTabs,
     openFilePreview,
     openReadonlyTextPreview,
-    openTranscriptTab,
-    openTaskTab,
     openPluginPageTab,
     reloadOpenFileBackground: (path, deps) => {
       // 图片等资源 tab 要读到内容才显示：同样后台补读

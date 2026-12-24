@@ -9,7 +9,7 @@ function reportAssets(/** @type {import("berth").LaunchContext} */ ctx) {
       kind,
       id: asset.name,
       status: /** @type {const} */ ("skipped"),
-      reason: "Hermes 插件还没有接入专家资产",
+      reason: "Hermes 插件还没有接入专家资产与会话级 MCP",
     }))
   )
   if (ctx.expert)

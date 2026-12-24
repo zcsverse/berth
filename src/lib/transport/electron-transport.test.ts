@@ -185,6 +185,7 @@ describe("ElectronTransport", () => {
       "list_projects",
       { limit: 10 },
       undefined,
+      undefined,
       undefined
     )
 

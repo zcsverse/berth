@@ -11,6 +11,7 @@ categories = ["os", "command-line-interface"]
 
 [dependencies]
 berth-term-types = { path = "../berth-term-types" }
+serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.185"

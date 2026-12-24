@@ -52,6 +52,7 @@ interface TerminalEventPayload {
   terminal_id?: string
   terminalId?: string
   sequence?: number
+  exit_code?: number
 }
 
 const MAX_EVENT_BUFFER_BYTES = 2 * 1024 * 1024
@@ -210,7 +211,7 @@ export class RemoteTerminalStream implements TerminalStream {
             terminalId: input.terminalId,
             sequence: nextSeq,
             status: "exited",
-            exitCode: null,
+            exitCode: payload.exit_code ?? null,
             exitedAt: new Date().toISOString(),
           })
         }

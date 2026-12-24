@@ -1,9 +1,8 @@
-//! 全局专家运行配置、本机覆盖与三层合并（项目覆盖 > 本机覆盖 > 全局默认）。
+//! 全局专家运行配置、本机覆盖与合并（本机覆盖 > 全局默认）。
 //!
 //! - 全局默认（跨设备同步）：`berth_home_dir()/experts/<id>.json` 中的可选 `runtime` 字段；
 //!   写回时仅 patch `runtime` 键，完整保留 `name`/`prompt`/`skills` 等所有原有字段与未知字段。
 //! - 本机设备覆盖（不同步）：`core.data_dir/experts.local.json`。
-//! - 项目级覆盖（向后兼容）：`spaces/<project_id>/local/groups/experts.json`。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,7 +37,7 @@ pub fn ensure_global_threads_dir(app_data_dir: &Path) -> TaskResult<PathBuf> {
     if !marker.is_file() {
         let _ = fs::write(marker, b"");
     }
-    Ok(dir)
+    Ok(dir.canonicalize()?)
 }
 
 /// 判断给定目录是否为全局对话线程空间根。
@@ -56,7 +55,7 @@ pub fn is_global_threads_dir(path: &Path) -> bool {
     )
 }
 
-/// 专家运行配置（用于全局默认、本机覆盖及项目覆盖三层合并）。
+/// 专家运行配置。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpertRuntimeConfig {
@@ -110,63 +109,20 @@ impl ExpertRuntimeConfig {
     }
 }
 
-/// 三层合并结果（附带来源标记与各层原始快照，方便前端展示与一键重置/提升）。
+/// 合并结果（附带来源标记与各层原始快照，方便前端展示与重置）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedExpertRuntime {
-    /// 最终生效配置（兼容旧版 `config`）。
+    /// 最终生效配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective: Option<ExpertRuntimeConfig>,
-    /// 最高生效来源：`"project"` | `"local"` | `"global"`。
+    /// 最高生效来源：`"local"` | `"global"`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_config: Option<ExpertRuntimeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_override: Option<ExpertRuntimeConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_override: Option<ExpertRuntimeConfig>,
-}
-
-/// 合并三层配置：`project > local > global`。
-pub fn merge_expert_runtime(
-    global: Option<ExpertRuntimeConfig>,
-    local: Option<ExpertRuntimeConfig>,
-    project: Option<ExpertRuntimeConfig>,
-) -> ResolvedExpertRuntime {
-    let global = global.filter(|c| !c.is_empty());
-    let local = local.filter(|c| !c.is_empty());
-    let project = project.filter(|c| !c.is_empty());
-
-    let mut merged: Option<ExpertRuntimeConfig> = None;
-    let mut source: Option<String> = None;
-
-    if let Some(ref g) = global {
-        merged = Some(g.clone());
-        source = Some("global".into());
-    }
-    if let Some(ref l) = local {
-        match &mut merged {
-            Some(cur) => cur.overlay(l),
-            None => merged = Some(l.clone()),
-        }
-        source = Some("local".into());
-    }
-    if let Some(ref p) = project {
-        match &mut merged {
-            Some(cur) => cur.overlay(p),
-            None => merged = Some(p.clone()),
-        }
-        source = Some("project".into());
-    }
-
-    ResolvedExpertRuntime {
-        effective: merged,
-        source,
-        global_config: global,
-        local_override: local,
-        project_override: project,
-    }
 }
 
 fn expert_file_path(berth_home: &Path, expert_id: &str) -> TaskResult<PathBuf> {
@@ -278,21 +234,33 @@ pub fn write_local_override(
     fsutil::write_json(&path, &doc)
 }
 
-/// 读取项目级覆盖（兼容 `spaces/<project_id>/local/groups/experts.json`）并做三层合并。
+/// 专家的运行配置：本机覆盖叠在全局默认上。
 pub fn resolve_expert_runtime(
     berth_home: &Path,
     app_data_dir: &Path,
     expert_id: &str,
-    project_override: Option<&Value>,
 ) -> ResolvedExpertRuntime {
-    let global = read_global_runtime(berth_home, expert_id);
-    let local = read_local_override(app_data_dir, expert_id);
-    let project = project_override.and_then(|v| {
-        serde_json::from_value::<ExpertRuntimeConfig>(v.clone())
-            .ok()
-            .filter(|c| !c.is_empty())
-    });
-    merge_expert_runtime(global, local, project)
+    let global_config = read_global_runtime(berth_home, expert_id);
+    let local_override = read_local_override(app_data_dir, expert_id);
+    let effective = match (&global_config, &local_override) {
+        (Some(global), Some(local)) => {
+            let mut merged = global.clone();
+            merged.overlay(local);
+            Some(merged)
+        }
+        (global, local) => local.clone().or_else(|| global.clone()),
+    };
+    let source = if local_override.is_some() {
+        Some("local")
+    } else {
+        global_config.is_some().then_some("global")
+    };
+    ResolvedExpertRuntime {
+        effective,
+        source: source.map(str::to_owned),
+        global_config,
+        local_override,
+    }
 }
 
 #[cfg(test)]
@@ -300,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn global_runtime_patch_preserves_unknown_fields_and_merges_three_layers() {
+    fn global_runtime_patch_preserves_unknown_fields_and_merges_with_the_local_override() {
         let home = tempfile::tempdir().unwrap();
         let data_dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(home.path().join("experts")).unwrap();
@@ -339,7 +307,7 @@ mod tests {
         };
         write_local_override(data_dir.path(), "dev", Some(&local_rt)).unwrap();
 
-        let resolved_local = resolve_expert_runtime(home.path(), data_dir.path(), "dev", None);
+        let resolved_local = resolve_expert_runtime(home.path(), data_dir.path(), "dev");
         assert_eq!(resolved_local.source.as_deref(), Some("local"));
         assert_eq!(
             resolved_local.effective.as_ref().unwrap().agent.as_deref(),
@@ -350,23 +318,9 @@ mod tests {
             Some("sonnet")
         );
 
-        // 3. 项目级覆盖优先级最高
-        let project_val = json!({ "model": "opus" });
-        let resolved_proj =
-            resolve_expert_runtime(home.path(), data_dir.path(), "dev", Some(&project_val));
-        assert_eq!(resolved_proj.source.as_deref(), Some("project"));
-        assert_eq!(
-            resolved_proj.effective.as_ref().unwrap().agent.as_deref(),
-            Some("codex")
-        );
-        assert_eq!(
-            resolved_proj.effective.as_ref().unwrap().model.as_deref(),
-            Some("opus")
-        );
-
-        // 4. 清除本机覆盖后回到全局默认
+        // 3. 清除本机覆盖后回到全局默认
         write_local_override(data_dir.path(), "dev", None).unwrap();
-        let resolved_global = resolve_expert_runtime(home.path(), data_dir.path(), "dev", None);
+        let resolved_global = resolve_expert_runtime(home.path(), data_dir.path(), "dev");
         assert_eq!(resolved_global.source.as_deref(), Some("global"));
         assert_eq!(
             resolved_global.effective.as_ref().unwrap().agent.as_deref(),

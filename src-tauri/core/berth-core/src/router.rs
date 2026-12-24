@@ -21,36 +21,25 @@ pub type Reply = Result<InvokeResponseBody, Value>;
 pub type Pending = Pin<Box<dyn Future<Output = Reply> + Send>>;
 pub type Handler = fn(Arc<Core>, Caller, InvokeBody, HeaderMap) -> Pending;
 
-/// 发起命令的窗口：桌面是调用的 webview（label 与可见性），远程页面一律以主窗口身份执行。
+/// 发起命令的窗口：桌面是调用的 webview（label），远程页面一律以主窗口身份执行。
 /// 只有「仅主窗口」「按窗口归属」的命令会看它，命令参数与线上契约不因此改变。
 #[derive(Clone)]
 pub struct Caller {
     pub window: String,
-    visible: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Caller {
     pub const MAIN: &'static str = "main";
 
-    pub fn new(window: impl Into<String>, visible: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self {
-            window: window.into(),
-            visible: Arc::new(visible),
-        }
-    }
-
-    /// 远程页面与无头宿主：主窗口，总在显示。
+    /// 桌面页面、远程页面与无头宿主都以主窗口身份执行。
     pub fn main() -> Self {
-        Self::new(Self::MAIN, || true)
+        Self {
+            window: Self::MAIN.to_owned(),
+        }
     }
 
     pub fn is_main(&self) -> bool {
         self.window == Self::MAIN
-    }
-
-    /// 桌面上按需查询（Linux 上要等主线程回话），只在命令确实要看时调。
-    pub fn visible(&self) -> bool {
-        (self.visible)()
     }
 }
 pub type Table = HashMap<&'static str, Handler>;
@@ -265,9 +254,9 @@ mod tests {
             "list_all_conversations",
             "get_home_directory",
             "start_workspace_state_stream",
-            // current_document / control / devices / remote
-            "set_current_document_context",
-            "set_current_workspace_terminal",
+            // control / devices / remote
+            "workspace_page_active",
+            "content_query_complete",
             "device_fetch",
             "device_fetch_cancel",
             "get_remote_access",

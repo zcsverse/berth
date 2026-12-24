@@ -34,8 +34,6 @@ const mocks = vi.hoisted(() => ({
   reportAgentLaunchAlert: vi.fn(),
   getAgentProviderBinding: vi.fn(),
   setAgentProviderBinding: vi.fn(),
-  resolveProjectAgentSession: vi.fn(),
-  openTranscriptTab: vi.fn(),
   getPreviewToolStatus: vi.fn(),
   checkToolUpdate: vi.fn(),
   installPreviewTool: vi.fn(),
@@ -82,8 +80,6 @@ vi.mock("@/lib/transport/launchbar", () => ({
 
 vi.mock("@/lib/api", () => ({
   listModelProviders: (...args: unknown[]) => mocks.listModelProviders(...args),
-  resolveProjectAgentSession: (...args: unknown[]) =>
-    mocks.resolveProjectAgentSession(...args),
   getPreviewToolStatus: (...args: unknown[]) =>
     mocks.getPreviewToolStatus(...args),
   checkToolUpdate: (...args: unknown[]) => mocks.checkToolUpdate(...args),
@@ -107,12 +103,6 @@ vi.mock("@/sessions/project/use-project-agent-sessions", () => ({
     loadMore: vi.fn(),
     refresh: vi.fn(),
     resolve: vi.fn(),
-  }),
-}))
-
-vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
-  useWorkspaceRuntimeActions: () => ({
-    openTranscriptTab: mocks.openTranscriptTab,
   }),
 }))
 
@@ -197,8 +187,6 @@ describe("AgentLaunchForm", () => {
     mocks.listLoginCards.mockReset().mockResolvedValue([])
     mocks.reportAgentLaunchAlert.mockReset()
     mocks.getAgentProviderBinding.mockResolvedValue(null)
-    mocks.resolveProjectAgentSession.mockReset()
-    mocks.openTranscriptTab.mockReset()
     mocks.sessionItems.length = 0
     useToolsSettingsStore.setState({
       programs: {},
@@ -569,6 +557,72 @@ describe("AgentLaunchMenu", () => {
 
     await screen.findByRole("button", { name: /^Start / })
     expect(screen.queryByRole("menuitem")).toBeNull()
+  })
+
+  it("continues the clicked session: preselected, and passed to launch.js", async () => {
+    mocks.createTerminal.mockResolvedValue({ terminalId: "term-1" })
+    mocks.loadLaunchbar.mockImplementation((request: { type: string }) =>
+      Promise.resolve(
+        request.type === "list_agents"
+          ? { type: "agents", agents: [demoProfile], directory: "/tools" }
+          : {
+              type: "file",
+              file: {
+                agent: "claude",
+                config: {
+                  version: 1,
+                  items: [
+                    {
+                      id: "session",
+                      component: "select",
+                      label: "Session",
+                      optionsFrom: "projectSessions",
+                    },
+                  ],
+                },
+                diagnostics: [],
+              },
+            }
+      )
+    )
+    const user = userEvent.setup()
+    renderMenu()
+    act(() => {
+      useStatusBarLaunchStore.getState().openLaunchShelf("claude", {
+        folderId: 7,
+        workingDirectory: "/work/app",
+        session: { id: "sess-1", title: "Fix login" },
+      })
+    })
+
+    // 不在最近一页列表里也显示得出标题
+    expect(
+      await screen.findByRole("combobox", { name: "Session" })
+    ).toHaveTextContent("Fix login")
+    await user.click(screen.getByRole("button", { name: /^Start / }))
+    await waitFor(() =>
+      expect(mocks.createTerminal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: "/work/app",
+          folderId: 7,
+          agentLaunchInputs: expect.objectContaining({ session: "sess-1" }),
+        })
+      )
+    )
+  })
+
+  it("drops the preselected session when another agent is chosen", () => {
+    const store = useStatusBarLaunchStore.getState()
+    act(() => {
+      store.openLaunchShelf("claude", {
+        folderId: 7,
+        session: { id: "sess-1", title: null },
+      })
+      store.setActiveLaunchAgentId("codex")
+    })
+    const { launchPreset } = useStatusBarLaunchStore.getState()
+    expect(launchPreset?.folderId).toBe(7)
+    expect(launchPreset?.session).toBeUndefined()
   })
 
   it("opens a plain terminal in the active project from the + menu", async () => {

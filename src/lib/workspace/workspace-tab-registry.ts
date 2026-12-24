@@ -36,16 +36,6 @@ export const WORKSPACE_TAB_REGISTRY = {
     defaultPane: "files",
     section: "regular",
   },
-  transcript: {
-    collection: "file",
-    defaultPane: "files",
-    section: "regular",
-  },
-  task: {
-    collection: "file",
-    defaultPane: "files",
-    section: "regular",
-  },
   "plugin-page": {
     collection: "file",
     defaultPane: "files",

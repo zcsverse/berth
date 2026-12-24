@@ -18,14 +18,14 @@ use walkdir::WalkDir;
 
 use crate::models::agent::parse_known_agent_type;
 use crate::models::{
-    AgentType, ContentBlock, ContextSource, ConversationDetail, ConversationSummary, ImageData,
+    AgentType, ContentBlock, ConversationDetail, ConversationSummary, ImageData,
     MessageRole, MessageTurn,
     TurnRole, TurnUsage, UnifiedMessage,
 };
 use crate::sessions::{
-    bounded_native_file_candidates, compute_session_stats, decode_native_page_cursor,
+    bounded_native_file_candidates, decode_native_page_cursor,
     encode_native_page_cursor, folder_name_from_path, native_page_matches_search,
-    path_eq_for_matching, title_from_user_text, truncate_str, usage_stats, AgentParser,
+    path_eq_for_matching, title_from_user_text, truncate_str, AgentParser,
     NativeConversationPage, NativeConversationPageRequest, NativeFilePageCursor, ParseError,
 };
 // 声明类型与 selector 语义在 berth-tool-core，CLI `berth session last` 共用同一份。
@@ -44,124 +44,6 @@ impl From<SessionSpecError> for ParseError {
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// 工具调用 meta 中的技能名列表键，前端据此统计与筛选。
-const SKILL_META_KEY: &str = "berth.skills";
-/// 工具调用点开后的内容（按 `tools` 声明取出，见 [`berth_tool_core::tool_parts::ToolDetail`]）。
-const DETAIL_META_KEY: &str = "berth.detail";
-/// 工具调用按声明算出的种类与一行标题（`{kind, title}`），整份会话带上，供轨迹等摘要用。
-const TOOL_META_KEY: &str = "berth.tool";
-
-fn skill_names(tool_name: &str, input: &str, spec: &SkillSpec) -> Vec<String> {
-    let mut names = Vec::new();
-    if spec.tool_names.iter().any(|name| name == tool_name) {
-        let key = spec.name_key.as_deref().unwrap_or("skill");
-        if let Some(name) = serde_json::from_str::<Value>(input)
-            .ok()
-            .and_then(|value| value.get(key).and_then(Value::as_str).map(str::to_owned))
-            .filter(|name| !name.is_empty())
-        {
-            names.push(name);
-        }
-    }
-    for (index, _) in input.match_indices("/SKILL.md") {
-        let mut segments = input[..index].rsplit(['/', '\\']);
-        let name = segments.next().unwrap_or("");
-        let valid = !name.is_empty()
-            && segments.next() == Some("skills")
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
-        if valid && !names.iter().any(|known| known == name) {
-            names.push(name.to_owned());
-        }
-    }
-    names
-}
-
-/// 给加载技能的工具调用写入 `meta["berth.skills"]`。
-fn annotate_skills(turns: &mut [MessageTurn], spec: &SkillSpec) {
-    for block in turns.iter_mut().flat_map(|turn| turn.blocks.iter_mut()) {
-        let ContentBlock::ToolUse {
-            tool_name,
-            input_preview: Some(input),
-            meta,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        let names = skill_names(tool_name, input, spec);
-        if names.is_empty() {
-            continue;
-        }
-        let meta = meta.get_or_insert_with(|| Value::Object(Map::new()));
-        if let Some(object) = meta.as_object_mut() {
-            object.insert(SKILL_META_KEY.to_owned(), Value::from(names));
-        }
-    }
-}
-
-/// 给每个工具调用写入 `meta["berth.tool"]`；没声明的工具种类为 `tool`、标题为工具名。
-fn annotate_tool_kinds(
-    turns: &mut [MessageTurn],
-    tools: &BTreeMap<String, berth_tool_core::tool_parts::ToolSpec>,
-) {
-    for block in turns.iter_mut().flat_map(|turn| turn.blocks.iter_mut()) {
-        let ContentBlock::ToolUse {
-            tool_name,
-            input_preview,
-            meta,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        let input = input_preview.clone().map(Value::String);
-        let part =
-            berth_tool_core::tool_parts::tool_part(tools, "assistant", tool_name, None, input.as_ref());
-        let meta = meta.get_or_insert_with(|| Value::Object(Map::new()));
-        if let Some(object) = meta.as_object_mut() {
-            object.insert(
-                TOOL_META_KEY.to_owned(),
-                serde_json::json!({ "kind": part.kind, "title": part.title }),
-            );
-        }
-    }
-}
-
-/// 给声明过的工具调用写入 `meta["berth.detail"]`；只在取原文（卡片点开）时调用，整份会话不带。
-fn annotate_tool_details(
-    turns: &mut [MessageTurn],
-    tools: &BTreeMap<String, berth_tool_core::tool_parts::ToolSpec>,
-) {
-    for block in turns.iter_mut().flat_map(|turn| turn.blocks.iter_mut()) {
-        let ContentBlock::ToolUse {
-            tool_name,
-            input_preview,
-            meta,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        let input = input_preview.clone().map(Value::String);
-        let Some(detail) = berth_tool_core::tool_parts::tool_detail(tools, tool_name, input.as_ref())
-        else {
-            continue;
-        };
-        let Ok(detail) = serde_json::to_value(detail) else {
-            continue;
-        };
-        let meta = meta.get_or_insert_with(|| Value::Object(Map::new()));
-        if let Some(object) = meta.as_object_mut() {
-            object.insert(DETAIL_META_KEY.to_owned(), detail);
-        }
-    }
-}
-
-/// 会话索引：只记位置与一行摘要，续读正在写的会话。
-pub mod index;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Storage {
     Jsonl,
@@ -178,12 +60,10 @@ struct ParsedSession {
     title: Option<String>,
     first_user_text: Option<String>,
     model: Option<String>,
-    session_fields: BTreeMap<String, Value>,
     first_ts: Option<DateTime<Utc>>,
     last_ts: Option<DateTime<Utc>>,
     message_count: u32,
     messages: Vec<UnifiedMessage>,
-    context: Vec<ContextItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -375,7 +255,6 @@ impl DeclarativeSessionParser {
         let mut stopped = false;
         for candidate in candidates {
             last = Some(candidate.cursor.clone());
-            crate::sessions::scan_diagnostics::record_scanned(1);
             // 先读文件开头的会话记录判断项目，别的项目不做完整解析；判断不了再走完整解析。
             // json 文档取会话记录要读整份，预检不省事，只对 jsonl 做。
             if filter_project
@@ -402,7 +281,6 @@ impl DeclarativeSessionParser {
                 continue;
             }
             items.push(summary);
-            crate::sessions::scan_diagnostics::record_retained_after_filter(1);
             if items.len() >= request.limit.max(1) {
                 stopped = true;
                 break;
@@ -440,7 +318,6 @@ impl DeclarativeSessionParser {
         let fetched = rows.len();
         let mut items = Vec::new();
         for (row, locator) in rows {
-            crate::sessions::scan_diagnostics::record_scanned(1);
             let Some(summary) = self.sqlite_summary(&row, &locator)? else {
                 continue;
             };
@@ -454,7 +331,6 @@ impl DeclarativeSessionParser {
                 continue;
             }
             items.push(summary);
-            crate::sessions::scan_diagnostics::record_retained_after_filter(1);
         }
         let complete = fetched < request.limit.max(1);
         Ok(NativeConversationPage {
@@ -600,20 +476,9 @@ impl DeclarativeSessionParser {
             parent_tool_use_id: None,
             delegation_call_id: None,
         };
-        let mut turns = group_turns(parsed.messages);
-        annotate_skills(&mut turns, &self.spec.skills);
-        annotate_tool_kinds(&mut turns, &self.spec.tools);
         Ok(ConversationDetail {
             summary,
-            context: parsed
-                .context
-                .into_iter()
-                .map(context_source)
-                .collect(),
-            session_stats: compute_session_stats(&turns),
-            session_fields: parsed.session_fields,
-            turns,
-            transcript_watermark: None,
+            turns: group_turns(parsed.messages),
         })
     }
 
@@ -646,15 +511,6 @@ impl DeclarativeSessionParser {
         let updated_field = projection.add_opt(session.updated.as_ref(), "s")?;
         let time_field = projection.add_opt(session.time.as_ref(), "s")?;
         let model_field = projection.add_opt(session.model.as_ref(), "s")?;
-        let declared_fields = session
-            .fields
-            .iter()
-            .map(|(name, selector)| {
-                projection
-                    .add(selector, "s")
-                    .map(|field| (name.clone(), field))
-            })
-            .collect::<Result<Vec<_>, ParseError>>()?;
         // Count messages in the same session query.  The old implementation
         // issued one COUNT(*) per summary row, which turned a paged list into
         // an avoidable N+1 query sequence.  Keep the count optional when a
@@ -754,7 +610,6 @@ impl DeclarativeSessionParser {
         })? {
             let values = projection.values(row)?;
             let mut fields = Map::new();
-            let mut declared_values = BTreeMap::new();
             insert_projected(&mut fields, "id", projection.value(&values, &id_field));
             insert_projected(
                 &mut fields,
@@ -798,11 +653,6 @@ impl DeclarativeSessionParser {
                     .as_ref()
                     .and_then(|f| projection.value(&values, f)),
             );
-            for (name, field) in &declared_fields {
-                if let Some(value) = projection.value(&values, field) {
-                    declared_values.insert(name.clone(), value);
-                }
-            }
             if let Some(index) = message_count_index {
                 fields.insert(
                     "message_count".to_owned(),
@@ -813,7 +663,6 @@ impl DeclarativeSessionParser {
             result.push((
                 SqlRow {
                     fields,
-                    declared_fields: declared_values,
                 },
                 id_value,
             ));
@@ -874,7 +723,6 @@ impl DeclarativeSessionParser {
             project: field_string(session_row.fields.get("project")),
             title: field_string(session_row.fields.get("title")),
             model: field_string(session_row.fields.get("model")),
-            session_fields: session_row.declared_fields.clone(),
             first_ts: field_time(
                 session_row
                     .fields
@@ -1004,7 +852,6 @@ impl DeclarativeSessionParser {
                 None,
                 fields,
                 true,
-                PREVIEW_CHARS,
             ) else {
                 row_index += 1;
                 continue;
@@ -1598,16 +1445,6 @@ fn parse_jsonl(
     spec: &SessionSpec,
     capture_messages: bool,
 ) -> Result<ParsedSession, ParseError> {
-    parse_records(path, spec, capture_messages, false)
-}
-
-/// `full` 为真时工具参数与结果不截断（算 Part 用）。
-fn parse_records(
-    path: &Path,
-    spec: &SessionSpec,
-    capture_messages: bool,
-    full: bool,
-) -> Result<ParsedSession, ParseError> {
     // （是会话记录，可作消息，记录）：JSONL 按 `session.record` 认会话记录；JSON 文档的第一条是会话记录，其余是消息。
     let records: Box<dyn Iterator<Item = Result<(bool, bool, Value), ParseError>>> =
         if spec.storage == "json" {
@@ -1637,10 +1474,7 @@ fn parse_records(
                 Some(Ok((lines_have_session && record_matches(&value, &spec.session), true, value)))
             })))
         };
-    let mut state = JsonlParse {
-        full,
-        ..JsonlParse::default()
-    };
+    let mut state = JsonlParse::default();
     for record in records {
         let (session_record, message_candidate, value) = record?;
         state.feed(
@@ -1650,30 +1484,21 @@ fn parse_records(
             message_candidate,
             value,
             capture_messages,
-            capture_messages,
         );
     }
     Ok(state.finish(path))
 }
 
-/// 逐条喂记录的 JSONL 解析状态。整份解析与会话索引的续读共用一份：跨行状态（会话字段先到先得、
-/// 标题、启动上下文分界、记录序号、是否见过时间）都在这里，续读时一起保存。
-#[derive(Debug, Clone, Default)]
+/// 逐条喂记录的 JSONL 解析状态：会话字段先到先得、标题、记录序号、是否见过时间。
+#[derive(Default)]
 struct JsonlParse {
     result: ParsedSession,
     observed_time: bool,
-    // 启动输入只算首次请求之前的记录；之后的注入（压缩后的 hook、增量列表）不属于启动。
-    // 不记用量的会话找不到分界点，仍按整个文件收集。
-    context_done: bool,
     records: usize,
-    /// 工具参数与结果不截断（算 Part 时用完整参数）；整份 detail 仍截到 [`PREVIEW_CHARS`]。
-    full: bool,
 }
 
 impl JsonlParse {
-    /// 喂一条记录，返回它新增的消息下标。`capture_messages` 为假时只数消息不建内容；
-    /// `collect_context` 为假时不收启动上下文（索引不留正文）。
-    #[allow(clippy::too_many_arguments)]
+    /// 喂一条记录。`capture_messages` 为假时只数消息不建内容。
     fn feed(
         &mut self,
         spec: &SessionSpec,
@@ -1682,8 +1507,7 @@ impl JsonlParse {
         message_candidate: bool,
         value: Value,
         capture_messages: bool,
-        collect_context: bool,
-    ) -> Option<usize> {
+    ) {
         let index = self.records;
         self.records += 1;
         let result = &mut self.result;
@@ -1729,18 +1553,12 @@ impl JsonlParse {
                     .or(spec.session.created.as_ref())
                     .and_then(|selector| select_json_with_path(&value, selector, path)),
             );
-            for (name, value) in select_declared_fields(None, &value, &spec.session.fields, path) {
-                result.session_fields.entry(name).or_insert(value);
-            }
         }
-        if collect_context && !self.context_done {
-            for item in context_items(&spec.context, &value) {
-                push_context(&mut result.context, item);
-            }
-        }
-        let message = spec.message.as_ref().filter(|_| message_candidate)?;
+        let Some(message) = spec.message.as_ref().filter(|_| message_candidate) else {
+            return;
+        };
         if !record_matches(&value, message) {
-            return None;
+            return;
         }
         let MessageRecord {
             nested,
@@ -1762,7 +1580,6 @@ impl JsonlParse {
         let usage = capture_messages
             .then(|| select_relative(nested.as_ref(), &value, message.usage.as_ref()))
             .flatten();
-        self.context_done |= usage.as_ref().and_then(parse_usage).is_some();
         let tool_use_id = capture_messages
             .then(|| select_relative(nested.as_ref(), &value, message.tool_use_id.as_ref()))
             .flatten();
@@ -1798,8 +1615,7 @@ impl JsonlParse {
             tool_calls,
             fields,
             capture_messages,
-            if self.full { usize::MAX } else { PREVIEW_CHARS },
-        )
+        );
     }
 
     /// 整个文件都没有时间时，用文件修改时间补上。
@@ -1844,7 +1660,6 @@ fn append_message_fields(
     tool_calls: Option<Value>,
     fields: BTreeMap<String, Value>,
     capture_messages: bool,
-    preview: usize,
 ) -> Option<usize> {
     let role = role
         .and_then(|value| value_string(&value))
@@ -1897,7 +1712,6 @@ fn append_message_fields(
         tool_input.as_ref(),
         tool_output.as_ref(),
         tool_calls.as_ref(),
-        preview,
     );
     let usage = usage.and_then(|value| turn_usage(&value));
     // 声明字段非空的行必须进入详情，即使抽不出统一 content block。
@@ -1964,7 +1778,6 @@ fn message_blocks(
     tool_input: Option<&Value>,
     tool_output: Option<&Value>,
     tool_calls: Option<&Value>,
-    preview: usize,
 ) -> Vec<ContentBlock> {
     match role {
         "assistant" => {
@@ -1977,7 +1790,7 @@ fn message_blocks(
             } else if let Some(items) = content.and_then(Value::as_array) {
                 let blocks: Vec<_> = items
                     .iter()
-                    .filter_map(|item| content_block(item, preview))
+                    .filter_map(content_block)
                     .collect();
                 if blocks.is_empty() {
                     content
@@ -1996,14 +1809,14 @@ fn message_blocks(
                     .unwrap_or_default()
             };
             if let Some(tool_calls) = tool_calls {
-                blocks.extend(tool_call_blocks(tool_calls, preview));
+                blocks.extend(tool_call_blocks(tool_calls));
             }
             if blocks.is_empty() {
                 if let (Some(tool_name), Some(tool_input)) = (tool_name, tool_input) {
                     blocks.push(ContentBlock::ToolUse {
                         tool_use_id,
                         tool_name,
-                        input_preview: value_preview(tool_input, preview),
+                        input_preview: value_preview(tool_input),
                         meta: None,
                     });
                 }
@@ -2015,7 +1828,7 @@ fn message_blocks(
             if let Some(items) = content.and_then(Value::as_array) {
                 let blocks: Vec<_> = items
                     .iter()
-                    .filter_map(|item| content_block(item, preview))
+                    .filter_map(content_block)
                     .collect();
                 if blocks.iter().any(|block| {
                     !matches!(block, ContentBlock::Text { .. } | ContentBlock::Image { .. })
@@ -2024,7 +1837,7 @@ fn message_blocks(
                 }
             }
             let (output_preview, output_tokens) =
-                preview_and_tokens(tool_output.or(content).and_then(value_text), preview);
+                preview_and_tokens(tool_output.or(content).and_then(value_text));
             vec![ContentBlock::ToolResult {
                 tool_use_id,
                 output_preview,
@@ -2038,7 +1851,7 @@ fn message_blocks(
             if let Some(items) = content.and_then(Value::as_array) {
                 let blocks: Vec<_> = items
                     .iter()
-                    .filter_map(|item| content_block(item, preview))
+                    .filter_map(content_block)
                     .collect();
                 if !blocks.is_empty() {
                     return blocks;
@@ -2067,19 +1880,19 @@ fn is_tool_result_content(value: Option<&Value>) -> bool {
         })
 }
 
-fn tool_call_blocks(value: &Value, preview: usize) -> Vec<ContentBlock> {
+fn tool_call_blocks(value: &Value) -> Vec<ContentBlock> {
     let values: Vec<&Value> = value
         .as_array()
         .map(|values| values.iter().collect())
         .unwrap_or_else(|| vec![value]);
     values
         .into_iter()
-        .filter_map(|value| tool_call_block(value, preview))
+        .filter_map(tool_call_block)
         .collect()
 }
 
-fn tool_call_block(value: &Value, preview: usize) -> Option<ContentBlock> {
-    content_block(value, preview).or_else(|| {
+fn tool_call_block(value: &Value) -> Option<ContentBlock> {
+    content_block(value).or_else(|| {
         let tool_name = value
             .get("name")
             .or_else(|| value.get("tool_name"))
@@ -2096,7 +1909,7 @@ fn tool_call_block(value: &Value, preview: usize) -> Option<ContentBlock> {
                 .get("arguments")
                 .or_else(|| value.get("input"))
                 .or_else(|| value.get("args"))
-                .and_then(|value| value_preview(value, preview)),
+                .and_then(value_preview),
             meta: None,
         })
     })
@@ -2143,7 +1956,7 @@ fn content_images(content: Option<&Value>) -> Vec<ImageData> {
         .collect()
 }
 
-fn content_block(value: &Value, preview: usize) -> Option<ContentBlock> {
+fn content_block(value: &Value) -> Option<ContentBlock> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "text" | "input_text" | "output_text" => value
@@ -2179,7 +1992,7 @@ fn content_block(value: &Value, preview: usize) -> Option<ContentBlock> {
             input_preview: value
                 .get("arguments")
                 .or_else(|| value.get("input"))
-                .and_then(|value| value_preview(value, preview)),
+                .and_then(value_preview),
             meta: None,
         }),
         "toolResult" | "tool_result" => {
@@ -2189,7 +2002,6 @@ fn content_block(value: &Value, preview: usize) -> Option<ContentBlock> {
                     .or_else(|| value.get("output"))
                     .or_else(|| value.get("tool_output"))
                     .and_then(value_text),
-                preview,
             );
             Some(ContentBlock::ToolResult {
                 tool_use_id: value
@@ -2243,19 +2055,19 @@ fn turn_usage(value: &Value) -> Option<TurnUsage> {
 /// 整份 detail 里工具参数与结果的预览字数。
 const PREVIEW_CHARS: usize = 4000;
 
-/// 工具结果的预览（前 `preview` 字）与截断前整份的估算 token。
-fn preview_and_tokens(text: Option<String>, preview: usize) -> (Option<String>, Option<u64>) {
+/// 工具结果的预览（前 [`PREVIEW_CHARS`] 字）与截断前整份的估算 token。
+fn preview_and_tokens(text: Option<String>) -> (Option<String>, Option<u64>) {
     match text {
         Some(text) => {
             let tokens = estimate_tokens(&text);
-            (Some(truncate_str(&text, preview)), Some(tokens))
+            (Some(truncate_str(&text, PREVIEW_CHARS)), Some(tokens))
         }
         None => (None, None),
     }
 }
 
-fn value_preview(value: &Value, preview: usize) -> Option<String> {
-    value_text(value).map(|text| truncate_str(&text, preview))
+fn value_preview(value: &Value) -> Option<String> {
+    value_text(value).map(|text| truncate_str(&text, PREVIEW_CHARS))
 }
 
 pub fn parse_time(value: &Value) -> Option<DateTime<Utc>> {
@@ -2289,16 +2101,6 @@ fn remember_locator(agent_type: AgentType, id: &str, path: &Path) {
             cache.clear();
         }
         cache.insert((agent_type, id.to_owned()), path.to_path_buf());
-    }
-}
-
-fn context_source(item: ContextItem) -> ContextSource {
-    ContextSource {
-        tokens: estimate_tokens(&item.text),
-        source: item.source,
-        name: item.name,
-        path: item.path,
-        text: item.text,
     }
 }
 
@@ -2351,7 +2153,6 @@ fn field_time(value: Option<&Value>) -> Option<DateTime<Utc>> {
 #[derive(Debug, Clone)]
 struct SqlRow {
     fields: Map<String, Value>,
-    declared_fields: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -2469,12 +2270,12 @@ mod tests {
         let result = json!({"type": "tool_result", "tool_use_id": "t", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
         ]});
-        assert_eq!(images(content_block(&result, 100)), pair("image/png", "AAAA"));
+        assert_eq!(images(content_block(&result)), pair("image/png", "AAAA"));
         // 提问里的 `data` + `mimeType` 与 data URL
         let pasted = json!({"type": "image", "data": "BBBB", "mimeType": "image/jpeg"});
-        assert_eq!(images(content_block(&pasted, 100)), pair("image/jpeg", "BBBB"));
+        assert_eq!(images(content_block(&pasted)), pair("image/jpeg", "BBBB"));
         let url = json!({"type": "input_image", "image_url": "data:image/gif;base64,CCCC"});
-        assert_eq!(images(content_block(&url, 100)), pair("image/gif", "CCCC"));
+        assert_eq!(images(content_block(&url)), pair("image/gif", "CCCC"));
         // 角色为工具的消息：文字与图片仍收成一条可配对的结果
         let content = json!([{"type": "text", "text": "ok"}, {"type": "image", "data": "DDDD", "mimeType": "image/png"}]);
         let blocks = message_blocks(
@@ -2487,7 +2288,6 @@ mod tests {
             None,
             None,
             None,
-            100,
         );
         assert_eq!(blocks.len(), 1);
         assert_eq!(images(blocks.into_iter().next()), pair("image/png", "DDDD"));
@@ -2500,24 +2300,6 @@ mod tests {
             "session": {"record": "session", "id": "/id", "project": "/cwd", "time": "/timestamp", "fields": {"source": "@record"}},
             "message": {"record": "message", "value": "/message", "role": "/role", "content": "/content", "model": "/model", "time": "/timestamp", "usage": "/usage", "tool_use_id": "/toolCallId", "is_error": "/isError", "fields": {"source": "@record"}}
         })).unwrap()
-    }
-
-    #[test]
-    fn skill_loads_are_named_from_declaration_or_skill_path() {
-        let spec: SkillSpec = serde_json::from_value(json!({"toolNames": ["Skill"]})).unwrap();
-        assert_eq!(
-            skill_names("Skill", r#"{"skill":"huashu:flash","args":"x"}"#, &spec),
-            vec!["huashu:flash"]
-        );
-        assert_eq!(
-            skill_names(
-                "exec",
-                "cat .agents/skills/diagnose/SKILL.md; cat ~/x/skills/ui-ux/SKILL.md",
-                &SkillSpec::default()
-            ),
-            vec!["diagnose", "ui-ux"]
-        );
-        assert!(skill_names("Read", "/repo/docs/SKILL.md", &spec).is_empty());
     }
 
     #[test]
@@ -2619,7 +2401,6 @@ mod tests {
         assert_eq!(summary_pass.message_count, 2);
         let detail = parser.get_conversation("s1").unwrap();
         assert_eq!(detail.turns.len(), 3);
-        assert_eq!(detail.session_fields["source"]["cwd"], json!("/repo"));
         assert_eq!(
             detail.turns[0].fields["source"]["message"]["content"],
             json!("hello")
@@ -2650,7 +2431,6 @@ mod tests {
                     ..
                 } if id == "t1"
             )));
-        assert!(detail.session_stats.is_some());
     }
 
     #[test]
@@ -2731,12 +2511,11 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_reads_startup_context_tool_size_and_usage_once_per_call() {
+    fn jsonl_reads_tool_size_and_usage_once_per_call() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("session.jsonl");
         let usage = json!({"input_tokens": 10, "output_tokens": 2});
         let lines = [
-            json!({"type":"attachment","attachment":{"type":"prompt_snapshot","systemPrompt":["sys"]}}).to_string(),
             json!({"type":"user","sessionId":"s1","cwd":"/repo","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hello"}}).to_string(),
             // 同一次回复拆成两行，用量相同
             json!({"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"a"}],"usage":usage}}).to_string(),
@@ -2745,21 +2524,16 @@ mod tests {
             json!({"type":"assistant","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"b"}]}}).to_string(),
             // 只带用量的事件（OpenAI 口径，输入含缓存）
             json!({"type":"event","timestamp":"2026-01-01T00:00:03Z","message":{"usage":{"input_tokens":30,"cached_input_tokens":20,"output_tokens":1}}}).to_string(),
-            // 首次请求之后的注入不算启动输入
-            json!({"type":"attachment","attachment":{"type":"prompt_snapshot","systemPrompt":["later"]}}).to_string(),
         ];
         fs::write(&file, lines.join("\n")).unwrap();
         let spec: SessionSpec = serde_json::from_value(json!({
             "storage": "jsonl", "path": temp.path(), "files": "*.jsonl",
             "session": {"record": "user", "id": "/sessionId", "project": "/cwd", "time": "/timestamp"},
-            "message": {"record": ["user", "assistant", "event"], "value": "/message", "role": "/role", "content": "/content", "time": "/timestamp", "usage": "/usage"},
-            "context": [{"source": "system", "record": "prompt_snapshot", "kind": "/attachment/type", "text": "/attachment/systemPrompt"}]
+            "message": {"record": ["user", "assistant", "event"], "value": "/message", "role": "/role", "content": "/content", "time": "/timestamp", "usage": "/usage"}
         }))
         .unwrap();
         let parser = DeclarativeSessionParser::from_spec(AgentType::new("claude_code"), spec).unwrap();
         let detail = parser.get_conversation("s1").unwrap();
-        assert_eq!(detail.context.len(), 1);
-        assert_eq!((detail.context[0].source.as_str(), detail.context[0].tokens), ("system", 1));
         assert!(detail.turns.iter().flat_map(|turn| turn.blocks.iter()).any(|block| matches!(
             block,
             ContentBlock::ToolResult { output_tokens: Some(1250), .. }
@@ -2767,8 +2541,7 @@ mod tests {
         let usages: Vec<_> = detail.turns.iter().filter_map(|turn| turn.usage.as_ref()).collect();
         assert_eq!(usages.len(), 2);
         assert_eq!((usages[1].input_tokens, usages[1].cache_read_input_tokens), (10, 20));
-        let total = detail.session_stats.unwrap().total_usage.unwrap();
-        assert_eq!(total.output_tokens, 3);
+        assert_eq!(usages.iter().map(|usage| usage.output_tokens).sum::<u64>(), 3);
     }
 
     #[test]
@@ -2966,7 +2739,6 @@ mod tests {
         assert_eq!(summary.folder_path.as_deref(), Some("/repo"));
         let detail = parser.get_conversation("s1").unwrap();
         assert_eq!(detail.turns.len(), 2);
-        assert_eq!(detail.session_fields.get("id"), Some(&json!("/repo")));
         assert!(
             Connection::open(&db)
                 .unwrap()

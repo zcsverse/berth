@@ -73,6 +73,25 @@ describe("SettingsSidebar", () => {
     expect(screen.getByText("the detail")).toBeDefined()
   })
 
+  it("keeps the detail in place when the list moves", async () => {
+    const page = (inSidebar: boolean) => (
+      <NextIntlClientProvider locale="en" messages={en}>
+        {inSidebar ? <SettingsSidebar open /> : null}
+        <SettingsSplit key="page" list={<p>the list</p>}>
+          <input aria-label="draft" />
+        </SettingsSplit>
+      </NextIntlClientProvider>
+    )
+    open("tools")
+    const { rerender } = render(page(false))
+    const input = screen.getByRole("textbox", { name: "draft" })
+    await userEvent.type(input, "unsaved")
+
+    rerender(page(true))
+    expect(screen.getByRole("textbox", { name: "draft" })).toBe(input)
+    expect(document.activeElement).toBe(input)
+  })
+
   it("lists general sections and shows only the picked one", async () => {
     const user = userEvent.setup()
     wrap(

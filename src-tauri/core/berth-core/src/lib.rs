@@ -6,6 +6,7 @@
 
 pub mod app_error;
 pub mod backgrounds;
+pub(crate) mod call_steps;
 pub mod berth_agents;
 pub mod berth_tasks;
 pub mod commands;
@@ -49,11 +50,6 @@ pub struct Core {
     pub resources: Arc<workspace_state::resource::WorkspaceResourceLeaseStore>,
     /// 进行中的大文件传输（备份、上传），可取消。
     pub transfer: Arc<workspace_state::transfer::WorkspaceTransferManager>,
-    /// 主窗口当前的文档 / 终端（CLI `berth` 经控制面查询）。
-    pub current_document: Arc<workspace_state::current_document::CurrentDocumentContextStore>,
-    pub current_terminal: control::CurrentTerminalSelection,
-    /// 哪个前端拥有上面两份工作区状态（本机窗口或远程页面）。
-    pub workspace_presence: control::WorkspacePresence,
     /// Hub 轻量同步引擎（单机未配置 Hub 时静默保持未启用只读态）。
     pub hub_sync: Arc<berth_mesh::HubSyncEngine>,
     /// 远程访问的监听状态，[`remote::host`] 启动后填入。
@@ -153,11 +149,6 @@ impl Core {
             terminals,
             resources,
             transfer,
-            current_document: Arc::new(
-                workspace_state::current_document::CurrentDocumentContextStore::new(),
-            ),
-            current_terminal: Default::default(),
-            workspace_presence: Default::default(),
             hub_sync,
             remote: OnceLock::new(),
         }

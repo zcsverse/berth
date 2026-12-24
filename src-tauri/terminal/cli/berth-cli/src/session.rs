@@ -1,10 +1,11 @@
 //! `berth session last|list|show`：按 Tool Asset 的 `sessions.json` 读 Agent 原生会话。
 //! 文件读取在 `berth_tool_core::session_files`（与桌面会话视图共用），这里只管命令与输出。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use berth_project_core::tasks::session_links::{session_links, SessionLinks};
+use berth_project_core::tasks::checkouts::{checkouts, label, Checkouts};
 pub(crate) use berth_tool_core::session_files::readable_spec as spec_for;
 use berth_tool_core::session_files::{
     check_spec, entries, find_session, last_text, recent_sessions, render, sessions_in,
@@ -23,7 +24,7 @@ struct LastReply {
     text: String,
 }
 
-fn failure(code: u8, kind: &str, message: String, json_mode: bool) -> CliError {
+pub(crate) fn failure(code: u8, kind: &str, message: String, json_mode: bool) -> CliError {
     CliError {
         exit_code: code,
         json_message: json_mode
@@ -187,27 +188,32 @@ fn readable_agents(
     }
 }
 
-/// 当前项目的群目录、会话来源与在跑（群账本推导）。
-fn project_links(json_mode: bool) -> Result<SessionLinks, CliError> {
+/// 当前项目的各个工作目录。
+fn project_checkouts(json_mode: bool) -> Result<Checkouts, CliError> {
     let invalid = |message: String| failure(EXIT_USER_ERROR, "invalid_params", message, json_mode);
     let cwd = std::env::current_dir().map_err(|error| invalid(error.to_string()))?;
     let main = berth_project_core::tasks::main_project(&cwd)
         .map_err(|error| invalid(error.to_string()))?;
-    session_links(&main).map_err(|error| invalid(error.to_string()))
+    checkouts(&main).map_err(|error| invalid(error.to_string()))
 }
 
 pub(crate) struct ListOptions {
     pub(crate) agent: Option<String>,
-    /// 群名或群目录名。
-    pub(crate) group: Option<String>,
+    /// 工作目录名。
+    pub(crate) checkout: Option<String>,
     pub(crate) live: bool,
     pub(crate) limit: usize,
 }
 
-/// `berth session list`：当前项目（各群目录及子目录，含已删的 worktree）的会话，最近活动在前。
+/// `berth session list`：当前项目（主项目与各 worktree，含已删的）的会话，最近活动在前。
 pub(crate) fn list(options: &ListOptions, json_mode: bool) -> Result<(), CliError> {
-    let links = project_links(json_mode)?;
-    let sessions = list_rows(&links, options, json_mode)?;
+    let checkouts = project_checkouts(json_mode)?;
+    let running = crate::project::resolve_instance(json_mode)
+        .ok()
+        .zip(tokio::runtime::Builder::new_current_thread().enable_all().build().ok())
+        .map(|(instance, runtime)| runtime.block_on(crate::workspace_terminal::running_sessions(&instance)))
+        .unwrap_or_default();
+    let sessions = list_rows(&checkouts, &running, options, json_mode)?;
     if json_mode {
         println!("{}", json!({ "sessions": sessions }));
         return Ok(());
@@ -217,20 +223,14 @@ pub(crate) fn list(options: &ListOptions, json_mode: bool) -> Result<(), CliErro
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
     for row in &sessions {
         let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
-        let origin = match row["origin"].as_str() {
-            Some("berth") => "Berth",
-            Some("external") => "外部",
-            _ => "未知",
-        };
         println!(
-            "{}\t{}\t{}\t{}\t{}{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             ago(now.saturating_sub(row["updated_at"].as_u64().unwrap_or(0))),
             text("agent"),
             row["session_id"].as_str().unwrap_or("-"),
-            text("group_name"),
-            origin,
+            text("checkout"),
             if row["live"].as_bool() == Some(true) {
-                " · 在跑"
+                "在跑"
             } else {
                 ""
             },
@@ -240,63 +240,48 @@ pub(crate) fn list(options: &ListOptions, json_mode: bool) -> Result<(), CliErro
     Ok(())
 }
 
-/// 会话行（`session list --json` 的 `sessions` 元素），最近活动在前。
+/// 会话行（`session list --json` 的 `sessions` 元素），最近活动在前。`running` 是正在用的会话。
 pub(crate) fn list_rows(
-    links: &SessionLinks,
+    checkouts: &Checkouts,
+    running: &HashSet<String>,
     options: &ListOptions,
     json_mode: bool,
 ) -> Result<Vec<serde_json::Value>, CliError> {
-    // 群目录名可能重名（同名目录的旧 worktree），按名字筛选时全部算上，与列表显示一致。
-    let groups: Option<Vec<&str>> = options.group.as_deref().map(|wanted| {
-        links
-            .groups
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .filter(|name| *name == wanted || links.group_label(name).as_deref() == Some(wanted))
-            .collect()
-    });
-    if groups.as_ref().is_some_and(Vec::is_empty) {
-        let wanted = options.group.as_deref().unwrap_or_default();
+    // 目录名可能重名（同名的旧 worktree），按名字筛选时全部算上，与列表显示一致。
+    let wanted = |dir: &Path| options.checkout.as_ref().is_none_or(|name| label(dir) == *name);
+    if !checkouts.dirs().iter().any(|dir| wanted(dir)) {
+        let name = options.checkout.as_deref().unwrap_or_default();
+        let known: Vec<String> = checkouts.dirs().iter().map(|dir| label(dir)).collect();
         return Err(failure(
             EXIT_USER_ERROR,
             "invalid_params",
-            format!("no group {wanted}"),
+            format!("no checkout {name}; known: {}", known.join(", ")),
             json_mode,
         ));
     }
     let mut rows = Vec::new();
     for (agent, spec) in readable_agents(options.agent.as_deref(), json_mode)? {
         // 筛选在前、取够 limit 条就停：多深都能找到，不再只看最新的一批文件。
-        let matching =
-            recent_sessions(&spec, 0, |cwd| links.group_of(cwd).is_some()).filter_map(|session| {
-                let in_group = links.group_of(&session.cwd).unwrap_or_default().to_owned();
-                let live = links.live(session.session_id.as_deref());
-                if groups
-                    .as_ref()
-                    .is_some_and(|groups| !groups.contains(&in_group.as_str()))
-                    || (options.live && !live)
-                {
-                    return None;
-                }
-                let origin = links.origin(session.session_id.as_deref(), session.updated_at);
-                Some((agent.clone(), session, in_group, origin, live))
-            });
+        let matching = recent_sessions(&spec, 0, |cwd| checkouts.of(cwd).is_some_and(wanted))
+            .map(|session| {
+                let live = session.session_id.as_deref().is_some_and(|id| running.contains(id));
+                (agent.clone(), session, live)
+            })
+            .filter(|(_, _, live)| *live || !options.live);
         rows.extend(matching.take(options.limit));
     }
-    rows.sort_by_key(|row| std::cmp::Reverse(row.1.updated_at));
+    rows.sort_by_key(|(_, session, _)| std::cmp::Reverse(session.updated_at));
     // 标题要读到第一条用户发言，截断后再读。
     rows.truncate(options.limit);
     let mut sessions = Vec::new();
-    for (agent, session, group, origin, live) in rows {
+    for (agent, session, live) in rows {
         let spec = spec_for(&agent)
             .map_err(|message| failure(EXIT_REJECTED, "unsupported", message, json_mode))?;
         let title = title(&spec, &session.path).unwrap_or_default();
-        let group_name = links.group_label(&group).unwrap_or_else(|| group.clone());
         sessions.push(json!({
             "agent": agent, "session_id": session.session_id, "cwd": session.cwd,
             "path": session.path, "updated_at": session.updated_at, "title": title,
-            "group": group, "group_name": group_name,
-            "origin": origin.as_str(), "live": live,
+            "checkout": checkouts.of(&session.cwd).map(label), "live": live,
         }));
     }
     Ok(sessions)

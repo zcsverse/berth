@@ -50,6 +50,7 @@
       "background": "工作区背景",
       "version": "版本与更新",
       "remote": "远程访问",
+      "browser": "内置浏览器",
       "git": "Git",
       "runtime": "系统运行时",
       "backup": "备份",
@@ -1120,7 +1121,6 @@
       "selectAgent": "选择 Agent",
       "selectAgentToBrowse": "选择一个 Agent 后再浏览当前项目历史；未加载 Agent 会话时终端仍可使用。",
       "nativeOnly": "Agent 本地历史 · 选择后收录到 Berth",
-      "sourceUnavailable": "Agent 的本地会话来源不可用。",
       "loadMore": "加载更多",
       "continueScanning": "继续扫描",
       "allAgents": "全部 Agent",
@@ -1143,7 +1143,6 @@
       "terminalUnavailable": "当前运行环境不支持个人终端。",
       "terminalCreateFailed": "无法创建终端：{error}",
       "terminalTabOpenFailed": "终端已启动，但无法打开对应标签。请从会话管理中打开。",
-      "agentLoadFailed": "无法加载 Agent 会话：{error}",
       "historyReconciliationFailed": "无法同步项目 Agent 历史：{error}",
       "historyReconciliationRunning": "正在同步项目 Agent 历史…",
       "terminalLoadFailed": "无法加载终端会话：{error}",
@@ -1156,7 +1155,6 @@
       "launchbarSearch": "搜索选项…",
       "launchbarNoMatches": "无匹配项",
       "launchbarNewSession": "新会话",
-      "launchbarViewSession": "查看",
       "remoteEnvLabel": "环境",
       "remoteEnvLocal": "本机",
       "expertPackage": "专家包",
@@ -1168,45 +1166,6 @@
       "providerModel": "模型",
       "providerModelDefault": "默认",
       "expertLaunchBlockedTitle": "专家启动已被阻止"
-    },
-    "sessionViewer": {
-      "contentTitle": "会话内容",
-      "contextTitle": "启动输入",
-      "contextItems": "{count} 项",
-      "contextOpenFile": "打开 {path}",
-      "startupTokens": "首次请求 {tokens} token",
-      "startupUnlisted": "未记在会话文件里（工具定义、首个提问等）",
-      "approxTokens": "≈{tokens}",
-      "detail": {
-        "prompts": "只看提问",
-        "answers": "问答",
-        "full": "完整过程"
-      },
-      "showThinking": "思考",
-      "showTools": "工具",
-      "errorsOnly": "只看出错",
-      "searchPlaceholder": "搜索提问、回答、工具…",
-      "noMatches": "没有符合筛选条件的内容。",
-      "processSummary": "过程：{parts}",
-      "processThinking": "思考 {count} 次",
-      "processTools": "工具 {count} 次",
-      "processErrors": "出错 {count} 次",
-      "processSteps": "{count} 步",
-      "contextTokens": "上下文 {tokens}",
-      "processSkills": "技能：{names}",
-      "detailLabel": "详细程度",
-      "filterSkill": "技能：{name}",
-      "filterTool": "工具：{name}",
-      "clearFilter": "清除筛选 {name}",
-      "partCut": "还有 {count} 字没显示",
-      "partShowAll": "显示全部",
-      "partLoading": "正在读取…",
-      "partLoadFailed": "读取失败：{error}",
-      "partImages": "{count} 张图片",
-      "partBackground": "后台",
-      "partFailed": "出错",
-      "partTool": "工具",
-      "partResult": "结果"
     },
     "conversationCard": {
       "untitledConversation": "未命名会话",
@@ -2199,8 +2158,8 @@
         "description": "输入新{kind}的名称。",
         "placeholderFile": "文件名.ext",
         "placeholderDirectory": "文件夹名",
-        "todo": "待办（记成想法）",
-        "todoPlaceholder": "写一句想法，回车记成待办"
+        "todo": "待办",
+        "todoPlaceholder": "写待办标题，回车新建"
       },
       "renameDialog": {
         "renameDirectory": "重命名目录",
@@ -2512,23 +2471,6 @@
         "collapsedSummary": "子智能体 {count}",
         "collapseAria": "折叠子智能体"
       },
-      "agentPlanOverlay": {
-        "title": "计划任务",
-        "collapsePlanAria": "折叠计划",
-        "collapsedSummary": "计划 {completed}/{total}",
-        "status": {
-          "completed": "已完成",
-          "inProgress": "进行中",
-          "pending": "待处理",
-          "unknown": "未知"
-        },
-        "priority": {
-          "high": "高",
-          "medium": "中",
-          "low": "低",
-          "unknown": "未知"
-        }
-      },
       "permissionDialog": {
         "subtitle": "Agent 请求继续当前轮次的权限。",
         "kindFallbackTool": "工具",
@@ -2550,15 +2492,6 @@
         "nextBranchAria": "下一分支",
         "pageOf": "{current} / {total}"
       },
-      "terminal": {
-        "title": "终端",
-        "running": "运行中"
-      },
-      "reasoning": {
-        "thinking": "思考中…",
-        "thoughtForFewSeconds": "思考",
-        "thoughtForSeconds": "思考"
-      },
       "linkSafety": {
         "pullingSource": "正在从 {device} 取原件",
         "cancel": "取消",
@@ -2569,38 +2502,10 @@
         "errorFailedLink": "打开链接失败",
         "errorUnsupportedLinkProtocol": "不支持该链接协议。"
       },
-      "messageList": {
-        "errorActionReload": "重新加载",
-        "emptyConversation": "当前会话暂无消息。",
-        "downloadImage": "下载图片",
-        "downloadFailed": "下载失败：{message}",
-        "showMore": "展开",
-        "showLess": "收起"
-      },
-      "tool": {
-        "error": "错误",
-        "result": "结果"
-      },
       "toolCallBlock": {
         "tool": "工具",
         "error": "错误",
         "result": "结果"
-      },
-      "contentParts": {
-        "toolGroup": {
-          "search": "搜索 {count} 次",
-          "command": "运行 {count} 个命令",
-          "read": "读取 {count} 次文件",
-          "memory": "回忆 {count} 项记忆",
-          "edit": "编辑 {count} 次文件",
-          "fetch": "抓取 {count} 个资源",
-          "think": "思考 {count} 次",
-          "todo": "更新 {count} 项待办",
-          "task": "执行 {count} 个任务",
-          "other": "调用 {count} 个工具",
-          "errorSuffix": "{count} 个失败",
-          "joiner": " · "
-        }
       },
       "messageNav": {
         "title": "消息导航",
@@ -2678,13 +2583,13 @@
       },
       "empty": "没有会话",
       "untitled": "（没有用户发言）",
-      "open": "打开会话",
+      "open": "继续会话",
       "liveAs": "在跑 · {member}",
       "loadMore": "加载更多",
-      "cannotOpenAgent": "这个 Agent 的会话不能在 Berth 里打开",
-      "cannotOpenSubdir": "在子目录里启动的会话暂时不能打开",
+      "cannotOpenAgent": "这个 Agent 不支持继续会话",
+      "cannotOpenSubdir": "在子目录里启动的会话暂时不能继续",
       "sourceUnavailable": "会话文件已不存在",
-      "openFailed": "打开失败：{error}"
+      "openFailed": "继续失败：{error}"
     }
   },
   "ProjectBoot": {
@@ -3538,7 +3443,6 @@
     "pulse": {
       "attention": "<b>{count}</b> 个等你处理",
       "working": "<b>{count}</b> 个 Agent 干活中",
-      "tasks": "<b>{count}</b> 个任务进行中 · 共 {total}",
       "changes": "<b>{count}</b> 个文件未提交"
     },
     "attention": {
@@ -3551,25 +3455,7 @@
       "noAgent": "没有 Agent",
       "clean": "无改动",
       "dirty": "{count} 个文件未提交",
-      "noTask": "没有分到任务",
-      "kind": {
-        "main": "主项目",
-        "worktree": "worktree",
-        "project": "项目"
-      }
-    },
-    "trajectory": {
-      "count": "{turns} 问 · {calls} 次调用",
-      "noTurns": "今天还没有提问",
-      "running": "进行中…",
-      "open": "打开会话",
-      "kinds": {
-        "read": "读",
-        "edit": "改",
-        "command": "命令",
-        "search": "搜索",
-        "fetch": "网络"
-      }
+      "main": "主项目"
     },
     "agentState": {
       "working": "干活中",
@@ -3595,10 +3481,6 @@
       "output": "输出",
       "empty": "近 14 天本空间没有会话用量",
       "aria": "近 {days} 天各 Agent 每日 token 用量"
-    },
-    "overview": {
-      "title": "概览",
-      "summary": "{members} 个项目与 worktree"
     }
   },
   "LaunchManifest": {
@@ -3631,390 +3513,34 @@
     }
   },
   "BerthTasks": {
-    "lifecycle": {
-      "begin": "确认计划，开工",
-      "complete": "完成并归档",
-      "reopen": "恢复执行",
-      "cancel": "放弃任务",
-      "plan": "让 Agent 写计划",
-      "planPrompt": "请读任务 {task} 的「我的想法」，按空间模板写目标、不做、约定和步骤（每步短标题、阶段、出自哪一版想法）。有疑问先问我，不要改「我的想法」。",
-      "beginPrompt": "请按任务 {task} 的计划开始执行：先通读一遍任务文件，从第一个没做的步骤做起，每做完一步记下提交和验证结果，等我确认。"
-    },
-    "workspace": {
-      "members": "成员",
-      "tasks": "任务",
-      "changes": "查看改动",
-      "noMemberSession": "{member} 暂无运行终端或已关联的 Agent 会话。"
-    },
-    "loading": "正在加载任务…",
-    "refresh": "刷新",
-    "duration": "耗时",
-    "errorTitle": "任务不可用",
-    "agentBootstrapHint": "任务读取失败。可以让 Agent 用 berth project . task 检查任务文件。",
-    "automations": {
-      "new": "定时执行",
-      "edit": "编辑定时",
-      "delete": "删除定时",
-      "runNow": "立即运行",
-      "nextRun": "下次运行",
-      "disabled": "已停用",
-      "history": "运行历史",
-      "runStatus": {
-        "running": "运行中",
-        "succeeded": "进程正常结束",
-        "failed": "执行失败",
-        "cancelled": "已取消",
-        "skipped": "已跳过",
-        "unverified": "执行结果无法核实",
-        "legacy": "历史运行已结束，结果未核实",
-        "submitted": "已交结果",
-        "attention": "未交结果，需要处理",
-        "timeout": "超时未交结果",
-        "answered": "已回答"
-      },
-      "open": "打开终端",
-      "reviewState": {
-        "reviewed": "已检查",
-        "unreviewed": "待检查"
-      },
-      "markReviewed": "标为已检查",
-      "markUnreviewed": "标为待检查",
-      "openResult": "打开结果",
-      "prompt": "补充说明（可空，任务正文就是指令）",
-      "agent": "执行者",
-      "preset": "时间表预设",
-      "daily": "每天",
-      "weekdays": "工作日",
-      "weekly": "每周一",
-      "custom": "自定义 cron",
-      "cron": "5 字段 cron",
-      "enabled": "启用",
-      "save": "保存",
-      "time": "时刻",
-      "hint": "到点无人值守地执行这个任务：交给专家就在后台跑，进度和审批在项目群里；选终端 Agent 会在任务目录开一个终端。结果记在下方；任务归档后不再触发。",
-      "experts": "专家（后台运行，回复即结果）",
-      "terminalAgents": "终端 Agent",
-      "viewInGroup": "在群里查看"
-    },
-    "tasks": {
-      "runningTitle": "进行中",
-      "planningTitle": "规划中",
-      "truncated": "仅显示前 200 个任务。",
-      "runState": {
-        "idea": "想法",
-        "planning": "规划中",
-        "running": "进行中",
-        "merged": "已合并",
-        "completed": "已完成"
-      },
-      "unreadable": "{count} 个任务读取失败",
-      "assignGroup": "在哪个工作区做",
-      "needsYou": "需要你",
-      "members": "{count} 个成员",
-      "loading": "正在读取…",
-      "abandoned": "已放弃",
-      "more": "更多操作",
-      "openCount": "{count} 个任务未完成",
-      "ideasTitle": "想法",
-      "awaitingPlan": "等你确认",
-      "writingPlan": "写计划中",
-      "newIdea": "记一条想法",
-      "ideaPlaceholder": "想到什么，先记下来…",
-      "ideasEmpty": "记一条想法",
-      "archiveEmpty": "还没有归档的事项"
-    },
     "panes": {
       "attentionCount": "{count} 个 Agent 需要关注"
     },
     "group": {
       "focus": {
-        "all": "全部消息",
-        "search": "搜索 Agent…",
-        "noMatch": "没有匹配的 Agent",
-        "reply": "回复",
-        "original": "原消息暂不可用",
-        "newCount": "{count} 条新消息",
-        "earlier": "更早的 {count} 条",
-        "with": "与 {name} 单聊",
-        "back": "回到群聊"
-      },
-      "openCommit": "查看这次提交的改动",
-      "expand": "展开全文（约 {count} 字）",
-      "collapse": "收起",
-      "newMessages": "有新消息",
-      "noEvents": "暂无消息",
-      "noDmEvents": "还没和 {name} 聊过",
-      "setGroupMain": "设为主任务",
-      "pageNoTasks": "这个群组里没有进行中的任务。",
-      "groupSelect": "所属群组",
-      "noGroup": "未开工",
-      "noPrd": "这个任务还没有 prd.md",
-      "tabs": {
-        "group": "任务群",
-        "prd": "需求"
-      },
-      "stats": {
-        "from": "基于 {base}",
-        "ahead": "领先 {count}",
-        "aheadHint": "分支上还没合并进 base 的提交",
-        "behind": "落后 {count}",
-        "behindHint": "{base} 上分支还没有的提交，多了要先 rebase 或合并",
-        "dirty": "{count} 个文件未提交",
-        "steps": "步骤 {done}/{total}"
-      },
-      "start": {
-        "title": "还没开工",
-        "resumeTitle": "worktree 已不在，可重新开工",
-        "branch": "分支",
-        "base": "基于",
-        "currentBranch": "当前分支",
-        "action": "开工",
-        "hint": "开工会新建分支和 worktree，加入当前空间并建好任务群；重新开工默认接着用原分支。",
-        "done": "已开工：分支 {branch}"
-      },
-      "finish": {
-        "action": "收尾",
-        "barTitle": "已全部合并进 {base}",
-        "barHint": "收尾会关掉成员终端、删除 worktree 和分支，任务标为完成。",
-        "title": "收尾任务「{title}」",
-        "description": "检查通过后会依次执行下面的动作，群时间线保留。",
-        "checking": "正在检查 worktree…",
-        "dirty": "worktree 有 {count} 个未提交的文件，先提交或丢弃后再收尾",
-        "dirtyMore": "还有 {count} 个",
-        "openWorktree": "打开 worktree 处理",
-        "closePanes": "关闭 {count} 个成员终端",
-        "noPanes": "没有要关的成员终端",
-        "removeWorktree": "删除 worktree",
-        "deleteBranch": "删除分支 {branch}（已全部并入 {base}）",
-        "markDone": "任务标为完成",
-        "cancel": "取消",
-        "confirm": "收尾",
-        "done": "已收尾",
-        "readOnly": "任务已完成，群时间线只读。",
-        "abandonAction": "放弃",
-        "abandonHint": "不合并就结束这个任务",
-        "abandonTitle": "放弃任务「{title}」",
-        "abandonDescription": "任务不合并直接结束，标为「已放弃」，群时间线保留。",
-        "abandonDeleteBranch": "同时删除分支 {branch}",
-        "abandonLoses": "{count} 个未合并的提交会随分支删除（时间线会记下最后的提交，可找回）",
-        "abandonNothingLost": "分支上没有未合并的提交",
-        "abandonKeepsBranch": "不勾选则保留分支，以后还能接着做或手动合并",
-        "markAbandoned": "任务标为已放弃",
-        "abandonConfirm": "放弃任务",
-        "abandoned": "已放弃任务",
-        "readOnlyAbandoned": "任务已放弃，群时间线只读。"
+        "search": "搜索 Agent…"
       },
       "members": {
-        "title": "成员（{count}）",
-        "jump": "跳到它的终端",
-        "mention": "@ 它",
-        "interrupt": "打断",
-        "sessions": {
-          "toggle": "Agent 与会话",
-          "loading": "读取中",
-          "live": "在跑",
-          "own": "它的"
-        },
-        "needsYou": "需要你",
-        "leftCount": "已离开（{count}）",
-        "status": {
-          "attention": "需要关注",
-          "working": "工作中",
-          "idle": "空闲"
-        },
-        "rename": "改显示名",
-        "renameHint": "Enter 保存，Esc 取消；留空改回原名。不能含空格或 @",
-        "showMessages": "只看它的消息",
-        "queued": "排队中",
-        "menu": "更多操作",
-        "unbound": "未绑定专家",
         "newExpert": "新建专家",
         "noAgent": "未选 Agent",
-        "editExpert": "编辑专家",
-        "emptyExperts": "还没有专家",
-        "sectionExperts": "专家",
-        "inTerminal": "在终端"
-      },
-      "sessions": {
-        "title": "关联会话",
-        "untitled": "未命名会话"
-      },
-      "steps": {
-        "edit": "编辑计划",
-        "add": "添加步骤",
-        "remove": "删除",
-        "save": "保存",
-        "cancel": "取消",
-        "do": "做什么",
-        "change": "改哪里",
-        "verify": "怎么验证",
-        "title": "短标题",
-        "phase": "阶段",
-        "confirm": "确认完成",
-        "reject": "退回",
-        "rejectPrompt": "任务 {task} 的 {step} 我没有通过，原因：",
-        "reopen": "重新打开",
-        "restore": "恢复",
-        "skip": "跳过",
-        "editOne": "编辑",
-        "skipReason": "跳过的理由（可空），回车确认",
-        "reasonLabel": "理由",
-        "result": "结果",
-        "notes": "记录",
-        "unfinished": "未完成",
-        "all": "全部",
-        "noPhase": "未分阶段",
-        "shown": {
-          "confirmed": "已确认",
-          "skipped": "已跳过",
-          "awaiting": "待你确认",
-          "current": "执行中",
-          "todo": "待做"
-        }
-      },
-      "output": {
-        "title": "产出（{count} 个提交）",
-        "empty": "还没有提交",
-        "allChanges": "全部改动",
-        "allChangesHint": "分支自与 {base} 分叉以来的全部改动"
-      },
-      "delivery": {
-        "delivered": "已送达",
-        "deliveredHint": "已投进它的终端",
-        "queued": "排队中",
-        "queuedHint": "它在忙或停在确认框，空闲后自动送达",
-        "undelivered": "未送达",
-        "undeliveredHint": "它已离开，消息保留在群里",
-        "working": "处理中",
-        "workingHint": "已投进它的终端，结果出来后挂在这里",
-        "interrupted": "已中断",
-        "interruptedHint": "结果出来前它已离开，需要的话重新委托",
-        "done": "已完成",
-        "doneHint": "点击查看它的结果",
-        "superseded": "已并入后续",
-        "supersededHint": "没有单独回答：之后发给它的消息一起处理并回复了"
-      },
-      "composer": {
-        "sendTo": "发送给 {names}",
-        "unavailable": "收件人不可用：{names}。请明确重新选择。",
-        "replying": "引用 {name}",
-        "cancelReply": "取消引用",
-        "sendFailed": "发送失败，已保留草稿。",
-        "noMembers": "群里还没有成员",
-        "placeholderTo": "发给 {name}…",
-        "placeholderPick": "群里还没有在线成员",
-        "send": "发送",
-        "placeholderAll": "发给全体成员，每位各收到一份…",
-        "partialFailed": "没发给 {names}：{error}（输入已保留，可重发）",
-        "keysHint": "Enter 发送 · Shift+Enter 换行",
-        "attach": "插入文件路径",
-        "attachTitle": "选择要发给成员的文件",
-        "placeholderGroup": "输入 @ 选谁来回答；不 @ 只记进群",
-        "mention": {
-          "aria": "@ 成员",
-          "everyone": "群里 {count} 位成员",
-          "agent": "Agent",
-          "group": "群聊",
-          "noAgent": "还没选 Agent",
-          "outside": "未进群"
-        },
-        "mentionAmbiguous": "有多位成员叫 {names}：请从 @ 列表里选你要的那位。",
-        "noAgent": "{names} 还没选 Agent：在侧栏点它进私聊，在顶栏「Agent 与会话」里选一个。"
-      },
-      "fromTerminal": "跳到终端 #{number}",
-      "terminalClosed": "这个终端已经关闭",
-      "saveFailed": "保存失败：{message}",
-      "reload": "重新加载（放弃本地修改）",
-      "forwardTo": "引用这条发给",
-      "answers": {
-        "all": "全部",
-        "waiting": "还没有进度"
-      },
-      "live": {
-        "attention": "等你处理",
-        "handle": "去处理"
-      },
-      "copy": "复制全文",
-      "copied": "已复制",
-      "more": "更多",
-      "chat": {},
-      "pending": {
-        "queued": "排队中",
-        "working": "思考中",
-        "waitingLog": "等待会话日志…",
-        "updated": "{seconds} 秒前更新",
-        "quiet": "已 {minutes} 分钟没有新记录，可能卡住或在等确认",
-        "noLog": "这段时间没有日志"
-      },
-      "process": "思考过程 · 用时 {duration}",
-      "files": "改动了 {count} 个文件",
-      "fileStatus": {
-        "added": "新增",
-        "modified": "修改",
-        "deleted": "删除"
+        "editExpert": "编辑专家"
       },
       "permission": {
-        "title": "请求执行工具",
-        "cancel": "取消",
-        "waiting": "{project}：{member} 在等你审批",
+        "waiting": "{member} 在等你审批",
         "open": "打开"
       },
       "acp": {
-        "stop": "停止",
-        "new": "新会话",
-        "newHint": "下一条消息从新会话开始，之前的上下文不再带上（正在回答会被中断）",
-        "newDone": "下一条消息将开始新会话",
-        "leave": "移出群",
-        "leaveHint": "停掉它的进程并移出群；会话保留，再加回来可以接着聊",
-        "handoff": "在终端打开",
-        "handoffHint": "把这个会话交给终端继续（群消息先留着）；终端关掉后自动交回群里",
-        "handoffFailed": "终端没有打开，会话已留在群里",
-        "handoffUnsupported": "这个 Agent 的启动栏没有「会话」项，不能在终端打开同一会话",
-        "inTerminal": "在终端中",
-        "jump": "打开终端",
-        "return": "交回群里",
-        "returnHint": "关掉那个终端，会话回到群里（含在终端里聊的）"
-      },
-      "older": "加载更早的消息",
-      "routine": {
-        "menu": "定时发给它…",
-        "title": "定时发给 {name}",
-        "name": "例行：{name}",
-        "hint": "到点以你的名义在群里发这段话给它，它这一轮答了算成功；它正忙时跳过这次，失败自动重试一次，仍失败会在群里告诉你。",
-        "text": "要发的话",
-        "failures": "连续失败 {count} 次",
-        "retry": "重试",
-        "timeout": "超时没有回答"
-      },
-      "groups": {
-        "create": "新建群组",
-        "settings": "群组设置",
-        "settingsOf": "{name} 设置",
-        "name": "群键",
-        "namePlaceholder": "如 design（字母、数字、- 或 _，建后不能改）",
-        "title": "显示名",
-        "cwd": "目录",
-        "cwdHint": "改目录后，各成员下一条消息会在新目录开新会话。",
-        "everyoneHint": "消息里写 @everyone 发给所有成员。",
-        "delete": "删除群组",
-        "deleteConfirm": "删除群组「{name}」？聊天记录会删掉，群里的成员随之停止。",
-        "save": "保存",
-        "memberCount": "{count, plural, =0 {没有成员} other {# 位成员}}",
-        "memberSeparator": "、",
-        "section": "群"
+        "stop": "停止"
       },
       "memberSettings": {
         "agent": "Agent",
-        "newSession": "换 Agent 会开新会话，群里的消息保留。",
         "apply": "应用",
         "runtimeTitle": "运行配置",
         "sourceGlobal": "全局默认",
         "sourceLocal": "本机覆盖",
-        "sourceProject": "项目覆盖",
         "scopeGlobal": "全局默认",
         "scopeLocal": "本机覆盖",
         "clearLocal": "清除本机覆盖",
-        "promoteToGlobal": "设为全局默认",
         "defaultTarget": "默认目录",
         "targetGlobalDefault": "全局默认",
         "targetProject": "项目",
@@ -4109,7 +3635,7 @@
       "runSuccess": "已执行",
       "runFailed": "执行失败",
       "runner": "执行者",
-      "groupMembers": "群组 ACP 成员",
+      "experts": "专家",
       "terminalAgents": "终端 Agent",
       "agent": "Agent",
       "defaultAgent": "默认",
@@ -4124,50 +3650,6 @@
       "openTerminal": "打开终端",
       "stopRun": "停止",
       "remove": "删除"
-    },
-    "idea": {
-      "title": "我的想法",
-      "version": "v{v} · {date}",
-      "ownerHint": "只有你改",
-      "changed": "已修改",
-      "revert": "还原",
-      "done": "完成",
-      "saveAs": "保存为 v{v}",
-      "clickToEdit": "点一下就能改",
-      "added": "v{v} 新增",
-      "empty": "还没写。点这里写下你想要什么、为什么。",
-      "noChange": "（没有新增段落）"
-    },
-    "page": {
-      "now": "现在",
-      "plan": "计划",
-      "noPlan": "还没有",
-      "editBody": "编辑全文",
-      "closeBody": "收起全文",
-      "notes": "执行记录 {count} 条",
-      "summary": "完成总结",
-      "ideaCreated": "已变成新想法",
-      "toIdea": "变成新想法",
-      "ideaHint": "想法写清楚后，让 Agent 按当前版本写目标、约定和步骤；你确认了才开工。",
-      "writePlan": "让 Agent 按 v{v} 写计划",
-      "doNow": "一次能做完，直接做",
-      "doNowPrompt": "请读任务 {task} 的「我的想法」直接做完（一次提交），做完在「完成总结」写结果；有疑问先问我。",
-      "drop": "放下",
-      "stages": {
-        "idea": "想法",
-        "plan": "计划",
-        "run": "执行",
-        "verify": "验证",
-        "done": "完成",
-        "awaiting": "等你确认",
-        "writing": "写计划中",
-        "confirmed": "你已确认",
-        "verified": "{count}/{total} 已确认",
-        "abandoned": "已放弃"
-      },
-      "where": "在哪做",
-      "whereMain": "主目录",
-      "whereHint": "要换到某个 worktree 群组，在顶栏「…」里选"
     }
   },
   "WorkspaceCommands": {
@@ -4354,7 +3836,8 @@
   },
   "AgentRun": {
     "noProject": "没有打开项目，不能交给 Agent",
-    "noExpert": "还没有配好 Agent 的专家：先在侧栏「群组」里给一位专家选 Agent",
+    "localOnly": "这个项目在另一台设备上，不能在这里交给专家",
+    "noExpert": "还没有配好 Agent 的专家：先在侧栏「专家」里给一位专家选 Agent",
     "state": {
       "queued": "{name} 排队中",
       "working": "{name} 正在处理",
@@ -4418,13 +3901,7 @@
     "changes": "{count} 个未提交改动",
     "pruneTitle": "清理失效的 worktree「{name}」？",
     "pruneDescription": "目录已不在或已不是 git 检出：只清掉 git 里的登记和列表里的这一行，不动磁盘。",
-    "groupFinishTitle": "收尾群 worktree「{name}」？",
-    "groupFinishReady": "任务都已结束、代码已合并、目录干净：删除 worktree 与群，分支保留。",
-    "groupFinishBlocked": "还不能收尾：",
-    "groupOpenTasks": "未结束的任务：{tasks}",
-    "groupDirty": "{count} 个未提交改动",
-    "groupUnmerged": "分支还没合并进 {base}",
-    "deleteBusy": "这个 worktree 里还有 Agent 在跑（{agents} 个终端；群成员：{members}），先停掉再删。",
+    "deleteBusy": "这个 worktree 里还有 Agent 在跑（{agents} 个终端；专家对话：{threads}），先停掉再删。",
     "deleteDirty": "「{name}」有 {count} 个未提交改动，删除后一并丢弃。分支保留。",
     "deleteWorktree": "从 git 和磁盘删除 worktree「{name}」？分支保留。",
     "gotIt": "知道了"
@@ -4521,7 +3998,139 @@
     "saveSourceSaveAsNew": "另存为新版本",
     "saveSourceUpdateExisting": "更新原笔记",
     "saveSourcePartial": "已保存，但存在部分失败或告警。",
-    "saveSourceImagesSummary": "图片：{succeeded} / {total}"
+    "saveSourceImagesSummary": "图片：{succeeded} / {total}",
+    "passwords": {
+      "savePassword": "保存密码",
+      "updatePassword": "更新密码",
+      "username": "用户名",
+      "never": "此网站从不保存",
+      "notNow": "暂不",
+      "save": "保存",
+      "update": "更新",
+      "saveFailed": "密码没有保存成功",
+      "savedLogins": "已保存的账号",
+      "otherLogins": "同一站点的其他账号",
+      "noUsername": "（无用户名）",
+      "fillFailed": "没能填入密码"
+    },
+    "pagePrompt": {
+      "wants": "{site} 想要",
+      "allow": "允许",
+      "block": "阻止",
+      "cancel": "取消",
+      "ask": {
+        "camera": "使用摄像头",
+        "microphone": "使用麦克风",
+        "location": "获取你的位置",
+        "notifications": "显示通知",
+        "clipboard": "读取剪贴板里的文字和图片",
+        "midi": "使用 MIDI 设备",
+        "window-management": "查看并管理各显示器上的窗口",
+        "idle-detection": "知道你何时在使用这台设备",
+        "local-network": "访问本机应用和本地网络上的设备"
+      },
+      "signIn": "登录 {site}",
+      "signInAction": "登录",
+      "notPrivate": "与此网站的连接未加密",
+      "wrongPassword": "用户名或密码不正确",
+      "username": "用户名",
+      "password": "密码",
+      "openApp": "打开{app}？",
+      "openLink": "用其他应用打开 {scheme} 链接？",
+      "alwaysOpen": "始终允许 {site} 打开 {scheme} 链接",
+      "open": "打开",
+      "openAppFailed": "没能打开 {scheme} 链接，对应的应用可能没有安装"
+    },
+    "loadFailure": {
+      "certificate": "{host} 的证书不受信任",
+      "refused": "{host} 拒绝连接",
+      "dns": "找不到 {host}",
+      "offline": "没有网络连接",
+      "timeout": "{host} 响应超时",
+      "reset": "与 {host} 的连接中断",
+      "other": "打不开 {host}",
+      "retry": "重试",
+      "proceed": "仍然继续（不安全）"
+    }
+  },
+  "BrowserPasswordsSettings": {
+    "title": "浏览器密码",
+    "import": "导入",
+    "csvFile": "CSV 文件…",
+    "add": "添加",
+    "offerToSave": "登录后询问是否保存密码",
+    "fillRequiresReauth": "填充前验证触控 ID",
+    "search": "搜索密码",
+    "copy": "复制密码",
+    "copied": "密码已复制，2 分钟后从剪贴板清除",
+    "edit": "编辑",
+    "delete": "删除",
+    "remove": "移除",
+    "deleteConfirm": "删除「{name}」的密码？无法恢复。",
+    "deleteAll": "删除全部密码",
+    "deleteAllConfirm": "删除保存的全部密码、备注和「从不保存」的网站？无法恢复。",
+    "neverSaved": "{count} 个网站从不保存",
+    "authFailed": "未能确认是本人操作",
+    "failed": "操作没有完成",
+    "imported": "导入了 {count} 个密码",
+    "skipped": {
+      "duplicates": "{count} 个已存在",
+      "conflicts": "{count} 个已存有不同的密码，保留原有的",
+      "invalid": "{count} 行无法识别",
+      "undecryptable": "{count} 个受原浏览器保护，需从它导出 CSV"
+    },
+    "importErrors": {
+      "too-large": "文件太大，无法导入",
+      "too-many-rows": "CSV 行数太多",
+      "missing-columns": "CSV 缺少网址、用户名或密码列",
+      "malformed-csv": "CSV 格式不正确",
+      "not-found": "没有找到这个浏览器的密码",
+      "copy-failed": "无法读取这个浏览器的密码文件",
+      "read-failed": "无法读取密码文件",
+      "key-unavailable": "系统钥匙串没有给出这个浏览器的密钥"
+    },
+    "unavailable": {
+      "not-ready": "密码存储尚未就绪",
+      "encryption-unavailable": "系统钥匙串不可用，无法保存密码",
+      "unreadable": "无法读取密码文件",
+      "unsealable": "无法解密已保存的密码",
+      "save-failed": "无法写入密码文件"
+    },
+    "addTitle": "添加密码",
+    "editTitle": "编辑密码",
+    "site": "网站",
+    "username": "用户名",
+    "password": "密码",
+    "note": "备注",
+    "show": "显示密码",
+    "hide": "隐藏密码",
+    "cancel": "取消",
+    "save": "保存",
+    "editErrors": {
+      "invalid-site": "网站地址不正确",
+      "invalid-password": "密码不能为空",
+      "duplicate": "这个网站已保存过该用户名",
+      "unavailable": "无法保存这个密码"
+    }
+  },
+  "BrowserSitePermissionsSettings": {
+    "title": "网站权限",
+    "failed": "操作没有完成",
+    "allow": "允许",
+    "block": "阻止",
+    "ask": "下次询问",
+    "openLinks": "打开 {scheme} 链接",
+    "label": {
+      "camera": "摄像头",
+      "microphone": "麦克风",
+      "location": "位置",
+      "notifications": "通知",
+      "clipboard": "剪贴板",
+      "midi": "MIDI 设备",
+      "window-management": "窗口管理",
+      "idle-detection": "设备使用状态",
+      "local-network": "本地网络"
+    }
   },
   "Office": {
     "toolbar": {

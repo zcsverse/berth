@@ -52,7 +52,7 @@ async fn connect_terminal_for_operation(
         {
             let endpoint = endpoint.to_path_buf();
             let expected = daemon_binary.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::rt::spawn_blocking(move || {
                 replace_stale_endpoint_daemon(&endpoint, &expected);
             })
             .await;
@@ -177,9 +177,17 @@ pub(super) fn resolve_terminald_binary() -> Option<PathBuf> {
     resolve_companion_binary("berth-cli", Some("BERTH_TERMINALD_PATH"))
 }
 
-/// 与 GUI 同版本的 berth-cli 二进制（sidecar）；`berth group` 的 GUI 回退用它。
+/// 与 GUI 同版本的 CLI：启动 Agent、`berth group` 的 GUI 回退用它。
 pub fn resolve_cli_binary() -> Option<PathBuf> {
-    resolve_companion_binary("berth-cli", None)
+    resolve_companion_binary("berth-cli", None).map(prefer_product_command)
+}
+
+/// cargo 编出的 CLI 叫 `berth`，同目录的 `berth-cli` 只可能是以前暂存的旧版（开发态 Agent 会读不懂
+/// 新配置，一启动就退出）；安装包里 `berth` 是 `berth-cli` 的别名。两种布局都以 `berth` 为准。
+/// 守护进程不走这里：开发态每次编译都会替换 `berth`，换下的文件会让在跑的守护进程被当成旧版回收。
+fn prefer_product_command(cli: PathBuf) -> PathBuf {
+    let name = if cfg!(windows) { "berth.exe" } else { "berth" };
+    which::which(cli.with_file_name(name)).unwrap_or(cli)
 }
 
 /// 只复用已存在的产品命令或 PATH shim，不把 berth-cli 冒充名为 berth 的入口。
@@ -411,6 +419,19 @@ mod tests {
             resolve_companion_binary_from("berth-cli", None, &berth),
             Some(berth)
         );
+    }
+
+    #[test]
+    fn stale_staged_cli_never_wins_over_the_built_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let debug = dir.path().join("target/debug");
+        let staged = debug.join(exe_name("berth-cli"));
+        write_executable(&staged);
+        assert_eq!(super::prefer_product_command(staged.clone()), staged);
+
+        let built = debug.join(exe_name("berth"));
+        write_executable(&built);
+        assert_eq!(super::prefer_product_command(staged), built);
     }
 
     #[test]

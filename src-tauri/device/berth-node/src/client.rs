@@ -244,6 +244,7 @@ enum Cmd {
 pub struct Client {
     tx: UnboundedSender<Cmd>,
     status: watch::Receiver<Status>,
+    sessions: watch::Receiver<u64>,
     next_id: AtomicU64,
 }
 
@@ -261,6 +262,7 @@ impl Client {
         let (tx, rx) = unbounded_channel();
         let (pushes, pushes_rx) = unbounded_channel();
         let (status_tx, status) = watch::channel(Status::Connecting { attempt: 0 });
+        let (sessions_tx, sessions) = watch::channel(0);
         let mut id = [0u8; 16];
         id[..8].copy_from_slice(&random_u64().to_le_bytes());
         id[8..].copy_from_slice(&random_u64().to_le_bytes());
@@ -270,6 +272,7 @@ impl Client {
             pending: HashMap::new(),
             pushes,
             status: status_tx,
+            sessions: sessions_tx,
             connector,
             attempt: 0,
             pending_ping: None,
@@ -283,6 +286,7 @@ impl Client {
         let client = Self {
             tx,
             status,
+            sessions,
             next_id: AtomicU64::new(1),
         };
         (client, pushes_rx)
@@ -291,6 +295,12 @@ impl Client {
     /// 当前状态与变化通知。
     pub fn status(&self) -> watch::Receiver<Status> {
         self.status.clone()
+    }
+
+    /// 对方新建会话的次数：首次连上为 1，断线后续上原会话不变；再增加说明对方重启过或旧会话已过期，
+    /// 之前打开的流在对方那边都不在了，不会再有推送，也不会有 [`Push::Closed`]。
+    pub fn sessions(&self) -> watch::Receiver<u64> {
+        self.sessions.clone()
     }
 
     /// 立即重连（跳过退避；`Failed` 后也会再试）。
@@ -414,6 +424,8 @@ struct Actor {
     pending: HashMap<u64, ReplyTx>,
     pushes: UnboundedSender<(Push, Vec<u8>)>,
     status: watch::Sender<Status>,
+    /// 见 [`Client::sessions`]。
+    sessions: watch::Sender<u64>,
     connector: Connector,
     attempt: u32,
     /// 最近发出的心跳 `(token, 发送时刻)`，用于收到 Pong 时计算实时 RTT。
@@ -695,7 +707,10 @@ impl Actor {
         while let Some(event) = self.session.poll_event() {
             any = true;
             match event {
-                Event::Connected { .. } => {
+                Event::Connected { resumed } => {
+                    if !resumed {
+                        self.sessions.send_modify(|count| *count += 1);
+                    }
                     self.attempt = 0;
                     let _ = self.status.send(Status::Online {
                         rtt_ms: self.rtt_ms,

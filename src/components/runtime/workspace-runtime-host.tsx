@@ -23,10 +23,6 @@ import {
   type PersistedFileReaderTab,
 } from "@/lib/files/file-tab-persistence"
 import { buildFileTabId } from "@/lib/files/file-tab-id"
-import {
-  buildTaskTabId,
-  buildTranscriptTabId,
-} from "@/lib/files/file-workspace-tab"
 import type { TabItem } from "@/stores/tab-store"
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { languageFromPath } from "@/lib/files/language-detect"
@@ -67,37 +63,6 @@ function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
       url: tab.url,
       title: tab.title,
       description: tab.url,
-      path: null,
-      readonly: true,
-      loading: false,
-      saveState: "idle",
-      saveError: null,
-    }
-  }
-  if (tab.kind === "task") {
-    return {
-      id: buildTaskTabId(tab.folderId, tab.taskDirName),
-      kind: "task",
-      folderId: tab.folderId,
-      taskDirName: tab.taskDirName,
-      title: tab.title,
-      description: tab.taskDirName,
-      path: null,
-      readonly: true,
-      loading: false,
-      saveState: "idle",
-      saveError: null,
-    }
-  }
-  if (tab.kind === "transcript") {
-    return {
-      id: buildTranscriptTabId(tab.conversationId),
-      kind: "transcript",
-      conversationId: tab.conversationId,
-      agentType: tab.agentType,
-      folderId: tab.folderId,
-      title: tab.title,
-      description: tab.title,
       path: null,
       readonly: true,
       loading: false,
@@ -176,21 +141,6 @@ function persistedTabMetaEqual(
       a.openedInFolderId === b.openedInFolderId &&
       (a.dataMode === "resource" || a.readonly) ===
         (b.dataMode === "resource" || b.readonly)
-    )
-  }
-  if (a.kind === "transcript" && b.kind === "transcript") {
-    return (
-      a.conversationId === b.conversationId &&
-      a.agentType === b.agentType &&
-      a.title === b.title &&
-      a.folderId === b.folderId
-    )
-  }
-  if (a.kind === "task" && b.kind === "task") {
-    return (
-      a.taskDirName === b.taskDirName &&
-      a.title === b.title &&
-      a.folderId === b.folderId
     )
   }
   if (a.kind === "browser" && b.kind === "browser") {

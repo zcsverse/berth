@@ -1,5 +1,6 @@
 //! Git 冲突检测、三方版本并行读取与解决/中止/继续操作。
 
+use crate::call_steps::TimedOutput;
 use std::path::Path;
 
 use crate::app_error::AppCommandError;
@@ -18,7 +19,7 @@ async fn read_conflict_stage(
     let output = crate::platform::process::tokio_command("git")
         .args(["show", &file_spec])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -70,7 +71,7 @@ pub async fn git_resolve_conflict(
     let output = crate::platform::process::tokio_command("git")
         .args(["add", &file])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -95,7 +96,7 @@ pub async fn git_abort_operation(path: String, operation: String) -> Result<(), 
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -126,7 +127,7 @@ pub async fn git_continue_operation(
         .args(&args)
         .current_dir(&path)
         .env("GIT_EDITOR", "true")
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 

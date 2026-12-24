@@ -1,0 +1,2 @@
+{"type": "system", "content": "注入的说明"}
+{"type": "user", "content": [{"type": "text", "text": "此前摘要：已列出文件"}], "synthetic_reason": "compaction_meta"}

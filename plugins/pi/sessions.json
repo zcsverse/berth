@@ -3,6 +3,9 @@
   "path": "~/.pi/agent/sessions",
   "files": "**/*.jsonl",
   "locate": "**/*_{id}.jsonl",
+  "locateAlso": [
+    "**/{id}.jsonl"
+  ],
   "session": {
     "record": "session",
     "id": "/id",
@@ -57,6 +60,148 @@
       "kind": "edit",
       "path": "/path",
       "new": "/content"
+    },
+    "grep": {
+      "kind": "search",
+      "title": "/pattern",
+      "path": "/path"
+    },
+    "find_files": {
+      "kind": "search",
+      "title": [
+        "/pattern",
+        "/query"
+      ],
+      "path": "/path"
+    },
+    "fff_multi_grep": {
+      "kind": "search",
+      "title": [
+        "/patterns",
+        "/pattern"
+      ],
+      "path": "/path"
+    },
+    "find": {
+      "kind": "search",
+      "title": "/pattern",
+      "path": "/path"
+    },
+    "ls": {
+      "kind": "search",
+      "path": "/path"
+    },
+    "web_search": {
+      "kind": "fetch",
+      "title": [
+        "/query",
+        "/queries"
+      ]
+    },
+    "fetch_content": {
+      "kind": "fetch",
+      "title": [
+        "/url",
+        "/urls"
+      ]
+    },
+    "subagent": {
+      "kind": "delegate",
+      "title": "/agent",
+      "text": [
+        "/task",
+        "/prompt"
+      ]
+    },
+    "trellis_subagent": {
+      "kind": "delegate",
+      "title": "/agent",
+      "text": [
+        "/prompt",
+        "/task"
+      ]
+    },
+    "bashExecution": {
+      "kind": "command",
+      "command": "/command"
     }
+  },
+  "log": {
+    "types": [
+      "/type",
+      "/message/role"
+    ],
+    "rows": [
+      {
+        "when": {
+          "/type": "compaction"
+        },
+        "as": "summary",
+        "text": "/summary"
+      },
+      {
+        "when": {
+          "/type": "branch_summary"
+        },
+        "as": "summary",
+        "text": "/summary"
+      },
+      {
+        "when": {
+          "/type": "message",
+          "/message/role": "bashExecution",
+          "/message/exitCode": "0"
+        },
+        "as": "call",
+        "name": "/message/role",
+        "input": "/message",
+        "output": "/message/output",
+        "failed": false
+      },
+      {
+        "when": {
+          "/type": "message",
+          "/message/role": "bashExecution",
+          "/message/exitCode": true
+        },
+        "as": "call",
+        "name": "/message/role",
+        "input": "/message",
+        "output": "/message/output",
+        "failed": true
+      },
+      {
+        "when": {
+          "/type": "message",
+          "/message/role": "bashExecution"
+        },
+        "as": "call",
+        "name": "/message/role",
+        "input": "/message",
+        "output": "/message/output"
+      },
+      {
+        "when": {
+          "/type": "custom_message"
+        },
+        "as": "note",
+        "text": "/content"
+      },
+      {
+        "when": {
+          "/type": "message",
+          "/message/errorMessage": true
+        },
+        "as": "note",
+        "text": "/message/errorMessage",
+        "more": true
+      }
+    ],
+    "ignore": [
+      "model_change",
+      "thinking_level_change",
+      "context_edit",
+      "custom"
+    ]
   }
 }

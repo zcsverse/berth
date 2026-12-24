@@ -11,6 +11,10 @@ export interface CallOptions {
   device?: number
   /** 中止后不再等结果；远程连接上宿主同时丢掉还没发出的响应。桌面 IPC 不能中途取消，忽略。 */
   signal?: AbortSignal
+  /** 这个错误码是正常结果（如可有可无的文件不存在），照常抛出，但操作时间线不记成失败。 */
+  expectedError?: string
+  /** 交回这次调用的编号，宿主日志里同一次调用用的是同一个；走桌面壳的命令没有。 */
+  onCall?: (id: string) => void
 }
 
 /**

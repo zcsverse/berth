@@ -15,6 +15,7 @@
 // 走高优交互道（`berth-lane: interactive`），不排在文件树、转录、大文件下载等普通响应后面；
 // 历史分页 `terminal_capture_history` 走后台低优道（`berth-lane: bulk`）。
 
+import { emitAppEvent, HOST_EVENTS_LOST_EVENT } from "@/lib/desktop/platform"
 import type { UnsubscribeFn } from "./types"
 import {
   createRemoteSession,
@@ -588,8 +589,10 @@ export function deviceSession(
         for (const [handler, scoped] of handlers)
           if (local.touched || !scoped) handler(local.value)
       },
-      // 对方丢了这一页的状态：终端已各自重新 attach，排队的调用重发；本机状态不受影响。
-      onReset() {},
+      // 对方丢了这一页的状态：终端已各自重新 attach，排队的调用重发；目录监听等由订阅方补拉。
+      onReset() {
+        void emitAppEvent(HOST_EVENTS_LOST_EVENT, { deviceId })
+      },
       onState(open, error) {
         device.state = { open, error: open ? null : error }
         for (const watcher of stateWatchers) watcher()
@@ -672,13 +675,15 @@ export async function deviceCall<T>(
   command: string,
   payload: unknown,
   headers?: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onCall?: (id: string) => void
 ): Promise<T> {
   const value = await device.session.call<unknown>(
     command,
     payload,
     headers,
-    signal
+    signal,
+    onCall
   )
   return applyResultIds(command, deviceId, localize(deviceId, value).value) as T
 }

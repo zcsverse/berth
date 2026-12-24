@@ -4,9 +4,14 @@
 
 use std::path::Path;
 
-use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+use chrono::Utc;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend,
+    EntityTrait, QueryFilter, Set, Statement,
+};
 use sea_orm_migration::MigratorTrait;
 
+use berth_project_core::entities::conversation;
 use berth_project_core::error::DbError;
 use berth_project_core::migration::Migrator;
 use berth_project_core::service::folder_service;
@@ -71,4 +76,35 @@ pub async fn seed_conversation(db: &AppDatabase, folder_id: i32, agent_type: Age
         .await
         .expect("seed conversation")
         .id
+}
+
+/// 测试夹具：旧版手工改名留下的行（标题已锁，自动标题不得覆盖）。
+pub async fn update_title(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    title: String,
+) -> Result<(), DbError> {
+    let conv = conversation::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await?
+        .ok_or_else(|| DbError::Migration(format!("Conversation not found: {conversation_id}")))?;
+    let mut active: conversation::ActiveModel = conv.into();
+    active.title = Set(Some(title));
+    active.title_locked = Set(true);
+    active.updated_at = Set(Utc::now());
+    active.update(conn).await?;
+    Ok(())
+}
+
+/// 测试夹具：界面没有删除会话的入口，库里的软删除行来自旧版本。
+pub async fn soft_delete(conn: &DatabaseConnection, conversation_id: i32) -> Result<(), DbError> {
+    let conv = conversation::Entity::find_by_id(conversation_id)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(conn)
+        .await?
+        .ok_or_else(|| DbError::Migration(format!("Conversation not found: {conversation_id}")))?;
+    let mut active: conversation::ActiveModel = conv.into();
+    active.deleted_at = Set(Some(Utc::now()));
+    active.update(conn).await?;
+    Ok(())
 }

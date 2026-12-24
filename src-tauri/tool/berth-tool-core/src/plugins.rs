@@ -1030,9 +1030,31 @@ pub fn install(source: &str) -> Result<Installed, ToolCoreError> {
     Ok(installed)
 }
 
+/// 这个包是不是 git 仓库里的源码（进了 git，不只是放在仓库目录里）。
+pub(crate) fn tracked_by_git(dir: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--error-unmatch", "tool.json"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// 插件目录可以直接指向 git 仓库里的源码；那里的包由 git 管，更新 / 卸载会换掉或删掉没提交的改动。
+fn ensure_not_source(id: &str, dir: &Path) -> Result<(), ToolCoreError> {
+    if tracked_by_git(dir) {
+        return Err(ToolCoreError::invalid_input(format!(
+            "plugin '{id}' is loaded from its git source at {}; change it there, or disable it here",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// 按记录的来源重装（手工拷入、没有来源的按官方仓库 `#<id>`）；新包无效或就位失败时保留旧包。
 pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
     let target = require_installed(id)?;
+    ensure_not_source(id, &target)?;
     let source = stored_source(read_state()?.pointer(&format!("/plugins/{id}")))
         .unwrap_or_else(|| format!("{OFFICIAL_REPO}#{id}"));
     let (dir, staged_id, rev) = stage(&source)?;
@@ -1064,6 +1086,7 @@ pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
 /// 删除插件目录与状态条目。
 pub fn remove(id: &str) -> Result<(), ToolCoreError> {
     let dir = require_installed(id)?;
+    ensure_not_source(id, &dir)?;
     std::fs::remove_dir_all(&dir)?;
     update_entry(id, |_| false)
 }
@@ -1193,6 +1216,28 @@ mod tests {
             // 重复安装被拒，原包不动。
             assert!(install(&source).is_err());
             assert!(home.join("tools/demo/tool.json").is_file());
+        });
+    }
+
+    /// 插件目录指向源码仓库时，更新与卸载不能动没提交的改动；同目录里没进 git 的包照常。
+    #[test]
+    fn packages_tracked_by_git_are_never_replaced_or_removed() {
+        with_home(|home| {
+            std::fs::create_dir_all(home.join("src/demo")).unwrap();
+            let source = repo(home, "src", &[("demo/tool.json", r#"{"id":"demo"}"#)]);
+            set_tools_directory(Some(&source), false).unwrap();
+            let edited = Path::new(&source).join("demo/tool.json");
+            std::fs::write(&edited, r#"{"id":"demo","name":"edited"}"#).unwrap();
+            for result in [update("demo").map(drop), remove("demo")] {
+                assert!(result.unwrap_err().to_string().contains("git source"));
+            }
+            assert!(std::fs::read_to_string(&edited).unwrap().contains("edited"));
+
+            let local = Path::new(&source).join("local");
+            std::fs::create_dir(&local).unwrap();
+            std::fs::write(local.join("tool.json"), r#"{"id":"local"}"#).unwrap();
+            remove("local").unwrap();
+            assert!(!local.exists());
         });
     }
 

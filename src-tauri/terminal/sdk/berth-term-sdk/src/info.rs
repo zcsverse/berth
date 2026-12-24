@@ -238,6 +238,9 @@ pub struct PaneAgentSignal {
     /// 最近一条 OSC 9 / OSC 777 通知文本。
     #[serde(default)]
     pub notification: String,
+    /// [`Pane::set_agent_session`](crate::Pane::set_agent_session) 记下的原文；没记过为空串。
+    #[serde(default)]
+    pub session: String,
 }
 
 impl PaneInfo {

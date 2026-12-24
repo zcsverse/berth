@@ -1,5 +1,6 @@
 //! 前端静态资源的两种来源：dev 转发 Next dev server；目录（静态导出的 `out/`）。
 
+use crate::call_steps::TimedSend;
 use std::path::{Component, Path, PathBuf};
 
 use hyper::header::{self, HeaderMap};
@@ -21,7 +22,7 @@ pub async fn from_dev_server(
             request = request.header(name, value.as_bytes());
         }
     }
-    let response = request.send().await.map_err(|error| error.to_string())?;
+    let response = request.timed_send().await.map_err(|error| error.to_string())?;
     if !response.status().is_success() {
         return Err(format!("{url}: {}", response.status()));
     }

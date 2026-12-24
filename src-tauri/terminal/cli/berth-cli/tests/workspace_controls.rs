@@ -158,6 +158,92 @@ async fn normal_cli_creates_project_terminals_without_gui_and_reuses_returned_re
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Agent 的 hook 报告会话后，清单里能从终端找到会话；启动器（这里是测试进程）退出前一直有效。
+    let agent = |launcher: u32, args: &[&str], input: &[u8]| -> std::io::Result<std::process::Output> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_berth"))
+            .env_clear()
+            .env("HOME", data.path())
+            .env("BERTH_HOME", data.path())
+            .env("BERTH_DATA_DIR", data.path())
+            .env("BERTH_GUI_ENDPOINT", data.path().join("absent-gui.sock"))
+            .env("BERTH", format!("{},1,0", socket.display()))
+            .env("BERTH_TARGET_REF", reference)
+            .env("BERTH_AGENT_TTY", "/dev/null")
+            .env("BERTH_LAUNCH_RECORD", r#"{"agent":"pi"}"#)
+            .env("BERTH_LAUNCH_MANIFEST", format!("/run/launches/1-{launcher}.json"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        // MCP 读到输入结束就退出，答复可能还没写完：等到了答复再关。
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, input)?;
+        let mut stdout = Vec::new();
+        if args[0] == "mcp" {
+            let mut lines = std::io::BufReader::new(child.stdout.as_mut().unwrap());
+            while !String::from_utf8_lossy(&stdout).contains("\"id\":2") {
+                assert!(std::io::BufRead::read_until(&mut lines, b'\n', &mut stdout)? > 0, "no answer");
+            }
+        }
+        drop(stdin);
+        let mut output = child.wait_with_output()?;
+        output.stdout.splice(0..0, stdout);
+        Ok(output)
+    };
+    let own = std::process::id();
+    let report = |payload: &str| agent(own, &["group", "hook", "session-start"], payload.as_bytes()).unwrap();
+    assert!(report(r#"{"session_id":"01a2-b3"}"#).status.success());
+    let (reported, _) = cli(data.path(), socket, &["terminal", "list", "--json"], 0);
+    let sessions: Vec<_> = reported["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.get("agent_session").is_some())
+        .map(|entry| (entry["target_ref"].as_str().unwrap(), &entry["agent_session"]["session_id"]))
+        .collect();
+    assert_eq!(sessions, [(reference, &Value::from("01a2-b3"))]);
+
+    // Berth 的 MCP 据此认出正在问的是哪个会话：不看会话内容，别的启动、换了会话、没报上来的都不认。
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../plugins/pi");
+    std::fs::create_dir_all(data.path().join("tools/pi"))?;
+    std::fs::create_dir_all(data.path().join(".pi/agent/sessions/x"))?;
+    for file in ["tool.json", "sessions.json", "launch.js", "launchbar.json"] {
+        std::fs::copy(plugins.join(file), data.path().join("tools/pi").join(file))?;
+    }
+    for id in ["01a2-b3", "01a2-c4"] {
+        std::fs::write(
+            data.path().join(format!(".pi/agent/sessions/x/1_{id}.jsonl")),
+            format!("{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":{:?}}}\n", data.path().join("project-a")),
+        )?;
+    }
+    let asking = |launcher: u32| {
+        let input = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"berth_sessions","arguments":{"action":"find"}}}"#,
+            "",
+        ];
+        let output = agent(launcher, &["mcp", "serve"], input.join("\n").as_bytes()).unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("01a2-b3") && text.contains("01a2-c4"), "{text}");
+        ["01a2-b3", "01a2-c4"].into_iter().filter(|id| text.contains(&format!("{id} (this session"))).collect::<Vec<_>>()
+    };
+    assert_eq!(asking(own), ["01a2-b3"]);
+    assert!(asking(1).is_empty(), "another launch in the same terminal");
+    report(r#"{"session_id":"01a2-c4"}"#);
+    assert_eq!(asking(own), ["01a2-c4"]);
+    // 命令行读同一份登记：标出自己，终端里正在用的算在跑。
+    let marked = |args: &[&str], field: &str| {
+        let output = agent(own, args, b"").unwrap();
+        let listed: Value = serde_json::from_slice(&output.stdout).expect("session list");
+        let rows = listed["sessions"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 2, "{listed}");
+        rows.into_iter().filter(|row| row[field] == true).map(|row| row["session_id"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(marked(&["session", "list", "--all", "--json"], "current"), ["01a2-c4"]);
+    assert_eq!(marked(&["project", "project-a", "session", "list", "--json"], "live"), ["01a2-c4"]);
+    report("{}");
+    assert!(asking(own).is_empty(), "a session that was not reported must not leave the previous one");
     for other in &created[..2] {
         let (result, _) = cli(
             data.path(),

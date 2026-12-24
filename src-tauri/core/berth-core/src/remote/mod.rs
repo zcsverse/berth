@@ -31,7 +31,7 @@
 //! - 页面 → 宿主 `[4][u32 channel][u64 偏移][按键字节]`：偏移是这路 attach 的累计输入字节数，宿主按
 //!   偏移去重（重连补发恰好执行一次），比已收位置大则视为页面丢弃了过期输入、直接跳过；序号由宿主按
 //!   termd 契约生成。页面 → 宿主文本 `ping`：宿主立即回 `{"pong":true}`。
-//! - 宿主 → 页面：文本 `{"resumed":bool}`（每次连上的第一条）、`{}`（心跳）、`{"pong":true}`；二进制
+//! - 宿主 → 页面：文本 `{"resumed":bool,"from":n}`（每次连上的第一条；`from` 为续不上时页面重新计数的起点）、`{}`（心跳）、`{"pong":true}`；二进制
 //!   `[1][u32 channel][u32 序号][终端包]`，页面带 `z=1` 时改发 `[3][u32 channel][deflate 块]`：每路终端
 //!   一个 raw deflate 上下文（sync flush），解出 `[u32 长度][终端包]` 序列，序号由页面按到达顺序自数
 //!   （TUI 重绘高度重复，共享上下文约省 90%）；`[4][u32 channel][u64 偏移]`：该偏移之前的输入已写进终端。
@@ -63,10 +63,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::app_error::AppCommandError;
+use crate::call_steps::Steps;
 use crate::terminal::packet::TerminalPacketSink;
 use crate::terminal::error::{TerminalError, TerminalErrorCode};
 use crate::terminal::manager::{TerminalManager, TerminalOperationError};
 use crate::Core;
+use tracing::Instrument;
 
 pub mod assets;
 pub mod desktop_rpc;
@@ -339,6 +341,31 @@ impl Drop for LocalDesktopHandle {
     }
 }
 
+/// 本进程的远程访问宿主与本地桌面宿主，供诊断看连着哪些页面。
+static HOSTS: Mutex<Vec<std::sync::Weak<Remote>>> = Mutex::new(Vec::new());
+
+/// 连着的页面：从哪来、断了多久、各开了几个终端、还有多少消息没发出去。
+pub(crate) fn pages() -> Result<Vec<serde_json::Value>, String> {
+    let hosts: Vec<Arc<Remote>> = crate::rt::peek(&HOSTS, |hosts| hosts.iter().filter_map(std::sync::Weak::upgrade).collect())?;
+    let mut pages = Vec::new();
+    for remote in hosts {
+        let clients: Vec<_> =
+            crate::rt::peek(&remote.clients, |clients| clients.iter().map(|(id, client)| (id.clone(), client.clone())).collect())?;
+        for (id, client) in clients {
+            pages.push(serde_json::json!({
+                "page": short_id(&id),
+                "from": crate::rt::peek(&client.peer, Clone::clone)?,
+                "disconnectedMs": crate::rt::peek(&client.disconnected_at, |at| at.map(|at| at.elapsed().as_millis() as u64))?,
+                "terminals": crate::rt::peek(&client.channels, HashMap::len)?,
+                "queued": client.tx.max_capacity() - client.tx.capacity(),
+                "lagged": client.lagged.load(Ordering::Relaxed),
+            }));
+        }
+    }
+    pages.sort_by_key(|page| page["page"].to_string());
+    Ok(pages)
+}
+
 struct Remote {
     core: Arc<Core>,
     shell: Arc<dyn Shell>,
@@ -459,6 +486,7 @@ pub async fn host(core: Arc<Core>, shell: Arc<dyn Shell>) {
         local_desktop: None,
         desktop_rpc: None,
     });
+    HOSTS.lock().expect("remote hosts").push(Arc::downgrade(&remote));
     tokio::spawn(reap(remote.clone()));
     tokio::spawn(sync_sessions_loop(remote.clone()));
     let settings = match listen::load(&conn).await {
@@ -510,6 +538,7 @@ pub async fn host_local_desktop_with_rpc(
         local_desktop: Some(local_auth),
         desktop_rpc: Some(desktop_rpc.clone()),
     });
+    HOSTS.lock().expect("remote hosts").push(Arc::downgrade(&remote));
     tokio::spawn(reap(remote.clone()));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(accept_loop_local_desktop(listener, remote, shutdown_rx));
@@ -1004,8 +1033,9 @@ impl Client {
 
     /// 新连接接管这一页（旧连接随即结束）：返回第几条连接、宿主是否还保有这一页的状态、要补发的消息。
     /// 不保有（宿主重启、页面掉线太久被回收、断线期间溢出、旧连接上丢的已补不回）且页面之前连上过时，
-    /// 页面整页重载。
-    fn connect(&self, received: u64) -> (u64, bool, Vec<Bytes>) {
+    /// 页面整页重载。最后一项是这条连接从第几条之后发起：续不上时页面按它重新计数，否则页面拿着旧宿主的
+    /// 条数，之后每次重连都对不上（一直 `resumed: false`，或者条数凑巧够了就补错内容）。
+    fn connect(&self, received: u64) -> (u64, bool, Vec<Bytes>, u64) {
         self.takeover.notify_waiters();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let lagged = self.lagged.swap(false, Ordering::Relaxed);
@@ -1013,9 +1043,14 @@ impl Client {
             .disconnected_at
             .lock()
             .expect("client disconnected_at") = None;
-        let missing = self.sent.lock().expect("client sent").missing(received);
+        let (missing, count) = {
+            let sent = self.sent.lock().expect("client sent");
+            (sent.missing(received), sent.count)
+        };
         let resumed = generation > 1 && !lagged && missing.is_some();
-        (generation, resumed, missing.unwrap_or_default())
+        let missing = missing.unwrap_or_default();
+        let from = count - missing.len() as u64;
+        (generation, resumed, missing, from)
     }
 
     /// 连接结束；被新连接接管的不算断线。
@@ -1130,7 +1165,11 @@ impl Remote {
             return;
         }
         // 与页面的 drop / reconnected 同级：日志默认只留 warn，记成 info 就看不到了
-        tracing::warn!("[remote] page {} connected from {label}", short_id(page));
+        tracing::warn!(
+            target: crate::logging::REMOTE_PAGE_TARGET,
+            "[remote] page {} connected from {label}",
+            short_id(page)
+        );
         *peer = Some(label);
     }
 
@@ -1635,8 +1674,20 @@ async fn call_buffered(
             }
         }
     }
-    let run = execute(remote.clone(), term, cmd, json, forwarded, body);
-    let reply = match call_id(&headers) {
+    let id = call_id(&headers);
+    let name = id.as_ref().map(|(page, id)| format!("{}:{id}", short_id(page)));
+    let from = id.as_ref().and_then(|(page, _)| remote.client(page).peer.lock().expect("client peer").clone());
+    // 期间的日志都带上：哪次调用、哪个命令、从哪来。用 error 级别才不会被日志级别关掉。
+    let span = tracing::error_span!(
+        CALL_SPAN,
+        id = name.as_deref(),
+        command = %cmd,
+        method = tracing::field::Empty,
+        from = from.as_deref(),
+    );
+    let steps = Steps::new(name, cmd.clone(), from);
+    let run = execute(remote.clone(), steps, term, cmd, json, forwarded, body).instrument(span.clone());
+    let reply = match id {
         Some((page, id)) => once(remote.client(&page), id, run).await,
         None => Arc::new(run.await),
     };
@@ -1753,6 +1804,8 @@ fn log_or_subscribe(
         let text = String::from_utf8_lossy(body);
         if crate::logging::is_remote_lifecycle_page_log(&text) {
             tracing::debug!(target: "berth_core::remote::transport", "[remote] page{who}: {text}");
+        } else if crate::logging::is_remote_line_page_log(&text) {
+            tracing::warn!(target: crate::logging::REMOTE_PAGE_TARGET, "[remote] page{who}: {text}");
         } else {
             tracing::warn!("[remote] page{who}: {text}");
         }
@@ -1955,8 +2008,14 @@ async fn serve_rpc(
     running.abort_all();
 }
 
+/// 执行超过这么久就把各步耗时写进日志。
+const SLOW_COMMAND: Duration = Duration::from_secs(1);
+/// 一次命令调用的日志范围。
+const CALL_SPAN: &str = "call";
+
 async fn execute(
     remote: Arc<Remote>,
+    steps: Steps,
     term: Option<Arc<Client>>,
     cmd: String,
     json: bool,
@@ -1964,7 +2023,19 @@ async fn execute(
     body: Bytes,
 ) -> Reply {
     let started = Instant::now();
-    let response = invoke(&remote, term.as_ref(), &cmd, json, headers, body).await;
+    let response = steps
+        .collect(invoke(&remote, term.as_ref(), &cmd, json, headers, body))
+        .await;
+    let took = started.elapsed();
+    if took >= SLOW_COMMAND {
+        // 命令、调用编号、来源在日志范围里（`call_buffered`）；`berth doctor` 按这句认（berth-cli `doctor/trace.rs`）
+        tracing::warn!(
+            target: crate::logging::REMOTE_PAGE_TARGET,
+            ms = took.as_millis() as u64,
+            steps = steps.summary(),
+            "[remote] slow command"
+        );
+    }
     {
         // 轮询命令（如 termd 未启动时的 terminal_list_sessions）每 2 秒同样失败一次：
         // 按命令记上次失败，内容变了才记，成功后清掉；各命令互不打断去重。
@@ -2017,7 +2088,7 @@ async fn execute(
         ok,
         mime,
         body: body.into(),
-        took: started.elapsed(),
+        took,
     }
 }
 
@@ -2069,7 +2140,7 @@ fn events(
 /// 事件流的一条连接：先补发页面没收到的，再接着发队列；空闲时心跳。
 async fn stream_events(page: String, client: Arc<Client>, received: u64, body: mpsc::Sender<Bytes>, deflate: bool) {
     let short = short_id(&page);
-    let (generation, resumed, missing) = client.connect(received);
+    let (generation, resumed, missing, from) = client.connect(received);
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
     takeover.as_mut().enable();
@@ -2082,7 +2153,7 @@ async fn stream_events(page: String, client: Arc<Client>, received: u64, body: m
         let mut out = Vec::with_capacity(text.len() / 2 + 64);
         deflate_sync(compress, text, &mut out).then(|| out.into())
     };
-    let hello = format!("retry: 1000\nevent: hello\ndata: {{\"resumed\":{resumed}}}\n\n");
+    let hello = format!("retry: 1000\nevent: hello\ndata: {{\"resumed\":{resumed},\"from\":{from}}}\n\n");
     let mut ended = "replay failed";
     let mut alive = match encode(hello.as_bytes()) {
         Some(chunk) => body.send(chunk).await.is_ok(),
@@ -2575,7 +2646,7 @@ async fn forward_host_events_ws(
     received: u64,
     out: mpsc::Sender<String>,
 ) {
-    let (generation, resumed, missing) = client.connect(received);
+    let (generation, resumed, missing, from) = client.connect(received);
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
     takeover.as_mut().enable();
@@ -2584,6 +2655,7 @@ async fn forward_host_events_ws(
         "stream": stream,
         "type": "hello",
         "resumed": resumed,
+        "from": from,
     })
     .to_string();
     if out.send(hello).await.is_err() {
@@ -2785,14 +2857,14 @@ async fn serve_terminal(
     mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
 ) {
     let short = short_id(client_id);
-    let (generation, resumed, missing) = client.connect(received);
+    let (generation, resumed, missing, from) = client.connect(received);
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
     takeover.as_mut().enable();
     let mut bye = false;
     // 连接为什么结束：对端 RST 时页面常收不到 close，要靠页面的探测发现。
     let mut ended = "replay failed".to_owned();
-    let first = format!("{{\"resumed\":{resumed}}}");
+    let first = format!("{{\"resumed\":{resumed},\"from\":{from}}}");
     let mut alive = socket.send(Message::Text(first.into())).await.is_ok();
     for message in missing {
         if !alive {
@@ -3385,7 +3457,7 @@ async fn plugin_page(token: &str, path: &str, headers: &HeaderMap) -> Response<B
         })
         .unwrap_or_else(|| "'self'".to_owned());
     let path = path.to_owned();
-    let asset = tokio::task::spawn_blocking(move || {
+    let asset = crate::rt::spawn_blocking(move || {
         crate::tool::plugin_page::page_asset(&path, &origin)
     })
     .await
@@ -3423,7 +3495,7 @@ async fn background_image(request: &Request<Incoming>) -> Response<Body> {
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let etag = match tokio::task::spawn_blocking(crate::backgrounds::background_etag).await {
+    let etag = match crate::rt::spawn_blocking(crate::backgrounds::background_etag).await {
         Ok(Ok(Some(etag))) => etag,
         Ok(Ok(None)) => {
             return Response::builder()
@@ -3459,7 +3531,7 @@ async fn background_image(request: &Request<Incoming>) -> Response<Body> {
             .unwrap_or_default();
     }
 
-    match tokio::task::spawn_blocking(crate::backgrounds::read_background_raw).await {
+    match crate::rt::spawn_blocking(crate::backgrounds::read_background_raw).await {
         Ok(Ok(Some(raw))) => Response::builder()
             .status(StatusCode::OK)
             .header("x-berth-background", "1")
@@ -4104,16 +4176,30 @@ mod tests {
     #[test]
     fn a_reconnect_replays_what_the_page_missed() {
         let client = Client::new(true);
-        let (first, resumed, _) = client.connect(0);
+        let (first, resumed, ..) = client.connect(0);
         assert!(!resumed, "第一条连接没有可续的状态");
         for message in [&b"a"[..], b"b", b"c"] {
             client.sent.lock().unwrap().record(Bytes::from_static(message));
         }
         assert!(client.disconnect(first));
-        let (_, resumed, missing) = client.connect(1);
+        let (_, resumed, missing, _) = client.connect(1);
         assert!(resumed);
         assert_eq!(missing, [&b"b"[..], b"c"]);
         assert!(!client.disconnect(first), "被接管的旧连接不算断线");
+    }
+
+    #[test]
+    fn a_page_from_before_a_host_restart_can_resume_again() {
+        // 宿主重启后是全新的计数，页面还拿着旧宿主的 120 条
+        let client = Client::new(true);
+        let (_, resumed, missing, from) = client.connect(120);
+        assert!(!resumed && missing.is_empty());
+        for message in [&b"a"[..], b"b"] {
+            client.sent.lock().unwrap().record(Bytes::from_static(message));
+        }
+        let (_, resumed, missing, _) = client.connect(from + 1);
+        assert!(resumed);
+        assert_eq!(missing, [&b"b"[..]]);
     }
 
     #[tokio::test]
@@ -4201,8 +4287,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Shell for DummyShell {
-        fn invoke(&self, _cmd: &str, _body: InvokeBody, _headers: HeaderMap) -> Pending {
-            Box::pin(async { InvokeResponse::Ok(InvokeResponseBody::Json("null".into())) })
+        fn invoke(&self, cmd: &str, _body: InvokeBody, _headers: HeaderMap) -> Pending {
+            let slow = cmd == "slow_command";
+            Box::pin(async move {
+                if slow {
+                    crate::call_steps::set_method("task.list");
+                    let work = || std::thread::sleep(SLOW_COMMAND + Duration::from_millis(20));
+                    crate::rt::spawn_blocking(work).await.unwrap();
+                }
+                InvokeResponse::Ok(InvokeResponseBody::Json("null".into()))
+            })
         }
         fn listen(&self, _event: &str, _deliver: Box<dyn Fn(&str) + Send + Sync>) {}
         async fn asset(
@@ -4359,6 +4453,35 @@ mod tests {
         frame.extend_from_slice(head.as_bytes());
         frame.extend_from_slice(body);
         frame.into()
+    }
+
+    #[tokio::test]
+    async fn logs_written_while_a_command_runs_say_which_call_it_was() {
+        use tracing_subscriber::prelude::*;
+        let (remote, _tmp) = test_remote().await;
+        let page = "8118d3a5-db60-4c98-b3ae-6eab6c64e39c";
+        remote.note_page(page, Some("100.64.0.10".parse().unwrap()), &HeaderMap::new());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        let writer = move || std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let layer = crate::logging::init::file_layer().with_writer(writer);
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let mut headers = HeaderMap::new();
+        headers.insert("berth-call", HeaderValue::from_str(&format!("{page}:42")).unwrap());
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON_MIME));
+        call_buffered(&remote, headers, Bytes::from_static(b"{}"), "slow_command".into()).await;
+
+        let log = std::fs::read_to_string(file.path()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let expected = serde_json::json!([{
+            "name": "call", "id": "8118d3a5:42", "command": "slow_command", "method": "task.list", "from": "100.64.0.10 ?",
+        }]);
+        assert_eq!(line["spans"], expected, "{log}");
+        // berth-cli `doctor/trace.rs` 按这几项读
+        assert_eq!(line["fields"]["message"], "[remote] slow command", "{log}");
+        assert!(line["fields"]["ms"].as_u64().unwrap() >= 1000, "{log}");
+        assert!(line["fields"]["steps"].as_str().unwrap().contains("remote/mod.rs:"), "{log}");
+        assert!(line["filename"].as_str().unwrap().ends_with("remote/mod.rs") && line["line_number"].is_u64(), "{log}");
     }
 
     #[tokio::test]

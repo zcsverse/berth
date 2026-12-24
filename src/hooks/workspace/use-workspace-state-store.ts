@@ -18,6 +18,11 @@ import {
   boundedDeviceReplica,
   replicaScopeFromPath,
 } from "@/lib/replica/bounded-device-replica"
+import {
+  deviceLineState,
+  deviceOf,
+  watchDeviceLines,
+} from "@/lib/transport/device"
 import type {
   FileTreeNode,
   WorkspaceDelta,
@@ -30,6 +35,10 @@ import type {
 } from "@/lib/types"
 
 type WorkspaceHealth = "healthy" | "resyncing" | "degraded"
+
+function isNotFound(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "not_found"
+}
 
 // What a subscription consumes from the stream:
 //   "full"  — tree + git snapshots + changed_paths (aux file tree, git
@@ -316,7 +325,7 @@ function applySnapshot(
 }
 
 class WorkspaceStateStore {
-  private readonly rootPath: string
+  readonly rootPath: string
   private readonly normalizedRootPath: string
   private listeners = new Set<() => void>()
   private envelopeListeners = new Set<WorkspaceEnvelopeListener>()
@@ -339,6 +348,8 @@ class WorkspaceStateStore {
   private evictionTimer: ReturnType<typeof setTimeout> | null = null
   private shutdownTimer: ReturnType<typeof setTimeout> | null = null
   private hasBaselineSnapshot = false
+  // 登记所在的后端流；resync 拿到别的标识说明宿主重启过、本页的登记已丢
+  private streamId: string | undefined
   // 缓存：最近一次服务端确认的目录树与 Git 状态摘要（用于冷启动摘要握手）。
   // 派生来源：服务端 WorkspaceSnapshotResponse.tree_hash / git_hash 或本地有界镜像 workspace_digest。
   // 失效方：服务端下发新快照哈希时覆写；收到增量 delta 后本地树变更时清空旧哈希，避免下次冷启动误命中。
@@ -526,6 +537,8 @@ class WorkspaceStateStore {
             ? await startWorkspaceStateStream(this.rootPath, desired, hashes)
             : await startWorkspaceStateStream(this.rootPath, desired)
           this.backendWantsTreeGit = desired
+          const replaced = snapshot.stream_id !== this.streamId
+          this.streamId = snapshot.stream_id
           // An upgrade returns a freshly-scanned full snapshot (the
           // backend refreshes tree/git for the first full subscriber);
           // a downgrade returns the cached one — applying is harmless.
@@ -534,6 +547,8 @@ class WorkspaceStateStore {
           if (snapshot.full) {
             this.hasBaselineSnapshot = true
           }
+          // 流已换新：旧登记随旧宿主没了，再 stop 会减掉别人的引用
+          if (replaced) continue
           await stopWorkspaceStateStream(this.rootPath, previous).catch(
             () => {}
           )
@@ -564,13 +579,18 @@ class WorkspaceStateStore {
 
       try {
         const sinceSeq = this.hasBaselineSnapshot ? this.state.seq : undefined
-        const snapshot = await this.applyFetchedSnapshot(
-          await getWorkspaceSnapshot(
-            this.rootPath,
-            sinceSeq,
-            WORKSPACE_PROTOCOL_VERSION
-          )
+        const fetched = await getWorkspaceSnapshot(
+          this.rootPath,
+          sinceSeq,
+          WORKSPACE_PROTOCOL_VERSION
         )
+        if (!this.isLifecycleCurrent(lifecycleId)) return
+        // 对方自己也开着这个目录：重启后流还在，但已不是登记时的那条
+        if (fetched.stream_id !== this.streamId) {
+          this.hostReplaced()
+          return
+        }
+        const snapshot = await this.applyFetchedSnapshot(fetched)
         if (snapshot.full) {
           this.hasBaselineSnapshot = true
         } else {
@@ -587,6 +607,11 @@ class WorkspaceStateStore {
       } catch (error) {
         // 期间已重新启动：结果由新一轮负责，旧请求的失败不算数
         if (!this.isLifecycleCurrent(lifecycleId)) return
+        // 宿主说没有这条流：它重启过，登记已丢，重新登记（目录真没了由启动那步标 degraded）
+        if (isNotFound(error)) {
+          this.hostReplaced()
+          return
+        }
         // resync 失败的原始错误要在控制台留底，否则 degraded 只剩一行字符串。
         console.error(
           "[workspace-state] resync failed:",
@@ -663,6 +688,12 @@ class WorkspaceStateStore {
     this.scheduleEviction()
   }
 
+  /** 设备连上了：之前因为连不上而没登记成的，现在补登记。 */
+  deviceConnected = () => {
+    if (this.started || this.tokenCount === 0) return
+    void this.ensureStarted(this.lifecycleId)
+  }
+
   private ensureStarted = async (lifecycleId: number) => {
     if (this.started) return
     if (this.starting) {
@@ -692,6 +723,7 @@ class WorkspaceStateStore {
           ? await startWorkspaceStateStream(this.rootPath, wantsTreeGit, hashes)
           : await startWorkspaceStateStream(this.rootPath, wantsTreeGit)
         this.backendWantsTreeGit = wantsTreeGit
+        this.streamId = initialSnapshot.stream_id
         if (!this.isLifecycleActive(lifecycleId)) {
           await stopWorkspaceStateStream(this.rootPath, wantsTreeGit).catch(
             () => {}
@@ -757,7 +789,7 @@ class WorkspaceStateStore {
       } catch (error) {
         // start 失败的原始错误要在控制台留底，否则 degraded 只剩一行字符串。
         // 目录不在（项目被删、设备未挂载）是已知状态，只标 degraded，不当错误报。
-        if ((error as { code?: unknown } | null)?.code !== "not_found") {
+        if (!isNotFound(error)) {
           console.error(
             "[workspace-state] start failed:",
             describeError(error),
@@ -1026,13 +1058,28 @@ function deleteStore(normalizedRootPath: string, store: WorkspaceStateStore) {
   }
 }
 
-subscribeLocalAppEvent(({ event }) => {
+function storesOn(deviceId: number): WorkspaceStateStore[] {
+  return [...stores.values()].filter(
+    (store) => deviceOf(store.rootPath) === deviceId
+  )
+}
+
+// 两个事件都只影响登记在那台宿主上的目录：本机宿主换了，对方设备上的登记还在，重登会多占一份引用
+subscribeLocalAppEvent(({ event, payload }) => {
   if (event === HOST_REPLACED_EVENT) {
-    for (const store of [...stores.values()]) store.hostReplaced()
+    for (const store of storesOn(0)) store.hostReplaced()
   } else if (event === HOST_EVENTS_LOST_EVENT) {
-    for (const store of stores.values()) {
+    const deviceId = (payload as { deviceId?: number } | undefined)?.deviceId
+    for (const store of storesOn(deviceId ?? 0)) {
       void store.requestResync("events_lost")
     }
+  }
+})
+
+watchDeviceLines(() => {
+  for (const store of stores.values()) {
+    const deviceId = deviceOf(store.rootPath)
+    if (deviceId > 0 && deviceLineState(deviceId)?.open) store.deviceConnected()
   }
 })
 

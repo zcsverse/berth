@@ -9,7 +9,7 @@ use sea_orm::{
 
 use crate::agent::AgentType;
 use crate::entities::folder::FolderKind;
-use crate::entities::{automation_run, folder, project};
+use crate::entities::{folder, project};
 use crate::error::DbError;
 use crate::service::folder::{
     CheckoutView, FolderDetail, FolderHistoryEntry, ProjectMember, ProjectSummary, ProjectView,
@@ -138,37 +138,9 @@ fn live_checkouts(main: &std::path::Path) -> Option<Vec<(std::path::PathBuf, Opt
     )
 }
 
-/// GUI 列成员：先登记 Berth 自己建的 worktree 群目录（群组在 CLI 侧建 worktree，不写库），再同
-/// [`read_members`]。成员以手动为准，Berth 之外用 git 建的检出不登记，只在 [`untracked_checkouts`] 提示。
-pub async fn discover_members(
-    conn: &DatabaseConnection,
-    project_id: i32,
-) -> Result<Vec<ProjectMember>, DbError> {
-    let members = list_project_members(conn, project_id).await?;
-    let Some(main) = members.first() else {
-        return Ok(Vec::new());
-    };
-    let groups = crate::tasks::group_worktrees(std::path::Path::new(&main.path));
-    if !groups.is_empty() {
-        // ponytail: 用户移出过的群目录（墓碑）下次仍会被登记回来；要记住移出再加排除表
-        let registered: Vec<std::path::PathBuf> = list_all_folder_details(conn)
-            .await?
-            .iter()
-            .filter(|f| f.project_id.is_some())
-            .map(|f| canonical_or_raw(&f.path))
-            .collect();
-        for dir in groups {
-            let dir = canonical_or_raw(&dir.to_string_lossy());
-            if dir.is_dir() && !registered.contains(&dir) {
-                add_folder_to_project(conn, &dir.to_string_lossy(), project_id).await?;
-            }
-        }
-    }
-    read_members(conn, project_id).await
-}
-
-/// 列出项目的代码成员（主成员在前）与失效 / 临时 / 分支。成员以手动为准：只在添加项目、
-/// 新建 worktree、用户加入 / 改挂时登记，这里不登记也不删；git 新出现的检出见 [`untracked_checkouts`]。
+/// 列出项目的代码成员（主成员在前）与失效 / 分支。成员以手动为准：只在添加项目、新建 worktree、
+/// 用户加入 / 改挂时登记，这里不登记也不删；git 新出现的检出见 [`untracked_checkouts`]。
+/// 失效：目录不在（成员可来自别的仓库，不按主成员的 git 列表判）。
 pub async fn read_members(
     conn: &DatabaseConnection,
     project_id: i32,
@@ -178,54 +150,18 @@ pub async fn read_members(
         return Ok(Vec::new());
     };
     let live = live_checkouts(std::path::Path::new(&main.path));
-    member_states(conn, project_id, live).await
-}
-
-/// 失效：目录不在（成员可来自别的仓库，不按主成员的 git 列表判）。
-/// 临时：自动化运行的 worktree、任务都已结束的群。
-async fn member_states(
-    conn: &DatabaseConnection,
-    project_id: i32,
-    live: Option<Vec<(std::path::PathBuf, Option<String>)>>,
-) -> Result<Vec<ProjectMember>, DbError> {
-    let members = list_project_members(conn, project_id).await?;
-    let Some(main) = members.first().cloned() else {
-        return Ok(Vec::new());
-    };
-    let ids: Vec<i32> = members.iter().map(|f| f.id).collect();
-    let run_worktrees: std::collections::HashSet<i32> = automation_run::Entity::find()
-        .filter(automation_run::Column::WorktreeFolderId.is_in(ids))
-        .all(conn)
-        .await?
-        .into_iter()
-        .filter_map(|run| run.worktree_folder_id)
-        .collect();
-    let ended: Vec<std::path::PathBuf> =
-        crate::tasks::ended_group_worktrees(std::path::Path::new(&main.path))
-            .iter()
-            .map(|path| canonical_or_raw(&path.to_string_lossy()))
-            .collect();
     Ok(members
         .into_iter()
         .map(|folder| {
             let dir = canonical_or_raw(&folder.path);
-            let is_main = folder.id == main.id;
             let listed = live
                 .as_ref()
                 .map(|live| live.iter().find(|(path, _)| *path == dir));
-            let stale = !dir.is_dir();
-            let temporary =
-                !is_main && (run_worktrees.contains(&folder.id) || ended.contains(&dir));
             let branch = match listed {
                 Some(hit) => hit.and_then(|(_, branch)| branch.clone()),
                 None => folder.git_branch.clone(),
             };
-            ProjectMember {
-                folder,
-                branch,
-                stale,
-                temporary,
-            }
+            ProjectMember { stale: !dir.is_dir(), folder, branch }
         })
         .collect())
 }
@@ -298,7 +234,6 @@ pub async fn project_view(
             path: member.folder.path,
             branch: member.branch,
             stale: member.stale,
-            temporary: member.temporary,
             agents: Vec::new(),
         })
         .collect();

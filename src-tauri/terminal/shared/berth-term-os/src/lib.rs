@@ -8,6 +8,7 @@
 pub mod daemon;
 pub mod host;
 pub mod identity;
+pub mod launch_env;
 pub mod memory;
 pub mod process;
 pub mod scope;

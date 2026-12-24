@@ -8,6 +8,7 @@
 //! 安全边界:URL 强制 https 且禁内嵌凭据;凭据文件与响应体有大小上限;token 只进请求头,
 //! 永不进返回的数据。威胁模型:能写 tool.json 的人本就能直接读该凭据文件。
 
+use crate::call_steps::TimedSend;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -557,7 +558,7 @@ async fn fetch_body(
     };
     let response = builder
         .headers(headers)
-        .send()
+        .timed_send()
         .await
         .map_err(format_reqwest_error)?;
     let status = response.status().as_u16();

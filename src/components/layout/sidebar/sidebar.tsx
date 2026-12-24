@@ -258,10 +258,7 @@ export const Sidebar = memo(function Sidebar() {
             {currentView === "group" && (
               <div className="flex h-full min-h-0 flex-col overflow-hidden">
                 <Suspense fallback={tabFallback}>
-                  <LazyGroupPanel
-                    folderId={mainFolder?.id ?? null}
-                    active={isOpen && currentView === "group"}
-                  />
+                  <LazyGroupPanel active={isOpen && currentView === "group"} />
                 </Suspense>
               </div>
             )}
@@ -270,10 +267,8 @@ export const Sidebar = memo(function Sidebar() {
               <div className="h-full min-h-0 overflow-hidden">
                 <Suspense fallback={tabFallback}>
                   <LazyTasksPage
-                    folderId={mainFolder?.id}
                     visible={isOpen && currentView === "tasks"}
                     active={currentView === "tasks"}
-                    selectedAgent={mainFolder?.default_agent_type ?? undefined}
                   />
                 </Suspense>
               </div>

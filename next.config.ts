@@ -20,6 +20,11 @@ const withNextIntl = createNextIntlPlugin({
 
 const nextConfig: NextConfig = {
   output: "export",
+  // 默认在左下角，会盖住设置按钮和提醒数；报错仍会弹出。
+  devIndicators: false,
+  // Electron 壳从 127.0.0.1 加载 dev 页面，Next 默认只信任 localhost。
+  // 配置后名单外的来源会被拦截（403）。
+  allowedDevOrigins: ["127.0.0.1"],
   images: {
     unoptimized: true,
   },

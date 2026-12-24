@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { Ellipsis, Folder, Pencil, Plus, Square, Trash2 } from "lucide-react"
-import { RemoteDeviceVersionNotice } from "@/components/devices/remote-device-version-notice"
 import {
   SidebarHeaderActions,
   SidebarHeaderButton,
@@ -30,7 +29,6 @@ import {
 import { GLOBAL_THREADS_TOPIC, useDataReload } from "@/lib/data-watch"
 import { buildThreadTabId } from "@/lib/files/file-workspace-tab"
 import { toast } from "@/lib/notify"
-import { deviceOf } from "@/lib/transport/device"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -39,10 +37,8 @@ import {
   ExpertNewButton,
   useGlobalExpertRuntimes,
 } from "../group/group-experts"
-import { MemberDot } from "../group/group-members"
 import type { MemberStatus } from "../group/group-model"
-import { GroupList } from "../group/group-switcher"
-import { GroupDeviceContext, MemberAvatar } from "../group/group-timeline"
+import { MemberAvatar, MemberDot } from "../group/member-avatar"
 import {
   buildExpertThreadName,
   closeThreadTab,
@@ -363,8 +359,8 @@ function GlobalExpertsTab({
   )
 }
 
-/** 无项目时的全局多 Agent 群组列表（不绑死单项目目录，文件列表行样式）。 */
-function GlobalGroupsFallbackList({
+/** 全局多 Agent 群组列表（不绑死单项目目录，文件列表行样式）。 */
+function GlobalGroupsTab({
   threads,
   onReloadThreads,
 }: {
@@ -549,13 +545,11 @@ function GlobalGroupsFallbackList({
 /**
  * 侧栏统一入口（仅 2 个 Tab）：
  * - `[ 专家 ]`（默认）：全局专家列表，无项目强依赖，点击直达该专家最近活跃会话（无则自动新建）。
- * - `[ 群组 ]`：多 Agent 编排，打开项目时兼容既有项目群聊，无项目时支持管理/新建全局群组。
+ * - `[ 群组 ]`：全局多 Agent 群组，新建、改名、删除都在这里。
  */
 export function GroupMembersPanel({
-  folderId,
   active = true,
 }: {
-  folderId?: number | null
   /** 侧栏打开且停在群组/专家视图。 */
   active?: boolean
 }) {
@@ -581,31 +575,21 @@ export function GroupMembersPanel({
   useDataReload(GLOBAL_THREADS_TOPIC, loadThreads, active)
 
   return (
-    <GroupDeviceContext.Provider value={deviceOf(folderId)}>
-      <div className="flex h-full min-h-0 flex-col border-t border-border/60 bg-muted/20">
-        <SidebarHeaderTabs<SidebarGroupTab>
-          tabs={[
-            { id: "experts", label: t("tabExperts") },
-            { id: "groups", label: t("tabGroups") },
-          ]}
-          value={tab}
-          onChange={setTab}
-        />
+    <div className="flex h-full min-h-0 flex-col border-t border-border/60 bg-muted/20">
+      <SidebarHeaderTabs<SidebarGroupTab>
+        tabs={[
+          { id: "experts", label: t("tabExperts") },
+          { id: "groups", label: t("tabGroups") },
+        ]}
+        value={tab}
+        onChange={setTab}
+      />
 
-        {tab === "experts" ? (
-          <GlobalExpertsTab threads={threads} onReloadThreads={loadThreads} />
-        ) : folderId != null ? (
-          <div className="min-h-0 flex-1 space-y-3 overflow-auto px-2 py-2">
-            <RemoteDeviceVersionNotice folderId={folderId} />
-            <GroupList key={`groups-${folderId}`} folderId={folderId} />
-          </div>
-        ) : (
-          <GlobalGroupsFallbackList
-            threads={threads}
-            onReloadThreads={loadThreads}
-          />
-        )}
-      </div>
-    </GroupDeviceContext.Provider>
+      {tab === "experts" ? (
+        <GlobalExpertsTab threads={threads} onReloadThreads={loadThreads} />
+      ) : (
+        <GlobalGroupsTab threads={threads} onReloadThreads={loadThreads} />
+      )}
+    </div>
   )
 }

@@ -4,7 +4,6 @@ pub mod checkpoints;
 pub mod commands;
 pub mod conflicts;
 pub mod credential;
-pub mod handoff;
 pub mod repo;
 pub mod stash;
 pub mod version_control;
@@ -89,8 +88,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         git_checkpoint_restore(core, path: String, id: String, skip_backup: Option<bool>) =>
             cp::git_checkpoint_restore(path, id, skip_backup);
         git_checkpoint_delete(core, path: String, id: String) => cp::git_checkpoint_delete(path, id);
-        git_context_handoff(core, path: String, max_diff_bytes: Option<usize>) =>
-            handoff::git_context_handoff(path, max_diff_bytes);
         detect_git(core) => vc::detect_git(&core.db);
         test_git_path(core, path: String) => vc::test_git_path(path);
         get_git_settings(core) => vc::get_git_settings(&core.db);

@@ -36,7 +36,11 @@ export interface BerthRemoteBridge {
   invoke: <T>(
     command: string,
     payload?: Record<string, unknown> | Uint8Array,
-    options?: { headers?: Record<string, string>; signal?: AbortSignal }
+    options?: {
+      headers?: Record<string, string>
+      signal?: AbortSignal
+      onCall?: (id: string) => void
+    }
   ) => Promise<T>
   subscribe: <T>(event: string, handler: (payload: T) => void) => () => void
   registerTerminalChannel: (

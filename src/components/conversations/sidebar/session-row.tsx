@@ -55,6 +55,7 @@ export const SessionRow = memo(function SessionRow({
   return (
     <button
       type="button"
+      data-agent-session=""
       onClick={onSelect}
       title={notification ? `${title}\n${notification}` : title}
       aria-label={title}

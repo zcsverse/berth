@@ -7,39 +7,6 @@ use super::agent::AgentType;
 // GUI 与 CLI 必须消费同一 DTO，不允许第二份形状。
 pub use berth_project_core::service::folder::{FolderDetail, FolderHistoryEntry};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OpenedTab {
-    pub id: i32,
-    pub folder_id: i32,
-    pub conversation_id: Option<i32>,
-    pub agent_type: AgentType,
-    pub position: i32,
-    pub is_active: bool,
-    pub is_pinned: bool,
-}
-
-/// Response for `list_opened_tabs`: the persisted tab set plus the current
-/// workspace tab version. Clients seed their compare-and-set / echo logic from
-/// `version`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenedTabsSnapshot {
-    pub items: Vec<OpenedTab>,
-    pub version: i64,
-}
-
-/// Response for `save_opened_tabs`: whether the compare-and-set was applied, the
-/// authoritative version after the call, and the canonical tab set. When
-/// `accepted` is false the save was stale (another client won) and `tabs` is the
-/// current truth to reconcile against.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveTabsOutcome {
-    pub accepted: bool,
-    pub version: i64,
-    pub tabs: Vec<OpenedTab>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationTab {

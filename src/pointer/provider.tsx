@@ -27,7 +27,6 @@ import {
   Search,
 } from "lucide-react"
 
-import { NATIVE_OCCLUDER_ATTR } from "@/lib/native-occlusion"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import { toErrorMessage } from "@/lib/app-error"
 import {
@@ -65,6 +64,7 @@ import {
 import { normalizeSourceRef } from "./serialize"
 import {
   SelectionActionPanel,
+  type SelectionActionFooterAction,
   type SelectionActionPanelState,
 } from "./selection-action-panel"
 import type {
@@ -126,11 +126,209 @@ function renderPluginActionIcon(icon?: string | null) {
   }
 }
 
+const FOOTER_ACTION_ICONS = new Set([
+  "bookmark",
+  "star",
+  "check",
+  "sparkles",
+  "volume",
+])
+
+let activePluginAudio: HTMLAudioElement | null = null
+let activePluginAudioUrl: string | null = null
+
+function stopPluginAudio(): void {
+  if (activePluginAudio) {
+    try {
+      activePluginAudio.pause()
+      activePluginAudio.src = ""
+    } catch {
+      // 忽略释放错误
+    }
+    activePluginAudio = null
+  }
+  if (activePluginAudioUrl) {
+    try {
+      URL.revokeObjectURL(activePluginAudioUrl)
+    } catch {
+      // 忽略释放错误
+    }
+    activePluginAudioUrl = null
+  }
+  if (
+    typeof window !== "undefined" &&
+    "speechSynthesis" in window &&
+    typeof window.speechSynthesis?.cancel === "function"
+  ) {
+    try {
+      window.speechSynthesis.cancel()
+    } catch {
+      // 忽略系统语音取消错误
+    }
+  }
+}
+
+function base64ToBlobUrl(base64: string, mimeType: string): string {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }))
+}
+
+function clampPlaybackRate(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw)
+  if (!Number.isFinite(n)) return 1
+  return Math.min(2, Math.max(0.5, n))
+}
+
+async function playPluginAudioResult(raw: unknown): Promise<boolean> {
+  if (!raw || typeof raw !== "object") return false
+  const record = raw as Record<string, unknown>
+
+  const audioSpec =
+    record.audio && typeof record.audio === "object"
+      ? (record.audio as Record<string, unknown>)
+      : null
+  const base64 =
+    typeof audioSpec?.base64 === "string" ? audioSpec.base64.trim() : ""
+  if (base64) {
+    const mimeType =
+      typeof audioSpec?.mimeType === "string" && audioSpec.mimeType.trim()
+        ? audioSpec.mimeType.trim()
+        : "audio/mpeg"
+    const rate = clampPlaybackRate(record.rate ?? audioSpec?.rate)
+    stopPluginAudio()
+    const blobUrl = base64ToBlobUrl(base64, mimeType)
+    const audio = new Audio(blobUrl)
+    audio.playbackRate = rate
+    activePluginAudio = audio
+    activePluginAudioUrl = blobUrl
+    const cleanup = () => {
+      if (activePluginAudio === audio) activePluginAudio = null
+      if (activePluginAudioUrl === blobUrl) {
+        URL.revokeObjectURL(blobUrl)
+        activePluginAudioUrl = null
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      audio.onended = () => {
+        cleanup()
+        resolve()
+      }
+      audio.onerror = () => {
+        cleanup()
+        reject(new Error("Audio playback failed"))
+      }
+      void audio.play().catch((err) => {
+        cleanup()
+        reject(err instanceof Error ? err : new Error(String(err)))
+      })
+    })
+    return true
+  }
+
+  const speakSpec =
+    record.speak && typeof record.speak === "object"
+      ? (record.speak as Record<string, unknown>)
+      : null
+  const speakText =
+    typeof speakSpec?.text === "string" ? speakSpec.text.trim() : ""
+  if (speakText) {
+    if (
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window) ||
+      typeof SpeechSynthesisUtterance === "undefined"
+    ) {
+      throw new Error("Speech synthesis is not available in this environment")
+    }
+    stopPluginAudio()
+    const utterance = new SpeechSynthesisUtterance(speakText)
+    const lang =
+      typeof speakSpec?.lang === "string" ? speakSpec.lang.trim() : ""
+    if (lang) utterance.lang = lang
+    utterance.rate = clampPlaybackRate(record.rate ?? speakSpec?.rate)
+    const voices = window.speechSynthesis.getVoices?.() ?? []
+    const preferredVoice =
+      typeof speakSpec?.voice === "string" ? speakSpec.voice.trim() : ""
+    if (voices.length > 0) {
+      let matched = preferredVoice
+        ? voices.find(
+            (v) => v.name === preferredVoice || v.voiceURI === preferredVoice
+          )
+        : undefined
+      if (!matched && lang) {
+        const lower = lang.toLowerCase()
+        const base = lower.split("-")[0]
+        matched =
+          voices.find((v) => v.lang.toLowerCase() === lower) ??
+          voices.find((v) => v.lang.toLowerCase().startsWith(base))
+      }
+      if (matched) utterance.voice = matched
+    }
+    await new Promise<void>((resolve, reject) => {
+      utterance.onend = () => resolve()
+      utterance.onerror = (ev) => {
+        if (ev.error === "canceled" || ev.error === "interrupted") {
+          resolve()
+        } else {
+          reject(new Error(ev.error || "Speech synthesis failed"))
+        }
+      }
+      window.speechSynthesis.speak(utterance)
+    })
+    return true
+  }
+
+  return false
+}
+
+function parseFooterActions(
+  raw: unknown
+): SelectionActionFooterAction[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: SelectionActionFooterAction[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === "string" ? rec.id.trim() : ""
+    const title = typeof rec.title === "string" ? rec.title.trim() : ""
+    const script = typeof rec.script === "string" ? rec.script.trim() : ""
+    if (!id || !title || !script) continue
+    const doneTitle =
+      typeof rec.doneTitle === "string" && rec.doneTitle.trim()
+        ? rec.doneTitle.trim()
+        : undefined
+    const icon =
+      typeof rec.icon === "string" && FOOTER_ACTION_ICONS.has(rec.icon)
+        ? (rec.icon as SelectionActionFooterAction["icon"])
+        : undefined
+    const done = typeof rec.done === "boolean" ? rec.done : undefined
+    const repeatable =
+      typeof rec.repeatable === "boolean" ? rec.repeatable : undefined
+    const autoRun = typeof rec.autoRun === "boolean" ? rec.autoRun : undefined
+    out.push({
+      id,
+      title,
+      doneTitle,
+      icon,
+      script,
+      input: rec.input,
+      done,
+      repeatable,
+      autoRun,
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function parsePluginSelectionResult(raw: unknown): {
   text: string
   copyText: string
   meta?: string | null
   openSettings?: boolean
+  actions?: SelectionActionFooterAction[]
 } {
   if (typeof raw === "string") {
     const trimmed = raw.trim()
@@ -151,7 +349,8 @@ function parsePluginSelectionResult(raw: unknown): {
         : null
     const openSettings =
       typeof record.openSettings === "boolean" ? record.openSettings : undefined
-    return { text, copyText, meta, openSettings }
+    const actions = parseFooterActions(record.actions)
+    return { text, copyText, meta, openSettings, actions }
   }
   throw new Error("Invalid plugin action result")
 }
@@ -369,6 +568,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const closeMenu = useCallback(() => {
+    stopPluginAudio()
     cancelRunningPluginAction()
     setActionPanel(null)
     setMenu(null)
@@ -616,6 +816,62 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     closeMenu()
   }, [menu, copySource, closeMenu])
 
+  const executePluginFooterAction = useCallback(
+    (
+      pluginId: string,
+      panelKey: string,
+      footerAction: SelectionActionFooterAction
+    ) => {
+      const setStatus = (status: "idle" | "running" | "done" | "error") => {
+        setMenu((prev) => {
+          if (
+            !prev?.pluginAction ||
+            prev.pluginAction.key !== panelKey ||
+            prev.pluginAction.state.status !== "done"
+          ) {
+            return prev
+          }
+          return {
+            ...prev,
+            pluginAction: {
+              ...prev.pluginAction,
+              state: {
+                ...prev.pluginAction.state,
+                actionStates: {
+                  ...prev.pluginAction.state.actionStates,
+                  [footerAction.id]: status,
+                },
+              },
+            },
+          }
+        })
+      }
+      setStatus("running")
+      const project = activeFolder
+        ? {
+            id: String(activeFolder.id),
+            name: activeFolder.name,
+            root: activeFolder.path,
+          }
+        : null
+      void runPluginAction({
+        plugin: pluginId,
+        script: footerAction.script,
+        input: footerAction.input,
+        project,
+      })
+        .then(async (raw) => {
+          await playPluginAudioResult(raw)
+          setStatus(footerAction.repeatable ? "idle" : "done")
+        })
+        .catch((error) => {
+          setStatus(footerAction.repeatable ? "idle" : "error")
+          toast.error(toErrorMessage(error) || t("actionFailed"))
+        })
+    },
+    [activeFolder, t]
+  )
+
   const handleRunPluginAction = useCallback(
     (action: PluginSelectionAction) => {
       if (!menu) return
@@ -670,11 +926,16 @@ export function PointerProvider({ children }: { children: ReactNode }) {
                       copyText: parsed.copyText,
                       meta: parsed.meta,
                       openSettings: parsed.openSettings,
+                      actions: parsed.actions,
                     },
                   },
                 }
               : prev
           )
+          const autoAction = parsed.actions?.find((item) => item.autoRun)
+          if (autoAction) {
+            executePluginFooterAction(action.plugin, key, autoAction)
+          }
         })
         .catch((error) => {
           if (pluginActionRunRef.current.gen !== gen) return
@@ -695,7 +956,14 @@ export function PointerProvider({ children }: { children: ReactNode }) {
           )
         })
     },
-    [activeFolder, cancelRunningPluginAction, locale, menu, t]
+    [
+      activeFolder,
+      cancelRunningPluginAction,
+      executePluginFooterAction,
+      locale,
+      menu,
+      t,
+    ]
   )
 
   const handleCopyPluginActionResult = useCallback(() => {
@@ -706,6 +974,15 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     })
     closeMenu()
   }, [menu, t, closeMenu])
+
+  const handleRunPluginFooterAction = useCallback(
+    (footerAction: SelectionActionFooterAction) => {
+      const current = menu?.pluginAction
+      if (!current || current.state.status !== "done") return
+      executePluginFooterAction(current.plugin, current.key, footerAction)
+    },
+    [executePluginFooterAction, menu?.pluginAction]
+  )
 
   const handleOpenPluginActionSettings = useCallback(() => {
     const pluginId = menu?.pluginAction?.plugin
@@ -988,7 +1265,6 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       {menu ? (
         <div
           ref={menuRef}
-          {...{ [NATIVE_OCCLUDER_ATTR]: "" }}
           className="fixed z-[85] flex flex-col items-center gap-0 max-w-[calc(100vw-24px)] select-none animate-in fade-in-0 zoom-in-95 duration-100"
           style={{
             left: effectivePos?.left ?? 0,
@@ -1026,6 +1302,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
                   state={menu.pluginAction.state}
                   hasSettings={menu.pluginAction.hasSettings}
                   onCopy={handleCopyPluginActionResult}
+                  onRunFooterAction={handleRunPluginFooterAction}
                   onOpenSettings={handleOpenPluginActionSettings}
                 />
               ) : activeAction && activeAction.panel ? (

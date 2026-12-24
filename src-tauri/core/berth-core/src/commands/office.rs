@@ -8,6 +8,7 @@
 //! - `office_list_actions`：查询适用于目标文档格式的 `org.berth.office.actions` 插件动作；
 //! - `office_run_action`：执行插件注册的 Office 动作（传入 `{file}` 与选中 `{paths}`）。
 
+use crate::call_steps::TimedOutput;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -140,7 +141,7 @@ pub async fn office_create_document(
         .to_string_lossy()
         .replace('\\', "/");
 
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         // 已存在（含软链接）时直接报错，不静默覆盖
         if target.exists() || std::fs::symlink_metadata(&target).is_ok() {
             return Err(AppCommandError::already_exists(format!(
@@ -202,7 +203,7 @@ pub async fn office_inspect_document(
             .unwrap_or(defaults.max_bytes)
             .clamp(512, 256 * 1024),
     };
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let mtime_ms = std::fs::metadata(&target)
             .ok()
             .and_then(|meta| file_mtime_ms(&meta));
@@ -219,7 +220,7 @@ pub async fn office_read_document(
     target_path: Option<String>,
 ) -> Result<ReadResult, AppCommandError> {
     let (_, target) = resolve_workspace_office_file(&root_path, &path)?;
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         office::read(&target, target_path.as_deref()).map_err(Into::into)
     })
     .await
@@ -233,7 +234,7 @@ pub async fn office_edit_document(
     expected_mtime_ms: Option<i64>,
 ) -> Result<OfficeEditResponse, AppCommandError> {
     let (_, target) = resolve_workspace_office_file(&root_path, &path)?;
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let link_meta = std::fs::symlink_metadata(&target).map_err(AppCommandError::io)?;
         if link_meta.file_type().is_symlink() {
             return Err(AppCommandError::invalid_input(
@@ -280,7 +281,7 @@ pub async fn office_read_binary(
         .unwrap_or(MAX_SAVE_BINARY_BYTES)
         .clamp(1, MAX_SAVE_BINARY_BYTES);
 
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let meta = std::fs::metadata(&target).map_err(AppCommandError::io)?;
         if meta.len() as usize > limit {
             return Err(
@@ -322,7 +323,7 @@ pub async fn office_save_document_base64(
         );
     }
 
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let link_meta = std::fs::symlink_metadata(&target).map_err(AppCommandError::io)?;
         if link_meta.file_type().is_symlink() {
             return Err(AppCommandError::invalid_input(
@@ -353,7 +354,7 @@ pub async fn office_save_document_base64(
 }
 
 pub async fn office_list_actions(path: String) -> Result<Vec<OfficeActionInfo>, AppCommandError> {
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let actions = berth_tool_core::file_tools::office_actions_for(Path::new(&path));
         Ok(actions
             .into_iter()
@@ -381,7 +382,7 @@ pub async fn office_run_action(
 ) -> Result<OfficeActionRunResult, AppCommandError> {
     let (_, target) = resolve_workspace_office_file(&root_path, &path)?;
     let target_for_lookup = target.clone();
-    let action = tokio::task::spawn_blocking(move || {
+    let action = crate::rt::spawn_blocking(move || {
         berth_tool_core::file_tools::office_actions_for(&target_for_lookup)
             .into_iter()
             .find(|a| a.tool_id == tool_id && a.id == action_id)
@@ -439,7 +440,7 @@ pub async fn office_run_action(
         .env("BERTH_OFFICE_FILE", &file_str)
         .env("BERTH_OFFICE_PATHS", &paths_json);
 
-    let output = cmd.output().await.map_err(|e| {
+    let output = cmd.timed_output().await.map_err(|e| {
         AppCommandError::external_command("Failed to run office action", e.to_string())
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();

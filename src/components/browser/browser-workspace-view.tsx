@@ -19,15 +19,9 @@ import {
 import { useTranslations } from "next-intl"
 import { openUrl, revealItemInDir, subscribe } from "@/lib/platform"
 import { isRemoteBrowser } from "@/lib/transport/detect"
-import {
-  NATIVE_OCCLUDER_ATTR,
-  subscribeNativeOcclusion,
-} from "@/lib/native-occlusion"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { BrowserWorkspaceTab } from "@/lib/files/file-workspace-tab"
-import { workspaceTabContextDocumentId } from "@/lib/files/workspace-context-registry"
-import { useDocumentContext } from "@/contexts/document-context"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import {
@@ -35,7 +29,6 @@ import {
   FileTabButton,
   FileViewerToolbar,
 } from "@/components/files/file-viewer-runtime"
-import { useOptionalPointer } from "@/pointer"
 import {
   browserAction,
   nextPlacementSeq,
@@ -44,10 +37,8 @@ import {
   updateBrowserTabMeta,
   type BrowserConsoleEntry,
   type BrowserDownloadEvent,
-  type BrowserExtractedArticle,
   type BrowserNavState,
   type BrowserNavStateEvent,
-  type BrowserScreenshotResult,
   type BrowserSnapshot,
 } from "./browser-actions"
 import {
@@ -55,10 +46,24 @@ import {
   searchBrowserHistory,
   type BrowserHistoryEntry,
 } from "./browser-history"
+import {
+  browserGuestAnchorName,
+  setBrowserGuestShown,
+} from "./browser-guest-layer"
+import { BrowserLoadFailure } from "./browser-load-failure"
+import { BrowserPagePrompt } from "./browser-page-prompt"
+import { installBrowserPageEvents, useBrowserPages } from "./browser-page-store"
+import { BrowserPasswordFillDropdown } from "./browser-password-fill-dropdown"
+import { installBrowserPasswordEvents } from "./browser-password-page-store"
+import { BrowserPasswordSaveButton } from "./browser-password-save-button"
 import { BrowserSaveSourceDialog } from "./browser-save-source-dialog"
 import { RemoteBrowserCanvas } from "./remote-browser-canvas"
 
-const ARTICLE_EXTRACT_DEBOUNCE_MS = 300
+/** 网页打不开已经盖在网页上说明了，不再重复提示。 */
+function reportLoadFailure(tabId: string, error: unknown): void {
+  if (useBrowserPages.getState().loadErrors[tabId]) return
+  toast.error(String((error as Error)?.message ?? error))
+}
 
 /** 判断当前浏览器地址是否可提取正文（排除空地址与 `about:blank`）。 */
 function isExtractableBrowserUrl(raw?: string | null): boolean {
@@ -94,9 +99,9 @@ function resolveThemeSelectionColor(): string {
 
 /**
  * 通用浏览器 Tab 内容区：
- * - 桌面端（Electron WebContentsView，见 `electron/browser-manager.cjs`）：挂载原生 Chromium 子视图，共享全局登录态，弹窗/拖动/切 Tab 时自动隐藏避免遮挡（何时让位见 `native-occlusion`），让位期间用截图垫住网页区。
+ * - 桌面端：这里只留出位置（CSS 锚点），网页在固定层里贴过来（见 `browser-guest-layer.tsx`），共享全局登录态。
  * - 手机/远程端：通过宿主内置浏览器的 CDP 画面流展示真实页面并转发点击、滚动与输入，另可在系统浏览器打开。
- * 视图卸载只隐藏原生 WebView；Tab 关闭时由 `installBrowserEvents` 销毁。
+ * 视图卸载只隐藏网页；Tab 关闭时由 `installBrowserEvents` 销毁。
  */
 export function BrowserWorkspaceView({
   tab,
@@ -110,19 +115,7 @@ export function BrowserWorkspaceView({
   const t = useTranslations("Browser")
   const remote = isRemoteBrowser()
   const { isActive: settingsActive } = useSettingsWorkspace()
-  const { registerDocument } = useDocumentContext()
   const { send: sendToAgent } = useSendToAgent()
-  const pointer = useOptionalPointer()
-  const pointerRef = useRef(pointer)
-  const browserSelectionOwnedRef = useRef(false)
-  const activeRef = useRef(active)
-  const extractSeqRef = useRef(0)
-  useEffect(() => {
-    activeRef.current = active
-  }, [active])
-  useEffect(() => {
-    pointerRef.current = pointer
-  }, [pointer])
 
   const [address, setAddress] = useState(tab.url)
   const [addressFocused, setAddressFocused] = useState(false)
@@ -132,13 +125,11 @@ export function BrowserWorkspaceView({
   const [activeHistoryIndex, setActiveHistoryIndex] = useState(-1)
   const [remoteRefresh, setRemoteRefresh] = useState(0)
   const [sendingToAgent, setSendingToAgent] = useState(false)
-  const [occluded, setOccluded] = useState(false)
   const [navState, setNavState] = useState<BrowserNavState>({
     canGoBack: false,
     canGoForward: false,
     isLoading: false,
   })
-  const [nativeReady, setNativeReady] = useState(false)
   const [devtoolsOpen, setDevtoolsOpen] = useState(false)
   const [zoomPercent, setZoomPercent] = useState(100)
   const [findOpen, setFindOpen] = useState(false)
@@ -146,15 +137,11 @@ export function BrowserWorkspaceView({
   const [saveSourceOpen, setSaveSourceOpen] = useState(false)
   const [latestDownload, setLatestDownload] =
     useState<BrowserDownloadEvent | null>(null)
-  // 让位期间垫在网页区的最后一帧（原生 WebView 隐藏后这里否则是空白）
-  const [frozenFrame, setFrozenFrame] = useState<string | null>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const addressInputRef = useRef<HTMLInputElement | null>(null)
   const findInputRef = useRef<HTMLInputElement | null>(null)
   const mountedNativeRef = useRef(false)
   const initialUrlRef = useRef(tab.url)
-  const boundsRafRef = useRef<number | null>(null)
-  const lastBoundsKeyRef = useRef<string | null>(null)
 
   // 地址栏与原生导航保持同步（编辑中不强覆盖），同时写入本地访问历史
   const editingRef = useRef(false)
@@ -223,98 +210,22 @@ export function BrowserWorkspaceView({
     }
   }, [remote, tab.id])
 
-  // 主界面有浮层覆盖视口或正在拖动时让位：先截一帧垫底再隐藏原生 WebView
   useEffect(() => {
     if (remote) return
-    let seq = 0
-    const unsubscribe = subscribeNativeOcclusion(
-      (next) => {
-        const mySeq = ++seq
-        if (!next) {
-          setOccluded(false)
-          return
-        }
-        // 只截正在显示的 WebView（隐藏的去截会被后端当远程端挪到屏幕外）
-        const frame = nativeEligibleRef.current
-          ? browserAction<BrowserScreenshotResult>({
-              action: "screenshot",
-              tabId: tab.id,
-              quality: 85,
-              timeoutMs: 500,
-            }).then(
-              (shot) => shot.dataUrl,
-              () => null
-            )
-          : Promise.resolve(null)
-        void frame.then((dataUrl) => {
-          if (mySeq !== seq) return
-          setFrozenFrame(dataUrl)
-          setOccluded(true)
-        })
-      },
-      {
-        getTargetRect: () =>
-          viewportRef.current?.getBoundingClientRect() ?? null,
-      }
-    )
-    return () => {
-      seq += 1
-      unsubscribe()
-    }
-  }, [remote, tab.id])
+    installBrowserPasswordEvents()
+    installBrowserPageEvents()
+  }, [remote])
 
-  const shouldShowNative = nativeEligible && !occluded
-
-  const syncBoundsNow = useCallback(() => {
-    if (remote || !mountedNativeRef.current) return
-    const el = viewportRef.current
-    const rect = el && shouldShowNative ? el.getBoundingClientRect() : null
-    const x = Math.round(rect?.left ?? 0)
-    const y = Math.round(rect?.top ?? 0)
-    const width = Math.round(rect?.width ?? 0)
-    const height = Math.round(rect?.height ?? 0)
-    const nextVisible = width >= 4 && height >= 4
-    const key = nextVisible ? `${x},${y},${width},${height}` : "hidden"
-    if (lastBoundsKeyRef.current === key) return
-    lastBoundsKeyRef.current = key
-    // 每次发完整的期望摆放；没送到就清掉去重记录，下次同步重发
-    void browserAction({
-      action: "bounds",
-      tabId: tab.id,
-      x,
-      y,
-      width,
-      height,
-      visible: nextVisible,
-      seq: nextPlacementSeq(),
-    }).catch((error) => {
-      console.warn("[BrowserView] bounds failed", tab.id, error)
-      if (lastBoundsKeyRef.current === key) lastBoundsKeyRef.current = null
-    })
-  }, [remote, shouldShowNative, tab.id])
-
-  const scheduleSyncBounds = useCallback(() => {
-    if (boundsRafRef.current !== null) return
-    boundsRafRef.current = window.requestAnimationFrame(() => {
-      boundsRafRef.current = null
-      syncBoundsNow()
-    })
-  }, [syncBoundsNow])
-
-  // 桌面端挂载原生 CEF Child WebView（已存在则复用，地址不变不重新导航）
+  // 桌面端打开网页（已存在则复用，地址不变不重新导航）
   useEffect(() => {
     if (remote) return
     const el = viewportRef.current
     const rect = el?.getBoundingClientRect()
     mountedNativeRef.current = true
-    setNativeReady(false)
-    lastBoundsKeyRef.current = null
     void browserAction({
       action: "open",
       tabId: tab.id,
       url: initialUrlRef.current,
-      x: rect?.left ?? 0,
-      y: rect?.top ?? 0,
       width: rect?.width ?? 800,
       height: rect?.height ?? 600,
       visible: Boolean(
@@ -322,23 +233,21 @@ export function BrowserWorkspaceView({
       ),
       seq: nextPlacementSeq(),
     })
-      .then(() =>
-        Promise.all([
+      .then(() => {
+        // 加载途中已切走或关掉：标签可能已不存在，不再查它的状态
+        if (!mountedNativeRef.current) return
+        return Promise.all([
           browserAction<BrowserNavState>({
             action: "nav_state",
             tabId: tab.id,
-          })
-            .then((state) => {
-              if (!mountedNativeRef.current) return
-              setNavState({
-                canGoBack: Boolean(state.canGoBack),
-                canGoForward: Boolean(state.canGoForward),
-                isLoading: Boolean(state.isLoading),
-              })
+          }).then((state) => {
+            if (!mountedNativeRef.current) return
+            setNavState({
+              canGoBack: Boolean(state.canGoBack),
+              canGoForward: Boolean(state.canGoForward),
+              isLoading: Boolean(state.isLoading),
             })
-            .finally(() => {
-              if (mountedNativeRef.current) setNativeReady(true)
-            }),
+          }),
           browserAction<{ percent: number }>({
             action: "zoom",
             tabId: tab.id,
@@ -357,19 +266,13 @@ export function BrowserWorkspaceView({
             color: resolveThemeSelectionColor(),
           }).catch(() => undefined),
         ])
-      )
+      })
       .catch((error) => {
-        toast.error(String((error as Error)?.message ?? error))
+        reportLoadFailure(tab.id, error)
       })
 
     return () => {
       mountedNativeRef.current = false
-      setNativeReady(false)
-      lastBoundsKeyRef.current = null
-      if (boundsRafRef.current !== null) {
-        window.cancelAnimationFrame(boundsRafRef.current)
-        boundsRafRef.current = null
-      }
       void browserAction({
         action: "bounds",
         tabId: tab.id,
@@ -378,6 +281,26 @@ export function BrowserWorkspaceView({
       }).catch(() => undefined)
     }
   }, [remote, tab.id])
+
+  // 显隐：位置由 CSS 锚点跟随，这里只告诉固定层与主进程看不看得见；
+  // 尺寸供隐藏后截图沿用
+  useEffect(() => {
+    if (remote) return
+    setBrowserGuestShown(tab.id, nativeEligible)
+    const rect = viewportRef.current?.getBoundingClientRect()
+    void browserAction({
+      action: "bounds",
+      tabId: tab.id,
+      visible: nativeEligible,
+      ...(rect && rect.width >= 4 && rect.height >= 4
+        ? { width: rect.width, height: rect.height }
+        : {}),
+      seq: nextPlacementSeq(),
+    }).catch((error) => {
+      console.warn("[BrowserView] placement failed", tab.id, error)
+    })
+    return () => setBrowserGuestShown(tab.id, false)
+  }, [nativeEligible, remote, tab.id])
 
   // 桌面端主题切换时同步 `--selection` 颜色到子 WebView 默认 `::selection`
   useEffect(() => {
@@ -402,138 +325,6 @@ export function BrowserWorkspaceView({
     return () => observer.disconnect()
   }, [remote, tab.id])
 
-  // 切离浏览器 Tab 时立即清理本视图持有的网页选区，避免切换页面后残留旧选区
-  useEffect(() => {
-    if (!active && browserSelectionOwnedRef.current) {
-      browserSelectionOwnedRef.current = false
-      pointerRef.current?.reportSelection(null)
-    }
-  }, [active])
-
-  // 前台激活且页面加载完成后，防抖提取正文并登记到统一阅读区上下文
-  const contextDocumentId = workspaceTabContextDocumentId(tab)
-  useEffect(() => {
-    if (
-      remote ||
-      !nativeReady ||
-      !active ||
-      navState.isLoading ||
-      !isExtractableBrowserUrl(tab.url)
-    ) {
-      extractSeqRef.current += 1
-      return
-    }
-    const requestSeq = ++extractSeqRef.current
-    const timer = window.setTimeout(() => {
-      void browserAction<BrowserExtractedArticle>({
-        action: "extract_article",
-        tabId: tab.id,
-        includeCleanHtml: false,
-      })
-        .then((article) => {
-          // 切页、失活或已有更新请求时丢弃过期响应，避免覆盖新页面上下文
-          if (requestSeq !== extractSeqRef.current || !activeRef.current) return
-          if (!article || typeof article !== "object") return
-          const resolvedUrl = (
-            article.url ||
-            tabMetaRef.current.url ||
-            ""
-          ).trim()
-          if (!isExtractableBrowserUrl(resolvedUrl)) return
-          const resolvedTitle =
-            (article.title || tabMetaRef.current.title || "").trim() ||
-            resolvedUrl
-          const markdown =
-            typeof article.markdown === "string" ? article.markdown : ""
-          const revision =
-            typeof article.navigationRevision === "number"
-              ? String(article.navigationRevision)
-              : null
-
-          registerDocument({
-            id: contextDocumentId,
-            kind: "browser",
-            title: resolvedTitle,
-            path: null,
-            url: resolvedUrl,
-            mime: "text/markdown",
-            content: markdown,
-            revision,
-          })
-
-          const selectionText =
-            typeof article.selection === "string"
-              ? article.selection.trim()
-              : ""
-          if (selectionText) {
-            browserSelectionOwnedRef.current = true
-            pointerRef.current?.reportSelection({
-              excerpt: selectionText,
-              editable: false,
-              source: {
-                identity: {
-                  type: "url",
-                  url: resolvedUrl,
-                  ...(resolvedTitle ? { title: resolvedTitle } : {}),
-                },
-                excerpt: selectionText,
-              },
-            })
-          } else if (browserSelectionOwnedRef.current) {
-            browserSelectionOwnedRef.current = false
-            pointerRef.current?.reportSelection(null)
-          }
-        })
-        .catch(() => {
-          // 远程无头模式或 extract_article 不可用时静默降级，保留宿主登记的基础 title + url
-        })
-    }, ARTICLE_EXTRACT_DEBOUNCE_MS)
-
-    return () => {
-      window.clearTimeout(timer)
-      extractSeqRef.current += 1
-    }
-  }, [
-    active,
-    contextDocumentId,
-    nativeReady,
-    navState.isLoading,
-    registerDocument,
-    remote,
-    tab.id,
-    tab.title,
-    tab.url,
-  ])
-
-  // 视口尺寸、Tab 切换、浮层状态变化时同步原生 WebView bounds / 显隐
-  const hasDownloadBar = !remote && visible && latestDownload !== null
-  useEffect(() => {
-    if (remote) return
-    syncBoundsNow()
-    const el = viewportRef.current
-    if (!el) return
-    const ro = new ResizeObserver(() => scheduleSyncBounds())
-    ro.observe(el)
-    // 兜底核对：窗口重新获得焦点 / 页面重新可见时不信去重记录，整份重发（后端相同就不动原生视图）
-    const resync = () => {
-      lastBoundsKeyRef.current = null
-      scheduleSyncBounds()
-    }
-    window.addEventListener("resize", scheduleSyncBounds)
-    window.addEventListener("focus", resync)
-    document.addEventListener("visibilitychange", resync)
-    return () => {
-      ro.disconnect()
-      window.removeEventListener("resize", scheduleSyncBounds)
-      window.removeEventListener("focus", resync)
-      document.removeEventListener("visibilitychange", resync)
-      if (boundsRafRef.current !== null) {
-        window.cancelAnimationFrame(boundsRafRef.current)
-        boundsRafRef.current = null
-      }
-    }
-  }, [hasDownloadBar, remote, scheduleSyncBounds, syncBoundsNow])
-
   const navigateTo = useCallback(
     (raw: string) => {
       const nextUrl = normalizeBrowserUrl(raw)
@@ -553,7 +344,7 @@ export function BrowserWorkspaceView({
             setRemoteRefresh((n) => n + 1)
             return
           }
-          toast.error(String((error as Error)?.message ?? error))
+          reportLoadFailure(tab.id, error)
         })
     },
     [remote, tab.id]
@@ -891,7 +682,6 @@ export function BrowserWorkspaceView({
                 {addressFocused && historyMatches.length > 0 && (
                   <div
                     role="listbox"
-                    {...{ [NATIVE_OCCLUDER_ATTR]: "" }}
                     className="absolute inset-x-0 top-full z-50 mt-1 max-h-64 overflow-y-auto rounded-md border border-border bg-popover py-1 text-popover-foreground shadow-md"
                   >
                     {historyMatches.map((entry, idx) => (
@@ -926,6 +716,7 @@ export function BrowserWorkspaceView({
                   </div>
                 )}
               </form>
+              {!remote && <BrowserPasswordSaveButton tabId={tab.id} />}
               {!remote && (
                 <button
                   type="button"
@@ -1093,23 +884,28 @@ export function BrowserWorkspaceView({
         ref={viewportRef}
         data-pointer-mode="browser"
         className="relative min-h-0 flex-1 bg-background"
+        style={
+          remote ? undefined : { anchorName: browserGuestAnchorName(tab.id) }
+        }
       >
-        {remote ? (
+        {remote && (
           <RemoteBrowserCanvas
             tabId={tab.id}
             url={tab.url}
             active={visible && !settingsActive}
             refreshSignal={remoteRefresh}
           />
-        ) : occluded && frozenFrame ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={frozenFrame}
-            alt=""
-            draggable={false}
-            className="pointer-events-none absolute inset-0 size-full select-none"
-          />
-        ) : null}
+        )}
+        {!remote && (
+          <>
+            <BrowserLoadFailure tabId={tab.id} onRetry={handleReload} />
+            <BrowserPasswordFillDropdown
+              tabId={tab.id}
+              visible={nativeEligible}
+            />
+          </>
+        )}
+        {nativeEligible && <BrowserPagePrompt tabId={tab.id} />}
       </div>
       {!remote && (
         <BrowserSaveSourceDialog

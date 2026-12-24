@@ -28,21 +28,20 @@ pub async fn digest(
             .with_timezone(&Utc),
         None => DateTime::<Utc>::UNIX_EPOCH,
     };
-    // 项目范围 = 主项目的全部群目录（含已删的 worktree），与 `berth session list`、会话视图同一口径。
+    // 项目范围 = 主项目与各 worktree（含已删的），与 `berth session list` 同一口径。
     let main = berth_project_core::tasks::main_project(std::path::Path::new(&params.path))
         .map_err(|error| AppCommandError::not_found(error.to_string()))?;
-    let links = berth_project_core::tasks::session_links::session_links(&main)
-        .map_err(|error| AppCommandError::not_found(error.to_string()))?;
-    let projects = links
-        .groups
+    let projects = berth_project_core::tasks::checkouts::checkouts(&main)
+        .map_err(|error| AppCommandError::not_found(error.to_string()))?
+        .dirs()
         .iter()
-        .map(|(_, dir)| dir.to_string_lossy().into_owned())
+        .map(|dir| dir.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let agents = crate::db::service::agent_setting_service::enabled_conversation_agent_types(conn)
         .await
         .map_err(AppCommandError::from)?;
 
-    let (sessions, skipped) = tokio::task::spawn_blocking(move || {
+    let (sessions, skipped) = crate::rt::spawn_blocking(move || {
         let mut sessions = Vec::new();
         let mut skipped = Vec::new();
         for agent in agents {

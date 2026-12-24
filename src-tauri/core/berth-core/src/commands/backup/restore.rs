@@ -117,14 +117,14 @@ pub async fn stage_restore_core(
     // 1. Detect encryption + obtain a plaintext ZIP (decrypt-to-temp if needed;
     //    a wrong passphrase fails here via the GCM tag).
     let src_buf = src.to_path_buf();
-    let encrypted = tokio::task::spawn_blocking(move || crypto::is_encrypted(&src_buf))
+    let encrypted = crate::rt::spawn_blocking(move || crypto::is_encrypted(&src_buf))
         .await
         .map_err(spawn_err)??;
     let (zip_path, _guard) = core::obtain_plaintext_zip(src, encrypted, passphrase).await?;
 
     // 2. Read + validate the manifest (version gate).
     let zip_for_manifest = zip_path.clone();
-    let manifest = tokio::task::spawn_blocking(move || archive::read_manifest(&zip_for_manifest))
+    let manifest = crate::rt::spawn_blocking(move || archive::read_manifest(&zip_for_manifest))
         .await
         .map_err(spawn_err)??;
     let (compatible, reject) = core::evaluate_compat(&manifest);
@@ -148,7 +148,7 @@ pub async fn stage_restore_core(
     let staging_c = staging_root.clone();
     let manifest_c = manifest.clone();
     let cancel_c = cancel.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), AppCommandError> {
+    crate::rt::spawn_blocking(move || -> Result<(), AppCommandError> {
         archive::extract_all(
             &zip_c,
             &staging_c,
@@ -432,7 +432,7 @@ async fn handle_external(
             let dest = data_dir.join(RESTORED_TRANSCRIPTS_DIR).join(stamp);
             let staged_c = staged_external.clone();
             let dest_c = dest.clone();
-            tokio::task::spawn_blocking(move || move_path(&staged_c, &dest_c))
+            crate::rt::spawn_blocking(move || move_path(&staged_c, &dest_c))
                 .await
                 .map_err(spawn_err)?
                 .map_err(AppCommandError::io)?;
@@ -441,7 +441,7 @@ async fn handle_external(
         ExternalRestoreMode::OriginalLocations { on_conflict } => {
             let staged_c = staged_external.clone();
             let cancel_c = cancel.clone();
-            let skipped = tokio::task::spawn_blocking(move || {
+            let skipped = crate::rt::spawn_blocking(move || {
                 super::external::restore_external_from_staging(&staged_c, on_conflict, &cancel_c)
             })
             .await

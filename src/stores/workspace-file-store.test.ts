@@ -149,9 +149,9 @@ describe("workspace file pin", () => {
     useWorkspaceFileStore.getState().setFileTabs([
       {
         id: "file:/other/a.ts",
-        kind: "task",
+        kind: "todo",
         folderId: 2,
-        taskDirName: "a",
+        todoId: "a",
         title: "a",
         description: null,
         path: null,

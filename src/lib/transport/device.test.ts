@@ -1,5 +1,9 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
+import {
+  HOST_EVENTS_LOST_EVENT,
+  subscribeLocalAppEvent,
+} from "@/lib/desktop/platform"
 import { ElectronTransport } from "./electron-transport"
 import {
   RESULT_IDS,
@@ -134,6 +138,7 @@ const sessions = vi.hoisted(
       deliver: (channel: number, packet: unknown) => void
       alive: (channel: number) => boolean
       onEvent: (name: string, payload: unknown) => void
+      onReset: () => void
       liveness?: RemoteLiveness
     }[]
 )
@@ -145,6 +150,7 @@ vi.mock("./remote-line", () => ({
     deliver: (channel: number, packet: unknown) => void
     alive: (channel: number) => boolean
     onEvent: (name: string, payload: unknown) => void
+    onReset: () => void
   }) => {
     sessions.push(options)
     return {
@@ -252,6 +258,18 @@ describe("device broadcasts", () => {
       })
     }
   })
+})
+
+it("tells subscribers which device lost this page's state", () => {
+  deviceSession(66, async () => 1)
+  const seen: unknown[] = []
+  const off = subscribeLocalAppEvent((detail) => seen.push(detail))
+  sessions.at(-1)!.onReset()
+  expect(seen).toEqual([
+    { event: HOST_EVENTS_LOST_EVENT, payload: { deviceId: 66 } },
+  ])
+  off()
+  forgetDevice(66)
 })
 
 describe("device liveness", () => {
@@ -733,6 +751,7 @@ describe("withDeviceRouting zero-copy fast path", () => {
           folderId: 15,
           nested: { terminalId: "t-9" },
         },
+        undefined,
         undefined,
         undefined
       )

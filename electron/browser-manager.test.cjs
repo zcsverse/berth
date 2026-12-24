@@ -212,6 +212,7 @@ function createMockEnv({
     close() {
       this.destroyed = true
       this.devtoolsOpen = false
+      this.emit("destroyed")
     }
   }
 
@@ -233,41 +234,86 @@ function createMockEnv({
     }
   }
 
-  const childViews = []
-  const mainWindow = {
-    isDestroyed: () => false,
-    webContents: {
-      id: 1,
-      getURL: () => mainUrl,
-    },
-    contentView: {
-      addChildView: (view) => {
-        const idx = childViews.indexOf(view)
-        if (idx >= 0) childViews.splice(idx, 1)
-        childViews.push(view)
-      },
-      removeChildView: (view) => {
-        const idx = childViews.indexOf(view)
-        if (idx >= 0) childViews.splice(idx, 1)
-      },
-    },
-  }
+  const hostContents = new EventEmitter()
+  hostContents.id = 1
+  hostContents.getURL = () => mainUrl
+  const mainWindow = { isDestroyed: () => false, webContents: hostContents }
 
   const events = []
+  // 模拟渲染端固定层：按 browser://guest 建出 / 移除 <webview>。autoAttach=false 时由测试手动接上
+  const layer = { autoAttach: true, guests: new Map() }
+  const allContents = new Map()
+  const attachGuest = (tabId) => {
+    const webPreferences = {
+      partition: DEFAULT_PARTITION,
+      preload: "/evil.js",
+      nodeIntegration: true,
+    }
+    const event = { preventDefault: () => (event.prevented = true) }
+    hostContents.emit("will-attach-webview", event, webPreferences, {
+      src: "about:blank",
+      preload: "/evil.js",
+    })
+    if (event.prevented) return Promise.resolve({ attached: false })
+    const view = new MockWebContentsView({ webPreferences })
+    const wc = view.webContents
+    allContents.set(wc.id, wc)
+    layer.guests.set(tabId, wc)
+    hostContents.emit("did-attach-webview", {}, wc)
+    return manager.handleAction("attach_guest", {
+      tabId,
+      webContentsId: wc.id,
+    })
+  }
+  const onGuestEvent = ({ tabId, mounted }) => {
+    if (mounted) {
+      if (layer.autoAttach && !layer.guests.has(tabId)) void attachGuest(tabId)
+      return
+    }
+    const wc = layer.guests.get(tabId)
+    layer.guests.delete(tabId)
+    wc?.close()
+  }
+  // 弹出过的系统菜单与写进剪贴板的文字
+  const menus = []
+  const copied = []
   const manager = createBrowserManager({
     mainWindow,
     hostBaseUrl,
+    getLocale: () => "zh-CN",
+    guestPreload: "/berth/browser-guest-preload.cjs",
     sleepPolicy,
     dirtyExemptionInitialBackoffMs,
     dirtyExemptionMaxBackoffMs,
-    sendBrowserEvent: (event, payload) => events.push({ event, payload }),
+    sendBrowserEvent: (event, payload) => {
+      events.push({ event, payload })
+      if (event === "browser://guest") onGuestEvent(payload)
+    },
     electron: {
       WebContentsView: MockWebContentsView,
+      webContents: { fromId: (id) => allContents.get(id) },
       session: { fromPartition: getSession },
+      Menu: {
+        buildFromTemplate: (items) => ({
+          popup: (options) => menus.push({ items, options }),
+        }),
+      },
+      clipboard: { writeText: (text) => copied.push(text) },
     },
   })
 
-  return { manager, mainWindow, childViews, createdViews, events, getSession }
+  return {
+    manager,
+    mainWindow,
+    layer,
+    attachGuest,
+    allContents,
+    createdViews,
+    events,
+    getSession,
+    menus,
+    copied,
+  }
 }
 
 test("工具函数：URL 规范化与 @eN 选择器解析", () => {
@@ -304,8 +350,8 @@ test("工具函数：URL 规范化与 @eN 选择器解析", () => {
   })
 })
 
-test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航栈", async () => {
-  const { manager, childViews, createdViews, events } = createMockEnv()
+test("Phase 1：Tab 生命周期、摆放乱序去重与导航栈", async () => {
+  const { manager, createdViews, events } = createMockEnv()
   assert.equal(manager.isAvailable(), true)
 
   // 创建 Tab 1 与 Tab 2
@@ -334,8 +380,6 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
     seq: 11,
   })
   assert.equal(r2.reused, false)
-  // t2 在 Z-order 顶部
-  assert.equal(childViews[childViews.length - 1], createdViews[1])
 
   // 过期的 seq 应被丢弃
   const stale = await manager.handleAction("bounds", {
@@ -348,14 +392,13 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
     seq: 5,
   })
   assert.equal(stale.accepted, false)
-  assert.deepEqual(createdViews[0].bounds, {
-    x: 10,
-    y: 20,
-    width: 800,
-    height: 600,
-  })
+  const t1 = async () =>
+    (await manager.handleAction("list")).tabs.find(
+      (tab) => tab.tabId === "browser:t1"
+    )
+  assert.equal((await t1()).width, 800)
+  assert.equal((await t1()).visible, true)
 
-  // 更新 bounds 并显示 t1，应将 t1 提到 Z-order 顶部
   const updated = await manager.handleAction("bounds", {
     tabId: "browser:t1",
     x: 15,
@@ -367,7 +410,7 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
   })
   assert.equal(updated.accepted, true)
   assert.equal(updated.visible, true)
-  assert.equal(childViews[childViews.length - 1], createdViews[0])
+  assert.equal((await t1()).width, 900)
 
   // 导航、前进后退、刷新、停止、nav_state
   await manager.handleAction("navigate", {
@@ -399,20 +442,14 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
   assert.equal(createdViews[0].webContents.reloadedCount, 1)
   assert.equal(createdViews[0].webContents.stoppedCount, 1)
 
-  // 标题变更转发；网页右键不再转发给界面画菜单
+  // 标题变更转发
   createdViews[0].webContents.emit("page-title-updated", {}, "Docs Page")
-  createdViews[0].webContents.emit(
-    "context-menu",
-    {},
-    { x: 50, y: 60, selectionText: "hello", linkURL: "https://a.com" }
-  )
   assert.ok(
     events.some(
       (e) =>
         e.event === "browser://title-changed" && e.payload.title === "Docs Page"
     )
   )
-  assert.ok(!events.some((e) => e.event === "browser://contextmenu"))
 
   // list 与 close
   const listed = await manager.handleAction("list")
@@ -424,7 +461,7 @@ test("Phase 1：Tab 生命周期、bounds 乱序去重、Z-order 置顶与导航
   manager.dispose()
 })
 
-test("Phase 2：安全隔离分区、零 preload、防自嵌套、弹窗拦截与下载事件", async () => {
+test("Phase 2：安全隔离分区、只有 Berth 自己的 preload、防自嵌套、弹窗拦截与下载事件", async () => {
   const { manager, createdViews, events, getSession } = createMockEnv({
     mainUrl: "http://127.0.0.1:3000/workspace",
     hostBaseUrl: "http://127.0.0.1:45678",
@@ -439,7 +476,7 @@ test("Phase 2：安全隔离分区、零 preload、防自嵌套、弹窗拦截�
 
   // 严格安全隔离配置
   assert.equal(prefs.partition, DEFAULT_PARTITION)
-  assert.equal(prefs.preload, undefined)
+  assert.equal(prefs.preload, "/berth/browser-guest-preload.cjs")
   assert.equal(prefs.nodeIntegration, false)
   assert.equal(prefs.contextIsolation, true)
   assert.equal(prefs.sandbox, true)
@@ -484,25 +521,10 @@ test("Phase 2：安全隔离分区、零 preload、防自嵌套、弹窗拦截�
   )
   assert.equal(prevented, true)
 
-  // setWindowOpenHandler：合法外链 deny + 通知前端开新 Tab；非法自嵌套静默 deny
-  const allowRes = view.webContents.windowOpenHandler({
-    url: "https://github.com/berth",
-  })
-  assert.deepEqual(allowRes, { action: "deny" })
-  assert.ok(
-    events.some(
-      (e) =>
-        e.event === "browser://open-tab" &&
-        e.payload.url === "https://github.com/berth"
-    )
-  )
-
-  const beforeCount = events.length
-  const denyRes = view.webContents.windowOpenHandler({
-    url: "http://127.0.0.1:3000/secret",
-  })
-  assert.deepEqual(denyRes, { action: "deny" })
-  assert.equal(events.length, beforeCount)
+  // 网页开新窗口由 browser-src 的弹窗策略处理，用这条规则挡自嵌套
+  assert.equal(manager.isUrlAllowed("https://github.com/berth"), true)
+  assert.equal(manager.isUrlAllowed("http://127.0.0.1:3000/secret"), false)
+  assert.equal(manager.isUrlAllowed("berth-app://app/index.html"), false)
 
   // 隔离 session 下载事件
   const browserSess = getSession(DEFAULT_PARTITION)
@@ -735,6 +757,8 @@ test("FR-010：背景降频（非活跃开启 setBackgroundThrottling，切回�
     visible: false,
   })
 
+  // 加载期间不降频，稍后才放开
+  await new Promise((resolve) => setTimeout(resolve, 1100))
   assert.equal(createdViews[0].webContents.backgroundThrottling, false)
   assert.equal(createdViews[1].webContents.backgroundThrottling, true)
 
@@ -1637,6 +1661,34 @@ test("页面弹窗不再卡住 Agent：click 立即带回弹窗，答复前拒�
   manager.dispose()
 })
 
+test("Agent 打开的网页迟迟加载不完：到时返回 loading 而不是失败；标签 id 省掉前缀也认得", async () => {
+  const { manager, createdViews } = createMockEnv()
+  const { tabId } = await manager.handleAction(
+    "open",
+    { url: "https://slow.example.com" },
+    "cli"
+  )
+  assert.match(tabId, /^browser:agent-/)
+  const short = tabId.slice("browser:".length)
+  const wc = createdViews[0].webContents
+  wc.debugger = new MockDebugger()
+  wc.loadURL = () => new Promise(() => {})
+  assert.deepEqual(
+    await manager.handleAction(
+      "navigate",
+      { tabId: short, url: "https://slow.example.com/next", timeoutMs: 30 },
+      "cli"
+    ),
+    { url: "https://slow.example.com/next", loading: true }
+  )
+  assert.deepEqual(
+    await manager.handleAction("close", { tabId: short }, "cli"),
+    {
+      closed: tabId,
+    }
+  )
+})
+
 test("upload_file 只收绝对路径的普通文件，带上 MIME，并按 ref 路由到子 frame", async () => {
   const fs = require("node:fs")
   const os = require("node:os")
@@ -1693,4 +1745,291 @@ test("upload_file 只收绝对路径的普通文件，带上 MIME，并按 ref �
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("网页右键弹系统菜单：按链接 / 图片 / 输入框 / 选区 / 空白给不同项，动作作用于该网页", async () => {
+  const { manager, mainWindow, createdViews, events, menus, copied } =
+    createMockEnv()
+  await manager.handleAction("open", {
+    tabId: "browser:menu",
+    url: "https://example.com",
+    visible: true,
+  })
+  const wc = createdViews[0].webContents
+  const calls = []
+  for (const name of ["paste", "copy", "copyImageAt", "inspectElement"])
+    wc[name] = (...args) => calls.push([name, ...args])
+  const rightClick = (params) => {
+    wc.emit("context-menu", {}, { x: 5, y: 6, ...params })
+    return menus.at(-1).items
+  }
+  const labels = (items) => items.map((item) => item.label || "-")
+  const click = (items, label) =>
+    items.find((item) => item.label === label).click()
+
+  const blank = rightClick({})
+  assert.deepEqual(labels(blank), ["后退", "前进", "刷新", "-", "检查元素"])
+  assert.equal(blank[0].enabled, false)
+  assert.equal(menus[0].options.window, mainWindow)
+  click(blank, "刷新")
+  assert.equal(wc.reloadedCount, 1)
+  click(blank, "检查元素")
+  assert.equal(wc.isDevToolsOpened(), true)
+
+  const link = rightClick({ linkURL: "https://a.com/" })
+  assert.deepEqual(labels(link), ["在新标签打开", "复制链接", "-", "检查元素"])
+  click(link, "在新标签打开")
+  assert.deepEqual(events.at(-1), {
+    event: "browser://open-tab",
+    payload: { url: "https://a.com/" },
+  })
+  click(link, "复制链接")
+
+  // 不允许打开的协议只能复制
+  assert.deepEqual(labels(rightClick({ linkURL: "mailto:a@b.c" })), [
+    "复制链接",
+    "-",
+    "检查元素",
+  ])
+
+  const image = rightClick({
+    mediaType: "image",
+    srcURL: "https://a.com/i.png",
+    hasImageContents: true,
+  })
+  click(image, "复制图片")
+  click(image, "复制图片地址")
+  assert.deepEqual(copied, ["https://a.com/", "https://a.com/i.png"])
+
+  const input = rightClick({ isEditable: true, editFlags: { canPaste: true } })
+  assert.deepEqual(labels(input), [
+    "撤销",
+    "重做",
+    "-",
+    "剪切",
+    "复制",
+    "粘贴",
+    "全选",
+    "-",
+    "检查元素",
+  ])
+  assert.equal(input.find((item) => item.label === "剪切").enabled, false)
+  click(input, "粘贴")
+
+  const selection = rightClick({
+    selectionText: "hi",
+    editFlags: { canCopy: true },
+  })
+  assert.deepEqual(labels(selection), ["复制", "-", "检查元素"])
+  click(selection, "复制")
+  assert.deepEqual(calls, [
+    ["inspectElement", 5, 6],
+    ["copyImageAt", 5, 6],
+    ["paste"],
+    ["copy"],
+  ])
+  manager.dispose()
+})
+
+test("加载被打断不报错；真失败与被拦的跳转照常报错", async () => {
+  const { manager, createdViews } = createMockEnv()
+  await manager.handleAction("open", {
+    tabId: "browser:load",
+    url: "https://example.com",
+    visible: true,
+  })
+  const wc = createdViews[0].webContents
+  const reject = (code, before) => {
+    wc.loadURL = async () => {
+      before?.()
+      throw Object.assign(new Error(`${code} loading`), { code })
+    }
+    return manager.handleAction("navigate", {
+      tabId: "browser:load",
+      url: "https://example.com/slow",
+    })
+  }
+  // 停止 / 关标签；改开别的地址
+  await reject("ERR_FAILED")
+  await reject("ERR_ABORTED")
+  await assert.rejects(reject("ERR_NAME_NOT_RESOLVED"), /ERR_NAME/)
+  await assert.rejects(
+    reject("ERR_FAILED", () =>
+      wc.emit("did-fail-load", {}, -2, "ERR_FAILED", "https://x", true)
+    ),
+    /ERR_FAILED/
+  )
+  await assert.rejects(
+    reject("ERR_FAILED", () =>
+      wc.emit("will-redirect", { preventDefault() {} }, "berth-app://app/")
+    ),
+    /ERR_FAILED/
+  )
+  assert.equal(wc.listenerCount("did-fail-load"), 0)
+  manager.dispose()
+})
+
+test("<webview> 只放行本分区空白页，渲染端写的 preload / node 权限被强制覆盖", async () => {
+  const { manager, mainWindow, createdViews } = createMockEnv()
+  const attempt = (partition, src) => {
+    const event = { preventDefault: () => (event.prevented = true) }
+    mainWindow.webContents.emit(
+      "will-attach-webview",
+      event,
+      { partition },
+      { src }
+    )
+    return Boolean(event.prevented)
+  }
+  assert.equal(attempt(DEFAULT_PARTITION, "about:blank"), false)
+  assert.equal(attempt("persist:other", "about:blank"), true)
+  assert.equal(attempt(DEFAULT_PARTITION, "berth-app://app/"), true)
+
+  await manager.handleAction("open", { tabId: "t", url: "https://a.test" })
+  const prefs = createdViews[0].options.webPreferences
+  assert.equal(prefs.preload, "/berth/browser-guest-preload.cjs")
+  assert.equal(prefs.nodeIntegration, false)
+  assert.equal(prefs.sandbox, true)
+
+  // 只有渲染端能接上网页，且只认经过放行的
+  await assert.rejects(
+    manager.handleAction("attach_guest", { tabId: "t" }, "cli"),
+    /Unsupported/
+  )
+  await assert.rejects(
+    manager.handleAction("attach_guest", { tabId: "t" }, "remote"),
+    /Unsupported/
+  )
+  manager.dispose()
+  assert.equal(attempt(DEFAULT_PARTITION, "about:blank"), true)
+})
+
+test("网页接上前：操作等它、关闭不报错、未经放行的页面接不上", async () => {
+  const { manager, layer, attachGuest, allContents, createdViews } =
+    createMockEnv()
+  layer.autoAttach = false
+  const opening = manager.handleAction("open", {
+    tabId: "t",
+    url: "https://a.test",
+  })
+  const nav = manager.handleAction("nav_state", { tabId: "t" })
+  allContents.set(9, { id: 9 })
+  assert.deepEqual(
+    await manager.handleAction("attach_guest", {
+      tabId: "t",
+      webContentsId: 9,
+    }),
+    { attached: false }
+  )
+  assert.deepEqual(await attachGuest("t"), { attached: true })
+  assert.equal((await opening).reused, false)
+  assert.equal((await nav).sleeping, undefined)
+  assert.equal(createdViews[0].webContents.getURL(), "https://a.test/")
+
+  const closing = manager.handleAction("open", {
+    tabId: "gone",
+    url: "https://b.test",
+  })
+  await manager.handleAction("close", { tabId: "gone" })
+  assert.equal((await closing).tabId, "gone")
+  assert.equal((await manager.handleAction("list")).tabs.length, 1)
+  manager.dispose()
+})
+
+test("主界面重载连带销毁网页后，再打开同一 Tab 按原地址重建", async () => {
+  const { manager, layer, createdViews } = createMockEnv()
+  const open = (url) =>
+    manager.handleAction("open", { tabId: "t", url, visible: true })
+  await open("https://a.test/doc")
+  layer.guests.clear()
+  createdViews[0].webContents.close()
+  assert.equal((await manager.handleAction("list")).tabs[0].sleeping, true)
+  assert.deepEqual((await manager.handleAction("list_guests")).guests, [])
+
+  await open("https://a.test/doc")
+  assert.equal(createdViews.length, 2)
+  assert.equal(createdViews[1].webContents.getURL(), "https://a.test/doc")
+  manager.dispose()
+})
+
+test("隐藏网页截图与推流期间保持出画面，结束后放开", async () => {
+  const { manager, events } = createMockEnv()
+  const painting = () =>
+    events.filter((e) => e.event === "browser://guest").at(-1).payload.paint
+  await manager.handleAction("open", {
+    tabId: "t",
+    url: "https://a.test",
+    visible: false,
+  })
+  // 加载期间也要排版，稍后放开
+  assert.equal(painting(), true)
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  assert.equal(painting(), false)
+  await manager.handleAction("screenshot", { tabId: "t" })
+  assert.equal(painting(), true)
+  await manager.startStream("s", { tabId: "t" }, () => {})
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  assert.equal(painting(), true)
+  await manager.stopStream("s")
+  assert.equal(painting(), false)
+  manager.dispose()
+})
+
+test("远程投屏的鼠标、键盘、输入法与缩放能传到网页", async () => {
+  const { manager, createdViews } = createMockEnv()
+  await manager.handleAction("open", {
+    tabId: "t",
+    url: "https://example.com",
+    width: 800,
+    height: 600,
+    visible: false,
+  })
+  const wc = createdViews[0].webContents
+  const send = (control) =>
+    manager.handleAction("streamControl", { tabId: "t", control }, "remote")
+
+  await send({ type: "mouse", kind: "down", x: 5, y: 6, button: "right" })
+  await send({ type: "mouse", kind: "up", x: 5, y: 6, button: "right" })
+  await send({ type: "mouse", kind: "wheel", x: 5, y: 6, deltaY: 120 })
+  await send({ type: "key", kind: "down", key: "A", text: "A", modifiers: 8 })
+  await send({ type: "key", kind: "down", key: "c", text: "c", modifiers: 2 })
+  await send({ type: "key", kind: "down", key: "ArrowUp" })
+  await send({ type: "insertText", text: "你好" })
+  assert.deepEqual(
+    wc.inputEvents.map((e) => [e.type, e.button ?? e.keyCode ?? e.deltaY]),
+    [
+      ["mouseDown", "right"],
+      ["mouseUp", "right"],
+      ["mouseWheel", -120],
+      ["keyDown", "A"],
+      ["char", "A"],
+      ["keyDown", "c"], // 快捷键不产生文字
+      ["keyDown", "Up"],
+    ]
+  )
+  assert.deepEqual(wc.inputEvents.at(-2).modifiers, ["control"])
+  assert.deepEqual(wc.insertedTexts, ["你好"])
+
+  const size = async () => {
+    const { tabs } = await manager.handleAction("list")
+    return [tabs[0].width, tabs[0].height]
+  }
+  await send({ type: "resize", width: 400, height: 700 })
+  assert.deepEqual(await size(), [400, 700])
+  // 本机正在看：不跟着远程改大小
+  await manager.handleAction("bounds", {
+    tabId: "t",
+    width: 900,
+    height: 500,
+    visible: true,
+  })
+  await send({ type: "resize", width: 400, height: 700 })
+  assert.deepEqual(await size(), [900, 500])
+
+  await assert.rejects(() => send({ type: "nope" }), /Unsupported/)
+  await assert.rejects(
+    () => manager.handleAction("streamControl", { tabId: "t" }, "cli"),
+    /Unsupported/
+  )
+  manager.dispose()
 })

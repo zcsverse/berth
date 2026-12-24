@@ -29,7 +29,7 @@ pub async fn save_binary_file(body: InvokeBody, headers: HeaderMap) -> Result<()
                 .parse::<u64>()
                 .map_err(|_| AppCommandError::invalid_input("Invalid x-berth-splice-at header"))?;
             let sha256 = header("x-berth-sha256")?.to_owned();
-            return tokio::task::spawn_blocking(move || {
+            return crate::rt::spawn_blocking(move || {
                 splice_file(std::path::Path::new(&path), at, &data, &sha256)
             })
             .await
@@ -60,7 +60,7 @@ pub async fn save_text_file(path: String, contents: String) -> Result<(), AppCom
 /// 整份写盘放到阻塞线程池，大文件不占住异步 worker。原子替换：写到一半进程被杀
 /// （如宿主重启）不会留下半截文件。
 async fn write_blocking(path: String, bytes: Vec<u8>) -> Result<(), AppCommandError> {
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         super::workspace_files::atomic_write(std::path::Path::new(&path), &bytes)
     })
     .await

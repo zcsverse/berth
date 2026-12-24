@@ -1,0 +1,14 @@
+{"type": "session", "version": 3, "id": "main-0001", "timestamp": "2026-01-02T03:04:00.000Z", "cwd": "/tmp/p"}
+{"type": "model_change", "id": "x", "timestamp": "2026-01-02T03:04:00.000Z"}
+{"type": "message", "id": "m1", "timestamp": "2026-01-02T03:04:01.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "把 a.txt 的 1 改成 2"}]}}
+{"type": "custom_message", "customType": "x", "timestamp": "2026-01-02T03:04:02.000Z", "content": "注入的说明", "display": false}
+{"type": "message", "id": "m3", "timestamp": "2026-01-02T03:04:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "thinking", "thinking": "…"}, {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "ls"}}]}}
+{"type": "message", "id": "m4", "timestamp": "2026-01-02T03:04:04.000Z", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "t", "isError": false, "content": [{"type": "text", "text": "a.txt"}]}}
+{"type": "compaction", "id": "k", "timestamp": "2026-01-02T03:04:05.000Z", "summary": "此前摘要：已列出文件"}
+{"type": "message", "id": "m6", "timestamp": "2026-01-02T03:04:06.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "thinking", "thinking": "…"}, {"type": "toolCall", "id": "c2", "name": "edit", "arguments": {"path": "/tmp/p/a.txt", "edits": [{"oldText": "1", "newText": "2"}]}}]}}
+{"type": "message", "id": "m7", "timestamp": "2026-01-02T03:04:07.000Z", "message": {"role": "toolResult", "toolCallId": "c2", "toolName": "t", "isError": false, "content": [{"type": "text", "text": "ok"}]}}
+{"type": "message", "id": "m8", "timestamp": "2026-01-02T03:04:08.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "再提交一次"}]}}
+{"type": "message", "id": "m9", "timestamp": "2026-01-02T03:04:09.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "thinking", "thinking": "…"}, {"type": "toolCall", "id": "c3", "name": "bash", "arguments": {"command": "git commit -am 改成2"}}]}}
+{"type": "message", "id": "m10", "timestamp": "2026-01-02T03:04:10.000Z", "message": {"role": "toolResult", "toolCallId": "c3", "toolName": "t", "isError": false, "content": [{"type": "text", "text": "[dev 1a2b3c4] 改成2"}]}}
+{"type": "message", "id": "m11", "timestamp": "2026-01-02T03:04:11.000Z", "message": {"role": "bashExecution", "command": "cat missing", "output": "No such file", "exitCode": 1}}
+{"type": "message", "id": "m16", "timestamp": "2026-01-02T03:04:16.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "改好了"}]}}

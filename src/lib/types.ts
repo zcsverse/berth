@@ -189,9 +189,7 @@ export type ContentBlock =
       /**
        * ACP extensibility metadata for this tool call. Opaque pass-through
        * — both the live snapshot (`ToolCallState.meta`) and the persisted
-       * message-row variant carry the same shape. Delegation writes
-       * `meta["berth.delegation"] = { status, child_connection_id,
-       * child_conversation_id, error_code? }` here.
+       * message-row variant carry the same shape.
        */
       meta?: Record<string, unknown> | null
     }
@@ -223,15 +221,6 @@ export interface TurnUsage {
   cache_read_input_tokens: number
 }
 
-export interface SessionStats {
-  total_usage: TurnUsage | null
-  total_tokens?: number | null
-  total_duration_ms: number
-  context_window_used_tokens?: number | null
-  context_window_max_tokens?: number | null
-  context_window_usage_percent?: number | null
-}
-
 export interface MessageTurn {
   id: string
   role: TurnRole
@@ -248,34 +237,6 @@ export interface MessageTurn {
    * `timestamp + duration_ms` — those two fields encode unrelated spans in
    * most parsers. */
   completed_at?: string | null
-}
-
-/** 启动时注入给 Agent 的一项上下文（`sessions.json` 的 `context` 声明）。 */
-export interface ContextSource {
-  /** 声明的来源类别（system / instructions / skills…），宿主不解释。 */
-  source: string
-  name?: string | null
-  /** 来源文件路径，有则可打开。 */
-  path?: string | null
-  /** 正文的估算 token，只作大小比较。 */
-  tokens: number
-  text: string
-}
-
-export interface ConversationDetail {
-  summary: ConversationSummary
-  turns: MessageTurn[]
-  context?: ContextSource[]
-  /** 来源 Agent 声明的会话级键值。 */
-  session_fields?: Record<string, unknown>
-  session_stats?: SessionStats | null
-  /**
-   * Byte length of the source transcript this parse consumed (Claude only;
-   * absent elsewhere). Retires background-overlay turns whose
-   * `background_activity` watermark it has caught up to — see
-   * `BackgroundOverlayEntry` in the conversation runtime store.
-   */
-  transcript_watermark?: number | null
 }
 
 export interface AgentConversationCount {
@@ -323,8 +284,6 @@ export interface ProjectSummary {
 export interface ProjectMember extends FolderDetail {
   /** 失效：目录不在，或已不在主成员的 `git worktree list` 里。 */
   stale: boolean
-  /** 临时：自动化每次运行建的 worktree，或所属群的任务都已结束。 */
-  temporary: boolean
 }
 
 /**
@@ -346,16 +305,6 @@ export interface CreateChatConversationResult {
  */
 export interface CreateChatDirResult {
   path: string
-}
-
-export interface OpenedTab {
-  id: number
-  folder_id: number
-  conversation_id: number | null
-  agent_type: AgentType
-  position: number
-  is_active: boolean
-  is_pinned: boolean
 }
 
 export type {
@@ -391,26 +340,6 @@ export interface ProjectAgentSessionSummary {
   sourceAvailable: boolean | null
 }
 
-/** 侧栏「会话」视图的一行（`list_project_session_overview`）。 */
-export interface ProjectSessionOverviewItem {
-  /** 工具 id（`tools/<id>`）。 */
-  agent: string
-  sessionId: string | null
-  cwd: string
-  /** 最后活动，毫秒。 */
-  updatedAt: number
-  title: string | null
-  /** 群内部名；`groupName` 是群目录名。 */
-  group: string
-  groupName: string
-  groupDir: string
-  origin: "berth" | "external" | "unknown"
-  /** 在跑时绑定它的群成员名。 */
-  liveMember: string | null
-  /** 已在本地 SQLite 入库的 conversation id（后端一次批量附带，前端免逐条 resolve）。 */
-  conversationId?: number | null
-}
-
 /** 一天 × 一个 Agent × 一个模型的 token 用量（`project_token_usage`）。 */
 export interface TokenUsageRow {
   /** 本地日期 `YYYY-MM-DD` */
@@ -422,11 +351,6 @@ export interface TokenUsageRow {
   cacheRead: number
   cacheWrite: number
   requests: number
-}
-
-export interface ProjectSessionOverview {
-  items: ProjectSessionOverviewItem[]
-  hasMore: boolean
 }
 
 export interface ProjectAgentSessionPage {
@@ -480,35 +404,12 @@ export type ConversationChange =
 
 export const CONVERSATION_CHANGED_EVENT = "conversation://changed"
 
-/** Payload for the global `folder://changed` side-channel. A folder created or
- *  updated headlessly — e.g. the automation engine minting a per-run worktree —
- *  reaches every client's workspace list so a conversation produced inside it can
- *  be grouped/rendered in the sidebar. Mirrors the Rust `FolderChange` enum
- *  (serde `tag = "kind"`). Distinct from `folder://open-in-workspace`, whose
- *  listener also opens + focuses a tab. */
-export type FolderChange = { kind: "upsert"; folder: FolderDetail }
-
-export const FOLDER_CHANGED_EVENT = "folder://changed"
-
 /** Global side-channel announcing a live-feedback enable/disable (payload is
  *  `FeedbackSettings`). The workspace Settings tab shares a webview with the
  *  conversation surface, but this backend broadcast still keeps auxiliary
  *  windows and other clients converged. Mirrors the Rust
  *  `FEEDBACK_SETTINGS_CHANGED_EVENT`. */
 export const FEEDBACK_SETTINGS_CHANGED_EVENT = "feedback-settings://changed"
-
-/** Payload for the global `tabs://changed` side-channel that keeps every
- *  client's open-tab set in sync across desktop + browsers. Mirrors the Rust
- *  `TabsChanged` struct. The full conversation-bound tab set is sent as a
- *  snapshot (idempotent apply); `is_active` marks the focused tab, which is
- *  mirrored across clients. `origin` is echoed so the originator ignores its
- *  own broadcast; the sentinel `"server"` marks cascade changes every client
- *  applies. */
-export interface TabsChanged {
-  version: number
-  origin: string
-  tabs: OpenedTab[]
-}
 
 /** Authoritative v2 primary-tab collection. Active/tile state is device-local. */
 export interface PrimaryTabsSnapshot {
@@ -533,219 +434,9 @@ export interface PrimaryTabsChanged {
 
 export const PRIMARY_TABS_CHANGED_EVENT = "primary-tabs://changed"
 
-/** Mirrors Rust `ScanSessionStatus` — how one locally-discovered session
- *  reconciles against the DB by `(external_id, agent_type)`. `deleted` means
- *  only soft-deleted rows exist; import never resurrects those. */
-export type ScanSessionStatus = "new" | "imported" | "deleted"
-
-/** Mirrors Rust `ScanSession`: one locally-discovered agent session in the
- *  import-picker scan. */
-export interface ScanSession {
-  external_id: string
-  agent_type: AgentType
-  title: string | null
-  started_at: string
-  ended_at: string | null
-  message_count: number
-  model: string | null
-  git_branch: string | null
-  status: ScanSessionStatus
-}
-
-/** Mirrors Rust `ScanFolder`: sessions sharing a normalize-matched cwd, plus
- *  how that path reconciles against the folder table. `exists_in_berth: false`
- *  with a `folder_id` means the row is soft-deleted and import will reopen it. */
-export interface ScanFolder {
-  path: string
-  name: string
-  exists_in_berth: boolean
-  folder_id: number | null
-  agent_types: AgentType[]
-  sessions: ScanSession[]
-}
-
-/** Mirrors Rust `ScanResult` — response of `scan_importable_sessions`. */
-export interface ScanResult {
-  folders: ScanFolder[]
-  /** Sessions with no cwd in their transcript — not importable, count only. */
-  no_folder_count: number
-  total_sessions: number
-  importable_count: number
-}
-
-/** Mirrors Rust `SelectedSessionKey` (camelCase over the wire): identifies one
- *  scanned session for `import_selected_sessions`. */
-export interface SelectedSessionKey {
-  agentType: AgentType
-  externalId: string
-}
-
-/** Mirrors Rust `ImportFolderOutcome`: per-folder tally of one batch import. */
-export interface ImportFolderOutcome {
-  path: string
-  folder_id: number
-  created: boolean
-  imported: number
-  updated: number
-  skipped: number
-}
-
-/** Mirrors Rust `ImportSelectedResult` — response of
- *  `import_selected_sessions`. */
-export interface ImportSelectedResult {
-  imported: number
-  updated: number
-  skipped: number
-  not_found: number
-  failed: number
-  created_folders: number
-  folders: ImportFolderOutcome[]
-  errors: string[]
-}
-
-/** Mirrors Rust `ImportScanProgress` — payload of the per-agent
- *  `import-scan://progress` broadcast while `scan_importable_sessions` walks
- *  the local session stores. */
-export interface ImportScanProgress {
-  agent_type: AgentType
-  done: number
-  total: number
-  session_count: number
-}
-
-/** Payload of the one-shot `conversations://bulk-changed` nudge a batch import
- *  broadcasts on completion. Clients respond with one folder-scoped conversation
- *  refetch (covering inserted rows and refreshed titles alike) instead of
- *  thousands of per-row upserts. */
-export interface ConversationsBulkChanged {
-  imported: number
-  updated: number
-  folder_ids: number[]
-}
-
-export const CONVERSATIONS_BULK_CHANGED_EVENT = "conversations://bulk-changed"
-
-/**
- * 阅读器的目录（`get_folder_conversation` 带 `read: {op: "toc"}`）：每段的位置、提问摘要与统计，
- * 不带正文。`segments` 从第 `from` 段起；`generation` 变了说明会话被整份重建，要重取目录。
- */
-export interface ConversationToc {
-  summary: DbConversationSummary
-  source_revision?: string | null
-  group_link?: DbConversationDetail["group_link"]
-  generation: number
-  from: number
-  /** 整个会话的轮数。 */
-  turns: number
-  segments: TocSegment[]
-  /** 首次请求的输入 token：启动输入的精确总量。 */
-  startup_tokens: number | null
-  session_stats: SessionStats | null
-}
-
-/** 一段（一问一答）：`[start, end)` 是轮序号。 */
-export interface TocSegment {
-  /** 第一轮的 id（跳转用）。 */
-  id: string
-  /** 第几个提问，从 1 开始；0 是开场内容。 */
-  index: number
-  start: number
-  end: number
-  prompt: boolean
-  /** 提问首行。 */
-  title: string | null
-  /** 回答所在的轮：它最后一段正文是回答。 */
-  answer: number | null
-  /** 除提问与回答外有内容的块数。 */
-  steps: number
-  stats: {
-    tools: Record<string, number>
-    toolTokens: Record<string, number>
-    skills: Record<string, number>
-    toolCalls: number
-    errors: number
-    thinking: number
-    contextTokens: number | null
-    model: string | null
-    startedAt: string | null
-    endedAt: string | null
-  }
-}
-
-/** 宿主按 `sessions.json` 讲清楚的一段内容（Rust `tool_parts::Part`）。 */
-/** 一处编辑（Rust `EditDetail`）。 */
-export interface ToolEditDetail {
-  path?: string | null
-  old: string
-  new: string
-}
-
-/**
- * 工具调用点开后的内容（Rust `ToolDetail`）：宿主按插件 `sessions.json` 的 `tools` 声明从完整参数取出，
- * 放在原文 `tool_use.meta["berth.detail"]`。界面只按这些字段显示。
- */
-export interface ToolDetail {
-  kind: string
-  paths?: string[]
-  commands?: string[]
-  edits?: ToolEditDetail[]
-  patches?: string[]
-  texts?: string[]
-  plan?: { text: string; status?: string | null }[]
-}
-
-export interface SessionPart {
-  role: string
-  /** text / thinking / image / result / error / tool，或工具声明的种类（command、edit…）。 */
-  kind: string
-  tool?: string
-  call?: string
-  title?: string
-  text?: string
-  /** `text` 截掉的字数。 */
-  cut?: number
-  paths?: string[]
-  added?: number
-  removed?: number
-  plan?: { text: string; status?: string }[]
-  background?: boolean
-  skills?: string[]
-}
-
-export interface PartTurn {
-  /** 轮序号。 */
-  entry: number
-  id: string
-  role: TurnRole
-  parts: SessionPart[]
-}
-
-export type RawTurn = MessageTurn & { entry: number }
-
-/** 按轮读取的结果；`generation` 与请求的不同时 `turns` 为空，要重取目录。 */
-export interface ReadTurns<T> {
-  generation: number
-  turns: T[]
-}
-
 export interface DbConversationDetail {
   summary: DbConversationSummary
   turns: MessageTurn[]
-  context?: ContextSource[]
-  /** 从声明式原生会话转发的会话级键值。 */
-  session_fields?: Record<string, unknown>
-  session_stats?: SessionStats | null
-  /** See `ConversationDetail.transcript_watermark` (threaded through the DB
-   *  fetch path from the same parser detail). */
-  transcript_watermark?: number | null
-  /**
-   * Id of the persisted user turn the backend identified as the in-flight prompt
-   * (present only while a turn is running on this conversation's connection). The
-   * timeline uses it to locate — and, while the live reply is in hand, hide — the
-   * partial assistant turn some agents (OpenCode, Gemini) persist after the prompt
-   * mid-stream, which would otherwise double-render against the live reply.
-   */
-  in_flight_user_turn_id?: string | null
   /** 读取前的源文件变化标记；与 `getConversationSourceRevision` 不同即有新内容。 */
   source_revision?: string | null
   /** 全量 `turns` 的内容指纹（下次增量拉取用于校验前缀未被截断或改写）。 */
@@ -754,19 +445,6 @@ export interface DbConversationDetail {
   full?: boolean
   /** 增量响应的起始轮次下标（仅 `full === false` 时存在）。 */
   after_turn_index?: number
-  /** 会话在项目群里的归属；项目没有群或会话不在群目录下时缺省。 */
-  group_link?: {
-    /** 群的内部名（读写群账本用）。 */
-    group: string
-    group_name: string
-    group_dir: string
-    /** 群目录还在；收尾删掉的 worktree 不能再在里面启动 Agent。 */
-    group_dir_exists: boolean
-    /** 主项目目录（主项目群里有知识库专家）。 */
-    main_dir: string
-    origin: ProjectSessionOverviewItem["origin"]
-    live_member: string | null
-  } | null
 }
 
 /** Mirrors Rust `ConversationKind` (src-tauri/project/berth-project-core/src/entities/conversation.rs).
@@ -1431,34 +1109,6 @@ export interface GitPullResult {
   conflict?: GitConflictInfo | null
 }
 
-export interface CurrentDocumentSelection {
-  text: string
-  location?: string | null
-}
-
-export type SetCurrentDocumentContextRequest = {
-  /** Clear the workspace's current document. */
-  clear?: boolean
-  kind: string
-  title?: string
-  path?: string | null
-  url?: string | null
-  mime?: string | null
-  /** Bounded viewer snapshot, used for dirty editors and live WebViews. */
-  content?: string | null
-  /** Deliberately remove a previous viewer snapshot when no new snapshot exists. */
-  clearContent?: boolean
-  revision?: string | null
-  selection?: CurrentDocumentSelection | null
-  /** Explicitly clear a previous selection instead of preserving it. */
-  clearSelection?: boolean
-  /** Reporting page instance; a hidden page cannot overwrite the foreground page's state. */
-  clientId?: string
-  clientHidden?: boolean
-  /** Only the focused page (or the current owner) may take over workspace state. */
-  clientFocused?: boolean
-}
-
 export interface GitPushResult {
   pushed_commits: number
   upstream_set: boolean
@@ -1635,6 +1285,8 @@ export interface WorkspaceStateEvent {
 
 export interface WorkspaceSnapshotResponse {
   root_path: string
+  /** 状态流标识，每次新建流都不同（旧版设备不带）。 */
+  stream_id?: string
   seq: number
   version: number
   full: boolean
@@ -1768,6 +1420,8 @@ export interface TerminalEvent {
   terminal_id: string
   /** Authoritative session sequence when present (personal-terminal path). */
   sequence?: number
+  /** Process exit code when known. */
+  exit_code?: number
 }
 
 // Preflight check types

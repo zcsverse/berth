@@ -43,11 +43,6 @@ import {
 } from "@/components/files/formats/shared/viewer-states"
 
 // 非文件文档的查看器懒加载（手写 lazy+Suspense，理由见 viewers/text-file-viewer.tsx）。
-const LazyTaskDetail = lazy(() =>
-  import("@/components/project-management/berth-tasks/task-detail").then(
-    (m) => ({ default: m.TaskDetail })
-  )
-)
 const LazyPluginTabPage = lazy(() =>
   import("@/components/plugins/plugin-page-frame").then((m) => ({
     default: m.PluginTabPage,
@@ -87,16 +82,6 @@ const LazyExpertEditorTab = lazy(() =>
     default: m.ExpertEditor,
   }))
 )
-const LazyTranscriptReader = lazy(() =>
-  import("@/sessions/components/transcript-reader").then((m) => ({
-    default: m.TranscriptReader,
-  }))
-)
-const LazyTranscriptToolbar = lazy(() =>
-  import("@/sessions/components/transcript-toolbar").then((m) => ({
-    default: m.TranscriptToolbar,
-  }))
-)
 const LazyDiffViewer = lazy(() =>
   import("@/components/diff/diff-viewer").then((m) => ({
     default: m.DiffViewer,
@@ -114,8 +99,6 @@ const LazyUnifiedDiffPreview = lazy(() =>
 function isTabRendererReady(tab: FileWorkspaceTab): boolean {
   if (isResourceFileTab(tab)) return true
   if (
-    tab.kind === "transcript" ||
-    tab.kind === "task" ||
     tab.kind === "plugin-page" ||
     tab.kind === "devices" ||
     tab.kind === "browser" ||
@@ -172,7 +155,7 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     openFilePreview,
     openWorkingTreeDiff,
   } = useWorkspaceRuntimeActions()
-  const { registerDocument, clearDocument } = useDocumentContext()
+  const { registerDocument } = useDocumentContext()
   const pointer = useOptionalPointer()
   const isTextPreviewMode = Boolean(
     activeFileTab &&
@@ -200,8 +183,7 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
   useEffect(() => {
     if (!active) return
     if (currentDocumentContext) registerDocument(currentDocumentContext)
-    else clearDocument()
-  }, [active, clearDocument, currentDocumentContext, registerDocument])
+  }, [active, currentDocumentContext, registerDocument])
 
   // ponytail: rich-diff tab 的 kind 不是 file，这里恒为 null，diff 选区实际从不上报；
   // 待 diff 模块拆分时按 tab.path + folder 解析出绝对路径再修。
@@ -278,32 +260,6 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
         <FileCode2 className="h-8 w-8 text-muted-foreground/60 mb-3" />
         <p className="text-sm text-muted-foreground">{t("openFileOrDiff")}</p>
       </div>
-    )
-  }
-
-  if (activeFileTab.kind === "transcript") {
-    return (
-      <Suspense fallback={viewerFallback}>
-        <FileViewerToolbar>
-          <LazyTranscriptToolbar
-            key={activeFileTab.id}
-            conversationId={activeFileTab.conversationId}
-          />
-        </FileViewerToolbar>
-        <LazyTranscriptReader
-          key={activeFileTab.id}
-          conversationId={activeFileTab.conversationId}
-          active={active}
-        />
-      </Suspense>
-    )
-  }
-
-  if (activeFileTab.kind === "task") {
-    return (
-      <Suspense fallback={viewerFallback}>
-        <LazyTaskDetail key={activeFileTab.id} tab={activeFileTab} />
-      </Suspense>
     )
   }
 

@@ -265,7 +265,7 @@ where
         .await
         .map_err(|_| AppCommandError::task_execution_failed("File I/O runtime is unavailable"))?;
 
-    tokio::task::spawn_blocking(f).await.map_err(|e| {
+    crate::rt::spawn_blocking(f).await.map_err(|e| {
         AppCommandError::task_execution_failed("File I/O task failed").with_detail(e.to_string())
     })?
 }
@@ -773,7 +773,7 @@ pub async fn list_workspace_files(
     query: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<WorkspaceFileEntry>, AppCommandError> {
-    tokio::task::spawn_blocking(move || list_workspace_files_blocking(path, query, limit))
+    crate::rt::spawn_blocking(move || list_workspace_files_blocking(path, query, limit))
         .await
         .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
 }
@@ -1665,7 +1665,7 @@ pub async fn copy_file_tree_entry(
     let target = free_copy_target(&dest, name);
 
     let copied = target.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         copy_entry(&source, &copied).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&copied);
             let _ = std::fs::remove_file(&copied);

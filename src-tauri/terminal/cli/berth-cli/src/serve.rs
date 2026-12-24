@@ -145,6 +145,7 @@ pub(crate) fn run() -> Result<(), CliError> {
     if let Err(error) = paths::reject_known_legacy_operator_envs() {
         return Err(CliError::user(error));
     }
+    berth_term_os::launch_env::leave_pane();
     import_login_shell_env();
     process::ensure_node_in_path();
     process::ensure_user_npm_prefix_in_path();
@@ -220,7 +221,7 @@ async fn serve(data_dir: PathBuf) {
     // 常驻无头守护持续采集周期流量与 24h TCPing 历史，与 `berth node` 共享数据目录。
     let probe_runtime = Arc::new(berth_node::probe::ProbeRuntime::in_dir(data_dir.clone()));
     probe_runtime.start_background();
-    // 无头宿主同样提供 control.sock，让 `berth open` / `berth_open_file` 等 CLI 控制命令
+    // 无头宿主同样提供 control.sock，让 `berth open` 等 CLI 控制命令
     // 经 EventEmitter → SSE 推送到在线的远程浏览器页面。
     let control_core = core.clone();
     berth_core::control::spawn(&core, move || {

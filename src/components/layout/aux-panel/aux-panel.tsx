@@ -11,8 +11,6 @@ import { cn } from "@/lib/utils"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { WorkspacePaneContent } from "@/components/workspace/workspace-pane-content"
 import { WorkspacePaneDropArea } from "@/components/workspace/workspace-pane-drop-area"
-import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
-import { useTranslations } from "next-intl"
 import { AgentLaunchMenu } from "@/components/layout/sidebar/agent-launch"
 import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary"
 import {
@@ -26,8 +24,6 @@ import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alert
 export const AuxPanel = memo(function AuxPanel({
   present,
 }: { present?: boolean } = {}) {
-  const t = useTranslations("BerthTasks.workspace")
-  const emptyMember = useGroupWorkspaceStore((state) => state.emptyMember)
   const isOpen = useAppUiStore((state) => state.auxPanelOpen)
   const terminalsShown = useConversationPaneShown()
   const isMobile = useIsMobile()
@@ -60,13 +56,8 @@ export const AuxPanel = memo(function AuxPanel({
       inert={!isOpen || undefined}
     >
       <div className="flex h-10 shrink-0 items-stretch border-b border-border/50 bg-muted ws-transparent-bg">
-        <div
-          className="flex min-w-0 flex-1 items-stretch"
-          onPointerDownCapture={() =>
-            useGroupWorkspaceStore.getState().clearEmpty()
-          }
-        >
-          {/* 辅助栏只放终端（群对话在中间栏「空间」首页）：条首是全部标签菜单，启动入口跟在最后一个 tab 后面。 */}
+        <div className="flex min-w-0 flex-1 items-stretch">
+          {/* 辅助栏只放终端：条首是全部标签菜单，启动入口跟在最后一个 tab 后面。 */}
           <TabBar
             leadingTabs={(tabListMenu) => (
               <div className="flex shrink-0 items-center gap-0.5 py-1.5 pl-2">
@@ -104,19 +95,9 @@ export const AuxPanel = memo(function AuxPanel({
         pane="conversation"
         className="min-h-0 flex-1 overflow-hidden"
       >
-        <div className={cn("h-full", emptyMember && "hidden")}>
-          <PanelErrorBoundary label="aux-panel">
-            <WorkspacePaneContent
-              pane="conversation"
-              hidden={!terminalsShown}
-            />
-          </PanelErrorBoundary>
-        </div>
-        {emptyMember ? (
-          <p className="px-4 py-6 text-sm text-muted-foreground">
-            {t("noMemberSession", { member: emptyMember })}
-          </p>
-        ) : null}
+        <PanelErrorBoundary label="aux-panel">
+          <WorkspacePaneContent pane="conversation" hidden={!terminalsShown} />
+        </PanelErrorBoundary>
       </WorkspacePaneDropArea>
     </aside>
   )

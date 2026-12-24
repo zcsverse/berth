@@ -25,6 +25,12 @@
   background: var(--selection);
 }
 
+/* 从文字层拖选期间：其余内容不可选（挂 html：指针出窗口时命中的是它，不是 body），文字层的 span 由 pdf.js 显式标为可选，不受影响 */
+html.berth-pdf-drag-selecting {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* 松手后的连续选区色块（pdf-selection-settle.ts）：画上它时隐藏 pdf.js 的断开选区 */
 .pdf-viewer-container .berth-pdf-settled-selection {
   position: absolute;
@@ -89,6 +95,14 @@
   background-color: var(--ring);
   outline: 2px solid color-mix(in oklch, var(--ring) 30%, transparent);
   outline-offset: 1px;
+}
+
+/* 文件里已有的手写批注：pdf.js 在文字层上面放了透明的线，会让压在线下的文字选不中；
+   带评论的要留着点开评论 */
+.pdf-viewer-container
+  .annotationLayer
+  .inkAnnotation:not(:has(.popupTriggerArea)) {
+  pointer-events: none;
 }
 
 /* 手写笔迹层（use-pdf-ink.ts）：每页一个 SVG，盖在文字层之上；输入在滚动容器上统一接管 */

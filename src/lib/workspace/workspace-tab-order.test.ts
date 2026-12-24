@@ -17,7 +17,7 @@ describe("workspace tab order", () => {
     const refs = [
       ref("file", "a", "file"),
       ref("primary", "terminal", "terminal"),
-      ref("file", "b", "transcript"),
+      ref("file", "b", "todo"),
     ]
     const ordered = reconcileWorkspaceTabOrder(
       ["file:b", "primary:terminal", "file:a"],
@@ -33,7 +33,7 @@ describe("workspace tab order", () => {
 
   it("keeps global tabs first and appends newly opened regular tabs", () => {
     const refs = [
-      ref("file", "new", "transcript"),
+      ref("file", "new", "todo"),
       ref("global", "settings", "global"),
       ref("primary", "terminal", "terminal"),
     ]

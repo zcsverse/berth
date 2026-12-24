@@ -23,7 +23,7 @@ const PANE_INFO_FORMAT: &str =
      \t#{cursor_shape}\t#{history_bytes}\t#{history_size}\t#{pane_start_command}\
      \t#{pane_lifecycle_generation}\t#{pane_lifecycle_revision}\t#{pane_output_sequence}\
      \t#{pane_agent_state}\t#{pane_agent_state_time}\t#{pane_pb_state}\t#{pane_pb_progress}\
-     \t#{pane_agent_notification}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_start_path}";
+     \t#{pane_agent_notification}\t#{@berth_agent_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_start_path}";
 
 #[derive(Debug, Clone)]
 pub(super) struct ListedPane {
@@ -429,8 +429,8 @@ pub(super) fn parse_details_line(line: &str) -> Result<LiveDetails> {
     // an embedded tab.
     // OSC 字符串里的 C0（含制表符）被 termd 丢弃，通知文本不会含分隔符。
     // ponytail: 前台进程 cwd 不是末字段，含制表符的路径会错位；真遇到再给它单独一次查询。
-    let fields: Vec<&str> = line.splitn(25, '\t').collect();
-    if fields.len() < 25 {
+    let fields: Vec<&str> = line.splitn(26, '\t').collect();
+    if fields.len() < 26 {
         return Ok(LiveDetails::default());
     }
 
@@ -458,10 +458,11 @@ pub(super) fn parse_details_line(line: &str) -> Result<LiveDetails> {
             progress_state: fields[19].to_owned(),
             progress: fields[20].parse().unwrap_or(0),
             notification: fields[21].to_owned(),
+            session: fields[22].to_owned(),
         },
-        foreground_command: optional_string(fields[22]),
-        foreground_path: optional_string(fields[23]),
-        current_path: optional_string(fields[24]),
+        foreground_command: optional_string(fields[23]),
+        foreground_path: optional_string(fields[24]),
+        current_path: optional_string(fields[25]),
     })
 }
 

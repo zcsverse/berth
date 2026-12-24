@@ -11,17 +11,13 @@ pub mod system;
 
 pub use agent::AgentType;
 pub use conversation::{
-    AgentConversationCount, AgentStats, ContextSource, ConversationDetail, ConversationSummary,
-    DbConversationDetail, DbConversationSummary, FolderInfo, ImportFolderOutcome, ImportResult,
-    ImportSelectedResult, ProjectAgentSessionPage, ProjectAgentSessionPageRequest,
-    ProjectAgentSessionSource, ProjectAgentSessionSummary, ResolveProjectAgentSessionResult,
-    ScanFolder, ScanResult, ScanSession, ScanSessionStatus, SelectedSessionKey, SessionGroupLink,
-    SessionStats, SidebarData,
+    ConversationDetail, ConversationSummary, DbConversationDetail, DbConversationSummary,
+    FolderInfo, ProjectAgentSessionPage, ProjectAgentSessionPageRequest, ProjectAgentSessionSource,
+    ProjectAgentSessionSummary, ResolveProjectAgentSessionResult,
 };
 pub use folder::{
-    ConversationTab, FolderCommandInfo, FolderDetail, FolderHistoryEntry, OpenedTab,
-    OpenedTabsSnapshot, PrimaryTab, PrimaryTabsSnapshot, SavePrimaryTabsOutcome,
-    SavePrimaryTabsRejection, SaveTabsOutcome, TerminalTab,
+    ConversationTab, FolderCommandInfo, FolderDetail, FolderHistoryEntry, PrimaryTab,
+    PrimaryTabsSnapshot, SavePrimaryTabsOutcome, SavePrimaryTabsRejection, TerminalTab,
 };
 pub use message::{
     AgentExecutionStats, AgentToolCall, ContentBlock, ImageData, MessageRole, MessageTurn,

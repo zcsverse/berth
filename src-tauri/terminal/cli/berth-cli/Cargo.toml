@@ -22,7 +22,10 @@ os-keyring = ["serve", "berth-core/os-keyring"]
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
+regex = "1"
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "skill-digest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -43,6 +46,7 @@ berth-node = { path = "../../../device/berth-node" }
 berth-mesh = { path = "../../../device/berth-mesh" }
 berth-remote-env = { path = "../../../device/berth-remote-env" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "io-std", "macros", "process", "signal", "sync", "time"] }
+urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 which = "7"
 

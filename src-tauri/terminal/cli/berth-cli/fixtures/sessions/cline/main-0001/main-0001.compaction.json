@@ -1,0 +1,15 @@
+{
+ "version": 1,
+ "source_message_count": 4,
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "此前摘要：已列出文件"
+    }
+   ]
+  }
+ ]
+}

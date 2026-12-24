@@ -7,10 +7,10 @@
 ## 1. 产品边界
 
 Berth 是一个面向本地与自托管环境的项目工作台：项目是容器，Agent 在项目目录里的原生 CLI/PTY 中工作。
-产品循环是读取本地会话、选择资产与启动参数、运行 CLI、把文件/Git/任务/知识产出收回项目。
+产品循环是读取本地会话、选择资产与启动参数、运行 CLI、把文件/Git/知识产出收回项目。
 简称「读 / 配 / 跑 / 收」：读 = 按项目归位各 Agent 本地会话（`src-tauri/core/berth-core/src/sessions/`），
 配 = 给项目挑 Agent / 服务商 / 启动资产（`~/.berth/tools/<id>/`），跑 = 在项目目录启动 Agent CLI
-（termd），收 = 产出落回知识库、任务、Git。新功能要落在其中一步；删掉后主线仍走得通的是「卫星」，
+（termd），收 = 产出落回知识库、待办、Git。新功能要落在其中一步；删掉后主线仍走得通的是「卫星」，
 必须挂在主线上。
 
 宿主具备**桌面**（`berth-gui`，Tauri 3 + CEF）与**无头**（`berth serve`，零图形依赖）双形态，两者进程内链接同一份纯 Rust 核心 `berth-core`；浏览器经远程访问（免证书 HTTP + 聚合 WebSocket `/__berth/events-ws`，可选自定义 PEM 证书走 HTTPS/h2 + 注入 shim）或另一台 Berth 经设备 socket（`remote.sock`）接入同一套核心命令。
@@ -28,7 +28,7 @@ Berth 是一个面向本地与自托管环境的项目工作台：项目是容�
 | 统一 CLI / 无头宿主 | `berth` 单二进制（`berth serve` 无头宿主 + 可选 `embed-frontend` 内嵌前端 + `berth-termd` 守护 + `berth node` + `berth mcp serve`） | `src-tauri/terminal/cli/berth-cli/` |
 | 终端 | `berth-termd` daemon + SDK + GUI/CLI adapters | `src-tauri/terminal/` |
 | Tool / 插件核心 | 纯 Rust `berth-tool-core` + `berth-plugin-api` | `src-tauri/tool/berth-tool-core/`、`src-tauri/tool/berth-plugin-api/` |
-| 项目与群组核心 | 纯 Rust `berth-project-core` + `berth-group`（实体 + 迁移 owner + 数据实例解析 + 项目/群组领域服务） | `src-tauri/project/berth-project-core/`、`src-tauri/project/berth-group/` |
+| 项目与专家对话核心 | 纯 Rust `berth-project-core` + `berth-group`（实体 + 迁移 owner + 数据实例解析 + 项目/对话领域服务） | `src-tauri/project/berth-project-core/`、`src-tauri/project/berth-group/` |
 | 凭据代理 | 纯 Rust `berth-provider-proxy` | `src-tauri/provider/berth-provider-proxy/` |
 | GUI 控制协议 | 零 IO DTO/codec crate | `src-tauri/control/berth-control-proto/` |
 
@@ -37,7 +37,7 @@ Berth 是一个面向本地与自托管环境的项目工作台：项目是容�
 Next 使用 `output: "export"`，生产前端输出到 `out/`：
 - 桌面模式由 Tauri `frontendDist` 内嵌加载；
 - 远程浏览器访问由 `berth-core/src/remote/mod.rs` 注入 `src/lib/transport/remote-line.js`、`src-tauri/core/berth-core/src/remote/shim.js` 以及 `window.__BERTH_HOST_HEADLESS__` 标记（`src/lib/transport/detect.ts` 的 `isRemoteBrowser()` / `isHeadlessHost()`）；未注入 shim 的裸浏览器仍被判为 `unsupported`。
-  页面到宿主三条 WebSocket，页面自己判活：终端专线 `/__berth/term`、命令线 `/__berth/rpc`（首帧到达前与被拦时退回 HTTP `/__berth/invoke`）、事件流 `/__berth/events-ws`（被拦时退回 SSE）。前台每秒 `ping`，2 秒没回音另开备用连接竞速、先通的接管（宿主按 `received` 续传、命令与日志按 `Berth-Call` 去重），一条开备用时其余也在等回音的一起开；15 秒没回音判死重连。阈值与实测依据见 `remote-line.js` 头部常量注释。
+  页面到宿主三条 WebSocket，页面自己判活：终端专线 `/__berth/term`、命令线 `/__berth/rpc`（首帧到达前与被拦时退回 HTTP `/__berth/invoke`）、事件流 `/__berth/events-ws`（被拦时退回 SSE）。前台每秒 `ping`，2 秒没回音另开备用连接竞速、先通的接管（宿主按 `received` 续传、命令与日志按 `Berth-Call` 去重），一条开备用时其余也在等回音的一起开（到另一台设备的线路不开备用：都走同一条设备连接）；15 秒没回音判死重连。阈值与实测依据见 `remote-line.js` 头部常量注释。
 
 ## 3. 仓库结构
 
@@ -54,14 +54,13 @@ Next 使用 `output: "export"`，生产前端输出到 `out/`：
 ├── src-tauri/
 │   ├── src/                     # 桌面壳 berth-gui（Tauri 3 + CEF + core_bridge）
 │   ├── core/berth-core/         # 纯 Rust 无图形核心（命令路由表、远程服务、后台服务）
-│   ├── project/                 # 项目持久化核心（berth-project-core）与群组（berth-group）
+│   ├── project/                 # 项目持久化核心（berth-project-core）与专家对话（berth-group）
 │   ├── tool/                    # Tool core（berth-tool-core）与插件运行面（berth-plugin-api）
 │   ├── provider/                # 服务商本地代理（berth-provider-proxy）
 │   ├── control/                 # GUI control 协议 crate（berth-control-proto）
 │   ├── device/berth-node/       # 节点协议 crate（GUI 与 CLI 共用，见 §7.11）
 │   └── terminal/                # shared / daemon / sdk / cli（berth 单二进制）
 ├── .trellis/spec/               # 修改模块前读取的可执行契约
-├── .berth/tasks/                # 任务 prd（`berth task` 写；旧 `.trellis/tasks` 只读退回）
 └── .agents/skills/              # 项目级 Agent skills
 ```
 
@@ -111,7 +110,7 @@ src-tauri/terminal/cli/berth-cli/src/main.rs
 - 通过 `RemoteAccessStatus.isHeadless` 与注入 `window.__BERTH_HOST_HEADLESS__` 向前端报告无头状态，前端（`isHeadlessHost()`）直接隐藏桌面自更新、托盘与窗口专属调用；
 - 无显示器环境下 `berth-cli/src/gui_launch.rs` 与 `node/tunnel.rs` 直接通过 `std::env::current_exe()` 拉起 `berth serve`。
 
-服务器部署（`berth doctor` 的 `deploy:` 行检查后两条）：
+服务器部署（`berth doctor` 检查后两条）：
 - 二进制用发布的 `berth-headless-<版本>-<target>`（ubuntu-22.04 构建，glibc ≥ 2.35 可用）；更旧的系统在同版本 glibc 的容器里编。不要拷贝高版本 glibc 编出的二进制再用 `ld-linux` 加载器包装：`current_exe()` 变成加载器，宿主与内嵌 termd 都拉不起。
 - 常驻进程是 `berth serve`，用 `berth service install`（root 需 `loginctl enable-linger root`）。不要让服务管理器常驻 `berth node serve`：它空闲 10 分钟正常退出，重启时连带杀掉它拉起的宿主与全部终端。
 
@@ -153,7 +152,7 @@ AppWorkspaceProvider
 - pages：只有 `settings`；
 - settings panels：以 catalog 和 `src/components/settings/pages/index.tsx` 为准。
 
-git / 任务（含协作）/ 记忆是侧栏视图（`useSidebarViewStore`），不是 workbench panel。
+git / 待办与专家对话 / 记忆是侧栏视图（`useSidebarViewStore`），不是 workbench panel。
 
 面板归属与顺序固定在 catalog（`WORKBENCH_LAYOUT`），不可移动/隐藏，也不持久化；
 只有各 page 的当前选中面板存在进程内（`use-workbench-layout.ts`）。
@@ -295,9 +294,7 @@ tools/<id>/tool.json
   → list_project_agent_sessions
   → src/sessions/project cache/hook
   → resolve_project_agent_session
-  → transcript file tab
-  → get_conversation
-  → src/sessions/components/TranscriptReader
+  → openLaunchShelf（选好该会话，启动对应 Agent 接着聊）
 ```
 
 声明类型、selector 取值与消息角色判定在 `berth-tool-core/src/sessions.rs`，
@@ -308,24 +305,23 @@ tools/<id>/tool.json
 index；reconcile 合并 native identity 与 SQLite conversation，并保留用户锁定标题。
 
 `src/components/project-management/session-management/` 当前没有生产挂载点，不能当作项目
-workbench 的活跃 panel。真实 transcript 展示入口是 file workspace tab。
+workbench 的活跃 panel。Berth 不显示会话正文：人点会话是继续它，Agent 用 MCP `berth_sessions` 读；
+群组日志经 `get_folder_conversation` 按轮次增量读取。
 
-### 7.7 Project tasks 与 Automation
+### 7.7 待办与专家对话
 
 ```text
-项目任务（GUI 与 CLI `berth task` 同一实现）：
-UI → runtime_bridge_operation（task.list / task.views / task.view / berth.status）
-   → berth_project_core::tasks → 项目 .berth/tasks（无任务时只读退回 .trellis/tasks）
+待办（GUI 与 CLI `berth todo` 同一实现，跨设备同步）：
+UI → runtime_bridge_operation（personal.*）→ hub sync
+定时待办：todo_scheduler
+   → 选了专家：专家对话 `routine-<待办 id>`（ACP 成员，不列进对话列表）
+   → 选了 Agent：create_terminal_core → launch.js / termd
+   → 观察这一轮的结局或终端状态 → 写回待办的 last_run
 
-Automation：
-UI → automations command → automation_service / SQLite
-   → 手动或 deadline scheduler → create_terminal_core
-   → Agent launch.js / termd
-   → scheduler 观察 inventory + exit snapshot → settle_run
+专家对话（只有全局一处，不分项目）：
+UI → runtime_bridge_operation（group.*）→ berth_group → <数据目录>/global/threads
+   → 后台进程 `berth group watch` 起 ACP 适配器
 ```
-
-任务读取不执行 Trellis CLI，也不写 `.trellis/`。Automation 进程退出 0 只表示执行正常结束，
-用户验收状态另行记录。
 
 ### 7.8 知识库
 
@@ -367,7 +363,7 @@ berth CLI
 项目 crate（GUI 未运行也可用，见 §7.1），只读探测不拉起 GUI。
 该通道与 terminal daemon IPC 完全独立。
 
-此外，`berth mcp serve`（`src-tauri/terminal/cli/berth-cli/src/mcp.rs`）提供标准 MCP JSON-RPC 2.0 over stdio 出口，精选暴露 12 个高频 Agent 协作原语（项目列表、Rust 6 档文件搜索、打开文件、Git status/diff 含 64 KiB UTF-8 安全截断、终端列表/抓屏/发送、知识库检索、任务列表/创建、群消息发送），直接复用 `berth-core` / `berth-cli` 既有实现。
+此外，`berth mcp serve`（`src-tauri/terminal/cli/berth-cli/src/mcp.rs`）提供标准 MCP stdio 出口，协议层由 `rmcp` 处理，支持 2026-07-28 并兼容旧的 `initialize` 握手，只留 Agent 自己做不到的七个工具（`berth_list` 指路、`berth_browser`、`berth_terminal_capture`、`berth_terminal_send`、`berth_office`、`berth_doctor`、`berth_sessions`），其余走 `berth` 命令；在本进程里调 `berth-core` / `berth-cli` 既有实现，不另起 `berth` 子进程（操作另一台设备的终端仍走远端命令行）。多步操作写在唯一的内置 skill `$BERTH_HOME/skills/berth/`：`SKILL.md` 是目录，正文按用途分在 `tasks` / `devices` / `knowledge` / `office` / `doctor`.md；`instructions` 只指向 `SKILL.md`，工具说明指向各自那一份，标准 `skills/list`、`resources/read` 与 `berth guide` 读到同一份（`mcp/skills.rs`、`guide.rs`）。`berth_doctor` 与 `berth doctor` 是同一次只读检查（`berth-cli/src/doctor/`），其中窗口截图与最近操作的时间线经控制 socket 的 `ui.inspect` 现场取（宿主 `control/inspect.rs`，页面 `src/lib/diagnostics/`，截图放 `paths::screenshots_dir`），只在本机显示，不进上报；在跑的 Agent（终端、会话 id、工具是否比它启动时更新）与插件目录也一样；`action: trace`（`berth doctor --trace`，`doctor/trace.rs`）按时间列出一次次命令：页面每次调用的编号（`remote-line.js`，请求头 `berth-call`）同时写进操作时间线、慢命令上报和宿主日志的调用范围（`remote::call_buffered` 建，后台任务经 `rt::spawn` / `rt::spawn_blocking` 沿用），三处靠它对上；宿主执行超过 1 秒的命令把各步耗时（`call_steps.rs`：外部程序用 `timed_output`，HTTP 用 `timed_send`，其他等待用 `step`，阻塞的活按派发处代码位置）写一行日志，平时只在内存；不记参数与内容，不进上报；`action: state`（`--state`，`doctor/state.rs`）经控制 socket 的 `host.state`（宿主 `control/inspect.rs`）取此刻的状态：在执行的命令与正在做的步骤（`call_steps::running`）、监听（`workspace_state::watched`、`data_watch::watched`）、页面（`remote::pages`）、设备（`devices::connections`）、数据库连接与线程，看锁都有时限（`rt::peek`）；`action: report` 把脱敏后的内容填进 GitHub 新建 issue 页面，由用户自己提交。`berth_sessions` 只读，找各 Agent 的会话（`find`）、整理成可以读完的全文（`open`），与 `berth session list --all`、`show --open` 同一实现（`berth-cli/src/session_log.rs` 与 `session_log/open.rs`）。记录怎么读在 `berth-tool-core/src/session_events.rs`；各 Agent 的差别只写在 `sessions.json` 的 `log`，认不出的记录按类型计数写在结果开头。`open` 由程序整理、不调模型：短会话直接返回全文，长会话写 `overview.md`（每轮与步骤之间的关联）、`dialogue-NN.md`（按轮次切开的全部对话，每步带改动、命令、报错的摘录，取舍只看 `sessions.json` 声明的 `kind`，见 `session_log/digest.rs`）、`steps/`（每步全文）到运行时目录（`paths::opened_sessions_dir`，只留最近 10 个，登出即清）并返回目录。不建索引，每次现读，`find` 有时限；原文照给，不进上报；读不了的存储（SQLite）会说明。每个 Agent 启动时都由宿主挂上它（见 `expert-runtime.md`）。Agent 自己会的（读文件、搜索、Git）不做成工具：`berth_list` 只说用户在看什么、选中了什么，以及每份内容能直接读的文件路径；PDF、Office、网页、面板与未保存修改由宿主写成文字版放在运行时目录（`paths::reading_copies_dir`，`workspace_state/extract.rs`）。
 
 ### 7.11 远端 Berth 节点（多设备）
 
@@ -380,7 +376,7 @@ berth CLI
 **SSH 设备通道**
 
 在本机使用另一台装了 Berth 的设备上的项目：对方打开的项目出现在本机侧栏的设备下，用起来与本机项目一样
-（文件树、打开文件、终端、Agent、群组），界面全是本机的，只有数据经网络往来。终端与 Agent 跑在对方机器上。
+（文件树、打开文件、终端、Agent、专家对话），界面全是本机的，只有数据经网络往来。终端与 Agent 跑在对方机器上。
 不挂载、不嵌网页、不经中心服务器。
 
 ```text
@@ -414,11 +410,11 @@ berth CLI
 
 | 存储 | 内容 |
 |---|---|
-| SQLite | folders、conversations、tabs、automations、model providers、session index 等 |
+| SQLite | folders、conversations、tabs、model providers、session index 等 |
 | keyring | provider/Git 等敏感密钥 |
 | localStorage | UI panel、workbench layout、文件 tab 等客户端偏好 |
 | `$BERTH_HOME` | Tool/Expert/Prompt/Skill/MCP 用户资产 |
-| 项目 `.trellis/` | specs（旧 tasks 只读退回） |
+| 项目 `.trellis/` | specs |
 | 项目 `.berth/` | knowledge 等项目状态 |
 | termd 内存/IPC | live session/window/pane/PTY |
 
@@ -434,7 +430,7 @@ GUI 仍由 `db::database_file_name()` 提供库名，不声称 GUI 也消费了�
 ## 9. 事件与可靠性
 
 `src-tauri/core/berth-core/src/event_bridge.rs`（桌面由 `src-tauri/src/event_bridge.rs` 桥接 Tauri，无头由 `HeadlessShell` 进程内分发至远程 SSE）定义 folder、conversation、tabs、workspace、terminal、
-automation、logs 等事件。事件是失效通知或流通道，不替代持久化事实。需要冷启动可靠性
+logs 等事件。事件是失效通知或流通道，不替代持久化事实。需要冷启动可靠性
 的动作必须有 claim/snapshot/reload 路径，不能只依赖“刚好订阅到了事件”。
 
 ## 10. 高风险边界
@@ -458,8 +454,7 @@ automation、logs 等事件。事件是失效通知或流通道，不替代持�
 1. `AGENTS.md`：长期产品规则、红线和路由。
 2. 本文：当前架构与数据流，必须给出源码入口。
 3. `.trellis/spec/`：修改具体模块时的细粒度契约。
-4. `.berth/tasks/`：阶段任务，不自动代表当前实现。
-5. `docs/REMOVED.md`：历史；其中路径默认已经不存在。
-6. README：当前用户可完成路径，不承担内部设计。
-7. 无法定位到当前 source、test 或 manifest 的架构声明，应删除、标为待核验或移入任务，
+4. `docs/REMOVED.md`：历史；其中路径默认已经不存在。
+5. README：当前用户可完成路径，不承担内部设计。
+6. 无法定位到当前 source、test 或 manifest 的架构声明，应删除、标为待核验或移入待办，
    不得用推测补全。

@@ -243,6 +243,18 @@ impl GuiControlSession {
         Ok(Self { reader, next_id: 2 })
     }
 
+    /// 借宿主连一台组网设备；成功后连接改作字节流，一并返回已预读的字节。
+    pub(crate) fn mesh_dial(
+        mut self,
+        params: &berth_control_proto::MeshDialParams,
+        budget: Duration,
+    ) -> Result<(BlockingLocalStream, Vec<u8>), GuiClientError> {
+        let request = RpcRequest::mesh_dial(self.next_request_id(), params);
+        let _: serde_json::Value = self.call_with_budget(request, budget)?;
+        let buffered = self.reader.buffer().to_vec();
+        Ok((self.reader.into_inner(), buffered))
+    }
+
     /// 分配连接内单调递增的请求 ID（1 已用于 `berth.hello`）。
     pub(crate) fn next_request_id(&mut self) -> u64 {
         let id = self.next_id;
@@ -283,8 +295,9 @@ impl GuiControlSession {
     pub(crate) fn call_workspace_probe<T: serde::de::DeserializeOwned>(
         &mut self,
         request: RpcRequest,
+        budget: Duration,
     ) -> Result<T, GuiClientError> {
-        self.call(request)
+        self.call_with_budget(request, budget)
             .map_err(GuiClientError::for_workspace_probe)
     }
 }
@@ -417,15 +430,15 @@ fn open_session(
     }
 }
 
+/// 问已运行的 GUI 的版本与进程号，不拉起。
+pub(crate) fn probe_status(cli_override: Option<&OsString>) -> Result<GuiStatus, GuiClientError> {
+    open_session(CAPABILITY_GUI_STATUS, cli_override, LaunchPolicy::ProbeOnly, None)?
+        .call(RpcRequest::gui_status(2))
+}
+
 /// `berth gui status`
 pub(crate) fn status(cli_override: Option<&OsString>, json: bool) -> Result<(), GuiClientError> {
-    let mut session = open_session(
-        CAPABILITY_GUI_STATUS,
-        cli_override,
-        LaunchPolicy::ProbeOnly,
-        None,
-    )?;
-    let status: GuiStatus = session.call(RpcRequest::gui_status(2))?;
+    let status = probe_status(cli_override)?;
     if json {
         let encoded = serde_json::to_string(&status).map_err(|error| {
             GuiClientError::protocol(format!("failed to encode status JSON: {error}"))
@@ -440,17 +453,48 @@ pub(crate) fn status(cli_override: Option<&OsString>, json: bool) -> Result<(), 
     Ok(())
 }
 
-/// 共享工作区必须由已运行的 GUI 校验调用终端，不回退到未绑定的文档读取。
-pub(crate) fn workspace_context(
-    params: berth_control_proto::WorkspaceContextParams,
-) -> Result<serde_json::Value, GuiClientError> {
+/// 首次抽取 PDF / Office 可能要几十秒，页面回话另有自己的上限。
+const CONTENT_BUDGET: Duration = Duration::from_secs(45);
+
+/// `content.list`：只问已运行的 GUI，不拉起。
+pub(crate) fn content(request: RpcRequest) -> Result<serde_json::Value, GuiClientError> {
     let mut session = open_session(
-        berth_control_proto::CAPABILITY_WORKSPACE_CONTEXT,
+        berth_control_proto::CAPABILITY_CONTENT,
         None,
         LaunchPolicy::ProbeOnly,
         None,
     )?;
-    session.call_workspace_probe(RpcRequest::workspace_context(2, params))
+    session.call_workspace_probe(request, CONTENT_BUDGET)
+}
+
+/// 页面卡死时要等两轮问话再加一次截图。
+const UI_INSPECT_BUDGET: Duration = Duration::from_secs(15);
+
+/// `ui.inspect`：用户眼前的界面。只问已运行的 GUI，不拉起。
+pub(crate) fn ui_inspect(cli_override: Option<&OsString>, screenshot: bool) -> Result<serde_json::Value, GuiClientError> {
+    let mut session = open_session(
+        berth_control_proto::CAPABILITY_UI_INSPECT,
+        cli_override,
+        LaunchPolicy::ProbeOnly,
+        None,
+    )?;
+    let request = RpcRequest::ui_inspect(session.next_request_id(), screenshot);
+    session.call_workspace_probe(request, UI_INSPECT_BUDGET)
+}
+
+/// 宿主卡住时不多等：答不上来本身就是结论。
+const HOST_STATE_BUDGET: Duration = Duration::from_secs(8);
+
+/// `host.state`：宿主此刻的内部状态。只问已运行的 GUI，不拉起。
+pub(crate) fn host_state(cli_override: Option<&OsString>) -> Result<serde_json::Value, GuiClientError> {
+    let mut session = open_session(
+        berth_control_proto::CAPABILITY_HOST_STATE,
+        cli_override,
+        LaunchPolicy::ProbeOnly,
+        None,
+    )?;
+    let request = RpcRequest::host_state(session.next_request_id());
+    session.call_workspace_probe(request, HOST_STATE_BUDGET)
 }
 
 /// 摘要要逐个解析会话：读取预算比普通查询宽。
@@ -616,6 +660,22 @@ pub(crate) fn parse_open_target(
     })
 }
 
+/// 请 GUI 打开文件，请求接收即返回（`accepted` 不代表打开完成）。
+pub(crate) fn open_file(
+    cli_override: Option<&OsString>,
+    target: &str,
+    explicit_line: Option<u32>,
+) -> Result<berth_control_proto::FileOpenResult, GuiClientError> {
+    let target = parse_open_target(target, explicit_line)?;
+    let mut session = open_session(
+        CAPABILITY_FILE_OPEN,
+        cli_override,
+        LaunchPolicy::AllowLaunch,
+        None,
+    )?;
+    session.call(RpcRequest::file_open(2, target.path, target.line))
+}
+
 /// `berth open <path>[:line] [--line N] [--wait] [--timeout S]`
 ///
 /// 无 `--wait`：请求接收即返回（`accepted` 不代表打开完成）。
@@ -629,27 +689,20 @@ pub(crate) fn open(
     timeout_secs: u64,
     json: bool,
 ) -> Result<(), GuiClientError> {
-    let target = parse_open_target(target, explicit_line)?;
-    let total = Duration::from_secs(timeout_secs);
-    let start = Instant::now();
-
     if !wait {
-        let mut session = open_session(
-            CAPABILITY_FILE_OPEN,
-            cli_override,
-            LaunchPolicy::AllowLaunch,
-            None,
-        )?;
-        let result: berth_control_proto::FileOpenResult =
-            session.call(RpcRequest::file_open(2, target.path.clone(), target.line))?;
+        let result = open_file(cli_override, target, explicit_line)?;
         if json {
             println!("{}", serde_json::to_string(&result).unwrap_or_default());
         } else if result.accepted {
             // accepted 只表示 GUI 已接收，不代表文件已打开（父契约 §2）。
-            println!("accepted {}", target.path);
+            println!("accepted {}", parse_open_target(target, explicit_line)?.path);
         }
         return Ok(());
     }
+
+    let target = parse_open_target(target, explicit_line)?;
+    let total = Duration::from_secs(timeout_secs);
+    let start = Instant::now();
 
     let deadline = start + total;
     let mut session = open_session(
@@ -923,7 +976,6 @@ fn map_rpc_error(error: RpcError) -> GuiClientError {
             RPC_INCOMPATIBLE_VERSION => ErrorKind::IncompatibleVersion,
             RPC_NOT_FOUND => ErrorKind::NotFound,
             RPC_DAEMON_UNAVAILABLE => ErrorKind::DaemonUnavailable,
-            berth_control_proto::RPC_STALE_SNAPSHOT => ErrorKind::StaleSnapshot,
             RPC_REJECTED => ErrorKind::Rejected,
             _ => return None,
         })
@@ -935,12 +987,6 @@ fn map_rpc_error(error: RpcError) -> GuiClientError {
 
     match kind {
         Some(ErrorKind::NotFound) => GuiClientError::not_found(error.message),
-        Some(ErrorKind::StaleSnapshot) => GuiClientError {
-            exit_code: crate::EXIT_TARGET_NOT_FOUND,
-            message: error.message,
-            kind: "stale_snapshot",
-            outcome_unknown: false,
-        },
         Some(ErrorKind::DaemonUnavailable) => GuiClientError {
             exit_code: crate::EXIT_DAEMON_UNAVAILABLE,
             message: error.message,
@@ -1301,18 +1347,6 @@ mod tests {
         server.join().expect("fixture server");
         let _ = std::fs::remove_file(socket);
         assert_eq!(status.pid, 123);
-    }
-
-    #[test]
-    fn stale_snapshot_is_typed() {
-        let error = map_rpc_error(RpcError {
-            code: berth_control_proto::RPC_STALE_SNAPSHOT,
-            message: "changed".into(),
-            data: None,
-        });
-        assert_eq!(error.exit_code, crate::EXIT_TARGET_NOT_FOUND);
-        assert_eq!(error.kind, "stale_snapshot");
-        assert!(!error.outcome_unknown);
     }
 
     #[cfg(unix)]

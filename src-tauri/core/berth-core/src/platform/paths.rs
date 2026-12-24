@@ -247,6 +247,35 @@ pub fn berth_logs_root() -> PathBuf {
     berth_app_data_subdir(LOGS_DIR_NAME)
 }
 
+/// Agent 可直接读的文字版（PDF、Office、网页等）的缓存目录，可随时整个删掉。
+/// 放在运行时目录，登出即清：`$BERTH_TMPDIR`（dev 实例）→ Linux 的 `$XDG_RUNTIME_DIR/berth`
+/// → 系统缓存目录（macOS `~/Library/Caches/berth`、Windows `%LOCALAPPDATA%\\berth`）。
+pub fn reading_copies_dir() -> PathBuf {
+    session_dir("reading")
+}
+
+/// `berth doctor` 的窗口截图，与 [`reading_copies_dir`] 同一处、同样登出即清。
+pub fn screenshots_dir() -> PathBuf {
+    session_dir("screenshots")
+}
+
+/// `berth_sessions` 整理好的会话，每个会话一个目录；同样登出即清。
+pub fn opened_sessions_dir() -> PathBuf {
+    session_dir("sessions")
+}
+
+fn session_dir(name: &str) -> PathBuf {
+    let root = std::env::var_os("BERTH_TMPDIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::runtime_dir().or_else(dirs::cache_dir).map(|dir| dir.join("berth")))
+        .unwrap_or_else(berth_app_data_root);
+    // 单元测试不碰真实目录。
+    #[cfg(test)]
+    let root = std::env::temp_dir().join(format!("berth-reading-{}", std::process::id())).join(root.file_name().unwrap_or_default());
+    root.join(name)
+}
+
 /// 决策模型（Jev）调用记录目录，跟数据库放一起：dev 实例与正式版各记各的。
 pub fn berth_decisions_root() -> PathBuf {
     berth_app_data_subdir("decisions")

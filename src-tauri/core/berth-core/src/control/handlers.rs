@@ -10,14 +10,13 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use berth_control_proto::{
     ErrorKind, FileOpenParams, FileOpenResult, FileOpenState, FileOpenWaitResult,
-    KnowledgeDigestParams, ProjectAddParams,
-    ProjectEntry, ProjectListParams, ProjectScope, RpcRequest, TargetBindingRef,
-    WorkspaceContextParams,
+    KnowledgeDigestParams, MeshDialParams, ProjectAddParams,
+    ProjectEntry, ProjectListParams, ProjectScope, RpcRequest,
 };
 use berth_project_core::service::catalog::{list_catalog, CatalogScope};
 
 use super::pending;
-use super::{ControlContext, TerminalSelection};
+use super::ControlContext;
 
 /// 事件名：CLI `berth open` 请求 GUI 在 main 窗口打开文件。
 pub const WORKSPACE_OPEN_FILE_EVENT: &str = "workspace://open-file";
@@ -30,6 +29,7 @@ pub const AGENT_CHANGED_EVENT: &str = "agent://changed";
 pub struct ControlDeps {
     pub db: Arc<crate::db::AppDatabase>,
     pub emitter: crate::event_bridge::EventEmitter,
+    pub data_dir: std::path::PathBuf,
     pub host: HostView,
 }
 
@@ -38,17 +38,8 @@ pub struct ControlDeps {
 pub struct HostView {
     /// 主窗口：不存在为 `None`，否则为是否可见。
     pub main_window: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
-    pub current_document: Arc<
-        dyn Fn() -> Option<Arc<crate::workspace_state::current_document::CurrentDocumentContextStore>>
-            + Send
-            + Sync,
-    >,
-    /// CLI 只取聚焦项，阅读区协作取可见集合。
-    pub current_terminal: Arc<dyn Fn() -> TerminalSelection + Send + Sync>,
     pub terminal_manager:
         Arc<dyn Fn() -> Option<crate::terminal::manager::TerminalManager> + Send + Sync>,
-    /// 拥有工作区状态的前端是否仍在前台（或在后台宽限期内）。
-    pub workspace_active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl HostView {
@@ -56,15 +47,33 @@ impl HostView {
         core: Arc<crate::Core>,
         main_window: impl Fn() -> Option<bool> + Send + Sync + 'static,
     ) -> Self {
-        let (b, c, d, e) = (core.clone(), core.clone(), core.clone(), core);
         Self {
             main_window: Arc::new(main_window),
-            current_document: Arc::new(move || Some(b.current_document.clone())),
-            current_terminal: Arc::new(move || c.current_terminal.get()),
-            terminal_manager: Arc::new(move || Some(d.terminals.clone_ref())),
-            workspace_active: Arc::new(move || e.workspace_presence.active()),
+            terminal_manager: Arc::new(move || Some(core.terminals.clone_ref())),
         }
     }
+}
+
+/// 连上对方最多等多久；短于调用方的 15 秒，让它拿到原因而不是自己超时。
+const MESH_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+pub(super) async fn mesh_dial(
+    request: &RpcRequest,
+    context: &ControlContext,
+) -> Result<berth_node::client::Link, (ErrorKind, String)> {
+    let params: MeshDialParams = serde_json::from_value(request.params.clone())
+        .map_err(|error| invalid_params(format!("invalid mesh.dial parameters: {error}")))?;
+    let deps = context.deps.as_ref().ok_or_else(|| internal("application is not ready"))?;
+    let target = params
+        .node_id
+        .parse()
+        .map_err(|error| invalid_params(format!("invalid node_id: {error}")))?;
+    let dial = crate::devices::dial_mesh_peer(&deps.data_dir, &params.self_node_id, target);
+    tokio::time::timeout(MESH_DIAL_TIMEOUT, dial)
+        .await
+        .map_err(|_| (ErrorKind::Timeout, "timed out connecting to the device".to_owned()))?
+        .map_err(|error| internal(error.to_string()))?
+        .ok_or_else(|| not_found("this Berth does not hold that mesh identity"))
 }
 
 type HandlerResult = Result<Value, (ErrorKind, String)>;
@@ -111,6 +120,17 @@ pub async fn browser_action(request: &RpcRequest) -> HandlerResult {
     handler(request.params.clone())
         .await
         .map_err(internal)
+}
+
+static WINDOW_CAPTURE: OnceLock<BrowserActionHandler> = OnceLock::new();
+
+/// 注册主窗口截图：参数 `{ path }`，画面写进这个还不存在的文件。没有桌面窗口的宿主不注册。
+pub fn register_window_capture(handler: BrowserActionHandler) {
+    let _ = WINDOW_CAPTURE.set(handler);
+}
+
+pub(super) fn window_capture() -> Option<&'static BrowserActionHandler> {
+    WINDOW_CAPTURE.get()
 }
 
 /// `gui.status`：只报告编译期版本与进程信息，不读数据库。
@@ -308,194 +328,6 @@ pub async fn file_open(request: &RpcRequest, context: &ControlContext) -> Handle
     }
 }
 
-fn visible_main(context: &ControlContext) -> Result<&ControlDeps, (ErrorKind, String)> {
-    let deps = context
-        .deps
-        .as_ref()
-        .ok_or_else(|| internal("workspace query requires runtime dependencies"))?;
-    let visible = (deps.host.main_window)().unwrap_or(false);
-    if !visible {
-        return Err(not_found("the main workspace window is not visible"));
-    }
-    if !(deps.host.workspace_active)() {
-        return Err(not_found(
-            "the Berth window has been in the background too long; bring it to the front and ask again",
-        ));
-    }
-    Ok(deps)
-}
-
-fn workspace_error(
-    error: crate::workspace_state::current_document::WorkspaceDocumentReadError,
-) -> (ErrorKind, String) {
-    use crate::workspace_state::current_document::WorkspaceDocumentReadError;
-    let kind = match &error {
-        WorkspaceDocumentReadError::InvalidParams(_)
-        | WorkspaceDocumentReadError::RangeUnavailable { .. } => ErrorKind::InvalidParams,
-        WorkspaceDocumentReadError::NotFound => ErrorKind::NotFound,
-        WorkspaceDocumentReadError::StaleSnapshot => ErrorKind::StaleSnapshot,
-    };
-    (kind, error.to_string())
-}
-
-/// 调用方终端必须正显示在主窗口：逐个对比可见终端的实时绑定，不信任调用者传入的项目或 pane 编号。
-pub async fn workspace_context(request: &RpcRequest, context: &ControlContext) -> HandlerResult {
-    let params: WorkspaceContextParams = decode_params(request)?;
-    params.validate().map_err(invalid_params)?;
-    let deps = visible_main(context)?;
-    let visible = (deps.host.current_terminal)().visible;
-    if visible.is_empty() {
-        return Err(not_found("no terminal is visible in the main window"));
-    }
-    let mut caller = None;
-    let mut lookup_error = None;
-    for id in visible {
-        match terminal_target_ref(deps, &id).await {
-            Ok(target_ref) if target_ref == params.target_ref => {
-                caller = Some(id);
-                break;
-            }
-            Ok(_) => {}
-            Err(error) => lookup_error = Some(error),
-        }
-    }
-    let Some(terminal_id) = caller else {
-        return Err(lookup_error
-            .unwrap_or_else(|| rejected("the calling terminal is not visible in the main window")));
-    };
-    let binding = TargetBindingRef::decode(&params.target_ref).map_err(invalid_params)?;
-    let manager = (deps.host.terminal_manager)()
-        .ok_or_else(|| internal("terminal manager is unavailable"))?;
-    let root = manager
-        .session_project_root(&binding.session)
-        .await
-        .ok_or_else(|| rejected("workspace project is unavailable"))?;
-    let store = (deps.host.current_document)()
-        .ok_or_else(|| internal("workspace document store is unavailable"))?;
-    let (path, _kind) = store
-        .workspace_target()
-        .ok_or_else(|| not_found("no visible text document"))?;
-    if !path.is_empty() {
-        // 本地磁盘文件必须严格做根目录与敏感文件隔离校验；空 path 仅代表纯内存/在线快照，绝不触碰磁盘。
-        let roots = [root, crate::platform::paths::knowledge_files_dir()];
-        if !shared_workspace_file(&roots, std::path::Path::new(&path)).await {
-            return Err(rejected("document is unavailable for workspace sharing"));
-        }
-        if let Some(job) = store.workspace_extraction() {
-            store.extract_workspace(job).await;
-        }
-    }
-    let result = store
-        .workspace_context(&path, &params)
-        .map_err(workspace_error)?;
-    visible_main(context)?;
-    if !(deps.host.current_terminal)().visible.contains(&terminal_id) {
-        return Err(rejected("the calling terminal is no longer visible"));
-    }
-    Ok(result)
-}
-
-/// 共享上下文比文件树的词法检查更严格：同时检查原路径、真实路径和文件类型。
-/// 路径须落在某个允许的根目录内，且原路径与真实路径落在同一个根下。
-async fn shared_workspace_file(roots: &[std::path::PathBuf], path: &std::path::Path) -> bool {
-    for root in roots {
-        if shared_under(root, path).await {
-            return true;
-        }
-    }
-    false
-}
-
-async fn shared_under(root: &std::path::Path, path: &std::path::Path) -> bool {
-    fn allowed(root: &std::path::Path, path: &std::path::Path) -> bool {
-        path.strip_prefix(root).is_ok_and(|rel| {
-            rel.components().all(|part| {
-                let std::path::Component::Normal(part) = part else {
-                    return false;
-                };
-                let name = part.to_string_lossy().to_ascii_lowercase();
-                !name.starts_with(".env")
-                    && !name.starts_with("id_rsa")
-                    && !name.starts_with("id_ed25519")
-                    && !name.ends_with(".pem")
-                    && !name.ends_with(".key")
-                    && !name.ends_with(".p12")
-                    && !name.ends_with(".pfx")
-                    && !matches!(
-                        name.as_str(),
-                        ".git"
-                            | ".ssh"
-                            | ".aws"
-                            | ".gnupg"
-                            | ".npmrc"
-                            | ".netrc"
-                            | ".git-credentials"
-                            | "credentials"
-                            | "credentials.json"
-                            | "secrets.json"
-                    )
-            })
-        })
-    }
-    if !root.is_absolute() || !allowed(root, path) {
-        return false;
-    }
-    let (Ok(root), Ok(path)) = (
-        tokio::fs::canonicalize(root).await,
-        tokio::fs::canonicalize(path).await,
-    ) else {
-        return false;
-    };
-    allowed(&root, &path)
-        && tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|meta| meta.is_file())
-}
-
-/// 查终端 ID 的实时 pane 绑定并编码成 targetRef；不读取终端正文。
-async fn terminal_target_ref(
-    deps: &ControlDeps,
-    terminal_id: &str,
-) -> Result<String, (ErrorKind, String)> {
-    let manager = (deps.host.terminal_manager)()
-        .ok_or_else(|| internal("terminal manager is unavailable"))?;
-    // 留出 control 写帧时间，避免 IPC 挂起时让 CLI 只看见断连。
-    let binding = tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        manager.current_binding(terminal_id),
-    )
-    .await
-    .map_err(|_| {
-        (
-            ErrorKind::Timeout,
-            "terminal binding lookup timed out".into(),
-        )
-    })?
-    .map_err(|error| match error {
-        crate::terminal::error::TerminalError::NotFound(_)
-        | crate::terminal::error::TerminalError::InstanceExpired(_) => {
-            not_found("selected terminal binding is no longer live")
-        }
-        crate::terminal::error::TerminalError::RuntimeUnavailable(_) => (
-            ErrorKind::DaemonUnavailable,
-            "terminal daemon is unavailable".into(),
-        ),
-        err @ crate::terminal::error::TerminalError::Incompatible(_) => {
-            (ErrorKind::IncompatibleVersion, err.to_string())
-        }
-        other => internal(other.to_string()),
-    })?;
-    TargetBindingRef {
-        version: 1,
-        daemon_instance: binding.daemon_instance,
-        session: binding.session.as_str().to_owned(),
-        pane_id: binding.pane_id.as_u32(),
-        generation: binding.generation,
-    }
-    .encode()
-    .map_err(invalid_params)
-}
-
 fn decode_params<T: serde::de::DeserializeOwned>(
     request: &RpcRequest,
 ) -> Result<T, (ErrorKind, String)> {
@@ -526,37 +358,6 @@ fn app_error_to_kind(error: crate::app_error::AppCommandError) -> (ErrorKind, St
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn workspace_sharing_rejects_sensitive_missing_and_escaped_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        std::fs::create_dir(&root).unwrap();
-        let normal = root.join("file.rs");
-        let secret = root.join(".env.local");
-        let outside = dir.path().join("other.rs");
-        assert!(!shared_workspace_file(std::slice::from_ref(&root), &normal).await);
-        for path in [&normal, &secret, &outside] {
-            std::fs::write(path, "").unwrap();
-        }
-        assert!(shared_workspace_file(std::slice::from_ref(&root), &normal).await);
-        assert!(!shared_workspace_file(std::slice::from_ref(&root), &secret).await);
-        assert!(!shared_workspace_file(std::slice::from_ref(&root), &outside).await);
-        // 多个允许根：资料目录里的文件可读，敏感名照样拦。
-        let library = dir.path().join("library");
-        std::fs::create_dir(&library).unwrap();
-        let original = library.join("paper.pdf");
-        std::fs::write(&original, "").unwrap();
-        let roots = [root.clone(), library.clone()];
-        assert!(shared_workspace_file(&roots, &original).await);
-        assert!(!shared_workspace_file(&roots, &outside).await);
-        #[cfg(unix)]
-        for (i, target) in [outside, secret].iter().enumerate() {
-            let link = root.join(format!("alias{i}"));
-            std::os::unix::fs::symlink(target, &link).unwrap();
-            assert!(!shared_workspace_file(std::slice::from_ref(&root), &link).await);
-        }
-    }
-
     #[test]
     fn file_open_rejects_relative_and_missing_paths() {
         let context = ControlContext::current();
@@ -576,25 +377,6 @@ mod tests {
             .expect_err("directory must be rejected");
         // /tmp 存在但不是文件 → not_found（而非 internal 的缺 deps）。
         assert_eq!(error.0, ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn workspace_queries_reject_invalid_params_before_accessing_window_state() {
-        let context = ControlContext::current();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime");
-        // 参数非法时在读窗口状态前就拒绝（裸 context 没有 deps，走到窗口检查会变成 internal）。
-        let request = RpcRequest::new(
-            1,
-            berth_control_proto::METHOD_WORKSPACE_CONTEXT,
-            serde_json::json!({"targetRef": "x", "paneIndex": 0}),
-        );
-        let error = runtime
-            .block_on(workspace_context(&request, &context))
-            .expect_err("unknown fields are rejected");
-        assert_eq!(error.0, ErrorKind::InvalidParams);
     }
 
     #[test]

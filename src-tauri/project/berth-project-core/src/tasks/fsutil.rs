@@ -5,12 +5,10 @@ use std::io::Write;
 use std::path::Path;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::{TaskError, TaskResult};
 
 pub(crate) const MAX_JSON_BYTES: u64 = 512 * 1024;
-pub(crate) const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(crate) fn read_bounded(path: &Path, limit: u64) -> TaskResult<Vec<u8>> {
     let meta = fs::symlink_metadata(path).map_err(|error| match error.kind() {
@@ -40,11 +38,6 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> TaskResult<Vec<u8>> {
             format!("Cannot read {}: {error}", path.display()),
         )
     })
-}
-
-pub(crate) fn read_text(path: &Path, limit: u64) -> TaskResult<String> {
-    String::from_utf8(read_bounded(path, limit)?)
-        .map_err(|_| TaskError::new("invalid_input", format!("Not UTF-8: {}", path.display())))
 }
 
 /// 读 JSON；文件不存在时返回 `None`。
@@ -109,34 +102,6 @@ pub(crate) fn lock(path: &Path) -> TaskResult<File> {
     let handle = OpenOptions::new().create(true).append(true).open(path)?;
     handle.lock()?;
     Ok(handle)
-}
-
-pub(crate) fn etag(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("\"sha256-{hex}\"")
-}
-
-/// 小写、非字母数字连成 `-`、最长 80；与旧脚本同一规则（目录名、worktree 路径都用它）。
-pub(crate) fn slugify(value: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for ch in value.trim().chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
-            out.push(ch);
-            dash = false;
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true;
-        }
-    }
-    let trimmed: String = out.trim_end_matches('-').chars().take(80).collect();
-    let trimmed = trimmed.trim_end_matches('-').to_owned();
-    if trimmed.is_empty() {
-        "task".to_owned()
-    } else {
-        trimmed
-    }
 }
 
 /// 任务目录名 / 群名的合法字符（沿用旧脚本的正则）。

@@ -3,12 +3,10 @@ import { describe, expect, it, vi } from "vitest"
 import {
   buildAgentPaneRows,
   countAttention,
-  interruptKeyFor,
   paneAgentState,
   paneFolderId,
   sameTerminalDescriptor,
 } from "@/lib/terminal/agent-panes"
-import type { AgentProfileSummary } from "@/lib/transport/launchbar"
 import type { TerminalAgentSignal, TerminalDescriptor } from "@/lib/types"
 
 function pane(
@@ -146,17 +144,6 @@ describe("agent panes", () => {
     expect(idle[0].since).toBe(9_000)
     const attention = buildAgentPaneRows([pane("a", "attention")], idle, 9_500)
     expect(attention[0].since).toBe(100_000)
-  })
-
-  it("falls back to Escape when interruptKey is not declared", () => {
-    const agents = [
-      { id: "demo", name: "Demo", interruptKey: "C-c" },
-      { id: "plain", name: "Plain", interruptKey: null },
-    ] as AgentProfileSummary[]
-    expect(interruptKeyFor("demo", agents)).toBe("C-c")
-    expect(interruptKeyFor("plain", agents)).toBe("Escape")
-    expect(interruptKeyFor("missing", agents)).toBe("Escape")
-    expect(interruptKeyFor(null, agents)).toBe("Escape")
   })
 
   it("compares descriptors shallowly without replacing descriptor reference when unchanged", () => {

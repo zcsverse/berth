@@ -91,6 +91,24 @@ declare module "berth" {
     readonly locale: string
   }
 
+  /** 划词结果面板底部的自定义脚本按钮。 */
+  export interface SelectionActionFooterAction {
+    id: string
+    title: string
+    /** 执行完成后显示的文案（如「已收藏」）。 */
+    doneTitle?: string
+    icon?: "bookmark" | "star" | "check" | "sparkles" | "volume"
+    /** 包内脚本路径，默认导出函数收 `input`。 */
+    script: string
+    input?: unknown
+    /** 初始即处于已完成态（如已收藏）。 */
+    done?: boolean
+    /** 为 true 时执行完成后恢复可点状态，适用于朗读等可重复触发动作。 */
+    repeatable?: boolean
+    /** 为 true 时在结果面板展示后自动触发一次（如开启自动朗读）。 */
+    autoRun?: boolean
+  }
+
   /** `contributes.selectionAction` 的脚本返回：宿主用原生面板渲染。 */
   export interface SelectionActionResult {
     text: string
@@ -100,6 +118,8 @@ declare module "berth" {
     meta?: string
     /** 是否在面板右下角显示「设置」按钮（仅在插件声明 `contributes.settings` 时生效，默认 true）。 */
     openSettings?: boolean
+    /** 面板底部的自定义脚本动作按钮（如「收藏」）。 */
+    actions?: SelectionActionFooterAction[]
   }
 
   /** `contributes.view` 第 1 层 `script` 的默认导出：返回视图数据，宿主用原生组件渲染。 */
@@ -210,13 +230,12 @@ declare module "berth" {
     readonly name: string
     /** 主成员目录（项目的默认主 checkout）。 */
     readonly home: string
-    /** main 与各 worktree，主成员在前。stale：目录不在或已不在 git 列表里；temporary：自动化运行或已结束的群。 */
+    /** main 与各 worktree，主成员在前。stale：目录不在或已不在 git 列表里。 */
     readonly checkouts: readonly {
       readonly path: string
       readonly branch: string | null
       readonly main: boolean
       readonly stale: boolean
-      readonly temporary: boolean
       /** 在这个检出里跑的 Agent（插件 id 与终端短名）。 */
       readonly agents: readonly {
         readonly agent: string
@@ -231,7 +250,7 @@ declare module "berth" {
     readonly inputs: LaunchInputs
     readonly expert: Expert | null
     /**
-     * 专家的全部资产，按类型分组（没选专家时为空）。skills / mcp / plugins 与 `expert` 同源，
+     * 专家的全部资产，按类型分组（没选专家时只有 Berth 自己的 MCP）。skills / mcp / plugins 与 `expert` 同源，
      * 但 plugins 未筛；prompt 是提示词文件（正文在 `expert.prompt`，至多一项）；
      * 其余类型来自专家表开放字段。旧宿主没有这个字段。
      */
@@ -248,8 +267,20 @@ declare module "berth" {
      * 要不要交给 `--add-dir`、参考是否只读、有 Agent 在跑的检出给不给写，由插件决定。
      */
     readonly project: ProjectView | null
-    /** Berth 能力索引，追加进系统提示词；取不到为空串。 */
-    readonly brief: string
+    /**
+     * 本次会话要挂的全部 MCP（环境变量已展开）：专家的加 Berth 自己的 `berth`，选不选专家都有。
+     * 只写进会话临时配置，不改 Agent 全局配置。旧宿主没有：`ctx.mcp ?? ctx.expert?.mcp ?? {}`。
+     */
+    readonly mcp: Readonly<Record<string, unknown>>
+    /**
+     * 专家记忆的索引（`source` 是 `MEMORY.md` 路径，还没有记忆时 `text` 为空串），追加进系统提示词；
+     * 正文由 Agent 经 expert-memory MCP 按需读。没有专家记忆为 null。
+     */
+    readonly memory: {
+      readonly name: string
+      readonly source: string
+      readonly text: string
+    } | null
     /** 无人值守（定时任务）：没人能点确认框。 */
     readonly unattended: boolean
     /** 透明远程工作环境上下文；本机启动时为 undefined。 */
@@ -454,34 +485,6 @@ declare module "berth" {
     open(path: string): Promise<void>
   }
 
-  export interface TaskSummary {
-    readonly id: string
-    readonly title: string
-    readonly status: string
-    readonly currentStep: string | null
-  }
-
-  export interface TaskDetail extends TaskSummary {
-    readonly body: string
-    readonly steps: ReadonlyArray<{
-      readonly id: string
-      readonly text: string
-      readonly done: boolean
-    }>
-  }
-
-  /** tasks@1 · 两者 · 权限 `tasks`。与任务页、`berth task` 同一份数据。 */
-  export interface TasksApi {
-    list(): Promise<TaskSummary[]>
-    get(id: string): Promise<TaskDetail>
-    create(input: {
-      title: string
-      slug?: string
-      description?: string
-    }): Promise<TaskSummary>
-    open(id: string): Promise<void>
-  }
-
   /**
    * sessions@1 · 页面 · 无需权限。会话列表用 `berth project <根> session ls --json`（权限 `process`）；
    * `open` 只把会话开到工作区标签给用户看，内容不回页面。
@@ -680,6 +683,8 @@ declare module "berth" {
     method?: string
     headers?: Record<string, string>
     body?: string
+    /** 响应体解码方式；二进制数据（如音频、图片）传 `"base64"`。默认 `"text"`。 */
+    responseType?: "text" | "base64"
     /** 单次尝试的超时，默认 30000。 */
     timeoutMs?: number
     /**
@@ -693,6 +698,8 @@ declare module "berth" {
     status: number
     headers: Record<string, string>
     text: string
+    /** 仅 `responseType: "base64"` 时返回原始响应字节的 Base64 编码。 */
+    base64?: string
   }
 
   /** http@1 · 脚本 · 权限 `network`。运行被取消时进行中的请求 reject `cancelled`。 */
@@ -863,7 +870,6 @@ declare module "berth" {
     readonly process: ProcessApi
     readonly fs: FsApi
     readonly files: FilesApi
-    readonly tasks: TasksApi
     readonly sessions: SessionsApi
     readonly knowledge: KnowledgeApi
     readonly agent: AgentApi

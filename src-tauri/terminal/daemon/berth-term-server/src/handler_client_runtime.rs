@@ -309,7 +309,20 @@ pub(in crate::handler) fn client_environment_snapshot(
         return launched_as_hidden_daemon().then(current_process_environment_snapshot);
     }
 
-    process::environment(requester_pid)
+    process::environment(requester_pid).map(without_session)
+}
+
+/// 发起方可能是某个 Agent 会话里的 berth，或从那里拉起的宿主：会话自己的变量不带进新终端。
+/// 读到的是它 exec 时的环境，它自己启动后清理过也看不出来，所以在这里做。
+pub(in crate::handler) fn without_session(
+    environment: HashMap<String, String>,
+) -> HashMap<String, String> {
+    berth_term_os::launch_env::without_session(
+        environment.into_iter().map(|(name, value)| (name.into(), value.into())),
+    )
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+    .collect()
 }
 
 pub(in crate::handler) fn effective_client_terminal_context(

@@ -12,7 +12,6 @@ import {
   Check,
   ChevronDown,
   Cpu,
-  Eye,
   Globe,
   Lock,
   MessagesSquare,
@@ -42,8 +41,6 @@ export interface LaunchbarComponentProps {
   item: LaunchbarItem
   value: string | null
   onChange: (value: string) => void
-  /** 查看动态选项对应的只读内容；空值选项不展示。 */
-  onInspect?: (value: string) => void
   /** 选项列表在原位展开（融入侧栏），而不是浮层弹出。 */
   inline?: boolean
 }
@@ -94,13 +91,11 @@ function useLaunchbarTranslations() {
     return {
       search: t("launchbarSearch"),
       noMatches: t("launchbarNoMatches"),
-      view: t("launchbarViewSession"),
     }
   } catch {
     return {
       search: "Search options…",
       noMatches: "No matching options",
-      view: "View",
     }
   }
 }
@@ -109,7 +104,6 @@ export function LaunchbarSelect({
   item,
   value,
   onChange,
-  onInspect,
   inline = false,
 }: LaunchbarComponentProps) {
   const [open, setOpen] = useState(false)
@@ -120,12 +114,8 @@ export function LaunchbarSelect({
   const listRef = useRef<HTMLDivElement>(null)
   const { contentRef, onPointerDownOutside, onFocusOutside } =
     useScrollbarSafeDismiss()
-  const {
-    search: searchPlaceholder,
-    noMatches: noMatchesText,
-    view: viewLabel,
-  } = useLaunchbarTranslations()
-  const canInspect = typeof onInspect === "function"
+  const { search: searchPlaceholder, noMatches: noMatchesText } =
+    useLaunchbarTranslations()
 
   const options = useMemo(() => item.options ?? [], [item.options])
   const selectedOption = useMemo(
@@ -298,7 +288,6 @@ export function LaunchbarSelect({
             const isSelected = option.value === value
             const isHighlighted = index === activeIndex
             const { primary, secondary } = parseOptionLabel(option.label)
-            const showInspect = canInspect && option.value !== ""
             return (
               <div
                 key={option.value || "__new__"}
@@ -338,23 +327,6 @@ export function LaunchbarSelect({
                     />
                   )}
                 </button>
-                {showInspect ? (
-                  <button
-                    type="button"
-                    aria-label={viewLabel}
-                    title={viewLabel}
-                    onClick={(event) => {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      onChange(option.value)
-                      onInspect(option.value)
-                      setOpen(false)
-                    }}
-                    className="mr-1 shrink-0 rounded-md p-1 text-muted-foreground hover:bg-background/60 hover:text-foreground"
-                  >
-                    <Eye className="size-3.5" strokeWidth={2} />
-                  </button>
-                ) : null}
               </div>
             )
           })

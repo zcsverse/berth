@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use base64::Engine;
 use serde_json::{json, Map, Value};
 
 use crate::rpc::{env_param, opt_str_param, str_param, ApiError, ApiResult, Host, Reason};
@@ -117,7 +118,14 @@ fn fetch_first(params: &Value, cancel: &AtomicBool) -> ApiResult {
     Err(last_error.unwrap_or_else(|| ApiError::new(Reason::Internal, "all requests failed")))
 }
 
-/// 一个请求的参数（`fetch` 的 `{url, method, headers, body, timeoutMs, retry}`）。
+/// 响应体解码方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseType {
+    Text,
+    Base64,
+}
+
+/// 一个请求的参数（`fetch` 的 `{url, method, headers, body, timeoutMs, retry, responseType}`）。
 struct Spec {
     url: String,
     method: reqwest::Method,
@@ -126,6 +134,7 @@ struct Spec {
     timeout: Duration,
     attempts: u32,
     max_wait: Duration,
+    response_type: ResponseType,
 }
 
 impl Spec {
@@ -137,6 +146,15 @@ impl Spec {
         let method = opt_str_param(params, "method")?.unwrap_or("GET");
         let method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|_| ApiError::invalid(format!("bad method {method}")))?;
+        let response_type = match opt_str_param(params, "responseType")? {
+            None | Some("text") => ResponseType::Text,
+            Some("base64") => ResponseType::Base64,
+            Some(other) => {
+                return Err(ApiError::invalid(format!(
+                    "bad responseType {other} (expected text or base64)"
+                )))
+            }
+        };
         let retry = &params["retry"];
         Ok(Self {
             url: url.to_owned(),
@@ -152,6 +170,7 @@ impl Spec {
                 .as_u64()
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_MAX_WAIT),
+            response_type,
         })
     }
 }
@@ -258,14 +277,28 @@ fn send(client: &reqwest::blocking::Client, spec: &Spec) -> Sent {
             false,
         ));
     }
-    Ok((
-        json!({
+    let body_json = match spec.response_type {
+        ResponseType::Text => json!({
             "status": status,
             "headers": headers,
             "text": String::from_utf8_lossy(&bytes),
         }),
-        retry_after,
-    ))
+        ResponseType::Base64 => {
+            // 非 2xx 时一并附上可读错误文本，方便插件诊断接口报错。
+            let text = if (200..300).contains(&status) {
+                String::new()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            json!({
+                "status": status,
+                "headers": headers,
+                "text": text,
+                "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            })
+        }
+    };
+    Ok((body_json, retry_after))
 }
 
 #[cfg(test)]
@@ -377,5 +410,37 @@ mod tests {
         assert_eq!(reply["index"], 2);
         assert_eq!(reply["status"], 200);
         assert_eq!(reply["text"], "ok");
+    }
+
+    #[test]
+    fn http_fetch_base64_preserves_binary_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let payload: &[u8] = &[0x00, 0xff, 0x49, 0x44, 0x33, 0x80];
+        let payload_vec = payload.to_vec();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_vec.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_vec);
+            }
+        });
+        let url = format!("http://{address}/clip.mp3");
+        let reply = fetch(
+            &json!({ "url": url, "responseType": "base64" }),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(reply["status"], 200);
+        assert_eq!(reply["text"], "");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(reply["base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, payload);
     }
 }

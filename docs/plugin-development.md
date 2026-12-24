@@ -14,7 +14,7 @@
 | 位置 | 用途 |
 |---|---|
 | `plugins/<id>/`（本仓库） | 官方插件源码；不随 Berth 安装，用 `berth tools install` 装 |
-| `$BERTH_HOME/tools/<id>/` | 运行时读取的位置（正式版 `~/.berth`，dev 实例 `~/.berth-dev`） |
+| 插件目录下的 `<id>/` | 运行时读取的位置：缺省 `$BERTH_HOME/tools`，可用 `berth tools dir <目录>` 改 |
 | `$BERTH_HOME/state/<id>/` | 插件自己的数据（`berth.storage.dir`），第一次写入时创建；**插件包目录只读，不往里写** |
 
 脚本是 JavaScript（ES2023 模块），由 berth-cli 内嵌的 QuickJS 运行：用户不用装 Node / Python，
@@ -109,7 +109,10 @@ export default {
   async launch(ctx) {
     const args = []
     if (ctx.expert?.prompt) args.push("--system-prompt", ctx.expert.prompt)
-    if (ctx.brief) args.push("--append-system-prompt", ctx.brief)
+    // 选不选专家都有：专家的 MCP 加 Berth 自己的
+    const config = `${ctx.paths.tmp}/mcp.json`
+    await berth.fs.writeText(config, JSON.stringify({ mcpServers: ctx.mcp }), { mode: 0o600 })
+    args.push("--mcp-config", config)
     ctx.plan({ expert: ctx.expert?.id ?? null })
     return await berth.process.run("aider", [...args, ...ctx.args])
   },
@@ -127,7 +130,8 @@ export default {
 - 读好专家表（`ctx.expert`）：`prompt` 是正文、`skills` / `plugins` 是 `{name, path}`、`mcp` 里的
   `$ENV` 已展开、`plugins` 已按你的 `isNativePlugin` 筛过；
 - 读取并删除一次性服务商档案（`ctx.provider`）；
-- 加载 `$BERTH_HOME/.env`、导出 `BERTH_AGENT_TTY`、取好 Berth 能力索引（`ctx.brief`）；
+- 备好本次会话要挂的 MCP（`ctx.mcp`：专家的加 `mcp/berth.json`）、读好专家记忆索引（`ctx.memory`）；
+- 加载 `$BERTH_HOME/.env`、导出 `BERTH_AGENT_TTY`；
 - 建好 0700 临时目录 `ctx.paths.tmp`，`launch` 结束后删除。
 
 所以插件只写「这个 CLI 怎么接收这些东西」。
@@ -150,12 +154,13 @@ export default {
 | `ctx.expert` | 专家或 `null` |
 | `ctx.provider` | 服务商或 `null`（`null` = 用 Agent 自己的登录）。`id` 是档案 id；`models[0]` 是选中模型；`endpoint("chat")` 取地址和 Key |
 | `ctx.providers` | 群组 ACP 成员选了服务商时：本 Agent 能用的全部服务商（含选中那家，各自经 Berth 代理、`model` 为 `null`），其余启动为空数组。都写进会话、`acp()` 返回 `modelOption`，群里换服务商 / 模型就能不重启（见 `agent-contracts.md`「群内切换」） |
-| `ctx.project` | 启动目录所在项目的成员或 `null`：`{ name, home, checkouts[], references[] }`，同 `berth project . member ls --json`。检出带 `path`、`branch`、`main`、`stale`、`temporary`、`agents`（在跑的 Agent）。交不交给 `--add-dir`、参考是否只读、有 Agent 在跑的检出给不给写，由插件决定；Berth 不做沙箱 |
-| `ctx.brief` | 追加进系统提示词的 Berth 说明，可能为空串 |
-| `ctx.unattended` | 定时任务无人值守启动 |
+| `ctx.project` | 启动目录所在项目的成员或 `null`：`{ name, home, checkouts[], references[] }`，同 `berth project . member ls --json`。检出带 `path`、`branch`、`main`、`stale`、`agents`（在跑的 Agent）。交不交给 `--add-dir`、参考是否只读、有 Agent 在跑的检出给不给写，由插件决定；Berth 不做沙箱 |
+| `ctx.mcp` | 本次会话要挂的全部 MCP（`$ENV` 已展开）：专家的加 Berth 自己的 `berth`，选不选专家都有。只写会话临时配置。`berth` 靠 `BERTH_*` 环境变量认数据目录与窗口，Agent 不把环境传给 MCP 的要显式放行（见 `plugins/codex/launch.js`） |
+| `ctx.memory` | 专家记忆索引 `{ name, source, text }` 或 `null`，`text` 追加进系统提示词；还没有记忆时为空串 |
+| `ctx.unattended` | 定时待办启动，没人在旁边点确认：信任启动目录；没选的启动项已按 `launchbar.json` 的 `unattended` 填好 |
 | `ctx.paths` | `package`（只读）、`tmp`、`cwd`、`home` |
-| `ctx.hookCommand(event)` | 接到 Agent 原生 hook 上的命令（群组状态）；静默、永不失败 |
-| `ctx.assets` | 专家全部资产按类型分组：`{ prompt, skills, mcp, plugins, 开放类型… }`，每项 `{ name, path, spec? }` |
+| `ctx.hookCommand(event)` | 接到 Agent 原生 hook 上的命令（终端状态）；静默、永不失败 |
+| `ctx.assets` | 专家全部资产按类型分组（没选专家时只有 Berth 的 MCP）：`{ prompt, skills, mcp, plugins, 开放类型… }`，每项 `{ name, path, spec? }` |
 | `ctx.report([{kind, id, status, reason?, source?}])` | 报告每项资产的结果（`applied` / `converted` / `skipped` / `isolated` / `kept` / `unknown`），可多次调用；没报告的资产显示为未处理 |
 | `ctx.plan({...})` | 记录本次装配了什么，进启动清单「计划」一栏 |
 
@@ -193,12 +198,37 @@ Berth 直接读 Agent **自己写的**会话文件，插件不转写、不复制
    例子见 `plugins/agy/sessions.json`）。
 
 还表达不了的存储形态，扩展声明格式（宿主改一次，所有插件可用），不要在插件里写同步脚本。
-写完用 `berth project <项目> session ls --agent <id>` 和 `session show <会话 id>` 核对。
+写完用 `berth session ls --all --agent <id>` 和 `berth session show <会话 id>` 核对。
+
+**声明要能被旧版 Berth 读**：正式版与开发版可能共用同一份插件。已有字段的类型和含义不改（字符串不改成数组，也不往已有的列表里加值来改变结果），
+新能力只加新字段，旧版会忽略它：`locate` 之外的位置写 `locateAlso`，后补的注入前缀写 `injected.morePrefixes`，
+参数里可能夹着补丁的写 `patchWithin`，其余写进 `log`。改完用已安装的正式版核对，结果要与不带这个变量时相同：
+`BERTH_TOOLS_DIR=<仓库>/plugins /opt/Berth/resources/bin/berth project <项目> session ls --agent <id>`。
+
+**让 Agent 能完整分析会话**：`berth_sessions` 的 `open`（命令行 `berth session show <会话 id> --open`）把会话整理成
+目录、分段的完整对话（每步带摘录）和每步的参数与返回。先只写 `message` 与 `tools`，挑最大的、压缩过的、派过子 Agent 的几个会话各开一次，
+照开头 `Not covered` 里写的补，直到 `records Berth does not recognize` 消失：
+
+| 看到什么 | 在 `sessions.json` 里补什么 |
+|---|---|
+| 认不出的类型，内容有用 | `log.rows` 加一条：`when` 是 JSON pointer → 条件（值、值的列表、`true`/`false` 有没有、`{"prefix": […]}`），`as` 是 `user` / `agent` / `note`（注入、通知，不算用户说的）/ `summary`（压缩摘要）/ `call` / `result` / `ignore`；再写 `text`、`id`、`name`、`input`、`output`、`failed` 各在哪。从上到下第一条命中的生效，`more: true` 的只取一部分、其余照常读 |
+| 认不出的类型，与内容无关 | 逐个列进 `log.ignore`，不要用一条规则盖住一片：以后多出来的类型才看得见。类型名由 `log.types` 的几个位置拼成 |
+| 系统注入算成了用户发言 | `message.injected`；已发布过的声明补在 `morePrefixes` |
+| 没记成败 | 返回里有固定字样就写 `log.marks`（从上到下第一条出现的生效，`markWithin` 限定只看开头多少字）；真没记就留着这句说明 |
+| 用途不明的工具 | `tools`：`kind` 与路径、命令、改动前后各在哪；改动文件、提交、步骤之间的关联，以及对话里每步留多少，都靠它算 |
+| 返回没有对应的调用 | 不记调用 id、并行调用都在同一条记录里：`log.callsTogether`；写文件不按顺序：`log.order` |
+
+其余按需：`log.file`（同目录有记得更全的文件）、`log.children`（子会话的文件、父会话 id、派活时的名字；不写就从派活那步的
+返回里找能打开的会话 id，但 `find` 没法把子会话归到主会话那一行）、`log.inherited`（子会话开头照抄了父会话）、`log.continues`（一个会话接着写在另一个文件里）、
+`log.compaction`（压缩记在另一个文件里）。字段含义见 `berth-tool-core/src/session_events.rs`。
+
+最后在 `src-tauri/terminal/cli/berth-cli/fixtures/sessions/<id>/` 放一份很小的样例：内容自己编，字段结构照真实文件，情节与其他几份相同。
+共用测试 `every_declared_agent_reads_completely` 会读它；声明了 `sessions.json` 却没有样例会失败。
 
 ### 4.6 群组 ACP 模式 `acp(ctx)`
 
 要让 Agent 进群，`tool.json` 声明 `contributes.agent.acp: true`，`launch.js` 再导出 `acp(ctx)`，返回适配器怎么起（字段见 `docs/agent-contracts.md`「群组 ACP 模式」）。
-专家、服务商、`ctx.brief` 的装配与 `launch` 相同，差别只在不 `run`，而是把命令交给群组运行时：
+专家、服务商、`ctx.mcp` 的装配与 `launch` 相同，差别只在不 `run`，而是把命令交给群组运行时：
 
 ```js
 async acp(ctx) {
@@ -271,12 +301,16 @@ berth terminal capture -t <终端>                         # 看 Agent 输出（
 berth tools run <id> private/x.js [参数]                 # 单独跑包内脚本
 ```
 
-开发本仓库的官方插件时，**不要直接改正式版 `~/.berth/tools`**：
+开发本仓库的官方插件时，让正式版和开发版直接用源码这一份（各自执行一次，记在 `$BERTH_HOME/plugins.json`）：
 
-1. 改 `plugins/<id>/`；
-2. 备份并替换 dev 实例的副本：`cp -a ~/.berth-dev/tools/<id> /tmp/<id>-backup && rm -rf ~/.berth-dev/tools/<id> && cp -a plugins/<id> ~/.berth-dev/tools/<id>`；
-3. 用 `scripts/dev-trial berth …` 跑上面的命令（走 dev 实例的 CLI 与 termd）；
-4. 改了宿主接口（`src-tauri/tool/berth-plugin-api/`）后先 `pnpm tauri:prepare-sidecars` 重建 dev 的 berth-cli。
+```bash
+berth tools dir <仓库>/plugins
+```
+
+- 改完即对两边生效，下次启动 Agent 就用新的；带 `src/vite.config.mjs` 的页面插件改源码后先 `node scripts/build-plugins.mjs <id>`；
+- 正式版的 Berth 比源码旧，声明文件只加新字段，不改原有字段的类型和含义；
+- 进了 git 的插件不能在 Berth 里更新或卸载（会换掉没提交的改动），不想用就停用；
+- 只在本机用、不进仓库的插件也可以放这里，加进 `.git/info/exclude`。
 
 验收至少覆盖：`check` clean；启动清单（`$BERTH_HOME/run/launches/`）里每项资产都有结果，没有未处理项；发一句话能收到回复；退出后会话目录已删除。
 

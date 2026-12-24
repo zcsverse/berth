@@ -99,7 +99,8 @@ export async function loadHighlights(
   try {
     const preview = await readFilePreview(
       file.rootPath,
-      marksSidecarPath(file.path)
+      marksSidecarPath(file.path),
+      { expectedError: "not_found" }
     )
     return parseMarks(preview.content).highlights
   } catch {

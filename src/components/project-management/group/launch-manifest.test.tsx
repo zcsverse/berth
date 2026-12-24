@@ -20,7 +20,6 @@ const manifest: LaunchManifest = {
   expert: { id: "dev", name: "Dev" },
   provider: null,
   prompt: { file: "/h/prompts/dev.md", hash: "sha256:abc", text: "be terse" },
-  brief: 0,
   declared: [],
   report: [
     { kind: "prompt", id: "dev", status: "applied" },

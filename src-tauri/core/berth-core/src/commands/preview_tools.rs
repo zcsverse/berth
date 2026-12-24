@@ -2,6 +2,7 @@
 //! 以及 Office 实时预览（watch）命令。程序名、后缀、参数、安装脚本都来自插件
 //! （`berth_tool_core::file_tools`），这里不写死任何工具。
 
+use crate::call_steps::{TimedOutput, TimedSend};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -116,7 +117,7 @@ async fn detect(tool: &FileTool) -> PreviewToolInfo {
     };
     let (version, runtime_error) = match tokio_command(&path)
         .args(&tool.install.version)
-        .output()
+        .timed_output()
         .await
     {
         Ok(output) if output.status.success() => {
@@ -296,7 +297,7 @@ async fn fetch_latest(source: &Latest) -> Result<String, String> {
             );
             let body: serde_json::Value = client
                 .get(url)
-                .send()
+                .timed_send()
                 .await
                 .and_then(|r| r.error_for_status())
                 .map_err(|e| format!("npm registry: {e}"))?
@@ -312,7 +313,7 @@ async fn fetch_latest(source: &Latest) -> Result<String, String> {
         Latest::Github(repo) => {
             let response = client
                 .head(format!("https://github.com/{repo}/releases/latest"))
-                .send()
+                .timed_send()
                 .await
                 .and_then(|r| r.error_for_status())
                 .map_err(|e| format!("GitHub: {e}"))?;

@@ -206,13 +206,13 @@ pub fn complete(id: u64, outcome: OpenFileOutcome) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// 全局注册表是单例：测试串行执行，各自从空表开始。
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn isolated() -> std::sync::MutexGuard<'static, ()> {
+    pub(in crate::control) fn isolated() -> std::sync::MutexGuard<'static, ()> {
         let guard = TEST_LOCK.lock().expect("test lock");
         registry()
             .lock()

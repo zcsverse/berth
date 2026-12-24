@@ -51,7 +51,8 @@ describe("loadHighlights", () => {
     expect(loaded[0]).toMatchObject({ page: 1, quote: "selected text" })
     expect(api.readFilePreview).toHaveBeenCalledWith(
       "/repo",
-      "docs/paper.pdf.marks.json"
+      "docs/paper.pdf.marks.json",
+      { expectedError: "not_found" }
     )
   })
 

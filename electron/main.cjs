@@ -7,6 +7,7 @@ const {
   Tray,
   Notification,
   clipboard,
+  ClipboardItem,
   dialog,
   ipcMain,
   nativeImage,
@@ -35,6 +36,10 @@ const { createTrayIcon } = require("./tray-icon.cjs")
 const { createRendererLog } = require("./renderer-log.cjs")
 const { createLeaveGuard } = require("./leave-guard.cjs")
 const {
+  createBrowserFeatures,
+  initializeBrowserProcessUserAgent,
+} = require("./browser-features-bundle.cjs")
+const {
   TRANSPARENT_1X1_PNG_DATA_URL,
   isTrustedSender,
   validateExternalUrl,
@@ -46,6 +51,7 @@ const {
   createUpdateController,
   registerPowerMonitorEvents,
   registerNativeIpcHandlers,
+  captureWindow,
 } = require("./native-capabilities.cjs")
 
 const STARTED_AT = Date.now()
@@ -71,6 +77,7 @@ let hostWatcher = null
 let hostInfo = null
 let desktopRpc = null
 let browserManager = null
+let browserFeatures = null
 let tray = null
 let trayLocale = "en"
 let trayThemeListener = null
@@ -381,18 +388,40 @@ function loadOptionalBrowserManager(win) {
   if (!mod || typeof mod.createBrowserManager !== "function") {
     return null
   }
+  const sendBrowserEvent = (eventName, payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("berth:browser-event", {
+        event: eventName,
+        payload,
+      })
+    }
+  }
   try {
+    browserFeatures ??= createBrowserFeatures({
+      directory: app.getPath("userData"),
+      session: session.fromPartition(mod.DEFAULT_PARTITION),
+      host: {
+        tabIdOf: (id) => browserManager?.tabIdOf(id) ?? null,
+        guestIdOf: (tabId) => browserManager?.webContentsIdOf(tabId) ?? null,
+        send: sendBrowserEvent,
+        focusRenderer: () => mainWindow?.webContents.focus(),
+        isInjectingInput: (wc) => Boolean(browserManager?.isInjectingInput(wc)),
+        renderer: () =>
+          mainWindow && !mainWindow.isDestroyed()
+            ? mainWindow.webContents
+            : null,
+        isUrlAllowed: (url) => Boolean(browserManager?.isUrlAllowed(url)),
+        onPopup: (wc) => browserManager?.attachPopup(wc),
+        locale: () => trayLocale,
+      },
+    })
     return mod.createBrowserManager({
       mainWindow: () => mainWindow || win,
       hostBaseUrl: () => hostInfo?.hostBaseUrl,
-      sendBrowserEvent: (eventName, payload) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send("berth:browser-event", {
-            event: eventName,
-            payload,
-          })
-        }
-      },
+      getLocale: () => trayLocale,
+      sendBrowserEvent,
+      guestPreload: path.join(__dirname, "browser-guest-preload.cjs"),
+      onGuestAttached: (wc) => browserFeatures.attachGuest(wc),
     })
   } catch (err) {
     process.stderr.write(
@@ -415,6 +444,7 @@ function initDesktopRpc() {
       windowShow: () => {
         showMainWindow()
       },
+      windowCapture: (file) => captureWindow(mainWindow, file),
       openPath: async (targetPath) => {
         const errMsg = await shell.openPath(targetPath)
         if (errMsg) {
@@ -487,12 +517,14 @@ function registerIpcHandlers() {
     shell,
     dialog,
     clipboard,
+    ClipboardItem,
     nativeImage,
     nativeTheme,
     Notification,
     getMainWindow: () => mainWindow,
     getHostInfo: () => hostInfo,
     getBrowserManager: () => browserManager,
+    getBrowserFeatures: () => browserFeatures,
     triggerWindowReload,
     setTrayLocale,
     stopHostGracefully,
@@ -536,6 +568,8 @@ async function createMainWindow() {
       : {
           // Linux / Windows 使用前端自定义顶栏与窗口按钮，禁用原生边框避免双标题栏。
           frame: false,
+          // Electron 43 起 Linux 也默认圆角；顶栏贴边，沿用直角。
+          ...(process.platform === "linux" ? { roundedCorners: false } : {}),
         }),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -544,6 +578,8 @@ async function createMainWindow() {
       sandbox: true,
       // 终端与代码工作区关闭内置拼写检查，降低字典内存占用并避免代码红波浪线。
       spellcheck: false,
+      // 内置浏览器的网页；能装什么由 browser-manager.cjs 的 will-attach-webview 把关。
+      webviewTag: true,
     },
   })
   mainWindow = win
@@ -703,6 +739,9 @@ async function createMainWindow() {
 
   // 加载可选的内置浏览器模块
   browserManager = loadOptionalBrowserManager(win)
+  if (!browserManager) {
+    win.webContents.on("will-attach-webview", (event) => event.preventDefault())
+  }
 
   await win.loadURL(targetUrl)
 }
@@ -716,6 +755,8 @@ if (Number.isInteger(debugPort) && debugPort > 0 && debugPort < 65536) {
   app.commandLine.appendSwitch("remote-debugging-port", String(debugPort))
   app.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1")
 }
+
+initializeBrowserProcessUserAgent()
 
 // 隔离 Electron userData 目录，绝不污染系统默认或 ~/.berth 目录。
 if (process.env.BERTH_DATA_DIR) {
@@ -885,6 +926,8 @@ app.on("before-quit", async (event) => {
   if (!(await leaveGuard.confirmLeave())) {
     isQuitting = false
     quitCleanupInProgress = false
+    // 开发态由 scripts/electron-dev.mjs 带 IPC 拉起，据此撤销待执行的重启
+    process.send?.("quit-cancelled")
     return
   }
 

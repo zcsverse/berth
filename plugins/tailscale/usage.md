@@ -22,7 +22,7 @@ $H berth terminal ls --project codeg                  # 对方的终端
 $H berth terminal create --project codeg --agent claude
 $H berth terminal send -t codeg:3 --text "pytest"; $H berth terminal send -t codeg:3 --key Enter
 $H berth terminal capture -t codeg:3                  # 读输出
-$H berth project codeg task list
+$H berth project codeg session ls                     # 对方项目的会话
 ```
 
 对方没装 berth（`command not found`）时只能用普通 shell：`$H 'cd <路径> && <命令>'`。

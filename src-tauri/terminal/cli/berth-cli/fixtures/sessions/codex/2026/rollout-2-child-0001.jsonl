@@ -1,0 +1,4 @@
+{"timestamp": "2026-01-02T03:04:13.000Z", "ordinal": 0, "type": "session_meta", "payload": {"id": "child-0001", "cwd": "/tmp/p", "timestamp": "2026-01-02T03:04:13.000Z", "parent_thread_id": "main-0001", "agent_path": "/root/check", "subagent_history_start_ordinal": 2}}
+{"timestamp": "2026-01-02T03:04:01.000Z", "ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "把 a.txt 的 1 改成 2"}]}}
+{"timestamp": "2026-01-02T03:04:13.000Z", "ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "检查 a.txt"}]}}
+{"timestamp": "2026-01-02T03:04:14.000Z", "ordinal": 3, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "没问题"}]}}

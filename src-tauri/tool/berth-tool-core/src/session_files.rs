@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::sessions::{
     context_items, file_extension, json_document_records, load_session_spec,
     matches_file_pattern, message_record, parse_usage, push_context, record_matches, select_json,
-    select_json_with_path, select_relative, session_index_record, value_string, value_text,
+    select_json_with_path, select_relative, session_index_record, value_bool, value_string, value_text,
     ContextItem, MessageRecord, SessionSpec,
 };
 
@@ -61,17 +61,70 @@ pub fn records(spec: &SessionSpec, path: &Path) -> Box<dyn Iterator<Item = Value
     }
     // `sessionIndex`：会话记录来自 SQLite 那一行，放在文件记录之前（与 JSON 文档的会话记录同位）。
     let index = session_index_record(spec, path);
-    Box::new(
-        index.into_iter().chain(
-            fs::File::open(path)
-                .ok()
-                .into_iter()
-                .flat_map(|file| BufReader::new(file).split(b'\n'))
-                .map_while(Result::ok)
-                .filter(|line| line.len() <= MAX_LINE_BYTES)
-                .filter_map(|line| serde_json::from_slice::<Value>(&line).ok()),
-        ),
-    )
+    Box::new(index.into_iter().chain(lines(path).filter_map(|line| match line {
+        Line::Record(value) => Some(value),
+        _ => None,
+    })))
+}
+
+/// JSONL 的一行；读不了的说明原因，由调用方决定跳过还是计数。
+pub(crate) enum Line {
+    Record(Value),
+    Bad,
+    TooLong,
+    /// 末行还没写完（会话正在跑）。
+    Unfinished,
+}
+
+pub(crate) fn lines(path: &Path) -> impl Iterator<Item = Line> {
+    let mut file = fs::File::open(path).ok().map(BufReader::new);
+    let mut line = Vec::new();
+    std::iter::from_fn(move || loop {
+        line.clear();
+        if file.as_mut()?.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Some(Line::TooLong);
+        }
+        return Some(match parse_line(&line) {
+            Some(value) => Line::Record(value),
+            None if line.last() != Some(&b'\n') => Line::Unfinished,
+            None => Line::Bad,
+        });
+    })
+}
+
+/// 解析一行。有的 Agent 按长度截断文字时会把表情截成半个（`\ud83d`），整行因此不合规：
+/// 只把那半个换成 `\ufffd` 再读，不丢整行。
+pub fn parse_line(line: &[u8]) -> Option<Value> {
+    if let Ok(value) = serde_json::from_slice(line) {
+        return Some(value);
+    }
+    // 从 `at` 起是不是 `\uD8xx`（高位）或 `\uDCxx`（低位）。
+    let surrogate = |at: usize| -> Option<bool> {
+        let code = line.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        let code = u16::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok()?;
+        (0xD800..0xE000).contains(&code).then_some(code < 0xDC00)
+    };
+    let (mut fixed, mut at) = (line.to_vec(), 0);
+    let mut changed = false;
+    while at < line.len() {
+        at += match (line[at], surrogate(at)) {
+            (b'\\', Some(true)) if surrogate(at + 6) == Some(false) => 12,
+            (b'\\', Some(_)) => {
+                fixed[at + 2..at + 6].copy_from_slice(b"fffd");
+                changed = true;
+                6
+            }
+            (b'\\', None) => 2,
+            _ => 1,
+        };
+    }
+    if changed { serde_json::from_slice(&fixed).ok() } else { None }
 }
 
 /// JSONL 文件从 `offset` 起新追加的完整行（还没写完的末行留到下次）：记录与下次的起点。
@@ -91,7 +144,7 @@ pub fn appended_records(path: &Path, offset: u64) -> (Vec<Value>, u64) {
     let records = bytes[..end]
         .split(|b| *b == b'\n')
         .filter(|line| line.len() <= MAX_LINE_BYTES)
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter_map(parse_line)
         .collect();
     (records, offset + end as u64 + 1)
 }
@@ -147,13 +200,22 @@ pub fn find_session(spec: &SessionSpec, id: &str) -> Option<(PathBuf, Option<Pat
     if root.is_file() {
         files.push((0, root.clone()));
     } else {
-        let pattern = match spec.locate.as_deref() {
+        match &spec.locate {
             // 带路径分隔符或花括号的 id 不代入模式，免得改变模式结构。
             Some(_) if id.contains(['/', '\\', '{', '}']) => return None,
-            Some(locate) => Some(locate.replace("{id}", id)),
-            None => spec.files.clone(),
-        };
-        collect_files(&root, &root, extension, pattern.as_deref(), &mut files);
+            Some(locate) => {
+                for locate in std::iter::once(locate).chain(&spec.locate_also) {
+                    // 没有通配的模式就是一个确定的路径，不必翻遍目录。
+                    if !locate.contains('*') {
+                        let path = root.join(locate.replace("{id}", id));
+                        files.extend(path.is_file().then_some((0, path)));
+                        continue;
+                    }
+                    collect_files(&root, &root, extension, Some(&locate.replace("{id}", id)), &mut files);
+                }
+            }
+            None => collect_files(&root, &root, extension, spec.files.as_deref(), &mut files),
+        }
     }
     files.sort_by_key(|(updated_at, path)| {
         let named = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.contains(id));
@@ -161,9 +223,15 @@ pub fn find_session(spec: &SessionSpec, id: &str) -> Option<(PathBuf, Option<Pat
     });
     files.into_iter().find_map(|(_, path)| {
         let (project, session_id) = header(spec, &path).unwrap_or_default();
-        let stem = path.file_stem().and_then(|stem| stem.to_str());
-        (session_id.as_deref() == Some(id) || stem == Some(id)).then_some((path, project))
+        let named = file_id(&path) == id || path.file_stem().is_some_and(|stem| stem == id);
+        (session_id.as_deref() == Some(id) || named).then_some((path, project))
     })
+}
+
+/// 文件名里到第一个点为止的部分：文件头里没有自己的 id 时（如子 Agent 的文件）用它再找到这个文件。
+pub fn file_id(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.split('.').next().unwrap_or_default().to_owned()
 }
 
 /// 会话里的一条可读内容：用户发言、助手正文、折叠成一行的工具调用。
@@ -287,101 +355,120 @@ pub fn transcript(spec: &SessionSpec, path: &Path) -> String {
 /// 会话的完整消息，OpenAI chat 格式（user / 带 `tool_calls` 的 assistant / tool），供 scout 等外部分析工具导入。
 /// 不截断、不折叠；思考过程与系统注入不输出。内容块键名探测与桌面 reader 的 `message_blocks` 一致。
 pub fn messages(spec: &SessionSpec, path: &Path) -> Vec<Value> {
-    let Some(message_spec) = spec.message.as_ref() else {
+    timed_messages(spec, path)
+        .map(|mut message| {
+            if let Some(fields) = message.as_object_mut() {
+                fields.remove("time");
+                fields.remove("is_error");
+            }
+            message
+        })
+        .collect()
+}
+
+/// 同 [`messages`]，逐条惰性产出，另带记录里的 `time`（原样）与工具结果的 `is_error`（没有标志就没有这个键）。
+pub fn timed_messages<'a>(spec: &'a SessionSpec, path: &Path) -> impl Iterator<Item = Value> + 'a {
+    let mut started = false;
+    records(spec, path).flat_map(move |value| {
+        started = started || record_matches(&value, &spec.session);
+        if started { record_messages(spec, &value) } else { Vec::new() }
+    })
+}
+
+/// 一条记录里的消息；一条记录可以带好几个工具结果。
+pub fn record_messages(spec: &SessionSpec, value: &Value) -> Vec<Value> {
+    let Some(message_spec) = spec.message.as_ref().filter(|message| record_matches(value, message)) else {
         return Vec::new();
     };
-    let mut started = false;
+    let record = message_record(message_spec, value);
+    if record.variant.as_ref().and_then(value_string).as_deref() == Some("reasoning") {
+        return Vec::new();
+    }
+    let field = |selector| select_relative(record.nested.as_ref(), value, selector);
+    let items = record.content.as_ref().and_then(Value::as_array);
+    let text = record.content.as_ref().and_then(plain_text);
     let mut out = Vec::new();
-    for value in records(spec, path) {
-        started = started || record_matches(&value, &spec.session);
-        if !started || !record_matches(&value, message_spec) {
-            continue;
-        }
-        let record = message_record(message_spec, &value);
-        if record.variant.as_ref().and_then(value_string).as_deref() == Some("reasoning") {
-            continue;
-        }
-        let field = |selector| select_relative(record.nested.as_ref(), &value, selector);
-        let items = record.content.as_ref().and_then(Value::as_array);
-        let text = record.content.as_ref().and_then(plain_text);
-        match record.role.as_ref().and_then(value_string).as_deref() {
-            Some("assistant") => {
-                let mut calls: Vec<Value> = items
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| {
-                        matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("tool_use" | "toolCall" | "tool_call")
-                        )
-                    })
-                    .filter_map(tool_call)
-                    .collect();
-                if let Some(declared) = field(message_spec.tool_calls.as_ref()) {
-                    match declared {
-                        Value::Array(values) => calls.extend(values.iter().filter_map(tool_call)),
-                        value => calls.extend(tool_call(&value)),
-                    }
-                }
-                // 没有正文的 assistant 记录本身就是工具调用（如 codex 的 function_call）。
-                if calls.is_empty() && text.is_none() {
-                    if let Some(name) = field(message_spec.tool_name.as_ref()) {
-                        calls.extend(tool_call(&json!({
-                            "name": name,
-                            "id": field(message_spec.tool_use_id.as_ref()),
-                            "arguments": field(message_spec.tool_input.as_ref()),
-                        })));
-                    }
-                }
-                if text.is_some() || !calls.is_empty() {
-                    let mut message =
-                        json!({"role": "assistant", "content": text.unwrap_or_default()});
-                    if !calls.is_empty() {
-                        message["tool_calls"] = Value::Array(calls);
-                    }
-                    out.push(message);
+    match record.role.as_ref().and_then(value_string).as_deref() {
+        Some("assistant") => {
+            let mut calls: Vec<Value> = items
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("tool_use" | "toolCall" | "tool_call")
+                    )
+                })
+                .filter_map(tool_call)
+                .collect();
+            if let Some(declared) = field(message_spec.tool_calls.as_ref()) {
+                match declared {
+                    Value::Array(values) => calls.extend(values.iter().filter_map(tool_call)),
+                    value => calls.extend(tool_call(&value)),
                 }
             }
-            Some(role @ ("user" | "tool" | "toolResult" | "tool_result")) => {
-                let results: Vec<Value> = items
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| {
-                        matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("tool_result" | "toolResult")
-                        )
-                    })
-                    .map(|item| {
-                        tool_message(
-                            first(
-                                item,
-                                &["tool_use_id", "toolUseId", "tool_call_id", "toolCallId"],
-                            ),
-                            first(item, &["content", "output", "tool_output"]),
-                        )
-                    })
-                    .collect();
-                if !results.is_empty() {
-                    out.extend(results);
-                } else if role == "user" {
-                    out.extend(text.map(|text| json!({"role": "user", "content": text})));
-                } else {
-                    let output =
-                        field(message_spec.tool_output.as_ref()).or(record.content.clone());
-                    out.push(tool_message(
-                        field(message_spec.tool_use_id.as_ref()).as_ref(),
-                        output.as_ref(),
-                    ));
+            // 没有正文的 assistant 记录本身就是工具调用（如 codex 的 function_call）。
+            if calls.is_empty() && text.is_none() {
+                if let Some(name) = field(message_spec.tool_name.as_ref()) {
+                    calls.extend(tool_call(&json!({
+                        "name": name,
+                        "id": field(message_spec.tool_use_id.as_ref()),
+                        "arguments": field(message_spec.tool_input.as_ref()),
+                    })));
                 }
             }
-            _ => {}
+            if text.is_some() || !calls.is_empty() {
+                let mut message = json!({"role": "assistant", "content": text.unwrap_or_default()});
+                if !calls.is_empty() {
+                    message["tool_calls"] = Value::Array(calls);
+                }
+                out.push(message);
+            }
+        }
+        // system 是注入的文字，但同一条记录里可能带着工具结果。
+        Some(role @ ("user" | "system" | "tool" | "toolResult" | "tool_result")) => {
+            let results: Vec<Value> = items
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("tool_result" | "toolResult")
+                    )
+                })
+                .map(|item| {
+                    tool_message(
+                        first(item, &["tool_use_id", "toolUseId", "tool_call_id", "toolCallId"]),
+                        first(item, &["content", "output", "tool_output"]),
+                        first(item, &["is_error", "isError"]),
+                    )
+                })
+                .collect();
+            let has_results = !results.is_empty();
+            out.extend(results);
+            if role == "user" {
+                // 一条记录可以既有工具结果又有文字。
+                out.extend(text.map(|text| json!({"role": "user", "content": text})));
+            } else if !has_results && role != "system" {
+                let output = field(message_spec.tool_output.as_ref()).or(record.content.clone());
+                out.push(tool_message(
+                    field(message_spec.tool_use_id.as_ref()).as_ref(),
+                    output.as_ref(),
+                    field(message_spec.is_error.as_ref()).as_ref(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    if let Some(time) = field(message_spec.time.as_ref()) {
+        for message in &mut out {
+            message["time"] = time.clone();
         }
     }
     out
 }
 
-fn first<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+pub(crate) fn first<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().find_map(|key| item.get(*key))
 }
 
@@ -401,11 +488,23 @@ fn tool_call(item: &Value) -> Option<Value> {
     }))
 }
 
-fn tool_message(id: Option<&Value>, output: Option<&Value>) -> Value {
-    json!({
+fn tool_message(id: Option<&Value>, output: Option<&Value>, is_error: Option<&Value>) -> Value {
+    let mut message = json!({
         "role": "tool",
         "tool_call_id": id.and_then(value_string),
-        "content": output.and_then(value_text).unwrap_or_default(),
+        "content": output.and_then(result_text).unwrap_or_default(),
+    });
+    if let Some(flag) = is_error {
+        message["is_error"] = value_bool(flag).into();
+    }
+    message
+}
+
+/// 工具返回的文字。返回是一组自定义对象（没有 `type` 的内容块）时给 JSON 原文。
+fn result_text(output: &Value) -> Option<String> {
+    value_text(output).or_else(|| {
+        let custom: Vec<_> = output.as_array()?.iter().filter(|item| item.is_object() && item.get("type").is_none()).collect();
+        (!custom.is_empty()).then(|| custom.iter().map(|item| item.to_string()).collect::<Vec<_>>().join("\n"))
     })
 }
 
@@ -429,7 +528,7 @@ pub fn plain_text(content: &Value) -> Option<String> {
 }
 
 /// 工具调用折叠为「→ 工具名 目标」；键名探测与桌面 reader 的 `tool_call_block` 一致。
-fn tool_line(item: &Value) -> Option<String> {
+pub fn tool_line(item: &Value) -> Option<String> {
     let name = ["name", "toolName", "tool_name"]
         .iter()
         .find_map(|key| item.get(*key).and_then(Value::as_str))?;
@@ -534,31 +633,31 @@ pub fn recent_sessions<'a>(
     since_ms: u64,
     keep: impl Fn(&Path) -> bool + 'a,
 ) -> impl Iterator<Item = RecentSession> + 'a {
+    // 同一会话 id 只出最新的一个文件：声明的 `files` 过宽（如把子 Agent 文件也匹配进来）时不出重复会话。
+    let mut seen = std::collections::HashSet::new();
+    recent_files(spec, since_ms, u64::MAX)
+        .filter(move |session| session.session_id.as_ref().is_none_or(|id| seen.insert(id.clone())))
+        .filter(move |session| keep(&session.cwd))
+}
+
+/// mtime 在 `[since_ms, until_ms)` 内的全部会话文件，新到旧、惰性读文件头；同一会话 id 的几个文件各算各的。
+pub fn recent_files(
+    spec: &SessionSpec,
+    since_ms: u64,
+    until_ms: u64,
+) -> impl Iterator<Item = RecentSession> + '_ {
     let root = crate::paths::expand_tilde(&spec.path);
     let mut files = Vec::new();
     if let Some(extension) = file_extension(&spec.storage) {
         collect_files(&root, &root, extension, spec.files.as_deref(), &mut files);
     }
-    files.retain(|file| file.0 >= since_ms);
+    files.retain(|file| (since_ms..until_ms).contains(&file.0));
     files.sort_by_key(|file| std::cmp::Reverse(file.0));
-    // 同一会话 id 只出最新的一个文件：声明的 `files` 过宽（如把子 Agent 文件也匹配进来）时不出重复会话。
-    let mut seen = std::collections::HashSet::new();
     files.into_iter().filter_map(move |(updated_at, path)| {
         let (Some(cwd), session_id) = header(spec, &path)? else {
             return None;
         };
-        if session_id
-            .as_ref()
-            .is_some_and(|id| !seen.insert(id.clone()))
-        {
-            return None;
-        }
-        keep(&cwd).then_some(RecentSession {
-            path,
-            session_id,
-            cwd,
-            updated_at,
-        })
+        Some(RecentSession { path, session_id, cwd, updated_at })
     })
 }
 
@@ -589,6 +688,15 @@ fn headline(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::headline;
+
+    /// 被截成半个的表情不该让整行丢掉；完整的表情和转义过的反斜杠不动。
+    #[test]
+    fn a_line_with_half_an_emoji_is_still_read() {
+        let line = br#"{"a":"\ud83d x \ud83d\ude00 \\ud83d"}"#;
+        assert!(serde_json::from_slice::<serde_json::Value>(line).is_err());
+        assert_eq!(super::parse_line(line).unwrap()["a"], "\u{fffd} x 😀 \\ud83d");
+        assert!(super::parse_line(b"{broken").is_none());
+    }
 
     #[test]
     fn headline_skips_wrapper_lines() {

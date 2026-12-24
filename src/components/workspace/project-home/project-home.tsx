@@ -1,33 +1,27 @@
 "use client"
 
 /**
- * 空间首页模块（中间栏最左的「空间」tab）：上部空间名 + 脉搏条 + 默认折叠的「概览」，下部是群对话。
- * 懒加载；显示过就一直挂着（见 workspace-pane-content），切走再回来对话还在。
+ * 空间首页（中间栏最左的「空间」tab）：空间名 + 脉搏条，下面是需要你 → 项目与 worktree（港湾）→ 提交热力 + Token 用量。
+ * 懒加载；显示过就一直挂着（见 workspace-pane-content）。
  *
- * 首页只放群对话、图与摘要，列表在侧栏（群成员、任务、Git 改动、Agent 轨迹、知识库笔记）。
+ * 首页只放图与摘要，列表在侧栏（专家、待办、Git 改动、知识库笔记）。
  *
- * - `project-home.tsx`  页面：脉搏条 → 概览（需要你 → 项目与 worktree（港湾）→ 提交热力 + Token 用量 → 知识星图）→ 群对话
- * - `harbor.tsx`        港湾：一个泊位一个项目成员（主项目 / worktree / 其他项目），船的状态 = 那里 Agent 的状态
+ * - `harbor.tsx`        港湾：一个泊位一个项目成员，船的状态 = 那里 Agent 的状态
  * - `commit-heatmap.tsx` 提交热力：空间各项目成员每天的提交数合计
  * - `token-usage.tsx`   Token 用量：本项目会话近 14 天按 Agent 的用量
- * - `use-home-data.ts`  启用状态、任务、各 worktree 的 git 概况
+ * - `use-home-data.ts`  各成员的最近提交
  * - `boat-layout.ts`    船的路径（取自 public/icon-animated.svg）
- * - 知识星图是知识库的组件：`src/knowledge/components/knowledge-orbit.tsx`，详情在侧栏「记忆」
- * - 动画 CSS 在 `src/app/globals.css` 的 `.berth-harbor-*` / `.berth-orbit-*`
+ * - 动画 CSS 在 `src/app/globals.css` 的 `.berth-harbor-*`
  */
 
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from "react"
-import { ChevronRight } from "lucide-react"
 import { useFormatter, useNow, useTranslations } from "next-intl"
-import { taskRunState } from "@/components/project-management/berth-tasks/task-state"
 import { LineCounts } from "@/components/layout/git/line-counts"
 import {
   useProjectPanelStore,
@@ -36,7 +30,6 @@ import {
 } from "@/components/layout/sidebar/views"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
-import { type BerthTaskView } from "@/lib/agent/berth-tasks"
 import {
   paneFolderId,
   useAllAgentPanes,
@@ -46,61 +39,16 @@ import { focusTerminalTab } from "@/lib/terminal/create-and-open-primary-termina
 import { cn } from "@/lib/utils"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 import { useTabStore } from "@/stores/tab-store"
 import { CommitHeatmap } from "./commit-heatmap"
-import { Harbor, type BerthTask, type HarborBerth } from "./harbor"
+import { Harbor, type HarborBerth } from "./harbor"
 import { TokenUsage } from "./token-usage"
-import { useHomeData, useProjectMembers } from "./use-home-data"
+import { useMemberGit, useProjectMembers } from "./use-home-data"
 import {
   mainFolderId,
   memberLabel,
   projectName,
 } from "@/lib/workspace/projects"
-import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary"
-
-// 群消息用 Markdown 渲染（streamdown + mermaid + shiki，约 120KB gz），首页挂上时再加载。
-const LazyGroupPanel = lazy(() =>
-  import("@/components/project-management/berth-tasks/group-panel").then(
-    (m) => ({ default: m.GroupPanel })
-  )
-)
-
-const LazyExpertEditor = lazy(() =>
-  import("@/components/project-management/group/expert-editor").then((m) => ({
-    default: m.ExpertEditor,
-  }))
-)
-
-/** 首页下部：群对话；侧栏专家页选中专家时换成它的编辑器。 */
-function HomeGroup({
-  folderId,
-  visible,
-}: {
-  folderId: number
-  visible: boolean
-}) {
-  const expert = useGroupWorkspaceStore((state) => state.expert)
-  return (
-    <PanelErrorBoundary
-      label="project-home-group"
-      resetKey={`${folderId}:${expert ?? ""}`}
-      folderId={folderId}
-    >
-      <Suspense fallback={null}>
-        {expert ? (
-          <LazyExpertEditor
-            key={expert}
-            id={expert}
-            onDeleted={() => useGroupWorkspaceStore.getState().showExpert(null)}
-          />
-        ) : (
-          <LazyGroupPanel key={folderId} folderId={folderId} active={visible} />
-        )}
-      </Suspense>
-    </PanelErrorBoundary>
-  )
-}
 
 /**
  * 没有打开的 tab（或点了 tab 条的「空间」tab）时，中间工作区显示的空间首页。
@@ -163,31 +111,6 @@ function Section({
       {children}
     </section>
   )
-}
-
-const trimSlash = (path: string) => path.replace(/[\\/]+$/, "")
-
-/** 分到这个 checkout 的任务（在做的优先）；主目录还收没绑 worktree 的任务。 */
-function berthTask(
-  views: Iterable<BerthTaskView>,
-  path: string,
-  isRoot: boolean
-): BerthTask | null {
-  let best: BerthTaskView | null = null
-  for (const view of views) {
-    if (view.state === "completed") continue
-    const here = view.worktree
-      ? trimSlash(view.worktree) === trimSlash(path)
-      : isRoot
-    if (here && (best == null || view.state === "running")) best = view
-    if (best?.state === "running") break
-  }
-  if (!best) return null
-  return {
-    title: best.title,
-    done: best.steps.filter((step) => step.state !== "todo").length,
-    total: best.steps.length,
-  }
 }
 
 const b = (chunks: ReactNode) => (
@@ -259,7 +182,6 @@ function AttentionList({
         const context = [
           descriptor.agentId,
           berth?.name,
-          berth?.task?.title,
           format.relativeTime(new Date(since), now),
         ].filter(Boolean)
         return (
@@ -327,7 +249,7 @@ function ProjectHomeBody({
   folder: NonNullable<ReturnType<typeof useActiveFolder>["activeFolder"]>
   /** 当前选中的成员（港湾里标「当前」）。 */
   activeId: number
-  /** 首页是否当前可见；隐藏时暂停 GitProbe 与群对话订阅，切回再恢复。 */
+  /** 首页是否当前可见；隐藏时暂停 GitProbe，切回再恢复。 */
   visible: boolean
 }) {
   const t = useTranslations("ProjectHome")
@@ -337,7 +259,7 @@ function ProjectHomeBody({
   const root = mainFolderId(folder)
   const family = useProjectMembers(folder)
   const familyPaths = useMemo(() => family.map((f) => f.path), [family])
-  const { data } = useHomeData(folder.id, familyPaths)
+  const memberGit = useMemberGit(familyPaths)
   // 未提交改动合计所有项目成员。
   const [gitTotals, setGitTotals] = useState<Map<string, GitTotals>>(
     () => new Map()
@@ -347,31 +269,17 @@ function ProjectHomeBody({
       setGitTotals((prev) => new Map(prev).set(path, totals)),
     []
   )
-  const [overviewOpen, setOverviewOpen] = useState(false)
 
-  if (data == null) return <div className="h-full bg-background" />
-
-  const worktreePaths = new Set(data.worktrees.map(trimSlash))
   const berths: HarborBerth[] = family.map((f) => {
     const head = gitHeads.get(f.id)
     return {
       folderId: f.id,
       path: f.path,
       name: memberLabel(f),
-      kind:
-        f.id === root
-          ? "main"
-          : worktreePaths.has(trimSlash(f.path))
-            ? "worktree"
-            : "project",
+      main: f.id === root,
       branch: head?.branch ?? head?.short_sha ?? f.git_branch,
       current: f.id === activeId,
-      git: data.git.get(f.path),
-      // 任务视图最后到；没到（或项目没有任务）前不显示任务行，免得先闪「没有分到任务」
-      task:
-        data.views.size > 0
-          ? berthTask(data.views.values(), f.path, f.id === root)
-          : undefined,
+      git: memberGit.get(f.path),
       agents: panes.flatMap(({ descriptor, state }) =>
         descriptor.agentId &&
         state !== "exited" &&
@@ -413,22 +321,6 @@ function ProjectHomeBody({
   )
   const openBerth = (folderId: number) =>
     useTabStore.getState().activateFolderWorkspace(folderId)
-  // 脉搏条点到概览里的区块：先展开概览再滚过去。
-  const reveal = (target: string) => {
-    setOverviewOpen(true)
-    requestAnimationFrame(() =>
-      document.getElementById(target)?.scrollIntoView({ behavior: "smooth" })
-    )
-  }
-
-  // 空间只有一个群：任务看全部（不按群过滤）。
-  const tasks = data.tasks.filter((task) => !task.archived)
-  const states = tasks.map((task) =>
-    taskRunState(task, data.views.get(task.id))
-  )
-  const running = states.filter((state) => state === "running").length
-  const open = states.filter((state) => state !== "completed").length
-
   return (
     <div className="@container flex h-full flex-col bg-background">
       {/* 首页隐藏时卸载 GitProbe，释放全部 worktree 的 "full" watcher。 */}
@@ -436,12 +328,7 @@ function ProjectHomeBody({
         familyPaths.map((path) => (
           <GitProbe key={path} path={path} onChange={reportGit} />
         ))}
-      <div
-        className={cn(
-          "shrink-0 overflow-auto border-b",
-          overviewOpen && "max-h-[60%]"
-        )}
-      >
+      <div className="min-h-0 flex-1 overflow-auto">
         <div className="mx-auto max-w-[1180px] px-4 pt-4 pb-2 @2xl:px-10">
           <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <h1 className="text-sm font-semibold">{projectName(folder)}</h1>
@@ -451,21 +338,12 @@ function ProjectHomeBody({
                   key: "attention",
                   hot: true,
                   label: t.rich("pulse.attention", { count: asking.length, b }),
-                  onClick: () => reveal("home-attention"),
+                  target: "home-attention",
                 },
                 {
                   key: "working",
                   label: t.rich("pulse.working", { count: working, b }),
-                  onClick: () => reveal("home-harbor"),
-                },
-                {
-                  key: "tasks",
-                  label: t.rich("pulse.tasks", {
-                    count: running,
-                    total: open,
-                    b,
-                  }),
-                  onClick: () => showSidebarView("tasks"),
+                  target: "home-harbor",
                 },
                 {
                   key: "changes",
@@ -489,84 +367,51 @@ function ProjectHomeBody({
             />
           </header>
 
-          <button
-            type="button"
-            data-home-overview
-            aria-expanded={overviewOpen}
-            onClick={() => setOverviewOpen((value) => !value)}
-            className="mt-1.5 flex w-full min-w-0 items-center gap-1 text-left text-xs text-muted-foreground hover:text-foreground"
-          >
-            <ChevronRight
-              aria-hidden
-              className={cn(
-                "size-3 shrink-0 transition-transform",
-                overviewOpen && "rotate-90"
-              )}
-            />
-            <span className="font-medium">{t("overview.title")}</span>
-            <span className="truncate">
-              · {t("overview.summary", { members: berths.length })}
-            </span>
-          </button>
-
-          {overviewOpen && (
-            <div className="pt-4 pb-4">
-              {asking.length > 0 && (
-                <Section
-                  id="home-attention"
-                  className="mb-7"
-                  title={t("attention.title")}
-                  summary={asking.length}
-                >
-                  <AttentionList
-                    rows={asking}
-                    family={family}
-                    berths={berths}
-                  />
-                </Section>
-              )}
-
+          <div className="pt-6 pb-4">
+            {asking.length > 0 && (
               <Section
-                id="home-harbor"
-                title={t("worktrees.title")}
-                summary={t("worktrees.summary", { count: berths.length })}
+                id="home-attention"
+                className="mb-7"
+                title={t("attention.title")}
+                summary={asking.length}
               >
-                <Harbor berths={berths} onOpen={openBerth} />
+                <AttentionList rows={asking} family={family} berths={berths} />
               </Section>
+            )}
 
-              <div className="mt-7 grid gap-7 @3xl:grid-cols-2">
-                <Section
-                  title={t("commits.title")}
-                  action={
-                    <button
-                      type="button"
-                      onClick={showGitPanel}
-                      className="hover:text-primary"
-                    >
-                      Git →
-                    </button>
-                  }
-                >
-                  <div className="rounded-lg border bg-card px-4 py-3.5">
-                    <CommitHeatmap paths={familyPaths} />
-                  </div>
-                </Section>
-                <Section
-                  title={t("tokens.title")}
-                  summary={t("tokens.summary")}
-                >
-                  <div className="rounded-lg border bg-card px-4 py-3.5">
-                    <TokenUsage folderId={folder.id} />
-                  </div>
-                </Section>
-              </div>
+            <Section
+              id="home-harbor"
+              title={t("worktrees.title")}
+              summary={t("worktrees.summary", { count: berths.length })}
+            >
+              <Harbor berths={berths} onOpen={openBerth} />
+            </Section>
+
+            <div className="mt-7 grid gap-7 @3xl:grid-cols-2">
+              <Section
+                title={t("commits.title")}
+                action={
+                  <button
+                    type="button"
+                    onClick={showGitPanel}
+                    className="hover:text-primary"
+                  >
+                    Git →
+                  </button>
+                }
+              >
+                <div className="rounded-lg border bg-card px-4 py-3.5">
+                  <CommitHeatmap paths={familyPaths} />
+                </div>
+              </Section>
+              <Section title={t("tokens.title")} summary={t("tokens.summary")}>
+                <div className="rounded-lg border bg-card px-4 py-3.5">
+                  <TokenUsage folderId={folder.id} />
+                </div>
+              </Section>
             </div>
-          )}
+          </div>
         </div>
-      </div>
-
-      <div className="min-h-0 flex-1">
-        <HomeGroup folderId={folder.id} visible={visible} />
       </div>
     </div>
   )

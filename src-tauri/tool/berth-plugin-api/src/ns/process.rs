@@ -7,6 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use berth_term_os::launch_env;
 use serde_json::{json, Value};
 
 use crate::rpc::{
@@ -82,6 +83,13 @@ fn spawn_error(params: &Value, error: std::io::Error) -> ApiError {
 /// 让 Ctrl-C 只落在子进程上；子进程里恢复默认处理。
 fn run(params: &Value) -> ApiResult {
     let mut command = command(params)?;
+    let env = env_param(params, "env")?;
+    if !env.is_empty() {
+        command.env(
+            launch_env::LAUNCH_ENV,
+            launch_env::record(env.iter().map(|(name, value)| (name.as_str(), value.as_str()))),
+        );
+    }
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -273,7 +281,7 @@ fn alive(params: &Value) -> ApiResult {
 
 /// 进程是否存在。信号 0 只做存在性检查；EPERM 说明进程在、只是不属于我们。
 /// ponytail: Windows 判不了，一律当活着（调用方是清理逻辑，宁可留下）；有需要时用 OpenProcess。
-pub(crate) fn is_alive(pid: i32) -> bool {
+pub fn is_alive(pid: i32) -> bool {
     #[cfg(unix)]
     {
         let ok = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;

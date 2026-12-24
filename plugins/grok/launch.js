@@ -266,19 +266,10 @@ function providerEnv(/** @type {import("berth").Provider | null} */ provider) {
   return { GROK_MODELS_BASE_URL: withV1(baseUrl), XAI_API_KEY: apiKey }
 }
 
-/** 专家记忆资产：`<目录>/MEMORY.md` 索引注入提示词，正文按需经 expert-memory MCP 读。还没有记忆时不注入。 */
-async function memoryIndex(/** @type {import("berth").LaunchContext} */ ctx) {
-  const asset = ctx.assets?.memory?.[0]
-  if (!asset) return null
-  const source = `${asset.path}/MEMORY.md`
-  const text = (await fs.stat(source)) ? await fs.readText(source) : ""
-  return { name: asset.name, source, text: text.trim() }
-}
-
 /** 每项资产的实际结果和未识别的目录进启动清单；旧宿主没有 report。 */
 async function reportAssets(
   /** @type {import("berth").LaunchContext} */ ctx,
-  /** @type {Awaited<ReturnType<typeof memoryIndex>>} */ memory
+  /** @type {import("berth").LaunchContext["memory"]} */ memory
 ) {
   const native = new Set(ctx.expert?.plugins.map((plugin) => plugin.name))
   const names = await fs.list(grokSourceHome(ctx))
@@ -383,7 +374,8 @@ async function assemble(
   // ctx.expert.plugins 宿主已按 isNativePlugin 筛过（route_plugins 的 native 那半）
   const plugins = expert?.plugins ?? []
   const skills = expert?.skills ?? []
-  const servers = expert?.mcp ?? {}
+  // 含 Berth 自己的；旧宿主只有专家的。
+  const servers = ctx.mcp ?? expert?.mcp ?? {}
   await prepareSessionHome(ctx, sessionHome, skills, trust)
   await writeSessionConfig(
     ctx,
@@ -397,7 +389,7 @@ async function assemble(
     GROK_HOME: sessionHome,
   }
   await installGrokPlugins(plugins, env)
-  const memory = await memoryIndex(ctx)
+  const memory = ctx.memory
   ctx.plan({
     expert: expert?.id ?? null,
     skills: skills.map((skill) => skill.name),
@@ -408,7 +400,7 @@ async function assemble(
   return {
     env,
     prompt: expert ? expert.prompt : null,
-    rules: [memory?.text, ctx.brief].filter(Boolean).join("\n\n"),
+    rules: memory?.text ?? "",
   }
 }
 
@@ -439,7 +431,7 @@ export default {
     const sessionHome = `${ctx.paths.home}/.berth-grok-expert-${process.pid}-${Date.now()}`
     await fs.mkdir(sessionHome, { mode: 0o700 })
     try {
-      const trust = ctx.args.includes("--") // 只有派发的 worker 带 prompt
+      const trust = ctx.unattended || ctx.args.includes("--") // 定时待办与派发的 worker 没人点确认
       const { env, prompt, rules } = await assemble(ctx, sessionHome, trust)
       const args = [...(trust ? ["--trust"] : [])]
       if (prompt !== null)

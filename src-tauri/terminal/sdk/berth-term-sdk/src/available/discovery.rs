@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use crate::handles::session::unexpected_response;
 use crate::handles::{pane_info_snapshot_with_parents, session_info_snapshot};
 use crate::{
-    Pane, PaneId, PaneInfo, PaneProcessState, PaneSet, Result, Session, SessionId, SessionName,
+    Pane, PaneAgentSignal, PaneId, PaneInfo, PaneProcessState, PaneSet, Result, Session, SessionId, SessionName,
     Terminal, TerminalError, WindowId,
 };
 use berth_term_proto::{ListPanesRequest, Request, Response};
@@ -65,6 +65,8 @@ pub struct DiscoveredPane {
     pub tags: Vec<String>,
     /// Current pane process state.
     pub process: PaneProcessState,
+    /// Agent 协议状态与它报告的会话。
+    pub agent: PaneAgentSignal,
     /// Stable pane handle addressed by pane id.
     pub pane: Pane,
 }
@@ -329,6 +331,7 @@ fn discovered_from_info(
         working_directory: info.working_directory,
         tags,
         process: info.process,
+        agent: info.agent,
         pane,
     })
 }
@@ -643,7 +646,7 @@ mod tests {
                         let output = if request.message.as_deref() == Some("#{pane_title}") {
                             "same title".to_owned()
                         } else {
-                            format!("%{pane_id}\t1234\t0\t\t\t40\t24\t0\t0\t1\t0\t0\t0\tsh\t7\t2\t3\t\t\t\t\t\t\t\t/tmp")
+                            format!("%{pane_id}\t1234\t0\t\t\t40\t24\t0\t0\t1\t0\t0\t0\tsh\t7\t2\t3\t\t\t\t\t\t\t\t\t/tmp")
                         };
                         Response::DisplayMessage(DisplayMessageResponse::from_output(
                             CommandOutput::from_stdout(output.into_bytes()),

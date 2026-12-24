@@ -95,8 +95,8 @@ async function sessions(root, limit) {
     updatedAt: s.updated_at,
     live: s.live,
     cwd: s.cwd,
-    group: s.group_name,
-    origin: s.origin,
+    // 旧版宿主给的是群名。
+    checkout: s.checkout ?? s.group_name,
   }))
 }
 

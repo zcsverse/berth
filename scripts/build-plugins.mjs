@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 构建页面插件：每个 plugins/<id>/src/vite.config.mjs 构建到 plugins/<id>/page/（不进 git）。
-// dev 实例的 $BERTH_HOME/tools 链到 plugins/，构建后直接生效；scripts/publish-plugins 发布前也跑它。
+// 插件目录指向 plugins/ 的实例（见 docs/plugin-development.md）构建后直接生效；scripts/publish-plugins 发布前也跑它。
 //
 //   node scripts/build-plugins.mjs [<插件 id> ...]   缺省构建全部
 import { existsSync, readdirSync } from "node:fs"

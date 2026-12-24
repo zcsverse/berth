@@ -4,7 +4,7 @@
 //! `child.pid` 是 `crash` 前起的子进程。`FAKE_RESUME=1` 时声明 `sessionCapabilities.resume`；`FAKE_LOAD_FAIL=1` 时 load 回内部错误。
 //! `FAKE_MODELS=a,b` 时 new / load 回一个 model 配置项（当前为第一个），`session/set_config_option` 记 `model <值>`。
 //!
-//! 提示词决定行为：`say <词…>` 逐词流式回答；`recall` 回答本会话第一条提示；`tool` 先报一个工具调用；
+//! 提示词决定行为：`say <词…>` 逐词流式回答；`recall` 回答本会话第一条提示；`own` 回答从环境里认不认得出本会话；`tool` 先报一个工具调用；
 //! `ask` 发一个四选项审批，回答选中的 id；`wait` 等到取消；`crash` 起一个子进程后退出。
 //! `session/new` 返回前先推一条一轮之外的 `agent_message_chunk`。
 
@@ -163,6 +163,9 @@ fn main() -> agent_client_protocol::Result<()> {
                             }
                         } else if prompt == "recall" {
                             say(&first.unwrap_or_default())?;
+                        } else if prompt == "own" {
+                            let own = berth_group::acp::own_session();
+                            say(if own.as_deref() == Some(&*id.0) { "known" } else { "unknown" })?;
                         } else if prompt == "tool" {
                             cx.send_notification(SessionNotification::new(
                                 id.clone(),

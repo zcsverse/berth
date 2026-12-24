@@ -1,8 +1,6 @@
-import { create } from "zustand"
-
 /**
- * 阅读区当前文档的唯一登记处：查看器在这里登记，`WorkspaceCurrentSelection`
- * 订阅 `current` 并上报宿主的工作区快照，本模块自身不调用后端。
+ * 查看器登记自己掌握、磁盘上没有的正文（会话记录、任务等）。终端 Agent 来读时由
+ * `lib/files/reading-area.ts` 按 id 取用；本模块不调用后端。
  */
 
 // ---------------------------------------------------------------------------
@@ -29,10 +27,6 @@ export interface DocumentContextDocument {
   displayPath?: string | null
 }
 
-interface RegisteredDocumentContext {
-  document: DocumentContextDocument
-}
-
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
@@ -48,23 +42,6 @@ function sameDocument(
   right: DocumentContextDocument
 ): boolean {
   return documentKey(left) === documentKey(right)
-}
-
-function sameDocumentState(
-  left: DocumentContextDocument,
-  right: DocumentContextDocument
-): boolean {
-  return (
-    left.id === right.id &&
-    left.kind === right.kind &&
-    left.title === right.title &&
-    left.path === right.path &&
-    left.url === right.url &&
-    left.mime === right.mime &&
-    left.content === right.content &&
-    left.revision === right.revision &&
-    left.displayPath === right.displayPath
-  )
 }
 
 function sameDocumentSource(
@@ -120,69 +97,26 @@ function mergeDocument(
   }
 }
 
-/** Latest registered document snapshot — not reactive by design. */
-let documentRef: DocumentContextDocument | null = null
+/** 只为还开着的标签服务，留最近用过的这些就够。 */
+const MAX_DOCUMENTS = 32
+const documents = new Map<string, DocumentContextDocument>()
 
-// ---------------------------------------------------------------------------
-// Commit
-// ---------------------------------------------------------------------------
-
-function commit(next: RegisteredDocumentContext | null): void {
-  const previous = useDocumentContextStore.getState().current
-  if (previous === next) return
-  if (
-    previous &&
-    next &&
-    sameDocument(previous.document, next.document) &&
-    sameDocumentState(previous.document, next.document)
-  ) {
-    return
-  }
-  useDocumentContextStore.setState({ current: next })
-}
-
-// ---------------------------------------------------------------------------
-// Reactive slice
-// ---------------------------------------------------------------------------
-
-interface DocumentContextState {
-  /** Latest committed context; consumed by WorkspaceCurrentSelection. */
-  current: RegisteredDocumentContext | null
-}
-
-export const useDocumentContextStore = create<DocumentContextState>()(() => ({
-  current: null,
-}))
-
-// ---------------------------------------------------------------------------
-// Public API (module functions — reference-stable, no React needed)
-// ---------------------------------------------------------------------------
-
-/**
- * Register (or merge into) the current right-side document. Renderers call
- * this on load and on metadata/snapshot updates.
- */
+/** 登记或合并一份文档；查看器在载入、元数据或正文更新时调用。 */
 export function registerDocument(document: DocumentContextDocument): void {
   if (!document.kind.trim()) return
-  documentRef = mergeDocument(documentRef, document)
-  commit({ document: documentRef })
+  const key = documentKey(document)
+  const merged = mergeDocument(documents.get(key) ?? null, document)
+  documents.delete(key)
+  documents.set(key, merged)
+  if (documents.size > MAX_DOCUMENTS)
+    documents.delete(documents.keys().next().value!)
 }
 
-/** Clear the current document (optionally scoped to one document id). */
-export function clearDocument(documentId?: string): void {
-  if (documentId && documentRef && documentKey(documentRef) !== documentId) {
-    return
-  }
-  documentRef = null
-  commit(null)
+export function registeredDocument(id: string): DocumentContextDocument | null {
+  return documents.get(id) ?? null
 }
 
-// ---------------------------------------------------------------------------
-// Test support
-// ---------------------------------------------------------------------------
-
-/** Reset state. Used by tests. */
+/** 供测试清空。 */
 export function resetDocumentContextStore(): void {
-  documentRef = null
-  useDocumentContextStore.setState({ current: null })
+  documents.clear()
 }

@@ -9,8 +9,6 @@ const readerTypes: WorkspaceTabType[] = [
   "file",
   "diff",
   "rich-diff",
-  "transcript",
-  "task",
   "plugin-page",
   "devices",
   "browser",

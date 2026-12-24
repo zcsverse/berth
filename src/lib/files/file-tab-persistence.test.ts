@@ -32,23 +32,7 @@ function textTab(path: string): FileWorkspaceTab {
 describe("file reader persistence", () => {
   it("stores only restorable metadata, not file content", () => {
     const state = serializeFileReaderState(
-      [
-        textTab("/repo/src/app.ts"),
-        {
-          id: "transcript:42",
-          kind: "transcript",
-          conversationId: 42,
-          agentType: "codex",
-          folderId: 7,
-          title: "Review",
-          description: "Review",
-          path: null,
-          loading: false,
-          readonly: true,
-          saveState: "idle",
-          saveError: null,
-        },
-      ],
+      [textTab("/repo/src/app.ts")],
       "file:/repo/src/app.ts"
     )
 
@@ -61,13 +45,6 @@ describe("file reader persistence", () => {
           path: "/repo/src/app.ts",
           folderId: 7,
           readonly: false,
-        },
-        {
-          kind: "transcript",
-          conversationId: 42,
-          agentType: "codex",
-          title: "Review",
-          folderId: 7,
         },
       ],
       activeTabId: "file:/repo/src/app.ts",
@@ -146,6 +123,27 @@ describe("file reader persistence", () => {
       activeTabIdByFolder: {},
     }
     expect(parseFileReaderState(JSON.stringify(saved)).tabs).toEqual([])
+  })
+
+  it("drops saved session transcript tabs and keeps the rest", () => {
+    const saved = {
+      version: 2,
+      tabs: [
+        {
+          kind: "transcript",
+          conversationId: 42,
+          agentType: "codex",
+          title: "Review",
+          folderId: 7,
+        },
+        { kind: "file", path: "/repo/README.md", folderId: 7, readonly: false },
+      ],
+      activeTabId: "transcript:42",
+      activeTabIdByFolder: { "7": "transcript:42" },
+    }
+    expect(parseFileReaderState(JSON.stringify(saved)).tabs).toEqual([
+      { kind: "file", path: "/repo/README.md", folderId: 7, readonly: false },
+    ])
   })
 
   it("round-trips browser tabs by id, url and title", () => {

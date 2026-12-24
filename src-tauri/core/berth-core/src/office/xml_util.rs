@@ -9,6 +9,112 @@ use quick_xml::Reader;
 
 use super::OfficeError;
 
+/// XML 片段里某个元素的字节区间。
+#[derive(Debug, Clone, Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// 文字类事件的内容。`&amp;` 这类引用在 quick-xml 里是单独的事件，漏掉就会把「R&D」读成「RD」。
+pub fn text_of(event: &Event<'_>) -> Option<String> {
+    match event {
+        Event::Text(e) => e.decode().ok().map(|text| text.into_owned()),
+        Event::CData(e) => e.decode().ok().map(|text| text.into_owned()),
+        Event::GeneralRef(e) => {
+            let name = e.decode().ok()?;
+            quick_xml::escape::unescape(&format!("&{name};")).ok().map(|text| text.into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// 扫描某个容器元素（如 `<w:tbl>` 或 `<w:tr>` 或 `<w:tc>`）的直接同名子元素字节区间（相对于 `fragment`）。
+pub fn scan_direct_children(fragment: &str, child_local_name: &[u8]) -> Result<Vec<Span>, OfficeError> {
+    let mut reader = Reader::from_str(fragment);
+    let mut buf = Vec::new();
+    let mut depth: usize = 0;
+    let mut spans = Vec::new();
+    let mut active_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                if depth == 2 && local_name(e.name().as_ref()) == child_local_name {
+                    active_start = Some(ev_start);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let ev_end = reader.buffer_position() as usize;
+                if depth == 1 && local_name(e.name().as_ref()) == child_local_name {
+                    spans.push(Span {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Ok(Event::End(_)) => {
+                let ev_end = reader.buffer_position() as usize;
+                if depth == 2 {
+                    if let Some(start) = active_start.take() {
+                        spans.push(Span { start, end: ev_end });
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(OfficeError::Corrupted(format!(
+                    "malformed fragment: {e}"
+                )));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(spans)
+}
+
+/// 第一个同名直接子元素的 XML。
+pub fn first_direct_child(elem_xml: &str, child_name: &[u8]) -> Option<String> {
+    let span = *scan_direct_children(elem_xml, child_name).ok()?.first()?;
+    Some(elem_xml[span.start..span.end].to_string())
+}
+
+/// 去掉指定名字的直接子元素。
+pub fn strip_child_tags(container_xml: &str, tag_names: &[&[u8]]) -> String {
+    let mut out = container_xml.to_string();
+    for &name in tag_names {
+        if let Ok(spans) = scan_direct_children(&out, name) {
+            for span in spans.into_iter().rev() {
+                out.replace_range(span.start..span.end, "");
+            }
+        }
+    }
+    out
+}
+
+/// 把自闭合元素展开成一对标签，其余原样返回。
+pub fn expand_empty(elem_xml: &str) -> String {
+    match elem_xml.strip_suffix("/>") {
+        Some(open) if !open.contains('>') => {
+            let name = open[1..].split_whitespace().next().unwrap_or_default();
+            format!("{open}></{name}>")
+        }
+        _ => elem_xml.to_string(),
+    }
+}
+
+/// 字号（pt）是否合法。
+pub fn check_font_size(size_pt: f32) -> Result<f32, OfficeError> {
+    if !size_pt.is_finite() || size_pt <= 0.0 || size_pt > 400.0 {
+        return Err(OfficeError::InvalidInput(format!("invalid fontSizePt: {size_pt}")));
+    }
+    Ok(size_pt)
+}
+
 /// XML 文本节点转义。
 pub fn escape_xml_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

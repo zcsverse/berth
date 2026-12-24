@@ -63,6 +63,7 @@ export function SessionSwitcher({
         {shown.map(({ session, project }) => (
           <CommandItem
             key={session.id}
+            data-agent-session={session.id}
             value={session.id}
             onSelect={() => {
               setQuery("")

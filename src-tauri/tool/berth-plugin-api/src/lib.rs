@@ -13,6 +13,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+pub use ns::process::is_alive;
 pub use ns::editor::{set_desktop, DesktopRender};
 pub use ns::knowledge::{set_knowledge, KnowledgeHost};
 pub use rpc::{ApiError, ApiResult, Cancel, Host, ProjectLookup, Reason};

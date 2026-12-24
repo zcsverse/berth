@@ -19,6 +19,7 @@ import type { WorkspaceFileRef } from "@/lib/files/file-workspace-tab"
 import { saveBinaryFile } from "@/lib/api"
 import { workspaceFileRuntime } from "@/lib/workspace/workspace-file-runtime"
 import { openPdfDocument } from "@/lib/pdf/open-pdf-document"
+import { readPdfSourceVersion } from "@/lib/pdf/pdf-source"
 import {
   acquirePdfSession,
   retirePdfSessions,
@@ -89,6 +90,9 @@ const MIN_SCALE = 0.1
 const MAX_SCALE = 3
 const SCALE_STEP = 1.2
 
+/** 从 PDF 文字层拖选期间挂在 html 上（pdf-text-layer.css）。 */
+const DRAG_SELECT_CLASS = "berth-pdf-drag-selecting"
+
 type PdfViewerModule = typeof import("pdfjs-dist/legacy/web/pdf_viewer.mjs")
 type PdfViewerInstance = InstanceType<PdfViewerModule["PDFViewer"]>
 type PdfjsModule = typeof import("pdfjs-dist")
@@ -131,6 +135,7 @@ export function PdfPreview({
   const lastSelfInkWriteAtRef = useRef(0)
   const [appliedRevision, setAppliedRevision] = useState(sourceRevision)
   const ignoredRevisionRef = useRef<number | null>(null)
+  const openedVersionRef = useRef<string | null>(null)
   const sessionAcquireRef = useRef<PdfSessionAcquire | null>(null)
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
   const ink = usePdfInk(pdfDoc)
@@ -166,9 +171,29 @@ export function PdfPreview({
       ignoredRevisionRef.current = sourceRevision
       return
     }
-    ignoredRevisionRef.current = null
-    setAppliedRevision(sourceRevision)
-  }, [appliedRevision, ink.inking, sourceRevision])
+    // 正在打开的先开完再比对，不从头重来。
+    if (status === "loading") return
+    let cancelled = false
+    const reload = () => {
+      if (cancelled) return
+      ignoredRevisionRef.current = null
+      setAppliedRevision(sourceRevision)
+    }
+    const opened = openedVersionRef.current
+    if (opened === null) {
+      reload()
+      return
+    }
+    // 监听数不清变化时只会说「可能都变了」（如把家目录当项目），每次都会走到这里；文件没变就不重开。
+    readPdfSourceVersion({ rootPath, path }).then((current) => {
+      if (cancelled) return
+      if (current === opened) ignoredRevisionRef.current = sourceRevision
+      else reload()
+    }, reload)
+    return () => {
+      cancelled = true
+    }
+  }, [appliedRevision, ink.inking, path, rootPath, sourceRevision, status])
 
   const sessionKey = useMemo(
     () => pdfSessionKey({ rootPath, path }, appliedRevision),
@@ -216,6 +241,7 @@ export function PdfPreview({
 
   useEffect(() => {
     let cancelled = false
+    openedVersionRef.current = null
     setStatus("loading")
     setError(null)
     setPdfDoc(null)
@@ -243,6 +269,7 @@ export function PdfPreview({
           lease.release()
           throw new Error("PDF has no pages")
         }
+        openedVersionRef.current = opened.sourceVersion
         setTotal(opened.document.numPages)
         setLoadedSessionKey(sessionKey)
         setPdfDoc(opened.document)
@@ -548,15 +575,22 @@ export function PdfPreview({
   )
 
   // 选区几何：松手时记一份，供焦点移到批注输入框（选区已丢）后仍能高亮。
-  // 用 pointerup 而不是 mouseup：文字层拖选在 pointerdown 上 preventDefault，
-  // 兼容 mouse 事件不会再派发。拖选（pdf-reading-selection）把指针捕获在外层容器上，
-  // 松手事件不经过本组件，所以挂在 document 上，排在拖选收尾之后。
+  // 拖选由浏览器原生完成；松手可能在本组件之外，所以挂在 document 上。
   // 只整理这一次按压里新起的选区：轻点旁边想取消时选区还在（浏览器在松手后才清），
   // 这时再吸附 / 重画会把它重新设回去，iOS 上就怎么点都取消不掉。
   const pressEndsRef = useRef<SelectionEnds | null>(null)
-  const handleSelectionPointerDown = useCallback(() => {
+  const handleSelectionPointerDown = useCallback((event: PointerEvent) => {
     const selection = window.getSelection()
     pressEndsRef.current = selection ? selectionEnds(selection) : null
+    // 鼠标从文字层起拖：页面以外的文字暂不可选，指针拖出页面时选区停在原处，
+    // 不会跳回页首（pdf.js 的 endOfContent 只管得到页面之内）。
+    if (
+      event.pointerType !== "touch" &&
+      event.target instanceof Element &&
+      event.target.closest(".textLayer") &&
+      viewerElementRef.current?.contains(event.target)
+    )
+      document.documentElement.classList.add(DRAG_SELECT_CLASS)
   }, [])
   const handleSelectionPointerUp = useCallback(() => {
     const viewerElement = viewerElementRef.current
@@ -597,7 +631,16 @@ export function PdfPreview({
     document.addEventListener("selectionchange", onSelectionChange)
     document.addEventListener("pointerdown", handleSelectionPointerDown)
     document.addEventListener("pointerup", handleSelectionPointerUp)
+    const endDragSelect = () =>
+      document.documentElement.classList.remove(DRAG_SELECT_CLASS)
+    document.addEventListener("pointerup", endDragSelect)
+    document.addEventListener("pointercancel", endDragSelect)
+    window.addEventListener("blur", endDragSelect)
     return () => {
+      endDragSelect()
+      document.removeEventListener("pointerup", endDragSelect)
+      document.removeEventListener("pointercancel", endDragSelect)
+      window.removeEventListener("blur", endDragSelect)
       document.removeEventListener("selectionchange", onSelectionChange)
       document.removeEventListener("pointerdown", handleSelectionPointerDown)
       document.removeEventListener("pointerup", handleSelectionPointerUp)

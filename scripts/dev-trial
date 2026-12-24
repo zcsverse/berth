@@ -319,7 +319,7 @@ def worktree_cargo(args: list[str]) -> None:
     if "berth-desktop-host" in packages:
         die("berth-desktop-host 只由开发实例编译：用 dev-trial start 在 dev 实例里验证")
     env = {**os.environ, "CARGO_TARGET_DIR": str(CARGO_TARGET)}
-    command = [berth_command(), "lock", "build", "--", "cargo", *args]
+    command = [berth_command(), "lock", "build", "--", str(Path(__file__).resolve().parent / "cargo-scoped"), *args]
     os.execvpe(command[0], command, env)
 
 

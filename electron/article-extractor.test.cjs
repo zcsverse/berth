@@ -131,26 +131,27 @@ function createDomMockEnv({
     }
   }
 
-  class DomWebContentsView {
-    constructor(options) {
-      this.options = options
-      this.webContents = new DomWebContents(options)
-      createdViews.push(this)
-    }
-    setBounds() {}
-    setVisible() {}
-  }
-
-  const mainWindow = {
-    isDestroyed: () => false,
-    webContents: { id: 1, getURL: () => "berth-app://app/" },
-    contentView: { addChildView() {}, removeChildView() {} },
-  }
+  const hostContents = new EventEmitter()
+  hostContents.id = 1
+  hostContents.getURL = () => "berth-app://app/"
+  const guests = new Map()
 
   const manager = createBrowserManager({
-    mainWindow,
+    mainWindow: { isDestroyed: () => false, webContents: hostContents },
+    // 模拟渲染端固定层：要网页就建一个接上
+    sendBrowserEvent: (event, { tabId, mounted }) => {
+      if (event !== "browser://guest" || !mounted || guests.has(tabId)) return
+      const wc = new DomWebContents()
+      wc.id = 100 + guests.size
+      guests.set(tabId, wc)
+      createdViews.push({ webContents: wc })
+      hostContents.emit("did-attach-webview", {}, wc)
+      void manager.handleAction("attach_guest", { tabId, webContentsId: wc.id })
+    },
     electron: {
-      WebContentsView: DomWebContentsView,
+      webContents: {
+        fromId: (id) => [...guests.values()].find((wc) => wc.id === id),
+      },
       session: { fromPartition: () => mockSession },
     },
   })

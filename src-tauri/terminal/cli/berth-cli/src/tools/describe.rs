@@ -101,39 +101,6 @@ pub(crate) fn list(json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `berth guide --brief` 的 `{tools}` 行：列出启用且带用法说明（`guide`）的非 Agent 插件，
-/// Agent 由此知道有哪些工具、去哪看用法；停用的插件对 Agent 不可见。
-pub(crate) fn brief(template: &str) -> String {
-    let disabled = berth_tool_core::plugins::disabled_ids();
-    let tools: Vec<String> = berth_tool_core::repository::list_installed_tool_asset_ids()
-        .into_iter()
-        .filter(|id| !disabled.contains(id))
-        .filter_map(|id| {
-            let asset = berth_tool_core::repository::load_tool_asset(&id).ok()??;
-            // Agent 插件的 usage.md 写给用户（怎么配置它），不是给其他 Agent 调用的工具。
-            let points = contributions_of(&id, asset.raw());
-            if !points.iter().any(|point| point == "guide")
-                || points.iter().any(|point| point == "agent")
-            {
-                return None;
-            }
-            Some(match asset.identity_name() {
-                Some(name) if name != id => format!("`{id}`（{name}）"),
-                _ => format!("`{id}`"),
-            })
-        })
-        .collect();
-    let line = if tools.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "- 可用工具，用前先 `berth tools show <id>` 看用法 → {}\n",
-            tools.join("、")
-        )
-    };
-    template.replace("{tools}", &line)
-}
-
 /// `berth tools check`：插件接入了哪些位置 + 包边界检查，只读；发现问题不改退出码，看 `clean`。
 pub(crate) fn check(tool: Option<&str>, json: bool) -> Result<(), CliError> {
     let root = berth_tool_core::paths::tools_root();
@@ -369,13 +336,6 @@ mod tests {
         let skills = super::skills_of("sample");
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].description.as_deref(), Some("Draw"));
-        assert!(super::brief("{tools}").contains("`sample`（Sample）"));
-        std::fs::write(
-            root.join("plugins.json"),
-            r#"{"plugins":{"sample":{"enabled":false}}}"#,
-        )
-        .unwrap();
-        assert_eq!(super::brief("a\n{tools}b"), "a\nb");
 
         match previous {
             Some(value) => std::env::set_var("BERTH_HOME", value),

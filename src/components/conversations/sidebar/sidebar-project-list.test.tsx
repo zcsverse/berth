@@ -741,7 +741,7 @@ describe("SidebarProjectList — sessions", () => {
     )
   })
 
-  it("expands the current project into members: temporary listed flat, stale only cleans up", () => {
+  it("expands the current project into members, stale only cleans up", () => {
     const folders = [
       folder(1, "Repo"),
       folder(2, "wt-a", 1, { git_branch: "task/a" }),
@@ -766,7 +766,7 @@ describe("SidebarProjectList — sessions", () => {
       (el) =>
         el.getAttribute("data-project-id") ?? el.getAttribute("data-folder-id")
     )
-    // 项目行、各成员（临时 worktree 也平铺）；其他项目折叠。
+    // 项目行、各成员；其他项目折叠。
     expect(ids).toEqual(["1", "1", "5", "4", "2", "3"])
     expect(screen.getByText("task/a")).toBeTruthy()
     expect(

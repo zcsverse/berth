@@ -67,8 +67,6 @@ pub struct ProjectMember {
     pub branch: Option<String>,
     /// 失效：目录不在（只给「清理」）。
     pub stale: bool,
-    /// 临时：自动化每次运行建的 worktree，或所属群的任务都已结束。
-    pub temporary: bool,
 }
 
 /// 项目视图：`berth project . member ls --json` 与 launch.js 的 `ctx.project` 同一份。
@@ -96,7 +94,6 @@ pub struct CheckoutView {
     pub branch: Option<String>,
     pub main: bool,
     pub stale: bool,
-    pub temporary: bool,
     /// 在这个检出里跑的 Agent；由能看到终端的一方（CLI）填，共享 crate 只给空表。
     pub agents: Vec<RunningAgent>,
 }

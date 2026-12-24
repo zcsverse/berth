@@ -2,12 +2,8 @@ import { act, render, screen, waitFor } from "@testing-library/react"
 import { useEffect } from "react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TabProvider, useTabContext } from "@/contexts/tab-context"
-import {
-  CONVERSATION_CHANGED_EVENT,
-  PRIMARY_TABS_CHANGED_EVENT,
-} from "@/lib/types"
+import { PRIMARY_TABS_CHANGED_EVENT } from "@/lib/types"
 import type {
-  ConversationChange,
   ConversationTab,
   DbConversationSummary,
   FolderDetail,
@@ -42,7 +38,6 @@ const listTerminalSessionsMock = vi.fn(
   }
 )
 const saveOpenedTabsMock = vi.fn<(...args: unknown[]) => unknown>()
-const getFolderConversationMock = vi.fn<(...args: unknown[]) => unknown>()
 const setActiveFolderIdMock = vi.fn((id: number | null) => {
   useAppWorkspaceStore.setState({ activeFolderId: id })
 })
@@ -55,9 +50,6 @@ const clearLastActiveContextMock = vi.fn()
 let tabsChangedHandler: ((change: PrimaryTabsChanged) => void) | null = null
 // Captured `conversation://changed` handler so tests can drive sub-session
 // status/upsert/delete events into the open-tab summary cache.
-let conversationChangedHandler: ((change: ConversationChange) => void) | null =
-  null
-void conversationChangedHandler
 
 vi.mock("next-intl", () => {
   // Return a STABLE function instance across renders, mirroring next-intl's
@@ -72,8 +64,6 @@ vi.mock("@/lib/api", () => ({
   listTerminalSessions: (...args: unknown[]) =>
     listTerminalSessionsMock(...args),
   savePrimaryTabs: (...args: unknown[]) => saveOpenedTabsMock(...args),
-  getFolderConversation: (...args: unknown[]) =>
-    getFolderConversationMock(...args),
 }))
 
 vi.mock("@/lib/platform", () => ({
@@ -278,20 +268,10 @@ describe("TabProvider tab state transitions", () => {
       version: 1,
       tabs: [],
     })
-    // mockReset (not just clearAllMocks) also drains any leftover
-    // mockReturnValueOnce queue from a prior test so it can't leak a stale
-    // (e.g. never-resolving) promise into the next test's first fetch.
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
-    conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
       if (event === PRIMARY_TABS_CHANGED_EVENT)
         tabsChangedHandler = handler as (change: PrimaryTabsChanged) => void
-      if (event === CONVERSATION_CHANGED_EVENT)
-        conversationChangedHandler = handler as (
-          change: ConversationChange
-        ) => void
       return Promise.resolve(() => {})
     })
   })
@@ -492,17 +472,10 @@ describe("TabProvider terminal-first persistence sync", () => {
       version: 1,
       tabs: [],
     })
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
-    conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
       if (event === PRIMARY_TABS_CHANGED_EVENT)
         tabsChangedHandler = handler as (change: PrimaryTabsChanged) => void
-      if (event === CONVERSATION_CHANGED_EVENT)
-        conversationChangedHandler = handler as (
-          change: ConversationChange
-        ) => void
       return Promise.resolve(() => {})
     })
   })
@@ -531,7 +504,7 @@ describe("TabProvider terminal-first persistence sync", () => {
 
   it("never overwrites server tabs when hydration failed", async () => {
     // A failed read must not let the empty local state be saved over the
-    // server's primary tabs (conversation tabs only live there).
+    // server's primary tabs.
     listOpenedTabsMock.mockRejectedValue(new Error("transport disconnected"))
     listTerminalSessionsMock.mockResolvedValue([
       descriptorFromTab(terminalTab("term-after-failed-hydrate")),
@@ -572,7 +545,7 @@ describe("TabProvider terminal-first persistence sync", () => {
     }
   })
 
-  it("restores persisted ConversationTabs together with live terminal descriptors", async () => {
+  it("restores live terminals and drops ConversationTabs saved by older versions", async () => {
     const terminal = terminalTab("term-live")
     listOpenedTabsMock.mockResolvedValue({
       items: [tabItem(1, 1), terminal],
@@ -582,26 +555,9 @@ describe("TabProvider terminal-first persistence sync", () => {
 
     await renderHydrated()
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("terminal:term-live")
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-  })
-
-  it("applies remote persisted ConversationTabs as shared primary-tab truth", async () => {
-    await renderHydrated()
-    openConversationTab(1, 1, "Local")
-    saveOpenedTabsMock.mockClear()
-
-    act(() => {
-      tabsChangedHandler?.({
-        version: 2,
-        origin: "remote",
-        tabs: [tabItem(1, 2)],
-      })
-    })
-
-    expect(screen.getByTestId("tabs")).not.toHaveTextContent("conv-1-codex-1")
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    expect(saveOpenedTabsMock).not.toHaveBeenCalled()
+    expect(latestContext?.tabs.map((tab) => tab.id)).toEqual([
+      "terminal:term-live",
+    ])
   })
 
   it("keeps inventory-discovered terminals that a remote preference snapshot omits", async () => {
@@ -759,7 +715,7 @@ describe("TabProvider post-hydration recovery", () => {
     expect(screen.getByTestId("tabs").textContent).toBe("")
   })
 
-  it("retains the active folder when a remote ConversationTab arrives", async () => {
+  it("ignores a ConversationTab saved by an older client", async () => {
     await renderHydrated()
     await waitFor(() =>
       expect(screen.getByTestId("active-folder")).toHaveTextContent("1")
@@ -767,7 +723,7 @@ describe("TabProvider post-hydration recovery", () => {
     act(() => {
       tabsChangedHandler?.({ version: 1, origin: "x", tabs: [tabItem(1, 1)] })
     })
-    expect(latestContext?.tabs.map((tab) => tab.id)).toEqual(["conv-1-codex-1"])
+    expect(latestContext?.tabs).toEqual([])
     expect(screen.getByTestId("active-folder")).toHaveTextContent("1")
   })
 
@@ -798,7 +754,7 @@ describe("TabProvider post-hydration recovery", () => {
     )
   })
 
-  it("keeps a persisted ConversationTab while recovering the hinted folder", async () => {
+  it("drops a persisted ConversationTab, clears it on the server and recovers the hinted folder", async () => {
     listOpenedTabsMock.mockResolvedValue({
       items: [tabItem(1, 1, true)],
       version: 1,
@@ -811,222 +767,10 @@ describe("TabProvider post-hydration recovery", () => {
     await waitFor(() =>
       expect(screen.getByTestId("active-folder")).toHaveTextContent("2")
     )
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-  })
-})
-
-describe("TabProvider sub-session tabs", () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    seedWorkspaceStore()
-    // No hydration noise — open the sub-session tab imperatively instead.
-    listOpenedTabsMock.mockReturnValue(new Promise(() => {}))
-    saveOpenedTabsMock.mockResolvedValue({
-      accepted: true,
-      version: 1,
-      tabs: [],
-    })
-    // mockReset (not just clearAllMocks) also drains any leftover
-    // mockReturnValueOnce queue from a prior test so it can't leak a stale
-    // (e.g. never-resolving) promise into the next test's first fetch.
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
-    tabsChangedHandler = null
-    conversationChangedHandler = null
-    subscribeMock.mockImplementation((event: string, handler: unknown) => {
-      if (event === PRIMARY_TABS_CHANGED_EVENT)
-        tabsChangedHandler = handler as (change: PrimaryTabsChanged) => void
-      if (event === CONVERSATION_CHANGED_EVENT)
-        conversationChangedHandler = handler as (
-          change: ConversationChange
-        ) => void
-      return Promise.resolve(() => {})
-    })
-  })
-
-  function subSummary(
-    overrides: Partial<DbConversationSummary> = {}
-  ): DbConversationSummary {
-    return {
-      id: 99,
-      folder_id: 1,
-      title: "Review the auth module",
-      title_locked: false,
-      agent_type: "codex",
-      kind: "delegate",
-      model: null,
-      git_branch: null,
-      external_id: null,
-      message_count: 0,
-      child_count: 0,
-      created_at: "2026-05-24T00:00:00Z",
-      updated_at: "2026-05-24T00:00:00Z",
-      pinned_at: null,
-      parent_id: 1,
-      ...overrides,
-    }
-  }
-
-  it("does not fetch a summary for a root conversation tab (resolved from the list)", async () => {
-    // Id 1 IS a root in the conversations list, so the tab resolves from there
-    // and the sub-session seed fetch must never fire for it.
-    renderTabs()
-    await act(async () => {})
-    act(() => {
-      seedConversationTab(1, 1)
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).not.toHaveBeenCalled()
-    expect(
-      latestContext?.tabs.find((tab) => tab.conversationId === 1)?.title
-    ).toBe("First")
-  })
-
-  it("seeds an open child tab even when the (loaded) root list is empty", async () => {
-    // Loaded-but-empty root list: the seed must still fire (gated on loading, not
-    // on conversationMap.size, which an old `size === 0` guard would skip).
-    act(() => {
-      useAppWorkspaceStore.setState({
-        conversations: [],
-        conversationsLoading: false,
-      })
-    })
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
-    renderTabs()
-    await act(async () => {})
-    act(() => {
-      seedConversationTab(1, 99)
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledWith(99)
-    expect(
-      latestContext?.tabs.find((tab) => tab.conversationId === 99)?.title
-    ).toBe("Review the auth module")
-  })
-
-  it("does not seed while the root list is still loading", async () => {
-    act(() => {
-      useAppWorkspaceStore.setState({ conversationsLoading: true })
-    })
-    renderTabs()
-    await act(async () => {})
-    act(() => {
-      seedConversationTab(1, 99)
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).not.toHaveBeenCalled()
-  })
-
-  it("prunes a child tab's cached summary when the tab closes (so a reopen refetches)", async () => {
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
-    renderTabs()
-    await act(async () => {})
-    act(() => {
-      seedConversationTab(1, 99)
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
-    const tabId = latestContext?.tabs.find(
-      (tab) => tab.conversationId === 99
-    )?.id
-    act(() => {
-      latestContext?.closeTab(tabId!)
-    })
-    await act(async () => {})
-    // Reopen → a pruned cache forces a fresh fetch (a leaked entry would not).
-    act(() => {
-      seedConversationTab(1, 99)
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(2)
-  })
-
-  it("only seeds the active unresolved tab when multiple unresolved tabs exist (no fan-out)", async () => {
-    // Simulate startup with multiple persisted unresolved conversation tabs.
-    // Only the active one should trigger a detail fetch; the others must wait.
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
-    renderTabs()
-    await act(async () => {})
-    // Open three unresolved tabs; the last one opened is active by default.
-    act(() => {
-      seedConversationTab(1, 90, "Ninety")
-      seedConversationTab(1, 91, "Ninety-one")
-      seedConversationTab(1, 92, "Ninety-two")
-    })
-    await act(async () => {})
-    // Only the active tab (92) should have been fetched.
-    const calledIds = getFolderConversationMock.mock.calls.map(
-      (c: unknown[]) => c[0]
+    expect(latestContext?.tabs).toEqual([])
+    await waitFor(() =>
+      expect(saveOpenedTabsMock).toHaveBeenCalledWith([], 1, expect.anything())
     )
-    expect(calledIds).toEqual([92])
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
-  })
-
-  it("seeds the next active unresolved tab after switching to it", async () => {
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
-    renderTabs()
-    await act(async () => {})
-    // Open two unresolved tabs; the second is active.
-    act(() => {
-      seedConversationTab(1, 90, "Ninety")
-      seedConversationTab(1, 91, "Ninety-one")
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
-    expect(getFolderConversationMock.mock.calls[0][0]).toBe(91)
-    // Switch active tab to the other unresolved one.
-    act(() => {
-      latestContext?.switchTab(
-        latestContext!.tabs.find((t) => t.conversationId === 90)!.id
-      )
-    })
-    await act(async () => {})
-    // Now tab 90 should also have been seeded.
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(2)
-    expect(getFolderConversationMock.mock.calls[1][0]).toBe(90)
-  })
-
-  it("does not seed a non-active unresolved tab even after conversations refresh", async () => {
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
-    renderTabs()
-    await act(async () => {})
-    // Open two unresolved tabs; only the active one (92) should seed.
-    act(() => {
-      seedConversationTab(1, 91, "Ninety-one")
-      seedConversationTab(1, 92, "Ninety-two")
-    })
-    await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
-    expect(getFolderConversationMock.mock.calls[0][0]).toBe(92)
-    // Simulate a conversations refresh (e.g. reconnect or folder switch).
-    act(() => {
-      useAppWorkspaceStore.setState({
-        conversations: [...defaultConversationsMock],
-      })
-    })
-    await act(async () => {})
-    // Still only one fetch — the non-active tab 91 must not have been seeded.
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -1036,21 +780,11 @@ describe("TabProvider save_primary_tabs error diagnostic", () => {
     seedWorkspaceStore()
     listOpenedTabsMock.mockResolvedValue({ items: [], version: 0 })
     listTerminalSessionsMock.mockReset().mockResolvedValue([])
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
-    conversationChangedHandler = null
     subscribeMock.mockImplementation(
-      (
-        event: string,
-        handler: (change: PrimaryTabsChanged | ConversationChange) => void
-      ) => {
+      (event: string, handler: (change: PrimaryTabsChanged) => void) => {
         if (event === PRIMARY_TABS_CHANGED_EVENT)
           tabsChangedHandler = handler as (change: PrimaryTabsChanged) => void
-        if (event === CONVERSATION_CHANGED_EVENT)
-          conversationChangedHandler = handler as (
-            change: ConversationChange
-          ) => void
         return Promise.resolve(() => {})
       }
     )
@@ -1184,17 +918,10 @@ describe("TabProvider projection stability and save storm prevention", () => {
       version: 1,
       tabs: [],
     })
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
-    conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
       if (event === PRIMARY_TABS_CHANGED_EVENT)
         tabsChangedHandler = handler as (change: PrimaryTabsChanged) => void
-      if (event === CONVERSATION_CHANGED_EVENT)
-        conversationChangedHandler = handler as (
-          change: ConversationChange
-        ) => void
       return Promise.resolve(() => {})
     })
   })
@@ -1382,17 +1109,10 @@ describe("TabProvider saveRetryPending stale-guard edge", () => {
       version: 1,
       tabs: [],
     })
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
-    conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
       if (event === PRIMARY_TABS_CHANGED_EVENT)
         tabsChangedHandler = handler as (change: PrimaryTabsChanged) => void
-      if (event === CONVERSATION_CHANGED_EVENT)
-        conversationChangedHandler = handler as (
-          change: ConversationChange
-        ) => void
       return Promise.resolve(() => {})
     })
   })

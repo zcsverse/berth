@@ -1,8 +1,7 @@
-//! 群组账本：`<空间目录>/local/groups/groups.json` 元数据（`.lock` 保护）+ `group.db` 事件流（[`super::group_db`]）。
-//! `berth group`、开工、GUI 群时间线共用；只追加，不改写已有事件。
+//! 全局专家对话的账本：`<根>/groups.json` 元数据（`.lock` 保护）+ `group.db` 事件流（[`super::group_db`]），
+//! 根（各函数的 `main`）是 [`super::global_experts::global_threads_dir`]。一个对话在账本里叫一个群；只追加，不改写已有事件。
 //!
-//! 成员不另存名单：由 `joined` / `left` 事件派生（[`members`]），每人以最近一条为准；
-//! 显示名由群主的 `renamed` 事件给出（[`rename`]），成员名本身不变（投递、收集都按成员名）。
+//! 成员不另存名单：由 `joined` / `left` 事件派生（[`members`]），每人以最近一条为准。
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -11,122 +10,19 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::fsutil;
-use super::hub::local_dir;
-use super::state::now;
 use super::{TaskError, TaskResult};
 
 pub const NAME_MAX: usize = 64;
-/// 成员显示名最长字符数。
-pub const LABEL_MAX: usize = 32;
-/// 只读旧布局（`local/channel/`）迁移时的 jsonl。
-const MAX_GROUP_BYTES: u64 = 8 * 1024 * 1024;
-/// 群主（用户）的固定作者名。
+/// 用户的固定作者名。
 pub const USER: &str = "user";
+/// 旧版在每份账本里自动建的默认群；没人用，不列出来。
+const FORMER_DEFAULT: &str = "main";
 
-pub fn dir(main: &Path) -> PathBuf {
-    if super::global_experts::is_global_threads_dir(main) {
-        return main.to_path_buf();
-    }
-    let dir = local_dir(main).join("groups");
-    // 旧布局 `local/channel/` 只迁一次：`groups/` 有了元数据就不再碰它。旧版 berth（未升级的 CLI / 桌面）
-    // 找不到账本会重建 `local/channel/`，反复迁移会让两边互相覆盖、每轮多出重复的群。
-    if !dir.join("groups.json").is_file() && legacy_dir(main).join("channels.json").is_file() {
-        let _ = migrate_legacy(main);
-    }
-    dir
-}
-
-fn legacy_dir(main: &Path) -> PathBuf {
-    local_dir(main).join("channel")
-}
-
-/// 旧布局迁移：只搬仍在用的群（`main` 与目录还在的 worktree 群）；其余（退役的任务频道、已删目录的群）
-/// 压成 `retired` 里的一行（[`retired_entry`]），账本、投递标记、成员 hook 状态丢掉；旧目录整体改名 `channel.bak-<时间>` 留底。
-fn migrate_legacy(main: &Path) -> TaskResult<()> {
-    let old = legacy_dir(main);
-    let _guard = fsutil::lock(&old.join(".lock"))?;
-    let Some(meta) = fsutil::read_json(&old.join("channels.json"))? else {
-        // 别的进程刚迁完：等锁时它把目录改了名，这里只剩开锁时新建的空目录。
-        let _ = fs::remove_dir_all(&old);
-        return Ok(());
-    };
-    let new = local_dir(main).join("groups");
-    fs::create_dir_all(&new)?;
-    if new.join("groups.json").is_file() {
-        return Ok(());
-    }
-    let mut kept = Map::new();
-    let mut retired = Map::new();
-    for (name, entry) in meta["channels"].as_object().into_iter().flatten() {
-        let in_use = entry.get("task").is_none_or(Value::is_null)
-            && (name == MAIN_GROUP
-                || entry
-                    .pointer("/env/worktree")
-                    .and_then(Value::as_str)
-                    .is_some_and(|worktree| Path::new(worktree).is_dir()));
-        let ledger = old.join(format!("{name}.jsonl"));
-        if in_use {
-            let mut entry = entry.clone();
-            if let Some(fields) = entry.as_object_mut() {
-                fields.remove("task");
-                fields.remove("description");
-            }
-            kept.insert(name.clone(), entry);
-            if ledger.is_file() {
-                fs::rename(&ledger, new.join(format!("{name}.jsonl")))?;
-            }
-        } else {
-            let events = read_events(&ledger).unwrap_or_default();
-            forget_runtime(main, name, &events);
-            let worktree = entry.pointer("/env/worktree").and_then(Value::as_str);
-            if let Some(line) = retired_entry(worktree, &events) {
-                retired.insert(name.clone(), line);
-            }
-        }
-    }
-    fsutil::write_json(
-        &new.join("groups.json"),
-        &json!({"version": 1, "groups": kept, "retired": retired}),
-    )?;
-    let runtime = runtime_dir(main);
-    let _ = fs::remove_file(runtime.join("before-project-groups.json"));
-    for entry in fs::read_dir(runtime.join("doorbell")).into_iter().flatten().flatten() {
-        if entry.path().extension().is_some_and(|ext| ext == "collector") {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
-    let mut backup = local_dir(main).join(format!("channel.bak-{stamp}"));
-    for index in 2.. {
-        if !backup.exists() {
-            break;
-        }
-        backup = local_dir(main).join(format!("channel.bak-{stamp}-{index}"));
-    }
-    fs::rename(&old, backup)?;
-    Ok(())
-}
-
-/// 删掉的群留下的一行：原目录与账本里出现过的 Agent 会话 id、最早记下的时间。项目会话列表靠它
-/// 继续列出在已删 worktree 里跑过的会话、判断它们由 Berth 启动；既没有目录也没有会话的什么都不留。
-fn retired_entry(worktree: Option<&str>, events: &[Value]) -> Option<Value> {
-    let mut sessions: Vec<&str> = Vec::new();
-    let mut since: Option<u64> = None;
-    for event in events {
-        if let Some(id) = text(event, "session_id") {
-            if !sessions.contains(&id) {
-                sessions.push(id);
-            }
-            if let Some(at) = event.get("timestamp_ms").and_then(Value::as_u64) {
-                since = Some(since.map_or(at, |since| since.min(at)));
-            }
-        }
-    }
-    (worktree.is_some() || !sessions.is_empty())
-        .then(|| json!({"worktree": worktree, "sessions": sessions, "since": since}))
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// 删掉一个群在 `runtime/` 下的投递标记与成员 hook 状态（按群、成员、pane 派生的路径）。
@@ -144,9 +40,9 @@ fn forget_runtime(main: &Path, name: &str, events: &[Value]) {
     }
 }
 
-/// 本机运行态（投递标记、后台进程锁），与账本同在 `local/`。
+/// 本机运行态（投递标记、后台进程锁）。
 pub fn runtime_dir(main: &Path) -> PathBuf {
-    local_dir(main).join("runtime")
+    main.join("local/runtime")
 }
 
 /// 成员 hook 状态路径：GUI 与 CLI 共用既有持久化键，不改格式。
@@ -159,12 +55,7 @@ pub fn member_state_path(main: &Path, name: &str, member: &str, target_ref: &str
         .join(format!("{key}.json"))
 }
 
-/// 这个运行目标明确绑定的当前会话；hook 报告的会话优先于历史汇报（支持 /clear）。
-pub fn bound_session_id(main: &Path, name: &str, target_ref: &str) -> Option<String> {
-    bound_session_in(main, name, &events(main, name).ok()?, target_ref)
-}
-
-/// [`bound_session_id`]，账本已读出时用。
+/// 这个运行目标正在用的会话，只看运行态里登记的：清掉了就是没有，不拿历史消息里的旧会话顶上。
 pub fn bound_session_in(
     main: &Path,
     name: &str,
@@ -175,30 +66,11 @@ pub fn bound_session_in(
     let state: Option<Value> = fs::read(member_state_path(main, name, &member.name, target_ref))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    state
-        .as_ref()
-        .and_then(|state| text(state, "sessionId"))
-        .or_else(|| {
-            events
-                .iter()
-                .rev()
-                .find(|event| {
-                    text(event, "author") == Some(member.name.as_str())
-                        && text(event, "target_ref").is_none_or(|own| own == target_ref)
-                        && text(event, "session_id").is_some()
-                })
-                .and_then(|event| text(event, "session_id"))
-        })
-        .map(str::to_owned)
+    text(state.as_ref()?, "sessionId").map(str::to_owned)
 }
 
 fn meta_path(main: &Path) -> PathBuf {
-    dir(main).join("groups.json")
-}
-
-/// 账本读写前的检查：`main` 属于某个空间。
-pub fn prepare(main: &Path) -> TaskResult<()> {
-    super::hub::require(main)
+    main.join("groups.json")
 }
 
 pub fn validate_name(name: &str) -> TaskResult<String> {
@@ -220,167 +92,24 @@ pub fn info(main: &Path, name: &str) -> TaskResult<Option<Value>> {
     Ok(meta(main)?["groups"].get(name).cloned())
 }
 
-/// 任务中心所在目录的项目群内部键；显示名始终取目录名。
-pub const MAIN_GROUP: &str = "main";
-
-/// 任务所在的群（实时状态里的引用）。
-pub fn group_of_task(main: &Path, task: &str) -> TaskResult<Option<String>> {
-    Ok(super::state::load(main)?
-        .tasks
-        .get(task)
-        .and_then(|live| live.group.clone()))
-}
-
-/// 群组持有的执行环境（群目录的分支与 worktree，对账时记录；基线是主项目当前分支）：任务只是群里的条目，换主任务、
-/// 移走或归档任务都不改变它。存在 `groups.json` 的群条目 `env` 里。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupEnv {
-    pub branch: String,
-    pub base_branch: String,
-    pub worktree: String,
-}
-
-fn env_of(entry: &Value) -> Option<GroupEnv> {
-    let env = entry.get("env")?;
-    let text = |key: &str| env.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some(GroupEnv {
-        branch: text("branch")?,
-        base_branch: text("baseBranch")?,
-        worktree: text("worktree")?,
-    })
-}
-
-/// 群组的执行环境；群不存在或没有 `env`（旧群、`main`）为 `None`。
-pub fn env(main: &Path, name: &str) -> TaskResult<Option<GroupEnv>> {
-    Ok(info(main, name)?.as_ref().and_then(env_of))
-}
-
-/// 全部持有环境的群组（群名，环境）。
-pub fn envs(main: &Path) -> TaskResult<Vec<(String, GroupEnv)>> {
-    let meta = meta(main)?;
-    let checkouts = super::git::worktrees(main);
-    Ok(meta["groups"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, entry)| env_of(entry).map(|env| (name.clone(), env)))
-        .filter(|(_, env)| {
-            let path = Path::new(&env.worktree);
-            path.is_dir()
-                && (super::git::same_path(path, main)
-                    || checkouts
-                        .iter()
-                        .any(|checkout| super::git::same_path(&checkout.path, path)))
-        })
-        .collect())
-}
-
-/// 写（`Some`）或清除（`None`）群组环境。一个 worktree 只属于一个群：
-/// 本项目另一个群已持有同一路径时拒绝（`conflict`）。
-pub fn set_env(main: &Path, name: &str, env: Option<&GroupEnv>) -> TaskResult<()> {
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
-    let mut meta = meta(main)?;
-    let groups = meta["groups"].as_object_mut().expect("checked object");
-    if !groups.contains_key(name) {
-        return Err(TaskError::new(
-            "not_found",
-            format!("Group not found: {name}"),
-        ));
-    }
-    if let Some(env) = env {
-        let holder = groups
-            .iter()
-            .filter(|(other, _)| other.as_str() != name)
-            .find(|(_, entry)| {
-                env_of(entry).is_some_and(|held| {
-                    super::git::same_path(Path::new(&held.worktree), Path::new(&env.worktree))
-                })
-            });
-        if let Some((other, _)) = holder {
-            return Err(TaskError::new(
-                "conflict",
-                format!("Worktree {} already belongs to group {other}", env.worktree),
-            ));
-        }
-    }
-    let entry = groups
-        .get_mut(name)
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| TaskError::new("not_found", format!("Group not found: {name}")))?;
-    match env {
-        Some(env) => entry.insert(
-            "env".to_owned(),
-            json!({"branch": env.branch, "baseBranch": env.base_branch, "worktree": env.worktree}),
-        ),
-        None => entry.remove("env"),
-    };
-    fsutil::write_json(&meta_path(main), &meta)
-}
-
-/// worktree 目录（与分支）改名后同步群环境与任务实时状态。群按目录路径认，不同步就会被对账成新群、
-/// 旧群丢环境；目录已搬走，所以按记录的路径字符串找群（不经 `envs`，它会滤掉不存在的目录）。
-/// `branch` 为 `(旧名, 新名)`。不属于任何空间时无事可做。
-pub fn move_checkout(
-    main: &Path,
-    from: &Path,
-    to: &Path,
-    branch: Option<(&str, &str)>,
-) -> TaskResult<()> {
-    if super::hub::require(main).is_err() {
-        return Ok(());
-    }
-    let meta = meta(main)?;
-    let held = meta["groups"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, entry)| env_of(entry).map(|env| (name.clone(), env)))
-        .find(|(_, env)| Path::new(&env.worktree) == from);
-    if let Some((name, mut env)) = held {
-        env.worktree = to.to_string_lossy().into_owned();
-        if let Some((_, new)) = branch.filter(|(old, _)| env.branch == *old) {
-            env.branch = new.to_owned();
-        }
-        set_env(main, &name, Some(&env))?;
-    }
-    super::state::update(main, |state| {
-        for live in state.tasks.values_mut() {
-            if live.worktree.as_deref().map(Path::new) == Some(from) {
-                live.worktree = Some(to.to_string_lossy().into_owned());
-            }
-            if let Some((old, new)) = branch {
-                if live.branch.as_deref() == Some(old) {
-                    live.branch = Some(new.to_owned());
-                }
-            }
-        }
-        Ok(())
-    })
-}
-
-/// 群设置（`groups.json` 群条目）：每轮带给成员的群上下文条数与字数、显示名、群目录（成员的 Agent 在这里运行，
-/// 缺省主项目）、私聊的专家（`dm`，是与它私聊的账本，建时写定）。这些键只在这里读写；旧版写的 `lead` / `responders` 不再读。
+/// 群设置（`groups.json` 群条目）：每轮带给成员的群上下文条数与字数、显示名、群目录（成员的 Agent 在这里运行）。
+/// 这些键只在这里读写。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub context_items: usize,
     pub context_chars: usize,
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
-    pub dm: Option<String>,
 }
 
 impl Settings {
-    /// 群目录：设了用它；未设时全局空间回退 `$HOME`（绝不落到内部账本目录），项目空间回退主项目。
-    pub fn dir(&self, main: &Path) -> PathBuf {
-        self.cwd.clone().unwrap_or_else(|| {
-            if super::global_experts::is_global_threads_dir(main) {
-                dirs::home_dir()
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_else(|| PathBuf::from("/"))
-            } else {
-                main.to_path_buf()
-            }
-        })
+    /// 群目录：设了用它，没设用 `$HOME`（绝不落到内部账本目录）。
+    pub fn dir(&self) -> PathBuf {
+        self.cwd
+            .clone()
+            .or_else(dirs::home_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"))
     }
 }
 
@@ -398,13 +127,12 @@ pub fn settings(main: &Path, name: &str) -> TaskResult<Settings> {
         context_chars: limit("chars", 6000),
         title: text("title"),
         cwd: text("cwd").map(PathBuf::from),
-        dm: text("dm"),
     })
 }
 
 /// 设（`Some`）或清除（`None`）群条目里的一个设置键；群须存在。
 fn set_setting(main: &Path, name: &str, key: &str, value: Option<Value>) -> TaskResult<()> {
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
+    let _guard = fsutil::lock(&main.join(".lock"))?;
     let mut meta = meta(main)?;
     let entry = meta["groups"]
         .get_mut(name)
@@ -422,232 +150,42 @@ pub fn set_title(main: &Path, name: &str, title: Option<&str>) -> TaskResult<()>
     set_setting(main, name, "title", title.map(|title| json!(title)))
 }
 
-/// 群目录；`None` 为主项目。是否在空间内由调用方检查。
+/// 群目录；`None` 为缺省目录。目录在不在由调用方检查。
 pub fn set_cwd(main: &Path, name: &str, cwd: Option<&Path>) -> TaskResult<()> {
     set_setting(main, name, "cwd", cwd.map(|cwd| json!(cwd.to_string_lossy())))
 }
 
-fn experts_path(main: &Path) -> PathBuf {
-    dir(main).join("experts.json")
-}
-
-/// 专家在本空间用哪个 Agent（`groups/experts.json`）：专家 id → `{agent, inputs, provider, model}`，所有群共用；
-/// 没有记录 = 未配置。只在这里读写。
-pub fn expert_configs(main: &Path) -> TaskResult<Map<String, Value>> {
-    Ok(fsutil::read_json(&experts_path(main))?
-        .and_then(|value| value.get("experts").and_then(Value::as_object).cloned())
-        .unwrap_or_default())
-}
-
-/// 设（`Some`）或清除（`None`）一位专家的配置。
-pub fn set_expert_config(main: &Path, expert: &str, config: Option<Value>) -> TaskResult<()> {
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
-    let mut experts = expert_configs(main)?;
-    match config {
-        Some(config) => experts.insert(expert.to_owned(), config),
-        None => experts.remove(expert),
-    };
-    fsutil::write_json(&experts_path(main), &json!({"version": 1, "experts": experts}))
-}
-
-/// 聊天群（群列表）：`main` 在前，其余按建群时间。worktree 的 checkout 记录（带 `env`、没账本或旧版只读账本）不算。
+/// 全部对话，按新建先后。
 pub fn chat_groups(main: &Path) -> TaskResult<Vec<String>> {
-    ensure_group(main, MAIN_GROUP)?;
     let meta = meta(main)?;
-    let mut rest: Vec<(String, String)> = meta["groups"]
+    let mut groups: Vec<(&str, &String)> = meta["groups"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(name, entry)| name.as_str() != MAIN_GROUP && entry.get("env").is_none())
-        .filter(|(name, _)| has_ledger(main, name))
-        .map(|(name, entry)| (entry["createdAt"].as_str().unwrap_or_default().to_owned(), name.clone()))
+        .filter(|(name, _)| *name != FORMER_DEFAULT)
+        .map(|(name, entry)| (entry["createdAt"].as_str().unwrap_or_default(), name))
         .collect();
-    rest.sort();
-    Ok(std::iter::once(MAIN_GROUP.to_owned()).chain(rest.into_iter().map(|(_, name)| name)).collect())
+    groups.sort();
+    Ok(groups.into_iter().map(|(_, name)| name.clone()).collect())
 }
 
-/// `name` 是聊天群。
+/// `name` 是现有的对话。
 pub fn is_chat_group(main: &Path, name: &str) -> TaskResult<bool> {
-    Ok(chat_groups(main)?.iter().any(|group| group == name))
-}
-
-/// 群不存在就建（不绑定任务，如 `main`）。
-pub fn ensure_group(main: &Path, name: &str) -> TaskResult<()> {
-    match create(main, name) {
-        Ok(_) => Ok(()),
-        Err(error) if error.code == "already_exists" => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// worktree 的 checkout 记录：只在 `groups.json` 登记（任务分配、收尾据此找到目录），不建账本——
-/// 一个项目一个群，消息都在 `main`。
-fn register_checkout(main: &Path, name: &str) -> TaskResult<()> {
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
-    let mut meta = meta(main)?;
-    let groups = meta["groups"].as_object_mut().expect("checked object");
-    if groups.contains_key(name) {
-        return Ok(());
-    }
-    groups.insert(name.to_owned(), json!({"createdAt": now()}));
-    fsutil::write_json(&meta_path(main), &meta)
-}
-
-/// 群（旧版 worktree 群）有没有账本：没有的只是 checkout 记录。
-pub fn has_ledger(main: &Path, name: &str) -> bool {
-    super::group_db::exists(&dir(main), name)
-}
-
-/// 对账实际存在的 checkout：主目录补建项目群，没有记录的 worktree 补一条 checkout 记录。
-pub fn checkout_groups(main: &Path) -> TaskResult<Vec<(String, GroupEnv)>> {
-    prepare(main)?;
-    let _guard = fsutil::lock(&dir(main).join(".checkout-groups.lock"))?;
-    let legacy_state = super::state::load(main)?;
-    let legacy_meta = meta(main)?;
-    ensure_group(main, MAIN_GROUP)?;
-    let mut groups = envs(main)?;
-    // worktree 群的基线是主项目当前分支（收尾据此判断是否已合并）；修正旧记录里基线等于分支本身的。
-    let main_branch = super::git::current_branch(main);
-    for (name, env) in groups.iter_mut() {
-        if let Some(base) = main_branch.as_deref().filter(|base| {
-            env.base_branch == env.branch
-                && *base != env.branch
-                && !super::git::same_path(Path::new(&env.worktree), main)
-        }) {
-            env.base_branch = base.to_owned();
-            set_env(main, name, Some(env))?;
-        }
-    }
-    let mut checkouts = super::git::worktrees(main);
-    if checkouts.is_empty() {
-        checkouts.push(super::git::Worktree {
-            path: main.to_path_buf(),
-            branch: super::git::current_branch(main),
-        });
-    }
-    for checkout in &checkouts {
-        if !checkout.path.is_dir() {
-            continue;
-        }
-        if groups
-            .iter()
-            .any(|(_, env)| super::git::same_path(Path::new(&env.worktree), &checkout.path))
-        {
-            continue;
-        }
-        let name = if super::git::same_path(&checkout.path, main) {
-            MAIN_GROUP.to_owned()
-        } else {
-            format!("checkout-{}", uuid::Uuid::new_v4())
-        };
-        register_checkout(main, &name)?;
-        let branch = checkout.branch.clone().unwrap_or_default();
-        let base_branch = if name == MAIN_GROUP {
-            branch.clone()
-        } else {
-            main_branch.clone().unwrap_or_else(|| branch.clone())
-        };
-        let env = GroupEnv {
-            base_branch,
-            branch,
-            worktree: checkout.path.to_string_lossy().into_owned(),
-        };
-        set_env(main, &name, Some(&env))?;
-        groups.push((name, env));
-    }
-    // 一次性转换旧任务引用（`tasks.json` 版本 1）；此后任务只读显式的项目群组引用。
-    if legacy_state.version < 2 {
-        super::state::update(main, |state| {
-            if state.version >= 2 {
-                return Ok(());
-            }
-            for live in state.tasks.values_mut() {
-                let old_env = live
-                    .group
-                    .as_ref()
-                    .and_then(|name| legacy_meta["groups"].get(name))
-                    .and_then(env_of);
-                let path = live
-                    .worktree
-                    .as_deref()
-                    .map(Path::new)
-                    .or_else(|| old_env.as_ref().map(|env| Path::new(&env.worktree)))
-                    .or_else(|| {
-                        checkouts
-                            .iter()
-                            .find(|checkout| {
-                                checkout.branch.as_deref() == live.branch.as_deref()
-                                    && live.branch.is_some()
-                            })
-                            .map(|checkout| checkout.path.as_path())
-                    });
-                let group = path
-                    .and_then(|path| {
-                        groups
-                            .iter()
-                            .find(|(_, env)| super::git::same_path(Path::new(&env.worktree), path))
-                    })
-                    .or_else(|| {
-                        live.group
-                            .as_ref()
-                            .and_then(|name| groups.iter().find(|(group, _)| group == name))
-                    })
-                    .map(|(group, _)| group.clone())
-                    .unwrap_or_else(|| MAIN_GROUP.to_owned());
-                live.group = Some(group);
-            }
-            state.version = 2;
-            Ok(())
-        })?;
-    }
-    Ok(groups)
-}
-
-/// 当前目录的唯一群组。
-pub fn checkout_group(root: &Path) -> TaskResult<(String, GroupEnv)> {
-    let super::hub::Scope { checkout, main } = super::hub::resolve(root)?;
-    checkout_groups(&main)?
-        .into_iter()
-        .find(|(_, env)| super::git::same_path(Path::new(&env.worktree), &checkout))
-        .ok_or_else(|| TaskError::new("not_found", "Checkout has no group"))
-}
-
-/// 解析活动项目群组的内部键或目录显示名。
-pub fn project_group(main: &Path, name: &str) -> TaskResult<(String, GroupEnv)> {
-    let matches: Vec<_> = checkout_groups(main)?
-        .into_iter()
-        .filter(|(key, env)| {
-            key == name
-                || Path::new(&env.worktree)
-                    .file_name()
-                    .is_some_and(|part| part == name)
-        })
-        .collect();
-    if matches.len() != 1 {
-        return Err(TaskError::new(
-            "invalid_group",
-            "Choose an existing project group",
-        ));
-    }
-    Ok(matches
-        .into_iter()
-        .next()
-        .expect("one matching project group"))
+    Ok(name != FORMER_DEFAULT && info(main, name)?.is_some())
 }
 
 pub fn events(main: &Path, name: &str) -> TaskResult<Vec<Value>> {
-    super::group_db::after(&dir(main), name, 0)
+    super::group_db::after(main, name, 0)
 }
 
 /// 同 [`events`]，只读共享：缓存上次读到的事件，之后只按 seq 增量补读新追加的。
-/// ponytail: 不察觉别的进程删群重建（seq 从头算），删群只发生在旧 worktree 群收尾，项目群不删。
-/// 给反复读同一份账本的长驻进程用（GUI 群组页每 2 秒、`berth group watch` 每轮）；只留最近用过的几份。
+/// ponytail: 不察觉别的进程删群重建（seq 从头算）；群键带随机串，删了不会重名重建。
+/// 给反复读同一份账本的长驻进程用（GUI 对话页、`berth group watch` 每轮）；只留最近用过的几份。
 pub fn events_shared(main: &Path, name: &str) -> TaskResult<Arc<Vec<Value>>> {
     const KEEP: usize = 4;
     type Entry = (Instant, Arc<Vec<Value>>);
     static CACHE: LazyLock<Mutex<HashMap<(PathBuf, String), Entry>>> = LazyLock::new(Default::default);
-    let dir = dir(main);
-    let key = (dir.clone(), name.to_owned());
+    let key = (main.to_path_buf(), name.to_owned());
     let cached = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -655,7 +193,7 @@ pub fn events_shared(main: &Path, name: &str) -> TaskResult<Arc<Vec<Value>>> {
         .map(|entry| entry.1.clone());
     let events = match cached {
         Some(cached) => {
-            let fresh = super::group_db::after(&dir, name, last_seq(&cached))?;
+            let fresh = super::group_db::after(main, name, last_seq(&cached))?;
             if fresh.is_empty() {
                 cached
             } else {
@@ -682,70 +220,30 @@ pub fn events_shared(main: &Path, name: &str) -> TaskResult<Arc<Vec<Value>>> {
     Ok(events)
 }
 
-fn read_events(path: &Path) -> TaskResult<Vec<Value>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = fsutil::read_text(path, MAX_GROUP_BYTES)?;
-    let mut out = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let value: Value = serde_json::from_str(line).map_err(|error| {
-            TaskError::new(
-                "invalid_json",
-                format!("Malformed group event: {}: {error}", path.display()),
-            )
-        })?;
-        if value.is_object() {
-            out.push(value);
-        }
-    }
-    Ok(out)
-}
-
 /// 新建群；已存在报 `already_exists`。返回 `created` 事件。
 pub fn create(main: &Path, name: &str) -> TaskResult<Value> {
-    create_entry(main, name, json!({"createdAt": now()}))
-}
-
-/// 新建与专家 `expert` 私聊的账本（群条目带 `dm`，和建群一次写入）；已存在报 `already_exists`。
-pub fn create_dm(main: &Path, name: &str, expert: &str) -> TaskResult<Value> {
-    create_entry(main, name, json!({"createdAt": now(), "dm": expert}))
-}
-
-fn create_entry(main: &Path, name: &str, entry: Value) -> TaskResult<Value> {
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
+    let _guard = fsutil::lock(&main.join(".lock"))?;
     let mut meta = meta(main)?;
     let groups = meta["groups"].as_object_mut().expect("checked object");
     if groups.contains_key(name) {
         return Err(TaskError::new("already_exists", "Group already exists"));
     }
-    groups.insert(name.to_owned(), entry);
+    groups.insert(name.to_owned(), json!({"createdAt": now()}));
     fsutil::write_json(&meta_path(main), &meta)?;
-    Ok(append_locked(main, name, json!({"kind": "created"}))?.0)
+    append(main, name, json!({"kind": "created"}))
 }
 
-/// 删除群（群收尾、撤销开工中途新建的群）：账本与 `runtime/` 下的投递标记、成员 hook 状态删掉，
-/// 在 `retired` 里留一行（[`retired_entry`]）。
+/// 删除群：账本与 `runtime/` 下的投递标记、成员状态一起删掉。
 pub fn remove(main: &Path, name: &str) -> TaskResult<()> {
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
+    let _guard = fsutil::lock(&main.join(".lock"))?;
     let mut meta = meta(main)?;
     let events = events(main, name).unwrap_or_default();
-    let entry = meta["groups"]
-        .as_object_mut()
-        .and_then(|groups| groups.remove(name));
-    let worktree = entry
-        .as_ref()
-        .and_then(|entry| entry.pointer("/env/worktree"))
-        .and_then(Value::as_str);
-    if let Some(line) = retired_entry(worktree, &events) {
-        if !meta["retired"].is_object() {
-            meta["retired"] = json!({});
-        }
-        meta["retired"][name] = line;
+    if let Some(groups) = meta["groups"].as_object_mut() {
+        groups.remove(name);
     }
     fsutil::write_json(&meta_path(main), &meta)?;
     forget_runtime(main, name, &events);
-    super::group_db::remove(&dir(main), name)
+    super::group_db::remove(main, name)
 }
 
 /// 追加事件，补 `schema_version` / `seq` / `timestamp_ms`。
@@ -755,18 +253,14 @@ pub fn append(main: &Path, name: &str, event: Value) -> TaskResult<Value> {
 
 /// 同 [`append`]；带 `idempotency_key` 且已有同键事件时不再写，返回旧事件与 `false`。
 pub fn append_new(main: &Path, name: &str, event: Value) -> TaskResult<(Value, bool)> {
-    // seq 与幂等由 group.db 的事务保证，不再占元数据锁。
-    append_locked(main, name, event)
-}
-
-fn append_locked(main: &Path, name: &str, event: Value) -> TaskResult<(Value, bool)> {
+    // seq 与幂等由 group.db 的事务保证，不占元数据锁。
     let Value::Object(event) = event else {
         return Err(TaskError::new(
             "invalid_input",
             "group event must be an object",
         ));
     };
-    super::group_db::append(&dir(main), name, event)
+    super::group_db::append(main, name, event)
 }
 
 pub fn seq(event: &Value) -> u64 {
@@ -793,8 +287,6 @@ pub struct Member {
     pub bodies: Vec<Body>,
     pub joined_seq: u64,
     pub joined_at: Option<i64>,
-    /// 群主起的显示名（[`rename`]）；离群再入群仍保留。
-    pub label: Option<String>,
 }
 
 /// 成员的一个终端：`joined` 事件带 `target_ref` 时登记，同一终端的 `left` 时去掉。
@@ -804,7 +296,7 @@ pub struct Body {
     /// Agent 插件 id（Berth 识别出的 Agent pane）。
     pub agent: Option<String>,
     pub cwd: Option<String>,
-    /// 一轮结束由 Berth 收集回复贴回群（派生的成员、spawn 的 worker、自己 join 的 Agent）。
+    /// 一轮结束由 Berth 收集回复贴回群。
     pub collect: bool,
     /// 由后台进程按 worktree 派生（离开 worktree / pane 消失即离群）。
     pub derived: bool,
@@ -852,7 +344,6 @@ pub fn roster(events: &[Value]) -> Vec<(Member, Option<i64>)> {
                         bodies: Vec::new(),
                         joined_seq: 0,
                         joined_at: None,
-                        label: None,
                     };
                     (member, Some(0))
                 });
@@ -894,91 +385,9 @@ pub fn roster(events: &[Value]) -> Vec<(Member, Option<i64>)> {
             _ => {}
         }
     }
-    for (member, label) in labels(events) {
-        if let Some(entry) = latest.get_mut(&member) {
-            entry.0.label = Some(label);
-        }
-    }
     let mut out: Vec<(Member, Option<i64>)> = latest.into_values().collect();
     out.sort_by_key(|(member, _)| member.joined_seq);
     out
-}
-
-/// 成员名 → 显示名：每人以最近一条 `renamed` 为准，空显示名表示改回成员名。
-fn labels(events: &[Value]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for event in events {
-        if event.get("kind").and_then(Value::as_str) != Some("renamed") {
-            continue;
-        }
-        let Some(member) = text(event, "member") else {
-            continue;
-        };
-        match text(event, "label").filter(|label| *label != member) {
-            Some(label) => out.insert(member.to_owned(), label.to_owned()),
-            None => out.remove(member),
-        };
-    }
-    out
-}
-
-/// 群主给来过群的成员起显示名（`label` 为空或等于成员名则改回成员名），记一条 `renamed` 事件。
-/// 显示名不能含空白或 `@`（输入框按 `@显示名 ` 点名），不能与其他成员的名字或显示名相同。
-pub fn rename(main: &Path, name: &str, member: &str, label: Option<&str>) -> TaskResult<Value> {
-    // 起成自己的成员名等于改回原名。
-    let label = label
-        .map(str::trim)
-        .filter(|label| !label.is_empty() && *label != member);
-    if let Some(label) = label {
-        if label.chars().count() > LABEL_MAX
-            || label
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '@')
-        {
-            return Err(TaskError::new(
-                "invalid_input",
-                format!("显示名最多 {LABEL_MAX} 个字符，不能含空白或 @"),
-            ));
-        }
-    }
-    let _guard = fsutil::lock(&dir(main).join(".lock"))?;
-    let events = events(main, name)?;
-    let roster = roster(&events);
-    if !roster.iter().any(|(entry, _)| entry.name == member) {
-        return Err(TaskError::new(
-            "not_found",
-            format!("{member} 不是这个群的成员"),
-        ));
-    }
-    if let Some(label) = label {
-        let taken = label == USER
-            || roster.iter().any(|(entry, _)| {
-                entry.name != member
-                    && (entry.name == label || entry.label.as_deref() == Some(label))
-            });
-        if taken {
-            return Err(TaskError::new(
-                "already_exists",
-                format!("显示名 {label} 已被其他成员使用"),
-            ));
-        }
-    }
-    Ok(append_locked(
-        main,
-        name,
-        json!({"kind": "renamed", "author": USER, "member": member, "label": label}),
-    )?
-    .0)
-}
-
-/// 任务契约（prd.md）当前版本：最近一条 `spec` 事件的 rev，没有则为 1。
-pub fn spec_rev(events: &[Value]) -> u64 {
-    events
-        .iter()
-        .filter(|event| event.get("kind").and_then(Value::as_str) == Some("spec"))
-        .filter_map(|event| event.get("rev").and_then(Value::as_u64))
-        .max()
-        .unwrap_or(1)
 }
 
 /// 发给 `participant` 的消息（`kind: message` 且 `to` 是它）。
@@ -1003,7 +412,7 @@ pub fn read(
     to: Option<&str>,
 ) -> TaskResult<Value> {
     let (events, last, more) =
-        super::group_db::page(&dir(main), name, after, before, limit.clamp(1, 500), to)?;
+        super::group_db::page(main, name, after, before, limit.clamp(1, 500), to)?;
     Ok(json!({
         "events": events,
         "nextAfter": last.max(after),
@@ -1129,7 +538,7 @@ fn short_hash(text: &str) -> String {
         .collect()
 }
 
-/// 后台进程 `berth group watch` 的单实例锁：每个主项目 × termd 端点一个。
+/// 后台进程 `berth group watch` 的单实例锁：每个 termd 端点一个。
 pub fn watch_lock_path(main: &Path, socket: &Path) -> PathBuf {
     runtime_dir(main).join(format!(
         "watch-{}.lock",

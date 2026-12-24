@@ -1,4 +1,6 @@
-pub mod current_document;
+pub(crate) mod extract;
+use crate::call_steps::TimedOutput;
+pub use extract::private_dir;
 mod patch;
 pub mod resource;
 pub mod transfer;
@@ -165,6 +167,8 @@ fn compute_git_hash(entries: &[WorkspaceGitEntry]) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceSnapshotResponse {
     pub root_path: String,
+    /// 这条状态流的标识，见 [`WorkspaceStateCore::stream_id`]。
+    pub stream_id: String,
     pub seq: u64,
     pub version: u16,
     pub full: bool,
@@ -189,6 +193,9 @@ pub struct WorkspaceSnapshotResponse {
 
 struct WorkspaceStateCore {
     root_path: String,
+    /// 每次新建流随机生成：客户端拿到的与登记时不同，说明原来的流（连同它的登记）已经没了，
+    /// 而 `seq` 重新编号后可能恰好相同，看不出来。
+    stream_id: String,
     seq: u64,
     tree_snapshot: Vec<FileTreeNode>,
     git_snapshot: Vec<WorkspaceGitEntry>,
@@ -213,6 +220,7 @@ impl WorkspaceStateCore {
         let git_hash = compute_git_hash(&git_snapshot);
         Self {
             root_path,
+            stream_id: uuid::Uuid::new_v4().to_string(),
             seq: 0,
             tree_snapshot,
             git_snapshot,
@@ -270,6 +278,7 @@ impl WorkspaceStateCore {
 
                 return WorkspaceSnapshotResponse {
                     root_path: self.root_path.clone(),
+                    stream_id: self.stream_id.clone(),
                     seq: self.seq,
                     version: WORKSPACE_STATE_PROTOCOL_VERSION,
                     full: false,
@@ -288,6 +297,7 @@ impl WorkspaceStateCore {
 
         WorkspaceSnapshotResponse {
             root_path: self.root_path.clone(),
+            stream_id: self.stream_id.clone(),
             seq: self.seq,
             version: WORKSPACE_STATE_PROTOCOL_VERSION,
             full: true,
@@ -415,6 +425,8 @@ struct WorkspaceWatchHandle {
     /// 本 stream 持有引用的 canonical 路径账本，与 pool 全局引用计数一一配对：
     /// register 时 acquire + 记账，Drop 时按账本逐路径 release。
     held_paths: HashMap<PathBuf, RecursiveMode>,
+    /// 「登记不全」已告警过：到上限后每新建一个目录都会再撞一次，只记第一次。
+    incomplete_reported: bool,
 }
 impl WorkspaceWatchHandle {
     #[cfg(test)]
@@ -423,7 +435,13 @@ impl WorkspaceWatchHandle {
             pool,
             route_id: None,
             held_paths: HashMap::new(),
+            incomplete_reported: false,
         }
+    }
+
+    /// 首次登记不全时返回已登记总数；之后返回 `None`。
+    fn first_incomplete(&mut self) -> Option<usize> {
+        (!std::mem::replace(&mut self.incomplete_reported, true)).then_some(self.held_paths.len())
     }
 }
 
@@ -678,7 +696,7 @@ enum SharedWatchPoolState {
     Uninitialized,
     Ready(Arc<WatchPool>),
     /// 缓存创建错误；下次冷启动重试（资源上限可能已被其他进程释放）。
-    Failed(#[allow(dead_code)] String),
+    Failed(String),
 }
 
 static SHARED_WATCH_POOL: LazyLock<Mutex<SharedWatchPoolState>> =
@@ -755,6 +773,78 @@ struct WorkspaceStreamEntry {
 
 static WORKSPACE_STREAMS: LazyLock<Mutex<HashMap<String, WorkspaceStreamEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 每个根一把起流锁：几个页面同时打开同一个根时只有第一个扫描、登记监听，其余等它建好后直接加入。
+/// 没人持有的条目在下次取锁时清掉。
+static STREAM_STARTS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 正在监听的项目：各登记了多少目录、几处在用；正在扫描的也列出来。
+pub(crate) fn watched() -> Result<serde_json::Value, String> {
+    use crate::rt::peek;
+    let streams: Vec<_> = peek(&WORKSPACE_STREAMS, |streams| {
+        streams
+            .values()
+            .map(|entry| {
+                (
+                    entry.root_display.clone(),
+                    entry.ref_count,
+                    entry.full_subscribers.load(Ordering::Relaxed),
+                    entry.watcher.clone(),
+                    entry.task.as_ref().is_some_and(|task| !task.is_finished()),
+                )
+            })
+            .collect()
+    })?;
+    let mut projects = Vec::new();
+    for (root, users, full_users, watcher, following) in streams {
+        let held = watcher
+            .as_ref()
+            .map(|handle| peek(handle, |handle| (handle.held_paths.len(), handle.incomplete_reported)));
+        projects.push(serde_json::json!({
+            "root": root,
+            "users": users,
+            "fullUsers": full_users,
+            "directories": held.as_ref().and_then(|held| held.as_ref().ok()).map(|(count, _)| count),
+            "incomplete": matches!(held, Some(Ok((_, true)))),
+            "stuck": held.and_then(Result::err),
+            // 收变更的循环不在了：界面不会再刷新
+            "following": following,
+        }));
+    }
+    projects.sort_by_key(|project| project["root"].to_string());
+    let starting: Vec<String> = peek(&STREAM_STARTS, |starts| {
+        let busy = |lock: &Weak<tokio::sync::Mutex<()>>| lock.upgrade().is_some_and(|lock| lock.try_lock().is_err());
+        starts.iter().filter(|(_, lock)| busy(lock)).map(|(root, _)| root.clone()).collect()
+    })?;
+    let pool = peek(&SHARED_WATCH_POOL, |pool| match pool {
+        SharedWatchPoolState::Ready(pool) => Ok(Some(pool.clone())),
+        SharedWatchPoolState::Failed(error) => Err(error.clone()),
+        SharedWatchPoolState::Uninitialized => Ok(None),
+    })??;
+    let directories = pool.map_or(Ok(0), |pool| peek(&pool.control, |control| control.registrations.len()))?;
+    Ok(serde_json::json!({
+        "projects": projects,
+        "starting": starting,
+        "directories": directories,
+        "limitPerProject": MAX_WATCH_DIRS_PER_ROOT,
+    }))
+}
+
+fn stream_start_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut starts = STREAM_STARTS.lock().unwrap_or_else(|e| e.into_inner());
+    starts.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = starts.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    starts.insert(key.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+/// 冷启动过的根，测试用来数同一个根扫了几遍。
+#[cfg(test)]
+static COLD_STARTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct WatchEventBatch {
@@ -893,7 +983,7 @@ async fn should_refresh_git_status_for_paths(root_display: &str, changed_paths: 
     // 全是被忽略的路径时 `git status` 不会变，跳过刷新。
     let root = PathBuf::from(root_display);
     let paths = changed_paths.to_vec();
-    tokio::task::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         workspace_files::gitignored(&root, &paths)
             .into_iter()
             .any(|ignored| !ignored)
@@ -1130,10 +1220,13 @@ fn register_workspace_watch_paths(
         }
     }
     if let Some(error) = incomplete {
-        tracing::warn!(
-            "[workspace-state-watch] {} 只登记了 {registered} 个目录，其余收不到变更：{error}",
-            root.display()
-        );
+        let held = handle.lock().ok().and_then(|mut guard| guard.first_incomplete());
+        if let Some(held) = held {
+            tracing::warn!(
+                "[workspace-state-watch] {} 共监听 {held} 个目录后不再增加，其余收不到变更：{error}（只记一次）",
+                root.display()
+            );
+        }
     }
     Ok(registered)
 }
@@ -1467,7 +1560,7 @@ async fn git_numstat_map(path: &str) -> HashMap<String, (i32, i32)> {
             .arg("--no-optional-locks")
             .args(args)
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .ok()?;
 
@@ -1868,7 +1961,7 @@ async fn refresh_tree_git_snapshots(
     if let Some(watcher) = watcher {
         let root_canonical_owned = root_canonical.to_path_buf();
         let root_display_owned = root_display.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::rt::spawn_blocking(move || {
             if let Err(error) = register_normal_git_watch_paths(&watcher, &root_canonical_owned) {
                 tracing::info!(
                     "[workspace-state-watch] upgrade Git metadata watches failed for {}: {}",
@@ -1973,6 +2066,8 @@ pub async fn start_workspace_state_stream_core(
     }
 
     let (root_canonical, key) = canonicalize_watch_root(&root)?;
+    let start_lock = stream_start_lock(&key);
+    let _starting = start_lock.lock().await;
 
     // Existing stream: bump refcounts; the FIRST full subscriber on a
     // paths-seeded stream triggers a one-time tree/git snapshot refresh
@@ -2017,6 +2112,9 @@ pub async fn start_workspace_state_stream_core(
         })?;
         return Ok(snapshot.snapshot(None));
     }
+
+    #[cfg(test)]
+    COLD_STARTS.lock().unwrap().push(root_canonical.clone());
 
     // Seeding scans are what make cold start expensive on big repos — a
     // paths-only stream (file-tab watching) skips them entirely and holds
@@ -2078,6 +2176,7 @@ pub async fn start_workspace_state_stream_core(
         pool,
         route_id: Some(route_id),
         held_paths: HashMap::new(),
+        incomplete_reported: false,
     }));
     let mut watcher = Some(watch_handle);
     let watch_result = {
@@ -2090,7 +2189,7 @@ pub async fn start_workspace_state_stream_core(
         let git_watch_dirs_owned = git_watch_dirs.clone();
         let root_path_owned = root_path.clone();
         let dropped_events_owned = Arc::clone(&dropped_events);
-        tokio::task::spawn_blocking(move || {
+        crate::rt::spawn_blocking(move || {
             register_workspace_tree_watches(&active_watcher, &root_canonical_owned)?;
             if let Err(err) =
                 register_normal_git_watch_paths(&active_watcher, &root_canonical_owned)
@@ -2162,83 +2261,30 @@ pub async fn start_workspace_state_stream_core(
         }));
     }
 
-    let (should_cleanup_new_stream, start_snapshot, lost_race_upgrade) = {
-        let mut streams = WORKSPACE_STREAMS.lock().map_err(|_| {
+    let start_snapshot = state
+        .lock()
+        .map_err(|_| {
+            AppCommandError::task_execution_failed("Failed to lock workspace state snapshot")
+        })?
+        .snapshot(None);
+    // 起流锁保证此时没有别人登记过同一个根。
+    WORKSPACE_STREAMS
+        .lock()
+        .map_err(|_| {
             AppCommandError::task_execution_failed("Failed to lock workspace stream registry")
-        })?;
-
-        if let Some(entry) = streams.get_mut(&key) {
-            // Lost an insert race. Fold this subscription into the winner —
-            // including its full-subscriber count. If the winner was seeded
-            // paths-only and WE are its first full subscriber, the same
-            // upgrade contract as the fast path applies: refresh tree/git
-            // (outside the lock, below) so this response carries fresh
-            // snapshots instead of the winner's empty paths-only seed.
-            entry.ref_count += 1;
-            let became_full =
-                wants_tree_git && entry.full_subscribers.fetch_add(1, Ordering::AcqRel) == 0;
-            let upgrade = if became_full {
-                Some((
-                    Arc::clone(&entry.state),
-                    entry.root_display.clone(),
-                    entry.watcher.as_ref().map(Arc::clone),
-                ))
-            } else {
-                None
-            };
-            let snapshot = entry.state.lock().map_err(|_| {
-                AppCommandError::task_execution_failed("Failed to lock workspace state snapshot")
-            })?;
-            (true, snapshot.snapshot(None), upgrade)
-        } else {
-            let snapshot = state
-                .lock()
-                .map_err(|_| {
-                    AppCommandError::task_execution_failed(
-                        "Failed to lock workspace state snapshot",
-                    )
-                })?
-                .snapshot(None);
-            streams.insert(
-                key,
-                WorkspaceStreamEntry {
-                    root_canonical: root_canonical.clone(),
-                    root_display: root_path,
-                    watcher: watcher.take(),
-                    task: task.take(),
-                    ref_count: 1,
-                    full_subscribers: Arc::clone(&full_subscribers),
-                    state: Arc::clone(&state),
-                },
-            );
-            (false, snapshot, None)
-        }
-    };
-
-    if should_cleanup_new_stream {
-        if let Some(created_task) = task.take() {
-            created_task.abort();
-        }
-        drop(watcher.take());
-    }
-
-    if let Some((winner_state, winner_display, watcher)) = lost_race_upgrade {
-        refresh_tree_git_snapshots(
-            &winner_state,
-            &emitter,
-            &winner_display,
-            &root_canonical,
-            watcher,
-        )
-        .await;
-        let snapshot = winner_state
-            .lock()
-            .map_err(|_| {
-                AppCommandError::task_execution_failed("Failed to lock workspace state snapshot")
-            })?
-            .snapshot(None);
-        return Ok(snapshot);
-    }
+        })?
+        .insert(
+            key,
+            WorkspaceStreamEntry {
+                root_canonical,
+                root_display: root_path,
+                watcher,
+                task,
+                ref_count: 1,
+                full_subscribers,
+                state,
+            },
+        );
 
     Ok(start_snapshot)
 }
@@ -2659,6 +2705,46 @@ mod tests {
         stop_workspace_state_stream_core(root, false)
             .await
             .expect("stop paths");
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_of_one_root_scan_it_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"hello").expect("write file");
+        let root = dir.path().to_string_lossy().to_string();
+        let (canonical, key) = canonicalize_watch_root(dir.path()).expect("canonicalize");
+
+        let (paths, full) = tokio::join!(
+            start_workspace_state_stream_core(test_emitter(), root.clone(), false),
+            start_workspace_state_stream_core(test_emitter(), root.clone(), true),
+        );
+        paths.expect("paths start");
+        let full = full.expect("full start");
+        assert!(!full.tree_snapshot.unwrap_or_default().is_empty());
+
+        let scans = COLD_STARTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|started| **started == canonical)
+            .count();
+        assert_eq!(scans, 1);
+        assert_eq!(WORKSPACE_STREAMS.lock().unwrap()[&key].ref_count, 2);
+
+        stop_workspace_state_stream_core(root.clone(), true).await.expect("stop full");
+        assert!(WORKSPACE_STREAMS.lock().unwrap().contains_key(&key));
+        stop_workspace_state_stream_core(root, false).await.expect("stop paths");
+        assert!(!WORKSPACE_STREAMS.lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn workspace_state_core_recreated_at_the_same_seq_is_distinguishable() {
+        let core = || WorkspaceStateCore::new("/tmp/demo".into(), vec![], vec![], false);
+        let (before, after) = (core(), core());
+        let replayed = after.snapshot(Some(before.seq));
+        assert!(!replayed.full && replayed.deltas.is_empty());
+        assert_ne!(replayed.stream_id, before.stream_id);
+        assert_eq!(after.snapshot(None).stream_id, replayed.stream_id);
     }
 
     #[test]
@@ -3146,6 +3232,16 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_watch_is_reported_once_with_the_total() {
+        let pool = WatchPool::new_shared().expect("create shared pool");
+        let mut handle = WorkspaceWatchHandle::new_for_tests(pool);
+        handle.held_paths.insert("/ws".into(), RecursiveMode::NonRecursive);
+        assert_eq!(handle.first_incomplete(), Some(1));
+        assert_eq!(handle.first_incomplete(), None);
+        handle.held_paths.clear();
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn an_unreadable_directory_does_not_stop_the_rest_from_registering() {
         use std::os::unix::fs::PermissionsExt;
@@ -3599,6 +3695,7 @@ mod tests {
                     pool: Arc::clone(&pool),
                     route_id: Some(route_id),
                     held_paths: HashMap::new(),
+                    incomplete_reported: false,
                 }));
                 register_workspace_watch_path(&handle, &root, &root, RecursiveMode::NonRecursive)
                     .expect("register root");

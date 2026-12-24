@@ -1,21 +1,36 @@
 // 真实 Electron + 正式静态包 + berth-desktop-host 的端到端回归，补 jsdom 单测测不到的一类问题：
-// 正式 CSP、原生 WebContentsView 显隐、终端协议接系统剪贴板、WebGL 上下文上限。
+// 正式 CSP、内置浏览器 <webview> 的摆放与层叠、终端协议接系统剪贴板、WebGL 上下文上限。
 //
 // 运行（Linux，需要 xvfb；默认用仓库里的 out/ 与开发态宿主，先 `pnpm build`）：
 //   xvfb-run -a node --test electron/e2e/*.e2e.mjs
+// 不重新构建、直接用正在跑的 `pnpm dev`：BERTH_RENDERER_URL=http://127.0.0.1:3000
+// 换一份壳目录（试新版 Electron，不动正在运行的 node_modules）：BERTH_E2E_SHELL=<目录>
 // 测打包产物：BERTH_E2E_APP=<Electron 可执行文件> xvfb-run -a node --test electron/e2e/*.e2e.mjs
 // 全部数据目录、socket、HOME 都在临时目录里，不碰本机的正式版与开发实例。
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { once } from "node:events"
+import { connect } from "node:net"
 import { createServer } from "node:http"
+import { createServer as createSecureServer } from "node:https"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { createInterface } from "node:readline"
 import { after, before, test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { _electron } from "playwright-core"
 
-const electronDir = join(dirname(fileURLToPath(import.meta.url)), "..")
+const electronDir =
+  process.env.BERTH_E2E_SHELL ||
+  join(dirname(fileURLToPath(import.meta.url)), "..")
 const tmp = mkdtempSync(join(tmpdir(), "berth-e2e-"))
 const projA = join(tmp, "proj-a")
 const projB = join(tmp, "proj-b")
@@ -25,6 +40,8 @@ let app
 let page
 let server
 let pageUrl
+let secureServer
+let secureUrl
 
 function isolatedEnv() {
   const env = {
@@ -35,6 +52,7 @@ function isolatedEnv() {
     BERTH_HOME: join(tmp, "home"),
     BERTH_DATA_DIR: join(tmp, "data"),
     BERTH_TMPDIR: join(tmp, "run"),
+    BERTH_GUI_ENDPOINT: join(tmp, "run", "gui.sock"),
     XDG_CONFIG_HOME: join(tmp, "config"),
     XDG_CACHE_HOME: join(tmp, "cache"),
     XDG_DATA_HOME: join(tmp, "share"),
@@ -45,22 +63,42 @@ function isolatedEnv() {
     "CARGO_TARGET_DIR",
     "BERTH_STATIC_DIR",
     "BERTH_HOST_BIN",
+    "BERTH_RENDERER_URL",
   ]) {
     if (process.env[name]) env[name] = process.env[name]
   }
   return env
 }
 
-/** 主进程里所有原生 WebContentsView 的地址与显隐。 */
-function nativeViews() {
-  return app.evaluate(({ BrowserWindow }) =>
-    BrowserWindow.getAllWindows().flatMap((win) =>
-      win.contentView.children.map((view) => ({
-        url: view.webContents?.getURL(),
-        visible: view.getVisible(),
-        width: view.getBounds().width,
-      }))
-    )
+/** 界面上所有网页（<webview>）：地址、是否显示、位置。 */
+function guests() {
+  return page.evaluate(() =>
+    [...document.querySelectorAll("webview")].map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect()
+      return {
+        url: el.getURL(),
+        visible: el.checkVisibility({
+          visibilityProperty: true,
+          opacityProperty: true,
+        }),
+        x,
+        y,
+        width,
+        height,
+      }
+    })
+  )
+}
+
+/** 在第一个网页里执行脚本。 */
+function inGuest(script) {
+  return app.evaluate(
+    ({ webContents }, js) =>
+      webContents
+        .getAllWebContents()
+        .find((wc) => wc.getType() === "webview")
+        .executeJavaScript(js),
+    script
   )
 }
 
@@ -112,22 +150,113 @@ function visibleTerminalUsesLiveWebgl() {
 }
 
 before(async () => {
+  // 控制 socket 只肯放在仅本人可进的目录里
+  mkdirSync(join(tmp, "run"), { mode: 0o700 })
   for (const dir of [projA, projB]) {
     mkdirSync(dir)
     writeFileSync(join(dir, "main.ts"), "export const x: number = 1\n")
   }
-  server = createServer((_req, res) => {
+  server = createServer((req, res) => {
+    // 永远不回应：用来在加载途中打断
+    if (req.url === "/hang") return
     res.setHeader("content-type", "text/html")
-    res.end("<title>E2E Page</title><h1>hello e2e</h1>")
+    if (req.url === "/autofocus") {
+      res.end(
+        "<title>auto</title><input autofocus><script>document.querySelector('input').focus()</script>"
+      )
+      return
+    }
+    if (req.url === "/login") {
+      res.end(
+        `<title>Login</title><form method="post" action="/welcome">
+        <input name="email" type="email" autocomplete="username" style="position:fixed;left:20px;top:100px;width:200px;height:30px">
+        <input name="password" type="password" autocomplete="current-password" style="position:fixed;left:20px;top:150px;width:200px;height:30px">
+        <button style="position:fixed;left:20px;top:200px;width:100px;height:30px">Sign in</button></form>`
+      )
+      return
+    }
+    if (req.url === "/welcome") {
+      res.end("<title>Welcome</title><h1>signed in</h1>")
+      return
+    }
+    if (req.url === "/auth") {
+      if (req.headers.authorization === `Basic ${btoa("bob:pw-e2e")}`) {
+        res.end("<title>Authed</title>")
+        return
+      }
+      res.statusCode = 401
+      res.setHeader("www-authenticate", 'Basic realm="e2e"')
+      res.end("<title>Denied</title>")
+      return
+    }
+    if (req.url === "/asks") {
+      const button = (top, text, js) =>
+        `<button onclick="${js}" style="position:fixed;left:20px;top:${top}px;width:200px;height:30px">${text}</button>`
+      res.end(
+        `<title>Asks</title>
+        ${button(60, "geo", "navigator.geolocation.getCurrentPosition(() => geo = 'ok', (e) => geo = e.code)")}
+        ${button(100, "notify", "Notification.requestPermission().then((r) => notify = r)")}
+        ${button(140, "popup", "child = open('/child', 'login', 'width=420,height=320')")}
+        ${button(180, "app", "location.href = 'berth-e2e-app:hello'")}
+        <a href="/next" target="_blank" style="position:fixed;left:20px;top:220px;width:200px;height:30px">tab</a>
+        <script>var geo, notify, child, fromChild; onmessage = (e) => fromChild = e.data</script>`
+      )
+      return
+    }
+    if (req.url === "/remote") {
+      res.end(
+        `<title>Remote</title><body style="height:3000px;background:#cde">
+        <form onsubmit="event.preventDefault(); sent = this.q.value">
+        <input name="q" style="position:absolute;left:20px;top:100px;width:200px;height:30px"></form>
+        <script>var sent</script>`
+      )
+      return
+    }
+    if (req.url === "/child") {
+      res.end(
+        "<title>Child</title><script>opener.postMessage('token-from-child', '*')</script>"
+      )
+      return
+    }
+    res.end(
+      `<title>E2E Page</title><h1>hello e2e</h1>
+      <input style="position:fixed;left:20px;top:100px;width:200px;height:30px">
+      <a href="/next" style="position:fixed;left:20px;top:150px">next page</a>
+      <div oncontextmenu="event.preventDefault()"
+        style="position:fixed;left:20px;top:200px;width:200px;height:30px">own menu</div>`
+    )
   })
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   pageUrl = `http://127.0.0.1:${server.address().port}/`
+
+  const [key, cert] = [join(tmp, "key.pem"), join(tmp, "cert.pem")]
+  execFileSync(
+    "openssl",
+    `req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout ${key} -out ${cert}`.split(
+      " "
+    ),
+    { stdio: "ignore" }
+  )
+  secureServer = createSecureServer(
+    { key: readFileSync(key), cert: readFileSync(cert) },
+    (_req, res) => {
+      res.setHeader("content-type", "text/html")
+      res.end("<title>Secure</title>")
+    }
+  )
+  await new Promise((resolve) => secureServer.listen(0, "127.0.0.1", resolve))
+  secureUrl = `https://localhost:${secureServer.address().port}/`
 
   const packaged = process.env.BERTH_E2E_APP
   app = await _electron.launch({
     executablePath:
       packaged || join(electronDir, "node_modules", ".bin", "electron"),
-    args: packaged ? ["--no-sandbox"] : [electronDir, "--no-sandbox"],
+    // xvfb 里没有显卡，Chromium 137 起要显式允许软件 WebGL
+    args: [
+      ...(packaged ? [] : [electronDir]),
+      "--no-sandbox",
+      "--enable-unsafe-swiftshader",
+    ],
     env: isolatedEnv(),
     cwd: tmp,
     timeout: 60_000,
@@ -139,13 +268,33 @@ before(async () => {
     .getByRole("button", { name: "Open Folder" })
     .first()
     .waitFor({ timeout: 60_000 })
+  // Next 开发服务器的悬浮按钮正好盖住左下角的「设置」；页面重载后也要藏住
+  if (process.env.BERTH_RENDERER_URL) {
+    const hide = () =>
+      page.addStyleTag({ content: "nextjs-portal { display: none }" })
+    page.on("load", () => void hide().catch(() => {}))
+    await hide()
+  }
 })
 
 after(async () => {
   await app?.close()
   server?.close()
-  rmSync(tmp, { recursive: true, force: true })
+  secureServer?.close()
+  // 终端服务本来就要比窗口活得久，没下完的插件目录也还在下，测试完得自己收
+  try {
+    execFileSync("pkill", ["-f", "--", `${tmp}/`])
+  } catch {
+    // 一个也没剩
+  }
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 10 })
 })
+
+const closeSettings = () =>
+  page
+    .locator("[data-settings-tab]")
+    .getByRole("button", { name: /close/i })
+    .click()
 
 test("正式 CSP 下主窗口能编译 WASM（Shiki 依赖），没有 CSP 拦截", async () => {
   const wasm = await page.evaluate(() =>
@@ -169,6 +318,45 @@ test("刚添加的项目立即属于空间，不报「不属于任何空间」",
   assert.equal(await page.getByText("berth project add").count(), 0)
 })
 
+/** 像 `berth doctor` 一样经控制 socket 看窗口。 */
+function inspectUi() {
+  const socket = connect(join(tmp, "run", "gui.sock"))
+  const send = (id, method, params) =>
+    socket.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
+  send(1, "berth.hello", {
+    wire_version: 1,
+    client: { name: "e2e", version: "0" },
+    capabilities: [],
+  })
+  return new Promise((resolve, reject) => {
+    socket.on("error", reject)
+    createInterface({ input: socket }).on("line", (line) => {
+      const reply = JSON.parse(line)
+      if (reply.error) reject(new Error(line))
+      else if (reply.id === 1) send(2, "ui.inspect", {})
+      else {
+        socket.end()
+        resolve(reply.result)
+      }
+    })
+  })
+}
+
+test("berth doctor 看得到窗口：截图与刚才的操作", async () => {
+  await selectProject(projA)
+  const seen = await inspectUi()
+
+  const png = readFileSync(seen.screenshot)
+  assert.equal(png.subarray(1, 4).toString(), "PNG")
+  assert.equal(statSync(seen.screenshot).mode & 0o777, 0o600)
+  assert.ok(seen.screenshot.startsWith(join(tmp, "run")))
+  const [width, height] = [png.readUInt32BE(16), png.readUInt32BE(20)]
+  assert.ok(width >= seen.page.viewport[0] && height > 0)
+
+  const kinds = seen.page.timeline.map((entry) => entry.kind)
+  assert.ok(kinds.includes("click") && kinds.includes("command"))
+})
+
 test("切项目后全局网页 tab 失去 active 仍可见，不白屏（#13）", async () => {
   // proj-a 记住一个普通文件 tab：切回它时全局激活文件变成 main.ts，网页 tab 只是「可见」
   await selectProject(projA)
@@ -180,17 +368,537 @@ test("切项目后全局网页 tab 失去 active 仍可见，不白屏（#13）"
   await page.keyboard.type(pageUrl)
   await page.keyboard.press("Enter")
   await page.getByRole("textbox", { name: /Enter URL/ }).waitFor()
-  await page.waitForTimeout(1500)
-  const [opened] = await nativeViews()
+  // 刚接上的网页是空白页，等它走到目标地址
+  await page.waitForFunction(
+    (url) => {
+      try {
+        return document.querySelector("webview")?.getURL() === url
+      } catch {
+        return false
+      }
+    },
+    pageUrl,
+    { timeout: 10_000 }
+  )
+  const [opened] = await guests()
   assert.equal(opened.url, pageUrl)
   assert.equal(opened.visible, true)
 
   await selectProject(projA)
-  const [view] = await nativeViews()
+  const [view] = await guests()
   assert.equal(view.visible, true)
   assert.ok(view.width > 0)
   // 地址栏同样不能消失
   await page.getByRole("textbox", { name: /Enter URL/ }).waitFor()
+})
+
+/** 页面上某点最上层的元素是不是网页。 */
+const topIsGuest = (x, y) =>
+  page.evaluate(
+    ([px, py]) => document.elementFromPoint(px, py)?.tagName === "WEBVIEW",
+    [x, y]
+  )
+
+test("网页贴住面板；地址历史与弹窗盖在网页上，网页照常显示（#26）", async () => {
+  const address = page.getByRole("textbox", { name: /Enter URL/ })
+  const [guest] = await guests()
+  const pane = await page
+    .locator('[data-pointer-mode="browser"]:visible')
+    .last()
+    .boundingBox()
+  for (const key of ["x", "y", "width", "height"])
+    assert.ok(Math.abs(guest[key] - pane[key]) < 1, `${key}: ${guest[key]}`)
+  assert.equal(await topIsGuest(guest.x + 50, guest.y + 50), true)
+
+  await address.click()
+  await address.fill("127")
+  const history = page.getByRole("listbox")
+  await history.waitFor()
+  const box = await history.boundingBox()
+  assert.ok(box.y + box.height > guest.y)
+  assert.equal(
+    await topIsGuest(box.x + 20, Math.max(box.y + 5, guest.y + 3)),
+    false
+  )
+  await page.keyboard.press("Escape")
+
+  // 反复开关：旧做法有概率漏掉让位，弹窗被网页盖住
+  for (let i = 0; i < 5; i++) {
+    await page.getByRole("button", { name: "Save to Sources" }).click()
+    const dialog = page.getByRole("dialog")
+    await dialog.waitFor()
+    await page.waitForTimeout(200)
+    const rect = await dialog.boundingBox()
+    assert.equal(
+      await topIsGuest(rect.x + rect.width / 2, rect.y + rect.height / 2),
+      false
+    )
+    assert.equal((await guests())[0].visible, true)
+    await page.keyboard.press("Escape")
+    await dialog.waitFor({ state: "detached" })
+  }
+})
+
+test("切走再切回：网页不重载、草稿还在；隐藏时照样能截图", async () => {
+  await inGuest(
+    "window.marker = 1; document.querySelector('input').value = 'draft'"
+  )
+  await selectProject(projA)
+  await page
+    .getByRole("tab", { name: /main\.ts/ })
+    .first()
+    .click()
+  await page.waitForTimeout(1500)
+  assert.equal((await guests())[0].visible, false)
+
+  const shot = await page.evaluate(async () => {
+    const list = await window.berthDesktop.browser.action("list", {})
+    return window.berthDesktop.browser.action("screenshot", {
+      tabId: list.tabs[0].tabId,
+      timeoutMs: 3000,
+    })
+  })
+  assert.ok(shot.width > 100 && shot.dataUrl.length > 2000)
+
+  await page
+    .getByRole("tab", { name: /E2E Page/ })
+    .first()
+    .click()
+  await page.waitForTimeout(500)
+  assert.equal((await guests())[0].visible, true)
+  assert.equal(
+    await inGuest("window.marker + document.querySelector('input').value"),
+    "1draft"
+  )
+  await inGuest("document.querySelector('input').value = ''")
+})
+
+test("在主界面按住鼠标拖过网页时，网页不截走指针；松开后恢复", async () => {
+  const [guest] = await guests()
+  const x = guest.x + guest.width / 2
+  const y = guest.y + guest.height / 2
+  await page.mouse.move(guest.x + 60, guest.y - 10)
+  await page.mouse.down()
+  await page.mouse.move(x, y, { steps: 5 })
+  assert.equal(await topIsGuest(x, y), false)
+  await page.mouse.up()
+  assert.equal(await topIsGuest(x, y), true)
+})
+
+test("把网页 Tab 拖到右侧分屏：落点提示盖在网页上，网页跟过去且不重载", async () => {
+  await inGuest("window.marker = 'moved'")
+  const [before] = await guests()
+  const tab = await page
+    .getByRole("tab", { name: /E2E Page/ })
+    .first()
+    .boundingBox()
+  const x = before.x + before.width - 40
+  const y = before.y + before.height / 2
+  await page.mouse.move(tab.x + 40, tab.y + tab.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(x, y, { steps: 12 })
+  await page.waitForTimeout(200)
+  const hint = page.locator(".border-dashed, .border-primary.bg-primary\\/10")
+  assert.ok((await hint.count()) > 0)
+  await page.mouse.up()
+  await page.waitForTimeout(800)
+  const [after] = await guests()
+  assert.ok(after.x > before.x + 100, JSON.stringify({ before, after }))
+  assert.equal(after.visible, true)
+  assert.equal(await topIsGuest(after.x + 60, after.y + 60), true)
+  assert.equal(await inGuest("window.marker"), "moved")
+})
+
+test("网页右键弹系统菜单，粘贴进输入框；网页自带右键菜单时不叠加", async () => {
+  await app.evaluate(({ Menu, clipboard }) => {
+    globalThis.e2eMenus = []
+    globalThis.e2ePopup = Menu.prototype.popup
+    Menu.prototype.popup = function () {
+      globalThis.e2eMenus.push(this)
+    }
+    return clipboard.writeText("pasted by menu")
+  })
+  const rightClick = async (x, y) => {
+    await app.evaluate(
+      ({ webContents }, point) => {
+        globalThis.e2eMenus.length = 0
+        const wc = webContents
+          .getAllWebContents()
+          .find((item) => item.getType() === "webview")
+        for (const type of ["mouseDown", "mouseUp"])
+          wc.sendInputEvent({ type, button: "right", clickCount: 1, ...point })
+      },
+      { x, y }
+    )
+    await page.waitForTimeout(500)
+    return app.evaluate(() =>
+      globalThis.e2eMenus.map((menu) => menu.items.map((item) => item.label))
+    )
+  }
+  try {
+    const [blank] = await rightClick(300, 300)
+    assert.ok(blank.includes("Reload"), JSON.stringify(blank))
+    const [link] = await rightClick(30, 158)
+    assert.ok(link.includes("Copy Link"), JSON.stringify(link))
+    assert.deepEqual(await rightClick(40, 215), [])
+    const [input] = await rightClick(40, 115)
+    assert.ok(input.includes("Paste"), JSON.stringify(input))
+    await app.evaluate(() => {
+      globalThis.e2eMenus[0].items
+        .find((item) => item.label === "Paste")
+        .click()
+    })
+    await page.waitForTimeout(500)
+    const value = await inGuest("document.querySelector('input').value")
+    assert.equal(value, "pasted by menu")
+  } finally {
+    await app.evaluate(({ Menu }) => {
+      Menu.prototype.popup = globalThis.e2ePopup
+    })
+  }
+})
+
+test("后台打开会自动聚焦的网页，不抢主界面的焦点；窗口收进托盘后仍能截图", async () => {
+  const address = page.getByRole("textbox", { name: /Enter URL/ })
+  await address.click()
+  const opened = await page.evaluate(
+    (url) =>
+      window.berthDesktop.browser.action("open", {
+        tabId: "browser:e2e-hidden",
+        url,
+        visible: false,
+      }),
+    `${pageUrl}autofocus`
+  )
+  await page.waitForTimeout(500)
+  await page.keyboard.type("zz")
+  assert.ok((await address.inputValue()).includes("zz"))
+  await page.keyboard.press("Escape")
+
+  const shoot = () =>
+    page.evaluate(
+      (tabId) =>
+        window.berthDesktop.browser.action("screenshot", {
+          tabId,
+          timeoutMs: 3000,
+        }),
+      opened.tabId
+    )
+  await page.waitForTimeout(1500)
+  assert.ok((await shoot()).dataUrl.length > 2000)
+  await page.waitForTimeout(1500)
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()[0].hide()
+  )
+  try {
+    assert.ok((await shoot()).dataUrl.length > 2000)
+  } finally {
+    await app.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0].show()
+    )
+  }
+  await page.evaluate(
+    (tabId) => window.berthDesktop.browser.action("close", { tabId }),
+    opened.tabId
+  )
+  await page.waitForTimeout(300)
+  assert.equal((await guests()).length, 1)
+})
+
+test("主界面重载后，网页按原地址恢复并贴回面板", async () => {
+  await page.reload()
+  await page.getByRole("textbox", { name: /Enter URL/ }).waitFor()
+  await page.waitForTimeout(2000)
+  const list = await guests()
+  assert.equal(list.length, 1)
+  assert.equal(list[0].url, pageUrl)
+  assert.equal(list[0].visible, true)
+  assert.ok(list[0].width > 100)
+})
+
+test("网页加载途中点停止不弹错误；地址真打不开仍提示", async () => {
+  const address = page.getByRole("textbox", { name: /Enter URL/ })
+  // 提示进状态栏的告警中心，点开读完再收起
+  const alerts = page.locator('[data-status-segment="alerts"] button').first()
+  const errorCount = async () => {
+    await alerts.click()
+    await page.waitForTimeout(300)
+    const count = await page.getByText(/ERR_[A-Z_]+/).count()
+    await page.keyboard.press("Escape")
+    await page.waitForTimeout(200)
+    return count
+  }
+  await address.fill(`${pageUrl}hang`)
+  await address.press("Enter")
+  await page.waitForTimeout(500)
+  await app.evaluate(({ webContents }) =>
+    webContents
+      .getAllWebContents()
+      .find((wc) => wc.getType() === "webview")
+      .stop()
+  )
+  await page.waitForTimeout(800)
+  assert.equal(await errorCount(), 0)
+
+  await address.fill("http://127.0.0.1:9/")
+  await address.press("Enter")
+  await page.waitForTimeout(1500)
+  assert.ok((await errorCount()) > 0)
+  await address.fill(pageUrl)
+  await address.press("Enter")
+  await page.waitForTimeout(500)
+})
+
+test("网页密码：登录后保存、加密落盘、按网站填充；设置里能看到并删除", async () => {
+  // xvfb 里没有系统钥匙串：换成可逆的假加解密，其余全走真实代码
+  await app.evaluate(({ safeStorage }) => {
+    safeStorage.getSelectedStorageBackend = () => "gnome_libsecret"
+    safeStorage.isAsyncEncryptionAvailable = async () => true
+    safeStorage.encryptStringAsync = async (text) => Buffer.from(`fake:${text}`)
+    safeStorage.decryptStringAsync = async (sealed) => ({
+      result: sealed.toString().slice(5),
+      shouldReEncrypt: false,
+    })
+  })
+  // 任何密码命令都会让主进程重新去取密钥
+  const command = (name, args = {}) =>
+    page.evaluate(
+      ([key, value]) => window.berthDesktop.browser.passwords(key, value),
+      [name, args]
+    )
+  assert.equal((await command("status")).availability.available, true)
+
+  const address = page.getByRole("textbox", { name: /Enter URL/ })
+  const open = async (url, title) => {
+    await address.fill(url)
+    await address.press("Enter")
+    for (let i = 0; i < 50; i++) {
+      const loaded = await inGuest(
+        "document.readyState === 'complete' && document.title"
+      ).catch(() => false)
+      if (loaded === title) break
+      await page.waitForTimeout(100)
+    }
+    await page.waitForTimeout(300)
+  }
+  // 走主窗口的真实鼠标键盘，由 Chromium 转给网页
+  const click = async (x, y) => {
+    const [guest] = await guests()
+    await page.mouse.click(guest.x + x, guest.y + y)
+    await page.waitForTimeout(300)
+  }
+  const type = (text) =>
+    app.evaluate(({ webContents }, value) => {
+      const wc = webContents
+        .getAllWebContents()
+        .find((item) => item.getType() === "webview")
+      for (const keyCode of value) wc.sendInputEvent({ type: "char", keyCode })
+    }, text)
+  const values = () =>
+    inGuest("[...document.querySelectorAll('input')].map((el) => el.value)")
+
+  await open(`${pageUrl}login`, "Login")
+  await click(60, 115)
+  await type("alice@example.com")
+  await click(60, 165)
+  await type("hunter2-e2e")
+  await page.waitForTimeout(400)
+  await click(60, 215)
+  await page.getByRole("button", { name: "Save", exact: true }).click()
+  await page.waitForTimeout(500)
+  const [entry] = await command("list")
+  assert.equal(entry.username, "alice@example.com")
+  assert.equal(entry.origin, new URL(pageUrl).origin)
+  const directory = await app.evaluate(({ app: main }) =>
+    main.getPath("userData")
+  )
+  const onDisk = readFileSync(join(directory, "browser-passwords.json"), "utf8")
+  assert.ok(!/alice|hunter2|127\.0\.0\.1/.test(onDisk))
+
+  // 聚焦登录框才出列表；网页自己读不到，点选后才填
+  const saved = page.getByRole("option", { name: "alice@example.com" })
+  await open(`${pageUrl}login`, "Login")
+  await click(60, 115)
+  await saved.waitFor()
+  const list = await saved.boundingBox()
+  const [guest] = await guests()
+  assert.ok(Math.abs(list.x - guest.x - 20) < 20, JSON.stringify(list))
+  assert.ok(list.y > guest.y + 130, JSON.stringify(list))
+  assert.deepEqual(await values(), ["", ""])
+  await page.waitForTimeout(600)
+  await saved.click()
+  await page.waitForTimeout(500)
+  assert.deepEqual(await values(), ["alice@example.com", "hunter2-e2e"])
+  assert.equal(await saved.count(), 0)
+
+  // 已保存的同一个账号再登录，不重复询问
+  await click(60, 215)
+  await page.waitForTimeout(4_000)
+  assert.equal(
+    await page.getByRole("button", { name: "Save", exact: true }).count(),
+    0
+  )
+
+  // 别的网站拿不到：不出列表，直接要求填充也被拒绝
+  await open(`${pageUrl.replace("127.0.0.1", "localhost")}login`, "Login")
+  await click(60, 115)
+  await page.waitForTimeout(800)
+  assert.equal(await saved.count(), 0)
+  const { tabs } = await page.evaluate(() =>
+    window.berthDesktop.browser.action("list", {})
+  )
+  const refused = await command("fill", {
+    tabId: tabs[0].tabId,
+    fieldToken: "guess",
+    entryId: entry.id,
+  })
+  assert.equal(refused.ok, false)
+  assert.deepEqual(await values(), ["", ""])
+  await open(pageUrl, "E2E Page")
+
+  await page.getByRole("button", { name: "Open Settings" }).click()
+  await page.getByRole("tab", { name: "General" }).click()
+  await page.getByRole("button", { name: "Built-in browser" }).click()
+  const row = page
+    .getByRole("listitem")
+    .filter({ hasText: "alice@example.com" })
+  await row.waitFor()
+  assert.deepEqual(pageErrors, [])
+  if (process.env.BERTH_E2E_SHOT)
+    await page.screenshot({ path: process.env.BERTH_E2E_SHOT })
+  await app.evaluate(({ dialog }) => {
+    dialog.showMessageBox = async () => ({
+      response: 1,
+      checkboxChecked: false,
+    })
+    dialog.showMessageBoxSync = () => 1
+  })
+  await row.hover()
+  await row.getByRole("button", { name: /^Delete/ }).click()
+  await row.waitFor({ state: "detached" })
+  assert.deepEqual(await command("list"), [])
+  await closeSettings()
+})
+
+test("网页提问：权限、登录弹窗、HTTP 登录框、外部应用、自签证书", async () => {
+  const address = page.getByRole("textbox", { name: /Enter URL/ })
+  const go = async (url) => {
+    await address.fill(url)
+    await address.press("Enter")
+  }
+  const until = async (what, probe) => {
+    for (let i = 0; i < 60; i++) {
+      const value = await probe().catch(() => undefined)
+      if (value) return value
+      await page.waitForTimeout(100)
+    }
+    throw new Error(`等不到：${what}`)
+  }
+  const title = async (expected) => {
+    await until(`标题 ${expected}`, () =>
+      inGuest(
+        `document.readyState === 'complete' && document.title === ${JSON.stringify(expected)}`
+      )
+    )
+    // 换完文档后网页要稍等一下才接收鼠标
+    await page.waitForTimeout(300)
+  }
+  const click = async (y) => {
+    const guest = (await guests()).find((item) => item.visible)
+    await page.mouse.click(guest.x + 60, guest.y + y)
+  }
+  const dialog = page.getByRole("dialog")
+  // 刚弹出的半秒内不认确认
+  const reply = async (name) => {
+    await dialog.waitFor()
+    await page.waitForTimeout(600)
+    await dialog.getByRole("button", { name, exact: true }).click()
+    await dialog.waitFor({ state: "detached" })
+  }
+  const origin = new URL(pageUrl).origin
+
+  await go(`${pageUrl}asks`)
+  await title("Asks")
+  const agent = await inGuest("navigator.userAgent")
+  assert.match(agent, /\(KHTML, like Gecko\) Chrome\/\S+ Electron\//)
+
+  // 默认不放行：先问，阻止后记住
+  await click(75)
+  await dialog.getByText("Know your location").waitFor()
+  assert.equal(await inGuest("String(geo)"), "undefined")
+  await reply("Block")
+  await until("定位被拒", () => inGuest("geo === 1"))
+  await inGuest("geo = 0")
+  await click(75)
+  await until("记住了阻止", () => inGuest("geo === 1"))
+  assert.equal(await dialog.count(), 0)
+  await click(115)
+  await reply("Allow")
+  await until("通知已允许", () => inGuest("notify === 'granted'"))
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.berthDesktop.browser.page("sitePermissions", {})
+    ),
+    [{ origin, decisions: { location: "block", notifications: "allow" } }]
+  )
+
+  // 第三方登录靠 window.opener 把结果交回来
+  const contents = () =>
+    app.evaluate(({ webContents }) =>
+      webContents.getAllWebContents().map((wc) => wc.getURL())
+    )
+  await click(155)
+  await until("弹窗回传", () => inGuest("fromChild === 'token-from-child'"))
+  assert.equal(await inGuest("child.closed"), false)
+  await inGuest("child.close()")
+  await until(
+    "弹窗关闭",
+    async () => !(await contents()).some((url) => url.endsWith("/child"))
+  )
+
+  // 其他应用的链接：取消就什么都不发生
+  await click(195)
+  await dialog.getByText("berth-e2e-app").first().waitFor()
+  await reply("Cancel")
+  await title("Asks")
+
+  // 普通 target=_blank 仍是新标签，不是小窗口
+  const before = (await guests()).length
+  await click(230)
+  await until("新标签", async () => (await guests()).length === before + 1)
+  await page.waitForTimeout(500)
+  const opened = page.locator('[role=tab][aria-selected="true"]').last()
+  await opened.hover()
+  await opened.getByRole("button", { name: "Close" }).click()
+  await until("关掉新标签", async () => (await guests()).length === before)
+
+  // HTTP 登录框：输错会再问
+  const signIn = async (password) => {
+    await dialog.getByLabel("Username").fill("bob")
+    await dialog.getByLabel("Password").fill(password)
+    await page.waitForTimeout(600)
+    await dialog.getByRole("button", { name: "Sign in" }).click()
+  }
+  await go(`${pageUrl}auth`)
+  await signIn("wrong")
+  await dialog.getByRole("alert").waitFor()
+  await signIn("pw-e2e")
+  await title("Authed")
+
+  // 本机自签证书：说明原因，可以继续；不弹提示条
+  await go(secureUrl)
+  await page.getByRole("heading", { name: /isn't trusted/ }).waitFor()
+  if (process.env.BERTH_E2E_SHOT_CERT)
+    await page.screenshot({ path: process.env.BERTH_E2E_SHOT_CERT })
+  await page.getByRole("button", { name: /Proceed anyway/ }).click()
+  await title("Secure")
+  assert.equal(
+    await page.getByRole("heading", { name: /isn't trusted/ }).count(),
+    0
+  )
+  await go(pageUrl)
+  await title("E2E Page")
+  assert.deepEqual(pageErrors, [])
 })
 
 test("终端 OSC 52 写入系统剪贴板（#14）", async () => {
@@ -209,6 +917,20 @@ test("终端 OSC 52 写入系统剪贴板（#14）", async () => {
     }
     throw new Error("clipboard not written")
   })
+})
+
+test("复制文件写进系统剪贴板再读回，文件管理器认的两种格式都在", async () => {
+  const file = join(projA, "main.ts")
+  const paths = await page.evaluate(async (path) => {
+    await window.berthDesktop.fileClipboard.writeFiles([path])
+    return window.berthDesktop.fileClipboard.readFiles()
+  }, file)
+  assert.deepEqual(paths, [file])
+  const types = await app.evaluate(async ({ clipboard }) =>
+    (await clipboard.read()).flatMap((item) => item.types).join()
+  )
+  assert.match(types, /uri-list/)
+  assert.match(types, /gnome-copied-files/)
 })
 
 test("输入法预览层贴着光标、单行，行尾不竖排（#21）", async () => {
@@ -322,6 +1044,164 @@ test("宿主崩溃自动重启后，文件树仍会随磁盘变化更新", async
     .getByText("after-restart.ts", { exact: true })
     .first()
     .waitFor({ timeout: 10_000 })
+})
+
+test("远程网页端：新建菜单里有浏览器，能看到画面、点击、打字、滚动，关标签即关网页", async () => {
+  const hostPages = () =>
+    page.evaluate(async () => {
+      const { tabs } = await window.berthDesktop.browser.action("list", {})
+      return tabs
+    })
+  const before = (await hostPages()).length
+  const probe = createServer().listen(0, "127.0.0.1")
+  await once(probe, "listening")
+  const address = `127.0.0.1:${probe.address().port}`
+  await new Promise((resolve) => probe.close(resolve))
+  await page.getByRole("button", { name: "Open Settings" }).click()
+  await page.getByRole("tab", { name: "General" }).click()
+  await page.getByRole("button", { name: "Remote access" }).click()
+  const password = page.locator("#remote-access-password")
+  await password.fill("remote-e2e")
+  await password.press("Enter")
+  await page.getByRole("button", { name: "Clear" }).waitFor()
+  await page.getByRole("textbox", { name: "Listen addresses" }).fill(address)
+  await page.keyboard.press("Enter")
+  await page.getByText(`http://${address}/`).first().waitFor()
+  // 另一台设备上的普通浏览器：独立会话、没有桌面桥
+  const [remote] = await Promise.all([
+    app.waitForEvent("window"),
+    app.evaluate(({ BrowserWindow }, url) => {
+      const win = new BrowserWindow({
+        width: 1200,
+        height: 800,
+        webPreferences: {
+          partition: "e2e-remote",
+          backgroundThrottling: false,
+        },
+      })
+      void win.loadURL(url)
+    }, `http://${address}/`),
+  ])
+  await remote.waitForLoadState()
+  const until = async (what, probe) => {
+    for (let i = 0; i < 80; i++) {
+      if (await probe().catch(() => false)) return
+      await remote.waitForTimeout(100)
+    }
+    throw new Error(`等不到：${what}`)
+  }
+  await remote.evaluate(
+    (body) => fetch("/__berth/login", { method: "POST", body }),
+    "remote-e2e"
+  )
+  await remote.reload()
+  await remote.locator(`button[data-folder-id][title="${projA}"]`).click()
+  await remote.getByRole("button", { name: "New file" }).last().click()
+  await remote.getByRole("button", { name: /^Browser/ }).waitFor()
+  await remote.locator("input:focus").waitFor()
+  await remote.keyboard.type(`${pageUrl}remote`)
+  await remote.getByRole("button", { name: /^Browser/ }).click()
+
+  const canvas = remote.locator("canvas.touch-none:visible")
+  await canvas.waitFor()
+  const inRemoteGuest = (script) =>
+    app.evaluate(
+      ({ webContents }, js) =>
+        webContents
+          .getAllWebContents()
+          .find((wc) => wc.getURL().endsWith("/remote"))
+          ?.executeJavaScript(js),
+      script
+    )
+  // 画面到了：画布中央不再是空的
+  await until("画面", () =>
+    canvas.evaluate(
+      (el) =>
+        el.getContext("2d").getImageData(el.width / 2, el.height / 2, 1, 1)
+          .data[3] === 255
+    )
+  )
+  const box = await canvas.boundingBox()
+  await until("网页跟面板一样大", () =>
+    inRemoteGuest(`Math.abs(innerWidth - ${box.width}) < 2`)
+  )
+  await remote.mouse.click(box.x + 60, box.y + 115)
+  await until("点进输入框", () =>
+    inRemoteGuest("document.activeElement.tagName === 'INPUT'")
+  )
+  await remote.keyboard.type("Hello remote 123")
+  await until("文字按顺序到达", () =>
+    inRemoteGuest(
+      "document.querySelector('input').value === 'Hello remote 123'"
+    )
+  )
+  await remote.keyboard.press("Backspace")
+  await remote.keyboard.press("Enter")
+  await until("回车提交表单", () => inRemoteGuest("sent === 'Hello remote 12'"))
+  await remote.mouse.move(box.x + 60, box.y + 300)
+  await remote.mouse.wheel(0, 300)
+  await until("向下滚动", () => inRemoteGuest("scrollY > 0"))
+  if (process.env.BERTH_E2E_SHOT_REMOTE)
+    await remote.screenshot({ path: process.env.BERTH_E2E_SHOT_REMOTE })
+
+  // 右侧面板可能还开着终端，它也有选中的标签
+  const tab = remote
+    .locator('[role=tab][aria-selected="true"]')
+    .filter({ hasText: await inRemoteGuest("document.title") })
+  await tab.hover()
+  await tab.getByRole("button", { name: "Close" }).click()
+  await until(
+    "宿主上的网页一起关掉",
+    async () => (await hostPages()).length === before
+  )
+  await remote.close()
+  await closeSettings()
+})
+
+test("设置与终端并排：侧栏换走后点回设置，这一下不落空，侧栏切回；doctor 两边都看得到", async () => {
+  await selectProject(projA)
+  await newTerminal()
+  await page.getByRole("button", { name: "Open Settings" }).click()
+  const settings = page.locator('[data-workspace-global-tab-id="settings"]')
+  const inSidebar = page.locator("[data-settings-list]")
+  await page.getByRole("tab", { name: "Tools" }).click()
+  await inSidebar.getByRole("button").first().waitFor()
+
+  await page.locator(".xterm:visible").first().click()
+  await page.getByRole("button", { name: "To-dos" }).click()
+  await settings.locator("aside").waitFor()
+  const seen = (await inspectUi()).page
+  assert.equal(seen.sidebar, "tasks")
+  assert.deepEqual(seen.panes, [
+    { pane: "main", shows: "settings", focused: false },
+    { pane: "right panel", shows: "terminal", focused: true },
+  ])
+
+  // 真人按下到松开有间隔：列表在这中间搬进侧栏的话，这一下就点空了
+  const item = settings.locator("aside button.w-full").first()
+  await item.evaluate((el) => {
+    window.itemClicks = 0
+    el.addEventListener("click", () => (window.itemClicks += 1))
+  })
+  const box = await item.boundingBox()
+  await page.mouse.move(box.x + 20, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.waitForTimeout(150)
+  await page.mouse.up()
+  assert.equal(await page.evaluate(() => window.itemClicks), 1)
+  await inSidebar.getByRole("button").first().waitFor()
+  assert.equal(await settings.locator("aside").count(), 0)
+  assert.equal((await inspectUi()).page.sidebar, "settings")
+
+  // 设置还是焦点时侧栏收起了：再点齿轮就展开
+  await page.getByRole("button", { name: "Hide sidebar" }).click()
+  await settings.locator("aside").waitFor()
+  await page.getByRole("button", { name: "Open Settings" }).click()
+  await inSidebar.getByRole("button").first().waitFor()
+
+  await closeSettings()
+  assert.equal((await inspectUi()).page.sidebar, "tasks")
+  await page.getByRole("button", { name: "Spaces" }).first().click()
 })
 
 // 放最后：确认退出后应用就没了

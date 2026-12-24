@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "translate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "engines": {
     "berth": ">=0.38"
   },
@@ -10,14 +10,34 @@
     "http": 1,
     "storage": 1
   },
-  "permissions": ["network"],
+  "permissions": [
+    "network"
+  ],
   "contributes": {
     "identity": {
-      "name": "翻译",
+      "name": "翻译与语言学习",
       "roles": [],
-      "tags": ["translate", "selection"],
-      "description": "划词翻译插件：支持免费引擎并发竞速（腾讯交互翻译、火山翻译、Google）以及 DeepL 与 OpenAI 兼容商用接口。"
+      "tags": [
+        "translate",
+        "selection",
+        "language",
+        "study",
+        "grammar"
+      ],
+      "description": "划词翻译与多语言学习插件：支持英语、日语等多语种翻译、一键收藏单词与句子、侧栏多语言复习本以及语法纠错（AI / LanguageTool 自动切换）。"
     },
+    "view": [
+      {
+        "id": "study",
+        "title": {
+          "en": "Language Study",
+          "zh-CN": "语言学习"
+        },
+        "icon": "icon.svg",
+        "location": "sidebar",
+        "page": "ui/index.html"
+      }
+    ],
     "selectionAction": [
       {
         "id": "translate",
@@ -30,6 +50,7 @@
       }
     ],
     "settings": {
+      "page": "ui/speech-settings.html",
       "storageKey": "settings",
       "fields": [
         {
@@ -116,8 +137,8 @@
             {
               "value": "auto",
               "label": {
-                "en": "Auto (EN↔ZH)",
-                "zh-CN": "自动（英译中 / 中译英）"
+                "en": "Auto (Foreign ↔ ZH)",
+                "zh-CN": "自动（外语 ↔ 中文）"
               }
             },
             {
@@ -132,6 +153,41 @@
               "label": {
                 "en": "English",
                 "zh-CN": "英语"
+              }
+            },
+            {
+              "value": "ja",
+              "label": {
+                "en": "Japanese",
+                "zh-CN": "日语"
+              }
+            },
+            {
+              "value": "ko",
+              "label": {
+                "en": "Korean",
+                "zh-CN": "韩语"
+              }
+            },
+            {
+              "value": "fr",
+              "label": {
+                "en": "French",
+                "zh-CN": "法语"
+              }
+            },
+            {
+              "value": "de",
+              "label": {
+                "en": "German",
+                "zh-CN": "德语"
+              }
+            },
+            {
+              "value": "es",
+              "label": {
+                "en": "Spanish",
+                "zh-CN": "西班牙语"
               }
             }
           ]

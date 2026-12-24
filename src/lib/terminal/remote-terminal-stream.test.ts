@@ -128,6 +128,37 @@ describe("RemoteTerminalStream resize barrier", () => {
     await attachment.detach()
   })
 
+  it("passes the exit code through so a failed launch is not treated as a clean exit", async () => {
+    channelState.channels.length = 0
+    let emitExit: (payload: unknown) => void = () => {}
+    const transport = {
+      async call(command: string) {
+        return command === "terminal_attach_channel"
+          ? snapshotWire(1)
+          : undefined
+      },
+      async callRaw() {},
+      async subscribe(event: string, handler: (payload: unknown) => void) {
+        if (event === "terminal://exit/t1") emitExit = handler
+        return () => {}
+      },
+      isDesktop: () => true,
+    } as unknown as Transport
+    const attachment = await new RemoteTerminalStream(
+      transport,
+      getRemoteBrowserBridge()!
+    ).attach({ terminalId: "t1", clientId: "c1", clientLabel: "Desktop" })
+
+    emitExit({ terminal_id: "t1", exit_code: 2 })
+    const iterator = attachment.events[Symbol.asyncIterator]()
+    expect((await iterator.next()).value).toMatchObject({
+      type: "statusChanged",
+      status: "exited",
+      exitCode: 2,
+    })
+    await attachment.detach()
+  })
+
   it("reports visibility for this attachment and stops after detach", async () => {
     channelState.channels.length = 0
     const calls: Array<{ command: string; args: unknown }> = []

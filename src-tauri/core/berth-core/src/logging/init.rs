@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_appender::rolling::Rotation;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::{fmt, prelude::*, reload, EnvFilter, Registry};
 
 use crate::logging::hub::LogHub;
@@ -239,6 +240,32 @@ impl<W: Write> Write for DailyCap<W> {
     }
 }
 
+/// 终端输出。远程页面的线路记录只进文件：一次断网每条线路各报几行，会淹没其他输出。
+fn stderr_layer<S>() -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(filter_fn(shown_in_terminal))
+}
+
+/// 日志文件：每行一个 JSON，带代码位置和所在的调用（`spans`，由 `remote::call_buffered` 建）。
+pub(crate) fn file_layer<S>() -> fmt::Layer<S, fmt::format::JsonFields, fmt::format::Format<fmt::format::Json>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fmt::layer()
+        .json()
+        .with_current_span(false)
+        .with_file(true)
+        .with_line_number(true)
+}
+
+fn shown_in_terminal(meta: &tracing::Metadata<'_>) -> bool {
+    meta.target() != crate::logging::REMOTE_PAGE_TARGET
+}
+
 /// Build and install the subscriber. `file_dir` is `None` for `berth-mcp`
 /// (stderr only). Returns the reload handle and the appender guard.
 fn build_subscriber(
@@ -276,16 +303,16 @@ fn build_subscriber(
         Some((non_blocking, guard)) => {
             Registry::default()
                 .with(filter_layer)
-                .with(fmt::layer().with_writer(std::io::stderr))
+                .with(stderr_layer())
                 .with(BufferEmitLayer)
-                .with(fmt::layer().json().with_writer(non_blocking))
+                .with(file_layer().with_writer(non_blocking))
                 .init();
             Some(guard)
         }
         None => {
             Registry::default()
                 .with(filter_layer)
-                .with(fmt::layer().with_writer(std::io::stderr))
+                .with(stderr_layer())
                 .with(BufferEmitLayer)
                 .init();
             None
@@ -413,6 +440,41 @@ pub async fn apply_persisted_level(conn: &sea_orm::DatabaseConnection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_line_reports_go_to_the_file_but_not_the_terminal() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let text = |sink: &Sink| String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+
+        let (terminal, file) = (Sink::default(), Sink::default());
+        let (terminal_writer, file_writer) = (terminal.clone(), file.clone());
+        let subscriber = Registry::default()
+            .with(
+                fmt::layer()
+                    .with_writer(move || terminal_writer.clone())
+                    .with_filter(filter_fn(shown_in_terminal)),
+            )
+            .with(file_layer().with_writer(move || file_writer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: crate::logging::REMOTE_PAGE_TARGET, "line dropped");
+            tracing::warn!("certificate broken");
+        });
+
+        assert!(!text(&terminal).contains("line dropped"));
+        assert!(text(&terminal).contains("certificate broken"));
+        assert!(text(&file).contains("line dropped") && text(&file).contains("certificate broken"));
+    }
 
     #[test]
     fn daily_cap_stops_writing_after_cap_with_one_note() {

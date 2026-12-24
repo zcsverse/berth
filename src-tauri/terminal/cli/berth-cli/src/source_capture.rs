@@ -1,4 +1,4 @@
-//! 网页来源归档编排模块：CLI (`berth source capture`) 与 MCP (`berth_source_capture`) 共用。
+//! 网页来源归档：`berth source capture`。
 //!
 //! 复用现有 GUI 控制面 `browser.action` 与 `berth_core::knowledge::source_capture::capture_web_source`，
 //! 与桌面 GUI 100% 共用同一套核心归档逻辑。
@@ -39,7 +39,7 @@ impl CaptureConflictPolicy {
     }
 }
 
-/// CLI 与 MCP 共用的网页归档选项。
+/// 网页归档选项。
 #[derive(Debug, Clone)]
 pub(crate) struct SourceCaptureOptions {
     pub(crate) target: String,
@@ -67,7 +67,7 @@ impl Default for SourceCaptureOptions {
     }
 }
 
-/// 结构化采集错误，便于 CLI `--json` 与 MCP 稳定识别错误类型。
+/// 结构化采集错误，便于 `--json` 稳定识别错误类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceCaptureError {
     pub(crate) code: &'static str,
@@ -616,7 +616,7 @@ pub(crate) async fn capture_with_bridge(
         .map_err(|err| SourceCaptureError::capture_failed(err.to_string()))
 }
 
-/// 生产环境统一入口（CLI 与 MCP 共用）：打开本地/组网知识库并经 GUI 控制面执行网页归档。
+/// 生产环境入口：打开本地/组网知识库并经 GUI 控制面执行网页归档。
 #[cfg(feature = "serve")]
 pub(crate) async fn capture_web_source_live(
     gui_endpoint: Option<OsString>,
@@ -664,22 +664,6 @@ pub(crate) fn run_cli_capture(
             SourceCaptureError::capture_failed("berth source capture requires the `serve` feature")
                 .into_cli_error(json_output),
         )
-    }
-}
-
-/// MCP `berth_source_capture` 执行入口：仅返回轻量 JSON 回执，绝不回传全文。
-pub(crate) async fn run_mcp_capture(options: SourceCaptureOptions) -> Result<String, String> {
-    #[cfg(feature = "serve")]
-    {
-        let result = capture_web_source_live(None, options)
-            .await
-            .map_err(|err| err.to_string())?;
-        serde_json::to_string_pretty(&result).map_err(|err| err.to_string())
-    }
-    #[cfg(not(feature = "serve"))]
-    {
-        let _ = options;
-        Err("berth_source_capture requires the `serve` feature".to_owned())
     }
 }
 

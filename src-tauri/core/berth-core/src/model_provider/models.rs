@@ -19,6 +19,7 @@
 //! 凭据由调用方直传(添加弹窗尚无 provider id);失败返回带 i18n 分类的
 //! 错误,由前端提示具体原因(密钥 / 地址 / 网络 / 服务商不支持),不落缓存。
 
+use crate::call_steps::TimedSend;
 use std::collections::BTreeMap;
 
 use berth_tool_core::provider_injection::normalize_model_api;
@@ -249,7 +250,7 @@ async fn http_get_json(
         request = request.header(key.as_str(), value.as_str());
     }
     let response = request
-        .send()
+        .timed_send()
         .await
         .map_err(|error| classify_transport_error(&error, url))?;
     let status = response.status();

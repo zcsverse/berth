@@ -54,7 +54,9 @@ export interface RemoteSession {
     cmd: string,
     payload: unknown,
     headers?: Record<string, string>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    /** 交回这次调用的编号（合并的请求是同一个）；终端专线上的命令没有。 */
+    onCall?: (id: string) => void
   ): Promise<T>
   setEvents(names: string[]): void
   log(text: string): void

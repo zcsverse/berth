@@ -3,6 +3,8 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     #[cfg(unix)]
     close_inherited_fds();
+    // 可能是从某个 Agent 的终端里（或由它触发的更新重启）拉起的。
+    berth_term_os::launch_env::leave_pane();
     let args = match berth_desktop_host::parse_args(std::env::args()) {
         Ok(args) => args,
         Err(error) => {

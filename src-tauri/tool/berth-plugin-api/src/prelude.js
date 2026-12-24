@@ -118,7 +118,6 @@
       render: (path, options) => call("editor.render", { path, ...options }),
     }),
     files: unavailable("files"),
-    tasks: unavailable("tasks"),
     knowledge: Object.freeze({
       findSource: (url) => call("knowledge.findSource", { url }),
       addSource: (source) => call("knowledge.addSource", source),

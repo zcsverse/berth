@@ -85,25 +85,6 @@ export interface RichDiffWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
-/** A persisted Agent transcript rendered as a read-only reader document. */
-export interface TranscriptWorkspaceTab extends BaseWorkspaceTab {
-  kind: "transcript"
-  conversationId: number
-  agentType: import("@/lib/types").AgentType
-  folderId: number
-  path: null
-  readonly: true
-}
-
-/** 项目任务详情：进度、执行（分工 / 交接 / 派发）与 PRD。 */
-export interface TaskWorkspaceTab extends BaseWorkspaceTab {
-  kind: "task"
-  folderId: number
-  taskDirName: string
-  path: null
-  readonly: true
-}
-
 /** 插件第 2 层页面视图（`location: "tab"` + `page`），在阅读区 iframe 里承载。 */
 export interface PluginPageWorkspaceTab extends BaseWorkspaceTab {
   kind: "plugin-page"
@@ -191,14 +172,6 @@ export interface WorkspaceFileRef {
   path: string
 }
 
-export function buildTranscriptTabId(conversationId: number): string {
-  return `transcript:${conversationId}`
-}
-
-export function buildTaskTabId(folderId: number, taskDirName: string): string {
-  return `task:${folderId}:${taskDirName}`
-}
-
 export function buildPluginPageTabId(
   plugin: string,
   viewId: string,
@@ -216,8 +189,6 @@ export type FileWorkspaceTab =
   | ResourceFileWorkspaceTab
   | DiffWorkspaceTab
   | RichDiffWorkspaceTab
-  | TranscriptWorkspaceTab
-  | TaskWorkspaceTab
   | PluginPageWorkspaceTab
   | DevicesWorkspaceTab
   | BrowserWorkspaceTab

@@ -1,3 +1,4 @@
+use crate::call_steps::{step, TimedOutput};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -274,7 +275,7 @@ pub(crate) async fn detect_conflicts(path: &str) -> Result<Vec<String>, AppComma
         .args(["-c", "core.quotePath=false"])
         .args(["diff", "--name-only", "--diff-filter=U"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -293,7 +294,7 @@ async fn get_head_hash(path: &str) -> Result<Option<String>, AppCommandError> {
     let output = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -312,7 +313,7 @@ async fn count_files_in_commit(path: &str, commit: &str) -> Result<usize, AppCom
     let output = crate::platform::process::tokio_command("git")
         .args(["show", "--name-only", "--pretty=format:", commit])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -334,7 +335,7 @@ async fn count_changed_files_between(
     let output = crate::platform::process::tokio_command("git")
         .args(["diff", "--name-only", &range])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -351,7 +352,7 @@ async fn estimate_push_commit_count(path: &str) -> usize {
     let upstream_ahead = crate::platform::process::tokio_command("git")
         .args(["rev-list", "--count", "@{push}..HEAD"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await;
     if let Ok(output) = upstream_ahead {
         if output.status.success() {
@@ -364,7 +365,7 @@ async fn estimate_push_commit_count(path: &str) -> usize {
     let branch_output = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await;
     let Ok(branch_output) = branch_output else {
         return 0;
@@ -384,7 +385,7 @@ async fn estimate_push_commit_count(path: &str) -> usize {
     let remote_output = crate::platform::process::tokio_command("git")
         .args(["config", "--get", &remote_key])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await;
     let remote = remote_output
         .ok()
@@ -397,7 +398,7 @@ async fn estimate_push_commit_count(path: &str) -> usize {
     let output = crate::platform::process::tokio_command("git")
         .args(["rev-list", "--count", "HEAD", "--not", &remote_arg])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await;
     let Ok(output) = output else {
         return 0;
@@ -426,7 +427,7 @@ pub async fn clone_repository(
     cmd.args(["clone", url, target_dir]);
     prepare_remote_git_cmd_for_url(&mut cmd, url, credentials, db, data_dir).await;
 
-    let output = cmd.output().await.map_err(|e| {
+    let output = cmd.timed_output().await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppCommandError::dependency_missing("Git is not installed. Please install Git first.")
                 .with_detail("https://git-scm.com")
@@ -536,7 +537,7 @@ async fn git_output(path: &str, args: &[&str]) -> Result<std::process::Output, A
     crate::platform::process::tokio_command("git")
         .args(args)
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)
 }
@@ -629,7 +630,7 @@ pub async fn git_init(path: String) -> Result<(), AppCommandError> {
     let output = crate::platform::process::tokio_command("git")
         .args(["init"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -652,7 +653,7 @@ pub async fn git_pull(
     fetch_cmd.args(["fetch"]).current_dir(path);
     prepare_remote_git_cmd(&mut fetch_cmd, path, credentials, db, data_dir).await;
 
-    let fetch_output = fetch_cmd.output().await.map_err(AppCommandError::io)?;
+    let fetch_output = fetch_cmd.timed_output().await.map_err(AppCommandError::io)?;
 
     if !fetch_output.status.success() {
         return Err(classify_remote_git_error("fetch", &fetch_output.stderr));
@@ -662,7 +663,7 @@ pub async fn git_pull(
     let upstream_check = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "@{u}"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -680,13 +681,13 @@ pub async fn git_pull(
     let merge_base = crate::platform::process::tokio_command("git")
         .args(["merge-base", "HEAD", "@{u}"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     let head_hash = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -701,7 +702,7 @@ pub async fn git_pull(
         let ff_output = crate::platform::process::tokio_command("git")
             .args(["merge", "--ff-only", "@{u}"])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?;
 
@@ -712,7 +713,7 @@ pub async fn git_pull(
         let merge_output = crate::platform::process::tokio_command("git")
             .args(["merge", "--no-commit", "@{u}"])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?;
 
@@ -722,7 +723,7 @@ pub async fn git_pull(
                 let _ = crate::platform::process::tokio_command("git")
                     .args(["merge", "--abort"])
                     .current_dir(path)
-                    .output()
+                    .timed_output()
                     .await;
 
                 return Ok(GitPullResult {
@@ -741,7 +742,7 @@ pub async fn git_pull(
         let commit_output = crate::platform::process::tokio_command("git")
             .args(["commit", "--no-edit"])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?;
 
@@ -780,7 +781,7 @@ pub async fn git_start_pull_merge(
     let output = crate::platform::process::tokio_command("git")
         .args(["merge", "--no-commit", target])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -801,7 +802,7 @@ pub async fn git_has_merge_head(path: String) -> Result<bool, AppCommandError> {
     let output = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "--verify", "MERGE_HEAD"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     Ok(output.status.success())
@@ -817,7 +818,7 @@ pub async fn git_fetch(
     cmd.args(["fetch", "--all"]).current_dir(path);
     prepare_remote_git_cmd(&mut cmd, path, credentials, db, data_dir).await;
 
-    let output = cmd.output().await.map_err(AppCommandError::io)?;
+    let output = cmd.timed_output().await.map_err(AppCommandError::io)?;
 
     if !output.status.success() {
         return Err(classify_remote_git_error("fetch --all", &output.stderr));
@@ -832,7 +833,7 @@ pub async fn git_push_info(path: String) -> Result<GitPushInfo, AppCommandError>
     let branch_output = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     let branch = String::from_utf8_lossy(&branch_output.stdout)
@@ -844,7 +845,7 @@ pub async fn git_push_info(path: String) -> Result<GitPushInfo, AppCommandError>
     let remote_output = crate::platform::process::tokio_command("git")
         .args(["config", "--get", &remote_key])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await;
     let tracking_remote = remote_output
         .ok()
@@ -878,7 +879,7 @@ pub async fn git_push(
     let branch_output = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     let branch = String::from_utf8_lossy(&branch_output.stdout)
@@ -888,7 +889,7 @@ pub async fn git_push(
     let upstream_check = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -920,7 +921,7 @@ pub async fn git_push(
             data_dir,
         )
         .await;
-        cmd.output().await.map_err(AppCommandError::io)?
+        cmd.timed_output().await.map_err(AppCommandError::io)?
     } else {
         let mut cmd = crate::platform::process::tokio_command("git");
         cmd.args(["push", target_remote, &branch]).current_dir(path);
@@ -933,7 +934,7 @@ pub async fn git_push(
             data_dir,
         )
         .await;
-        cmd.output().await.map_err(AppCommandError::io)?
+        cmd.timed_output().await.map_err(AppCommandError::io)?
     };
 
     if !output.status.success() {
@@ -976,7 +977,7 @@ pub async fn git_new_branch(
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -999,7 +1000,7 @@ pub async fn git_worktree_add(
             &format!("refs/heads/{}", branch_name),
         ])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     if check.status.success() {
@@ -1020,7 +1021,7 @@ pub async fn git_worktree_add(
     let output = crate::platform::process::tokio_command("git")
         .args(["worktree", "add", "-b", &branch_name, &worktree_path])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1034,7 +1035,7 @@ pub async fn git_checkout(path: String, branch_name: String) -> Result<(), AppCo
     let output = crate::platform::process::tokio_command("git")
         .args(["checkout", &branch_name])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1042,26 +1043,6 @@ pub async fn git_checkout(path: String, branch_name: String) -> Result<(), AppCo
         return Err(git_command_error("checkout", &output.stderr));
     }
     Ok(())
-}
-
-/// Whether the working tree at `path` has no uncommitted changes to *tracked*
-/// files (untracked files are ignored — they survive a branch switch). Used to
-/// refuse a `shared_in_root` automation before it `git checkout`s the user's
-/// root tree, which would otherwise carry their in-progress edits onto the
-/// target branch (or fail outright).
-pub async fn git_is_clean(path: String) -> Result<bool, AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .current_dir(&path)
-        .output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("status", &output.stderr));
-    }
-    // Porcelain prints one line per changed tracked path; clean ⇒ no output.
-    Ok(output.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
 pub async fn git_reset(path: String, commit: String, mode: String) -> Result<(), AppCommandError> {
@@ -1078,7 +1059,7 @@ pub async fn git_reset(path: String, commit: String, mode: String) -> Result<(),
     let output = crate::platform::process::tokio_command("git")
         .args(["reset", mode_flag.as_str(), commit.as_str()])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1095,7 +1076,7 @@ pub async fn git_list_branches(path: String) -> Result<Vec<String>, AppCommandEr
     let output = crate::platform::process::tokio_command("git")
         .args(["branch", "--format=%(refname:short)"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1138,7 +1119,7 @@ pub async fn git_status(
         .args(["-c", "core.quotePath=false"])
         .args(["status", "--porcelain=v1", untracked_mode])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1164,7 +1145,7 @@ pub async fn git_is_tracked(path: String, file: String) -> Result<bool, AppComma
         .args(["ls-files", "--error-unmatch", "--"])
         .arg(&literal_file)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1184,7 +1165,7 @@ pub async fn git_diff(path: String, file: Option<String>) -> Result<String, AppC
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1198,7 +1179,7 @@ pub async fn git_diff(path: String, file: Option<String>) -> Result<String, AppC
         let fallback = crate::platform::process::tokio_command("git")
             .args(&fallback_args)
             .current_dir(&path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?;
         return Ok(String::from_utf8_lossy(&fallback.stdout).to_string());
@@ -1235,7 +1216,7 @@ pub async fn git_diff_with_branch(
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1272,7 +1253,7 @@ pub async fn git_show_diff(
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1296,7 +1277,7 @@ pub async fn git_show_file(
     let output = crate::platform::process::tokio_command("git")
         .args(["show", &file_spec])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1353,7 +1334,7 @@ pub async fn git_commit(
             crate::platform::process::tokio_command("git")
                 .args(["diff", "--cached", "--name-only", "--diff-filter=D", "-z"])
                 .current_dir(path)
-                .output()
+                .timed_output()
                 .await
                 .ok()
                 .map(|o| {
@@ -1382,7 +1363,7 @@ pub async fn git_commit(
             let add_output = crate::platform::process::tokio_command("git")
                 .args(&add_args)
                 .current_dir(path)
-                .output()
+                .timed_output()
                 .await
                 .map_err(AppCommandError::io)?;
 
@@ -1411,7 +1392,7 @@ pub async fn git_commit(
     }
     commit_cmd.args(["-m", message]).current_dir(path);
 
-    let commit_output = commit_cmd.output().await.map_err(AppCommandError::io)?;
+    let commit_output = commit_cmd.timed_output().await.map_err(AppCommandError::io)?;
 
     if !commit_output.status.success() {
         return Err(git_command_error("commit", &commit_output.stderr));
@@ -1420,7 +1401,7 @@ pub async fn git_commit(
     let hash = crate::platform::process::tokio_command("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .ok()
         .filter(|o| o.status.success())
@@ -1465,7 +1446,7 @@ pub async fn git_rollback_file(path: String, file: String) -> Result<(), AppComm
             &literal_file,
         ])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1492,14 +1473,14 @@ pub async fn git_rollback_file(path: String, file: String) -> Result<(), AppComm
     let _ = crate::platform::process::tokio_command("git")
         .args(["reset", "HEAD", "--", &literal_file])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
     let checkout_output = crate::platform::process::tokio_command("git")
         .args(["checkout", "--", &literal_file])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1521,7 +1502,7 @@ pub async fn git_add_files(path: String, files: Vec<String>) -> Result<(), AppCo
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1535,20 +1516,29 @@ pub async fn git_add_files(path: String, files: Vec<String>) -> Result<(), AppCo
 pub async fn git_list_all_branches(path: String) -> Result<GitBranchList, AppCommandError> {
     ensure_git_repo(&path)?;
 
-    let local_fut = crate::platform::process::tokio_command("git")
-        .args(["branch", "--format=%(HEAD)%00%(refname:short)"])
-        .current_dir(&path)
-        .output();
+    let local_fut = step(
+        "git branch",
+        crate::platform::process::tokio_command("git")
+            .args(["branch", "--format=%(HEAD)%00%(refname:short)"])
+            .current_dir(&path)
+            .output(),
+    );
 
-    let remote_fut = crate::platform::process::tokio_command("git")
-        .args(["branch", "-r", "--format=%(refname:short)"])
-        .current_dir(&path)
-        .output();
+    let remote_fut = step(
+        "git branch",
+        crate::platform::process::tokio_command("git")
+            .args(["branch", "-r", "--format=%(refname:short)"])
+            .current_dir(&path)
+            .output(),
+    );
 
-    let wt_fut = crate::platform::process::tokio_command("git")
-        .args(["worktree", "list", "--porcelain"])
-        .current_dir(&path)
-        .output();
+    let wt_fut = step(
+        "git worktree",
+        crate::platform::process::tokio_command("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&path)
+            .output(),
+    );
 
     let (local_output, remote_output, wt_output) = tokio::join!(local_fut, remote_fut, wt_fut);
 
@@ -1630,7 +1620,7 @@ pub async fn git_list_remotes(path: String) -> Result<Vec<GitRemote>, AppCommand
     let output = crate::platform::process::tokio_command("git")
         .args(["remote", "-v"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1671,7 +1661,7 @@ pub async fn git_fetch_remote(
     cmd.args(["fetch", name]).current_dir(path);
     prepare_remote_git_cmd_with_remote(&mut cmd, path, Some(name), credentials, db, data_dir).await;
 
-    let output = cmd.output().await.map_err(AppCommandError::io)?;
+    let output = cmd.timed_output().await.map_err(AppCommandError::io)?;
 
     if !output.status.success() {
         return Err(classify_remote_git_error("fetch", &output.stderr));
@@ -1687,7 +1677,7 @@ pub async fn git_add_remote(
     let output = crate::platform::process::tokio_command("git")
         .args(["remote", "add", &name, &url])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1701,7 +1691,7 @@ pub async fn git_remove_remote(path: String, name: String) -> Result<(), AppComm
     let output = crate::platform::process::tokio_command("git")
         .args(["remote", "remove", &name])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1719,7 +1709,7 @@ pub async fn git_set_remote_url(
     let output = crate::platform::process::tokio_command("git")
         .args(["remote", "set-url", &name, &url])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1737,7 +1727,7 @@ pub async fn git_merge(
     let count_output = crate::platform::process::tokio_command("git")
         .args(["rev-list", "--count", &format!("HEAD..{}", branch_name)])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1753,7 +1743,7 @@ pub async fn git_merge(
     let output = crate::platform::process::tokio_command("git")
         .args(["merge", &branch_name])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1785,7 +1775,7 @@ pub async fn git_rebase(
     let output = crate::platform::process::tokio_command("git")
         .args(["rebase", &branch_name])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1819,7 +1809,7 @@ pub async fn git_delete_branch(
     let output = crate::platform::process::tokio_command("git")
         .args(["branch", flag, &branch_name])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -1843,7 +1833,7 @@ pub async fn git_delete_remote_branch(
     prepare_remote_git_cmd_with_remote(&mut cmd, path, Some(remote), credentials, db, data_dir)
         .await;
 
-    let output = cmd.output().await.map_err(AppCommandError::io)?;
+    let output = cmd.timed_output().await.map_err(AppCommandError::io)?;
 
     if !output.status.success() {
         return Err(classify_remote_git_error("push --delete", &output.stderr));
@@ -1885,7 +1875,7 @@ pub async fn git_commit_days(
         .args(["log", "--all", "--format=%ad", "--date=short"])
         .arg(format!("--since={days}.days"))
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     if !output.status.success() {
@@ -1981,11 +1971,14 @@ pub async fn git_log(
     }
     // 并发执行 `git log` 与 `get_unpushed_hashes`，省掉一次串行子进程等待。
     let log_limit = skip.saturating_add(requested_limit);
-    let log_fut = crate::platform::process::tokio_command("git")
-        .args(["-c", "core.quotePath=false"])
-        .args(&args)
-        .current_dir(&path)
-        .output();
+    let log_fut = step(
+        "git log",
+        crate::platform::process::tokio_command("git")
+            .args(["-c", "core.quotePath=false"])
+            .args(&args)
+            .current_dir(&path)
+            .output(),
+    );
     let unpushed_fut = async {
         if include_unpushed {
             get_unpushed_hashes(
@@ -2115,7 +2108,7 @@ pub async fn git_commit_branches(
             "refs/remotes",
         ])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -2170,7 +2163,7 @@ pub async fn git_current_user(path: String) -> Result<Option<String>, AppCommand
     let output = crate::platform::process::tokio_command("git")
         .args(["config", "user.name"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -2245,7 +2238,7 @@ pub async fn git_search_authors(
         .args(["shortlog", "-s", "-n", "-e", "--all"])
         .current_dir(&path)
         .stdin(Stdio::null())
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -2286,7 +2279,7 @@ pub async fn git_commit_files(
             &commit,
         ])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -2485,7 +2478,7 @@ async fn get_unpushed_hashes(
         let has_remotes = crate::platform::process::tokio_command("git")
             .args(["for-each-ref", "--count=1", "refs/remotes"])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
             .unwrap_or(false);
@@ -2500,7 +2493,7 @@ async fn get_unpushed_hashes(
         let output = crate::platform::process::tokio_command("git")
             .args(&rev_args)
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?;
         if !output.status.success() {
@@ -2524,7 +2517,7 @@ async fn get_unpushed_hashes(
                 &format!("refs/remotes/{}", b),
             ])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .is_ok_and(|o| o.status.success());
         if is_remote {
@@ -2550,7 +2543,7 @@ async fn get_unpushed_hashes(
             &upstream_arg,
         ])
         .current_dir(path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -2571,7 +2564,7 @@ async fn get_unpushed_hashes(
         crate::platform::process::tokio_command("git")
             .args(["rev-list", &limit_arg, &range])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?
     } else {
@@ -2583,7 +2576,7 @@ async fn get_unpushed_hashes(
             let branch_output = crate::platform::process::tokio_command("git")
                 .args(["rev-parse", "--abbrev-ref", "HEAD"])
                 .current_dir(path)
-                .output()
+                .timed_output()
                 .await
                 .map_err(AppCommandError::io)?;
             if !branch_output.status.success() {
@@ -2605,7 +2598,7 @@ async fn get_unpushed_hashes(
             let remote_output = crate::platform::process::tokio_command("git")
                 .args(["config", "--get", &remote_key])
                 .current_dir(path)
-                .output()
+                .timed_output()
                 .await;
             remote_output
                 .ok()
@@ -2620,7 +2613,7 @@ async fn get_unpushed_hashes(
         let verify_output = crate::platform::process::tokio_command("git")
             .args(["rev-parse", "--verify", "--quiet", &remote_branch_ref])
             .current_dir(path)
-            .output()
+            .timed_output()
             .await;
         let remote_branch_exists = verify_output.is_ok_and(|o| o.status.success());
 
@@ -2629,7 +2622,7 @@ async fn get_unpushed_hashes(
             crate::platform::process::tokio_command("git")
                 .args(["rev-list", &limit_arg, &range])
                 .current_dir(path)
-                .output()
+                .timed_output()
                 .await
                 .map_err(AppCommandError::io)?
         } else {
@@ -2640,7 +2633,7 @@ async fn get_unpushed_hashes(
             let mb_output = crate::platform::process::tokio_command("git")
                 .args(["merge-base", local_ref, &remote_head])
                 .current_dir(path)
-                .output()
+                .timed_output()
                 .await;
             let merge_base = mb_output
                 .ok()
@@ -2653,7 +2646,7 @@ async fn get_unpushed_hashes(
                 crate::platform::process::tokio_command("git")
                     .args(["rev-list", &limit_arg, &range])
                     .current_dir(path)
-                    .output()
+                    .timed_output()
                     .await
                     .map_err(AppCommandError::io)?
             } else {
@@ -2662,7 +2655,7 @@ async fn get_unpushed_hashes(
                 crate::platform::process::tokio_command("git")
                     .args(["rev-list", &limit_arg, local_ref, "--not", &remote_arg])
                     .current_dir(path)
-                    .output()
+                    .timed_output()
                     .await
                     .map_err(AppCommandError::io)?
             }

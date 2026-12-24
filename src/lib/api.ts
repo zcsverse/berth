@@ -1,15 +1,10 @@
 import { saveFileDialog } from "./platform"
-import { getTransport, isHeadlessHost } from "./transport"
+import { getTransport, isHeadlessHost, type CallOptions } from "./transport"
 import { sha256Hex } from "./utils"
 import type {
   AgentType,
   AppLocale,
-  ContextSource,
-  ConversationToc,
   DbConversationDetail,
-  PartTurn,
-  RawTurn,
-  ReadTurns,
   FolderDetail,
   ProjectMember,
   CreateChatConversationResult,
@@ -19,9 +14,7 @@ import type {
   ProjectAgentSessionPage,
   ProjectAgentSessionPageRequest,
   ResolveProjectAgentSessionResult,
-  ProjectSessionOverview,
   TokenUsageRow,
-  SetCurrentDocumentContextRequest,
   PrimaryTab,
   PrimaryTabsSnapshot,
   SavePrimaryTabsOutcome,
@@ -83,18 +76,6 @@ export async function listProjectAgentSessions(
   request: ProjectAgentSessionPageRequest
 ): Promise<ProjectAgentSessionPage> {
   return getTransport().call("list_project_agent_sessions", { request })
-}
-
-export async function listProjectSessionOverview(
-  folderId: number,
-  limit: number,
-  sinceMs?: number
-): Promise<ProjectSessionOverview> {
-  return getTransport().call("list_project_session_overview", {
-    folderId,
-    limit,
-    ...(sinceMs !== undefined ? { sinceMs } : {}),
-  })
 }
 
 /** 本项目近 `days` 天会话的 token 用量，按天 × Agent × 模型。 */
@@ -452,51 +433,6 @@ export async function getFolderConversation(
   )
 }
 
-/** 阅读器的目录；带上手上的 `generation` 与 `from` 时只回第 `from` 段起的变化。 */
-export async function getConversationToc(
-  conversationId: number,
-  known?: { generation: number; from: number }
-): Promise<ConversationToc> {
-  return getTransport().call("get_folder_conversation", {
-    conversationId,
-    read: { op: "toc", ...known },
-  })
-}
-
-/** 这几轮（轮序号）的 Part。 */
-export async function getConversationParts(
-  conversationId: number,
-  generation: number,
-  turns: number[]
-): Promise<ReadTurns<PartTurn>> {
-  return getTransport().call("get_folder_conversation", {
-    conversationId,
-    read: { op: "parts", generation, turns },
-  })
-}
-
-/** 这几轮的原文（工具参数与结果不截断），工具卡片展开时取。 */
-export async function getConversationRawTurns(
-  conversationId: number,
-  generation: number,
-  turns: number[]
-): Promise<ReadTurns<RawTurn>> {
-  return getTransport().call("get_folder_conversation", {
-    conversationId,
-    read: { op: "raw", generation, turns },
-  })
-}
-
-/** 启动上下文全文。 */
-export async function getConversationContext(
-  conversationId: number
-): Promise<ContextSource[]> {
-  return getTransport().call("get_folder_conversation", {
-    conversationId,
-    read: { op: "context" },
-  })
-}
-
 /** 会话源文件的变化标记（只 stat 不解析），用于低成本判断是否需要重读详情。 */
 export async function getConversationSourceRevision(
   conversationId: number
@@ -518,24 +454,29 @@ export async function cloneRepository(
   })
 }
 
-export async function setCurrentDocumentContext(
-  request: SetCurrentDocumentContextRequest
+/** 用户刚在这个页面上动过键鼠；宿主据此决定向哪个页面查询内容。 */
+export async function reportWorkspacePageActive(
+  clientId: string
 ): Promise<void> {
-  await getTransport().call("set_current_document_context", {
-    request,
-  } as unknown as Record<string, unknown>)
+  await getTransport().call("workspace_page_active", { clientId })
 }
 
-export async function setCurrentWorkspaceTerminal(
-  terminalId: string | null,
-  visibleTerminalIds: string[] = [],
-  client?: { clientId: string; clientHidden: boolean; clientFocused: boolean }
+/** 终端 Agent 要看 Berth 里的内容时，宿主向页面发出的查询。 */
+export const CONTENT_QUERY_EVENT = "workspace://content-query"
+
+export interface ContentQuery {
+  requestId: number
+  /** 只问这个页面；null 表示谁都可以答。 */
+  clientId: string | null
+  /** content：打开的内容；ui：最近的操作与报错。 */
+  what: "content" | "ui"
+}
+
+export async function completeContentQuery(
+  requestId: number,
+  result: unknown
 ): Promise<void> {
-  await getTransport().call("set_current_workspace_terminal", {
-    terminalId,
-    visibleTerminalIds,
-    ...client,
-  })
+  await getTransport().call("content_query_complete", { requestId, result })
 }
 
 export async function getGitBranch(path: string): Promise<string | null> {
@@ -1318,9 +1259,10 @@ export async function readWorkspaceFileBase64(
 
 export async function readFilePreview(
   rootPath: string,
-  path: string
+  path: string,
+  options?: CallOptions
 ): Promise<FilePreviewContent> {
-  return getTransport().call("read_file_preview", { rootPath, path })
+  return getTransport().call("read_file_preview", { rootPath, path }, options)
 }
 
 export async function readFileForEdit(

@@ -1,6 +1,6 @@
 //! 统一待办定时调度与 Agent 自动执行模块。
 //!
-//! 挂载在现有 `automations` 调度循环（`services::start_automation_scheduler`）中：
+//! 调度循环在 `services::start_todo_scheduler`：
 //! - 扫描 `HubSyncEngine` 中 `SyncKind::Todo` 的 `status == open` 且 `schedule.enabled == true` 条目；
 //! - 支持 `once`、`daily`、`weekly`、`cron` 到点计算与防重入/防重复触发保护；
 //! - 遵循 Q-001：使用全局默认 Agent（不按 Agent id 硬编码分支），工作目录优先 `todo.project` → 当前活跃项目 → 用户主目录；
@@ -38,6 +38,11 @@ use crate::models::agent::AgentType;
 use crate::terminal::manager::TerminalSessionManager;
 use crate::terminal::protocol::TerminalStatus;
 
+/// 待办变更时唤醒 deadline 驱动的调度器。`Notify::notify_one` 在无等待者时会保留一个 permit，
+/// 调度器 tick 期间的变更不会丢失。
+pub static SCHEDULER_WAKE: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// 周期定时任务（daily/weekly/cron）允许的到点捕获窗口，避免刚新建历史时刻任务时误触。
 const PERIODIC_CATCHUP_SECS: i64 = 15 * 60;
 /// 单次运行中任务最长等待时间（2 小时），超时自动结算为失败。
@@ -46,7 +51,7 @@ const TODO_RUN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const OBSERVATION_GRACE: Duration = Duration::from_secs(120);
 /// 有运行中待办任务时的对账间隔（2 秒快速感知 agent_signal 的 working -> idle 跃迁）。
 const SETTLE_INTERVAL: Duration = Duration::from_secs(2);
-/// 无活跃待办、HubSync 未配置/只读或下一次到期较远时的兜底休眠上限（与 `automations` 的 600 秒一致）。
+/// 无活跃待办、HubSync 未配置/只读或下一次到期较远时的兜底休眠上限。
 /// 待办变更由 `HubSyncEngineEvent::Change(Todo)` 与 `SCHEDULER_WAKE` 立即唤醒，不依赖短间隔轮询。
 const IDLE_RECONCILE: Duration = Duration::from_secs(600);
 /// 观测到 working 后，持续 idle 满 4 秒即判定执行完成。
@@ -319,7 +324,7 @@ async fn settle_active_runs(
     let now_inst = Instant::now();
     let todo_ids: Vec<String> = state.active.keys().cloned().collect();
 
-    // 1. 先核对持久化状态：若 Agent 已通过 MCP todo_update 回写终态，或用户已手动清除/标 done，
+    // 1. 先核对持久化状态：若 Agent 已通过 `berth todo update` 回写终态，或用户已手动清除/标 done，
     //    立刻结算收尾并移出活跃集，绝不傻等交互式终端进程退出。
     let mut remaining_ids = Vec::with_capacity(todo_ids.len());
     for todo_id in todo_ids {
@@ -615,7 +620,7 @@ pub async fn reconcile_active_from_store(
 
     if let Some(lr) = current_last_run {
         if lr.status != RunStatus::Running {
-            // Agent 通过 MCP todo_update 或用户手动将 last_run 改为 success/failed
+            // Agent 通过 `berth todo update` 或用户手动将 last_run 改为 success/failed
             let outcome = match lr.status {
                 RunStatus::Success => TodoRunOutcome::Success {
                     summary: lr
@@ -695,7 +700,7 @@ async fn dispatch_todo_run(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let expert_runtime = candidate_expert_id.and_then(|eid| {
-        global_experts::resolve_expert_runtime(&berth_home, app_data_dir, eid, None).effective
+        global_experts::resolve_expert_runtime(&berth_home, app_data_dir, eid).effective
     });
     let expert_default_target = expert_runtime
         .as_ref()
@@ -1066,7 +1071,7 @@ fn build_expert_launch_inputs(
     Some(map)
 }
 
-/// 定时提示词内联用户正文的最大字符数（超出时安全按字符边界截断，并引导用 `todo_read` 读全文）。
+/// 定时提示词内联用户正文的最大字符数（超出时按字符边界截断）。
 const MAX_PROMPT_BODY_CHARS: usize = 8000;
 
 /// 剥离正文末尾的 `## Execution Log` 历史执行记录，仅保留用户自己编写的正文内容。
@@ -1112,7 +1117,7 @@ pub fn build_todo_prompt(title: &str, markdown: &str) -> String {
 }
 
 /// 结算定时待办执行结果：
-/// - 尊重 Agent 通过 `todo_update` 自行回写的终态与日志（避免重复追加）；
+/// - 尊重 Agent 通过 `berth todo update` 自行回写的终态与日志（避免重复追加）；
 /// - 否则由调度器补写 `last_run` 并通过 `append_log` 追加简洁记录（绝不覆写原文）；
 /// - 单次任务（`once`）执行成功后自动关闭调度（`schedule.enabled = false`）并标记 `status = done`；
 /// - 单次任务失败则标记 `last_run.status = failed`，保留 `status = open` 方便排查。
@@ -1971,7 +1976,7 @@ mod tests {
         let todo_id = created["id"].as_str().unwrap().to_owned();
         let started = Utc::now();
 
-        // 模拟 Agent 执行期间自己调用 todo_update 回写了 success 和 append_log
+        // 模拟 Agent 执行期间自己运行 `berth todo update` 回写了 success 和 append_log
         let reported_at = started + ChronoDuration::seconds(20);
         personal_hub::run(
             &engine,
@@ -2085,7 +2090,7 @@ mod tests {
                 .unwrap()
         );
 
-        // 2. 交互式终端仍存活，但 Agent 调用 MCP todo_update 回写了 success
+        // 2. 交互式终端仍存活，但 Agent 调用 `berth todo update` 回写了 success
         let reported_at = started + ChronoDuration::seconds(15);
         personal_hub::run(
             &engine,
@@ -2509,7 +2514,7 @@ mod tests {
         let engine = HubSyncEngine::open(dir.path(), Default::default()).unwrap();
         let mut state = TodoSchedulerState::default();
 
-        // 无任何定时待办时返回 600s 长休眠，不再击穿 automations 空闲休眠
+        // 无任何定时待办时返回 600s 长休眠
         assert_eq!(scheduler_sleep(&engine, &state), IDLE_RECONCILE);
 
         // 添加一条遥远未来的定时待办，休眠上限仍为 600s

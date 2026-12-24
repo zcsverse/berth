@@ -15,17 +15,6 @@ describe("ConversationDetailPanel terminal keep-alive", () => {
   })
 })
 
-describe("ConversationDetailPanel conversation tabs", () => {
-  it("reads legacy conversation tabs with the transcript reader", () => {
-    expect(source).toContain(
-      "<TranscriptReader conversationId={tab.conversationId} />"
-    )
-    expect(source).not.toContain("SessionTabView")
-    expect(source).not.toContain("<AgentLaunchPanel")
-    expect(source).not.toContain("WelcomeHero")
-  })
-})
-
 describe("ConversationDetailPanel cross-pane primary tabs", () => {
   it("keeps one primary tree while painting a visible tab in each pane", () => {
     expect(source).toContain("data-workspace-primary-pane={pane}")

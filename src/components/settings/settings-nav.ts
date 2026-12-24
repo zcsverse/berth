@@ -26,13 +26,21 @@ export const GENERAL_SECTIONS = {
     "editorLanguages",
     "background",
   ],
-  advanced: ["version", "remote", "git", "runtime", "backup", "logs"],
+  advanced: [
+    "version",
+    "remote",
+    "browser",
+    "git",
+    "runtime",
+    "backup",
+    "logs",
+  ],
 } as const
 
 export type GeneralPage = keyof typeof GENERAL_SECTIONS
 
-/** 只能在宿主桌面上用的分节（备份读写走系统文件框）：远程浏览器里不列出。 */
-const LOCAL_ONLY_SECTIONS: readonly string[] = ["backup"]
+/** 只能在宿主桌面上用的分节（备份读写走系统文件框，密码只交给本机主界面）：远程浏览器里不列出。 */
+const LOCAL_ONLY_SECTIONS: readonly string[] = ["backup", "browser"]
 /** 远程轻量模式下无效的分节（壁纸与重型语言包不加载）：隐藏以精简远程设置列表。 */
 const REMOTE_LITE_HIDDEN_SECTIONS: readonly string[] = [
   "background",

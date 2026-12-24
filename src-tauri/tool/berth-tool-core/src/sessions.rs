@@ -145,6 +145,9 @@ pub struct InjectedSpec {
     /// 正文（去掉前导空白后）以任一前缀开头即视为注入。
     #[serde(default)]
     pub text_prefixes: Vec<String>,
+    /// 同 `textPrefixes`，后来补的写这里：旧版不认这个字段，读法不变。
+    #[serde(default)]
+    pub more_prefixes: Vec<String>,
 }
 
 impl InjectedSpec {
@@ -152,11 +155,12 @@ impl InjectedSpec {
         if flag.is_some_and(value_bool) {
             return true;
         }
-        !self.text_prefixes.is_empty()
+        !(self.text_prefixes.is_empty() && self.more_prefixes.is_empty())
             && content.and_then(value_text).is_some_and(|text| {
                 let text = text.trim_start();
                 self.text_prefixes
                     .iter()
+                    .chain(&self.more_prefixes)
                     .any(|prefix| !prefix.is_empty() && text.starts_with(prefix.as_str()))
             })
     }
@@ -186,6 +190,9 @@ pub struct SessionSpec {
     /// 声明了就只核对路径对得上的文件；缺省时按 id 找会话要逐个读文件头。
     #[serde(default)]
     pub locate: Option<String>,
+    /// `locate` 之外还可能在的位置，如子会话的文件。
+    #[serde(default, rename = "locateAlso")]
+    pub locate_also: Vec<String>,
     #[serde(default)]
     pub session: FieldSpec,
     #[serde(default)]
@@ -212,6 +219,9 @@ pub struct SessionSpec {
     /// 没有声明的工具只给工具名和截断后的参数原文。
     #[serde(default)]
     pub tools: BTreeMap<String, crate::tool_parts::ToolSpec>,
+    /// 读会话过程（`berth_sessions`）时 `message` 表达不了的部分，见 [`crate::session_events`]。
+    #[serde(default)]
+    pub log: crate::session_events::LogSpec,
 }
 
 /// `sessionIndex`：会话元数据所在的 SQLite 表。`match` 从会话文件路径取出键值（`@path.…` 投影），
@@ -490,7 +500,7 @@ pub fn load_session_spec(
 }
 
 /// 模板里的 `{@path.…}` 换成 `path` 的路径投影；投影取不到时为 None。
-fn expand_path_template(path: &Path, template: &str) -> Option<String> {
+pub(crate) fn expand_path_template(path: &Path, template: &str) -> Option<String> {
     let mut out = String::new();
     let mut rest = template;
     while let Some(start) = rest.find('{') {
@@ -831,7 +841,7 @@ pub fn json_document_records(spec: &SessionSpec, path: &Path) -> Option<Vec<Valu
     Some(std::iter::once(session).chain(records).collect())
 }
 
-fn read_document(path: &Path) -> Option<Value> {
+pub(crate) fn read_document(path: &Path) -> Option<Value> {
     if fs::metadata(path).ok()?.len() > MAX_DOCUMENT_BYTES {
         return None;
     }
@@ -839,7 +849,7 @@ fn read_document(path: &Path) -> Option<Value> {
 }
 
 /// 同目录文档：模板里的 `{@path.…}` 换成会话文件的路径投影；结果只能是文件名（不含分隔符、不能是 `..`）。
-fn sibling_document(path: &Path, template: &str) -> Option<PathBuf> {
+pub(crate) fn sibling_document(path: &Path, template: &str) -> Option<PathBuf> {
     let name = expand_path_template(path, template)?;
     let safe = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
     safe.then(|| path.parent().map(|parent| parent.join(&name)))?
@@ -894,7 +904,9 @@ mod json_document_tests {
         let pi = json!({"type": "message", "message": {"role": "system",
             "sections": {"rules": "be brief", "cwd": "/w"},
             "tools": [{"name": "read", "description": "read a file"}]}});
-        let found = context_items(&sections.context, &pi);
+        let mut found = context_items(&sections.context, &pi);
+        // 键的先后随 serde_json 的 preserve_order 是否被别的 crate 打开而变，不作断言。
+        found.sort_by(|a, b| (&a.source, &a.name).cmp(&(&b.source, &b.name)));
         let names: Vec<_> = found.iter().map(|item| (item.source.as_str(), item.name.as_deref())).collect();
         assert_eq!(names, [("system", Some("cwd")), ("system", Some("rules")), ("tools", Some("read"))]);
         assert!(found[2].text.contains("read a file"));

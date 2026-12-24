@@ -17,7 +17,8 @@
         { "value": "auto", "label": "自动" },
         { "value": "dontAsk", "label": "不询问" },
         { "value": "bypassPermissions", "label": "跳过权限" }
-      ]
+      ],
+      "unattended": "auto"
     },
     {
       "id": "provider",

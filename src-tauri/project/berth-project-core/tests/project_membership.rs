@@ -276,7 +276,7 @@ async fn git_worktrees_are_hints_until_joined_and_members_can_move() {
         &["worktree", "add", "-q", "-b", "agent", wt.to_str().unwrap()],
     );
     let wt_path = std::fs::canonicalize(&wt).unwrap();
-    let members = folder_service::discover_members(&conn, project_id)
+    let members = folder_service::read_members(&conn, project_id)
         .await
         .unwrap();
     assert_eq!(members.len(), 1);
@@ -291,7 +291,7 @@ async fn git_worktrees_are_hints_until_joined_and_members_can_move() {
     let joined = folder_service::add_folder_to_project(&conn, &untracked[0].path, project_id)
         .await
         .unwrap();
-    let members = folder_service::discover_members(&conn, project_id)
+    let members = folder_service::read_members(&conn, project_id)
         .await
         .unwrap();
     assert_eq!(members.len(), 2);
@@ -309,7 +309,7 @@ async fn git_worktrees_are_hints_until_joined_and_members_can_move() {
     folder_service::add_folder_to_project(&conn, other.to_str().unwrap(), project_id)
         .await
         .unwrap();
-    let members = folder_service::discover_members(&conn, project_id)
+    let members = folder_service::read_members(&conn, project_id)
         .await
         .unwrap();
     assert_eq!(members.len(), 3);
@@ -326,7 +326,7 @@ async fn git_worktrees_are_hints_until_joined_and_members_can_move() {
 
     // 删除 worktree 后不自动移除，只标失效；主成员不受影响。
     git(&repo, &["worktree", "remove", wt.to_str().unwrap()]);
-    let members = folder_service::discover_members(&conn, project_id)
+    let members = folder_service::read_members(&conn, project_id)
         .await
         .unwrap();
     assert_eq!(members.len(), 3);

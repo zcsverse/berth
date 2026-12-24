@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl"
 import { RemoteDeviceVersionNotice } from "@/components/devices/remote-device-version-notice"
 import { Button } from "@/components/ui/button"
 import { isChunkLoadError, reportChunkLoadError } from "@/lib/chunk-load-error"
+import { recordError } from "@/lib/diagnostics/timeline"
 import { confirmDialog } from "@/lib/platform"
 
 type PanelErrorBoundaryProps = {
@@ -107,6 +108,7 @@ export class PanelErrorBoundary extends Component<
       ? `[PanelErrorBoundary:${this.props.label}]`
       : "[PanelErrorBoundary]"
     console.error(tag, error, info.componentStack)
+    recordError(error)
     reportChunkLoadError(error)
   }
 

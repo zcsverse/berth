@@ -53,7 +53,6 @@ export {
 export { PointerProvider, useOptionalPointer, usePointer } from "./provider"
 export { pointerMenuItems } from "./menu"
 export { PreviewSelectionLayer } from "./adapters/preview-selection-layer"
-export { bindPdfReadingSelection } from "./adapters/pdf-reading-selection"
 export {
   bindTerminalPointer,
   readTerminalSourceIdentity,

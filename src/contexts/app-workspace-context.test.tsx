@@ -9,7 +9,6 @@ import {
 import type {
   ConversationChange,
   DbConversationSummary,
-  FolderChange,
   FolderDetail,
 } from "@/lib/types"
 
@@ -18,31 +17,14 @@ import type {
 // close over this shared state without a TDZ error.
 const h = vi.hoisted(() => ({
   handler: null as null | ((change: unknown) => void),
-  folderHandler: null as null | ((change: unknown) => void),
-  bulkHandler: null as null | ((change: unknown) => void),
   disposeSpy: vi.fn(),
-  folderDisposeSpy: vi.fn(),
-  bulkDisposeSpy: vi.fn(),
   listAll: vi.fn(async () => [] as unknown[]),
   listOpenFolders: vi.fn(async () => [] as unknown[]),
   listAllFolders: vi.fn(async () => [] as unknown[]),
 }))
 
 vi.mock("@/lib/platform", () => ({
-  // The provider registers three subscriptions — `conversation://changed`,
-  // `conversations://bulk-changed`, and `folder://changed` — so route by exact
-  // channel and capture each handler / dispose spy independently; the
-  // conversation-sync tests keep asserting against `h.handler`/`h.disposeSpy`
-  // unchanged.
-  subscribe: vi.fn(async (event: string, handler: (c: unknown) => void) => {
-    if (event === "folder://changed") {
-      h.folderHandler = handler
-      return h.folderDisposeSpy
-    }
-    if (event === "conversations://bulk-changed") {
-      h.bulkHandler = handler
-      return h.bulkDisposeSpy
-    }
+  subscribe: vi.fn(async (_event: string, handler: (c: unknown) => void) => {
     h.handler = handler
     return h.disposeSpy
   }),
@@ -150,19 +132,9 @@ function emit(change: ConversationChange) {
   })
 }
 
-function emitFolder(change: FolderChange) {
-  act(() => {
-    h.folderHandler?.(change)
-  })
-}
-
 beforeEach(() => {
   h.handler = null
-  h.folderHandler = null
-  h.bulkHandler = null
   h.disposeSpy.mockClear()
-  h.folderDisposeSpy.mockClear()
-  h.bulkDisposeSpy.mockClear()
   h.listAll.mockClear()
   h.listAll.mockResolvedValue([])
   h.listOpenFolders.mockClear()
@@ -276,63 +248,6 @@ describe("upsertFolder list routing", () => {
     })
     expect(screen.getByTestId("all-folder-ids")).toHaveTextContent("7,9")
     expect(screen.getByTestId("folder-ids").textContent).toBe("")
-  })
-})
-
-describe("AppWorkspaceProvider conversations://bulk-changed sync", () => {
-  it("answers a batch-import nudge with one scoped conversation refetch", async () => {
-    h.listOpenFolders.mockResolvedValue([makeFolder({ id: 7 })])
-    await mountProvider()
-    expect(h.bulkHandler).toBeTypeOf("function")
-    expect(h.listAll).not.toHaveBeenCalled() // startup remains zero-Agent
-    await act(async () => {
-      h.bulkHandler?.({ imported: 3, updated: 1, folder_ids: [7] })
-    })
-    expect(h.listAll).toHaveBeenCalledTimes(1)
-    expect(h.listAll).toHaveBeenLastCalledWith({ folder_ids: [7] })
-  })
-
-  it("disposes the bulk subscription on unmount", async () => {
-    const { unmount } = await mountProvider()
-    unmount()
-    expect(h.bulkDisposeSpy).toHaveBeenCalledTimes(1)
-  })
-})
-
-describe("AppWorkspaceProvider folder://changed sync", () => {
-  it("registers a folder subscription on mount", async () => {
-    await mountProvider()
-    expect(h.folderHandler).toBeTypeOf("function")
-  })
-
-  it("upserts a regular folder into both lists on a folder upsert event", async () => {
-    // A headlessly-created worktree (e.g. an automation per-run worktree) must
-    // land in `folders` (so a conversation inside it can be grouped/rendered)
-    // and `allFolders` (cwd resolution) without a re-fetch.
-    await mountProvider()
-    emitFolder({
-      kind: "upsert",
-      folder: makeFolder({ id: 12, project_id: 1 }),
-    })
-    expect(screen.getByTestId("folder-ids")).toHaveTextContent("12")
-    expect(screen.getByTestId("all-folder-ids")).toHaveTextContent("12")
-  })
-
-  it("replaces an existing folder in place on a repeat upsert", async () => {
-    await mountProvider()
-    emitFolder({ kind: "upsert", folder: makeFolder({ id: 12 }) })
-    emitFolder({ kind: "upsert", folder: makeFolder({ id: 13 }) })
-    emitFolder({
-      kind: "upsert",
-      folder: makeFolder({ id: 12, name: "renamed" }),
-    })
-    expect(screen.getByTestId("folder-ids")).toHaveTextContent("12,13")
-  })
-
-  it("disposes the folder subscription on unmount", async () => {
-    const { unmount } = await mountProvider()
-    unmount()
-    expect(h.folderDisposeSpy).toHaveBeenCalledTimes(1)
   })
 })
 

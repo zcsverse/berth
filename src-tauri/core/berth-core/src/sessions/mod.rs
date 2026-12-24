@@ -6,14 +6,12 @@
 pub mod declarative;
 mod project;
 mod reader;
-mod scan_diagnostics;
 
 pub use project::{
-    list_project_agent_sessions_core, project_session_overview, project_token_usage,
-    ProjectSessionOverview, TokenUsageRow,
+    list_project_agent_sessions_core, project_token_usage, TokenUsageRow,
 };
 pub use project::{
-    build_agent_parser, session_group_link, forget_project_index, ProjectAgentSessionDbCursor,
+    build_agent_parser, forget_project_index, ProjectAgentSessionDbCursor,
     ProjectAgentSessionDbIdentity,
 };
 pub use reader::*;

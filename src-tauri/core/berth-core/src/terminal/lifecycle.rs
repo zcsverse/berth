@@ -529,8 +529,8 @@ pub(super) fn emit_terminal_exit_event(
     let event = TerminalEvent {
         terminal_id: terminal_id.to_string(),
         sequence: None,
+        exit_code,
     };
-    let _ = exit_code;
     crate::event_bridge::emit_event(emitter, &format!("terminal://exit/{terminal_id}"), event);
 }
 
@@ -554,6 +554,17 @@ mod tests {
             lifecycle_watcher_started: AtomicBool::new(false),
             limits: TerminalLimits::default(),
         })
+    }
+
+    /// 页面靠退出码区分启动失败与正常退出；丢了它失败的标签会被当成正常退出直接关掉。
+    #[test]
+    fn exit_event_carries_the_exit_code() {
+        let bus = Arc::new(crate::event_bridge::TestEventBus::new());
+        let mut events = bus.subscribe();
+        emit_terminal_exit_event(&EventEmitter::test_with_bus(bus), "t1", Some(2));
+        let event = events.try_recv().expect("exit event");
+        assert_eq!(event.channel, "terminal://exit/t1");
+        assert_eq!(event.payload["exit_code"], 2);
     }
 
     fn session(name: &str) -> SessionName {

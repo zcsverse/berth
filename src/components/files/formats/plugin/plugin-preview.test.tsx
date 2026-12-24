@@ -51,7 +51,6 @@ vi.mock("@/hooks/use-appearance", () => ({
 vi.mock("@/contexts/document-context", () => ({
   useDocumentContext: () => ({
     registerDocument: vi.fn(),
-    clearDocument: vi.fn(),
   }),
 }))
 

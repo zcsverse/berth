@@ -94,7 +94,7 @@ git diff --check
 
 ```bash
 # 小 crate：日常可跑
-CARGO_BUILD_JOBS=4 cargo test -p berth-cli <filter>
+../scripts/cargo-scoped test -p berth-cli <filter>
 
 # berth_lib 单个过滤测试（需用户同意；共享核心路径，不链接 Tauri）
 CARGO_BUILD_JOBS=4 cargo test --no-default-features --features test-utils --lib <filter>
@@ -137,7 +137,10 @@ endpoint；测试须使用独立临时 socket 并关闭自己启动的 daemon。
 - 并行运行多个 Cargo 命令（争抢 target lock），或与 dev 自动重编、全项目 `tsc` 并行
 - 并行运行 Next production build 与 Cargo link
 
-统一使用 `CARGO_BUILD_JOBS=4` 限制并发。
+Agent 跑 cargo 一律用 `scripts/cargo-scoped` 代替 `cargo`（本文其他 `CARGO_BUILD_JOBS=4 cargo …` 示例同样替换）。
+它把编译放进独立的 `berth-cargo-<pid>.scope`，并行数默认 2，可用 `CARGO_BUILD_JOBS` 覆盖。
+systemd-oomd 按 cgroup 整组击杀，编译留在 Agent 终端里会连对话一起被杀；
+查是否发生过：`journalctl -u systemd-oomd | grep Killed`。
 
 ### 适用范围
 
@@ -276,7 +279,9 @@ CARGO_BUILD_JOBS=4 cargo test --no-default-features --features test-utils --lib
 
 ### 桌面端 E2E（真实 Electron）
 
-覆盖 jsdom 测不到的一类：正式 CSP、原生 WebContentsView 显隐、终端 OSC 52 接系统剪贴板、WebGL 上下文上限。
+改了 `electron/browser-src/`（内置浏览器的密码等功能）要跑 `pnpm build:browser` 重新生成两个随仓库提交的单文件；`electron/browser-bundles.test.cjs` 会查出漏打包。
+
+覆盖 jsdom 测不到的一类：正式 CSP、内置浏览器 `<webview>` 的摆放与层叠、网页密码的保存与填充、网页提问（权限、登录弹窗、HTTP 登录框、外部应用、自签证书）、终端 OSC 52 接系统剪贴板、WebGL 上下文上限。
 用例在 `electron/e2e/`，全部数据目录、socket、HOME 都在临时目录，不碰正式版与 dev 实例；xvfb 下跑，不弹窗、不动本机剪贴板。
 
 ```bash

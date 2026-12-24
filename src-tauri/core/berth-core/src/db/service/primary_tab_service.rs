@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use berth_project_core::entities::{folder, primary_tab};
 use berth_project_core::error::DbError;
 use berth_project_core::service::app_metadata_service;
-use crate::models::{AgentType, ConversationTab, OpenedTab, PrimaryTab, TerminalTab};
+use crate::models::{AgentType, ConversationTab, PrimaryTab, TerminalTab};
 
 const PRIMARY_TABS_VERSION_KEY: &str = "primary_tabs_version";
 
@@ -334,125 +334,6 @@ pub async fn save_all_tabs_cas(
         accepted: true,
         version: next,
         tabs,
-    })
-}
-
-pub async fn contains_terminal<C: ConnectionTrait>(conn: &C) -> Result<bool, DbError> {
-    Ok(primary_tab::Entity::find()
-        .filter(primary_tab::Column::Kind.eq("terminal"))
-        .one(conn)
-        .await?
-        .is_some())
-}
-
-pub fn legacy_to_primary(items: Vec<OpenedTab>) -> Vec<PrimaryTab> {
-    items
-        .into_iter()
-        .filter_map(|item| {
-            let conversation_id = item.conversation_id?;
-            Some(PrimaryTab::Conversation(ConversationTab {
-                id: format!(
-                    "conv-{}-{}-{}",
-                    item.folder_id,
-                    agent_type_to_string(item.agent_type),
-                    conversation_id
-                ),
-                folder_id: item.folder_id,
-                conversation_id,
-                agent_type: item.agent_type,
-                title: String::new(),
-                is_pinned: item.is_pinned,
-            }))
-        })
-        .collect()
-}
-
-pub fn primary_to_legacy(items: &[PrimaryTab]) -> Vec<OpenedTab> {
-    items
-        .iter()
-        .filter_map(|item| match item {
-            PrimaryTab::Conversation(tab) => Some(OpenedTab {
-                id: 0,
-                folder_id: tab.folder_id,
-                conversation_id: Some(tab.conversation_id),
-                agent_type: tab.agent_type,
-                position: 0,
-                is_active: false,
-                is_pinned: tab.is_pinned,
-            }),
-            PrimaryTab::Terminal(_) => None,
-        })
-        .enumerate()
-        .map(|(position, mut tab)| {
-            tab.position = position as i32;
-            tab
-        })
-        .collect()
-}
-
-pub async fn delete_conversation_tabs_and_bump(
-    conn: &DatabaseConnection,
-    conversation_id: i32,
-) -> Result<PrimaryTabInvalidation, DbError> {
-    delete_matching_tabs_and_bump(
-        conn,
-        Condition::all().add(primary_tab::Column::ConversationId.eq(conversation_id)),
-    )
-    .await
-}
-
-pub async fn detach_folder_tabs_and_bump(
-    conn: &DatabaseConnection,
-    folder_id: i32,
-    source_label: String,
-    source_path: String,
-) -> Result<PrimaryTabInvalidation, DbError> {
-    let _guard = version_lock().lock().await;
-    let txn = conn.begin().await?;
-
-    // Close conversation tabs for this folder.
-    let removed_conversations = primary_tab::Entity::delete_many()
-        .filter(
-            Condition::all()
-                .add(primary_tab::Column::Kind.eq("conversation"))
-                .add(primary_tab::Column::FolderId.eq(folder_id)),
-        )
-        .exec(&txn)
-        .await?;
-
-    // Detach terminal tabs: null folder_id and retain source label/path.
-    let terminal_rows = primary_tab::Entity::find()
-        .filter(
-            Condition::all()
-                .add(primary_tab::Column::Kind.eq("terminal"))
-                .add(primary_tab::Column::FolderId.eq(folder_id)),
-        )
-        .all(&txn)
-        .await?;
-    let mut terminal_updates = 0u64;
-    let now = Utc::now();
-    for row in terminal_rows {
-        let mut active: primary_tab::ActiveModel = row.into();
-        active.folder_id = Set(None);
-        active.detached_folder_label = Set(Some(source_label.clone()));
-        active.detached_folder_path = Set(Some(source_path.clone()));
-        active.updated_at = Set(now);
-        active.update(&txn).await?;
-        terminal_updates += 1;
-    }
-
-    let next = get_tabs_version(&txn).await? + 1;
-    app_metadata_service::upsert_value(&txn, PRIMARY_TABS_VERSION_KEY, &next.to_string()).await?;
-    let changed = removed_conversations.rows_affected > 0 || terminal_updates > 0;
-    let emit = if changed {
-        Some(list_all_tabs(&txn).await?)
-    } else {
-        None
-    };
-    txn.commit().await?;
-    Ok(PrimaryTabInvalidation {
-        version: next,
-        emit,
     })
 }
 

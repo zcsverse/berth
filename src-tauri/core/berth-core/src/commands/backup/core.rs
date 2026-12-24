@@ -97,7 +97,7 @@ pub async fn create_backup_core(
 
     emit(emitter, op_id, BackupPhase::Archiving, 0, None, None);
     let manifest =
-        tokio::task::spawn_blocking(move || -> Result<BackupManifest, AppCommandError> {
+        crate::rt::spawn_blocking(move || -> Result<BackupManifest, AppCommandError> {
             let mut builder = ArchiveBuilder::create(&zip_tmp_c)?;
             let mut prog = |path: &str, processed: u64| {
                 emit(
@@ -158,7 +158,7 @@ pub async fn create_backup_core(
             let part_c = part.clone();
             let pass = pass.to_string();
             let cancel_c = cancel.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::rt::spawn_blocking(move || {
                 crypto::encrypt_file(&zip_tmp_c, &part_c, &pass, &cancel_c)
             })
             .await
@@ -190,7 +190,7 @@ pub async fn inspect_backup_core(
     passphrase: Option<&str>,
 ) -> Result<BackupPreview, AppCommandError> {
     let src_buf = src.to_path_buf();
-    let encrypted = tokio::task::spawn_blocking(move || crypto::is_encrypted(&src_buf))
+    let encrypted = crate::rt::spawn_blocking(move || crypto::is_encrypted(&src_buf))
         .await
         .map_err(|e| {
             AppCommandError::task_execution_failed("Inspect task failed").with_detail(e.to_string())
@@ -207,7 +207,7 @@ pub async fn inspect_backup_core(
     }
 
     let (zip_path, _guard) = obtain_plaintext_zip(src, encrypted, passphrase).await?;
-    let manifest = tokio::task::spawn_blocking(move || archive::read_manifest(&zip_path))
+    let manifest = crate::rt::spawn_blocking(move || archive::read_manifest(&zip_path))
         .await
         .map_err(|e| {
             AppCommandError::task_execution_failed("Inspect task failed").with_detail(e.to_string())
@@ -238,13 +238,13 @@ pub async fn scan_external_conflicts_core(
     passphrase: Option<&str>,
 ) -> Result<Vec<super::external::ExternalConflict>, AppCommandError> {
     let src_buf = src.to_path_buf();
-    let encrypted = tokio::task::spawn_blocking(move || crypto::is_encrypted(&src_buf))
+    let encrypted = crate::rt::spawn_blocking(move || crypto::is_encrypted(&src_buf))
         .await
         .map_err(|e| {
             AppCommandError::task_execution_failed("Scan task failed").with_detail(e.to_string())
         })??;
     let (zip_path, _guard) = obtain_plaintext_zip(src, encrypted, passphrase).await?;
-    tokio::task::spawn_blocking(move || super::external::scan_external_conflicts(&zip_path))
+    crate::rt::spawn_blocking(move || super::external::scan_external_conflicts(&zip_path))
         .await
         .map_err(|e| {
             AppCommandError::task_execution_failed("Scan task failed").with_detail(e.to_string())
@@ -289,7 +289,7 @@ pub async fn obtain_plaintext_zip(
     let src_c = src.to_path_buf();
     let out_c = out.clone();
     let cancel = CancellationToken::new();
-    tokio::task::spawn_blocking(move || crypto::decrypt_file(&src_c, &out_c, &pass, &cancel))
+    crate::rt::spawn_blocking(move || crypto::decrypt_file(&src_c, &out_c, &pass, &cancel))
         .await
         .map_err(|e| {
             AppCommandError::task_execution_failed("Decrypt task failed").with_detail(e.to_string())

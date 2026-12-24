@@ -1,8 +1,8 @@
-//! 每个主项目一个的后台进程 `berth group watch`：群组运行时。
+//! 后台进程 `berth group watch`：群组运行时。
 //!
 //! ACP 成员：起适配器进程、发消息、收回答（[`crate::acp`]）。
 //!
-//! 由 join / post / spawn / GUI 按需拉起，单实例（文件锁），经 [`kick_now`] 叫醒；10 分钟没有成员在忙就退出。
+//! 由发消息、改设置等操作按需拉起，单实例（文件锁），经 [`kick_now`] 叫醒；10 分钟没有成员在忙就退出。
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use berth_project_core::tasks::{self, group};
+use berth_project_core::tasks::group;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
@@ -89,9 +89,6 @@ pub(crate) fn ensure_running(ctx: &Ctx) {
         .args(["group", "--workspace"])
         .arg(&ctx.main)
         .arg("watch");
-    if berth_project_core::tasks::global_experts::is_global_threads_dir(&ctx.main) {
-        command.arg("--global");
-    }
     command.stdin(Stdio::null());
     match log.and_then(|log| Some((log.try_clone().ok()?, log))) {
         Some((out, err)) => command.stdout(out).stderr(err),
@@ -175,22 +172,6 @@ pub(crate) fn save_state(main: &Path, name: &str, member: &str, target_ref: &str
     }
 }
 
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn inside(path: &Path, root: &Path) -> bool {
-    canonical(path).starts_with(canonical(root))
-}
-
-/// 判断 watch 守护进程对应的空间根是否仍有效：全局线程空间直接检查目录存在，项目空间走 `berth_dir`。
-pub(crate) fn is_watch_root_alive(main: &Path) -> bool {
-    if berth_project_core::tasks::global_experts::is_global_threads_dir(main) {
-        return main.is_dir();
-    }
-    berth_project_core::tasks::berth_dir(main).is_ok_and(|dir| dir.is_dir())
-}
-
 /// 后台循环；拿不到单实例锁就直接返回。
 pub(crate) fn run(ctx: &Ctx) {
     // 别处（GUI、另一个 CLI）检查「在不在跑」会瞬间持锁：拿不到时稍等再试，免得两边都以为对方在跑。
@@ -210,7 +191,7 @@ pub(crate) fn run(ctx: &Ctx) {
     let mut last_busy = Instant::now();
     let wake = Wake::bind(ctx);
     let mut acp = crate::acp::Acp::new(crate::acp::cli_launcher());
-    while is_watch_root_alive(&ctx.main) {
+    while ctx.main.is_dir() {
         // ACP 成员一轮进行中不换进程，免得打断它。
         if built.is_some() && exe.and_then(modified) != built && !acp.busy() {
             drop(acp);
@@ -286,32 +267,4 @@ impl Drop for Wake {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-/// 启动提示按群环境定位，不再把群组描述为单个任务或分支。
-pub fn brief_lines(cwd: &Path) -> Option<String> {
-    let main = tasks::resolve(cwd).ok()?.main;
-    let (name, env) = group::checkout_groups(&main)
-        .ok()?
-        .into_iter()
-        .find(|(_, env)| inside(cwd, Path::new(&env.worktree)))?;
-    let project = main.file_name()?.to_string_lossy();
-    let role = if name == group::MAIN_GROUP {
-        // 主目录不引导建任务、分 worktree：默认就在当前目录做（想法 2026-10-13-223110-4）。
-        String::new()
-    } else {
-        let display_name = Path::new(&env.worktree).file_name()?.to_string_lossy();
-        let assigned = tasks::open_tasks_in_group(&main, &name, None).unwrap_or_default();
-        let assigned = if assigned.is_empty() {
-            "本 worktree 还没有分配任务".to_owned()
-        } else {
-            format!("分配到本 worktree 的任务：{}（`berth project . task --json show <任务>` 看详情）", assigned.join("、"))
-        };
-        format!("- 你在 worktree `{display_name}`：负责实现与测试。{assigned}；任务内容在主目录 {}\n", main.display())
-    };
-    let here = crate::group_at(&main, Path::new(&env.worktree)).ok().flatten().unwrap_or_else(|| group::MAIN_GROUP.to_owned());
-    Some(format!(
-        "{role}- 项目 `{project}` 可以有多个群，各有自己的目录；目录是这里的群是 `{here}`（`berth group ls` 看全部），你的目录 {}\n",
-        env.worktree
-    ))
 }

@@ -415,7 +415,7 @@ mod tests {
 pub async fn run_blocking<T: Send + 'static>(
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(operation)
+    crate::rt::spawn_blocking(operation)
         .await
         .map_err(|error| error.to_string())
 }

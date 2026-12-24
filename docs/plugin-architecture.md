@@ -43,7 +43,7 @@
 插件与宿主之间的一切往来都是一种消息：
 
 ```
-请求  {"jsonrpc":"2.0","id":7,"method":"tasks.create","params":{...}}
+请求  {"jsonrpc":"2.0","id":7,"method":"files.read","params":{...}}
 回复  {"jsonrpc":"2.0","id":7,"result":{...}}
 错误  {"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"...","data":{"reason":"denied"}}}
 通知  {"jsonrpc":"2.0","method":"files.changed","params":{...}}   （无 id，不回复）
@@ -59,10 +59,10 @@
 
 ### 2.3 版本规则
 
-- 每个命名空间单独编主版本：`files@1`、`tasks@1`……
+- 每个命名空间单独编主版本：`files@1`、`knowledge@1`……
 - 同一主版本内只允许：新增方法、新增可选参数、新增返回字段、新增错误 reason 之外的提示信息。
   不允许：删除、改名、改语义、把可选改成必填、收窄返回值。
-- 不兼容的改动只能出新主版本 `tasks@2`。宿主为 `tasks@1` 保留转换层，至少保留到之后
+- 不兼容的改动只能出新主版本 `files@2`。宿主为 `files@1` 保留转换层，至少保留到之后
   两个 Berth 次版本；期间 `berth tools check` 提示迁移。
 - 插件在 `requires` 里声明主版本；宿主不满足时不加载该插件，并指明哪一项不满足。
 - 接入点（§4）同样只加不改；声明格式要不兼容地改，就新开一个接入点键。
@@ -89,7 +89,7 @@
   之后 `berth.ready` resolve。宿主发通知 `ui.theme`、`editor.externalChange`、`editor.drop`，调钩子 `editor.render`；
   页面发通知 `editor.change`、`ui.key`（带修饰键的按键，宿主当作自己的快捷键处理；Ctrl/⌘+S 归宿主保存）。
 - 宿主实现的方法：`devices.*`（权限 `devices`，`src/lib/plugins/plugin-devices.ts`）、`files.readText` / `readBase64` / `open` / `openPdf`（`openPdf` 按范围读 PDF，句柄随页面关闭；相对 files 根，权限 `project.files`；`open` 也收绝对路径，只把文件开给用户，内容不回页面）、`agent.attach`（权限 `agent`，
-  放进当前 Agent 终端的输入框，没有时复制到剪贴板）、`agent.run`（权限 `agent`，发进默认专家的私聊交给后台成员去做，不碰终端；
+  放进当前 Agent 终端的输入框，没有时复制到剪贴板）、`agent.run`（权限 `agent`，每次给默认专家新开一条全局专家对话去做，不碰终端；只支持本机项目；
   进度、审批、「查看过程」在插件页底部状态条，`src/components/plugins/agent-run.tsx`）、`sessions.open`（无需权限，在工作区打开项目里的 Agent 会话，内容不回页面）、`ui.notify` / `openUrl`、`env.project`、`scripts.run`；`storage`、`data` 经接口层后端执行。
 
 ### 2.5 界面两层
@@ -115,7 +115,6 @@
 | `process` | 脚本 | `process` | 运行程序（交互 / 捕获输出）、`which`、pid、进程存活 |
 | `fs` | 脚本 | `fs` | 本机任意路径读写（Agent 插件写会话配置用） |
 | `files` | 两者 | `project.files` | 项目内文件：读、写、列、监听变化、在工作区打开 |
-| `tasks` | 两者 | `tasks` | 项目任务：列、查、建、在任务页打开 |
 | `knowledge` | 两者 | `knowledge` | 知识库搜索、记想法；脚本里读写「来源」主题：`findSource` / `addSource` / `listSources` / `getSource` / `updateSource` / `deleteSource`（只认这个主题，改删带版本）；原件用 `filesDir` / `fileLink`（本机资料目录与 `berth://file/` 链接） |
 | `agent` | 两者 | `agent` | 把内容作为引用交给当前 Agent（用户确认后发送） |
 | `storage` | 两者 | 无 | 插件自己的键值数据（`$BERTH_HOME/state/<id>/`） |
@@ -140,7 +139,7 @@
 | `preview` | 后缀、程序参数、协议 `watch/1` | — | 只读预览、元素拾取 |
 | `extract` | 后缀、程序参数 | — | 文档文本进 Agent 上下文 |
 | `install` | 程序名、路径、版本参数、更新来源；包内安装脚本 | — | 一键安装 / 更新 |
-| `guide` | 包内 `usage.md` | — | Agent 提示词、`berth tools show` |
+| `guide` | 包内 `usage.md` | — | `berth tools list` / `berth tools show` |
 | `settings` | 声明式 `fields`（可选 `script` / `storageKey` / `actions`）与/或自定义 `page`（包内 HTML） | — | 设置 → 工具页的配置表单、自定义设置页、数据持久化（`storage.json`） |
 
 新增接入点 = 新增一个键 + 宿主一处消费，不动已有键。
@@ -248,7 +247,7 @@
 
 ## 5. 权限
 
-`process`、`fs`、`project.files`、`tasks`、`knowledge`、`agent`、`network`（脚本的 `http`、页面联网；默认 CSP 禁止）、`devices`。
+`process`、`fs`、`project.files`、`knowledge`、`agent`、`network`（脚本的 `http`、页面联网；默认 CSP 禁止）、`devices`。
 - 安装 / 启用时列给用户；新版本申请了新权限，更新时再确认一次。
 - 未申请的调用一律回 `denied`。官方插件同样声明，不走后门。
 - 权限名只增不改。
@@ -290,6 +289,7 @@
 | 2026-11-22 | 新增页面命名空间 `sessions@1`（`open`；随侧栏群组「会话」页并入 `sounding` 插件） |
 | 2026-11-20 | 新增页面命名空间 `devices@1` 与权限 `devices`（随设备管理提取成 `devices` 插件；同日未发布前改定：`inspect` 只给原始结果，本机为 id 0，面板按权限认） |
 | 2026-11-26 | agent@1 页面加 `run({ prompt, label? })`：交给后台专家（私聊账本），返回 `{ seq }`；默认专家本机记住，状态条里可换 |
+| 2026-12-23 | `agent.run` 改为每次新开一条全局专家对话，仍返回 `{ seq }`；另一台设备上的项目报错 |
 | 2026-11-26 | `devices@1` 加 `stats(id)`：资源快照，错误码 `device.berthOutdated` / `device.noBerth` / `device.timeout` |
 | 2026-10-30 | 界面两层（§2.5）；`view` 接入点定义第 1 层声明式视图（§4.1，`list` / `detail`，动作 `open-url` / `open-view` / `script` / `copy`；`req.locale` / `refresh` / `dropdown`；`list.dropdown` / `note`；图标名与 `inline` 动作；动作 `clone` / `send-to-agent`）；新增 `http@1` |
 | 2026-12-14 | knowledge@1 加 `listSources` / `getSource` / `updateSource` / `deleteSource`：插件可列出、读取、按版本改删「来源」主题下的文章，`meta` 存插件自己的字段（如论文作者、阅读状态），其他主题的笔记不可见 |

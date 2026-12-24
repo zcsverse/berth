@@ -20,15 +20,21 @@ use crate::script::js_string;
 const BOOTSTRAP: &str = include_str!("agent.js");
 /// 启动清单文件路径的环境变量：交给 Agent，也是 `write_manifest` 的落点。
 pub const LAUNCH_MANIFEST_ENV: &str = "BERTH_LAUNCH_MANIFEST";
+
+/// 拉起当前 Agent 的 `berth tools launch` 的 pid：它一直等到 Agent 退出，也写在启动清单的文件名里。
+pub fn launcher_pid() -> Option<i32> {
+    let manifest = std::env::var_os(LAUNCH_MANIFEST_ENV)?;
+    Path::new(&manifest).file_stem()?.to_str()?.rsplit_once('-')?.1.parse().ok()
+}
 /// 一次性远程工作环境上下文参数名（读完即删）。
 pub const REMOTE_ENV_ARG: &str = "--berth-remote-env";
+/// Berth 自己的 MCP（`mcp/berth.json`）：选不选专家、哪个 Agent 都带。
+const BERTH_MCP: &str = "berth";
 /// 只保留最近这么多份启动清单。
 const MANIFEST_KEEP: usize = 200;
 
 /// 调用方（berth-cli）提供、本 crate 不自己求的值。
 pub struct LaunchExtras {
-    /// 求 `berth guide --brief`；只在选了内置专家（Berth 助手）时调用，其他 Agent 干净启动。
-    pub brief: fn() -> String,
     /// 当前项目 `{id, name, root}` 或 null（`env.project`）。
     pub project: crate::rpc::ProjectLookup,
     /// `ctx.project`：启动目录所在项目的成员视图 `{name, home, checkouts[], untracked[]}`
@@ -54,15 +60,18 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
         .parent()
         .ok_or("launch script has no package directory")?
         .to_path_buf();
+    // 在另一个 Agent 会话里启动时，不把它的会话目录和服务商当成用户自己的配置。
+    berth_term_os::launch_env::leave_agent_session();
     let home = berth_tool_core::paths::berth_home_dir();
     let host = crate::host_for(&package, extras.project)?;
     load_dotenv(&home);
     set_agent_tty();
 
+    // 定时待办启动的：没人在旁边点确认。
+    let unattended = std::env::var_os("BERTH_TODO_ID").is_some();
     let mut data = json!({
         "id": host.plugin_id,
-        "unattended": std::env::var_os("BERTH_TASK_RUN").is_some(),
-        "brief": "",
+        "unattended": unattended,
     });
     if let [flag, id] = argv {
         if flag == "--inspect" {
@@ -85,7 +94,10 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
             });
         }
     }
-    let request = parse_argv(argv)?;
+    let mut request = parse_argv(argv)?;
+    if unattended {
+        fill_unattended(&mut request.inputs, &package)?;
+    }
     let provider = request
         .provider_file
         .as_deref()
@@ -102,17 +114,22 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
         .as_deref()
         .map(|id| load_expert(&home, id))
         .transpose()?;
+    // 没选专家也有的资产（Berth 自己的 MCP）；选了专家时已并进专家的资产。
+    let shared = match &expert {
+        Some(expert) => json!({ "mcp": expert["mcp"], "assets": expert["assets"] }),
+        None => load_shared(&home)?,
+    };
     sweep_stale_temp_dirs(&std::env::temp_dir());
     // ACP 模式：目录要活到适配器进程退出，按调用方（群组运行时）的 pid 命名，由它删除。
     let tmp = TempDir::create(&host.plugin_id, if request.acp { owner_pid() } else { std::process::id() })?;
-    if request.expert_id.as_deref() == Some(berth_tool_core::builtin::EXPERT) {
-        data["brief"] = json!((extras.brief)());
-    }
     data["mode"] = json!(if request.acp { "acp" } else { "launch" });
     data["manifest"] = prepare_manifest(&home, &request.inputs, &package, expert.as_ref())?;
     data["inputs"] = Value::Object(request.inputs);
     data["passthrough"] = json!(request.passthrough);
     data["expert"] = expert.unwrap_or(Value::Null);
+    data["memory"] = memory_index(&shared["assets"])?;
+    data["mcp"] = shared["mcp"].clone();
+    data["assets"] = shared["assets"].clone();
     data["provider"] = provider.unwrap_or(Value::Null);
     data["remoteEnv"] = remote_env.unwrap_or(Value::Null);
     data["telemetry"] = match (
@@ -136,13 +153,35 @@ fn prepare_and_run(script: &Path, argv: &[String], extras: LaunchExtras) -> Resu
         "cwd": cwd.to_string_lossy(),
         "home": std::env::var("HOME").unwrap_or_default(),
     });
-    let result = run_bootstrap(host, &script, data)?;
+    let mut result = run_bootstrap(host, &script, data)?;
     if request.acp {
+        record_acp_env(&mut result);
         std::mem::forget(tmp);
         println!("{result}");
         return Ok(0);
     }
     Ok(result.as_i64().unwrap_or(0) as i32)
+}
+
+/// 没选的启动项取插件声明的 `unattended` 值（`launchbar.json`，如自动审查那一档）；选过的不动。
+fn fill_unattended(inputs: &mut Map<String, Value>, package: &Path) -> Result<(), String> {
+    let config = read_json(&package.join("launchbar.json"))?;
+    for item in config["items"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(value)) = (item["id"].as_str(), item["unattended"].as_str()) {
+            inputs.entry(id).or_insert_with(|| json!(value));
+        }
+    }
+    Ok(())
+}
+
+/// 适配器由群组运行时按 `env` 启动，不经过 `process.run`，注入记录在这里补上。
+fn record_acp_env(spec: &mut Value) {
+    if let Some(env) = spec.get_mut("env").and_then(Value::as_object_mut) {
+        let record = berth_term_os::launch_env::record(
+            env.iter().filter_map(|(name, value)| Some((name.as_str(), value.as_str()?))),
+        );
+        env.insert(berth_term_os::launch_env::LAUNCH_ENV.to_owned(), json!(record));
+    }
 }
 
 /// 对一份启动清单运行插件可选的 `inspect` 钩子，核对声明与实际：`{implemented, items}`。
@@ -375,6 +414,12 @@ fn load_expert(home: &Path, expert_id: &str) -> Result<Value, String> {
         .map_err(|code| format!("expert {id}: {code}"))?;
     let mut table = experts::read_expert(&file).map_err(|error| format!("expert {id}: {error}"))?;
     experts::with_memory(home, &id, &mut table)?;
+    // 定义文件不在就不带，和没选专家时一样，不能因此拦住启动。
+    if !table.mcp.iter().any(|item| item == BERTH_MCP)
+        && experts::resolve_asset(home, "mcp", BERTH_MCP) != Err("missing")
+    {
+        table.mcp.push(BERTH_MCP.to_owned());
+    }
     if let Some(issue) = experts::issues(home, &table).first() {
         return Err(format!("expert {id}: {issue}"));
     }
@@ -404,7 +449,7 @@ fn load_expert(home: &Path, expert_id: &str) -> Result<Value, String> {
             };
             let mut entry = json!({ "name": item, "path": path.to_string_lossy() });
             if kind == "mcp" {
-                let spec = expand_env(neutral_mcp(read_json(&path)?), home, &id)?;
+                let spec = mcp_spec(&path, home, &id)?;
                 mcp.insert(item.to_owned(), spec.clone());
                 entry["spec"] = spec;
             }
@@ -423,6 +468,37 @@ fn load_expert(home: &Path, expert_id: &str) -> Result<Value, String> {
         "plugins": assets["plugins"],
         "assets": assets,
     }))
+}
+
+/// 没选专家时的资产：只有 Berth 自己的 MCP，每个 Agent 都带。
+fn load_shared(home: &Path) -> Result<Value, String> {
+    let path = match experts::resolve_asset(home, "mcp", BERTH_MCP) {
+        Ok(path) => path,
+        Err("missing") => return Ok(json!({ "mcp": {}, "assets": {} })),
+        Err(code) => return Err(format!("mcp/{BERTH_MCP}: {code}")),
+    };
+    let spec = mcp_spec(&path, home, "")?;
+    Ok(json!({
+        "mcp": { BERTH_MCP: spec },
+        "assets": { "mcp": [{ "name": BERTH_MCP, "path": path.to_string_lossy(), "spec": spec }] },
+    }))
+}
+
+fn mcp_spec(path: &Path, home: &Path, expert: &str) -> Result<Value, String> {
+    expand_env(neutral_mcp(read_json(path)?), home, expert)
+}
+
+/// 专家记忆的索引 `<目录>/MEMORY.md`（`ctx.memory`）；正文由 Agent 经 expert-memory MCP 按需读。
+/// 没有记忆资产为 null，还没有记忆时 `text` 为空串。
+fn memory_index(assets: &Value) -> Result<Value, String> {
+    let Some(asset) = assets["memory"].get(0) else { return Ok(Value::Null) };
+    let source = Path::new(asset["path"].as_str().unwrap_or_default()).join("MEMORY.md");
+    let text = match std::fs::read_to_string(&source) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("{}: {error}", source.display())),
+    };
+    Ok(json!({ "name": asset["name"], "source": source.to_string_lossy(), "text": text.trim() }))
 }
 
 /// 插件拿到的 MCP 中性格式：去掉只给人看的说明字段，按 `url` / `command` 补 `type`
@@ -742,24 +818,13 @@ fn sweep_stale_temp_dirs(root: &Path) {
         let stale = entry
             .file_name()
             .to_str()
-            .and_then(temp_dir_pid)
+            .and_then(berth_term_os::launch_env::session_dir_pid)
             .is_some_and(|pid| !crate::ns::process::is_alive(pid));
         // 只删真目录：同名符号链接不跟随。
         if stale && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-}
-
-/// `berth-<id>-<pid>-<nanos>` 里的 pid；id 可以含 `-`，所以从尾部取。
-fn temp_dir_pid(name: &str) -> Option<i32> {
-    let mut parts = name.strip_prefix("berth-")?.rsplitn(3, '-');
-    let nanos = parts.next()?;
-    let pid = parts.next()?;
-    let id = parts.next()?;
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    (is_valid_manifest_id(id) && digits(nanos) && digits(pid))
-        .then(|| pid.parse().ok().filter(|pid| *pid > 0))?
 }
 
 #[cfg(test)]
@@ -1036,7 +1101,7 @@ mod tests {
         for index in 0..MANIFEST_KEEP {
             std::fs::write(dir.join(format!("{:013}-1.json", index)), "{}").unwrap();
         }
-        let extras = LaunchExtras { brief: String::new, project: Box::new(|| Value::Null), project_view: || Value::Null };
+        let extras = LaunchExtras { project: Box::new(|| Value::Null), project_view: || Value::Null };
         let code = launch(&package.join("launch.js"), &argv, extras);
         let path = PathBuf::from(std::env::var_os(LAUNCH_MANIFEST_ENV).unwrap());
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1142,7 +1207,6 @@ mod tests {
             .map(|item| (*item).to_owned())
             .collect();
         let extras = || LaunchExtras {
-            brief: String::new,
             project: Box::new(|| Value::Null),
             project_view: || Value::Null,
         };
@@ -1170,8 +1234,72 @@ mod tests {
         assert_eq!(unsupported, 2, "requires 不满足时不运行");
     }
 
+    /// 选不选专家都带 Berth 自己的 MCP，定义由宿主展开；专家自己列了也只有一份。专家记忆的索引由宿主读好。
     #[test]
-    fn only_the_builtin_expert_gets_the_brief() {
+    fn every_agent_gets_the_berth_mcp_and_the_expert_memory_index() {
+        let _lock = berth_tool_core::paths::TEST_ENV_LOCK
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let previous = std::env::var_os("BERTH_HOME");
+        std::env::set_var("BERTH_HOME", root);
+        let package = root.join("tools/demo");
+        for dir in ["tools/demo", "experts", "mcp", "memory/dev"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("experts/dev.json"), r#"{"name":"E"}"#).unwrap();
+        std::fs::write(root.join("experts/listed.json"), r#"{"name":"E","mcp":["berth"]}"#).unwrap();
+        std::fs::write(root.join("mcp/berth.json"), r#"{"name":"Berth","command":"${BERTH_BIN}","args":["mcp","serve"]}"#)
+            .unwrap();
+        std::fs::write(root.join("mcp/expert-memory.json"), r#"{"command":"m"}"#).unwrap();
+        std::fs::write(root.join("memory/dev/MEMORY.md"), "- a\n").unwrap();
+        std::fs::write(package.join("tool.json"), r#"{"id":"demo"}"#).unwrap();
+        std::fs::write(package.join("launchbar.json"), r#"{"items":[]}"#).unwrap();
+        std::fs::write(
+            package.join("launch.js"),
+            r#"export default { launch: (ctx) => {
+                 ctx.plan({ mcp: ctx.mcp, memory: ctx.memory, assets: (ctx.assets.mcp ?? []).map((item) => item.name) })
+                 return 0
+               } }"#,
+        )
+        .unwrap();
+        let run = |expert: Option<&str>| {
+            let argv: Vec<String> = expert
+                .map(|id| vec!["--berth-expert".to_owned(), id.to_owned()])
+                .unwrap_or_default();
+            let extras = LaunchExtras { project: Box::new(|| Value::Null), project_view: || Value::Null };
+            assert_eq!(launch(&package.join("launch.js"), &argv, extras), 0);
+            let record = std::env::var(crate::script::LAUNCH_RECORD_ENV).unwrap();
+            serde_json::from_str::<Value>(&record).unwrap()["plan"].clone()
+        };
+        let (none, dev, listed) = (run(None), run(Some("dev")), run(Some("listed")));
+        std::fs::remove_file(root.join("mcp/berth.json")).unwrap();
+        let (absent, absent_dev) = (run(None), run(Some("dev")));
+        match previous {
+            Some(value) => std::env::set_var("BERTH_HOME", value),
+            None => std::env::remove_var("BERTH_HOME"),
+        }
+        let bin = std::env::current_exe().unwrap();
+        let berth = json!({ "type": "stdio", "command": bin.to_string_lossy(), "args": ["mcp", "serve"] });
+        for plan in [&none, &dev, &listed] {
+            assert_eq!(plan["mcp"]["berth"], berth);
+        }
+        assert_eq!(none["assets"], json!(["berth"]));
+        assert_eq!(dev["assets"], json!(["expert-memory", "berth"]));
+        assert_eq!(listed["assets"], json!(["berth", "expert-memory"]));
+        assert_eq!(none["memory"], Value::Null);
+        assert_eq!(dev["memory"]["text"], "- a");
+        assert_eq!(listed["memory"]["text"], "");
+        assert_eq!(absent["mcp"], json!({}));
+        assert_eq!(absent_dev["assets"], json!(["expert-memory"]));
+    }
+
+    /// 从 Agent 会话里再启动 Agent（或会话环境残留在 termd 里）：插件读到的是用户自己的值，不是上一个会话的。
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_does_not_inherit_the_previous_sessions_env() {
         let _lock = berth_tool_core::paths::TEST_ENV_LOCK
             .get_or_init(Default::default)
             .lock()
@@ -1179,46 +1307,44 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("BERTH_HOME");
         std::env::set_var("BERTH_HOME", home.path());
+        std::env::set_var("DEMO_KEY", "mine");
         let package = home.path().join("tools/demo");
         std::fs::create_dir_all(&package).unwrap();
-        std::fs::create_dir_all(home.path().join("experts")).unwrap();
-        for id in [berth_tool_core::builtin::EXPERT, "dev"] {
-            std::fs::write(home.path().join(format!("experts/{id}.json")), r#"{"name":"E"}"#).unwrap();
-        }
-        std::fs::write(package.join("tool.json"), r#"{"id":"demo"}"#).unwrap();
+        std::fs::write(package.join("tool.json"), r#"{"id":"demo","permissions":["process"],"requires":{"process":1}}"#).unwrap();
         std::fs::write(package.join("launchbar.json"), r#"{"items":[]}"#).unwrap();
-        // 退出码 = 拿到 brief 时 9，否则 0；启动计划进启动记录。
+        // 把插件读到的值和 Agent 子进程拿到的环境都写出来。
         std::fs::write(
             package.join("launch.js"),
-            r#"export default { launch: (ctx) => { ctx.plan({ skills: ["tdd"] }); return ctx.brief ? 9 : 0 } }"#,
+            r#"export default { launch: (ctx) => berth.process.run("sh", ["-c", 'printf "%s\\n" "$SEEN" "$DEMO_KEY" "$DEMO_DIR" "$BERTH_LAUNCH_ENV" > "$OUT"'], { env: {
+  OUT: `${ctx.paths.package}/out`,
+  SEEN: `${berth.env.vars.DEMO_KEY} ${berth.env.vars.DEMO_DIR}`,
+  DEMO_KEY: "session", DEMO_DIR: "/session" } }) }"#,
         )
         .unwrap();
-        let run = |expert: Option<&str>| {
-            let argv: Vec<String> = expert
-                .map(|id| vec!["--berth-expert".to_owned(), id.to_owned()])
-                .unwrap_or_default();
+        let run = || {
             let extras = LaunchExtras {
-                brief: || "BRIEF".to_owned(),
                 project: Box::new(|| Value::Null),
                 project_view: || Value::Null,
             };
-            launch(&package.join("launch.js"), &argv, extras)
+            let code = launch(&package.join("launch.js"), &[], extras);
+            let out = std::fs::read_to_string(package.join("out")).unwrap_or_default();
+            (code, out.lines().map(str::to_owned).collect::<Vec<_>>())
         };
-        let builtin = run(Some(berth_tool_core::builtin::EXPERT));
-        let other = run(Some("dev"));
-        let record: Value =
-            serde_json::from_str(&std::env::var(crate::script::LAUNCH_RECORD_ENV).unwrap()).unwrap();
-        let none = run(None);
+        let (code, first) = run();
+        for (name, line) in [("DEMO_KEY", 1), ("DEMO_DIR", 2), ("BERTH_LAUNCH_ENV", 3)] {
+            std::env::set_var(name, first.get(line).map_or("", String::as_str));
+        }
+        let (_, second) = run();
+        for name in ["DEMO_KEY", "DEMO_DIR", "BERTH_LAUNCH_ENV"] {
+            std::env::remove_var(name);
+        }
         match previous {
             Some(value) => std::env::set_var("BERTH_HOME", value),
             None => std::env::remove_var("BERTH_HOME"),
         }
-        assert_eq!((builtin, other, none), (9, 0, 0));
-        assert_eq!(
-            (record["agent"].as_str(), record["expert"]["id"].as_str(), record["brief"].as_u64()),
-            (Some("demo"), Some("dev"), Some(0))
-        );
-        assert_eq!(record["plan"]["skills"][0], "tdd");
+        assert_eq!(code, 0);
+        assert_eq!(first[..3], ["mine undefined", "session", "/session"]);
+        assert_eq!(second[..3], ["mine undefined", "session", "/session"]);
     }
 
     #[test]
@@ -1242,7 +1368,6 @@ mod tests {
         .unwrap();
         let run = |project_view: fn() -> Value| {
             let extras = LaunchExtras {
-                brief: String::new,
                 project: Box::new(|| Value::Null),
                 project_view,
             };
@@ -1257,5 +1382,18 @@ mod tests {
             None => std::env::remove_var("BERTH_HOME"),
         }
         assert_eq!((with_project, without), (21, 1));
+    }
+
+    #[test]
+    fn unattended_values_fill_only_what_was_not_chosen() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("launchbar.json"),
+            r#"{"items":[{"id":"mode","unattended":"auto"},{"id":"sandbox","unattended":"review"},{"id":"model"}]}"#,
+        )
+        .unwrap();
+        let mut inputs = json!({"mode": "plan"}).as_object().unwrap().clone();
+        fill_unattended(&mut inputs, package.path()).unwrap();
+        assert_eq!(Value::Object(inputs), json!({"mode": "plan", "sandbox": "review"}));
     }
 }

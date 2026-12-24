@@ -6,6 +6,7 @@ import {
 import type { Transport } from "./types"
 import { RemoteTransport } from "./remote-transport"
 import { ElectronTransport } from "./electron-transport"
+import { withTimeline } from "@/lib/diagnostics/timeline"
 import { installPerfBridge, withPerf } from "@/lib/perf"
 import {
   deviceCall,
@@ -102,7 +103,7 @@ function createDesktopTransport(): Transport {
     : new RemoteTransport()
   _baseTransport = base
   // Wrap with perf proxy when enabled; returns base unchanged when disabled.
-  return withDeviceRouting(withPerf(base))
+  return withTimeline(withDeviceRouting(withPerf(base)))
 }
 
 /** 仅供终端流等底层模块访问原始桌面传输实例（例如 Electron 的终端通道注册）。 */
@@ -149,7 +150,8 @@ export function withDeviceRouting(base: Transport): Transport {
         command,
         routed?.args ?? args ?? {},
         undefined,
-        options?.signal
+        options?.signal,
+        options?.onCall
       )
     },
     async callRaw(command, body, headers) {

@@ -27,6 +27,7 @@ const {
   isLocalDesktop,
   openPath,
   openPdfDocument,
+  readPdfSourceVersion,
   pendingViewerRequests,
   pendingViewerRenderRequests,
   setDocumentCalls,
@@ -38,6 +39,7 @@ const {
   isLocalDesktop: vi.fn(() => false),
   openPath: vi.fn(),
   openPdfDocument: vi.fn(),
+  readPdfSourceVersion: vi.fn(),
   pendingViewerRequests: [] as Array<() => unknown>,
   pendingViewerRenderRequests: [] as Array<() => void>,
   setDocumentCalls: [] as unknown[],
@@ -76,6 +78,8 @@ vi.mock("@/hooks/use-appearance", () => ({
 vi.mock("@/lib/pdf/open-pdf-document", () => ({
   openPdfDocument,
 }))
+
+vi.mock("@/lib/pdf/pdf-source", () => ({ readPdfSourceVersion }))
 
 vi.mock("@/lib/pdf/pdf-highlight-store", async (importOriginal) => {
   const actual =
@@ -318,6 +322,22 @@ describe("PdfPreview", () => {
     )
   })
 
+  it("only reopens when the file really changed", async () => {
+    const props = { file: { rootPath: "/repo", path: "a.pdf" } }
+    const view = render(<PdfPreview {...props} sourceRevision={0} />)
+    await waitFor(() => expect(viewerInstances).toHaveLength(1))
+
+    readPdfSourceVersion.mockResolvedValue("v1")
+    view.rerender(<PdfPreview {...props} sourceRevision={1} />)
+    await act(async () => {})
+    expect(readPdfSourceVersion).toHaveBeenCalledTimes(1)
+    expect(openPdfDocument).toHaveBeenCalledTimes(1)
+
+    readPdfSourceVersion.mockResolvedValue("v2")
+    view.rerender(<PdfPreview {...props} sourceRevision={2} />)
+    await waitFor(() => expect(openPdfDocument).toHaveBeenCalledTimes(2))
+  })
+
   it("a tap that leaves the selection unchanged does not re-apply it", async () => {
     const { container } = renderPdfSurface()
     await waitFor(() => expect(viewerInstances).toHaveLength(1))
@@ -341,6 +361,33 @@ describe("PdfPreview", () => {
     fireEvent.pointerUp(document.body)
     expect(setBaseAndExtent).toHaveBeenCalledWith(text, 0, text, 11)
     setBaseAndExtent.mockRestore()
+  })
+
+  it("leaves drag selection to the browser and isolates the rest of the app meanwhile", async () => {
+    const { container } = renderPdfSurface()
+    await waitFor(() => expect(viewerInstances).toHaveLength(1))
+    const layer = document.createElement("div")
+    layer.className = "textLayer"
+    const span = document.createElement("span")
+    span.textContent = "hello"
+    layer.appendChild(span)
+    container.querySelector(".pdfViewer")!.appendChild(layer)
+    const dragging = () =>
+      document.documentElement.classList.contains("berth-pdf-drag-selecting")
+
+    // 没被 preventDefault：双击选词、边缘自动滚动都靠浏览器默认行为
+    expect(fireEvent.pointerDown(span, { button: 0 })).toBe(true)
+    expect(dragging()).toBe(true)
+    // 松手可能在 PDF 之外
+    fireEvent.pointerUp(document.body)
+    expect(dragging()).toBe(false)
+
+    fireEvent.pointerDown(span, { button: 0 })
+    fireEvent.pointerCancel(document.body)
+    expect(dragging()).toBe(false)
+
+    fireEvent.pointerDown(document.body, { button: 0 })
+    expect(dragging()).toBe(false)
   })
 
   it("zooms continuously from the viewer resolved scale", async () => {

@@ -882,8 +882,6 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
         ).not.toBeNull()
       })
 
-      const toolbar = getByRole("toolbar", { name: "Selection Actions" })
-      expect(toolbar.closest("[data-native-occluder]")).not.toBeNull()
       expect(getByText("Copy content")).not.toBeNull()
       expect(getByText("Copy content and source")).not.toBeNull()
       expect(getByText("Translate")).not.toBeNull()
@@ -892,6 +890,79 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
       await waitFor(() => {
         expect(queryByRole("toolbar")).toBeNull()
       })
+    })
+  })
+
+  describe("plugin selection footer actions", () => {
+    it("renders footer action returned by plugin script and marks it done after execution", async () => {
+      pluginViewMocks.runPluginAction
+        .mockResolvedValueOnce({
+          text: "你好，世界",
+          meta: "Mock Engine",
+          actions: [
+            {
+              id: "save",
+              title: "Save",
+              doneTitle: "Saved",
+              icon: "bookmark",
+              script: "scripts/notebook.js",
+              input: {
+                action: "save",
+                text: "Hello world",
+                translation: "你好，世界",
+              },
+            },
+          ],
+        })
+        .mockResolvedValueOnce({ ok: true })
+
+      function BridgeHarness() {
+        const pointer = usePointer()
+        return (
+          <button
+            type="button"
+            onClick={() =>
+              pointer.showMenu(
+                { excerpt: "Hello world", editable: false },
+                { x: 200, y: 160 }
+              )
+            }
+          >
+            trigger-selection
+          </button>
+        )
+      }
+
+      const { getByText, getByRole } = renderWithProvider(<BridgeHarness />)
+
+      fireEvent.click(getByText("trigger-selection"))
+      await waitFor(() => {
+        expect(getByText("Translate")).not.toBeNull()
+      })
+
+      fireEvent.click(getByText("Translate"))
+      await waitFor(() => {
+        expect(getByText("你好，世界")).not.toBeNull()
+      })
+
+      const saveBtn = getByRole("button", { name: "Save" })
+      fireEvent.click(saveBtn)
+
+      await waitFor(() => {
+        expect(getByRole("button", { name: "Saved" })).not.toBeNull()
+      })
+
+      expect(pluginViewMocks.runPluginAction).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          plugin: "translate",
+          script: "scripts/notebook.js",
+          input: {
+            action: "save",
+            text: "Hello world",
+            translation: "你好，世界",
+          },
+        })
+      )
     })
   })
 })

@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react"
 import { subscribe } from "@/lib/platform"
 
 /**
- * 后端 `data_watch` 的推送：任务 / 群组（空间目录，主题 `space:<folderId>`）、插件存储（`plugin:<id>`）
+ * 后端 `data_watch` 的推送：全局专家对话（`global:threads`）、插件存储（`plugin:<id>`）
  * 有写入时发出，GUI、CLI、Agent 谁写的都一样。目录在第一次读它时由后端登记，所以先读再等推送。
  */
 const DATA_CHANGED_EVENT = "data://changed"
@@ -10,7 +10,6 @@ const DATA_CHANGED_EVENT = "data://changed"
 const listeners = new Map<string, Set<() => void>>()
 let unlisten: Promise<() => void> | null = null
 
-export const spaceTopic = (folderId: number) => `space:${folderId}`
 export const pluginTopic = (plugin: string) => `plugin:${plugin}`
 export const PERSONAL_TODOS_TOPIC = "personal:todos"
 export const GLOBAL_THREADS_TOPIC = "global:threads"

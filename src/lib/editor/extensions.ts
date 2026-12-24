@@ -90,17 +90,19 @@ export function createAppearanceExtensions(
       ".cm-activeLineGutter": {
         backgroundColor: "color-mix(in srgb, var(--accent) 35%, transparent)",
       },
-      ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection":
-        {
-          backgroundColor:
-            "color-mix(in srgb, var(--primary) 30%, transparent) !important",
-        },
+      // 聚焦态要写全路径，才压得过 CodeMirror 自带主题的默认色
+      "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, ::selection":
+        { backgroundColor: "var(--selection)" },
       ".cm-panels": {
         backgroundColor: "var(--popover)",
         color: "var(--popover-foreground)",
       },
       ".cm-searchMatch": {
-        backgroundColor: "color-mix(in srgb, var(--warning) 45%, transparent)",
+        backgroundColor: "color-mix(in srgb, var(--chart-3) 25%, transparent)",
+      },
+      // 搜索时焦点在输入框，正文不显示选区，当前命中要自己看得出来
+      ".cm-searchMatch-selected": {
+        backgroundColor: "color-mix(in srgb, var(--chart-3) 55%, transparent)",
       },
       "&.cm-focused": { outline: "none" },
     }),

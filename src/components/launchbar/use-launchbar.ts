@@ -17,7 +17,7 @@ import {
 } from "@/components/launchbar/use-remote-env-options"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
 import { toErrorMessage } from "@/lib/app-error"
-import { listModelProviders, resolveProjectAgentSession } from "@/lib/api"
+import { listModelProviders } from "@/lib/api"
 import {
   fetchLoginModels,
   isProviderVisibleForLaunchbar,
@@ -30,7 +30,6 @@ import {
   splitLaunchModelValue,
   type ProviderModel,
 } from "@/lib/model-provider"
-import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useProjectAgentSessions } from "@/sessions/project/use-project-agent-sessions"
 import { createAndOpenPrimaryTerminalDetailed } from "@/lib/terminal/create-and-open-primary-terminal"
 import { reportAgentLaunchAlert } from "@/lib/terminal/report-agent-launch-alert"
@@ -38,6 +37,7 @@ import { launchbar as loadLaunchbarFile } from "@/lib/transport/launchbar"
 import type { AgentType, ModelProviderInfo } from "@/lib/types"
 import { WORKSPACE_FILE_SAVED_EVENT } from "@/lib/workspace/workspace-file-events"
 import { deviceOf } from "@/lib/transport/device"
+import type { LaunchPreset } from "@/stores/agent-launch-store"
 
 export const LAUNCHBAR_VALUES_STORAGE_PREFIX = "berth:launchbar-values:"
 export const LAUNCHBAR_MODEL_PREF_STORAGE_PREFIX = "berth:launchbar-model-pref:"
@@ -234,6 +234,8 @@ export interface UseLaunchbarOptions {
   agentType?: AgentType | null
   /** 预选的专家：填进 `optionsFrom: "experts"` 那一项，盖过上次记住的值。 */
   expert?: string | null
+  /** 要继续的会话：填进 `optionsFrom: "projectSessions"` 那一项。 */
+  session?: LaunchPreset["session"]
   onLaunched?: () => void
   /** 启动前的前置步骤（如新建协作先建频道），返回追加的启动输入；抛错即中止启动。 */
   prepareLaunch?: () => Promise<Record<string, string | boolean>>
@@ -254,6 +256,7 @@ export function useLaunchbar({
   agentId,
   agentType,
   expert,
+  session,
   onLaunched,
   prepareLaunch,
   launch,
@@ -261,7 +264,6 @@ export function useLaunchbar({
   const tTerminal = useTranslations("Folder.terminal")
   const tProviders = useTranslations("ModelProviderSettings")
   const tProjectSessions = useTranslations("Folder.projectSessions")
-  const { openTranscriptTab } = useWorkspaceRuntimeActions()
   // 对方项目：工具、启动栏、服务商、登录凭证都读那台设备的，记住的取值也按设备分开。
   const device = deviceOf(folderId)
   const { agents: profileAgents, refresh: refreshProfiles } =
@@ -769,46 +771,15 @@ export function useLaunchbar({
       let changed = false
       const next = { ...current }
       for (const id of ids) {
-        if (next[id]) {
-          next[id] = ""
+        const preset = session?.id ?? ""
+        if ((next[id] ?? "") !== preset) {
+          next[id] = preset
           changed = true
         }
       }
       return changed ? next : current
     })
-  }, [folderId, launchAgentId, projectSessionItemIds])
-
-  const handleInspectSession = useCallback(
-    async (externalId: string) => {
-      if (!folderId || !effectiveAgentType || !externalId) return
-      try {
-        const result = await resolveProjectAgentSession({
-          folderId,
-          agentType: effectiveAgentType,
-          externalId,
-        })
-        if (result.deleted || !result.sourceAvailable || !result.conversation) {
-          reportAgentLaunchAlert(tProjectSessions("sourceUnavailable"))
-          return
-        }
-        const conversation = result.conversation
-        openTranscriptTab({
-          folderId: conversation.folder_id,
-          conversationId: conversation.id,
-          agentType: conversation.agent_type,
-          title: conversation.title ?? String(conversation.id),
-        })
-      } catch (error) {
-        reportAgentLaunchAlert(
-          tProjectSessions("agentLoadFailed", {
-            error: toErrorMessage(error),
-          }),
-          toErrorMessage(error)
-        )
-      }
-    },
-    [effectiveAgentType, folderId, openTranscriptTab, tProjectSessions]
-  )
+  }, [folderId, launchAgentId, projectSessionItemIds, session?.id])
 
   const handleLaunchTerminal = async () => {
     setLaunchingTerminal(true)
@@ -918,6 +889,12 @@ export function useLaunchbar({
               label: when ? `${title} · ${when}` : title,
             }
           })
+        // 列表只有最近一页：要继续的会话不在里面时补上。
+        if (session && !history.some((row) => row.value === session.id))
+          history.unshift({
+            value: session.id,
+            label: session.title?.trim() || tProjectSessions("untitledAgent"),
+          })
         return {
           ...item,
           options: [
@@ -938,6 +915,7 @@ export function useLaunchbar({
     providers,
     modelOptions,
     projectSessions.items,
+    session,
     tProjectSessions,
   ])
 
@@ -968,7 +946,6 @@ export function useLaunchbar({
     handleRemoteEnvChange,
     handleVendorChange,
     handleModelChange,
-    handleInspectSession,
     handleLaunchTerminal,
     handleLaunchCli,
     refreshLaunchbar,

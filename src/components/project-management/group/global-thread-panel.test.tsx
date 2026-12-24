@@ -83,7 +83,6 @@ vi.mock("./group-experts", () => ({
         source: "global",
         globalConfig: { agent: "claude-code", model: "claude-sonnet-4" },
         localOverride: null,
-        projectOverride: null,
       },
       {
         id: "reviewer",
@@ -92,7 +91,6 @@ vi.mock("./group-experts", () => ({
         source: "global",
         globalConfig: { agent: "claude-code", model: "claude-sonnet-4" },
         localOverride: null,
-        projectOverride: null,
       },
     ],
     loaded: true,
@@ -100,7 +98,7 @@ vi.mock("./group-experts", () => ({
   }),
 }))
 
-vi.mock("./group-timeline", () => ({
+vi.mock("./member-avatar", () => ({
   MemberAvatar: ({ name }: { name: string }) => (
     <span data-testid="member-avatar">{name}</span>
   ),

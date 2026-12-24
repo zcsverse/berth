@@ -130,7 +130,7 @@ pub async fn bootstrap_folder_commands_from_package_json(
 
     let path_for_task = folder_path;
     let commands_to_create =
-        tokio::task::spawn_blocking(move || load_package_scripts_as_commands(&path_for_task))
+        crate::rt::spawn_blocking(move || load_package_scripts_as_commands(&path_for_task))
             .await
             .map_err(|e| DbError::Migration(format!("bootstrap task failed: {e}")))?;
 

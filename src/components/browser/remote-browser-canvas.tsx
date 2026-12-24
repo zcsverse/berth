@@ -23,7 +23,7 @@ const MOVE_THROTTLE_MS = 32
 const RESIZE_DEBOUNCE_MS = 160
 
 /**
- * 将 `object-contain` 图像内的屏幕指针坐标映射到宿主 CEF 逻辑视口坐标。
+ * 将 `object-contain` 图像内的屏幕指针坐标映射到宿主网页逻辑视口坐标。
  * 当容器与截图宽高比不一致时，先扣除上下或左右留白区域，再按实际绘制矩形换算。
  */
 export function mapContainPoint(
@@ -163,7 +163,7 @@ interface RemoteBrowserCanvasProps {
 
 /**
  * 远程浏览器实时投屏视图：
- * - 通过 `/__berth/browser-stream` 专用 WebSocket 接收宿主 CDP Screencast 二进制帧；
+ * - 通过 `/__berth/browser-stream` 专用 WebSocket 接收宿主推来的二进制画面帧；
  * - 动态将远程容器逻辑尺寸与 DPR 同步给宿主，消除留白与模糊；
  * - 电脑端直接透传鼠标/滚轮/键盘/中文 IME；触屏端提供按需唤起的软键盘悬浮入口。
  */
@@ -447,7 +447,7 @@ export function RemoteBrowserCanvas({
     }
   }, [active, refreshSignal, sendControl])
 
-  /** 将屏幕指针坐标映射为宿主 CEF 逻辑视口坐标。 */
+  /** 将屏幕指针坐标映射为宿主网页逻辑视口坐标。 */
   const mapPoint = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
       const canvas = canvasRef.current
@@ -685,6 +685,8 @@ export function RemoteBrowserCanvas({
 
       <canvas
         ref={canvasRef}
+        // 默认动作会把焦点移走，键盘输入就到不了上面的代理输入框
+        onMouseDown={(e) => e.preventDefault()}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

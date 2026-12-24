@@ -10,9 +10,6 @@ const folder = vi.hoisted(() => ({ id: 1 }))
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: { id: folder.id } }),
 }))
-vi.mock("@/components/project-management/berth-tasks/group-panel", () => ({
-  GroupPanel: () => <div>GroupPanel</div>,
-}))
 
 const selectTerminal = (id: string | null) =>
   useWorkspaceLayoutStore.setState((state) => ({

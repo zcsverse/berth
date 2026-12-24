@@ -10,9 +10,11 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use super::path::{parse_pptx_path, PptxPath};
+use super::text_edit::{self, Piece};
 use super::xml_util::{
-    escape_xml_text, get_attr, local_name, normalize_hex_color, parse_rels, resolve_ooxml_target,
-    truncate_excerpt,
+    check_font_size, escape_xml_text, expand_empty, first_direct_child, get_attr, local_name,
+    normalize_hex_color, parse_rels, resolve_ooxml_target, scan_direct_children, strip_child_tags,
+    truncate_excerpt, Span,
 };
 use super::zip_io::{rewrite_zip_atomic, write_new_zip_atomic, SafeOoxmlZip};
 use super::{
@@ -23,12 +25,6 @@ use super::{
 const PRESENTATION_XML: &str = "ppt/presentation.xml";
 const PRESENTATION_RELS: &str = "ppt/_rels/presentation.xml.rels";
 const CONTENT_TYPES_XML: &str = "[Content_Types].xml";
-
-#[derive(Debug, Clone, Copy)]
-struct Span {
-    start: usize,
-    end: usize,
-}
 
 #[derive(Debug, Clone)]
 struct SlideEntry {
@@ -197,7 +193,7 @@ fn parse_shape(index: usize, base_offset: usize, sp_xml: &str) -> Result<ShapeIn
     let (text, format) = if let Some(span) = tx_body_span {
         let rel_start = span.start - base_offset;
         let rel_end = span.end - base_offset;
-        parse_tx_body(&sp_xml[rel_start..rel_end])
+        parse_tx_body(&sp_xml[rel_start..rel_end])?
     } else {
         (String::new(), TextFormat::default())
     };
@@ -212,12 +208,9 @@ fn parse_shape(index: usize, base_offset: usize, sp_xml: &str) -> Result<ShapeIn
     })
 }
 
-fn parse_tx_body(tx_xml: &str) -> (String, TextFormat) {
+fn parse_tx_body(tx_xml: &str) -> Result<(String, TextFormat), OfficeError> {
     let mut reader = Reader::from_str(tx_xml);
     let mut buf = Vec::new();
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut current_p: Option<String> = None;
-    let mut in_t = false;
     let mut fmt = TextFormat::default();
     let mut saw_ppr = false;
     let mut saw_rpr = false;
@@ -229,13 +222,6 @@ fn parse_tx_body(tx_xml: &str) -> (String, TextFormat) {
                 let qname = e.name();
                 let lname = local_name(qname.as_ref());
                 match lname {
-                    b"p" => current_p = Some(String::new()),
-                    b"t" => in_t = true,
-                    b"br" => {
-                        if let Some(p) = current_p.as_mut() {
-                            p.push('\n');
-                        }
-                    }
                     b"pPr" if !saw_ppr => {
                         saw_ppr = true;
                         parse_a_ppr(&e, &mut fmt);
@@ -258,11 +244,6 @@ fn parse_tx_body(tx_xml: &str) -> (String, TextFormat) {
                 let qname = e.name();
                 let lname = local_name(qname.as_ref());
                 match lname {
-                    b"br" => {
-                        if let Some(p) = current_p.as_mut() {
-                            p.push('\n');
-                        }
-                    }
                     b"pPr" if !saw_ppr => {
                         saw_ppr = true;
                         parse_a_ppr(&e, &mut fmt);
@@ -281,31 +262,9 @@ fn parse_tx_body(tx_xml: &str) -> (String, TextFormat) {
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) if in_t => {
-                if let Some(p) = current_p.as_mut() {
-                    if let Ok(decoded) = e.decode() {
-                        if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
-                            p.push_str(&unescaped);
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(e)) => {
-                let qname = e.name();
-                let lname = local_name(qname.as_ref());
-                match lname {
-                    b"p" => {
-                        if let Some(p) = current_p.take() {
-                            paragraphs.push(p);
-                        }
-                    }
-                    b"t" => in_t = false,
-                    b"rPr" if in_rpr => {
-                        in_rpr = false;
-                        saw_rpr = true;
-                    }
-                    _ => {}
-                }
+            Ok(Event::End(e)) if in_rpr && local_name(e.name().as_ref()) == b"rPr" => {
+                in_rpr = false;
+                saw_rpr = true;
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -313,7 +272,7 @@ fn parse_tx_body(tx_xml: &str) -> (String, TextFormat) {
         buf.clear();
     }
 
-    (paragraphs.join("\n"), fmt)
+    Ok((paragraph_texts(tx_xml)?.join("\n"), fmt))
 }
 
 fn parse_a_ppr(e: &quick_xml::events::BytesStart<'_>, fmt: &mut TextFormat) {
@@ -647,97 +606,199 @@ fn apply_shape_edit(
         OfficeError::InvalidInput("target shape has no text body (<p:txBody>)".into())
     })?;
 
-    let merged_fmt = merge_text_format(&shape.format, format)?;
-    let effective_text = new_text.unwrap_or(&shape.text);
-    let old_tx = &slide_xml[tx_span.start..tx_span.end];
-    let new_tx = rebuild_tx_body(old_tx, effective_text, &merged_fmt)?;
+    let mut new_tx = slide_xml[tx_span.start..tx_span.end].to_string();
+    if let Some(text) = new_text {
+        new_tx = set_box_text(&new_tx, text)?;
+    }
+    if let Some(format) = format {
+        for span in scan_direct_children(&new_tx, b"p")?.into_iter().rev() {
+            let styled = format_paragraph(&new_tx[span.start..span.end], format)?;
+            new_tx.replace_range(span.start..span.end, &styled);
+        }
+    }
     slide_xml.replace_range(tx_span.start..tx_span.end, &new_tx);
     Ok(())
 }
 
-fn merge_text_format(
-    base: &TextFormat,
-    patch: Option<&TextFormat>,
-) -> Result<TextFormat, OfficeError> {
-    let mut out = base.clone();
-    if let Some(p) = patch {
-        if let Some(b) = p.bold {
-            out.bold = Some(b);
-        }
-        if let Some(i) = p.italic {
-            out.italic = Some(i);
-        }
-        if let Some(sz) = p.font_size_pt {
-            if !sz.is_finite() || sz <= 0.0 || sz > 400.0 {
-                return Err(OfficeError::InvalidInput(format!("invalid fontSizePt: {sz}")));
+/// 段落里算作一个字符的元素。
+const BREAKS: &[(&[u8], char)] = &[(b"br", '\n')];
+const DEFAULT_RPR: &str = r#"<a:rPr lang="zh-CN"/>"#;
+
+fn paragraph_texts(tx_xml: &str) -> Result<Vec<String>, OfficeError> {
+    let spans = scan_direct_children(tx_xml, b"p")?;
+    let text = |span: &Span| {
+        text_edit::segments(&tx_xml[span.start..span.end], BREAKS).map(|segs| text_edit::joined(&segs))
+    };
+    spans.iter().map(text).collect()
+}
+
+/// 改文本框文字：一行对应一段，各段的级别、项目符号与没变的字原样留着。
+fn set_box_text(tx_xml: &str, text: &str) -> Result<String, OfficeError> {
+    let spans = scan_direct_children(tx_xml, b"p")?;
+    let mut out = tx_xml.to_string();
+    if spans.is_empty() {
+        let lines: String =
+            text.split('\n').map(|line| format!("<a:p>{}</a:p>", build_runs(DEFAULT_RPR, line))).collect();
+        let close = out.rfind("</").unwrap_or(out.len());
+        out.insert_str(close, &lines);
+        return Ok(out);
+    }
+    let plan = text_edit::plan_paragraphs(&paragraph_texts(tx_xml)?, text);
+    for (span, pieces) in spans.iter().zip(plan).rev() {
+        let p_xml = &tx_xml[span.start..span.end];
+        let mut replaced = String::new();
+        for piece in pieces {
+            match piece {
+                Piece::Edit(text) => replaced.push_str(&set_paragraph_text(p_xml, &text)?),
+                Piece::Clone(text) => replaced.push_str(&format!(
+                    "<a:p>{}{}</a:p>",
+                    first_direct_child(p_xml, b"pPr").unwrap_or_default(),
+                    build_runs(&paragraph_rpr(p_xml), &text)
+                )),
             }
-            out.font_size_pt = Some(sz);
         }
-        if let Some(c) = &p.color {
-            let hex = normalize_hex_color(c)?;
-            out.color = Some(format!("#{hex}"));
-        }
-        if let Some(a) = p.align {
-            out.align = Some(a);
-        }
+        out.replace_range(span.start..span.end, &replaced);
     }
     Ok(out)
 }
 
-/// 重建 `<p:txBody>`：原样保留 `<a:bodyPr>` 与 `<a:lstStyle>`，替换 `<a:p>` 段落与基础格式。
-fn rebuild_tx_body(
-    old_tx_xml: &str,
-    text: &str,
-    fmt: &TextFormat,
+fn set_paragraph_text(p_xml: &str, text: &str) -> Result<String, OfficeError> {
+    let segs = text_edit::segments(p_xml, BREAKS)?;
+    if segs.is_empty() {
+        if text.is_empty() {
+            return Ok(p_xml.to_string());
+        }
+        let mut out = expand_empty(p_xml);
+        let at = scan_direct_children(&out, b"endParaRPr")?
+            .first()
+            .map(|span| span.start)
+            .or_else(|| out.rfind("</"))
+            .unwrap_or(out.len());
+        out.insert_str(at, &build_runs(&paragraph_rpr(p_xml), text));
+        return Ok(out);
+    }
+    text_edit::replace_text(p_xml, &segs, text, &|seg, text| {
+        if !seg.is_text {
+            // 换行不在 run 里，旁边加字要自带 run
+            let rpr = first_direct_child(&p_xml[seg.span.start..seg.span.end], b"rPr");
+            return Ok(build_runs(&rpr.unwrap_or_default(), text));
+        }
+        if seg.is_field && text.contains('\n') {
+            return Err(OfficeError::InvalidInput(
+                "cannot put a line break inside an auto-updating field".into(),
+            ));
+        }
+        let rpr = seg.run.and_then(|run| first_direct_child(&p_xml[run.start..run.end], b"rPr"));
+        let rpr = rpr.unwrap_or_default();
+        let next_line = format!("</a:t></a:r><a:br>{rpr}</a:br><a:r>{rpr}<a:t>");
+        Ok(format!("<a:t>{}</a:t>", escape_xml_text(text).replace('\n', &next_line)))
+    })
+}
+
+/// 新字用的格式：段内第一个 run 的，空段落用它留的段尾格式。
+fn paragraph_rpr(p_xml: &str) -> String {
+    first_direct_child(p_xml, b"r")
+        .and_then(|run| first_direct_child(&run, b"rPr"))
+        .or_else(|| first_direct_child(p_xml, b"endParaRPr").map(|end| end.replace("a:endParaRPr", "a:rPr")))
+        .unwrap_or_else(|| DEFAULT_RPR.to_string())
+}
+
+fn build_runs(rpr: &str, text: &str) -> String {
+    let runs: Vec<String> = text
+        .split('\n')
+        .map(|line| format!("<a:r>{rpr}<a:t>{}</a:t></a:r>", escape_xml_text(line)))
+        .collect();
+    runs.join(&format!("<a:br>{rpr}</a:br>"))
+}
+
+/// 只改点到的格式项，段内其余格式（字体、超链接、级别、项目符号）不动。
+fn format_paragraph(p_xml: &str, fmt: &TextFormat) -> Result<String, OfficeError> {
+    let mut out = p_xml.to_string();
+    let mut runs = Vec::new();
+    for name in [b"r".as_slice(), b"fld", b"br"] {
+        runs.extend(scan_direct_children(p_xml, name)?);
+    }
+    runs.sort_by_key(|span| std::cmp::Reverse(span.start));
+    for span in runs {
+        let run = expand_empty(&p_xml[span.start..span.end]);
+        let styled = patch_child(&run, "rPr", |rpr| format_rpr(rpr, fmt))?;
+        out.replace_range(span.start..span.end, &styled);
+    }
+    if let Some(align) = fmt.align {
+        let algn = match align {
+            TextAlign::Left => "l",
+            TextAlign::Center => "ctr",
+            TextAlign::Right => "r",
+            TextAlign::Justify => "just",
+        };
+        out = patch_child(&expand_empty(&out), "pPr", |ppr| Ok(set_attrs(ppr, &[("algn", algn.into())])))?;
+    }
+    Ok(out)
+}
+
+/// 改属性子元素；没有就在最前面补一个。
+fn patch_child(
+    elem_xml: &str,
+    name: &str,
+    patch: impl Fn(&str) -> Result<String, OfficeError>,
 ) -> Result<String, OfficeError> {
-    // 保留原始 `<a:bodyPr .../>` 和 `<a:lstStyle .../>`
-    let prefix_end = old_tx_xml
-        .find("<a:p>")
-        .or_else(|| old_tx_xml.find("<a:p "))
-        .or_else(|| old_tx_xml.rfind("</"))
-        .unwrap_or(old_tx_xml.len());
-    let prefix = &old_tx_xml[..prefix_end];
+    let mut out = elem_xml.to_string();
+    if let Some(span) = scan_direct_children(elem_xml, name.as_bytes())?.first() {
+        out.replace_range(span.start..span.end, &patch(&elem_xml[span.start..span.end])?);
+    } else if let Some(open_end) = elem_xml.find('>') {
+        out.insert_str(open_end + 1, &patch(&format!("<a:{name}/>"))?);
+    }
+    Ok(out)
+}
 
-    let algn_attr = fmt.align.map(|a| match a {
-        TextAlign::Left => r#" algn="l""#,
-        TextAlign::Center => r#" algn="ctr""#,
-        TextAlign::Right => r#" algn="r""#,
-        TextAlign::Justify => r#" algn="just""#,
-    });
-    let ppr = match algn_attr {
-        Some(attr) => format!("<a:pPr{attr}/>"),
-        None => String::new(),
-    };
-
-    let mut rpr_attrs = String::from(r#" lang="zh-CN""#);
-    if let Some(sz) = fmt.font_size_pt {
-        let hundredths = (sz * 100.0).round() as u32;
-        rpr_attrs.push_str(&format!(r#" sz="{hundredths}""#));
+fn format_rpr(rpr: &str, fmt: &TextFormat) -> Result<String, OfficeError> {
+    let flag = |on: bool| if on { "1" } else { "0" }.to_string();
+    let mut attrs = Vec::new();
+    if let Some(size) = fmt.font_size_pt {
+        attrs.push(("sz", format!("{}", (check_font_size(size)? * 100.0).round() as u32)));
     }
-    if let Some(b) = fmt.bold {
-        rpr_attrs.push_str(if b { r#" b="1""# } else { r#" b="0""# });
+    if let Some(bold) = fmt.bold {
+        attrs.push(("b", flag(bold)));
     }
-    if let Some(i) = fmt.italic {
-        rpr_attrs.push_str(if i { r#" i="1""# } else { r#" i="0""# });
+    if let Some(italic) = fmt.italic {
+        attrs.push(("i", flag(italic)));
     }
-    let rpr = if let Some(color) = &fmt.color {
+    let mut out = set_attrs(rpr, &attrs);
+    if let Some(color) = &fmt.color {
         let hex = normalize_hex_color(color)?;
-        format!(
-            r#"<a:rPr{rpr_attrs}><a:solidFill><a:srgbClr val="{hex}"/></a:solidFill></a:rPr>"#
-        )
-    } else {
-        format!("<a:rPr{rpr_attrs}/>")
-    };
-
-    let mut paragraphs_xml = String::new();
-    for line in text.split('\n') {
-        let escaped = escape_xml_text(line);
-        paragraphs_xml.push_str(&format!(
-            "<a:p>{ppr}<a:r>{rpr}<a:t>{escaped}</a:t></a:r></a:p>"
-        ));
+        out = strip_child_tags(
+            &expand_empty(&out),
+            &[b"noFill", b"solidFill", b"gradFill", b"blipFill", b"pattFill", b"grpFill"],
+        );
+        // 填充必须排在轮廓 `<a:ln>` 之后、其余子元素之前
+        let at = match scan_direct_children(&out, b"ln")?.first() {
+            Some(ln) => ln.end,
+            None => out.find('>').map_or(out.len(), |end| end + 1),
+        };
+        out.insert_str(at, &format!(r#"<a:solidFill><a:srgbClr val="{hex}"/></a:solidFill>"#));
     }
+    Ok(out)
+}
 
-    Ok(format!("{prefix}{paragraphs_xml}</p:txBody>"))
+/// 设置元素开始标签上的属性，其余属性原样保留。
+fn set_attrs(elem_xml: &str, attrs: &[(&str, String)]) -> String {
+    let mut reader = Reader::from_str(elem_xml);
+    let (tag, close) = match reader.read_event() {
+        Ok(Event::Start(tag)) => (tag, ">"),
+        Ok(Event::Empty(tag)) => (tag, "/>"),
+        _ => return elem_xml.to_string(),
+    };
+    let mut open = format!("<{}", String::from_utf8_lossy(tag.name().as_ref()));
+    for attr in tag.attributes().flatten() {
+        let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+        if !attrs.iter().any(|(name, _)| *name == key) {
+            open.push_str(&format!(" {key}=\"{}\"", String::from_utf8_lossy(&attr.value).replace('"', "&quot;")));
+        }
+    }
+    for (name, value) in attrs {
+        open.push_str(&format!(" {name}=\"{value}\""));
+    }
+    format!("{open}{close}{}", &elem_xml[reader.buffer_position() as usize..])
 }
 
 fn next_numeric_id(haystack: &str, prefix: &str, min_start: u32) -> u32 {
@@ -1077,10 +1138,10 @@ pub fn create(path: &Path, slides: &[PptxCreateSlide]) -> Result<(), OfficeError
       <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:minorFont>
     </a:fontScheme>
     <a:fmtScheme name="Office">
-      <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
-      <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
-      <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
-      <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+      <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+      <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+      <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+      <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
     </a:fmtScheme>
   </a:themeElements>
 </a:theme>"#;

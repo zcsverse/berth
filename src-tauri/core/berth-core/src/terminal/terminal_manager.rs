@@ -7,13 +7,12 @@
 //! it never persists runtime state and never marks a daemon epoch as lost.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use berth_project_core::instance::DataInstance;
-use berth_project_core::tasks::{self, group};
-use berth_term_sdk::berth::{default_endpoint_path, RuntimeBinding, WindowRef};
+use berth_term_sdk::berth::{default_endpoint_path, WindowRef};
 use chrono::Utc;
 use sea_orm::DatabaseConnection;
 
@@ -203,10 +202,6 @@ impl TerminalSessionManager {
             Ok(live) => {
                 // 同项目、同工具、同一明确会话正在运行：返回原终端，前端沿原路径打开 tab。
                 if let Some(session_id) = session_id {
-                    // 一个项目一个群：主目录和 worktree 的终端都在项目群里登记。
-                    let group = tasks::resolve(Path::new(&cwd))
-                        .ok()
-                        .map(|tasks::Scope { main, .. }| (main, group::MAIN_GROUP));
                     if let Some(entry) = live.iter().find(|entry| {
                         if entry.descriptor.status != TerminalStatus::Running
                             || entry.descriptor.folder_id != request.folder_id
@@ -215,18 +210,7 @@ impl TerminalSessionManager {
                         {
                             return false;
                         }
-                        // 初次新建没有启动会话 id；收集器后续确认的当前 id 同样可复用。
-                        let known = group
-                            .as_ref()
-                            .and_then(|(main, group)| {
-                                group::bound_session_id(
-                                    main,
-                                    group,
-                                    entry.descriptor.target_ref.as_deref()?,
-                                )
-                            })
-                            .or_else(|| entry.session_id.clone());
-                        known.as_deref() == Some(session_id.as_str())
+                        entry.session_id.as_deref() == Some(session_id.as_str())
                     }) {
                         return Ok(entry.descriptor.clone());
                     }
@@ -524,25 +508,12 @@ impl TerminalSessionManager {
         Ok(tail)
     }
 
-    /// 共享阅读区只接受本实例唯一、已打开的项目会话，不用 cwd 猜测。
-    pub(crate) async fn session_project_root(&self, session: &str) -> Option<PathBuf> {
-        use berth_project_core::runtime::{classify_session, SessionOwnership};
-        use berth_project_core::service::catalog::{list_catalog, CatalogScope};
-        let (namespace, conn, _) = self.inner.project_database.get()?;
-        let catalog = list_catalog(conn, CatalogScope::All).await.ok()?;
-        match classify_session(session, namespace, &catalog) {
-            SessionOwnership::Project(project) if project.is_open => {
-                Some(PathBuf::from(&project.path))
-            }
-            _ => None,
-        }
-    }
-
-    /// 返回 GUI 选中终端的绑定身份，不读取终端正文。
-    pub async fn current_binding(
+    /// 返回终端的实时绑定身份，供测试核对。
+    #[cfg(test)]
+    pub(crate) async fn current_binding(
         &self,
         terminal_id: &str,
-    ) -> Result<RuntimeBinding, TerminalError> {
+    ) -> Result<berth_term_sdk::berth::RuntimeBinding, TerminalError> {
         let resolved = self.resolve_terminal(terminal_id).await?;
         let terminal = self.connect_terminal(false, Some(terminal_id)).await?;
         pane_for_binding(&terminal, &resolved)

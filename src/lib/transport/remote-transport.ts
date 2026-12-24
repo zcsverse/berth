@@ -53,10 +53,13 @@ export class RemoteTransport implements Transport {
     args?: Record<string, unknown>,
     options?: CallOptions
   ): Promise<T> {
-    if (!options?.signal) {
+    if (!options?.signal && !options?.onCall) {
       return this.bridge.invoke<T>(command, args)
     }
-    return this.bridge.invoke<T>(command, args, { signal: options.signal })
+    return this.bridge.invoke<T>(command, args, {
+      signal: options.signal,
+      onCall: options.onCall,
+    })
   }
 
   async callRaw<T>(

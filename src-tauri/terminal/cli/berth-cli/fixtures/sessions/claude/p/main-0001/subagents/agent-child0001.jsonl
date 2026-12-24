@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "u13", "sessionId": "main-0001", "cwd": "/tmp/p", "timestamp": "2026-01-02T03:04:13.000Z", "message": {"role": "user", "content": "检查 a.txt"}, "isSidechain": true, "agentId": "child0001"}
+{"type": "assistant", "uuid": "a14", "sessionId": "main-0001", "cwd": "/tmp/p", "timestamp": "2026-01-02T03:04:14.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "没问题"}]}}

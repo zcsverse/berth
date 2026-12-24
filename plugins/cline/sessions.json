@@ -3,6 +3,9 @@
   "path": "~/.cline/data/sessions",
   "files": "**/{@path.parent.name}.messages.json",
   "locate": "**/{id}/{id}.messages.json",
+  "locateAlso": [
+    "**/{id}.messages.json"
+  ],
   "records": "/messages",
   "sessionDocument": "{@path.parent.name}.json",
   "session": {
@@ -20,7 +23,13 @@
     "role": "/role",
     "content": "/content",
     "model": "/modelInfo/id",
-    "time": "/ts"
+    "time": "/ts",
+    "injected": {
+      "morePrefixes": [
+        "<mode_notice>",
+        "<SYSTEM_NOTICE>"
+      ]
+    }
   },
   "tools": {
     "run_commands": {
@@ -61,6 +70,41 @@
     "skills": {
       "kind": "skill",
       "title": "/skill"
+    },
+    "run-commands": {
+      "kind": "command",
+      "items": "/commands",
+      "command": ""
+    },
+    "switch_to_act_mode": {
+      "kind": "think"
+    },
+    "team_status": {
+      "kind": "delegate"
+    },
+    "run-js": {
+      "kind": "command"
+    }
+  },
+  "log": {
+    "marks": [
+      {
+        "text": "\"success\":false",
+        "failed": true
+      },
+      {
+        "text": "\"success\":true",
+        "failed": false
+      }
+    ],
+    "children": {
+      "files": "**/*.messages.json",
+      "parent": "@path.parent.name"
+    },
+    "compaction": {
+      "file": "{@path.parent.name}.compaction.json",
+      "after": "/source_message_count",
+      "text": "/messages/0/content"
     }
   }
 }

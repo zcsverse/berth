@@ -1,4 +1,4 @@
-//! 本机数据目录的变动推送：任务 / 群组（空间目录）、插件存储（插件 state 目录）由 CLI、Agent、GUI
+//! 本机数据目录的变动推送：全局专家对话、插件存储（插件 state 目录）由成员进程、CLI、Agent、GUI
 //! 多方写，界面收到 [`DATA_CHANGED_EVENT`] 再重读，不轮询。
 //!
 //! 目录在第一次被读时登记（[`watch`]），之后进程内一直监视；一个 notify 实例承载全部目录。
@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::event_bridge::{emit_event, EventEmitter};
 
-/// 载荷 `{ topics: string[] }`：哪些主题的数据变了（如 `space:12`、`plugin:todos`）。
+/// 载荷 `{ topics: string[] }`：哪些主题的数据变了（如 `global:threads`、`plugin:todos`）。
 pub const DATA_CHANGED_EVENT: &str = "data://changed";
 /// 连续写入停下这么久才推送一次。
 const QUIET: Duration = Duration::from_millis(150);
@@ -23,7 +23,7 @@ const QUIET: Duration = Duration::from_millis(150);
 const MAX_WAIT: Duration = Duration::from_millis(500);
 
 static EMITTER: OnceLock<EventEmitter> = OnceLock::new();
-/// 目录（canonical）→ 主题；同一空间可被多个项目引用。
+/// 目录（canonical）→ 主题。
 static TOPICS: Mutex<Option<HashMap<PathBuf, BTreeSet<String>>>> = Mutex::new(None);
 static WATCHER: Mutex<Option<RecommendedWatcher>> = Mutex::new(None);
 
@@ -33,18 +33,28 @@ pub fn init(emitter: EventEmitter) {
 }
 
 /// 递归监视 `dir`，其下有写入时推送 `topic`。重复登记无副作用；失败只记日志，界面退回切回窗口时重读。
+///
+/// 读数据的命令不等登记完成，所以新登记后推送一次：读完到登记好之间的写入没有事件，靠这次重读补上。
+///
+/// 要扫目录、等锁，会阻塞：在 `rt::spawn_blocking` 里调。
 pub fn watch(dir: &Path, topic: &str) {
+    if register(dir, topic) {
+        push(&BTreeSet::from([topic.to_owned()]));
+    }
+}
+
+/// 返回是不是刚登记上。
+fn register(dir: &Path, topic: &str) -> bool {
     if EMITTER.get().is_none() {
-        return;
+        return false;
     }
     let Ok(dir) = dir.canonicalize() else {
-        return;
+        return false;
     };
     let mut topics = TOPICS.lock().unwrap_or_else(PoisonError::into_inner);
     let topics = topics.get_or_insert_with(HashMap::new);
     if let Some(known) = topics.get_mut(&dir) {
-        known.insert(topic.to_owned());
-        return;
+        return known.insert(topic.to_owned());
     }
     let mut watcher = WATCHER.lock().unwrap_or_else(PoisonError::into_inner);
     if watcher.is_none() {
@@ -52,17 +62,40 @@ pub fn watch(dir: &Path, topic: &str) {
             Ok(created) => *watcher = Some(created),
             Err(error) => {
                 tracing::warn!("[data-watch] watcher unavailable: {error}");
-                return;
+                return false;
             }
         }
     }
     if let Some(watcher) = watcher.as_mut() {
         if let Err(error) = watcher.watch(&dir, RecursiveMode::Recursive) {
             tracing::warn!("[data-watch] cannot watch {}: {error}", dir.display());
-            return;
+            return false;
         }
     }
     topics.insert(dir, BTreeSet::from([topic.to_owned()]));
+    true
+}
+
+fn push(topics: &BTreeSet<String>) {
+    if let (Some(emitter), false) = (EMITTER.get(), topics.is_empty()) {
+        emit_event(emitter, DATA_CHANGED_EVENT, json!({ "topics": topics }));
+    }
+}
+
+/// 在监视的目录与各自的主题。
+pub(crate) fn watched() -> Result<Vec<String>, String> {
+    crate::rt::peek(&TOPICS, |topics| {
+        let mut dirs: Vec<String> = topics
+            .iter()
+            .flatten()
+            .map(|(dir, topics)| {
+                let topics: Vec<&str> = topics.iter().map(String::as_str).collect();
+                format!("{} ({})", dir.display(), topics.join(", "))
+            })
+            .collect();
+        dirs.sort();
+        dirs
+    })
 }
 
 fn start() -> notify::Result<RecommendedWatcher> {
@@ -106,8 +139,17 @@ fn pump(rx: mpsc::Receiver<PathBuf>) {
             }
         }
         let changed = topics_of(&paths);
-        if let (Some(emitter), false) = (EMITTER.get(), changed.is_empty()) {
-            emit_event(emitter, DATA_CHANGED_EVENT, json!({ "topics": changed }));
+        forget_replaced(&paths);
+        push(&changed);
+    }
+}
+
+/// 登记的目录自己被删、被换掉时，系统的监视跟着没了：忘掉它，界面随推送重读时重新登记。
+fn forget_replaced(paths: &[PathBuf]) {
+    let mut topics = TOPICS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(topics) = topics.as_mut() {
+        for path in paths {
+            topics.remove(path);
         }
     }
 }
@@ -134,20 +176,55 @@ mod tests {
     use notify::event::{AccessKind, CreateKind, DataChange, RemoveKind};
 
     #[test]
+    fn registering_pushes_once_and_a_replaced_folder_is_watched_again() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        init(EventEmitter::host(move |_, payload| {
+            let _ = tx.lock().unwrap().send(payload.to_string());
+        }));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("threads");
+        std::fs::create_dir_all(root.join("local")).unwrap();
+        // 等到推送，再等到安静下来：后面的断言不被前一步的余波满足。
+        let pushed = || {
+            let mut seen = false;
+            while let Ok(payload) = rx.recv_timeout(if seen { MAX_WAIT * 2 } else { Duration::from_secs(5) }) {
+                seen |= payload.contains("test:watch");
+            }
+            seen
+        };
+
+        watch(&root, "test:watch");
+        assert!(pushed(), "登记前的写入靠这次重读补上");
+        watch(&root, "test:watch");
+        assert!(rx.recv_timeout(MAX_WAIT).is_err(), "已登记的不再推，否则重读会打转");
+        std::fs::write(root.join("local/x"), "x").unwrap();
+        assert!(pushed());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(pushed());
+        std::fs::create_dir_all(&root).unwrap();
+        watch(&root, "test:watch");
+        assert!(pushed());
+        std::fs::write(root.join("group.db"), "x").unwrap();
+        assert!(pushed(), "重建后的目录要重新监视");
+    }
+
+    #[test]
     fn reads_do_not_count_as_writes() {
         let modify = EventKind::Modify(ModifyKind::Data(DataChange::Any));
         let create = EventKind::Create(CreateKind::File);
         let remove = EventKind::Remove(RemoveKind::File);
-        let db = Path::new("/s/local/groups/group.db");
+        let db = Path::new("/s/group.db");
         // SQLite 读：建删 -wal / -shm、改 -shm
         assert!(read_noise(&db.with_file_name("group.db-wal"), &create));
         assert!(read_noise(&db.with_file_name("group.db-wal"), &remove));
         assert!(read_noise(&db.with_file_name("group.db-shm"), &modify));
         assert!(read_noise(db, &EventKind::Access(AccessKind::Any)));
-        assert!(read_noise(Path::new("/s/local/tasks.json.lock"), &create));
-        // 写入：往 -wal 追加、改主库、改任务文件
+        assert!(read_noise(Path::new("/s/.lock"), &create));
+        // 写入：往 -wal 追加、改主库、改别的文件
         assert!(!read_noise(&db.with_file_name("group.db-wal"), &modify));
         assert!(!read_noise(db, &modify));
-        assert!(!read_noise(Path::new("/s/tasks/10-01-demo/task.md"), &create));
+        assert!(!read_noise(Path::new("/s/groups.json"), &create));
     }
 }

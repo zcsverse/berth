@@ -65,6 +65,7 @@ const TRUST_QUERY_TIMEOUT_MS = 10_000
 const ACP_MODES = {
   "read-only": "read-only",
   "workspace-write": "workspace-write",
+  "auto-review": "agent",
   "danger-full-access": "agent-full-access",
   "bypass-all": "agent-full-access",
 }
@@ -208,8 +209,8 @@ async function prepareSessionHome(
     config,
     ctx.expert?.plugins ?? []
   )
-  // 只有派发的 worker 带 prompt（`-- <prompt>`）：视为信任，跳过 trust 询问框；用户已对该目录做过决定就尊重它。
-  if (ctx.args.includes("--")) {
+  // 定时待办与派发的 worker（带 `-- <prompt>`）没人点确认：视为信任，跳过 trust 询问框；用户已对该目录做过决定就尊重它。
+  if (ctx.unattended || ctx.args.includes("--")) {
     const projects = (config.projects ??= {})
     projects[ctx.paths.cwd] ??= { trust_level: "trusted" }
   }
@@ -287,7 +288,11 @@ async function trustedHooks(
   }
 }
 
-/** Berth hook 写进会话 hooks.json，只信任这几条。不用 --dangerously-bypass-hook-trust：它连项目层 hook 一起放行。 */
+/**
+ * Berth hook 写进会话 hooks.json，返回只信任这几条的配置。不用 --dangerously-bypass-hook-trust：它连项目层 hook 一起放行。
+ * 信任要放进 profile，不放 config.toml：Codex 在工具里再跑的 `codex` 继承同一个 CODEX_HOME 但没有 --profile，
+ * 否则它也会上报，把这个终端的会话和状态换成它自己的。
+ */
 async function writeBerthHooks(
   /** @type {import("berth").LaunchContext} */ ctx,
   /** @type {string} */ home,
@@ -306,13 +311,16 @@ async function writeBerthHooks(
     console.error(
       "launch: codex hook trust query failed; this terminal will not join the Berth group"
     )
-    return
+    return null
   }
-  const config = await readConfig(home)
-  const state = ((config.hooks ??= {}).state ??= {})
-  for (const [key, digest] of trusted)
-    state[key] = { ...state[key], trusted_hash: digest }
-  await writeConfig(home, config)
+  return {
+    state: Object.fromEntries(
+      trusted.map((/** @type {[string, string]} */ [key, digest]) => [
+        key,
+        { trusted_hash: digest },
+      ])
+    ),
+  }
 }
 
 /** 选中的本地插件装进一次性 CODEX_HOME。 */
@@ -340,24 +348,24 @@ async function installPlugins(
 async function writeProfile(
   /** @type {import("berth").LaunchContext} */ ctx,
   /** @type {string} */ home,
-  /** @type {string[]} */ selected
+  /** @type {string[]} */ selected,
+  /** @type {Record<string, any> | null} */ hooks
 ) {
   /** @type {Record<string, any>} */
   const profile = {}
+  if (hooks) profile.hooks = hooks
   const prompt = ctx.expert?.prompt
   if (prompt && prompt.trim()) {
     const path = `${home}/berth-expert-instructions.md`
     await fs.writeText(path, prompt, { mode: 0o600 })
     profile.model_instructions_file = path
   }
-  // Berth 能力索引、专家记忆索引与远程目标环境事实：developer_instructions 追加，不替换 Codex 默认指令。
-  const memory = await memoryIndex(ctx)
+  // 专家记忆索引与远程目标环境事实：developer_instructions 追加，不替换 Codex 默认指令。
+  const memory = ctx.memory
   const remoteEnvFact = ctx.remoteEnv
     ? `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
     : null
-  const developer = [memory?.text, ctx.brief, remoteEnvFact]
-    .filter(Boolean)
-    .join("\n\n")
+  const developer = [memory?.text, remoteEnvFact].filter(Boolean).join("\n\n")
   if (developer) profile.developer_instructions = developer
   // 透明远程工作环境：关闭本地 bwrap/seatbelt 沙箱，避免阻断本机 berth-remote-exec 回环代理连接。
   if (ctx.remoteEnv) {
@@ -369,7 +377,7 @@ async function writeProfile(
     profile.plugins = Object.fromEntries(
       plugins.map((id) => [id, { enabled: selected.includes(id) }])
     )
-  const servers = Object.entries(ctx.expert?.mcp ?? {})
+  const servers = Object.entries(sessionMcp(ctx))
   if (servers.length) {
     profile.mcp_servers = Object.fromEntries(
       servers.map(([name, /** @type {any} */ spec]) => {
@@ -380,6 +388,15 @@ async function writeProfile(
         if (spec.env && Object.keys(spec.env).length) server.env = spec.env
         if (spec.headers && Object.keys(spec.headers).length)
           server.http_headers = spec.headers
+        // Codex 只给 MCP 传 HOME、PATH 等几个变量；Berth 自己的靠 BERTH_* 认数据目录、窗口和所在终端。
+        if (name === "berth")
+          server.env_vars = [
+            ...Object.keys(berth.env.vars).filter((key) =>
+              key.startsWith("BERTH")
+            ),
+            // 群成员的运行时在本脚本之后才设。
+            "BERTH_MEMBER_STATE",
+          ]
         return [name, server]
       })
     )
@@ -525,18 +542,13 @@ async function sweepStaleSessions(
   }
 }
 
-/** 专家记忆资产：`<目录>/MEMORY.md` 索引注入提示词，正文按需经 expert-memory MCP 读。还没有记忆时不注入。 */
-async function memoryIndex(/** @type {import("berth").LaunchContext} */ ctx) {
-  const asset = ctx.assets?.memory?.[0]
-  if (!asset) return null
-  const source = `${asset.path}/MEMORY.md`
-  const text = (await fs.stat(source)) ? await fs.readText(source) : ""
-  return { name: asset.name, source, text: text.trim() }
-}
+/** 本次会话要挂的 MCP（含 Berth 自己的）；旧宿主只有专家的。 */
+const sessionMcp = (/** @type {import("berth").LaunchContext} */ ctx) =>
+  ctx.mcp ?? ctx.expert?.mcp ?? {}
 
 /** 每项资产的实际结果和未识别的目录进启动清单；旧宿主没有 report。 */
 async function reportAssets(/** @type {import("berth").LaunchContext} */ ctx) {
-  const memory = await memoryIndex(ctx)
+  const memory = ctx.memory
   const native = new Set(ctx.expert?.plugins.map((plugin) => plugin.name))
   const source = userCodexHome(ctx)
   const names = (await fs.stat(source)) ? await fs.list(source) : []
@@ -644,7 +656,7 @@ async function assemble(
   ctx.plan({
     expert: expert?.id ?? null,
     skills: expert ? expert.skills.map((skill) => skill.name) : [],
-    mcp: expert ? Object.keys(expert.mcp) : [],
+    mcp: Object.keys(sessionMcp(ctx)),
   })
   const selected = await prepareSessionHome(ctx, home, terminal)
   const catalogPath = await writeProviderCatalog(ctx, home)
@@ -661,8 +673,8 @@ async function assemble(
   }
   await installPlugins(selected, env)
   // 终端状态 hook 只给终端会话；群组 ACP 成员的状态由运行时直接收发。
-  if (terminal) await writeBerthHooks(ctx, home, env)
-  const profile = await writeProfile(ctx, home, selected)
+  const hooks = terminal ? await writeBerthHooks(ctx, home, env) : null
+  const profile = await writeProfile(ctx, home, selected, hooks)
   await reportAssets(ctx)
   const args = [
     // app-server 不接受 --profile：ACP 模式把 profile 合并进会话 config.toml（会话目录本就只给这一次用）。
@@ -690,6 +702,7 @@ export default {
     const sandbox = inputs.sandbox
     if (sandbox === "bypass-all")
       args.push("--dangerously-bypass-approvals-and-sandbox")
+    else if (sandbox === "auto-review") args.push("--approve-for-me")
     else if (sandbox !== undefined) args.push("--sandbox", String(sandbox))
     const model = textInput(inputs, "model")
     if (model) args.push("-m", model)
@@ -727,7 +740,8 @@ export default {
             i += 1
             continue
           }
-          if (arg.startsWith("--sandbox=")) continue
+          if (arg.startsWith("--sandbox=") || arg === "--approve-for-me")
+            continue
           passthrough.push(arg)
         }
       }

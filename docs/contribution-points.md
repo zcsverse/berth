@@ -22,13 +22,13 @@ Berth 插件（`$BERTH_HOME/tools/<id>/`）只能往本表列出的位置接入�
 | `agent.providerInjection` | `…providerInjection` | 模型服务商注入环境变量（`berth-tool-core/src/provider_injection.rs`） |
 | `agent.logins` | `…logins` | 设置页登录凭证卡（`src-tauri/src/model_provider/login.rs`） |
 | `agent.capabilityStores` | `…capabilityStores` | 设置页 Skills / MCP 状态（`src-tauri/src/tool/agent_projection.rs`） |
-| `agent.promptInput` | `…promptInput` | 协作派发的首条 prompt（`berth group spawn`、宿主启动时交给 `launch.js` 的输入） |
+| `agent.promptInput` | `…promptInput` | 首条 prompt（宿主启动时交给 `launch.js` 的输入） |
 | `agent.interruptKey` | `…interruptKey` | 终端打断键（`src/lib/terminal/agent-panes.ts`） |
-| `agent.acp` | `…acp`（布尔）+ `launch.js` 导出 `acp(ctx)` | 能否进群当 ACP 成员（`berth group join --acp`，`src-tauri/project/berth-group/src/acp.rs`） |
-| `guide` | `usage.md` | 设置页「工具」详情、`berth tools show <id>`；非 Agent 插件启用时列进 `berth guide --brief`，各 Agent 的 `launch.js` 把它（`ctx.brief`）追加进系统提示词 |
+| `agent.acp` | `…acp`（布尔）+ `launch.js` 导出 `acp(ctx)` | 能否在专家对话里当 ACP 成员（`src-tauri/project/berth-group/src/acp.rs`） |
+| `guide` | `usage.md` | 设置页「工具」详情、`berth tools show <id>`；Agent 用 `berth tools list` 找到它（内置 skill `berth` 指过去），启动时不注入 |
 | `preview` | `extensions["org.berth.preview"]`：`extensions`（后缀）、`argv`、`protocol`、可选 `script`（包内文件） | 第三方格式或自定义文件标签页实时预览（`src-tauri/src/preview_watch/`）；`.docx`/`.pptx`/`.xlsx` 默认已由内置 Office 查看器处理 |
 | `office.actions` | `extensions["org.berth.office.actions"]`：动作数组 `[{ id, label, icon?, extensions, script?, argv?, paramsSchema? }]` | 内置 Office 文档查看器工具栏动作（`src-tauri/core/berth-core/src/commands/office.rs`、`src/components/files/office/office-toolbar.tsx`） |
-| `extract` | `extensions["org.berth.extract"]`：`extensions`、`argv` | 当前文档文本抽取，给 Agent 的上下文（`workspace_state/current_document.rs`） |
+| `extract` | `extensions["org.berth.extract"]`：`extensions`、`argv` | 文件转文字，`berth_list` 据此给 Agent 一份能直接读的文字版（`workspace_state/extract.rs`） |
 | `install` | `extensions["org.berth.install"]`：`bin`、`paths.unix/windows`、`version`，可选 `update`、`latest`；包内 `install.sh` / `install.ps1` | 预览缺程序时的一键安装；设置 → 工具 的安装状态、检查更新与更新（`commands/preview_tools.rs`） |
 | `view` | `contributes.view`：`id`、`title`、`icon`、`location`（`sidebar` / `tab`）、`script`（第 1 层）或 `page`（第 2 层，只在侧栏） | 侧栏活动栏入口与原生渲染（`src-tauri/src/commands/plugin_views.rs`、`src/components/plugins/plugin-view-panel.tsx`），页面在 `plugin-page-frame.tsx`；视图数据格式见 `docs/plugin-architecture.md` §4.1，调试用 `berth tools call <id> <脚本> --hook render` |
 | `editor` | `contributes.editor`：`id`、`title`、`suffixes`、`page`，可选 `new`、`embed` | 按后缀接管文件标签页（`src/components/files/viewers/registry.tsx` 的 `PluginEditorViewer`）、新建文件菜单、Markdown 嵌入（`src/lib/plugins/plugin-embed.ts`）；页面资源 `berth-plugin` 协议（`plugin_views.rs` `page_asset`）；约定见 `docs/plugin-architecture.md` §2.4、§4.2 |
@@ -110,8 +110,8 @@ tools/aider/
 ```
 
 `tool.json` 声明身份与 `org.berth.agent`，`requires` / `permissions` 写用到的命名空间；`launchbar.json`
-声明控件（选项可加 `"unattended": "<取值>"`：任务定时无人值守启动时用这个值，一项都没声明的 Agent 不能设定时，
-见 `commands/launchbar.rs` `unattended_inputs`）；`launch.js` 默认导出 `{ args, isNativePlugin, launch }` 钩子。
+声明控件（选项可加 `"unattended": "<取值>"`：定时待办启动时没选这一项就用它，选自动审查而不是跳过审批的那一档，
+见 `berth-plugin-api/src/agent.rs` `fill_unattended`）；`launch.js` 默认导出 `{ args, isNativePlugin, launch }` 钩子。
 宿主先按 `launchbar.json` 校验输入、读好专家与服务商，插件只写「取值 → 目标 CLI argv」与专家资产投递。
 完整例子、`ctx` 字段与调试方法见 `docs/plugin-development.md` §4。会话列表、用量、服务商注入等再按上表加
 `org.berth.agent` 的键。
@@ -174,7 +174,7 @@ berth tools check aider
 
 | 能力 | 现状 | 计划 |
 |---|---|---|
-| PDF 文本抽取 | `current_document.rs` 写死 `pdftotext` | 按需改走 `extract` |
+| PDF 文本抽取 | `workspace_state/extract.rs` 写死 `pdftotext` | 按需改走 `extract` |
 | 启动栏选项来源 | `optionsFrom`：`experts`、`projectSessions`、`providerModels`、`providerVendor` | 按需 |
 
 前端按 Berth 的文档格式目录把 docx / xlsx / pptx 归为 Office 文档（标签页类型、拾取单元 `office`），默认由内置 Office 查看器处理，并通过 `org.berth.office.actions` 挂载启用的插件工具栏动作；第三方格式预览与文本抽取由上面的 `preview` / `extract` / `install` 声明决定。

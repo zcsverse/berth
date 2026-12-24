@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::path::{col_index_to_letters, parse_a1_ref, parse_xlsx_path, XlsxPath};
 use super::xml_util::{
     escape_xml_attr, escape_xml_text, get_attr, local_name, parse_rels, resolve_ooxml_target,
-    truncate_excerpt,
+    text_of, truncate_excerpt,
 };
 use super::zip_io::{rewrite_zip_atomic, write_new_zip_atomic, SafeOoxmlZip};
 use super::{
@@ -99,13 +99,9 @@ fn read_shared_strings(zip: &mut SafeOoxmlZip) -> Result<Vec<String>, OfficeErro
                 b"t" if current.is_some() => in_t = true,
                 _ => {}
             },
-            Ok(Event::Text(e)) if in_t => {
-                if let Some(s) = current.as_mut() {
-                    if let Ok(decoded) = e.decode() {
-                        if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
-                            s.push_str(&unescaped);
-                        }
-                    }
+            Ok(event @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) if in_t => {
+                if let (Some(s), Some(text)) = (current.as_mut(), text_of(&event)) {
+                    s.push_str(&text);
                 }
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
@@ -157,12 +153,8 @@ fn parse_sheet_cells(sheet_xml: &str, shared: &[String]) -> Result<Vec<CellEntry
                 b"t" if cur_ref.is_some() => in_t = true,
                 _ => {}
             },
-            Ok(Event::Text(e)) if in_v || in_t => {
-                if let Ok(decoded) = e.decode() {
-                    if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
-                        cur_val.push_str(&unescaped);
-                    }
-                }
+            Ok(event @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) if in_v || in_t => {
+                cur_val.push_str(&text_of(&event).unwrap_or_default());
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
                 b"v" => in_v = false,

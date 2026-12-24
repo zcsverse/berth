@@ -6,7 +6,6 @@ vi.mock("@/lib/transport", () => ({
   getTransport: () => ({ call }),
 }))
 
-import { listBerthTasks } from "@/lib/agent/berth-tasks"
 import { runtimeBridgeOperation } from "./runtime-bridge"
 
 describe("runtime bridge", () => {
@@ -22,13 +21,13 @@ describe("runtime bridge", () => {
     })
 
     await expect(
-      runtimeBridgeOperation({ method: "task.list", folderId: 77 })
+      runtimeBridgeOperation({ method: "knowledge.snapshot", folderId: 77 })
     ).resolves.toEqual({
       ok: false,
       error: {
         kind: "database_error",
         message: "migration error: Folder 77 not found",
-        method: "task.list",
+        method: "knowledge.snapshot",
       },
     })
   })
@@ -51,25 +50,6 @@ describe("runtime bridge", () => {
           params: { includeTasks: true },
           folderId: 3,
           timeoutMs: 30_000,
-        },
-      },
-      { device: undefined }
-    )
-  })
-
-  it("routes task list through folderId", async () => {
-    call.mockResolvedValue({ ok: true, result: {}, meta: {} })
-
-    await listBerthTasks(42)
-
-    expect(call).toHaveBeenCalledWith(
-      "runtime_bridge_operation",
-      {
-        args: {
-          method: "task.list",
-          params: {},
-          folderId: 42,
-          timeoutMs: null,
         },
       },
       { device: undefined }

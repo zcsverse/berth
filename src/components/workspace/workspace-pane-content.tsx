@@ -161,6 +161,7 @@ export function WorkspacePaneContent({
         return (
           <div
             key={tabId}
+            data-reading-tab={tabId}
             className={cn(
               "h-full w-full flex-col",
               visible ? "flex" : "hidden"

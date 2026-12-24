@@ -1,3 +1,4 @@
+use crate::call_steps::{TimedOutput, TimedSend};
 use serde::Deserialize;
 
 use crate::app_error::AppCommandError;
@@ -17,7 +18,7 @@ const GITHUB_ACCOUNTS_KEY: &str = "github_accounts";
 async fn run_git_version(git_path: &str) -> Result<GitDetectResult, AppCommandError> {
     let output = crate::platform::process::tokio_command(git_path)
         .arg("--version")
-        .output()
+        .timed_output()
         .await
         .map_err(|_| AppCommandError::not_found(format!("Cannot execute git at: {git_path}")))?;
 
@@ -52,7 +53,7 @@ async fn detect_git_path() -> Option<String> {
 
     let output = crate::platform::process::tokio_command(which_cmd)
         .arg("git")
-        .output()
+        .timed_output()
         .await
         .ok()?;
 
@@ -258,7 +259,7 @@ pub async fn validate_github_token(
         .header("Authorization", format!("Bearer {trimmed_token}"))
         .header("User-Agent", "berth")
         .header("Accept", "application/vnd.github+json")
-        .send()
+        .timed_send()
         .await
         .map_err(|e| {
             AppCommandError::network("Failed to connect to GitHub API").with_detail(e.to_string())

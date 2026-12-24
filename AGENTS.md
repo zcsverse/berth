@@ -2,9 +2,9 @@
 
 ## 验证
 
-- 开发态由用户常驻 `pnpm dev` + `pnpm electron:start`（Electron 壳负责窗口、内置浏览器、更新、剪贴板等原生能力，并拉起承载业务的 `berth-desktop-host`）；不另起、不杀。
-- 编译与运行输出：`berth terminal capture -t <dev 终端> --lines 60`。不对 workspace 并行或全量跑 cargo；单 crate 用 `CARGO_BUILD_JOBS=4 cargo check|test -p <crate>`（如 `berth-desktop-host`、`berth-core`、`berth-cli`）。
-- 可以跑：单文件 `pnpm vitest run <file>`、`pnpm exec eslint <file>`、`node --test electron/*.test.cjs`、单 crate `cargo check|test -p <crate>`、pytest。一次一个。
+- 开发态由用户常驻 `pnpm dev` + `pnpm electron:start`（Electron 壳负责窗口、内置浏览器、更新、剪贴板等原生能力，并拉起承载业务的 `berth-desktop-host`）；保存 `src-tauri/` 源码会自动增量编译并热替换宿主，保存 `electron/*.cjs` 会重启 Electron；不另起、不杀。
+- 编译与运行输出：`berth terminal capture -t <dev 终端> --lines 60`。不对 workspace 并行或全量跑 cargo；单 crate 用 `scripts/cargo-scoped check|test -p <crate>`（在 `src-tauri/` 下是 `../scripts/cargo-scoped`），不直接跑 `cargo`：编译留在 Agent 终端里，内存压力高时 systemd-oomd 会连对话一起杀（如 `berth-desktop-host`、`berth-core`、`berth-cli`）。
+- 可以跑：单文件 `pnpm vitest run <file>`、`pnpm exec eslint <file>`、`node --test electron/*.test.cjs`、单 crate `scripts/cargo-scoped check|test -p <crate>`、pytest。一次一个。
 - 打包与预览：`pnpm build` 静态导出后用 `pnpm electron:pack:linux` / `pnpm electron:build:linux`（由 `electron/scripts/prepare-host.cjs` 准备 `berth-desktop-host`、`berth-cli` 与 `out/`）。
 - worktree 里只跑 pytest、`git diff --check`、`scripts/dev-trial cargo check|test -p <crate>`；运行时验证用 `scripts/dev-trial` 合进 dev 测。
 - 细则：`docs/verification.md`。

@@ -1,7 +1,6 @@
-use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 
 use berth_project_core::entities::conversation::ConversationKind;
@@ -17,27 +16,7 @@ pub use berth_project_core::service::conversation_service::{
     create, create_chat, create_with_delegation,
 };
 
-/// Manual rename: set the title AND lock it. Once locked, the per-turn
-/// auto-title backfill ([`refresh_auto_title`]) leaves this row alone, so the
-/// user's hand-picked name survives every subsequent session-file parse.
-pub async fn update_title(
-    conn: &DatabaseConnection,
-    conversation_id: i32,
-    title: String,
-) -> Result<(), DbError> {
-    let conv = conversation::Entity::find_by_id(conversation_id)
-        .one(conn)
-        .await?
-        .ok_or_else(|| DbError::Migration(format!("Conversation not found: {conversation_id}")))?;
-    let mut active: conversation::ActiveModel = conv.into();
-    active.title = Set(Some(title));
-    active.title_locked = Set(true);
-    active.updated_at = Set(Utc::now());
-    active.update(conn).await?;
-    Ok(())
-}
-
-/// Auto-derive counterpart to [`update_title`]: write `title` ONLY when the row
+/// Auto title refresh: write `title` ONLY when the row
 /// is not user-locked and the value actually changed. Never sets `title_locked`
 /// (the title stays eligible for future auto-refreshes, e.g. when an agent like
 /// OpenCode regenerates its own session title) and deliberately does NOT bump
@@ -47,8 +26,7 @@ pub async fn update_title(
 ///
 /// Implemented as a single conditional UPDATE (`... WHERE id = ? AND
 /// title_locked = false AND (title IS NULL OR title <> ?)`) so the lock/equality
-/// checks and the write are atomic: a manual rename ([`update_title`], which
-/// sets `title_locked = true`) that lands between a would-be read and the write
+/// checks and the write are atomic: a lock that lands between a would-be read and the write
 /// can never be clobbered, because the lock predicate is re-evaluated at write
 /// time by the database. A non-existent row simply matches nothing (`false`).
 pub async fn refresh_auto_title(
@@ -73,71 +51,6 @@ pub async fn refresh_auto_title(
         .exec(conn)
         .await?;
     Ok(res.rows_affected > 0)
-}
-
-/// Pin or unpin a conversation. Sets `pinned_at = now()` when pinning, `NULL`
-/// when unpinning. Only the `pinned_at` column is written — `updated_at` is
-/// deliberately left untouched (SeaORM updates only the `Set` field), because
-/// pinning is a view preference, not conversation activity, and must not float
-/// the row to the top of a recency-sorted sidebar (same reasoning as
-/// [`refresh_auto_title`]). The sidebar's "Pinned" section orders by `pinned_at`
-/// descending, so a freshly pinned conversation jumps to the top.
-pub async fn update_pin(
-    conn: &DatabaseConnection,
-    conversation_id: i32,
-    pinned: bool,
-) -> Result<(), DbError> {
-    let conv = conversation::Entity::find_by_id(conversation_id)
-        .one(conn)
-        .await?
-        .ok_or_else(|| DbError::Migration(format!("Conversation not found: {conversation_id}")))?;
-    let mut active: conversation::ActiveModel = conv.into();
-    active.pinned_at = Set(pinned.then(Utc::now));
-    active.update(conn).await?;
-    Ok(())
-}
-
-/// Persist the agent session id (`external_id`) for a conversation as a single
-/// conditional UPDATE guarded on `deleted_at IS NULL`. A soft-deleted (or
-/// missing) row matches nothing and the call is a silent no-op — it returns Ok
-/// either way, since every caller treats "no live row" as nothing to do.
-///
-/// The `deleted_at IS NULL` guard matters because `SessionStarted` writes are
-/// not serialized against deletes: a conversation can be soft-deleted while its
-/// ACP connection stays live and bound (delete only soft-marks the row; it does
-/// not disconnect the agent). A fork in particular emits `SessionStarted{S2}`
-/// whose lifecycle handler calls this with the still-bound `conversation_id`;
-/// without the guard that late write would re-point a deleted row's session id
-/// from S1 to S2 and bump `updated_at`, half-resurrecting an invisible row.
-/// Writing `WHERE id = ? AND deleted_at IS NULL` makes such a stale event a
-/// no-op. (Fork's own current-row re-point in `persist_fork_outcome` is guarded
-/// the same way.)
-pub async fn update_external_id(
-    conn: &DatabaseConnection,
-    conversation_id: i32,
-    external_id: String,
-) -> Result<(), DbError> {
-    use sea_orm::sea_query::Expr;
-    conversation::Entity::update_many()
-        .col_expr(conversation::Column::ExternalId, Expr::value(external_id))
-        .col_expr(conversation::Column::UpdatedAt, Expr::value(Utc::now()))
-        .filter(conversation::Column::Id.eq(conversation_id))
-        .filter(conversation::Column::DeletedAt.is_null())
-        .exec(conn)
-        .await?;
-    Ok(())
-}
-
-pub async fn soft_delete(conn: &DatabaseConnection, conversation_id: i32) -> Result<(), DbError> {
-    let conv = conversation::Entity::find_by_id(conversation_id)
-        .filter(conversation::Column::DeletedAt.is_null())
-        .one(conn)
-        .await?
-        .ok_or_else(|| DbError::Migration(format!("Conversation not found: {conversation_id}")))?;
-    let mut active: conversation::ActiveModel = conv.into();
-    active.deleted_at = Set(Some(Utc::now()));
-    active.update(conn).await?;
-    Ok(())
 }
 
 fn parse_agent_type(s: &str) -> Result<AgentType, DbError> {
@@ -176,7 +89,7 @@ fn conv_to_summary(r: conversation::Model) -> Result<DbConversationSummary, DbEr
 
 /// Backfill each summary's `child_count` with its number of direct, non-deleted
 /// delegation children using ONE `GROUP BY` aggregate over the whole set (never
-/// per-row — no N+1). `child_count > 0` iff `list_children` would return rows
+/// per-row — no N+1). `child_count > 0` iff the row has live children
 /// (same `parent_id == id AND deleted_at IS NULL` predicate), so the sidebar
 /// chevron neither expands to nothing nor hides a real subtree. No-op on an
 /// empty slice (avoids an `IN ()`).
@@ -321,29 +234,6 @@ pub async fn project_agent_session_identity_rows(
         .collect()
 }
 
-/// 批量按 `external_id` 查找未软删会话的本地 `conversation.id`（供首页会话概览一次附带，
-/// 避免前端对每个会话逐条发 `resolve_project_agent_session`）。
-pub async fn find_live_ids_by_external_ids(
-    conn: &DatabaseConnection,
-    external_ids: &[String],
-) -> Result<std::collections::HashMap<String, i32>, DbError> {
-    if external_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let rows = conversation::Entity::find()
-        .filter(conversation::Column::DeletedAt.is_null())
-        .filter(conversation::Column::ExternalId.is_in(external_ids.iter().cloned()))
-        .all(conn)
-        .await?;
-    let mut map = std::collections::HashMap::with_capacity(rows.len());
-    for row in rows {
-        if let Some(ext) = row.external_id {
-            map.entry(ext).or_insert(row.id);
-        }
-    }
-    Ok(map)
-}
-
 /// Look up a child conversation by its `delegation_call_id` (the broker's
 /// `task_id`). Returns `Ok(None)` when no row matches — used by the broker's
 /// `ChildStatusLookup` DB fallback to recover a delegation task's terminal
@@ -360,50 +250,6 @@ pub async fn get_by_delegation_call_id(
         .one(conn)
         .await?;
     conv.map(conv_to_summary).transpose()
-}
-
-pub async fn list_by_folder(
-    conn: &DatabaseConnection,
-    folder_id: i32,
-    agent_type: Option<AgentType>,
-    search: Option<String>,
-    sort_by: Option<String>,
-) -> Result<Vec<DbConversationSummary>, DbError> {
-    let mut query = conversation::Entity::find()
-        .filter(conversation::Column::FolderId.eq(folder_id))
-        .filter(conversation::Column::DeletedAt.is_null());
-
-    // Filter by agent_type
-    if let Some(ref at) = agent_type {
-        let at_str = serde_json::to_value(at)
-            .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default();
-        query = query.filter(conversation::Column::AgentType.eq(at_str));
-    }
-
-    // Search by title
-    if let Some(ref s) = search {
-        if !s.is_empty() {
-            query = query.filter(conversation::Column::Title.contains(s));
-        }
-    }
-
-    // Sort
-    query = match sort_by.as_deref() {
-        Some("oldest") => query.order_by_asc(conversation::Column::CreatedAt),
-        _ => query.order_by_desc(conversation::Column::CreatedAt),
-    };
-
-    let rows = query.all(conn).await?;
-
-    let mut summaries: Vec<DbConversationSummary> = rows
-        .into_iter()
-        .map(conv_to_summary)
-        .collect::<Result<_, _>>()?;
-    fill_child_counts(conn, &mut summaries).await?;
-
-    Ok(summaries)
 }
 
 /// List conversations across folders. When `folder_ids` is `None`, queries all
@@ -487,39 +333,11 @@ pub async fn list_all(
     Ok(summaries)
 }
 
-/// List delegation children of a single parent conversation, newest first
-/// (`created_at` DESC), matching the sidebar's newest-on-top ordering so a
-/// freshly-spawned sub-agent surfaces right under its parent. The only other
-/// consumer (`inject_delegation_meta`) keys these by `parent_tool_use_id` and
-/// is order-agnostic. Returns rows where `parent_id == parent_conversation_id`.
-/// Soft-deleted children are filtered out so a removed sub-session stays hidden
-/// in the parent's tool-call view too.
-pub async fn list_children(
-    conn: &DatabaseConnection,
-    parent_conversation_id: i32,
-) -> Result<Vec<DbConversationSummary>, DbError> {
-    let rows = conversation::Entity::find()
-        .filter(conversation::Column::ParentId.eq(parent_conversation_id))
-        .filter(conversation::Column::DeletedAt.is_null())
-        .order_by_desc(conversation::Column::CreatedAt)
-        // Explicit id tie-break so same-timestamp siblings are deterministic and
-        // match the frontend re-sort (which tie-breaks id DESC): the raw fetch
-        // snapshot and a live-inserted child then land in the same order.
-        .order_by_desc(conversation::Column::Id)
-        .all(conn)
-        .await?;
-    let mut summaries: Vec<DbConversationSummary> = rows
-        .into_iter()
-        .map(conv_to_summary)
-        .collect::<Result<_, _>>()?;
-    fill_child_counts(conn, &mut summaries).await?;
-    Ok(summaries)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
+    use crate::db::test_helpers::{fresh_in_memory_db, seed_folder, soft_delete, update_title};
+    use sea_orm::{ActiveModelTrait, Set};
     use crate::models::delegation::DelegationLink;
 
     #[tokio::test]
@@ -635,78 +453,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_children_returns_only_matching_parent() {
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/codeg-list-children-only").await;
-        let (parent_a, child_a) = seed_parent_with_child(&db.conn, folder).await;
-        let (_parent_b, _child_b) = seed_parent_with_child(&db.conn, folder).await;
-
-        let rows = list_children(&db.conn, parent_a).await.expect("list");
-        assert_eq!(
-            rows.len(),
-            1,
-            "expected 1 child of parent_a, got {}",
-            rows.len()
-        );
-        assert_eq!(rows[0].id, child_a);
-        assert_eq!(rows[0].parent_id, Some(parent_a));
-    }
-
-    #[tokio::test]
-    async fn list_children_orders_newest_first() {
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/codeg-list-children-order").await;
-        let parent = create(
-            &db.conn,
-            folder,
-            AgentType::new("claude_code"),
-            Some("P".into()),
-            None,
-        )
-        .await
-        .expect("parent");
-        // Two children created oldest → newest under the same parent.
-        let first = create_with_delegation(
-            &db.conn,
-            folder,
-            AgentType::new("codex"),
-            Some("first".into()),
-            None,
-            Some(DelegationLink {
-                parent_conversation_id: parent.id,
-                parent_tool_use_id: "tu-1".into(),
-                delegation_call_id: "call-1".into(),
-            }),
-        )
-        .await
-        .expect("first child");
-        let second = create_with_delegation(
-            &db.conn,
-            folder,
-            AgentType::new("codex"),
-            Some("second".into()),
-            None,
-            Some(DelegationLink {
-                parent_conversation_id: parent.id,
-                parent_tool_use_id: "tu-2".into(),
-                delegation_call_id: "call-2".into(),
-            }),
-        )
-        .await
-        .expect("second child");
-
-        // The sidebar shows sub-sessions newest-first so a freshly-spawned
-        // sub-agent surfaces right under its parent.
-        let rows = list_children(&db.conn, parent.id).await.expect("list");
-        let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
-        assert_eq!(
-            ids,
-            vec![second.id, first.id],
-            "newest child must come first"
-        );
-    }
-
-    #[tokio::test]
     async fn child_count_reflects_direct_children() {
         let db = fresh_in_memory_db().await;
         let folder = seed_folder(&db, "/tmp/codeg-child-count-direct").await;
@@ -720,17 +466,16 @@ mod tests {
         let parent_row = roots.iter().find(|r| r.id == parent).expect("parent row");
         assert_eq!(parent_row.child_count, 1, "parent has one delegation child");
 
-        let children = list_children(&db.conn, parent).await.expect("children");
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].id, child);
-        assert_eq!(children[0].child_count, 0, "leaf child has no children");
+        let children = list_all(&db.conn, None, None, None, None, true).await.expect("children");
+        let child_row = children.iter().find(|r| r.id == child).expect("child row");
+        assert_eq!(child_row.child_count, 0, "leaf child has no children");
     }
 
     #[tokio::test]
     async fn child_count_counts_grandchildren_for_nested_chevron() {
         let db = fresh_in_memory_db().await;
         let folder = seed_folder(&db, "/tmp/codeg-child-count-nested").await;
-        let (parent, child) = seed_parent_with_child(&db.conn, folder).await;
+        let (_, child) = seed_parent_with_child(&db.conn, folder).await;
 
         // Delegate a grandchild from the child so the child itself becomes
         // expandable one level down.
@@ -750,9 +495,9 @@ mod tests {
         .await
         .expect("grandchild");
 
-        // list_children(parent) must report the child's OWN child_count (1) so
+        // The full listing must report the child's OWN child_count (1) so
         // the recursive chevron appears on the nested row.
-        let children = list_children(&db.conn, parent).await.expect("children");
+        let children = list_all(&db.conn, None, None, None, None, true).await.expect("children");
         let child_row = children.iter().find(|r| r.id == child).expect("child row");
         assert_eq!(child_row.child_count, 1, "child has one grandchild");
     }
@@ -768,7 +513,7 @@ mod tests {
             .expect("soft delete child");
 
         // A removed sub-session must not keep the parent's chevron alive: the
-        // aggregate filters deleted_at IS NULL, matching list_children.
+        // aggregate filters deleted_at IS NULL.
         let roots = list_all(&db.conn, None, None, None, None, false)
             .await
             .expect("list");
@@ -776,70 +521,6 @@ mod tests {
         assert_eq!(
             parent_row.child_count, 0,
             "soft-deleted child must not be counted"
-        );
-    }
-
-    #[tokio::test]
-    async fn update_pin_sets_and_clears_without_bumping_updated_at() {
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/codeg-update-pin").await;
-        let conv = create(
-            &db.conn,
-            folder,
-            AgentType::new("claude_code"),
-            Some("c".into()),
-            None,
-        )
-        .await
-        .expect("create");
-
-        // Freshly created rows are unpinned, and the summary projection carries
-        // the field through (conv_to_summary mapping).
-        let before = get_by_id(&db.conn, conv.id).await.expect("get before");
-        assert!(
-            before.pinned_at.is_none(),
-            "new conversation must be unpinned"
-        );
-        let updated_at_before = before.updated_at;
-
-        // Pin → pinned_at populated; updated_at must NOT move (pin is a view
-        // preference, not activity).
-        update_pin(&db.conn, conv.id, true).await.expect("pin");
-        let pinned = get_by_id(&db.conn, conv.id).await.expect("get pinned");
-        assert!(
-            pinned.pinned_at.is_some(),
-            "pinned_at must be set after pin"
-        );
-        assert_eq!(
-            pinned.updated_at, updated_at_before,
-            "pinning must not bump updated_at"
-        );
-
-        // Unpin → pinned_at cleared back to NULL; updated_at still unchanged.
-        update_pin(&db.conn, conv.id, false).await.expect("unpin");
-        let unpinned = get_by_id(&db.conn, conv.id).await.expect("get unpinned");
-        assert!(
-            unpinned.pinned_at.is_none(),
-            "pinned_at must clear after unpin"
-        );
-        assert_eq!(
-            unpinned.updated_at, updated_at_before,
-            "unpinning must not bump updated_at"
-        );
-    }
-
-    #[tokio::test]
-    async fn list_children_excludes_soft_deleted() {
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/codeg-list-children-soft-del").await;
-        let (parent, child) = seed_parent_with_child(&db.conn, folder).await;
-
-        soft_delete(&db.conn, child).await.expect("soft delete");
-
-        let rows = list_children(&db.conn, parent).await.expect("list");
-        assert!(
-            rows.is_empty(),
-            "soft-deleted child must not appear: {rows:?}"
         );
     }
 
@@ -876,113 +557,6 @@ mod tests {
         let summary = get_by_id(&db.conn, row.id).await.expect("get");
         assert_eq!(summary.title.as_deref(), Some("My name"));
         assert!(summary.title_locked, "manual rename must lock the title");
-    }
-
-    #[tokio::test]
-    async fn update_external_id_skips_soft_deleted_row() {
-        // A late/stale `SessionStarted` write — e.g. a fork's SessionStarted{S2}
-        // landing after the user deleted the conversation — must NOT mutate a
-        // soft-deleted row. `update_external_id` is guarded on `deleted_at IS
-        // NULL`, so it is a silent no-op: the deleted row keeps its old
-        // external_id and is never half-resurrected.
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/codeg-extid-deleted").await;
-        let row = create(
-            &db.conn,
-            folder,
-            AgentType::new("claude_code"),
-            Some("Doomed".into()),
-            None,
-        )
-        .await
-        .expect("create");
-        update_external_id(&db.conn, row.id, "session-S1".into())
-            .await
-            .expect("seed external_id");
-        soft_delete(&db.conn, row.id).await.expect("soft delete");
-
-        // The guarded write must no-op (Ok) without touching the deleted row.
-        update_external_id(&db.conn, row.id, "session-S2".into())
-            .await
-            .expect("a stale SessionStarted write must be a no-op, not an error");
-
-        // Inspect the raw row directly — `get_by_id` filters deleted rows out.
-        let raw = conversation::Entity::find_by_id(row.id)
-            .one(&db.conn)
-            .await
-            .expect("query")
-            .expect("row still exists (soft-deleted)");
-        assert!(raw.deleted_at.is_some(), "row must remain soft-deleted");
-        assert_eq!(
-            raw.external_id.as_deref(),
-            Some("session-S1"),
-            "a stale external_id write must not re-point a soft-deleted row"
-        );
-
-        // Sanity: the guard is not over-broad — a LIVE row still updates.
-        let live = create(
-            &db.conn,
-            folder,
-            AgentType::new("claude_code"),
-            Some("Live".into()),
-            None,
-        )
-        .await
-        .expect("create live");
-        update_external_id(&db.conn, live.id, "session-S9".into())
-            .await
-            .expect("live update");
-        let live_raw = conversation::Entity::find_by_id(live.id)
-            .one(&db.conn)
-            .await
-            .expect("query live")
-            .expect("live row");
-        assert_eq!(
-            live_raw.external_id.as_deref(),
-            Some("session-S9"),
-            "a live row must still receive its external_id"
-        );
-    }
-
-    #[tokio::test]
-    async fn find_live_ids_by_external_ids_skips_soft_deleted() {
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/batch-ext").await;
-        let live = create(
-            &db.conn,
-            folder,
-            AgentType::new("claude_code"),
-            Some("live".into()),
-            None,
-        )
-        .await
-        .unwrap();
-        update_external_id(&db.conn, live.id, "ext-live".into())
-            .await
-            .unwrap();
-        let deleted = create(
-            &db.conn,
-            folder,
-            AgentType::new("claude_code"),
-            Some("del".into()),
-            None,
-        )
-        .await
-        .unwrap();
-        update_external_id(&db.conn, deleted.id, "ext-del".into())
-            .await
-            .unwrap();
-        soft_delete(&db.conn, deleted.id).await.unwrap();
-
-        let map = find_live_ids_by_external_ids(
-            &db.conn,
-            &["ext-live".to_string(), "ext-del".to_string(), "ext-none".to_string()],
-        )
-        .await
-        .unwrap();
-        assert_eq!(map.get("ext-live"), Some(&live.id));
-        assert!(!map.contains_key("ext-del"));
-        assert!(!map.contains_key("ext-none"));
     }
 
     #[tokio::test]

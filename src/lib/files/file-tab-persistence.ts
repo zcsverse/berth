@@ -12,14 +12,6 @@ export type PersistedFileReaderTab =
       openedInFolderId?: number | null
       readonly: boolean
     }
-  | {
-      kind: "transcript"
-      conversationId: number
-      agentType: import("@/lib/types").AgentType
-      title: string
-      folderId: number
-    }
-  | { kind: "task"; taskDirName: string; title: string; folderId: number }
   | { kind: "browser"; id: string; url: string; title: string; folderId: null }
 
 export interface PersistedFileReaderState {
@@ -57,39 +49,6 @@ function parseTab(value: unknown): PersistedFileReaderTab | null {
   }
 
   if (
-    tab.kind === "transcript" &&
-    typeof tab.conversationId === "number" &&
-    Number.isFinite(tab.conversationId) &&
-    typeof tab.agentType === "string" &&
-    typeof tab.title === "string" &&
-    typeof tab.folderId === "number"
-  ) {
-    return {
-      kind: "transcript",
-      conversationId: tab.conversationId,
-      agentType: tab.agentType as import("@/lib/types").AgentType,
-      title: tab.title,
-      folderId: tab.folderId,
-    }
-  }
-
-  if (
-    tab.kind === "task" &&
-    typeof tab.taskDirName === "string" &&
-    // 旧版群组页借用任务 tab（`group:<群名>`），群组已移入辅助面板，恢复时丢弃。
-    !tab.taskDirName.startsWith("group:") &&
-    typeof tab.title === "string" &&
-    typeof tab.folderId === "number"
-  ) {
-    return {
-      kind: "task",
-      taskDirName: tab.taskDirName,
-      title: tab.title,
-      folderId: tab.folderId,
-    }
-  }
-
-  if (
     tab.kind === "browser" &&
     typeof tab.id === "string" &&
     typeof tab.url === "string" &&
@@ -104,7 +63,7 @@ function parseTab(value: unknown): PersistedFileReaderTab | null {
     }
   }
 
-  // 历史 localStorage 里可能残留 web reader tab(模块已删除);
+  // 历史 localStorage 里可能残留已删除模块的 tab（web reader、会话正文 transcript、项目任务 task）；
   // parseTab 对未知 kind 返回 null,由调用侧 flatMap 静默丢弃。
 
   return null
@@ -129,27 +88,6 @@ export function serializeFileReaderState(
               ? { openedInFolderId: tab.openedInFolderId }
               : {}),
             readonly: tab.dataMode === "resource" || tab.readonly,
-          },
-        ]
-      }
-      if (tab.kind === "transcript") {
-        return [
-          {
-            kind: "transcript",
-            conversationId: tab.conversationId,
-            agentType: tab.agentType,
-            title: tab.title,
-            folderId: tab.folderId,
-          },
-        ]
-      }
-      if (tab.kind === "task") {
-        return [
-          {
-            kind: "task",
-            taskDirName: tab.taskDirName,
-            title: tab.title,
-            folderId: tab.folderId,
           },
         ]
       }

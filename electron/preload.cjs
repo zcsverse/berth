@@ -276,6 +276,10 @@ const bridge = Object.freeze({
     isAvailable: () => ipcRenderer.invoke("berth:browser-is-available"),
     action: (action, payload) =>
       ipcRenderer.invoke("berth:browser-action", action, payload),
+    passwords: (command, args) =>
+      ipcRenderer.invoke("berth:browser-passwords", command, args),
+    page: (command, args) =>
+      ipcRenderer.invoke("berth:browser-page", command, args),
     onEvent: (handler) => {
       if (typeof handler !== "function") return () => {}
       const listener = (_event, data) => {

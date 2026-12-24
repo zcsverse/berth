@@ -1,41 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
-import { mergeGroupEvents, postToMember, type GroupEvent } from "./berth-group"
-vi.mock("@/lib/runtime-bridge", () => ({
-  runtimeBridgeOperation: vi.fn().mockResolvedValue({ ok: true, result: {} }),
-}))
-beforeEach(() => vi.clearAllMocks())
-describe("postToMember", () => {
-  it("sends quoted messages through group.post with replyTo", async () => {
-    await postToMember(7, "g", "a", "answer", "gui-test", 4)
-    expect(runtimeBridgeOperation).toHaveBeenCalledWith({
-      method: "group.post",
-      folderId: 7,
-      params: {
-        name: "g",
-        author: "user",
-        to: "a",
-        text: "answer",
-        idempotencyKey: "gui-test:a",
-        replyTo: 4,
-      },
-    })
-  })
-  it("leaves unquoted messages unchanged", async () => {
-    await postToMember(7, "g", "a", "instruction", "gui-test")
-    expect(runtimeBridgeOperation).toHaveBeenCalledWith({
-      method: "group.post",
-      folderId: 7,
-      params: {
-        name: "g",
-        author: "user",
-        to: "a",
-        text: "instruction",
-        idempotencyKey: "gui-test:a",
-      },
-    })
-  })
-})
+import { describe, expect, it } from "vitest"
+import { mergeGroupEvents, type GroupEvent } from "./berth-group"
 
 function event(seq: number, text: string): GroupEvent {
   return {

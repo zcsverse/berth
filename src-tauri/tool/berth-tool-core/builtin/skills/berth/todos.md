@@ -1,0 +1,27 @@
+# 待办、终端与文件
+
+## 待办
+
+用户个人的待办。输出都是 JSON。
+
+```
+berth todo list --view today                       # today / scheduled / all；可加 --status open、--project <路径>
+berth todo read <id>
+berth todo create <标题> --due 2026-01-31 --text <正文>
+berth todo update <id> --status done               # 只改给出的字段；--due '' 清空
+berth todo append-log <id> <一句话结果>              # 记到正文末尾，不动用户写的内容
+berth todo delete <id>                             # 用户要求时才删
+```
+
+`--text -` 从标准输入读多行正文。改正文前先 `read`，更新时带 `--base-rev <读到的 revision>`；提示已被改动就重新读，不要覆盖。
+
+## 终端与文件
+
+- 看终端和发输入用 MCP 工具；新开 `berth terminal create --project .`（加 `--agent <工具>` 启动 Agent），关闭 `berth terminal close -t <终端>`
+- 在 Berth 里给用户打开文件：`berth open <路径>:<行号>`
+- 项目的各个检出：`berth project . member ls`
+- 没有 Berth MCP 工具的会话：`berth terminal ls`、`berth terminal capture -t <终端>`、`berth terminal send -t <终端> --text <命令>`（回车另发 `--key Enter`）
+
+## 读别的会话
+
+先 `berth project . session ls`，再 `berth project . session show <会话id>`：默认最多 16 KB，长会话先加 `--tail 20`，再按需 `--grep <词>`；`--user-only` 只看用户发言。

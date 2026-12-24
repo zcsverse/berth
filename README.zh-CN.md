@@ -12,7 +12,7 @@
 
 [下载](https://github.com/zcsverse/berth/releases) · [快速开始](#快速开始) · [功能一览](#功能一览) · [CLI 与 MCP](#berth-命令与-mcp-server) · [插件](#插件) · [接入新的 Agent](#接入新的-agent)
 
-![Berth 项目首页：任务、最近变更、知识图谱，右侧是正在工作的 Claude Code](docs/screenshots/home.png)
+![Berth 项目首页：最近变更、知识图谱，右侧是正在工作的 Claude Code](docs/screenshots/home.png)
 
 </div>
 
@@ -27,23 +27,23 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
 - **🖥️ 原生 CLI，零适配延迟**
   Agent 跑在真实的 PTY 终端里，你看到的就是 CLI 本来的样子。Agent 今天发布新功能，在 Berth 里今天就能用，不用等任何客户端适配。
 
-- **🤝 一个项目群，指挥多个 Agent**
-  带着「专家」身份启动的 Agent 会自动进入项目群。你在群里点名一个或几个 Agent 发任务，消息在它空闲时送达，回复自动贴回群里，每一轮改了哪些文件、增删多少行一目了然。让 Claude 写、Codex 审，只需要「转给」一下。群里还有一位内置成员 **Berth**：直接用你配置的模型服务商回答，帮你装插件、配专家、整理任务和知识库，不用另开终端。
+- **🤝 专家对话**
+  给每位「专家」选一次 Agent，之后在哪个项目里都能找它聊：一个对话里可以点名一位或几位专家，要审批时就地应答，想接手就把同一个会话在终端里打开。
 
 - **🔁 原生 MCP Server，Agent 反过来操作工作台**
-  内置标准 stdio MCP Server（`berth mcp serve`）与 `berth` CLI。在 Berth 终端里跑的 Agent 可以直接在你面前打开写好的报告并跳到指定行、读取另一个终端的输出、给群里的另一个 Agent 发消息、检索项目知识库、创建/恢复轻量 **Git Checkpoint**（`refs/berth/checkpoints`）、做结构化跨 Agent 上下文交接，甚至操控内置浏览器。协作不再靠你当传话筒。
+  内置标准 stdio MCP Server（`berth mcp serve`）与 `berth` CLI。在 Berth 终端里跑的 Agent 可以直接在你面前打开写好的报告并跳到指定行、读取另一个终端的输出、检索项目知识库、更新待办、修改 Office 文件，甚至操控内置浏览器。协作不再靠你当传话筒。
 
 - **🌐 内置 CEF 浏览器 + 远程 `localhost` 代理**
   HTTP(S) 链接与本地开发服务直接在工作台内置 Chromium（CEF）标签页中打开，不用跳出窗口。在手机或另一台设备远程访问时，支持反代主机 `localhost` 并通过主机 CEF 实时交互渲染，出门在外也能调试本地网页。
 
 - **📝 原地审阅与编辑：Office、PDF、笔记、待办全内置**
-  在 Agent 旁边直接查看和编辑产出：代码、Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、**内置 `.docx` / `.pptx` / `.xlsx` Office 编辑器**、内置笔记本与待办、Excalidraw 画板（插件），以及完整的 Git 变更、提交、分支、贮藏与 Checkpoint 快照。知识库和任务存在项目自己的 `.berth/` 目录里，是普通文件，随 Git 走，换 Agent、换电脑都不丢。
+  在 Agent 旁边直接查看和编辑产出：代码、Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、**内置 `.docx` / `.pptx` / `.xlsx` Office 编辑器**、内置笔记本与待办、Excalidraw 画板（插件），以及完整的 Git 变更、提交、分支、贮藏与 Checkpoint 快照。知识库是普通 Markdown 文件，换 Agent 也不丢。
 
 - **💪 关掉窗口照样在跑，支持手机轻量模式与无头服务器**
   终端由独立守护进程管理，关闭 Berth 窗口不会中断正在工作的 Agent，重新打开即接上。手机浏览器打开同一个工作台自动启用 **Remote-Lite 远程轻量模式**（低流量、零卡顿，随时可切完整版）；还提供单二进制无头宿主 **`berth-host`**，可在无显示器的 Linux 服务器常驻运行。
 
 - **🛰️ 多台设备 + VPS 探针监控，一个工作台管到底**
-  经 SSH 添加装了 Berth 的另一台电脑，它的全部项目、终端、会话、任务、知识库直接出现在侧栏，Agent 在对方机器上跑，拖拽文件可断点续传。内置**设备总览与 VPS 探针监控**（延迟 SVG 折线图、健康度分级、手机端零横滚适配），不挂载、不经中心服务器。
+  经 SSH 添加装了 Berth 的另一台电脑，它的全部项目、终端、会话、知识库直接出现在侧栏，Agent 在对方机器上跑，拖拽文件可断点续传。内置**设备总览与 VPS 探针监控**（延迟 SVG 折线图、健康度分级、手机端零横滚适配），不挂载、不经中心服务器。
 
 - **📊 统一模型服务商、OTLP 用量统计与额度告警**
   模型服务商配置一次，各 Agent 通用，密钥存系统 keyring。内置基于 OTLP 与旁路响应的 Token / 工具用量统计，支持套餐订阅到期、重置卡追踪与额度告警，避免写到一半突然断额。
@@ -58,24 +58,20 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/sessions.png" alt="会话：Claude Code、Pi、Grok、Cline 的历史会话按项目归在一起"><br><sub><b>会话</b>：各家 Agent 的历史会话按项目归在一起，随时恢复</sub></td>
-<td width="50%"><img src="docs/screenshots/group.png" alt="项目群：成员是带专家身份启动的 Agent"><br><sub><b>项目群</b>：带专家身份启动的 Agent 自动入群，点名派活</sub></td>
-</tr>
-<tr>
-<td colspan="2"><img src="docs/screenshots/tasks.png" alt="任务：进行中与规划中的任务，存在项目 .berth/ 里"><br><sub><b>任务</b>：任务和步骤存在项目自己的 <code>.berth/</code> 里，随仓库走</sub></td>
+<td><img src="docs/screenshots/sessions.png" alt="会话：Claude Code、Pi、Grok、Cline 的历史会话按项目归在一起"><br><sub><b>会话</b>：各家 Agent 的历史会话按项目归在一起，随时恢复</sub></td>
 </tr>
 </table>
 
 | 模块 | 核心能力 |
 |---|---|
-| **首页** | 项目脉搏、「需要你处理」清单、进行中的任务、按提交分组的最近变更（行内 diff）、知识图谱 |
+| **首页** | 项目脉搏、「需要你处理」清单、按提交分组的最近变更（行内 diff）、知识图谱 |
 | **启动与服务商** | 选 Agent、模型服务商、专家包一键启动；密钥存系统 keyring；OTLP Token 用量统计、套餐订阅与重置卡追踪、额度告警 |
 | **会话** | 读取各 Agent 本地历史会话，按项目归类、随时恢复；支持部分 Agent 的账户用量与额度重置倒计时 |
 | **终端** | 独立守护进程、分栏、标签组；右键「复制终端 ID」交给 Agent 精准定位 |
-| **项目群** | 点名发送、空闲送达、回复回贴、一键转给另一个 Agent、每轮改动文件汇总；手机上也能流畅对话 |
+| **专家对话** | 不分项目、点名发送、就地审批、同一会话可在终端打开；手机上也能流畅对话 |
 | **审阅与编辑** | 代码、Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、图片、**内置 `.docx`/`.pptx`/`.xlsx` 编辑器**、内置笔记本与待办、Excalidraw 画板（插件）、**内置 CEF 浏览器**、Git 改动/提交/分支/贮藏/**Checkpoint 快照**、系统文件关联 |
-| **沉淀与任务** | 双链 Markdown 知识库（搜索、反向链接、待维护提示）；任务带步骤、可绑定分支 / worktree、支持定时运行 |
-| **多设备与监控** | 经 SSH 接入另一台 Berth（远端项目、终端、会话、任务、知识库），先出缓存再刷新、离线可读、拖拽断点续传；VPS 延迟/健康度 SVG 探针监控 |
+| **沉淀与待办** | 双链 Markdown 知识库（搜索、反向链接、待维护提示）；待办可设截止时间，也可定时启动 Agent |
+| **多设备与监控** | 经 SSH 接入另一台 Berth（远端项目、终端、会话、知识库），先出缓存再刷新、离线可读、拖拽断点续传；VPS 延迟/健康度 SVG 探针监控 |
 | **远程与无头** | 浏览器凭密码 HTTPS 访问、PWA 全屏、**手机 Remote-Lite 轻量模式**、手机原生选中终端文字；`berth-host` 无显示器服务器模式 |
 | **扩展能力** | 内置 `berth mcp serve` stdio MCP Server、官方插件市场、GitHub 星标/趋势浏览与一键克隆（`gh`）、智能搜索（`smart-search`）、划词翻译、中英文界面、深浅色主题 |
 
@@ -91,7 +87,7 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
    也可以把 [`plugins/`](plugins/) 下的目录直接拷进 `~/.berth/tools/`，再到「设置 → 插件」里刷新。
 3. **打开项目**：选一个本地文件夹，或者从 GitHub 星标 / 趋势里一键克隆。
 4. **启动 Agent**：点辅助面板 tab 条右端的「+」，选 Agent 启动，它会在项目目录的终端里运行。
-5. **让 Agent 协作**：带专家身份启动的 Agent 会出现在项目群里，在群里点名它们派活。
+5. **和专家对话**：在专家页给专家选一个 Agent，再到对话里点名它。
 
 > **前提**：你已经自己安装并登录了要用的 Agent CLI（例如 `claude`、`codex`、`pi`）。Berth 本身不需要另装 Node 或 Python，插件脚本由内嵌的 JS 引擎执行。
 
@@ -103,8 +99,8 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
 berth open docs/report.html:12                            # 在 Berth 里打开文件，跳到第 12 行
 berth terminal ls                                         # 列出终端
 berth terminal capture -t myproj:3                        # 读另一个终端的输出
-berth project . group post main --to <成员> --text "…"     # 给群里的某个 Agent 发消息
-berth project . task create "标题"                         # 建任务
+berth terminal send -t myproj:3 --text "pytest"           # 往另一个终端写入文字
+berth todo list                                           # 列出待办
 berth project . knowledge search <关键词>                  # 查项目知识库
 berth mcp serve                                           # 启动内置 stdio MCP Server
 berth guide                                               # 给 Agent 看的完整说明
@@ -151,7 +147,7 @@ tailscale cert <机器名>.<tailnet>.ts.net
 
 ## 在另一台电脑上使用与设备监控
 
-在「设备」面板里添加一台能 SSH 登录且装了 Berth 的电脑，侧栏就会列出它的全部项目；打开后终端、Agent、文件、会话、任务、知识库都在对方机器上运行，本机只是原生操作界面，对方的模型服务商和密钥不外传。即使对方未安装 Berth，也可通过内置 **VPS 探针**监控延迟与健康状态，并一键开启 SSH 终端。配合 [Tailscale 插件](https://github.com/zcsverse/berth-plugins/tree/main/tailscale)，跨网络设备也能直接互通。
+在「设备」面板里添加一台能 SSH 登录且装了 Berth 的电脑，侧栏就会列出它的全部项目；打开后终端、Agent、文件、会话、知识库都在对方机器上运行，本机只是原生操作界面，对方的模型服务商和密钥不外传。即使对方未安装 Berth，也可通过内置 **VPS 探针**监控延迟与健康状态，并一键开启 SSH 终端。配合 [Tailscale 插件](https://github.com/zcsverse/berth-plugins/tree/main/tailscale)，跨网络设备也能直接互通。
 
 ## 插件
 
@@ -185,7 +181,6 @@ Berth 不自带插件，按需从官方插件仓库 **[zcsverse/berth-plugins](h
 
 - `~/.berth/`：插件、专家包、提示词、skills，可以手动编辑
 - `~/.local/share/app.berth/`（Linux）：数据库、日志、缓存
-- 项目里的 `.berth/`：知识库、任务；其中 `.berth/local/` 是本机运行状态，不进 Git
 - 密钥：系统 keyring
 
 **Berth 没有遥测，不上传你的代码或会话。** 会主动联网的只有：打开「设置 → 高级」时检查新版本；浏览 GitHub 星标 / 趋势仓库；插件查询 Agent 账户用量；划词翻译调用公开翻译服务（Google、DeepL、火山翻译）；以及你配置的模型服务商，由 Agent 自己调用。

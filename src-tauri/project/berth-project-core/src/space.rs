@@ -1,11 +1,11 @@
 //! 空间：Berth 的容器（库表 `project`），一个空间有多个项目——主项目与各 worktree。
 //!
-//! 任务、群组、知识库与运行态是空间的私有数据，存在空间目录 `<数据目录>/spaces/<id>/`，
-//! 不进代码仓库；目录里的布局与旧的 `<主项目>/.berth/` 相同（`tasks/`、`knowledge/`、`local/`…）。
+//! 知识库与运行态是空间的私有数据，存在空间目录 `<数据目录>/spaces/<id>/`，
+//! 不进代码仓库；目录里的布局与旧的 `<主项目>/.berth/` 相同（`knowledge/`、`local/`…）。
 //! 「目录属于哪个空间」只以库为准（folder.project_id）。
 //!
 //! 进程启动时由宿主 [`configure`]（GUI 建库后、CLI 解析实例后）。没配置的进程（拿不到库、
-//! 库还没迁移的 CLI）用不了任务、群组与知识库。
+//! 库还没迁移的 CLI）用不了知识库。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -117,6 +117,14 @@ pub fn of(dir: &Path) -> Option<Space> {
         main: row.main.clone(),
         dir: config.spaces_root.join(row.id.to_string()),
     })
+}
+
+/// `dir` 所属空间的全部成员目录；不属于任何空间时为空。
+pub fn members(dir: &Path) -> Vec<PathBuf> {
+    let (Some(config), Some(space)) = (CONFIG.get(), of(dir)) else {
+        return Vec::new();
+    };
+    rows(config, false).0.into_iter().filter(|row| row.id == space.id).map(|row| row.path).collect()
 }
 
 fn pick<'a>(rows: &'a [Row], dir: &Path) -> Option<&'a Row> {

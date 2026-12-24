@@ -39,6 +39,9 @@ vi.mock("@/components/settings/mobile-general-settings-shell", () => ({
     children,
 }))
 vi.mock("./backup-settings", () => ({ BackupSettings: () => null }))
+vi.mock("./browser-passwords-settings", () => ({
+  BrowserPasswordsSettings: () => null,
+}))
 vi.mock("./logs-settings", () => ({ LogsSettings: () => null }))
 vi.mock("./remote-access-settings", () => ({
   RemoteAccessSettingsSection: () => null,

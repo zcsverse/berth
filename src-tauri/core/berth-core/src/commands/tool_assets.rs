@@ -385,7 +385,7 @@ pub async fn tool_assets(
 async fn blocking(
     operation: impl FnOnce() -> Result<ToolAssetsResponse, AppCommandError> + Send + 'static,
 ) -> Result<ToolAssetsResponse, AppCommandError> {
-    tokio::task::spawn_blocking(operation)
+    crate::rt::spawn_blocking(operation)
         .await
         .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
 }

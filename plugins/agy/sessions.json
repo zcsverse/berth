@@ -10,9 +10,15 @@
     "match": "@path.parent.parent.parent.name"
   },
   "session": {
-    "id": ["conversation_id", "@path.parent.parent.parent.name"],
+    "id": [
+      "conversation_id",
+      "@path.parent.parent.parent.name"
+    ],
     "project": "workspace_uris#/0|file_path",
-    "title": ["title", "preview"]
+    "title": [
+      "title",
+      "preview"
+    ]
   },
   "message": {
     "variant": "/type",
@@ -26,5 +32,184 @@
     "tool_calls": "/tool_calls",
     "tool_output": "/content",
     "time": "/created_at"
+  },
+  "tools": {
+    "run_command": {
+      "kind": "command",
+      "command": "/CommandLine",
+      "title": "/toolSummary"
+    },
+    "read_file": {
+      "kind": "read",
+      "path": "/Path"
+    },
+    "view_file": {
+      "kind": "read",
+      "path": "/AbsolutePath"
+    },
+    "edit_file": {
+      "kind": "edit",
+      "items": "/Edits",
+      "path": "/Path",
+      "old": "/Target",
+      "new": "/Replacement"
+    },
+    "replace_file_content": {
+      "kind": "edit",
+      "path": "/TargetFile",
+      "old": "/TargetContent",
+      "new": "/ReplacementContent"
+    },
+    "replace_content": {
+      "kind": "edit",
+      "path": "/TargetFile",
+      "old": "/TargetContent",
+      "new": "/ReplacementContent"
+    },
+    "write_file": {
+      "kind": "edit",
+      "path": "/Path",
+      "new": "/Content"
+    },
+    "write_to_file": {
+      "kind": "edit",
+      "path": "/TargetFile",
+      "new": "/CodeContent"
+    },
+    "grep_search": {
+      "kind": "search",
+      "title": "/Query",
+      "path": "/SearchPath"
+    },
+    "find_by_name": {
+      "kind": "search",
+      "title": "/Pattern",
+      "path": "/SearchDirectory"
+    },
+    "list_dir": {
+      "kind": "search",
+      "path": "/DirectoryPath"
+    },
+    "search_web": {
+      "kind": "fetch",
+      "title": "/query"
+    },
+    "read_url_content": {
+      "kind": "fetch",
+      "title": "/Url"
+    },
+    "manage_task": {
+      "kind": "command",
+      "title": "/Action"
+    },
+    "schedule": {
+      "kind": "think",
+      "text": "/Prompt"
+    },
+    "update_steps": {
+      "kind": "plan",
+      "items": "/steps",
+      "text": "/title",
+      "status": "/status"
+    },
+    "ask_question": {
+      "kind": "question",
+      "items": "/questions",
+      "text": "/question"
+    },
+    "invoke_subagent": {
+      "kind": "delegate",
+      "title": "/Role",
+      "text": "/Prompt"
+    },
+    "define_subagent": {
+      "kind": "delegate",
+      "title": "/Name",
+      "text": "/SystemPrompt"
+    },
+    "manage_subagents": {
+      "kind": "delegate",
+      "title": "/Action"
+    },
+    "send_message": {
+      "kind": "delegate",
+      "title": "/Recipient",
+      "text": "/Message"
+    }
+  },
+  "log": {
+    "file": "transcript_full.jsonl",
+    "order": "/step_index",
+    "callsTogether": true,
+    "types": [
+      "/type"
+    ],
+    "rows": [
+      {
+        "when": {
+          "/type": "CHECKPOINT"
+        },
+        "as": "summary",
+        "text": "/content"
+      },
+      {
+        "when": {
+          "/type": "ERROR_MESSAGE"
+        },
+        "as": "note",
+        "text": [
+          "/error",
+          "/content"
+        ]
+      },
+      {
+        "when": {
+          "/type": "GENERIC",
+          "/status": "ERROR"
+        },
+        "as": "result",
+        "output": [
+          "/content",
+          "/error"
+        ],
+        "failed": true
+      },
+      {
+        "when": {
+          "/type": "GENERIC",
+          "/exit_code": "0"
+        },
+        "as": "result",
+        "output": "/content",
+        "failed": false
+      },
+      {
+        "when": {
+          "/type": "GENERIC",
+          "/exit_code": true
+        },
+        "as": "result",
+        "output": [
+          "/content",
+          "/error"
+        ],
+        "failed": true
+      },
+      {
+        "when": {
+          "/type": "GENERIC"
+        },
+        "as": "result",
+        "output": [
+          "/content",
+          "/error"
+        ]
+      }
+    ],
+    "ignore": [],
+    "children": {
+      "files": "**/.system_generated/logs/transcript.jsonl",
+      "parent": "parent_conversation_id"
+    }
   }
 }

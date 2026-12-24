@@ -40,8 +40,11 @@ export interface BrowserActionRequest {
     | "mouse"
     | "input"
     | "theme_selection"
+    | "attach_guest"
+    | "list_guests"
   tabId?: string
   url?: string
+  webContentsId?: number
   x?: number
   y?: number
   width?: number
@@ -216,7 +219,7 @@ function titleFromUrl(url: string): string {
 /** 打开通用浏览器 Tab 并切换焦点；`id` 由后端给定（Agent 打开）时，已存在就只激活。 */
 export function openBrowserTab(
   rawUrl = "",
-  options: { id?: string; title?: string } = {}
+  options: { id?: string; title?: string; background?: boolean } = {}
 ): string {
   const url = normalizeBrowserUrl(rawUrl)
   const id =
@@ -239,6 +242,7 @@ export function openBrowserTab(
       saveError: null,
     })
   }
+  if (options.background) return id
   fileStore.setActiveFileTabId(id)
   useWorkspaceLayoutStore.getState().selectWorkspaceTab({
     kind: "file",
@@ -303,37 +307,20 @@ function browserTabIds(): Set<string> {
 let browserEventsInstalled = false
 
 /**
- * 桌面端常驻：同步原生 CEF 浏览器的导航/标题、`target=_blank` 与 Agent 打开的新 Tab；
- * Tab 从工作区移除时才销毁原生 WebView（视图卸载只隐藏）。在文件 Tab 恢复之后调用一次：
- * 先关掉没有对应 Tab 的原生 WebView（前端整页刷新后的残留）。
+ * 桌面端常驻：同步网页的导航/标题、`target=_blank` 与 Agent 打开的新 Tab；
+ * Tab 从工作区移除时才销毁网页（视图卸载只隐藏）。在文件 Tab 恢复之后调用一次：
+ * 先关掉没有对应 Tab 的网页（前端整页刷新后的残留）。
  */
 export function installBrowserEvents(host: {
   /** Agent 经控制面关掉 Tab 后，走正常的关闭流程移除界面上的 Tab。 */
   closeTab: (tabId: string) => void
 }): void {
-  if (isRemoteBrowser() || browserEventsInstalled) return
+  if (browserEventsInstalled) return
   browserEventsInstalled = true
 
-  const start = () => {
-    void subscribe<{ tabId: string; url: string }>(
-      "browser://navigated",
-      ({ tabId, url }) => updateBrowserTabMeta(tabId, { url })
-    ).catch(() => undefined)
-    void subscribe<{ tabId: string; title: string }>(
-      "browser://title-changed",
-      ({ tabId, title }) => updateBrowserTabMeta(tabId, { title })
-    ).catch(() => undefined)
-    void subscribe<{ url: string; tabId?: string }>(
-      "browser://open-tab",
-      ({ url, tabId }) => {
-        if (url) openBrowserTab(url, { id: tabId })
-      }
-    ).catch(() => undefined)
-    void subscribe<{ tabId: string }>("browser://closed", ({ tabId }) => {
-      if (browserTabIds().has(tabId)) host.closeTab(tabId)
-    }).catch(() => undefined)
-
-    let known = browserTabIds()
+  // 关掉 Tab 就关掉对应网页；远程端的网页开在宿主那台电脑上，同样要关
+  let known = browserTabIds()
+  const closeRemovedPages = () =>
     useWorkspaceFileStore.subscribe(() => {
       const next = browserTabIds()
       for (const id of known) {
@@ -345,6 +332,32 @@ export function installBrowserEvents(host: {
       }
       known = next
     })
+  if (isRemoteBrowser()) {
+    closeRemovedPages()
+    return
+  }
+
+  const start = () => {
+    void subscribe<{ tabId: string; url: string }>(
+      "browser://navigated",
+      ({ tabId, url }) => updateBrowserTabMeta(tabId, { url })
+    ).catch(() => undefined)
+    void subscribe<{ tabId: string; title: string }>(
+      "browser://title-changed",
+      ({ tabId, title }) => updateBrowserTabMeta(tabId, { title })
+    ).catch(() => undefined)
+    void subscribe<{ url: string; tabId?: string; background?: boolean }>(
+      "browser://open-tab",
+      ({ url, tabId, background }) => {
+        if (url) openBrowserTab(url, { id: tabId, background })
+      }
+    ).catch(() => undefined)
+    void subscribe<{ tabId: string }>("browser://closed", ({ tabId }) => {
+      if (browserTabIds().has(tabId)) host.closeTab(tabId)
+    }).catch(() => undefined)
+
+    known = browserTabIds()
+    closeRemovedPages()
 
     void browserAction<{ tabs: { tabId: string }[] }>({ action: "list" })
       .then(({ tabs }) => {

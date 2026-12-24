@@ -40,28 +40,25 @@ export function SettingsSplit({
 }) {
   const el = useListSlot((s) => s.el)
   const isMobile = useIsMobile()
-  if (el || isMobile)
-    return (
-      <>
-        {el ? createPortal(list, el) : null}
+  // 详情始终在同一个位置：列表搬家时它不重建，没保存的输入、焦点和滚动位置才留得住
+  return (
+    <>
+      {el ? createPortal(list, el) : null}
+      <div className="flex min-h-0 min-w-0 flex-1">
+        {el || isMobile ? null : (
+          <aside
+            className={cn(
+              "flex min-h-0 w-64 shrink-0 flex-col overflow-hidden border-r",
+              listClassName
+            )}
+          >
+            {list}
+          </aside>
+        )}
         <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", className)}>
           {children}
         </div>
-      </>
-    )
-  return (
-    <div className="flex min-h-0 flex-1">
-      <aside
-        className={cn(
-          "flex min-h-0 w-64 shrink-0 flex-col overflow-hidden border-r",
-          listClassName
-        )}
-      >
-        {list}
-      </aside>
-      <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", className)}>
-        {children}
       </div>
-    </div>
+    </>
   )
 }

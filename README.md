@@ -12,7 +12,7 @@
 
 [Download](https://github.com/zcsverse/berth/releases) · [Quick Start](#quick-start) · [Features](#feature-overview) · [CLI & MCP](#berth-cli--mcp-server) · [Plugins](#plugins) · [Add Any Agent](#add-any-agent)
 
-![Berth project home: tasks, recent changes, knowledge graph, and Claude Code running side by side](docs/screenshots/home.png)
+![Berth project home: recent changes, knowledge graph, and Claude Code running side by side](docs/screenshots/home.png)
 
 </div>
 
@@ -27,23 +27,23 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
 - **🖥️ Native Agent CLIs, Zero Adaptation Lag**
   Every agent runs inside a real PTY terminal exactly as its authors built it. When Claude Code or Codex ships a new feature today, it works in Berth today—no client updates required.
 
-- **🤝 Multi-Agent Project Group**
-  Agents launched with an **Expert** persona join the project group automatically. Mention one or more agents to delegate tasks; messages are delivered when an agent is idle, replies post back to the thread, and every turn shows exact changed files and line diffs. Hand off work from Claude to Codex in one click. A built-in **Berth** assistant in the group also answers directly using your configured model provider to install plugins, set up experts, or organize tasks and notes.
+- **🤝 Expert Conversations**
+  Pick an agent for each **Expert** once, then talk to it from any project: address one or more experts in a conversation, answer approval requests in place, and open the same session in a terminal when you want to take over.
 
 - **🔌 Native MCP Server & Agent-Controlled Workspace**
-  Berth ships a standard stdio MCP server (`berth mcp serve`) plus the `berth` CLI. Agents running in your terminals can open files at exact line numbers in your viewer, read another terminal's output, message another agent in the group, search your knowledge base, save/restore lightweight **Git Checkpoints** (`refs/berth/checkpoints`), hand off structured context across agents, or control the built-in browser—no more playing human copy-paste relay.
+  Berth ships a standard stdio MCP server (`berth mcp serve`) plus the `berth` CLI. Agents running in your terminals can open files at exact line numbers in your viewer, read another terminal's output, search your knowledge base, update your todos, edit Office files, or control the built-in browser—no more playing human copy-paste relay.
 
 - **🌐 Built-In CEF Browser & Remote Localhost Proxy**
   Open HTTP(S) links and local dev servers directly in a native Chromium (CEF) tab inside the workspace. When connecting remotely from a phone or another machine, Berth proxies host `localhost` services and streams interactive CDP screenshots/input so you can inspect and test local web apps from anywhere.
 
-- **📝 Built-In Review, Office Editors, Notes & Tasks**
-  Inspect and edit everything beside your agents without switching windows: code, Markdown, sandboxed HTML, PDF (select, highlight, annotate), **OOXML Office documents (`.docx`, `.pptx`, `.xlsx`)**, interactive notebooks, Excalidraw boards (plugin), Git diffs/commits/branches/stashes, and lightweight Git Checkpoints. Double-linked Markdown knowledge bases and tasks live right inside each repo's `.berth/` folder—plain files that travel with Git.
+- **📝 Built-In Review, Office Editors, Notes & Todos**
+  Inspect and edit everything beside your agents without switching windows: code, Markdown, sandboxed HTML, PDF (select, highlight, annotate), **OOXML Office documents (`.docx`, `.pptx`, `.xlsx`)**, interactive notebooks, Excalidraw boards (plugin), Git diffs/commits/branches/stashes, and lightweight Git Checkpoints. Double-linked Markdown knowledge bases are plain files.
 
 - **💪 Persistent Terminals, Mobile Remote-Lite & Headless Server**
   Terminals are owned by an independent daemon, so closing the Berth window never kills running agents. Reopen and pick up right where you left off. Access the same workspace from your phone's browser with **Remote-Lite** mobile mode, or run **`berth-host`** as a single-binary headless server on a Linux box without a display.
 
 - **🛰️ Multi-Device Workspace & VPS Probe Monitoring**
-  Connect other machines running Berth over SSH to browse their projects, terminals, sessions, tasks, and knowledge bases directly in your sidebar—no mounts, no central relay server. Monitor host/VPS health, TCP latency charts, and system resources from a unified **Devices** dashboard (including zero-horizontal-scroll mobile layout).
+  Connect other machines running Berth over SSH to browse their projects, terminals, sessions, and knowledge bases directly in your sidebar—no mounts, no central relay server. Monitor host/VPS health, TCP latency charts, and system resources from a unified **Devices** dashboard (including zero-horizontal-scroll mobile layout).
 
 - **📊 Unified Model Providers, OTLP Token Usage & Quota Alerts**
   Configure model providers once and reuse them across all agents with keys stored in your OS keyring. Track per-provider token & tool usage via OTLP/proxy telemetry, manage subscription expiry & reset cards, and receive quota alerts before hitting limits.
@@ -58,24 +58,20 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/sessions.png" alt="Sessions: unified history across Claude Code, Pi, Grok, and Cline grouped by project"><br><sub><b>Sessions</b>: local history from every agent grouped by project, ready to resume</sub></td>
-<td width="50%"><img src="docs/screenshots/group.png" alt="Project Group: multi-agent collaboration with expert personas"><br><sub><b>Project Group</b>: agents with expert personas join automatically for structured delegation</sub></td>
-</tr>
-<tr>
-<td colspan="2"><img src="docs/screenshots/tasks.png" alt="Tasks: in-progress and planned tasks stored inside .berth/"><br><sub><b>Tasks</b>: step-by-step tasks stored in <code>.berth/</code> right inside your repository</sub></td>
+<td><img src="docs/screenshots/sessions.png" alt="Sessions: unified history across Claude Code, Pi, Grok, and Cline grouped by project"><br><sub><b>Sessions</b>: local history from every agent grouped by project, ready to resume</sub></td>
 </tr>
 </table>
 
 | Area | Highlights |
 |---|---|
-| **Project Home** | Project pulse, "Needs Your Attention" queue, active tasks, commit-grouped recent changes with inline diffs, knowledge graph |
+| **Project Home** | Project pulse, "Needs Your Attention" queue, commit-grouped recent changes with inline diffs, knowledge graph |
 | **Launch & Providers** | One-click launch with Agent + Model Provider + Expert package; OS keyring storage; OTLP token usage, subscription tracking, reset cards & quota alerts |
 | **Sessions** | Unified local session discovery & resume across agents; live account quota & reset countdowns for supported CLIs |
 | **Terminals** | Persistent daemon, split panes, tab groups, right-click "Copy Terminal ID" for precise agent targeting |
-| **Project Group** | `@mention` routing, idle delivery, automatic reply posting, one-click handoff between agents, per-turn file diff summary, mobile-friendly chat |
+| **Expert Conversations** | Independent of projects, `@mention` routing, in-place approvals, open the same session in a terminal, mobile-friendly |
 | **Review & Edit** | Code, Markdown, sandboxed HTML, PDF (highlight/annotate), images, **built-in `.docx`/`.pptx`/`.xlsx` editors**, built-in notebooks & todos, Excalidraw (plugin), **built-in CEF browser**, Git changes/commits/branches/stashes/checkpoints, OS file associations |
-| **Knowledge & Tasks** | Bi-directional Markdown knowledge base (search, backlinks, maintenance hints); tasks with steps, branch/worktree binding, and scheduled routines |
-| **Multi-Device & VPS** | SSH-connected remote Berth hosts (projects, terminals, sessions, tasks, knowledge), offline-readable cache, resumable drag-and-drop upload, VPS probe latency & health charts |
+| **Knowledge & Todos** | Bi-directional Markdown knowledge base (search, backlinks, maintenance hints); todos with due dates that can start an agent on a schedule |
+| **Multi-Device & VPS** | SSH-connected remote Berth hosts (projects, terminals, sessions, knowledge), offline-readable cache, resumable drag-and-drop upload, VPS probe latency & health charts |
 | **Remote & Headless** | Password-protected HTTPS browser access, PWA full-screen mode, **Remote-Lite** mobile UI, native mobile terminal text selection, `berth-host` headless server mode |
 | **Extensibility** | Built-in `berth mcp serve` stdio MCP server, plugin marketplace (`berth-plugins`), GitHub Stars/Trending browser (`gh`), smart search, selection translation, EN/ZH UI, dark/light themes |
 
@@ -90,7 +86,7 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
    You can also copy any directory from [`plugins/`](plugins/) into `~/.berth/tools/` and refresh in **Settings → Plugins**.
 3. **Open a Project**: Pick a local folder or clone directly from GitHub Stars / Trending.
 4. **Launch an Agent**: Click `+` on the right side of the auxiliary panel tab bar and choose an agent to start it in your project directory.
-5. **Collaborate in Project Group**: Launch agents with an Expert persona and mention them in the project group to coordinate work.
+5. **Talk to Experts**: Choose an agent for an expert on the Experts page, then address it in a conversation.
 
 > **Prerequisite**: Install and log into your preferred agent CLIs (e.g. `claude`, `codex`, `pi`) as usual. Berth itself does not require Node.js or Python—plugin scripts run inside its embedded JS engine.
 
@@ -102,10 +98,11 @@ Both you and your agents can drive the workspace from any terminal opened in Ber
 berth open docs/report.html:12                            # Open a file in Berth and jump to line 12
 berth terminal ls                                         # List active terminals
 berth terminal capture -t myproj:3                        # Capture output from another terminal
-berth project . group post main --to <member> --text "…"  # Post a message to an agent in the group
-berth project . task create "Title"                       # Create a project task
+berth terminal send -t myproj:3 --text "pytest"           # Type into another terminal
 berth project . knowledge search <query>                  # Search the project knowledge base
 berth mcp serve                                           # Start the built-in stdio MCP server
+berth todo list                                           # List your todos
+berth doctor                                              # Check install, runtime, config, devices and logs
 berth guide                                               # Print the full agent usage guide
 ```
 
@@ -115,7 +112,7 @@ Run `berth --help` to see all available commands.
 
 - Developers using **two or more AI agent CLIs** who want one coherent workspace instead of scattered terminal windows
 - Teams or solo builders who want **multiple agents collaborating and reviewing each other** inside the same repository
-- Anyone juggling multiple projects who wants **per-project session history, notes, tasks, and Git Checkpoints** that stay with the repo
+- Anyone juggling multiple projects who wants **per-project session history, notes, and Git Checkpoints** that stay with the repo
 - Developers who want to **review diffs, PDFs, Office docs, and local web previews right next to their agents**—and check in from mobile or another machine
 
 If you only use a single IDE-embedded chat assistant, or your primary workflow is spinning up dozens of parallel worktrees at once, a dedicated single-purpose tool may fit better. Berth focuses on **long-term, multi-agent collaboration inside a project where all context and outputs stay local and version-controlled**.
@@ -150,7 +147,7 @@ Then configure the resulting `.crt` and `.key` paths in Berth. Open the URL usin
 
 ## Multi-Device & VPS Monitoring
 
-Add any SSH-accessible machine running Berth in the **Devices** panel to see its projects in your sidebar. Terminals, agents, files, sessions, tasks, and knowledge bases execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
+Add any SSH-accessible machine running Berth in the **Devices** panel to see its projects in your sidebar. Terminals, agents, files, sessions, and knowledge bases execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
 
 ## Plugins
 
@@ -184,7 +181,6 @@ See [`docs/agent-contracts.md`](docs/agent-contracts.md) and [`docs/plugin-devel
 
 - `~/.berth/` — plugins, expert packages, prompts, and skills (human-editable)
 - `~/.local/share/app.berth/` (Linux) — SQLite database, logs, and caches
-- `<project>/.berth/` — project knowledge base and tasks (`.berth/local/` holds machine-local state and stays untracked)
 - Secrets — stored in your OS keyring
 
 **Berth collects zero telemetry and never uploads your code or sessions.** Outbound requests only happen when you explicitly trigger them: checking for updates in Settings, browsing GitHub Stars/Trending, querying agent account quotas, running selection translation (Google / DeepL / Volcengine), or calling your configured model providers.
@@ -209,8 +205,5 @@ See [`docs/architecture.md`](docs/architecture.md) for the system architecture a
 ## License & Acknowledgments
 
 Licensed under the **Apache-2.0 License**—see [LICENSE](LICENSE). Portions of the codebase derive from the following projects (see [NOTICE](NOTICE)):
-
-- [Codeg](https://github.com/xintaofei/codeg) (Apache-2.0) — application framework
-- [RMUX](https://github.com/helvesec/rmux) (MIT / Apache-2.0) — terminal runtime
 
 Berth is an independent project and is not affiliated with the authors of the projects above.

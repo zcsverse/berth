@@ -1,19 +1,17 @@
 "use client"
 
-import { memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useEffect, type ReactNode } from "react"
 import { PanelLeft, Puzzle, Settings } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
-import { listBerthTasks } from "@/lib/agent/berth-tasks"
-import { useActiveFolder } from "@/contexts/active-folder-context"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { mainFolderId } from "@/lib/workspace/projects"
 import { usePlatform } from "@/hooks/use-platform"
-import { useRemoteLiteMode } from "@/lib/transport"
 import { hasNativeWindowChrome } from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
+import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
+import { workspaceTabRefEqual } from "@/lib/workspace/workspace-pane-model"
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 import { commandHint } from "@/components/layout/commands/commands"
 import {
   pluginSidebarViewId,
@@ -21,6 +19,8 @@ import {
 } from "@/lib/plugins/plugin-views"
 import { listenForEditorRenders } from "@/lib/plugins/plugin-embed"
 import {
+  restoreViewBeforeSettings,
+  showSettingsView,
   SIDEBAR_VIEWS,
   useSidebarViewLabel,
   useSidebarViewStore,
@@ -94,7 +94,6 @@ export function SidebarViewNav({ className }: { className?: string }) {
             aria-pressed={active}
           >
             {item.icon}
-            {item.id === "tasks" ? <OpenTasksBadge /> : null}
           </Button>
         )
       })}
@@ -119,81 +118,46 @@ function PluginViewIcon({ src }: { src?: string | null }) {
   )
 }
 
-/** 角标刷新间隔：只读任务文件，不跑 git。 */
-const OPEN_TASKS_POLL_MS = 10_000
-
 /**
- * 当前项目未完成的任务数（未归档且状态为 in_progress），为 0 时不渲染。
- * 只读任务文件，不代表有 Agent 在跑，所以用中性色、不叫「运行中」。
+ * 设置激活时侧栏切到设置视图，离开时回到之前的视图。
+ *
+ * 设置在中间栏、焦点在终端时两边同时看得见：这时换侧栏视图照用户的来，焦点回到设置再切回。
  */
-function OpenTasksBadge() {
-  const t = useTranslations("BerthTasks.tasks")
-  const remoteLite = useRemoteLiteMode()
-  const { activeFolder } = useActiveFolder()
-  // 任务是项目级的：在任一成员里都读主成员（与侧栏任务视图一致）。
-  const folderId = useAppWorkspaceStore((state) =>
-    activeFolder
-      ? (state.allFolders.find((f) => f.id === mainFolderId(activeFolder))
-          ?.id ?? activeFolder.id)
-      : null
-  )
-  // 计数连同读到它的项目一起存：切项目后旧数不显示。
-  const [loaded, setLoaded] = useState<{ folderId: number; count: number }>()
-  useEffect(() => {
-    // 远程轻量模式停用 10 秒后台轮询，打开任务视图时再读取
-    if (remoteLite || folderId == null) return
-    let cancelled = false
-    const load = () => {
-      if (document.visibilityState !== "visible") return
-      void listBerthTasks(folderId)
-        .then((response) => {
-          if (cancelled || !response.ok) return
-          setLoaded({
-            folderId,
-            count: response.result.tasks.filter(
-              (task) => !task.archived && task.status === "in_progress"
-            ).length,
-          })
-        })
-        .catch(() => {})
-    }
-    load()
-    const timer = setInterval(load, OPEN_TASKS_POLL_MS)
-    document.addEventListener("visibilitychange", load)
-    return () => {
-      cancelled = true
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", load)
-    }
-  }, [folderId, remoteLite])
-  if (remoteLite) return null
-  const count = loaded?.folderId === folderId ? loaded.count : 0
-  if (count === 0) return null
-  return (
-    <span
-      title={t("openCount", { count })}
-      className="pointer-events-none absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-muted-foreground px-0.5 text-[0.625rem] font-semibold leading-none text-background"
-    >
-      {count}
-    </span>
-  )
-}
-
-/** 设置激活时侧栏切到设置视图，离开时回到之前的视图。 */
 export function useSettingsViewSync() {
   const { isActive } = useSettingsWorkspace()
-  const previous = useRef<SidebarView>("projects")
+  const focused =
+    useWorkspaceLayoutStore((state) =>
+      workspaceTabRefEqual(state.activeWorkspaceTab, {
+        kind: "global",
+        id: SETTINGS_GLOBAL_TAB_ID,
+      })
+    ) && isActive
   useEffect(() => {
-    const { view, setView } = useSidebarViewStore.getState()
-    if (isActive) {
-      if (view !== "settings") previous.current = view
-      setView("settings")
-      const ui = useAppUiStore.getState()
-      if (!ui.sidebarOpen) ui.toggleSidebar()
-    } else if (view === "settings") {
-      setView(previous.current)
+    if (!isActive) {
+      restoreViewBeforeSettings()
+      return
     }
+    showSettingsView()
+    const ui = useAppUiStore.getState()
+    if (!ui.sidebarOpen) ui.toggleSidebar()
   }, [isActive])
+  useEffect(() => {
+    if (!focused) return
+    if (!document.documentElement.matches(":active")) {
+      showSettingsView()
+      return
+    }
+    // 正按着设置页里的东西：列表这时搬进侧栏，这一下就点空了，等它点完。
+    let timer = 0
+    const onUp = () => {
+      timer = window.setTimeout(showSettingsView)
+    }
+    window.addEventListener("pointerup", onUp, { once: true, capture: true })
+    return () => {
+      window.removeEventListener("pointerup", onUp, true)
+      window.clearTimeout(timer)
+    }
+  }, [focused])
 }
 
 /** 底部入口：设置，常驻在视图图标下方（桌面在活动栏底部，手机在侧栏图标列底部）。设备监控已合并到项目列表视图。 */
@@ -207,7 +171,11 @@ export function FooterNav() {
         variant="ghost"
         size="icon"
         className={cn(ICON_BUTTON, settingsActive && ACTIVE_ICON_BUTTON)}
-        onClick={() => openSettings()}
+        onClick={() => {
+          openSettings()
+          const ui = useAppUiStore.getState()
+          if (!ui.sidebarOpen) ui.toggleSidebar()
+        }}
         title={tTitleBar("withShortcut", {
           label: settingsLabel,
           shortcut: commandHint("open_settings"),

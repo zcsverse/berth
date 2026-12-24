@@ -46,7 +46,14 @@ impl TerminalLaunchEnvironment {
         }
         // 总是发送实际库名，不能沿用 daemon 或旧 session 的实例值。
         variables.insert("BERTH_DATA_FILE".to_owned(), data_file.to_owned());
-        variables.insert("PATH".to_owned(), path.unwrap_or_default());
+        // 宿主或 CLI 可能跑在某个 Agent 会话里：不把会话目录下的 bin 带进新终端。
+        let path = berth_term_os::launch_env::without_session(
+            path.map(|path| ("PATH".into(), path.into())),
+        )
+        .pop()
+        .and_then(|(_, path)| path.into_string().ok())
+        .unwrap_or_default();
+        variables.insert("PATH".to_owned(), path);
         let cli_directory = cli_command
             .filter(|command| {
                 let name = command.file_name().and_then(|name| name.to_str());
@@ -149,5 +156,21 @@ pub fn resolve_shell() -> String {
             }
         }
         "/bin/sh".to_owned()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_agent_session_bin_directory_is_not_passed_on() {
+        let dir = Path::new("/x");
+        let path = Some("/tmp/berth-pi-9-1/agent/bin:/usr/bin".to_owned());
+        let environment =
+            TerminalLaunchEnvironment::from_resolved_paths(dir, "berth.db", dir, dir, dir, None, path)
+                .and_then(|environment| environment.merge(None))
+                .expect("environment");
+        assert_eq!(environment["PATH"], "/usr/bin");
     }
 }

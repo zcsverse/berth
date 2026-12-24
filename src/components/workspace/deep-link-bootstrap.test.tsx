@@ -34,12 +34,6 @@ vi.mock("@/contexts/tab-context", () => ({
   useTabActions: () => tabsState,
 }))
 
-vi.mock("@/contexts/workspace-context", () => ({
-  useWorkspaceActions: () => ({
-    openTranscriptTab: vi.fn(),
-  }),
-}))
-
 vi.mock("@/stores/tab-store", () => {
   const useTabStore = (selector: (s: typeof tabsState) => unknown) =>
     selector(tabsState)

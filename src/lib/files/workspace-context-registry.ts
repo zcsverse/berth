@@ -1,7 +1,6 @@
 import { findOwningFolder } from "@/lib/files/file-open-target"
 import {
   buildHubNoteTabId,
-  buildTranscriptTabId,
   type FileWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
 import type { DocumentContextDocument } from "@/stores/document-context-store"
@@ -34,7 +33,7 @@ function assertNever(value: never): never {
 
 /**
  * 计算 Tab 在 `document-context-store` 中的唯一稳定文档 ID。
- * 宿主兜底登记、子查看器正文上报与 `WorkspaceCurrentSelection` 校验共用此规则。
+ * 子查看器登记正文与 Agent 按编号读取（`reading-area.ts`）共用此规则。
  */
 export function workspaceTabContextDocumentId(tab: FileWorkspaceTab): string {
   switch (tab.kind) {
@@ -45,10 +44,7 @@ export function workspaceTabContextDocumentId(tab: FileWorkspaceTab): string {
       return `diff:${tab.id}`
     case "hub-note":
       return buildHubNoteTabId(tab.noteId)
-    case "transcript":
-      return buildTranscriptTabId(tab.conversationId)
     case "browser":
-    case "task":
     case "todo":
     case "thread":
     case "expert":
@@ -63,7 +59,7 @@ export function workspaceTabContextDocumentId(tab: FileWorkspaceTab): string {
 /**
  * 按 `FileWorkspaceTab["kind"]` 强制穷举解析阅读区当前 Tab 的文档上下文。
  *
- * 注意：对于由子查看器异步补齐正文的 `live-provider`（如 `browser`、`hub-note`、`transcript` 等），
+ * 注意：对于由子查看器异步补齐正文的 `live-provider`（如 `browser`、`hub-note` 等），
  * 宿主兜底故意不填 `mime` 和 `revision`（保持 `undefined`），以配合 `document-context-store`
  * 的 `mergeDocument` 规则：同 `id` 且 `content: null` 时保留子组件已登记的正文、MIME 与版本号。
  */
@@ -162,32 +158,6 @@ export function resolveWorkspaceTabContext(
         document: {
           id: workspaceTabContextDocumentId(tab),
           kind: "hub-note",
-          title: tab.title,
-          path: null,
-          url: null,
-          content: null,
-        },
-      }
-
-    case "transcript":
-      return {
-        strategy: "live-provider",
-        document: {
-          id: workspaceTabContextDocumentId(tab),
-          kind: "transcript",
-          title: tab.title,
-          path: null,
-          url: null,
-          content: null,
-        },
-      }
-
-    case "task":
-      return {
-        strategy: "live-provider",
-        document: {
-          id: workspaceTabContextDocumentId(tab),
-          kind: "task",
           title: tab.title,
           path: null,
           url: null,

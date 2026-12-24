@@ -163,21 +163,14 @@ async function trustCwdForScheduledRun(
   }
 }
 
-/** 专家记忆资产：`<目录>/MEMORY.md` 索引注入提示词，正文按需经 expert-memory MCP 读。还没有记忆时不注入。 */
-async function memoryIndex(/** @type {import("berth").LaunchContext} */ ctx) {
-  const asset = ctx.assets?.memory?.[0]
-  if (!asset) return null
-  const source = `${asset.path}/MEMORY.md`
-  const text = (await berth.fs.stat(source))
-    ? await berth.fs.readText(source)
-    : ""
-  return { name: asset.name, source, text: text.trim() }
-}
+/** 本次会话要挂的 MCP（含 Berth 自己的）；旧宿主只有专家的。 */
+const sessionMcp = (/** @type {import("berth").LaunchContext} */ ctx) =>
+  ctx.mcp ?? ctx.expert?.mcp ?? {}
 
 /** 每项资产的实际结果进启动清单；旧宿主没有 report。 */
 function reportAssets(
   /** @type {import("berth").LaunchContext} */ ctx,
-  /** @type {Awaited<ReturnType<typeof memoryIndex>>} */ memory
+  /** @type {import("berth").LaunchContext["memory"]} */ memory
 ) {
   const native = new Set(ctx.expert?.plugins.map((plugin) => plugin.name))
   /** @type {import("berth").ReportItem[]} */
@@ -272,32 +265,30 @@ async function assemble(
   const expert = ctx.expert
   /** @type {string[]} */
   const plugins = []
-  let mcpPath = null
   if (expert) {
     // 专家记忆由专家资产提供；原生记忆按项目存，混进来就分不清了。
     env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1"
     if (expert.skills.length)
       plugins.push(await skillsPlugin(`${root}/skills-plugin`, expert.skills))
     for (const plugin of expert.plugins) plugins.push(plugin.path)
-    // inspect() 按这个路径核对 MCP。
-    if (Object.keys(expert.mcp).length)
-      mcpPath = await writePrivate(`${root}/mcp.json`, {
-        mcpServers: expert.mcp,
-      })
   }
-  // 专家提示词 + Berth 能力索引合成一份：每个经 Berth 启动的会话都知道可用的 berth 命令。
-  const memory = await memoryIndex(ctx)
+  // inspect() 按这个路径核对 MCP。
+  const mcpServers = sessionMcp(ctx)
+  const mcpPath = Object.keys(mcpServers).length
+    ? await writePrivate(`${root}/mcp.json`, { mcpServers })
+    : null
+  const memory = ctx.memory
   const remoteEnvFact = ctx.remoteEnv
     ? `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
     : null
-  const prompt = [expert?.prompt, memory?.text, ctx.brief, remoteEnvFact]
+  const prompt = [expert?.prompt, memory?.text, remoteEnvFact]
     .filter(Boolean)
     .join("\n\n")
   ctx.plan({
     expert: expert?.id ?? null,
     prompt: Boolean(expert?.prompt),
     skills: expert ? expert.skills.map((skill) => skill.name) : [],
-    mcp: expert ? Object.keys(expert.mcp) : [],
+    mcp: Object.keys(mcpServers),
     settingSources: SETTING_SOURCES,
     claudeConfigDir: berth.env.vars.CLAUDE_CONFIG_DIR ?? null,
   })
@@ -452,7 +443,7 @@ export default {
       plugins: plugins.map((path) => ({ type: "local", path })),
       env,
     }
-    if (mcpPath) options.mcpServers = ctx.expert?.mcp
+    if (mcpPath) options.mcpServers = sessionMcp(ctx)
     if (model) options.model = model
     return {
       argv: [node, `${ctx.paths.package}/private/acp/claude-agent-acp.mjs`],

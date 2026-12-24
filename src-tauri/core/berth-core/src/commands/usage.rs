@@ -98,7 +98,7 @@ pub async fn read_provider_token_usage(
 /// 声明式登录凭证卡（不落库）：每条 = 一个 Agent 的一个登录来源。
 pub async fn list_login_cards() -> Result<Vec<crate::model_provider::login::LoginEntry>, AppCommandError> {
     Ok(
-        tokio::task::spawn_blocking(crate::model_provider::login::list_entries)
+        crate::rt::spawn_blocking(crate::model_provider::login::list_entries)
             .await
             .unwrap_or_default(),
     )

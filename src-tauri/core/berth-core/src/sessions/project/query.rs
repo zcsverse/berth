@@ -2,7 +2,6 @@ use crate::app_error::AppCommandError;
 use crate::db::service::{agent_setting_service, conversation_service};
 use berth_project_core::service::folder_service;
 use crate::models::{ProjectAgentSessionPage, ProjectAgentSessionPageRequest};
-use crate::sessions::scan_diagnostics;
 use crate::sessions::NativeConversationPageRequest;
 
 use super::{
@@ -34,18 +33,10 @@ pub async fn list_project_agent_sessions_core(
             source_warning: None,
         });
     }
-    let mut diag_stages = scan_diagnostics::CommandStages::default();
-    let diag_invocation_id = if scan_diagnostics::is_enabled() {
-        Some(uuid::Uuid::new_v4())
-    } else {
-        None
-    };
-    diag_stages.mark_folder_lookup();
     let folder = folder_service::get_folder_by_id(conn, request.folder_id)
         .await
         .map_err(AppCommandError::from)?
         .ok_or_else(|| AppCommandError::not_found("Folder not found"))?;
-    diag_stages.mark_enabled_check();
     let enabled = agent_setting_service::enabled_conversation_agent_types(conn).await?;
     if !enabled.contains(&agent_type) {
         return Err(AppCommandError::invalid_input(
@@ -53,7 +44,6 @@ pub async fn list_project_agent_sessions_core(
         ));
     }
     let limit = clamp_project_agent_session_page_limit(request.limit);
-    diag_stages.mark_cursor_decode();
     let decoded_cursor = request
         .cursor
         .as_deref()
@@ -77,7 +67,6 @@ pub async fn list_project_agent_sessions_core(
     let native_already_complete = decoded_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.native_complete);
-    diag_stages.mark_native_setup();
 
     if request.refresh {
         discovery::mark_scope_dirty(conn, agent_type, &folder.path)
@@ -106,7 +95,6 @@ pub async fn list_project_agent_sessions_core(
     let index_project_path = folder.path.clone();
     let index_search = request.search.clone();
     let native_cursor_for_load = native_cursor.clone();
-    let diag_spawn_submit = std::time::Instant::now();
     let native_future = async move {
         if native_already_complete {
             return None;
@@ -122,91 +110,39 @@ pub async fn list_project_agent_sessions_core(
             )
             .await
             .map_err(|error| error.to_string());
-            return Some((result, None, None, None));
+            return Some(result);
         }
-        let joined = tokio::task::spawn_blocking(move || {
-            let blocking_queue = diag_spawn_submit.elapsed();
-            let diag = scan_diagnostics::ScanDiagnosticsGuard::new();
-            let scan_start = std::time::Instant::now();
-            let result = build_agent_parser(agent_type)
+        let joined = crate::rt::spawn_blocking(move || {
+            build_agent_parser(agent_type)
                 .list_conversation_page(&native_request)
-                .map_err(|error| error.to_string());
-            let scan_elapsed = scan_start.elapsed();
-            let metrics = diag.into_metrics();
-            (
-                result,
-                metrics,
-                Some(scan_elapsed.as_millis() as u64),
-                Some(blocking_queue.as_millis() as u64),
-            )
+                .map_err(|error| error.to_string())
         })
         .await;
-        Some(match joined {
-            Ok(result) => result,
-            Err(error) => (
-                Err(format!("Agent history task failed: {error}")),
-                None,
-                None,
-                None,
-            ),
-        })
+        Some(joined.unwrap_or_else(|error| Err(format!("Agent history task failed: {error}"))))
     };
-    diag_stages.mark_db_start();
     let db_future = async {
-        let db_op_start = std::time::Instant::now();
-        let result = if db_already_complete {
-            Ok::<_, berth_project_core::error::DbError>((Vec::new(), None))
-        } else {
-            conversation_service::list_project_agent_session_db_page(
-                conn,
-                request.folder_id,
-                agent_type,
-                request.search.as_deref(),
-                db_cursor.as_ref(),
-                limit,
-            )
-            .await
-        };
-        let db_only_elapsed = db_op_start.elapsed();
-        (result, db_only_elapsed)
+        if db_already_complete {
+            return Ok::<_, berth_project_core::error::DbError>((Vec::new(), None));
+        }
+        conversation_service::list_project_agent_session_db_page(
+            conn,
+            request.folder_id,
+            agent_type,
+            request.search.as_deref(),
+            db_cursor.as_ref(),
+            limit,
+        )
+        .await
     };
-    let (db_join_result, native_joined) = tokio::join!(db_future, native_future);
-    diag_stages.mark_db_end();
-    diag_stages.mark_join_end();
-    let (db_result, db_only_elapsed) = db_join_result;
-    diag_stages.db_only_elapsed = Some(db_only_elapsed);
+    let (db_result, native_joined) = tokio::join!(db_future, native_future);
     let (db_items, next_db_cursor) = db_result.map_err(AppCommandError::from)?;
     let db_complete = db_already_complete || next_db_cursor.is_none();
 
     let native_scan_ran = native_joined.is_some() && !use_index;
-    let (
-        native_items,
-        next_native_cursor,
-        native_complete,
-        source_warning,
-        native_metrics,
-        native_scan_ms,
-        native_blocking_queue_ms,
-    ) = match native_joined {
-        None => (Vec::new(), None, true, None, None, None, None),
-        Some((Ok(page), metrics, scan_ms, queue_ms)) => (
-            page.items,
-            page.next_cursor,
-            page.scan_complete,
-            None,
-            metrics,
-            scan_ms,
-            queue_ms,
-        ),
-        Some((Err(error), metrics, scan_ms, queue_ms)) => (
-            Vec::new(),
-            native_cursor,
-            false,
-            Some(error),
-            metrics,
-            scan_ms,
-            queue_ms,
-        ),
+    let (native_items, next_native_cursor, native_complete, source_warning) = match native_joined {
+        None => (Vec::new(), None, true, None),
+        Some(Ok(page)) => (page.items, page.next_cursor, page.scan_complete, None),
+        Some(Err(error)) => (Vec::new(), native_cursor, false, Some(error)),
     };
     // A filtered provider walk cannot prove that the scope index is complete:
     // it intentionally omits non-matching summaries. Only an unfiltered final
@@ -227,12 +163,10 @@ pub async fn list_project_agent_sessions_core(
         .iter()
         .map(|summary| summary.id.clone())
         .collect();
-    diag_stages.mark_identity_lookup();
     let identity_rows =
         conversation_service::project_agent_session_identity_rows(conn, agent_type, &external_ids)
             .await
             .map_err(AppCommandError::from)?;
-    diag_stages.mark_reconcile();
     let items = reconcile_project_agent_session_page(native_items, db_items, identity_rows);
     let scan_complete = db_complete && native_complete;
     let next_cursor = if scan_complete {
@@ -252,16 +186,6 @@ pub async fn list_project_agent_sessions_core(
             .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?,
         )
     };
-    diag_stages.mark_total_end();
-
-    scan_diagnostics::emit_diagnostics(
-        agent_type,
-        diag_invocation_id,
-        &diag_stages,
-        native_metrics,
-        native_scan_ms,
-        native_blocking_queue_ms,
-    );
 
     // Start shadow writes only after every foreground DB read for this request
     // has finished. The discovery layer serializes and retries writers, so a

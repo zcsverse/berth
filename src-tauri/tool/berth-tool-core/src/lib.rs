@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod provider_injection;
 pub mod repository;
 pub mod selection_actions;
+pub mod session_events;
 pub mod session_files;
 pub mod sessions;
 pub mod settings;

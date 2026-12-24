@@ -12,6 +12,11 @@
     <true/>
     <key>com.apple.security.network.server</key>
     <true/>
+    <!-- 内置浏览器里的网页经用户允许后使用（视频会议等） -->
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
     <key>com.apple.security.files.user-selected.read-write</key>
     <true/>
   </dict>

@@ -265,7 +265,13 @@
     const headers = Object.fromEntries(
       new Headers((options && options.headers) || {})
     )
-    return session.call(cmd, payload || {}, headers, options && options.signal)
+    return session.call(
+      cmd,
+      payload || {},
+      headers,
+      options && options.signal,
+      options && options.onCall
+    )
   }
 
   // 页面报错记到宿主日志：远端浏览器（iPad Safari 等）不便打开开发者工具。

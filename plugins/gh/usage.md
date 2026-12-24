@@ -26,7 +26,7 @@ gh pr comment <编号> --body-file "$draft/reply.md"
 ```
 
 - 不要用 `-w/--web`：那会打开外部浏览器。给用户看东西一律 `berth open`。
-- 任务绑定了 PRD（经 `berth task show` 查看）时，PR 正文写“改了什么 + 怎么验证的”，需求引用 PRD，不要整段复制。
+- 有需求文档时，PR 正文写“改了什么 + 怎么验证的”，需求给链接，不要整段复制。
 
 ## 2. 等 CI、看失败原因
 

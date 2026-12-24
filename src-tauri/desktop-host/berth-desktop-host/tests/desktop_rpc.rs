@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use berth_core::remote::{DesktopRpcCaller, DesktopRpcErrorCode};
+use berth_core::remote::{BrowserStreamControl, DesktopRpcCaller, DesktopRpcErrorCode};
 use berth_desktop_host::start_local_desktop_core;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -33,6 +33,24 @@ async fn connect_desktop_rpc(
         .expect("tcp connect");
     let (ws, _) = tokio_tungstenite::client_async(request, stream).await?;
     Ok(ws)
+}
+
+type RpcSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+async fn next_request(ws: &mut RpcSocket) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(1), ws.next())
+        .await
+        .expect("receive request")
+        .expect("ws stream open")
+        .expect("ws frame");
+    serde_json::from_str(frame.to_text().expect("text frame")).expect("json")
+}
+
+async fn reply_ok(ws: &mut RpcSocket, request: &Value) {
+    let response = json!({ "type": "response", "id": request["id"], "ok": true, "result": {} });
+    ws.send(Message::Text(response.to_string().into()))
+        .await
+        .expect("send response");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -222,6 +240,51 @@ async fn desktop_rpc_auth_roundtrip_timeout_and_disconnect() {
         serde_json::from_str(cancel_frame.to_text().expect("cancel text")).expect("json");
     assert_eq!(cancel_json["type"], "cancel");
     assert_eq!(cancel_json["id"], timed_out_id);
+
+    // 远程投屏：上一条输入有了回执才发下一条（按下/抬起、连续打字不能乱序）。
+    let stream = rpc
+        .start_browser_stream("tab-1".into(), None, 800.0, 600.0, 1.0)
+        .expect("stream session");
+    let start = next_request(&mut ws).await;
+    assert_eq!(start["method"], "browser.streamStart");
+    reply_ok(&mut ws, &start).await;
+    for text in ["a", "b"] {
+        stream
+            .control
+            .send(BrowserStreamControl::InsertText { text: text.into() })
+            .expect("send control");
+    }
+    let first = next_request(&mut ws).await;
+    assert_eq!(first["params"]["control"]["text"], "a");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws.next()).await.is_err(),
+        "second control must wait for the first reply"
+    );
+    reply_ok(&mut ws, &first).await;
+    let second = next_request(&mut ws).await;
+    assert_eq!(second["params"]["control"]["text"], "b");
+    reply_ok(&mut ws, &second).await;
+    // 网页端断开后停掉投屏
+    drop(stream);
+    let stop = next_request(&mut ws).await;
+    assert_eq!(stop["method"], "browser.streamStop");
+    reply_ok(&mut ws, &stop).await;
+
+    // 浏览器动作不套用通用的 5s：要比动作自己的时限（默认 10s）长。
+    for (params, expected) in [
+        (json!({ "action": "open" }), 19_000),
+        (json!({ "action": "open", "payload": { "timeoutMs": 20_000 } }), 29_000),
+        (json!({ "action": "open", "timeoutMs": 99_000 }), 39_000),
+    ] {
+        let rpc_browser = rpc.clone();
+        let call = tokio::spawn(async move {
+            rpc_browser.browser_action(DesktopRpcCaller::Cli, params, None).await
+        });
+        let request = next_request(&mut ws).await;
+        assert_eq!(request["timeoutMs"], expected);
+        reply_ok(&mut ws, &request).await;
+        call.await.unwrap().unwrap();
+    }
 
     // 7. Main 断连时，在途请求必须立即以 UNAVAILABLE 失败（绝不等 5s 超时）。
     let rpc_inflight = rpc.clone();

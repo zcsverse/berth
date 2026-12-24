@@ -15,11 +15,11 @@ const INTERACTIVE_COMMANDS = new Set([
   "terminal_attach_channel",
   "terminal_resize_attached",
 ])
-// 当前文档上报会带整份 diff / 未保存缓冲区（实测 589KB）、任务视图约 380KB，晚到无妨：走后台道，
+// 答 Agent 读阅读区时会带整份 diff / 未保存缓冲区（实测 589KB）、任务视图约 380KB，晚到无妨：走后台道，
 // 不挡打开文件与终端。`runtime_bridge_operation` 按「命令:方法」登记。
 const BULK_COMMANDS = new Set([
   "terminal_capture_history",
-  "set_current_document_context",
+  "content_query_complete",
   "runtime_bridge_operation:task.views",
 ])
 // attach / resize 的快照：`[u32 长度][JSON][ANSI 原始字节]`。
@@ -491,7 +491,7 @@ function getEventsMux(muxOrigin) {
           typeof msg.resumed === "boolean"
             ? msg.resumed
             : Boolean(msg.data?.resumed)
-        entry.onHello(resumed)
+        entry.onHello(resumed, msg.from ?? msg.data?.from)
       } else if (msg.type === "beat") {
         entry.onBeat()
       } else if (msg.type === "event") {
@@ -1144,7 +1144,11 @@ export function createRemoteSession(options) {
     if (cmd === "device_fetch" && path) return `${cmd}:${path.split("?")[0]}`
     return cmd
   }
-  function ipc(cmd, payload, headers, signal, term) {
+  // 与宿主日志里的写法一致（`remote/mod.rs` `call_name`），`berth doctor` 的 trace 靠它对上两边。
+  function callName(id) {
+    return `${page.slice(0, 8)}:${id}`
+  }
+  function ipc(cmd, payload, headers, signal, term, onCall) {
     if (signal?.aborted) return Promise.reject(abortError())
     const { json, data } = serialize(payload)
     const key = json && data.length <= ETAG_MAX_BODY ? `${cmd}\n${data}` : null
@@ -1160,10 +1164,14 @@ export function createRemoteSession(options) {
     const readOnly = !term && isIdempotentReadCommand(cmd)
     const coalesce = Boolean(dedupeKey && !signal && (readOnly || !up))
     if (coalesce && inflightCoalesce.has(dedupeKey)) {
-      return inflightCoalesce.get(dedupeKey)
+      const shared = inflightCoalesce.get(dedupeKey)
+      onCall?.(callName(shared.id))
+      return shared.promise
     }
+    const id = nextCallId++
+    onCall?.(callName(id))
     const promise = run({
-      id: nextCallId++,
+      id,
       cmd,
       label: callLabel(cmd, payload, headers),
       key,
@@ -1178,9 +1186,9 @@ export function createRemoteSession(options) {
       waited: 0,
     })
     if (coalesce) {
-      inflightCoalesce.set(dedupeKey, promise)
+      inflightCoalesce.set(dedupeKey, { id, promise })
       const forget = () => {
-        if (inflightCoalesce.get(dedupeKey) === promise) {
+        if (inflightCoalesce.get(dedupeKey)?.promise === promise) {
           inflightCoalesce.delete(dedupeKey)
         }
       }
@@ -1273,7 +1281,7 @@ export function createRemoteSession(options) {
     if (total > SLOW_IPC_MS && hiddenAt < call.started && lag * 2 < total) {
       log(
         // wait：等线路恢复（断线中）的时间；up / down：请求体、响应体字节；lag：期间页面主线程最长卡顿——区分线路排队与本页卡住
-        `slow ${call.label} total=${total}ms wait=${Math.round(call.waited)}ms host=${timing ? timing[1] : "?"}ms up=${call.body.byteLength}B down=${bytes.byteLength}B lag=${lag}ms reconnects=${call.reconnects}`
+        `slow ${call.label} total=${total}ms wait=${Math.round(call.waited)}ms host=${timing ? timing[1] : "?"}ms up=${call.body.byteLength}B down=${bytes.byteLength}B lag=${lag}ms reconnects=${call.reconnects} call=${call.id}`
       )
     }
     if (response.status === 304 && cached?.stored) {
@@ -1368,7 +1376,7 @@ export function createRemoteSession(options) {
   let eventsConnectStartedAt = 0
   let eventsLastConnectMs = 0
   let eventsLastOutageMs = 0
-  function markEventsHello(resumed, gen) {
+  function markEventsHello(resumed, gen, from) {
     eventsOpen = true
     eventsDelay = 0
     const now = performance.now()
@@ -1384,6 +1392,7 @@ export function createRemoteSession(options) {
         `events reconnected gen=${gen} after ${outage}ms connect=${eventsLastConnectMs}ms attempts=${attempts} resumed=${resumed}`
       )
     }
+    if (!resumed && from !== undefined) received = from
     if (everConnected && !resumed) reset()
     everConnected = true
     if (events.length > 0) syncSubscriptions()
@@ -1399,8 +1408,8 @@ export function createRemoteSession(options) {
     es.addEventListener("hello", (event) => {
       if (source !== es) return
       heard(es)
-      const { resumed } = JSON.parse(event.data)
-      markEventsHello(resumed, gen)
+      const { resumed, from } = JSON.parse(event.data)
+      markEventsHello(resumed, gen, from)
     })
     es.addEventListener("beat", () => {
       if (source === es) heard(es)
@@ -1461,10 +1470,10 @@ export function createRemoteSession(options) {
                   ? { deviceId: muxTarget.deviceId }
                   : {}),
               }),
-              onHello(resumed) {
+              onHello(resumed, from) {
                 if (source !== token) return
                 heard(token)
-                markEventsHello(resumed, currentGen)
+                markEventsHello(resumed, currentGen, from)
               },
               onBeat() {
                 if (source === token) heard(token)
@@ -1806,7 +1815,7 @@ export function createRemoteSession(options) {
   // 页面自己管的一条 WebSocket 线路（终端专线、命令线共用）：建连、判活（前台 ping）、断了退避重连、
   // 卡住时另开备用竞速。宿主连上先发 `{resumed}` 首帧，收到才算连上。各线路的差别在 `spec`：
   // - `path`：端点，也是日志前缀；`query()`：建连时的查询串（终端专线带 `received`）；
-  // - `onBinary(data)`：数据帧；`onHello(resumed, first, gen)`：连上（含备用接管）；
+  // - `onBinary(data)`：数据帧；`onHello(resumed, first, gen, from)`：连上（含备用接管）；
   // - `mark()` / `skip(mark, resumed)`：开备用时记下位置，接管后要跳过的重复数据帧数；
   // - `onLost()`：当前连接没了、也没有备用在途（在途请求另走他路）；`onHostChanged()`：换了宿主。
   function createLine(spec) {
@@ -1986,12 +1995,12 @@ export function createRemoteSession(options) {
           return
         }
         if (message.resumed === undefined) return
-        connected(wsGen, message.resumed)
+        connected(wsGen, message.resumed, message.from)
       }
       ws.onclose = (event) => drop(ws, `close ${event.code}`, wsGen)
     }
     // 收到宿主首帧：这才算连上（见 `open` 的 onopen）。
-    function connected(wsGen, resumed) {
+    function connected(wsGen, resumed, from) {
       const outage =
         lostAt === null ? 0 : Math.round(performance.now() - lostAt)
       lastOutageMs = outage
@@ -2005,12 +2014,14 @@ export function createRemoteSession(options) {
       retryDelay = 0
       const first = !everConnected
       everConnected = true
-      spec.onHello(resumed, first, wsGen)
+      spec.onHello(resumed, first, wsGen, from)
     }
     // 旧连接还连着、只是卡住：另开备用，不等 DEAD_MS 判死（实测前台判死后新连接多在 1 秒内建好，
     // 卡住的是那一条 TCP 而不是整条链路）。备用连上后由 `spec` 接续（终端专线：宿主 takeover 并补发）。
+    // 到另一台设备的线路不开：都挤在同一条设备连接里，新开的一样慢，宿主还会为它踢掉旧的
+    // （2026-12 实测：经隧道的 92 次 1006 断开有 88 次是这样来的）。真断了由 DEAD_MS 与 `liveness` 管。
     function hedge(self) {
-      if (standby || !line.open || disposed) return
+      if (liveness || standby || !line.open || disposed) return
       if (self) queueMicrotask(hedgeSiblings)
       const token = {}
       const startedAt = performance.now()
@@ -2033,7 +2044,8 @@ export function createRemoteSession(options) {
               // 宿主先发 `{resumed}` 再补发：首帧之前不会有数据帧。
               if (standby?.ws !== ws || typeof event.data !== "string") return
               const message = JSON.parse(event.data)
-              if (message.resumed !== undefined) promote(message.resumed)
+              if (message.resumed !== undefined)
+                promote(message.resumed, message.from)
             }
             ws.onclose = () => {
               if (standby?.ws === ws) cancelStandby("closed")
@@ -2044,7 +2056,7 @@ export function createRemoteSession(options) {
           }
         )
     }
-    function promote(resumed) {
+    function promote(resumed, from) {
       const { ws, mark, startedAt, timer } = standby
       clearTimeout(timer)
       standby = null
@@ -2072,7 +2084,7 @@ export function createRemoteSession(options) {
       log(
         `${spec.path} hedge won gen=${wsGen} connect=${lastConnectMs}ms skip=${skip} resumed=${resumed} old=${old ? "stalled" : "dropped"}`
       )
-      connected(wsGen, resumed)
+      connected(wsGen, resumed, from)
     }
     // `reason` 为空时不记日志（重连、销毁时顺手清掉）。
     function cancelStandby(reason) {
@@ -2214,7 +2226,9 @@ export function createRemoteSession(options) {
       termReceived += 1
       receiveBinary(data)
     },
-    onHello(resumed, first) {
+    onHello(resumed, first, _gen, from) {
+      // 续不上时两边重新对齐条数；沿用旧宿主的条数会让之后每次重连都续不上。
+      if (!resumed && from !== undefined) termReceived = from
       if (!first && !resumed) reset()
       resendInput()
       flushPendingResizes()
@@ -2539,11 +2553,11 @@ export function createRemoteSession(options) {
   const unsubscribeLine = liveness ? liveness.subscribe(applyLine) : null
 
   return {
-    /** 发一条命令（`payload` 按 Tauri IPC 序列化）；终端命令落在专线上；`signal` 中止即取消。 */
-    call(cmd, payload, headers = {}, signal) {
+    /** 发一条命令（`payload` 按 Tauri IPC 序列化）；终端命令落在专线上；`signal` 中止即取消；`onCall` 收到调用编号。 */
+    call(cmd, payload, headers = {}, signal, onCall) {
       return (
         terminal(cmd, payload, headers) ??
-        ipc(cmd, payload, headers, signal, false)
+        ipc(cmd, payload, headers, signal, false, onCall)
       )
     },
     /** 要收的事件名（全量替换）。 */

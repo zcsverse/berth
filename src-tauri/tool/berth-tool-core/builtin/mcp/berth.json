@@ -1,6 +1,6 @@
 {
   "name": "Berth",
-  "description": "Berth 工作区原生协作工具（项目、文件搜索、Git、终端、知识库、任务与群组）",
+  "description": "Berth：用户正在看的内容、终端、内置浏览器、Office 文件、检查与上报",
   "command": "${BERTH_BIN}",
   "args": ["mcp", "serve"]
 }

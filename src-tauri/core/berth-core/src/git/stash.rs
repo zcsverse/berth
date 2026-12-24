@@ -1,5 +1,6 @@
 //! Git Stash 命令：`push` / `pop` / `list` / `apply` / `drop` / `clear` / `show`。
 
+use crate::call_steps::TimedOutput;
 use crate::app_error::AppCommandError;
 use crate::git::commands::{git_command_error, unquote_git_path, GitStashEntry, GitStatusEntry};
 
@@ -21,7 +22,7 @@ pub async fn git_stash_push(
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -44,7 +45,7 @@ pub async fn git_stash_pop(
     let output = crate::platform::process::tokio_command("git")
         .args(&args)
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -58,7 +59,7 @@ pub async fn git_stash_list(path: String) -> Result<Vec<GitStashEntry>, AppComma
     let output = crate::platform::process::tokio_command("git")
         .args(["stash", "list", "--format=%gd||%gs||%ci"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -113,7 +114,7 @@ pub async fn git_stash_apply(path: String, stash_ref: String) -> Result<String, 
     let output = crate::platform::process::tokio_command("git")
         .args(["stash", "apply", &stash_ref])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -127,7 +128,7 @@ pub async fn git_stash_drop(path: String, stash_ref: String) -> Result<String, A
     let output = crate::platform::process::tokio_command("git")
         .args(["stash", "drop", &stash_ref])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -141,7 +142,7 @@ pub async fn git_stash_clear(path: String) -> Result<String, AppCommandError> {
     let output = crate::platform::process::tokio_command("git")
         .args(["stash", "clear"])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 
@@ -159,7 +160,7 @@ pub async fn git_stash_show(
         .args(["-c", "core.quotePath=false"])
         .args(["stash", "show", "--name-status", &stash_ref])
         .current_dir(&path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
 

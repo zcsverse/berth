@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{space, tasks::{file::split_frontmatter, fsutil}};
+use crate::{space, tasks::fsutil};
 
 /// 单个允许导入的轻资产文件最大字节数（1 MiB）。
 pub const MAX_LOCAL_IMPORT_FILE_BYTES: u64 = 1024 * 1024;
@@ -193,7 +193,7 @@ fn prepare(
     {
         return None;
     }
-    let text = fsutil::read_text(path, MAX_LOCAL_IMPORT_FILE_BYTES).ok()?;
+    let text = String::from_utf8(fsutil::read_bounded(path, MAX_LOCAL_IMPORT_FILE_BYTES).ok()?).ok()?;
     if text.contains(char::from(0)) {
         return None;
     }
@@ -370,6 +370,18 @@ pub async fn import_local_light_assets(
         }
     }
     Ok(report)
+}
+
+/// 返回 `(frontmatter, body)`；要求文件以 `---\n` 开头。
+fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+    let Some(rest) = content.strip_prefix("---\n") else {
+        return (None, content);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return (None, content);
+    };
+    let body = &rest[end + 4..];
+    (Some(&rest[..end]), body.strip_prefix('\n').unwrap_or(body))
 }
 
 #[cfg(test)]

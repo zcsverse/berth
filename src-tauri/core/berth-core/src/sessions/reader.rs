@@ -104,9 +104,7 @@ use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::models::{
-    ConversationDetail, ConversationSummary, MessageTurn, SessionStats, TurnUsage,
-};
+use crate::models::{ConversationDetail, ConversationSummary};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -190,14 +188,7 @@ pub fn bounded_native_file_candidates(
     after: Option<&NativeFilePageCursor>,
     scan_budget: usize,
 ) -> (Vec<NativeFileCandidate>, bool) {
-    // Phase 1: metadata stat — `native_file_candidate` does `symlink_metadata`
-    // + `modified` per path. Time the entire filter_map + cursor filter.
-    // Count ALL paths entering the pipeline as `stat_attempts` (including
-    // those whose stat fails — symlinks, missing files, etc.).
-    let stat_start = std::time::Instant::now();
-    let all_paths: Vec<PathBuf> = paths.into_iter().collect();
-    let stat_attempts = all_paths.len() as u64;
-    let mut candidates: Vec<_> = all_paths
+    let mut candidates: Vec<_> = paths
         .into_iter()
         .filter_map(native_file_candidate)
         .filter(|candidate| {
@@ -207,25 +198,13 @@ pub fn bounded_native_file_candidates(
             })
         })
         .collect();
-    let stat_elapsed = stat_start.elapsed();
-    let stat_successes = candidates.len() as u64;
-    crate::sessions::scan_diagnostics::record_metadata_stat(stat_attempts, stat_successes, stat_elapsed);
-
-    // Phase 2: sort by (modified_ns DESC, key DESC).
-    let sort_start = std::time::Instant::now();
     candidates.sort_by(|left, right| {
         (right.cursor.modified_ns, right.cursor.key.as_str())
             .cmp(&(left.cursor.modified_ns, left.cursor.key.as_str()))
     });
-    let sort_elapsed = sort_start.elapsed();
-    crate::sessions::scan_diagnostics::record_sort(sort_elapsed);
-
-    // Phase 3: budget truncation.
     let budget = scan_budget.max(1);
     let has_more = candidates.len() > budget;
     candidates.truncate(budget);
-    let kept = candidates.len() as u64;
-    crate::sessions::scan_diagnostics::record_native_candidates(kept, has_more);
     (candidates, has_more)
 }
 
@@ -468,55 +447,6 @@ pub fn title_from_user_text(text: &str) -> String {
     let line = berth_tool_core::session_files::headline_line(text).unwrap_or(text);
     truncate_str(&fold_reference_links(line), 100)
 }
-
-/// Aggregate turn-level usage and duration into a single `SessionStats`.
-pub fn compute_session_stats(turns: &[MessageTurn]) -> Option<SessionStats> {
-    usage_stats(turns.iter().map(|turn| (turn.usage.as_ref(), turn.duration_ms)))
-}
-
-/// 按每一轮的（用量，耗时）合计；会话索引没有整轮内容时也用它。
-pub fn usage_stats<'a>(
-    turns: impl IntoIterator<Item = (Option<&'a TurnUsage>, Option<u64>)>,
-) -> Option<SessionStats> {
-    let mut total_in = 0u64;
-    let mut total_out = 0u64;
-    let mut total_cache_create = 0u64;
-    let mut total_cache_read = 0u64;
-    let mut total_duration = 0u64;
-    let mut has_data = false;
-
-    for (usage, duration_ms) in turns {
-        if let Some(u) = usage {
-            total_in += u.input_tokens;
-            total_out += u.output_tokens;
-            total_cache_create += u.cache_creation_input_tokens;
-            total_cache_read += u.cache_read_input_tokens;
-            has_data = true;
-        }
-        if let Some(d) = duration_ms {
-            total_duration += d;
-        }
-    }
-
-    if !has_data {
-        return None;
-    }
-
-    Some(SessionStats {
-        total_usage: Some(TurnUsage {
-            input_tokens: total_in,
-            output_tokens: total_out,
-            cache_creation_input_tokens: total_cache_create,
-            cache_read_input_tokens: total_cache_read,
-        }),
-        total_tokens: Some(total_in + total_out + total_cache_create + total_cache_read),
-        total_duration_ms: total_duration,
-        context_window_used_tokens: None,
-        context_window_max_tokens: None,
-        context_window_usage_percent: None,
-    })
-}
-
 
 /// Extract the last path component as the folder name.
 pub fn folder_name_from_path(path: &str) -> String {

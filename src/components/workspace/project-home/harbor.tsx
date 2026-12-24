@@ -4,7 +4,7 @@
  * 港湾：一个泊位 = 一个 worktree，船 = 在那里干活的 Agent。
  * 满帆起伏 = 有 Agent 在干活；靠岸收帆 = 有 Agent 但都没在干活；灰色空船 = 没有 Agent；
  * 甲板货箱 = 未提交的改动；船头 `!` = 有 Agent 等你处理。下方卡片用文字写明同样的事：
- * 任务与步骤进度、实时 +/- 行数、Agent 此刻在做什么。
+ * 实时 +/- 行数、Agent 此刻在做什么。
  * 容器够宽时船停在卡片正上方的水面；窄（手机、窄栏）时竖排卡片，船缩进卡片左侧。
  * 平时静止，船的状态变化时播一轮动画（只动 transform，globals.css `.berth-harbor-*`）。
  */
@@ -18,25 +18,16 @@ import { AFT_SAIL, FORE_SAIL, HULL, MAIN_SAIL } from "./boat-layout"
 import { LineCounts } from "@/components/layout/git/line-counts"
 import type { WorktreeGit } from "./use-home-data"
 
-/** 分到这个 worktree 的任务；`done` = 已提交的步骤数。 */
-export interface BerthTask {
-  title: string
-  done: number
-  total: number
-}
-
 export interface HarborBerth {
   folderId: number
   path: string
   name: string
-  /** 主项目、主项目的 worktree、空间里的其他项目。 */
-  kind: "main" | "worktree" | "project"
+  /** 主项目。 */
+  main: boolean
   /** 分支名；detached 时为短哈希 */
   branch: string | null
   current: boolean
   git: WorktreeGit | undefined
-  /** null = 没有分到任务；undefined = 项目没启用 Berth，不显示任务行 */
-  task: BerthTask | null | undefined
   /** 已退出的终端不算 */
   agents: {
     terminalId: string
@@ -167,23 +158,6 @@ function BoatFigure({
   )
 }
 
-function Steps({ task }: { task: BerthTask }) {
-  return (
-    <span className="flex shrink-0 gap-0.5" aria-hidden>
-      {Array.from({ length: Math.min(task.total, 8) }, (_, i) => (
-        <i
-          key={i}
-          className={cn(
-            "h-1 w-2.5 rounded-sm bg-border",
-            i < task.done && "bg-chart-2",
-            i === task.done && "bg-primary"
-          )}
-        />
-      ))}
-    </span>
-  )
-}
-
 /** 一个泊位：宽时船在上、卡片在下；窄时船缩进卡片。git 改动走工作区实时流。 */
 function BerthColumn({
   berth,
@@ -245,9 +219,11 @@ function BerthColumn({
             <span className="max-w-[65%] shrink-0 truncate font-semibold">
               {berth.name}
             </span>
-            <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">
-              {t(`worktrees.kind.${berth.kind}`)}
-            </span>
+            {berth.main && (
+              <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                {t("worktrees.main")}
+              </span>
+            )}
             {berth.branch && (
               <span className="min-w-0 truncate rounded bg-muted px-1.5 font-mono text-[11px] text-muted-foreground">
                 {berth.branch}
@@ -271,25 +247,6 @@ function BerthColumn({
               )}
             </span>
           </div>
-          {berth.task !== undefined && (
-            <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs">
-              {berth.task ? (
-                <>
-                  {berth.task.total > 0 && <Steps task={berth.task} />}
-                  <span className="truncate">{berth.task.title}</span>
-                  {berth.task.total > 0 && (
-                    <span className="shrink-0 text-muted-foreground">
-                      {berth.task.done}/{berth.task.total}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <span className="text-muted-foreground">
-                  {t("worktrees.noTask")}
-                </span>
-              )}
-            </div>
-          )}
           <div className="mt-2 flex flex-wrap gap-1.5">
             {berth.agents.length === 0 ? (
               <span className="text-xs text-muted-foreground">

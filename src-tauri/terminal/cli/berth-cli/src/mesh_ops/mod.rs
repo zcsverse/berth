@@ -4,6 +4,7 @@
 //! `ExecOpen` + 实时 `controller` 权限守门），不在 CLI 与 MCP 之间复制两套逻辑。
 
 mod exec;
+mod host;
 mod update;
 
 use std::future::Future;
@@ -34,7 +35,7 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// `berth mesh status` 探测单台远端节点资源概览的超时时间（并发探测，离线/旧节点优雅降级）。
 pub(crate) const STATS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 组网设备列表快照（供 `berth mesh status` 与 MCP `berth_mesh_devices` 共用）。
+/// 组网设备列表快照（供 `berth mesh status` 与 MCP `berth_list` 共用）。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct MeshDevicesSnapshot {
     pub joined: bool,
@@ -223,7 +224,8 @@ pub(super) async fn load_controller_context(
 
 /// 面向单次 CLI/MCP 调用的短生命周期远端节点 QUIC 会话。
 pub(super) struct MeshPeerSession {
-    endpoint: MeshEndpoint,
+    /// 宿主没在运行时自己开的端点；借宿主连接时没有。
+    endpoint: Option<MeshEndpoint>,
     pub(super) client: Arc<Client>,
     pub(super) pushes: UnboundedReceiver<(Push, Vec<u8>)>,
 }
@@ -254,17 +256,24 @@ impl MeshPeerSession {
         })
         .ok();
 
-        let endpoint = MeshEndpoint::bind(
-            MeshEndpointConfig::new(identity).with_relay_url(parsed_relay.clone()),
-        )
-        .await
-        .map_err(|e| CliError::user(format!("bind mesh endpoint: {e}")))?;
-
-        let (client, pushes) = Client::start(iroh_connector_with_relay(
-            endpoint.endpoint().clone(),
-            target_id,
-            parsed_relay,
-        ));
+        let dial = berth_control_proto::MeshDialParams {
+            self_node_id: identity.node_id().to_string(),
+            node_id: target_id.to_string(),
+        };
+        let (endpoint, connector) = match host::connector(dial).await {
+            Some(connector) => (None, connector),
+            None => {
+                let endpoint = MeshEndpoint::bind(
+                    MeshEndpointConfig::new(identity).with_relay_url(parsed_relay.clone()),
+                )
+                .await
+                .map_err(|e| CliError::user(format!("bind mesh endpoint: {e}")))?;
+                let connector =
+                    iroh_connector_with_relay(endpoint.endpoint().clone(), target_id, parsed_relay);
+                (Some(endpoint), connector)
+            }
+        };
+        let (client, pushes) = Client::start(connector);
         let client = Arc::new(client);
 
         let mut status_rx = client.status();
@@ -279,20 +288,17 @@ impl MeshPeerSession {
         })
         .await;
 
-        match ready {
-            Ok(Ok(())) => Ok(Self { endpoint, client, pushes }),
-            Ok(Err(msg)) => {
-                endpoint.close().await;
-                Err(CliError::user(msg))
-            }
+        let error = match ready {
+            Ok(Ok(())) => return Ok(Self { endpoint, client, pushes }),
+            Ok(Err(message)) => message,
             Err(_) => {
-                endpoint.close().await;
-                Err(CliError::user(format!(
-                    "timed out connecting to device `{}` ({})",
-                    target.name, target.node_id
-                )))
+                format!("timed out connecting to device `{}` ({})", target.name, target.node_id)
             }
+        };
+        if let Some(endpoint) = endpoint {
+            endpoint.close().await;
         }
+        Err(CliError::user(error))
     }
 
     pub(super) async fn open_exec(
@@ -325,7 +331,9 @@ impl MeshPeerSession {
     }
 
     pub(super) async fn close(self) {
-        self.endpoint.close().await;
+        if let Some(endpoint) = self.endpoint {
+            endpoint.close().await;
+        }
     }
 }
 
@@ -359,7 +367,7 @@ where
     out
 }
 
-/// 获取组网设备列表与角色摘要（供 `berth mesh status` 与 MCP `berth_mesh_devices` 共用）。
+/// 获取组网设备列表与角色摘要（供 `berth mesh status` 与 MCP `berth_list` 共用）。
 /// 当 `probe_stats = true` 时，对多台在线远端节点并发探测 `stats`（单节点 3s 超时）。
 pub(crate) async fn fetch_mesh_devices(
     data_dir: Option<PathBuf>,

@@ -13,10 +13,8 @@ import {
 import { runRecoveryOnce, useTabStore, type TabItem } from "@/stores/tab-store"
 import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 import {
-  CONVERSATION_CHANGED_EVENT,
   PRIMARY_TABS_CHANGED_EVENT,
   type AgentType,
-  type ConversationChange,
   type PrimaryTabsChanged,
   type TerminalEvent,
   type TerminalTab,
@@ -33,21 +31,16 @@ interface TabProviderProps {
  * Thin lifecycle glue for `useTabStore`: injects the React-land dependencies
  * (i18n labels, `activateConversationPane`) and drives the effects that need a
  * React lifecycle — the persisted-tab hydration, the debounced CAS save, the
- * cross-client `primary-tabs://changed` and sub-session `conversation://changed`
- * subscriptions, and post-hydration recovery. All state and logic live in the
+ * cross-client `primary-tabs://changed` subscription, and post-hydration recovery. All state and logic live in the
  * store; this component renders nothing but `children`.
  */
 export function TabProvider({ children }: TabProviderProps) {
   const t = useTranslations("Folder.tabContext")
   const { activateConversationPane } = useWorkspaceActions()
 
-  // App-workspace gates for the recovery / child-reconcile effects.
+  // App-workspace gate for the recovery effect.
   const foldersHydrated = useAppWorkspaceStore((s) => s.foldersHydrated)
-  const conversations = useAppWorkspaceStore((s) => s.conversations)
   const activeFolderId = useAppWorkspaceStore((s) => s.activeFolderId)
-  const conversationsLoading = useAppWorkspaceStore(
-    (s) => s.conversationsLoading
-  )
 
   // Tab-store slices used only as effect dependencies (this component renders
   // nothing, so subscribing here doesn't cascade to any consumer).
@@ -177,31 +170,6 @@ export function TabProvider({ children }: TabProviderProps) {
 
   // Clear a pending save only on unmount — NOT on every effect re-run.
   useEffect(() => () => useTabStore.getState().clearSaveTimer(), [])
-
-  // Reconcile the sub-session summary cache to the open child tabs.
-  // `activeTabId` is included so switching to a different unresolved
-  // conversation tab seeds that one tab's detail (and only that one).
-  useEffect(() => {
-    useTabStore.getState().reconcileChildSummaries()
-  }, [rawTabs, conversations, conversationsLoading, activeTabId])
-
-  // Keep seeded sub-session summaries live off the global conversation channel.
-  useEffect(() => {
-    let disposed = false
-    let unlisten: (() => void) | undefined
-    void (async () => {
-      const dispose = await subscribe<ConversationChange>(
-        CONVERSATION_CHANGED_EVENT,
-        (change) => useTabStore.getState().handleChildConversationChange(change)
-      )
-      if (disposed) dispose()
-      else unlisten = dispose
-    })()
-    return () => {
-      disposed = true
-      unlisten?.()
-    }
-  }, [])
 
   // Subscribe to the global `primary-tabs://changed` side-channel.
   useEffect(() => {

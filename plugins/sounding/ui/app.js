@@ -19,11 +19,6 @@ const PAGES = [
   { id: "sessions", label: "会话" },
   { id: "questions", label: "问题" },
 ]
-const ORIGINS = [
-  ["berth", "Berth"],
-  ["external", "外部"],
-  ["unknown", "未知"],
-]
 const PAGE_SIZE = 50
 const UNITS = [
   ["user", "每条用户消息"],
@@ -40,7 +35,7 @@ const model = {
   page: "sessions",
   limit: PAGE_SIZE,
   // ponytail: 筛选只在页面里记着，重载插件页就清空；要跨重启记住再存进 berth.storage。
-  filters: { query: "", live: false, agent: "", group: "", origin: "" },
+  filters: { query: "", live: false, agent: "", checkout: "" },
 }
 
 const app = /** @type {HTMLElement} */ (document.getElementById("app"))
@@ -143,11 +138,10 @@ function filtersSection(/** @type {any} */ state) {
       )
       .join("")}</select>`
   return `<h2>会话<span class="spacer"></span><button data-act="reload">刷新</button></h2>
-    <input type="text" data-filter="query" placeholder="搜索标题、会话 id、群" value="${esc(filters.query)}">
+    <input type="text" data-filter="query" placeholder="搜索标题、会话 id、目录" value="${esc(filters.query)}">
     <div class="row filters">
       ${select("agent", "全部 Agent", values("agent"))}
-      ${select("group", "全部群", values("group"))}
-      ${select("origin", "全部来源", ORIGINS)}
+      ${select("checkout", "全部目录", values("checkout"))}
       <label class="check"><input type="checkbox" data-filter="live" ${filters.live ? "checked" : ""}>在跑</label>
     </div>`
 }
@@ -255,16 +249,15 @@ function questionCard(q, index, questions) {
 
 /** @param {any} state */
 function sessionsSection(state) {
-  const { query, live, agent, group, origin } = model.filters
+  const { query, live, agent, checkout } = model.filters
   const needle = query.trim().toLowerCase()
   const shown = state.sessions.filter(
     (/** @type {any} */ s) =>
       (!live || s.live) &&
       (!agent || s.agent === agent) &&
-      (!group || s.group === group) &&
-      (!origin || s.origin === origin) &&
+      (!checkout || s.checkout === checkout) &&
       (!needle ||
-        [s.title, s.id, s.group].some((v) =>
+        [s.title, s.id, s.checkout].some((v) =>
           String(v ?? "")
             .toLowerCase()
             .includes(needle)
@@ -281,10 +274,9 @@ function sessionsSection(state) {
       const result = done
         ? `<button data-act="select" data-id="${esc(s.id)}">${model.selected === s.id ? "收起" : "结果"}</button>`
         : ""
-      const origin = ORIGINS.find(([v]) => v === s.origin)?.[1]
       return `<div class="session ${model.selected === s.id ? "selected" : ""}">
           <div class="row"><div class="grow title" data-act="open" data-id="${esc(s.id)}" title="${s.id ? `打开：${esc(s.title ?? s.id)}` : "这个 Agent 的会话打不开"}">${esc(s.title || s.id || "（无标题）")}</div>${result}${action}</div>
-          <div class="muted">${[s.agent, s.group, origin, time(s.updatedAt), s.live ? "在跑" : "", done ? "已分析" : ""].filter(Boolean).map(esc).join(" · ")}</div>
+          <div class="muted">${[s.agent, s.checkout, time(s.updatedAt), s.live ? "在跑" : "", done ? "已分析" : ""].filter(Boolean).map(esc).join(" · ")}</div>
           ${status && status !== "running" ? `<div class="error">${esc(status)}</div>` : ""}
         </div>${model.selected === s.id ? resultSection() : ""}`
     })

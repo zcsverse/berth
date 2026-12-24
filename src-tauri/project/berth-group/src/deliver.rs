@@ -1,5 +1,5 @@
 //! 送达：发给 ACP 成员、还没送到的消息由群组运行时（[`crate::acp`]）以 `session/prompt` 发出。
-//! 群账本 jsonl 是事实源，投递标记只记已送达的最大 seq。
+//! 群账本是事实源，投递标记只记已送达的最大 seq。
 
 use std::path::Path;
 
@@ -83,7 +83,7 @@ pub(crate) fn room_window(
     })
 }
 
-/// post / spec / change 之后：收件人是 ACP 成员就叫醒运行时马上发；别的（离线专家）消息留在群里。
+/// 发消息之后：收件人是 ACP 成员就叫醒运行时马上发；别的（离线专家）消息留在群里。
 pub(crate) fn doorbell(ctx: &Ctx, name: &str, participant: &str) -> Value {
     let Ok(events) = group::events(&ctx.main, name) else {
         return json!({"status": "failed", "reason": "cannot read group"});

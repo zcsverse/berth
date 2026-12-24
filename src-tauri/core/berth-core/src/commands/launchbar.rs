@@ -187,33 +187,6 @@ fn load(agent: &str) -> Result<LaunchbarFile, AppCommandError> {
     })
 }
 
-/// 无人值守启动（任务定时）用的启动输入：各项声明的 `unattended` 值（如跳过审批的那一档）。
-/// 一项都没声明的 Agent 返回 `None`，不能无人值守。
-pub fn unattended_inputs(
-    agent: &str,
-) -> Result<Option<std::collections::BTreeMap<String, serde_json::Value>>, AppCommandError> {
-    let Some(config) = load(agent)?.config else {
-        return Ok(None);
-    };
-    Ok(unattended_of(&config))
-}
-
-fn unattended_of(
-    config: &serde_json::Value,
-) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
-    let inputs: std::collections::BTreeMap<String, serde_json::Value> = config
-        .get("items")?
-        .as_array()?
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?;
-            let value = item.get("unattended")?.as_str()?;
-            Some((id.to_owned(), serde_json::Value::String(value.to_owned())))
-        })
-        .collect();
-    (!inputs.is_empty()).then_some(inputs)
-}
-
 /// `optionsFrom: "experts"` 在加载时填入当前 BERTH_HOME/experts 文件列表。
 /// 启动栏只展示选项；选中值随 typed inputs 交给启动脚本。
 fn fill_expert_options(config: &mut serde_json::Value) -> Result<(), AppCommandError> {
@@ -258,17 +231,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unattended_inputs_collect_declared_values_only() {
-        let config = serde_json::json!({"items": [
-            {"id": "sandbox", "unattended": "bypass-all"},
-            {"id": "model"},
-        ]});
-        let inputs = unattended_of(&config).unwrap();
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs["sandbox"], "bypass-all");
-        assert!(unattended_of(&serde_json::json!({"items": [{"id": "model"}]})).is_none());
-    }
     use crate::tool::path::TEST_ENV_LOCK;
     use std::path::PathBuf;
 

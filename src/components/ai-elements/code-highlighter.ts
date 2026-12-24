@@ -1,4 +1,4 @@
-// 代码高亮的唯一实现：Streamdown 的 code 插件与 CodeBlock 共用一个 shiki 实例。
+// 代码高亮的唯一实现：Streamdown 的 code 插件用一个 shiki 实例。
 //
 // 只打包白名单语言与 github 明暗两主题。shiki 完整入口（`@streamdown/code` 用的就是它）带着全部
 // 语法、主题的懒加载表，产物里每个语法、主题各一个 chunk（236 + 66 个，约 10.7 MB）。白名单按实际

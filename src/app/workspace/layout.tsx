@@ -50,7 +50,7 @@ import { DeepLinkBootstrap } from "@/components/workspace/deep-link-bootstrap"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
 import { GroupPermissionAlerts } from "@/components/project-management/group/group-permission-alerts"
 import { WorkspaceOpenFileListener } from "@/components/workspace/workspace-open-file-listener"
-import { WorkspaceCurrentSelection } from "@/components/workspace/workspace-current-selection"
+import { ReadingAreaResponder } from "@/components/workspace/reading-area-responder"
 import { HeavyPluginsWarmup } from "@/components/ai-elements/heavy-plugins-warmup"
 import {
   SplitHandle,
@@ -59,6 +59,7 @@ import {
   type SplitViewHandle,
 } from "@/components/ui/split-view"
 import { PerfProfiler } from "@/lib/perf/profiler"
+import { BrowserGuestLayer } from "@/components/browser/browser-guest-layer"
 import {
   createSplitLayoutTransaction,
   type SplitLayoutTransaction,
@@ -851,6 +852,7 @@ function FolderLayoutShell() {
           <FolderWorkspaceShell />
         </PerfProfiler>
       )}
+      <BrowserGuestLayer />
       {/* Desktop window chrome, pinned to the window corners so it never moves —
           or re-mounts — when the side panels open/close (that re-parenting is
           what made the old in-header clusters flicker). The left edge belongs to
@@ -893,7 +895,7 @@ function WorkspaceLayoutInner() {
           <GroupPermissionAlerts />
           {/* CLI control socket 的 `berth open` 请求：main 窗口打开文件。 */}
           <WorkspaceOpenFileListener />
-          <WorkspaceCurrentSelection />
+          <ReadingAreaResponder />
           <PointerProvider>
             <DevicesProvider>
               <FolderLayoutShell />

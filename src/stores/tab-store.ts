@@ -6,7 +6,6 @@ import { sameProject } from "@/lib/workspace/tab-scope"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
-  getFolderConversation,
   listPrimaryTabs,
   savePrimaryTabs,
   terminateTerminalSession,
@@ -39,8 +38,6 @@ import {
 } from "@/lib/workspace/last-active-context-storage"
 import type {
   AgentType,
-  ConversationChange,
-  DbConversationSummary,
   PrimaryTabsChanged,
   TerminalDescriptor,
 } from "@/lib/types"
@@ -56,8 +53,7 @@ import type { PrimaryTab } from "@/lib/workspace/primary-tabs"
  *
  * The store owns all state, the cross-derive-stable `tabs` derivation, and every
  * mutation + orchestration action (hydration, debounced CAS save, cross-client
- * `primary-tabs://changed` apply, sub-session summary seeding, post-hydration
- * recovery). `TabRuntimeEffects` (in `contexts/tab-context.tsx`) is a thin
+ * `primary-tabs://changed` apply, post-hydration recovery). `TabRuntimeEffects` (in `contexts/tab-context.tsx`) is a thin
  * component that injects the React-land dependencies (i18n labels,
  * `activateConversationPane`) and drives the effects that need a React lifecycle
  * (platform subscriptions, timers, gates).
@@ -103,9 +99,8 @@ export interface TabStoreState {
   tabsHydrated: boolean
   terminalInventoryResolved: boolean
   terminalInventoryHasSnapshot: boolean
-  childSummaries: Map<number, DbConversationSummary>
   /**
-   * Derived from `rawTabs` × `conversations` × `childSummaries`: tab titles and
+   * Derived from `rawTabs` × `conversations`: tab titles and
    * status decorated from the live conversation list, with cross-derive
    * reference reuse so an update that touches no open tab keeps the array (and
    * every item's) identity stable. Recomputed on every relevant write and on
@@ -145,8 +140,6 @@ export interface TabStoreState {
   hydrate: () => () => void
   runSaveEffect: () => void
   clearSaveTimer: () => void
-  reconcileChildSummaries: () => void
-  handleChildConversationChange: (change: ConversationChange) => void
   handleTabsChanged: (change: PrimaryTabsChanged) => void
   refetchTabs: () => Promise<void>
   /** `authoritativeDevices`：清单作准的对方设备（见 `terminal-inventory-query.ts`），缺省为都不作准。 */
@@ -280,12 +273,6 @@ let lastAcceptedPayload: string | null = null
 let saveInFlight = false
 let saveRetryPayload: string | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
-const childSummaryInFlight = new Set<number>()
-const childSeedBuffer = new Map<
-  number,
-  { summary?: DbConversationSummary; deleted?: boolean }
->()
-let seedEpoch = 0
 let recoveryRan = false
 let persistedTerminalPreferences: TerminalTabItemInternal[] = []
 let latestTerminalInventory: TerminalDescriptor[] = []
@@ -366,19 +353,18 @@ function sameDerivedTab(a: TabItemInternal, b: TabItemInternal): boolean {
 }
 
 /**
- * Recompute the decorated `tabs` from `rawTabs` × `conversations` ×
- * `childSummaries`, reusing prior-derive references so an update touching no open
- * tab keeps the array identity stable (no consumer re-render). Called after every
- * rawTabs/childSummaries write, on `conversations` change, and when labels change.
+ * Recompute the decorated `tabs` from `rawTabs` × `conversations`, reusing
+ * prior-derive references so an update touching no open tab keeps the array
+ * identity stable (no consumer re-render). Called after every rawTabs write, on `conversations` change, and when labels change.
  */
 function recomputeTabs() {
   const st = useTabStore.getState()
-  const { rawTabs, childSummaries } = st
+  const { rawTabs } = st
   const conversations = useAppWorkspaceStore.getState().conversations
   const prev = st.tabs
 
   let next: TabItemInternal[]
-  if (conversations.length === 0 && childSummaries.size === 0) {
+  if (conversations.length === 0) {
     next = rawTabs
   } else {
     const conversationMap = new Map<string, (typeof conversations)[number]>()
@@ -388,10 +374,9 @@ function recomputeTabs() {
     const prevById = prev.length ? new Map(prev.map((d) => [d.id, d])) : null
     next = rawTabs.map((tab) => {
       if (isConversationTab(tab) && tab.conversationId != null) {
-        const conv =
-          conversationMap.get(
-            `${tab.folderId}-${tab.agentType}-${tab.conversationId}`
-          ) ?? childSummaries.get(tab.conversationId)
+        const conv = conversationMap.get(
+          `${tab.folderId}-${tab.agentType}-${tab.conversationId}`
+        )
         if (conv) {
           const newTitle =
             formatConversationTitle(conv.title) ||
@@ -678,7 +663,6 @@ function initialTabState() {
     tabsHydrated: false,
     terminalInventoryResolved: false,
     terminalInventoryHasSnapshot: false,
-    childSummaries: new Map<number, DbConversationSummary>(),
     tabs: [] as TabItemInternal[],
     saveReconcileTick: 0,
   }
@@ -1003,14 +987,8 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
         if (cancelled) return
         version = snap.version
         persistedTerminalPreferences = snap.items.filter(isTerminalTab)
-        const restoredConversations = snap.items.filter(isConversationTab)
-        const restored: TabItemInternal[] = [...restoredConversations]
-        const restoredActive = pickTabInFolder(
-          restored,
-          useAppWorkspaceStore.getState().activeFolderId,
-          get().activeTabId
-        )
-        set({ rawTabs: restored, activeTabId: restoredActive })
+        // 旧版保存的会话主标签直接丢弃（会话正文已不在 Berth 里看）；终端等 inventory 投影。
+        set({ rawTabs: [], activeTabId: null })
         recomputeTabs()
         // Keep the exact server payload until a successful terminal inventory
         // authorizes reconciliation. The later terminal-only payload then
@@ -1163,123 +1141,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     if (saveTimer) {
       clearTimeout(saveTimer)
       saveTimer = null
-    }
-  },
-
-  reconcileChildSummaries: () => {
-    const { conversations, conversationsLoading } =
-      useAppWorkspaceStore.getState()
-    if (conversationsLoading) return
-    const conversationKeys = new Set<string>()
-    for (const c of conversations) {
-      conversationKeys.add(`${c.folder_id}-${c.agent_type}-${c.id}`)
-    }
-    const rawTabs = get().rawTabs
-    const openChildIds = new Set<number>()
-    for (const tab of rawTabs) {
-      if (!isConversationTab(tab)) continue
-      const id = tab.conversationId
-      if (id == null) continue
-      if (conversationKeys.has(`${tab.folderId}-${tab.agentType}-${id}`)) {
-        continue
-      }
-      openChildIds.add(id)
-    }
-    // Prune cached summaries for child tabs that have since closed.
-    const prevChild = get().childSummaries
-    let prunedChild: Map<number, DbConversationSummary> | null = null
-    for (const id of prevChild.keys()) {
-      if (!openChildIds.has(id)) {
-        prunedChild = prunedChild ?? new Map(prevChild)
-        prunedChild.delete(id)
-      }
-    }
-    if (prunedChild) {
-      set({ childSummaries: prunedChild })
-      recomputeTabs()
-    }
-    // Seed at most the currently active unresolved conversation tab.
-    // Non-active unresolved tabs retain their persisted title/status until
-    // the user activates them — this prevents an N-request fan-out on startup
-    // when many persisted tabs from other folders or archived conversations
-    // are absent from the bounded active-only conversation list.
-    const activeTabId = get().activeTabId
-    const activeTab = activeTabId
-      ? get().rawTabs.find((tab) => tab.id === activeTabId)
-      : null
-    const activeConversationId =
-      activeTab && isConversationTab(activeTab)
-        ? activeTab.conversationId
-        : null
-    if (
-      activeConversationId != null &&
-      openChildIds.has(activeConversationId) &&
-      !get().childSummaries.has(activeConversationId) &&
-      !childSummaryInFlight.has(activeConversationId)
-    ) {
-      const id = activeConversationId
-      childSummaryInFlight.add(id)
-      const epoch = seedEpoch
-      void getFolderConversation(id)
-        .then((detail) => {
-          if (seedEpoch !== epoch) return
-          const buffered = childSeedBuffer.get(id)
-          if (buffered?.deleted) return
-          if (
-            !get().rawTabs.some(
-              (tab) => isConversationTab(tab) && tab.conversationId === id
-            )
-          )
-            return
-          const summary = buffered?.summary ?? detail.summary
-          const nextChild = new Map(get().childSummaries)
-          nextChild.set(id, summary)
-          set({ childSummaries: nextChild })
-          recomputeTabs()
-        })
-        .catch(() => {
-          // Leave unseeded (e.g. deleted) — a later pass or live event retries.
-        })
-        .finally(() => {
-          if (seedEpoch !== epoch) return
-          childSummaryInFlight.delete(id)
-          childSeedBuffer.delete(id)
-        })
-    }
-  },
-
-  handleChildConversationChange: (change) => {
-    const id = change.kind === "upsert" ? change.summary.id : change.id
-    if (get().childSummaries.has(id)) {
-      if (change.kind === "upsert") {
-        const summary = change.summary
-        const prev = get().childSummaries
-        if (!prev.has(summary.id)) return
-        const next = new Map(prev)
-        next.set(summary.id, summary)
-        set({ childSummaries: next })
-        recomputeTabs()
-      } else {
-        const prev = get().childSummaries
-        if (!prev.has(change.id)) return
-        const next = new Map(prev)
-        next.delete(change.id)
-        set({ childSummaries: next })
-        recomputeTabs()
-      }
-      return
-    }
-    // Seed for this id is still in flight — accumulate into the pending buffer.
-    if (childSummaryInFlight.has(id)) {
-      const pending = childSeedBuffer.get(id) ?? {}
-      if (change.kind === "deleted") {
-        pending.deleted = true
-      } else if (!pending.deleted) {
-        if (change.kind === "upsert") {
-          pending.summary = change.summary
-        }
-      }
-      childSeedBuffer.set(id, pending)
     }
   },
 
@@ -1567,9 +1428,6 @@ export function resetTabStore() {
   lastAcceptedPayload = null
   saveInFlight = false
   saveRetryPayload = null
-  childSummaryInFlight.clear()
-  childSeedBuffer.clear()
-  seedEpoch = 0
   recoveryRan = false
   persistedTerminalPreferences = []
   latestTerminalInventory = []
@@ -1607,8 +1465,6 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   const remoteTerminalPreferences = change.tabs.filter(isTerminalTab)
   persistedTerminalPreferences = remoteTerminalPreferences
 
-  // Persisted conversations are shared primary-tab truth.
-  const remoteConversations = change.tabs.filter(isConversationTab)
   const projectedTerminals = prev.terminalInventoryHasSnapshot
     ? projectTerminalInventory(
         latestTerminalInventory,
@@ -1620,10 +1476,7 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   if (prev.terminalInventoryHasSnapshot) {
     persistedTerminalPreferences = projectedTerminals
   }
-  const nextTabs: TabItemInternal[] = [
-    ...remoteConversations,
-    ...projectedTerminals,
-  ]
+  const nextTabs: TabItemInternal[] = projectedTerminals
   const nextActiveId = pickTabInFolder(
     nextTabs,
     useAppWorkspaceStore.getState().activeFolderId,
@@ -1635,8 +1488,9 @@ function applyRemoteSnapshot(change: PrimaryTabsChanged) {
   }
 
   const serverPayload = JSON.stringify(change.tabs)
+  // 旧版客户端存的会话主标签不恢复；与服务端不同就由保存 effect 写回，把它们清掉。
   const reconciledPayload = JSON.stringify(
-    buildPersistItems([...remoteConversations, ...projectedTerminals])
+    buildPersistItems(projectedTerminals)
   )
   lastAcceptedPayload = serverPayload
   // 对方的终端集合与本端的 inventory 不一致：多半是一端的 inventory 过期（别的客户端新建 /

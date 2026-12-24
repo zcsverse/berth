@@ -1,10 +1,10 @@
 //! Runtime bridge command: routes method strings to in-process handlers.
 //!
 //! Methods:
-//! - `task.*` / `group.*` — project tasks and groups
+//! - `group.*` — 全局专家对话（`core.data_dir/global/threads/`）
 //! - `device.*` — 可 SSH 连接的其他设备（`src/devices.rs`）
 //! - `expert.*` — 设置 →「专家」：`catalog` / `save` / `create` / `delete` / `asset`（`berth_tool_core::experts`）；`options`（id 与名字）
-//! - `personal.*` — 个人打卡与提醒（`berth_project_core::tasks::personal::hub`）
+//! - `personal.*` — 个人待办（`berth_project_core::tasks::personal::hub`）
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -34,36 +34,20 @@ pub async fn runtime_bridge_operation(
     if method.is_empty() {
         return Err(AppCommandError::invalid_input("method is required"));
     }
+    // 一个命令承载多个方法，日志里要看得出是哪个（范围由 `remote::execute` 建）。
+    crate::call_steps::set_method(&method);
 
     {
         let params = args.params.unwrap_or_else(|| json!({}));
         // 方法表只在 `collaboration::call` 一处（未知方法由它报错）。
-        // `group.*` 在未传 `folderId` 或 `params.scope == "global"` 时自动路由到全局线程空间（`core.data_dir/global/threads/`）。
-        if ["task.", "group."]
-            .iter()
-            .any(|prefix| method.starts_with(prefix))
-        {
-            let is_global_group = method.starts_with("group.")
-                && (args.folder_id.is_none()
-                    || params.get("scope").and_then(Value::as_str) == Some("global"));
-            let (project_root, watch_topic) = if is_global_group {
-                let root = berth_project_core::tasks::global_experts::ensure_global_threads_dir(
-                    &core.data_dir,
-                )
-                .map_err(|error| AppCommandError::task_execution_failed(error.message))?;
-                (root, "global:threads".to_owned())
-            } else {
-                let folder_id = args
-                    .folder_id
-                    .ok_or_else(|| AppCommandError::invalid_input("folderId is required"))?;
-                let folder = crate::commands::folders::get_folder_core(db, folder_id)
-                    .await
-                    .map_err(AppCommandError::from)?;
-                (std::path::PathBuf::from(folder.path), format!("space:{folder_id}"))
-            };
+        if method.starts_with("group.") {
+            let root = berth_project_core::tasks::global_experts::ensure_global_threads_dir(
+                &core.data_dir,
+            )
+            .map_err(|error| AppCommandError::task_execution_failed(error.message))?;
             // 全局线程创建时未传 cwd，自动使用用户的 globalDefaultDir（默认 $HOME），绝不落到内部账本目录。
             let mut call_params = params.clone();
-            if is_global_group && method == "group.create" {
+            if method == "group.create" {
                 let has_cwd = call_params
                     .get("cwd")
                     .and_then(Value::as_str)
@@ -90,15 +74,16 @@ pub async fn runtime_bridge_operation(
             };
             let outcome = crate::berth_tasks::collaboration::call(
                 &method,
-                &project_root,
+                &root,
                 &call_params,
                 launch,
             )
             .await;
-            // 任务、群组的数据都在空间目录里：读过就监视，CLI / Agent 改了界面跟着重读
-            if let Ok(dir) = berth_project_core::tasks::berth_dir(&project_root) {
-                crate::data_watch::watch(&dir, &watch_topic);
-            }
+            // 读过就监视：成员进程、CLI 写了账本，界面跟着重读。
+            // 不等它：登记要扫目录、排队等锁，磁盘忙时要好几秒（实测 7 秒）
+            drop(crate::rt::spawn_blocking(move || {
+                crate::data_watch::watch(&root, "global:threads");
+            }));
             return match outcome {
                 Ok(result) => Ok(json!({
                     "ok": true,
@@ -113,7 +98,7 @@ pub async fn runtime_bridge_operation(
                 Err(message) => Ok(json!({
                     "ok": false,
                     "error": {
-                        "kind": "berth_tasks",
+                        "kind": "berth_group",
                         "message": message,
                         "method": method,
                     }
@@ -133,16 +118,15 @@ pub async fn runtime_bridge_operation(
                     "expert.runtimeList"
                         | "expert.runtimeSave"
                         | "expert.runtimeClearLocal"
-                        | "expert.runtimePromoteToGlobal"
                         | "expert.globalDefaultDirGet"
                         | "expert.globalDefaultDirSet"
                         | "expert.devices"
                 ) {
-                    expert_global_operation(core, &method, &params, args.folder_id).await
+                    expert_global_operation(core, &method, &params).await
                 } else {
                     // 读写专家目录是同步 IO：不占 async 运行时的工作线程
                     let method = method.clone();
-                    tokio::task::spawn_blocking(move || expert_operation(&method, &params))
+                    crate::rt::spawn_blocking(move || expert_operation(&method, &params))
                         .await
                         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
                 }
@@ -161,7 +145,7 @@ pub async fn runtime_bridge_operation(
                 .await;
                 // 写入变更后立即唤醒调度器重算定时待办的下次触发时间。
                 if result.is_ok() && !matches!(action, "list" | "get" | "read") {
-                    crate::commands::automations::SCHEDULER_WAKE.notify_one();
+                    crate::commands::todo_scheduler::SCHEDULER_WAKE.notify_one();
                 }
                 result
             } else {
@@ -216,7 +200,7 @@ pub async fn runtime_bridge_operation(
         }
 
         // 项目成员：ls 与 `berth project . member ls` 同一实现。GUI 用 ls 读
-        // 未加入的 worktree，检出（含失效 / 临时）走 `list_project_members`；join|move|main 只有 GUI 用。
+        // 未加入的 worktree，检出（含失效）走 `list_project_members`；join|move|main 只有 GUI 用。
         if let Some(action) = method.strip_prefix("project.member.") {
             let folder_id = args
                 .folder_id
@@ -425,7 +409,6 @@ async fn expert_global_operation(
     core: &crate::Core,
     method: &str,
     params: &Value,
-    folder_id: Option<i32>,
 ) -> Result<Value, String> {
     use berth_project_core::tasks::global_experts::{
         self, ExpertRuntimeConfig,
@@ -507,22 +490,6 @@ async fn expert_global_operation(
             }))
         }
         "expert.runtimeList" => {
-            let target_folder_id = params
-                .get("folderId")
-                .and_then(Value::as_i64)
-                .map(|v| v as i32)
-                .or(folder_id);
-            let project_configs = if let Some(fid) = target_folder_id {
-                let folder = crate::commands::folders::get_folder_core(&core.db, fid)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let root = std::path::PathBuf::from(folder.path);
-                berth_project_core::tasks::group::expert_configs(&root)
-                    .unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            };
-
             let all = berth_tool_core::paths::experts(&home)?;
             let rows: Vec<Value> = all
                 .into_iter()
@@ -531,7 +498,6 @@ async fn expert_global_operation(
                         &home,
                         &app_data_dir,
                         &id,
-                        project_configs.get(&id),
                     );
                     json!({
                         "id": id,
@@ -540,7 +506,6 @@ async fn expert_global_operation(
                         "source": resolved.source,
                         "globalConfig": resolved.global_config,
                         "localOverride": resolved.local_override,
-                        "projectOverride": resolved.project_override,
                     })
                 })
                 .collect();
@@ -605,30 +570,11 @@ async fn expert_global_operation(
                     global_experts::write_local_override(&app_data_dir, expert_id, Some(&rt))
                         .map_err(|e| e.message)?;
                 }
-                "project" => {
-                    let fid = params
-                        .get("folderId")
-                        .and_then(Value::as_i64)
-                        .map(|v| v as i32)
-                        .or(folder_id)
-                        .ok_or("folderId is required for project scope")?;
-                    let folder = crate::commands::folders::get_folder_core(&core.db, fid)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let root = std::path::PathBuf::from(folder.path);
-                    let val = serde_json::to_value(&rt).map_err(|e| e.to_string())?;
-                    berth_project_core::tasks::group::set_expert_config(
-                        &root,
-                        expert_id,
-                        Some(val),
-                    )
-                    .map_err(|e| e.message)?;
-                }
-                other => return Err(format!("Invalid scope `{other}`: expected global | local | project")),
+                other => return Err(format!("Invalid scope `{other}`: expected global | local")),
             }
 
             let resolved =
-                global_experts::resolve_expert_runtime(&home, &app_data_dir, expert_id, None);
+                global_experts::resolve_expert_runtime(&home, &app_data_dir, expert_id);
             Ok(json!({
                 "expert": expert_id,
                 "scope": scope,
@@ -649,55 +595,13 @@ async fn expert_global_operation(
             global_experts::write_local_override(&app_data_dir, expert_id, None)
                 .map_err(|e| e.message)?;
             let resolved =
-                global_experts::resolve_expert_runtime(&home, &app_data_dir, expert_id, None);
+                global_experts::resolve_expert_runtime(&home, &app_data_dir, expert_id);
             Ok(json!({
                 "expert": expert_id,
                 "config": resolved.effective,
                 "source": resolved.source,
                 "globalConfig": resolved.global_config,
                 "localOverride": resolved.local_override,
-            }))
-        }
-        "expert.runtimePromoteToGlobal" => {
-            let expert_id = params
-                .get("expert")
-                .or_else(|| params.get("id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("expert is required")?;
-            let fid = params
-                .get("folderId")
-                .and_then(Value::as_i64)
-                .map(|v| v as i32)
-                .or(folder_id)
-                .ok_or("folderId is required")?;
-            let folder = crate::commands::folders::get_folder_core(&core.db, fid)
-                .await
-                .map_err(|e| e.to_string())?;
-            let root = std::path::PathBuf::from(folder.path);
-            let proj_configs = berth_project_core::tasks::group::expert_configs(&root)
-                .map_err(|e| e.message)?;
-            let proj_val = proj_configs
-                .get(expert_id)
-                .ok_or_else(|| format!("No project override found for expert `{expert_id}`"))?;
-            let rt: ExpertRuntimeConfig = serde_json::from_value(proj_val.clone())
-                .map_err(|e| format!("Invalid project expert config: {e}"))?;
-            global_experts::write_global_runtime(&home, expert_id, Some(&rt))
-                .map_err(|e| e.message)?;
-            let resolved = global_experts::resolve_expert_runtime(
-                &home,
-                &app_data_dir,
-                expert_id,
-                Some(proj_val),
-            );
-            Ok(json!({
-                "expert": expert_id,
-                "config": resolved.effective,
-                "source": resolved.source,
-                "globalConfig": resolved.global_config,
-                "localOverride": resolved.local_override,
-                "projectOverride": resolved.project_override,
             }))
         }
         _ => Err(format!("Unsupported expert operation: {method}")),

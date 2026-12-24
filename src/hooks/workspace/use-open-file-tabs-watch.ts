@@ -7,7 +7,7 @@
 // of each open file's owning folder root — regardless of which
 // folder/conversation is active and whether the (lazy) aux file tree is
 // mounted. One stream per project, shared with the file tree, instead of one
-// per parent directory. Tabs outside every registered folder get no live stream; they are
+// per parent directory (except container roots, see `watchRootFor`). Tabs outside every registered folder get no live stream; they are
 // covered by the activation-time freshness pass at the bottom of this hook
 // (plus the provider's save pre-verify and the backend's etag CAS).
 //
@@ -30,6 +30,7 @@ import {
   isVirtualPreviewPath,
   joinRootRel,
   normalizeAbsPath,
+  splitAbsPath,
 } from "@/lib/files/file-open-target"
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { getWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
@@ -60,6 +61,22 @@ function tabPathAffected(tabPath: string, changedSet: Set<string>): boolean {
     slash = normalized.lastIndexOf("/", slash - 1)
   }
   return false
+}
+
+// 里面还套着别的已登记项目的根（把家目录当项目）是容器，不是一个项目：整棵监听会撞上后端的
+// 目录上限，且别处的变动不断触发全量核对。这种根只监听文件所在的目录。
+// ponytail: 直接放在容器根下的文件仍监听整个根；真遇到再给后端加「只监听这一层」。
+function watchRootFor(
+  tabPath: string,
+  ownerRoot: string,
+  allFolders: ReadonlyArray<{ path: string }>
+): string {
+  const isContainer = allFolders.some((folder) =>
+    isPathUnderRoot(folder.path, ownerRoot)
+  )
+  return isContainer
+    ? (splitAbsPath(tabPath)?.rootPath ?? ownerRoot)
+    : ownerRoot
 }
 
 export interface UseOpenFileTabsWatchParams {
@@ -117,7 +134,7 @@ export function useOpenFileTabsWatch({
   consumeSelfWriteEcho,
 }: UseOpenFileTabsWatchParams): void {
   // Collision-safe, stable-by-value signature of the roots needed by open file
-  // tabs: one owning folder root per project, deduplicated. JSON encoding
+  // tabs: one watch root per project, deduplicated. JSON encoding
   // (not join) means no path content can forge a separator. Recomputed per
   // render (cheap O(tabs × folders)); the effect only re-runs when the
   // resulting directory set changes.
@@ -126,7 +143,8 @@ export function useOpenFileTabsWatch({
     for (const tab of fileTabs) {
       if (tab.kind !== "file" || !tab.path) continue
       const owner = findOwningFolder(tab.path, allFolders)
-      if (owner) watchRoots.add(owner.rootPath)
+      if (owner)
+        watchRoots.add(watchRootFor(tab.path, owner.rootPath, allFolders))
     }
     const entries = [...watchRoots].sort()
     return JSON.stringify(entries)

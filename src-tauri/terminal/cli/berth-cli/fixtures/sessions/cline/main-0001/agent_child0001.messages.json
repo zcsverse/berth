@@ -1,0 +1,30 @@
+{
+ "sessionId": "main-0001__agent_child0001",
+ "origin": {
+  "parentThreadId": "main-0001"
+ },
+ "messages": [
+  {
+   "id": "m13",
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "检查 a.txt"
+    }
+   ],
+   "ts": 1767323053000
+  },
+  {
+   "id": "m14",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "没问题"
+    }
+   ],
+   "ts": 1767323054000
+  }
+ ]
+}

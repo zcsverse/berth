@@ -15,10 +15,11 @@
       "options": [
         { "value": "read-only", "label": "只读" },
         { "value": "workspace-write", "label": "工作区可写" },
+        { "value": "auto-review", "label": "工作区可写，自动审查" },
         { "value": "danger-full-access", "label": "完全访问" },
         { "value": "bypass-all", "label": "跳过审批与沙箱" }
       ],
-      "unattended": "bypass-all"
+      "unattended": "auto-review"
     },
     {
       "id": "provider",

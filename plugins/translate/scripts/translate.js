@@ -1,5 +1,11 @@
 // 划词翻译脚本：支持免费引擎并发竞速（腾讯交互翻译、火山翻译、Google）以及 DeepL / OpenAI 兼容接口。
 
+import {
+  findByText,
+  looksMostlyChinese,
+  resolveLearningPair,
+} from "./notebook-store.js"
+
 const MAX_TEXT_CHARS = 5000
 const ENGINE_TIMEOUT_MS = 8000
 const RACE_PROVIDERS = ["tencenttransmart", "huoshanweb", "googleapi"]
@@ -26,20 +32,6 @@ function langBase(code) {
   return String(code || "").split("-")[0] || ""
 }
 
-function looksMostlyCjk(text) {
-  let cjk = 0
-  let letters = 0
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)
-    if (cp >= 0x4e00 && cp <= 0x9fff) {
-      cjk += 1
-    } else if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
-      letters += 1
-    }
-  }
-  return cjk > 0 && cjk >= letters
-}
-
 function normalizeLang(raw, allowAuto) {
   const s = String(raw || "").trim()
   if (!s) return allowAuto ? "auto" : ""
@@ -54,6 +46,11 @@ function normalizeLang(raw, allowAuto) {
     return "zh-CN"
   }
   if (lower === "en" || lower === "english") return "en"
+  if (lower === "ja" || lower === "jp" || lower === "japanese") return "ja"
+  if (lower === "ko" || lower === "korean") return "ko"
+  if (lower === "fr" || lower === "french") return "fr"
+  if (lower === "de" || lower === "german") return "de"
+  if (lower === "es" || lower === "spanish") return "es"
   return s
 }
 
@@ -62,7 +59,7 @@ function resolveTargetLang(text, requested) {
   if (trimmed && trimmed !== "auto") {
     return normalizeLang(trimmed, false)
   }
-  return looksMostlyCjk(text) ? "en" : "zh-CN"
+  return looksMostlyChinese(text) ? "en" : "zh-CN"
 }
 
 function normalizeProviderId(raw) {
@@ -372,6 +369,58 @@ async function raceFreeEngines(text, source, target) {
   }
 }
 
+async function buildFooterActions(
+  originalText,
+  translatedText,
+  locale,
+  targetLang,
+  stored
+) {
+  const pair = resolveLearningPair(
+    originalText,
+    translatedText,
+    targetLang !== "zh-CN" ? targetLang : undefined
+  )
+  let alreadySaved = false
+  try {
+    alreadySaved = Boolean(await findByText(pair.text))
+  } catch {
+    alreadySaved = false
+  }
+  const isZh = String(locale || "")
+    .toLowerCase()
+    .startsWith("zh")
+  return [
+    {
+      id: "speak",
+      title: isZh ? "朗读" : "Speak",
+      icon: "volume",
+      script: "scripts/tts.js",
+      repeatable: true,
+      autoRun: Boolean(stored?.ttsAutoPlay),
+      input: {
+        text: pair.text,
+        lang: pair.lang,
+      },
+    },
+    {
+      id: "save",
+      title: isZh ? "收藏" : "Save",
+      doneTitle: isZh ? "已收藏" : "Saved",
+      icon: "bookmark",
+      script: "scripts/notebook.js",
+      done: alreadySaved,
+      input: {
+        action: "save",
+        text: pair.text,
+        translation: pair.translation,
+        lang: pair.lang,
+        preserveOrder: true,
+      },
+    },
+  ]
+}
+
 export default async function translate(input) {
   const text = String(input?.text || "").trim()
   if (!text) throw new Error("Empty text")
@@ -388,14 +437,19 @@ export default async function translate(input) {
   if (!target) throw new Error("Missing target language")
 
   const provider = normalizeProviderId(input?.provider || stored.provider)
+  const includeActions = input?.includeActions !== false
 
   if (provider === "auto") {
     const raced = await raceFreeEngines(text, source, target)
+    const actions = includeActions
+      ? await buildFooterActions(text, raced.text, locale, target, stored)
+      : undefined
     return {
       text: raced.text,
       meta: providerLabel(raced.provider, locale),
       provider: raced.provider,
       targetLang: target,
+      ...(actions ? { actions } : {}),
     }
   }
 
@@ -408,10 +462,15 @@ export default async function translate(input) {
     translated = await runSingleFreeEngine(provider, text, source, target)
   }
 
+  const actions = includeActions
+    ? await buildFooterActions(text, translated, locale, target, stored)
+    : undefined
+
   return {
     text: translated,
     meta: providerLabel(provider, locale),
     provider,
     targetLang: target,
+    ...(actions ? { actions } : {}),
   }
 }

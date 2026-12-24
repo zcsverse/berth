@@ -78,6 +78,13 @@ async function openRangeCache(
   }
 }
 
+/** 文件当前的版本（长度、修改时间、文件 id），与打开时的 `sourceVersion` 同一种写法。 */
+export async function readPdfSourceVersion(file: PdfFileRef): Promise<string> {
+  const source = await openPdfSource(file)
+  await source.close()
+  return source.sourceVersion
+}
+
 async function openLocalRangeSource(file: PdfFileRef): Promise<PdfSource> {
   const transport = getTransport()
   const opened = await transport.call<{

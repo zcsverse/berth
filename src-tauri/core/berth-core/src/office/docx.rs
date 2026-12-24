@@ -10,7 +10,11 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use super::path::{parse_docx_path, DocxPath};
-use super::xml_util::{escape_xml_attr, escape_xml_text, get_attr, local_name, normalize_hex_color, truncate_excerpt};
+use super::text_edit::{self, Piece};
+use super::xml_util::{
+    check_font_size, escape_xml_attr, escape_xml_text, expand_empty, first_direct_child, get_attr,
+    local_name, normalize_hex_color, scan_direct_children, strip_child_tags, truncate_excerpt, Span,
+};
 use super::zip_io::{rewrite_zip_atomic, write_new_zip_atomic, SafeOoxmlZip};
 use super::{
     DocxCreateBlock, InspectItem, InspectOptions, InspectResult, OfficeEditOp, OfficeError,
@@ -18,13 +22,6 @@ use super::{
 };
 
 const DOCUMENT_XML: &str = "word/document.xml";
-
-/// `word/document.xml` 中某个元素的字节区间。
-#[derive(Debug, Clone, Copy)]
-struct Span {
-    start: usize,
-    end: usize,
-}
 
 /// 顶层 `<w:body>` 下的段落或表格位置索引。
 #[derive(Debug, Clone)]
@@ -132,62 +129,12 @@ fn scan_body_nodes(xml: &str) -> Result<ScannedBodyNodes, OfficeError> {
     Ok((nodes, sect_pr_start, body_close_start))
 }
 
-/// 扫描某个容器元素（如 `<w:tbl>` 或 `<w:tr>` 或 `<w:tc>`）的直接同名子元素字节区间（相对于 `fragment`）。
-fn scan_direct_children(fragment: &str, child_local_name: &[u8]) -> Result<Vec<Span>, OfficeError> {
-    let mut reader = Reader::from_str(fragment);
-    let mut buf = Vec::new();
-    let mut depth: usize = 0;
-    let mut spans = Vec::new();
-    let mut active_start: Option<usize> = None;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                if depth == 2 && local_name(e.name().as_ref()) == child_local_name {
-                    active_start = Some(ev_start);
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let ev_end = reader.buffer_position() as usize;
-                if depth == 1 && local_name(e.name().as_ref()) == child_local_name {
-                    spans.push(Span {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                }
-            }
-            Ok(Event::End(_)) => {
-                let ev_end = reader.buffer_position() as usize;
-                if depth == 2 {
-                    if let Some(start) = active_start.take() {
-                        spans.push(Span { start, end: ev_end });
-                    }
-                }
-                depth = depth.saturating_sub(1);
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(OfficeError::Corrupted(format!(
-                    "malformed docx fragment: {e}"
-                )));
-            }
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok(spans)
-}
-
 /// 解析 `<w:p>` 片段的纯文本、段落样式名与当前基础格式。
-fn parse_paragraph_info(p_xml: &str) -> (String, Option<String>, TextFormat) {
+fn parse_paragraph_info(p_xml: &str) -> Result<(String, Option<String>, TextFormat), OfficeError> {
     let mut reader = Reader::from_str(p_xml);
     let mut buf = Vec::new();
-    let mut text = String::new();
     let mut style: Option<String> = None;
     let mut fmt = TextFormat::default();
-    let mut in_t = false;
     let mut in_ppr = false;
     let mut in_rpr = false;
     let mut saw_rpr = false;
@@ -198,15 +145,12 @@ fn parse_paragraph_info(p_xml: &str) -> (String, Option<String>, TextFormat) {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
                 match name {
-                    b"t" => in_t = true,
                     b"pPr" => in_ppr = true,
                     b"rPr" => {
                         if !saw_rpr {
                             in_rpr = true;
                         }
                     }
-                    b"br" => text.push('\n'),
-                    b"tab" => text.push('\t'),
                     _ => {
                         if in_ppr {
                             apply_ppr_tag(&e, &mut style, &mut fmt);
@@ -217,32 +161,16 @@ fn parse_paragraph_info(p_xml: &str) -> (String, Option<String>, TextFormat) {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let qname = e.name();
-                let name = local_name(qname.as_ref());
-                match name {
-                    b"br" => text.push('\n'),
-                    b"tab" => text.push('\t'),
-                    _ => {
-                        if in_ppr {
-                            apply_ppr_tag(&e, &mut style, &mut fmt);
-                        } else if in_rpr {
-                            apply_rpr_tag(&e, &mut fmt);
-                        }
-                    }
-                }
-            }
-            Ok(Event::Text(e)) if in_t => {
-                if let Ok(decoded) = e.decode() {
-                    if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
-                        text.push_str(&unescaped);
-                    }
+                if in_ppr {
+                    apply_ppr_tag(&e, &mut style, &mut fmt);
+                } else if in_rpr {
+                    apply_rpr_tag(&e, &mut fmt);
                 }
             }
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
                 match name {
-                    b"t" => in_t = false,
                     b"pPr" => in_ppr = false,
                     b"rPr"
                         if in_rpr => {
@@ -258,7 +186,7 @@ fn parse_paragraph_info(p_xml: &str) -> (String, Option<String>, TextFormat) {
         buf.clear();
     }
 
-    (text, style, fmt)
+    Ok((text_edit::joined(&text_edit::segments(p_xml, BREAKS)?), style, fmt))
 }
 
 fn apply_ppr_tag(e: &quick_xml::events::BytesStart<'_>, style: &mut Option<String>, fmt: &mut TextFormat) {
@@ -319,7 +247,7 @@ fn parse_cell_info(tc_xml: &str) -> Result<(String, Option<String>, TextFormat),
     let mut first_style = None;
     let mut first_fmt = TextFormat::default();
     for (idx, span) in p_spans.iter().enumerate() {
-        let (t, style, fmt) = parse_paragraph_info(&tc_xml[span.start..span.end]);
+        let (t, style, fmt) = parse_paragraph_info(&tc_xml[span.start..span.end])?;
         if idx == 0 {
             first_style = style;
             first_fmt = fmt;
@@ -357,7 +285,7 @@ pub fn inspect(path: &Path, options: &InspectOptions) -> Result<InspectResult, O
         }
         match node {
             BodyNode::Paragraph { index, span } => {
-                let (text, style, _) = parse_paragraph_info(&xml[span.start..span.end]);
+                let (text, style, _) = parse_paragraph_info(&xml[span.start..span.end])?;
                 let excerpt = truncate_excerpt(&text, 160);
                 total_bytes += excerpt.len() + 32;
                 items.push(InspectItem {
@@ -420,7 +348,7 @@ pub fn read(path: &Path, target_path: Option<&str>) -> Result<ReadResult, Office
         let items = match parsed {
             DocxPath::Paragraph(idx) => {
                 let span = find_paragraph_span(&nodes, idx)?;
-                let (text, style, format) = parse_paragraph_info(&xml[span.start..span.end]);
+                let (text, style, format) = parse_paragraph_info(&xml[span.start..span.end])?;
                 vec![ReadItem {
                     path: DocxPath::Paragraph(idx).to_string(),
                     kind: "paragraph".to_string(),
@@ -506,7 +434,7 @@ pub fn read(path: &Path, target_path: Option<&str>) -> Result<ReadResult, Office
     let mut items = Vec::new();
     for node in nodes.iter().take(50) {
         if let BodyNode::Paragraph { index, span } = node {
-            let (text, style, format) = parse_paragraph_info(&xml[span.start..span.end]);
+            let (text, style, format) = parse_paragraph_info(&xml[span.start..span.end])?;
             items.push(ReadItem {
                 path: DocxPath::Paragraph(*index).to_string(),
                 kind: "paragraph".to_string(),
@@ -568,7 +496,58 @@ fn find_table_cell_span(
     })
 }
 
-/// 在 `<w:p>` 内应用文本替换与/或格式更新，尽量保留未覆盖的 `<w:pPr>` 与 `<w:rPr>`。
+/// 段落里算作一个字符的元素。
+const BREAKS: &[(&[u8], char)] = &[(b"br", '\n'), (b"tab", '\t')];
+
+/// 改段落文字，没变的部分（局部格式、图片、批注、书签）原样留着。
+fn set_paragraph_text(p_xml: &str, text: &str) -> Result<String, OfficeError> {
+    let segs = text_edit::segments(p_xml, BREAKS)?;
+    if !segs.is_empty() {
+        return text_edit::replace_text(p_xml, &segs, text, &|_, text| Ok(run_content(text)));
+    }
+    if text.is_empty() {
+        return Ok(p_xml.to_string());
+    }
+    let mut out = expand_empty(p_xml);
+    let close = out.rfind("</").unwrap_or(out.len());
+    out.insert_str(close, &build_docx_run(text, &extract_first_rpr(p_xml).unwrap_or_default()));
+    Ok(out)
+}
+
+/// 改单元格文字：一行对应一段，各段自己的样式不变。
+fn set_cell_text(cell_xml: &str, text: &str) -> Result<String, OfficeError> {
+    let spans = scan_direct_children(cell_xml, b"p")?;
+    let mut old = Vec::with_capacity(spans.len());
+    for span in &spans {
+        old.push(text_edit::joined(&text_edit::segments(&cell_xml[span.start..span.end], BREAKS)?));
+    }
+    let mut plan = text_edit::plan_paragraphs(&old, text);
+    // 单元格必须以段落结尾：嵌套表格后面那段只清空，不删
+    if let Some(last) = plan.last_mut().filter(|last| last.is_empty()) {
+        if !scan_direct_children(cell_xml, b"tbl")?.is_empty() {
+            last.push(Piece::Edit(String::new()));
+        }
+    }
+    let mut out = cell_xml.to_string();
+    for (span, pieces) in spans.iter().zip(plan).rev() {
+        let p_xml = &cell_xml[span.start..span.end];
+        let mut replaced = String::new();
+        for piece in pieces {
+            match piece {
+                Piece::Edit(text) => replaced.push_str(&set_paragraph_text(p_xml, &text)?),
+                Piece::Clone(text) => replaced.push_str(&format!(
+                    "<w:p>{}{}</w:p>",
+                    first_direct_child(p_xml, b"pPr").unwrap_or_default(),
+                    build_docx_run(&text, &extract_first_rpr(p_xml).unwrap_or_default())
+                )),
+            }
+        }
+        out.replace_range(span.start..span.end, &replaced);
+    }
+    Ok(out)
+}
+
+/// 在 `<w:p>` 内改文字与/或格式。
 fn transform_paragraph(
     p_xml: &str,
     new_text: Option<&str>,
@@ -580,25 +559,13 @@ fn transform_paragraph(
         }
     }
 
-    // 读取原 `<w:pPr>` 与首个 `<w:rPr>`，用于保留未改动的属性（字体、行距、缩进、样式等）。
-    let existing_ppr = extract_first_direct_child(p_xml, b"pPr");
-    let existing_rpr = extract_first_rpr(p_xml);
-
-    // 合并对齐属性到 `<w:pPr>`
-    let updated_ppr = merge_ppr(existing_ppr.as_deref(), format.and_then(|f| f.align));
-
-    if let Some(text) = new_text {
-        let updated_rpr = merge_rpr(existing_rpr.as_deref(), format)?;
-        let runs = build_docx_runs(text, &updated_rpr);
-        let p_open = extract_opening_tag(p_xml).unwrap_or_else(|| "<w:p>".to_string());
-        return Ok(format!("{p_open}{updated_ppr}{runs}</w:p>"));
-    }
-
-    // 仅调整格式：保留所有原始文本与 run，更新 `<w:pPr>` 和每个 `<w:r>` 的 `<w:rPr>`。
-    let Some(fmt) = format else {
-        return Ok(p_xml.to_string());
+    let mut out = match new_text {
+        Some(text) => set_paragraph_text(p_xml, text)?,
+        None => p_xml.to_string(),
     };
-    let mut out = p_xml.to_string();
+    let Some(fmt) = format else {
+        return Ok(out);
+    };
 
     // 1. 更新每个 `<w:r>` 中的 `<w:rPr>`
     if fmt.bold.is_some()
@@ -616,6 +583,7 @@ fn transform_paragraph(
 
     // 2. 更新 `<w:pPr>` 对齐
     if fmt.align.is_some() {
+        let updated_ppr = merge_ppr(first_direct_child(&out, b"pPr").as_deref(), fmt.align);
         let ppr_spans = scan_direct_children(&out, b"pPr")?;
         if let Some(first_ppr) = ppr_spans.first() {
             out.replace_range(first_ppr.start..first_ppr.end, &updated_ppr);
@@ -652,42 +620,14 @@ fn apply_format_to_run(r_xml: &str, fmt: &TextFormat) -> Result<String, OfficeEr
     Ok(out)
 }
 
-fn extract_opening_tag(elem_xml: &str) -> Option<String> {
-    let end = elem_xml.find('>')?;
-    let tag = &elem_xml[..=end];
-    if let Some(prefix) = tag.strip_suffix("/>") {
-        Some(format!("{prefix}>"))
-    } else {
-        Some(tag.to_string())
-    }
-}
-
-fn extract_first_direct_child(elem_xml: &str, child_name: &[u8]) -> Option<String> {
-    let spans = scan_direct_children(elem_xml, child_name).ok()?;
-    let span = spans.first()?;
-    Some(elem_xml[span.start..span.end].to_string())
-}
-
 fn extract_first_rpr(p_xml: &str) -> Option<String> {
     let runs = scan_direct_children(p_xml, b"r").ok()?;
     for r in runs {
-        if let Some(rpr) = extract_first_direct_child(&p_xml[r.start..r.end], b"rPr") {
+        if let Some(rpr) = first_direct_child(&p_xml[r.start..r.end], b"rPr") {
             return Some(rpr);
         }
     }
     None
-}
-
-fn strip_child_tags(container_xml: &str, tag_names: &[&[u8]]) -> String {
-    let mut out = container_xml.to_string();
-    for &name in tag_names {
-        if let Ok(spans) = scan_direct_children(&out, name) {
-            for span in spans.into_iter().rev() {
-                out.replace_range(span.start..span.end, "");
-            }
-        }
-    }
-    out
 }
 
 fn merge_ppr(existing: Option<&str>, align: Option<TextAlign>) -> String {
@@ -747,11 +687,7 @@ fn merge_rpr(existing: Option<&str>, format: Option<&TextFormat>) -> Result<Stri
         }
     }
     if let Some(size_pt) = fmt.font_size_pt {
-        if !size_pt.is_finite() || size_pt <= 0.0 || size_pt > 400.0 {
-            return Err(OfficeError::InvalidInput(format!(
-                "invalid fontSizePt: {size_pt}"
-            )));
-        }
+        check_font_size(size_pt)?;
         to_strip.push(b"sz");
         to_strip.push(b"szCs");
         let half_pt = (size_pt * 2.0).round() as u32;
@@ -777,20 +713,27 @@ fn merge_rpr(existing: Option<&str>, format: Option<&TextFormat>) -> Result<Stri
     }
 }
 
-fn build_docx_runs(text: &str, rpr_xml: &str) -> String {
+fn build_docx_run(text: &str, rpr_xml: &str) -> String {
+    format!("<w:r>{rpr_xml}{}</w:r>", run_content(text))
+}
+
+/// run 里承载一段文字的元素；换行与制表符各有自己的元素。
+fn run_content(text: &str) -> String {
+    let piece = |text: &str| format!(r#"<w:t xml:space="preserve">{}</w:t>"#, escape_xml_text(text));
     if text.is_empty() {
-        return format!(r#"<w:r>{rpr_xml}<w:t xml:space="preserve"></w:t></w:r>"#);
+        return piece("");
     }
-    let lines: Vec<&str> = text.split('\n').collect();
     let mut out = String::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(&format!("<w:r>{rpr_xml}<w:br/></w:r>"));
+    for part in text.split_inclusive(['\n', '\t']) {
+        let plain = part.trim_end_matches(['\n', '\t']);
+        if !plain.is_empty() {
+            out.push_str(&piece(plain));
         }
-        let escaped = escape_xml_text(line);
-        out.push_str(&format!(
-            r#"<w:r>{rpr_xml}<w:t xml:space="preserve">{escaped}</w:t></w:r>"#
-        ));
+        match part.as_bytes().last() {
+            Some(b'\n') => out.push_str("<w:br/>"),
+            Some(b'\t') => out.push_str("<w:tab/>"),
+            _ => {}
+        }
     }
     out
 }
@@ -820,7 +763,7 @@ fn build_new_paragraph(
         format!("<w:pPr>{ppr_inner}</w:pPr>")
     };
     let rpr = merge_rpr(None, format)?;
-    let runs = build_docx_runs(text, &rpr);
+    let runs = build_docx_run(text, &rpr);
     Ok(format!("<w:p>{ppr}{runs}</w:p>"))
 }
 
@@ -869,19 +812,15 @@ fn apply_docx_op(xml: &mut String, op: &OfficeEditOp) -> Result<(), OfficeError>
             DocxPath::TableCell { table, row, cell } => {
                 let cell_span = find_table_cell_span(xml, &nodes, table, row, cell)?;
                 let cell_xml = &xml[cell_span.start..cell_span.end];
-                let p_spans = scan_direct_children(cell_xml, b"p")?;
-                if let Some(first_p) = p_spans.first() {
-                    let abs_start = cell_span.start + first_p.start;
-                    let abs_end = cell_span.start + first_p.end;
-                    let replaced =
-                        transform_paragraph(&xml[abs_start..abs_end], Some(text), format.as_ref())?;
-                    // 若单元格原本有多个段落，合并为单个段落避免残留旧文本
-                    if p_spans.len() > 1 {
-                        let last_end = cell_span.start + p_spans.last().unwrap().end;
-                        xml.replace_range(abs_start..last_end, &replaced);
-                    } else {
-                        xml.replace_range(abs_start..abs_end, &replaced);
+                if !scan_direct_children(cell_xml, b"p")?.is_empty() {
+                    let mut cell = set_cell_text(cell_xml, text)?;
+                    if format.is_some() {
+                        for p in scan_direct_children(&cell, b"p")?.into_iter().rev() {
+                            let styled = transform_paragraph(&cell[p.start..p.end], None, format.as_ref())?;
+                            cell.replace_range(p.start..p.end, &styled);
+                        }
                     }
+                    xml.replace_range(cell_span.start..cell_span.end, &cell);
                 } else if let Some(close_pos) = cell_xml.rfind("</") {
                     let new_p = build_new_paragraph(text, None, format.as_ref())?;
                     xml.insert_str(cell_span.start + close_pos, &new_p);

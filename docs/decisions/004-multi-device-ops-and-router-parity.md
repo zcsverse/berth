@@ -29,7 +29,7 @@
   - 项目与空间：`folders`、`folder_commands`、`workspace_state`、`workspace_files`、`primary_tabs`
   - 终端与设备：`terminal`、`background`、`runtime_bridge`
   - Agent、工具与模型：`launchbar`、`tool_assets`、`model_provider`、`conversations`、`usage`、`plugin_views`
-  - 文件、Git 与预览：`file_io`、`git`、`office`、`pdf_preview`、`preview_tools`、`current_document`、`editor_language_packs`
+  - 文件、Git 与预览：`file_io`、`git`、`office`、`pdf_preview`、`preview_tools`、`editor_language_packs`
   - 协同、自动化与系统：`hub_sync`、`automations`、`todo_scheduler`、`quick_messages`、`backup`、`system_settings`、`logging`、`control`、`remote`
 - **待补齐进总表（或无头宿主同步打通）的命令**：
   - `device_fetch`、`device_fetch_cancel`（跨设备代理转发，使无头宿主作为入口节点时也能转发到其他设备）

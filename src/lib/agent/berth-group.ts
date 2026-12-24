@@ -1,5 +1,5 @@
 /**
- * 项目群组：时间线、成员、收发消息（与 `berth group` 同一实现，进程内）。
+ * 全局专家对话与专家运行配置：时间线、成员、收发消息（进程内，不属于任何项目）。
  */
 import {
   runtimeBridgeOperation,
@@ -109,16 +109,10 @@ export interface GroupEvent {
   from_branch?: string | null
   /** merged：来源分支已合并进的分支。 */
   into?: string
-  /** renamed：被改名的成员与新显示名（null 为改回成员名）。 */
-  member?: string
-  label?: string | null
 }
 
 /** 群主（用户）的固定作者名，与 berth-project-core `group::USER` 一致。 */
 export const GROUP_USER = "user"
-
-/** 项目群的内部键（一个项目一个群），与 berth-project-core `group::MAIN_GROUP` 一致。 */
-export const PROJECT_GROUP = "main"
 
 /** 成员（专家）的一个终端。 */
 export interface GroupBody {
@@ -141,8 +135,6 @@ export interface GroupMember {
   joined_seq: number
   joined_at: number | null
   leftAt: number | null
-  /** 群主起的显示名；没有为 null。 */
-  label?: string | null
   /** 专家的显示名（`experts/<id>.json` 的 `name`）；`group.read` 才有，专家文件不在为 null。 */
   expertName?: string | null
   /** 正在回答（带 `log`）。 */
@@ -153,19 +145,18 @@ export interface GroupMember {
 }
 
 /** 成员最近入群的终端跑的 Agent。 */
-export function memberAgent(member: Pick<GroupMember, "bodies">) {
+function memberAgent(member: Pick<GroupMember, "bodies">) {
   return member.bodies[member.bodies.length - 1]?.agent ?? null
 }
 
-/** 成员在群里显示的名字：显示名优先，其次专家名；旧账本里名字是终端编号的显示为 `Agent#编号`，与 `@` 解析兼容。 */
+/** 成员在群里显示的名字：专家名优先；旧账本里名字是终端编号的显示为 `Agent#编号`，与 `@` 解析兼容。 */
 export function memberLabel(
-  member: Pick<GroupMember, "name" | "label"> & {
+  member: Pick<GroupMember, "name"> & {
     agent?: string | null
     bodies?: GroupBody[]
     expertName?: string | null
   }
 ) {
-  if (member.label) return member.label
   if (member.expertName) return member.expertName
   const agent =
     member.agent ??
@@ -191,14 +182,6 @@ export interface GroupRead {
   delivery: Record<string, DeliveryState>
 }
 
-function call<T>(
-  folderId: number,
-  method: string,
-  params: Record<string, unknown> = {}
-): Promise<RuntimeBridgeResponse<T>> {
-  return runtimeBridgeOperation<T>({ method, folderId, params })
-}
-
 export function mergeGroupEvents(
   current: GroupEvent[],
   incoming: GroupEvent[]
@@ -207,70 +190,6 @@ export function mergeGroupEvents(
   for (const event of current) bySeq.set(event.seq, event)
   for (const event of incoming) bySeq.set(event.seq, event)
   return [...bySeq.values()].sort((left, right) => left.seq - right.seq)
-}
-
-/** 空间的群 `group`（缺省 `main`）：`after` 之后的事件（给 `before` 时是它之前的一页）+ 成员 + 送达状态。 */
-export function readTaskGroup(
-  folderId: number,
-  after = 0,
-  page?: { before: number; limit: number },
-  group: string = PROJECT_GROUP
-) {
-  return call<GroupRead>(folderId, "group.read", {
-    name: group,
-    after,
-    ...page,
-  })
-}
-
-/** 空间的一个聊天群（群列表）。 */
-export interface ChatGroup {
-  /** 群键：账本、会话都按它存，改名不变。 */
-  name: string
-  title: string | null
-  /** 群目录：成员的 Agent 在这里运行。 */
-  cwd: string
-  /** 在群成员。 */
-  members: string[]
-  /** 与这位专家私聊的账本（不在群列表里显示）；普通群为 null。 */
-  dm?: string | null
-}
-
-/** 群列表：`main` 在前。 */
-export function listChatGroups(folderId: number) {
-  return call<{ groups: ChatGroup[] }>(folderId, "group.list", { chat: true })
-}
-
-/** 新建群；`cwd` 缺省主项目。 */
-export function createChatGroup(
-  folderId: number,
-  name: string,
-  title?: string,
-  cwd?: string
-) {
-  return call<{ name: string }>(folderId, "group.create", { name, title, cwd })
-}
-
-/** 改显示名；空为改回群键。 */
-export function renameChatGroup(folderId: number, name: string, title: string) {
-  return call<{ name: string }>(folderId, "group.rename", { name, title })
-}
-
-/** 删除群（`main` 不能删）。 */
-export function deleteChatGroup(folderId: number, name: string) {
-  return call<{ name: string }>(folderId, "group.delete", { name })
-}
-
-/** 改群设置：`cwd` 为 null 改回主项目、不给不改；改目录后成员下一条消息在新目录开新会话。 */
-export function configureChatGroup(
-  folderId: number,
-  name: string,
-  settings: { cwd?: string | null }
-) {
-  return call<{ name: string }>(folderId, "group.settings", {
-    name,
-    ...settings,
-  })
 }
 
 /** 启动记录：launch 时宿主与 launch.js 记下的 Agent、专家、服务商、Berth 说明长度与启动计划。 */
@@ -287,8 +206,6 @@ export interface LaunchRecord {
     mcp: string[]
   } | null
   provider: { name: string; model: string | null } | null
-  /** 注入的 Berth 说明字数；0 为没注入。 */
-  brief: number
   /** launch.js 声明的启动计划（skills / 扩展 / MCP 等，键由各 Agent 决定）；没声明为 null。 */
   plan: Record<string, unknown> | null
 }
@@ -304,7 +221,6 @@ export interface LaunchManifest {
   expert: { id: string; name: string } | null
   provider: { name: string; model: string | null } | null
   prompt: { file: string | null; hash: string | null; text: string } | null
-  brief: number
   declared: { kind: string; id: string; path: string }[]
   report: {
     kind: string
@@ -348,131 +264,6 @@ export async function inspectLaunch(target: string, device: number) {
   return response.result
 }
 
-/** 确保后台进程在跑（派生成员、排队送达、收集汇报）。 */
-export function ensureGroupWatch(folderId: number) {
-  return call<{ running: boolean; started: boolean }>(folderId, "group.watch")
-}
-
-/** 同一次发给多位成员的消息共用的幂等键前缀（时间线据此合成一条）。 */
-export function newSendBatch(): string {
-  return `gui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-}
-
-/** `gui-<批次>:<成员>` 的批次部分；不是群发产生的为 null。 */
-export function sendBatchOf(idempotencyKey: string | undefined): string | null {
-  if (!idempotencyKey?.startsWith("gui-")) return null
-  const colon = idempotencyKey.lastIndexOf(":")
-  return colon > 0 ? idempotencyKey.slice(0, colon) : null
-}
-
-/**
- * 以群主身份发给一位成员：立即写入群账本，由后台进程在成员空闲时送达。发给多位成员时每人一条（各自送达），
- * 传同一个 `batch`（[`newSendBatch`]）。
- */
-export function postToMember(
-  folderId: number,
-  group: string,
-  /** 不给：发到群里，后端交给被回复者或负责人。 */
-  to: string | undefined,
-  text: string,
-  batch: string = newSendBatch(),
-  replyTo?: number
-) {
-  return call<GroupEvent & { doorbell?: { status?: string } }>(
-    folderId,
-    "group.post",
-    {
-      name: group,
-      author: GROUP_USER,
-      to,
-      text,
-      idempotencyKey: `${batch}:${to ?? ""}`,
-      ...(replyTo != null ? { replyTo } : {}),
-    }
-  )
-}
-
-/** 专家在本空间用的 Agent / 启动栏值 / 服务商与模型（所有群共用）。 */
-export interface ExpertConfig {
-  agent: string
-  inputs: Record<string, string | boolean>
-  provider: number | null
-  model: string | null
-}
-
-/** 全部专家与它在本空间的配置（未配置为 null）、所在群数。 */
-export function listExpertConfigs(folderId: number) {
-  return call<{
-    experts: { id: string; name: string; config: ExpertConfig | null }[]
-  }>(folderId, "group.experts")
-}
-
-/** 与专家私聊的账本（没有就建），返回群键；消息只在这里，不进任何群。 */
-export function openExpertDm(folderId: number, expert: string) {
-  return call<{ name: string }>(folderId, "group.dm", { expert })
-}
-
-/** 存专家用的 Agent 与启动栏选择：它所在的群下一条消息生效，只换模型同一会话、换 Agent 开新会话。 */
-export function setExpertConfig(
-  folderId: number,
-  expert: string,
-  agent: string,
-  choice: {
-    inputs: Record<string, string | boolean>
-    provider: number | null
-    model: string | null
-  }
-) {
-  return call<{ groups: string[] }>(folderId, "group.expert.set", {
-    expert,
-    agent,
-    ...choice,
-  })
-}
-
-/** `handoff` 的应答：在终端里打开同一会话要的启动参数。 */
-export interface AcpHandoff extends GroupEvent {
-  session: string
-  agent: string
-  cwd: string
-  inputs: Record<string, string | boolean>
-  provider: number | null
-  model: string | null
-}
-
-/**
- * ACP 成员：`stop` 停下这一轮，`new` 下一条消息开新会话，`leave` 移出群（会话保留，同名再加回来接着用），
- * `handoff` 把会话交给终端（`terminal` 是开好的终端，可之后再带上），`return` 交回群里。
- */
-export function controlAcpMember(
-  folderId: number,
-  group: string,
-  member: string,
-  action: "stop" | "new" | "leave" | "handoff" | "return",
-  terminal?: string
-) {
-  return call<AcpHandoff>(folderId, "group.member.control", {
-    name: group,
-    member,
-    action,
-    ...(terminal ? { terminal } : {}),
-  })
-}
-
-/** 应答 ACP 成员的审批请求；不给 `option` 即取消。 */
-export function answerPermission(
-  folderId: number,
-  group: string,
-  request: number,
-  option?: string
-) {
-  return call<GroupEvent>(folderId, "group.approve", {
-    name: group,
-    request,
-    ...(option ? { option } : {}),
-  })
-}
-
 /** 还没应答、那一轮也还没结束的审批请求。 */
 export function pendingPermissions(events: readonly GroupEvent[]) {
   const answered = new Set<number>()
@@ -491,38 +282,12 @@ export function pendingPermissions(events: readonly GroupEvent[]) {
   )
 }
 
-/** 空间里一条还在等用户应答的审批（`group.list` `asks`）；`dm` 是私聊账本对应的专家。 */
+/** 一条还在等用户应答的审批（`group.list` `asks`）。 */
 export interface PendingAsk {
   group: string
   seq: number
   member: string
   text: string | null
-  dm: string | null
-}
-
-/** 空间里各群还在等用户应答的审批：只看有成员正在一轮里的群，不补建群。 */
-export function listPendingAsks(folderId: number) {
-  return call<{ asks: PendingAsk[] }>(folderId, "group.list", { asks: true })
-}
-
-/** 当前 checkout 的唯一群组（`all` 时为项目全部群组），内部键与目录显示名分离。 */
-export function listGroups(folderId: number, all = false) {
-  return call<{
-    groups: string[]
-    worktrees: Record<string, string>
-  }>(folderId, "group.list", all ? { all } : {})
-}
-
-/** 把任务分配给群组；群组 = worktree，一个群组可有多个任务。 */
-export function assignTask(folderId: number, task: string, group: string) {
-  return call<{ taskDirName: string; group: string }>(
-    folderId,
-    "group.assign",
-    {
-      task,
-      group,
-    }
-  )
 }
 
 // ─── 全局专家运行配置、本机覆盖、设备与逻辑目录目标 ────────────────────────
@@ -533,7 +298,7 @@ export type WorkspaceTarget =
   | { kind: "project"; name: string; gitRemote?: string | null }
   | { kind: "localPath"; path: string }
 
-/** 专家运行配置（三层合并：项目覆盖 > 本机覆盖 > 全局默认）。 */
+/** 专家运行配置（本机覆盖 > 全局默认）。 */
 export interface ExpertRuntimeConfig {
   agent: string
   inputs?: Record<string, string | boolean>
@@ -543,7 +308,7 @@ export interface ExpertRuntimeConfig {
 }
 
 /** 专家运行配置生效来源。 */
-export type ExpertRuntimeSource = "project" | "local" | "global" | null
+export type ExpertRuntimeSource = "local" | "global" | null
 
 /** `expert.runtimeList` 单条专家运行配置摘要。 */
 export interface ExpertRuntimeEntry {
@@ -553,7 +318,6 @@ export interface ExpertRuntimeEntry {
   source: ExpertRuntimeSource
   globalConfig: ExpertRuntimeConfig | null
   localOverride: ExpertRuntimeConfig | null
-  projectOverride: ExpertRuntimeConfig | null
 }
 
 /** `expert.globalDefaultDirGet/Set` 响应。 */
@@ -577,19 +341,18 @@ export interface ExpertDevicesResult {
   devices: ExpertDeviceInfo[]
 }
 
-/** 列出全部专家及其三层运行配置（不传 `folderId` 时只合并全局默认与本机覆盖）。 */
-export function listExpertRuntimes(folderId?: number | null) {
+/** 列出全部专家及其运行配置。 */
+export function listExpertRuntimes() {
   return runtimeBridgeOperation<{ experts: ExpertRuntimeEntry[] }>({
     method: "expert.runtimeList",
-    params: folderId != null ? { folderId } : {},
+    params: {},
   })
 }
 
 /** 保存指定作用域的专家运行配置。 */
 export function saveExpertRuntime(params: {
   expert: string
-  scope: "global" | "local" | "project"
-  folderId?: number | null
+  scope: "global" | "local"
   agent?: string
   inputs?: Record<string, string | boolean>
   provider?: number | string | null
@@ -601,7 +364,6 @@ export function saveExpertRuntime(params: {
     params: {
       expert: params.expert,
       scope: params.scope,
-      ...(params.folderId != null ? { folderId: params.folderId } : {}),
       ...(params.agent !== undefined ? { agent: params.agent } : {}),
       ...(params.inputs !== undefined ? { inputs: params.inputs } : {}),
       ...(params.provider !== undefined ? { provider: params.provider } : {}),
@@ -618,14 +380,6 @@ export function clearExpertLocalOverride(expert: string) {
   return runtimeBridgeOperation<{ cleared: boolean }>({
     method: "expert.runtimeClearLocal",
     params: { expert },
-  })
-}
-
-/** 一键将项目级专家配置提升为全局默认配置。 */
-export function promoteExpertToGlobal(expert: string, folderId: number) {
-  return runtimeBridgeOperation<ExpertRuntimeEntry>({
-    method: "expert.runtimePromoteToGlobal",
-    params: { expert, folderId },
   })
 }
 
@@ -770,7 +524,7 @@ export function controlGlobalMember(
   member: string,
   action: "stop" | "new" | "leave"
 ) {
-  return callGlobal<AcpHandoff>("group.member.control", {
+  return callGlobal<GroupEvent>("group.member.control", {
     name,
     member,
     action,

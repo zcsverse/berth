@@ -8,6 +8,7 @@
 //! 端口。会话自带优先级与基于时延的拥塞控制：终端专线插队，命令与事件普通，其余只用空闲带宽
 //! （S3 实测，见任务 11-01-device-window）；有按键时文件传输再让路一会儿。隧道自带 zstd，这条线上不再 gzip。
 
+use crate::call_steps::{set_method, step, TimedSend};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -234,7 +235,7 @@ pub(super) async fn ping(device: i32, deadline: Duration) -> Result<(), String> 
         device_lane_endpoint(device, Lane::Normal).ok_or_else(|| "device.notConnected".to_owned())?;
     http.get(format!("http://127.0.0.1:{port}/__berth/ping"))
         .timeout(deadline)
-        .send()
+        .timed_send()
         .await
         .map(|_| ())
         .map_err(|error| error.without_url().to_string())
@@ -303,6 +304,9 @@ pub async fn fetch(
             forward = forward.header(name, value.as_bytes());
         }
     }
+    // 日志里要看得出转发的是哪条命令；与页面慢日志的叫法一致（`remote-line.js` `callLabel`）。
+    let target = path.split('?').next().unwrap_or_default();
+    set_method(&format!("device_fetch:{target}"));
     let started = std::time::Instant::now();
     let task = tokio::spawn(async move {
         let response = forward.body(body).send().await?;
@@ -327,7 +331,7 @@ pub async fn fetch(
             abort: task.abort_handle(),
         },
     );
-    let result = task.await;
+    let result = step("device", task).await;
     FETCHES.lock().expect("device fetches").remove(&fetch_key);
     let (status, headers, body) = match result {
         Ok(Ok(response)) => response,

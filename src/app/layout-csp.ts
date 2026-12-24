@@ -10,6 +10,7 @@ export function appCsp(isDev: boolean): string {
     "style-src 'self' 'unsafe-inline' http://localhost:* http://127.0.0.1:*",
     "font-src 'self' data: http://localhost:* http://127.0.0.1:*",
     "img-src 'self' data: blob: https: http://localhost:* http://127.0.0.1:*",
+    "media-src 'self' data: blob: http://localhost:* http://127.0.0.1:*",
     "connect-src 'self' https://github.com https://api.github.com https://*.githubusercontent.com http://localhost:* http://127.0.0.1:* ws: wss:",
     "frame-src 'self' https: http://localhost:* http://127.0.0.1:*",
   ].join("; ")

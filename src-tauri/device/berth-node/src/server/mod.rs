@@ -742,6 +742,61 @@ mod tests {
         Client::start(connector)
     }
 
+    /// 断线续上原会话不计数；对方重启（换了 [`Hub`]）才算新会话。
+    #[tokio::test]
+    async fn only_a_restarted_node_counts_as_a_new_session() {
+        let new_hub = || Hub::new(Arc::new(UnsupportedHandler), Duration::from_secs(10));
+        type Serving = (Arc<Hub>, Option<tokio::task::JoinHandle<()>>);
+        let serving: Arc<Mutex<Serving>> = Arc::new(Mutex::new((new_hub(), None)));
+        let current = serving.clone();
+        let connector: crate::client::Connector = Box::new(move || {
+            let current = current.clone();
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (mut near, mut far) = (server_io, tokio::io::duplex(64 * 1024));
+                let (sr, sw) = tokio::io::split(far.0);
+                let mut current = current.lock().unwrap();
+                let hub = current.0.clone();
+                tokio::spawn(async move {
+                    hub.serve_as(sr, Box::new(sw), Peer::trusted()).await;
+                });
+                // 中止这段转发即两头同时断线。
+                current.1 = Some(tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far.1).await;
+                }));
+                let (cr, cw) = tokio::io::split(client_io);
+                Ok(Link {
+                    reader: Box::new(cr),
+                    writer: Box::new(cw),
+                    reason: None,
+                    guard: None,
+                    mesh_path: None,
+                })
+            })
+        });
+        let (client, _pushes) = Client::start(connector);
+        let answered = || async {
+            let error = client.request(&Request::Stats, &[], Duration::from_secs(5)).await;
+            assert_eq!(error.unwrap_err().kind, "unsupported");
+        };
+        answered().await;
+        assert_eq!(*client.sessions().borrow(), 1);
+        serving.lock().unwrap().1.take().unwrap().abort();
+        answered().await;
+        assert_eq!(*client.sessions().borrow(), 1);
+        {
+            let mut serving = serving.lock().unwrap();
+            serving.0 = new_hub();
+            serving.1.take().unwrap().abort();
+        }
+        // 已发出的请求会随旧会话丢掉，所以先等会话换新，不拿请求去探。
+        let mut sessions = client.sessions();
+        let renewed = sessions.wait_for(|count| *count == 2);
+        tokio::time::timeout(Duration::from_secs(5), renewed).await.unwrap().unwrap();
+        answered().await;
+        assert_eq!(*client.sessions().borrow(), 2);
+    }
+
     #[tokio::test]
     async fn non_controller_peer_only_gets_read_only_requests_and_is_checked_live() {
         let hub = Hub::new(Arc::new(UnsupportedHandler), Duration::from_secs(10));

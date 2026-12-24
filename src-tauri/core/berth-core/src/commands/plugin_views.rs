@@ -137,7 +137,7 @@ pub struct PluginNewFile {
 pub async fn plugin_views(
     request: PluginViewsRequest,
 ) -> Result<PluginViewsResponse, AppCommandError> {
-    tokio::task::spawn_blocking(move || handle(request))
+    crate::rt::spawn_blocking(move || handle(request))
         .await
         .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
 }

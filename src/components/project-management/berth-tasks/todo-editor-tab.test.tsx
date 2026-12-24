@@ -78,17 +78,6 @@ vi.mock("@/hooks/use-agent-profiles", () => ({
 
 vi.mock("../group/group-experts", () => {
   const reload = vi.fn().mockResolvedValue(undefined)
-  const state = {
-    byFolder: {
-      1: {
-        architect: { agent: "claude-code" },
-      },
-    } as Record<number, Record<string, unknown>>,
-    reload,
-  }
-  const useExpertConfigs = (selector: (s: typeof state) => unknown) =>
-    selector(state)
-  useExpertConfigs.getState = () => state
   const useGlobalExpertRuntimes = () => ({
     entries: [
       {
@@ -102,13 +91,12 @@ vi.mock("../group/group-experts", () => {
         source: "global",
         globalConfig: { agent: "claude-code" },
         localOverride: null,
-        projectOverride: null,
       },
     ],
     loaded: true,
     reload,
   })
-  return { useExpertConfigs, useGlobalExpertRuntimes }
+  return { useGlobalExpertRuntimes }
 })
 
 vi.mock("../group/expert-editor", () => ({
@@ -424,7 +412,7 @@ describe("TodoEditorTab", () => {
 
     // 选定项目目录后，执行者下拉优先列出 ACP 专家并隐藏二次专家下拉
     await user.click(screen.getByRole("combobox", { name: "Runner" }))
-    expect(await screen.findByText("Group ACP")).toBeInTheDocument()
+    expect(await screen.findByText("Experts")).toBeInTheDocument()
     await user.click(screen.getByRole("option", { name: "Architect" }))
 
     await waitFor(() =>

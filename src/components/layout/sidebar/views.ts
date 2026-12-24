@@ -90,6 +90,22 @@ export const useSidebarViewStore = create<{
   setView: (view) => set({ view }),
 }))
 
+let beforeSettings: SidebarView = "projects"
+
+/** 侧栏切到设置视图，记住之前的视图。 */
+export function showSettingsView() {
+  const { view, setView } = useSidebarViewStore.getState()
+  if (view === "settings") return
+  beforeSettings = view
+  setView("settings")
+}
+
+/** 离开设置：侧栏还停在设置视图的话，回到之前的视图。 */
+export function restoreViewBeforeSettings() {
+  const { view, setView } = useSidebarViewStore.getState()
+  if (view === "settings") setView(beforeSettings)
+}
+
 export function useSidebarViewLabel() {
   const t = useTranslations("Folder.sidebar")
   const tTabs = useTranslations("Folder.auxPanel.tabs")

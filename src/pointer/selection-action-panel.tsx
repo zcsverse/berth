@@ -1,9 +1,32 @@
 "use client"
 
-import { Copy, Loader2, Settings2 } from "lucide-react"
+import {
+  Bookmark,
+  Check,
+  Copy,
+  Loader2,
+  Settings2,
+  Sparkles,
+  Star,
+  Volume2,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
 
 import { Button } from "@/components/ui/button"
+
+export interface SelectionActionFooterAction {
+  id: string
+  title: string
+  doneTitle?: string
+  icon?: "bookmark" | "star" | "check" | "sparkles" | "volume"
+  script: string
+  input?: unknown
+  done?: boolean
+  repeatable?: boolean
+  autoRun?: boolean
+}
+
+export type SelectionActionFooterStatus = "idle" | "running" | "done" | "error"
 
 export type SelectionActionPanelState =
   | { status: "loading" }
@@ -13,18 +36,48 @@ export type SelectionActionPanelState =
       copyText: string
       meta?: string | null
       openSettings?: boolean
+      actions?: SelectionActionFooterAction[]
+      actionStates?: Record<string, SelectionActionFooterStatus>
     }
   | { status: "error"; message: string }
+
+function renderFooterActionIcon(
+  icon: SelectionActionFooterAction["icon"],
+  status: SelectionActionFooterStatus
+) {
+  if (status === "running") {
+    return <Loader2 className="size-3 animate-spin" />
+  }
+  if (status === "done") {
+    return <Check className="size-3 text-emerald-500" />
+  }
+  switch (icon) {
+    case "bookmark":
+      return <Bookmark className="size-3" />
+    case "star":
+      return <Star className="size-3" />
+    case "check":
+      return <Check className="size-3" />
+    case "sparkles":
+      return <Sparkles className="size-3" />
+    case "volume":
+      return <Volume2 className="size-3" />
+    default:
+      return null
+  }
+}
 
 export function SelectionActionPanel({
   state,
   hasSettings,
   onCopy,
+  onRunFooterAction,
   onOpenSettings,
 }: {
   state: SelectionActionPanelState
   hasSettings: boolean
   onCopy: () => void
+  onRunFooterAction?: (action: SelectionActionFooterAction) => void
   onOpenSettings: () => void
 }) {
   const t = useTranslations("Pointer")
@@ -56,7 +109,7 @@ export function SelectionActionPanel({
         ) : null}
       </div>
 
-      <div className="mt-2 flex items-center justify-between border-t border-border/50 pt-2 text-xs">
+      <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-border/50 pt-2 text-xs">
         <div className="flex items-center gap-1.5 min-w-0">
           {state.status === "done" ? (
             <Button
@@ -70,6 +123,31 @@ export function SelectionActionPanel({
               {t("copyResult")}
             </Button>
           ) : null}
+          {state.status === "done" && state.actions?.length
+            ? state.actions.map((action) => {
+                const actionStatus: SelectionActionFooterStatus =
+                  state.actionStates?.[action.id] ??
+                  (action.done ? "done" : "idle")
+                const isDone = actionStatus === "done"
+                const isRunning = actionStatus === "running"
+                const label =
+                  isDone && action.doneTitle ? action.doneTitle : action.title
+                return (
+                  <Button
+                    key={action.id}
+                    type="button"
+                    variant="secondary"
+                    size="xs"
+                    disabled={isRunning || isDone}
+                    className="h-6 cursor-pointer gap-1 px-2 text-xs font-medium shrink-0"
+                    onClick={() => onRunFooterAction?.(action)}
+                  >
+                    {renderFooterActionIcon(action.icon, actionStatus)}
+                    <span>{label}</span>
+                  </Button>
+                )
+              })
+            : null}
           {state.status === "done" && state.meta ? (
             <span className="text-muted-foreground/80 truncate text-[11px]">
               {state.meta}

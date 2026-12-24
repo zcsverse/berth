@@ -66,9 +66,11 @@ export function createAgentLaunchController() {
 /** 默认控制器供会话草稿和项目管理入口共享。 */
 export const useAgentLaunchStore = createAgentLaunchController()
 
-/** 打开启动栏时预选的内容（群里「添加专家 / 再开一个终端」）：专家，以及在哪个项目目录启动（缺省当前项目）。 */
+/** 打开启动栏时预选的内容（群里「添加专家 / 再开一个终端」、点击会话继续）：专家、要继续的会话，以及在哪个项目目录启动（缺省当前项目）。 */
 export interface LaunchPreset {
   expert?: string | null
+  /** 要继续的会话；只对打开时指定的 Agent 有效。 */
+  session?: { id: string; title: string | null }
   folderId?: number
   workingDirectory?: string
 }
@@ -94,7 +96,15 @@ export const useStatusBarLaunchStore = create<{
   launchPreset: null,
   usageStates: null,
   setUsageStates: (usageStates) => set({ usageStates }),
-  setActiveLaunchAgentId: (agentId) => set({ activeLaunchAgentId: agentId }),
+  // 会话属于打开时指定的 Agent：换 Agent 时去掉，其余预选保留。
+  setActiveLaunchAgentId: (agentId) =>
+    set((state) => ({
+      activeLaunchAgentId: agentId,
+      launchPreset: state.launchPreset && {
+        ...state.launchPreset,
+        session: undefined,
+      },
+    })),
   openLaunchShelf: (agentId, preset) => {
     useAppUiStore.getState().setAuxPanelOpen(true)
     set({

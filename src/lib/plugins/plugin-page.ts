@@ -49,7 +49,7 @@ export interface PageHost {
   notify?: (message: string, kind: "info" | "error") => void
   /** `agent.attach`：放进当前 Agent 的输入框（不提交）。 */
   sendToAgent?: (text: string) => void
-  /** `agent.run`：交给后台专家去做（私聊账本），进度在插件页底部。 */
+  /** `agent.run`：交给后台专家去做（新开一条全局专家对话），进度在插件页底部。 */
   runAgent?: (input: { prompt: string; label?: string }) => Promise<{
     seq: number
   }>

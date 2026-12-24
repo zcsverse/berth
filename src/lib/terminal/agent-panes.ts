@@ -7,7 +7,6 @@ import { AGENT_CHANGED_EVENT } from "@/lib/api"
 import { subscribe } from "@/lib/platform"
 import { fetchTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
 import { subscribeDevices, watchDeviceLines } from "@/lib/transport/device"
-import type { AgentProfileSummary } from "@/lib/transport/launchbar"
 import type { TerminalAgentSignal, TerminalDescriptor } from "@/lib/types"
 
 /** 协作总览里一个 pane 的状态；`exited` 来自 pane 进程退出，优先于协议状态。 */
@@ -20,7 +19,6 @@ export interface AgentPaneRow {
   since: number
 }
 
-export const DEFAULT_INTERRUPT_KEY = "Escape"
 const TERMINAL_INVENTORY_CHANGED_EVENT = "terminal://inventory-changed"
 const DEVICE_NODE_EVENT = "device://node"
 /**
@@ -34,17 +32,6 @@ export function paneAgentState(descriptor: TerminalDescriptor): PaneAgentState {
   if (descriptor.status !== "running") return "exited"
   // 旧 daemon 不报告状态时按空闲展示。
   return descriptor.agentSignal?.state ?? "idle"
-}
-
-/** 打断键：tool.json 声明的 `interruptKey`，未声明或不是 Agent 终端时用 Escape。 */
-export function interruptKeyFor(
-  agentId: string | null | undefined,
-  agents: AgentProfileSummary[]
-): string {
-  const declared = agentId
-    ? agents.find((agent) => agent.id === agentId)?.interruptKey?.trim()
-    : null
-  return declared || DEFAULT_INTERRUPT_KEY
 }
 
 /** terminalId → 用户已看过的那一轮 attention 的 `since`。 */

@@ -1,3 +1,4 @@
+use crate::call_steps::TimedOutput;
 use std::path::PathBuf;
 
 use crate::app_error::AppCommandError;
@@ -14,29 +15,10 @@ use sea_orm::TransactionTrait;
 // ---------------------------------------------------------------------------
 
 pub async fn get_folder_core(db: &AppDatabase, folder_id: i32) -> Result<FolderDetail, DbError> {
-    folder_service::get_folder_by_id(&db.conn, folder_id)
+    // 按项目的命令都先走这一步：连接不够时在这里排队，要能和后面的活分开看
+    crate::call_steps::step("database folder", folder_service::get_folder_by_id(&db.conn, folder_id))
         .await?
         .ok_or_else(|| DbError::Migration(format!("Folder {} not found", folder_id)))
-}
-
-/// Emit a `folder://changed` Upsert so every client inserts-or-replaces the
-/// folder in its workspace list in real time. Used by headless producers — the
-/// automation engine minting a per-run worktree — whose folders no client would
-/// otherwise learn about until the next full `fetchFolders` (leaving any
-/// conversation produced inside them unplaceable in the sidebar). Best-effort:
-/// the folder is already persisted, so a dropped event reconciles on the next
-/// refresh / WS reconnect.
-///
-/// Unlike [`open_folder_in_workspace_core`], this ONLY syncs the folder list — it
-/// never opens or focuses a tab — so a background emitter can't steal focus.
-pub fn emit_folder_upsert(emitter: &EventEmitter, detail: FolderDetail) {
-    crate::event_bridge::emit_event(
-        emitter,
-        crate::event_bridge::FOLDER_CHANGED_EVENT,
-        crate::event_bridge::FolderChange::Upsert {
-            folder: Box::new(detail),
-        },
-    );
 }
 
 pub async fn load_folder_history_core(
@@ -179,8 +161,6 @@ pub async fn remove_folder_from_workspace_core(
     folder_id: i32,
     terminal_manager: Option<&crate::terminal::manager::TerminalSessionManager>,
 ) -> Result<(), AppCommandError> {
-    use crate::db::service::tab_service;
-
     // Capture the folder path before flipping it closed, so we can stop any
     // office watch preview servers rooted under it — belt-and-suspenders over
     // the frontend's per-tab unmount teardown.
@@ -222,27 +202,16 @@ pub async fn remove_folder_from_workspace_core(
 
     // Delete every primary tab owned by this folder and bump the version as a
     // CAS barrier against concurrent stale saves.
-    let inv = tab_service::delete_folder_tabs_and_bump(&db.conn, folder_id)
+    let inv = crate::db::service::primary_tab_service::delete_folder_tabs_and_bump(&db.conn, folder_id)
         .await
         .map_err(AppCommandError::from)?;
     if let Some(tabs) = inv.emit {
-        crate::event_bridge::emit_event(
+        crate::commands::primary_tabs::emit_primary_tabs_changed(
             emitter,
-            crate::event_bridge::TABS_CHANGED_EVENT,
-            crate::event_bridge::TabsChanged {
-                version: inv.version,
-                origin: "server".to_string(),
-                tabs,
-            },
+            inv.version,
+            tabs,
+            "server".to_string(),
         );
-        if let Some(primary_tabs) = inv.primary_emit {
-            crate::commands::primary_tabs::emit_primary_tabs_changed(
-                emitter,
-                inv.version,
-                primary_tabs,
-                "server".to_string(),
-            );
-        }
     }
 
     let txn = db
@@ -299,7 +268,7 @@ async fn remove_worktree_directory_core(
         let output = crate::platform::process::tokio_command("git")
             .args(["worktree", "prune"])
             .current_dir(&parent.path)
-            .output()
+            .timed_output()
             .await
             .map_err(AppCommandError::io)?;
         if !output.status.success() {
@@ -311,7 +280,7 @@ async fn remove_worktree_directory_core(
     let status = crate::platform::process::tokio_command("git")
         .args(["status", "--porcelain=v1", "-uall"])
         .current_dir(&folder.path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     if !status.status.success() {
@@ -337,7 +306,7 @@ async fn remove_worktree_directory_core(
         .arg("--")
         .arg(&folder.path)
         .current_dir(&parent.path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     if !output.status.success() {
@@ -350,7 +319,7 @@ async fn git_in(dir: &std::path::Path, args: &[&str]) -> Result<String, AppComma
     let output = crate::platform::process::tokio_command("git")
         .args(args)
         .current_dir(dir)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     if !output.status.success() {
@@ -438,17 +407,6 @@ pub async fn rename_worktree_core(
             .map_err(AppCommandError::from)?
             .ok_or_else(|| AppCommandError::not_found("Folder not found"))?;
 
-    // 群环境跟着走；目录已经改好，这一步失败只记日志，下次对账会把新目录当新群。
-    if let Ok(berth_project_core::tasks::Scope { main, .. }) =
-        berth_project_core::tasks::resolve(&to)
-    {
-        let branch = renamed_branch.map(|old| (old, name));
-        if let Err(error) =
-            berth_project_core::tasks::group::move_checkout(&main, &from, &to, branch)
-        {
-            tracing::warn!("rename worktree: group env not updated: {}", error.message);
-        }
-    }
     Ok(detail)
 }
 
@@ -602,8 +560,8 @@ pub async fn rename_worktree(
     Ok(folder)
 }
 
-/// 一批项目的成员（侧栏展开、当前项目的 worktree 指纹变化时现读），项目 id → 成员；登记群组
-/// worktree 与失效 / 临时标记在 `folder_service::discover_members`。一次取回整批：远程浏览器上逐个
+/// 一批项目的成员（侧栏展开、当前项目的 worktree 指纹变化时现读），项目 id → 成员（`folder_service::read_members`）。
+/// 一次取回整批：远程浏览器上逐个
 /// 发要排很多轮往返。每个项目一个 git 进程（同步调用，所以各占一个任务才真正并行），同时至多
 /// `MEMBERS_CONCURRENCY` 个；某个项目失败只跳过它，不存在的项目成员为空。
 pub async fn list_project_members(
@@ -617,7 +575,7 @@ pub async fn list_project_members(
         .map(|id| {
             let conn = db.conn.clone();
             crate::rt::spawn(async move {
-                (id, folder_service::discover_members(&conn, id).await)
+                (id, folder_service::read_members(&conn, id).await)
             })
         })
         .buffer_unordered(MEMBERS_CONCURRENCY)
@@ -690,7 +648,7 @@ pub async fn resolve_worktree_folder_core(
     let output = crate::platform::process::tokio_command("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(&repo_path)
-        .output()
+        .timed_output()
         .await
         .map_err(AppCommandError::io)?;
     if !output.status.success() {
@@ -837,44 +795,6 @@ mod tests {
             rows.is_empty(),
             "worktree must not survive as an orphan: {rows:?}"
         );
-    }
-
-    #[test]
-    fn emit_folder_upsert_broadcasts_on_folder_channel() {
-        // A headlessly-created folder must reach every client on
-        // `folder://changed` carrying its full detail, so the sidebar can place a
-        // conversation produced inside it without a re-fetch.
-        use crate::event_bridge::{TestEventBus, FOLDER_CHANGED_EVENT};
-        use berth_project_core::entities::folder::FolderKind;
-        use std::sync::Arc;
-
-        let broadcaster = Arc::new(TestEventBus::new());
-        let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::test_with_bus(broadcaster.clone());
-
-        emit_folder_upsert(
-            &emitter,
-            FolderDetail {
-                id: 7,
-                project_runtime_id: "4eef9c5a-72e7-4b88-a6dd-7f0e9bd2a710".to_string(),
-                name: "repo-automation-3-run-9".to_string(),
-                path: "/home/me/repo-automation-3-run-9".to_string(),
-                git_branch: Some("automation/3/run-9".to_string()),
-                default_agent_type: None,
-                last_opened_at: chrono::Utc::now(),
-                project_id: Some(1),
-                project: None,
-                kind: FolderKind::Regular,
-            },
-        );
-
-        let evt = rx.try_recv().expect("folder upsert should broadcast");
-        let p = &*evt.payload;
-        assert_eq!(evt.channel, FOLDER_CHANGED_EVENT);
-        assert_eq!(p["kind"], "upsert");
-        assert_eq!(p["folder"]["id"], 7);
-        assert_eq!(p["folder"]["project_id"], 1);
-        assert!(p["folder"].get("project_runtime_id").is_none());
     }
 
     #[tokio::test]

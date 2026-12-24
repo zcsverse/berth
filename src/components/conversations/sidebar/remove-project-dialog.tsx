@@ -5,8 +5,7 @@ import { useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import { toErrorMessage } from "@/lib/app-error"
 import { gitStatus } from "@/lib/api"
-import { finishGroup, type GroupFinishPlan } from "@/lib/agent/berth-tasks"
-import { listGroups, readTaskGroup } from "@/lib/agent/berth-group"
+import { listGlobalThreads } from "@/lib/agent/berth-group"
 import { paneFolderId } from "@/lib/terminal/agent-panes"
 import { refreshTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
 import { useTabActions } from "@/contexts/tab-context"
@@ -29,12 +28,10 @@ export type RemoveMode = "remove" | "detach" | "delete" | "prune"
 
 type Check =
   | { kind: "plain" }
-  /** 有 Agent 或群成员在这个 worktree 里跑：只能取消。 */
-  | { kind: "busy"; agents: number; members: string[] }
+  /** 有 Agent 终端或专家对话在这个 worktree 里跑：只能取消。 */
+  | { kind: "busy"; agents: number; threads: string[] }
   /** 有未提交改动：确认即连同改动一起删。 */
   | { kind: "dirty"; changes: number }
-  /** 群 worktree：走群组收尾，检查不过只能取消。 */
-  | { kind: "group"; group: string; plan: GroupFinishPlan }
 
 type Confirm = Check & {
   folderId: number
@@ -48,8 +45,7 @@ const inside = (path: string, root: string) =>
   path === root || path.startsWith(`${root}/`)
 
 /**
- * 删除 worktree 前的检查：有 Agent / 群成员在跑就拒绝；群 worktree 交给群组收尾（任务都结束、
- * 已合并、目录干净才删，分支保留）；其余有未提交改动先确认。
+ * 删除 worktree 前的检查：有 Agent 终端或专家对话在里面跑就拒绝；有未提交改动先确认。
  */
 async function checkDelete(
   folderId: number,
@@ -57,8 +53,6 @@ async function checkDelete(
   terminals: Awaited<ReturnType<typeof refreshTerminalInventory>>
 ): Promise<Check> {
   const { allFolders } = useAppWorkspaceStore.getState()
-  const folder = allFolders.find((item) => item.id === folderId)
-  const main = folder ? mainFolderId(folder) : folderId
   const root = trimSlash(path)
 
   const agents = terminals.filter(
@@ -67,31 +61,18 @@ async function checkDelete(
       item.agentId &&
       paneFolderId(item, allFolders) === folderId
   ).length
-  const group = await readTaskGroup(main).catch(() => null)
-  const members = group?.ok
-    ? group.result.members
+  const listed = await listGlobalThreads()
+  const threads = listed.ok
+    ? listed.result.threads
         .filter(
-          (member) =>
-            member.leftAt == null &&
-            member.bodies.some(
-              (body) => body.cwd != null && inside(trimSlash(body.cwd), root)
-            )
+          (thread) =>
+            (thread.status === "running" || thread.status === "permission") &&
+            thread.cwd != null &&
+            inside(trimSlash(thread.cwd), root)
         )
-        .map((member) => member.label || member.name)
+        .map((thread) => thread.title || thread.name)
     : []
-  if (agents > 0 || members.length > 0) return { kind: "busy", agents, members }
-
-  const groups = await listGroups(main, true).catch(() => null)
-  const name = groups?.ok
-    ? Object.entries(groups.result.worktrees).find(
-        ([, worktree]) => trimSlash(worktree) === root
-      )?.[0]
-    : undefined
-  if (name) {
-    const plan = await finishGroup(main, name, true)
-    if (!plan.ok) throw new Error(plan.error.message)
-    return { kind: "group", group: name, plan: plan.result }
-  }
+  if (agents > 0 || threads.length > 0) return { kind: "busy", agents, threads }
 
   const changes = (await gitStatus(path)).length
   return changes > 0 ? { kind: "dirty", changes } : { kind: "plain" }
@@ -153,22 +134,11 @@ export function useRemoveProject() {
       )
       .map((f) => f.id)
     try {
-      if (confirm.kind === "group") {
-        const folder = useAppWorkspaceStore
-          .getState()
-          .allFolders.find((item) => item.id === folderId)
-        const main = folder ? mainFolderId(folder) : folderId
-        const result = await finishGroup(main, confirm.group, false)
-        if (!result.ok) throw new Error(result.error.message)
-        // 目录已由群组收尾删掉：列表里的这一行按失效清掉。
-        await removeFolderFromWorkspace(folderId, true)
-      } else {
-        await removeFolderFromWorkspace(
-          folderId,
-          mode !== "remove" && mode !== "detach",
-          confirm.kind === "dirty"
-        )
-      }
+      await removeFolderFromWorkspace(
+        folderId,
+        mode !== "remove" && mode !== "detach",
+        confirm.kind === "dirty"
+      )
       for (const id of [folderId, ...familyIds]) closeTabsByFolder(id)
       toast.success(
         mode === "detach"
@@ -189,9 +159,7 @@ export function useRemoveProject() {
     }
   }, [confirm, closeTabsByFolder, removeFolderFromWorkspace, t, tMembers])
 
-  const blocked =
-    confirm?.kind === "busy" ||
-    (confirm?.kind === "group" && !confirm.plan.ready)
+  const blocked = confirm?.kind === "busy"
 
   const title = !confirm
     ? ""
@@ -201,9 +169,7 @@ export function useRemoveProject() {
         ? t("removeFolderConfirmTitle")
         : confirm.mode === "prune"
           ? tMembers("pruneTitle", { name: confirm.folderName })
-          : confirm.kind === "group"
-            ? tMembers("groupFinishTitle", { name: confirm.folderName })
-            : t("deleteWorktreeConfirmTitle")
+          : t("deleteWorktreeConfirmTitle")
 
   const body = (() => {
     if (!confirm) return null
@@ -215,34 +181,8 @@ export function useRemoveProject() {
       case "busy":
         return tMembers("deleteBusy", {
           agents: confirm.agents,
-          members: confirm.members.join("、") || "-",
+          threads: confirm.threads.join("、") || "-",
         })
-      case "group": {
-        if (confirm.plan.ready) return tMembers("groupFinishReady")
-        const reasons = [
-          confirm.plan.openTasks.length > 0
-            ? tMembers("groupOpenTasks", {
-                tasks: confirm.plan.openTasks.join("、"),
-              })
-            : null,
-          confirm.plan.dirty.length > 0
-            ? tMembers("groupDirty", { count: confirm.plan.dirty.length })
-            : null,
-          confirm.plan.merged
-            ? null
-            : tMembers("groupUnmerged", { base: confirm.plan.baseBranch }),
-        ].filter(Boolean)
-        return (
-          <>
-            {tMembers("groupFinishBlocked")}
-            {reasons.map((reason) => (
-              <span key={reason} className="mt-1 block">
-                · {reason}
-              </span>
-            ))}
-          </>
-        )
-      }
       case "dirty":
         return tMembers("deleteDirty", {
           name: confirm.folderName,

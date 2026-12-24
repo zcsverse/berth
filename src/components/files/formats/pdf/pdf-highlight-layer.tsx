@@ -98,7 +98,10 @@ export function PdfHighlightLayer({
       const pageRect = pageElement.getBoundingClientRect()
       for (const highlight of pageHighlights) {
         const isNote = highlight.kind === "note"
-        const mergedRects = mergePdfSelectionRects(highlight.rects)
+        const mergedRects = mergePdfSelectionRects(
+          highlight.rects,
+          pageRect.width > 0 ? pageRect.height / pageRect.width : undefined
+        )
         if (isNote) {
           mergedRects.forEach((rect, rectIndex) => {
             const width = rect.w * pageRect.width

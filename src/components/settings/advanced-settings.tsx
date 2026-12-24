@@ -14,6 +14,8 @@ import { useLocale, useTranslations } from "next-intl"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { toast } from "@/lib/notify"
 import { BackupSettings } from "@/components/settings/backup-settings"
+import { BrowserPasswordsSettings } from "@/components/settings/browser-passwords-settings"
+import { BrowserSitePermissionsSettings } from "@/components/settings/browser-site-permissions-settings"
 import { LogsSettings } from "@/components/settings/logs-settings"
 import { RemoteAccessSettingsSection } from "@/components/settings/remote-access-settings"
 import { SystemRuntimeSettings } from "@/components/settings/system-runtime-settings"
@@ -55,7 +57,7 @@ function formatBytes(bytes: number): string {
 
 type UpdateAction = "check" | "install"
 
-/** Settings → 高级：版本更新、远程访问、终端 shell、备份、日志。 */
+/** Settings → 高级：版本更新、远程访问、浏览器密码、终端 shell、备份、日志。 */
 export function AdvancedSettings() {
   const t = useTranslations("SystemSettings")
   const locale = useLocale()
@@ -412,6 +414,12 @@ export function AdvancedSettings() {
           )}
 
           {shown("remote") && <RemoteAccessSettingsSection />}
+          {shown("browser") && (
+            <>
+              <BrowserPasswordsSettings />
+              <BrowserSitePermissionsSettings />
+            </>
+          )}
           {shown("git") && <GitSettingsSection />}
           {shown("runtime") && <SystemRuntimeSettings />}
           {shown("backup") && <BackupSettings />}

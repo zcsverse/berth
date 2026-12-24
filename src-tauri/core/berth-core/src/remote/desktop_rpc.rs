@@ -34,6 +34,13 @@ pub const DESKTOP_RPC_PATH: &str = "/__berth/desktop-rpc";
 /// 默认单次 RPC 调用超时（毫秒）。
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 
+/// 浏览器动作的 RPC 时限：动作时限（默认 10s，上限 30s）加 9s，正好短于 CLI 侧的 +10s，
+/// 让真正的原因先回到调用方。
+fn browser_action_timeout_ms(params: &Value) -> u64 {
+    let asked = params["timeoutMs"].as_u64().or_else(|| params["payload"]["timeoutMs"].as_u64());
+    asked.unwrap_or(10_000).min(30_000) + 9_000
+}
+
 /// RPC 调用方角色（对齐 `contracts.d.ts::DesktopRpcCaller`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -364,13 +371,27 @@ impl DesktopRpcHub {
             .await
     }
 
+    /// 请求 Electron Main 把主窗口画面写成 `params.path` 的 PNG。
+    pub async fn window_capture(
+        &self,
+        caller: DesktopRpcCaller,
+        params: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, DesktopRpcError> {
+        self.call(caller, "window.capture", params, timeout_ms)
+            .await
+    }
+
     /// 转发内置浏览器操作到 Electron Main。
+    /// 省略 `timeout_ms` 时按动作自己的时限（`timeoutMs`）留够余量：网页还在加载时，
+    /// 脚本要等它停下来才执行，用通用的 5s 会在动作已经生效后报超时。
     pub async fn browser_action(
         &self,
         caller: DesktopRpcCaller,
         params: Value,
         timeout_ms: Option<u64>,
     ) -> Result<Value, DesktopRpcError> {
+        let timeout_ms = timeout_ms.or_else(|| Some(browser_action_timeout_ms(&params)));
         self.call(caller, "browser.action", params, timeout_ms)
             .await
     }
@@ -458,6 +479,30 @@ impl DesktopRpcHub {
                 return;
             }
 
+            // 单独一个任务逐条转发并等回执：按下/抬起、连续打字不能乱序，也不挡住画面
+            let hub_ctrl = hub.clone();
+            let tab_id_ctrl = tab_id.clone();
+            let stream_id_ctrl = stream_id.clone();
+            let mut forward_controls = tokio::spawn(async move {
+                while let Some(ctrl) = control_rx.recv().await {
+                    let Ok(control) = serde_json::to_value(&ctrl) else {
+                        continue;
+                    };
+                    let _ = hub_ctrl
+                        .browser_action(
+                            DesktopRpcCaller::Remote,
+                            json!({
+                                "action": "streamControl",
+                                "tabId": tab_id_ctrl,
+                                "streamId": stream_id_ctrl,
+                                "control": control,
+                            }),
+                            Some(2_000),
+                        )
+                        .await;
+                }
+            });
+
             loop {
                 tokio::select! {
                     maybe_frame = frame_rx.recv() => {
@@ -471,33 +516,12 @@ impl DesktopRpcHub {
                             break;
                         }
                     }
-                    maybe_ctrl = control_rx.recv() => {
-                        let Some(ctrl) = maybe_ctrl else {
-                            break;
-                        };
-                        if let Ok(control_value) = serde_json::to_value(&ctrl) {
-                            let hub_ctrl = hub.clone();
-                            let tab_id_ctrl = tab_id.clone();
-                            let stream_id_ctrl = stream_id.clone();
-                            tokio::spawn(async move {
-                                let _ = hub_ctrl
-                                    .browser_action(
-                                        DesktopRpcCaller::Remote,
-                                        json!({
-                                            "action": "streamControl",
-                                            "tabId": tab_id_ctrl,
-                                            "streamId": stream_id_ctrl,
-                                            "control": control_value,
-                                        }),
-                                        Some(2_000),
-                                    )
-                                    .await;
-                            });
-                        }
-                    }
+                    // 网页端断开：转发任务收完剩下的指令后结束
+                    _ = &mut forward_controls => break,
                 }
             }
 
+            forward_controls.abort();
             hub.remove_stream(&stream_id);
             let _ = hub
                 .call(

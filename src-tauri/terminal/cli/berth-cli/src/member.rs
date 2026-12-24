@@ -123,9 +123,6 @@ fn print_view(view: &ProjectView, json: bool) {
         if checkout.stale {
             notes.push("失效".to_owned());
         }
-        if checkout.temporary {
-            notes.push("临时".to_owned());
-        }
         notes.extend(
             checkout
                 .agents

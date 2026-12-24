@@ -2,6 +2,7 @@
 //! Key 代发一次 `POST <url>/v1/systemone`，响应 JSON 原样交回设置页的决策面板。
 //! Key 经 `secrets`（本地凭据文件）读取，只在后端内存里使用，不回传前端。
 
+use crate::call_steps::TimedSend;
 use std::time::Duration;
 
 use sea_orm::DatabaseConnection;
@@ -60,7 +61,7 @@ pub async fn evaluate(
         .post(endpoint_url(&root))
         .bearer_auth(key.trim())
         .json(&json!({ "state": state, "model": model, "questions": questions }))
-        .send()
+        .timed_send()
         .await
         .map_err(|error| AppCommandError::network(error.without_url().to_string()))?;
     let status = response.status();

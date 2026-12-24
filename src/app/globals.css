@@ -1269,6 +1269,23 @@ html[data-berth-tab-dragging="true"] iframe {
 .cm-editor.atomic-cm-editor .cm-activeLine {
   background-color: transparent;
 }
+/* Markdown 选区只画一层：用浏览器原生选区贴着文字走，不用 CodeMirror 整行铺满的选区层
+   （它在正文后面，会和代码底色、表格单元格叠出几种深浅）。
+   !important 与选择器层级是为了压过 CodeMirror drawSelection 隐藏原生选区的规则。 */
+.cm-editor.atomic-cm-editor .cm-selectionLayer {
+  display: none;
+}
+.cm-editor.atomic-cm-editor .cm-scroller .cm-content ::selection {
+  background-color: var(--selection) !important;
+}
+/* 整表选中时由单元格底色表示，文字不再叠一层 */
+.cm-editor.atomic-cm-editor
+  .cm-scroller
+  .cm-content
+  .cm-atomic-table-selected
+  ::selection {
+  background-color: transparent !important;
+}
 /* 消息渲染（Streamdown）：与 live preview 同一排版。unlayered 规则压过 Streamdown 自带的 layered 工具类。 */
 .md-prose {
   line-height: var(--md-leading);

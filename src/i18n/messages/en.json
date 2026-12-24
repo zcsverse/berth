@@ -50,6 +50,7 @@
       "background": "Workspace background",
       "version": "Version & updates",
       "remote": "Remote access",
+      "browser": "Built-in browser",
       "git": "Git",
       "runtime": "System runtime",
       "backup": "Backup",
@@ -1141,7 +1142,6 @@
       "selectAgent": "Choose an Agent",
       "selectAgentToBrowse": "Choose an Agent to browse this project's history. Terminals remain available without loading Agent sessions.",
       "nativeOnly": "Local Agent history · select to add to Berth",
-      "sourceUnavailable": "The Agent's local transcript is unavailable.",
       "loadMore": "Load more",
       "continueScanning": "Continue scanning",
       "allAgents": "All Agents",
@@ -1164,7 +1164,6 @@
       "terminalUnavailable": "Personal terminals are unavailable in this runtime.",
       "terminalCreateFailed": "Terminal could not be created: {error}",
       "terminalTabOpenFailed": "Terminal started, but its tab could not be opened. Open it from Session Management.",
-      "agentLoadFailed": "Agent sessions could not be loaded: {error}",
       "historyReconciliationFailed": "Project Agent history could not be reconciled: {error}",
       "historyReconciliationRunning": "Syncing project Agent history…",
       "terminalLoadFailed": "Terminal sessions could not be loaded: {error}",
@@ -1177,7 +1176,6 @@
       "launchbarSearch": "Search options…",
       "launchbarNoMatches": "No matching options",
       "launchbarNewSession": "New session",
-      "launchbarViewSession": "View",
       "remoteEnvLabel": "Environment",
       "remoteEnvLocal": "Local",
       "expertPackage": "Expert package",
@@ -1189,45 +1187,6 @@
       "providerModel": "Model",
       "providerModelDefault": "Default",
       "expertLaunchBlockedTitle": "Expert launch blocked"
-    },
-    "sessionViewer": {
-      "contentTitle": "Session content",
-      "contextTitle": "Startup context",
-      "contextItems": "{count} items",
-      "contextOpenFile": "Open {path}",
-      "startupTokens": "first request {tokens} tokens",
-      "startupUnlisted": "Not in the session file (tool definitions, first prompt…)",
-      "approxTokens": "≈{tokens}",
-      "detail": {
-        "prompts": "Prompts",
-        "answers": "Answers",
-        "full": "Full"
-      },
-      "showThinking": "Thinking",
-      "showTools": "Tools",
-      "errorsOnly": "Errors only",
-      "searchPlaceholder": "Search prompts, answers, tools…",
-      "noMatches": "Nothing matches the current filters.",
-      "processSummary": "Process: {parts}",
-      "processThinking": "{count, plural, one {# thought} other {# thoughts}}",
-      "processTools": "{count, plural, one {# tool call} other {# tool calls}}",
-      "processErrors": "{count, plural, one {# error} other {# errors}}",
-      "processSteps": "{count, plural, one {# step} other {# steps}}",
-      "contextTokens": "Context {tokens}",
-      "processSkills": "skills: {names}",
-      "detailLabel": "Detail level",
-      "filterSkill": "Skill: {name}",
-      "filterTool": "Tool: {name}",
-      "clearFilter": "Clear filter {name}",
-      "partCut": "{count, plural, one {# more character not shown} other {# more characters not shown}}",
-      "partShowAll": "Show all",
-      "partLoading": "Loading…",
-      "partLoadFailed": "Couldn't read this part: {error}",
-      "partImages": "{count, plural, one {# image} other {# images}}",
-      "partBackground": "background",
-      "partFailed": "Failed",
-      "partTool": "Tool",
-      "partResult": "Result"
     },
     "conversationCard": {
       "untitledConversation": "Untitled conversation",
@@ -2220,8 +2179,8 @@
         "description": "Enter a name for the new {kind}.",
         "placeholderFile": "file-name.ext",
         "placeholderDirectory": "folder-name",
-        "todo": "To-do (as an idea)",
-        "todoPlaceholder": "Write your idea, press Enter to add it"
+        "todo": "To-do",
+        "todoPlaceholder": "Type a to-do title, Enter to create"
       },
       "renameDialog": {
         "renameDirectory": "Rename directory",
@@ -2533,23 +2492,6 @@
         "collapsedSummary": "Sub-agents {count}",
         "collapseAria": "Collapse sub-agents"
       },
-      "agentPlanOverlay": {
-        "title": "Agent Plan",
-        "collapsePlanAria": "Collapse plan",
-        "collapsedSummary": "Plan {completed}/{total}",
-        "status": {
-          "completed": "Completed",
-          "inProgress": "In Progress",
-          "pending": "Pending",
-          "unknown": "Unknown"
-        },
-        "priority": {
-          "high": "High",
-          "medium": "Medium",
-          "low": "Low",
-          "unknown": "Unknown"
-        }
-      },
       "permissionDialog": {
         "subtitle": "Agent requests permission to continue this turn.",
         "kindFallbackTool": "tool",
@@ -2571,15 +2513,6 @@
         "nextBranchAria": "Next branch",
         "pageOf": "{current} of {total}"
       },
-      "terminal": {
-        "title": "Terminal",
-        "running": "Running"
-      },
-      "reasoning": {
-        "thinking": "Thinking…",
-        "thoughtForFewSeconds": "Thought",
-        "thoughtForSeconds": "Thought"
-      },
       "linkSafety": {
         "pullingSource": "Fetching the source from {device}",
         "cancel": "Cancel",
@@ -2590,38 +2523,10 @@
         "errorFailedLink": "Failed to open link",
         "errorUnsupportedLinkProtocol": "This link protocol is not supported."
       },
-      "messageList": {
-        "errorActionReload": "Reload",
-        "emptyConversation": "No messages in this conversation.",
-        "downloadImage": "Download image",
-        "downloadFailed": "Download failed: {message}",
-        "showMore": "Show more",
-        "showLess": "Show less"
-      },
-      "tool": {
-        "error": "Error",
-        "result": "Result"
-      },
       "toolCallBlock": {
         "tool": "Tool",
         "error": "Error",
         "result": "Result"
-      },
-      "contentParts": {
-        "toolGroup": {
-          "search": "{count, plural, one {Explored # search} other {Explored # searches}}",
-          "command": "{count, plural, one {Ran # command} other {Ran # commands}}",
-          "read": "{count, plural, one {Read files # time} other {Read files # times}}",
-          "memory": "{count, plural, one {Recalled # memory} other {Recalled # memories}}",
-          "edit": "{count, plural, one {Edited files # time} other {Edited files # times}}",
-          "fetch": "{count, plural, one {Fetched # resource} other {Fetched # resources}}",
-          "think": "{count, plural, one {Thought # time} other {Thought # times}}",
-          "todo": "{count, plural, one {Updated # todo} other {Updated # todos}}",
-          "task": "{count, plural, one {Ran # task} other {Ran # tasks}}",
-          "other": "{count, plural, one {Used # tool} other {Used # tools}}",
-          "errorSuffix": "{count, plural, one {# failed} other {# failed}}",
-          "joiner": " · "
-        }
       },
       "messageNav": {
         "title": "Message navigation",
@@ -2699,13 +2604,13 @@
       },
       "empty": "No sessions",
       "untitled": "(no user message)",
-      "open": "Open session",
+      "open": "Continue session",
       "liveAs": "running as {member}",
       "loadMore": "Load more",
-      "cannotOpenAgent": "This Agent's sessions cannot be opened in Berth",
-      "cannotOpenSubdir": "Sessions started in a subdirectory cannot be opened yet",
+      "cannotOpenAgent": "This Agent does not support continuing a session",
+      "cannotOpenSubdir": "Sessions started in a subdirectory cannot be continued yet",
       "sourceUnavailable": "The session file is no longer available",
-      "openFailed": "Could not open: {error}"
+      "openFailed": "Could not continue: {error}"
     }
   },
   "ProjectBoot": {
@@ -3559,7 +3464,6 @@
     "pulse": {
       "attention": "<b>{count}</b> waiting for you",
       "working": "<b>{count}</b> {count, plural, one {agent} other {agents}} working",
-      "tasks": "<b>{count}</b> of {total} tasks in progress",
       "changes": "<b>{count}</b> uncommitted {count, plural, one {file} other {files}}"
     },
     "attention": {
@@ -3572,25 +3476,7 @@
       "noAgent": "No agent",
       "clean": "Clean",
       "dirty": "{count} uncommitted files",
-      "noTask": "No task assigned",
-      "kind": {
-        "main": "Main",
-        "worktree": "Worktree",
-        "project": "Project"
-      }
-    },
-    "trajectory": {
-      "count": "{turns} {turns, plural, one {turn} other {turns}} · {calls} {calls, plural, one {call} other {calls}}",
-      "noTurns": "No prompts today",
-      "running": "In progress…",
-      "open": "Open session",
-      "kinds": {
-        "read": "Read",
-        "edit": "Edit",
-        "command": "Command",
-        "search": "Search",
-        "fetch": "Web"
-      }
+      "main": "Main"
     },
     "agentState": {
       "working": "working",
@@ -3616,10 +3502,6 @@
       "output": "Output",
       "empty": "No session usage in this space in the last 14 days",
       "aria": "Daily token usage per agent over the last {days} days"
-    },
-    "overview": {
-      "title": "Overview",
-      "summary": "{members, plural, one {# project or worktree} other {# projects and worktrees}}"
     }
   },
   "LaunchManifest": {
@@ -3652,390 +3534,34 @@
     }
   },
   "BerthTasks": {
-    "lifecycle": {
-      "begin": "Approve plan and start",
-      "complete": "Complete and archive",
-      "reopen": "Reopen task",
-      "cancel": "Abandon task",
-      "plan": "Ask Agent to plan",
-      "planPrompt": "Read \"我的想法\" (my idea) in task {task} and write the goal, out of scope, conventions and steps following the space template (each step with a short title, a phase and the idea version it comes from). Ask me first if anything is unclear, and do not edit my idea.",
-      "beginPrompt": "Start working on task {task} by its plan: read the whole task file once, begin with the first unfinished step, record the commit and verify result after each step, and wait for my confirmation."
-    },
-    "workspace": {
-      "members": "Members",
-      "tasks": "Tasks",
-      "changes": "View changes",
-      "noMemberSession": "No running terminal or linked Agent session is available for {member}."
-    },
-    "loading": "Loading tasks…",
-    "refresh": "Refresh",
-    "duration": "Latency",
-    "errorTitle": "Tasks unavailable",
-    "agentBootstrapHint": "Tasks could not be read. Ask an Agent to check the task files with berth project . task.",
-    "automations": {
-      "new": "Run on a schedule",
-      "edit": "Edit schedule",
-      "delete": "Delete schedule",
-      "runNow": "Run now",
-      "nextRun": "Next run",
-      "disabled": "Disabled",
-      "history": "Run history",
-      "runStatus": {
-        "running": "Running",
-        "succeeded": "Process exited normally",
-        "failed": "Execution failed",
-        "cancelled": "Cancelled",
-        "skipped": "Skipped",
-        "unverified": "Execution result could not be verified",
-        "legacy": "Historical run ended; result unverified",
-        "submitted": "Result submitted",
-        "attention": "No result, needs attention",
-        "timeout": "Timed out without a result",
-        "answered": "Answered"
-      },
-      "open": "Open terminal",
-      "reviewState": {
-        "reviewed": "Reviewed",
-        "unreviewed": "Unreviewed"
-      },
-      "markReviewed": "Mark as reviewed",
-      "markUnreviewed": "Mark as unreviewed",
-      "openResult": "Open result",
-      "prompt": "Extra notes (optional; the task body is the instruction)",
-      "agent": "Run by",
-      "preset": "Schedule preset",
-      "daily": "Daily",
-      "weekdays": "Weekdays",
-      "weekly": "Every Monday",
-      "custom": "Custom cron",
-      "cron": "5-field cron",
-      "enabled": "Enabled",
-      "save": "Save",
-      "time": "Time",
-      "hint": "At the scheduled time this task runs unattended: an expert works in the background with progress and approvals in the project group; a terminal agent opens a terminal in the task directory. Results are listed below. Archiving the task stops the schedule.",
-      "experts": "Experts (run in the background; the reply is the result)",
-      "terminalAgents": "Terminal agents",
-      "viewInGroup": "View in group"
-    },
-    "tasks": {
-      "runningTitle": "In progress",
-      "planningTitle": "Planning",
-      "truncated": "Only the first 200 tasks are shown.",
-      "runState": {
-        "idea": "Idea",
-        "planning": "Planning",
-        "running": "Running",
-        "merged": "Merged",
-        "completed": "Completed"
-      },
-      "unreadable": "{count} task(s) could not be read",
-      "assignGroup": "Work on it in",
-      "needsYou": "Needs you",
-      "members": "{count} members",
-      "loading": "Loading…",
-      "abandoned": "Abandoned",
-      "more": "More actions",
-      "openCount": "{count} open tasks",
-      "ideasTitle": "Ideas",
-      "awaitingPlan": "Needs your OK",
-      "writingPlan": "Plan in progress",
-      "newIdea": "Jot down an idea",
-      "ideaPlaceholder": "Write it down first…",
-      "ideasEmpty": "Jot down an idea",
-      "archiveEmpty": "Nothing archived yet"
-    },
     "panes": {
       "attentionCount": "{count, plural, one {# agent needs attention} other {# agents need attention}}"
     },
     "group": {
       "focus": {
-        "all": "All messages",
-        "search": "Search Agents…",
-        "noMatch": "No matching Agents",
-        "reply": "Reply",
-        "original": "Original message unavailable",
-        "newCount": "{count} new messages",
-        "earlier": "{count} earlier",
-        "with": "Chatting with {name}",
-        "back": "Back to group"
-      },
-      "openCommit": "View this commit's changes",
-      "expand": "Show full reply (~{count} chars)",
-      "collapse": "Collapse",
-      "newMessages": "New messages",
-      "noEvents": "No messages yet",
-      "noDmEvents": "No messages with {name} yet",
-      "setGroupMain": "Make main task",
-      "pageNoTasks": "No active tasks in this group.",
-      "groupSelect": "Group",
-      "noGroup": "Not started",
-      "noPrd": "This task has no prd.md yet",
-      "tabs": {
-        "group": "Task group",
-        "prd": "Requirements"
-      },
-      "stats": {
-        "from": "from {base}",
-        "ahead": "{count} ahead",
-        "aheadHint": "Commits on the branch not yet merged into the base",
-        "behind": "{count} behind",
-        "behindHint": "Commits on {base} the branch does not have; rebase or merge when this grows",
-        "dirty": "{count} uncommitted files",
-        "steps": "Steps {done}/{total}"
-      },
-      "start": {
-        "title": "Not started",
-        "resumeTitle": "The worktree is gone; start again",
-        "branch": "Branch",
-        "base": "from",
-        "currentBranch": "current branch",
-        "action": "Start",
-        "hint": "Starting creates the branch and worktree, adds it to this space and opens the task group; restarting reuses the previous branch by default.",
-        "done": "Started on branch {branch}"
-      },
-      "finish": {
-        "action": "Finish",
-        "barTitle": "Fully merged into {base}",
-        "barHint": "Finishing closes member terminals, deletes the worktree and the branch, and marks the task done.",
-        "title": "Finish task \"{title}\"",
-        "description": "Once the check passes these actions run in order; the group timeline is kept.",
-        "checking": "Checking the worktree…",
-        "dirty": "The worktree has {count} uncommitted files; commit or discard them first",
-        "dirtyMore": "{count} more",
-        "openWorktree": "Open the worktree",
-        "closePanes": "Close {count} member terminals",
-        "noPanes": "No member terminals to close",
-        "removeWorktree": "Delete the worktree",
-        "deleteBranch": "Delete branch {branch} (fully merged into {base})",
-        "markDone": "Mark the task done",
-        "cancel": "Cancel",
-        "confirm": "Finish",
-        "done": "Task finished",
-        "readOnly": "The task is done; the group timeline is read-only.",
-        "abandonAction": "Abandon",
-        "abandonHint": "End this task without merging",
-        "abandonTitle": "Abandon task “{title}”",
-        "abandonDescription": "The task ends without merging and is marked abandoned. The group timeline is kept.",
-        "abandonDeleteBranch": "Also delete branch {branch}",
-        "abandonLoses": "{count, plural, one {# unmerged commit is} other {# unmerged commits are}} deleted with the branch (the timeline records the last commit so it can be restored)",
-        "abandonNothingLost": "The branch has no unmerged commits",
-        "abandonKeepsBranch": "Leave unchecked to keep the branch for later or a manual merge",
-        "markAbandoned": "Mark the task abandoned",
-        "abandonConfirm": "Abandon task",
-        "abandoned": "Task abandoned",
-        "readOnlyAbandoned": "Task abandoned; the group timeline is read-only."
+        "search": "Search Agents…"
       },
       "members": {
-        "title": "Members ({count})",
-        "jump": "Jump to its terminal",
-        "mention": "@ mention",
-        "interrupt": "Interrupt",
-        "sessions": {
-          "toggle": "Agent and sessions",
-          "loading": "Loading",
-          "live": "Running",
-          "own": "Its own"
-        },
-        "needsYou": "Needs you",
-        "leftCount": "Left ({count})",
-        "status": {
-          "attention": "Needs attention",
-          "working": "Working",
-          "idle": "Idle"
-        },
-        "rename": "Rename",
-        "renameHint": "Enter to save, Esc to cancel; leave empty to restore the original name. No spaces or @",
-        "showMessages": "Show only its messages",
-        "queued": "Queued",
-        "menu": "More actions",
-        "unbound": "No expert",
         "newExpert": "New expert",
         "noAgent": "No agent chosen",
-        "editExpert": "Edit expert",
-        "emptyExperts": "No experts yet",
-        "sectionExperts": "Experts",
-        "inTerminal": "In terminal"
-      },
-      "sessions": {
-        "title": "Sessions",
-        "untitled": "Untitled session"
-      },
-      "steps": {
-        "edit": "Edit plan",
-        "add": "Add step",
-        "remove": "Remove",
-        "save": "Save",
-        "cancel": "Cancel",
-        "do": "What to do",
-        "change": "Where to change",
-        "verify": "How to verify",
-        "title": "Short title",
-        "phase": "Phase",
-        "confirm": "Approve",
-        "reject": "Send back",
-        "rejectPrompt": "{step} of task {task} did not pass, because: ",
-        "reopen": "Reopen",
-        "restore": "Restore",
-        "skip": "Skip",
-        "editOne": "Edit",
-        "skipReason": "Why skip it (optional), Enter to confirm",
-        "reasonLabel": "Reason",
-        "result": "Result",
-        "notes": "Notes",
-        "unfinished": "Open",
-        "all": "All",
-        "noPhase": "No phase",
-        "shown": {
-          "confirmed": "Approved",
-          "skipped": "Skipped",
-          "awaiting": "Needs your OK",
-          "current": "In progress",
-          "todo": "To do"
-        }
-      },
-      "output": {
-        "title": "Output ({count} commits)",
-        "empty": "No commits yet",
-        "allChanges": "All changes",
-        "allChangesHint": "All changes since the branch forked from {base}"
-      },
-      "delivery": {
-        "delivered": "Delivered",
-        "deliveredHint": "Typed into its terminal",
-        "queued": "Queued",
-        "queuedHint": "It is busy or at a prompt; delivered automatically once idle",
-        "undelivered": "Not delivered",
-        "undeliveredHint": "It has left; the message stays in the group",
-        "working": "Working",
-        "workingHint": "Typed into its terminal; the result links here when ready",
-        "interrupted": "Interrupted",
-        "interruptedHint": "It left before the result; delegate again if needed",
-        "done": "Done",
-        "doneHint": "Open its result",
-        "superseded": "Answered later",
-        "supersededHint": "No separate answer: it was handled together with a later message to the same member"
-      },
-      "composer": {
-        "sendTo": "Send to {names}",
-        "unavailable": "Unavailable recipients: {names}. Reselect explicitly.",
-        "replying": "Quoting {name}",
-        "cancelReply": "Cancel quote",
-        "sendFailed": "Send failed; your draft is kept.",
-        "noMembers": "No members in the group yet",
-        "placeholderTo": "Message {name}…",
-        "placeholderPick": "No online members yet",
-        "send": "Send",
-        "placeholderAll": "Message everyone, each gets a copy…",
-        "partialFailed": "Not sent to {names}: {error} (your text is kept so you can resend)",
-        "keysHint": "Enter to send · Shift+Enter newline",
-        "attach": "Insert file paths",
-        "attachTitle": "Choose files to reference",
-        "placeholderGroup": "Type @ to pick who answers; without an @ the message is only recorded",
-        "mention": {
-          "aria": "Mention a member",
-          "everyone": "{count, plural, one {# member in this group} other {# members in this group}}",
-          "agent": "Agent",
-          "group": "Group chat",
-          "noAgent": "No Agent chosen",
-          "outside": "Not in group"
-        },
-        "mentionAmbiguous": "Several members are named {names}: pick the one you mean from the @ list.",
-        "noAgent": "{names} has no Agent yet: click it in the sidebar to open the private chat and choose one under \"Agent and sessions\" at the top."
-      },
-      "fromTerminal": "Open terminal #{number}",
-      "terminalClosed": "That terminal is closed",
-      "saveFailed": "Save failed: {message}",
-      "reload": "Reload (discard local edits)",
-      "forwardTo": "Quote this and send to",
-      "answers": {
-        "all": "All",
-        "waiting": "No progress yet"
-      },
-      "live": {
-        "attention": "Waiting for you",
-        "handle": "Handle"
-      },
-      "copy": "Copy full text",
-      "copied": "Copied",
-      "more": "More",
-      "chat": {},
-      "pending": {
-        "queued": "Queued",
-        "working": "Thinking",
-        "waitingLog": "Waiting for session log…",
-        "updated": "Updated {seconds}s ago",
-        "quiet": "No new log for {minutes} min — may be stuck or waiting for approval",
-        "noLog": "No log in this span"
-      },
-      "process": "Process · {duration}",
-      "files": "{count, plural, one {# file changed} other {# files changed}}",
-      "fileStatus": {
-        "added": "Added",
-        "modified": "Modified",
-        "deleted": "Deleted"
+        "editExpert": "Edit expert"
       },
       "permission": {
-        "title": "Wants to run a tool",
-        "cancel": "Cancel",
-        "waiting": "{project}: {member} is waiting for your approval",
+        "waiting": "{member} is waiting for your approval",
         "open": "Open"
       },
       "acp": {
-        "stop": "Stop",
-        "new": "New session",
-        "newHint": "The next message starts a new session without the earlier context (an answer in progress is interrupted)",
-        "newDone": "The next message starts a new session",
-        "leave": "Remove",
-        "leaveHint": "Stop its process and remove it from the group; the session is kept, add it back to continue",
-        "handoff": "Open in terminal",
-        "handoffHint": "Continue this session in a terminal (group messages wait); it returns to the group when the terminal closes",
-        "handoffFailed": "The terminal did not open; the session stays in the group",
-        "handoffUnsupported": "This agent's launch bar has no session item, so the same session cannot open in a terminal",
-        "inTerminal": "In terminal",
-        "jump": "Show terminal",
-        "return": "Return to group",
-        "returnHint": "Close that terminal and bring the session back to the group (including what was said there)"
-      },
-      "older": "Load earlier messages",
-      "routine": {
-        "menu": "Schedule a message…",
-        "title": "Scheduled message to {name}",
-        "name": "Routine: {name}",
-        "hint": "On schedule, posts this to it in the group as you. The run succeeds when it answers; if it is busy the run is skipped; a failure is retried once and, if it still fails, you are told in the group.",
-        "text": "Message",
-        "failures": "{count} failures in a row",
-        "retry": "retry",
-        "timeout": "No answer in time"
-      },
-      "groups": {
-        "create": "New group",
-        "settings": "Group settings",
-        "settingsOf": "{name} settings",
-        "name": "Group key",
-        "namePlaceholder": "e.g. design (letters, digits, - or _; can't be changed later)",
-        "title": "Display name",
-        "cwd": "Directory",
-        "cwdHint": "After changing the directory, each member starts a new session there on its next message.",
-        "everyoneHint": "Write @everyone in a message to send it to every member.",
-        "delete": "Delete group",
-        "deleteConfirm": "Delete group \"{name}\"? Its chat history is removed and its members stop.",
-        "save": "Save",
-        "memberCount": "{count, plural, =0 {no members} one {# member} other {# members}}",
-        "memberSeparator": ", ",
-        "section": "Groups"
+        "stop": "Stop"
       },
       "memberSettings": {
         "agent": "Agent",
-        "newSession": "Switching the agent starts a new session; the group's messages stay.",
         "apply": "Apply",
         "runtimeTitle": "Runtime",
         "sourceGlobal": "Global",
         "sourceLocal": "Local",
-        "sourceProject": "Project",
         "scopeGlobal": "Global default",
         "scopeLocal": "Local override",
         "clearLocal": "Reset local",
-        "promoteToGlobal": "Set as global",
         "defaultTarget": "Default directory",
         "targetGlobalDefault": "Global default",
         "targetProject": "Project",
@@ -4130,7 +3656,7 @@
       "runSuccess": "Succeeded",
       "runFailed": "Failed",
       "runner": "Runner",
-      "groupMembers": "Group ACP",
+      "experts": "Experts",
       "terminalAgents": "Terminal Agent",
       "agent": "Agent",
       "defaultAgent": "Default",
@@ -4145,50 +3671,6 @@
       "openTerminal": "Open terminal",
       "stopRun": "Stop",
       "remove": "Delete"
-    },
-    "idea": {
-      "title": "My idea",
-      "version": "v{v} · {date}",
-      "ownerHint": "Only you edit this",
-      "changed": "Edited",
-      "revert": "Revert",
-      "done": "Done",
-      "saveAs": "Save as v{v}",
-      "clickToEdit": "Click to edit",
-      "added": "new in v{v}",
-      "empty": "Nothing yet. Click to write what you want and why.",
-      "noChange": "(no new paragraphs)"
-    },
-    "page": {
-      "now": "Now",
-      "plan": "Plan",
-      "noPlan": "not yet",
-      "editBody": "Edit full text",
-      "closeBody": "Close full text",
-      "notes": "Notes ({count})",
-      "summary": "Wrap-up",
-      "ideaCreated": "Turned into an idea",
-      "toIdea": "Turn into an idea",
-      "ideaHint": "Once the idea is clear, ask an Agent to write the goal, conventions and steps from this version; work starts after you approve.",
-      "writePlan": "Ask Agent to plan from v{v}",
-      "doNow": "Small enough, just do it",
-      "doNowPrompt": "Read \"我的想法\" (my idea) in task {task} and do it in one commit, then write the result under 完成总结 (wrap-up). Ask me first if anything is unclear.",
-      "drop": "Drop",
-      "stages": {
-        "idea": "Idea",
-        "plan": "Plan",
-        "run": "Do",
-        "verify": "Verify",
-        "done": "Done",
-        "awaiting": "Needs your OK",
-        "writing": "Being written",
-        "confirmed": "Approved",
-        "verified": "{count}/{total} approved",
-        "abandoned": "Abandoned"
-      },
-      "where": "Where",
-      "whereMain": "Main project",
-      "whereHint": "To move it to a worktree group, pick one under \"…\" in the top bar"
     }
   },
   "WorkspaceCommands": {
@@ -4354,7 +3836,8 @@
   },
   "AgentRun": {
     "noProject": "Open a project before handing work to an agent",
-    "noExpert": "No expert has an agent yet: pick an agent for one in the Group sidebar first",
+    "localOnly": "This project is on another device and can't be handed to an expert here",
+    "noExpert": "No expert has an agent yet: pick an agent for one in the Experts sidebar first",
     "state": {
       "queued": "{name} queued",
       "working": "{name} working",
@@ -4418,13 +3901,7 @@
     "changes": "{count, plural, one {# uncommitted change} other {# uncommitted changes}}",
     "pruneTitle": "Clean up stale worktree \"{name}\"?",
     "pruneDescription": "The directory is gone or no longer a git checkout: only its git registration and this row are removed; nothing on disk is touched.",
-    "groupFinishTitle": "Wrap up group worktree \"{name}\"?",
-    "groupFinishReady": "All tasks are done, the code is merged and the directory is clean: the worktree and its group are removed; the branch is kept.",
-    "groupFinishBlocked": "Can't wrap up yet:",
-    "groupOpenTasks": "Open tasks: {tasks}",
-    "groupDirty": "{count, plural, one {# uncommitted change} other {# uncommitted changes}}",
-    "groupUnmerged": "The branch isn't merged into {base} yet",
-    "deleteBusy": "Agents are still running in this worktree ({agents} terminals; group members: {members}). Stop them first.",
+    "deleteBusy": "Agents are still running in this worktree ({agents} terminals; expert conversations: {threads}). Stop them before deleting it.",
     "deleteDirty": "\"{name}\" has {count, plural, one {# uncommitted change} other {# uncommitted changes}}; deleting discards them. The branch is kept.",
     "deleteWorktree": "Delete worktree \"{name}\" from git and disk? The branch is kept.",
     "gotIt": "Got it"
@@ -4521,7 +3998,139 @@
     "saveSourceSaveAsNew": "Save as New",
     "saveSourceUpdateExisting": "Update Existing",
     "saveSourcePartial": "Saved with warnings.",
-    "saveSourceImagesSummary": "Images: {succeeded} / {total}"
+    "saveSourceImagesSummary": "Images: {succeeded} / {total}",
+    "passwords": {
+      "savePassword": "Save password",
+      "updatePassword": "Update password",
+      "username": "Username",
+      "never": "Never for this site",
+      "notNow": "Not now",
+      "save": "Save",
+      "update": "Update",
+      "saveFailed": "The password was not saved",
+      "savedLogins": "Saved logins",
+      "otherLogins": "Other logins on this site",
+      "noUsername": "(no username)",
+      "fillFailed": "Could not fill the password"
+    },
+    "pagePrompt": {
+      "wants": "{site} wants to",
+      "allow": "Allow",
+      "block": "Block",
+      "cancel": "Cancel",
+      "ask": {
+        "camera": "Use your camera",
+        "microphone": "Use your microphone",
+        "location": "Know your location",
+        "notifications": "Show notifications",
+        "clipboard": "See text and images copied to the clipboard",
+        "midi": "Use your MIDI devices",
+        "window-management": "Manage windows on all your displays",
+        "idle-detection": "Know when you're using this device",
+        "local-network": "Access apps on this device and devices on your local network"
+      },
+      "signIn": "Sign in to {site}",
+      "signInAction": "Sign in",
+      "notPrivate": "Your connection to this site isn't private",
+      "wrongPassword": "That username or password didn't work",
+      "username": "Username",
+      "password": "Password",
+      "openApp": "Open {app}?",
+      "openLink": "Open this {scheme} link in another app?",
+      "alwaysOpen": "Always allow {site} to open {scheme} links",
+      "open": "Open",
+      "openAppFailed": "Couldn't open this {scheme} link. Its app may not be installed."
+    },
+    "loadFailure": {
+      "certificate": "The certificate for {host} isn't trusted",
+      "refused": "{host} refused to connect",
+      "dns": "Couldn't find {host}",
+      "offline": "You're offline",
+      "timeout": "{host} took too long to respond",
+      "reset": "The connection to {host} was interrupted",
+      "other": "Can't reach {host}",
+      "retry": "Retry",
+      "proceed": "Proceed anyway (unsafe)"
+    }
+  },
+  "BrowserPasswordsSettings": {
+    "title": "Browser passwords",
+    "import": "Import",
+    "csvFile": "CSV file…",
+    "add": "Add",
+    "offerToSave": "Offer to save passwords after signing in",
+    "fillRequiresReauth": "Ask for Touch ID before filling",
+    "search": "Search passwords",
+    "copy": "Copy password",
+    "copied": "Password copied; the clipboard clears in 2 minutes",
+    "edit": "Edit",
+    "delete": "Delete",
+    "remove": "Remove",
+    "deleteConfirm": "Delete the password for “{name}”? This can’t be undone.",
+    "deleteAll": "Delete all passwords",
+    "deleteAllConfirm": "Delete all saved passwords, notes and never-save sites? This can’t be undone.",
+    "neverSaved": "{count, plural, one {Never saved for # site} other {Never saved for # sites}}",
+    "authFailed": "Could not confirm it was you",
+    "failed": "The action did not complete",
+    "imported": "{count, plural, one {Imported # password} other {Imported # passwords}}",
+    "skipped": {
+      "duplicates": "{count} already saved",
+      "conflicts": "{count} kept because a different password is saved",
+      "invalid": "{count, plural, one {# unreadable row} other {# unreadable rows}}",
+      "undecryptable": "{count} protected by the browser; export a CSV from it instead"
+    },
+    "importErrors": {
+      "too-large": "The file is too large to import",
+      "too-many-rows": "The CSV file has too many rows",
+      "missing-columns": "The CSV file has no URL, username or password column",
+      "malformed-csv": "The CSV file is not valid",
+      "not-found": "No passwords found for this browser",
+      "copy-failed": "Could not read this browser’s password file",
+      "read-failed": "Could not read the password file",
+      "key-unavailable": "The system keychain did not provide this browser’s key"
+    },
+    "unavailable": {
+      "not-ready": "Password storage is not ready",
+      "encryption-unavailable": "The system keychain is unavailable, so passwords can’t be saved",
+      "unreadable": "Could not read the password file",
+      "unsealable": "Could not decrypt the saved passwords",
+      "save-failed": "Could not write the password file"
+    },
+    "addTitle": "Add password",
+    "editTitle": "Edit password",
+    "site": "Site",
+    "username": "Username",
+    "password": "Password",
+    "note": "Note",
+    "show": "Show password",
+    "hide": "Hide password",
+    "cancel": "Cancel",
+    "save": "Save",
+    "editErrors": {
+      "invalid-site": "The website address is not valid",
+      "invalid-password": "The password can’t be empty",
+      "duplicate": "This username is already saved for this site",
+      "unavailable": "Could not save this password"
+    }
+  },
+  "BrowserSitePermissionsSettings": {
+    "title": "Site permissions",
+    "failed": "That didn't work",
+    "allow": "Allow",
+    "block": "Block",
+    "ask": "Ask next time",
+    "openLinks": "Open {scheme} links",
+    "label": {
+      "camera": "Camera",
+      "microphone": "Microphone",
+      "location": "Location",
+      "notifications": "Notifications",
+      "clipboard": "Clipboard",
+      "midi": "MIDI devices",
+      "window-management": "Window management",
+      "idle-detection": "Device use",
+      "local-network": "Local network"
+    }
   },
   "Office": {
     "toolbar": {

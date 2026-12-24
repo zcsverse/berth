@@ -80,11 +80,11 @@ if (data.mode === "inspect") {
           mcp: Object.keys(data.expert.mcp),
         },
         provider: source && { name: source.name, model: source.model },
-        brief: data.brief ? data.brief.length : 0,
         plan,
       })
     )
-  const { assets = {}, ...expert } = data.expert ?? {}
+  const { assets: _, ...expert } = data.expert ?? {}
+  const { assets } = data
   // 启动清单：宿主提供了什么、插件报告了什么、哪些没人报告（未处理）。只写名字和路径，不写 MCP 定义与密钥。
   const declared = Object.entries(assets).flatMap(([kind, items]) =>
     items.map((item) => ({ kind, id: item.name, path: item.path }))
@@ -111,7 +111,6 @@ if (data.mode === "inspect") {
               text: data.expert.prompt,
             }
           : null,
-        brief: data.brief ? data.brief.length : 0,
         declared,
         report: reports,
         unhandled: declared
@@ -129,7 +128,7 @@ if (data.mode === "inspect") {
     expert:
       data.expert &&
       Object.freeze({ ...expert, plugins: Object.freeze(native) }),
-    // 按类型分组的全部资产（plugins 未按 isNativePlugin 筛）；其余类型来自专家表开放字段。
+    // 按类型分组的全部资产，没选专家时只有 Berth 自己的 MCP（plugins 未按 isNativePlugin 筛）；其余类型来自专家表开放字段。
     assets: Object.freeze(
       Object.fromEntries(
         Object.entries(assets).map(([kind, items]) => [
@@ -138,6 +137,9 @@ if (data.mode === "inspect") {
         ])
       )
     ),
+    // 本次会话要挂的全部 MCP：专家的加 Berth 自己的，选不选专家都一样。
+    mcp: Object.freeze(data.mcp),
+    memory: data.memory && Object.freeze(data.memory),
     provider,
     providers,
     // 透明远程工作环境上下文（只读对象）；本机启动时省略（undefined）。
@@ -148,7 +150,6 @@ if (data.mode === "inspect") {
     telemetry: data.telemetry ? Object.freeze({ ...data.telemetry }) : null,
     // 启动目录所在项目的成员（各检出）或 null；怎么用由插件决定。
     project: data.project ?? null,
-    brief: data.brief,
     unattended: data.unattended,
     paths: Object.freeze(data.paths),
     // 必须静默且不失败：SessionStart / UserPromptSubmit 的 stdout 会进 Agent 上下文，非零退出会拦住 Agent。

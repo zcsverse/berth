@@ -4,6 +4,9 @@
  * 严格遵循以下接口，任何字段变更须先更新本文件并通知关联线。
  */
 
+import type { BrowserPageCommands } from "./browser-src/shared/browser/page/browser-page-commands"
+import type { BrowserPasswordsCommands } from "./browser-src/shared/browser/passwords/browser-passwords-types"
+
 /** 契约 1：berth-desktop-host 启动就绪后写往 stdout 的单行握手 JSON */
 export interface HostHandshake {
   protocol: 1
@@ -29,6 +32,8 @@ export interface DesktopRpcRequest {
   method:
     | "window.isVisible"
     | "window.show"
+    /** 把主窗口画面写成 `params.path`（宿主给的新文件）的 PNG；隐藏或最小化时报 UNAVAILABLE。 */
+    | "window.capture"
     | "browser.action"
     | "browser.streamStart"
     | "browser.streamStop"
@@ -217,6 +222,16 @@ export interface BerthDesktopBridge {
       action: string,
       payload?: Record<string, unknown>
     ) => Promise<unknown>
+    /** 密码管理；只有主界面能调，Agent / 远程的 `action` 通道碰不到。 */
+    passwords: <K extends keyof BrowserPasswordsCommands>(
+      command: K,
+      args: Parameters<BrowserPasswordsCommands[K]>[0]
+    ) => Promise<ReturnType<BrowserPasswordsCommands[K]>>
+    /** 回答网页的提问、管理网站权限；同样只有主界面能调。 */
+    page: <K extends keyof BrowserPageCommands>(
+      command: K,
+      args: Parameters<BrowserPageCommands[K]>[0]
+    ) => Promise<ReturnType<BrowserPageCommands[K]>>
     onEvent: (handler: (event: string, payload: unknown) => void) => () => void
   }
 }
@@ -287,5 +302,14 @@ export interface BrowserManagerApi {
     }
   ): Promise<void>
   stopStream(streamId: string): Promise<void>
+  /** 网页与标签互查；网页没接上时是 null。 */
+  tabIdOf(webContentsId: number): string | null
+  webContentsIdOf(tabId: string): number | null
+  /** 正在替远程向该网页发按键（区别于本机用户自己按的）。 */
+  isInjectingInput(webContents: unknown): boolean
+  /** 只有 http(s)，且不是 Berth 自己的界面。 */
+  isUrlAllowed(url: string): boolean
+  /** 接管网页开出的独立小窗口（右键菜单）。 */
+  attachPopup(webContents: unknown): void
   dispose(): void
 }

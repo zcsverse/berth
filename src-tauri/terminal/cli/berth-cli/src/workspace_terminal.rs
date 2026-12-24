@@ -1,6 +1,6 @@
 //! 工作区终端的 SDK 薄适配；只有显式 create 可启动 daemon，发现与已知 ref 操作只连接。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -232,28 +232,6 @@ pub(crate) fn parse_binding(reference: &str, json_mode: bool) -> Result<RuntimeB
     ))
 }
 
-/// 从终端引用的 session 持久身份解析项目，不读取前台 cwd、不按任务猜测。
-pub(crate) async fn session_project_path(reference: &str) -> Result<PathBuf, CliError> {
-    let binding = parse_binding(reference, false)?;
-    let instance = crate::project::resolve_instance(false)?;
-    let namespace = instance
-        .namespace_key()
-        .map_err(|state| CliError::from_instance(state, false))?;
-    let catalog = crate::project::catalog_entries(&instance, ProjectScope::All)
-        .await
-        .map_err(|state| CliError::from_instance(state, false))?;
-    match classify_session(binding.session.as_str(), &namespace, &catalog) {
-        SessionOwnership::Project(project) => Ok(PathBuf::from(&project.path)),
-        _ => Err(failure(
-            EXIT_USER_ERROR,
-            "unresolved_session",
-            "Current session has no proven project owner; do not infer it from cwd",
-            false,
-            false,
-        )),
-    }
-}
-
 pub(crate) async fn bound_pane(
     terminal: &Terminal,
     binding: RuntimeBinding,
@@ -326,6 +304,69 @@ pub(crate) async fn connect_existing(socket: &Path, json_mode: bool) -> Result<T
     })
 }
 
+/// Agent 自己报告的会话，记在它所在的 pane 上（`<插件 id> <会话 id> <启动器 pid>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AgentSession {
+    agent: String,
+    session_id: String,
+}
+
+impl AgentSession {
+    /// 启动器已经退出的不算：手动在 shell 里启动的 Agent 退出后，pane 还在。
+    fn parse(recorded: &str) -> Option<Self> {
+        let [agent, session_id, pid] = recorded.split(' ').collect::<Vec<_>>()[..] else { return None };
+        berth_plugin_api::is_alive(pid.parse().ok()?)
+            .then(|| Self { agent: agent.to_owned(), session_id: session_id.to_owned() })
+    }
+}
+
+/// 记下当前 pane 里的 Agent 在用哪个会话。在 hook 里调用，出错由调用方忽略。
+pub(crate) async fn record_agent_session(session_id: &str) -> Result<(), CliError> {
+    let env = |name| std::env::var(name).ok();
+    let launched: Option<Value> = env("BERTH_LAUNCH_RECORD").and_then(|raw| serde_json::from_str(&raw).ok());
+    let agent = launched.as_ref().and_then(|record| record["agent"].as_str());
+    let (Some(own), Some(agent), Some(pid)) = (env("BERTH_TARGET_REF"), agent, berth_plugin_api::agent::launcher_pid())
+    else {
+        return Ok(());
+    };
+    // 值原样进格式串与制表符分隔的清单。记不了的清空，不留着上一个会话。
+    let plain = |text: &str| !text.is_empty() && text.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.:".contains(ch));
+    let record = if plain(session_id) && plain(agent) { format!("{agent} {session_id} {pid}") } else { String::new() };
+    let socket = berth_term_ipc::resolve_endpoint(None, None).map_err(CliError::from_runtime)?.into_path();
+    let terminal = connect_existing(&socket, false).await?;
+    let pane = bound_pane(&terminal, parse_binding(&own, false)?, false).await?;
+    pane.set_agent_session(record).await.map_err(|error| sdk_failure(error, false, false))
+}
+
+/// 当前进程所在的 Agent 正在用的会话：终端里的读它记在 pane 上的，群成员读运行时记下的。
+/// 只认自己这次启动记下的；没有记录就是不知道，不去猜。
+pub(crate) async fn own_session() -> Option<String> {
+    let Some(own) = std::env::var("BERTH_TARGET_REF").ok().filter(|own| !own.is_empty()) else {
+        return berth_group::acp::own_session();
+    };
+    let launcher = format!(" {}", berth_plugin_api::agent::launcher_pid()?);
+    let recorded = async {
+        let socket = berth_term_ipc::resolve_endpoint(None, None).map_err(CliError::from_runtime)?.into_path();
+        let terminal = connect_existing(&socket, false).await?;
+        let pane = bound_pane(&terminal, parse_binding(&own, false)?, false).await?;
+        pane.info().await.map_err(|error| sdk_failure(error, false, false))
+    };
+    let info = tokio::time::timeout(Duration::from_secs(2), recorded).await.ok()?.ok()?;
+    let recorded = info.panes.iter().find(|pane| pane.agent.session.ends_with(&launcher))?;
+    Some(AgentSession::parse(&recorded.agent.session)?.session_id)
+}
+
+/// 正在用的会话：终端里在跑的 Agent，与正在回答的全局专家对话。终端服务没开时只有后者。
+pub(crate) async fn running_sessions(instance: &DataInstance) -> HashSet<String> {
+    let threads = berth_project_core::tasks::global_experts::global_threads_dir(instance.data_dir());
+    let mut sessions: HashSet<String> = berth_group::acp::live_sessions(&threads).into_iter().collect();
+    if let Ok(socket) = berth_term_ipc::resolve_endpoint(None, None) {
+        let terminals = list_entries(instance, socket.as_path(), None, false).await.unwrap_or_default();
+        sessions.extend(terminals.iter().filter_map(|terminal| terminal.session_id().map(str::to_owned)));
+    }
+    sessions
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ListedTerminal {
     ownership: &'static str,
@@ -340,12 +381,23 @@ pub(crate) struct ListedTerminal {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_ref: Option<String>,
+    /// 正在跑的 Agent 的会话；没上报会话 id 的 Agent 为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_session: Option<AgentSession>,
     /// 经 `tools/<id>/launch.js` 启动的 Agent 的插件 id；只供 `member ls` 归到检出，不进 `terminal ls` 输出。
     #[serde(skip)]
     agent: Option<String>,
 }
 
 impl ListedTerminal {
+    pub(crate) fn target_ref(&self) -> Option<&str> {
+        self.target_ref.as_deref()
+    }
+
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        Some(&self.agent_session.as_ref()?.session_id)
+    }
+
     /// 在跑的 Agent：（插件 id，终端短名，启动目录）；不是 Agent、已退出或不属于项目时为 `None`。
     pub(crate) fn running_agent(&self) -> Option<(&str, String, &str)> {
         if self.status != "running" {
@@ -438,6 +490,9 @@ pub(crate) async fn list_entries(
                         .command
                         .as_deref()
                         .and_then(berth_tool_core::paths::launch_tool_id),
+                    agent_session: matches!(pane.process, PaneProcessState::Running { .. })
+                        .then(|| AgentSession::parse(&pane.agent.session))
+                        .flatten(),
                     cwd: pane.working_directory,
                     status: match pane.process {
                         PaneProcessState::Running { .. } => "running",
@@ -792,12 +847,13 @@ fn launch_tmpdir() -> std::io::Result<PathBuf> {
     }
 }
 
+/// 终端末尾的纯文本与此刻状态；字段即 `terminal capture --json` 的输出。
 pub(crate) async fn capture(
     socket: &Path,
     reference: &str,
     lines: Option<u32>,
     json_mode: bool,
-) -> Result<(), CliError> {
+) -> Result<Value, CliError> {
     let (line_limit, byte_limit) = WorkspaceExcerptParams { lines }
         .limits()
         .map_err(|message| failure(EXIT_USER_ERROR, "invalid_params", message, json_mode, false))?;
@@ -841,19 +897,11 @@ pub(crate) async fn capture(
         })??;
     let body = String::from_utf8_lossy(&captured.stdout);
     let (content, truncated) = capture_excerpt(&body, line_limit, byte_limit);
-    if json_mode {
-        println!(
-            "{}",
-            json!({
-                "content": content, "output_sequence": captured.output_sequence,
-                "truncated": truncated, "agent_state": agent_state,
-                "agent_notification": notification, "agent": agent,
-            })
-        );
-    } else {
-        print!("{content}");
-    }
-    Ok(())
+    Ok(json!({
+        "content": content, "output_sequence": captured.output_sequence,
+        "truncated": truncated, "agent_state": agent_state,
+        "agent_notification": notification, "agent": agent,
+    }))
 }
 
 /// termd 的 `pane_agent_state`；进程已退出记为 `exited`，旧 daemon 不认识该变量时为 `None`。
@@ -910,11 +958,7 @@ pub(crate) async fn send(
     json_mode: bool,
 ) -> Result<(), CliError> {
     let input = parse_input(text, key, json_mode)?;
-    send_input(socket, reference, input, paste, json_mode).await?;
-    if json_mode {
-        println!("{}", json!({ "sent": true }));
-    }
-    Ok(())
+    send_input(socket, reference, input, paste, json_mode).await
 }
 
 /// `terminal close`：关闭终端所在窗口（最后一个窗口时连同会话），与 GUI 关闭终端同一个 daemon 操作；
@@ -937,11 +981,7 @@ pub(crate) async fn close(socket: &Path, reference: &str, json_mode: bool) -> Re
             json_mode,
             true,
         )
-    })??;
-    if json_mode {
-        println!("{}", json!({ "closed": true }));
-    }
-    Ok(())
+    })?
 }
 
 /// 向已知 pane 写入（群组送达与 `terminal send` 共用）。stale 目标返回 `EXIT_TARGET_NOT_FOUND`。
@@ -1350,6 +1390,17 @@ mod tests {
         let reference = filtered[0].target_ref.as_deref().expect("owned target ref");
         let captured =
             parse_binding(reference, true).map_err(|e| std::io::Error::other(e.message))?;
+        // 会话记在 pane 上；启动器退出后（pid 不在了）不再算数。
+        assert!(filtered[0].agent_session.is_none());
+        let pane = terminal.pane_by_id(SessionName::new(&filtered[0].session)?, captured.pane_id).await?;
+        for (pid, listed) in [(std::process::id() as i32, true), (i32::MAX, false)] {
+            pane.set_agent_session(format!("pi 01a2-b.c {pid}")).await?;
+            let entries = cli_result(
+                list_entries(&instance, harness.socket_path(), Some(catalog[1].id), true).await,
+            )?;
+            let session = AgentSession { agent: "pi".into(), session_id: "01a2-b.c".into() };
+            assert_eq!(entries[0].agent_session, listed.then_some(session));
+        }
         assert!(
             captured.generation > 0,
             "SDK must retain the observed generation"

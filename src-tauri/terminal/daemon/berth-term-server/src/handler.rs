@@ -76,7 +76,7 @@ pub(in crate::handler) use client_runtime_support::{
     effective_client_terminal_context, format_client_uid, format_client_user,
     normalize_target_client, parse_client_flags, parse_session_sort_order,
     session_selection_prefers_live_process, update_environment_from_client, ListClientSnapshot,
-    SessionSortOrder,
+    SessionSortOrder, without_session,
 };
 use client_runtime_support::{
     current_process_environment_display_snapshot, current_process_environment_snapshot,

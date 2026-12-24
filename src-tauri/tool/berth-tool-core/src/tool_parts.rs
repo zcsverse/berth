@@ -38,6 +38,9 @@ pub struct ToolSpec {
     /// 补丁文本（`*** Begin Patch` 格式或统一 diff），从中取路径与增删行数。
     #[serde(default)]
     pub patch: Option<Selector>,
+    /// 参数里可能夹着补丁的位置，用在不专门改文件的工具（如能跑任意脚本的）：真有补丁才算改了文件。
+    #[serde(default, rename = "patchWithin")]
+    pub patch_within: Option<Selector>,
     #[serde(default)]
     pub items: Option<Selector>,
     #[serde(default)]
@@ -191,6 +194,15 @@ fn collect(spec: &ToolSpec, root: &Value) -> Collected {
                 push_unique(&mut out.paths, path);
             }
             out.patches.push(patch);
+        }
+        if let Some(patch) = field(spec.patch_within.as_ref()).and_then(|value| value_text(&value)) {
+            let paths = parse_patch(&patch).paths;
+            if !paths.is_empty() {
+                out.patches.push(patch);
+            }
+            for path in paths {
+                push_unique(&mut out.paths, path);
+            }
         }
         if let Some(command) = field(spec.command.as_ref()).map(|value| strings(&value).join(" ")) {
             if !command.trim().is_empty() {

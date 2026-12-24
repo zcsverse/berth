@@ -10,7 +10,7 @@
 //   `.agents/rules/*.md` 列进 `rules:`，把 `.agents/skills/*` 列进 `skills:`。
 //   已知差异：子目录里的 GEMINI.md 不再随打开文件按需加载；项目 `.agents/` 下的 agents /
 //   plugins / mcp_config.json / hooks.json 不转发，存在时在计划 `projectNotForwarded` 列出。
-// - 专家 skills 与 MCP 打成会话插件（`plugins:` 指向临时目录，内含 skills/ 与 mcp_config.json）；
+// - 专家 skills、Berth 与专家的 MCP 打成会话插件（`plugins:` 指向临时目录，内含 skills/ 与 mcp_config.json）；
 //   agy 没有原生插件格式，专家插件（Claude 格式）一律跳过（不导出 isNativePlugin）。
 // - prompt 写在 agent.md 正文，追加在 agy 默认系统提示词之后。
 // - 自定义 agent 必须显式列工具，否则没有写文件 / 执行命令能力；TOOLS 取默认 agent 的工具全集。
@@ -118,15 +118,16 @@ async function projectCustomizations(/** @type {string} */ cwd) {
 
 async function writeSessionPlugin(
   /** @type {string} */ pluginDir,
-  /** @type {import("berth").Expert} */ expert
+  /** @type {readonly import("berth").Asset[]} */ skills,
+  /** @type {Readonly<Record<string, unknown>>} */ mcp
 ) {
   await fs.mkdir(`${pluginDir}/skills`)
   await fs.writeText(`${pluginDir}/plugin.json`, '{"name": "berth"}\n')
-  for (const skill of expert.skills)
+  for (const skill of skills)
     await fs.symlink(skill.path, `${pluginDir}/skills/${skill.name}`)
   /** @type {Record<string, unknown>} */
   const servers = {}
-  for (const [id, spec] of Object.entries(expert.mcp)) {
+  for (const [id, spec] of Object.entries(mcp)) {
     servers[id] = Object.fromEntries(
       Object.entries(/** @type {object} */ (spec)).filter(
         ([key]) => !DOC_KEYS.has(key)
@@ -153,7 +154,6 @@ function buildAgentMd(
   /** @type {string} */ title,
   /** @type {string | null} */ prompt,
   /** @type {string | null} */ memoryText,
-  /** @type {string} */ brief,
   /** @type {string | null} */ remoteEnvFact,
   /** @type {{plugins: string[], rules: string[], skills: string[]}} */ lists
 ) {
@@ -173,9 +173,7 @@ function buildAgentMd(
     `# ${title}`,
     "",
   ]
-  const body = [prompt, memoryText, brief, remoteEnvFact]
-    .filter(Boolean)
-    .join("\n\n")
+  const body = [prompt, memoryText, remoteEnvFact].filter(Boolean).join("\n\n")
   if (body) lines.push(body)
   return lines.join("\n")
 }
@@ -210,20 +208,11 @@ async function ensureStatusline() {
   await fs.writeText(AGY_SETTINGS, JSON.stringify(settings, null, 2) + "\n")
 }
 
-/** 专家记忆资产：`<目录>/MEMORY.md` 索引注入提示词，正文按需经 expert-memory MCP 读。还没有记忆时不注入。 */
-async function memoryIndex(/** @type {import("berth").LaunchContext} */ ctx) {
-  const asset = ctx.assets?.memory?.[0]
-  if (!asset) return null
-  const source = `${asset.path}/MEMORY.md`
-  const text = (await fs.stat(source)) ? await fs.readText(source) : ""
-  return { name: asset.name, source, text: text.trim() }
-}
-
 /** 每项资产的实际结果和没转发 / 没隔离的内容进启动清单；旧宿主没有 report。 */
 function reportAssets(
   /** @type {import("berth").LaunchContext} */ ctx,
   /** @type {string[]} */ skipped,
-  /** @type {Awaited<ReturnType<typeof memoryIndex>>} */ memory
+  /** @type {import("berth").LaunchContext["memory"]} */ memory
 ) {
   /** @type {import("berth").ReportItem[]} */
   const items = [
@@ -293,11 +282,13 @@ async function writeAgent(
   const expertSkills = expert?.skills ?? []
   /** @type {string[]} */
   const plugins = []
-  if (expert && (expertSkills.length || Object.keys(expert.mcp).length)) {
+  // 含 Berth 自己的；旧宿主只有专家的。
+  const mcp = ctx.mcp ?? expert?.mcp ?? {}
+  if (expertSkills.length || Object.keys(mcp).length) {
     plugins.push(`${ctx.paths.tmp}/berth`)
-    await writeSessionPlugin(plugins[0], expert)
+    await writeSessionPlugin(plugins[0], expertSkills, mcp)
   }
-  const memory = await memoryIndex(ctx)
+  const memory = ctx.memory
   const remoteEnvFact = ctx.remoteEnv
     ? `Target environment: ${ctx.remoteEnv.targetOs}/${ctx.remoteEnv.targetArch} (${ctx.remoteEnv.targetShell})`
     : null
@@ -308,7 +299,6 @@ async function writeAgent(
       expert ? expert.name : "Berth",
       expert ? expert.prompt : null,
       memory?.text ?? null,
-      ctx.brief,
       remoteEnvFact,
       { plugins, rules, skills }
     )
@@ -317,7 +307,7 @@ async function writeAgent(
     expert: expert?.id ?? null,
     agent: agentName,
     skills: expertSkills.map((skill) => skill.name),
-    mcp: expert ? Object.keys(expert.mcp).sort() : [],
+    mcp: Object.keys(mcp).sort(),
     projectRules: rules,
     projectSkills: skills.map((path) => path.slice(path.lastIndexOf("/") + 1)),
     projectNotForwarded: skipped,

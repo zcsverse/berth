@@ -1,5 +1,7 @@
 "use strict"
 
+const path = require("node:path")
+
 const { redactTokens } = require("./host-manager.cjs")
 
 const ALLOWED_ERROR_CODES = new Set([
@@ -392,6 +394,23 @@ class DesktopRpcClient {
         }
         await this.handlers.windowShow(params, caller)
         return { shown: true }
+      }
+
+      case "window.capture": {
+        const file = typeof params.path === "string" ? params.path : ""
+        if (!path.isAbsolute(file)) {
+          throw createRpcError(
+            "INVALID_PARAMS",
+            "window.capture needs an absolute path"
+          )
+        }
+        if (typeof this.handlers.windowCapture !== "function") {
+          throw createRpcError(
+            "UNAVAILABLE",
+            "window.capture handler not registered"
+          )
+        }
+        return await this.handlers.windowCapture(file)
       }
 
       case "desktop.openPath": {

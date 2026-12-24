@@ -54,26 +54,24 @@ Contract 层只“读懂资产”，不启动进程、不写配置、不建软�
 那一行放在记录流最前作为会话记录，`session.*` 读它的列（此时不写 `session.record`）。selector 后缀
 `|file_path` 把 `file://` URI 转成本地路径（如 `workspace_uris#/0|file_path`：JSON 文本列取第一项再解码）。
 Berth 固定投影用户/助手文本、thinking、tool call/result 与 usage；声明不执行脚本、任意 SQL，也不会为该来源注册常驻 watcher。
+`log` 供 `berth_sessions` 完整读出会话（注入、压缩、成败、子会话等），写法见 `docs/plugin-development.md`。
 JSONL 可以省略 `message.record`，用 `role` 或 `variant` + `roleMap` 归一化混合事件流；
 session selector 还允许受限的 `@path.parent.name`、`@path.parent.parent.url_decode.name`
 文件路径元数据投影。它们不提供表达式或任意文件扫描能力。
 `message.injected`（`flag` JSON Pointer 为真，或正文以 `textPrefixes` 任一前缀开头）
 把 Agent 注入的 user 记录（环境上下文、AGENTS.md、本地命令回显等）改按 system 读取，
 不算提问也不作标题；SQLite 只支持 `textPrefixes`。顶层 `skills.toolNames` / `nameKey`
-声明专用技能工具，reader 给命中的工具调用写 `meta["berth.skills"]`；读取
-`skills/<名字>/SKILL.md` 的调用按路径约定自动标注，无需声明。
+声明专用技能工具，只作声明保留，会话正文阅读器删除后宿主不再读它。
 顶层 `context` 是一组声明，说明启动时注入的上下文（系统提示、指令文件、技能 / MCP 目录、hook 输出…）
 在哪些记录里：每条按 `record` + `kind`（缺省读 `type`）认记录，可选 `textPrefixes` 只认正文以前缀开头的，
 `items` 指向数组时每个元素一项，`name` / `path` / `text` 先对元素取值再对整条记录取；`source` 是来源类别，
-原样交给会话详情的「启动输入」，宿主不解释。同一内容只留一份；只算首次报回用量之前的记录；仅 JSONL / JSON 文档读取。
+由 `berth session show --context` 原样列出，宿主不解释。同一内容只留一份；只算首次报回用量之前的记录；仅 JSONL / JSON 文档读取。
 顶层 `tools` 按原始工具名声明工具参数里各项在哪（JSON pointer，可给 fallback 列表；参数是 JSON 字符串时先解开，
 `""` 指整份参数）：`kind`（原样交给界面，如 `command` / `read` / `edit` / `search` / `fetch` / `plan` /
 `question` / `delegate` / `skill`）、`title`、`text`、`command`、`path`、`old` / `new`（按行算增删）、`patch`
 （`*** Begin Patch` 或统一 diff，取路径与增删行数）、`background`（真即后台调用）；`items` 指向数组时其余字段逐项先在
-元素里取、取不到再从参数根上取，`kind: "plan"` 的元素按 `text` / `status` 成为计划条目。reader 用完整参数据此算出
-可直接显示的 Part（`role`、`kind`、`tool`、`call`、`title`、`text`、`cut`、`paths`、`added`、`removed`、`plan`、
-`background`），单块文字最多 8000 字，截掉的字数写在 `cut`。没有声明的工具 `kind` 为 `tool`，标题是工具名，
-正文是截断后的参数原文。`tools` 随插件包整体更新，宿主不合并用户改动。
+元素里取、取不到再从参数根上取，`kind: "plan"` 的元素按 `text` / `status` 成为计划条目。`berth_sessions`（`berth session show`）
+用完整参数据此整理工具调用，没有声明的工具只显示工具名与参数原文。`tools` 随插件包整体更新，宿主不合并用户改动。
 顶层 `locate` 是带 `{id}` 的文件模式（语法同 `files`，如 `**/*-{id}.jsonl`、`**/{id}/chat_history.jsonl`），
 声明会话 id 在路径里的位置：按 id 打开会话时只核对路径对得上的文件（再用文件头里的 id 确认）；
 缺省时要逐个读文件头，会话目录大时明显变慢。GUI 与 CLI 共用这一份定位。
@@ -176,16 +174,13 @@ GUI 不自动为全部 action 生成工具面板。Terminal action 的持续输�
 ## 群组 ACP 模式
 
 群成员由群组运行时（`berth group watch`）以 [ACP](https://agentclientprotocol.com) 客户端身份起 Agent 的适配器进程。
-Agent 不支持 ACP 就不进群；终端里的 Agent 不进群（`berth group spawn` 也以 ACP 成员入群，进目录是该 worktree 的群，没有就按目录名新建）。Berth 不声明 `fs` / `terminal` 客户端能力，Agent 用自己的工具读写文件、跑命令。
+Agent 不支持 ACP 就不能当成员；终端里的 Agent 不进对话。Berth 不声明 `fs` / `terminal` 客户端能力，Agent 用自己的工具读写文件、跑命令。
 
-**群与目录**：一个空间多个群（`main` 为默认，`berth group ls|create|rename|delete|settings`，侧栏群组视图「群」页新建、切换、设置）。
-每个群有 `cwd`（主项目或 worktree，缺省主项目），存在 `groups.json` 的群条目里，只经 `group.rs` 的 settings 读写。
-成员名 = 专家 id，同群不重复；会话 = 专家 × 群，适配器在群 `cwd` 运行。
-专家在本空间用哪个 Agent / 服务商 / 模型存在 `groups/experts.json`（所有群共用，`group.experts` 读、`group.expert.set` 存）；
-给还不在群里的专家发消息时按它入群，没配置就报错。改了群 `cwd`，该群成员下一条消息在新目录开新会话，旧会话保留。
-按 worktree 自动登记的 `checkout-<uuid>` 条目不是群；旧写法（worktree 名）指向 `cwd` 是它的群。
-**私聊**：和专家私聊是单独的账本 `dm-<专家>`（`group.dm` 没有就建，群条目记 `dm`），收发、入群、切换 Agent 与群相同；
-不在 GUI 群列表里（`group.list` 带 `dm`，前端过滤），不算任何目录的群，消息不进任何群。会话 = 专家 × 私聊，与它在群里的会话分开。
+**对话与目录**：只有全局一处（`<数据目录>/global/threads`），不分项目；代码里一个对话叫一个群。每个对话有 `cwd`（缺省 `$HOME`），
+存在 `groups.json` 的条目里，只经 `group.rs` 的 settings 读写。成员名 = 专家 id，同一对话不重复；会话 = 专家 × 对话，适配器在 `cwd` 运行。
+专家用哪个 Agent / 服务商 / 模型取本机 `experts.local.json`，没有再取 `$BERTH_HOME/experts/<id>.json` 的 `runtime`；
+给还不在对话里的专家发消息时按它入群，没配置就报错。改了 `cwd`，成员下一条消息在新目录开新会话，旧会话保留。
+定时待办用单独的 `routine-<待办 id>`，不列进对话列表。
 
 **收件人**：用户指定了成员（单聊、回复某成员）就发给它；正文里有 `@everyone` 发给所有在群成员；否则只记进群。GUI 输入框照 OpenMausBot 的 @：打 `@` 从在群成员、还没进群的专家与 `@everyone` 里选，正文 @ 了成员就只发给被 @ 的（由输入框换算成收件人，后端不解析正文的 @名字）；显示名重名又没从列表选的拒发；@ 了还没进群的专家照发（后端按配置让它入群），它没选 Agent 的拒发。
 不从正文解析 `@成员`。
@@ -207,18 +202,18 @@ Agent 不支持 ACP 就不进群；终端里的 Agent 不进群（`berth group s
 取得上表的 JSON，再用官方 crate `agent-client-protocol` 收发。`inputs` 是入群时在启动栏选的值（含 `expert`），原样进 `ctx.inputs`；
 服务商只在群记录里存 id，CLI 每次启动按 id 写一次性启动档案（同终端启动的 `--berth-provider`），插件照常读 `ctx.provider`。
 
-**交给终端 / 交回**（`berth group member <群> <成员> handoff|return`，群页「在终端打开 / 交回群里」）：同一会话同一时刻只在一处打开。
+**交给终端 / 交回**（`group.member.control`，对话页「在终端打开 / 交回群里」）：同一会话同一时刻只在一处打开。
 交接时运行时停掉该成员的进程，群消息留着；群页用入群时的启动栏值加上会话 id 开终端（填进启动栏 `optionsFrom: "projectSessions"` 那一项），
 所以插件要满足：ACP 的 `sessionId` 就是 Agent 自己的会话 id，终端启动时用这一项能打开它（pi：`--session <id>`）。
 终端关掉后交回，下一条群消息起新进程 `session/load` 同一会话，含终端里聊的。没有会话项的 Agent 不能交接。
 
-**群内切换**（专家页展开选 Agent / 模型，`group.expert.set` 对专家所在的每个群记一条）：账本记一条 `acp_settings`（Agent、启动栏值、服务商、模型；专家不变），
+**群内切换**（`group.member.settings`）：账本记一条 `acp_settings`（Agent、启动栏值、服务商、模型；专家不变），
 下一条消息投递前运行时与进程启动时的设置比对：只换了服务商 / 模型 → 重跑 `acp(ctx)` 取新的 `modelOption`，运行中的会话
 model 配置项列着它就 `session/set_config_option`（同一进程、同一会话）；否则停掉进程，按新设置起进程并 `session/load` 同一会话。
 换 Agent 或启动栏值同样重启；换 Agent 时旧会话在改设置时清掉，开新会话。切换失败照旧用原模型回答，群里记 `model_switch_failed`。
 ACP 的 `providers/set` 还在 unstable 特性里，暂不使用。
 
-**进程**：每个成员会话、每个工单会话各一个适配器进程，独立进程组；回收 / 重启杀整个组，确认退出后才起新的。
+**进程**：每个成员会话一个适配器进程，独立进程组；回收 / 重启杀整个组，确认退出后才起新的。
 群成员的 ACP 进程只归群组运行时，手开终端只归 termd。
 
 **恢复**：initialize 声明了 `sessionCapabilities.resume` 才用 `session/resume`，否则 `loadSession` 时用 `session/load`，

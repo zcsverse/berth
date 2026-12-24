@@ -13,6 +13,7 @@ const { DesktopRpcClient } = require("./desktop-rpc.cjs")
 const {
   assertTrustedSender,
   validateExternalUrl,
+  captureWindow,
   shouldGrantPermission,
   shouldInjectHostAuthHeader,
   createRenderCrashRecovery,
@@ -227,6 +228,48 @@ test("HostManager 解析 rpcToken、不对外暴露凭证、支持 3 次重启�
   assert.equal(spawnCount, 4)
 
   await manager.stop()
+})
+
+test("window.capture 截下眼前的窗口，只有本人能读；看不见的窗口说明原因、不弹出来", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "berth-capture-"))
+  const file = path.join(dir, "a.png")
+  let win = null
+  const makeWindow = (over = {}) => ({
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    webContents: {
+      capturePage: async () => ({
+        isEmpty: () => false,
+        toPNG: () => Buffer.from("png"),
+        getSize: () => ({ width: 3, height: 2 }),
+      }),
+    },
+    ...over,
+  })
+  const client = new DesktopRpcClient({
+    logger: () => {},
+    handlers: { windowCapture: (target) => captureWindow(win, target) },
+  })
+  const capture = (target) =>
+    client._dispatchRequest("window.capture", { path: target }, "cli", "1")
+  try {
+    await assert.rejects(capture(file), { code: "UNAVAILABLE" })
+    win = makeWindow({ isMinimized: () => true })
+    await assert.rejects(capture(file), /hidden or minimized/)
+    assert.equal(fs.existsSync(file), false)
+
+    win = makeWindow()
+    assert.deepEqual(await capture(file), { width: 3, height: 2 })
+    assert.equal(fs.readFileSync(file, "utf8"), "png")
+    if (process.platform !== "win32")
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    // 不覆盖已有文件，也不接受相对路径。
+    await assert.rejects(capture(file), { code: "EEXIST" })
+    await assert.rejects(capture("a.png"), { code: "INVALID_PARAMS" })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("DesktopRpcClient 鉴权建连、处理 window/desktop 请求与 browser 不可用返回 UNAVAILABLE", async () => {
@@ -460,7 +503,7 @@ test("安全校验：非主页面 IPC 发送方被拒绝，非法外部 URL 协�
       showItemInFolder: () => {},
     },
     dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
-    clipboard: { readBuffer: () => Buffer.alloc(0), writeBuffer: () => {} },
+    clipboard: { read: async () => [], write: async () => {} },
     nativeImage: { createFromDataURL: () => ({ isEmpty: () => false }) },
     Notification: { isSupported: () => false },
     getMainWindow: () => fakeWin,
@@ -517,7 +560,7 @@ test("安全校验：非主页面 IPC 发送方被拒绝，非法外部 URL 协�
   )
 })
 
-test("剪贴板文件路径编解码（Linux text/uri-list 与 macOS NSFilenamesPboardType）", () => {
+test("剪贴板文件路径编解码（Linux text/uri-list 与 macOS NSFilenamesPboardType）", async () => {
   // Linux
   const uriList = formatFileUriList(["/tmp/a b.txt", "/tmp/c.md"])
   assert.deepEqual(parseFileUriList(`# comment\n${uriList}\n`), [
@@ -525,14 +568,39 @@ test("剪贴板文件路径编解码（Linux text/uri-list 与 macOS NSFilenames
     "/tmp/c.md",
   ])
 
-  const linuxStore = new Map()
-  const mockClipboard = {
-    writeBuffer: (format, buf) => linuxStore.set(format, buf),
-    readBuffer: (format) => linuxStore.get(format) || Buffer.alloc(0),
-    read: () => "",
+  // 模拟系统剪贴板：每次写入整份替换，与真实行为一致
+  class ClipboardItem {
+    constructor(data) {
+      this.data = data
+      this.types = Object.keys(data)
+    }
+    getType(type) {
+      return Promise.resolve(this.data[type])
+    }
   }
-  writeClipboardFiles(mockClipboard, ["/tmp/hello world.txt"], "linux")
-  assert.deepEqual(readClipboardFiles(mockClipboard, "linux"), [
+  const makeClipboard = () => {
+    let items = []
+    return {
+      write: async (next) => void (items = next),
+      read: async () => items,
+    }
+  }
+
+  const linux = makeClipboard()
+  assert.deepEqual(await readClipboardFiles(linux, "linux"), [])
+  await writeClipboardFiles(
+    { clipboard: linux, ClipboardItem },
+    ["/tmp/hello world.txt"],
+    "linux"
+  )
+  // KDE 认 uri-list、GNOME 认 copied-files，两种都要在
+  assert.deepEqual(
+    (await linux.read()).flatMap((item) => item.types),
+    ["text/uri-list", "x-special/gnome-copied-files"].map(
+      (format) => `electron application/osclipboard;format="${format}"`
+    )
+  )
+  assert.deepEqual(await readClipboardFiles(linux, "linux"), [
     "/tmp/hello world.txt",
   ])
 
@@ -540,16 +608,45 @@ test("剪贴板文件路径编解码（Linux text/uri-list 与 macOS NSFilenames
   const plist = formatMacPlistPaths(["/Users/test/a&b's.txt"])
   assert.deepEqual(parseMacPlistPaths(plist), ["/Users/test/a&b's.txt"])
 
-  const macStore = new Map()
-  const macClipboard = {
-    writeBuffer: (format, buf) => macStore.set(format, buf),
-    readBuffer: (format) => macStore.get(format) || Buffer.alloc(0),
-    read: () => "",
-  }
-  writeClipboardFiles(macClipboard, ["/Users/test/a&b's.txt"], "darwin")
-  assert.deepEqual(readClipboardFiles(macClipboard, "darwin"), [
+  const mac = makeClipboard()
+  await writeClipboardFiles(
+    { clipboard: mac, ClipboardItem },
+    ["/Users/test/a&b's.txt"],
+    "darwin"
+  )
+  assert.deepEqual(await readClipboardFiles(mac, "darwin"), [
     "/Users/test/a&b's.txt",
   ])
+})
+
+test("macOS 拒发系统通知（未正式签名）时改用备用方式，正常时不重复发", async () => {
+  const handlers = new Map()
+  const fallback = []
+  let fail = true
+  registerNativeIpcHandlers({
+    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+    getMainWindow: () => ({
+      isDestroyed: () => false,
+      webContents: { id: 7, isDestroyed: () => false },
+    }),
+    platform: "darwin",
+    sendFallbackNotification: (...args) => fallback.push(args),
+    Notification: class extends EventEmitter {
+      static isSupported() {
+        return true
+      }
+      show() {
+        if (fail) this.emit("failed", {}, "not signed")
+      }
+    },
+  })
+  const send = () =>
+    handlers.get("berth:notification-send")({ sender: { id: 7 } }, "t", "b")
+  await send()
+  assert.deepEqual(fallback, [["t", "b"]])
+  fail = false
+  await send()
+  assert.equal(fallback.length, 1)
 })
 
 test("重启前先问未保存：取消则不停宿主、不标记退出，返回 false", async () => {
@@ -786,7 +883,7 @@ test("nativeTheme.themeSource 仅接受 light / dark / system 合法值并受 IP
       showItemInFolder: () => {},
     },
     dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
-    clipboard: { readBuffer: () => Buffer.alloc(0), writeBuffer: () => {} },
+    clipboard: { read: async () => [], write: async () => {} },
     nativeImage: { createFromDataURL: () => ({ isEmpty: () => false }) },
     nativeTheme: mockTheme,
     Notification: { isSupported: () => false },

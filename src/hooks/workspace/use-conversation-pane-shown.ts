@@ -1,11 +1,13 @@
 "use client"
 
 import { useAppUiStore } from "@/stores/app-ui-store"
-import { useGroupWorkspaceStore } from "@/stores/group-workspace-store"
 
 /** 辅助面板里的终端组（`conversation` pane）此刻是否看得见：渲染与「当前选中」共用这一个判断。 */
 export function useConversationPaneShown(): boolean {
-  const open = useAppUiStore((state) => state.auxPanelOpen)
-  const emptyMember = useGroupWorkspaceStore((state) => !!state.emptyMember)
-  return open && !emptyMember
+  return useAppUiStore((state) => state.auxPanelOpen)
+}
+
+/** 同一判断的即时读取，给事件处理用。 */
+export function isConversationPaneShown(): boolean {
+  return useAppUiStore.getState().auxPanelOpen
 }

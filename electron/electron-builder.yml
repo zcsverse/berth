@@ -9,8 +9,11 @@ afterPack: scripts/after-pack.cjs
 asar: true
 # 仅保留中英语言包，避免打入 50+ 个未使用的 Chromium locale 资源（约减少 15-25 MB 体积）。
 electronLanguages:
+  # macOS 的 .lproj 与 Linux / Windows 的 .pak 命名不同，两套都要写
   - en
   - zh_CN
+  - en-US
+  - zh-CN
 
 directories:
   output: dist
@@ -88,6 +91,9 @@ dmg:
 # Linux 打包配置：优先产出 AppImage 与 deb。
 linux:
   executableName: berth
+  # Electron 38 起在 Wayland 会话里默认走原生 Wayland；输入法与窗口行为未验证前沿用 XWayland。
+  executableArgs:
+    - --ozone-platform=x11
   icon: ../src-tauri/icons/icon.png
   category: Development
   maintainer: Berth <dev@berth.app>

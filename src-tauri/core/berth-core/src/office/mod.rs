@@ -7,6 +7,7 @@
 pub mod docx;
 pub mod path;
 pub mod pptx;
+mod text_edit;
 pub mod xlsx;
 pub mod xml_util;
 pub mod zip_io;
@@ -106,7 +107,7 @@ pub enum TextAlign {
 
 /// 跨 Word / PPT 统一的 5 项高频基础格式。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TextFormat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bold: Option<bool>,
@@ -178,9 +179,9 @@ pub struct ReadResult {
     pub items: Vec<ReadItem>,
 }
 
-/// 结构化编辑操作（供前端轻改与 MCP 批量修改共用）。
+/// 结构化编辑操作（供前端轻改与 MCP 批量修改共用）。写错的字段名直接报错，不悄悄忽略。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfficeEditOp {
     /// 修改文本内容（可选同时调整基础格式）；兼容 Word 段落/单元格、PPT 文本框、Excel 单元格。
     SetText {
@@ -244,7 +245,7 @@ pub struct EditResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DocxCreateBlock {
     Heading {
         level: u8,
@@ -261,7 +262,7 @@ pub enum DocxCreateBlock {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PptxCreateSlide {
     #[serde(default)]
     pub title: Option<String>,
@@ -270,7 +271,7 @@ pub struct PptxCreateSlide {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct XlsxCreateSheet {
     pub name: String,
     #[serde(default)]
@@ -279,7 +280,7 @@ pub struct XlsxCreateSheet {
 
 /// 从结构化 JSON 创建标准 OOXML 文档的规格。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "format", rename_all = "lowercase")]
+#[serde(tag = "format", rename_all = "lowercase", deny_unknown_fields)]
 pub enum CreateSpec {
     Docx {
         #[serde(default)]
@@ -488,6 +489,9 @@ mod tests {
         let inspected = inspect(&file, InspectOptions::default()).unwrap();
         assert_eq!(inspected.format, OfficeFormat::Pptx);
         assert_eq!(inspected.summary["slides"], 1);
+        // 主题的每组样式规范要求至少三项，少了 PowerPoint 会提示修复
+        let theme = part(&file, "ppt/theme/theme1.xml");
+        assert_eq!((theme.matches("<a:ln ").count(), theme.matches("<a:effectStyle>").count()), (3, 3));
         assert!(inspected
             .items
             .iter()
@@ -645,5 +649,142 @@ mod tests {
             inspect(&enc, InspectOptions::default()),
             Err(OfficeError::EncryptedOrLegacy(_))
         ));
+    }
+
+    /// 用给定正文 / 幻灯片替换新建文件里的 XML，返回文件路径。
+    fn with_part(dir: &Path, name: &str, spec: CreateSpec, part: &str, edit: impl Fn(String) -> String) -> std::path::PathBuf {
+        let file = dir.join(name);
+        create(&file, &spec).unwrap();
+        let xml = zip_io::SafeOoxmlZip::open(&file).unwrap().read_entry_utf8(part).unwrap().unwrap();
+        let parts = [(part.to_owned(), edit(xml).into_bytes())].into();
+        zip_io::rewrite_zip_atomic(&file, &parts, &Default::default()).unwrap();
+        file
+    }
+
+    fn part(file: &Path, name: &str) -> String {
+        zip_io::SafeOoxmlZip::open(file).unwrap().read_entry_utf8(name).unwrap().unwrap()
+    }
+
+    fn set_text(file: &Path, path: &str, text: &str, format: Option<TextFormat>) {
+        edit(file, &[OfficeEditOp::SetText { path: path.into(), text: text.into(), format }]).unwrap();
+        assert_eq!(read(file, Some(path)).unwrap().items[0].text, text);
+    }
+
+    const DOC: &str = "word/document.xml";
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+
+    #[test]
+    fn docx_set_text_keeps_local_formatting_images_comments_and_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = concat!(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>"#,
+            r#"<w:commentRangeStart w:id="7"/><w:r><w:t>R&amp;D 收入</w:t></w:r><w:commentRangeEnd w:id="7"/>"#,
+            r#"<w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>1200</w:t></w:r>"#,
+            r#"<w:r><w:t>万元</w:t></w:r><w:r><w:drawing/></w:r><w:r><w:br/></w:r>"#,
+            r#"<w:hyperlink r:id="rId9"><w:r><w:rPr><w:i/></w:rPr><w:t>增长15%</w:t></w:r></w:hyperlink></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="A"/></w:pPr><w:r><w:t>甲</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="B"/></w:pPr><w:r><w:t>乙</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+        );
+        let spec = CreateSpec::Docx { title: None, blocks: vec![] };
+        let file = with_part(dir.path(), "a.docx", spec, DOC, |xml| {
+            let start = xml.find("<w:body>").unwrap() + 8;
+            format!("{}{body}{}", &xml[..start], &xml[start..])
+        });
+        assert_eq!(read(&file, Some("/body/p[1]")).unwrap().items[0].text, "R&D 收入1200万元\n增长15%");
+
+        set_text(&file, "/body/p[1]", "R&D 总收入1350万元\n增长18%", None);
+        let xml = part(&file, DOC);
+        for kept in [
+            r#"<w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t xml:space="preserve">1350</w:t>"#,
+            r#"<w:rPr><w:i/></w:rPr><w:t xml:space="preserve">增长18%</w:t>"#,
+            r#"<w:t xml:space="preserve">R&amp;D 总收入</w:t>"#,
+            r#"<w:commentRangeStart w:id="7"/>"#,
+            r#"<w:hyperlink r:id="rId9">"#,
+            r#"<w:r><w:t>万元</w:t></w:r><w:r><w:drawing/></w:r><w:r><w:br/></w:r>"#,
+        ] {
+            assert!(xml.contains(kept), "丢了 {kept}\n{xml}");
+        }
+
+        // 单元格多段：各段样式不变，加的一行照上一段
+        set_text(&file, "/body/tbl[1]/tr[1]/tc[1]", "甲\n丙\n丁\t戊", None);
+        let xml = part(&file, DOC);
+        assert_eq!((xml.matches(r#"w:val="A""#).count(), xml.matches(r#"w:val="B""#).count()), (1, 2), "{xml}");
+
+        // 空段落（自闭合）也能写入
+        set_text(&file, "/body/p[2]", "新内容", Some(TextFormat { bold: Some(true), ..Default::default() }));
+        set_text(&file, "/body/p[2]", "", None);
+        set_text(&file, "/body/p[2]", "再写", None);
+        let format = read(&file, Some("/body/p[2]")).unwrap().items[0].format.clone();
+        assert_eq!(format.unwrap().bold, Some(true));
+    }
+
+    #[test]
+    fn pptx_edits_keep_levels_bullets_and_run_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paragraphs = concat!(
+            r#"<a:p><a:pPr lvl="0"><a:buChar char="•"/></a:pPr><a:r><a:rPr lang="en-US" sz="2400"/><a:t>总收入 </a:t></a:r>"#,
+            r#"<a:r><a:rPr lang="en-US" b="1"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill><a:latin typeface="Arial"/></a:rPr><a:t>1200</a:t></a:r></a:p>"#,
+            r#"<a:p><a:pPr lvl="1"/><a:r><a:rPr sz="1800"/><a:t>华东 R&amp;D</a:t></a:r></a:p>"#,
+        );
+        let spec = CreateSpec::Pptx { slides: vec![PptxCreateSlide { title: Some("T".into()), body: vec!["占位".into()] }] };
+        let file = with_part(dir.path(), "a.pptx", spec, SLIDE, |xml| {
+            let end = xml.rfind("</p:txBody>").unwrap();
+            let start = xml[..end].rfind("<p:txBody>").unwrap() + "<p:txBody>".len();
+            format!("{}<a:bodyPr/><a:lstStyle/>{paragraphs}{}", &xml[..start], &xml[end..])
+        });
+        let path = "/slide[1]/shape[@id=3]";
+        assert_eq!(read(&file, Some(path)).unwrap().items[0].text, "总收入 1200\n华东 R&D");
+
+        set_text(&file, path, "总收入 1350\n华东 R&D\n华北", None);
+        let xml = part(&file, SLIDE);
+        for kept in [
+            r#"<a:pPr lvl="0"><a:buChar char="•"/></a:pPr>"#,
+            r#"<a:latin typeface="Arial"/></a:rPr><a:t>1350</a:t>"#,
+            r#"<a:p><a:pPr lvl="1"/><a:r><a:rPr sz="1800"/><a:t>华北</a:t></a:r></a:p>"#,
+        ] {
+            assert!(xml.contains(kept), "丢了 {kept}\n{xml}");
+        }
+
+        // 只改颜色与对齐：字号、字体、级别、文字都不动
+        let format = TextFormat { color: Some("#00FF00".into()), align: Some(TextAlign::Center), ..Default::default() };
+        edit(&file, &[OfficeEditOp::SetFormat { path: path.into(), format }]).unwrap();
+        let xml = part(&file, SLIDE);
+        assert!(!xml.contains("FF0000"), "{xml}");
+        for kept in [
+            r#"<a:rPr lang="en-US" sz="2400"><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:rPr>"#,
+            r#"b="1"><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:latin typeface="Arial"/>"#,
+            r#"<a:pPr lvl="1" algn="ctr"/>"#,
+        ] {
+            assert!(xml.contains(kept), "丢了 {kept}\n{xml}");
+        }
+
+        // 清空再写、段内换行
+        set_text(&file, path, "", None);
+        set_text(&file, path, "重写", None);
+        assert!(part(&file, SLIDE).contains(r#"<a:pPr lvl="0" algn="ctr">"#));
+    }
+
+    #[test]
+    fn xlsx_text_with_entities_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.xlsx");
+        let sheets = vec![XlsxCreateSheet { name: "S".into(), rows: vec![vec![json!("R&D <1>")]] }];
+        create(&file, &CreateSpec::Xlsx { sheets }).unwrap();
+        assert_eq!(read(&file, Some("/sheet[S]/cell[A1]")).unwrap().items[0].text, "R&D <1>");
+    }
+
+    #[test]
+    fn misspelled_fields_are_rejected_instead_of_ignored() {
+        for op in [
+            json!({ "op": "insert_paragraph", "after": "/body/p[1]", "text": "x" }),
+            json!({ "op": "set_text", "path": "/body/p[1]", "text": "x", "format": { "fontSize": 12 } }),
+        ] {
+            let error = serde_json::from_value::<OfficeEditOp>(op).unwrap_err().to_string();
+            assert!(error.contains("unknown field"), "{error}");
+        }
+        let spec = json!({ "format": "pptx", "slides": [{ "title": "x", "bullets": ["y"] }] });
+        assert!(serde_json::from_value::<CreateSpec>(spec).is_err());
+        let ok = json!({ "op": "insert_table_row", "tablePath": "/body/tbl[1]", "cells": ["a"], "afterRow": 1 });
+        serde_json::from_value::<OfficeEditOp>(ok).unwrap();
     }
 }

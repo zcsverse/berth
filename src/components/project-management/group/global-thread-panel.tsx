@@ -60,8 +60,7 @@ import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useGlobalExpertRuntimes } from "./group-experts"
-import { MemberDot } from "./group-members"
-import { MemberAvatar } from "./group-timeline"
+import { MemberAvatar, MemberDot } from "./member-avatar"
 import {
   buildExpertThreadName,
   closeThreadTab,

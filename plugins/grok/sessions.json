@@ -27,7 +27,15 @@
       "/tool_call_id",
       "/toolCallId"
     ],
-    "tool_output": "/content"
+    "tool_output": "/content",
+    "time": "/timestamp",
+    "injected": {
+      "morePrefixes": [
+        "<user_info>",
+        "<system-reminder>",
+        "This session is being continued from a previous conversation"
+      ]
+    }
   },
   "context": [
     {
@@ -128,6 +136,173 @@
       "kind": "delegate",
       "title": "/description",
       "text": "/prompt"
+    },
+    "use_tool": {
+      "kind": "tool",
+      "title": "/tool_name"
+    },
+    "get_command_or_subagent_output": {
+      "kind": "command"
+    },
+    "kill_command_or_subagent": {
+      "kind": "command"
+    },
+    "web_search": {
+      "kind": "fetch",
+      "title": "/query"
+    },
+    "WebSearch": {
+      "kind": "fetch",
+      "title": ""
     }
+  },
+  "log": {
+    "file": "updates.jsonl",
+    "types": [
+      "/type",
+      "/params/update/sessionUpdate"
+    ],
+    "rows": [
+      {
+        "when": {
+          "/params/update/sessionUpdate": "user_message_chunk"
+        },
+        "as": "user",
+        "text": "/params/update/content/text"
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "agent_message_chunk"
+        },
+        "as": "agent",
+        "text": "/params/update/content/text"
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call",
+          "/params/update/rawInput/backend": "true"
+        },
+        "as": "call",
+        "id": "/params/update/toolCallId",
+        "name": "/params/update/rawInput/variant",
+        "input": "/params/update/title"
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call"
+        },
+        "as": "call",
+        "id": "/params/update/toolCallId",
+        "name": [
+          "/params/update/_meta/x.ai~1tool/name",
+          "/params/update/title"
+        ],
+        "input": "/params/update/rawInput"
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call_update",
+          "/params/update/status": "completed",
+          "/params/update/rawOutput/exit_code": "0"
+        },
+        "as": "result",
+        "id": "/params/update/toolCallId",
+        "output": [
+          "/params/update/content/0/content/text",
+          "/params/update/rawOutput"
+        ],
+        "failed": false
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call_update",
+          "/params/update/status": "completed",
+          "/params/update/rawOutput/exit_code": true
+        },
+        "as": "result",
+        "id": "/params/update/toolCallId",
+        "output": [
+          "/params/update/content/0/content/text",
+          "/params/update/rawOutput"
+        ],
+        "failed": true
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call_update",
+          "/params/update/status": "completed"
+        },
+        "as": "result",
+        "id": "/params/update/toolCallId",
+        "output": [
+          "/params/update/content/0/content/text",
+          "/params/update/rawOutput"
+        ],
+        "failed": false
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call_update",
+          "/params/update/status": "failed"
+        },
+        "as": "result",
+        "id": "/params/update/toolCallId",
+        "output": [
+          "/params/update/content/0/content/text",
+          "/params/update/rawOutput"
+        ],
+        "failed": true
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "tool_call_update"
+        },
+        "as": "ignore"
+      },
+      {
+        "when": {
+          "/params/update/sessionUpdate": "auto_compact_completed"
+        },
+        "as": "summary",
+        "text": "/params/update/summary_preview"
+      },
+      {
+        "when": {
+          "/type": "user",
+          "/synthetic_reason": "compaction_meta"
+        },
+        "as": "summary",
+        "text": "/content"
+      },
+      {
+        "when": {
+          "/type": "user",
+          "/synthetic_reason": true
+        },
+        "as": "note",
+        "text": "/content"
+      },
+      {
+        "when": {
+          "/type": "backend_tool_call"
+        },
+        "as": "call",
+        "name": "/kind/tool_type",
+        "input": "/kind/action",
+        "output": "/kind/status"
+      }
+    ],
+    "ignore": [
+      "retry_state",
+      "turn_completed",
+      "agent_thought_chunk",
+      "background_tasks",
+      "current_mode_update",
+      "plan",
+      "auto_compact_started",
+      "compaction_checkpoint",
+      "task_backgrounded",
+      "task_completed"
+    ]
   }
 }

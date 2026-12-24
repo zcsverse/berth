@@ -139,8 +139,6 @@ pub(crate) enum RepoCommand {
     },
 }
 
-pub(crate) use describe::brief;
-
 pub(crate) fn run(command: ToolsCommand) -> Result<(), CliError> {
     match command {
         ToolsCommand::List { json } => describe::list(json),

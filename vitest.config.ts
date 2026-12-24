@@ -29,6 +29,7 @@ export default defineConfig({
     setupFiles: ["./src/test-setup.ts"],
     include: [
       "src/**/*.{test,spec}.{ts,tsx}",
+      "electron/browser-src/**/*.test.ts",
       "plugins/**/src/test/*.test.{js,jsx}",
     ],
     exclude: ["node_modules", "out", ".next", "src-tauri"],

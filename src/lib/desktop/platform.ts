@@ -7,6 +7,8 @@
 import { useEffect, useState } from "react"
 import {
   getElectronDesktopBridge,
+  getRemoteBrowserBridge,
+  isHeadlessHost,
   isLocalDesktop,
   isRemoteBrowser,
   type BerthDesktopBridge,
@@ -233,7 +235,7 @@ export async function emitAppEvent(
 
 /** 本地宿主进程换了一个（崩溃重启、开发态热替换）：旧宿主内存里的登记全部作废，需要重新登记。 */
 export const HOST_REPLACED_EVENT = "host://replaced"
-/** 与本地宿主重连时有事件没能补发：登记还在或已重新登记，补拉一次状态即可。 */
+/** 与宿主重连时有事件没能补发，补拉一次状态；payload `{ deviceId }` 是哪台设备，缺省为本地宿主。 */
 export const HOST_EVENTS_LOST_EVENT = "host://events-lost"
 
 /** 订阅同窗口前端广播事件（配合 `emitAppEvent` 在 Electron / Web 模式下工作）。 */
@@ -264,12 +266,19 @@ export function resetBuiltinBrowserAvailabilityCache(): void {
 }
 
 /**
- * 探测当前运行环境是否可用内置浏览器（Q1 决策）：
- * - 远程浏览器或非 Electron 环境：不可用（false）；
+ * 探测当前运行环境是否可用内置浏览器：
+ * - 远程浏览器：网页开在宿主那台电脑上、画面投过来，宿主的桌面应用在运行才可用；
  * - Electron 桌面壳：调用 `window.berthDesktop.browser.isAvailable()`，不可用时返回 false。
  */
 export async function isBuiltinBrowserAvailable(): Promise<boolean> {
-  if (isRemoteBrowser()) return false
+  const remote = getRemoteBrowserBridge()
+  if (remote) {
+    if (isHeadlessHost()) return false
+    return remote.invoke("browser_action", { args: { action: "list" } }).then(
+      () => true,
+      () => false
+    )
+  }
   const electronBridge = getElectronBridge()
   if (electronBridge) {
     if (

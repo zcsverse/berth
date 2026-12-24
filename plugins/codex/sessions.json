@@ -3,6 +3,10 @@
   "path": "~/.codex/sessions",
   "files": "**/*.jsonl",
   "locate": "**/*-{id}.jsonl",
+  "locateAlso": [
+    "**/*_{id}.jsonl",
+    "**/{id}.jsonl"
+  ],
   "session": {
     "record": "session_meta",
     "id": [
@@ -50,6 +54,10 @@
         "<recommended_plugins>",
         "<turn_aborted>",
         "<subagent_notification>"
+      ],
+      "morePrefixes": [
+        "# AGENTS.md instructions",
+        "Another language model started to solve this problem"
       ]
     },
     "usage": "/info/last_token_usage"
@@ -103,7 +111,8 @@
     },
     "exec": {
       "kind": "command",
-      "command": ""
+      "command": "",
+      "patchWithin": ""
     },
     "write_stdin": {
       "kind": "command",
@@ -147,6 +156,216 @@
       "kind": "delegate",
       "title": "/target",
       "text": "/message"
+    },
+    "send_input": {
+      "kind": "delegate",
+      "text": [
+        "/message",
+        "/input"
+      ]
+    },
+    "wait_agent": {
+      "kind": "delegate"
+    },
+    "wait": {
+      "kind": "command"
+    },
+    "_web_run": {
+      "kind": "fetch"
+    },
+    "_web_search_exa": {
+      "kind": "fetch",
+      "title": "/query"
+    },
+    "_web_fetch_exa": {
+      "kind": "fetch",
+      "title": [
+        "/url",
+        "/urls/0"
+      ]
+    },
+    "web_search_call": {
+      "kind": "fetch",
+      "title": [
+        "/query",
+        "/url"
+      ]
+    },
+    "tool_search_call": {
+      "kind": "search",
+      "title": "/query"
     }
+  },
+  "log": {
+    "types": [
+      "/type",
+      "/payload/type"
+    ],
+    "order": "/ordinal",
+    "continues": {
+      "from": "/payload/history_base/thread_id",
+      "until": "/payload/history_base/end_ordinal_exclusive"
+    },
+    "inherited": "/payload/subagent_history_start_ordinal",
+    "rows": [
+      {
+        "when": {
+          "/type": "compacted"
+        },
+        "as": "summary",
+        "text": "/payload/message"
+      },
+      {
+        "when": {
+          "/type": "response_item",
+          "/payload/type": "message",
+          "/payload/role": "user",
+          "/payload/content": {
+            "prefix": [
+              "Another language model started to solve this problem"
+            ]
+          }
+        },
+        "as": "summary",
+        "text": "/payload/content"
+      },
+      {
+        "when": {
+          "/type": "response_item",
+          "/payload/type": "agent_message"
+        },
+        "as": "note",
+        "text": [
+          "/payload/content",
+          "/payload"
+        ]
+      },
+      {
+        "when": {
+          "/type": "response_item",
+          "/payload/type": "web_search_call"
+        },
+        "as": "call",
+        "id": [
+          "/payload/call_id",
+          "/payload/id"
+        ],
+        "name": "/payload/type",
+        "input": "/payload/action",
+        "output": "/payload/status"
+      },
+      {
+        "when": {
+          "/type": "response_item",
+          "/payload/type": "tool_search_call"
+        },
+        "as": "call",
+        "id": "/payload/call_id",
+        "name": "/payload/type",
+        "input": "/payload/arguments"
+      },
+      {
+        "when": {
+          "/type": "response_item",
+          "/payload/type": "tool_search_output"
+        },
+        "as": "result",
+        "id": "/payload/call_id",
+        "output": [
+          "/payload/tools",
+          "/payload/output"
+        ]
+      },
+      {
+        "when": {
+          "/type": "event_msg",
+          "/payload/type": [
+            "turn_aborted",
+            "thread_rolled_back",
+            "error",
+            "stream_error"
+          ]
+        },
+        "as": "note",
+        "text": [
+          "/payload/message",
+          "/payload/reason",
+          "/payload"
+        ]
+      }
+    ],
+    "marks": [
+      {
+        "text": "Process exited with code 0",
+        "failed": false
+      },
+      {
+        "text": "Process exited with code ",
+        "failed": true
+      },
+      {
+        "text": "Exit code: 0",
+        "failed": false
+      },
+      {
+        "text": "Exit code: ",
+        "failed": true
+      },
+      {
+        "text": "Script failed",
+        "failed": true
+      },
+      {
+        "text": "apply_patch verification failed",
+        "failed": true
+      },
+      {
+        "text": "\"exit_code\":0,",
+        "failed": false
+      },
+      {
+        "text": "\"exit_code\":",
+        "failed": true
+      }
+    ],
+    "markWithin": 300,
+    "children": {
+      "files": "**/*.jsonl",
+      "parent": [
+        "/payload/parent_thread_id",
+        "/payload/source/subagent/thread_spawn/parent_thread_id"
+      ],
+      "name": [
+        "/payload/agent_path",
+        "/payload/source/subagent/thread_spawn/agent_path"
+      ]
+    },
+    "ignore": [
+      "turn_context",
+      "world_state",
+      "token_usage_record",
+      "inter_agent_communication_metadata",
+      "response_item/additional_tools",
+      "response_item/configuration_update",
+      "event_msg/item_completed",
+      "event_msg/task_started",
+      "event_msg/task_complete",
+      "event_msg/user_message",
+      "event_msg/agent_message",
+      "event_msg/agent_reasoning",
+      "event_msg/token_count",
+      "event_msg/thread_settings_applied",
+      "event_msg/mcp_tool_call_end",
+      "event_msg/patch_apply_end",
+      "event_msg/sub_agent_activity",
+      "event_msg/context_compacted",
+      "event_msg/web_search_end",
+      "event_msg/thread_goal_updated",
+      "event_msg/exec_command_end",
+      "event_msg/view_image_tool_call",
+      "event_msg/thread_name_updated",
+      "event_msg/entered_review_mode",
+      "event_msg/exited_review_mode"
+    ]
   }
 }

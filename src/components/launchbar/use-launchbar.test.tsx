@@ -18,7 +18,6 @@ const mocks = vi.hoisted(() => ({
       providerApis: null,
     },
   ],
-  runtimeActions: { openTranscriptTab: vi.fn() },
   projectSessions: {
     sessions: [],
     loading: false,
@@ -38,10 +37,6 @@ vi.mock("@/hooks/use-agent-profiles", () => ({
   }),
 }))
 
-vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
-  useWorkspaceRuntimeActions: () => mocks.runtimeActions,
-}))
-
 vi.mock("@/sessions/project/use-project-agent-sessions", () => ({
   useProjectAgentSessions: () => mocks.projectSessions,
 }))
@@ -52,7 +47,6 @@ vi.mock("@/lib/transport/launchbar", () => ({
 
 vi.mock("@/lib/api", () => ({
   listModelProviders: vi.fn(() => Promise.resolve([])),
-  resolveProjectAgentSession: vi.fn(),
 }))
 
 vi.mock("@/lib/model-provider", () => ({

@@ -1,6 +1,17 @@
 import { getTerminalSession } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { paneNumber } from "@/components/project-management/group/group-model"
+
+/** target ref 是 `v1.` + base64url(JSON)，编号在 `pane_id`。 */
+function paneNumber(targetRef: string | undefined): number | null {
+  if (!targetRef?.startsWith("v1.")) return null
+  try {
+    const json = atob(targetRef.slice(3).replace(/-/g, "+").replace(/_/g, "/"))
+    const id = (JSON.parse(json) as { pane_id?: unknown }).pane_id
+    return typeof id === "number" ? id : null
+  } catch {
+    return null
+  }
+}
 
 /**
  * 终端在 CLI 里的短名 `项目:编号`（与 `berth terminal ls` 的 TERMINAL 列一致），

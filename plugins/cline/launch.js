@@ -8,7 +8,7 @@
 // - prompt：写成镜像里的 `rules/berth-expert.md`，追加在 Cline 默认系统提示词之后；
 //   不用 `-s/--system`（它会整段替换默认提示词）。
 // - skills：镜像里的 `skills/` 只放专家 skills（Cline 读 `$CLINE_DIR/skills`）。
-// - mcp：`CLINE_MCP_SETTINGS_PATH` 指向会话文件，只含专家 MCP。
+// - mcp：`CLINE_MCP_SETTINGS_PATH` 指向会话文件，只含 Berth 和专家的 MCP。
 // - plugins：Cline 没有按目录加载的插件格式，专家 plugins 一律跳过（不导出 isNativePlugin）。
 // - `CLINE_SESSION_BACKEND_MODE=local`：不经常驻 hub（见 launch 注释）。
 // - 按 `$HOME` 定位的 `~/.agents/skills`、`~/.agents/AGENTS.md`、`~/Documents/Cline/*`、
@@ -116,21 +116,12 @@ async function nonEmpty(/** @type {string} */ path) {
   return stat?.kind === "dir" && (await fs.list(path)).length > 0
 }
 
-/** 专家记忆资产：`<目录>/MEMORY.md` 索引注入提示词，正文按需经 expert-memory MCP 读。还没有记忆时不注入。 */
-async function memoryIndex(/** @type {import("berth").LaunchContext} */ ctx) {
-  const asset = ctx.assets?.memory?.[0]
-  if (!asset) return null
-  const source = `${asset.path}/MEMORY.md`
-  const text = (await fs.stat(source)) ? await fs.readText(source) : ""
-  return { name: asset.name, source, text: text.trim() }
-}
-
 /** 会话 CLINE_DIR：原目录非用户级条目逐项软链，skills / rules 只放专家资产。 */
 async function prepareConfigDir(
   /** @type {import("berth").LaunchContext} */ ctx,
   /** @type {string} */ configDir,
   /** @type {readonly import("berth").Asset[]} */ skills,
-  /** @type {Awaited<ReturnType<typeof memoryIndex>>} */ memory
+  /** @type {import("berth").LaunchContext["memory"]} */ memory
 ) {
   const source = clineHome(ctx.paths.home)
   await fs.mkdir(`${source}/data`) // 不软链就会落进临时目录、退出即丢
@@ -139,8 +130,6 @@ async function prepareConfigDir(
       await fs.symlink(`${source}/${name}`, `${configDir}/${name}`)
   }
   await fs.mkdir(`${configDir}/rules`)
-  if (ctx.brief)
-    await fs.writeText(`${configDir}/rules/berth.md`, ctx.brief + "\n")
   if (memory?.text)
     await fs.writeText(`${configDir}/rules/berth-memory.md`, memory.text + "\n")
   if (ctx.remoteEnv) {
@@ -183,7 +172,7 @@ async function writeModeSettings(
 function reportAssets(
   /** @type {import("berth").LaunchContext} */ ctx,
   /** @type {string[]} */ shared,
-  /** @type {Awaited<ReturnType<typeof memoryIndex>>} */ memory
+  /** @type {import("berth").LaunchContext["memory"]} */ memory
 ) {
   /** @type {import("berth").ReportItem[]} */
   const items = [
@@ -243,10 +232,11 @@ async function assemble(
   const expert = ctx.expert
   /** @type {Record<string, unknown>} */
   const servers = {}
-  for (const [serverId, spec] of Object.entries(expert?.mcp ?? {}))
+  // 含 Berth 自己的；旧宿主只有专家的。
+  for (const [serverId, spec] of Object.entries(ctx.mcp ?? expert?.mcp ?? {}))
     servers[serverId] = clineTransport(serverId, spec)
   const skills = expert?.skills ?? []
-  const memory = await memoryIndex(ctx)
+  const memory = ctx.memory
   const session = ctx.paths.tmp
   const configDir = `${session}/config`
   await fs.mkdir(configDir)

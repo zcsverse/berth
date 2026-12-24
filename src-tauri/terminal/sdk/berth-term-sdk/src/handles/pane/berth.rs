@@ -173,6 +173,34 @@ impl Pane {
         }
     }
 
+    /// 记下这个 pane 里的 Agent 正在用哪个会话，随 pane 存亡；读法见 [`PaneAgentSignal::session`](crate::PaneAgentSignal::session)。
+    pub async fn set_agent_session(&self, value: impl Into<String>) -> Result<()> {
+        let Some(target) = (match self.stable_id {
+            Some(id) => current_pane_ref_for_id(&self.transport, &self.target.session_name, id).await?,
+            None => Some(self.target.clone()),
+        }) else {
+            return Ok(());
+        };
+        match self
+            .transport
+            .request(Request::SetOptionByName(Box::new(berth_term_proto::SetOptionByNameRequest {
+                scope: berth_term_proto::OptionScopeSelector::Pane(target.to_proto()),
+                name: "@berth_agent_session".to_owned(),
+                value: Some(value.into()),
+                mode: berth_term_proto::SetOptionMode::Replace,
+                only_if_unset: false,
+                unset: false,
+                unset_pane_overrides: false,
+                format: false,
+                format_target: None,
+            })))
+            .await?
+        {
+            Response::SetOptionByName(_) => Ok(()),
+            response => Err(unexpected_response("set-option", response)),
+        }
+    }
+
     /// 在 daemon 的同一把 state 锁内验证代际并关闭该 pane 所在窗口或最后的 session。
     /// 仅适用于经守卫能力协商的稳定 pane handle。
     pub async fn close_guarded_window(&self) -> Result<()> {
