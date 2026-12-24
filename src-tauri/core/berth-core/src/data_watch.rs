@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
@@ -23,9 +23,19 @@ const QUIET: Duration = Duration::from_millis(150);
 const MAX_WAIT: Duration = Duration::from_millis(500);
 
 static EMITTER: OnceLock<EventEmitter> = OnceLock::new();
-/// 目录（canonical）→ 主题。
-static TOPICS: Mutex<Option<HashMap<PathBuf, BTreeSet<String>>>> = Mutex::new(None);
+/// 目录（canonical）→ 登记。
+static TOPICS: Mutex<Option<HashMap<PathBuf, Watched>>> = Mutex::new(None);
 static WATCHER: Mutex<Option<RecommendedWatcher>> = Mutex::new(None);
+
+struct Watched {
+    /// 登记时目录的创建时间，用来认出同一路径上换了个目录；文件系统不提供时为空。
+    created: Option<SystemTime>,
+    topics: BTreeSet<String>,
+}
+
+fn created(dir: &Path) -> Option<SystemTime> {
+    dir.metadata().ok()?.created().ok()
+}
 
 /// 启动时注入发事件的通道；没注入（CLI、测试）时 [`watch`] 什么都不做。
 pub fn init(emitter: EventEmitter) {
@@ -54,7 +64,7 @@ fn register(dir: &Path, topic: &str) -> bool {
     let mut topics = TOPICS.lock().unwrap_or_else(PoisonError::into_inner);
     let topics = topics.get_or_insert_with(HashMap::new);
     if let Some(known) = topics.get_mut(&dir) {
-        return known.insert(topic.to_owned());
+        return known.topics.insert(topic.to_owned());
     }
     let mut watcher = WATCHER.lock().unwrap_or_else(PoisonError::into_inner);
     if watcher.is_none() {
@@ -66,13 +76,15 @@ fn register(dir: &Path, topic: &str) -> bool {
             }
         }
     }
+    // 在开始监视之前取：之后才被换掉的，创建时间对不上，会被忘掉重来。
+    let created = created(&dir);
     if let Some(watcher) = watcher.as_mut() {
         if let Err(error) = watcher.watch(&dir, RecursiveMode::Recursive) {
             tracing::warn!("[data-watch] cannot watch {}: {error}", dir.display());
             return false;
         }
     }
-    topics.insert(dir, BTreeSet::from([topic.to_owned()]));
+    topics.insert(dir, Watched { created, topics: BTreeSet::from([topic.to_owned()]) });
     true
 }
 
@@ -88,8 +100,8 @@ pub(crate) fn watched() -> Result<Vec<String>, String> {
         let mut dirs: Vec<String> = topics
             .iter()
             .flatten()
-            .map(|(dir, topics)| {
-                let topics: Vec<&str> = topics.iter().map(String::as_str).collect();
+            .map(|(dir, watched)| {
+                let topics: Vec<&str> = watched.topics.iter().map(String::as_str).collect();
                 format!("{} ({})", dir.display(), topics.join(", "))
             })
             .collect();
@@ -145,11 +157,15 @@ fn pump(rx: mpsc::Receiver<PathBuf>) {
 }
 
 /// 登记的目录自己被删、被换掉时，系统的监视跟着没了：忘掉它，界面随推送重读时重新登记。
+/// 只凭收到目录自己的事件不够：改权限也有，macOS 还会在登记之后才送来登记之前的创建事件。
 fn forget_replaced(paths: &[PathBuf]) {
     let mut topics = TOPICS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(topics) = topics.as_mut() {
         for path in paths {
-            topics.remove(path);
+            let same = |watched: &Watched| watched.created.is_some() && watched.created == created(path);
+            if topics.get(path).is_some_and(|watched| !same(watched)) {
+                topics.remove(path);
+            }
         }
     }
 }
@@ -165,7 +181,7 @@ fn topics_of(paths: &[PathBuf]) -> BTreeSet<String> {
             topics
                 .iter()
                 .filter(|(dir, _)| path.starts_with(dir))
-                .flat_map(|(_, names)| names.iter().cloned())
+                .flat_map(|(_, watched)| watched.topics.iter().cloned())
         })
         .collect()
 }
@@ -206,6 +222,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         watch(&root, "test:watch");
         assert!(pushed());
+        // macOS 的事件会迟到：重新登记之后才收到目录自己的创建事件，目录没换就不能忘掉它。
+        forget_replaced(std::slice::from_ref(&root));
         std::fs::write(root.join("group.db"), "x").unwrap();
         assert!(pushed(), "重建后的目录要重新监视");
     }
