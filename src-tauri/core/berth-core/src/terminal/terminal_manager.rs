@@ -508,8 +508,8 @@ impl TerminalSessionManager {
         Ok(tail)
     }
 
-    /// 返回终端的实时绑定身份，供测试核对。
-    #[cfg(test)]
+    /// 返回终端的实时绑定身份，供测试核对（用到它的测试只在 Unix 跑）。
+    #[cfg(all(test, unix))]
     pub(crate) async fn current_binding(
         &self,
         terminal_id: &str,
