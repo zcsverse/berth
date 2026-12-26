@@ -102,16 +102,20 @@ function inGuest(script) {
   )
 }
 
-/** 经真实「打开文件夹 / 添加项目」按钮加项目：只替换原生选择框。 */
-async function addProject(dir, button) {
+/** 侧栏里某个目录的行；悬停提示是多行的「名称 / 路径 / 分支」。 */
+const memberRow = (win, dir) =>
+  win.locator(`button[data-folder-id][title*="${dir}"]`)
+
+/** 经真实「打开文件夹」按钮或「添加」菜单加项目：只替换原生选择框。 */
+async function addProject(dir, open) {
   await app.evaluate(({ dialog }, picked) => {
     dialog.showOpenDialog = async () => ({
       canceled: false,
       filePaths: [picked],
     })
   }, dir)
-  await page.getByRole("button", { name: button }).first().click()
-  await page.locator(`button[data-folder-id][title="${dir}"]`).waitFor()
+  await open()
+  await memberRow(page, dir).waitFor()
 }
 
 async function selectProject(dir) {
@@ -121,9 +125,13 @@ async function selectProject(dir) {
   if ((await header.getAttribute("aria-expanded")) !== "true") {
     await header.click()
   }
-  await page.locator(`button[data-folder-id][title="${dir}"]`).click()
+  await memberRow(page, dir).click()
   await page.waitForTimeout(800)
 }
+
+/** 终端面板的开关。中间一个标签都没有时面板占满中间，要先收起才看得到「新建」。 */
+const terminalPanelToggle = (win) =>
+  win.getByRole("button", { name: /^Toggle Auxiliary Panel/ })
 
 async function newTerminal() {
   const before = await page.locator('[role=tab][aria-label^="bash"]').count()
@@ -325,8 +333,13 @@ test("正式 CSP 下主窗口能编译 WASM（Shiki 依赖），没有 CSP 拦�
 })
 
 test("刚添加的项目立即属于空间，不报「不属于任何空间」", async () => {
-  await addProject(projA, "Open Folder")
-  await addProject(projB, "Add project")
+  await addProject(projA, () =>
+    page.getByRole("button", { name: "Open Folder" }).first().click()
+  )
+  await addProject(projB, async () => {
+    await page.getByRole("button", { name: "Add", exact: true }).click()
+    await page.getByRole("menuitem", { name: "Add project" }).click()
+  })
   // 群对话/任务紧接着按新项目查空间；空间成员缓存曾有 2 秒旧数据
   await page.waitForTimeout(500)
   assert.equal(await page.getByText("berth project add").count(), 0)
@@ -376,6 +389,7 @@ test("切项目后全局网页 tab 失去 active 仍可见，不白屏（#13）"
   await selectProject(projA)
   await page.getByText("main.ts", { exact: true }).first().click()
   await selectProject(projB)
+  await terminalPanelToggle(page).click()
   await page.getByRole("button", { name: "New file" }).last().click()
   // 等新建框的输入框拿到焦点再输入，否则先到的按键会丢
   await page.locator("input:focus").waitFor()
@@ -394,6 +408,7 @@ test("切项目后全局网页 tab 失去 active 仍可见，不白屏（#13）"
     pageUrl,
     { timeout: 10_000 }
   )
+  await terminalPanelToggle(page).click()
   const [opened] = await guests()
   assert.equal(opened.url, pageUrl)
   assert.equal(opened.visible, true)
@@ -743,8 +758,8 @@ test("主界面重载后，网页按原地址恢复并贴回面板", async () =>
 
 test("网页加载途中点停止不弹错误；地址真打不开仍提示", async () => {
   const address = page.getByRole("textbox", { name: /Enter URL/ })
-  // 提示进状态栏的告警中心，点开读完再收起
-  const alerts = page.locator('[data-status-segment="alerts"] button').first()
+  // 提示进活动栏底部的告警中心，点开读完再收起；有告警时名称带条数
+  const alerts = page.getByRole("button", { name: /^Alerts/ })
   const errorCount = async () => {
     await alerts.click()
     await page.waitForTimeout(300)
@@ -1220,7 +1235,8 @@ test("远程网页端：新建菜单里有浏览器，能看到画面、点击�
     "remote-e2e"
   )
   await remote.reload()
-  await remote.locator(`button[data-folder-id][title="${projA}"]`).click()
+  await memberRow(remote, projA).click()
+  await terminalPanelToggle(remote).click()
   await remote.getByRole("button", { name: "New file" }).last().click()
   await remote.getByRole("button", { name: /^Browser/ }).waitFor()
   await remote.locator("input:focus").waitFor()
@@ -1319,7 +1335,9 @@ test("设置与终端并排：侧栏换走后点回设置，这一下不落空�
   assert.equal((await inspectUi()).page.sidebar, "settings")
 
   // 设置还是焦点时侧栏收起了：再点齿轮就展开
-  await page.getByRole("button", { name: "Hide sidebar" }).click()
+  await page.keyboard.press("Control+Space")
+  await page.getByRole("dialog").waitFor()
+  await page.keyboard.press("b")
   await settings.locator("aside").waitFor()
   await page.getByRole("button", { name: "Open Settings" }).click()
   await inSidebar.getByRole("button").first().waitFor()
