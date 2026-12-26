@@ -270,3 +270,49 @@ async fn rejects_untrusted_callers_before_touching_upstream() {
         "a rejected request reached upstream"
     );
 }
+
+/// 记下代理解析出的服务商段与旁路记账次数。
+struct TapResolver {
+    upstream: SocketAddr,
+    seen: mpsc::UnboundedSender<String>,
+}
+
+impl Resolver for TapResolver {
+    async fn resolve(&self, request: RouteRequest) -> Result<Route, Denied> {
+        self.seen.send(request.provider).unwrap();
+        Ok(Route {
+            upstream_base: format!("http://{}", self.upstream),
+            key: "sk-real".to_owned(),
+        })
+    }
+
+    fn on_proxy_response(&self, tap: berth_provider_proxy::ProxyUsageTap) {
+        self.seen.send(format!("tap {}", tap.provider)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn no_tap_address_keeps_the_chosen_group_and_is_not_counted() {
+    let (upstream, _requests) = spawn_echo_upstream().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let (seen, mut events) = mpsc::unbounded_channel();
+    let client = berth_provider_proxy::upstream_client().unwrap();
+    tokio::spawn(serve(listener, client, Arc::new(TapResolver { upstream, seen })));
+
+    // 与启动档案相同的拼法：根地址 + `~<分组>` + `/<接口>`。
+    let port = proxy.port();
+    let mut received = Vec::new();
+    for base in [
+        berth_provider_proxy::provider_base_url_no_tap(port, 7),
+        berth_provider_proxy::provider_base_url(port, 7),
+    ] {
+        let path = base.strip_prefix(&format!("http://{proxy}")).unwrap();
+        send(proxy, &client_request(proxy, &format!("{path}~2/claude"), "berth-tk-fake", false)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = events.try_recv() {
+            received.push(event);
+        }
+    }
+    assert_eq!(received, ["7~2", "7~2", "tap 7~2"]);
+}

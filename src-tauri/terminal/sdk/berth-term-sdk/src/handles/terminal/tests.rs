@@ -1,5 +1,3 @@
-#[cfg(feature = "available")]
-use std::ffi::OsString;
 use std::io;
 use std::time::Duration;
 
@@ -9,8 +7,6 @@ use super::connect::windows_pipe_connect_retryable;
 use super::Terminal;
 use crate::diagnostics::FEATURE_PROTOCOL_CAPABILITIES;
 use crate::transport::TransportClient;
-#[cfg(feature = "available")]
-use crate::TerminalEndpoint;
 use crate::TerminalError;
 use berth_term_proto::{
     encode_frame, ErrorResponse, FrameDecoder, HandshakeResponse, HasSessionRequest,
@@ -30,39 +26,6 @@ fn alpha() -> SessionName {
 
 fn cleanup_request() -> Request {
     Request::HasSession(HasSessionRequest { target: alpha() })
-}
-
-#[cfg(feature = "available")]
-#[test]
-fn endpoint_args_preserve_default_endpoint() {
-    assert!(super::endpoint_args(TerminalEndpoint::Default).is_empty());
-}
-
-#[cfg(feature = "available")]
-#[test]
-fn endpoint_args_pass_unix_socket_through_s_flag() {
-    let args = super::endpoint_args(TerminalEndpoint::UnixSocket("/tmp/rmux.sock".into()));
-
-    assert_eq!(
-        args,
-        vec![OsString::from("-S"), OsString::from("/tmp/rmux.sock")]
-    );
-}
-
-#[cfg(feature = "available")]
-#[test]
-fn endpoint_args_pass_windows_pipe_through_s_flag() {
-    let args = super::endpoint_args(TerminalEndpoint::WindowsPipe(
-        r"\\.\pipe\berth-term-sdk-test".to_owned(),
-    ));
-
-    assert_eq!(
-        args,
-        vec![
-            OsString::from("-S"),
-            OsString::from(r"\\.\pipe\berth-term-sdk-test")
-        ]
-    );
 }
 
 #[test]

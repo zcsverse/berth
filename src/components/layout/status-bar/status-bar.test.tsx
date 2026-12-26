@@ -4,8 +4,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
+import { useDeviceSnapshotStore, type LocalDevice } from "@/lib/devices"
 import { ActivityBar } from "@/components/layout/sidebar/activity-bar"
 import { StatusBar } from "@/components/layout/status-bar/status-bar"
+
+const mocks = vi.hoisted(() => ({ mobile: false }))
+vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => mocks.mobile }))
+
+vi.mock("@/hooks/workspace/use-workspace-state-store", () => ({
+  useWorkspaceStateStore: () => ({ git: [] }),
+}))
 
 const demoProfiles = [
   {
@@ -93,26 +101,27 @@ function renderStatusBar() {
 describe("StatusBar integration with LaunchShelf", () => {
   beforeEach(() => {
     localStorage.clear()
+    mocks.mobile = false
     useAppUiStore.getState().resetAppUi()
     useStatusBarLaunchStore.setState({ activeLaunchAgentId: null })
   })
 
   it("hides while the soft keyboard is open but keeps usage mounted", async () => {
     const { container } = renderStatusBar()
-    await screen.findByText("45%")
+    await screen.findByRole("img", { name: /45%/ })
     const root = container.querySelector("[data-slot='status-bar']")
       ?.parentElement as HTMLElement
     expect(root.classList.contains("hidden")).toBe(false)
     act(() => useAppUiStore.setState({ softKeyboardOpen: true }))
     expect(root.classList.contains("hidden")).toBe(true)
     // 用量段只是藏起来，仍挂载着（启动栏靠它同步用量）。
-    expect(screen.getByText("45%")).toBeDefined()
+    expect(screen.getByLabelText(/45%/)).toBeDefined()
   })
 
   it("shows usage in the status bar and no agent launchers in the chrome", async () => {
     // 启动 Agent 只在辅助面板 tab 条的「+」里；活动栏与状态栏都不放启动器。
     const { container } = renderStatusBar()
-    expect(await screen.findByText("45%")).toBeDefined()
+    expect(await screen.findByRole("img", { name: /45%/ })).toBeDefined()
     expect(container.querySelector("[data-agent-id]")).toBeNull()
   })
 
@@ -122,29 +131,42 @@ describe("StatusBar integration with LaunchShelf", () => {
     expect(screen.queryByRole("button", { name: "New Terminal" })).toBeNull()
   })
 
-  it("renders status-bar context container on the left edge", () => {
-    const { container } = renderStatusBar()
-    const leftContainer = container.querySelector(
-      ".flex.min-w-0.flex-1.items-center"
+  it("桌面上告警在活动栏，手机上留在状态栏", () => {
+    const { container, unmount } = renderStatusBar()
+    const inBar = (root: HTMLElement) =>
+      root
+        .querySelector("[data-slot='status-bar']")
+        ?.contains(
+          screen.getAllByRole("button", { name: "Alerts" }).slice(-1)[0]!
+        )
+    expect(inBar(container)).toBe(false)
+    unmount()
+
+    mocks.mobile = true
+    const mobile = render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <StatusBar />
+      </NextIntlClientProvider>
     )
-    expect(leftContainer).toBeTruthy()
+    expect(inBar(mobile.container)).toBe(true)
   })
 
-  it("renders alerts trigger button at the start of the status bar", async () => {
+  it("显示当前项目所在的设备", () => {
+    useDeviceSnapshotStore.setState({
+      local: { host: "workstation", os: "linux", arch: "x64" } as LocalDevice,
+    })
     renderStatusBar()
-    const alertsButton = await screen.findByRole("button", { name: "Alerts" })
-    expect(alertsButton).toBeDefined()
+    expect(
+      screen.getByRole("button", { name: "Device page: workstation" })
+    ).toBeDefined()
   })
 
-  it("renders alerts and read-only usage in one full-width bar", async () => {
+  it("renders read-only usage in one full-width bar", async () => {
     const { container } = renderStatusBar()
     const bar = container.querySelector("[data-slot='status-bar']")
     expect(bar).toBeTruthy()
-    expect(bar?.contains(screen.getByRole("button", { name: "Alerts" }))).toBe(
-      true
-    )
     // Usage is read-only text here; the launcher button is not part of the bar.
-    expect(await screen.findByText("45%")).toBeDefined()
+    expect(await screen.findByRole("img", { name: /45%/ })).toBeDefined()
     expect(bar?.querySelector("button[data-agent-id]")).toBeNull()
   })
 })

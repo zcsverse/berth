@@ -11,6 +11,7 @@
 mod connect;
 mod server;
 
+use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -63,7 +64,8 @@ pub fn provider_base_url(port: u16, provider_id: i32) -> String {
 
 /// 某档案经代理但跳过代理侧 Token 旁路记账的根地址（供已内置 OTLP/扩展遥测的 Agent 防重算）。
 pub fn provider_base_url_no_tap(port: u16, provider_id: i32) -> String {
-    format!("http://127.0.0.1:{port}/p/{provider_id}~")
+    // 标记放在路径前缀：服务商段后面还会拼 `~<分组>`，写在段尾会与分组分隔符相撞。
+    format!("http://127.0.0.1:{port}/p-notap/{provider_id}")
 }
 
 /// 本机 OTLP 日志遥测上报地址（`/otel/v1/logs`）。
@@ -167,6 +169,8 @@ struct TapBody<B> {
     first_chunk_ms: Option<i64>,
     head: Vec<u8>,
     tail: Vec<u8>,
+    /// 上游回 gzip 时只为旁路解压，转给调用方的字节不动。
+    gunzip: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
     on_done: Option<TapCallback>,
 }
 
@@ -191,6 +195,16 @@ impl<B> TapBody<B> {
         if self.first_chunk_ms.is_none() && !bytes.is_empty() {
             self.first_chunk_ms = Some(self.started_at.elapsed().as_millis() as i64);
         }
+        let decoded;
+        let bytes = match self.gunzip.as_mut() {
+            Some(gunzip) => {
+                // 坏数据只影响统计：解不开的部分丢掉。
+                let _ = gunzip.write_all(bytes).and_then(|()| gunzip.flush());
+                decoded = std::mem::take(gunzip.get_mut());
+                decoded.as_slice()
+            }
+            None => bytes,
+        };
         // 前 64 KiB 保留头部（Anthropic SSE 的 message_start 在流开头含 input_tokens），
         // 超出后只滚动保留末尾 192 KiB（OpenAI / Anthropic / Gemini 的 usage 均在流尾）。
         const HEAD_LIMIT: usize = 64 * 1024;
@@ -303,6 +317,12 @@ pub async fn forward(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_owned();
+                // ponytail: 只解 gzip；上游回 br / zstd 时这次不计，遇到再加解码器。
+                let gunzip = parts
+                    .headers
+                    .get(http::header::CONTENT_ENCODING)
+                    .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
+                    .then(|| flate2::write::MultiGzDecoder::new(Vec::new()));
                 let tapped = TapBody {
                     inner: body,
                     status,
@@ -311,6 +331,7 @@ pub async fn forward(
                     first_chunk_ms: None,
                     head: Vec::new(),
                     tail: Vec::new(),
+                    gunzip,
                     on_done: Some(cb),
                 };
                 Response::from_parts(parts, tapped.boxed())
@@ -336,6 +357,36 @@ fn plain(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
 mod tests {
     use super::*;
     use http::HeaderName;
+
+    #[tokio::test]
+    async fn tap_sees_plain_text_while_caller_gets_gzip_untouched() {
+        let plain = b"data: {\"usage\":{\"prompt_tokens\":1}}\n\n";
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain).unwrap();
+        let packed = encoder.finish().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 拆成两帧，验证逐块解压。
+        let (a, b) = packed.split_at(packed.len() / 2);
+        let frames = [a, b].map(|part| Bytes::copy_from_slice(part));
+        let mut body = TapBody {
+            inner: Full::new(frames[0].clone()),
+            status: 200,
+            content_type: String::new(),
+            started_at: Instant::now(),
+            first_chunk_ms: None,
+            head: Vec::new(),
+            tail: Vec::new(),
+            gunzip: Some(flate2::write::MultiGzDecoder::new(Vec::new())),
+            on_done: Some(Box::new(move |_, _, _, body| tx.send(body).unwrap())),
+        };
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        body.inner = Full::new(frames[1].clone());
+        let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        drop(body);
+        assert_eq!([first, second].concat(), packed);
+        assert_eq!(rx.recv().unwrap(), plain);
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();

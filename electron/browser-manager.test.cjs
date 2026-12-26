@@ -11,6 +11,7 @@ const {
   normalizeBrowserUrl,
   resolveBrowserTarget,
   buildFillScript,
+  parseKeyCombo,
   readUploadFiles,
   isHostExcluded,
 } = require("./browser-manager.cjs")
@@ -1476,6 +1477,68 @@ test("fill 让 React 受控输入框感知到新值：绕过实例上记录旧�
   assert.deepEqual(seen, ["Alice"], "React 应收到一次值变化")
   assert.equal(blurred, true)
   dom.window.close()
+})
+
+test("press_key 认组合键与 + 键，不认识的键报错；只对可见 Tab 生效", async () => {
+  const key = (raw) => {
+    const { key, text, modifiers } = parseKeyCombo(raw)
+    return [key, text, modifiers]
+  }
+  assert.deepEqual(key("escape"), ["Escape", "", 0])
+  assert.deepEqual(key("cmd+shift+k"), ["K", "", 12])
+  assert.deepEqual(key("X"), ["X", "X", 8])
+  assert.deepEqual(key("+"), ["+", "+", 0])
+  assert.deepEqual(key("Control++"), ["+", "", 2])
+  for (const bad of ["Foo", "x+Enter", "", undefined])
+    assert.throws(() => parseKeyCombo(bad), /Unknown (key|modifier)/)
+
+  const { manager, createdViews } = createMockEnv()
+  const open = (tabId, visible) =>
+    manager.handleAction("open", {
+      tabId,
+      url: "https://example.com",
+      width: 800,
+      height: 600,
+      visible,
+    })
+  await open("browser:shown", true)
+  await open("browser:hidden", false)
+  await assert.rejects(
+    manager.handleAction(
+      "press_key",
+      { tabId: "browser:hidden", key: "Enter" },
+      "cli"
+    ),
+    /not visible/
+  )
+  // 聚焦失败时不能把键按到别处
+  const wc = createdViews[0].webContents
+  wc.evalImpl = async () => ({ ok: false, error: "element not found" })
+  const missed = await manager.handleAction(
+    "press_key",
+    { tabId: "browser:shown", key: "Enter", selector: "#gone" },
+    "cli"
+  )
+  assert.equal(missed.error, "element not found")
+  assert.deepEqual(wc.inputEvents, [])
+  wc.evalImpl = async () => ({ ok: true })
+  const menu = []
+  wc.setIgnoreMenuShortcuts = (ignore) =>
+    menu.push([ignore, wc.inputEvents.length])
+  await manager.handleAction(
+    "press_key",
+    { tabId: "browser:shown", key: "Enter" },
+    "cli"
+  )
+  assert.deepEqual(
+    wc.inputEvents.map((event) => event.type),
+    ["keyDown", "char", "keyUp"]
+  )
+  // 从按下之前到页面处理完，快捷键都不传给应用菜单
+  assert.deepEqual(menu, [
+    [true, 0],
+    [false, 3],
+  ])
 })
 
 test("snapshot 收进可见子 frame 并加前缀，click 按前缀路由到那个 frame", async () => {

@@ -13,6 +13,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react"
+import { isTouchPrimary, useTouchPrimary } from "@/hooks/use-touch-primary"
 import { toast } from "@/lib/notify"
 import { useLocale, useTranslations } from "next-intl"
 import {
@@ -58,6 +59,7 @@ import {
 import { pointerMenuItems } from "./menu"
 import {
   computeMenuPosition,
+  touchDockEdge,
   type MenuAnchor,
   type MenuPosition,
 } from "./position"
@@ -636,12 +638,14 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         }
 
         // editor 与 terminal 模式禁止左键划选自动弹浮条，避免打断编码或终端操作。
+        // 触屏没有右键，只读的 editor（正在输入的上面已排除）选中后就弹。
+        const suppressEditor = !isTouchPrimary()
         const targetMode = resolvePointerMode(checkTarget)
         const rangeMode = resolvePointerMode(rangeTarget)
         if (
-          targetMode === "editor" ||
+          (suppressEditor &&
+            (targetMode === "editor" || rangeMode === "editor")) ||
           targetMode === "terminal" ||
-          rangeMode === "editor" ||
           rangeMode === "terminal"
         ) {
           return
@@ -701,6 +705,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
 
     const onContextMenu = (event: MouseEvent) => {
       if (event.defaultPrevented) return
+      // 触屏长按留给系统选字。看设备而不看事件：安卓松开选区手柄时会再发一次标成鼠标的 contextmenu。
+      if (isTouchPrimary()) return
       if (isInsideComposer(event.target)) return
 
       const mode = resolvePointerMode(event.target)
@@ -759,7 +765,8 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         return
       }
       if (!isPointerDownRef.current) {
-        syncMenuWithSelection()
+        // 查看器也监听 selectionchange，等它们报完选区再读，否则拿到的是上一次的出处。
+        setTimeout(() => syncMenuWithSelection(), 10)
       }
     }
 
@@ -1074,6 +1081,10 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     )
   }, [menu, pos, activeAction])
 
+  const touch = useTouchPrimary()
+  const dockEdge =
+    touch && menu ? touchDockEdge(menu.anchor, window.innerHeight) : null
+
   const handleOpenTargetClick = useCallback(() => {
     if (!openTarget) return
     closeMenu()
@@ -1265,11 +1276,21 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       {menu ? (
         <div
           ref={menuRef}
-          className="fixed z-[85] flex flex-col items-center gap-0 max-w-[calc(100vw-24px)] select-none animate-in fade-in-0 zoom-in-95 duration-100"
-          style={{
-            left: effectivePos?.left ?? 0,
-            top: effectivePos?.top ?? 0,
-          }}
+          data-dock={dockEdge ?? undefined}
+          className={cn(
+            "fixed z-[85] flex flex-col items-center gap-0 max-w-[calc(100vw-24px)] select-none animate-in fade-in-0 zoom-in-95 duration-100",
+            // 让开标题栏 / 状态栏、安全区与软键盘（--vv-* 见 use-visual-viewport-insets）
+            dockEdge && "inset-x-0 mx-auto w-fit",
+            dockEdge === "top" &&
+              "top-[calc(var(--vv-top,0px)+env(safe-area-inset-top)+var(--spacing)*12)]",
+            dockEdge === "bottom" &&
+              "bottom-[calc(var(--vv-gap,0px)+env(safe-area-inset-bottom)+var(--spacing)*11)]"
+          )}
+          style={
+            dockEdge
+              ? undefined
+              : { left: effectivePos?.left ?? 0, top: effectivePos?.top ?? 0 }
+          }
           onMouseDown={(e) => {
             if (
               (e.target as HTMLElement)?.closest(

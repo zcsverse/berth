@@ -13,10 +13,6 @@ use berth_term_proto::{
     KillWindowRequest, ListPanesRequest, ListSessionsRequest, ListWindowsRequest, Request,
     ResizeWindowRequest, Response,
 };
-#[cfg(feature = "available")]
-use berth_term_proto::{
-    LayoutName, RenameWindowRequest, SelectLayoutRequest, SelectLayoutTarget, SelectWindowRequest,
-};
 
 #[path = "window/new_builder.rs"]
 mod new_builder;
@@ -147,29 +143,11 @@ impl Window {
         window_info_snapshot(&self.transport, &self.target).await
     }
 
-    /// Selects this window in its session.
-    #[cfg(feature = "available")]
-    pub async fn select(&self) -> Result<()> {
-        select_window(&self.transport, &self.target).await
-    }
-
-    /// Renames this window.
-    #[cfg(feature = "available")]
-    pub async fn rename(&self, name: impl Into<String>) -> Result<()> {
-        rename_window(&self.transport, &self.target, name.into()).await
-    }
-
     /// Requests an absolute size for this window.
     ///
     /// Passing `None` for one dimension leaves that dimension to the daemon.
     pub async fn resize(&self, width: Option<u16>, height: Option<u16>) -> Result<()> {
         resize_window(&self.transport, &self.target, width, height).await
-    }
-
-    /// Applies a named layout to this window.
-    #[cfg(feature = "available")]
-    pub async fn select_layout(&self, layout: LayoutName) -> Result<()> {
-        select_window_layout(&self.transport, &self.target, layout).await
     }
 
     /// Consumes this handle and kills the addressed window through the daemon.
@@ -193,33 +171,6 @@ impl fmt::Debug for Window {
     }
 }
 
-#[cfg(feature = "available")]
-async fn select_window(client: &TransportClient, target: &WindowRef) -> Result<()> {
-    match client
-        .request(Request::SelectWindow(SelectWindowRequest {
-            target: target.to_proto(),
-        }))
-        .await?
-    {
-        Response::SelectWindow(_) => Ok(()),
-        response => Err(unexpected_response("select-window", response)),
-    }
-}
-
-#[cfg(feature = "available")]
-async fn rename_window(client: &TransportClient, target: &WindowRef, name: String) -> Result<()> {
-    match client
-        .request(Request::RenameWindow(RenameWindowRequest {
-            target: target.to_proto(),
-            name,
-        }))
-        .await?
-    {
-        Response::RenameWindow(_) => Ok(()),
-        response => Err(unexpected_response("rename-window", response)),
-    }
-}
-
 async fn resize_window(
     client: &TransportClient,
     target: &WindowRef,
@@ -237,24 +188,6 @@ async fn resize_window(
     {
         Response::ResizeWindow(_) => Ok(()),
         response => Err(unexpected_response("resize-window", response)),
-    }
-}
-
-#[cfg(feature = "available")]
-async fn select_window_layout(
-    client: &TransportClient,
-    target: &WindowRef,
-    layout: LayoutName,
-) -> Result<()> {
-    match client
-        .request(Request::SelectLayout(SelectLayoutRequest {
-            target: SelectLayoutTarget::Window(target.to_proto()),
-            layout,
-        }))
-        .await?
-    {
-        Response::SelectLayout(_) => Ok(()),
-        response => Err(unexpected_response("select-layout", response)),
     }
 }
 
@@ -599,6 +532,6 @@ fn is_already_closed_error(error: &TerminalError, target: &WindowRef) -> bool {
     }
 }
 
-#[cfg(all(test, feature = "available"))]
+#[cfg(test)]
 #[path = "window/tests.rs"]
 mod tests;

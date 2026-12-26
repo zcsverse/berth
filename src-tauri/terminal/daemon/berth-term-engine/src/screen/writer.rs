@@ -512,7 +512,8 @@ impl ScreenWriter for Screen {
 
     fn bell(&mut self) {
         self.bell_count = self.bell_count.saturating_add(1);
-        if !self.agent_signal.attention {
+        // 自己报告状态的 Agent 用通知说明需要处理；它的响铃（补全失败等）不算。
+        if !self.agent_signal.declared && !self.agent_signal.attention {
             self.agent_signal.attention = true;
             self.agent_signal.changed_at = current_unix_timestamp();
         }
@@ -597,10 +598,8 @@ impl ScreenWriter for Screen {
         if let Some(progress) = progress.filter(|_| state != 3) {
             signal.progress = progress;
         }
-        // 新一轮进度说明 Agent 已回到工作，之前的「需要关注」随之失效。
-        if state != 0 {
-            signal.attention = false;
-        }
+        // 新一轮开始或本轮结束，之前等用户处理的事都已过去。
+        signal.attention = false;
         if signal.state(false) != before {
             signal.changed_at = current_unix_timestamp();
         }

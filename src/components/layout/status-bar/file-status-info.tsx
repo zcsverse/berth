@@ -44,12 +44,12 @@ export function FileStatusInfo({ tab }: { tab: TextFileWorkspaceTab }) {
             : null
 
   return (
-    <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] text-muted-foreground">
+    <div className="flex shrink-0 items-center gap-3 tabular-nums text-muted-foreground">
       {saveLabel ? (
         <span
           className={cn(
             tab.saveState === "error" && "text-destructive",
-            tab.isDirty && tab.saveState !== "error" && "text-amber-500"
+            tab.isDirty && tab.saveState !== "error" && "text-warning"
           )}
           title={tab.saveError ?? undefined}
         >
@@ -64,7 +64,7 @@ export function FileStatusInfo({ tab }: { tab: TextFileWorkspaceTab }) {
       ) : null}
       <span>{tab.language}</span>
       {tab.lineEnding !== "none" ? (
-        <span className={cn(tab.lineEnding !== "lf" && "text-amber-500")}>
+        <span className={cn(tab.lineEnding !== "lf" && "text-warning")}>
           {LINE_ENDING_LABEL[tab.lineEnding]}
         </span>
       ) : null}

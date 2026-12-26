@@ -21,8 +21,10 @@ use crate::instance::{DataInstance, InstanceAccess, InstanceState};
 use crate::migration::Migrator;
 
 /// SQLite pragma 集合：`journal_mode=WAL` 写进库头，其余按连接重放。
-const PRAGMAS: [(&str, &str); 5] = [
+const PRAGMAS: [(&str, &str); 6] = [
     ("journal_mode", "WAL"),
+    // 大事务撑大的 -wal 文件在下次检查点后截回 1 MB，否则宿主不退就一直占着（#31）
+    ("journal_size_limit", "1048576"),
     ("busy_timeout", "5000"),
     ("synchronous", "NORMAL"),
     ("foreign_keys", "ON"),
@@ -356,6 +358,7 @@ mod tests {
                     ("PRAGMA foreign_keys", 1),
                     ("PRAGMA synchronous", 1),
                     ("PRAGMA cache_size", -8000),
+                    ("PRAGMA journal_size_limit", 1_048_576),
                 ] {
                     let actual: i64 = sea_orm::sqlx::query_scalar(statement)
                         .fetch_one(&mut **connection)

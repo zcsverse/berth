@@ -24,13 +24,10 @@ vi.mock("@/lib/agent/berth-group", async (original) => ({
   readGlobalThread: (...args: unknown[]) => mocks.read(...args),
   approveGlobalPermission: (...args: unknown[]) => mocks.approve(...args),
 }))
-vi.mock(
-  "@/components/project-management/group/thread-workspace-tabs",
-  async (original) => ({
-    ...(await original<object>()),
-    openThreadTab: (...args: unknown[]) => mocks.openThreadTab(...args),
-  })
-)
+vi.mock("@/components/experts/thread-workspace-tabs", async (original) => ({
+  ...(await original<object>()),
+  openThreadTab: (...args: unknown[]) => mocks.openThreadTab(...args),
+}))
 
 import { AgentRunStrip, useRunAgent } from "./agent-run"
 

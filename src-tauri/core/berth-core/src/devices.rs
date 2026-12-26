@@ -26,7 +26,7 @@
 //!   `null`），同时后台取最新的，取到后写缓存并发 `device://node { deviceId, overview | error }`
 //! - `device.connect { deviceId }` → `{ port }`：到对方 GUI 的本机回环端口（[`workspace`]），对方项目的
 //!   调用经它发出；对方 GUI 未运行报 `device.windowUnavailable`，版本过旧报 `device.berthOutdated`，
-//!   隧道不通报 `device.notConnected`。判定记入可达状态（见下）；已判定可用且隧道无故障时直接回端口
+//!   本机不是组网管理端（对方拒绝操作）报 `device.notController`，隧道不通报 `device.notConnected`。判定记入可达状态（见下）；已判定可用且隧道无故障时直接回端口
 //! - `device.request { deviceId, request }` → 节点请求的转发（`request` 即 `berth_node::api::Request` 的
 //!   JSON，前端只用浏览目录、添加项目）：成功 `{ result }`，节点报错 `{ error: { kind, message, detail? } }`
 //! - `device.transfer { deviceId, source, dest }` → `{ id }`：把本机文件 `source` 传到对方 `dest`（绝对路径），
@@ -429,7 +429,7 @@ pub async fn dispatch(
                         if let Ok(bytes) = serde_json::to_vec(&overview) {
                             let _ = fresh.cache.put("device", &bytes);
                         }
-                        note_overview(id, &overview);
+                        note_overview(id, &fresh, &overview);
                         json!({ "deviceId": id, "overview": overview })
                     }
                     Err(error) => json!({ "deviceId": id, "error": error }),
@@ -510,15 +510,11 @@ pub async fn dispatch(
         "device.probeConfigSet" => device_probe_config_set(mount_root, params).await,
         "device.probeSnapshot" => device_probe_snapshot(mount_root, params).await,
         "device.probeHistory" => device_probe_history(mount_root, params).await,
-        "device.probeTemplatesGet" => device_probe_templates_get(mount_root),
-        "device.probeTemplatesSet" => device_probe_templates_set(mount_root, params),
         "device.probeApplyTemplate" => device_probe_apply_template(conn, mount_root, params).await,
         "device.restartServe" => device_restart_serve(conn, mount_root, params).await,
         "device.logs" => device_logs(conn, mount_root, params).await,
         "device.selfUpdate" => device_self_update(conn, emitter, mount_root, params).await,
         "device.installBerth" => device_install_berth(conn, emitter, mount_root, params).await,
-        "device.export" => device_export(conn, mount_root).await,
-        "device.import" => device_import(conn, mount_root, params).await,
         "device.meshStatus" => device_mesh_status(mount_root).await,
         "device.meshJoin" => device_mesh_join(conn, mount_root, params).await,
         "device.meshLeave" => device_mesh_leave(conn, mount_root).await,
@@ -851,7 +847,7 @@ pub(crate) async fn resolve_remote_device(
     if let Ok(bytes) = serde_json::to_vec(&overview) {
         let _ = node.cache.put("device", &bytes);
     }
-    note_overview(row.id, &overview);
+    note_overview(row.id, &node, &overview);
     let target_os = overview["os"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1102,9 +1098,13 @@ enum Gui {
     Unknown,
     /// `device.connect` / 复核确认对方 GUI 在运行且隧道通。
     Ready,
-    /// 不可用，带错误码（`device.windowUnavailable` / `device.berthOutdated` / `device.notConnected`）。
+    /// 不可用，带错误码（`device.windowUnavailable` / `device.berthOutdated` / `device.notController` /
+    /// `device.notConnected`）。
     Unavailable(String),
 }
+
+/// 对方拒绝操作：组网里只有管理端能操作别的设备（`berth_node::server` 逐个请求把关）。
+const NOT_CONTROLLER: &str = "device.notController";
 
 /// 各设备对方 GUI 的最近判定。派生来源：[`open_line`]（`device.connect` 与复核）、[`note_overview`]（取到概览时）；
 /// 失效方：节点会话新建（[`node`]）、链路断开（[`forget_line_facts`]）、设备删除时清掉。
@@ -1209,6 +1209,58 @@ pub(crate) fn connections() -> Result<Vec<Value>, String> {
     Ok(devices)
 }
 
+/// 一台已添加的设备此刻的样子，供统一查找（`control/find.rs`）。
+pub(crate) struct DeviceView {
+    pub name: String,
+    /// `Err` 是没取到概览的原因：离线，或在线但没有及时回答。
+    pub overview: Result<Value, &'static str>,
+}
+
+/// 没取到概览时怎么说：头一次还没连完（宿主刚启动）不说成离线；连不上而反复重试的仍是离线。
+fn no_overview(status: &client::Status) -> &'static str {
+    match status {
+        client::Status::Connecting { attempt: 0 } => "still connecting, ask again shortly",
+        status if status.is_online() => "online, but did not answer in time",
+        _ => "offline",
+    }
+}
+
+/// 除 `own`（本机的组网身份）外各台设备的概览，同时现取，每台最多等 `wait`；沿用已有的连接。
+pub(crate) async fn overviews(
+    conn: &sea_orm::DatabaseConnection,
+    emitter: &EventEmitter,
+    mount_root: &Path,
+    own: Option<&str>,
+    wait: Duration,
+) -> Result<Vec<DeviceView>, String> {
+    let rows = device::Entity::find()
+        .order_by_asc(device::Column::Name)
+        .all(conn)
+        .await
+        .map_err(|error| error.to_string())?;
+    let is_own = |row: &device::Model| {
+        berth_mesh::parse_mesh_target(&row.ssh_target).is_some_and(|id| Some(id.to_string().as_str()) == own)
+    };
+    let views = rows.into_iter().filter(|row| !is_own(row)).map(|row| async move {
+        let overview = match node(emitter, mount_root, &row) {
+            None => Err("not connected"),
+            Some(node) => {
+                let mut status = node.data.status();
+                let ask = async {
+                    status.wait_for(client::Status::is_online).await.ok()?;
+                    node.data.request(&Request::Device, &[], wait).await.ok()
+                };
+                match tokio::time::timeout(wait, ask).await {
+                    Ok(Some((overview, _))) => Ok(overview),
+                    _ => Err(no_overview(&node.data.status().borrow())),
+                }
+            }
+        };
+        DeviceView { name: row.name, overview }
+    });
+    Ok(futures_util::future::join_all(views).await)
+}
+
 /// 推一次这台设备的连接与可达状态（GUI 判定或隧道故障变化时；链路变化由 [`node`] 里的状态循环推）。
 fn emit_status(id: i32, node: &Node) {
     let status = node.data.status().borrow().clone();
@@ -1254,16 +1306,18 @@ fn gui_of_overview(overview: &Value) -> Result<(), &'static str> {
 }
 
 /// 别处取到了概览（设备页、远程环境）：据此更新 GUI 判定。判为可用只把「不可用」撤成「没判定过」，
-/// 隧道是否通由前端随后取端口时（[`open_line`]）确认。
-fn note_overview(id: i32, overview: &Value) {
+/// 隧道是否通由前端随后取端口时（[`open_line`]）确认。概览是只读的，证明不了有操作权限：判为没有权限的
+/// 不撤（否则每取一次概览就报一次在线、前端再连一次），后台问一次对方，授权了才恢复。
+fn note_overview(id: i32, node: &Arc<Node>, overview: &Value) {
     match gui_of_overview(overview) {
         Err(reason) => set_gui(id, Gui::Unavailable(reason.to_owned())),
+        Ok(()) if gui_of(id) == Gui::Unavailable(NOT_CONTROLLER.into()) => recheck_gui(id, node),
         Ok(()) if matches!(gui_of(id), Gui::Unavailable(_)) => set_gui(id, Gui::Unknown),
         Ok(()) => {}
     }
 }
 
-/// 打开到对方 GUI 的线路并判定（`device.connect` 与复核共用）：取概览看 GUI，开本机端口，经隧道 ping 一次。
+/// 打开到对方 GUI 的线路并判定（`device.connect` 与复核共用）：取概览看 GUI、问对方让不让操作，开本机端口，经隧道 ping 一次。
 /// 已判定可用、隧道无故障且端口已开时直接回端口，不再往返。
 async fn open_line(id: i32, node: &Arc<Node>) -> Result<u16, String> {
     if gui_of(id) == Gui::Ready && !workspace::tunnel_failing(id) {
@@ -1271,7 +1325,16 @@ async fn open_line(id: i32, node: &Arc<Node>) -> Result<u16, String> {
             return Ok(port);
         }
     }
-    let overview = match step("device", node.data.request(&Request::Device, &[], OVERVIEW_DEADLINE)).await {
+    // 隧道请求被拒不会关流，ping 只会等到超时：先发一个关不存在的流（0 号不分配）的请求，有权限时
+    // 什么也不做，没权限时对方立即回拒绝。与概览同时发，不多等一个往返。
+    let (overview, permission) = step("device", async {
+        tokio::join!(
+            node.data.request(&Request::Device, &[], OVERVIEW_DEADLINE),
+            node.data.request(&Request::Shut { stream: 0 }, &[], OVERVIEW_DEADLINE),
+        )
+    })
+    .await;
+    let overview = match overview {
         Ok((overview, _)) => overview,
         Err(error) => {
             // 隧道已报故障、概览也取不到：不让状态停在等复核的 `connecting`。
@@ -1287,6 +1350,10 @@ async fn open_line(id: i32, node: &Arc<Node>) -> Result<u16, String> {
     if let Err(reason) = gui_of_overview(&overview) {
         set_gui(id, Gui::Unavailable(reason.to_owned()));
         return Err(reason.into());
+    }
+    if permission.is_err_and(|error| error.kind == "forbidden") {
+        set_gui(id, Gui::Unavailable(NOT_CONTROLLER.into()));
+        return Err(NOT_CONTROLLER.into());
     }
     let port = workspace::port(id, node).await?;
     if let Err(error) = workspace::ping(id, OVERVIEW_DEADLINE).await {
@@ -1806,165 +1873,6 @@ async fn device_install_berth(
     }))
 }
 
-/// 导出非敏感设备清单（名称、SSH target 与可选的探针配置，不含密钥或凭据）。
-/// 保持 `version: 1` 与兼容结构，老版本仍可照常解析 `devices[].name` / `target`。
-async fn device_export(
-    conn: &sea_orm::DatabaseConnection,
-    mount_root: &Path,
-) -> Result<Value, String> {
-    let rows = device::Entity::find()
-        .order_by_asc(device::Column::Name)
-        .all(conn)
-        .await
-        .map_err(|error| error.to_string())?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("name".into(), json!(row.name));
-            obj.insert("target".into(), json!(row.ssh_target));
-            if let Some(cfg) = load_probe_config(mount_root, row.id).filter(|c| !c.is_empty()) {
-                if let Ok(val) = serde_json::to_value(cfg) {
-                    obj.insert("probeConfig".into(), val);
-                }
-            }
-            Value::Object(obj)
-        })
-        .collect();
-    let mut payload = serde_json::Map::new();
-    payload.insert("version".into(), json!(1));
-    payload.insert("devices".into(), Value::Array(items));
-    if let Some(local_cfg) = load_probe_config(mount_root, 0).filter(|c| !c.is_empty()) {
-        if let Ok(val) = serde_json::to_value(local_cfg) {
-            payload.insert("localProbeConfig".into(), val);
-        }
-    }
-    let templates = load_probe_templates(mount_root);
-    if !templates.is_empty() {
-        if let Ok(val) = serde_json::to_value(templates) {
-            payload.insert("probeTemplates".into(), val);
-        }
-    }
-    Ok(Value::Object(payload))
-}
-
-fn parse_non_empty_probe_config(value: Option<&Value>) -> Option<DeviceProbeConfig> {
-    let value = value.filter(|v| !v.is_null())?;
-    let cfg: DeviceProbeConfig = serde_json::from_value(value.clone()).ok()?;
-    if cfg.is_empty() {
-        None
-    } else {
-        Some(cfg)
-    }
-}
-
-/// 导入设备清单：按 SSH target 与名称去重；若设备已存在且导入项带有非空 `probeConfig`，
-/// 同步更新其 `probe.json` 并下发在线节点；顶层带 `localProbeConfig` 时同步更新本机配置。
-async fn device_import(
-    conn: &sea_orm::DatabaseConnection,
-    mount_root: &Path,
-    params: &Value,
-) -> Result<Value, String> {
-    let items = params["devices"]
-        .as_array()
-        .ok_or("devices array is required")?;
-    let existing = device::Entity::find()
-        .all(conn)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut existing_by_target: HashMap<String, i32> = existing
-        .iter()
-        .map(|r| (r.ssh_target.clone(), r.id))
-        .collect();
-    let mut existing_by_name: HashMap<String, i32> =
-        existing.iter().map(|r| (r.name.clone(), r.id)).collect();
-
-    let mut added = 0usize;
-    let mut skipped = 0usize;
-    let mut probe_updated = 0usize;
-
-    if let Some(local_cfg) = parse_non_empty_probe_config(params.get("localProbeConfig")) {
-        if let Ok(saved) = save_probe_config(mount_root, 0, local_cfg) {
-            local_probe(mount_root).sync(saved.to_runtime_config());
-            probe_updated += 1;
-        }
-    }
-    if let Some(raw_templates) = params.get("probeTemplates").filter(|v| !v.is_null()) {
-        if let Ok(templates) = serde_json::from_value::<Vec<ProbeMonitorTarget>>(raw_templates.clone())
-        {
-            if !templates.is_empty() && save_probe_templates(mount_root, templates).is_ok() {
-                probe_updated += 1;
-            }
-        }
-    }
-
-    for item in items {
-        let raw_name = item["name"].as_str().unwrap_or_default().trim();
-        let raw_target = item["target"].as_str().unwrap_or_default().trim();
-        if raw_name.is_empty() {
-            skipped += 1;
-            continue;
-        }
-        let Ok(target) = valid_target(raw_target) else {
-            skipped += 1;
-            continue;
-        };
-        let probe_cfg = parse_non_empty_probe_config(item.get("probeConfig"));
-
-        if let Some(existing_id) = existing_by_target
-            .get(&target)
-            .or_else(|| existing_by_name.get(raw_name))
-            .copied()
-        {
-            skipped += 1;
-            if let Some(cfg) = probe_cfg {
-                if let Ok(saved) = save_probe_config(mount_root, existing_id, cfg) {
-                    probe_updated += 1;
-                    let online = {
-                        let nodes = NODES.lock().expect("nodes lock");
-                        nodes
-                            .get(&existing_id)
-                            .cloned()
-                            .filter(|node| node.data.status().borrow().is_online())
-                    };
-                    if let Some(node) = online {
-                        sync_remote_probe(node, saved.to_runtime_config());
-                    }
-                }
-            }
-            continue;
-        }
-
-        let now = Utc::now();
-        let inserted = device::ActiveModel {
-            id: NotSet,
-            name: Set(raw_name.to_owned()),
-            ssh_target: Set(target.clone()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(conn)
-        .await;
-        if let Ok(row) = inserted {
-            existing_by_target.insert(target, row.id);
-            existing_by_name.insert(raw_name.to_owned(), row.id);
-            added += 1;
-            if let Some(cfg) = probe_cfg {
-                if save_probe_config(mount_root, row.id, cfg).is_ok() {
-                    probe_updated += 1;
-                }
-            }
-        } else {
-            skipped += 1;
-        }
-    }
-    Ok(json!({
-        "added": added,
-        "skipped": skipped,
-        "probeUpdated": probe_updated,
-    }))
-}
-
 /// 设备的资产元数据（保留未识别字段以便向前/向后兼容）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2005,31 +1913,12 @@ pub struct DeviceProbeConfig {
     /// 网络延迟探测目标列表。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<ProbeMonitorTarget>,
-    /// 守望节点标记（本期持久化与徽标展示，预留后续互监告警扩展）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_watcher: Option<bool>,
     /// 保留未知字段，防止覆盖未来版本新增配置。
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
 impl DeviceProbeConfig {
-    /// 判断探针配置是否为空（无任何有效资产元数据、流量配额、探测目标、守望标记或扩展字段）。
-    fn is_empty(&self) -> bool {
-        let meta_empty = self.meta.as_ref().is_none_or(|m| {
-            m.region.as_deref().is_none_or(|s| s.trim().is_empty())
-                && m.note.as_deref().is_none_or(|s| s.trim().is_empty())
-                && m.price_amount.is_none()
-                && m.expires_at.as_deref().is_none_or(|s| s.trim().is_empty())
-                && m.extra.is_empty()
-        });
-        meta_empty
-            && self.traffic.as_ref().is_none_or(|t| t.limit_bytes == 0)
-            && self.monitors.is_empty()
-            && self.is_watcher != Some(true)
-            && self.extra.is_empty()
-    }
-
     /// 提取下发给 `berth-node` 运行的探针配置。
     fn to_runtime_config(&self) -> ProbeRuntimeConfig {
         ProbeRuntimeConfig {
@@ -2247,61 +2136,6 @@ async fn device_probe_history(mount_root: &Path, params: &Value) -> Result<Value
         })
         .map_err(|error| error.to_string()),
     }
-}
-
-fn probe_templates_path(mount_root: &Path) -> PathBuf {
-    mount_root
-        .with_file_name("devices")
-        .join("probe-templates.json")
-}
-
-fn load_probe_templates(mount_root: &Path) -> Vec<ProbeMonitorTarget> {
-    std::fs::read(probe_templates_path(mount_root))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<ProbeMonitorTarget>>(&bytes).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| m.normalized())
-        .filter(|m| !m.id.is_empty() && !m.host.is_empty())
-        .collect()
-}
-
-fn save_probe_templates(
-    mount_root: &Path,
-    monitors: Vec<ProbeMonitorTarget>,
-) -> Result<Vec<ProbeMonitorTarget>, String> {
-    let cleaned: Vec<ProbeMonitorTarget> = monitors
-        .into_iter()
-        .map(|m| m.normalized())
-        .filter(|m| !m.id.is_empty() && !m.host.is_empty())
-        .collect();
-    let path = probe_templates_path(mount_root);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let bytes = serde_json::to_vec_pretty(&cleaned).map_err(|error| error.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-        return Ok(cleaned);
-    }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-    Ok(cleaned)
-}
-
-fn device_probe_templates_get(mount_root: &Path) -> Result<Value, String> {
-    let monitors = load_probe_templates(mount_root);
-    Ok(json!({ "monitors": monitors }))
-}
-
-fn device_probe_templates_set(mount_root: &Path, params: &Value) -> Result<Value, String> {
-    let raw = params["monitors"]
-        .as_array()
-        .ok_or("monitors array is required")?;
-    let monitors: Vec<ProbeMonitorTarget> = serde_json::from_value(Value::Array(raw.clone()))
-        .map_err(|error| format!("invalid monitors: {error}"))?;
-    let saved = save_probe_templates(mount_root, monitors)?;
-    Ok(json!({ "monitors": saved }))
 }
 
 /// 将模板批量合并或替换到全部已注册设备（及可选本机），并同步下发在线节点。
@@ -2937,6 +2771,12 @@ mod tests {
     }
 
     #[test]
+    fn a_first_connection_in_progress_is_not_reported_as_offline() {
+        assert!(no_overview(&client::Status::Connecting { attempt: 0 }).contains("still connecting"));
+        assert_eq!(no_overview(&client::Status::Connecting { attempt: 3 }), "offline");
+    }
+
+    #[test]
     fn compose_line_layers_link_gui_and_tunnel() {
         let online = client::Status::Online {
             rtt_ms: Some(20),
@@ -3129,7 +2969,6 @@ mod tests {
                 port: 443,
                 interval_secs: 3, // 应被钳位至下限 10
             }],
-            is_watcher: Some(true),
             extra: Default::default(),
         };
 
@@ -3152,138 +2991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_and_import_preserves_probe_configs_and_stays_backward_compatible() {
-        // 源实例：写入 2 台设备（1 台带探针配置，1 台不带）+ 本机探针配置
-        let src_db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let src_dir = tempfile::tempdir().unwrap();
-        let src_mount = src_dir.path().join("remote");
-
-        let now = Utc::now();
-        let dev_a = device::ActiveModel {
-            id: NotSet,
-            name: Set("tokyo".into()),
-            ssh_target: Set("root@10.0.0.1".into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&src_db.conn)
-        .await
-        .unwrap();
-
-        let _dev_b = device::ActiveModel {
-            id: NotSet,
-            name: Set("plain".into()),
-            ssh_target: Set("root@10.0.0.2".into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&src_db.conn)
-        .await
-        .unwrap();
-
-        let tokyo_cfg = DeviceProbeConfig {
-            meta: Some(DeviceProbeMeta {
-                region: Some("JP".into()),
-                note: Some("东京主力".into()),
-                price_amount: Some(5.5),
-                price_currency: Some("USD".into()),
-                price_period: Some("month".into()),
-                expires_at: Some("2027-03-01".into()),
-                extra: Default::default(),
-            }),
-            traffic: Some(TrafficQuotaConfig {
-                limit_bytes: 500 * 1024 * 1024 * 1024,
-                reset_day: 12,
-                mode: berth_node::probe::TrafficMode::Both,
-            }),
-            monitors: vec![ProbeMonitorTarget {
-                id: "ct".into(),
-                name: "电信".into(),
-                host: "1.1.1.1".into(),
-                port: 443,
-                interval_secs: 60,
-            }],
-            is_watcher: Some(true),
-            extra: Default::default(),
-        };
-        save_probe_config(&src_mount, dev_a.id, tokyo_cfg.clone()).unwrap();
-
-        let local_cfg = DeviceProbeConfig {
-            meta: Some(DeviceProbeMeta {
-                region: Some("CN".into()),
-                note: Some("本机工作站".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        save_probe_config(&src_mount, 0, local_cfg.clone()).unwrap();
-
-        // 1. 导出：version=1，携带 probeConfig 与 localProbeConfig，无配置设备不带 probeConfig
-        let exported = device_export(&src_db.conn, &src_mount).await.unwrap();
-        assert_eq!(exported["version"], 1);
-        assert!(exported.get("localProbeConfig").is_some());
-        let exported_devices = exported["devices"].as_array().unwrap();
-        assert_eq!(exported_devices.len(), 2);
-        let exp_plain = exported_devices
-            .iter()
-            .find(|d| d["name"] == "plain")
-            .unwrap();
-        assert!(exp_plain.get("probeConfig").is_none());
-        let exp_tokyo = exported_devices
-            .iter()
-            .find(|d| d["name"] == "tokyo")
-            .unwrap();
-        assert_eq!(exp_tokyo["probeConfig"]["meta"]["region"], "JP");
-
-        // 2. 导入到目标实例（模拟正式版里已存在 tokyo 但尚未配置探针）
-        let dst_db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let dst_dir = tempfile::tempdir().unwrap();
-        let dst_mount = dst_dir.path().join("remote");
-
-        let pre_existing = device::ActiveModel {
-            id: NotSet,
-            name: Set("tokyo".into()),
-            ssh_target: Set("root@10.0.0.1".into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&dst_db.conn)
-        .await
-        .unwrap();
-        assert!(load_probe_config(&dst_mount, pre_existing.id).is_none());
-
-        let result = device_import(&dst_db.conn, &dst_mount, &exported)
-            .await
-            .unwrap();
-        assert_eq!(result["added"], 1); // 新增 plain
-        assert_eq!(result["skipped"], 1); // tokyo 已存在
-        assert_eq!(result["probeUpdated"], 2); // localProbeConfig + tokyo 补齐探针配置
-
-        // 已存在的 tokyo 已补齐探针配置
-        let restored_tokyo = load_probe_config(&dst_mount, pre_existing.id).unwrap();
-        assert_eq!(restored_tokyo, tokyo_cfg);
-
-        // 本机探针配置已还原
-        let restored_local = load_probe_config(&dst_mount, 0).unwrap();
-        assert_eq!(restored_local, local_cfg);
-
-        // 3. 兼容不含 probeConfig / localProbeConfig 的旧版 JSON
-        let legacy = json!({
-            "version": 1,
-            "devices": [
-                { "name": "legacy-box", "target": "user@10.0.0.9" }
-            ]
-        });
-        let legacy_res = device_import(&dst_db.conn, &dst_mount, &legacy)
-            .await
-            .unwrap();
-        assert_eq!(legacy_res["added"], 1);
-        assert_eq!(legacy_res["skipped"], 0);
-        assert_eq!(legacy_res["probeUpdated"], 0);
-    }
-
-    #[tokio::test]
-    async fn probe_templates_persist_apply_and_export_import() {
+    async fn probe_targets_apply_to_all_devices() {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let dir = tempfile::tempdir().unwrap();
         let mount_root = dir.path().join("remote");
@@ -3334,12 +3042,7 @@ mod tests {
             },
         ];
 
-        // 1. 模板读写
-        let saved_tpl = save_probe_templates(&mount_root, template_monitors.clone()).unwrap();
-        assert_eq!(saved_tpl.len(), 2);
-        assert_eq!(load_probe_templates(&mount_root), saved_tpl);
-
-        // 2. merge 模式批量应用（含本机）
+        // 1. merge 模式批量应用（含本机）
         let merge_res = device_probe_apply_template(
             &db.conn,
             &mount_root,
@@ -3357,7 +3060,7 @@ mod tests {
         assert_eq!(box1_merged.monitors[0].id, "existing-ct");
         assert_eq!(box1_merged.monitors[1].host, "8.8.8.8");
 
-        // 3. replace 模式批量应用（不含本机）
+        // 2. replace 模式批量应用（不含本机）
         let replace_res = device_probe_apply_template(
             &db.conn,
             &mount_root,
@@ -3373,18 +3076,6 @@ mod tests {
         let box1_replaced = load_probe_config(&mount_root, dev1.id).unwrap();
         assert_eq!(box1_replaced.monitors.len(), 1);
         assert_eq!(box1_replaced.monitors[0].host, "8.8.8.8");
-
-        // 4. 导出携带 probeTemplates，导入到新实例自动还原
-        let exported = device_export(&db.conn, &mount_root).await.unwrap();
-        assert_eq!(exported["probeTemplates"].as_array().unwrap().len(), 2);
-
-        let dst_db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let dst_dir = tempfile::tempdir().unwrap();
-        let dst_mount = dst_dir.path().join("remote");
-        device_import(&dst_db.conn, &dst_mount, &exported)
-            .await
-            .unwrap();
-        assert_eq!(load_probe_templates(&dst_mount).len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3576,6 +3267,89 @@ mod tests {
         remote_ep.close().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), remote_server).await;
         hub.shutdown().await.expect("shutdown hub");
+    }
+
+    /// 只会回概览的对端：对方 GUI 在运行，隧道另一头没有人接。
+    struct OverviewOnly;
+    impl berth_node::server::Handler for OverviewOnly {
+        fn handle(
+            &self,
+            _: Request,
+            _: Vec<u8>,
+        ) -> berth_node::server::BoxFuture<berth_node::server::Answer> {
+            let overview = json!({ "remote": berth_node::REMOTE_PROTOCOL, "window": {} });
+            Box::pin(async move { Ok((overview, Vec::new())) })
+        }
+        fn connect_host(
+            &self,
+        ) -> berth_node::server::BoxFuture<Option<Box<dyn berth_node::server::Duplex>>> {
+            Box::pin(async { None })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_refuses_operations_is_reported_at_once_and_recovers_when_granted() {
+        use std::sync::atomic::AtomicBool;
+        const ID: i32 = 9201;
+        let granted = Arc::new(AtomicBool::new(false));
+        let hub = berth_node::server::Hub::new(Arc::new(OverviewOnly), Duration::from_secs(5));
+        let may_operate = granted.clone();
+        let (client, _pushes) = Client::start(Box::new(move || {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let (hub, may_operate) = (hub.clone(), may_operate.clone());
+            Box::pin(async move {
+                let (reader, writer) = tokio::io::split(far);
+                let peer = berth_node::server::Peer::new("dev".into(), move || {
+                    may_operate.load(Ordering::Relaxed)
+                });
+                tokio::spawn(async move { hub.serve_as(reader, Box::new(writer), peer).await });
+                let (reader, writer) = tokio::io::split(near);
+                Ok(client::Link {
+                    reader: Box::new(reader),
+                    writer: Box::new(writer),
+                    reason: None,
+                    guard: None,
+                    mesh_path: None,
+                })
+            })
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node {
+            berth: "berth".into(),
+            data: Arc::new(client),
+            push_sinks: Default::default(),
+            cache: Cache::new(dir.path().to_path_buf(), CACHE_CAP),
+            events: EventEmitter::host(|_, _| {}),
+        });
+        let refused = Gui::Unavailable("device.notController".into());
+
+        // 没权限：立即报原因，不等隧道超时，也不去开本机端口。
+        let opened = tokio::time::timeout(Duration::from_secs(5), open_line(ID, &node))
+            .await
+            .expect("refusal must not wait for the tunnel to time out");
+        assert_eq!(opened, Err("device.notController".into()));
+        assert_eq!(gui_of(ID), refused);
+        assert_eq!(workspace::proxy_port(ID), None);
+
+        // 再取到概览不等于有权限：判定不撤，前端不会又来连一次。
+        let overview = json!({ "remote": berth_node::REMOTE_PROTOCOL, "window": {} });
+        note_overview(ID, &node, &overview);
+        assert_eq!(gui_of(ID), refused);
+        while RECHECKING.lock().unwrap().contains(&ID) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(gui_of(ID), refused);
+
+        // 授权后，下一次概览触发的复核越过权限这一关，去开隧道。
+        granted.store(true, Ordering::Relaxed);
+        note_overview(ID, &node, &overview);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while workspace::proxy_port(ID).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a granted device opens the tunnel");
     }
 
     #[tokio::test]

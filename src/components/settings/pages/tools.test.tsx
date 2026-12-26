@@ -187,7 +187,7 @@ describe("ToolsSettingsPage", () => {
       id: "officecli",
       name: "OfficeCLI",
       protocol: "berth.tool/1",
-      contributes: ["preview", "install"],
+      contributes: ["extract", "install"],
       enabled: true,
       diagnostics: [],
     }
@@ -202,7 +202,7 @@ describe("ToolsSettingsPage", () => {
                 directory: "/t/officecli",
                 raw: {
                   extensions: {
-                    "org.berth.preview": { extensions: ["docx", "pptx"] },
+                    "org.berth.extract": { extensions: ["docx", "pptx"] },
                   },
                 },
               },
@@ -233,7 +233,9 @@ describe("ToolsSettingsPage", () => {
     )
 
     expect(
-      await screen.findByText("Previews .docx / .pptx files in Berth")
+      await screen.findByText(
+        "Lets agents read the text of .docx / .pptx files"
+      )
     ).toBeInTheDocument()
     await user.click(screen.getByRole("tab", { name: "Configure" }))
     expect(
@@ -242,7 +244,6 @@ describe("ToolsSettingsPage", () => {
     await user.click(await screen.findByRole("button", { name: "Install" }))
     expect(installPreviewTool).toHaveBeenCalledWith(
       expect.any(String),
-      "",
       "officecli",
       false
     )
@@ -296,7 +297,6 @@ describe("ToolsSettingsPage", () => {
     await user.click(screen.getByRole("button", { name: "Update" }))
     expect(installPreviewTool).toHaveBeenCalledWith(
       expect.any(String),
-      "",
       "claude",
       true
     )

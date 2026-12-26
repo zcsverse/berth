@@ -94,3 +94,18 @@ export function computeMenuPosition(
 
   return { left, top, placement }
 }
+
+/** 选区下沿离屏幕底部小于这个距离时，底部停靠的浮条会盖住选区。 */
+const DOCK_CLEARANCE = 160
+
+/**
+ * 触屏上浮条停靠在屏幕哪一边：系统的选字菜单贴着选区弹出且网页关不掉，浮条要离开选区。
+ * 默认底部；选区在屏幕底部、上方有空间时改到顶部。
+ */
+export function touchDockEdge(
+  anchor: MenuAnchor,
+  viewportHeight: number
+): "top" | "bottom" {
+  const coversBottom = anchor.bottom > viewportHeight - DOCK_CLEARANCE
+  return coversBottom && anchor.top > DOCK_CLEARANCE ? "top" : "bottom"
+}

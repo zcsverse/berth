@@ -1,5 +1,6 @@
 "use strict"
 
+const crypto = require("node:crypto")
 const fs = require("node:fs")
 const path = require("node:path")
 const {
@@ -94,6 +95,8 @@ const CONTROL_ACTIONS = new Set([
   "console",
   "click",
   "fill",
+  "press_key",
+  "scroll",
   "upload_file",
   "handle_dialog",
   "fetch_rendered",
@@ -121,6 +124,8 @@ const PAGE_SCRIPT_ACTIONS = new Set([
   "extract_article",
   "click",
   "fill",
+  "press_key",
+  "scroll",
   "upload_file",
 ])
 
@@ -164,6 +169,83 @@ const INPUT_MODIFIERS = [
   [4, "meta"],
   [8, "shift"],
 ]
+
+const KEY_MODIFIERS = {
+  alt: 1,
+  option: 1,
+  ctrl: 2,
+  control: 2,
+  cmd: 4,
+  command: 4,
+  meta: 4,
+  shift: 8,
+}
+// 键名 → Windows 虚拟键码（CDP 按它触发默认行为，如回车提交、方向键移动）
+const NAMED_KEYS = {
+  Enter: 13,
+  Tab: 9,
+  Escape: 27,
+  Backspace: 8,
+  Delete: 46,
+  Insert: 45,
+  Home: 36,
+  End: 35,
+  PageUp: 33,
+  PageDown: 34,
+  Space: 32,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  ...Object.fromEntries(
+    Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, 112 + i])
+  ),
+}
+
+/** `Enter`、`a`、`Control+Shift+K` → CDP 按键参数；不认识的键报错，不静默漏按。 */
+function parseKeyCombo(raw) {
+  const combo = typeof raw === "string" ? raw : ""
+  // 末尾的 + 是按键本身（`Control++`）
+  const cut = combo.length > 1 ? combo.lastIndexOf("+", combo.length - 2) : -1
+  const name = combo.slice(cut + 1)
+  let modifiers = 0
+  for (const part of cut > 0 ? combo.slice(0, cut).split("+") : []) {
+    const bit = KEY_MODIFIERS[part.trim().toLowerCase()]
+    if (!bit) throw new Error(`Unknown modifier: ${part}`)
+    modifiers |= bit
+  }
+  // Ctrl/Meta 组合键是快捷键，不能再产生文字
+  const shortcut = () => (modifiers & 6) !== 0
+  if ([...name].length === 1) {
+    // 大写字母就是按着 Shift 打出来的
+    if (name !== name.toLowerCase()) modifiers |= 8
+    const key = modifiers & 8 ? name.toUpperCase() : name
+    const upper = name.toUpperCase()
+    const kind = /[A-Z]/.test(upper) ? "Key" : /\d/.test(upper) ? "Digit" : ""
+    return {
+      key,
+      code: kind && kind + upper,
+      windowsVirtualKeyCode: kind ? upper.charCodeAt(0) : 0,
+      modifiers,
+      text: shortcut() ? "" : key,
+    }
+  }
+  const code = Object.keys(NAMED_KEYS).find(
+    (item) => item.toLowerCase() === name.trim().toLowerCase()
+  )
+  if (!code)
+    throw new Error(
+      `Unknown key: ${JSON.stringify(raw ?? "")}; use one character or one of ${Object.keys(NAMED_KEYS).join(", ")}, with modifiers like Control+A`
+    )
+  const text = { Enter: "\r", Space: " " }[code] ?? ""
+  return {
+    key: code === "Space" ? " " : code,
+    code,
+    windowsVirtualKeyCode: NAMED_KEYS[code],
+    modifiers,
+    text: shortcut() ? "" : text,
+  }
+}
 
 /** 远程投屏的一条鼠标/键盘指令 → 要依次发给网页的输入事件。 */
 function toInputEvents(control) {
@@ -328,7 +410,15 @@ function buildFillScript(selector, text) {
     const el = document.querySelector(${JSON.stringify(selector)});
     if (!el) return { ok: false, error: "element not found" };
     if (el.disabled) return { ok: false, error: "element is disabled" };
-    const text = ${JSON.stringify(String(text ?? ""))};
+    let text = ${JSON.stringify(String(text ?? ""))};
+    if (el.tagName === "SELECT") {
+      const options = Array.from(el.options);
+      const label = (o) => o.text.replace(/\\s+/g, " ").trim();
+      const hit = options.find((o) => o.value === text) || options.find((o) => label(o) === text.trim());
+      if (!hit) return { ok: false, error: "no such option; choose one of: " + options.slice(0, 50).map(label).join(" | ") };
+      if (hit.disabled) return { ok: false, error: "option is disabled" };
+      text = hit.value;
+    }
     el.scrollIntoView({ block: "center" }); el.focus();
     if (el.isContentEditable) {
       el.textContent = text;
@@ -342,6 +432,51 @@ function buildFillScript(selector, text) {
     }
     el.blur();
     return { ok: true };
+  })()`
+}
+
+/** 聚焦元素；`mark` 是临时记号，用来认出它在哪个 iframe。 */
+function buildFocusScript(selector, mark = "") {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, error: "element not found" };
+    el.scrollIntoView({ block: "center" }); el.focus();
+    if (!el.matches(":focus, :focus-within")) return { ok: false, error: "element cannot be focused" };
+    if (${JSON.stringify(mark)}) el.setAttribute("data-berth-focus", ${JSON.stringify(mark)});
+    return { ok: true };
+  })()`
+}
+
+/**
+ * 滚动：给了 deltaY 就滚那么多像素，只给元素则滚到它；都没给往下翻一屏。
+ * 滚的是元素所在的滚动容器；没给元素时滚页面，页面本身滚不动（单页应用的外壳）就滚面积最大的容器。
+ */
+function buildScrollScript(selector, deltaY) {
+  const delta = Number.isFinite(deltaY) ? deltaY : null
+  return `(() => {
+    const selector = ${JSON.stringify(selector || null)}, delta = ${delta};
+    const page = document.scrollingElement || document.documentElement;
+    const scrollable = (el) => el.scrollHeight > el.clientHeight + 1 &&
+      (el === page || /auto|scroll|overlay/.test(getComputedStyle(el).overflowY));
+    let box = page;
+    if (selector) {
+      const el = document.querySelector(selector);
+      if (!el) return { ok: false, error: "element not found" };
+      if (delta === null) el.scrollIntoView({ block: "center", behavior: "instant" });
+      box = el;
+      while (box && !scrollable(box)) box = box.parentElement;
+      box = box || page;
+    } else if (!scrollable(page)) {
+      let best = 0;
+      for (const el of document.querySelectorAll("body *")) {
+        const area = el.clientWidth * el.clientHeight;
+        if (area > best && scrollable(el)) { best = area; box = el; }
+      }
+    }
+    if (delta !== null || !selector)
+      box.scrollBy({ top: delta ?? Math.round(box.clientHeight * 0.9), behavior: "instant" });
+    const top = Math.round(box.scrollTop), max = Math.max(0, box.scrollHeight - box.clientHeight);
+    return { ok: true, top, max, atEnd: top >= max - 1 };
   })()`
 }
 
@@ -585,6 +720,8 @@ function createBrowserManager({
   const tabs = new Map()
   const webContentsToTab = new Map()
   const injectingInput = new WeakSet()
+  // 网页 → 还有几次按键没处理完，期间不让快捷键传给应用菜单
+  const menuHolds = new WeakMap()
   const streams = new Map()
   // 按 tabId 共享抓帧管线，避免多路观看同一 Tab 时重复 capturePage() 与 JPEG 编码
   const tabPipelines = new Map()
@@ -1602,6 +1739,120 @@ function createBrowserManager({
     return withTimeout(frame.executeJavaScript(script, true), timeoutMs, label)
   }
 
+  /**
+   * 往网页里发按键前调用：网页没处理的快捷键会传给应用菜单（Ctrl+W 关掉主窗口、Ctrl+R 重载）。
+   * 返回的函数在发完后调用，等页面处理完再恢复；连着按时最后一个处理完才恢复。
+   */
+  function holdMenuShortcuts(wc) {
+    menuHolds.set(wc, (menuHolds.get(wc) ?? 0) + 1)
+    wc.setIgnoreMenuShortcuts?.(true)
+    return async () => {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      // 页面忙时按键会晚些才处理，等它回过话；按键引起跳转时可能不再回话，所以有上限
+      const answered = Promise.resolve(wc.executeJavaScript("0"))
+        .catch(() => {})
+        .then(() => wait(100))
+      await Promise.race([answered, wait(5_000)])
+      const left = menuHolds.get(wc) - 1
+      menuHolds.set(wc, left)
+      if (left === 0 && !wc.isDestroyed?.()) wc.setIgnoreMenuShortcuts?.(false)
+    }
+  }
+
+  /**
+   * 按一个键。不能对网页自己的 CDP 会话发按键：<webview> 没有焦点时会落到 Berth 主界面。
+   * 主文档用 sendInputEvent；跨域 iframe 它送不到，改连那个 iframe 自己的 CDP 会话。
+   */
+  async function pressKey(entry, target, { text, ...key }) {
+    const wc = entry.view.webContents
+    const mark = target.frameId ? crypto.randomUUID() : ""
+    const run = (script) =>
+      runInTarget(entry, target.frameId, script, 5_000, "browser press_key")
+    const focused = await run(
+      target.selector
+        ? buildFocusScript(target.selector, mark)
+        : `(/^I?FRAME$/.test(document.activeElement?.tagName ?? "")
+            ? { ok: false, error: "the focus is inside an iframe; pass selector" }
+            : { ok: true })`
+    )
+    if (!focused.ok) return focused
+
+    injectingInput.add(wc)
+    const releaseMenu = holdMenuShortcuts(wc)
+    try {
+      const sessionId = mark && (await frameSession(entry, target, mark))
+      if (sessionId) {
+        const send = (params) =>
+          wc.debugger.sendCommand(
+            "Input.dispatchKeyEvent",
+            { ...key, ...params },
+            sessionId
+          )
+        try {
+          await send(text ? { type: "keyDown", text } : { type: "rawKeyDown" })
+          await send({ type: "keyUp" })
+        } finally {
+          wc.debugger
+            .sendCommand("Target.detachFromTarget", { sessionId })
+            .catch(() => {})
+        }
+      } else {
+        for (const kind of ["down", "up"])
+          for (const event of toInputEvents({
+            ...key,
+            text,
+            type: "key",
+            kind,
+          }))
+            wc.sendInputEvent(event)
+      }
+    } finally {
+      const handled = releaseMenu()
+      void handled.then(() => injectingInput.delete(wc))
+      await Promise.race([
+        handled,
+        new Promise((resolve) => setTimeout(resolve, 1_000)),
+      ])
+    }
+    return { ok: true }
+  }
+
+  /** 焦点元素带着 `mark` 的跨域 iframe 的 CDP 会话；与主文档同进程的 iframe 没有单独的会话，返回 null。 */
+  async function frameSession(entry, target, mark) {
+    const { debugger: cdp, mainFrame } = entry.view.webContents
+    const frame = entry.snapshotFrames.get(target.frameId)
+    try {
+      const { targetInfos } = await cdp.sendCommand("Target.getTargets")
+      const origin = new URL(frame.url).origin
+      for (const info of targetInfos) {
+        if (info.type !== "iframe" || new URL(info.url).origin !== origin)
+          continue
+        const { sessionId } = await cdp.sendCommand("Target.attachToTarget", {
+          targetId: info.targetId,
+          flatten: true,
+        })
+        const { result } = await cdp.sendCommand(
+          "Runtime.evaluate",
+          {
+            expression: `!!document.querySelector('[data-berth-focus="${mark}"]')`,
+          },
+          sessionId
+        )
+        if (result.value) return sessionId
+        await cdp.sendCommand("Target.detachFromTarget", { sessionId })
+      }
+    } finally {
+      frame
+        .executeJavaScript(
+          `document.querySelector('[data-berth-focus="${mark}"]')?.removeAttribute("data-berth-focus")`
+        )
+        .catch(() => {})
+    }
+    if (frame.processId !== mainFrame.processId)
+      throw new Error("cannot send keys to this iframe")
+    return null
+  }
+
   async function handleAction(action, payload = {}, caller = "main") {
     if (disposed) throw new Error("BrowserManager has been disposed")
     const args = payload && typeof payload === "object" ? payload : {}
@@ -1621,7 +1872,7 @@ function createBrowserManager({
       if (!CONTROL_ACTIONS.has(act))
         throw new Error(`Unsupported browser action for ${caller}: ${act}`)
       if (
-        (act === "click" || act === "fill" || act === "upload_file") &&
+        ["click", "fill", "press_key", "upload_file"].includes(act) &&
         !requireTab(args.tabId).visible
       ) {
         throw new Error(
@@ -2010,6 +2261,31 @@ function createBrowserManager({
             )
           )
         }
+        case "press_key": {
+          const key = parseKeyCombo(args.key)
+          const entry = await ensureAwake(requireTab(args.tabId))
+          const target = resolveBrowserTarget(args.selector)
+          watchDialogs(entry)
+          return await raceDialog(
+            entry,
+            withTimeout(
+              pressKey(entry, target, key),
+              args.timeoutMs ?? 5_000,
+              "browser press_key"
+            )
+          )
+        }
+        case "scroll": {
+          const entry = await ensureAwake(requireTab(args.tabId))
+          const target = resolveBrowserTarget(args.selector)
+          return await runInTarget(
+            entry,
+            target.frameId,
+            buildScrollScript(target.selector, args.deltaY),
+            args.timeoutMs ?? 5_000,
+            "browser scroll"
+          )
+        }
         case "upload_file": {
           const entry = await ensureAwake(requireTab(args.tabId))
           if (!args.selector) throw new Error("selector is required")
@@ -2119,10 +2395,12 @@ function createBrowserManager({
           if (typeof args.text === "string" && args.text.length > 0)
             await wc.insertText?.(args.text)
           if (typeof args.key === "string" && args.key.length > 0) {
+            const releaseMenu = holdMenuShortcuts(wc)
             injectingInput.add(wc)
             wc.sendInputEvent?.({ type: "keyDown", keyCode: args.key })
             wc.sendInputEvent?.({ type: "keyUp", keyCode: args.key })
             injectingInput.delete(wc)
+            void releaseMenu()
           }
           return { ok: true }
         }
@@ -2138,9 +2416,12 @@ function createBrowserManager({
           } else if (control.type === "insertText")
             await wc.insertText?.(String(control.text ?? ""))
           else if (control.type === "mouse" || control.type === "key") {
+            const releaseMenu =
+              control.type === "key" ? holdMenuShortcuts(wc) : null
             injectingInput.add(wc)
             for (const event of toInputEvents(control)) wc.sendInputEvent(event)
             injectingInput.delete(wc)
+            void releaseMenu?.()
           } else throw new Error(`Unsupported stream control: ${control.type}`)
           return { ok: true }
         }
@@ -2451,6 +2732,8 @@ module.exports = {
   normalizeBrowserUrl,
   resolveBrowserTarget,
   buildFillScript,
+  buildScrollScript,
+  parseKeyCombo,
   buildUploadScript,
   readUploadFiles,
   isHostExcluded,

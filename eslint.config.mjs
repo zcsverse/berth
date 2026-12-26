@@ -104,6 +104,7 @@ const eslintConfig = defineConfig([
       "src/components/message/**",
       "src/components/ai-elements/**",
       "src/components/conversations/**",
+      "src/components/sidebar/**",
     ],
     rules: {
       "no-restricted-syntax": [
@@ -113,30 +114,6 @@ const eslintConfig = defineConfig([
           selector: "CallExpression[callee.name='useWorkspaceContext']",
           message:
             "Hot path: use useWorkspaceActions / useWorkspaceView / useWorkspaceFileTabs instead of the aggregate useWorkspaceContext (it re-renders on every fileTabs change).",
-        },
-      ],
-    },
-  },
-  // ── Module boundary guards (architecture fitness functions) ──
-  {
-    // Neutral domain contracts must not depend on UI/runtime layers.
-    files: ["src/lib/domain-types/**/*.{ts,tsx}"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          patterns: [
-            {
-              group: [
-                "@/contexts/**",
-                "@/stores/**",
-                "@/hooks/**",
-                "@/components/**",
-              ],
-              message:
-                "domain-types is a neutral contract layer: do not import Context, Store, Hook, or feature UI.",
-            },
-          ],
         },
       ],
     },

@@ -25,7 +25,7 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
-  ContextMenuTrigger,
+  ContextMenuTextTrigger,
 } from "@/components/ui/context-menu"
 import { useDocumentContext } from "@/contexts/document-context"
 import { useEditorFont, useZoomLevel } from "@/hooks/use-appearance"
@@ -603,7 +603,7 @@ export function HubSharedNoteViewer({
           <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
             {editorReady ? (
               <ContextMenu>
-                <ContextMenuTrigger asChild>
+                <ContextMenuTextTrigger asChild>
                   <div className="h-full min-h-0 min-w-0 max-w-full overflow-hidden">
                     <Suspense fallback={viewerFallback}>
                       <LazyCodeEditor
@@ -629,7 +629,7 @@ export function HubSharedNoteViewer({
                       />
                     </Suspense>
                   </div>
-                </ContextMenuTrigger>
+                </ContextMenuTextTrigger>
                 <ContextMenuContent>
                   <ContextMenuItem
                     onSelect={() => setEditorWordWrap(!editorWordWrap)}

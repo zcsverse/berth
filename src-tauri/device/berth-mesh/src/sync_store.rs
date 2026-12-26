@@ -87,6 +87,7 @@ impl HubSyncStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA journal_size_limit = 1048576;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
 
@@ -637,6 +638,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn wal_file_shrinks_back_after_a_large_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HubSyncStore::open(dir.path()).expect("open sync store");
+        let wal = dir.path().join(format!("{HUB_SYNC_DB_FILE}-wal"));
+        let put = |id: &str, body: String| {
+            store
+                .put_item(SyncKind::Task, id, 0, json!({}), json!({ "markdown": body }), "node-a")
+                .expect("put");
+            fs::metadata(&wal).expect("wal").len()
+        };
+
+        // 超过自动检查点的 1000 页（约 4 MB），写完即检查点；下一次写从头用并截短
+        assert!(put("large", "x".repeat(6 * 1024 * 1024)) > 4 * 1024 * 1024);
+        assert!(put("small", "x".into()) <= 1024 * 1024);
+    }
 
     #[test]
     fn put_get_not_modified_conflict_and_tombstone_lifecycle() {

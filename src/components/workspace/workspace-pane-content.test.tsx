@@ -2,7 +2,6 @@ import { render, screen } from "@testing-library/react"
 import { beforeEach, expect, it, vi } from "vitest"
 import type { WorkspaceLayoutProjection } from "@/lib/workspace/workspace-layout-projection"
 import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
-import { useAppUiStore } from "@/stores/app-ui-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { WorkspacePaneContent } from "./workspace-pane-content"
 
@@ -19,9 +18,6 @@ vi.mock("@/components/conversations/conversation-detail-panel", () => ({
   ConversationDetailPanel: ({ pane }: { pane: string }) => (
     <div data-testid="primary-host">{pane}</div>
   ),
-}))
-vi.mock("@/components/workspace/project-home/project-home", () => ({
-  ProjectHome: () => <div data-testid="project-home" />,
 }))
 vi.mock("@/components/files/file-workspace-header", () => ({
   FileWorkspaceHeader: () => null,
@@ -138,25 +134,6 @@ it("keeps recent projects' file hosts mounted, up to three", () => {
   layout([file("c")], [], { files: file("c"), conversation: null }, "c")
   view.rerender(<WorkspacePaneContent pane="files" />)
   expect(hosts()).toEqual(["b:false", "c:true", "d:false"])
-})
-
-it("keeps a summoned home over the file while other panes render", async () => {
-  layout(
-    [file("a")],
-    [terminal],
-    { files: file("a"), conversation: terminal },
-    "a"
-  )
-  useAppUiStore.setState({ projectHomeOver: "file:a" })
-  // 辅助面板的激活 tab 不同，不能把左栏叫出的首页清掉
-  render(
-    <>
-      <WorkspacePaneContent pane="files" />
-      <WorkspacePaneContent pane="conversation" />
-    </>
-  )
-  expect(await screen.findByTestId("project-home")).toBeInTheDocument()
-  expect(useAppUiStore.getState().projectHomeOver).toBe("file:a")
 })
 
 it("AC-011/AC-012: 满载时优先淘汰最旧本机文件宿主、保留 berth-device:// 远程文件宿主", () => {

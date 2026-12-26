@@ -505,6 +505,51 @@ describe("OfficeDocumentViewer", () => {
     })
   })
 
+  it("save failures toast the localized text, not the backend's English", async () => {
+    mockDocxSave.mockResolvedValue(new TextEncoder().encode("PK").buffer)
+    mockCall.mockImplementation(async (cmd: string) => {
+      if (cmd === "office_list_actions") return []
+      if (cmd === "office_read_binary")
+        return { base64: btoa("PK"), mtimeMs: 1 }
+      if (cmd === "office_inspect_document") {
+        return {
+          format: "docx",
+          summary: { paragraphs: 0 },
+          items: [],
+          truncated: false,
+          mtimeMs: 1,
+        }
+      }
+      if (cmd === "office_save_document_base64") {
+        throw {
+          code: "invalid_input",
+          message: "document too large",
+          i18n_key: "office.errors.tooLarge",
+        }
+      }
+      return null
+    })
+    render(
+      <OfficeDocumentViewer
+        rootPath="/workspace"
+        relPath="big.docx"
+        absolutePath="/workspace/big.docx"
+        title="big.docx"
+        visible
+        active
+      />
+    )
+    await screen.findByTestId("native-docx-editor")
+    act(() => {
+      mockDocxOnChange?.({ revision: 2 })
+    })
+    await screen.findByLabelText("toolbar.save")
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true })
+    await waitFor(() =>
+      expect(mockToastError).toHaveBeenCalledWith("errors.tooLarge")
+    )
+  })
+
   it("renders XLSX sheets, switches sheets, and protects dirty edits with conflict dialog", async () => {
     mockCall.mockImplementation(
       async (cmd: string, args: Record<string, unknown>) => {

@@ -80,7 +80,7 @@ export function WorkspaceCommandController() {
   const { closeFileTab, closeAllFileTabs } = useWorkspaceRuntimeActions()
   const tTerminal = useTranslations("Folder.terminal")
   const { openSettings } = useSettingsWorkspace()
-  const { openFolderPicker } = useOpenFolderPicker()
+  const { openFolderPicker, browserDialog } = useOpenFolderPicker()
   const requestFocus = useAppUiStore((state) => state.requestSearchFocus)
   const [paletteOpen, setPaletteOpen] = useState(false)
 
@@ -318,10 +318,13 @@ export function WorkspaceCommandController() {
   }, [run])
 
   return (
-    <WorkspaceCommandPalette
-      open={paletteOpen}
-      onOpenChange={setPaletteOpen}
-      actions={actions}
-    />
+    <>
+      <WorkspaceCommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        actions={actions}
+      />
+      {browserDialog}
+    </>
   )
 }

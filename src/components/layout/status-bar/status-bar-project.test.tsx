@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react"
+import { act, fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import enMessages from "@/i18n/messages/en.json"
@@ -14,6 +14,8 @@ import { StatusBarProject } from "./status-bar-project"
 const mocks = vi.hoisted(() => ({
   folder: null as FolderDetail | null,
   settingsActive: false,
+  watched: null as string | null,
+  git: [] as unknown[],
   closeSettings: vi.fn(),
 }))
 
@@ -25,6 +27,16 @@ vi.mock("@/contexts/settings-workspace-context", () => ({
     isActive: mocks.settingsActive,
     closeSettings: mocks.closeSettings,
   }),
+}))
+
+vi.mock("@/hooks/use-is-active-chat-mode", () => ({
+  useIsActiveChatMode: () => false,
+}))
+vi.mock("@/hooks/workspace/use-workspace-state-store", () => ({
+  useWorkspaceStateStore: (path: string | null) => {
+    mocks.watched = path
+    return { git: path ? mocks.git : [] }
+  },
 }))
 
 function folder(id: number, extra: Partial<FolderDetail> = {}): FolderDetail {
@@ -43,12 +55,16 @@ function folder(id: number, extra: Partial<FolderDetail> = {}): FolderDetail {
   } as FolderDetail
 }
 
-function renderButton() {
+function renderButtonGroup() {
   render(
     <NextIntlClientProvider locale="en" messages={enMessages}>
       <StatusBarProject />
     </NextIntlClientProvider>
   )
+}
+
+function renderButton() {
+  renderButtonGroup()
   return screen.getByRole("button")
 }
 
@@ -58,6 +74,7 @@ describe("StatusBarProject", () => {
     const root = folder(1, { name: "berth" })
     mocks.folder = folder(2, { name: "berth-wt", git_branch: "dev" })
     mocks.settingsActive = false
+    mocks.git = []
     mocks.closeSettings.mockClear()
     useAppWorkspaceStore.setState({
       allFolders: [root, mocks.folder],
@@ -68,14 +85,15 @@ describe("StatusBarProject", () => {
     useProjectPanelStore.setState({ collapsed: false, maximized: false })
   })
 
-  it("titles a member as project ⎇ member and does not copy on click", () => {
+  it("shows the branch, names the project in the tooltip and does not copy on click", () => {
     const writeText = vi.fn()
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText },
       configurable: true,
     })
     const button = renderButton()
-    expect(button.textContent).toBe("berthberth-wt")
+    expect(button.textContent).toBe("dev")
+    expect(button.title).toContain("berth · /p/2")
 
     fireEvent.click(button)
     expect(writeText).not.toHaveBeenCalled()
@@ -111,6 +129,18 @@ describe("StatusBarProject", () => {
     expect(useAppUiStore.getState().sidebarOpen).toBe(true)
     expect(useSidebarViewStore.getState().view).toBe("projects")
     expect(useProjectPanelStore.getState().collapsed).toBe(false)
+  })
+
+  it("未提交数只在面板开着（已有数据）时显示，点击切到变更；面板收起不监视", () => {
+    mocks.git = [{}, {}, {}]
+    renderButtonGroup()
+    expect(mocks.watched).toBe("/p/2")
+    fireEvent.click(screen.getByRole("button", { name: "3 uncommitted files" }))
+    expect(useProjectPanelStore.getState().tab).toBe("changes")
+
+    act(() => useProjectPanelStore.setState({ collapsed: true }))
+    expect(mocks.watched).toBeNull()
+    expect(screen.getAllByRole("button")).toHaveLength(1)
   })
 
   it("leaves settings mode when opened from settings", () => {

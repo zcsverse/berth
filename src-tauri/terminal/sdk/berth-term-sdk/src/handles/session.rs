@@ -225,19 +225,6 @@ impl Session {
         crate::NewWindowBuilder::new(self)
     }
 
-    /// Starts a declarative SDK layout builder for this session.
-    ///
-    /// Layouts are SDK-side composition over the existing pane split,
-    /// spawn, title, and daemon spread-layout primitives. They do not add a
-    /// daemon-native transaction; if an intermediate split or spawn fails,
-    /// already-created panes remain visible for inspection and cleanup by the
-    /// caller.
-    #[cfg(feature = "available")]
-    #[must_use]
-    pub fn layout(&self) -> crate::SessionLayoutBuilder<'_> {
-        crate::SessionLayoutBuilder::new(self)
-    }
-
     /// Renames this session through the daemon.
     pub async fn rename(&self, name: SessionName) -> Result<()> {
         rename_session(&self.transport, self.name.clone(), name).await

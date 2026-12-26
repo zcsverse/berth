@@ -16,9 +16,7 @@ import {
   Check,
   ChevronRight,
   File,
-  FilePlus,
   Folder,
-  FolderPlus,
   Loader2,
   Search,
   X,
@@ -41,10 +39,6 @@ import {
   copyEntryToClipboard,
   usePasteFileTreeEntry,
 } from "@/hooks/workspace/use-paste-file-tree-entry"
-import {
-  SidebarHeaderActions,
-  SidebarHeaderButton,
-} from "@/components/layout/sidebar/sidebar-header"
 import {
   useWorkspaceLayoutStore,
   type TreeDropOver,
@@ -76,10 +70,7 @@ import {
 } from "@/lib/files/file-tree-dnd"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import type { FileTreeNode, GitBranchList } from "@/lib/types"
-import {
-  getDirectoryGitDecoration,
-  type GitFileDecoration,
-} from "@/components/layout/file-tree/git-file-state"
+import { listRowClass, MiddleTruncate } from "@/components/ui/list-row"
 import { parseGitmodulePaths } from "@/lib/git/gitmodules"
 import {
   FileTree,
@@ -147,6 +138,7 @@ import { fileTreeStateCache } from "@/components/layout/file-tree/file-tree-stat
 import {
   DropDirContext,
   compactDragImagePng,
+  NewEntryMenuItem,
   PasteMenuItem,
   RenderNode,
   applyCompactDragImage,
@@ -537,12 +529,15 @@ export function FileTreeTab({
 
   // Handle pending reveal path: expand all ancestor directories once tree is loaded
   const hasNodes = nodes.length > 0
+  // 定位的目标：目录是逐级读出来的，等它那一行出现后再选中并滚过去
+  const revealTargetRef = useRef<string | null>(null)
   useEffect(() => {
     // Skip while the deferred tree still lags the active folder — consuming the
     // reveal now would expand it against the PREVIOUS folder's tree (a no-op that
     // drops the request). Re-runs once folderStale clears on the settled tree.
     if (!pendingRevealPath || !hasNodes || folderStale) return
     consumePendingRevealPath()
+    revealTargetRef.current = pendingRevealPath
     setExpandedPaths((prev) => {
       const next = new Set(prev)
       let idx = pendingRevealPath.indexOf("/")
@@ -882,33 +877,6 @@ export function FileTreeTab({
     return dirs
   }, [gitStatusByPath, dirChildrenByPath])
 
-  const directoryGitDecorations = useMemo(() => {
-    const statusesByDirectory = new Map<string, string[]>()
-    for (const [filePath, status] of gitStatusByPath) {
-      if (dirChildrenByPath.has(filePath)) {
-        statusesByDirectory.set(filePath, [status])
-      }
-      let current = filePath
-      while (true) {
-        const splitIdx = Math.max(
-          current.lastIndexOf("/"),
-          current.lastIndexOf("\\")
-        )
-        if (splitIdx <= 0) break
-        current = current.slice(0, splitIdx)
-        const statuses = statusesByDirectory.get(current) ?? []
-        statuses.push(status)
-        statusesByDirectory.set(current, statuses)
-      }
-    }
-    const decorations = new Map<string, GitFileDecoration>()
-    for (const [path, statuses] of statusesByDirectory) {
-      const decoration = getDirectoryGitDecoration(statuses)
-      if (decoration) decorations.set(path, decoration)
-    }
-    return decorations
-  }, [dirChildrenByPath, gitStatusByPath])
-
   const handleTreeSelect = useCallback(
     (path: string) => {
       // Focus any clicked row (file or directory); only files open a preview.
@@ -958,6 +926,16 @@ export function FileTreeTab({
     () => buildVisibleTreeRows(nodes, expandedPaths),
     [nodes, expandedPaths]
   )
+
+  useEffect(() => {
+    const target = revealTargetRef.current
+    if (!target || !visibleTreeRows.some((row) => row.path === target)) return
+    revealTargetRef.current = null
+    setFocusedTreePath(target)
+    treeContainerRef.current
+      ?.querySelector(`[data-tree-row-path="${CSS.escape(target)}"]`)
+      ?.scrollIntoView({ block: "nearest" })
+  }, [visibleTreeRows])
 
   const expandTreePath = useCallback((path: string) => {
     setExpandedPaths((prev) => {
@@ -2100,14 +2078,6 @@ export function FileTreeTab({
     [rootNodeName]
   )
 
-  // 顶栏「新建」的落点：选中的文件夹，或选中文件所在的目录；没选中就是项目根。
-  const focusedRow = visibleTreeRows.find((row) => row.path === focusedTreePath)
-  const createParentDir = !focusedRow
-    ? ""
-    : focusedRow.kind === "dir"
-      ? focusedRow.path
-      : parentDir(focusedRow.path)
-
   const fileSearchBar =
     folder && !hideSearch ? (
       <div className="shrink-0 border-b border-border/50 px-1.5 py-1.5">
@@ -2144,7 +2114,7 @@ export function FileTreeTab({
 
   const fileSearchResults = fileSearchActive ? (
     <ScrollArea className="min-h-0 flex-1 px-1.5" x="hidden">
-      <div className="space-y-0.5 pb-2">
+      <div className="pb-2">
         {fileSearchLoading ? (
           <div className="flex items-center gap-2 px-2 py-3 text-xs text-muted-foreground">
             <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
@@ -2161,16 +2131,15 @@ export function FileTreeTab({
               type="button"
               data-file-search-result={entry.relativePath}
               onClick={() => handleFileSearchSelect(entry)}
-              className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+              title={entry.relativePath}
+              className={listRowClass(false, "gap-2 px-2")}
             >
               {entry.kind === "dir" ? (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-chart-3" />
+                <Folder className="size-[1rem] shrink-0 text-chart-3" />
               ) : (
-                <File className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <File className="size-[1rem] shrink-0 text-muted-foreground" />
               )}
-              <span className="min-w-0 flex-1 truncate text-sm">
-                {entry.name}
-              </span>
+              <MiddleTruncate text={entry.name} className="flex-1" />
               <span className="max-w-[55%] shrink-0 truncate text-[0.6875rem] text-muted-foreground">
                 {entry.relativePath}
               </span>
@@ -2229,18 +2198,6 @@ export function FileTreeTab({
       {workspaceState.degraded && (
         <WorkspaceDegradedBanner onRetry={workspaceState.restart} />
       )}
-      <SidebarHeaderActions>
-        <SidebarHeaderButton
-          icon={FilePlus}
-          label={t("createDialog.newFile")}
-          onClick={() => handleRequestCreate(createParentDir, "file")}
-        />
-        <SidebarHeaderButton
-          icon={FolderPlus}
-          label={t("createDialog.newDirectory")}
-          onClick={() => handleRequestCreate(createParentDir, "dir")}
-        />
-      </SidebarHeaderActions>
       {fileSearchBar}
       {fileSearchActive && fileSearchResults}
       {!fileSearchActive && folder.path && (
@@ -2267,7 +2224,7 @@ export function FileTreeTab({
               keyboardNavigation
               onKeyDown={handleTreeKeyDown}
               className={cn(
-                "border-0 rounded-none bg-transparent w-max min-w-full min-h-full px-1.5 focus:outline-none focus-visible:outline-none",
+                "border-0 rounded-none bg-transparent min-w-full min-h-full px-1.5 focus:outline-none focus-visible:outline-none",
                 // 放到空白处 = 放进项目根目录：整棵树着色。
                 dropDir === "" && "bg-muted-foreground/10"
               )}
@@ -2276,6 +2233,29 @@ export function FileTreeTab({
               selectedPath={focusedTreePath}
               onSelect={handleTreeSelect}
               data-tree-drop-dir=""
+              onContextMenu={(event) => {
+                // 菜单键 / Shift+F10：焦点在容器上，转给键盘选中的那一行
+                if (event.target !== event.currentTarget || event.button === 2)
+                  return
+                const row =
+                  focusedTreePath != null &&
+                  event.currentTarget.querySelector(
+                    `[data-tree-row-path="${CSS.escape(focusedTreePath)}"]`
+                  )
+                if (!row) return
+                event.preventDefault()
+                event.stopPropagation()
+                const rect = row.getBoundingClientRect()
+                row.dispatchEvent(
+                  new window.MouseEvent("contextmenu", {
+                    bubbles: true,
+                    cancelable: true,
+                    button: 2,
+                    clientX: rect.left + 24,
+                    clientY: rect.bottom,
+                  })
+                )
+              }}
               onDragOver={(event) => {
                 const dest = dropDirAt(event.target)
                 setDropDir(dest)
@@ -2309,7 +2289,6 @@ export function FileTreeTab({
                     <RenderNode
                       key={node.path}
                       node={node}
-                      guides={[]}
                       expandedPaths={expandedPaths}
                       workspacePath={folder.path}
                       dnd={treeDndValue}
@@ -2317,7 +2296,6 @@ export function FileTreeTab({
                       gitStatusByPath={gitStatusByPath}
                       gitChangedDirPaths={gitChangedDirPaths}
                       untrackedDirPaths={untrackedDirPaths}
-                      directoryGitDecorations={directoryGitDecorations}
                       gitSubmodulePaths={gitSubmodulePaths}
                       ancestorGitignoreIgnored={false}
                       ancestorUntracked={false}
@@ -2351,6 +2329,7 @@ export function FileTreeTab({
           </ScrollArea>
         </ContextMenuTrigger>
         <ContextMenuContent>
+          <NewEntryMenuItem parent="" onCreate={handleRequestCreate} />
           <PasteMenuItem onPaste={() => handlePasteInto("")} />
           <ContextMenuSub>
             <ContextMenuSubTrigger disabled={!gitEnabled}>

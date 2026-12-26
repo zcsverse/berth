@@ -10,29 +10,46 @@ function renderTree(keyboardNavigation: boolean) {
       expanded={new Set(["dir"])}
       selectedPath="dir"
     >
-      <FileTreeFolder path="dir" name="dir" depth={0}>
-        <FileTreeFile path="dir/file.ts" name="file.ts" depth={1} />
+      <FileTreeFolder path="dir" name="dir">
+        <FileTreeFile path="dir/file.ts" name="file.ts" />
       </FileTreeFolder>
     </FileTree>
   )
 }
 
-describe("FileTree guides", () => {
-  it("draws one cell per level instead of the chevron", () => {
+describe("FileTree rows", () => {
+  it("indents one step per level and swaps the badge for actions", () => {
     const { container } = render(
       <FileTree expanded={new Set(["dir"])}>
-        <FileTreeFolder path="dir" name="dir" depth={0} guides={[]}>
+        <FileTreeFolder path="dir" name="dir">
           <FileTreeFile
             path="dir/a.ts"
             name="a.ts"
-            depth={0}
-            guides={[true, false]}
+            suffix="M"
+            actions={<button type="button">more</button>}
           />
         </FileTreeFolder>
+        <FileTreeFile path="b.ts" name="b.ts" />
       </FileTree>
     )
-    expect(container.querySelectorAll("[data-tree-guide]")).toHaveLength(2)
-    expect(container.querySelector(".lucide-chevron-right")).toBeNull()
+    const row = (path: string) =>
+      container.querySelector<HTMLElement>(`[data-tree-row-path="${path}"]`)!
+    // 文件与同级文件夹的图标对齐，子级再进一步。
+    expect(row("dir").style.paddingLeft).toBe("0.5rem")
+    expect(row("b.ts").style.paddingLeft).toBe("1.75rem")
+    expect(row("dir/a.ts").style.paddingLeft).toBe("2.75rem")
+    expect(screen.getByText("M").className).toContain("group-hover/row:hidden")
+  })
+
+  it("keeps the end of a long name visible", () => {
+    const name = "a-very-long-component-name-for-the-tree.test.tsx"
+    render(
+      <FileTree>
+        <FileTreeFile path={name} name={name} title={name} />
+      </FileTree>
+    )
+    expect(screen.getByRole("treeitem", { name }).textContent).toBe(name)
+    expect(screen.getByText(name.slice(-10)).className).toContain("shrink-0")
   })
 })
 
@@ -43,14 +60,12 @@ describe("FileTree symlink affordance", () => {
         <FileTreeFolder
           path="link-dir"
           name="link-dir"
-          depth={0}
           symlink
           title="Symbolic link → /elsewhere"
         >
           <FileTreeFile
             path="link-dir/alias"
             name="alias"
-            depth={1}
             symlink
             title="Symbolic link → /elsewhere/file"
           />

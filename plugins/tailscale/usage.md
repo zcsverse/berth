@@ -1,3 +1,8 @@
+---
+name: tailscale
+description: 看用户的其他设备是否在线、在另一台设备上操作 Berth 或传文件时读。
+---
+
 # 跨设备操作（Tailscale）
 
 用户的设备在同一个 Tailscale 网络里。另一台设备上的 Berth 就是 `ssh <设备> berth …`，

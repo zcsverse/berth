@@ -18,7 +18,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
-import { openFileDialog } from "@/lib/platform"
+import { useDirectoryPicker } from "@/hooks/use-directory-picker"
 import { toolAssets, type ToolAssetSummary } from "@/lib/transport/tool-assets"
 
 export function DirectoryConfigDialog({
@@ -46,6 +46,7 @@ export function DirectoryConfigDialog({
   const [migrate, setMigrate] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const { pick, dialog: picker } = useDirectoryPicker()
 
   useEffect(() => {
     if (open) {
@@ -56,13 +57,11 @@ export function DirectoryConfigDialog({
   }, [currentDirectory, open])
 
   const browse = async () => {
-    const picked = await openFileDialog({
-      directory: true,
-      multiple: false,
+    const picked = await pick({
       title: t("dirDialogTitle"),
-      defaultPath: pathInput || currentDirectory || undefined,
+      from: pathInput || currentDirectory || undefined,
     })
-    if (typeof picked === "string" && picked.trim()) {
+    if (picked) {
       setPathInput(picked)
       setError(null)
     }
@@ -202,6 +201,7 @@ export function DirectoryConfigDialog({
             </Button>
           </div>
         </DialogFooter>
+        {picker}
       </DialogContent>
     </Dialog>
   )

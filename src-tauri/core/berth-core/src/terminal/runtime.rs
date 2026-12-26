@@ -50,12 +50,7 @@ async fn connect_terminal_for_operation(
         }
         #[cfg(unix)]
         {
-            let endpoint = endpoint.to_path_buf();
-            let expected = daemon_binary.clone();
-            let _ = crate::rt::spawn_blocking(move || {
-                replace_stale_endpoint_daemon(&endpoint, &expected);
-            })
-            .await;
+            replace_stale_endpoint_daemon(endpoint, &daemon_binary).await;
         }
         builder
             .daemon_binary(daemon_binary)
@@ -68,16 +63,42 @@ async fn connect_terminal_for_operation(
     result.map_err(|error| terminal_error_from_sdk(error, terminal_id))
 }
 
-/// 旧版独立守护进程（`berth-terminald` / `berth-termd`）或已删除的旧二进制仍可能占着
-/// default socket。`connect_or_start` 会直接加入，pane spawn 就走旧进程。
+/// 旧版独立守护进程（`berth-terminald` / `berth-termd`）可能仍占着 default socket，`connect_or_start`
+/// 会直接加入，pane spawn 就走旧进程：结束它。
+///
+/// 程序文件已被替换的现役守护进程（刚升级过）默认留用——结束它会断开全部终端。只有握手表明协议
+/// 确实不兼容时才结束；连不上、超时都不算。
 #[cfg(unix)]
-fn replace_stale_endpoint_daemon(endpoint: &Path, expected_binary: &Path) {
+async fn replace_stale_endpoint_daemon(endpoint: &Path, expected_binary: &Path) {
+    let scan = {
+        let endpoint = endpoint.to_path_buf();
+        let expected = expected_binary.to_path_buf();
+        crate::rt::spawn_blocking(move || {
+            let (legacy, replaced) = stale_endpoint_daemons(&endpoint, &expected);
+            legacy.into_iter().for_each(terminate_pid);
+            replaced
+        })
+    };
+    let Ok(replaced) = scan.await else {
+        return;
+    };
+    if replaced.is_empty() || !daemon_is_incompatible(endpoint).await {
+        return;
+    }
+    tracing::warn!("[terminal] 升级前的终端守护进程协议不兼容，结束后重启：{replaced:?}");
+    let _ = crate::rt::spawn_blocking(move || replaced.into_iter().for_each(terminate_pid)).await;
+}
+
+/// 占着 `endpoint` 的旧守护进程：（旧版独立进程，程序文件已被替换的现役进程）。
+#[cfg(unix)]
+fn stale_endpoint_daemons(endpoint: &Path, expected_binary: &Path) -> (Vec<u32>, Vec<u32>) {
     let expected_stem = expected_binary
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("berth-cli");
     let endpoint_text = endpoint.to_string_lossy();
     let self_pid = std::process::id();
+    let (mut legacy, mut replaced) = (Vec::new(), Vec::new());
     for pid in unix_process_ids() {
         if pid == self_pid {
             continue;
@@ -88,12 +109,26 @@ fn replace_stale_endpoint_daemon(endpoint: &Path, expected_binary: &Path) {
         if !cmdline.contains(endpoint_text.as_ref()) || !is_terminal_daemon_command(&cmdline) {
             continue;
         }
-        let exe = proc_exe_link(pid).unwrap_or_default();
-        if !daemon_exe_is_stale(&exe, expected_stem) {
-            continue;
+        match daemon_exe_state(&proc_exe_link(pid).unwrap_or_default(), expected_stem) {
+            DaemonExe::Current => {}
+            DaemonExe::Legacy => legacy.push(pid),
+            DaemonExe::Replaced => replaced.push(pid),
         }
-        terminate_pid(pid);
     }
+    (legacy, replaced)
+}
+
+/// 只有明确的「不支持」才算；传输错误可能只是一时的，不能据此结束带着终端的进程。
+#[cfg(unix)]
+async fn daemon_is_incompatible(endpoint: &Path) -> bool {
+    let builder = Terminal::builder().unix_socket(endpoint.to_path_buf());
+    let Ok(terminal) = builder.connect().await else {
+        return false;
+    };
+    matches!(
+        terminal.capabilities().await,
+        Err(berth_term_sdk::berth::TerminalError::Unsupported { .. })
+    )
 }
 
 /// 精准识别终端守护进程：新版按 `--__internal-daemon` 识别，避免误伤 `berth group watch`
@@ -106,7 +141,17 @@ fn is_terminal_daemon_command(cmdline: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn daemon_exe_is_stale(exe_link: &str, expected_stem: &str) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonExe {
+    Current,
+    /// 合并进 `berth-cli` 之前的独立守护进程。
+    Legacy,
+    /// 现役守护进程，但程序文件已被删除或替换。
+    Replaced,
+}
+
+#[cfg(unix)]
+fn daemon_exe_state(exe_link: &str, expected_stem: &str) -> DaemonExe {
     const DELETED_SUFFIX: &str = " (deleted)";
     let deleted = exe_link.ends_with(DELETED_SUFFIX);
     let path = exe_link.trim_end_matches(DELETED_SUFFIX);
@@ -118,17 +163,18 @@ fn daemon_exe_is_stale(exe_link: &str, expected_stem: &str) -> bool {
     let expected_is_unified_cli = expected_stem == "berth-cli"
         || expected_stem == "berth"
         || expected_stem.starts_with("berth-cli-");
-    if matches!(stem, "berth-terminald" | "berth-termd") && expected_is_unified_cli {
-        return true;
+    let legacy = matches!(stem, "berth-terminald" | "berth-termd") && expected_is_unified_cli
+        || stem == "berth-terminald" && expected_stem == "berth-termd";
+    if legacy {
+        return DaemonExe::Legacy;
     }
-    if stem == "berth-terminald" && expected_stem == "berth-termd" {
-        return true;
+    let known = matches!(stem, "berth-cli" | "berth" | "berth-termd" | "berth-terminald")
+        || stem.starts_with("berth-cli-");
+    if deleted && known {
+        DaemonExe::Replaced
+    } else {
+        DaemonExe::Current
     }
-    deleted
-        && (matches!(
-            stem,
-            "berth-cli" | "berth" | "berth-termd" | "berth-terminald"
-        ) || stem.starts_with("berth-cli-"))
 }
 
 #[cfg(unix)]
@@ -346,7 +392,7 @@ mod tests {
 
     use super::resolve_companion_binary_from;
     #[cfg(unix)]
-    use super::{daemon_exe_is_stale, is_terminal_daemon_command};
+    use super::{daemon_exe_state, is_terminal_daemon_command, DaemonExe};
 
     fn write_executable(path: &Path) {
         if let Some(parent) = path.parent() {
@@ -371,28 +417,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn legacy_daemon_names_are_stale_after_unifying_into_cli() {
-        assert!(daemon_exe_is_stale("/usr/bin/berth-terminald", "berth-cli"));
-        assert!(daemon_exe_is_stale("/usr/bin/berth-termd", "berth-cli"));
-        assert!(daemon_exe_is_stale(
-            "/usr/bin/berth-termd (deleted)",
-            "berth-cli"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn deleted_current_daemon_is_stale() {
-        assert!(daemon_exe_is_stale(
-            "/usr/bin/berth-cli (deleted)",
-            "berth-cli"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn live_current_daemon_is_kept() {
-        assert!(!daemon_exe_is_stale("/usr/bin/berth-cli", "berth-cli"));
+    fn daemon_exe_tells_legacy_replaced_and_current_apart() {
+        for (exe, state) in [
+            ("/usr/bin/berth-terminald", DaemonExe::Legacy),
+            ("/usr/bin/berth-termd", DaemonExe::Legacy),
+            ("/usr/bin/berth-termd (deleted)", DaemonExe::Legacy),
+            ("/usr/bin/berth-cli (deleted)", DaemonExe::Replaced),
+            ("/usr/bin/berth-cli", DaemonExe::Current),
+        ] {
+            assert_eq!(daemon_exe_state(exe, "berth-cli"), state, "{exe}");
+        }
     }
 
     #[cfg(unix)]

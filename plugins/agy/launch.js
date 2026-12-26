@@ -27,6 +27,7 @@ const MODES = {
 const AGY_AGENTS_HOME = "~/.gemini/config/agents"
 const AGY_SETTINGS = "~/.gemini/antigravity-cli/settings.json"
 const STATUSLINE = "berth tools run agy private/statusline.js"
+const TITLE = "berth tools run agy private/title.js"
 const CUSTOMIZATION_ROOTS = [".agents", ".agent", "_agents", "_agent"]
 const NOT_FORWARDED = [
   "agents",
@@ -196,7 +197,19 @@ async function sweepStaleAgents() {
   }
 }
 
-/** agy 没有会话级 settings：用户未自配 statusLine 时写入全局，用量快照靠它产出。旧版 python 状态栏换成新命令。 */
+/** 会话标题写进终端标题，只对本次会话生效；用户自配过标题、或 agy 还没有 `--settings` 时不加。 */
+async function titleArgs() {
+  const settings = (await fs.stat(AGY_SETTINGS))
+    ? JSON.parse(await fs.readText(AGY_SETTINGS))
+    : {}
+  if (settings.title || settings.terminalTitle) return []
+  const help = await process.exec("agy", ["--help"], { timeoutMs: 3000 })
+  if (!`${help.stdout}${help.stderr}`.includes("--settings")) return []
+  const title = { type: "command", command: TITLE }
+  return ["--settings", JSON.stringify({ title })]
+}
+
+/** 用户未自配 statusLine 时写入全局：不经 Berth 启动的会话也要更新用量快照。旧版 python 状态栏换成新命令。 */
 async function ensureStatusline() {
   const settings = (await fs.stat(AGY_SETTINGS))
     ? JSON.parse(await fs.readText(AGY_SETTINGS))
@@ -271,6 +284,28 @@ function reportAssets(
   ctx.report?.(items)
 }
 
+/**
+ * 会话级本机用量上报：只收统计数字；用 ANTIGRAVITY_ 前缀的变量，不影响 agy 里再起的其他程序。
+ * @returns {Record<string, string>}
+ */
+function telemetryEnv(/** @type {import("berth").LaunchContext} */ ctx) {
+  const telemetry = ctx.telemetry
+  if (!telemetry?.endpoint || !telemetry.token) return {}
+  return {
+    ANTIGRAVITY_OTEL_ENABLED: "1",
+    ANTIGRAVITY_OTEL_LOGS_EXPORTER: "otlp",
+    ANTIGRAVITY_OTEL_TRACES_EXPORTER: "none",
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/protobuf",
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: telemetry.endpoint,
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_LOGS_INSECURE: "true",
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_LOGS_HEADERS: [
+      `Authorization=Bearer ${telemetry.token}`,
+      `x-berth-provider=${telemetry.provider}`,
+      `x-berth-agent=${telemetry.agent || "agy"}`,
+    ].join(","),
+  }
+}
+
 /** launch 与 acp 共用的装配：会话插件（专家 skills / MCP）、项目定制、写 agent.md 并记录计划。 */
 async function writeAgent(
   /** @type {import("berth").LaunchContext} */ ctx,
@@ -335,6 +370,15 @@ export default {
         `agy statusLine skipped: ${error instanceof Error ? error.message : error}`
       )
     }
+    /** @type {string[]} */
+    let title = []
+    try {
+      title = await titleArgs()
+    } catch (error) {
+      console.error(
+        `agy title skipped: ${error instanceof Error ? error.message : error}`
+      )
+    }
     await sweepStaleAgents()
     // 每个会话独占一个 agent 名，并发启动同一专家时互不删除对方的 agent.md
     const agentName = `berth-${ctx.expert?.id ?? "default"}-${process.pid}`
@@ -342,7 +386,11 @@ export default {
     await fs.mkdir(agentDir)
     try {
       await writeAgent(ctx, agentName, agentDir)
-      return await process.run("agy", ["--agent", agentName, ...ctx.args])
+      return await process.run(
+        "agy",
+        ["--agent", agentName, ...title, ...ctx.args],
+        { env: telemetryEnv(ctx) }
+      )
     } finally {
       await fs.remove(agentDir).catch(() => {})
     }
@@ -366,6 +414,7 @@ export default {
     else if (inputs.sandbox === "on") args.push("--sandbox")
     return {
       argv: [agy, ...args],
+      env: telemetryEnv(ctx),
       // agy 1.5.17 在 session/new 时连上客户端给的 MCP 并读取 tools/list（实测）。
       delegation: true,
     }

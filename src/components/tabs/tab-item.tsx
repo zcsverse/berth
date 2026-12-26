@@ -9,19 +9,21 @@ import { ColorTerminalIcon } from "@/components/layout/status-bar/status-bar-ter
 import { agentTypeForTool } from "@/hooks/use-agent-profiles"
 import { deviceOf } from "@/lib/transport/device"
 import { paneDot, useAgentPaneStore } from "@/lib/terminal/agent-panes"
-import { pickStatusDot } from "@/components/ui/status-dot"
+import { SessionStatus } from "@/components/sidebar/session-row"
+import { sessionTitle } from "@/components/sidebar/sidebar-sessions"
 import {
   ContextMenuItem,
   ContextMenuSeparator,
 } from "@/components/ui/context-menu"
-import { isConversationTab, isTerminalTab } from "@/lib/workspace/primary-tabs"
+import { isTerminalTab } from "@/lib/workspace/primary-tabs"
 import type { TabItem as TabItemData } from "@/contexts/tab-context"
 import { terminateTerminalSession } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { copyTextToClipboard } from "@/lib/utils"
 import { fetchTerminalHandle } from "@/lib/terminal/terminal-handle"
+import { SessionUsagePopover } from "@/components/tabs/session-usage-popover"
 import { WorkspaceTabShell } from "@/components/tabs/workspace-tab-shell"
-import { LaunchManifestDialog } from "@/components/project-management/group/launch-manifest"
+import { LaunchManifestDialog } from "@/components/experts/launch-manifest"
 import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
 
 interface TabItemProps {
@@ -43,6 +45,56 @@ interface TabItemProps {
   onMoveToGroup: (ref: WorkspaceTabRef, pane: "files-split" | "files") => void
 }
 
+/** 终端 / 对话 tab 的标题、图标与状态：tab 栏与「全部标签」列表同一份。 */
+export function usePrimaryTabFace(tab: TabItemData) {
+  // 标题与侧栏会话行同一来源：终端标题优先（Agent 会把会话主题写进去）
+  const label = useAgentPaneStore((state) =>
+    isTerminalTab(tab)
+      ? sessionTitle(
+          tab.title,
+          state.rows.find((row) => row.descriptor.terminalId === tab.terminalId)
+            ?.descriptor ?? null
+        )
+      : tab.title
+  )
+  // 终端 tab 以 termd 实时识别的 Agent 为准：手动启动的也有图标，退出后回到终端
+  // 图标；清单还没有这一行（undefined）时才用 tab 记下的 agentType。
+  const liveAgentId = useAgentPaneStore((state) =>
+    isTerminalTab(tab)
+      ? state.rows.find((row) => row.descriptor.terminalId === tab.terminalId)
+          ?.descriptor.agentId
+      : undefined
+  )
+  // 与侧栏会话行同一套状态：圆环 = 工作中，蓝点 = 停下还没看。
+  const paneStatus = useAgentPaneStore((state) => {
+    if (!isTerminalTab(tab)) return null
+    const row = state.rows.find(
+      (candidate) => candidate.descriptor.terminalId === tab.terminalId
+    )
+    return row ? paneDot(row, state.seen) : null
+  })
+  // 终端看它自己的设备（未归属的远程终端也算），对话看它所属项目的设备。
+  const device = deviceOf(isTerminalTab(tab) ? tab.terminalId : tab.folderId)
+  const resolvedAgentType =
+    liveAgentId !== undefined
+      ? agentTypeForTool(liveAgentId, device)
+      : ("agentType" in tab && tab.agentType) || null
+
+  const icon = resolvedAgentType ? (
+    <AgentIcon
+      agentType={resolvedAgentType}
+      device={device}
+      className="size-4 shrink-0"
+    />
+  ) : isTerminalTab(tab) ? (
+    <ColorTerminalIcon className="size-4 shrink-0" size={16} />
+  ) : (
+    <Bot className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+  )
+
+  return { label, icon, paneStatus }
+}
+
 export const TabItem = memo(function TabItem({
   tab,
   isActive,
@@ -62,6 +114,15 @@ export const TabItem = memo(function TabItem({
   const t = useTranslations("Folder.tabs")
   const tTerminal = useTranslations("Folder.terminal")
   const [manifestOpen, setManifestOpen] = useState(false)
+  const [usageOpen, setUsageOpen] = useState(false)
+  // 只有 Agent 还在跑、并且上报了会话的终端才看得了用量
+  const hasSession = useAgentPaneStore((state) => {
+    if (!isTerminalTab(tab)) return false
+    const pane = state.rows.find(
+      (row) => row.descriptor.terminalId === tab.terminalId
+    )?.descriptor
+    return Boolean(pane?.agentId && pane.sessionId)
+  })
   const resolvedFolderName =
     folderName ??
     (tab.folderId != null
@@ -69,39 +130,15 @@ export const TabItem = memo(function TabItem({
       : isTerminalTab(tab)
         ? (tab.detachedFolderLabel ?? tab.initialCwd)
         : "")
+  const { label, icon, paneStatus } = usePrimaryTabFace(tab)
   const tooltip = folderBranch
-    ? `${resolvedFolderName} · ${folderBranch}  —  ${tab.title}`
+    ? `${resolvedFolderName} · ${folderBranch}  —  ${label}`
     : resolvedFolderName
-      ? `${resolvedFolderName}  —  ${tab.title}`
-      : tab.title
+      ? `${resolvedFolderName}  —  ${label}`
+      : label
   const closeAriaLabel = isTerminalTab(tab)
     ? t("closeTerminalTab")
     : t("closeConversationTab")
-  // 终端 tab 以 termd 实时识别的 Agent 为准：手动启动的也有图标，退出后回到终端
-  // 图标；清单还没有这一行（undefined）时才用 tab 记下的 agentType。
-  const liveAgentId = useAgentPaneStore((state) =>
-    isTerminalTab(tab)
-      ? state.rows.find((row) => row.descriptor.terminalId === tab.terminalId)
-          ?.descriptor.agentId
-      : undefined
-  )
-  // 与侧栏会话图标同一来源：琥珀 = 未读的需要关注，绿色闪烁 = 工作中。
-  const paneStatus = useAgentPaneStore((state) => {
-    if (!isTerminalTab(tab)) return null
-    const row = state.rows.find(
-      (candidate) => candidate.descriptor.terminalId === tab.terminalId
-    )
-    return row?.descriptor.agentId ? paneDot(row, state.seen) : null
-  })
-  // 终端看它自己的设备（未归属的远程终端也算），对话看它所属项目的设备。
-  const device = deviceOf(isTerminalTab(tab) ? tab.terminalId : tab.folderId)
-  const resolvedAgentType =
-    liveAgentId !== undefined
-      ? agentTypeForTool(liveAgentId, device)
-      : ("agentType" in tab && tab.agentType) || null
-  const isAgentTab = isConversationTab(tab) || Boolean(resolvedAgentType)
-  const isIconOnlyTab = isAgentTab || isTerminalTab(tab)
-
   const handleClose = useCallback(() => {
     if (isTerminalTab(tab)) {
       void terminateTerminalSession(tab.terminalId).catch((err) => {
@@ -127,18 +164,6 @@ export const TabItem = memo(function TabItem({
     toast.error(tTerminal("actionFailed"))
   }, [tab, tTerminal])
 
-  const icon = resolvedAgentType ? (
-    <AgentIcon
-      agentType={resolvedAgentType}
-      device={device}
-      className="size-5 shrink-0"
-    />
-  ) : isTerminalTab(tab) ? (
-    <ColorTerminalIcon className="size-5 shrink-0" size={20} />
-  ) : (
-    <Bot className="size-5 shrink-0 text-muted-foreground" aria-hidden />
-  )
-
   return (
     <>
       <WorkspaceTabShell
@@ -146,12 +171,12 @@ export const TabItem = memo(function TabItem({
         dataAttributes={{ "data-tab-id": tab.id }}
         active={isActive}
         adjacentActive={adjacentActive}
-        compact={isIconOnlyTab}
-        status={pickStatusDot(paneStatus, tab.isPinned && "pinned")}
+        status={tab.isPinned ? "pinned" : null}
+        trailing={<SessionStatus dot={paneStatus} />}
         icon={icon}
-        label={tab.title}
+        label={label}
         title={tooltip}
-        ariaLabel={tab.title}
+        ariaLabel={label}
         closeLabel={closeAriaLabel}
         onSelect={() => onSwitch(dragRef)}
         onClose={handleClose}
@@ -177,6 +202,11 @@ export const TabItem = memo(function TabItem({
                 {tTerminal("copyHandle")}
               </ContextMenuItem>
             )}
+            {hasSession && (
+              <ContextMenuItem onSelect={() => setUsageOpen(true)}>
+                {tTerminal("sessionUsage")}
+              </ContextMenuItem>
+            )}
             {isTerminalTab(tab) && (
               <ContextMenuItem onSelect={() => setManifestOpen(true)}>
                 {tTerminal("launchManifest")}
@@ -200,6 +230,13 @@ export const TabItem = memo(function TabItem({
           </>
         }
       />
+      {usageOpen && isTerminalTab(tab) ? (
+        <SessionUsagePopover
+          tabId={tab.id}
+          terminalId={tab.terminalId}
+          onClose={() => setUsageOpen(false)}
+        />
+      ) : null}
       {manifestOpen && isTerminalTab(tab) ? (
         <LaunchManifestDialog
           terminalId={tab.terminalId}

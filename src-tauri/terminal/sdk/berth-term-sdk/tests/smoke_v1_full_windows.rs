@@ -5,14 +5,14 @@ mod common;
 mod windows {
     use super::common;
 
-    use common::windows_smoke::{
-        cmd_burst_once_command, cmd_echo_text, cmd_interactive_command, session_name,
-        wait_for_output_marker, wait_for_pane_absent, wait_for_snapshot_text_after_revision,
-        wait_for_stable_snapshot, Harness, TestResult, LIVE_DAEMON_LOCK, OUTPUT_BUDGET,
-    };
     use berth_term_sdk::{
-        EnsureSession, EnsureSessionPolicy, PaneExitState, PaneOutputChunk, PaneOutputStart,
-        PaneOutputStream, ProcessSpec, SplitDirection, TerminalError,
+        EnsureSession, EnsureSessionPolicy, PaneOutputChunk, PaneOutputStart, PaneOutputStream,
+        ProcessSpec, TerminalError,
+    };
+    use common::windows_smoke::{
+        cmd_echo_text, cmd_interactive_command, session_name, wait_for_output_marker,
+        wait_for_pane_absent, wait_for_snapshot_text_after_revision, wait_for_stable_snapshot,
+        Harness, TestResult, LIVE_DAEMON_LOCK,
     };
     use tokio::time::{timeout, Instant};
 
@@ -33,60 +33,14 @@ mod windows {
             )
             .await?;
 
-        // The captured `SplitDirectionSpec::Vertical` semantic was a stacked
-        // split — keep that meaning under the new `SplitDirection { Right,
-        // Left, Up, Down }` API.
-        let pane = session.pane(0, 0).split(SplitDirection::Down).await?;
+        let pane = session.pane(0, 0);
         let marker = "RMUX_FULL_WINDOWS_RUST_APP_OK";
         let mut output = pane.output_stream_starting_at(PaneOutputStart::Now).await?;
         pane.send_text(cmd_echo_text(marker)).await?;
         wait_for_output_marker(&mut output, marker.as_bytes()).await?;
         drop(output);
-        pane.wait_for_text(marker).await?;
+        common::wait_for_text(&pane, marker).await?;
         assert!(pane.snapshot().await?.visible_text().contains(marker));
-
-        harness.finish().await
-    }
-
-    #[tokio::test]
-    async fn ci_runner_collects_command_output_and_exit_windows() -> TestResult {
-        let _lock = LIVE_DAEMON_LOCK.lock().await;
-        let harness = Harness::start("collect").await?;
-        let terminal = harness.terminal();
-        let _keeper = keepalive_session(terminal, "sdkwincollectkeep").await?;
-        let session = terminal
-            .ensure_session(
-                EnsureSession::named(session_name("sdkwincollect"))
-                    .create_only()
-                    .detached(true)
-                    .command(cmd_interactive_command()),
-            )
-            .await?;
-        let pane = session.pane(0, 0);
-        let pane_for_collect = pane.clone();
-        let collect = tokio::spawn(async move {
-            pane_for_collect
-                .collect_output_until_exit_starting_at(PaneOutputStart::Now, OUTPUT_BUDGET)
-                .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        pane.send_text(cmd_echo_text("hello from rmux")).await?;
-        pane.wait_for_text("hello from rmux").await?;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        pane.send_text("exit 0\r").await?;
-        let collected = collect.await??;
-
-        assert!(
-            String::from_utf8_lossy(&collected.bytes).contains("hello from rmux"),
-            "collected transcript did not contain command output: {:?}",
-            collected.bytes
-        );
-        if let Some(code) = exit_code(collected.exit_state.as_ref()) {
-            assert_eq!(code, 0, "expected exit code 0");
-        } else {
-            wait_for_pane_absent(&pane).await?;
-        }
-        assert!(!collected.truncated);
 
         harness.finish().await
     }
@@ -129,62 +83,7 @@ mod windows {
             output.contains("RMUX_BURST_END"),
             "missing burst end: {output:?}"
         );
-        match pane.wait_exit().await? {
-            Some(exit) => assert_eq!(exit.code, Some(7), "expected exit code 7"),
-            None => wait_for_pane_absent(&pane).await?,
-        }
-
-        harness.finish().await
-    }
-
-    #[tokio::test]
-    async fn ci_runner_collects_initial_process_burst_oldest_without_keepalive_windows(
-    ) -> TestResult {
-        let _lock = LIVE_DAEMON_LOCK.lock().await;
-        let harness = Harness::start("processburst").await?;
-        let terminal = harness.terminal();
-        let session = terminal
-            .ensure_session(
-                EnsureSession::named(session_name("sdkwinprocessburst"))
-                    .create_only()
-                    .detached(true)
-                    .process(ProcessSpec {
-                        command: Some(cmd_burst_once_command(
-                            "RMUX_PROCESS_BURST_START",
-                            "RMUX_PROCESS_BURST_END",
-                            7,
-                        )),
-                        process_command: None,
-                        environment: None,
-                    }),
-            )
-            .await?;
-        let pane = session.pane(0, 0);
-
-        let collected = pane
-            .collect_output_until_exit_starting_at(PaneOutputStart::Oldest, BURST_OUTPUT_BUDGET)
-            .await?;
-        let output = String::from_utf8_lossy(&collected.bytes);
-
-        assert!(
-            output.contains("RMUX_PROCESS_BURST_START"),
-            "missing process burst start: {output:?}"
-        );
-        assert!(
-            output.contains("line-300"),
-            "missing process burst tail: {output:?}"
-        );
-        assert!(
-            output.contains("RMUX_PROCESS_BURST_END"),
-            "missing process burst end: {output:?}"
-        );
-        if let Some(code) = exit_code(collected.exit_state.as_ref()) {
-            assert_eq!(code, 7, "expected exit code 7");
-        } else {
-            wait_for_pane_absent(&pane).await?;
-        }
-        assert!(!collected.truncated);
-        assert!(!collected.lagged);
+        wait_for_pane_absent(&pane).await?;
 
         harness.finish().await
     }
@@ -205,16 +104,16 @@ mod windows {
             .await?;
         let pane = session.pane(0, 0);
         pane.send_text(cmd_echo_text("ready")).await?;
-        pane.wait_for_text("ready")
+        common::wait_for_text(&pane, "ready")
             .await
             .map_err(|error| format!("ready marker was not observed: {error}"))?;
         let started = "child-command-started";
         pane.send_text(cmd_echo_text(started)).await?;
-        pane.wait_for_text(started)
+        common::wait_for_text(&pane, started)
             .await
             .map_err(|error| format!("child command marker was not observed: {error}"))?;
         pane.send_text(cmd_echo_text("prompt-recovered")).await?;
-        pane.wait_for_text("prompt-recovered")
+        common::wait_for_text(&pane, "prompt-recovered")
             .await
             .map_err(|error| {
                 format!("post-command prompt recovery marker was not observed: {error}")
@@ -327,10 +226,6 @@ mod windows {
 
         warm.shutdown().await?;
         harness.disarm_after_shutdown().await
-    }
-
-    fn exit_code(exit: Option<&PaneExitState>) -> Option<i32> {
-        exit.and_then(|state| state.code)
     }
 
     async fn collect_stream_until_eof(

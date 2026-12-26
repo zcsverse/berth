@@ -39,7 +39,17 @@ pub(crate) async fn resolve(
     };
     let apis = spec.apis.as_deref();
     let Some(mut profile) =
-        launch_profile(instance, project_type, apis, id, model_id, force_proxy).await?
+        launch_profile(
+            instance,
+            project_type,
+            apis,
+            id,
+            model_id,
+            force_proxy,
+            // 群成员会在会话里换服务商，单一归属会记错：仍由代理按实际服务商记账。
+            !all && provider_injection::has_telemetry(extension),
+        )
+        .await?
     else {
         return Ok(Vec::new());
     };
@@ -48,6 +58,29 @@ pub(crate) async fn resolve(
         profile.providers = all_profiles(instance, project_type, apis).await?;
     }
     provider_injection::write_launch_profile(&profile)
+}
+
+/// 会话级用量上报参数，与 GUI 启动同一份；Berth 没开着或归属不明时为空，不挡启动。
+pub(crate) fn telemetry_args(
+    instance: &DataInstance,
+    agent_id: &str,
+    provider_id: Option<i32>,
+) -> Vec<String> {
+    let asset = berth_tool_core::repository::load_tool_asset(agent_id)
+        .ok()
+        .flatten();
+    let extension = asset.as_ref().and_then(|asset| asset.agent_extension());
+    let port = proxy_port(instance);
+    if !berth_provider_proxy::is_listening(port) {
+        return Vec::new();
+    }
+    let Some(key) = provider_injection::telemetry_provider_key(extension, provider_id) else {
+        return Vec::new();
+    };
+    let Ok(token) = ensure_proxy_token(instance) else {
+        return Vec::new();
+    };
+    provider_injection::telemetry_args(berth_provider_proxy::telemetry_logs_url(port), token, key)
 }
 
 /// 全部非官方档案的启动档案（经代理、不指定模型）；代理没在跑、或某家缺地址 / Key / 共同接口的跳过。
@@ -63,7 +96,7 @@ async fn all_profiles(
     for provider in list_with_secrets(instance).await? {
         let id = provider.launch.provider.id;
         if let Ok(Some(mut profile)) =
-            launch_profile(instance, project_type, agent_apis, id, None, true).await
+            launch_profile(instance, project_type, agent_apis, id, None, true, false).await
         {
             profile.id = Some(id.into());
             profiles.push(profile);
@@ -79,6 +112,7 @@ async fn launch_profile(
     provider_id: i32,
     model_id: Option<&str>,
     force_proxy: bool,
+    skip_proxy_tap: bool,
 ) -> Result<Option<LaunchProfile>, String> {
     let Some(loaded) = load_with_secrets(instance, provider_id, project_type).await? else {
         return Ok(None);
@@ -93,10 +127,12 @@ async fn launch_profile(
             ));
         }
         let token = ensure_proxy_token(instance)?;
-        Some((
-            berth_provider_proxy::provider_base_url(port, provider_id),
-            token,
-        ))
+        let base_url = if skip_proxy_tap {
+            berth_provider_proxy::provider_base_url_no_tap(port, provider_id)
+        } else {
+            berth_provider_proxy::provider_base_url(port, provider_id)
+        };
+        Some((base_url, token))
     } else {
         None
     };

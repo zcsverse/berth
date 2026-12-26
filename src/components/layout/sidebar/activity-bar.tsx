@@ -1,13 +1,13 @@
 "use client"
 
-import { memo, useEffect, type ReactNode } from "react"
-import { PanelLeft, Puzzle, Settings } from "lucide-react"
+import { Fragment, memo, useEffect, type ReactNode } from "react"
+import { Puzzle, Settings } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
-import { useAppUiStore } from "@/stores/app-ui-store"
-import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import { usePlatform } from "@/hooks/use-platform"
 import { hasNativeWindowChrome } from "@/lib/window-chrome"
+import { useAppUiStore } from "@/stores/app-ui-store"
+import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import { cn } from "@/lib/utils"
 import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
 import { workspaceTabRefEqual } from "@/lib/workspace/workspace-pane-model"
@@ -18,6 +18,8 @@ import {
   usePluginViewsStore,
 } from "@/lib/plugins/plugin-views"
 import { listenForEditorRenders } from "@/lib/plugins/plugin-embed"
+import { MaskIcon } from "@/components/layout/sidebar/sidebar-header"
+import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 import {
   restoreViewBeforeSettings,
   showSettingsView,
@@ -30,7 +32,7 @@ import {
 const ICON_BUTTON =
   "relative size-9 shrink-0 rounded-lg text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
 const ACTIVE_ICON_BUTTON =
-  "bg-accent text-accent-foreground hover:bg-accent before:absolute before:-left-1.5 before:top-2 before:bottom-2 before:w-0.5 before:rounded-full before:bg-primary"
+  "bg-primary/12 text-primary hover:bg-primary/12 hover:text-primary"
 
 /**
  * One icon per sidebar view. On desktop, clicking the active view while the
@@ -65,7 +67,11 @@ export function SidebarViewNav({ className }: { className?: string }) {
       .filter((view) => view.location === "sidebar")
       .map((view) => ({
         id: pluginSidebarViewId(view),
-        icon: <PluginViewIcon src={view.icon} />,
+        icon: view.icon ? (
+          <MaskIcon src={view.icon} className="size-[1.125rem]" />
+        ) : (
+          <Puzzle className="size-[1.125rem]" />
+        ),
       })),
   ]
 
@@ -74,12 +80,11 @@ export function SidebarViewNav({ className }: { className?: string }) {
       aria-label={t("views")}
       className={cn("flex flex-col items-center gap-1.5", className)}
     >
-      {items.map((item) => {
+      {items.map((item, index) => {
         const active = sidebarOpen && view === item.id
         const label = getLabel(item.id)
-        return (
+        const button = (
           <Button
-            key={item.id}
             variant="ghost"
             size="icon"
             className={cn(ICON_BUTTON, active && ACTIVE_ICON_BUTTON)}
@@ -96,25 +101,20 @@ export function SidebarViewNav({ className }: { className?: string }) {
             {item.icon}
           </Button>
         )
+        return (
+          <Fragment key={item.id}>
+            {/* 内置视图与插件视图之间 */}
+            {index === SIDEBAR_VIEWS.length ? (
+              <div
+                role="separator"
+                className="my-0.5 h-px w-5 shrink-0 bg-border"
+              />
+            ) : null}
+            {button}
+          </Fragment>
+        )
       })}
     </nav>
-  )
-}
-
-/** 插件视图图标：用作遮罩、填当前文字色，与内置图标一样随主题与激活态变色。 */
-function PluginViewIcon({ src }: { src?: string | null }) {
-  if (!src) return <Puzzle className="size-[1.125rem]" />
-  return (
-    <span
-      aria-hidden="true"
-      className="size-[1.125rem] bg-current"
-      style={{
-        maskImage: `url("${src}")`,
-        maskSize: "contain",
-        maskRepeat: "no-repeat",
-        maskPosition: "center",
-      }}
-    />
   )
 }
 
@@ -190,53 +190,43 @@ export function FooterNav() {
 }
 
 /**
- * Desktop activity bar: a fixed column left of the sidebar that stays visible
- * when the sidebar collapses. Top: sidebar toggle and views; bottom: the settings
- * gear. Device monitor and adding a project live in the project list header.
+ * 桌面活动栏：侧栏左边常驻的一列，侧栏收起也在。上面是各视图，底部是告警与设置。
+ * macOS 窗口按钮压在左上角，顶部让出一格作拖拽区；其他系统左上角没有东西，图标从顶上排起。
  */
 export const ActivityBar = memo(function ActivityBar() {
   useSettingsViewSync()
-  const tTitleBar = useTranslations("Folder.folderTitleBar")
   const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
-  const toggleSidebar = useAppUiStore((state) => state.toggleSidebar)
   const { isMac } = usePlatform()
-  // The macOS traffic lights sit over the top cell, so the toggle moves down.
-  const macTrafficLights = isMac && hasNativeWindowChrome()
-
-  const toggleLabel = tTitleBar(sidebarOpen ? "hideSidebar" : "showSidebar")
-  const toggleButton = (
-    <Button
-      variant="ghost"
-      size="icon"
-      className={ICON_BUTTON}
-      onClick={toggleSidebar}
-      title={tTitleBar("withShortcut", {
-        label: toggleLabel,
-        shortcut: commandHint("toggle_sidebar"),
-      })}
-      aria-label={toggleLabel}
-    >
-      <PanelLeft className="size-[1.125rem]" />
-    </Button>
-  )
+  const macInset = isMac && hasNativeWindowChrome()
 
   return (
     <div
       data-activity-bar
-      className="flex h-full w-12 shrink-0 flex-col items-center border-r border-border/50 ws-chrome-border ws-surface-sidebar select-none"
+      className="flex h-full w-12 shrink-0 flex-col ws-surface-sidebar select-none"
     >
+      {macInset ? (
+        <div data-berth-drag-region className="h-10 w-full shrink-0" />
+      ) : null}
       <div
-        data-berth-drag-region
-        className="flex h-10 w-full shrink-0 items-center justify-center border-b border-border/50 ws-chrome-border"
+        className={cn(
+          "flex min-h-0 w-full flex-1 flex-col items-center",
+          // 侧栏收起后直接挨着内容区，才需要一条线
+          !sidebarOpen && "border-r border-border/50 ws-chrome-border"
+        )}
       >
-        {macTrafficLights ? null : toggleButton}
-      </div>
-      <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto no-scrollbar py-2">
-        {macTrafficLights ? toggleButton : null}
-        <SidebarViewNav />
-      </div>
-      <div className="flex w-full shrink-0 flex-col items-center gap-1.5 pb-2">
-        <FooterNav />
+        <div
+          className={cn(
+            "flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto no-scrollbar",
+            // 从顶上排起时，第一个图标与侧栏顶栏（h-10）的按钮对齐
+            macInset ? "py-1.5" : "py-0.5"
+          )}
+        >
+          <SidebarViewNav />
+        </div>
+        <div className="flex w-full shrink-0 flex-col items-center gap-1.5 pt-1.5 pb-2">
+          <StatusBarAlerts className={ICON_BUTTON} />
+          <FooterNav />
+        </div>
       </div>
     </div>
   )

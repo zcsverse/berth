@@ -1096,12 +1096,14 @@ fn is_real_directory(path: &Path) -> bool {
 /// 登记的开销，也没有「新目录登记前子目录已建好」的竞态。inotify（Linux）只能逐目录登记。
 const NATIVE_RECURSIVE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 /// inotify 每个根最多登记这么多目录：给其他项目与其他程序留出配额（默认每用户 65536）。
-/// ponytail: 由浅到深登记，超出后更深的目录收不到事件，只能等整树刷新；真遇到再按访问热度挑目录。
+/// ponytail: 超出后其余目录（先是嵌套仓库里较深的）收不到事件，只能等整树刷新；名额占满后新建的
+/// 目录也登记不上。真遇到再腾出嵌套仓库占的名额。
 const MAX_WATCH_DIRS_PER_ROOT: usize = 16_384;
 
 /// `start`（含）以下要监听的目录，任意深度，跳过 `node_modules` / `target` / `.git` 对象库等：
 /// 监听范围与文件树显示几层无关。由浅到深，最多 `limit` 个，够数就停：登记不下的不必遍历
-/// （家目录有十几万个目录），名额也先给浅层目录。`entries` 给出时顺带收集 `start` 以下的
+/// （家目录有十几万个目录），名额也先给浅层目录。里面自带 `.git` 的目录（子模块、克隆来的第三方
+/// 仓库）等项目自己的登记完再往下走，免得它们的运行记录之类把名额占满。`entries` 给出时顺带收集 `start` 以下的
 /// 全部条目（不含 `start`），最多比批次上限多一条（再多批次本就溢出成整树刷新）。不跟随软链接。
 fn walk_watch_directories(
     root: &Path,
@@ -1110,11 +1112,19 @@ fn walk_watch_directories(
     mut entries: Option<&mut Vec<PathBuf>>,
 ) -> Vec<PathBuf> {
     let mut directories = vec![start.to_path_buf()];
+    // 嵌套仓库本身照常登记，它的下级先记在这里；`None` 表示已轮到它们，不再分先后。
+    let mut nested = Some(Vec::new());
     let mut next = 0;
     while next < directories.len() {
-        let children = std::fs::read_dir(&directories[next]);
+        let children = std::fs::read_dir(&directories[next])
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        let is_nested_repo =
+            next > 0 && children.iter().any(|entry| entry.file_name() == ".git");
         next += 1;
-        for entry in children.into_iter().flatten().filter_map(Result::ok) {
+        for entry in children {
             let path = entry.path();
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             if is_dir && should_skip_workspace_watch_directory(&path, root) {
@@ -1126,11 +1136,19 @@ fn walk_watch_directories(
                 }
             }
             if is_dir {
+                if let Some(nested) = nested.as_mut().filter(|_| is_nested_repo) {
+                    nested.push(path);
+                    continue;
+                }
                 if directories.len() >= limit {
                     return directories;
                 }
                 directories.push(path);
             }
+        }
+        if next == directories.len() {
+            directories.extend(nested.take().unwrap_or_default());
+            directories.truncate(limit);
         }
     }
     directories
@@ -3198,6 +3216,28 @@ mod tests {
             directories,
             vec![root.clone(), root.join("a"), root.join("b"), root.join("c")]
         );
+    }
+
+    #[test]
+    fn nested_repositories_only_get_what_the_project_leaves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+        std::fs::create_dir_all(root.join(".git/refs")).expect("create project repo");
+        std::fs::create_dir_all(root.join("src/a/b/c/d")).expect("create own directories");
+        for run in 0..20 {
+            std::fs::create_dir_all(root.join(format!("vendor/lib/runs/{run}"))).expect("run");
+        }
+        // 子模块的 `.git` 是文件
+        std::fs::write(root.join("vendor/lib/.git"), b"gitdir: x").expect("write .git");
+
+        let limited = walk_watch_directories(&root, &root, 12, None);
+        assert_eq!(limited.len(), 12);
+        assert!(limited.contains(&root.join("src/a/b/c/d")));
+        assert!(limited.contains(&root.join("vendor/lib/runs")));
+
+        // 名额够时一个不少
+        let all = walk_watch_directories(&root, &root, WATCH_WALK_LIMIT, None);
+        assert!((0..20).all(|run| all.contains(&root.join(format!("vendor/lib/runs/{run}")))));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 use super::*;
 use berth_term_proto::{
-    encode_frame, FrameDecoder, RenameWindowResponse, ResizeWindowResponse, SelectLayoutResponse,
-    SelectWindowResponse, WindowTarget,
+    encode_frame, FrameDecoder, LayoutName, ResizeWindowResponse, WindowTarget,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -40,49 +39,10 @@ async fn write_response(stream: &mut tokio::io::DuplexStream, response: Response
 }
 
 #[tokio::test]
-async fn window_mutation_methods_send_typed_requests() {
+async fn window_resize_sends_typed_request() {
     let (client_stream, mut server_stream) = tokio::io::duplex(4096);
     let window = window(TransportClient::spawn(client_stream));
     let proto_target = WindowTarget::with_window(alpha(), 2);
-
-    let rename = tokio::spawn({
-        let window = window.clone();
-        async move { window.rename("logs").await }
-    });
-    match read_request(&mut server_stream).await {
-        Request::RenameWindow(request) => {
-            assert_eq!(request.target, proto_target);
-            assert_eq!(request.name, "logs");
-        }
-        request => panic!("expected rename-window, got {request:?}"),
-    }
-    write_response(
-        &mut server_stream,
-        Response::RenameWindow(RenameWindowResponse {
-            target: proto_target.clone(),
-        }),
-    )
-    .await;
-    rename.await.expect("rename task").expect("rename succeeds");
-
-    let select = tokio::spawn({
-        let window = window.clone();
-        async move { window.select().await }
-    });
-    assert_eq!(
-        read_request(&mut server_stream).await,
-        Request::SelectWindow(SelectWindowRequest {
-            target: proto_target.clone()
-        })
-    );
-    write_response(
-        &mut server_stream,
-        Response::SelectWindow(SelectWindowResponse {
-            target: proto_target.clone(),
-        }),
-    )
-    .await;
-    select.await.expect("select task").expect("select succeeds");
 
     let resize = tokio::spawn({
         let window = window.clone();
@@ -105,26 +65,6 @@ async fn window_mutation_methods_send_typed_requests() {
     )
     .await;
     resize.await.expect("resize task").expect("resize succeeds");
-
-    let layout = tokio::spawn({
-        let window = window.clone();
-        async move { window.select_layout(LayoutName::Tiled).await }
-    });
-    assert_eq!(
-        read_request(&mut server_stream).await,
-        Request::SelectLayout(SelectLayoutRequest {
-            target: SelectLayoutTarget::Window(proto_target.clone()),
-            layout: LayoutName::Tiled,
-        })
-    );
-    write_response(
-        &mut server_stream,
-        Response::SelectLayout(SelectLayoutResponse {
-            layout: LayoutName::Tiled,
-        }),
-    )
-    .await;
-    layout.await.expect("layout task").expect("layout succeeds");
 }
 
 #[tokio::test]

@@ -4,8 +4,7 @@ Public, daemon-backed Rust SDK for the Berth terminal runtime.
 
 Drives sessions, windows, and panes through typed handles over local IPC — no
 TTY scraping and no string-formatted commands. Snapshots, send-keys,
-wait-for-text, output streams, and `EnsureSession` bootstrap are the primary
-primitives.
+output streams, and `EnsureSession` bootstrap are the primary primitives.
 
 ## Usage
 
@@ -31,7 +30,6 @@ async fn main() -> berth_term_sdk::Result<()> {
 
     let pane = session.pane(0, 0);
     pane.send_text("printf 'ready\\n'\\n").await?;
-    pane.wait_for_text("ready").await?;
 
     let logs = session.new_window_with().name("logs").detached(true).await?;
     assert!(logs.exists().await?);
@@ -49,7 +47,7 @@ async fn main() -> berth_term_sdk::Result<()> {
 - Typed handles: `Session`, `Window`, `Pane`.
 - `Session::window(index)` — lazy handle for a window slot;
   `Session::new_window()` creates one now.
-- `Pane::send_text`, `Pane::wait_for_text`, `Pane::snapshot`, plus streams and
+- `Pane::send_text`, `Pane::snapshot`, plus streams and
 events for incremental output.
 
 The SDK is a peer of the local IPC layer, not a wrapper around daemon

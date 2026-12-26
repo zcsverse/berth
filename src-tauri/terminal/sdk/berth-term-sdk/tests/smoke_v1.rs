@@ -82,7 +82,7 @@ async fn daemon_backed_sdk_happy_path_cleans_tmp_socket_lock_daemon_and_child() 
     pane.send_text(format!("printf '{MARKER}\\n'\n")).await?;
     wait_for_output_marker(&mut output, MARKER.as_bytes()).await?;
     drop(output);
-    pane.wait_for_text(MARKER).await?;
+    common::wait_for_text(&pane, MARKER).await?;
     assert!(pane.snapshot().await?.visible_text().contains(MARKER));
 
     terminal.shutdown().await?;

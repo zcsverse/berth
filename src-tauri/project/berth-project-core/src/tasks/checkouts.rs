@@ -1,5 +1,5 @@
 //! 项目的各个工作目录：主项目、空间里的其他成员、git worktree，含已经删掉的 worktree。
-//! 会话按启动目录归到其中一个；CLI `berth session list`、首页用量、知识整理共用。
+//! 会话按启动目录归到其中一个；CLI `berth session list`、知识整理共用。
 
 use std::fs;
 use std::path::{Path, PathBuf};

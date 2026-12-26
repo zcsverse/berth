@@ -1,11 +1,21 @@
 import { StrictMode, useEffect, useState } from "react"
-import { act, fireEvent, render, screen, within } from "@testing-library/react"
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { DirectoryEntry } from "@/lib/types"
-import { DirectoryBrowserDialog } from "./directory-browser-dialog"
+import {
+  DirectoryBrowserDialog,
+  type BrowseDirectory,
+} from "./directory-browser-dialog"
 
 // Only the two filesystem reads the dialog performs are mocked; path-utils is
 // left real so the production parentFsPath logic is exercised end to end.
@@ -31,7 +41,13 @@ let setOpenExternal: (open: boolean) => void = () => {}
 
 // Controlled wrapper so cancelling actually flips `open` (the parent owns it),
 // which is what invalidates an in-flight confirm in the production code.
-function Harness({ initialPath }: { initialPath?: string }) {
+function Harness({
+  initialPath,
+  browse,
+}: {
+  initialPath?: string
+  browse?: BrowseDirectory
+}) {
   const [open, setOpen] = useState(true)
   useEffect(() => {
     setOpenExternal = setOpen
@@ -46,6 +62,7 @@ function Harness({ initialPath }: { initialPath?: string }) {
         }}
         onSelect={onSelect}
         initialPath={initialPath}
+        browse={browse}
       />
     </NextIntlClientProvider>
   )
@@ -70,6 +87,32 @@ beforeEach(() => {
 })
 
 describe("DirectoryBrowserDialog", () => {
+  it("browses another device and stays open with the reason when adding fails", async () => {
+    const browse = vi.fn(async (path: string | null) => ({
+      path: path ?? "/home/peer",
+      entries: path ? [] : [dir("shop", "/home/peer/shop", true)],
+    }))
+    onSelect.mockRejectedValueOnce(new Error("no such directory"))
+    render(<Harness browse={browse} />)
+    await screen.findByText("shop")
+
+    const input = screen.getByDisplayValue("/home/peer")
+    fireEvent.change(input, { target: { value: "/srv/app" } })
+    const select = screen.getByRole("button", { name: "Select" })
+    fireEvent.click(select)
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "no such directory"
+    )
+    expect(onOpenChange).not.toHaveBeenCalled()
+    // 能不能列由对方决定，确认前不替它判断，也不碰本机目录
+    expect(browse).toHaveBeenCalledTimes(1)
+    expect(api.listDirectoryEntries).not.toHaveBeenCalled()
+
+    fireEvent.click(select)
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(onSelect).toHaveBeenLastCalledWith("/srv/app")
+  })
+
   it("pre-fills the initial path and confirms it without a tree click", async () => {
     api.listDirectoryEntries.mockResolvedValue([
       dir("work", "/home/me/work", true),

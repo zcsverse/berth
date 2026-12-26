@@ -105,11 +105,8 @@ mod status_ranges;
 #[cfg_attr(windows, allow(dead_code))]
 mod terminal;
 #[cfg(test)]
-mod test_env;
-#[cfg(test)]
 mod test_shell;
 #[cfg(any(unix, windows))]
-mod tmux_shim;
 #[cfg(unix)]
 mod unix_socket;
 #[cfg(any(unix, windows))]

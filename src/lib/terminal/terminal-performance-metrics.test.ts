@@ -36,7 +36,6 @@ describe("terminal performance metrics", () => {
 
     metrics.recordTerminalResize("terminal-2", "spawn", "requested")
     metrics.recordTerminalResize("terminal-2", "spawn", "applied")
-    metrics.recordTerminalResize("terminal-2", "spawn", "duplicate")
     metrics.recordTerminalResync("terminal-2", "spawn")
     metrics.recordTerminalDroppedBytes("terminal-2", "spawn", 7)
 
@@ -44,7 +43,6 @@ describe("terminal performance metrics", () => {
       expect.objectContaining({
         resizeRequests: 1,
         resizeApplied: 1,
-        duplicateResizes: 1,
         resyncs: 1,
         droppedBytes: 7,
       }),

@@ -623,33 +623,6 @@ pub async fn update_folder_path(
     Ok(Some(detail_of(conn, active.update(conn).await?).await?))
 }
 
-pub async fn update_folder_default_agent(
-    conn: &DatabaseConnection,
-    folder_id: i32,
-    default_agent_type: Option<AgentType>,
-) -> Result<Option<FolderDetail>, DbError> {
-    let row = folder::Entity::find_by_id(folder_id)
-        .filter(folder::Column::DeletedAt.is_null())
-        .one(conn)
-        .await?;
-
-    let Some(row) = row else {
-        return Ok(None);
-    };
-
-    // Serialize AgentType to its snake_case wire form (e.g. "claude_code").
-    // Mirrors `parse_agent_type`'s round-trip through serde_json.
-    let serialized = default_agent_type
-        .map(|t| serde_json::to_value(t).ok())
-        .and_then(|v| v.and_then(|val| val.as_str().map(|s| s.to_string())));
-
-    let mut active = row.into_active_model();
-    active.default_agent_type = Set(serialized);
-    active.updated_at = Set(Utc::now());
-    let updated = active.update(conn).await?;
-    Ok(Some(detail_of(conn, updated).await?))
-}
-
 pub async fn list_folders(conn: &DatabaseConnection) -> Result<Vec<FolderHistoryEntry>, DbError> {
     let rows = folder::Entity::find()
         .filter(folder::Column::DeletedAt.is_null())
@@ -782,36 +755,6 @@ pub async fn list_live_chat_folder_paths(
         .await?;
 
     Ok(rows.into_iter().map(|m| m.path).collect())
-}
-
-/// 按 folder 顺序给它们所属的项目排序（同项目的多个 folder 取第一次出现的位置）。
-pub async fn reorder_folders(conn: &DatabaseConnection, ids: Vec<i32>) -> Result<(), DbError> {
-    let projects: HashMap<i32, Option<i32>> = folder::Entity::find()
-        .filter(folder::Column::Id.is_in(ids.iter().copied()))
-        .all(conn)
-        .await?
-        .into_iter()
-        .map(|f| (f.id, f.project_id))
-        .collect();
-    let mut ordered: Vec<i32> = Vec::new();
-    for project_id in ids
-        .iter()
-        .filter_map(|id| projects.get(id).copied().flatten())
-    {
-        if !ordered.contains(&project_id) {
-            ordered.push(project_id);
-        }
-    }
-    let now = Utc::now();
-    for (idx, project_id) in ordered.into_iter().enumerate() {
-        conn.execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "UPDATE project SET sort_order = ?, updated_at = ? WHERE id = ?",
-            [(idx as i32 + 1).into(), now.into(), project_id.into()],
-        ))
-        .await?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

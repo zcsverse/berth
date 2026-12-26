@@ -56,6 +56,7 @@ impl TextCache {
             .map_err(|_| rusqlite::Error::InvalidPath(path.to_owned()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA journal_size_limit=1048576;
              PRAGMA synchronous=NORMAL;
              PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS texts(

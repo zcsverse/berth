@@ -35,7 +35,7 @@ fn revision_from_details_is_never_zero() {
 
 #[test]
 fn parse_details_line_handles_empty_optional_fields() {
-    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t\t\t\t\t\t\t\t/tmp";
+    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t\t\t\t\t\t\t\t\t/tmp";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(details.pane_id.unwrap().to_string(), "%2");
     assert_eq!(details.pid, Some(1234));
@@ -66,7 +66,7 @@ fn parse_details_line_returns_default_for_blank_or_short_input() {
 
 #[test]
 fn parse_details_line_preserves_tabs_inside_current_path() {
-    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t\t\t\t\t\t\t\t/tmp/odd\tdir\twith\ttabs";
+    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t\t\t\t\t\t\t\t\t/tmp/odd\tdir\twith\ttabs";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(
         details.current_path.as_deref(),
@@ -77,7 +77,7 @@ fn parse_details_line_preserves_tabs_inside_current_path() {
 #[test]
 fn parse_details_line_decodes_sticky_lifecycle_fields_without_env() {
     let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tprintf\x1falpha%09beta%25\
-             \t3\t5\t7\t\t\t\t\t\t\t\t\t/tmp/start";
+             \t3\t5\t7\t\t\t\t\t\t\t\t\t\t/tmp/start";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(
         details.start_command.as_deref(),
@@ -92,7 +92,7 @@ fn parse_details_line_decodes_sticky_lifecycle_fields_without_env() {
 #[test]
 fn parse_details_line_decodes_tmux_quoted_shell_command() {
     let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\"sleep 60\"\
-             \t3\t5\t7\t\t\t\t\t\t\t\t\t/tmp/start";
+             \t3\t5\t7\t\t\t\t\t\t\t\t\t\t/tmp/start";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(
         details.start_command.as_deref(),
@@ -103,10 +103,11 @@ fn parse_details_line_decodes_tmux_quoted_shell_command() {
 #[test]
 fn parse_details_line_decodes_agent_signal_fields() {
     let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\
-             \tattention\t1790000000\tnormal\t42\tturn done: 通知\tpi s1 42\tclaude\t/repo-wt\t/tmp";
+             \tattention\t1790000000\tnormal\t42\tturn done: 通知\tpi s1 42\tclaude\t/repo-wt\t✳ 修复登录\t/tmp";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(details.foreground_command.as_deref(), Some("claude"));
     assert_eq!(details.foreground_path.as_deref(), Some("/repo-wt"));
+    assert_eq!(details.title.as_deref(), Some("✳ 修复登录"));
     assert_eq!(details.agent.state, "attention");
     assert_eq!(details.agent.changed_at, Some(1_790_000_000));
     assert_eq!(details.agent.progress_state, "normal");
@@ -116,14 +117,15 @@ fn parse_details_line_decodes_agent_signal_fields() {
     assert_eq!(details.current_path.as_deref(), Some("/tmp"));
 
     // 旧 daemon 不认识这些变量，展开为空串。
-    let old = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t\t\t\t\t\t\t\t/tmp";
+    let old = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t\t\t\t\t\t\t\t\t/tmp";
     let details = parse_details_line(old).expect("parses");
     assert_eq!(details.agent, crate::PaneAgentSignal::default());
 }
 
 #[test]
 fn parse_details_line_rejects_malformed_encoded_command() {
-    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tbad%XX\t1\t1\t1\t\t\t\t\t\t\t\t\t/tmp";
+    let line =
+        "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tbad%XX\t1\t1\t1\t\t\t\t\t\t\t\t\t\t/tmp";
     assert!(parse_details_line(line).is_err());
 }
 
@@ -268,13 +270,13 @@ fn pane_size_uses_details_when_present() {
 
 #[test]
 fn parse_details_line_rejects_malformed_pane_id_prefix() {
-    let line = "no-prefix\t1\t0\t\t\t1\t1\t0\t0\t1\t0\t0\t0\t\t0\t0\t0\t\t\t\t\t\t\t\t\t/tmp";
+    let line = "no-prefix\t1\t0\t\t\t1\t1\t0\t0\t1\t0\t0\t0\t\t0\t0\t0\t\t\t\t\t\t\t\t\t\t/tmp";
     assert!(parse_details_line(line).is_err());
 }
 
 #[test]
 fn parse_details_line_treats_unset_cursor_visibility_as_visible() {
-    let line = "%1\t1\t0\t\t\t1\t1\t0\t0\t\t0\t0\t0\t\t0\t0\t0\t\t\t\t\t\t\t\t\t/tmp";
+    let line = "%1\t1\t0\t\t\t1\t1\t0\t0\t\t0\t0\t0\t\t0\t0\t0\t\t\t\t\t\t\t\t\t\t/tmp";
     let details = parse_details_line(line).expect("parses");
     assert!(details.cursor_visible);
 }
@@ -508,7 +510,7 @@ async fn stable_info_probe(displayed_id: &str) -> (crate::Result<InfoSnapshot>, 
         crate::transport::TransportClient::spawn(stream),
     );
     let details = format!(
-        "{displayed_id}\t1234\t0\t\t\t80\t24\t0\t0\t1\t0\t0\t0\tsh\t7\t2\t3\t\t\t\t\t\t\t\t\t/tmp"
+        "{displayed_id}\t1234\t0\t\t\t80\t24\t0\t0\t1\t0\t0\t0\tsh\t7\t2\t3\t\t\t\t\t\t\t\t\t\t/tmp"
     );
     let server = tokio::spawn(async move {
         let mut decoder = FrameDecoder::new();
@@ -607,16 +609,4 @@ async fn guarded_handle_rejects_unguarded_slot_operations() {
         .await
         .expect("guarded title must not query an unguarded slot");
     assert!(matches!(title, Err(TerminalError::Unsupported { .. })));
-
-    #[cfg(feature = "available")]
-    {
-        assert!(matches!(
-            pane.scroll_history(crate::PaneScrollDirection::Up).await,
-            Err(TerminalError::Unsupported { .. })
-        ));
-        assert!(matches!(
-            pane.cancel_copy_mode().await,
-            Err(TerminalError::Unsupported { .. })
-        ));
-    }
 }

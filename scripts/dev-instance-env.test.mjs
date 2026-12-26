@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -79,6 +80,7 @@ test("dev GUI uses its own assets, database, endpoints and not its parent's pane
   assert.equal(env.BERTH_DATA_FILE, "berth-dev.db")
   assert.equal(env.BERTH_GUI_ENDPOINT, join(f.runtime, "berth-dev", "gui"))
   assert.equal(env.BERTH_TMPDIR, join(f.runtime, "berth-dev"))
+  assert.ok(existsSync(env.BERTH_TMPDIR))
   assert.equal(env.BERTH, undefined)
 })
 

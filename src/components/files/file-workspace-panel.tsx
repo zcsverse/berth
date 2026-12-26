@@ -48,9 +48,9 @@ const LazyPluginTabPage = lazy(() =>
     default: m.PluginTabPage,
   }))
 )
-const LazyDevicesOverviewPage = lazy(() =>
-  import("@/components/devices/devices-overview-page").then((m) => ({
-    default: m.DevicesOverviewPage,
+const LazyDevicePage = lazy(() =>
+  import("@/components/devices/device-page").then((m) => ({
+    default: m.DevicePage,
   }))
 )
 const LazyBrowserWorkspaceView = lazy(() =>
@@ -64,21 +64,17 @@ const LazyHubSharedNoteViewer = lazy(() =>
   }))
 )
 const LazyTodoEditorTab = lazy(() =>
-  import("@/components/project-management/berth-tasks/todo-editor-tab").then(
-    (m) => ({
-      default: m.TodoEditorTab,
-    })
-  )
+  import("@/components/todos/todo-editor-tab").then((m) => ({
+    default: m.TodoEditorTab,
+  }))
 )
 const LazyGlobalThreadPanel = lazy(() =>
-  import("@/components/project-management/group/global-thread-panel").then(
-    (m) => ({
-      default: m.GlobalThreadPanel,
-    })
-  )
+  import("@/components/experts/global-thread-panel").then((m) => ({
+    default: m.GlobalThreadPanel,
+  }))
 )
 const LazyExpertEditorTab = lazy(() =>
-  import("@/components/project-management/group/expert-editor").then((m) => ({
+  import("@/components/experts/expert-editor").then((m) => ({
     default: m.ExpertEditor,
   }))
 )
@@ -267,7 +263,7 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     if (!visible) return null
     return (
       <Suspense fallback={viewerFallback}>
-        <LazyDevicesOverviewPage key={activeFileTab.id} />
+        <LazyDevicePage key={activeFileTab.id} />
       </Suspense>
     )
   }

@@ -1,3 +1,8 @@
+---
+name: excalidraw
+description: 画示意图、架构图、流程图，或修改 .excalidraw 画板时读。
+---
+
 # Excalidraw：画图与图库
 
 用 Excalidraw 画示意图、架构图、流程图、论文方法图，或按参考图重画。产物是项目里可继续编辑的

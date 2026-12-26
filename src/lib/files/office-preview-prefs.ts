@@ -1,8 +1,5 @@
 // Whether to auto-open a live preview when an agent produces an office file
-// (.docx/.xlsx/.pptx) in the workspace. Persisted in localStorage; defaults to
-// ON now that the file-lock contention that made it disruptive is fixed (the
-// preview uses the plugin's long-lived watch/1 server instead of re-reading the
-// file on every change).
+// (.docx/.xlsx/.pptx) in the workspace. Persisted in localStorage; defaults to ON.
 
 import { useEffect, useState } from "react"
 

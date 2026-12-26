@@ -76,6 +76,9 @@ if [ -f "$root/electron/package.json" ]; then
     fi
   done
 
+  # 终端服务要求这个目录存在（运行时目录重启后会被清空）；不存在就报错，不会退回正式版的位置。
+  mkdir -p -m 700 -- "$BERTH_TMPDIR"
+
   # $BERTH 比 BERTH_TMPDIR 优先：只继承当前 dev socket 下的 pane 身份。
   socket=${BERTH-}
   socket=${socket%%,*}

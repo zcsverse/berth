@@ -233,7 +233,9 @@ export function RemoteAccessSettingsSection() {
     [primaryPairUrl]
   )
 
-  const enabled = status?.settings.enabled ?? true
+  // 没设密码时宿主不监听，开关跟着实际状态走
+  const hasPassword = status?.hasPassword ?? false
+  const enabled = hasPassword && (status?.settings.enabled ?? true)
   const interfaces = status?.interfaces ?? []
   const sessions = status?.sessions ?? []
 
@@ -248,7 +250,7 @@ export function RemoteAccessSettingsSection() {
           <Switch
             aria-label={t("enabled")}
             checked={enabled}
-            disabled={saving}
+            disabled={saving || !hasPassword}
             onCheckedChange={(checked) => void save({ enabled: checked })}
           />
         )}

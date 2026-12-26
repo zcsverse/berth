@@ -40,6 +40,10 @@ pub struct HostView {
     pub main_window: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
     pub terminal_manager:
         Arc<dyn Fn() -> Option<crate::terminal::manager::TerminalManager> + Send + Sync>,
+    /// 待办与本机的组网身份；测试里没有。
+    pub hub_sync: Option<Arc<berth_mesh::HubSyncEngine>>,
+    /// 空间或项目变了：同步到 Hub 的空间地址簿，与界面里改动后相同。
+    pub projects_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl HostView {
@@ -49,6 +53,11 @@ impl HostView {
     ) -> Self {
         Self {
             main_window: Arc::new(main_window),
+            hub_sync: Some(core.hub_sync.clone()),
+            projects_changed: {
+                let core = core.clone();
+                Arc::new(move || crate::commands::hub_sync::schedule_local_device_projects_reconcile(&core))
+            },
             terminal_manager: Arc::new(move || Some(core.terminals.clone_ref())),
         }
     }
@@ -344,7 +353,7 @@ fn entry_from_detail(detail: crate::models::FolderDetail) -> ProjectEntry {
     }
 }
 
-fn app_error_to_kind(error: crate::app_error::AppCommandError) -> (ErrorKind, String) {
+pub(super) fn app_error_to_kind(error: crate::app_error::AppCommandError) -> (ErrorKind, String) {
     let message = error.message.clone();
     use crate::app_error::AppErrorCode as Code;
     match error.code {

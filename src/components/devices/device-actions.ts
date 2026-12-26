@@ -14,52 +14,78 @@ import {
   deviceNode,
   deviceRequest,
   ensureSshKey,
+  getDeviceProbeConfig,
+  localDevice,
   notifyDevicesChanged,
   selfUpdateDevice,
+  setDeviceProbeConfig,
   showDeviceProject,
   useDevicesPanelStore,
   useDeviceSnapshotStore,
   type Device,
+  type DeviceProbeConfig,
 } from "@/lib/devices"
 import { DEVICES_TAB_ID } from "@/lib/files/file-workspace-tab"
 import { devicePath } from "@/lib/transport/device"
 import { createAndOpenPrimaryTerminal } from "@/lib/terminal/create-and-open-primary-terminal"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
-import { useAppUiStore } from "@/stores/app-ui-store"
 
-/** 在中心阅读区打开（或激活）单实例多机设备面板，并定位到指定设备。 */
-export function openDevicesOverviewTab(
-  deviceId?: number,
-  title = "Devices"
-): void {
-  if (deviceId != null) {
-    useDevicesPanelStore.setState({ selected: deviceId })
-  }
+/** 设备名；0 为本机。 */
+export function deviceName(deviceId: number): string {
+  const { local, devices } = useDeviceSnapshotStore.getState()
+  return (
+    (deviceId === 0
+      ? local?.host
+      : devices.find((item) => item.id === deviceId)?.name) ?? ""
+  )
+}
+
+/** 在中心阅读区打开这台设备的页面；所有设备共用一个标签，标签名跟着设备走。 */
+export function openDevicePage(deviceId: number): void {
+  useDevicesPanelStore.setState({ selected: deviceId })
+  const title = deviceName(deviceId)
   const fileStore = useWorkspaceFileStore.getState()
-  if (!fileStore.fileTabs.some((tab) => tab.id === DEVICES_TAB_ID)) {
-    fileStore.insertFileTab({
-      id: DEVICES_TAB_ID,
-      folderId: null,
-      kind: "devices",
-      lifetime: "global",
-      title,
-      description: title,
-      path: null,
-      readonly: true,
-      loading: false,
-      saveState: "idle",
-      saveError: null,
-    })
-  }
+  fileStore.insertFileTab({
+    id: DEVICES_TAB_ID,
+    folderId: null,
+    kind: "devices",
+    lifetime: "global",
+    title,
+    description: title,
+    path: null,
+    readonly: true,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+  })
+  fileStore.setFileTabs((tabs) =>
+    tabs.map((tab) =>
+      tab.id === DEVICES_TAB_ID ? { ...tab, title, description: title } : tab
+    )
+  )
   fileStore.setActiveFileTabId(DEVICES_TAB_ID)
-  // 被「空间」首页盖着时让位
-  useAppUiStore.setState({ projectHomeOver: null })
   useWorkspaceLayoutStore.getState().selectWorkspaceTab({
     kind: "file",
     id: DEVICES_TAB_ID,
     type: "devices",
   })
+}
+
+/** 保存设备探针配置的一部分，其余部分照磁盘上现有的留着。 */
+export async function saveProbeConfig(
+  deviceId: number,
+  patch: Partial<DeviceProbeConfig>
+): Promise<void> {
+  const current = await getDeviceProbeConfig(deviceId)
+  await setDeviceProbeConfig(deviceId, { ...current, ...patch })
+  await reloadProbeConfigs()
+}
+
+/** 探针配置改动后重读本机与各设备。 */
+export async function reloadProbeConfigs(): Promise<void> {
+  notifyDevicesChanged()
+  useDeviceSnapshotStore.setState({ local: await localDevice() })
 }
 
 async function openHostTerminal(
@@ -188,6 +214,13 @@ export async function listRemoteDirs(
     throw new Error(reply.error.message)
   }
   return reply.result
+}
+
+/** 按对方的分隔符拼子目录。 */
+export function joinRemotePath(base: string, child: string): string {
+  const sep = base.includes("\\") ? "\\" : "/"
+  const cleanBase = base.replace(/[\\/]+$/, "")
+  return cleanBase ? `${cleanBase}${sep}${child}` : `${sep}${child}`
 }
 
 /** 远端桌面端下载安装的上限。 */

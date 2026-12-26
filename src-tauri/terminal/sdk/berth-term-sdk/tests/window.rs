@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use berth_term_proto::{
     encode_frame, FrameDecoder, HasSessionRequest, ListPanesRequest, ListWindowsRequest,
-    NewWindowRequest, Request, Response, WindowListEntry, WindowTarget,
+    NewWindowRequest, PaneTarget, Request, Response, SplitDirection, SplitWindowRequest,
+    SplitWindowTarget, WindowListEntry, WindowTarget,
 };
 use berth_term_sdk::{
-    EnsureSession, SessionName, SplitDirection, TerminalClientBuilder, TerminalError,
-    WindowCloseOutcome, WindowRef,
+    EnsureSession, PaneRef, SessionName, TerminalClientBuilder, TerminalError, WindowCloseOutcome,
+    WindowRef,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -45,10 +46,7 @@ async fn session_new_window_creates_live_window_and_selects_it_by_default() -> T
     assert!(window.exists().await?);
     let panes = window.panes().await?;
     assert_eq!(panes.len(), 1);
-    assert_eq!(
-        panes[0].target,
-        berth_term_sdk::PaneRef::new(alpha.clone(), 1, 0)
-    );
+    assert_eq!(panes[0].target, PaneRef::new(alpha.clone(), 1, 0));
     let windows = raw_list_windows(harness.socket_path(), alpha).await?;
     assert!(windows
         .iter()
@@ -142,11 +140,9 @@ async fn session_new_window_builder_runs_shell_and_spawn_commands() -> TestResul
         ))
         .await?;
     let shell_pane = session.pane(shell_window.target().window_index, 0);
-    shell_pane.wait_for_text(shell_marker).await?;
-    shell_pane.wait_for_text(cwd_marker).await?;
-    shell_pane
-        .wait_for_text(format!("{env_marker}:env-ok"))
-        .await?;
+    common::wait_for_text(&shell_pane, shell_marker).await?;
+    common::wait_for_text(&shell_pane, cwd_marker).await?;
+    common::wait_for_text(&shell_pane, &format!("{env_marker}:env-ok")).await?;
 
     let spawn_marker = "sdk_new_window_spawn_ready";
     let spawn_window = session
@@ -158,10 +154,11 @@ async fn session_new_window_builder_runs_shell_and_spawn_commands() -> TestResul
             format!("printf '{spawn_marker}\\n'; cat"),
         ])
         .await?;
-    session
-        .pane(spawn_window.target().window_index, 0)
-        .wait_for_text(spawn_marker)
-        .await?;
+    common::wait_for_text(
+        &session.pane(spawn_window.target().window_index, 0),
+        spawn_marker,
+    )
+    .await?;
 
     let direct_marker = "sdk_new_window_direct_single_argv_ready";
     let direct_script = workdir.join("single argv script");
@@ -177,10 +174,11 @@ async fn session_new_window_builder_runs_shell_and_spawn_commands() -> TestResul
         .detached(true)
         .spawn([direct_script.to_string_lossy().to_string()])
         .await?;
-    session
-        .pane(direct_window.target().window_index, 0)
-        .wait_for_text(direct_marker)
-        .await?;
+    common::wait_for_text(
+        &session.pane(direct_window.target().window_index, 0),
+        direct_marker,
+    )
+    .await?;
 
     harness.finish().await
 }
@@ -232,13 +230,16 @@ async fn window_split_info_pane_listing_ids_and_idempotent_close_use_daemon_path
     let window_id = window.id().await?.expect("window 1 is listed");
     let initial_panes = window.panes().await?;
     assert_eq!(initial_panes.len(), 1);
-    assert_eq!(
-        initial_panes[0].target,
-        berth_term_sdk::PaneRef::new(alpha.clone(), 1, 0)
-    );
+    assert_eq!(initial_panes[0].target, PaneRef::new(alpha.clone(), 1, 0));
 
-    let split_pane = session.pane(1, 0).split(SplitDirection::Down).await?;
-    let split_pane_ref = split_pane.target().clone();
+    let split_pane_ref = PaneRef::from(
+        raw_split(
+            harness.socket_path(),
+            PaneTarget::with_window(alpha.clone(), 1, 0),
+            SplitDirection::Vertical,
+        )
+        .await?,
+    );
     assert_eq!(split_pane_ref.session_name, alpha);
     assert_eq!(split_pane_ref.window_index, 1);
 
@@ -439,6 +440,27 @@ async fn raw_list_pane_ids(
     }
 }
 
+async fn raw_split(
+    socket_path: &Path,
+    target: PaneTarget,
+    direction: SplitDirection,
+) -> TestResult<PaneTarget> {
+    match framed_request(
+        socket_path,
+        Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Pane(target),
+            direction,
+            before: false,
+            environment: None,
+        }),
+    )
+    .await?
+    {
+        Response::SplitWindow(response) => Ok(response.pane),
+        response => Err(format!("unexpected split-window response: {response:?}").into()),
+    }
+}
+
 async fn framed_request(socket_path: &Path, request: Request) -> TestResult<Response> {
     let mut stream = UnixStream::connect(socket_path).await?;
     let frame = encode_frame(&request)?;
@@ -610,9 +632,7 @@ fn resolve_berth_termd_binary() -> TestResult<PathBuf> {
             .env("CARGO_TARGET_DIR", &target_dir)
             .status()?;
     if !status.success() {
-        return Err(
-            format!("failed to build berth binary for daemon tests: {status}").into(),
-        );
+        return Err(format!("failed to build berth binary for daemon tests: {status}").into());
     }
     if !candidate.is_file() {
         return Err(format!(

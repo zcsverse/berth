@@ -3,6 +3,7 @@
 import * as React from "react"
 import { ContextMenu as ContextMenuPrimitive } from "radix-ui"
 
+import { useTouchPrimary } from "@/hooks/use-touch-primary"
 import { cn } from "@/lib/utils"
 
 function ContextMenu({
@@ -17,6 +18,17 @@ function ContextMenuTrigger({
   return (
     <ContextMenuPrimitive.Trigger data-slot="context-menu-trigger" {...props} />
   )
+}
+
+/**
+ * 可选文字的正文用这个触发器：触屏上长按留给系统选字，菜单只在鼠标右键时打开。
+ * 整行操作（文件列表、标签页）用 `ContextMenuTrigger`，长按照常开菜单。
+ */
+function ContextMenuTextTrigger(
+  props: React.ComponentProps<typeof ContextMenuTrigger>
+) {
+  const touch = useTouchPrimary()
+  return <ContextMenuTrigger disabled={touch} {...props} />
 }
 
 function ContextMenuContent({
@@ -153,6 +165,7 @@ function ContextMenuShortcut({
 export {
   ContextMenu,
   ContextMenuTrigger,
+  ContextMenuTextTrigger,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSub,

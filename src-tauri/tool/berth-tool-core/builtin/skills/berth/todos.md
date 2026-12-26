@@ -22,6 +22,19 @@ berth todo delete <id>                             # 用户要求时才删
 - 项目的各个检出：`berth project . member ls`
 - 没有 Berth MCP 工具的会话：`berth terminal ls`、`berth terminal capture -t <终端>`、`berth terminal send -t <终端> --text <命令>`（回车另发 `--key Enter`）
 
+## 整理空间
+
+侧栏里一个空间放若干项目，其中一个是主项目。先用 `berth_list` 带 `find: "空间"` 看现状。
+
+```
+berth space add <空间> <项目>       # 项目原来在别的空间就移过来；新目录给绝对路径
+berth space main <项目>
+berth space rename <空间> <新名称>
+berth space remove <项目>           # 移出 Berth 并关掉它的终端和标签，不删文件
+```
+
+`remove` 不带 `--yes` 只说明会关掉什么：把这句转告用户，同意后再加 `--yes`。
+
 ## 读别的会话
 
 先 `berth project . session ls`，再 `berth project . session show <会话id>`：默认最多 16 KB，长会话先加 `--tail 20`，再按需 `--grep <词>`；`--user-only` 只看用户发言。

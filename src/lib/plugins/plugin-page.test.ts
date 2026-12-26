@@ -18,7 +18,8 @@ vi.mock("@/lib/pdf/pdf-source", () => ({
     ...pdf,
   })),
 }))
-vi.mock("@/lib/plugins/plugin-views", () => ({
+vi.mock("@/lib/plugins/plugin-views", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   callPluginBackend: vi.fn(async () => "stored"),
   runPluginAction: vi.fn(async () => 42),
 }))
@@ -422,11 +423,18 @@ describe("connectPluginPage", () => {
     const setHeaderTabs = vi.fn()
     const view = host({ setHeaderTabs })
     await handlePageCall(view, "ui.setHeaderTabs", {
-      tabs: [{ id: "revise", label: "改图" }],
+      tabs: [
+        { id: "revise", label: "改图", icon: "data:image/svg+xml;base64,AA" },
+        { id: "library", label: "素材", icon: 'x") url("https://a.test' },
+      ],
       value: "revise",
     })
+    // 只收 data URL 图标，别的当没给
     expect(setHeaderTabs).toHaveBeenCalledWith(
-      [{ id: "revise", label: "改图" }],
+      [
+        { id: "revise", label: "改图", icon: "data:image/svg+xml;base64,AA" },
+        { id: "library", label: "素材", icon: undefined },
+      ],
       "revise"
     )
     await expect(

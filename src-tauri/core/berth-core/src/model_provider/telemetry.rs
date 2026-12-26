@@ -114,7 +114,6 @@ pub struct ProviderTokenUsageReport {
     pub summary: TokenUsageSummary,
     pub daily: Vec<DailyTokenUsage>,
     pub by_model: Vec<ModelTokenUsage>,
-    pub by_tool: Vec<ToolUsageSummary>,
     pub recent: Vec<TelemetryEventRow>,
 }
 
@@ -137,14 +136,12 @@ pub struct TelemetryEventRow {
     pub success: bool,
 }
 
+/// 服务商列表用：某个账号或 API 在时间窗口内的 Token 总量（不分 Agent）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolUsageSummary {
-    pub tool_name: String,
-    pub agent: String,
-    pub calls: i64,
-    pub success_calls: i64,
-    pub avg_duration_ms: i64,
+pub struct ProviderTokenTotal {
+    pub provider_key: String,
+    pub total_tokens: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -177,7 +174,6 @@ pub struct DailyTokenUsage {
 #[serde(rename_all = "camelCase")]
 pub struct ModelTokenUsage {
     pub model: String,
-    pub agent: String,
     pub requests: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -305,7 +301,8 @@ fn extract_proxy_usage(tap: &berth_provider_proxy::ProxyUsageTap) -> Option<Toke
     let mut cache_write: i64 = 0;
     let mut reasoning: i64 = 0;
 
-    let text = std::str::from_utf8(&tap.body).ok()?;
+    // 大响应中段被截掉，切口可能落在多字节字符中间：宽松解码，不因此丢整条用量。
+    let text = String::from_utf8_lossy(&tap.body);
     let trimmed = text.trim();
     if trimmed.starts_with('{') {
         if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
@@ -463,7 +460,8 @@ fn merge_usage_json(
         let r = json_i64(u.get("thoughtsTokenCount")).unwrap_or(0).max(0);
         if prompt > 0 || cand > 0 {
             *input = prompt.saturating_sub(cr);
-            *output = cand;
+            // candidates 不含思考，与其他接口的 output（含思考）对齐。
+            *output = cand + r;
             *cache_read = cr;
             *reasoning = r;
         }
@@ -994,21 +992,51 @@ pub async fn record_tool_usage(
     Ok(())
 }
 
-/// 按服务商与时间窗口（近 `days` 天，含今天）聚合查询 Token 用量与工具调用明细。
+/// 全部账号与 API 近 `days` 天（含今天）的 Token 总量，没用过的不返回。
+pub async fn query_totals(
+    conn: &DatabaseConnection,
+    days: u32,
+) -> Result<Vec<ProviderTokenTotal>, String> {
+    let rows = conn
+        .query_all(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT provider_key, SUM(input_tokens + output_tokens + cache_read_tokens \
+                    + cache_write_tokens) AS total \
+             FROM provider_token_usage WHERE day >= ? \
+             GROUP BY provider_key HAVING total > 0",
+            [window_start(days).into()],
+        ))
+        .await
+        .map_err(|error| error.to_string())?;
+    rows.iter()
+        .map(|row| {
+            Ok(ProviderTokenTotal {
+                provider_key: row.try_get("", "provider_key").map_err(|e| e.to_string())?,
+                total_tokens: row.try_get("", "total").map_err(|e| e.to_string())?,
+            })
+        })
+        .collect()
+}
+
+/// 近 `days` 天（含今天）窗口的起始日期。
+fn window_start(days: u32) -> String {
+    let first = Local::now().date_naive() - chrono::Days::new(u64::from(days.clamp(1, 365) - 1));
+    first.format("%Y-%m-%d").to_string()
+}
+
+/// 按服务商与时间窗口（近 `days` 天，含今天）聚合查询 Token 用量，不区分 Agent。
 pub async fn query_usage(
     conn: &DatabaseConnection,
     provider_key: &str,
     days: u32,
 ) -> Result<ProviderTokenUsageReport, String> {
     let days = days.clamp(1, 365);
-    let today = Local::now().date_naive();
-    let first = today - chrono::Days::new(u64::from(days - 1));
-    let first_str = first.format("%Y-%m-%d").to_string();
+    let first_str = window_start(days);
 
     let rows = conn
         .query_all(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT day, model, agent, requests, input_tokens, output_tokens, \
+            "SELECT day, model, requests, input_tokens, output_tokens, \
                     cache_read_tokens, cache_write_tokens, reasoning_tokens, \
                     total_ttft_ms, ttft_samples \
              FROM provider_token_usage \
@@ -1023,12 +1051,11 @@ pub async fn query_usage(
     let mut summary_ttft_sum = 0_i64;
     let mut summary_ttft_samples = 0_i64;
     let mut daily_map: BTreeMap<String, DailyTokenUsage> = BTreeMap::new();
-    let mut model_map: BTreeMap<(String, String), (ModelTokenUsage, i64, i64)> = BTreeMap::new();
+    let mut model_map: BTreeMap<String, (ModelTokenUsage, i64, i64)> = BTreeMap::new();
 
     for row in rows {
         let day: String = row.try_get("", "day").map_err(|e| e.to_string())?;
         let model: String = row.try_get("", "model").map_err(|e| e.to_string())?;
-        let agent: String = row.try_get("", "agent").map_err(|e| e.to_string())?;
         let requests: i64 = row.try_get("", "requests").map_err(|e| e.to_string())?;
         let input: i64 = row.try_get("", "input_tokens").map_err(|e| e.to_string())?;
         let output: i64 = row.try_get("", "output_tokens").map_err(|e| e.to_string())?;
@@ -1078,12 +1105,11 @@ pub async fn query_usage(
         d.total_tokens += total;
 
         let entry = model_map
-            .entry((model.clone(), agent.clone()))
+            .entry(model.clone())
             .or_insert_with(|| {
                 (
                     ModelTokenUsage {
                         model,
-                        agent,
                         requests: 0,
                         input_tokens: 0,
                         output_tokens: 0,
@@ -1123,44 +1149,6 @@ pub async fn query_usage(
         .collect();
     by_model.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens).then(a.model.cmp(&b.model)));
 
-    let tool_rows = conn
-        .query_all(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "SELECT tool_name, agent, SUM(calls) AS calls, \
-                    SUM(success_calls) AS success_calls, \
-                    SUM(total_duration_ms) AS total_duration_ms \
-             FROM provider_tool_usage \
-             WHERE provider_key = ? AND day >= ? \
-             GROUP BY tool_name, agent \
-             ORDER BY calls DESC, tool_name ASC",
-            [provider_key.to_string().into(), first_str.clone().into()],
-        ))
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut by_tool = Vec::with_capacity(tool_rows.len());
-    for row in tool_rows {
-        let tool_name: String = row.try_get("", "tool_name").map_err(|e| e.to_string())?;
-        let agent: String = row.try_get("", "agent").map_err(|e| e.to_string())?;
-        let calls: i64 = row.try_get("", "calls").map_err(|e| e.to_string())?;
-        let success_calls: i64 = row.try_get("", "success_calls").map_err(|e| e.to_string())?;
-        let total_duration_ms: i64 = row
-            .try_get("", "total_duration_ms")
-            .map_err(|e| e.to_string())?;
-        let avg_duration_ms = if calls > 0 {
-            total_duration_ms / calls
-        } else {
-            0
-        };
-        by_tool.push(ToolUsageSummary {
-            tool_name,
-            agent,
-            calls,
-            success_calls,
-            avg_duration_ms,
-        });
-    }
-
     let recent_rows = conn
         .query_all(Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -1168,7 +1156,7 @@ pub async fn query_usage(
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
                     reasoning_tokens, duration_ms, success \
              FROM provider_telemetry_events \
-             WHERE provider_key = ? AND day >= ? \
+             WHERE provider_key = ? AND day >= ? AND kind = 'request' \
              ORDER BY created_at_ms DESC, id DESC \
              LIMIT 50",
             [provider_key.to_string().into(), first_str.into()],
@@ -1205,7 +1193,6 @@ pub async fn query_usage(
         summary,
         daily: daily_map.into_values().collect(),
         by_model,
-        by_tool,
         recent,
     })
 }
@@ -1316,6 +1303,152 @@ mod tests {
         assert_eq!(tools[0].total_duration_ms, 340);
     }
 
+    /// 按仓库里真实的 `tool.json` 声明解析一批事件（归属走请求头，与 Grok 相同）。
+    fn extract_with_plugin(
+        manifest: &str,
+        events: &[(&str, Value)],
+    ) -> (Vec<TokenUsageDelta>, Vec<ToolUsageDelta>) {
+        let manifest: Value = serde_json::from_str(manifest).unwrap();
+        let raw = manifest
+            .pointer("/contributes/agent/telemetry")
+            .expect("telemetry declaration");
+        let records: Vec<Value> = events
+            .iter()
+            .map(|(name, attrs)| {
+                let mut attributes =
+                    vec![serde_json::json!({"key": "event.name", "value": {"stringValue": name}})];
+                for (key, value) in attrs.as_object().unwrap() {
+                    let value = match value {
+                        Value::Number(n) => serde_json::json!({"intValue": n.to_string()}),
+                        other => serde_json::json!({"stringValue": other}),
+                    };
+                    attributes.push(serde_json::json!({"key": key, "value": value}));
+                }
+                serde_json::json!({"timeUnixNano": "1796391812686313717", "attributes": attributes})
+            })
+            .collect();
+        let body = serde_json::json!({"resourceLogs": [{
+            "resource": {"attributes": []},
+            "scopeLogs": [{"logRecords": records}]
+        }]});
+        extract_otlp_logs_with_loader(
+            "application/json",
+            Some("login:x"),
+            Some("agent"),
+            &serde_json::to_vec(&body).unwrap(),
+            |_| {
+                let decl: TelemetryDeclaration = serde_json::from_value(raw.clone()).unwrap();
+                AgentRules {
+                    log_events: decl.otlp.log_events,
+                    tool_events: decl.otlp.tool_events,
+                }
+            },
+        )
+        .unwrap()
+    }
+
+    /// (未缓存输入, 输出, 缓存读, 缓存写, 首字)
+    fn tokens(delta: &TokenUsageDelta) -> (i64, i64, i64, i64, Option<i64>) {
+        (
+            delta.input_tokens,
+            delta.output_tokens,
+            delta.cache_read_tokens,
+            delta.cache_write_tokens,
+            delta.ttft_ms,
+        )
+    }
+
+    // 以下事件名与数值抓自真实上报（Claude Code 2.1.355、Grok 1.0.112、Antigravity 1.6.4）；
+    // Grok 的 tool_result 取自其自带文档。
+    #[test]
+    fn claude_declaration_matches_real_events() {
+        let (usage, tools) = extract_with_plugin(
+            include_str!("../../../../../plugins/claude/tool.json"),
+            &[
+                ("api_request", serde_json::json!({"model": "claude-haiku-5-5", "input_tokens": 26,
+                    "output_tokens": 20, "cache_read_tokens": 4378, "cache_creation_tokens": 440,
+                    "duration_ms": 1092, "ttft_ms": 1091})),
+                ("tool_result", serde_json::json!({"tool_name": "Bash", "success": "true", "duration_ms": "35"})),
+            ],
+        );
+        assert_eq!(usage.len(), 1);
+        assert_eq!(tokens(&usage[0]), (26, 20, 4378, 440, Some(1091)));
+        assert_eq!((tools[0].tool_name.as_str(), tools[0].total_duration_ms), ("Bash", 35));
+    }
+
+    #[test]
+    fn grok_declaration_matches_real_events() {
+        let (usage, tools) = extract_with_plugin(
+            include_str!("../../../../../plugins/grok/tool.json"),
+            &[
+                ("grok_code.api_request", serde_json::json!({"model": "grok-4.6", "duration_ms": 1845,
+                    "input_tokens": 28025, "output_tokens": 21, "reasoning_tokens": 18,
+                    "cache_read_tokens": 27904, "cache_creation_tokens": 0})),
+                ("grok_code.tool_result", serde_json::json!({"tool_name": "run_terminal_command",
+                    "success": "true", "duration_ms": 12})),
+            ],
+        );
+        assert_eq!(usage.len(), 1);
+        // input 含缓存：28025 - 27904 = 121
+        assert_eq!(tokens(&usage[0]), (121, 21, 27904, 0, None));
+        assert_eq!(usage[0].provider_key, "login:x");
+        assert_eq!(tools[0].tool_name, "run_terminal_command");
+    }
+
+    #[test]
+    fn agy_declaration_matches_real_events() {
+        let (usage, tools) = extract_with_plugin(
+            include_str!("../../../../../plugins/agy/tool.json"),
+            &[
+                ("antigravity.gen_ai.usage", serde_json::json!({"gen_ai.response.model": "gemini-4-neon",
+                    "gen_ai.usage.input_tokens": 2624, "gen_ai.usage.output_tokens": 50,
+                    "gen_ai.usage.cache_read.input_tokens": 10189,
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "antigravity.usage.thinking_output_tokens": 11,
+                    "gen_ai.server.time_to_first_token_ms": 6904})),
+                ("antigravity.tool.execution", serde_json::json!({"gen_ai.tool.name": "run_command",
+                    "antigravity.duration_ms": 6})),
+            ],
+        );
+        assert_eq!(usage.len(), 1);
+        // input 不含缓存，原样计
+        assert_eq!(tokens(&usage[0]), (2624, 50, 10189, 0, Some(6904)));
+        assert_eq!(tools[0].tool_name, "run_command");
+    }
+
+    fn tap(body: Vec<u8>) -> berth_provider_proxy::ProxyUsageTap {
+        berth_provider_proxy::ProxyUsageTap {
+            provider: "7".into(),
+            protocol: "gemini".into(),
+            request_model: Some("m".into()),
+            status: 200,
+            content_type: "text/event-stream".into(),
+            ttft_ms: 5,
+            body,
+        }
+    }
+
+    #[test]
+    fn proxy_usage_survives_a_cut_inside_a_multibyte_char() {
+        // 中段截断后尾部从「中」的第二个字节开始。
+        let mut body = b"data: {\"x\":1}\n".to_vec();
+        body.extend_from_slice(&"中".as_bytes()[1..]);
+        body.extend_from_slice(
+            b"\ndata: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n",
+        );
+        let usage = extract_proxy_usage(&tap(body)).expect("usage");
+        assert_eq!(tokens(&usage), (60, 7, 40, 0, Some(5)));
+    }
+
+    #[test]
+    fn proxy_gemini_output_includes_thinking() {
+        let usage = extract_proxy_usage(&tap(
+            br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":5}}"#.to_vec(),
+        ))
+        .expect("usage");
+        assert_eq!((usage.output_tokens, usage.reasoning_tokens), (8, 5));
+    }
+
     #[tokio::test]
     async fn records_and_aggregates_provider_token_usage() {
         let db = fresh_in_memory_db().await;
@@ -1349,7 +1482,7 @@ mod tests {
                 created_at_ms: now_ms + 1000,
                 day: today.clone(),
                 model: "gpt-5.4".into(),
-                agent: "codex".into(),
+                agent: "pi".into(),
                 reasoning_effort: "high".into(),
                 requests: 1,
                 input_tokens: 2000,
@@ -1376,5 +1509,32 @@ mod tests {
         assert_eq!(report.by_model[0].avg_ttft_ms, 1500);
         assert_eq!(report.daily.len(), 1);
         assert_eq!(report.recent.len(), 2);
+
+        // 工具调用不算服务商用量；列表总量与详情一致。
+        record_tool_usage(
+            &db.conn,
+            &ToolUsageDelta {
+                provider_key: "provider:7".into(),
+                created_at_ms: now_ms + 2000,
+                day: today,
+                tool_name: "Bash".into(),
+                model: "gpt-5.4".into(),
+                agent: "pi".into(),
+                calls: 1,
+                success_calls: 1,
+                total_duration_ms: 5,
+            },
+        )
+        .await
+        .unwrap();
+        let report = query_usage(&db.conn, "provider:7", 7).await.unwrap();
+        assert_eq!(report.recent.len(), 2);
+        assert_eq!(
+            query_totals(&db.conn, 7).await.unwrap(),
+            [ProviderTokenTotal {
+                provider_key: "provider:7".into(),
+                total_tokens: report.summary.total_tokens,
+            }]
+        );
     }
 }

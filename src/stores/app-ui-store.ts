@@ -17,6 +17,8 @@ export interface Alert {
   detail?: string
   actions?: AlertAction[]
   timestamp: number
+  /** 等用户处理的事：用户清不掉、关不掉，也不因条数上限被挤掉，处理完由推送方撤掉。 */
+  pending?: boolean
 }
 
 export type TaskStatus = "pending" | "running" | "completed" | "failed"
@@ -43,6 +45,13 @@ export const APP_UI_DEFAULTS = {
 
 const MAX_ALERTS = 50
 let alertSequence = 0
+
+/** 超过上限时丢最早的普通提醒，待处理的不占名额。 */
+function capAlerts(alerts: Alert[]): Alert[] {
+  let excess = alerts.filter((alert) => !alert.pending).length - MAX_ALERTS
+  if (excess <= 0) return alerts
+  return alerts.filter((alert) => alert.pending || excess-- <= 0)
+}
 
 function clampWidth(width: number, minWidth: number) {
   return Math.max(minWidth, Math.min(APP_UI_DEFAULTS.auxPanelMaxWidth, width))
@@ -90,7 +99,16 @@ export interface AppUiStore {
     detail?: string,
     actions?: AlertAction[]
   ) => string
+  /**
+   * 把 `prefix` 开头的待处理提醒同步成 `items`：新的加上，没了的撤掉，已在的不动。
+   * 提醒过哪些只以 `alerts` 为准，推送方不另记。
+   */
+  syncPendingAlerts: (
+    prefix: string,
+    items: readonly Omit<Alert, "timestamp" | "pending">[]
+  ) => void
   dismissAlert: (id: string) => void
+  /** 清掉全部提醒，待处理的留下。 */
   clearAlerts: () => void
 
   addTask: (id: string, label: string, description?: string) => void
@@ -124,8 +142,6 @@ export interface AppUiStore {
 
   projectFileSearchQuery: string | null
   projectFileSearchRequest: number
-  /** 叫出项目首页时中间组激活的 tab（无 tab 为 ""）；激活 tab 一变首页就让位。null = 未叫出。 */
-  projectHomeOver: string | null
 }
 
 const INITIAL_STATE = {
@@ -140,7 +156,6 @@ const INITIAL_STATE = {
   },
   projectFileSearchQuery: null,
   projectFileSearchRequest: 0,
-  projectHomeOver: null,
   sidebarOpen: APP_UI_DEFAULTS.sidebarOpen,
   sidebarRestored: false,
   sidebarWidth: APP_UI_DEFAULTS.sidebarWidth,
@@ -156,6 +171,7 @@ const INITIAL_STATE = {
 } satisfies Omit<
   AppUiStore,
   | "pushAlert"
+  | "syncPendingAlerts"
   | "dismissAlert"
   | "clearAlerts"
   | "addTask"
@@ -242,15 +258,29 @@ const appUiState: StateCreator<AppUiStore> = (set, get) => ({
       timestamp: now,
     }
     set((state) => ({
-      alerts: [...state.alerts, alert].slice(-MAX_ALERTS),
+      alerts: capAlerts([...state.alerts, alert]),
     }))
     return alert.id
   },
+  syncPendingAlerts: (prefix, items) =>
+    set((state) => {
+      const wanted = new Set(items.map((item) => item.id))
+      const kept = state.alerts.filter(
+        (alert) => !alert.id.startsWith(prefix) || wanted.has(alert.id)
+      )
+      const present = new Set(kept.map((alert) => alert.id))
+      const added = items
+        .filter((item) => !present.has(item.id))
+        .map((item) => ({ ...item, pending: true, timestamp: Date.now() }))
+      if (added.length === 0 && kept.length === state.alerts.length) return {}
+      return { alerts: capAlerts([...kept, ...added]) }
+    }),
   dismissAlert: (id) =>
     set((state) => ({
       alerts: state.alerts.filter((alert) => alert.id !== id),
     })),
-  clearAlerts: () => set({ alerts: [] }),
+  clearAlerts: () =>
+    set((state) => ({ alerts: state.alerts.filter((alert) => alert.pending) })),
 
   addTask: (id, label, description) =>
     set((state) => ({

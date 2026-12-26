@@ -16,13 +16,13 @@ fn params() -> [(&'static str, &'static [&'static str], Value); 9] {
         ("since", &["find"], text("last active at or after `14:32`, `2026-12-23` or RFC 3339.")),
         ("until", &["find"], text("last active before this; also continues an unfinished search.")),
         ("limit", &["find"], json!({ "type": "integer", "minimum": 1, "maximum": 50, "description": format!("default {FIND_LIMIT}.") })),
-        ("agent", &["find", "open"], text("agent id, e.g. `claude`, `codex`.")),
-        ("session", &["open"], text("session id from find.")),
+        ("agent", &["find", "open", "usage"], text("agent id, e.g. `claude`, `codex`.")),
+        ("session", &["open", "usage"], text("session id from find; usage defaults to your own session.")),
         ("action", ACTIONS, json!({ "type": "string", "enum": ACTIONS })),
     ]
 }
 
-const ACTIONS: &[&str] = &["find", "open"];
+const ACTIONS: &[&str] = &["find", "open", "usage"];
 
 pub(super) fn definition() -> Value {
     let properties: serde_json::Map<_, _> = params()
@@ -36,7 +36,7 @@ pub(super) fn definition() -> Value {
         .collect();
     json!({
         "name": "berth_sessions",
-        "description": "Use when the user asks what an agent did or why it did something badly, or wants past sessions found, reviewed or summarized. Covers every agent and project on this machine, running sessions included; do not trust an agent's own summary or parse session files yourself. {\"action\":\"find\"} lists the newest sessions, {\"action\":\"find\",\"query\":\"words\"} searches them; {\"action\":\"open\",\"session\":\"<id>\"} returns one session organized for reading in full: a short one whole, a long one as an index of turns plus dialogue files that carry each call's change, command, result and errors.",
+        "description": "Use when the user asks what an agent did or why it did something badly, or wants past sessions found, reviewed or summarized. Covers every agent and project on this machine, running sessions included; do not trust an agent's own summary or parse session files yourself. {\"action\":\"find\"} lists the newest sessions, {\"action\":\"find\",\"query\":\"words\"} searches them; {\"action\":\"open\",\"session\":\"<id>\"} returns one session organized for reading in full: a short one whole, a long one as an index of turns plus dialogue files that carry each call's change, command, result and errors. {\"action\":\"usage\"} reports your own running session, or the given one: account or API it runs on, context used, tokens so far and which tools fill the context.",
         "inputSchema": { "type": "object", "properties": properties, "required": ["action"] }
     })
 }
@@ -72,7 +72,12 @@ fn check(args: &Value, action: &str) -> Result<(), CliError> {
 
 pub(super) async fn call(args: &Value) -> Result<String, String> {
     let args = args.clone();
-    let own = if args["action"] == "find" { crate::workspace_terminal::own_session().await } else { None };
+    let own = if args["action"] == "open" { None } else { crate::workspace_terminal::own_session().await };
+    if args["action"] == "usage" {
+        check(&args, "usage").map_err(|error| error.message)?;
+        let id = opt_str(&args, "session").or(own).ok_or("cannot tell which session is yours; pass `session` (see find)")?;
+        return crate::session_log::usage(id, opt_str(&args, "agent")).await.map_err(|error| error.message);
+    }
     blocking(move || run(&args, own).map_err(|error| error.message)).await
 }
 
@@ -117,7 +122,7 @@ mod tests {
         let message = refused(json!({ "action": "find", "session": "s1" }));
         assert!(message.contains(r#"{"action":"open","session":"s1"}"#), "{message}");
         assert!(refused(json!({ "action": "open", "id": "s1" })).contains("unknown parameter `id`; open takes agent, session"));
-        assert!(refused(json!({ "action": "list" })).contains("use find, open"));
+        assert!(refused(json!({ "action": "list" })).contains("use find, open, usage"));
         // 没用到的参数填成空的不算。
         assert!(check(&json!({ "action": "find", "session": "", "query": null }), "find").is_ok());
     }

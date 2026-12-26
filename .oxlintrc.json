@@ -1,5 +1,4 @@
 {
-  "jsPlugins": ["@shadcn/lint"],
   "ignorePatterns": [
     ".next/**",
     "out/**",
@@ -11,10 +10,5 @@
     "public/pdfjs/**",
     ".pi/**",
     ".trellis/**"
-  ],
-  "rules": {
-    "shadcn/no-restyle": "warn",
-    "shadcn/no-raw-colors": "warn",
-    "shadcn/no-arbitrary-values": "warn"
-  }
+  ]
 }

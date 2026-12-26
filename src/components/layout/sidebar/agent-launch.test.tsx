@@ -300,7 +300,6 @@ describe("AgentLaunchForm", () => {
     await user.click(screen.getByRole("button", { name: "Update" }))
     expect(mocks.installPreviewTool).toHaveBeenCalledWith(
       expect.any(String),
-      "",
       "claude",
       true
     )
@@ -623,6 +622,26 @@ describe("AgentLaunchMenu", () => {
     const { launchPreset } = useStatusBarLaunchStore.getState()
     expect(launchPreset?.folderId).toBe(7)
     expect(launchPreset?.session).toBeUndefined()
+  })
+
+  it("separates the terminal item only when there are agents above it", async () => {
+    const user = userEvent.setup()
+    const { unmount } = renderMenu()
+    await user.click(screen.getByRole("button", { name: "Launch agent" }))
+    await screen.findByRole("menuitem", { name: "Claude Code" })
+    expect(screen.getByRole("separator")).toBeDefined()
+    unmount()
+
+    mocks.loadLaunchbar.mockResolvedValue({
+      type: "agents",
+      agents: [],
+      directory: "/tools",
+    })
+    useStatusBarLaunchStore.getState().closeLaunchShelf()
+    renderMenu()
+    await user.click(screen.getByRole("button", { name: "Launch agent" }))
+    await screen.findByRole("menuitem", { name: "New Terminal" })
+    await waitFor(() => expect(screen.queryByRole("separator")).toBeNull())
   })
 
   it("opens a plain terminal in the active project from the + menu", async () => {

@@ -22,6 +22,7 @@ pub mod repository;
 pub mod selection_actions;
 pub mod session_events;
 pub mod session_files;
+pub mod session_usage;
 pub mod sessions;
 pub mod settings;
 pub mod tool_parts;

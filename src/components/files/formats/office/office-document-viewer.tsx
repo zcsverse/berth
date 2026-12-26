@@ -84,6 +84,13 @@ export function OfficeDocumentViewer({
   active,
 }: OfficeDocumentViewerProps) {
   const t = useTranslations("Office")
+  const errorText = useCallback(
+    (err: unknown) => {
+      const kind = resolveOfficeErrorKind(err)
+      return kind ? t(`errors.${kind}`) : toErrorMessage(err)
+    },
+    [t]
+  )
   const pointer = useOptionalPointer()
   const { registerDocument } = useDocumentContext()
 
@@ -404,13 +411,13 @@ export function OfficeDocumentViewer({
       if (resolveOfficeErrorKind(err) === "conflict") {
         setConflictOpen(true)
       } else {
-        toast.error(toErrorMessage(err))
+        toast.error(errorText(err))
       }
       return false
     } finally {
       setSaving(false)
     }
-  }, [format, relPath, rootPath, saving])
+  }, [errorText, format, relPath, rootPath, saving])
 
   // 保存 PPT 原生编辑器内容（Ctrl/Cmd+S 或保存按钮）：导出完整 .pptx 字节并原子写盘
   const handleSavePptx = useCallback(async (): Promise<boolean> => {
@@ -439,13 +446,13 @@ export function OfficeDocumentViewer({
       if (resolveOfficeErrorKind(err) === "conflict") {
         setConflictOpen(true)
       } else {
-        toast.error(toErrorMessage(err))
+        toast.error(errorText(err))
       }
       return false
     } finally {
       setSaving(false)
     }
-  }, [format, relPath, rootPath, saving])
+  }, [errorText, format, relPath, rootPath, saving])
 
   // Excel 本地编辑与 Undo / Redo
   const commitPendingMutation = useCallback(
@@ -531,13 +538,13 @@ export function OfficeDocumentViewer({
       if (resolveOfficeErrorKind(err) === "conflict") {
         setConflictOpen(true)
       } else {
-        toast.error(toErrorMessage(err))
+        toast.error(errorText(err))
       }
       return false
     } finally {
       setSaving(false)
     }
-  }, [format, pendingEdits, relPath, rootPath, saving])
+  }, [errorText, format, pendingEdits, relPath, rootPath, saving])
 
   // 手动刷新（有未保存修改时弹冲突确认）
   const handleRefresh = useCallback(() => {
@@ -599,12 +606,13 @@ export function OfficeDocumentViewer({
         setRedoStack([])
         setReloadTick((tick) => tick + 1)
       } catch (err) {
-        toast.error(toErrorMessage(err))
+        toast.error(errorText(err))
       } finally {
         setRunningActionKey(null)
       }
     },
     [
+      errorText,
       format,
       handleSaveDocx,
       handleSavePptx,

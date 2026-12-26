@@ -148,13 +148,16 @@ pub fn endpoint_for_label(label: impl AsRef<OsStr>) -> io::Result<LocalEndpoint>
 #[cfg(unix)]
 fn endpoint_for_label_impl(label: &OsStr) -> io::Result<LocalEndpoint> {
     let user_id = berth_term_os::identity::real_user_id();
-    let tmpdir = socket_tmpdir_env();
-    endpoint_from_parts(tmpdir.as_deref(), user_id, label)
-}
+    let root = socket_root_from_parts(
+        non_empty_env(BERTH_TMPDIR_ENV).as_deref(),
+        non_empty_env(TMUX_TMPDIR_ENV).as_deref(),
+    )?;
+    let base = root.join(format!("{SOCKET_DIR_PREFIX}-{user_id}"));
+    let mut path = os_string_into_bytes(base.into_os_string());
+    path.push(b'/');
+    path.extend_from_slice(os_str_bytes(label).as_ref());
 
-#[cfg(unix)]
-fn socket_tmpdir_env() -> Option<OsString> {
-    non_empty_env(BERTH_TMPDIR_ENV).or_else(|| non_empty_env(TMUX_TMPDIR_ENV))
+    Ok(LocalEndpoint::from_path(path_buf_from_bytes(path)))
 }
 
 #[cfg(unix)]
@@ -176,21 +179,6 @@ fn endpoint_for_label_impl(label: &OsStr) -> io::Result<LocalEndpoint> {
     Ok(LocalEndpoint::from_path(PathBuf::from(format!(
         "{PIPE_PREFIX}{SOCKET_DIR_PREFIX}-{sid}-il-{integrity}-{label}"
     ))))
-}
-
-#[cfg(unix)]
-fn endpoint_from_parts(
-    terminal_tmpdir: Option<&OsStr>,
-    user_id: u32,
-    label: &OsStr,
-) -> io::Result<LocalEndpoint> {
-    let root = socket_root_from_parts(terminal_tmpdir)?;
-    let base = root.join(format!("{SOCKET_DIR_PREFIX}-{user_id}"));
-    let mut path = os_string_into_bytes(base.into_os_string());
-    path.push(b'/');
-    path.extend_from_slice(os_str_bytes(label).as_ref());
-
-    Ok(LocalEndpoint::from_path(path_buf_from_bytes(path)))
 }
 
 /// Resolves the top-level endpoint from `-L`, `-S`, `$BERTH`, or defaults.
@@ -311,25 +299,25 @@ fn endpoint_for_empty_socket_path_impl() -> io::Result<LocalEndpoint> {
 }
 
 /// Resolves the root directory used for Berth sockets.
+///
+/// `BERTH_TMPDIR` 是用来隔离实例的：设了却不可用就报错，不能退回 `/tmp`——那里是正式版的终端服务。
+/// `TMUX_TMPDIR` 只是沿用 tmux 的习惯，不可用时照旧退回。
 #[cfg(unix)]
-pub fn socket_root_from_parts(terminal_tmpdir: Option<&OsStr>) -> io::Result<PathBuf> {
-    let terminal_tmpdir = terminal_tmpdir
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let candidates = terminal_tmpdir
-        .into_iter()
-        .chain(std::iter::once(PathBuf::from(FALLBACK_SOCKET_ROOT)));
-
-    for candidate in candidates {
-        if let Ok(resolved) = std::fs::canonicalize(&candidate) {
-            return Ok(resolved);
-        }
+fn socket_root_from_parts(
+    berth_tmpdir: Option<&OsStr>,
+    tmux_tmpdir: Option<&OsStr>,
+) -> io::Result<PathBuf> {
+    if let Some(dir) = berth_tmpdir {
+        return std::fs::canonicalize(dir).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{BERTH_TMPDIR_ENV}={} is not usable: {error}", Path::new(dir).display()),
+            )
+        });
     }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no suitable berth socket directory",
-    ))
+    tmux_tmpdir
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .map_or_else(|| std::fs::canonicalize(FALLBACK_SOCKET_ROOT), Ok)
 }
 
 fn socket_path_from_terminal_env(terminal: Option<&OsStr>) -> Option<PathBuf> {
@@ -617,12 +605,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unresolved_terminal_tmpdir_falls_back_to_tmp() {
+    fn missing_berth_tmpdir_is_an_error_but_tmux_tmpdir_falls_back() {
+        let missing = Some(OsStr::new("relative-berth-test-path-that-does-not-exist"));
+        let error = socket_root_from_parts(missing, None).expect_err("must not use /tmp");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("BERTH_TMPDIR"), "{error}");
         assert_eq!(
-            socket_root_from_parts(Some(OsStr::new(
-                "relative-rmux-test-path-that-does-not-exist"
-            )))
-            .expect("socket root"),
+            socket_root_from_parts(None, missing).expect("socket root"),
             std::fs::canonicalize("/tmp").expect("canonical /tmp")
         );
     }

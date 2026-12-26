@@ -314,7 +314,7 @@ export function BackupSettings() {
                 </p>
               )}
               {passphrase.length === 0 ? (
-                <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-500">
+                <div className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-warning">
                   <ShieldAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                   <span>{t("export.noPassphraseWarning")}</span>
                 </div>
@@ -472,7 +472,7 @@ export function BackupSettings() {
                       </p>
                     ) : conflicts && conflicts.length > 0 ? (
                       <div className="space-y-1">
-                        <p className="text-[11px] text-amber-500">
+                        <p className="text-[11px] text-warning">
                           {t("restore.external.conflictCount", {
                             count: conflicts.length,
                           })}

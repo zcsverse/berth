@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use berth_term_proto::{
     encode_frame, FrameDecoder, HasSessionRequest, KillPaneRequest, NewWindowRequest, PaneTarget,
-    Request, Response,
+    Request, Response, SplitDirection, SplitWindowRequest, SplitWindowTarget,
 };
 use berth_term_sdk::{
-    EnsureSession, Input, PaneId, PaneRef, PaneSnapshot, SessionName, SplitDirection,
-    TerminalClientBuilder, TerminalError, TerminalSizeSpec,
+    EnsureSession, PaneId, PaneRef, PaneSnapshot, SessionName, TerminalClientBuilder,
+    TerminalSizeSpec,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -105,7 +105,12 @@ async fn resize_updates_pane_geometry() -> TestResult {
         .create_only()
         .ensure(&terminal)
         .await?;
-    session.pane(0, 0).split(SplitDirection::Right).await?;
+    raw_split(
+        harness.socket_path(),
+        PaneTarget::with_window(alpha.clone(), 0, 0),
+        SplitDirection::Horizontal,
+    )
+    .await?;
     let pane = session.pane(0, 0);
     let baseline = pane.snapshot().await?;
     let pane_info = pane.info().await?;
@@ -198,8 +203,18 @@ async fn pane_by_id_survives_index_recompression_for_critical_input_and_snapshot
         .ensure(&terminal)
         .await?;
 
-    session.pane(0, 0).split(SplitDirection::Right).await?;
-    session.pane(0, 1).split(SplitDirection::Right).await?;
+    raw_split(
+        harness.socket_path(),
+        PaneTarget::with_window(alpha.clone(), 0, 0),
+        SplitDirection::Horizontal,
+    )
+    .await?;
+    raw_split(
+        harness.socket_path(),
+        PaneTarget::with_window(alpha.clone(), 0, 1),
+        SplitDirection::Horizontal,
+    )
+    .await?;
 
     let original_left = session.pane(0, 0).id().await?.expect("left pane has an id");
     let middle_id = session
@@ -241,120 +256,11 @@ async fn pane_by_id_survives_index_recompression_for_critical_input_and_snapshot
     middle.send_text(format!("printf '{marker}\\n'\n")).await?;
     wait_for_revision_and_text(&middle, 0, marker).await?;
 
-    let raw_marker = "sdk_by_id_raw_wait_marker";
-    let raw_wait = middle.wait_for_text_next(raw_marker).await?;
-    let mut render_stream = middle.render_stream().await?;
-    middle
-        .send_text(format!("printf '{raw_marker}\\n'\n"))
-        .await?;
-    raw_wait.await?;
-    let update = wait_for_render_text(&mut render_stream, raw_marker).await?;
-    assert!(
-        update.snapshot().visible_text().contains(raw_marker),
-        "render_stream on a by-id handle must follow the recompressed pane"
-    );
-    drop(render_stream);
-
     let right_snapshot = session.pane(0, 1).snapshot().await?;
     assert!(
         !right_snapshot.visible_text().contains(marker),
         "slot-based stale targeting would have written into the right neighbor"
     );
-    assert!(
-        !right_snapshot.visible_text().contains(raw_marker),
-        "slot-based stale stream/wait targeting would have followed the right neighbor"
-    );
-
-    harness.finish().await
-}
-
-#[tokio::test]
-async fn broadcast_sends_text_and_keys_to_multiple_panes() -> TestResult {
-    let _lock = LIVE_DAEMON_LOCK.lock().await;
-    let harness = Harness::start("pane-input-broadcast").await?;
-    let terminal = harness.terminal();
-    let alpha = session_name("sdkpaneinputbr");
-    let session = EnsureSession::named(alpha)
-        .create_only()
-        .ensure(&terminal)
-        .await?;
-    let right = session.pane(0, 0).split(SplitDirection::Right).await?;
-    let panes = vec![session.pane(0, 0), right];
-
-    let command = "printf 'sdk_broadcast_%s\\n' $((40+2))";
-    let text = terminal.broadcast(&panes, Input::Text(command)).await?;
-    assert_eq!(text.len(), panes.len());
-    let enter = terminal.broadcast(&panes, Input::Key("Enter")).await?;
-    assert_eq!(enter.len(), panes.len());
-
-    for pane in &panes {
-        wait_for_revision_and_text(pane, 0, "sdk_broadcast_42").await?;
-    }
-
-    harness.finish().await
-}
-
-#[tokio::test]
-async fn broadcast_reports_partial_failures_by_pane() -> TestResult {
-    let _lock = LIVE_DAEMON_LOCK.lock().await;
-    let harness = Harness::start("pane-input-broadcast-partial").await?;
-    let terminal = harness.terminal();
-    let alpha = session_name("sdkpaneinputbp");
-    let session = EnsureSession::named(alpha.clone())
-        .create_only()
-        .ensure(&terminal)
-        .await?;
-    session.pane(0, 0).split(SplitDirection::Right).await?;
-    let stale_id = session.pane(0, 0).id().await?.expect("left pane has an id");
-    let live_id = session
-        .pane(0, 1)
-        .id()
-        .await?
-        .expect("right pane has an id");
-    let stale = session.pane_by_id(stale_id).await?;
-    let live = session.pane_by_id(live_id).await?;
-    raw_kill_pane(
-        harness.socket_path(),
-        PaneTarget::with_window(alpha.clone(), 0, 0),
-    )
-    .await?;
-    wait_for_pane_unlisted(&stale).await?;
-
-    let panes = vec![stale, live];
-    let error = terminal
-        .broadcast(&panes, Input::Key("Enter"))
-        .await
-        .expect_err("stale pane must produce a partial broadcast failure");
-    let TerminalError::PartialBroadcast { source, .. } = error else {
-        return Err(format!("expected partial broadcast failure, got {error:?}").into());
-    };
-    assert_eq!(source.successes().len(), 1);
-    assert_eq!(source.failures().len(), 1);
-    assert!(matches!(
-        source.failures()[0].error(),
-        TerminalError::PaneNotFound { .. }
-    ));
-
-    harness.finish().await
-}
-
-#[tokio::test]
-async fn render_stream_emits_snapshot_after_output() -> TestResult {
-    let _lock = LIVE_DAEMON_LOCK.lock().await;
-    let harness = Harness::start("pane-input-render-stream").await?;
-    let terminal = harness.terminal();
-    let session = EnsureSession::named(session_name("sdkpaneinputrs"))
-        .create_only()
-        .ensure(&terminal)
-        .await?;
-    let pane = session.pane(0, 0);
-    let mut stream = pane.render_stream().await?;
-
-    pane.send_text("printf 'sdk_render_42\\n'\n").await?;
-    let update = wait_for_render_text(&mut stream, "sdk_render_42").await?;
-    assert!(update.snapshot().visible_text().contains("sdk_render_42"));
-    drop(stream);
-
     harness.finish().await
 }
 
@@ -418,28 +324,6 @@ async fn wait_for_pane_columns(
             .into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn wait_for_render_text(
-    stream: &mut berth_term_sdk::PaneRenderStream,
-    marker: &str,
-) -> TestResult<berth_term_sdk::RenderUpdate> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match tokio::time::timeout(Duration::from_millis(250), stream.next()).await {
-            Ok(Ok(Some(update))) => {
-                if update.snapshot().visible_text().contains(marker) {
-                    return Ok(update);
-                }
-            }
-            Ok(Ok(None)) => return Err("render stream closed before marker".into()),
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_) => {}
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("render stream did not emit {marker:?} within deadline").into());
-        }
     }
 }
 
@@ -543,6 +427,27 @@ async fn raw_kill_pane(socket_path: &Path, target: PaneTarget) -> TestResult {
     {
         Response::KillPane(_) => Ok(()),
         response => Err(format!("unexpected kill-pane response: {response:?}").into()),
+    }
+}
+
+async fn raw_split(
+    socket_path: &Path,
+    target: PaneTarget,
+    direction: SplitDirection,
+) -> TestResult<PaneTarget> {
+    match framed_request(
+        socket_path,
+        Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Pane(target),
+            direction,
+            before: false,
+            environment: None,
+        }),
+    )
+    .await?
+    {
+        Response::SplitWindow(response) => Ok(response.pane),
+        response => Err(format!("unexpected split-window response: {response:?}").into()),
     }
 }
 
@@ -717,9 +622,7 @@ fn resolve_berth_termd_binary() -> TestResult<PathBuf> {
             .env("CARGO_TARGET_DIR", &target_dir)
             .status()?;
     if !status.success() {
-        return Err(
-            format!("failed to build berth binary for daemon tests: {status}").into(),
-        );
+        return Err(format!("failed to build berth binary for daemon tests: {status}").into());
     }
     if !candidate.is_file() {
         return Err(format!(

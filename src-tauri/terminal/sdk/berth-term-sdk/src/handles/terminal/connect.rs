@@ -216,13 +216,6 @@ fn spawn_hidden_daemon_with_binary(
     Ok(())
 }
 
-#[cfg(feature = "available")]
-pub(super) fn cli_binary() -> OsString {
-    std::env::var_os(discovery::SDK_CLI_BINARY_ENV)
-        .or_else(|| resolve_executable_on_path("berth").map(|path| path.into_os_string()))
-        .unwrap_or_else(|| "berth".into())
-}
-
 fn hidden_daemon_binary_candidates(daemon_binary: Option<&Path>) -> Vec<OsString> {
     let explicit = daemon_binary.map(|path| path.as_os_str().to_owned());
     hidden_daemon_binary_candidates_from_sources(

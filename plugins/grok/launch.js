@@ -266,6 +266,31 @@ function providerEnv(/** @type {import("berth").Provider | null} */ provider) {
   return { GROK_MODELS_BASE_URL: withV1(baseUrl), XAI_API_KEY: apiKey }
 }
 
+/**
+ * 会话级本机用量上报：只收统计数字。Grok 不读 OTEL_RESOURCE_ATTRIBUTES，归属经请求头带。
+ * @returns {Record<string, string>}
+ */
+function telemetryEnv(/** @type {import("berth").LaunchContext} */ ctx) {
+  const telemetry = ctx.telemetry
+  if (!telemetry?.endpoint || !telemetry.token) return {}
+  return {
+    GROK_EXTERNAL_OTEL: "1",
+    OTEL_LOGS_EXPORTER: "otlp",
+    OTEL_METRICS_EXPORTER: "none",
+    OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/protobuf",
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: telemetry.endpoint,
+    OTEL_EXPORTER_OTLP_HEADERS: [
+      `Authorization=Bearer ${telemetry.token}`,
+      `x-berth-provider=${telemetry.provider}`,
+      `x-berth-agent=${telemetry.agent || "grok"}`,
+    ].join(","),
+    OTEL_LOG_USER_PROMPTS: "0",
+    OTEL_LOG_ASSISTANT_RESPONSES: "0",
+    OTEL_LOG_TOOL_DETAILS: "0",
+    OTEL_LOG_TOOL_CONTENT: "0",
+  }
+}
+
 /** 每项资产的实际结果和未识别的目录进启动清单；旧宿主没有 report。 */
 async function reportAssets(
   /** @type {import("berth").LaunchContext} */ ctx,
@@ -385,6 +410,7 @@ async function assemble(
   )
   const env = {
     ...providerEnv(ctx.provider),
+    ...telemetryEnv(ctx),
     ...COMPAT_OFF,
     GROK_HOME: sessionHome,
   }

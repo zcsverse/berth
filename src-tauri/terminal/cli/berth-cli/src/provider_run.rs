@@ -162,7 +162,14 @@ pub(crate) fn run(
                 &base,
                 &prepared.token,
             )?;
-            child.envs(env).args(provider_args);
+            child
+                .envs(env)
+                .args(provider_args)
+                .args(crate::provider_launch::telemetry_args(
+                    &prepared.instance,
+                    agent,
+                    Some(id),
+                ));
         }
         _ => {
             child.envs(prepared.env(model, mappings)?);

@@ -5,12 +5,12 @@ import { useTranslations } from "next-intl"
 import { X } from "lucide-react"
 import { create } from "zustand"
 import { Confirmation } from "@/components/ai-elements/confirmation"
-import { useGlobalExpertRuntimes } from "@/components/project-management/group/group-experts"
-import { delegationProgress } from "@/components/project-management/group/group-model"
+import { useGlobalExpertRuntimes } from "@/components/experts/group-experts"
+import { delegationProgress } from "@/components/experts/group-model"
 import {
   buildExpertThreadName,
   openThreadTab,
-} from "@/components/project-management/group/thread-workspace-tabs"
+} from "@/components/experts/thread-workspace-tabs"
 import {
   approveGlobalPermission,
   controlGlobalMember,

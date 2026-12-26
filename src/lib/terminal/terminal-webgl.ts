@@ -12,9 +12,10 @@ import { isRemoteLiteMode } from "@/lib/transport"
  * - 字形图集要重建时（字体加载完、字号/DPR 变化、休眠唤醒后驱动可能静默弄坏纹理且不发
  *   contextlost，靠计时器断档检测）所有终端同帧一起清，再由各渲染器下一帧重画。
  * - 图集丢掉的页面画布宽高置 0：WebKit 要等 GC 收走画布元素才归还其显存。
- * - 初始化失败：本终端本次挂载留在 DOM；全局累计 MAX_INIT_FAILURES 次后所有终端退回 DOM。
- * - 上下文丢失（显卡重置）：退回 DOM，仍可见就稍后重试；同一终端丢失
- *   MAX_CONTEXT_LOSSES 次后本次挂载不再重试。
+ * - 初始化失败（没有 WebGL2，或 GPU 进程正在重启）：先用 DOM，隔一会儿再试；所有终端共用
+ *   一个间隔，连续失败就翻倍，最长 MAX_RETRY_MS，成功一次就清零。
+ * - 上下文丢失（显卡重置）：退回 DOM，仍可见就稍后重试；同一终端 LOSS_WINDOW_MS 内丢失
+ *   MAX_CONTEXT_LOSSES 次，就等过这段时间再试，不反复触发崩溃。
  * - 排查用：localStorage `berth.terminal.renderer` 设为 `dom` 强制 DOM。
  */
 
@@ -35,10 +36,11 @@ export interface TerminalWebglController {
   dispose: () => void
 }
 
-const CONTEXT_LOSS_RETRY_MS = 2000
+const RETRY_MS = 2000
+const MAX_RETRY_MS = 5 * 60_000
 const MAX_CONTEXTS = 6
-const MAX_INIT_FAILURES = 3
 const MAX_CONTEXT_LOSSES = 3
+const LOSS_WINDOW_MS = 10 * 60_000
 const WAKE_CHECK_MS = 15_000
 /** 计时器两次触发间隔超过这个值，视为休眠唤醒。 */
 const WAKE_GAP_MS = 60_000
@@ -52,7 +54,9 @@ interface Slot {
 }
 
 const holders = new Set<Slot>()
+/** 连续失败的轮数，与下一轮最早的时间。 */
 let initFailures = 0
+let retryAt = 0
 
 let clearTimer: ReturnType<typeof setTimeout> | null = null
 let wakeTimer: ReturnType<typeof setInterval> | null = null
@@ -136,6 +140,21 @@ if (typeof document !== "undefined") {
   document.fonts?.addEventListener("loadingdone", scheduleClearAll)
 }
 
+/** 几个终端同时失败只算一轮。 */
+function noteInitFailure(error: unknown) {
+  const now = Date.now()
+  if (now < retryAt) return
+  const wait = Math.min(RETRY_MS * 2 ** initFailures, MAX_RETRY_MS)
+  initFailures++
+  retryAt = now + wait
+  // 到了最长间隔还不行，多半是这台机器用不了，不再每次都写日志
+  if (wait < MAX_RETRY_MS)
+    console.warn(
+      `[TerminalWebgl] using DOM renderer, retry in ${wait / 1000}s`,
+      error
+    )
+}
+
 export function createTerminalWebglController(
   term: WebglTerminal,
   options: { createAddon?: () => Promise<() => WebglAddonLike> } = {}
@@ -145,8 +164,7 @@ export function createTerminalWebglController(
   let listeners: IDisposable[] = []
   let loading = false
   let disposed = false
-  let initFailed = false
-  let contextLosses = 0
+  let losses: number[] = []
   let retryTimer: ReturnType<typeof setTimeout> | null = null
 
   const slot: Slot = {
@@ -170,18 +188,25 @@ export function createTerminalWebglController(
     }
   }
 
-  function canUseWebgl() {
-    return (
-      !disposed &&
-      !initFailed &&
-      contextLosses < MAX_CONTEXT_LOSSES &&
-      initFailures < MAX_INIT_FAILURES &&
-      !forcedDom()
-    )
+  function retryIn(ms: number) {
+    if (disposed) return
+    if (retryTimer !== null) clearTimeout(retryTimer)
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      void acquire()
+    }, ms)
+  }
+
+  /** 最近丢失太多次时，要等到什么时候。 */
+  function lossesClearAt() {
+    losses = losses.filter((at) => Date.now() - at < LOSS_WINDOW_MS)
+    return losses.length < MAX_CONTEXT_LOSSES ? 0 : losses[0] + LOSS_WINDOW_MS
   }
 
   async function acquire() {
-    if (addon || loading || !slot.visible || !canUseWebgl()) return
+    if (addon || loading || disposed || !slot.visible || forcedDom()) return
+    const wait = Math.max(retryAt, lossesClearAt()) - Date.now()
+    if (wait > 0) return retryIn(wait)
     if (!reserveContext()) return
     loading = true
     holders.add(slot)
@@ -198,18 +223,19 @@ export function createTerminalWebglController(
       next = make()
       term.loadAddon(next)
       addon = next
+      if (initFailures > 0)
+        console.warn("[TerminalWebgl] WebGL renderer is back")
+      initFailures = 0
+      retryAt = 0
       listeners = [
         next.onContextLoss(onContextLoss),
         next.onRemoveTextureAtlasCanvas(freeCanvas),
       ]
     } catch (error) {
-      console.warn("[TerminalWebgl] falling back to DOM renderer", error)
       holders.delete(slot)
       syncWakeWatch()
-      initFailed = true
-      initFailures++
-      if (initFailures >= MAX_INIT_FAILURES)
-        console.warn("[TerminalWebgl] all terminals switched to DOM renderer")
+      noteInitFailure(error)
+      retryIn(retryAt - Date.now())
       try {
         next?.dispose()
       } catch {
@@ -221,17 +247,13 @@ export function createTerminalWebglController(
   }
 
   function onContextLoss() {
-    contextLosses++
+    losses.push(Date.now())
+    const wait = Math.max(RETRY_MS, lossesClearAt() - Date.now())
     console.warn(
-      `[TerminalWebgl] context lost (${contextLosses}/${MAX_CONTEXT_LOSSES})` +
-        (contextLosses >= MAX_CONTEXT_LOSSES ? ", staying on DOM renderer" : "")
+      `[TerminalWebgl] context lost, using DOM renderer, retry in ${Math.round(wait / 1000)}s`
     )
     release()
-    if (retryTimer !== null) clearTimeout(retryTimer)
-    retryTimer = setTimeout(() => {
-      retryTimer = null
-      void acquire()
-    }, CONTEXT_LOSS_RETRY_MS)
+    retryIn(wait)
   }
 
   return {
@@ -257,6 +279,7 @@ export function createTerminalWebglController(
 export function __resetTerminalWebglForTests(): void {
   holders.clear()
   initFailures = 0
+  retryAt = 0
   addonModule = null
   if (clearTimer !== null) clearTimeout(clearTimer)
   if (wakeTimer !== null) clearInterval(wakeTimer)

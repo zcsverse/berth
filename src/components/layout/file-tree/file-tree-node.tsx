@@ -29,6 +29,7 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
+import { RowMore } from "@/components/ui/list-row"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { readPasteEntries } from "@/hooks/workspace/use-paste-file-tree-entry"
 import { deviceOf } from "@/lib/transport/device"
@@ -37,8 +38,6 @@ import { parentDir } from "@/components/layout/file-tree/path-utils"
 import {
   classifyGitFileState,
   getGitFileDecoration,
-  getGitFileStateClassName,
-  type GitFileDecoration,
 } from "@/components/layout/file-tree/git-file-state"
 
 export async function copyPathToClipboard(
@@ -58,6 +57,30 @@ const GITIGNORE_MUTED_CLASS = "text-muted-foreground/55"
  */
 export const DropDirContext = createContext<string | null>(null)
 
+/** 菜单里的「新建 → 文件 / 目录」；`parent` 是建在哪个目录下，`""` 为项目根。 */
+export function NewEntryMenuItem({
+  parent,
+  onCreate,
+}: {
+  parent: string
+  onCreate: (parentPath: string, kind: "file" | "dir") => void
+}) {
+  const t = useTranslations("Folder.fileTreeTab")
+  return (
+    <ContextMenuSub>
+      <ContextMenuSubTrigger>{t("new")}</ContextMenuSubTrigger>
+      <ContextMenuSubContent>
+        <ContextMenuItem onSelect={() => onCreate(parent, "file")}>
+          {t("newFile")}
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={() => onCreate(parent, "dir")}>
+          {t("newDirectory")}
+        </ContextMenuItem>
+      </ContextMenuSubContent>
+    </ContextMenuSub>
+  )
+}
+
 export interface FileActionTarget {
   kind: "file" | "dir"
   path: string
@@ -70,7 +93,7 @@ export function applyCompactDragImage(event: React.DragEvent, name: string) {
   chip.textContent = name
   chip.setAttribute("aria-hidden", "true")
   chip.className =
-    "pointer-events-none max-w-[16rem] truncate rounded-md border bg-background px-2 py-0.5 font-mono text-xs text-foreground"
+    "pointer-events-none max-w-[16rem] truncate rounded-md border bg-background px-2 py-0.5 text-xs text-foreground"
   chip.style.position = "fixed"
   chip.style.top = "-1000px"
   chip.style.left = "-1000px"
@@ -90,7 +113,7 @@ export function compactDragImagePng(name: string): string {
   const canvas = document.createElement("canvas")
   const context = canvas.getContext("2d")
   if (!context) return canvas.toDataURL("image/png")
-  const font = "12px ui-monospace, monospace"
+  const font = `12px ${style.fontFamily}`
   context.font = font
   const width = Math.min(context.measureText(name).width, 256)
   canvas.width = Math.ceil(width + 16)
@@ -116,8 +139,6 @@ export interface TreeDndHandlers {
 
 interface RenderNodeProps {
   node: FileTreeNode
-  /** 连接线：每层祖先（含自己）后面还有没有兄弟；顶层为空。 */
-  guides: readonly boolean[]
   expandedPaths: ReadonlySet<string>
   workspacePath: string
   dnd: TreeDndHandlers
@@ -125,7 +146,6 @@ interface RenderNodeProps {
   gitStatusByPath: ReadonlyMap<string, string>
   gitChangedDirPaths: ReadonlySet<string>
   untrackedDirPaths: ReadonlySet<string>
-  directoryGitDecorations: ReadonlyMap<string, GitFileDecoration>
   gitSubmodulePaths: ReadonlySet<string>
   ancestorGitignoreIgnored: boolean
   ancestorUntracked: boolean
@@ -145,7 +165,6 @@ interface RenderNodeProps {
 
 export function RenderNode({
   node,
-  guides,
   expandedPaths,
   workspacePath,
   dnd,
@@ -153,7 +172,6 @@ export function RenderNode({
   gitStatusByPath,
   gitChangedDirPaths,
   untrackedDirPaths,
-  directoryGitDecorations,
   gitSubmodulePaths,
   ancestorGitignoreIgnored,
   ancestorUntracked,
@@ -216,18 +234,15 @@ export function RenderNode({
           <FileTreeFile
             path={node.path}
             name={node.name}
-            depth={0}
-            guides={guides}
             symlink={isSymlink}
-            title={symlinkTitle}
+            title={symlinkTitle ? `${node.path}\n${symlinkTitle}` : node.path}
             className={cn(
-              isGitignoreIgnored
-                ? GITIGNORE_MUTED_CLASS
-                : getGitFileStateClassName(gitStatusCode),
+              isGitignoreIgnored && GITIGNORE_MUTED_CLASS,
               dragging && "opacity-70"
             )}
             suffix={gitDecoration?.badge}
             suffixClassName={gitDecoration?.className}
+            actions={<RowMore tabIndex={-1} />}
             // 放在文件行上 = 放进它所在的目录（放回原位就是同目录，不移动）。
             data-tree-drop-dir={parentDir(node.path)}
             draggable
@@ -247,6 +262,11 @@ export function RenderNode({
             absolutePath={absolutePath}
             workspacePath={node.path}
             fileName={node.name}
+          />
+          {/* 建在这个文件旁边 */}
+          <NewEntryMenuItem
+            parent={parentDir(node.path)}
+            onCreate={onRequestCreate}
           />
           <ContextMenuSeparator />
           <ContextMenuItem onSelect={() => onCopyEntry(node)}>
@@ -324,7 +344,6 @@ export function RenderNode({
     (gitChangedDirPaths.has(node.path) ||
       gitStatusByPath.has(node.path) ||
       isThisDirUntracked)
-  const directoryDecoration = directoryGitDecorations.get(node.path)
   const isGitSubmodule = gitSubmodulePaths.has(node.path)
   // 嵌套 git 仓库（后端 isRepo 标记：含 .git 的目录，非 submodule 也能识别）。
   const isNestedRepo = node.kind === "dir" && node.isRepo === true
@@ -342,10 +361,18 @@ export function RenderNode({
     }
   }
 
-  const isSymlink = Boolean(node.linkTarget)
-  const symlinkTitle = node.linkTarget
-    ? t("symlinkTooltip", { target: node.linkTarget })
-    : undefined
+  // 目录有改动不常驻显示，写在悬停提示里
+  const title = [
+    node.path,
+    isRepoDir
+      ? repoDirLabel
+      : node.linkTarget
+        ? t("symlinkTooltip", { target: node.linkTarget })
+        : null,
+    dirHasChanges ? t("hasChanges") : null,
+  ]
+    .filter(Boolean)
+    .join("\n")
 
   return (
     <ContextMenu>
@@ -353,27 +380,17 @@ export function RenderNode({
         <FileTreeFolder
           path={node.path}
           name={node.name}
-          symlink={isSymlink}
-          nameClassName={
-            isGitignoreIgnored
-              ? GITIGNORE_MUTED_CLASS
-              : dirHasChanges
-                ? directoryDecoration?.className
-                : undefined
-          }
-          suffix={directoryDecoration?.badge}
-          suffixClassName={directoryDecoration?.className}
+          symlink={Boolean(node.linkTarget)}
+          nameClassName={isGitignoreIgnored ? GITIGNORE_MUTED_CLASS : undefined}
           gitSubmodule={isRepoDir}
-          title={isRepoDir ? repoDirLabel : symlinkTitle}
           iconClassName={isGitignoreIgnored ? GITIGNORE_MUTED_CLASS : undefined}
           dropActive={dropDir === node.path}
           dropTargetDir={node.path}
-          depth={0}
-          guides={guides}
+          actions={<RowMore tabIndex={-1} />}
           rowProps={{
             draggable: true,
             className: dragging ? "opacity-70" : undefined,
-            title: isRepoDir ? repoDirLabel : symlinkTitle,
+            title,
             onDragStart: (event) => {
               dnd.onEntryDragStart(event, node)
               setDragging(!event.defaultPrevented)
@@ -385,11 +402,10 @@ export function RenderNode({
           }}
         >
           {shouldRenderChildren
-            ? node.children.map((child, index) => (
+            ? node.children.map((child) => (
                 <RenderNode
                   key={child.path}
                   node={child}
-                  guides={[...guides, index < node.children.length - 1]}
                   expandedPaths={expandedPaths}
                   workspacePath={workspacePath}
                   dnd={dnd}
@@ -397,7 +413,6 @@ export function RenderNode({
                   gitStatusByPath={gitStatusByPath}
                   gitChangedDirPaths={gitChangedDirPaths}
                   untrackedDirPaths={untrackedDirPaths}
-                  directoryGitDecorations={directoryGitDecorations}
                   gitSubmodulePaths={gitSubmodulePaths}
                   ancestorGitignoreIgnored={isGitignoreIgnored}
                   ancestorUntracked={isThisDirUntracked}
@@ -423,19 +438,7 @@ export function RenderNode({
           workspacePath={node.path}
           fileName={node.name}
         />
-        <ContextMenuSub>
-          <ContextMenuSubTrigger>{t("new")}</ContextMenuSubTrigger>
-          <ContextMenuSubContent>
-            <ContextMenuItem
-              onSelect={() => onRequestCreate(node.path, "file")}
-            >
-              {t("newFile")}
-            </ContextMenuItem>
-            <ContextMenuItem onSelect={() => onRequestCreate(node.path, "dir")}>
-              {t("newDirectory")}
-            </ContextMenuItem>
-          </ContextMenuSubContent>
-        </ContextMenuSub>
+        <NewEntryMenuItem parent={node.path} onCreate={onRequestCreate} />
         <ContextMenuSeparator />
         <ContextMenuItem onSelect={() => onCopyEntry(node)}>
           {t("copy")}

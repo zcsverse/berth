@@ -99,12 +99,14 @@ it("焦点在终端时，也看得出设置还开在中间栏、侧栏换成了�
   )
   expect(JSON.stringify(seen)).not.toContain("secret")
 
-  useAppUiStore.setState({
-    sidebarOpen: false,
-    projectHomeOver: "global:settings",
+  // 离开设置后中间留空：设置标签还开着，但不再报成正显示的内容
+  useAppUiStore.setState({ sidebarOpen: false })
+  useWorkspaceLayoutStore.setState({
+    activeWorkspaceTab: { kind: "global", id: "settings" },
   })
+  useWorkspaceLayoutStore.getState().leaveGlobalTab()
   expect(inspectUi()).toMatchObject({
     sidebar: null,
-    panes: [{ shows: "space home" }, { shows: "terminal" }],
+    panes: [{ shows: "no tab" }, { shows: "terminal" }],
   })
 })

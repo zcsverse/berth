@@ -5,6 +5,7 @@ import { openUrl } from "@/lib/platform"
 import { getElectronBridge } from "@/lib/desktop/platform"
 import { randomUUID } from "@/lib/utils"
 import {
+  dataUrlIcon,
   callPluginBackend,
   cancelPluginAction,
   runPluginAction,
@@ -41,7 +42,10 @@ export interface PageHost {
   context: PageContext
   /** 侧栏当前文件的绝对路径；每次调用现取，避免切换文件后误操作。 */
   activeEditorPath?: () => string | null
-  setHeaderTabs?: (tabs: { id: string; label: string }[], value: string) => void
+  setHeaderTabs?: (
+    tabs: { id: string; label: string; icon?: string }[],
+    value: string
+  ) => void
   /** 编辑器页面交来新内容。 */
   onChange?: (content: string) => void
   /** `files.open`：在工作区打开（绝对路径）。 */
@@ -450,7 +454,14 @@ export async function handlePageCall(
       ) {
         throw new PageError("invalid-params", "invalid sidebar header tabs")
       }
-      host.setHeaderTabs(params.tabs, String(params.value))
+      host.setHeaderTabs(
+        params.tabs.map((tab) => ({
+          id: tab.id,
+          label: tab.label,
+          icon: dataUrlIcon(tab.icon),
+        })),
+        String(params.value)
+      )
       return null
     }
     case "editor.active": {

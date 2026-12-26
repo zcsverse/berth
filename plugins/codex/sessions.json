@@ -367,5 +367,22 @@
       "event_msg/entered_review_mode",
       "event_msg/exited_review_mode"
     ]
-  }
+  },
+  "usage": [
+    {
+      "when": {
+        "/type": "turn_context"
+      },
+      "model": "/payload/model"
+    },
+    {
+      "when": {
+        "/type": "event_msg",
+        "/payload/type": "token_count"
+      },
+      "id": "/payload/info/total_token_usage/total_tokens",
+      "usage": "/payload/info/last_token_usage",
+      "window": "/payload/info/model_context_window"
+    }
+  ]
 }

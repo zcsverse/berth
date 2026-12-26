@@ -23,16 +23,16 @@ export function classifyGitFileState(status: string): GitFileState | null {
   return null
 }
 
-export function getGitFileStateClassName(status?: string): string {
-  if (!status) return ""
-  const state = classifyGitFileState(status)
-  if (state === "untracked") return "text-emerald-600 dark:text-emerald-400"
-  if (state === "modified") return "text-amber-600 dark:text-amber-400"
-  if (state === "staged") return "text-emerald-500 dark:text-emerald-400"
-  if (state === "conflicted") return "text-violet-600 dark:text-violet-400"
-  if (state === "deleted") return "text-red-600 dark:text-red-400"
-  if (state === "renamed") return "text-blue-600 dark:text-blue-400"
-  return ""
+// 语义色往正文色靠四分之一：标记只有一个小字母，在选中行的底色上也要有 4.5 的对比度。
+const STATE_CLASS: Record<GitFileState, string> = {
+  untracked: "text-[color-mix(in_oklab,var(--success)_75%,var(--foreground))]",
+  staged: "text-[color-mix(in_oklab,var(--success)_75%,var(--foreground))]",
+  modified: "text-[color-mix(in_oklab,var(--warning)_75%,var(--foreground))]",
+  renamed: "text-[color-mix(in_oklab,var(--info)_75%,var(--foreground))]",
+  deleted:
+    "text-[color-mix(in_oklab,var(--destructive)_75%,var(--foreground))]",
+  conflicted:
+    "text-[color-mix(in_oklab,var(--destructive)_75%,var(--foreground))]",
 }
 
 export function getGitFileDecoration(
@@ -40,33 +40,13 @@ export function getGitFileDecoration(
 ): GitFileDecoration | null {
   if (!status) return null
   const state = classifyGitFileState(status)
-  const className = getGitFileStateClassName(status)
+  if (!state) return null
+  const className = STATE_CLASS[state]
   if (state === "untracked") return { badge: "U", className }
   if (state === "modified") return { badge: "M", className }
   if (state === "staged") return { badge: "A", className }
   if (state === "deleted") return { badge: "D", className }
   if (state === "renamed") return { badge: "R", className }
   if (state === "conflicted") return { badge: "!", className }
-  return null
-}
-
-const DIRECTORY_STATE_PRIORITY: GitFileState[] = [
-  "conflicted",
-  "deleted",
-  "modified",
-  "renamed",
-  "staged",
-  "untracked",
-]
-
-export function getDirectoryGitDecoration(
-  statuses: readonly string[]
-): GitFileDecoration | null {
-  for (const state of DIRECTORY_STATE_PRIORITY) {
-    const status = statuses.find(
-      (candidate) => classifyGitFileState(candidate) === state
-    )
-    if (status) return getGitFileDecoration(status)
-  }
   return null
 }

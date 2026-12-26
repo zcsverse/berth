@@ -248,6 +248,12 @@ pub fn latest_launch(home: &Path, target: &str) -> Result<Value, String> {
         .unwrap_or(Value::Null))
 }
 
+/// 这个终端里的 Agent 走哪个服务商：`Some(None)` 是它自己的登录，`None` 是不知道（不是 Berth 启动的）。
+pub fn launch_provider(home: &Path, target: &str, agent: &str) -> Option<Option<String>> {
+    let launch = latest_launch(home, target).ok()?;
+    (launch["agent"] == agent).then(|| launch["provider"]["name"].as_str().map(str::to_owned))
+}
+
 /// 只读文件前 `max_bytes` 字节解析 frontmatter（避免为 1 行 description 读取整份大 SKILL.md）。
 fn read_head_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     use std::io::Read;

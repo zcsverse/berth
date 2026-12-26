@@ -51,7 +51,6 @@ pub const AGENT_KEYS: &[(&str, &str)] = &[
 /// 宿主认识的 `extensions` 命名空间。
 const KNOWN_EXTENSIONS: &[&str] = &[
     "org.berth.agent",
-    crate::file_tools::PREVIEW,
     crate::file_tools::EXTRACT,
     crate::file_tools::INSTALL,
     crate::file_tools::OFFICE_ACTIONS,
@@ -62,8 +61,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
 ];
 
 /// 文件工具接入点：与宿主同一个判定（`file_tools::parse`：非空 `argv` + `install.bin`）。
-const FILE_TOOL_POINTS: [(&str, &str); 2] = [
-    (crate::file_tools::PREVIEW, "preview"),
+const FILE_TOOL_POINTS: [(&str, &str); 1] = [
     (crate::file_tools::EXTRACT, "extract"),
 ];
 
@@ -156,8 +154,7 @@ fn unknown_contributions(raw: &Value) -> Vec<AssetDiagnostic> {
     findings
 }
 
-/// tool.json `resources.*.locator` 中 `base: package` 的路径，加上预览脚本
-/// （`org.berth.preview.script`）、视图的脚本 / 页面 / 图标与编辑器页面。
+/// tool.json `resources.*.locator` 中 `base: package` 的路径，加上视图的脚本 / 页面 / 图标与编辑器页面。
 fn declared_package_paths(raw: &Value) -> Vec<&str> {
     raw.get("resources")
         .and_then(Value::as_object)
@@ -166,10 +163,6 @@ fn declared_package_paths(raw: &Value) -> Vec<&str> {
         .filter_map(|resource| resource.get("locator"))
         .filter(|locator| locator.get("base").and_then(Value::as_str) == Some("package"))
         .filter_map(|locator| locator.get("path").and_then(Value::as_str))
-        .chain(
-            raw.pointer("/extensions/org.berth.preview/script")
-                .and_then(Value::as_str),
-        )
         .chain(crate::views::package_paths(raw))
         .chain(crate::editors::package_paths(raw))
         .chain(crate::selection_actions::package_paths(raw))
@@ -211,6 +204,22 @@ pub fn skills(dir: &Path) -> Vec<PackageSkill> {
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
+}
+
+/// 去掉开头的 frontmatter；没有或没写完整时原样返回。
+pub fn without_frontmatter(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(str::trim_end) != Some("---") {
+        return text;
+    }
+    let mut end = text.find('\n').map_or(text.len(), |index| index + 1);
+    for line in lines {
+        end += line.len();
+        if line.trim_end() == "---" {
+            return text[end..].trim_start();
+        }
+    }
+    text
 }
 
 /// 声明但缺失的 `base: package` 资源（安装的拒收条件）。
@@ -345,6 +354,15 @@ mod tests {
     }
 
     #[test]
+    fn frontmatter_is_removed_only_when_complete() {
+        assert_eq!(without_frontmatter("---\nname: a\n---\n\n# A\n---\nb"), "# A\n---\nb");
+        assert_eq!(without_frontmatter("---\r\nname: a\r\n---\r\n# A"), "# A");
+        for text in ["# A\n---\nb", "---\nname: a", ""] {
+            assert_eq!(without_frontmatter(text), text);
+        }
+    }
+
+    #[test]
     fn package_reports_unknown_entries_and_missing_resources() {
         let dir = temp_dir("pkg");
         for file in [
@@ -353,7 +371,6 @@ mod tests {
             "usage.md",
             "sessions.json",
             "research.md",
-            "preview.js",
         ] {
             std::fs::write(dir.join(file), "").unwrap();
         }
@@ -366,7 +383,7 @@ mod tests {
             "nested": { "locator": { "base": "package", "path": "./data/spec.json" } },
             "gone": { "locator": { "base": "package", "path": "usage.json" } },
             "home": { "locator": { "base": "home", "path": ".claude.json" } }
-        }, "extensions": { "org.berth.preview": { "script": "preview.js" } } });
+        }, "extensions": { "org.berth.preview": {} } });
         let findings = check_package(&dir, &raw);
         assert_eq!(
             locations(&findings),
@@ -376,10 +393,9 @@ mod tests {
                 "research.md"
             ]
         );
-        std::fs::remove_file(dir.join("preview.js")).unwrap();
         assert_eq!(
             locations(&missing_package_resources(&dir, &raw)),
-            ["usage.json", "preview.js"]
+            ["usage.json"]
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

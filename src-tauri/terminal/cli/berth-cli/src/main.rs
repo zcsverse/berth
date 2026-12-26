@@ -62,6 +62,8 @@ const OPEN_TIMEOUT_MAX_SECS: u64 = 600;
 const LONG_ABOUT: &str = "\
 Berth 命令行：与 GUI 同一套功能。
 
+  查找      berth find <关键词>（空间、项目、终端、标签、设备、待办）
+  空间      berth space add | main | rename | remove
   项目      berth project ls | add | init
   文件      berth open <路径>:<行号>
   终端      berth terminal ls | create | capture | send | attach | current
@@ -229,6 +231,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// 查找：空间、项目、终端、标签、设备、待办，含其他设备上的；不带关键词给概况。
+    #[command(display_order = 0)]
+    Find {
+        /// 关键词，全部命中才算，如 `berth find macmini claude`。
+        words: Vec<String>,
+    },
+
+    /// 整理空间：放进项目、设主项目、改名、移出。
+    #[command(subcommand)]
+    Space(SpaceCommand),
 
     /// 列出有 live 终端的项目（可 attach 的对象）。
     #[command(hide = true, alias = "list", alias = "list-sessions")]
@@ -559,6 +572,38 @@ enum GuiCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// 空间与项目都写名称（唯一的一部分也行）；项目也可以写绝对路径。
+#[derive(Debug, Clone, Subcommand)]
+enum SpaceCommand {
+    /// 把项目放进空间；它原来在别的空间就移过来，还没加进 Berth 的目录给绝对路径。
+    Add { space: String, project: String },
+    /// 设为所在空间的主项目。
+    Main { project: String },
+    /// 改空间的名称。
+    Rename { space: String, name: String },
+    /// 把项目移出 Berth，会关掉它的终端和标签，不删文件；不带 --yes 只说明后果。
+    Remove {
+        project: String,
+        /// 用户已同意。
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl SpaceCommand {
+    fn params(self) -> berth_control_proto::SpaceParams {
+        use berth_control_proto::{SpaceAction, SpaceParams};
+        let own_ref = std::env::var("BERTH_TARGET_REF").ok();
+        let base = SpaceParams { own_ref, ..Default::default() };
+        match self {
+            Self::Add { space, project } => SpaceParams { action: SpaceAction::Add, space, project, ..base },
+            Self::Main { project } => SpaceParams { action: SpaceAction::Main, project, ..base },
+            Self::Rename { space, name } => SpaceParams { action: SpaceAction::Rename, space, name, ..base },
+            Self::Remove { project, yes } => SpaceParams { action: SpaceAction::Remove, project, confirm: yes, ..base },
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1276,6 +1321,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             )
             .map_err(|error| CliError::from_gui(error, *json));
         }
+        Command::Space(command) => {
+            let text = gui_client::space_edit(gui_endpoint, &command.clone().params())
+                .map_err(|error| CliError::from_gui(error, false))?;
+            println!("{text}");
+            return Ok(());
+        }
+        Command::Find { words } => {
+            let params = berth_control_proto::FindParams {
+                find: words.join(" "),
+                own_ref: std::env::var("BERTH_TARGET_REF").ok(),
+                ..Default::default()
+            };
+            let found = gui_client::find(gui_endpoint, &params).map_err(|error| CliError::from_gui(error, false))?;
+            println!("{}", found.text);
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -1507,6 +1568,8 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
             unreachable!("shim commands are handled before connecting to the daemon")
         }
         Command::Gui { .. }
+        | Command::Find { .. }
+        | Command::Space(_)
         | Command::Project { .. }
         | Command::Terminal { .. }
         | Command::Session { .. }

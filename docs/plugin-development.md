@@ -32,7 +32,7 @@ plugins/<id>/
 ├── launch.js          # 启动脚本（Agent 插件）
 ├── icon.svg|png
 ├── install.sh|ps1     # 安装目标 CLI（org.berth.install）
-├── usage.md           # 给 Agent 看的用法（guide 接入点）
+├── usage.md           # 给 Agent 看的用法（guide 接入点），也是插件的 skill：frontmatter 写 name（= id）、description（什么时候读，一句话）
 ├── usage.json         # 用量窗口（可选）
 ├── sessions.json      # 会话来源声明（tool.json resources 引用）
 ├── private/           # 包内辅助脚本与数据，只给本插件用
@@ -45,7 +45,7 @@ plugins/<id>/
 脚本、页面（页面所在的顶层目录整个放行），其余 `berth tools check` 会报出。调研笔记写进知识库，不放进包。
 
 **页面插件**（第 2 层，`docs/plugin-architecture.md` §2.4）：页面就是普通网页，可以用 React 等 npm 包，
-在 `src/vite.config.mjs` 里构建到 `../page/`（例子 `plugins/excalidraw/src/`）。`pnpm build:plugins [<id>]`
+在插件的 `src/` 下用 `vite.config.mjs` 构建到 `../page/`（例子 `plugins/excalidraw/src/`）。`pnpm build:plugins [<id>]`
 构建；dev 实例的插件目录链到本仓库 `plugins/`，构建后在 dev 里重开标签页即生效。页面里 `await berth.ready`
 后再读 `berth.ui.context`；没有 `fetch` 联网、没有 `process` / `fs`。
 
@@ -307,7 +307,7 @@ berth tools run <id> private/x.js [参数]                 # 单独跑包内脚�
 berth tools dir <仓库>/plugins
 ```
 
-- 改完即对两边生效，下次启动 Agent 就用新的；带 `src/vite.config.mjs` 的页面插件改源码后先 `node scripts/build-plugins.mjs <id>`；
+- 改完即对两边生效，下次启动 Agent 就用新的；`src/` 下有 `vite.config.mjs` 的页面插件改源码后先 `node scripts/build-plugins.mjs <id>`；
 - 正式版的 Berth 比源码旧，声明文件只加新字段，不改原有字段的类型和含义；
 - 进了 git 的插件不能在 Berth 里更新或卸载（会换掉没提交的改动），不想用就停用；
 - 只在本机用、不进仓库的插件也可以放这里，加进 `.git/info/exclude`。
@@ -338,18 +338,3 @@ berth tools dir <仓库>/plugins
 - 第三方：插件目录放进一个 git 仓库，用户 `berth tools install <git 地址>`；`berth tools update` / `remove` /
   `enable` / `disable` 管理生命周期，状态记在 `$BERTH_HOME/plugins.json`。
 - 发布前：`berth tools check` clean；`requires` 写全；密钥不进包（MCP 里写 `$ENV_NAME`）。
-
-## 10. 设备监控（`devices` 插件）
-
-侧栏列出设备，阅读区「监控」页看 CPU、内存、磁盘、网速。Linux / macOS 走已有节点连接；Windows 没有常驻节点，每次 `ssh <目标> berth node stats`。
-
-Windows 前提：开启 OpenSSH Server，`berth` 在 PATH（或设备探测记下的路径可执行）。本机 `~/.ssh/config` 建议：
-
-```
-Host *
-  ControlMaster auto
-  ControlPath ~/.ssh/cm-%r@%h:%p
-  ControlPersist 10m
-```
-
-这样一次性命令复用连接，避免每次握手。

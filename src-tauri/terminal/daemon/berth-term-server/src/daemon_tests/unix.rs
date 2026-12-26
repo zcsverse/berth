@@ -1,8 +1,7 @@
 use super::{
-    default_socket_path, remove_stale_socket_if_needed, socket_root_from_env, DaemonConfig,
+    default_socket_path, remove_stale_socket_if_needed, DaemonConfig,
     ServerDaemon,
 };
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
@@ -19,17 +18,6 @@ fn default_socket_path_uses_the_spec_layout() {
 
     assert!(path_string.ends_with("/default"));
     assert!(path_string.contains("/berth-"));
-}
-
-#[test]
-fn unresolved_berth_tmpdir_falls_back_to_tmp() {
-    assert_eq!(
-        socket_root_from_env(Some(OsStr::new(
-            "relative-berth-test-path-that-does-not-exist"
-        )))
-        .expect("socket root"),
-        fs::canonicalize("/tmp").expect("canonical /tmp")
-    );
 }
 
 #[test]

@@ -1,3 +1,8 @@
+---
+name: gh
+description: 查 PR、CI、issue、审阅意见，或开 PR、发评论时读。
+---
+
 # 在 Berth 里用 GitHub CLI
 
 gh 管 PR、CI、issue 和审阅意见。你在终端里跑，用户在 Berth 里看结果、做决定。

@@ -16,7 +16,7 @@ import {
   Trash2,
   Wallet,
 } from "lucide-react"
-import { useTranslations } from "next-intl"
+import { useFormatter, useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
 import { toErrorMessage } from "@/lib/app-error"
 
@@ -98,6 +98,7 @@ import {
 import {
   fetchProviderBalance,
   readAccountUsage,
+  readProviderTokenTotals,
   subscribeProviderUsageUpdated,
   type UsageState,
 } from "@/lib/transport/usage"
@@ -154,6 +155,7 @@ function formatProviderFetchError(
  */
 export function ModelProviderSettings() {
   const t = useTranslations("ModelProviderSettings")
+  const format = useFormatter()
   const [providers, setProviders] = useState<ModelProviderInfo[]>([])
   const [loading, setLoading] = useState(true)
   /** 选中的档案 id;"new" = 新建服务商;"new-ledger" = 新建纯订阅台账;null = 空态。 */
@@ -165,6 +167,13 @@ export function ModelProviderSettings() {
     Record<string, ProviderSubscriptionPayload>
   >({})
   const [usageByKey, setUsageByKey] = useState<Record<string, UsageState>>({})
+  /** 各账号 / API 近 7 天 Token 总量。 */
+  const [tokenTotals, setTokenTotals] = useState<Record<string, number>>({})
+  useEffect(() => {
+    void readProviderTokenTotals(7)
+      .then(setTokenTotals)
+      .catch(() => {})
+  }, [])
   const [alerts, setAlerts] = useState<ProviderAlert[]>([])
   const [alertPrefs, setAlertPrefs] = useState<ProviderAlertPrefs>({
     osNotificationsEnabled: true,
@@ -341,6 +350,25 @@ export function ModelProviderSettings() {
     },
     [usageByKey]
   )
+
+  const renderTokenTotal = (key: string) => {
+    const total = tokenTotals[key]
+    if (!total) return null
+    const count = format.number(total, {
+      notation: "compact",
+      maximumFractionDigits: 1,
+    })
+    const label = t("tokenUsage.last7d", { count })
+    return (
+      <span
+        className="shrink-0 text-[10px] tabular-nums text-muted-foreground"
+        title={label}
+        aria-label={label}
+      >
+        {count}
+      </span>
+    )
+  }
 
   const visibleProviders = useMemo(() => {
     const filtered = providers.filter((p) => {
@@ -739,6 +767,7 @@ export function ModelProviderSettings() {
                           <span className="min-w-0 flex-1 truncate">
                             {card[0].label}
                           </span>
+                          {renderTokenTotal(`login:${card[0].loginId}`)}
                           {badge ? (
                             <span
                               className={cn(
@@ -756,11 +785,7 @@ export function ModelProviderSettings() {
                             <span className="shrink-0 text-[10px] text-muted-foreground">
                               {liveSummary}
                             </span>
-                          ) : (
-                            <span className="shrink-0 text-[10px] text-muted-foreground">
-                              {card.map((entry) => entry.agentName).join(" · ")}
-                            </span>
-                          )}
+                          ) : null}
                         </button>
                       )
                     })}
@@ -797,6 +822,7 @@ export function ModelProviderSettings() {
                         <span className="min-w-0 flex-1 truncate">
                           {provider.name}
                         </span>
+                        {renderTokenTotal(key)}
                         {badge ? (
                           <span
                             className={cn(
@@ -871,11 +897,7 @@ export function ModelProviderSettings() {
             onSaved={afterSave}
             onCancel={() => setSelected(null)}
           />
-        ) : (
-          <div className="flex h-full items-center justify-center rounded-lg border text-sm text-muted-foreground">
-            {t("selectProviderHint")}
-          </div>
-        )}
+        ) : null}
       </SettingsSplit>
     </div>
   )

@@ -13,10 +13,7 @@ import { isLocalDesktop } from "@/lib/transport/detect"
 import { useSidebarViewStore } from "@/components/layout/sidebar/views"
 import { readWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { workspaceTabRefEqual } from "@/lib/workspace/workspace-pane-model"
-import {
-  workspaceTabKey,
-  type WorkspaceTabRef,
-} from "@/lib/workspace/workspace-tab-placement"
+import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useTabStore } from "@/stores/tab-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -52,18 +49,14 @@ const currentSidebar = () =>
 function currentPanes() {
   const { activeTabByPane, activeWorkspaceTab, splitActive } =
     readWorkspaceLayoutProjection()
-  const { projectHomeOver, auxPanelOpen } = useAppUiStore.getState()
-  const files = activeTabByPane.files
-  const home = !files || projectHomeOver === workspaceTabKey(files)
+  const { auxPanelOpen } = useAppUiStore.getState()
   const pane = (name: string, ref: WorkspaceTabRef | null) => ({
     pane: name,
     shows: describeTab(ref),
     focused: !!ref && workspaceTabRefEqual(ref, activeWorkspaceTab),
   })
   return [
-    home
-      ? { pane: "main", shows: "space home", focused: false }
-      : pane("main", files),
+    pane("main", activeTabByPane.files),
     ...(splitActive ? [pane("split", activeTabByPane["files-split"])] : []),
     ...(auxPanelOpen
       ? [pane("right panel", activeTabByPane.conversation)]

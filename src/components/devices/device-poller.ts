@@ -1,7 +1,7 @@
 /** 正常设备轮询间隔（毫秒，本机桌面端）。 */
 export const NORMAL_POLL_MS = 3_000
 
-/** 远程浏览器（手机/公网弱网）下的轮询间隔，减少与终端/命令抢带宽。 */
+/** 其他设备，以及远程浏览器（手机/公网弱网）下的轮询间隔，减少与终端/命令抢带宽。 */
 export const REMOTE_POLL_MS = 8_000
 
 /** 故障/离线设备指数退避序列（毫秒），封顶 60s。 */
@@ -17,17 +17,18 @@ export function backoffDelayMs(
 }
 
 export interface DevicePollerOptions<T> {
-  ids: readonly number[]
   fetchOne: (id: number) => Promise<T>
   onSuccess: (id: number, data: T) => void
   onError: (id: number, error: unknown) => void
-  /** 正常在线时的轮询间隔（默认 `NORMAL_POLL_MS`）。 */
-  normalIntervalMs?: number
+  /** 正常在线时这台设备的轮询间隔（默认 `NORMAL_POLL_MS`）。 */
+  intervalOf?: (id: number) => number
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void
 }
 
 export interface DevicePollerController {
+  /** 换成采集这些设备：新来的立即采一次，还在的照原来的节奏与退避，不在的停掉。 */
+  setIds: (ids: readonly number[]) => void
   /** 立即触发指定设备（或全部设备）拉取并重置退避。 */
   triggerNow: (id?: number) => void
   /** 暂停或恢复轮询（配合窗口/页面可见性切换）。 */
@@ -52,11 +53,10 @@ export function createDevicePoller<T>(
   options: DevicePollerOptions<T>
 ): DevicePollerController {
   const {
-    ids,
     fetchOne,
     onSuccess,
     onError,
-    normalIntervalMs = NORMAL_POLL_MS,
+    intervalOf = () => NORMAL_POLL_MS,
     setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimer = (timer) => globalThis.clearTimeout(timer),
   } = options
@@ -75,7 +75,7 @@ export function createDevicePoller<T>(
   const scheduleNext = (id: number, lane: LaneState) => {
     if (disposed || paused) return
     clearLaneTimer(lane)
-    const delay = backoffDelayMs(lane.failures, normalIntervalMs)
+    const delay = backoffDelayMs(lane.failures, intervalOf(id))
     lane.timer = setTimer(() => {
       lane.timer = null
       void runOne(id)
@@ -89,30 +89,34 @@ export function createDevicePoller<T>(
     lane.inFlight = true
     try {
       const data = await fetchOne(id)
-      if (disposed) return
+      if (lanes.get(id) !== lane) return
       lane.failures = 0
       onSuccess(id, data)
     } catch (error) {
-      if (disposed) return
+      if (lanes.get(id) !== lane) return
       lane.failures += 1
       onError(id, error)
     } finally {
       lane.inFlight = false
-      if (!disposed && !paused) {
-        scheduleNext(id, lane)
-      }
+      if (lanes.get(id) === lane) scheduleNext(id, lane)
     }
   }
 
-  for (const id of ids) {
-    lanes.set(id, { failures: 0, inFlight: false, timer: null })
-  }
-
-  for (const id of ids) {
-    void runOne(id)
-  }
-
   return {
+    setIds(ids) {
+      if (disposed) return
+      for (const [id, lane] of lanes) {
+        if (ids.includes(id)) continue
+        clearLaneTimer(lane)
+        lanes.delete(id)
+      }
+      for (const id of ids) {
+        if (lanes.has(id)) continue
+        lanes.set(id, { failures: 0, inFlight: false, timer: null })
+        void runOne(id)
+      }
+    },
+
     triggerNow(targetId?: number) {
       if (disposed || paused) return
       const targets =

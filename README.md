@@ -33,8 +33,8 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
 - **🔌 Native MCP Server & Agent-Controlled Workspace**
   Berth ships a standard stdio MCP server (`berth mcp serve`) plus the `berth` CLI. Agents running in your terminals can open files at exact line numbers in your viewer, read another terminal's output, search your knowledge base, update your todos, edit Office files, or control the built-in browser—no more playing human copy-paste relay.
 
-- **🌐 Built-In CEF Browser & Remote Localhost Proxy**
-  Open HTTP(S) links and local dev servers directly in a native Chromium (CEF) tab inside the workspace. When connecting remotely from a phone or another machine, Berth proxies host `localhost` services and streams interactive CDP screenshots/input so you can inspect and test local web apps from anywhere.
+- **🌐 Built-In Browser & Remote Localhost Proxy**
+  Open HTTP(S) links and local dev servers directly in a native Chromium tab inside the workspace. When connecting remotely from a phone or another machine, Berth proxies host `localhost` services and streams interactive CDP screenshots/input so you can inspect and test local web apps from anywhere.
 
 - **📝 Built-In Review, Office Editors, Notes & Todos**
   Inspect and edit everything beside your agents without switching windows: code, Markdown, sandboxed HTML, PDF (select, highlight, annotate), **OOXML Office documents (`.docx`, `.pptx`, `.xlsx`)**, interactive notebooks, Excalidraw boards (plugin), Git diffs/commits/branches/stashes, and lightweight Git Checkpoints. Double-linked Markdown knowledge bases are plain files.
@@ -52,7 +52,7 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
   Berth has zero brand-specific branches in Rust or React. Every agent is a self-contained plugin (`tool.json` + `launch.js`) powered by an embedded JS runtime—no external Node or Python required.
 
 - **🪶 Native Rust Backend + Unified Chromium Rendering**
-  Built with Tauri 3 + Rust and unified embedded Chromium (CEF) across Linux, macOS, and Windows for consistent rendering without OS WebView quirks.
+  An Electron shell for windows and rendering, with all business logic in a separate Rust host process. The same Chromium across Linux, macOS, and Windows means no OS WebView quirks.
 
 ## Feature Overview
 
@@ -64,12 +64,12 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
 
 | Area | Highlights |
 |---|---|
-| **Project Home** | Project pulse, "Needs Your Attention" queue, commit-grouped recent changes with inline diffs, knowledge graph |
+| **Projects** | Project tree with every terminal's current task and status, worktrees as members, file tree, changes and commits in one sidebar |
 | **Launch & Providers** | One-click launch with Agent + Model Provider + Expert package; OS keyring storage; OTLP token usage, subscription tracking, reset cards & quota alerts |
 | **Sessions** | Unified local session discovery & resume across agents; live account quota & reset countdowns for supported CLIs |
 | **Terminals** | Persistent daemon, split panes, tab groups, right-click "Copy Terminal ID" for precise agent targeting |
 | **Expert Conversations** | Independent of projects, `@mention` routing, in-place approvals, open the same session in a terminal, mobile-friendly |
-| **Review & Edit** | Code, Markdown, sandboxed HTML, PDF (highlight/annotate), images, **built-in `.docx`/`.pptx`/`.xlsx` editors**, built-in notebooks & todos, Excalidraw (plugin), **built-in CEF browser**, Git changes/commits/branches/stashes/checkpoints, OS file associations |
+| **Review & Edit** | Code, Markdown, sandboxed HTML, PDF (highlight/annotate), images, **built-in `.docx`/`.pptx`/`.xlsx` editors**, built-in notebooks & todos, Excalidraw (plugin), **built-in browser**, Git changes/commits/branches/stashes/checkpoints, OS file associations |
 | **Knowledge & Todos** | Bi-directional Markdown knowledge base (search, backlinks, maintenance hints); todos with due dates that can start an agent on a schedule |
 | **Multi-Device & VPS** | SSH-connected remote Berth hosts (projects, terminals, sessions, knowledge), offline-readable cache, resumable drag-and-drop upload, VPS probe latency & health charts |
 | **Remote & Headless** | Password-protected HTTPS browser access, PWA full-screen mode, **Remote-Lite** mobile UI, native mobile terminal text selection, `berth-host` headless server mode |
@@ -147,7 +147,7 @@ Then configure the resulting `.crt` and `.key` paths in Berth. Open the URL usin
 
 ## Multi-Device & VPS Monitoring
 
-Add any SSH-accessible machine running Berth in the **Devices** panel to see its projects in your sidebar. Terminals, agents, files, sessions, and knowledge bases execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
+Add any SSH-accessible machine running Berth from the **+** menu above the sidebar to see its projects in your sidebar. Terminals, agents, files, sessions, and knowledge bases execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
 
 ## Plugins
 
@@ -191,12 +191,13 @@ Early `0.x` software, used daily by the author to build Berth itself. UI, plugin
 
 ## Build from Source
 
-Requires **Node.js 22+**, **pnpm**, **Rust 1.96.1**, and platform dependencies for Tauri + CEF (Ubuntu 24.04+: `libgtk-4-dev`, `libdbus-1-dev`).
+Requires **Node.js 22+**, **pnpm**, and **Rust 1.96.1** (Ubuntu 24.04+: also `libdbus-1-dev`).
 
 ```bash
 pnpm install
-pnpm tauri dev          # Development mode
-pnpm release:deb        # Linux: build .deb package
+npm --prefix electron ci     # Electron shell dependencies
+pnpm electron:start          # Development mode
+pnpm build && pnpm electron:build:linux   # Linux: build AppImage and .deb
 pnpm build:headless     # Linux: build single-binary headless server (berth-host)
 ```
 

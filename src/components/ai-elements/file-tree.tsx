@@ -2,7 +2,6 @@
 
 import type {
   ButtonHTMLAttributes,
-  CSSProperties,
   HTMLAttributes,
   ReactNode,
   Ref,
@@ -15,10 +14,17 @@ import {
 } from "@/components/ui/collapsible"
 import { cn } from "@/lib/utils"
 import {
+  LIST_ROW_ACTIONS,
+  LIST_ROW_MAIN,
+  LIST_ROW_STATUS,
+  listRowClass,
+  listRowIndent,
+  MiddleTruncate,
+} from "@/components/ui/list-row"
+import {
   ChevronRightIcon,
   FileSymlink,
   FolderGit2,
-  FolderOpenIcon,
   FolderSymlink,
 } from "lucide-react"
 import {
@@ -59,52 +65,18 @@ export function fileTreeRowElementId(treeId: string, path: string): string {
   return `${treeId}-row-${encodeURIComponent(path)}`
 }
 
-// Row indentation is driven by an explicit `depth` passed from the tree renderer
-// (a pure-CSS accumulating variable would have to reference itself, which CSS
-// treats as a cycle → invalid → zero padding). When a caller provides `depth`,
-// the row stays FULL-WIDTH and indents only its CONTENT via padding-left, so the
-// hover / selection / drop highlight spans the whole row at any depth. When
-// `depth` is omitted (callers that nest purely via <FileTreeFolder> children),
-// the classic margin/border/padding wrapper indentation is used, unchanged.
-const FILE_TREE_INDENT_STEP_REM = 1
-function rowPaddingLeftStyle(
-  depth: number | undefined,
-  base: CSSProperties | undefined
-): CSSProperties | undefined {
-  if (depth == null) return base
+/**
+ * 缩进与项目树一致（`listRowIndent`），层级由 {@link FileTreeFolder} 经 context 往下传。
+ * 名称放不下时从中间省略；层级很深时给行留出最小宽度，容器可横向滚动。
+ */
+function rowStyle(depth: number, chevron: boolean) {
   return {
-    paddingLeft: `calc(${depth} * ${FILE_TREE_INDENT_STEP_REM}rem + 0.5rem)`,
-    ...base,
+    paddingLeft: listRowIndent(depth, chevron),
+    minWidth: `${depth + 10}rem`,
   }
 }
 
-/**
- * `tree` 命令式连接线：每层一格，`guides[i]` = 这一层的节点后面还有兄弟。最后一格是行自己
- * （`├─` / `└─`），前面是祖先（`│` / 空）。竖线对齐上一层文件夹图标的中心，线从图标下方长出来。
- */
-const GUIDE_LINE_CLASS = "absolute left-[7px] bg-muted-foreground/40"
-const FileTreeGuides = ({ guides }: { guides: readonly boolean[] }) =>
-  guides.length === 0 ? null : (
-    // -my 铺满行的上下内边距，线才连续；-mr 抵消行的 gap，每层缩进固定一格。
-    <span aria-hidden className="-my-0.5 -mr-1 flex shrink-0 self-stretch">
-      {guides.map((hasNext, level) => {
-        const own = level === guides.length - 1
-        return (
-          <span key={level} data-tree-guide="" className="relative w-3">
-            {hasNext ? (
-              <span className={cn(GUIDE_LINE_CLASS, "inset-y-0 w-px")} />
-            ) : null}
-            {own && hasNext ? (
-              <span className={cn(GUIDE_LINE_CLASS, "top-1/2 h-px w-1")} />
-            ) : null}
-            {own && !hasNext ? (
-              <span className="absolute left-[7px] top-0 h-1/2 w-1 rounded-bl-[3px] border-b border-l border-muted-foreground/40" />
-            ) : null}
-          </span>
-        )
-      })}
-    </span>
-  )
+const FileTreeDepthContext = createContext(0)
 
 // Default noop for context default value
 // oxlint-disable-next-line eslint(no-empty-function)
@@ -182,7 +154,7 @@ export const FileTree = ({
     <FileTreeContext.Provider value={contextValue}>
       <div
         className={cn(
-          "rounded-lg border bg-background font-mono text-sm",
+          "rounded-lg border bg-background text-[0.8125rem]",
           className
         )}
         {...props}
@@ -198,23 +170,11 @@ export const FileTree = ({
             : undefined
         }
       >
-        <div className="w-max min-w-full">{children}</div>
+        <div className="min-w-full">{children}</div>
       </div>
     </FileTreeContext.Provider>
   )
 }
-
-interface FileTreeFolderContextType {
-  path: string
-  name: string
-  isExpanded: boolean
-}
-
-const FileTreeFolderContext = createContext<FileTreeFolderContextType>({
-  isExpanded: false,
-  name: "",
-  path: "",
-})
 
 export type FileTreeFolderProps = HTMLAttributes<HTMLDivElement> & {
   path: string
@@ -242,18 +202,8 @@ export type FileTreeFolderProps = HTMLAttributes<HTMLDivElement> & {
    * non-DnD trees.
    */
   dropTargetDir?: string
-  /**
-   * Nesting depth (0 = top level). When provided, the row is rendered
-   * full-width and its content is indented via padding-left instead of an
-   * inset children wrapper, so the row highlight spans the whole tree at any
-   * depth. When omitted, the classic wrapper indentation is used unchanged.
-   */
-  depth?: number
-  /**
-   * 用 `tree` 式连接线代替箭头（见 {@link FileTreeGuides}）；缩进由线占位，`depth` 传 0。
-   * 展开态靠打开的图标和淡色填充表达。
-   */
-  guides?: readonly boolean[]
+  /** 右侧操作：悬停时替换 `suffix`。 */
+  actions?: ReactNode
   /**
    * When true, render the folder as a symlink (FolderSymlink icon). Used for
    * workspace-internal directory links (e.g. shared tool state).
@@ -272,8 +222,7 @@ export const FileTreeFolder = ({
   rowProps,
   dropActive,
   dropTargetDir,
-  depth,
-  guides,
+  actions,
   symlink = false,
   gitSubmodule = false,
   className,
@@ -283,7 +232,6 @@ export const FileTreeFolder = ({
 }: FileTreeFolderProps) => {
   const {
     className: rowClassName,
-    style: rowStyle,
     title: rowTitle,
     ...rowRest
   } = rowProps ?? {}
@@ -300,8 +248,18 @@ export const FileTreeFolder = ({
   } = useContext(FileTreeContext)
   const isExpanded = expandedPaths.has(path)
   const isSelected = selectedPath === path
-  const expandedTint =
-    guides && isExpanded && "fill-current [fill-opacity:0.18]"
+  const depth = useContext(FileTreeDepthContext)
+
+  const folderConfig = getFolderIconConfig(name)
+  const FolderIcon = gitSubmodule
+    ? FolderGit2
+    : symlink
+      ? FolderSymlink
+      : isExpanded && folderConfig.openIcon
+        ? folderConfig.openIcon
+        : folderConfig.icon
+  const iconColor =
+    gitSubmodule || symlink ? "text-chart-3" : folderConfig.colorClass
 
   const handleOpenChange = useCallback(() => {
     togglePath(path)
@@ -311,49 +269,40 @@ export const FileTreeFolder = ({
     onSelect?.(path)
   }, [onSelect, path])
 
-  const folderContextValue = useMemo(
-    () => ({ isExpanded, name, path }),
-    [isExpanded, name, path]
-  )
-
   return (
-    <FileTreeFolderContext.Provider value={folderContextValue}>
-      <Collapsible onOpenChange={handleOpenChange} open={isExpanded}>
+    <Collapsible onOpenChange={handleOpenChange} open={isExpanded}>
+      <div
+        className={cn(
+          // 放进这个文件夹：连同已展开的子项一起浅色，一眼看出落点范围。
+          dropActive && "rounded-md bg-muted-foreground/10",
+          className
+        )}
+        id={fileTreeRowElementId(treeId, path)}
+        aria-selected={isSelected}
+        aria-expanded={isExpanded}
+        role="treeitem"
+        tabIndex={keyboardNavigation ? -1 : 0}
+        {...props}
+      >
         <div
-          className={cn(
-            // 放进这个文件夹：连同已展开的子项一起浅色，一眼看出落点范围。
-            dropActive && "rounded bg-muted-foreground/10",
-            className
+          className={listRowClass(
+            isSelected,
+            cn(dropActive && "bg-muted-foreground/20", rowClassName)
           )}
-          id={fileTreeRowElementId(treeId, path)}
-          aria-selected={isSelected}
-          aria-expanded={isExpanded}
-          role="treeitem"
-          tabIndex={keyboardNavigation ? -1 : 0}
-          title={title}
-          {...props}
+          style={{ minWidth: rowStyle(depth, true).minWidth }}
+          data-tree-drop-dir={dropTargetDir}
         >
           <CollapsibleTrigger asChild>
             <button
-              className={cn(
-                "flex w-max min-w-full items-center gap-1 rounded text-left transition-colors",
-                depth == null ? "px-2 py-1" : "pr-2 py-0.5",
-                // A selected row — or a directory being hovered as a drop target
-                // — gets the same static tint with NO hover change; only idle
-                // rows show the hover affordance.
-                dropActive || isSelected
-                  ? "bg-muted-foreground/20"
-                  : "hover:bg-muted/50",
-                rowClassName
-              )}
-              style={rowPaddingLeftStyle(depth, rowStyle)}
+              className={LIST_ROW_MAIN}
+              style={{ paddingLeft: rowStyle(depth, true).paddingLeft }}
               onClick={handleSelect}
               type="button"
+              aria-label={name}
               // Scroll target for keyboard navigation: the header button (not the
               // outer treeitem, whose box spans the whole expanded subtree and
               // would scroll past the header).
               data-tree-row-path={path}
-              data-tree-drop-dir={dropTargetDir}
               title={headerTitle}
               {...rowRest}
               // The header is a native <button> (default tab stop). In roving
@@ -363,112 +312,48 @@ export const FileTreeFolder = ({
               // caller-provided tabIndex unchanged.
               tabIndex={keyboardNavigation ? -1 : rowRest.tabIndex}
             >
-              {guides ? (
-                <FileTreeGuides guides={guides} />
-              ) : (
-                <ChevronRightIcon
-                  className={cn(
-                    "size-4 shrink-0 text-muted-foreground transition-transform",
-                    isExpanded && "rotate-90"
-                  )}
-                />
-              )}
-              <FileTreeIcon>
-                {gitSubmodule ? (
-                  <FolderGit2
-                    className={cn(
-                      "size-4 shrink-0 text-chart-3",
-                      expandedTint,
-                      iconClassName
-                    )}
-                    aria-hidden
-                  />
-                ) : symlink ? (
-                  <FolderSymlink
-                    className={cn(
-                      "size-4 shrink-0 text-chart-3",
-                      expandedTint,
-                      iconClassName
-                    )}
-                    aria-hidden
-                    data-symlink=""
-                  />
-                ) : (
-                  (() => {
-                    const folderConfig = getFolderIconConfig(name)
-                    const ClosedIcon = folderConfig.icon
-                    // 没有箭头时特殊目录也要看得出展开，统一用打开的文件夹。
-                    const OpenIcon =
-                      folderConfig.openIcon ??
-                      (guides ? FolderOpenIcon : folderConfig.icon)
-                    return isExpanded ? (
-                      <OpenIcon
-                        className={cn(
-                          "size-4 shrink-0",
-                          folderConfig.colorClass,
-                          expandedTint,
-                          iconClassName
-                        )}
-                      />
-                    ) : (
-                      <ClosedIcon
-                        className={cn(
-                          "size-4 shrink-0",
-                          folderConfig.colorClass,
-                          iconClassName
-                        )}
-                      />
-                    )
-                  })()
+              <ChevronRightIcon
+                aria-hidden
+                className={cn(
+                  "size-3 shrink-0 text-muted-foreground transition-transform",
+                  isExpanded && "rotate-90"
                 )}
-              </FileTreeIcon>
-              <FileTreeName className={nameClassName}>{name}</FileTreeName>
-              {suffix ? (
-                <span
-                  className={cn(
-                    "ml-auto shrink-0 whitespace-nowrap pl-3 pr-0.5 font-mono text-[0.6875rem] font-medium leading-none text-muted-foreground/60",
-                    suffixClassName
-                  )}
-                >
-                  {suffix}
-                </span>
-              ) : null}
+              />
+              <FolderIcon
+                aria-hidden
+                data-symlink={symlink && !gitSubmodule ? "" : undefined}
+                className={cn("size-[1rem] shrink-0", iconColor, iconClassName)}
+              />
+              <MiddleTruncate text={name} className={nameClassName} />
             </button>
           </CollapsibleTrigger>
-          <CollapsibleContent>
-            {/* With explicit `depth`, descendants indent themselves via
-                padding, so this wrapper adds NO left inset (keeping their
-                highlights full-width). Without it, fall back to the classic
-                margin/border/padding inset. */}
-            <div className={depth == null ? "ml-4 border-l pl-2" : undefined}>
-              {children}
-            </div>
-          </CollapsibleContent>
+          {suffix ? (
+            <span
+              className={cn(
+                actions ? LIST_ROW_STATUS : "shrink-0 pr-2",
+                "text-[0.6875rem] text-muted-foreground",
+                suffixClassName
+              )}
+            >
+              {suffix}
+            </span>
+          ) : null}
+          {actions ? <span className={LIST_ROW_ACTIONS}>{actions}</span> : null}
         </div>
-      </Collapsible>
-    </FileTreeFolderContext.Provider>
+        <CollapsibleContent>
+          <FileTreeDepthContext.Provider value={depth + 1}>
+            {children}
+          </FileTreeDepthContext.Provider>
+        </CollapsibleContent>
+      </div>
+    </Collapsible>
   )
 }
-
-interface FileTreeFileContextType {
-  path: string
-  name: string
-}
-
-const FileTreeFileContext = createContext<FileTreeFileContextType>({
-  name: "",
-  path: "",
-})
 
 export type FileTreeFileProps = HTMLAttributes<HTMLDivElement> & {
   path: string
   name: string
   icon?: ReactNode
-  /** Nesting depth (0 = top level). See {@link FileTreeFolderProps.depth}: when
-   *  provided the row is full-width and indents its content via padding. */
-  depth?: number
-  /** 连接线，见 {@link FileTreeFolderProps.guides}。 */
-  guides?: readonly boolean[]
   /**
    * When true (and no custom `icon` is provided), render FileSymlink instead
    * of the default file icon.
@@ -476,17 +361,18 @@ export type FileTreeFileProps = HTMLAttributes<HTMLDivElement> & {
   symlink?: boolean
   suffix?: ReactNode
   suffixClassName?: string
+  /** 右侧操作：悬停时替换 `suffix`。 */
+  actions?: ReactNode
 }
 
 export const FileTreeFile = ({
   path,
   name,
   icon,
-  depth,
-  guides,
   symlink = false,
   suffix,
   suffixClassName,
+  actions,
   className,
   style,
   children,
@@ -495,6 +381,9 @@ export const FileTreeFile = ({
   const { selectedPath, onSelect, treeId, keyboardNavigation } =
     useContext(FileTreeContext)
   const isSelected = selectedPath === path
+  const depth = useContext(FileTreeDepthContext)
+  const fileConfig = getFileIconConfig(name)
+  const ResolvedIcon = symlink ? FileSymlink : fileConfig.icon
 
   const handleClick = useCallback(() => {
     onSelect?.(path)
@@ -502,6 +391,7 @@ export const FileTreeFile = ({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      if (e.target !== e.currentTarget) return
       if (e.key === "Enter" || e.key === " ") {
         onSelect?.(path)
       }
@@ -509,96 +399,50 @@ export const FileTreeFile = ({
     [onSelect, path]
   )
 
-  const fileContextValue = useMemo(() => ({ name, path }), [name, path])
-
   return (
-    <FileTreeFileContext.Provider value={fileContextValue}>
-      <div
-        className={cn(
-          "flex w-max min-w-full cursor-pointer items-center gap-1 rounded transition-colors",
-          depth == null ? "px-2 py-1" : "pr-2 py-0.5",
-          // Selected rows keep a static tint (no hover change); idle rows show
-          // the hover affordance.
-          isSelected ? "bg-muted-foreground/20" : "hover:bg-muted/50",
-          className
-        )}
-        style={rowPaddingLeftStyle(depth, style)}
-        id={fileTreeRowElementId(treeId, path)}
-        data-tree-row-path={path}
-        onClick={handleClick}
-        onKeyDown={handleKeyDown}
-        aria-selected={isSelected}
-        role="treeitem"
-        tabIndex={keyboardNavigation ? -1 : 0}
-        {...props}
-      >
-        {children ?? (
-          <>
-            {guides ? (
-              <FileTreeGuides guides={guides} />
-            ) : (
-              /* Spacer for alignment */
-              <span className="size-4" />
-            )}
-            <FileTreeIcon>
-              {icon ??
-                (symlink ? (
-                  <FileSymlink
-                    className="size-4 shrink-0 text-muted-foreground"
-                    aria-hidden
-                    data-symlink=""
-                  />
-                ) : (
-                  (() => {
-                    const fileConfig = getFileIconConfig(name)
-                    const ResolvedIcon = fileConfig.icon
-                    return (
-                      <ResolvedIcon
-                        className={cn("size-4 shrink-0", fileConfig.colorClass)}
-                      />
-                    )
-                  })()
-                ))}
-            </FileTreeIcon>
-            <FileTreeName>{name}</FileTreeName>
-            {suffix ? (
-              <span
-                className={cn(
-                  "ml-auto shrink-0 pl-3 pr-0.5 font-mono text-[0.6875rem] font-medium leading-none",
-                  suffixClassName
-                )}
+    <div
+      className={listRowClass(isSelected, className)}
+      style={{ ...rowStyle(depth, false), ...style }}
+      id={fileTreeRowElementId(treeId, path)}
+      data-tree-row-path={path}
+      onClick={handleClick}
+      onKeyDown={handleKeyDown}
+      aria-label={children ? undefined : name}
+      aria-selected={isSelected}
+      role="treeitem"
+      tabIndex={keyboardNavigation ? -1 : 0}
+      {...props}
+    >
+      {children ?? (
+        <>
+          <span className="flex min-w-0 flex-1 items-center gap-2 pr-2">
+            {icon ?? (
+              <ResolvedIcon
                 aria-hidden
-              >
-                {suffix}
-              </span>
-            ) : null}
-          </>
-        )}
-      </div>
-    </FileTreeFileContext.Provider>
+                data-symlink={symlink ? "" : undefined}
+                className={cn(
+                  "size-[1rem] shrink-0",
+                  symlink ? "text-muted-foreground" : fileConfig.colorClass
+                )}
+              />
+            )}
+            <MiddleTruncate text={name} />
+          </span>
+          {suffix ? (
+            <span
+              className={cn(
+                actions ? LIST_ROW_STATUS : "shrink-0 pr-2",
+                "text-[0.6875rem] font-semibold",
+                suffixClassName
+              )}
+              aria-hidden
+            >
+              {suffix}
+            </span>
+          ) : null}
+          {actions ? <span className={LIST_ROW_ACTIONS}>{actions}</span> : null}
+        </>
+      )}
+    </div>
   )
 }
-
-export type FileTreeIconProps = HTMLAttributes<HTMLSpanElement>
-
-export const FileTreeIcon = ({
-  className,
-  children,
-  ...props
-}: FileTreeIconProps) => (
-  <span className={cn("shrink-0", className)} {...props}>
-    {children}
-  </span>
-)
-
-export type FileTreeNameProps = HTMLAttributes<HTMLSpanElement>
-
-export const FileTreeName = ({
-  className,
-  children,
-  ...props
-}: FileTreeNameProps) => (
-  <span className={cn("shrink-0 whitespace-nowrap", className)} {...props}>
-    {children}
-  </span>
-)

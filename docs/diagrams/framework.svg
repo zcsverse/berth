@@ -14,7 +14,7 @@
   </defs>
   <rect width="1600" height="1080" fill="url(#bg)"/>
   <text x="70" y="62" class="title">Berth 框架结构</text>
-  <text x="70" y="92" class="sub">依据 package.json、src/app/workspace、src/lib/transport、src-tauri/src/lib.rs 与 terminal workspace</text>
+  <text x="70" y="92" class="sub">依据 package.json、src/app/workspace、src/lib/transport、electron/ 与 terminal workspace</text>
 
   <rect x="55" y="125" width="1490" height="170" rx="24" class="lane"/>
   <text x="80" y="158" class="sub">入口与用户界面</text>
@@ -28,24 +28,24 @@
   <rect x="55" y="325" width="1490" height="190" rx="24" class="lane"/>
   <text x="80" y="358" class="sub">边界适配层</text>
   <rect x="90" y="385" width="390" height="95" rx="16" fill="#1e3a8a" stroke="#93c5fd" class="box"/>
-  <text x="285" y="418" text-anchor="middle" class="h">Frontend Transport</text><text x="285" y="443" text-anchor="middle" class="p">src/lib/transport → Tauri invoke / event</text>
+  <text x="285" y="418" text-anchor="middle" class="h">Frontend Transport</text><text x="285" y="443" text-anchor="middle" class="p">src/lib/transport → 宿主 HTTP / WebSocket</text>
   <rect x="605" y="385" width="390" height="95" rx="16" fill="#4c1d95" stroke="#ddd6fe" class="box"/>
   <text x="800" y="418" text-anchor="middle" class="h">CLI Adapters</text><text x="800" y="443" text-anchor="middle" class="p">Plugin check · terminal attach · GUI control client</text>
   <rect x="1120" y="385" width="390" height="95" rx="16" fill="#134e4a" stroke="#99f6e4" class="box"/>
   <text x="1315" y="418" text-anchor="middle" class="h">共享纯 Rust 契约</text><text x="1315" y="443" text-anchor="middle" class="p">berth-tool-core · berth-control-proto · term shared</text>
 
   <rect x="55" y="545" width="1490" height="230" rx="24" class="lane"/>
-  <text x="80" y="578" class="sub">Tauri / Rust 领域层</text>
-  <rect x="80" y="610" width="250" height="120" rx="16" fill="#155e75" stroke="#67e8f9" class="box"/><text x="205" y="644" text-anchor="middle" class="h">Tauri Commands</text><text x="205" y="670" text-anchor="middle" class="t">serde / State / 错误映射</text><text x="205" y="698" text-anchor="middle" class="p">src-tauri/src/commands</text>
+  <text x="80" y="578" class="sub">Rust 宿主领域层（berth-core）</text>
+  <rect x="80" y="610" width="250" height="120" rx="16" fill="#155e75" stroke="#67e8f9" class="box"/><text x="205" y="644" text-anchor="middle" class="h">命令路由表</text><text x="205" y="670" text-anchor="middle" class="t">serde / State / 错误映射</text><text x="205" y="698" text-anchor="middle" class="p">berth-core/src/commands</text>
   <rect x="365" y="610" width="250" height="120" rx="16" fill="#075985" stroke="#7dd3fc" class="box"/><text x="490" y="644" text-anchor="middle" class="h">项目与内容</text><text x="490" y="670" text-anchor="middle" class="t">folders · files · git · knowledge</text><text x="490" y="698" text-anchor="middle" class="p">db services / filesystem</text>
   <rect x="650" y="610" width="250" height="120" rx="16" fill="#7c2d12" stroke="#fdba74" class="box"/><text x="775" y="644" text-anchor="middle" class="h">Agent 资产与历史</text><text x="775" y="670" text-anchor="middle" class="t">tool · sessions · model_provider</text><text x="775" y="698" text-anchor="middle" class="p">declarative projection</text>
-  <rect x="935" y="610" width="250" height="120" rx="16" fill="#713f12" stroke="#fde68a" class="box"/><text x="1060" y="644" text-anchor="middle" class="h">任务与工作流</text><text x="1060" y="670" text-anchor="middle" class="t">Trellis read · Automation</text><text x="1060" y="698" text-anchor="middle" class="p">runtime_bridge / scheduler</text>
-  <rect x="1220" y="610" width="250" height="120" rx="16" fill="#3f3f46" stroke="#d4d4d8" class="box"/><text x="1345" y="644" text-anchor="middle" class="h">GUI Terminal Adapter</text><text x="1345" y="670" text-anchor="middle" class="t">manager · snapshot · stream</text><text x="1345" y="698" text-anchor="middle" class="p">src-tauri/src/terminal</text>
+  <rect x="935" y="610" width="250" height="120" rx="16" fill="#713f12" stroke="#fde68a" class="box"/><text x="1060" y="644" text-anchor="middle" class="h">待办与专家</text><text x="1060" y="670" text-anchor="middle" class="t">todo · group</text><text x="1060" y="698" text-anchor="middle" class="p">runtime_bridge / scheduler</text>
+  <rect x="1220" y="610" width="250" height="120" rx="16" fill="#3f3f46" stroke="#d4d4d8" class="box"/><text x="1345" y="644" text-anchor="middle" class="h">GUI Terminal Adapter</text><text x="1345" y="670" text-anchor="middle" class="t">manager · snapshot · stream</text><text x="1345" y="698" text-anchor="middle" class="p">berth-core/src/terminal</text>
 
   <rect x="55" y="805" width="1490" height="220" rx="24" class="lane"/>
   <text x="80" y="838" class="sub">持久化与执行权威</text>
   <rect x="90" y="870" width="260" height="105" rx="16" fill="#334155" stroke="#94a3b8" class="box"/><text x="220" y="905" text-anchor="middle" class="h">SQLite + Keyring</text><text x="220" y="932" text-anchor="middle" class="p">$BERTH_DATA_DIR</text><text x="220" y="954" text-anchor="middle" class="t">业务事实 / 密钥</text>
-  <rect x="430" y="870" width="260" height="105" rx="16" fill="#334155" stroke="#94a3b8" class="box"/><text x="560" y="905" text-anchor="middle" class="h">项目文件系统</text><text x="560" y="932" text-anchor="middle" class="p">project/.trellis · project/.berth</text><text x="560" y="954" text-anchor="middle" class="t">文件 / Task / Knowledge</text>
+  <rect x="430" y="870" width="260" height="105" rx="16" fill="#334155" stroke="#94a3b8" class="box"/><text x="560" y="905" text-anchor="middle" class="h">项目文件系统</text><text x="560" y="932" text-anchor="middle" class="p">project/.berth</text><text x="560" y="954" text-anchor="middle" class="t">文件 / Knowledge</text>
   <rect x="770" y="870" width="260" height="105" rx="16" fill="#166534" stroke="#86efac" class="box"/><text x="900" y="905" text-anchor="middle" class="h">berth-term-sdk</text><text x="900" y="932" text-anchor="middle" class="p">local IPC client</text><text x="900" y="954" text-anchor="middle" class="t">GUI / CLI 共用</text>
   <rect x="1110" y="870" width="400" height="105" rx="16" fill="#14532d" stroke="#bbf7d0" class="box"/><text x="1310" y="905" text-anchor="middle" class="h">berth-termd → Engine → PTY</text><text x="1310" y="932" text-anchor="middle" class="p">session / window / pane / process authority</text><text x="1310" y="954" text-anchor="middle" class="t">原生 Agent CLI 与 shell</text>
 

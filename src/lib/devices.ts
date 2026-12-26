@@ -74,7 +74,6 @@ export interface DeviceProbeConfig {
   meta?: DeviceProbeMeta
   traffic?: TrafficQuotaConfig
   monitors?: ProbeMonitorTarget[]
-  isWatcher?: boolean
 }
 
 /** 周期流量快照。 */
@@ -122,9 +121,6 @@ export interface MonitorHistorySnapshot {
   name: string
   host: string
   port: number
-  avgRttMs?: number | null
-  minRttMs?: number | null
-  maxRttMs?: number | null
   lossPercent: number
   sampleCount: number
   samples: ProbeSample[]
@@ -230,7 +226,7 @@ export interface DeviceCheck {
   node?: DeviceNode | null
 }
 
-/** 中心区多机设备面板当前选中的设备；从空间栏打开面板时写入。 */
+/** 设备页面当前显示的设备；经 `openDevicePage` 写入。 */
 export const useDevicesPanelStore = create<{ selected: number | null }>()(
   () => ({
     selected: null,
@@ -254,10 +250,10 @@ export interface DeviceState {
 
 /**
  * 设备列表与在线状态的唯一来源：`DevicesProvider`（`components/devices/devices.tsx`）探测后写入，
- * 空间栏项目列表与多机设备面板共用这一份状态。
+ * 空间栏项目列表与设备页面共用这一份状态。
  */
 export const useDeviceSnapshotStore = create<{
-  /** 本机（项目列表与设备面板把它当一台设备显示）；读到前为 null */
+  /** 本机（项目列表与设备页面把它当一台设备显示）；读到前为 null */
   local: LocalDevice | null
   devices: Device[]
   statusOf: (device: Device) => DeviceState
@@ -316,24 +312,12 @@ export const fetchDeviceProbeSnapshot = (deviceId: number) =>
 /** 拉取设备长周期（默认 24h）延迟历史与统计摘要；老版本节点优雅降级返回空。 */
 export const fetchDeviceProbeHistory = (deviceId: number, hours = 24) =>
   call<ProbeHistorySnapshot>("device.probeHistory", { deviceId, hours })
-/** 读取全局探测目标模板列表。 */
-export const getProbeTemplates = () =>
-  call<{ monitors: ProbeMonitorTarget[] }>("device.probeTemplatesGet")
-/** 保存全局探测目标模板列表。 */
-export const setProbeTemplates = (monitors: ProbeMonitorTarget[]) =>
-  call<{ monitors: ProbeMonitorTarget[] }>("device.probeTemplatesSet", {
-    monitors,
-  })
-/** 将探测目标模板批量应用到全部设备（支持 merge / replace 与可选本机）。 */
-export const applyProbeTemplate = (
-  monitors: ProbeMonitorTarget[],
-  mode: "replace" | "merge" = "merge",
-  includeLocal = true
-) =>
+/** 把探测目标加到全部设备（含本机）：各设备已有的保留，同地址同端口不重复加。 */
+export const addProbeTargetsToAll = (monitors: ProbeMonitorTarget[]) =>
   call<{ updated: number }>("device.probeApplyTemplate", {
     monitors,
-    mode,
-    includeLocal,
+    mode: "merge",
+    includeLocal: true,
   })
 /** 测连接；带 `deviceId` 时顺带重新探测对方的 berth（`node` 非空即节点设备）。 */
 export const checkDevice = (target: string, deviceId?: number) =>
@@ -392,39 +376,6 @@ export const installDeviceBerth = (deviceId: number) =>
     "device.installBerth",
     { deviceId }
   )
-/** 导出清单中的单台设备条目（仅名称、SSH target 与可选探针配置）。 */
-export interface DeviceInventoryItem {
-  name: string
-  target: string
-  probeConfig?: DeviceProbeConfig
-}
-
-/** 导出非敏感设备清单（仅名称、SSH target 与可选探针配置，不含密钥或凭据）。 */
-export interface DeviceInventoryFile {
-  version: number
-  devices: DeviceInventoryItem[]
-  localProbeConfig?: DeviceProbeConfig
-  probeTemplates?: ProbeMonitorTarget[]
-}
-export const exportDeviceInventory = () =>
-  call<DeviceInventoryFile>("device.export")
-/** 导入设备清单（按 target 去重，已存在设备补齐探针配置；支持本机探针配置与全局模板）。 */
-export const importDeviceInventory = (
-  devices: DeviceInventoryItem[],
-  localProbeConfig?: DeviceProbeConfig,
-  probeTemplates?: ProbeMonitorTarget[]
-) =>
-  call<{ added: number; skipped: number; probeUpdated?: number }>(
-    "device.import",
-    {
-      devices,
-      ...(localProbeConfig ? { localProbeConfig } : {}),
-      ...(probeTemplates && probeTemplates.length > 0
-        ? { probeTemplates }
-        : {}),
-    }
-  )
-
 /** 守望节点星型组网中的单台同网设备信息。 */
 export interface MeshPeerInfo {
   node_id: string

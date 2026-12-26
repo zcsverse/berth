@@ -46,7 +46,7 @@ describe("workspace tab selection wiring", () => {
     expect(stripSource).toContain(
       "gap-0 overflow-x-auto overflow-y-hidden pr-2 pt-1.5"
     )
-    expect(shellSource).toContain("min-w-24 max-w-48 shrink")
+    expect(shellSource).toContain("min-w-20 max-w-48 shrink")
   })
 
   it("swaps the dragged tab for a gap only while dragging", () => {

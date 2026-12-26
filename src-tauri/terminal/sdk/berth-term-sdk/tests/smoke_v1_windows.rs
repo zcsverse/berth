@@ -7,14 +7,14 @@ mod windows {
 
     use std::time::Duration;
 
+    use berth_term_sdk::{
+        EnsureSession, EnsureSessionPolicy, PaneOutputChunk, PaneOutputStart, PaneOutputStream,
+        PaneProcessState,
+    };
     use common::windows_smoke::{
         cmd_echo_text, cmd_interactive_command, session_name, wait_for_daemon_unavailable,
         wait_for_output_marker, Harness, TestResult, DEFAULT_TIMEOUT, LIVE_DAEMON_LOCK,
         OUTPUT_BUDGET,
-    };
-    use berth_term_sdk::{
-        EnsureSession, EnsureSessionPolicy, PaneOutputChunk, PaneOutputStart, PaneOutputStream,
-        PaneProcessState,
     };
     use tokio::time::{sleep, timeout, Instant};
 
@@ -54,7 +54,7 @@ mod windows {
         pane.send_text(cmd_echo_text(MARKER)).await?;
         wait_for_output_marker(&mut output, MARKER.as_bytes()).await?;
         drop(output);
-        pane.wait_for_text(MARKER).await?;
+        common::wait_for_text(&pane, MARKER).await?;
         assert!(pane.snapshot().await?.visible_text().contains(MARKER));
 
         harness.finish().await?;
@@ -88,10 +88,8 @@ mod windows {
         );
 
         let armed_marker = "RMUX_SDK_DEFERRED_DEFAULT_ARMED_WAIT_OK";
-        let armed_wait = pane.wait_for_text_next(armed_marker).await?;
         let mut output = pane.output_stream_starting_at(PaneOutputStart::Now).await?;
         pane.send_text(cmd_echo_text(armed_marker)).await?;
-        armed_wait.await?;
         wait_for_output_marker(&mut output, armed_marker.as_bytes()).await?;
 
         let marker = "RMUX_SDK_DEFERRED_DEFAULT_WINDOWS_OK";
@@ -99,7 +97,7 @@ mod windows {
         wait_for_output_marker(&mut output, marker.as_bytes()).await?;
         drop(output);
 
-        pane.wait_for_text(marker).await?;
+        common::wait_for_text(&pane, marker).await?;
         assert!(pane.snapshot().await?.visible_text().contains(marker));
 
         wait_for_running_pane(&pane, "after SDK info sync").await?;

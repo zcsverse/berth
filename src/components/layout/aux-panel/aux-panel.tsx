@@ -6,7 +6,11 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { useConversationPaneShown } from "@/hooks/workspace/use-conversation-pane-shown"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
-import { hasNativeWindowChrome, rightChromeReserve } from "@/lib/window-chrome"
+import {
+  hasNativeWindowChrome,
+  leftChromeReserve,
+  rightChromeReserve,
+} from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { WorkspacePaneContent } from "@/components/workspace/workspace-pane-content"
@@ -19,17 +23,23 @@ import {
   TAB_BAR_TOGGLE,
   useInlineMobileChrome,
 } from "@/components/layout/chrome/folder-title-bar"
-import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
+import { TerminalContextBar } from "@/components/layout/aux-panel/terminal-context-bar"
 
 export const AuxPanel = memo(function AuxPanel({
   present,
-}: { present?: boolean } = {}) {
+  fillsCenter = false,
+}: {
+  present?: boolean
+  /** 占满中间栏：侧栏收起时本面板的 tab 栏贴着窗口左上角。 */
+  fillsCenter?: boolean
+} = {}) {
   const isOpen = useAppUiStore((state) => state.auxPanelOpen)
   const terminalsShown = useConversationPaneShown()
   const isMobile = useIsMobile()
   // 手机浏览器没有标题栏：面板铺满顶部，开关在本条 tab 栏两端
   const inlineChrome = useInlineMobileChrome()
-  const { isWindows, isLinux } = usePlatform()
+  const sidebarOpen = useAppUiStore((state) => state.sidebarOpen)
+  const { isMac, isWindows, isLinux } = usePlatform()
   const { zoomLevel } = useZoomLevel()
 
   const winLinuxControls = hasNativeWindowChrome() && (isWindows || isLinux)
@@ -37,6 +47,11 @@ export const AuxPanel = memo(function AuxPanel({
   const rightReserve = isMobile
     ? 0
     : rightChromeReserve(winLinuxControls, zoomLevel)
+  // 给 macOS 红绿灯让位，与中间栏 tab 条同一规则（layout.tsx 的 EdgeReserve）
+  const leftReserve =
+    fillsCenter && !sidebarOpen
+      ? leftChromeReserve(isMac && hasNativeWindowChrome(), zoomLevel)
+      : 0
 
   // Once shown, stay mounted (inert) while closed: unmounting would dispose
   // its terminals and lose their screen, mode and scroll state.
@@ -55,7 +70,14 @@ export const AuxPanel = memo(function AuxPanel({
       aria-hidden={!isOpen || undefined}
       inert={!isOpen || undefined}
     >
-      <div className="flex h-10 shrink-0 items-stretch border-b border-border/50 bg-muted ws-transparent-bg">
+      <div className="flex h-10 shrink-0 items-stretch border-b border-border/50 bg-sidebar ws-transparent-bg">
+        {leftReserve > 0 && (
+          <div
+            data-berth-drag-region
+            className="h-full shrink-0 ws-strip-line"
+            style={{ width: leftReserve }}
+          />
+        )}
         <div className="flex min-w-0 flex-1 items-stretch">
           {/* 辅助栏只放终端：条首是全部标签菜单，启动入口跟在最后一个 tab 后面。 */}
           <TabBar
@@ -70,13 +92,7 @@ export const AuxPanel = memo(function AuxPanel({
             afterTabs={<AgentLaunchMenu />}
             trailing={
               inlineChrome ? (
-                <>
-                  <StatusBarAlerts
-                    hideWhenEmpty
-                    className="h-9 rounded-md px-1.5 hover:bg-accent"
-                  />
-                  <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
-                </>
+                <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
               ) : null
             }
           />
@@ -89,6 +105,8 @@ export const AuxPanel = memo(function AuxPanel({
           />
         )}
       </div>
+
+      {isMobile ? null : <TerminalContextBar />}
 
       {/* 终端一直挂载：卸载会丢掉屏幕、模式与滚动状态。 */}
       <WorkspacePaneDropArea

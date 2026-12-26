@@ -356,6 +356,13 @@ pub(crate) async fn own_session() -> Option<String> {
     Some(AgentSession::parse(&recorded.agent.session)?.session_id)
 }
 
+/// 正在用这个会话的终端，给出它的 `BERTH_TARGET_REF`。
+pub(crate) async fn terminal_of_session(instance: &DataInstance, id: &str) -> Option<String> {
+    let socket = berth_term_ipc::resolve_endpoint(None, None).ok()?;
+    let terminals = list_entries(instance, socket.as_path(), None, false).await.ok()?;
+    terminals.iter().find(|terminal| terminal.session_id() == Some(id))?.target_ref().map(str::to_owned)
+}
+
 /// 正在用的会话：终端里在跑的 Agent，与正在回答的全局专家对话。终端服务没开时只有后者。
 pub(crate) async fn running_sessions(instance: &DataInstance) -> HashSet<String> {
     let threads = berth_project_core::tasks::global_experts::global_threads_dir(instance.data_dir());
@@ -462,7 +469,8 @@ pub(crate) async fn list_entries(
                 .await
                 .map_err(|error| sdk_failure(error, json_mode, false))?;
             for pane in panes {
-                let target_ref = if project.is_some() {
+                // 归属不明的旧会话不给引用，免得操作到别的实例的终端。
+                let target_ref = if ownership != "legacy_unresolved" {
                     Some(
                         TargetBindingRef {
                             version: 1,
@@ -669,6 +677,7 @@ pub(crate) async fn create_terminal(
             }
             provider_injected = !provider_args.is_empty();
             argv.extend(provider_args);
+            argv.extend(crate::provider_launch::telemetry_args(&instance, id, provider_id));
             let env = HashMap::from([("BERTH_LAUNCH_INPUTS".to_owned(), payload)]);
             (argv, Some(env))
         }
@@ -1377,10 +1386,9 @@ mod tests {
             let encoded = serde_json::to_value(entry)?;
             assert!(encoded.get("content").is_none());
             assert!(encoded.get("command").is_none());
-            if entry.ownership != "project" {
-                assert!(encoded.get("target_ref").is_none());
-                assert!(entry.project_id.is_none());
-            }
+            // 不属于项目的终端也能读写；只有归属不明的不行。
+            assert_eq!(encoded.get("target_ref").is_none(), entry.ownership == "legacy_unresolved");
+            assert_eq!(entry.project_id.is_some(), entry.ownership == "project");
         }
         let filtered = cli_result(
             list_entries(&instance, harness.socket_path(), Some(catalog[1].id), true).await,

@@ -5,6 +5,7 @@
 
 mod exec;
 mod host;
+mod reuse;
 mod update;
 
 use std::future::Future;
@@ -27,7 +28,9 @@ use tokio::task::JoinSet;
 
 use crate::{CliError, EXIT_OPERATION_TIMEOUT};
 
-pub(crate) use exec::{run_remote_exec, run_remote_terminal_cli, DEFAULT_EXEC_TIMEOUT_SECS};
+pub(crate) use exec::{
+    run_remote_exec, run_remote_terminal_cli, run_remote_terminal_reusing, DEFAULT_EXEC_TIMEOUT_SECS,
+};
 pub(crate) use update::{run_remote_update, UpdateTarget};
 
 /// 远端节点建连与单次控制面 RPC 超时时间。
@@ -35,7 +38,7 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// `berth mesh status` 探测单台远端节点资源概览的超时时间（并发探测，离线/旧节点优雅降级）。
 pub(crate) const STATS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 组网设备列表快照（供 `berth mesh status` 与 MCP `berth_list` 共用）。
+/// 组网设备列表快照。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct MeshDevicesSnapshot {
     pub joined: bool,
@@ -201,6 +204,17 @@ pub(super) fn map_node_error(err: ApiError) -> CliError {
     CliError::user(format!("remote node error ({}): {}", err.kind, err.message))
 }
 
+/// 0.42.x 及更早的节点只肯在已登记的项目目录里执行，不认空目录：说清楚要升级，而不是转述路径错误。
+/// 0.41.x 还没有远程升级，`berth mesh update` 也走不通，所以给在那台上都能用的办法。
+fn exec_open_error(err: ApiError) -> CliError {
+    if err.kind == "invalid" && err.message == "path must be absolute" {
+        return CliError::user(
+            "the device runs an older Berth that cannot be operated remotely; run `berth self-update` in a terminal on that device",
+        );
+    }
+    map_node_error(err)
+}
+
 /// 加载 mesh 成员信息、向 Hub 拉取最新设备列表，并校验本机为 `controller`。
 pub(super) async fn load_controller_context(
     data_dir: Option<PathBuf>,
@@ -222,11 +236,13 @@ pub(super) async fn load_controller_context(
     Ok((data_dir, membership, peers))
 }
 
-/// 面向单次 CLI/MCP 调用的短生命周期远端节点 QUIC 会话。
+/// 到一台设备的会话。命令行每次新建；常驻的 MCP 用完留一会儿（[`reuse`]）。
 pub(super) struct MeshPeerSession {
     /// 宿主没在运行时自己开的端点；借宿主连接时没有。
     endpoint: Option<MeshEndpoint>,
     pub(super) client: Arc<Client>,
+    /// 上一条执行流的编号：每次执行换一个，上一次迟到的输出不会混进来。
+    last_stream: u64,
     pub(super) pushes: UnboundedReceiver<(Push, Vec<u8>)>,
 }
 
@@ -289,7 +305,7 @@ impl MeshPeerSession {
         .await;
 
         let error = match ready {
-            Ok(Ok(())) => return Ok(Self { endpoint, client, pushes }),
+            Ok(Ok(())) => return Ok(Self { endpoint, client, last_stream: 0, pushes }),
             Ok(Err(message)) => message,
             Err(_) => {
                 format!("timed out connecting to device `{}` ({})", target.name, target.node_id)
@@ -301,12 +317,14 @@ impl MeshPeerSession {
         Err(CliError::user(error))
     }
 
+    /// 打开一次执行，返回它的流编号。
     pub(super) async fn open_exec(
-        &self,
-        stream: u64,
+        &mut self,
         argv: Vec<String>,
         pty_size: Option<(u16, u16)>,
-    ) -> Result<(), CliError> {
+    ) -> Result<u64, CliError> {
+        self.last_stream += 1;
+        let stream = self.last_stream;
         let spec = RemoteExecSpec {
             cwd: String::new(),
             argv,
@@ -317,8 +335,8 @@ impl MeshPeerSession {
         self.client
             .request(&Request::ExecOpen { stream, spec }, &[], CONNECT_TIMEOUT)
             .await
-            .map_err(map_node_error)?;
-        Ok(())
+            .map_err(exec_open_error)?;
+        Ok(stream)
     }
 
     pub(super) async fn stats(&self, timeout: Duration) -> Result<Stats, CliError> {
@@ -328,6 +346,11 @@ impl MeshPeerSession {
             .await
             .map_err(map_node_error)?;
         serde_json::from_value(val).map_err(|e| CliError::user(format!("decode remote stats: {e}")))
+    }
+
+    /// 能不能留着下次用：自己开的端点不留，占着身份会和随后启动的宿主互相挤下线。
+    fn reusable(&self) -> bool {
+        self.endpoint.is_none() && self.client.status().borrow().is_online()
     }
 
     pub(super) async fn close(self) {
@@ -367,7 +390,7 @@ where
     out
 }
 
-/// 获取组网设备列表与角色摘要（供 `berth mesh status` 与 MCP `berth_list` 共用）。
+/// 获取组网设备列表与角色摘要。
 /// 当 `probe_stats = true` 时，对多台在线远端节点并发探测 `stats`（单节点 3s 超时）。
 pub(crate) async fn fetch_mesh_devices(
     data_dir: Option<PathBuf>,

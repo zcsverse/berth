@@ -6,14 +6,16 @@ const path = require("node:path")
 const FILE_RE = /^renderer\.\d{4}-\d{2}-\d{2}\.log$/
 const MAX_MESSAGE = 4000
 const MAX_DAY_BYTES = 10 * 1024 * 1024
+const REPEAT_WINDOW_MS = 10 * 60 * 1000
+const MAX_TRACKED = 500
 
 /**
  * 主窗口 warning / error 级 console 消息按天（UTC，与宿主 tracing 轮转一致）落盘到
  * `<logsDir>/renderer.YYYY-MM-DD.log`，设置 → 日志页直接可见。
  * 宿主轮转只清理自己前缀的文件，所以每天首次打开时这里自己保留最新 `keep` 个。
- * 连续相同的消息只记第一条，换消息时补一行重复次数；单天写满 `maxDayBytes` 留一行标记后停写到次日（#20）。
+ * 同一条消息 10 分钟内只记第一次（中间夹着别的也算），过后再出现、换天或关闭时补一行重复次数（#31）。
+ * 单天写满 `maxDayBytes` 留一行标记后停写到次日（#20）。总大小由宿主换天时统一清理（`logging/init.rs`）。
  * ponytail: 宿主握手前（getDir 为空）的消息直接丢弃，早期启动报错仍看 G1 状态快照。
- * ponytail: 只合并「连续」重复，交替刷屏的两条靠单天上限兜底。
  */
 function createRendererLog({
   getDir,
@@ -24,8 +26,8 @@ function createRendererLog({
   let stream = null
   let openKey = ""
   let bytes = 0
-  let last = ""
-  let repeats = 0
+  /** 消息正文 → 上次落盘时间与之后略去的次数。 */
+  const recent = new Map()
 
   // 当天文件算在 keep 里：其余文件只留最新 keep-1 个
   function prune(dir, current) {
@@ -49,8 +51,7 @@ function createRendererLog({
     stream?.end()
     stream = null
     openKey = key
-    last = ""
-    repeats = 0
+    recent.clear()
     try {
       fs.mkdirSync(dir, { recursive: true })
       const name = `renderer.${day}.log`
@@ -77,9 +78,15 @@ function createRendererLog({
     out.write(line)
   }
 
+  function emitRepeats(out, stamp, body, repeats) {
+    if (repeats > 0)
+      emit(out, `${stamp} … 重复 ${repeats} 次：${body.slice(0, 200)}\n`)
+  }
+
   function flushRepeats(out, stamp) {
-    if (repeats > 0) emit(out, `${stamp} … 上条重复 ${repeats} 次\n`)
-    repeats = 0
+    for (const [body, { repeats }] of recent)
+      emitRepeats(out, stamp, body, repeats)
+    recent.clear()
   }
 
   return {
@@ -104,12 +111,14 @@ function createRendererLog({
         : ""
       const body = `${level.toUpperCase()} ${text}${where}`
       const stamp = at.toISOString()
-      if (body === last) {
-        repeats += 1
+      const seen = recent.get(body)
+      if (seen && at - seen.at < REPEAT_WINDOW_MS) {
+        seen.repeats += 1
         return
       }
-      flushRepeats(out, stamp)
-      last = body
+      if (seen) emitRepeats(out, stamp, body, seen.repeats)
+      else if (recent.size >= MAX_TRACKED) flushRepeats(out, stamp)
+      recent.set(body, { at, repeats: 0 })
       emit(out, `${stamp} ${body}\n`)
     },
     close() {

@@ -1,7 +1,5 @@
 //! 文件工具接入点（`docs/contribution-points.md`）：
 //!
-//! - `extensions["org.berth.preview"]`：`{ "extensions": [...], "argv": [...], "protocol": "watch/1", "script"?: "preview.js" }`
-//!   `script` 是包内脚本，宿主注入预览 iframe（适配该渲染器自己的 HTML），宿主不认识任何渲染器的 DOM。
 //! - `extensions["org.berth.extract"]`：`{ "extensions": [...], "argv": [...] }`
 //! - `extensions["org.berth.office.actions"]`：`[{ "id", "label", "icon"?, "extensions": [...], "script"?, "argv"?, "paramsSchema"? }]`
 //!   Office 页面工具栏动作扩展点：动作可指向包内脚本（`script`，经安全路径校验）或外部命令参数模板（`argv`），
@@ -23,7 +21,6 @@ use crate::repository::{list_tool_asset_ids, load_tool_asset, tool_package_dir};
 use crate::sessions::safe_package_path;
 use crate::views::{valid_id, valid_title};
 
-pub const PREVIEW: &str = "org.berth.preview";
 pub const EXTRACT: &str = "org.berth.extract";
 pub const INSTALL: &str = "org.berth.install";
 pub const OFFICE_ACTIONS: &str = "org.berth.office.actions";
@@ -41,9 +38,6 @@ pub struct FileTool {
     pub dir: PathBuf,
     pub extensions: Vec<String>,
     pub argv: Vec<String>,
-    pub protocol: Option<String>,
-    /// 包内脚本的绝对路径（已拒绝绝对路径与 `..`）。
-    pub script: Option<PathBuf>,
     pub install: Install,
 }
 
@@ -145,14 +139,6 @@ pub fn parse(id: &str, dir: &Path, raw: &Value, kind: &str) -> Option<FileTool> 
             .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
             .collect(),
         argv,
-        protocol: decl
-            .get("protocol")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        script: decl
-            .get("script")
-            .and_then(Value::as_str)
-            .and_then(|rel| safe_package_path(dir, rel).ok()),
         install: parse_install(raw)?,
     })
 }
@@ -170,7 +156,7 @@ pub fn providers(kind: &str) -> Vec<FileTool> {
 }
 
 /// 按插件 id 取它声明的程序（含停用插件，供设置页查看安装状态与安装）；
-/// 只看 `org.berth.install`，不要求接入预览 / 提取，所以 argv 与后缀为空。
+/// 只看 `org.berth.install`，不要求接入提取，所以 argv 与后缀为空。
 pub fn installable(id: &str) -> Option<FileTool> {
     let asset = load_tool_asset(id).ok().flatten()?;
     let raw = asset.raw();
@@ -181,8 +167,6 @@ pub fn installable(id: &str) -> Option<FileTool> {
         dir: tool_package_dir(id).ok()?,
         extensions: Vec::new(),
         argv: Vec::new(),
-        protocol: None,
-        script: None,
         install: parse_install(raw)?,
     })
 }
@@ -401,13 +385,7 @@ mod tests {
         json!({
             "identity": { "name": "OfficeCLI", "homepage": "https://officecli.ai" },
             "extensions": {
-                "org.berth.preview": {
-                    "extensions": ["docx", ".PPTX"],
-                    "argv": ["watch", "{file}", "--port", "{port}"],
-                    "protocol": "watch/1",
-                    "script": "preview.js"
-                },
-                "org.berth.extract": { "extensions": ["docx"], "argv": [] },
+                "org.berth.extract": { "extensions": ["docx", ".PPTX"], "argv": ["view", "{file}", "text"] },
                 "org.berth.install": {
                     "bin": "officecli",
                     "paths": { "unix": ["~/.local/bin/officecli"], "windows": ["%LOCALAPPDATA%/OfficeCLI/officecli.exe"] },
@@ -418,11 +396,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_preview_and_normalizes_extensions() {
-        let tool = parse("officecli", Path::new("/p"), &officecli(), PREVIEW).unwrap();
+    fn parses_extract_and_normalizes_extensions() {
+        let tool = parse("officecli", Path::new("/p"), &officecli(), EXTRACT).unwrap();
         assert_eq!(tool.extensions, ["docx", "pptx"]);
-        assert_eq!(tool.protocol.as_deref(), Some("watch/1"));
-        assert_eq!(tool.script, Some(PathBuf::from("/p/preview.js")));
         assert_eq!(tool.install.bin, "officecli");
         assert_eq!(tool.install.version, ["--version"]);
         #[cfg(not(windows))]
@@ -431,14 +407,15 @@ mod tests {
 
     #[test]
     fn empty_argv_or_missing_install_is_not_a_provider() {
-        let raw = officecli();
+        let mut raw = officecli();
+        raw["extensions"]["org.berth.extract"]["argv"] = json!([]);
         assert!(parse("officecli", Path::new("/p"), &raw, EXTRACT).is_none());
-        let mut raw = raw;
+        let mut raw = officecli();
         raw["extensions"]
             .as_object_mut()
             .unwrap()
             .remove("org.berth.install");
-        assert!(parse("officecli", Path::new("/p"), &raw, PREVIEW).is_none());
+        assert!(parse("officecli", Path::new("/p"), &raw, EXTRACT).is_none());
     }
 
     #[test]
@@ -446,7 +423,7 @@ mod tests {
         let mut raw = officecli();
         raw["extensions"]["org.berth.install"]["update"] = json!(["update"]);
         raw["extensions"]["org.berth.install"]["latest"] = json!({ "npm": "@scope/pkg" });
-        let install = parse("officecli", Path::new("/p"), &raw, PREVIEW)
+        let install = parse("officecli", Path::new("/p"), &raw, EXTRACT)
             .unwrap()
             .install;
         assert_eq!(install.update, ["update"]);
@@ -457,17 +434,9 @@ mod tests {
             json!({ "npm": "x y" }),
         ] {
             raw["extensions"]["org.berth.install"]["latest"] = bad;
-            let tool = parse("officecli", Path::new("/p"), &raw, PREVIEW).unwrap();
+            let tool = parse("officecli", Path::new("/p"), &raw, EXTRACT).unwrap();
             assert_eq!(tool.install.latest, None);
         }
-    }
-
-    #[test]
-    fn script_cannot_escape_the_package() {
-        let mut raw = officecli();
-        raw["extensions"]["org.berth.preview"]["script"] = json!("../x.js");
-        let tool = parse("officecli", Path::new("/p"), &raw, PREVIEW).unwrap();
-        assert_eq!(tool.script, None);
     }
 
     #[test]

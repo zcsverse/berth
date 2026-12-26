@@ -1,5 +1,26 @@
 import { describe, expect, it } from "vitest"
-import { computeMenuPosition } from "./position"
+import { computeMenuPosition, touchDockEdge } from "./position"
+
+describe("touchDockEdge", () => {
+  const at = (top: number, bottom: number) => ({
+    left: 0,
+    right: 100,
+    top,
+    bottom,
+  })
+
+  it("docks at the bottom, away from the system menu next to the selection", () => {
+    expect(touchDockEdge(at(300, 320), 800)).toBe("bottom")
+  })
+
+  it("docks at the top when the selection sits near the bottom", () => {
+    expect(touchDockEdge(at(720, 740), 800)).toBe("top")
+  })
+
+  it("stays at the bottom when the selection fills the screen", () => {
+    expect(touchDockEdge(at(0, 800), 800)).toBe("bottom")
+  })
+})
 
 describe("computeMenuPosition", () => {
   const viewport = { width: 1000, height: 800 }

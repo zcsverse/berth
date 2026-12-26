@@ -1,0 +1,788 @@
+//! `berth.find`：在 Berth 里找东西的唯一实现，MCP `berth_list` 与 `berth find` 只转发。
+//!
+//! 每种来源只负责交出 [`Item`]，匹配、排序、截断和排版共用。要多找一种东西：加一个
+//! [`Kind`]、写一个来源函数、在 [`collect`] 里登记。只找名称和状态，不搜正文；只给位置和下一步，不操作。
+//! 数据都来自宿主现有的那一份（数据库、termd、设备连接、页面），这里不缓存。
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+use berth_control_proto::{ErrorKind, FindParams, FindResult, FoundTerminal, RpcRequest, TargetBindingRef};
+use berth_project_core::service::folder::FolderDetail;
+use berth_project_core::service::folder_service;
+use serde_json::{json, Value};
+
+use super::content::{self, PageTab};
+use super::ControlContext;
+use crate::devices::DeviceView;
+use crate::terminal::manager::TerminalDescriptor;
+use crate::terminal::types::TerminalStatus;
+
+const MAX_NAME_CHARS: usize = 60;
+const MAX_SELECTION_CHARS: usize = 400;
+/// 一次最多给几条：列得越长越容易挑错。
+const MAX_HITS: usize = 5;
+/// 正好说中一个空间或设备时，里面的东西最多列这么多。
+const MAX_MEMBERS: usize = 30;
+/// 每种来源最多等这么久，慢的不拖累其他。
+const SOURCE_WAIT: Duration = Duration::from_secs(2);
+
+/// 同等匹配时按这个顺序排。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Space,
+    Project,
+    Terminal,
+    Tab,
+    Device,
+    Todo,
+}
+
+impl Kind {
+    /// 第一个用于显示，全部可以当关键词。
+    fn words(self) -> [&'static str; 2] {
+        match self {
+            Self::Space => ["space", "空间"],
+            Self::Project => ["project", "项目"],
+            Self::Terminal => ["terminal", "终端"],
+            Self::Tab => ["tab", "标签"],
+            Self::Device => ["device", "设备"],
+            Self::Todo => ["todo", "待办"],
+        }
+    }
+}
+
+/// 状态的写法；中文只用来匹配。
+const ATTENTION: &str = "needs you";
+const MISSING: &str = "missing";
+const OFFLINE: &str = "offline";
+fn also_called(fact: &str) -> &'static str {
+    match fact {
+        ATTENTION => "需要处理 等我 attention",
+        "working" => "工作中 运行中 running",
+        "idle" => "空闲 运行中 running",
+        "running" => "运行中",
+        MISSING => "失效 不存在",
+        "online" => "在线",
+        OFFLINE => "离线",
+        "open" => "未完成",
+        "done" => "已完成",
+        _ => "",
+    }
+}
+
+#[derive(Debug)]
+struct Item {
+    kind: Kind,
+    /// 编号：`项目:编号`、待办 id 等，也能当关键词。
+    id: String,
+    name: String,
+    /// 括号里的说明：状态、Agent 等。
+    facts: Vec<String>,
+    /// 所在的空间、项目、设备。
+    place: Vec<String>,
+    /// 在另一台设备上时的设备名。
+    device: Option<String>,
+    path: String,
+    /// 拿到之后用什么继续。
+    next: String,
+    /// 与提问的 Agent 同一空间。
+    near: bool,
+    tab: Option<PageTab>,
+}
+
+impl Item {
+    fn new(kind: Kind, id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            kind,
+            id: id.into(),
+            name: name.into(),
+            facts: Vec::new(),
+            place: Vec::new(),
+            device: None,
+            path: String::new(),
+            next: String::new(),
+            near: false,
+            tab: None,
+        }
+    }
+
+    fn is(&self, fact: &str) -> bool {
+        self.facts.iter().any(|own| own == fact)
+    }
+
+    /// 0：说的就是它；1：名称里都有；2：要靠所在位置、状态等才对上。`words` 已转小写。
+    fn rank(&self, words: &[String]) -> Option<u8> {
+        let name = self.name.to_lowercase();
+        let mut all = vec![self.id.to_lowercase(), self.path.to_lowercase()];
+        all.extend(self.kind.words().map(str::to_owned));
+        all.extend(self.place.iter().map(|place| place.to_lowercase()));
+        for fact in &self.facts {
+            all.extend([fact.to_lowercase(), also_called(fact).to_owned()]);
+        }
+        if !words.iter().all(|word| name.contains(word) || all.iter().any(|text| text.contains(word))) {
+            return None;
+        }
+        // 「空间 开发」说的就是名叫「开发」的空间。
+        let named: Vec<&str> =
+            words.iter().map(String::as_str).filter(|word| !self.kind.words().contains(word)).collect();
+        let named = named.join(" ");
+        Some(if !named.is_empty() && (named == name || named == self.id.to_lowercase()) {
+            0
+        } else if words.iter().all(|word| name.contains(word)) {
+            1
+        } else {
+            2
+        })
+    }
+
+    fn line(&self) -> String {
+        let mut out = format!("- {} {}", self.kind.words()[0], short(&self.name, MAX_NAME_CHARS));
+        if !self.id.is_empty() && self.id != self.name {
+            out += &format!(" [{}]", self.id);
+        }
+        if !self.facts.is_empty() {
+            out += &format!(" ({})", self.facts.join(", "));
+        }
+        if !self.place.is_empty() {
+            out += &format!(" in {}", self.place.join(" › "));
+        }
+        for (mark, text) in [("", &self.path), ("→ ", &self.next)] {
+            if !text.is_empty() {
+                out += &format!(" {mark}{text}");
+            }
+        }
+        out
+    }
+}
+
+/// 压成一行再截断：标题、选中文字都来自外部内容，不能撑大或打乱输出。
+fn short(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total = line.chars().count();
+    if total <= max {
+        return line;
+    }
+    format!("{}… (+{} chars)", line.chars().take(max).collect::<String>(), total - max)
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+/// 各来源凑齐的一份，只活在这一次查询里。
+#[derive(Default)]
+struct Found {
+    items: Vec<Item>,
+    /// 没查到的来源与原因：说清楚，免得被当成不存在。
+    missed: Vec<String>,
+    /// 提问的 Agent 自己。
+    own: Option<String>,
+    own_space: Option<String>,
+    active: Option<PageTab>,
+}
+
+fn spaces(folders: &[FolderDetail], missing: &HashSet<i32>, own_space: Option<&str>) -> Vec<Item> {
+    let mut spaces: Vec<(i32, Item, [usize; 2])> = Vec::new();
+    let mut projects = Vec::new();
+    for folder in folders {
+        let (Some(id), Some(space)) = (folder.project_id, &folder.project) else { continue };
+        let gone = missing.contains(&folder.id);
+        let near = own_space == Some(space.name.as_str());
+        let mut project = Item::new(Kind::Project, "", &folder.name);
+        project.facts.extend(folder.is_main().then(|| "main".to_owned()));
+        project.facts.extend(gone.then(|| MISSING.to_owned()));
+        project.place = vec![space.name.clone()];
+        project.path = folder.path.clone();
+        project.near = near;
+        projects.push(project);
+        let at = spaces.iter().position(|(known, ..)| *known == id).unwrap_or_else(|| {
+            let mut item = Item::new(Kind::Space, "", &space.name);
+            item.near = near;
+            spaces.push((id, item, [0, 0]));
+            spaces.len() - 1
+        });
+        spaces[at].2[0] += 1;
+        spaces[at].2[1] += usize::from(gone);
+    }
+    let spaces = spaces.into_iter().map(|(_, mut item, [total, gone])| {
+        item.facts.push(format!("{total} project{}", if total == 1 { "" } else { "s" }));
+        item.facts.extend((gone > 0).then(|| format!("{gone} {MISSING}")));
+        item
+    });
+    spaces.chain(projects).collect()
+}
+
+/// 终端短名 `项目:编号`，与 `berth terminal ls` 相同；项目重名时改用项目 ID。
+fn handle(folders: &[FolderDetail], folder: Option<i32>, session: &str, pane: u32) -> String {
+    let Some(folder) = folder.and_then(|id| folders.iter().find(|folder| folder.id == id)) else {
+        return session.to_owned();
+    };
+    if folders.iter().filter(|other| other.name == folder.name).count() > 1 {
+        return format!("{}:{pane}", folder.id);
+    }
+    format!("{}:{pane}", folder.name)
+}
+
+fn agent_facts(agent: Option<&str>, state: Option<&str>) -> Vec<String> {
+    let state = match (agent, state) {
+        (Some(_), Some("attention")) => ATTENTION,
+        (Some(_), Some("working")) => "working",
+        (Some(_), Some("idle")) => "idle",
+        _ => "running",
+    };
+    agent.into_iter().chain([state]).map(str::to_owned).collect()
+}
+
+fn local_terminals(
+    found: &mut Found,
+    terminals: Vec<TerminalDescriptor>,
+    folders: &[FolderDetail],
+    own_ref: Option<&str>,
+) {
+    for terminal in terminals {
+        if terminal.status != TerminalStatus::Running {
+            continue;
+        }
+        let binding = terminal.target_ref.as_deref().and_then(|target| TargetBindingRef::decode(target).ok());
+        let (session, pane) = binding.map_or_else(|| (terminal.terminal_id.clone(), 0), |own| (own.session, own.pane_id));
+        let id = handle(folders, terminal.folder_id, &session, pane);
+        let mut item = Item::new(Kind::Terminal, &id, terminal.title);
+        item.facts = agent_facts(
+            terminal.agent_id.as_deref(),
+            terminal.agent_signal.as_ref().map(|signal| signal.state.as_str()),
+        );
+        item.facts.extend(terminal.session_id.map(|session| format!("session {session}")));
+        let folder = folders.iter().find(|folder| Some(folder.id) == terminal.folder_id);
+        if let Some(folder) = folder {
+            item.place = folder.project.iter().map(|space| space.name.clone()).chain([folder.name.clone()]).collect();
+        }
+        item.path = terminal.cwd.unwrap_or(terminal.initial_cwd);
+        item.next = format!("berth_terminal_capture target={}", json!(id));
+        if own_ref.is_some() && terminal.target_ref.as_deref() == own_ref {
+            found.own = Some(format!("terminal {id}, cwd {}, {}", item.path, item.facts.join(", ")));
+            found.own_space = folder.and_then(|folder| folder.project.as_ref()).map(|space| space.name.clone());
+            continue;
+        }
+        found.items.push(item);
+    }
+}
+
+/// 设备自己，以及它上面运行中的终端和打开的项目。
+fn device(view: DeviceView, missed: &mut Vec<String>) -> Vec<Item> {
+    let mut device = Item::new(Kind::Device, "", &view.name);
+    let overview = match view.overview {
+        Ok(overview) => overview,
+        Err(reason) => {
+            missed.push(format!("{} ({reason})", view.name));
+            device.facts.push(if reason == OFFLINE { OFFLINE } else { "no answer" }.to_owned());
+            return vec![device];
+        }
+    };
+    let list = |key: &str| overview[key].as_array().cloned().unwrap_or_default();
+    let projects = list("projects");
+    let project_name = |id: &Value| {
+        projects.iter().find(|project| !id.is_null() && project["id"] == *id).map(|project| text(project, "name"))
+    };
+    let mut inside = Vec::new();
+    for terminal in list("terminals") {
+        if terminal["status"] != "running" {
+            continue;
+        }
+        let title = text(&terminal, "title");
+        let project = project_name(&terminal["folderId"]);
+        // 旧版节点不报编号，报的标题也可能与终端里的实时标题不同：按项目名找，有多个时那边会列出编号。
+        let id = match (project, terminal["paneId"].as_u64()) {
+            (Some(project), Some(pane)) => format!("{project}:{pane}"),
+            _ => String::new(),
+        };
+        let target = if id.is_empty() { project.unwrap_or(title).to_owned() } else { id.clone() };
+        let mut item = Item::new(Kind::Terminal, id, title);
+        item.facts = agent_facts(terminal["agentId"].as_str(), terminal["agentState"].as_str());
+        item.place = [Some(view.name.as_str()), project].into_iter().flatten().map(str::to_owned).collect();
+        item.device = Some(view.name.clone());
+        item.path = text(&terminal, "cwd").to_owned();
+        item.next = format!("berth_terminal_capture device={} target={}", json!(view.name), json!(target));
+        inside.push(item);
+    }
+    if overview["terminals"].is_null() {
+        missed.push(format!("terminals on {} (its terminal service did not answer)", view.name));
+    }
+    device.facts.push("online".into());
+    device.facts.extend(Some(text(&overview, "os")).filter(|os| !os.is_empty()).map(str::to_owned));
+    device.facts.push(format!("{} running terminals", inside.len()));
+    for project in &projects {
+        let mut item = Item::new(Kind::Project, "", text(project, "name"));
+        item.place = vec![view.name.clone()];
+        item.path = text(project, "path").to_owned();
+        inside.push(item);
+    }
+    inside.insert(0, device);
+    inside
+}
+
+fn todos(listed: &Value, folders: &[FolderDetail]) -> Vec<Item> {
+    let todos = listed["items"].as_array().into_iter().flatten();
+    todos
+        .map(|todo| {
+            let mut item = Item::new(Kind::Todo, text(todo, "id"), text(todo, "title"));
+            item.facts.push(text(todo, "status").to_owned());
+            item.facts.extend(todo["due"].as_str().map(|due| format!("due {due}")));
+            let project = folders.iter().find(|folder| Some(folder.path.as_str()) == todo["project"].as_str());
+            item.place = project.map(|folder| folder.name.clone()).into_iter().collect();
+            item.next = format!("berth todo read {}", item.id);
+            item
+        })
+        .collect()
+}
+
+fn tab(tab: PageTab) -> Item {
+    let mut item = Item::new(Kind::Tab, "", &tab.title);
+    item.path = tab.path.clone().or_else(|| tab.url.clone()).unwrap_or_default();
+    item.facts.extend((tab.kind != "file").then(|| tab.kind.clone()));
+    item.facts.extend(tab.active.then(|| "viewing".to_owned()));
+    item.tab = Some(tab);
+    item
+}
+
+/// 各来源同时取；取不到的只记进 `missed`。
+async fn collect(context: &ControlContext, own_ref: Option<&str>) -> Result<Found, (ErrorKind, String)> {
+    let deps = content::deps(context)?;
+    let conn = &deps.db.conn;
+    let engine = deps.host.hub_sync.as_deref();
+    let folders = async {
+        let folders = folder_service::list_all_folder_details(conn).await.map_err(|error| error.to_string())?;
+        let paths: Vec<(i32, String)> = folders.iter().map(|folder| (folder.id, folder.path.clone())).collect();
+        // 挂载的远程目录可能卡住：不占运行时线程。
+        let missing = crate::rt::spawn_blocking(move || {
+            paths.into_iter().filter(|(_, path)| !Path::new(path).is_dir()).map(|(id, _)| id).collect()
+        });
+        let missing = tokio::time::timeout(SOURCE_WAIT, missing).await.ok().and_then(Result::ok);
+        Ok::<_, String>((folders, missing.unwrap_or_default()))
+    };
+    let terminals = async {
+        let manager = (deps.host.terminal_manager)().ok_or("not available")?;
+        let listed = tokio::time::timeout(SOURCE_WAIT, manager.try_list()).await;
+        listed.map_err(|_| "did not answer in time".to_owned())?.map_err(|error| error.to_string())
+    };
+    let mount_root = deps.data_dir.join("remote");
+    let own_node = engine.and_then(|engine| engine.status().node_id);
+    let devices = crate::devices::overviews(conn, &deps.emitter, &mount_root, own_node.as_deref(), SOURCE_WAIT);
+    let todo_list = async {
+        let engine = engine.ok_or("not available")?;
+        berth_project_core::tasks::personal::hub::run(engine, "list", &json!({ "view": "all" })).await
+    };
+    let (folders, terminals, devices, todo_list, tabs) =
+        tokio::join!(folders, terminals, devices, todo_list, content::open_tabs(context));
+
+    let mut found = Found::default();
+    let mut miss = |what: &str, error: String| found.missed.push(format!("{what} ({})", short(&error, 200)));
+    let (folders, missing) = folders.unwrap_or_else(|error| {
+        miss("spaces and projects", error);
+        Default::default()
+    });
+    let terminals = terminals.unwrap_or_else(|error: String| {
+        miss("terminals on this device", error);
+        Vec::new()
+    });
+    let devices = devices.unwrap_or_else(|error| {
+        miss("devices", error);
+        Vec::new()
+    });
+    let todo_list = todo_list.unwrap_or_else(|error: String| {
+        miss("todos", error);
+        Value::Null
+    });
+    let tabs = tabs?.unwrap_or_else(|error| {
+        miss("open tabs", error);
+        Vec::new()
+    });
+
+    local_terminals(&mut found, terminals, &folders, own_ref);
+    let own_space = found.own_space.clone();
+    for item in &mut found.items {
+        item.near = own_space.is_some() && item.place.first() == own_space.as_ref();
+    }
+    found.items.extend(spaces(&folders, &missing, own_space.as_deref()));
+    for view in devices {
+        let items = device(view, &mut found.missed);
+        found.items.extend(items);
+    }
+    found.items.extend(todos(&todo_list, &folders));
+    found.active = tabs.iter().find(|tab| tab.active).cloned();
+    found.items.extend(tabs.into_iter().map(tab));
+    Ok(found)
+}
+
+/// 全部命中的终端：`berth_terminal_*` 靠它判断是不是只有一个。
+fn matching_terminals(items: &[Item], find: &str) -> Vec<FoundTerminal> {
+    let words: Vec<String> = find.split_whitespace().map(str::to_lowercase).collect();
+    let hits = items.iter().filter(|item| item.kind == Kind::Terminal && item.rank(&words).is_some());
+    hits.map(|item| FoundTerminal {
+        device: item.device.clone(),
+        handle: (!item.id.is_empty()).then(|| item.id.clone()),
+        line: item.line(),
+    })
+    .collect()
+}
+
+/// 命中的条目（最好的在前）与没列出的条数。
+fn pick(items: Vec<Item>, find: &str) -> (Vec<Item>, usize) {
+    let words: Vec<String> = find.split_whitespace().map(str::to_lowercase).collect();
+    let mut hits: Vec<(u8, Item)> =
+        items.into_iter().filter_map(|item| Some((item.rank(&words)?, item))).collect();
+    // 稳定排序：都一样时保持来源给的顺序。
+    hits.sort_by_key(|(rank, item)| (*rank, !item.near, !item.is(ATTENTION), item.kind));
+    // 说中一个空间或设备，就是想看里面有什么。
+    let container = hits
+        .first()
+        .filter(|(rank, item)| *rank == 0 && matches!(item.kind, Kind::Space | Kind::Device))
+        .map(|(_, item)| item.name.clone());
+    let (mut inside, mut others) = (0, 0);
+    let total = hits.len();
+    let kept: Vec<Item> = hits
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| {
+            let (count, max) = match &container {
+                Some(name) if item.place.contains(name) => (&mut inside, MAX_MEMBERS),
+                _ => (&mut others, MAX_HITS),
+            };
+            *count += 1;
+            *count <= max
+        })
+        .collect();
+    let left = total - kept.len();
+    (kept, left)
+}
+
+/// 标签要先备好能直接读的文字才知道路径。
+async fn with_readable(items: &mut [Item]) {
+    let tabs: Vec<PageTab> = items.iter().filter_map(|item| item.tab.clone()).collect();
+    if tabs.is_empty() {
+        return;
+    }
+    let ready = content::readable(tabs).await;
+    for item in items.iter_mut() {
+        let Some(tab) = &item.tab else { continue };
+        let Some(ready) = ready.iter().find(|ready| ready["id"] == tab.id.as_str()) else { continue };
+        let place = ["read", "source", "url"].map(|key| text(ready, key)).into_iter().find(|text| !text.is_empty());
+        item.path = short(place.unwrap_or_default(), 300);
+        let note = text(ready, "note");
+        item.facts.extend((!note.is_empty()).then(|| note.to_owned()));
+        if let Some(id) = tab_handle(ready) {
+            item.id = id.to_owned();
+        }
+    }
+}
+
+/// 有专门工具可操作的标签，带上那边认的 id。
+fn tab_handle(tab: &Value) -> Option<&str> {
+    matches!(text(tab, "kind"), "browser" | "todo" | "hub-note").then(|| text(tab, "id"))
+}
+
+fn viewing(item: &Value) -> String {
+    let mut facts = Vec::new();
+    // 文件的类型看扩展名就知道，不重复写。
+    if text(item, "kind") != "file" {
+        facts.push(text(item, "kind"));
+    }
+    if item["unsaved"] == true {
+        facts.push("unsaved edits");
+    }
+    if item["truncated"] == true {
+        facts.push("text cut at the size limit");
+    }
+    if !text(item, "note").is_empty() {
+        facts.push(text(item, "note"));
+    }
+    let mut out = format!("Viewing: {}", short(text(item, "title"), MAX_NAME_CHARS));
+    if !facts.is_empty() {
+        out += &format!(" ({})", facts.join(", "));
+    }
+    if let Some(page) = item["page"].as_u64() {
+        out += &format!("\n  page: {page}");
+        if let Some(pages) = item["pages"].as_u64() {
+            out += &format!(" of {pages}");
+        }
+        if let Some(line) = item["pageLine"].as_u64() {
+            out += &format!(" (starts at line {line})");
+        }
+    }
+    if !text(item, "read").is_empty() {
+        out += &format!("\n  text file: {}", text(item, "read"));
+        if let Some(lines) = item["lines"].as_u64() {
+            out += &format!(" ({lines} lines)");
+        }
+    }
+    if !text(item, "source").is_empty() {
+        // 图片 Agent 自己能看；其余原文件不是文本，写明免得去读。
+        let label = match text(item, "note") {
+            "image" => "image file",
+            _ if item["unsaved"] == true => "saved version",
+            _ => "original (not text)",
+        };
+        out += &format!("\n  {label}: {}", text(item, "source"));
+    }
+    if !text(item, "url").is_empty() {
+        out += &format!("\n  url: {}", short(text(item, "url"), 300));
+    }
+    if let Some(id) = tab_handle(item) {
+        out += &format!("\n  id: {id}");
+    }
+    let selection = &item["selection"];
+    if !text(selection, "text").is_empty() {
+        let at = match (selection["lines"][0].as_u64(), selection["lines"][1].as_u64()) {
+            (Some(from), Some(to)) if from == to => format!(" line {from}"),
+            (Some(from), Some(to)) => format!(" lines {from}-{to}"),
+            _ if text(selection, "location").is_empty() => String::new(),
+            _ => format!(" {}", short(text(selection, "location"), 120)),
+        };
+        out += &format!("\n  selected{at}: \"{}\"", short(text(selection, "text"), MAX_SELECTION_CHARS));
+    }
+    out
+}
+
+/// 概况：正在看的给全，其余只给数量，只点名等着处理的和出问题的。
+fn overview(found: &Found, active: Option<&Value>) -> String {
+    let of = |kind: Kind| found.items.iter().filter(move |item| item.kind == kind);
+    let names = |items: Vec<&Item>| {
+        let left = items.len().saturating_sub(MAX_HITS);
+        let mut names: Vec<String> = items.into_iter().take(MAX_HITS).map(|item| short(&item.name, MAX_NAME_CHARS)).collect();
+        names.extend((left > 0).then(|| format!("{left} more")));
+        names.join(", ")
+    };
+    let mut lines: Vec<String> = found.own.iter().map(|own| format!("You: {own}")).collect();
+    let tabs_missed = found.missed.iter().find_map(|missed| missed.strip_prefix("open tabs "));
+    lines.push(match active {
+        Some(active) => viewing(active),
+        None => tabs_missed.map_or_else(|| "Viewing: nothing in the reading area".into(), |why| format!("Viewing: unknown {why}")),
+    });
+    if tabs_missed.is_none() {
+        lines.push(format!("Open tabs: {}", of(Kind::Tab).count()));
+    }
+    if let Some(space) = of(Kind::Space).find(|space| space.near) {
+        lines.push(format!("Space: {} ({})", space.name, space.facts.join(", ")));
+    }
+    lines.push(format!("Other terminals running: {}", of(Kind::Terminal).count()));
+    let waiting: Vec<String> = of(Kind::Terminal).filter(|item| item.is(ATTENTION)).take(MAX_HITS).map(Item::line).collect();
+    lines.extend(waiting);
+    let (online, away): (Vec<&Item>, Vec<&Item>) = of(Kind::Device).partition(|item| item.is("online"));
+    if !online.is_empty() || !away.is_empty() {
+        let mut line = format!("Other devices: {} online", online.len());
+        if !away.is_empty() {
+            line += &format!("; not reachable: {}", names(away));
+        }
+        lines.push(line);
+    }
+    let open = of(Kind::Todo).filter(|todo| todo.is("open")).count();
+    if open > 0 {
+        lines.push(format!("Open todos: {open}"));
+    }
+    lines.join("\n")
+}
+
+pub(super) async fn find(request: &RpcRequest, context: &ControlContext) -> Result<Value, (ErrorKind, String)> {
+    let params: FindParams = serde_json::from_value(request.params.clone())
+        .map_err(|error| (ErrorKind::InvalidParams, error.to_string()))?;
+    let mut found = collect(context, params.own_ref.as_deref()).await?;
+    let missed = found.missed.join("; ");
+    let mut terminals = Vec::new();
+    let mut text = if params.find.trim().is_empty() {
+        let active = match found.active.clone() {
+            Some(tab) => content::readable(vec![tab]).await.pop(),
+            None => None,
+        };
+        let text = overview(&found, active.as_ref());
+        let wanted = |kind: Kind| {
+            params.include.iter().any(|include| match include.as_str() {
+                "all" => matches!(kind, Kind::Tab | Kind::Terminal),
+                "projects" => matches!(kind, Kind::Space | Kind::Project),
+                "devices" => kind == Kind::Device,
+                _ => false,
+            })
+        };
+        let mut listed: Vec<Item> = found.items.drain(..).filter(|item| wanted(item.kind)).collect();
+        listed.sort_by_key(|item| item.kind);
+        with_readable(&mut listed).await;
+        let lines: Vec<String> = listed.iter().map(Item::line).collect();
+        if lines.is_empty() { text } else { format!("{text}\n\n{}", lines.join("\n")) }
+    } else {
+        terminals = matching_terminals(&found.items, &params.find);
+        let (mut hits, left) = pick(found.items, &params.find);
+        with_readable(&mut hits).await;
+        let mut lines: Vec<String> = hits.iter().map(Item::line).collect();
+        if lines.is_empty() {
+            lines.push(format!("Nothing matches \"{}\". Every word has to match; try fewer words.", short(&params.find, 100)));
+        }
+        if left > 0 {
+            lines.push(format!("{left} more; add a word to narrow it down."));
+        }
+        lines.join("\n")
+    };
+    if !missed.is_empty() {
+        text += &format!("\nNot searched: {missed}");
+    }
+    Ok(json!(FindResult { text, terminals }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use berth_project_core::service::folder::ProjectSummary;
+
+    fn folder(id: i32, name: &str, space: (i32, &str, i32)) -> FolderDetail {
+        FolderDetail {
+            id,
+            name: name.into(),
+            path: format!("/p/{name}"),
+            project_runtime_id: String::new(),
+            git_branch: None,
+            default_agent_type: None,
+            last_opened_at: Default::default(),
+            kind: berth_project_core::entities::folder::FolderKind::Regular,
+            project_id: Some(space.0),
+            project: Some(ProjectSummary {
+                name: space.1.into(),
+                main_folder_id: space.2,
+                pinned_at: None,
+                sort_order: 0,
+                dir: None,
+            }),
+        }
+    }
+
+    fn folders() -> Vec<FolderDetail> {
+        let dev = (1, "开发", 1);
+        vec![folder(1, "berth-dev", dev), folder(2, "orca", dev), folder(3, "old", dev), folder(4, "小工具", (2, "小工具", 4))]
+    }
+
+    fn terminal(folder: i32, pane: u32, title: &str, agent: Option<&str>, state: &str) -> TerminalDescriptor {
+        let target = TargetBindingRef {
+            version: 1,
+            daemon_instance: None,
+            session: format!("s{folder}"),
+            pane_id: pane,
+            generation: 1,
+        };
+        serde_json::from_value(json!({
+            "terminalId": format!("t{pane}"), "backendInstanceId": "", "folderId": folder, "title": title,
+            "initialCwd": "/p", "shell": "bash", "status": "running", "processId": null,
+            "createdAt": "2026-01-01T00:00:00Z", "exitedAt": null, "agentId": agent,
+            "agentSignal": { "state": state, "notification": null, "stateChangedAt": null, "progressState": "", "progress": 0 },
+            "targetRef": target.encode().unwrap(),
+        }))
+        .unwrap()
+    }
+
+    fn sample() -> Found {
+        let mut found = Found::default();
+        let own = terminal(1, 1, "me", Some("claude"), "working");
+        let own_ref = own.target_ref.clone();
+        let mut exited = terminal(1, 9, "exited claude", Some("claude"), "idle");
+        exited.status = serde_json::from_value(json!("exited")).unwrap();
+        let terminals = vec![own, terminal(1, 2, "pnpm dev", None, "idle"), terminal(4, 3, "修复登录", Some("codex"), "attention"), exited];
+        local_terminals(&mut found, terminals, &folders(), own_ref.as_deref());
+        found.items.extend(spaces(&folders(), &HashSet::from([3]), found.own_space.as_deref()));
+        let node = json!({ "os": "macos", "projects": [{ "id": 7, "name": "小工具", "path": "/Users/k/小工具" }], "terminals": [
+            { "title": "写测试", "folderId": 7, "status": "running", "agentId": "claude", "agentState": "working", "paneId": 9, "cwd": "/Users/k/小工具" },
+            { "title": "旧节点", "folderId": 7, "status": "running", "agentId": null, "cwd": "/Users/k" },
+            { "title": "完了", "folderId": 7, "status": "exited", "agentId": "claude", "paneId": 1 },
+        ]});
+        for (name, overview) in [("macmini", Ok(node)), ("vps", Err(OFFLINE))] {
+            let items = device(DeviceView { name: name.into(), overview }, &mut found.missed);
+            found.items.extend(items);
+        }
+        found.items.extend(todos(&json!({ "items": [{ "id": "42", "title": "登录超时", "status": "open", "project": "/p/orca" }] }), &folders()));
+        found
+    }
+
+    /// 真实问法。找错了就先把那次的问法加进来再修。
+    #[test]
+    fn what_people_say_finds_the_right_thing_first() {
+        for (find, expected) in [
+            ("开发", "- space 开发 (3 projects, 1 missing)"),
+            ("空间 小工具", "- space 小工具 (1 project)"),
+            ("macmini 小工具 claude", "- terminal 写测试 [小工具:9] (claude, working) in macmini › 小工具 /Users/k/小工具 → berth_terminal_capture device=\"macmini\" target=\"小工具:9\""),
+            ("终端 等我", "- terminal 修复登录 [小工具:3] (codex, needs you) in 小工具 › 小工具 /p → berth_terminal_capture target=\"小工具:3\""),
+            ("项目 失效", "- project old (missing) in 开发 /p/old"),
+            ("MacMini", "- device macmini (online, macos, 2 running terminals)"),
+            ("离线", "- device vps (offline)"),
+            ("orca", "- project orca in 开发 /p/orca"),
+            ("登录超时", "- todo 登录超时 [42] (open) in orca → berth todo read 42"),
+            // 旧版节点不报编号。
+            ("旧节点", "- terminal 旧节点 (running) in macmini › 小工具 /Users/k → berth_terminal_capture device=\"macmini\" target=\"小工具\""),
+        ] {
+            let (hits, _) = pick(sample().items, find);
+            assert_eq!(hits.first().map(Item::line).as_deref(), Some(expected), "{find}");
+        }
+        assert!(pick(sample().items, "claude 完了").0.is_empty(), "exited terminals are noise");
+        assert!(pick(sample().items, "macmini 不存在").0.is_empty(), "every word has to match");
+    }
+
+    #[test]
+    fn every_matching_terminal_is_reported_for_direct_use() {
+        let mut items = sample().items;
+        let found = matching_terminals(&items, "macmini 写测试");
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].device.as_deref(), found[0].handle.as_deref()), (Some("macmini"), Some("小工具:9")));
+        assert_eq!(matching_terminals(&items, "旧节点")[0].handle, None, "older nodes report no number");
+        assert_eq!(matching_terminals(&items, "修复登录")[0].device, None);
+        assert!(matching_terminals(&items, "登录超时").is_empty(), "todos are not terminals");
+        items.extend((0..20).map(|n| Item::new(Kind::Terminal, format!("x:{n}"), "same")));
+        assert_eq!(matching_terminals(&items, "same").len(), 20, "not cut like the listing");
+    }
+
+    #[test]
+    fn naming_a_space_lists_what_is_in_it_and_other_searches_stay_short() {
+        let mut items = sample().items;
+        items.extend((0..40).map(|n| {
+            let mut item = Item::new(Kind::Project, "", format!("many{n}"));
+            item.place = vec!["开发".into()];
+            item
+        }));
+        let (hits, left) = pick(items, "开发");
+        assert_eq!((hits.len(), left), (1 + MAX_MEMBERS, 4 + 40 - MAX_MEMBERS));
+        let (hits, left) = pick(sample().items, "项目");
+        assert_eq!((hits.len(), left), (MAX_HITS, 0));
+    }
+
+    #[test]
+    fn the_overview_counts_and_names_only_what_needs_attention() {
+        let found = sample();
+        let tab = json!({ "kind": "file", "title": "a.pdf", "page": 5, "pages": 12, "pageLine": 210, "lines": 900,
+            "read": "/run/a.txt", "source": "/p/a.pdf",
+            "selection": { "text": "two\nlines", "location": "page 5", "lines": [215, 216] } });
+        assert_eq!(
+            overview(&found, Some(&tab)),
+            "You: terminal berth-dev:1, cwd /p, claude, working\n\
+             Viewing: a.pdf\n  page: 5 of 12 (starts at line 210)\n  text file: /run/a.txt (900 lines)\n  \
+             original (not text): /p/a.pdf\n  selected lines 215-216: \"two lines\"\n\
+             Open tabs: 0\n\
+             Space: 开发 (3 projects, 1 missing)\n\
+             Other terminals running: 4\n\
+             - terminal 修复登录 [小工具:3] (codex, needs you) in 小工具 › 小工具 /p → berth_terminal_capture target=\"小工具:3\"\n\
+             Other devices: 1 online; not reachable: vps\n\
+             Open todos: 1"
+        );
+        assert_eq!(found.missed, ["vps (offline)"]);
+    }
+
+    /// 页面、终端、数据库都不在时照样回答，并说明哪些没查到。
+    #[tokio::test]
+    async fn sources_that_fail_are_named_instead_of_failing_the_search() {
+        let _lock = content::tests::LOCK.lock().await;
+        let mut context = content::tests::context(|_| None);
+        // 没建表的库：查询报错，等同读不到。
+        let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        context.deps.as_mut().unwrap().db = std::sync::Arc::new(crate::db::AppDatabase { conn });
+        let request = RpcRequest::find(1, &FindParams { find: "x".into(), ..Default::default() });
+        let result = find(&request, &context).await.unwrap();
+        let text = result["text"].as_str().unwrap();
+        assert!(text.starts_with("Nothing matches \"x\""), "{text}");
+        for source in ["spaces and projects", "terminals on this device", "todos", "open tabs"] {
+            assert!(text.contains(source), "{source}: {text}");
+        }
+    }
+}

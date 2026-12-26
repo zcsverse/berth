@@ -1528,12 +1528,13 @@ function sameTerminalIds(
   inventory: readonly TerminalDescriptor[],
   authoritativeDevices: readonly number[]
 ): boolean {
+  // 清单不作准的设备上的终端两边都不比。
   const running = new Set(
     inventory
       .filter((descriptor) => descriptor.status === "running")
       .map((descriptor) => descriptor.terminalId)
+      .filter((terminalId) => inventoryCovers(terminalId, authoritativeDevices))
   )
-  // 清单不作准的设备上的终端不比：它们本来就不在清单里。
   const preferred = new Set(
     preferences
       .map((tab) => tab.terminalId)

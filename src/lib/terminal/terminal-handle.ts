@@ -1,8 +1,8 @@
 import { getTerminalSession } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
-/** target ref 是 `v1.` + base64url(JSON)，编号在 `pane_id`。 */
-function paneNumber(targetRef: string | undefined): number | null {
+/** 终端编号（CLI 的 `项目:编号`）：target ref 是 `v1.` + base64url(JSON)，编号在 `pane_id`。 */
+export function paneNumber(targetRef: string | undefined): number | null {
   if (!targetRef?.startsWith("v1.")) return null
   try {
     const json = atob(targetRef.slice(3).replace(/-/g, "+").replace(/_/g, "/"))

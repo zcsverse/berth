@@ -264,26 +264,6 @@ export class RemoteTerminalStream implements TerminalStream {
     pending.length = 0
     pendingBytes = 0
 
-    // 同终端 in-flight resize 合并：在途或断线重连期间只缓存最新一次 (cols, rows)，
-    // 待当前请求返回或连接恢复后再补发唯一一次最终尺寸，消除断网期 PTY resize 风暴。
-    let resizeInFlight: Promise<void> | null = null
-    let pendingResize: {
-      inputSequence: number
-      rows: number
-      cols: number
-      waiters: Array<{
-        resolve: (snapshot: TerminalSnapshot) => void
-        reject: (error: unknown) => void
-      }>
-    } | null = null
-
-    const rejectPendingResize = (error: unknown): void => {
-      const current = pendingResize
-      if (!current) return
-      pendingResize = null
-      for (const waiter of current.waiters) waiter.reject(error)
-    }
-
     const sendResize = async (
       inputSequence: number,
       rows: number,
@@ -300,25 +280,6 @@ export class RemoteTerminalStream implements TerminalStream {
         }
       )
       return snapshotFromWire(wire)
-    }
-
-    const drainPendingResize = (): void => {
-      if (detached || resizeInFlight || !pendingResize) return
-      const next = pendingResize
-      pendingResize = null
-      resizeInFlight = sendResize(next.inputSequence, next.rows, next.cols)
-        .then(
-          (snap) => {
-            for (const waiter of next.waiters) waiter.resolve(snap)
-          },
-          (err) => {
-            for (const waiter of next.waiters) waiter.reject(err)
-          }
-        )
-        .finally(() => {
-          resizeInFlight = null
-          drainPendingResize()
-        })
     }
 
     return {
@@ -338,34 +299,8 @@ export class RemoteTerminalStream implements TerminalStream {
         if (detached) {
           return Promise.reject(new Error("Terminal stream is detached"))
         }
-        if (!resizeInFlight && !pendingResize) {
-          const req = sendResize(inputSequence, rows, cols)
-          resizeInFlight = req
-            .then(
-              () => {},
-              () => {}
-            )
-            .finally(() => {
-              resizeInFlight = null
-              drainPendingResize()
-            })
-          return req
-        }
-        if (!pendingResize) {
-          pendingResize = {
-            inputSequence,
-            rows,
-            cols,
-            waiters: [],
-          }
-        } else {
-          pendingResize.inputSequence = inputSequence
-          pendingResize.rows = rows
-          pendingResize.cols = cols
-        }
-        return new Promise<TerminalSnapshot>((resolve, reject) => {
-          pendingResize!.waiters.push({ resolve, reject })
-        })
+        // 同一终端的在途合并由 terminal-runtime-store 的 resize pump 负责。
+        return sendResize(inputSequence, rows, cols)
       },
       setVisible: (visible: boolean): void => {
         if (detached) return
@@ -401,7 +336,6 @@ export class RemoteTerminalStream implements TerminalStream {
       detach: async (): Promise<void> => {
         if (detached) return
         detached = true
-        rejectPendingResize(new Error("Terminal stream is detached"))
         events.close()
         channel.dispose()
         unsubExit()

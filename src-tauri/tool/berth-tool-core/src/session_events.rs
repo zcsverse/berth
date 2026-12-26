@@ -116,7 +116,7 @@ pub enum Test {
 }
 
 impl Test {
-    fn passes(&self, value: Option<&Value>) -> bool {
+    pub(crate) fn passes(&self, value: Option<&Value>) -> bool {
         match self {
             Self::Present(expected) => value.is_some_and(|value| !value.is_null()) == *expected,
             Self::Equals(expected) => value.and_then(value_string).is_some_and(|actual| expected.matches(&actual)),
@@ -235,6 +235,20 @@ fn chain(spec: &SessionSpec, path: &Path, source: PathBuf) -> Vec<(PathBuf, Opti
 
 /// 从头读一遍。`each` 依次收到：第几条记录、记录里的时间、事件。
 pub fn read_events(spec: &SessionSpec, path: &Path, mut each: impl FnMut(usize, Option<&Value>, Event)) -> Coverage {
+    read_items(spec, path, |record, time, item| {
+        if let Item::Event(event) = item {
+            each(record, time, event);
+        }
+    })
+}
+
+/// 每条记录先给原文，再给从它读出的事件。
+pub(crate) enum Item<'a> {
+    Record(&'a Value),
+    Event(Event),
+}
+
+pub(crate) fn read_items(spec: &SessionSpec, path: &Path, mut each: impl FnMut(usize, Option<&Value>, Item)) -> Coverage {
     let log = &spec.log;
     let mut coverage = Coverage::default();
     let source = log_path(spec, path);
@@ -256,11 +270,12 @@ pub fn read_events(spec: &SessionSpec, path: &Path, mut each: impl FnMut(usize, 
             return;
         }
         let time = spec.message.as_ref().and_then(|message| select_json(&record, message.time.as_ref()?));
+        each(coverage.records, time.as_ref(), Item::Record(&record));
         for event in read_record(spec, &record, coverage) {
-            each(coverage.records, time.as_ref(), event);
+            each(coverage.records, time.as_ref(), Item::Event(event));
         }
         if let Some((_, text)) = compaction.as_ref().filter(|(after, _)| *after == coverage.records) {
-            each(coverage.records, None, Event::Said { who: Who::Summary, text: text.clone() });
+            each(coverage.records, None, Item::Event(Event::Said { who: Who::Summary, text: text.clone() }));
         }
     };
     if spec.storage == "json" {
@@ -370,7 +385,7 @@ fn row_events(row: &RowSpec, record: &Value) -> Vec<Event> {
                 None => "{}".to_owned(),
             };
             let name = field(&row.name).as_ref().and_then(value_string).unwrap_or_else(|| "unnamed".to_owned());
-            let mut events = vec![Event::Call { id: id(), name, arguments }];
+            let mut events = vec![call_event(id(), name, arguments)];
             if row.output.is_some() {
                 let text = text(&row.output).unwrap_or_default();
                 events.push(Event::Result { id: id(), text, failed: row.failed });
@@ -397,12 +412,45 @@ fn message_events(message: &Value) -> Vec<Event> {
     if !text.trim().is_empty() {
         events.push(Event::Said { who, text });
     }
-    events.extend(message["tool_calls"].as_array().into_iter().flatten().map(|call| Event::Call {
-        id: string(&call["id"]),
-        name: string(&call["function"]["name"]).unwrap_or_default(),
-        arguments: string(&call["function"]["arguments"]).unwrap_or_default(),
+    events.extend(message["tool_calls"].as_array().into_iter().flatten().map(|call| {
+        call_event(
+            string(&call["id"]),
+            string(&call["function"]["name"]).unwrap_or_default(),
+            string(&call["function"]["arguments"]).unwrap_or_default(),
+        )
     }));
     events
+}
+
+fn call_event(id: Option<String>, name: String, arguments: String) -> Event {
+    let (name, arguments) = inner_call(&arguments).unwrap_or((name, arguments));
+    Event::Call { id, name, arguments }
+}
+
+/// 有的 Agent 经一个总工具转调 MCP 工具，真名和参数写在它的参数里：换成里面那个，
+/// 查找、展开和统计看到的就是实际调用的工具。只带工具名、没有服务器也没有参数的，得没有别的字段才算转调。
+fn inner_call(arguments: &str) -> Option<(String, String)> {
+    let fields: Value = serde_json::from_str(arguments).ok()?;
+    // 有的 Agent 给字符串参数再套一层引号。
+    let text = |keys: &[&str]| {
+        first(&fields, keys)?.as_str().map(|text| text.trim_matches('"').to_owned()).filter(|text| !text.is_empty())
+    };
+    let tool = text(&["tool", "tool_name", "toolName", "ToolName"])?;
+    let server = text(&["server", "server_name", "serverName", "ServerName"]);
+    let input = first(&fields, &["args", "arguments", "Arguments", "tool_input", "toolInput"]);
+    if server.is_none() && input.is_none() && fields.as_object()?.len() > 1 {
+        return None;
+    }
+    let name = match server {
+        Some(server) if !tool.contains(&server) => format!("{server}__{tool}"),
+        _ => tool,
+    };
+    let input = match input {
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(value @ (Value::Object(_) | Value::Array(_))) => value.to_string(),
+        _ => "{}".to_owned(),
+    };
+    Some((name, input))
 }
 
 /// 内容块里没有输出的部分。
@@ -560,6 +608,23 @@ mod tests {
         let unknown: Vec<_> = coverage.unknown.keys().map(String::as_str).collect();
         assert_eq!(unknown, ["block:video", "new/thing"]);
         assert!(coverage.bad_lines == 1 && coverage.unfinished, "{coverage:?}");
+    }
+
+    #[test]
+    fn a_relayed_call_is_the_tool_it_reaches() {
+        let inner = |arguments: Value| inner_call(&arguments.to_string());
+        let is = |name: &str, arguments: &str| Some((name.to_owned(), arguments.to_owned()));
+        assert_eq!(inner(json!({ "tool": "berth_list", "server": "berth", "args": "{\"find\":\"x\"}" })), is("berth_list", "{\"find\":\"x\"}"));
+        assert_eq!(inner(json!({ "tool_name": "berth__berth_list", "tool_input": { "find": "x" } })), is("berth__berth_list", "{\"find\":\"x\"}"));
+        assert_eq!(
+            inner(json!({ "ServerName": "\"context7\"", "ToolName": "\"query-docs\"", "Arguments": {}, "toolSummary": "docs" })),
+            is("context7__query-docs", "{}")
+        );
+        assert_eq!(inner(json!({ "tool": "memory_index" })), is("memory_index", "{}"));
+        // 自己就有叫 tool 的参数、列出服务器的工具，都不是转调。
+        assert_eq!(inner(json!({ "action": "find", "tool": "berth_" })), None);
+        assert_eq!(inner(json!({ "server": "berth" })), None);
+        assert_eq!(inner(json!({ "command": "ls" })), None);
     }
 
     /// 会话接着写在另一个文件里：从哪个文件打开都给完整的，作废的尾巴不要。

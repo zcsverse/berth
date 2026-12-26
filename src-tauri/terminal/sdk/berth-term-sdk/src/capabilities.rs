@@ -67,15 +67,6 @@ pub(crate) async fn negotiated_capabilities(client: &TransportClient) -> Result<
     }
 }
 
-#[cfg(feature = "available")]
-pub(crate) fn is_unavailable(error: &TerminalError, capability: &str) -> bool {
-    matches!(
-        error,
-        TerminalError::Unsupported { feature, .. }
-            if feature == capability || feature == FEATURE_PROTOCOL_CAPABILITIES
-    )
-}
-
 fn ensure_selected_wire_version(wire_version: u32) -> Result<()> {
     if wire_version == BERTH_TERM_WIRE_VERSION {
         return Ok(());

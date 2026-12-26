@@ -235,8 +235,7 @@ mod tests {
             "terminal_remove_record",
             "terminal_capture_history",
             "terminal_write_attached_raw",
-            // file_io（文本 + Raw 二进制）
-            "save_text_file",
+            // file_io（Raw 二进制）
             "save_binary_file",
             // pdf_preview（含 Raw 区间返回）
             "open_local_pdf_source",

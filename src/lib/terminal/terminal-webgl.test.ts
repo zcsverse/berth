@@ -77,25 +77,45 @@ describe("createTerminalWebglController", () => {
     expect(term.loadAddon).toHaveBeenCalledTimes(1)
   })
 
-  it("stays on DOM after an init failure and gives up globally after repeated failures", async () => {
-    for (let i = 0; i < 3; i++) {
-      const { term, controller } = setup({ failLoad: true })
-      controller.setVisible(true)
-      await flush()
-      expect(term.loadAddon).toHaveBeenCalledTimes(1)
-      // 本次挂载不再重试
-      controller.setVisible(false)
-      controller.setVisible(true)
-      await flush()
-      expect(term.loadAddon).toHaveBeenCalledTimes(1)
-    }
-    const { term, controller } = setup()
-    controller.setVisible(true)
+  it("comes back on its own once WebGL works again, however often it failed", async () => {
+    const options = { failLoad: true }
+    const all = Array.from({ length: 4 }, () => setup(options))
+    for (const { controller } of all) controller.setVisible(true)
     await flush()
-    expect(term.loadAddon).not.toHaveBeenCalled()
+    const tries = () =>
+      all.reduce((sum, { term }) => sum + term.loadAddon.mock.calls.length, 0)
+    expect(tries()).toBe(4)
+    // 每一轮只有一个终端去试，不行其余的就不跟着试
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(tries()).toBe(5)
+
+    // 等待期间切走切回不会提前重试
+    all[0].controller.setVisible(false)
+    all[0].controller.setVisible(true)
+    await flush()
+    expect(tries()).toBe(5)
+
+    // 一直不行时间隔越来越长
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(tries()).toBeLessThan(25)
+
+    // 好了之后同一轮里全部恢复
+    options.failLoad = false
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    for (const { addons } of all)
+      expect(addons[addons.length - 1].dispose).not.toHaveBeenCalled()
   })
 
-  it("falls back on context loss and retries while still visible, up to a cap", async () => {
+  it("does not retry after dispose", async () => {
+    const { term, controller } = setup({ failLoad: true })
+    controller.setVisible(true)
+    await flush()
+    controller.dispose()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(term.loadAddon).toHaveBeenCalledTimes(1)
+  })
+
+  it("retries after context loss, pausing when it keeps happening", async () => {
     const { term, addons, controller } = setup()
     controller.setVisible(true)
     await flush()
@@ -104,8 +124,10 @@ describe("createTerminalWebglController", () => {
       expect(addons[i].dispose).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(2000)
     }
-    // 三次丢失后本次挂载留在 DOM
+    // 短时间内丢了三次：先停一阵
     expect(term.loadAddon).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(term.loadAddon).toHaveBeenCalledTimes(4)
   })
 
   it("evicts the least recently visible hidden terminal when contexts run out", async () => {

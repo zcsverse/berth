@@ -10,6 +10,7 @@ import {
 import enMessages from "@/i18n/messages/en.json"
 import { resolvePointerMode } from "./capture"
 import { PointerProvider, usePointer } from "./provider"
+import { reportedSelectionRef } from "./reported-selection"
 import type { PointerSelection, PointerSelectionAction } from "./types"
 
 vi.mock("@/contexts/settings-workspace-context", () => ({
@@ -114,6 +115,125 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
     await waitFor(() => {
       expect(queryByRole("toolbar")).toBeNull()
     })
+  })
+
+  it("leaves contextmenu on selected text to the system on touch devices", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(pointer: coarse)",
+    }))
+    try {
+      const { getByText } = renderWithProvider(<div>Touch text</div>)
+      const node = getByText("Touch text")
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      window.getSelection()?.removeAllRanges()
+      window.getSelection()?.addRange(range)
+      // 未取消：安卓的选字手柄与拷贝菜单靠这个事件带出来。
+      expect(fireEvent.contextMenu(node)).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+      window.getSelection()?.removeAllRanges()
+      // selectionchange 异步派发，等它发完，免得关掉下一条测试的菜单。
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+  })
+
+  it("shows the toolbar with its source for touch selections in a file being read, not while editing", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(pointer: coarse)",
+    }))
+    function FileHarness() {
+      const pointer = usePointer()
+      useEffect(() => {
+        // 与 CodeMirror 相同：自己也监听 selectionchange，且排在 provider 之后才上报。
+        const report = () => {
+          const excerpt = window.getSelection()?.toString() ?? ""
+          pointer.reportSelection(
+            excerpt
+              ? {
+                  excerpt,
+                  editable: true,
+                  source: {
+                    identity: { type: "file", path: "/repo/a.ts" },
+                    span: { unit: "lines", start: 1, end: 1 },
+                    excerpt,
+                  },
+                }
+              : null
+          )
+        }
+        window.addEventListener("selectionchange", report)
+        return () => window.removeEventListener("selectionchange", report)
+      }, [pointer])
+      return (
+        <div data-pointer-surface="" data-pointer-mode="editor">
+          <span>const answer = 42</span>
+        </div>
+      )
+    }
+    const rect = vi
+      .spyOn(Range.prototype, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(10, 100, 80, 20))
+    const select = (node: Element) => {
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      window.getSelection()?.removeAllRanges()
+      window.getSelection()?.addRange(range)
+      fireEvent(document, new Event("selectionchange", { bubbles: true }))
+    }
+    try {
+      const { getByText, findByText, queryByRole } = renderWithProvider(
+        <FileHarness />
+      )
+      const code = getByText("const answer = 42")
+      select(code)
+      expect(await findByText("Copy content and source")).not.toBeNull()
+
+      fireEvent.keyDown(window, { key: "Escape" })
+      await waitFor(() => expect(queryByRole("toolbar")).toBeNull())
+      // jsdom 不实现 isContentEditable
+      Object.defineProperty(code, "isContentEditable", { value: true })
+      select(code)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(queryByRole("toolbar")).toBeNull()
+    } finally {
+      rect.mockRestore()
+      reportedSelectionRef.current = null
+      vi.unstubAllGlobals()
+      window.getSelection()?.removeAllRanges()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+  })
+
+  it("docks the toolbar away from the selection on touch devices", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(pointer: coarse)",
+    }))
+    try {
+      function Open() {
+        const pointer = usePointer()
+        return (
+          <button
+            type="button"
+            onClick={() =>
+              pointer.showMenu(
+                { excerpt: "text", editable: false, source: null },
+                { x: 40, y: 300 }
+              )
+            }
+          >
+            open
+          </button>
+        )
+      }
+      const { getByText, findByRole } = renderWithProvider(<Open />)
+      fireEvent.click(getByText("open"))
+      const frame = (await findByRole("toolbar")).parentElement!
+      expect(frame.dataset.dock).toBe("bottom")
+      expect(frame.style.top).toBe("")
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it("opens the same copy-source action for a native element locator", async () => {

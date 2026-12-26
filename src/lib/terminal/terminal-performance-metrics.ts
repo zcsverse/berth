@@ -14,7 +14,6 @@ export interface TerminalPerformanceSnapshot {
   droppedBytes: number
   resizeRequests: number
   resizeApplied: number
-  duplicateResizes: number
   /** xterm term.resize() 同步耗时(reflow 主体),样本数与 p50/p95。 */
   termResizeSamples: number
   termResizeP50Ms: number
@@ -71,7 +70,6 @@ function getCounters(
     droppedBytes: 0,
     resizeRequests: 0,
     resizeApplied: 0,
-    duplicateResizes: 0,
     termResizeLatencies: [],
   }
   counters.set(terminalId, created)
@@ -105,7 +103,6 @@ function snapshot(): TerminalPerformanceSnapshot[] {
     droppedBytes: entry.droppedBytes,
     resizeRequests: entry.resizeRequests,
     resizeApplied: entry.resizeApplied,
-    duplicateResizes: entry.duplicateResizes,
     termResizeSamples: entry.termResizeLatencies.length,
     termResizeP50Ms: percentile(entry.termResizeLatencies, 0.5),
     termResizeP95Ms: percentile95(entry.termResizeLatencies),
@@ -116,8 +113,8 @@ const MAX_TERM_RESIZE_SAMPLES = 256
 
 /**
  * 记录一次 xterm `term.resize()` 的同步耗时(reflow 主体,含全缓冲
- * 重折行)。拖动 preview 与松手 commit 都走这里——分布的量级对比直接
- * 指示主热点在哪一侧。
+ * 重折行)。拖动中每帧都会走到这里，
+ * 超过一帧（约 16ms）即拖动掉帧。
  */
 export function recordTermResizeLatency(
   terminalId: string,
@@ -173,13 +170,12 @@ export function recordTerminalWrite(
 export function recordTerminalResize(
   terminalId: string,
   mode: TerminalPerformanceMode,
-  outcome: "requested" | "applied" | "duplicate"
+  outcome: "requested" | "applied"
 ): void {
   const entry = getCounters(terminalId, mode)
   if (!entry) return
   if (outcome === "requested") entry.resizeRequests += 1
-  else if (outcome === "applied") entry.resizeApplied += 1
-  else entry.duplicateResizes += 1
+  else entry.resizeApplied += 1
 }
 
 export function recordTerminalResync(

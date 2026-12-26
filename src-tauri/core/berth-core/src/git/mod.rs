@@ -2,10 +2,8 @@
 
 pub mod checkpoints;
 pub mod commands;
-pub mod conflicts;
 pub mod credential;
 pub mod repo;
-pub mod stash;
 pub mod version_control;
 
 use crate::models::{GitCredentials, GitHubAccountsSettings, GitSettings};
@@ -19,32 +17,10 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             git::clone_repository(&url, &target_dir, credentials.as_ref(), &core.db, &core.data_dir);
         get_git_branch(core, path: String) => git::get_git_branch(path);
         get_git_head(core, path: String) => git::get_git_head(path);
-        git_init(core, path: String) => git::git_init(path);
-        git_pull(core, path: String, credentials: Option<GitCredentials>) =>
-            git::git_pull(&path, credentials.as_ref(), &core.db, &core.data_dir);
-        git_start_pull_merge(core, path: String, upstream_commit: Option<String>) =>
-            git::git_start_pull_merge(path, upstream_commit);
-        git_has_merge_head(core, path: String) => git::git_has_merge_head(path);
-        git_fetch(core, path: String, credentials: Option<GitCredentials>) =>
-            git::git_fetch(&path, credentials.as_ref(), &core.db, &core.data_dir);
-        git_push_info(core, path: String) => git::git_push_info(path);
-        git_push(core, path: String, remote: Option<String>, credentials: Option<GitCredentials>, folder_id: Option<i32>) =>
-            git::git_push(&core.data_dir, &core.emitter, folder_id, &path, remote.as_deref(), credentials.as_ref(), &core.db);
         git_new_branch(core, path: String, branch_name: String, start_point: Option<String>) =>
             git::git_new_branch(path, branch_name, start_point);
-        git_worktree_add(core, path: String, branch_name: String, worktree_path: String) =>
-            git::git_worktree_add(path, branch_name, worktree_path);
         git_checkout(core, path: String, branch_name: String) => git::git_checkout(path, branch_name);
         git_reset(core, path: String, commit: String, mode: String) => git::git_reset(path, commit, mode);
-        git_list_branches(core, path: String) => git::git_list_branches(path);
-        git_stash_push(core, path: String, message: Option<String>, keep_index: bool) =>
-            git::git_stash_push(path, message, keep_index);
-        git_stash_pop(core, path: String, stash_ref: Option<String>) => git::git_stash_pop(path, stash_ref);
-        git_stash_list(core, path: String) => git::git_stash_list(path);
-        git_stash_apply(core, path: String, stash_ref: String) => git::git_stash_apply(path, stash_ref);
-        git_stash_drop(core, path: String, stash_ref: String) => git::git_stash_drop(path, stash_ref);
-        git_stash_clear(core, path: String) => git::git_stash_clear(path);
-        git_stash_show(core, path: String, stash_ref: String) => git::git_stash_show(path, stash_ref);
         git_status(core, path: String, show_all_untracked: Option<bool>) => git::git_status(path, show_all_untracked);
         git_is_tracked(core, path: String, file: String) => git::git_is_tracked(path, file);
         git_diff(core, path: String, file: Option<String>) => git::git_diff(path, file);
@@ -58,31 +34,11 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         git_add_files(core, path: String, files: Vec<String>) => git::git_add_files(path, files);
         git_list_all_branches(core, path: String) => git::git_list_all_branches(path);
         git_list_remotes(core, path: String) => git::git_list_remotes(path);
-        git_fetch_remote(core, path: String, name: String, credentials: Option<GitCredentials>) =>
-            git::git_fetch_remote(&path, &name, credentials.as_ref(), &core.db, &core.data_dir);
-        git_add_remote(core, path: String, name: String, url: String) => git::git_add_remote(path, name, url);
-        git_remove_remote(core, path: String, name: String) => git::git_remove_remote(path, name);
-        git_set_remote_url(core, path: String, name: String, url: String) => git::git_set_remote_url(path, name, url);
-        git_merge(core, path: String, branch_name: String) => git::git_merge(path, branch_name);
-        git_rebase(core, path: String, branch_name: String) => git::git_rebase(path, branch_name);
-        git_delete_branch(core, path: String, branch_name: String, force: bool) =>
-            git::git_delete_branch(path, branch_name, force);
-        git_delete_remote_branch(core, path: String, remote: String, branch: String, credentials: Option<GitCredentials>) =>
-            git::git_delete_remote_branch(&path, &remote, &branch, credentials.as_ref(), &core.db, &core.data_dir);
-        git_list_conflicts(core, path: String) => git::git_list_conflicts(path);
-        git_conflict_file_versions(core, path: String, file: String) => git::git_conflict_file_versions(path, file);
-        git_resolve_conflict(core, path: String, file: String, content: String) =>
-            git::git_resolve_conflict(path, file, content);
-        git_abort_operation(core, path: String, operation: String) => git::git_abort_operation(path, operation);
-        git_continue_operation(core, path: String, operation: String) => git::git_continue_operation(path, operation);
         git_log(core, path: String, limit: Option<u32>, branch: Option<String>, remote: Option<String>, skip: Option<u32>,
-                author: Option<String>, all_branches: Option<bool>, with_files: Option<bool>, include_unpushed: Option<bool>) =>
-            git::git_log(path, limit, branch, remote, skip, author, all_branches, with_files, include_unpushed);
-        git_commit_days(core, path: String, days: u32) => git::git_commit_days(path, days);
+                author: Option<String>, all_branches: Option<bool>, with_files: Option<bool>) =>
+            git::git_log(path, limit, branch, remote, skip, author, all_branches, with_files);
         git_current_user(core, path: String) => git::git_current_user(path);
-        git_commit_files(core, path: String, commit: String) => git::git_commit_files(path, commit);
         git_search_authors(core, path: String, query: String, limit: Option<u32>) => git::git_search_authors(path, query, limit);
-        git_commit_branches(core, path: String, commit: String) => git::git_commit_branches(path, commit);
         git_checkpoint_create(core, path: String, label: Option<String>) => cp::git_checkpoint_create(path, label);
         git_checkpoint_list(core, path: String, limit: Option<u32>) => cp::git_checkpoint_list(path, limit);
         git_checkpoint_restore(core, path: String, id: String, skip_backup: Option<bool>) =>

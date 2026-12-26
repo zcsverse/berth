@@ -56,6 +56,7 @@ function SettingsPageTabs({ page }: { page: SettingsPageId }) {
       tabs={SETTINGS_NAV.map((item) => ({
         id: item.id,
         label: t(item.labelKey),
+        icon: item.icon,
       }))}
       value={settingsNavOf(page)}
       onChange={(id) => openSettings(id === "general" ? "appearance" : id)}

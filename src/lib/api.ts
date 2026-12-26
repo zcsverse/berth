@@ -4,7 +4,6 @@ import { sha256Hex } from "./utils"
 import type {
   AgentType,
   AppLocale,
-  DbConversationDetail,
   FolderDetail,
   ProjectMember,
   CreateChatConversationResult,
@@ -14,23 +13,15 @@ import type {
   ProjectAgentSessionPage,
   ProjectAgentSessionPageRequest,
   ResolveProjectAgentSessionResult,
-  TokenUsageRow,
   PrimaryTab,
   PrimaryTabsSnapshot,
   SavePrimaryTabsOutcome,
   GitStatusEntry,
   GitBranchList,
   GitHeadInfo,
-  GitPullResult,
-  GitPushResult,
-  GitPushInfo,
-  GitMergeResult,
-  GitRebaseResult,
   GitResetMode,
-  GitConflictFileVersions,
   GitCommitResult,
   GitRemote,
-  GitStashEntry,
   GitCheckpoint,
   GitCheckpointRestoreResult,
   FolderCommand,
@@ -45,13 +36,11 @@ import type {
   FileSaveResult,
   WorkspaceSnapshotResponse,
   GitLogResult,
-  GitLogFileChange,
   AvailableTerminalShells,
   SystemLanguageSettings,
   RemoteAccessSettings,
   RemoteAccessStatus,
   RemotePairingInfo,
-  RemoteSessionInfo,
   SystemTerminalSettings,
   GitCredentials,
   GitDetectResult,
@@ -63,6 +52,9 @@ import type {
   PreviewToolInfo,
   ToolUpdateCheck,
   RuntimeCapabilities,
+  LogRecord,
+  LogSettings,
+  LogSettingsView,
 } from "./types"
 
 export async function getRuntimeCapabilities(): Promise<RuntimeCapabilities> {
@@ -78,14 +70,6 @@ export async function listProjectAgentSessions(
   return getTransport().call("list_project_agent_sessions", { request })
 }
 
-/** 本项目近 `days` 天会话的 token 用量，按天 × Agent × 模型。 */
-export async function projectTokenUsage(
-  folderId: number,
-  days: number
-): Promise<TokenUsageRow[]> {
-  return getTransport().call("project_token_usage", { folderId, days })
-}
-
 export async function resolveProjectAgentSession(params: {
   folderId: number
   agentType: AgentType
@@ -98,8 +82,7 @@ export async function resolveProjectAgentSession(params: {
 
 export async function installPreviewTool(
   taskId: string,
-  path: string,
-  toolId?: string,
+  toolId: string,
   update?: boolean
 ): Promise<PreviewToolInfo> {
   // The vendor installer downloads + extracts a multi-MB binary; allow well
@@ -107,13 +90,12 @@ export async function installPreviewTool(
   // spurious timeout while progress is still streaming. Sits 30s ABOVE the
   // backend's own 600s deadline so the backend's structured timeout error wins
   // the race instead of a generic transport abort. `taskId` correlates the
-  // `app://preview-tool-install` stream the preview subscribes to. `path` picks
-  // the plugin that previews this file type; its install script runs. `toolId`
-  // (Settings → Tools) picks the plugin directly and ignores `path`; `update`
+  // `app://preview-tool-install` stream the settings page subscribes to; `update`
   // prefers the program's own update command over re-running the installer.
+  // `path` 只为 0.41 及更早的宿主而传：它们的命令把它当必填。
   return getTransport().call(
     "install_preview_tool",
-    { taskId, path, toolId, update },
+    { taskId, toolId, update, path: "" },
     { timeoutMs: 630_000 }
   )
 }
@@ -130,54 +112,6 @@ export async function getPreviewToolStatus(
   toolId: string
 ): Promise<PreviewToolInfo | null> {
   return getTransport().call("preview_tool_status", { toolId })
-}
-
-/** A provider mark (protocol watch/1 `mark-update`, see docs/contribution-points.md). */
-export interface PreviewMark {
-  id?: string
-  path: string
-  color?: string | null
-  note?: string | null
-  find?: string | null
-  tofix?: string | null
-  stale?: boolean
-}
-
-/**
- * Start (or share, by ref-count) the enabled preview plugin's long-lived server
- * for a file (`org.berth.preview`, protocol watch/1). `path` is relative to
- * `rootPath`. Returns the loopback `port`, the first snapshot and the plugin's
- * preview `script`; live refresh comes from the provider's SSE channel.
- */
-export async function startPreviewWatch(
-  rootPath: string,
-  path: string
-): Promise<{
-  port: number
-  html?: string | null
-  marks?: PreviewMark[] | null
-  /** The providing plugin's `org.berth.preview.script`, injected into the frame. */
-  script?: string | null
-}> {
-  return getTransport().call("start_preview_watch", { rootPath, path })
-}
-
-/** Release one reference to a file's watch preview server. */
-export async function stopPreviewWatch(
-  rootPath: string,
-  path: string
-): Promise<void> {
-  return getTransport().call("stop_preview_watch", { rootPath, path })
-}
-
-/**
- * Re-fetch the current preview HTML of a live office watch server (server-side
- * loopback GET). The desktop Office preview renders snapshots in the sandboxed
- * srcdoc document, so refreshes pull a new snapshot instead of reloading a
- * visible child WebView.
- */
-export async function refreshPreviewWatchHtml(port: number): Promise<string> {
-  return getTransport().call("preview_watch_refresh_html", { port })
 }
 
 export async function setTrayLocale(locale: AppLocale): Promise<void> {
@@ -220,10 +154,6 @@ export async function createRemotePairing(
   })
 }
 
-export async function listRemoteSessions(): Promise<RemoteSessionInfo[]> {
-  return getTransport().call("list_remote_sessions")
-}
-
 export async function revokeRemoteSession(sessionId: string): Promise<boolean> {
   return getTransport().call("revoke_remote_session", { sessionId })
 }
@@ -260,16 +190,54 @@ export async function probeTerminalShellPath(path: string): Promise<boolean> {
   return getTransport().call("probe_terminal_shell_path", { path })
 }
 
-export {
-  getLogSettings,
-  setLogSettings,
-  getRecentLogs,
-  openLogsDir,
-  subscribeLogAppended,
-  subscribeLogSettingsChanged,
-  LOG_APPENDED_EVENT,
-  LOG_SETTINGS_CHANGED_EVENT,
-} from "./api/logging"
+// --- Logging ---
+
+/** Live-tail channel: one event per appended log record. */
+export const LOG_APPENDED_EVENT = "logs://appended"
+/** Cross-window broadcast announcing a log-level change. */
+export const LOG_SETTINGS_CHANGED_EVENT = "log-settings://changed"
+
+export async function getLogSettings(): Promise<LogSettingsView> {
+  return getTransport().call("get_log_settings")
+}
+
+export async function setLogSettings(
+  settings: LogSettings
+): Promise<LogSettings> {
+  return getTransport().call("set_log_settings", { settings })
+}
+
+export async function getRecentLogs(params: {
+  limit: number
+  minLevel?: string
+  search?: string
+}): Promise<LogRecord[]> {
+  return getTransport().call("get_recent_logs", {
+    limit: params.limit,
+    minLevel: params.minLevel,
+    search: params.search,
+  })
+}
+
+/** Ensure the logs dir exists and return its absolute path (desktop only). */
+export async function openLogsDir(): Promise<string> {
+  return getTransport().call("open_logs_dir")
+}
+
+export async function subscribeLogAppended(
+  handler: (record: LogRecord) => void
+): Promise<() => void> {
+  return getTransport().subscribe<LogRecord>(LOG_APPENDED_EVENT, handler)
+}
+
+export async function subscribeLogSettingsChanged(
+  handler: (settings: LogSettings) => void
+): Promise<() => void> {
+  return getTransport().subscribe<LogSettings>(
+    LOG_SETTINGS_CHANGED_EVENT,
+    handler
+  )
+}
 
 // --- Version Control ---
 
@@ -386,10 +354,6 @@ export async function removeFolderFromWorkspace(
   })
 }
 
-export async function reorderFolders(ids: number[]): Promise<void> {
-  return getTransport().call("reorder_folders", { ids })
-}
-
 export async function updateFolderAlias(
   folderId: number,
   alias: string | null,
@@ -415,22 +379,6 @@ export async function renameWorktree(
 export interface ConversationDeltaCursor {
   afterTurnIndex: number
   sourceEpoch: string
-}
-
-export async function getFolderConversation(
-  conversationId: number,
-  delta?: ConversationDeltaCursor
-): Promise<DbConversationDetail> {
-  return getTransport().call(
-    "get_folder_conversation",
-    delta
-      ? {
-          conversationId,
-          afterTurnIndex: delta.afterTurnIndex,
-          sourceEpoch: delta.sourceEpoch,
-        }
-      : { conversationId }
-  )
 }
 
 /** 会话源文件的变化标记（只 stat 不解析），用于低成本判断是否需要重读详情。 */
@@ -487,55 +435,6 @@ export async function getGitHead(path: string): Promise<GitHeadInfo> {
   return getTransport().call("get_git_head", { path })
 }
 
-export async function gitInit(path: string): Promise<void> {
-  return getTransport().call("git_init", { path })
-}
-
-export async function gitPull(
-  path: string,
-  credentials?: GitCredentials | null
-): Promise<GitPullResult> {
-  return getTransport().call("git_pull", {
-    path,
-    credentials: credentials ?? null,
-  })
-}
-
-export async function gitStartPullMerge(
-  path: string,
-  upstreamCommit?: string | null
-): Promise<void> {
-  return getTransport().call("git_start_pull_merge", { path, upstreamCommit })
-}
-
-export async function gitFetch(
-  path: string,
-  credentials?: GitCredentials | null
-): Promise<string> {
-  return getTransport().call("git_fetch", {
-    path,
-    credentials: credentials ?? null,
-  })
-}
-
-export async function gitPushInfo(path: string): Promise<GitPushInfo> {
-  return getTransport().call("git_push_info", { path })
-}
-
-export async function gitPush(
-  path: string,
-  remote?: string | null,
-  credentials?: GitCredentials | null,
-  folderId?: number | null
-): Promise<GitPushResult> {
-  return getTransport().call("git_push", {
-    path,
-    remote: remote ?? null,
-    credentials: credentials ?? null,
-    folderId: folderId ?? null,
-  })
-}
-
 export async function gitNewBranch(
   path: string,
   branchName: string,
@@ -548,18 +447,6 @@ export async function gitNewBranch(
   })
 }
 
-export async function gitWorktreeAdd(
-  path: string,
-  branchName: string,
-  worktreePath: string
-): Promise<void> {
-  return getTransport().call("git_worktree_add", {
-    path,
-    branchName,
-    worktreePath,
-  })
-}
-
 export async function gitCheckout(
   path: string,
   branchName: string
@@ -569,116 +456,6 @@ export async function gitCheckout(
 
 export async function gitListAllBranches(path: string): Promise<GitBranchList> {
   return getTransport().call("git_list_all_branches", { path })
-}
-
-export async function gitMerge(
-  path: string,
-  branchName: string
-): Promise<GitMergeResult> {
-  return getTransport().call("git_merge", { path, branchName })
-}
-
-export async function gitRebase(
-  path: string,
-  branchName: string
-): Promise<GitRebaseResult> {
-  return getTransport().call("git_rebase", { path, branchName })
-}
-
-export async function gitDeleteBranch(
-  path: string,
-  branchName: string,
-  force: boolean = false
-): Promise<string> {
-  return getTransport().call("git_delete_branch", {
-    path,
-    branchName,
-    force,
-  })
-}
-
-export async function gitDeleteRemoteBranch(
-  path: string,
-  remote: string,
-  branch: string,
-  credentials?: GitCredentials | null
-): Promise<void> {
-  return getTransport().call("git_delete_remote_branch", {
-    path,
-    remote,
-    branch,
-    credentials: credentials ?? null,
-  })
-}
-
-export async function gitListConflicts(path: string): Promise<string[]> {
-  return getTransport().call("git_list_conflicts", { path })
-}
-
-export async function gitConflictFileVersions(
-  path: string,
-  file: string
-): Promise<GitConflictFileVersions> {
-  return getTransport().call("git_conflict_file_versions", { path, file })
-}
-
-export async function gitResolveConflict(
-  path: string,
-  file: string,
-  content: string
-): Promise<void> {
-  return getTransport().call("git_resolve_conflict", { path, file, content })
-}
-
-export async function gitAbortOperation(
-  path: string,
-  operation: string
-): Promise<void> {
-  return getTransport().call("git_abort_operation", { path, operation })
-}
-
-export async function gitContinueOperation(
-  path: string,
-  operation: string
-): Promise<void> {
-  return getTransport().call("git_continue_operation", { path, operation })
-}
-
-export async function gitStashPush(
-  path: string,
-  message?: string,
-  keepIndex?: boolean
-): Promise<string> {
-  return getTransport().call("git_stash_push", {
-    path,
-    message: message ?? null,
-    keepIndex: keepIndex ?? false,
-  })
-}
-
-export async function gitStashList(path: string): Promise<GitStashEntry[]> {
-  return getTransport().call("git_stash_list", { path })
-}
-
-export async function gitStashApply(
-  path: string,
-  stashRef: string
-): Promise<string> {
-  return getTransport().call("git_stash_apply", { path, stashRef })
-}
-
-export async function gitStashDrop(
-  path: string,
-  stashRef: string
-): Promise<string> {
-  return getTransport().call("git_stash_drop", { path, stashRef })
-}
-
-export async function gitStashShow(
-  path: string,
-  stashRef: string
-): Promise<GitStatusEntry[]> {
-  return getTransport().call("git_stash_show", { path, stashRef })
 }
 
 export async function gitCheckpointCreate(
@@ -722,41 +499,6 @@ export async function gitCheckpointDelete(
 
 export async function gitListRemotes(path: string): Promise<GitRemote[]> {
   return getTransport().call("git_list_remotes", { path })
-}
-
-export async function gitFetchRemote(
-  path: string,
-  name: string,
-  credentials?: GitCredentials | null
-): Promise<string> {
-  return getTransport().call("git_fetch_remote", {
-    path,
-    name,
-    credentials: credentials ?? null,
-  })
-}
-
-export async function gitAddRemote(
-  path: string,
-  name: string,
-  url: string
-): Promise<void> {
-  return getTransport().call("git_add_remote", { path, name, url })
-}
-
-export async function gitRemoveRemote(
-  path: string,
-  name: string
-): Promise<void> {
-  return getTransport().call("git_remove_remote", { path, name })
-}
-
-export async function gitSetRemoteUrl(
-  path: string,
-  name: string,
-  url: string
-): Promise<void> {
-  return getTransport().call("git_set_remote_url", { path, name, url })
 }
 
 export async function gitStatus(
@@ -897,6 +639,9 @@ export async function resolveWorktreeFolder(
 // so only windows talking to this backend react. The
 // workspace subscribes via WorkspaceOpenFolderListener.
 export const FOLDER_OPEN_IN_WORKSPACE_EVENT = "folder://open-in-workspace"
+
+// 空间或项目在界面之外被改动（`berth space …`）。`removed` 是移出 Berth 的项目。
+export const FOLDERS_CHANGED_EVENT = "folder://list-changed"
 
 // CLI handoff: `berth open <path>[:line]` asks the GUI control socket to open
 // a file. The backend validates the path and emits this event; only the main
@@ -1447,8 +1192,7 @@ export async function gitLog(
   skip?: number,
   author?: string,
   allBranches?: boolean,
-  withFiles?: boolean,
-  includeUnpushed?: boolean
+  withFiles?: boolean
 ): Promise<GitLogResult> {
   return getTransport().call("git_log", {
     path,
@@ -1459,27 +1203,11 @@ export async function gitLog(
     author: author ?? null,
     allBranches: allBranches ?? null,
     withFiles: withFiles ?? null,
-    includeUnpushed: includeUnpushed ?? null,
   })
-}
-
-/** 近 `days` 天每天的提交数（所有分支）；不是 git 仓库时为空。 */
-export async function gitCommitDays(
-  path: string,
-  days: number
-): Promise<{ date: string; count: number }[]> {
-  return getTransport().call("git_commit_days", { path, days })
 }
 
 export async function gitCurrentUser(path: string): Promise<string | null> {
   return getTransport().call("git_current_user", { path })
-}
-
-export async function gitCommitFiles(
-  path: string,
-  commit: string
-): Promise<GitLogFileChange[]> {
-  return getTransport().call("git_commit_files", { path, commit })
 }
 
 // On-demand author search for the log filter — real repo authors matching
@@ -1495,13 +1223,6 @@ export async function gitSearchAuthors(
     query,
     limit: limit ?? null,
   })
-}
-
-export async function gitCommitBranches(
-  path: string,
-  commit: string
-): Promise<string[]> {
-  return getTransport().call("git_commit_branches", { path, commit })
 }
 
 export async function gitReset(
@@ -1551,22 +1272,6 @@ export async function getTerminalSession(
     terminalId,
     tailLines: options?.tailLines ?? null,
   })
-}
-
-/** 不经 attach 向终端发送一个 tmux 按键名（如 `Escape`、`C-c`）。 */
-export async function sendTerminalKey(
-  terminalId: string,
-  key: string
-): Promise<void> {
-  return getTransport().call("terminal_send_key", { terminalId, key })
-}
-
-/** 不经 attach 向终端输入一行并回车（群组视图「运行命令」）。 */
-export async function sendTerminalLine(
-  terminalId: string,
-  text: string
-): Promise<void> {
-  return getTransport().call("terminal_send_line", { terminalId, text })
 }
 
 export async function terminateTerminalSession(

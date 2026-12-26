@@ -6,6 +6,8 @@ import enMessages from "@/i18n/messages/en.json"
 import { ActivityBar } from "@/components/layout/sidebar/activity-bar"
 import { RightEdgeChrome } from "@/components/layout/chrome/right-edge-chrome"
 
+import { useAppUiStore } from "@/stores/app-ui-store"
+
 const openSettingsMock = vi.fn()
 
 vi.mock("@/contexts/settings-workspace-context", () => ({
@@ -39,7 +41,7 @@ describe("window edge chrome components", () => {
     vi.clearAllMocks()
   })
 
-  it("hosts sidebar toggle, views, open folder and settings in the ActivityBar", async () => {
+  it("hosts views and settings in the ActivityBar; the active view collapses the sidebar", async () => {
     const user = userEvent.setup()
     render(
       <NextIntlClientProvider locale="en" messages={enMessages}>
@@ -55,10 +57,15 @@ describe("window edge chrome components", () => {
     await user.click(settingsButton)
     expect(openSettingsMock).toHaveBeenCalledTimes(1)
 
-    // Sidebar toggle and the view icons also live here; Open Folder is gone
-    expect(screen.getByRole("button", { name: /Sidebar/i })).toBeDefined()
+    // 没有单独的收起按钮：再点一次当前视图收起，再点展开
+    expect(screen.queryByRole("button", { name: /Sidebar/i })).toBeNull()
+    const spaces = screen.getByRole("button", { name: "Spaces" })
+    expect(useAppUiStore.getState().sidebarOpen).toBe(true)
+    await user.click(spaces)
+    expect(useAppUiStore.getState().sidebarOpen).toBe(false)
+    await user.click(spaces)
+    expect(useAppUiStore.getState().sidebarOpen).toBe(true)
     expect(screen.queryByRole("button", { name: /Open Folder/i })).toBeNull()
-    expect(screen.getByRole("button", { name: "Spaces" })).toBeDefined()
     expect(screen.getByRole("button", { name: "To-dos" })).toBeDefined()
   })
 

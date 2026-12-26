@@ -29,14 +29,32 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import { getHomeDirectory, listDirectoryEntries } from "@/lib/api"
 import { parentFsPath } from "@/lib/files/path-utils"
+import { toErrorMessage } from "@/lib/app-error"
+import { toast } from "@/lib/notify"
 import type { DirectoryEntry } from "@/lib/types"
+
+/** 列目录的来源：`null` 是起始目录；返回实际列的目录与其中的子目录。 */
+export type BrowseDirectory = (
+  path: string | null
+) => Promise<{ path: string; entries: DirectoryEntry[] }>
+
+const browseLocal: BrowseDirectory = async (path) => {
+  const dir = path ?? (await getHomeDirectory())
+  return { path: dir, entries: await listDirectoryEntries(dir) }
+}
 
 interface DirectoryBrowserDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onSelect: (path: string) => void
+  /** 等它完成才关闭；失败时弹窗留着并写出原因。 */
+  onSelect: (path: string) => void | Promise<void>
   title?: string
   initialPath?: string
+  /**
+   * 浏览别处（对方设备）的目录；须是稳定引用。能列的范围可能比能选的小，
+   * 所以确认时不预先列一遍，路径对不对由 `onSelect` 判断。
+   */
+  browse?: BrowseDirectory
 }
 
 /**
@@ -58,7 +76,9 @@ export function DirectoryBrowserDialog({
   onSelect,
   title,
   initialPath,
+  browse,
 }: DirectoryBrowserDialogProps) {
+  const list = browse ?? browseLocal
   const t = useTranslations("DirectoryBrowser")
 
   const [rootPath, setRootPath] = useState("")
@@ -107,7 +127,7 @@ export function DirectoryBrowserDialog({
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
       try {
-        const result = await listDirectoryEntries(path)
+        const { entries: result } = await list(path)
         // Skip writes if a close/reopen happened mid-flight — they belong to a
         // session that no longer exists and would surface stale data.
         if (gen === sessionGen.current) {
@@ -127,7 +147,7 @@ export function DirectoryBrowserDialog({
         }
       }
     },
-    [entries, t]
+    [entries, list, t]
   )
 
   const navigateTo = useCallback(
@@ -171,7 +191,10 @@ export function DirectoryBrowserDialog({
 
     const init = async () => {
       try {
-        const startPath = initialPath || (await getHomeDirectory())
+        // 本机先显示起始路径再列目录；别处的起始目录要等它列完才知道。
+        const listed = browse ? await browse(initialPath || null) : null
+        const startPath =
+          listed?.path ?? (initialPath || (await getHomeDirectory()))
         // Drop these writes if a close/reopen superseded this init, or the user
         // already navigated somewhere else while the start dir was loading.
         if (gen !== sessionGen.current || seq !== navSeq.current) return
@@ -179,7 +202,8 @@ export function DirectoryBrowserDialog({
         setPathInput(startPath)
         setLoading(new Set([startPath]))
 
-        const result = await listDirectoryEntries(startPath)
+        const result =
+          listed?.entries ?? (await listDirectoryEntries(startPath))
         if (gen !== sessionGen.current || seq !== navSeq.current) return
         setEntries(new Map([[startPath, result]]))
         setLoading(new Set())
@@ -190,7 +214,7 @@ export function DirectoryBrowserDialog({
       }
     }
     init()
-  }, [open, initialPath, t])
+  }, [open, initialPath, browse, t])
 
   const handleToggleExpand = useCallback(
     async (path: string) => {
@@ -216,9 +240,29 @@ export function DirectoryBrowserDialog({
     setPathInput(path)
   }, [])
 
+  const submit = useCallback(
+    async (path: string) => {
+      const gen = sessionGen.current
+      setConfirming(true)
+      setError(null)
+      try {
+        await onSelect(path)
+        if (gen === sessionGen.current) onOpenChange(false)
+      } catch (cause) {
+        // 等的时候弹窗已关：没有地方写原因，改用通知
+        if (gen === sessionGen.current) setError(toErrorMessage(cause))
+        else toast.error(toErrorMessage(cause))
+      } finally {
+        if (gen === sessionGen.current) setConfirming(false)
+      }
+    },
+    [onSelect, onOpenChange]
+  )
+
   const handleConfirm = useCallback(async () => {
     const path = pathInput.trim()
     if (!path || confirming) return
+    if (browse) return submit(path)
     // Validate the path is a real, readable directory before committing.
     // Visited dirs (clicked rows / navigated roots) are served from the
     // entries cache, so this is instant in the common case; a typed path is
@@ -233,11 +277,8 @@ export function DirectoryBrowserDialog({
     // Within the session, still bail if the selection moved while validating
     // (e.g. the user picked another directory after pressing Select).
     if (pathInputRef.current.trim() !== path) return
-    if (result !== null) {
-      onSelect(path)
-      onOpenChange(false)
-    }
-  }, [pathInput, confirming, loadEntries, onSelect, onOpenChange])
+    if (result !== null) await submit(path)
+  }, [browse, pathInput, confirming, loadEntries, submit])
 
   const handleNavigateUp = useCallback(() => {
     const parent = parentFsPath(pathInput.trim() || rootPath)
@@ -248,14 +289,14 @@ export function DirectoryBrowserDialog({
   const handleGoHome = useCallback(async () => {
     const gen = sessionGen.current
     try {
-      const home = await getHomeDirectory()
+      const home = browse ? (await browse(null)).path : await getHomeDirectory()
       if (gen !== sessionGen.current) return
       navigateTo(home)
     } catch {
       if (gen !== sessionGen.current) return
       setError(t("errorLoadingDir"))
     }
-  }, [navigateTo, t])
+  }, [browse, navigateTo, t])
 
   const handlePathInputKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -268,10 +309,9 @@ export function DirectoryBrowserDialog({
 
   const handleDoubleClick = useCallback(
     (path: string) => {
-      onSelect(path)
-      onOpenChange(false)
+      if (!confirming) void submit(path)
     },
-    [onSelect, onOpenChange]
+    [confirming, submit]
   )
 
   const renderEntries = (parentPath: string, depth: number) => {
@@ -398,15 +438,13 @@ export function DirectoryBrowserDialog({
           </div>
 
           <ScrollArea className="h-[300px] rounded-md border">
-            <div className="p-1">
-              {renderEntries(rootPath, 0)}
-              {error && !loading.size && (
-                <div className="p-4 text-center text-sm text-destructive">
-                  {error}
-                </div>
-              )}
-            </div>
+            <div className="p-1">{renderEntries(rootPath, 0)}</div>
           </ScrollArea>
+          {error && !loading.size ? (
+            <div role="alert" className="text-sm break-words text-destructive">
+              {error}
+            </div>
+          ) : null}
         </div>
 
         <DialogFooter>
@@ -422,6 +460,7 @@ export function DirectoryBrowserDialog({
             disabled={!pathInput.trim() || confirming}
             type="button"
           >
+            {confirming ? <Loader2 className="size-4 animate-spin" /> : null}
             {t("select")}
           </Button>
         </DialogFooter>

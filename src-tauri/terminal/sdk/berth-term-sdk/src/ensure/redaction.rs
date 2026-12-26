@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::{CollectError, TerminalError};
+use crate::TerminalError;
 
 const REDACTED_ENVIRONMENT: &str = "[redacted process environment]";
 
@@ -30,17 +30,6 @@ pub(super) fn redact_environment_error(
                 ),
             )
         }
-        TerminalError::Collect { source } => TerminalError::collect(
-            source
-                .into_errors()
-                .into_iter()
-                .map(|error| redact_environment_error(error, Some(environment)))
-                .collect::<CollectError>(),
-        ),
-        #[cfg(feature = "available")]
-        TerminalError::PartialBroadcast { source } => TerminalError::partial_broadcast(source),
-        #[cfg(feature = "available")]
-        TerminalError::WaitTimeout { source } => TerminalError::wait_timeout(source),
         TerminalError::PaneNotFound {
             session_name,
             pane_id,
@@ -51,9 +40,6 @@ pub(super) fn redact_environment_error(
         TerminalError::SpawnFailed { message } => TerminalError::SpawnFailed {
             message: redact_environment_message(&message, environment),
         },
-        TerminalError::InvalidRegex { pattern, message } => {
-            TerminalError::InvalidRegex { pattern, message }
-        }
         TerminalError::OwnedSessionLeaseLost { message } => {
             TerminalError::OwnedSessionLeaseLost { message }
         }

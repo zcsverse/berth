@@ -28,7 +28,6 @@ describe("device-poller", () => {
   it("isolates failing devices with backoff without blocking healthy ones", async () => {
     const calls: number[] = []
     const poller = createDevicePoller({
-      ids: [0, 1],
       fetchOne: async (id) => {
         calls.push(id)
         if (id === 1) throw new Error("offline")
@@ -37,6 +36,7 @@ describe("device-poller", () => {
       onSuccess: () => {},
       onError: () => {},
     })
+    poller.setIds([0, 1])
 
     // 首次启动：0 和 1 各调一次
     await Promise.resolve()
@@ -72,7 +72,6 @@ describe("device-poller", () => {
   it("pauses polling when hidden and resumes immediately when visible", async () => {
     let count = 0
     const poller = createDevicePoller({
-      ids: [0],
       fetchOne: async () => {
         count += 1
         return count
@@ -80,6 +79,7 @@ describe("device-poller", () => {
       onSuccess: () => {},
       onError: () => {},
     })
+    poller.setIds([0])
 
     await Promise.resolve()
     expect(count).toBe(1)

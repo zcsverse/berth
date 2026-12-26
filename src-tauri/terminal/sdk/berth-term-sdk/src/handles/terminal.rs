@@ -1,26 +1,16 @@
 //! Opaque Berth terminal SDK facade handle.
 
-#[cfg(feature = "available")]
-use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-#[cfg(feature = "available")]
-use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
 use super::builder::TerminalClientBuilder;
-#[cfg(feature = "available")]
-use super::owned_session::OwnedSessionBuilder;
-#[cfg(feature = "available")]
-use crate::command::CommandRun;
 use crate::diagnostics::FEATURE_PROTOCOL_CAPABILITIES;
 use crate::transport::{DropGuard, TransportClient};
 use crate::{
     bootstrap::discovery, ensure::EnsureSession, handles::Session, Pane, PaneId, PaneRef, Result,
     SessionName, TerminalEndpoint, TerminalError, Window, WindowRef,
 };
-#[cfg(feature = "available")]
-use crate::{broadcast::BroadcastResult, Input};
 use berth_term_proto::{
     HandshakeRequest, KillServerRequest, Request, Response, BERTH_TERM_WIRE_VERSION,
     CAPABILITY_DAEMON_SHUTDOWN, CAPABILITY_HANDSHAKE,
@@ -136,16 +126,6 @@ impl Terminal {
             .await
     }
 
-    /// Starts building an app-owned session guard.
-    ///
-    /// Explicit cleanup is strong, [`CleanupPolicy::KillOnDrop`](crate::CleanupPolicy)
-    /// remains best-effort, and [`CleanupPolicy::KillOnOwnerExit`](crate::CleanupPolicy)
-    /// uses the daemon-side lease path when selected.
-    #[cfg(feature = "available")]
-    pub fn owned_session(&self, session_name: SessionName) -> OwnedSessionBuilder<'_> {
-        OwnedSessionBuilder::new(self, session_name)
-    }
-
     /// Returns a daemon-backed handle for an exact window slot.
     ///
     /// Creating the handle connects to the configured daemon endpoint but
@@ -222,40 +202,8 @@ impl Terminal {
     }
 
     /// Starts a pane discovery query over terminal-managed sessions.
-    #[cfg(feature = "available")]
     pub fn find_panes(&self) -> crate::PaneFinder<'_> {
         crate::PaneFinder::new(self)
-    }
-
-    /// Starts a session discovery query over terminal-managed sessions.
-    #[cfg(feature = "available")]
-    pub const fn find_sessions(&self) -> crate::SessionFinder<'_> {
-        crate::SessionFinder::new(self)
-    }
-
-    /// Finds a single pane by exact title and returns its stable pane handle.
-    #[cfg(feature = "available")]
-    pub async fn get_pane_by_title(&self, title: impl AsRef<str>) -> Result<Pane> {
-        self.find_panes().title(title.as_ref()).one().await
-    }
-
-    /// Starts building a minimal JSONL trace session.
-    #[cfg(feature = "available")]
-    #[must_use]
-    pub const fn tracing(&self) -> crate::TerminalTraceBuilder<'_> {
-        crate::TerminalTraceBuilder::new(self)
-    }
-
-    /// Broadcasts text or one key token to a set of panes.
-    ///
-    /// The implementation is client-side fan-out. It preserves caller
-    /// order per pane when broadcast calls are awaited sequentially, but it
-    /// does not promise simultaneous cross-pane delivery. If any pane fails,
-    /// the returned error is [`TerminalError::PartialBroadcast`] with per-pane
-    /// successes and failures.
-    #[cfg(feature = "available")]
-    pub async fn broadcast(&self, panes: &[Pane], input: Input<'_>) -> Result<BroadcastResult> {
-        crate::broadcast::broadcast(panes, input).await
     }
 
     /// Checks the live daemon for an exact session name.
@@ -377,35 +325,6 @@ impl Terminal {
             .any(|advertised| advertised == capability))
     }
 
-    /// Runs the `berth` binary against this facade's resolved endpoint.
-    ///
-    /// This is the official SDK escape hatch for commands that are not yet
-    /// represented by typed Rust methods. The SDK injects `-S <endpoint>` before
-    /// caller arguments, so the spawned binary talks to the same daemon the
-    /// facade would use for normal operations. The command is executed directly
-    /// without a shell. Non-zero exits are returned in [`CommandRun`] rather
-    /// than converted into [`TerminalError`].
-    #[cfg(feature = "available")]
-    pub async fn cmd<I, S>(&self, args: I) -> Result<CommandRun>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let endpoint = self.resolved_endpoint()?;
-        let args = args
-            .into_iter()
-            .map(|arg| arg.as_ref().to_owned())
-            .collect::<Vec<OsString>>();
-        tokio::task::spawn_blocking(move || run_binary_command(endpoint, args))
-            .await
-            .map_err(|error| {
-                TerminalError::transport(
-                    "join Berth command task",
-                    io::Error::other(error.to_string()),
-                )
-            })?
-    }
-
     /// Negotiates daemon capabilities, requests daemon shutdown, and waits for
     /// the SDK transport to close.
     ///
@@ -518,36 +437,6 @@ fn pane_not_found(session_name: &SessionName, pane_id: PaneId) -> TerminalError 
         session_name.clone(),
         pane_id,
     ))
-}
-
-#[cfg(feature = "available")]
-fn run_binary_command(endpoint: TerminalEndpoint, args: Vec<OsString>) -> Result<CommandRun> {
-    let mut command = ProcessCommand::new(connect::cli_binary());
-    append_endpoint_args(&mut command, endpoint);
-    command.args(args);
-    let output = command
-        .output()
-        .map_err(|error| TerminalError::transport("run berth command", error))?;
-
-    Ok(CommandRun {
-        stdout: output.stdout,
-        stderr: output.stderr,
-        exit: output.status.code(),
-    })
-}
-
-#[cfg(feature = "available")]
-fn append_endpoint_args(command: &mut ProcessCommand, endpoint: TerminalEndpoint) {
-    command.args(endpoint_args(endpoint));
-}
-
-#[cfg(feature = "available")]
-fn endpoint_args(endpoint: TerminalEndpoint) -> Vec<OsString> {
-    match endpoint {
-        TerminalEndpoint::Default => Vec::new(),
-        TerminalEndpoint::UnixSocket(path) => vec![OsString::from("-S"), path.into_os_string()],
-        TerminalEndpoint::WindowsPipe(pipe) => vec![OsString::from("-S"), pipe.into()],
-    }
 }
 
 fn is_clean_shutdown_close(error: &TerminalError) -> bool {

@@ -169,6 +169,7 @@ fn populated_pane() -> PaneInfo {
         agent: Default::default(),
         foreground_command: None,
         foreground_path: None,
+        title: None,
     }
 }
 
@@ -354,6 +355,7 @@ fn info_snapshot_aggregates_sessions_windows_and_panes() {
                 agent: Default::default(),
                 foreground_command: None,
                 foreground_path: None,
+                title: None,
             },
         ],
     );
@@ -708,6 +710,7 @@ fn info_dto_field_sets_pin_the_v1_metadata_surface() {
             "agent",
             "foreground_command",
             "foreground_path",
+            "title",
         ],
         "PaneInfo",
     );

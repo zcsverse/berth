@@ -297,8 +297,13 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
             format!("Closed tab {tab}.")
         }
         _ => {
-            let diff = diff.unwrap_or(matches!(action.as_str(), "click" | "fill"));
-            follow(args, &tab, format!("Done: {action} on tab {tab}."), &result, &view, diff).await
+            let diff = diff.unwrap_or(matches!(action.as_str(), "click" | "fill" | "press_key" | "scroll"));
+            let mut done = format!("Done: {action} on tab {tab}.");
+            if action == "scroll" {
+                let end = if result["atEnd"] == true { ", at the end" } else { "" };
+                done += &format!(" Now at {} of {}{end}.", result["top"], result["max"]);
+            }
+            follow(args, &tab, done, &result, &view, diff).await
         }
     })
 }
@@ -331,21 +336,23 @@ async fn fetch_rendered(args: &Value, mut view: View) -> Result<String, String> 
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_browser",
-        "description": "Control Berth's built-in Chromium browser (the user's logged-in session, shared across projects). `fetch_rendered` reads JS- or login-walled pages in the background without opening a tab. For interaction, `snapshot` returns readable text plus refs (`@e12`) to pass as `selector` to click/fill/upload_file. Add `waitMs`, `includeSnapshot` or `includeConsole` to an action to get the resulting page or console in the same call.",
+        "description": "Control Berth's built-in Chromium browser (the user's logged-in session, shared across projects). Use it for the pages the user has open, and pages that need their login, JavaScript or interaction; for ordinary public pages use your own search or fetch tool. `fetch_rendered` reads JS- or login-walled pages in the background without opening a tab. For interaction, `snapshot` returns readable text plus refs (`@e12`) to pass as `selector` to click/fill/press_key/scroll/upload_file. Add `waitMs`, `includeSnapshot` or `includeConsole` to an action to get the resulting page or console in the same call.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click", "fill", "upload_file", "handle_dialog", "fetch_rendered", "close"],
+                    "enum": ["open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click", "fill", "press_key", "scroll", "upload_file", "handle_dialog", "fetch_rendered", "close"],
                     "description": "Browser operation to execute."
                 },
                 "tabId": { "type": "string", "description": "Tab ID, or a keyword from its URL or title. Defaults to the only or visible tab; omit for `open` to open a new tab." },
                 "url": { "type": "string", "description": "URL or search query (for `open`, `navigate`, `fetch_rendered`)." },
                 "urls": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_URLS, "description": "Several URLs for `fetch_rendered`." },
                 "reuse": { "type": "boolean", "description": "For `open`: reuse a tab already on this URL (default true)." },
-                "selector": { "type": "string", "description": "Target for `click` / `fill` / `upload_file`: a ref from `snapshot` (`@e12` in the top page, `@f1:e3` inside iframe `f1` listed in its own [iframe f1] section), or a CSS selector in the top page. Refs expire on the next `snapshot`." },
-                "text": { "type": "string", "description": "Text to input (for `fill`)." },
+                "selector": { "type": "string", "description": "Target for `click` / `fill` / `press_key` / `scroll` / `upload_file`: a ref from `snapshot` (`@e12` in the top page, `@f1:e3` inside iframe `f1` listed in its own [iframe f1] section), or a CSS selector in the top page. Refs expire on the next `snapshot`." },
+                "text": { "type": "string", "description": "Text to input (for `fill`); for a dropdown, the option's label or value." },
+                "key": { "type": "string", "description": "For `press_key`: `Enter`, `Escape`, `ArrowDown`, `a`, `Control+A`... Goes to `selector` if given, else to whatever is focused (`fill` leaves nothing focused)." },
+                "deltaY": { "type": "number", "description": "For `scroll`: pixels, negative is up. Omit to bring `selector` into view, or to go one screen down." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute local file paths to put into the file input (for `upload_file`)." },
                 "accept": { "type": "boolean", "description": "For `handle_dialog`: true (default) presses OK, false presses Cancel." },
                 "promptText": { "type": "string", "description": "Text to enter into a `prompt` dialog (for `handle_dialog`)." },
@@ -353,7 +360,7 @@ pub(super) fn definition() -> Value {
                 "includeSnapshot": { "type": "boolean", "description": "Return the page after an action." },
                 "includeConsole": { "type": "boolean", "description": "Return console messages after an action." },
                 "interactiveOnly": { "type": "boolean", "description": "Return only interactive elements and their refs." },
-                "diff": { "type": "boolean", "description": "Return only what changed since your last snapshot of the same URL (default true after click/fill)." },
+                "diff": { "type": "boolean", "description": "Return only what changed since your last snapshot of the same URL (default true after click/fill/press_key/scroll)." },
                 "includeLinks": { "type": "boolean", "description": "Include interactive elements (default true)." },
                 "onlyErrors": { "type": "boolean", "description": "Only console errors and warnings." },
                 "grep": { "type": "string", "description": "Case-insensitive regex; return only matching lines with context." },

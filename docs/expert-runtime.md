@@ -24,7 +24,7 @@ $BERTH_HOME/
     └── private/             # Agent 专属文件（如 pi global.json 与 extensions/、claude base-settings.json）
 ```
 
-`BERTH_HOME` 未设置时默认为 `~/.berth`。`pnpm tauri dev` 和本仓库 `bin/berth`
+`BERTH_HOME` 未设置时默认为 `~/.berth`。`pnpm electron:start` 和本仓库 `bin/berth`
 均使用已有的 `~/.berth-dev` 作为资产及数据根（数据库固定为 `berth-dev.db`），
 不自动从正式版复制或同步工具、专家资产；Agent 原生会话历史仍在用户主目录。
 

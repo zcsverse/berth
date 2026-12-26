@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { CPU_THRESHOLDS } from "./device-health"
 import {
   areaPath,
-  computeSeriesStats,
   monotonePath,
+  niceBytesCeiling,
   placeSeries,
-  thresholdGradientStops,
+  smoothSeries,
   yForValue,
 } from "./chart-geometry"
 
@@ -90,29 +89,32 @@ describe("chart-geometry", () => {
     expect(area.endsWith("Z")).toBe(true)
   })
 
-  it("computes avg, peak and latest inside window", () => {
-    const stats = computeSeriesStats(
-      [
-        { at: 100, value: 99 },
-        { at: 1000, value: 20 },
-        { at: 2000, value: 80 },
-        { at: 3000, value: 50 },
-      ],
-      500
-    )
-    expect(stats.count).toBe(3)
-    expect(stats.avg).toBeCloseTo(50, 5)
-    expect(stats.peak).toBe(80)
-    expect(stats.peakPoint?.at).toBe(2000)
-    expect(stats.latest?.at).toBe(3000)
+  it("averages every 20 seconds and drops points before the window", () => {
+    expect(
+      smoothSeries(
+        [
+          { at: 5_000, value: 99 },
+          { at: 20_000, value: 10 },
+          { at: 30_000, value: 30 },
+          { at: 41_000, value: 50 },
+        ],
+        10_000
+      )
+    ).toEqual([
+      { at: 30_000, value: 20 },
+      { at: 41_000, value: 50 },
+    ])
   })
 
-  it("maps y values and threshold gradient stops accurately", () => {
+  it("picks a round byte ceiling at or above the peak", () => {
+    expect(niceBytesCeiling(0)).toBe(1024)
+    expect(niceBytesCeiling(300 * 1024)).toBe(500 * 1024)
+    expect(niceBytesCeiling(501 * 1024)).toBe(1024 ** 2)
+    expect(niceBytesCeiling(3 * 1024 ** 2)).toBe(5 * 1024 ** 2)
+  })
+
+  it("maps y values accurately", () => {
     expect(yForValue(100, 100, 80, 4)).toBe(4)
     expect(yForValue(0, 100, 80, 4)).toBe(76)
-    const stops = thresholdGradientStops(CPU_THRESHOLDS, 100)
-    expect(stops[0].offset).toBe("0%")
-    expect(stops[stops.length - 1].offset).toBe("100%")
-    expect(stops.some((s) => s.offset === "85.0%")).toBe(true)
   })
 })

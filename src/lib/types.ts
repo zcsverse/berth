@@ -1,4 +1,4 @@
-import type { JsonValue } from "./agent-contract/model"
+import type { JsonValue } from "./agent/contract-model"
 import type { PrimaryTab } from "@/lib/workspace/primary-tabs"
 
 /**
@@ -49,7 +49,7 @@ export type {
   RuntimeEmitterSpec,
   RuntimeEntry,
   AgentContractsResponse,
-} from "./agent-contract/model"
+} from "./agent/contract-model"
 
 export type AppErrorCode =
   | "invalid_input"
@@ -338,19 +338,6 @@ export interface ProjectAgentSessionSummary {
   source: ProjectAgentSessionSource
   /** null means this bounded page did not inspect the DB row's native source. */
   sourceAvailable: boolean | null
-}
-
-/** 一天 × 一个 Agent × 一个模型的 token 用量（`project_token_usage`）。 */
-export interface TokenUsageRow {
-  /** 本地日期 `YYYY-MM-DD` */
-  date: string
-  agent: string
-  model: string | null
-  input: number
-  output: number
-  cacheRead: number
-  cacheWrite: number
-  requests: number
 }
 
 export interface ProjectAgentSessionPage {
@@ -979,14 +966,52 @@ export interface AvailableTerminalShells {
   resolved_shell: string
 }
 
-export type {
-  LogLevel,
-  LogRecord,
-  LogSettings,
-  LogSettingsView,
-  SpanInfo,
-  TargetDirective,
-} from "./domain-types/logging"
+// --- Logging ---
+
+export type LogLevel = "off" | "error" | "warn" | "info" | "debug" | "trace"
+
+/** A per-target level override, e.g. `berth_lib::acp` at `debug` while the
+ * global level stays `info`. `target` is a tracing target (a Rust module path). */
+export interface TargetDirective {
+  target: string
+  level: LogLevel
+}
+
+export interface LogSettings {
+  level: LogLevel
+  /** Omitted by the backend when empty; treat `undefined` as `[]`. */
+  targets?: TargetDirective[]
+}
+
+/** What the Logs settings UI reads: the persisted level + per-target overrides,
+ * plus whether an env var (BERTH_LOG/RUST_LOG) currently locks the controls
+ * (env owns the live level). */
+export interface LogSettingsView {
+  level: LogLevel
+  targets: TargetDirective[]
+  env_locked: boolean
+}
+
+/** One enclosing span in an event's scope: its name + recorded fields. Ordered
+ * root→leaf in `LogRecord.spans`. */
+export interface SpanInfo {
+  name: string
+  fields: Record<string, string>
+}
+
+/** One captured log event. `level` is tracing's uppercase string
+ * ("ERROR".."TRACE"); `target` is the emitting module path. `fields` holds
+ * the event's own key-value fields and `spans` the enclosing span chain; both
+ * are empty for plain-message logs. */
+export interface LogRecord {
+  seq: number
+  timestamp_ms: number
+  level: string
+  target: string
+  message: string
+  fields: Record<string, string>
+  spans: SpanInfo[]
+}
 
 // --- Version Control ---
 
@@ -1097,46 +1122,6 @@ export interface WorktreeResolution {
   folder_id: number | null
 }
 
-export interface GitConflictInfo {
-  has_conflicts: boolean
-  conflicted_files: string[]
-  operation: string
-  upstream_commit?: string | null
-}
-
-export interface GitPullResult {
-  updated_files: number
-  conflict?: GitConflictInfo | null
-}
-
-export interface GitPushResult {
-  pushed_commits: number
-  upstream_set: boolean
-}
-
-export interface GitPushInfo {
-  branch: string
-  remotes: GitRemote[]
-  tracking_remote: string | null
-}
-
-export interface GitMergeResult {
-  merged_commits: number
-  conflict?: GitConflictInfo | null
-}
-
-export interface GitRebaseResult {
-  message: string
-  conflict?: GitConflictInfo | null
-}
-
-export interface GitConflictFileVersions {
-  base: string
-  ours: string
-  theirs: string
-  merged: string
-}
-
 export interface GitCommitResult {
   committed_files: number
   hash: string
@@ -1145,14 +1130,6 @@ export interface GitCommitResult {
 export interface GitRemote {
   name: string
   url: string
-}
-
-export interface GitStashEntry {
-  index: number
-  message: string
-  branch: string
-  date: string
-  ref_name: string
 }
 
 export interface GitCheckpoint {
@@ -1359,6 +1336,8 @@ export interface TerminalDescriptor {
   foregroundCommand?: string | null
   /** launch.js 启动时启动栏选中的输入（专家、模型等）；手动启动为空。 */
   launchInputs?: Record<string, unknown> | null
+  /** Agent 自己上报的、正在用的会话；没上报就没有。 */
+  sessionId?: string
   /** pane 前台进程的当前目录；用于归到所在 worktree。 */
   cwd?: string | null
   /** 仅在 `getTerminalSession(id, { tailLines })` 时返回的尾部纯文本。 */

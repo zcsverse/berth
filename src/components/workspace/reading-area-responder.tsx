@@ -24,7 +24,13 @@ export function ReadingAreaResponder() {
     let unlisten: (() => void) | undefined
     void subscribe<ContentQuery>(CONTENT_QUERY_EVENT, (query) => {
       if (query.clientId !== null && query.clientId !== CLIENT_ID) return
-      const answer = query.what === "ui" ? inspectUi() : listReadingArea()
+      let answer: unknown
+      try {
+        answer = query.what === "ui" ? inspectUi() : listReadingArea()
+      } catch (error) {
+        // 不回话的话，宿主只会以为没有窗口开着。
+        answer = { error: String(error) }
+      }
       void completeContentQuery(query.requestId, answer).catch(() => {})
     }).then((stop) => {
       if (disposed) stop()

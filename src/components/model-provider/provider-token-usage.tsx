@@ -10,15 +10,15 @@ import { cn } from "@/lib/utils"
 
 const RANGES = [1, 7, 30] as const
 type RangeDays = (typeof RANGES)[number]
-type DetailTab = "models" | "tools" | "recent"
+type DetailTab = "models" | "recent"
 
 const CHART_W = 520
 const CHART_H = 110
 const CHART_X0 = 36
 
 /**
- * 单个模型服务商 / 订阅的 Token 用量与工具调用详情面板（数据来自标准 OTLP 遥测）。
- * 对标 Magpie / cc-switch：汇总 + 每日趋势 + 模型分项 + 工具调用 + 最近请求记录；无数据时不渲染。
+ * 单个模型服务商 / 订阅的 Token 用量面板，不区分由哪个 Agent 调用（数据来自标准 OTLP 遥测）。
+ * 对标 Magpie / cc-switch：汇总 + 每日趋势 + 模型分项 + 最近请求记录；无数据时不渲染。
  */
 export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
   const t = useTranslations("ModelProviderSettings.tokenUsage")
@@ -34,14 +34,15 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
     void readProviderTokenUsage(providerKey, days)
       .then((next) => {
         if (cancelled) return
-        setReport(next)
-        if (
-          next.summary.totalTokens > 0 ||
-          next.summary.requests > 0 ||
-          (next.byTool?.length ?? 0) > 0
-        ) {
-          setHasAnyHistory(true)
+        const hasData =
+          next.summary.totalTokens > 0 || next.summary.requests > 0
+        // 首次打开近 7 天没用过：改看 30 天，更早的记录仍能看到。
+        if (!hasData && !hasAnyHistory && days < 30) {
+          setDays(30)
+          return
         }
+        setReport(next)
+        if (hasData) setHasAnyHistory(true)
       })
       .catch(() => {
         if (!cancelled) setReport(null)
@@ -49,7 +50,7 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
     return () => {
       cancelled = true
     }
-  }, [providerKey, days])
+  }, [providerKey, days, hasAnyHistory])
 
   const chart = useMemo(() => {
     if (!report || days <= 1) return null
@@ -73,8 +74,7 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
     !report ||
     (!hasAnyHistory &&
       report.summary.totalTokens === 0 &&
-      report.summary.requests === 0 &&
-      (report.byTool?.length ?? 0) === 0)
+      report.summary.requests === 0)
   ) {
     return null
   }
@@ -120,13 +120,9 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
   )
   const tickStep = days >= 30 ? 6 : 1
 
-  const byTool = report.byTool ?? []
   const recent = report.recent ?? []
   const tabs: Array<{ id: DetailTab; label: string; count: number }> = [
     { id: "models", label: t("modelsTitle"), count: report.byModel.length },
-    ...(byTool.length > 0
-      ? [{ id: "tools" as const, label: t("toolsTitle"), count: byTool.length }]
-      : []),
     ...(recent.length > 0
       ? [
           {
@@ -278,7 +274,7 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
                     : null
                 return (
                   <div
-                    key={`${row.model}:${row.agent}`}
+                    key={row.model}
                     className="space-y-1 px-2.5 py-2 text-xs"
                   >
                     <div className="flex items-center gap-2">
@@ -333,41 +329,6 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
             </div>
           ) : null}
 
-          {resolvedTab === "tools" && byTool.length > 0 ? (
-            <div className="divide-y divide-border/60 rounded-md border bg-background/50">
-              {byTool.map((tool) => {
-                const rate =
-                  tool.calls > 0
-                    ? Math.round((tool.successCalls / tool.calls) * 100)
-                    : 100
-                return (
-                  <div
-                    key={`${tool.toolName}:${tool.agent}`}
-                    className="flex items-center gap-2 px-2.5 py-1.5 text-xs"
-                  >
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
-                      {tool.toolName}
-                    </span>
-                    <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
-                      {t("toolCalls", { count: tool.calls })}
-                    </span>
-                    <span
-                      className={cn(
-                        "shrink-0 tabular-nums text-[10px]",
-                        rate < 100 ? "text-yellow-500" : "text-muted-foreground"
-                      )}
-                    >
-                      {rate}%
-                    </span>
-                    <span className="w-12 shrink-0 text-right tabular-nums text-[10px] text-muted-foreground">
-                      {formatDuration(tool.avgDurationMs)}
-                    </span>
-                  </div>
-                )
-              })}
-            </div>
-          ) : null}
-
           {resolvedTab === "recent" && recent.length > 0 ? (
             <div className="max-h-56 divide-y divide-border/60 overflow-y-auto rounded-md border bg-background/50">
               {recent.map((ev) => (
@@ -378,34 +339,18 @@ export function ProviderTokenUsage({ providerKey }: { providerKey: string }) {
                   <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
                     {formatTime(ev.createdAtMs)}
                   </span>
-                  <span
-                    className={cn(
-                      "shrink-0 rounded px-1 py-0.5 text-[10px]",
-                      ev.kind === "tool"
-                        ? "bg-secondary text-secondary-foreground"
-                        : "bg-muted text-foreground"
-                    )}
-                  >
-                    {ev.kind === "tool" ? t("kindTool") : t("kindRequest")}
-                  </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-foreground">
-                    {ev.kind === "tool" ? ev.toolName : ev.model}
+                    {ev.model}
                     {ev.reasoningEffort ? (
                       <span className="ml-1 text-[10px] text-muted-foreground">
                         · {ev.reasoningEffort}
                       </span>
                     ) : null}
                   </span>
-                  {ev.kind === "request" ? (
-                    <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground">
-                      {compact(ev.inputTokens)}/{compact(ev.cacheReadTokens)}/
-                      {compact(ev.outputTokens)}
-                    </span>
-                  ) : !ev.success ? (
-                    <span className="shrink-0 text-[10px] text-red-400">
-                      {t("failed")}
-                    </span>
-                  ) : null}
+                  <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground">
+                    {compact(ev.inputTokens)}/{compact(ev.cacheReadTokens)}/
+                    {compact(ev.outputTokens)}
+                  </span>
                   <span className="w-11 shrink-0 text-right tabular-nums text-[10px] text-muted-foreground">
                     {formatDuration(ev.durationMs)}
                   </span>

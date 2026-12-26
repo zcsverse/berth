@@ -48,6 +48,14 @@ pub const CAPABILITY_UI_INSPECT: &str = "ui.inspect.v1";
 pub const METHOD_HOST_STATE: &str = "host.state";
 /// 宿主支持 [`METHOD_HOST_STATE`]。
 pub const CAPABILITY_HOST_STATE: &str = "host.state.v1";
+/// 统一查找：空间、项目、终端、标签、设备、待办；不带关键词给概况。
+pub const METHOD_FIND: &str = "berth.find";
+/// 宿主支持 [`METHOD_FIND`]。
+pub const CAPABILITY_FIND: &str = "berth.find.v1";
+/// 整理空间：加项目、设主项目、改名、移出。
+pub const METHOD_SPACE_EDIT: &str = "space.edit";
+/// 宿主支持 [`METHOD_SPACE_EDIT`]。
+pub const CAPABILITY_SPACE_EDIT: &str = "space.edit.v1";
 /// 知识整理用的会话摘要：项目（含 worktree）在游标之后的 Agent 会话文本。
 pub const METHOD_KNOWLEDGE_DIGEST: &str = "knowledge.digest";
 /// GUI 能按项目读取 Agent 会话并生成知识摘要。
@@ -124,6 +132,72 @@ pub enum ErrorKind {
     /// The operation exceeded its deadline after acceptance.  The outcome is
     /// unknown: the operation may already have started or completed.
     Timeout,
+}
+
+/// [`METHOD_FIND`] 的参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FindParams {
+    /// 空格分开的关键词，全部命中才算；空则给概况。
+    pub find: String,
+    /// 概况之外另外列全的：`all`（标签与终端）/ `projects` / `devices`。
+    pub include: Vec<String>,
+    /// 提问的 Agent 所在终端（`BERTH_TARGET_REF`）：认出自己，同空间的排前面。
+    pub own_ref: Option<String>,
+}
+
+/// [`METHOD_FIND`] 的结果：给 Agent 与人直接读的文本，排版只在宿主一处。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindResult {
+    /// 概况或命中的条目，一行一条。
+    pub text: String,
+    /// 命中的终端，供按关键词直接读写终端。不受 `text` 的条数限制，否则「只有一个」不可信。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminals: Vec<FoundTerminal>,
+}
+
+/// [`METHOD_SPACE_EDIT`] 做什么。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceAction {
+    /// 把 `project` 放进 `space`。
+    #[default]
+    Add,
+    /// 设 `project` 为它所在空间的主项目。
+    Main,
+    /// 把 `space` 改名为 `name`。
+    Rename,
+    /// 把 `project` 移出 Berth；没有 `confirm` 时只说明后果。
+    Remove,
+}
+
+/// [`METHOD_SPACE_EDIT`] 的参数，用不到的留空。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceParams {
+    /// 做什么。
+    pub action: SpaceAction,
+    /// 空间名称。
+    pub space: String,
+    /// 项目名称或绝对路径。
+    pub project: String,
+    /// 新名称。
+    pub name: String,
+    /// 用户已同意移出。
+    pub confirm: bool,
+    /// 提问的 Agent 所在终端：不让它把自己关掉。
+    pub own_ref: Option<String>,
+}
+
+/// 按关键词命中的一个终端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundTerminal {
+    /// 所在设备；本机为空。
+    pub device: Option<String>,
+    /// 终端短名；旧版节点不报编号，为空，要到那台设备上再找。
+    pub handle: Option<String>,
+    /// 与 `text` 里相同的一行，供多个命中时列出来挑。
+    pub line: String,
 }
 
 /// [`METHOD_MESH_DIAL`] 的参数。
@@ -220,10 +294,16 @@ impl RpcRequest {
         Self::new(id, METHOD_MESH_DIAL, serde_json::json!(params))
     }
 
-    /// 列出打开的内容。
+    /// 统一查找。
     #[must_use]
-    pub fn content_list(id: u64) -> Self {
-        Self::new(id, METHOD_CONTENT_LIST, serde_json::json!({}))
+    pub fn find(id: u64, params: &FindParams) -> Self {
+        Self::new(id, METHOD_FIND, serde_json::json!(params))
+    }
+
+    /// 整理空间。
+    #[must_use]
+    pub fn space_edit(id: u64, params: &SpaceParams) -> Self {
+        Self::new(id, METHOD_SPACE_EDIT, serde_json::json!(params))
     }
 
     /// 看用户眼前的界面；`screenshot` 为 false 时只要最近操作（旧宿主照样截图）。

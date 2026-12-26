@@ -8,6 +8,7 @@ use clap::Subcommand;
 use crate::CliError;
 
 mod describe;
+pub(crate) use describe::{guide, Guide};
 pub(crate) mod inputs;
 mod lifecycle;
 mod scripts;

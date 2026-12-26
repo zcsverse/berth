@@ -10,10 +10,10 @@ import {
   useState,
   type ReactNode,
 } from "react"
+import { defaultFilter } from "cmdk"
 import { ChevronDown } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { create } from "zustand"
-import { useAppUiStore } from "@/stores/app-ui-store"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useActiveFolder } from "@/contexts/active-folder-context"
@@ -33,8 +33,14 @@ import {
   type WorkspacePane,
   type WorkspaceTabRef,
 } from "@/lib/workspace/workspace-tab-placement"
-import { FileWorkspaceTabItem } from "@/components/files/file-workspace-tab-item"
-import { TabItem } from "@/components/tabs/tab-item"
+import {
+  FileTabIcon,
+  FileWorkspaceTabItem,
+} from "@/components/files/file-workspace-tab-item"
+import { TabItem, usePrimaryTabFace } from "@/components/tabs/tab-item"
+import { SessionStatus } from "@/components/sidebar/session-row"
+import { getRelativeOrCleanPath } from "@/components/layout/status-bar/active-path-status"
+import { MiddleTruncate } from "@/components/ui/list-row"
 import { cn } from "@/lib/utils"
 import {
   Command,
@@ -51,7 +57,7 @@ import {
 
 /**
  * tab 栏右侧的操作槽位，按 pane 一个：当前可见文件 tab 的 FileTabActionBar 经 portal 渲染进来。
- * 槽位为空（非文件 tab、首页）时 `empty:hidden` 不占位。
+ * 槽位为空（非文件 tab、没有 tab）时 `empty:hidden` 不占位。
  */
 const useTabStripActionSlots = create<
   Partial<Record<WorkspacePane, HTMLElement | null>>
@@ -178,8 +184,6 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
   const selectTab = useCallback(
     (ref: WorkspaceTabRef) => {
       selectWorkspaceTab(ref)
-      // 点 tab（含已激活的那个）收起项目首页
-      useAppUiStore.setState({ projectHomeOver: null })
       onTabSelected?.()
     },
     [onTabSelected, selectWorkspaceTab]
@@ -372,7 +376,11 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
 
   const tabListMenu =
     displayedEntries.length > 1 ? (
-      <TabListMenu entries={displayedEntries} onSelect={selectTab} />
+      <TabListMenu
+        entries={displayedEntries}
+        activeKey={paneActiveTab ? workspaceTabKey(paneActiveTab) : null}
+        onSelect={selectTab}
+      />
     ) : null
 
   return (
@@ -529,16 +537,105 @@ export function usePaneBoundary() {
   }
 }
 
+/** 文件 tab 所在的目录（项目内相对路径）；不是文件的 tab 用它自己的说明。 */
+export function tabListDetail(
+  tab: Pick<FileWorkspaceTab, "title" | "description">,
+  folders: Parameters<typeof getRelativeOrCleanPath>[1]
+): string {
+  const { relativePath } = getRelativeOrCleanPath(
+    tab.description ?? "",
+    folders
+  )
+  if (relativePath === tab.title) return ""
+  return relativePath.endsWith(`/${tab.title}`)
+    ? relativePath.slice(0, -tab.title.length - 1)
+    : relativePath
+}
+
+// 只比对看得见的文字：value 是 tab 的内部键，不参与
+const filterTabs = (_value: string, search: string, keywords?: string[]) =>
+  defaultFilter((keywords ?? []).join(" "), search)
+
+const revealRow = (row: HTMLDivElement | null) =>
+  row?.scrollIntoView({ block: "nearest" })
+
+interface TabListRowProps {
+  entryKey: string
+  active: boolean
+  onSelect: () => void
+}
+
+function TabListRow({
+  entryKey,
+  active,
+  onSelect,
+  icon,
+  label,
+  detail,
+  trailing,
+}: TabListRowProps & {
+  icon: ReactNode
+  label: string
+  detail?: string
+  trailing?: ReactNode
+}) {
+  return (
+    <CommandItem
+      ref={active ? revealRow : undefined}
+      value={entryKey}
+      // 目录在前、在后各放一次标题：「文件名 目录」「目录 文件名」都搜得到
+      keywords={detail ? [label, detail, label] : [label]}
+      title={detail ? `${label}  —  ${detail}` : label}
+      aria-current={active || undefined}
+      onSelect={onSelect}
+      className={cn(
+        "h-[1.75rem] rounded-md py-0 text-[0.8125rem]",
+        active
+          ? "bg-primary/14 font-medium data-[selected=true]:bg-primary/20 dark:bg-primary/18"
+          : "hover:bg-foreground/6"
+      )}
+    >
+      {icon}
+      <span className="max-w-[70%] shrink-0 truncate">{label}</span>
+      {detail ? (
+        <MiddleTruncate
+          text={detail}
+          className="ml-auto text-xs font-normal text-muted-foreground"
+        />
+      ) : null}
+      {trailing ? <span className="ml-auto shrink-0">{trailing}</span> : null}
+    </CommandItem>
+  )
+}
+
+function PrimaryTabListRow({
+  tab,
+  ...row
+}: TabListRowProps & { tab: TabItemData }) {
+  const { label, icon, paneStatus } = usePrimaryTabFace(tab)
+  return (
+    <TabListRow
+      {...row}
+      icon={icon}
+      label={label}
+      trailing={paneStatus ? <SessionStatus dot={paneStatus} text /> : null}
+    />
+  )
+}
+
 /** tab 多时按名字搜索跳转。 */
-function TabListMenu({
+export function TabListMenu({
   entries,
+  activeKey,
   onSelect,
 }: {
   entries: WorkspaceTabEntry[]
+  activeKey: string | null
   onSelect: (ref: WorkspaceTabRef) => void
 }) {
   const t = useTranslations("Folder.tabs")
   const [open, setOpen] = useState(false)
+  const folders = useAppWorkspaceStore((state) => state.allFolders)
   const { trackTrigger, content: paneContent } = usePaneBoundary()
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -556,35 +653,49 @@ function TabListMenu({
       </PopoverTrigger>
       <PopoverContent
         {...paneContent}
-        className={cn("w-80 p-0", PANE_POPOVER_FIT)}
+        className={cn("w-96 p-0", PANE_POPOVER_FIT)}
+        // 触屏不自动聚焦搜索框：键盘弹出会改变可视区高度，弹层跟着重新定位
+        onOpenAutoFocus={(event) => {
+          if (!window.matchMedia("(hover: none)").matches) return
+          event.preventDefault()
+          ;(event.currentTarget as HTMLElement).focus()
+        }}
       >
-        <Command>
-          <CommandInput placeholder={t("searchTabs")} />
-          <CommandList>
+        {/* 选中项只跟键盘走：滚动时行从指针下经过，不逐行改高亮 */}
+        <Command
+          disablePointerSelection
+          defaultValue={activeKey ?? undefined}
+          filter={filterTabs}
+        >
+          <CommandInput placeholder={t("searchTabs")} className="h-9 py-2" />
+          <CommandList className="scrollbar-thin max-h-[min(24rem,calc(var(--radix-popover-content-available-height,100vh)-3rem))] scroll-py-1 overscroll-contain p-1">
             <CommandEmpty>{t("noTabsFound")}</CommandEmpty>
             {entries.map((entry) => {
-              const title =
-                entry.fileTab?.title ?? entry.primaryTab?.title ?? entry.key
-              const detail = entry.fileTab?.description ?? null
-              return (
-                <CommandItem
+              const row = {
+                entryKey: entry.key,
+                active: entry.key === activeKey,
+                onSelect: () => {
+                  onSelect(entry.ref)
+                  setOpen(false)
+                },
+              }
+              if (entry.primaryTab)
+                return (
+                  <PrimaryTabListRow
+                    key={entry.key}
+                    {...row}
+                    tab={entry.primaryTab}
+                  />
+                )
+              return entry.fileTab ? (
+                <TabListRow
                   key={entry.key}
-                  value={`${title} ${detail ?? ""} ${entry.key}`}
-                  onSelect={() => {
-                    onSelect(entry.ref)
-                    setOpen(false)
-                  }}
-                >
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-sm">{title}</span>
-                    {detail ? (
-                      <span className="truncate text-[10px] text-muted-foreground">
-                        {detail}
-                      </span>
-                    ) : null}
-                  </div>
-                </CommandItem>
-              )
+                  {...row}
+                  icon={<FileTabIcon tab={entry.fileTab} />}
+                  label={entry.fileTab.title}
+                  detail={tabListDetail(entry.fileTab, folders)}
+                />
+              ) : null
             })}
           </CommandList>
         </Command>

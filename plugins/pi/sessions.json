@@ -203,5 +203,16 @@
       "context_edit",
       "custom"
     ]
-  }
+  },
+  "usage": [
+    {
+      "when": {
+        "/type": "message",
+        "/message/role": "assistant"
+      },
+      "id": "/id",
+      "usage": "/message/usage",
+      "model": "/message/model"
+    }
+  ]
 }

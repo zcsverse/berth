@@ -4,7 +4,6 @@ import {
   buildHubNoteTabId,
   type HubNoteWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
-import { useAppUiStore } from "@/stores/app-ui-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 
@@ -33,7 +32,6 @@ export function openHubNoteTab(noteId: string | null, title: string): void {
     updateHubWorkspaceTabTitle(id, title)
   }
   fileStore.setActiveFileTabId(id)
-  useAppUiStore.setState({ projectHomeOver: null })
   useWorkspaceLayoutStore.getState().selectWorkspaceTab({
     kind: "file",
     id,

@@ -94,3 +94,23 @@ it("命令带着宿主日志里的编号；合并的留最慢那次", async () =
     { text: "get_git_head", count: 3, ms: 900, call: "8118d3a5:2" },
   ])
 })
+
+it("一直轮询的命令也不带出 10 分钟以前的记录和耗时", async () => {
+  let took = 5000
+  const lines = transport(async () => {
+    vi.advanceTimersByTime(took)
+    return null as never
+  })
+  for (let n = 0; n < 200; n++) {
+    await lines.call("get_git_head")
+    took = 10
+    vi.advanceTimersByTime(10_000)
+  }
+  const polled = readTimeline()
+  expect(polled.length).toBeGreaterThan(0)
+  expect(polled.length).toBeLessThanOrEqual(6)
+  for (const entry of polled) {
+    expect(entry.at).toBeGreaterThanOrEqual(Date.now() - 10 * 60_000 - 10)
+    expect(entry.ms).toBe(10)
+  }
+})

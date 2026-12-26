@@ -89,10 +89,7 @@ fn skill_body() -> &'static str {
     let (_, skill) = berth_tool_core::builtin::skill_files()
         .next()
         .expect("builtin skill has an entry file");
-    skill
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .map_or(skill, |(_, body)| body.trim_start())
+    berth_tool_core::package::without_frontmatter(skill)
 }
 
 /// `berth guide` 开头：按当前目录是否属于空间提示 Agent 怎么读写数据。

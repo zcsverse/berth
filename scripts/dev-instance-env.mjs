@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs"
+import { mkdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve, sep } from "node:path"
 
@@ -92,6 +92,9 @@ export function configureDevInstance(env, home = homedir()) {
       "BERTH_DATA_FILE resolves into the installed Berth database"
     )
   }
+
+  // 运行时目录重启后会被清空；终端服务要求它存在，不存在就报错，不会退回正式版的位置。
+  mkdirSync(env.BERTH_TMPDIR, { recursive: true, mode: 0o700 })
 
   // 从正式版终端启动 dev 时不要把父 pane 的连接身份传给 dev 子进程。
   for (const name of [

@@ -36,14 +36,6 @@ pub async fn quick_messages_delete(
     quick_message_service::delete(&db.conn, id).await
 }
 
-pub async fn quick_messages_reorder(
-    core: &crate::Core,
-    ids: Vec<i32>,
-) -> Result<(), DbError> {
-    let db = &core.db;
-    quick_message_service::reorder(&db.conn, ids).await
-}
-
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
@@ -51,6 +43,5 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         quick_messages_create(core, title: String, content: String) => quick_messages_create(&core, title, content);
         quick_messages_update(core, id: i32, title: Option<String>, content: Option<String>) => quick_messages_update(&core, id, title, content);
         quick_messages_delete(core, id: i32) => quick_messages_delete(&core, id);
-        quick_messages_reorder(core, ids: Vec<i32>) => quick_messages_reorder(&core, ids);
     }
 }

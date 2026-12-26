@@ -39,7 +39,7 @@ export type SourceElementSpan = {
 export type SourceSpan =
   | { unit: "lines"; start: number; end: number }
   | { unit: "page"; page: number }
-  /** 预览插件的元素路径（watch/1 的 data-path），可交给该插件的程序按路径读写。 */
+  /** Office 文档的元素路径（`data-path`），Agent 可按它读写该元素。 */
   | { unit: "office"; paths: string[] }
   | SourceElementSpan
 

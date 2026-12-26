@@ -75,6 +75,20 @@ describe("RemoteAccessSettingsSection", () => {
     revokeAll.mockClear()
   })
 
+  it("shows remote access as off until a password is set", async () => {
+    currentStatus = { ...baseStatus, hasPassword: false, listening: [] }
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <RemoteAccessSettingsSection />
+      </NextIntlClientProvider>
+    )
+    const toggle = await screen.findByRole("switch", {
+      name: en.SystemSettings.remote.enabled,
+    })
+    expect(toggle.getAttribute("aria-checked")).toBe("false")
+    expect(toggle.hasAttribute("disabled")).toBe(true)
+  })
+
   it("a typed address is saved and listed", async () => {
     render(
       <NextIntlClientProvider locale="en" messages={en}>

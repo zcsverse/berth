@@ -88,7 +88,7 @@
 - 桥与宿主经 postMessage 说 §2.2 的 JSON-RPC：页面发 `page.hello`，宿主回通知 `page.init`（上下文、主题变量、语言），
   之后 `berth.ready` resolve。宿主发通知 `ui.theme`、`editor.externalChange`、`editor.drop`，调钩子 `editor.render`；
   页面发通知 `editor.change`、`ui.key`（带修饰键的按键，宿主当作自己的快捷键处理；Ctrl/⌘+S 归宿主保存）。
-- 宿主实现的方法：`devices.*`（权限 `devices`，`src/lib/plugins/plugin-devices.ts`）、`files.readText` / `readBase64` / `open` / `openPdf`（`openPdf` 按范围读 PDF，句柄随页面关闭；相对 files 根，权限 `project.files`；`open` 也收绝对路径，只把文件开给用户，内容不回页面）、`agent.attach`（权限 `agent`，
+- 宿主实现的方法：`files.readText` / `readBase64` / `open` / `openPdf`（`openPdf` 按范围读 PDF，句柄随页面关闭；相对 files 根，权限 `project.files`；`open` 也收绝对路径，只把文件开给用户，内容不回页面）、`agent.attach`（权限 `agent`，
   放进当前 Agent 终端的输入框，没有时复制到剪贴板）、`agent.run`（权限 `agent`，每次给默认专家新开一条全局专家对话去做，不碰终端；只支持本机项目；
   进度、审批、「查看过程」在插件页底部状态条，`src/components/plugins/agent-run.tsx`）、`sessions.open`（无需权限，在工作区打开项目里的 Agent 会话，内容不回页面）、`ui.notify` / `openUrl`、`env.project`、`scripts.run`；`storage`、`data` 经接口层后端执行。
 
@@ -123,7 +123,6 @@
 | `env` | 两者 | 无 | 平台、Berth 版本、当前项目、调用方 Agent（`agent()`） |
 | `data` | 脚本 | 无 | TOML 解析 / 生成（JSON 用内置 `JSON`） |
 | `http` | 脚本 | `network` | 发 HTTP 请求（`fetch`、并发 `fetchAll`、竞速 `fetchFirst`，可选宿主退避重试 `retry`），拿状态、响应头与文本 |
-| `devices` | 页面 | `devices` | 设备管理：列、增删、检测（`inspect` 只给原始结果，检查清单由插件得出）、挑选显示在侧栏的对方项目、在对方建项目、开 SSH 终端、配置免密、资源快照（`stats(id)`，id 0 为本机；对方太旧 `device.berthOutdated`，没装 `device.noBerth`）；通知 `devices.changed` / `devices.select`。宿主按契约认面板：有 `devices` 权限的侧栏 `view.page`，不认插件 id。本机是 id 0 的设备（概览、项目、`addProject` 弹目录选择框、开终端）。连接与对方项目 / 终端并入本机由宿主负责 |
 | `editor` | 两者 | 无（`render` 要 `fs`） | `render`：请 Berth 窗口用本插件 `embed` 编辑器页面把文件渲染成图片写盘（只在 `tools run/call`，要求窗口开着） |
 
 ## 4. 接入点（`contributes`）
@@ -136,7 +135,6 @@
 | `view` | 标题、图标、位置；`script`（第 1 层）或 `page`（第 2 层）二选一 | `view.render`（第 1 层） | 侧栏 / 标签页入口、加载与错误态、刷新、执行动作（§4.1） |
 | `editor` | 后缀、页面、可选「新建」项与 `embed` | `editor.externalChange`、`editor.drop`、`editor.render` | 读写文件、保存、脏标记、外部修改、新建菜单、Markdown 嵌入（§4.2） |
 | `selectionAction` | `id`、标题、图标、脚本 | 默认导出函数收 `{ text, locale }` | 划词胶囊菜单按钮、原生结果面板、复制、跳转插件设置与取消中断 |
-| `preview` | 后缀、程序参数、协议 `watch/1` | — | 只读预览、元素拾取 |
 | `extract` | 后缀、程序参数 | — | 文档文本进 Agent 上下文 |
 | `install` | 程序名、路径、版本参数、更新来源；包内安装脚本 | — | 一键安装 / 更新 |
 | `guide` | 包内 `usage.md` | — | `berth tools list` / `berth tools show` |
@@ -203,6 +201,7 @@
 ### 侧栏与当前编辑器联动
 
 页面用 `berth.ui.setHeaderTabs(tabs, value)` 将页签交给宿主侧栏顶栏，`onHeaderTab` 收切换。
+页签与 `list` 的 `filters` 每项都带 `icon`（单色图标的 data URL）时顶栏只显示图标，缺一个就整组显示文字。
 侧栏通过 `berth.editor.active()` 获取同插件、同项目的当前可编辑文件，再以
 `berth.editor.request(path, method, input)` 调画板 `context.onRequest`。方法与数据由插件定义，
 宿主只转发；只读、隐藏 embed、不同插件或项目不参与，文件切换后旧请求拒绝，30 秒无回复超时。
@@ -247,7 +246,7 @@
 
 ## 5. 权限
 
-`process`、`fs`、`project.files`、`knowledge`、`agent`、`network`（脚本的 `http`、页面联网；默认 CSP 禁止）、`devices`。
+`process`、`fs`、`project.files`、`knowledge`、`agent`、`network`（脚本的 `http`、页面联网；默认 CSP 禁止）。
 - 安装 / 启用时列给用户；新版本申请了新权限，更新时再确认一次。
 - 未申请的调用一律回 `denied`。官方插件同样声明，不走后门。
 - 权限名只增不改。
@@ -278,6 +277,7 @@
 
 | 日期 | 改动 |
 |---|---|
+| 2026-12-25 | 删除 `preview` 接入点（`watch/1`）：Office 文件由内置查看器打开；已装插件里的声明会被忽略并在 `tools check` 报出。清掉早已不提供的 `devices@1` 说明 |
 | 2026-10-25 | 初版：第一批命名空间 @1，接入点 identity / agent / command / view / editor / preview / extract / install / guide |
 | 2026-10-26 | process@1 加 `open`（常驻程序逐行对话）；fs@1 加 `mkdir`、`readText` 的 `tailBytes`；`ProviderModel` 加 `endpoint` |
 | 2026-10-31 | 页面环境落地（§2.4：`berth-plugin` 协议、桥脚本、JSON-RPC 通知与钩子）；`editor` 接入点（§4.2：`suffixes` / `page` / `new` / `embed`，钩子 `editor.externalChange` / `editor.drop` / `editor.render`）；`view.page`（第 2 层，目前只在侧栏）；`ui` 加 `openUrl`、`locale`，`EditorContext` 加 `mode` / `content` / `onFlush` / `onDrop` / `onRender`，页面加 `berth.ready` |
@@ -307,7 +307,7 @@
   Excalidraw 与字体不再进安装包（`docs/REMOVED.md`）。
 - 内置「发现」（GitHub 趋势 / 星标）→ 官方 `gh` 插件的 `view`（第 1 层），平台第一个实验；2026-10-30 用户确认后
   删除内置代码（`docs/REMOVED.md`）。
-- 内置设备页 → 官方 `devices` 插件的侧栏 `view.page`（经 `devices@1`）；2026-11-20 删除内置设备页与添加设备 / 在设备上建项目 /
+- 内置设备页 → 官方 `devices` 插件，后又并回宿主（`src/components/devices/`，`devices@1` 不再提供）；2026-11-20 删除内置设备页与添加设备 / 在设备上建项目 /
   在设备上启动的对话框（`docs/REMOVED.md`）。设备连接、项目列表里的设备分组仍在宿主（状态栏设备段已删，见 `docs/REMOVED.md`）。
 - 内置「想法」→ 官方 `ideas` 插件的侧栏 `view.page`；2026-11-06 删除内置代码，数据从 `.berth/knowledge/想法/` 移到
   `.berth/ideas/`（`docs/REMOVED.md`）。2026-11-26 想法并回宿主的任务：一件事一个任务文件，从「想法」走到「已完成」，侧栏「待办」统一显示；

@@ -75,13 +75,13 @@
    终端、编辑器语法高亮、消息排版都从这里取色；改配色只改这一处。
    ========================================================================= */
 :root {
-  --background: oklch(0.962 0.013 78);
+  --background: oklch(0.975 0.009 80);
   --foreground: oklch(0.29 0.03 45);
-  --card: oklch(0.978 0.009 80);
+  --card: oklch(0.985 0.007 80);
   --card-foreground: oklch(0.29 0.03 45);
-  --popover: oklch(0.985 0.007 80);
+  --popover: oklch(0.99 0.005 80);
   --popover-foreground: oklch(0.29 0.03 45);
-  --primary: oklch(0.6 0.145 42);
+  --primary: oklch(0.56 0.145 42);
   --primary-foreground: oklch(0.98 0.01 80);
   --secondary: oklch(0.925 0.018 72);
   --secondary-foreground: oklch(0.29 0.03 45);
@@ -89,7 +89,14 @@
   --muted-foreground: oklch(0.5 0.03 52);
   --accent: oklch(0.91 0.024 66);
   --accent-foreground: oklch(0.29 0.03 45);
-  --destructive: oklch(0.55 0.19 28);
+  --destructive: oklch(0.545 0.19 28);
+  /* 状态文字与图标：浅色下对侧栏底对比度不低于 4.5。 */
+  --warning: oklch(0.5 0.11 68);
+  --success: oklch(0.49 0.1 145);
+  --info: oklch(0.5 0.09 235);
+  --metric-cpu: oklch(0.62 0.13 245);
+  --metric-mem: oklch(0.6 0.14 305);
+  --metric-disk: oklch(0.62 0.1 185);
   --border: oklch(0.875 0.022 68);
   --input: oklch(0.86 0.024 68);
   --ring: oklch(0.66 0.12 45);
@@ -99,7 +106,7 @@
   --chart-3: oklch(0.6 0.13 72);
   --chart-4: oklch(0.5 0.13 22);
   --chart-5: oklch(0.5 0.08 235);
-  --sidebar: oklch(0.945 0.017 74);
+  --sidebar: oklch(0.938 0.015 74);
   --sidebar-foreground: oklch(0.29 0.03 45);
   --sidebar-primary: oklch(0.6 0.145 42);
   --sidebar-primary-foreground: oklch(0.98 0.01 80);
@@ -113,9 +120,9 @@
 }
 
 .dark {
-  --background: oklch(0.235 0.012 55);
+  --background: oklch(0.245 0.012 55);
   --foreground: oklch(0.91 0.018 78);
-  --card: oklch(0.262 0.013 55);
+  --card: oklch(0.268 0.013 55);
   --card-foreground: oklch(0.91 0.018 78);
   --popover: oklch(0.285 0.014 55);
   --popover-foreground: oklch(0.91 0.018 78);
@@ -128,6 +135,12 @@
   --accent: oklch(0.34 0.02 52);
   --accent-foreground: oklch(0.91 0.018 78);
   --destructive: oklch(0.68 0.17 28);
+  --warning: oklch(0.8 0.12 80);
+  --success: oklch(0.76 0.1 145);
+  --info: oklch(0.76 0.08 235);
+  --metric-cpu: oklch(0.74 0.11 245);
+  --metric-mem: oklch(0.74 0.12 305);
+  --metric-disk: oklch(0.77 0.09 185);
   --border: oklch(0.37 0.016 55);
   --input: oklch(0.4 0.018 55);
   --ring: oklch(0.62 0.11 48);
@@ -136,7 +149,7 @@
   --chart-3: oklch(0.8 0.12 80);
   --chart-4: oklch(0.72 0.11 22);
   --chart-5: oklch(0.74 0.07 235);
-  --sidebar: oklch(0.215 0.011 55);
+  --sidebar: oklch(0.205 0.01 55);
   --sidebar-foreground: oklch(0.91 0.018 78);
   --sidebar-primary: oklch(0.72 0.13 48);
   --sidebar-primary-foreground: oklch(0.22 0.02 45);
@@ -169,6 +182,12 @@
   --color-input: var(--input);
   --color-border: var(--border);
   --color-destructive: var(--destructive);
+  --color-warning: var(--warning);
+  --color-success: var(--success);
+  --color-info: var(--info);
+  --color-metric-cpu: var(--metric-cpu);
+  --color-metric-mem: var(--metric-mem);
+  --color-metric-disk: var(--metric-disk);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
   --color-muted-foreground: var(--muted-foreground);
@@ -933,8 +952,7 @@
    on hover, where the label widens its fade to clear the button (above); idle
    titles keep the full width and tabs never reflow-widen on hover. General (not
    workspace-bg gated). */
-.browser-tab-item[data-active="true"]:not([data-agent-tab="true"])
-  .browser-tab-content {
+.browser-tab-item[data-active="true"] .browser-tab-content {
   padding-right: 1.5rem;
 }
 
@@ -1246,6 +1264,23 @@ html[data-berth-tab-dragging="true"] iframe {
   --atomic-editor-radius: var(--md-radius);
   --atomic-editor-selection-bg: var(--selection);
 }
+/* 代码块配色：包的默认值是给深色底用的，它的浅色一套挂在 `[data-theme="light"]`，而应用用 `.dark` 类切换。
+   浅色取自包里那套，关键字、函数、注释加深到对代码底色 ≥ 4.5。 */
+:root:not(.dark) .atomic-cm-editor {
+  --atomic-editor-hl-keyword: #a40e26;
+  --atomic-editor-hl-string: #0a3069;
+  --atomic-editor-hl-number: #0550ae;
+  --atomic-editor-hl-comment: #59636e;
+  --atomic-editor-hl-type: #953800;
+  --atomic-editor-hl-function: #6639ba;
+  --atomic-editor-hl-property: #0550ae;
+  --atomic-editor-hl-regexp: #116329;
+  --atomic-editor-hl-escape: #0550ae;
+  --atomic-editor-hl-tag: #116329;
+  --atomic-editor-hl-variable: #24292f;
+  --atomic-editor-hl-operator: #a40e26;
+  --atomic-editor-hl-invalid: #82071e;
+}
 /* 点文字就打开（markdown-live-preview.ts 的 clickToOpen）：不要尾部图标；可打开的文字显示手形 */
 .cm-editor.atomic-cm-editor .cm-atomic-link::after,
 .cm-editor.atomic-cm-editor .cm-atomic-link-icon {
@@ -1451,22 +1486,8 @@ html[data-berth-tab-dragging="true"] iframe {
   background: var(--selection);
 }
 
-/* 项目首页的港湾（components/workspace/project-home/harbor.tsx）与知识星图（knowledge/components/knowledge-orbit.tsx）。 */
+/* 知识星图（knowledge/components/knowledge-orbit.tsx）。 */
 /* 都挂在 HTML 层上只动 transform / opacity，交给合成器；SVG 内部的动画在 WebKitGTK 上每帧重画 */
-/* 港湾平时静止，只在船的状态变化时播一轮（harbor.tsx 按状态给船换 key 重新挂载）：
-   CSS 无限动画让 WebKit 持续每秒出 60 帧，Linux 上宿主主线程逐帧软件拷贝窗口，首页常开时一直占 10–20% CPU。 */
-.berth-harbor-bob,
-.berth-harbor-sway {
-  /* 原点 = logo 船底中央 */
-  transform-origin: 50% 82%;
-  animation: berth-harbor-bob 3.2s ease-in-out 1 both;
-}
-.berth-harbor-sway {
-  animation: berth-harbor-sway 6s ease-in-out 1 both;
-}
-.berth-harbor-pulse {
-  animation: berth-harbor-pulse 1.6s ease-in-out 2;
-}
 /* 「工作中」慢闪：由 status-dot.tsx 的 1 秒计时器切换根属性，不用 CSS 无限动画（见该文件说明）。 */
 :root[data-slow-blink="dim"] .berth-slow-blink {
   opacity: 0.4;
@@ -1485,29 +1506,6 @@ html[data-berth-tab-dragging="true"] iframe {
   stroke-dashoffset: 1;
   animation: berth-orbit-draw 0.6s ease-out forwards;
 }
-@keyframes berth-harbor-bob {
-  0%,
-  100% {
-    transform: rotate(-1.2deg);
-  }
-  50% {
-    transform: translateY(-3px) rotate(1.2deg);
-  }
-}
-@keyframes berth-harbor-sway {
-  0%,
-  100% {
-    transform: rotate(-0.5deg);
-  }
-  50% {
-    transform: rotate(0.5deg);
-  }
-}
-@keyframes berth-harbor-pulse {
-  50% {
-    opacity: 0.35;
-  }
-}
 @keyframes berth-orbit-spin {
   to {
     transform: rotate(360deg);
@@ -1519,9 +1517,6 @@ html[data-berth-tab-dragging="true"] iframe {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .berth-harbor-bob,
-  .berth-harbor-sway,
-  .berth-harbor-pulse,
   .berth-orbit-spin,
   .berth-orbit-spin-slow {
     animation: none;

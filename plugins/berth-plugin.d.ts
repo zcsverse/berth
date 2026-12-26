@@ -145,8 +145,11 @@ declare module "berth" {
 
   export interface ListView {
     type: "list"
-    /** 顶栏分段筛选；选中项 id 进下一次 `render` 的 `req.filter`。 */
-    filters?: { id: string; title: string }[]
+    /**
+     * 顶栏分段筛选；选中项 id 进下一次 `render` 的 `req.filter`。
+     * `icon` 是单色图标的 data URL：每项都给时只显示图标、名称放悬停提示，否则整组显示文字。
+     */
+    filters?: { id: string; title: string; icon?: string }[]
     /** 正文顶部的下拉选择；选中项 id 进 `req.dropdown`。 */
     dropdown?: { items: { id: string; title: string }[] }
     /** 下拉旁的一行小字（如更新时间）。 */
@@ -280,6 +283,17 @@ declare module "berth" {
       readonly name: string
       readonly source: string
       readonly text: string
+    } | null
+    /**
+     * 本机 Token 用量上报：把 Agent 自带的 OTLP 日志导到 `endpoint`（字段映射写在 tool.json 的 `telemetry`）。
+     * 归属用资源属性 `berth.provider` / `berth.agent`，或请求头 `x-berth-provider` / `x-berth-agent`。
+     * Berth 没在监听或归属不明时为 null。
+     */
+    readonly telemetry: {
+      readonly endpoint: string
+      readonly token: string
+      readonly provider: string
+      readonly agent: string
     } | null
     /** 无人值守（定时任务）：没人能点确认框。 */
     readonly unattended: boolean
@@ -565,111 +579,6 @@ declare module "berth" {
     run(input: { prompt: string; label?: string }): Promise<{ seq: number }>
   }
 
-  /** 一台设备（可经 SSH 连接的其他机器）。 */
-  export interface DeviceInfo {
-    id: number
-    name: string
-    /** 传给 ssh 的目标：`user@host`、域名或 `~/.ssh/config` 的 Host 别名。 */
-    target: string
-    /** 对方装了 Berth（节点设备）；否则只能开 SSH 终端。 */
-    node: boolean
-    /** 显示在侧栏的对方项目（主成员在对方的路径）。 */
-    shown: string[]
-    status: "checking" | "online" | "offline"
-    /** 连不上时 ssh 的错误或 `device.*` 错误码。 */
-    message: string | null
-    /** 因为要密码而连不上：配置免密登录可解决。 */
-    keyMissing: boolean
-    /** 本机（id 0）：没有 SSH 目标、检查清单与显示开关，不能移除。 */
-    local?: true
-  }
-
-  /** 检查清单一项（插件自用，`devices/ui/checklist.js`）；`reason.key` 是原因码，文字按语言给出。 */
-  export interface DeviceCheckItem {
-    id: "ssh" | "key" | "berth" | "version" | "host"
-    state: "ok" | "fail" | "pending" | "skipped"
-    reason?: { key: string; values?: Record<string, string> }
-    /** 原文（ssh 错误、路径、版本号）。 */
-    raw?: string | null
-  }
-
-  /** `devices.stats` 的快照。字节为单位；`at` 毫秒；`uptime` 秒；没有负载均值时 `load` 为 null。 */
-  export interface DeviceStats {
-    at: number
-    host: string
-    os: string
-    arch: string
-    uptime: number
-    cpu: { percent: number; cores: number }
-    load: [number, number, number] | null
-    memory: { used: number; total: number }
-    swap: { used: number; total: number }
-    disks: { mount: string; used: number; total: number }[]
-    net: { rx: number; tx: number }
-  }
-
-  /**
-   * devices@1 · 仅页面 · 权限 `devices`。设备管理：增删、检测、挑选显示在侧栏的对方项目、在对方建项目、
-   * 开 SSH 终端、配置免密、资源快照。连接与对方项目 / 终端并入本机由宿主负责。本机是列表里 id 0 的设备。
-   */
-  export interface DevicesApi {
-    /** 全部设备；`selected` 是宿主要求选中的设备（从侧栏设备分组打开面板时）。 */
-    list(): Promise<{ devices: DeviceInfo[]; selected: number | null }>
-    /** `~/.ssh/config` 里尚未添加的 Host 别名。 */
-    candidates(): Promise<string[]>
-    /** 先测连接，连得上才保存；失败 reject（`device.*` 错误码或 ssh 原文）。 */
-    add(name: string, target: string): Promise<{ id: number }>
-    remove(id: number): Promise<void>
-    /**
-     * 重新检测，返回原始结果：ssh 检测、对方 berth 路径、概览（离线时为缓存）、本机版本、到对方 GUI 的
-     * 连线（连上为 open；没连上带原因）。检查清单由插件自己得出。
-     */
-    inspect(id: number): Promise<{
-      check: { ok: boolean; message: string | null }
-      berth: string | null
-      localVersion: string | null
-      line: { open: boolean; error: string | null } | null
-      overview: {
-        host: string
-        os: string
-        arch?: string
-        version?: string
-        /** 对方 GUI 的设备 socket；GUI 没在运行为 null，旧版不报（字段缺失） */
-        window?: string | null
-        /** GUI 没在运行但能起无界面宿主 */
-        hostable?: boolean
-        projects: {
-          id: number
-          name: string
-          path: string
-          project?: { name: string; main_folder_id: number } | null
-        }[]
-      } | null
-    }>
-    /** 「显示在侧栏」开关；返回新的选择。 */
-    show(id: number, path: string, shown: boolean): Promise<string[]>
-    /** 浏览对方目录（限对方家目录之内）；`path` 省略为家目录。 */
-    dirs(
-      id: number,
-      path?: string | null
-    ): Promise<{ path: string; dirs: string[] }>
-    /** 在对方 Berth 里登记项目（不挂载）；本机（id 0）不传 `path`，弹目录选择框，取消为 null。 */
-    addProject(
-      id: number,
-      path?: string
-    ): Promise<{ id?: number; name: string } | null>
-    openTerminal(id: number): Promise<void>
-    /**
-     * 资源快照。对方太旧 reject `device.berthOutdated`，没装 Berth reject `device.noBerth`，
-     * 超时 `device.timeout`。
-     */
-    stats(id: number): Promise<DeviceStats>
-    /** 开终端跑 ssh-copy-id：已添加的传 id，添加前传 SSH 目标。 */
-    setupKey(device: number | string): Promise<void>
-    onChange(listener: () => void): () => void
-    onSelect(listener: (id: number) => void): () => void
-  }
-
   /** storage@1 · 两者 · 无需权限。插件自己的键值数据。 */
   export interface StorageApi {
     get<T = unknown>(key: string): Promise<T | undefined>
@@ -754,9 +663,9 @@ declare module "berth" {
    * `--berth-foreground`、`--berth-primary`、`--berth-border`、`--berth-font-sans` …）；暗色时 `<html>` 带 `dark` 类。
    */
   export interface UiApi {
-    /** 侧栏页面把页签交给宿主顶栏渲染；value 必须属于 tabs。 */
+    /** 侧栏页面把页签交给宿主顶栏渲染；value 必须属于 tabs；`icon` 同 `ListView.filters`。 */
     setHeaderTabs(
-      tabs: { id: string; label: string }[],
+      tabs: { id: string; label: string; icon?: string }[],
       value: string
     ): Promise<void>
     onHeaderTab(listener: (id: string) => void): Unsubscribe
@@ -880,7 +789,6 @@ declare module "berth" {
     readonly data: DataApi
     readonly http: HttpApi
     readonly editor: EditorApi
-    readonly devices: DevicesApi
   }
 }
 

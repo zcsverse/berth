@@ -176,16 +176,17 @@ async fn handle<R: Resolver>(
             Err(Denied::InvalidToken) => plain(StatusCode::UNAUTHORIZED, "invalid berth token"),
         };
     }
-    let Some((provider, protocol, rest)) = split_route(request.uri().path()) else {
+    let Some((tap, provider, protocol, rest)) = split_route(request.uri().path()) else {
         return plain(
             StatusCode::NOT_FOUND,
             "expected /p/<provider>/<protocol>/<path>",
         );
     };
     let (raw_provider, protocol, rest) = (provider.to_owned(), protocol.to_owned(), rest.to_owned());
+    // 旧版本把标记写在段尾（`<id>~`）：升级时仍在跑的会话还拿着这种地址。
     let (provider, should_tap) = match raw_provider.strip_suffix('~') {
         Some(stripped) if !stripped.is_empty() => (stripped.to_owned(), false),
-        _ => (raw_provider, true),
+        _ => (raw_provider, tap),
     };
     let query = request.uri().query().map(str::to_owned);
     let Some(token) = presented_token(request.headers(), query.as_deref()) else {
@@ -248,15 +249,19 @@ fn is_local_host(headers: &HeaderMap, port: u16) -> bool {
         .any(|name| host.eq_ignore_ascii_case(&format!("{name}:{port}")))
 }
 
-/// `/p/<provider>/<protocol>[/<rest>]` → (provider, protocol, `/<rest>` 或空串)。
-fn split_route(path: &str) -> Option<(&str, &str, &str)> {
-    let route = path.strip_prefix("/p/")?;
+/// `/p/<provider>/<protocol>[/<rest>]` → (是否旁路记账, provider, protocol, `/<rest>` 或空串)；
+/// `/p-notap/…` 同形，由 Agent 自己上报用量，代理不记账。
+fn split_route(path: &str) -> Option<(bool, &str, &str, &str)> {
+    let (tap, route) = match path.strip_prefix("/p-notap/") {
+        Some(route) => (false, route),
+        None => (true, path.strip_prefix("/p/")?),
+    };
     let (provider, route) = route.split_once('/')?;
     let (protocol, rest) = match route.find('/') {
         Some(index) => route.split_at(index),
         None => (route, ""),
     };
-    (!provider.is_empty() && !protocol.is_empty()).then_some((provider, protocol, rest))
+    (!provider.is_empty() && !protocol.is_empty()).then_some((tap, provider, protocol, rest))
 }
 
 /// 调用方出示的令牌：`Authorization: Bearer`、`x-api-key`、`x-goog-api-key`、`?key=`；
@@ -352,9 +357,15 @@ mod tests {
     fn splits_provider_protocol_and_rest() {
         assert_eq!(
             split_route("/p/68/chat/v1/chat/completions"),
-            Some(("68", "chat", "/v1/chat/completions"))
+            Some((true, "68", "chat", "/v1/chat/completions"))
         );
-        assert_eq!(split_route("/p/68/claude"), Some(("68", "claude", "")));
+        assert_eq!(split_route("/p/68/claude"), Some((true, "68", "claude", "")));
+        // 跳过记账的地址后面再拼分组，分组仍完整。
+        let url = format!("{}~2/claude", crate::provider_base_url_no_tap(1, 68));
+        assert_eq!(
+            split_route(url.strip_prefix("http://127.0.0.1:1").unwrap()),
+            Some((false, "68~2", "claude", ""))
+        );
         assert_eq!(split_route("/p/68"), None);
         assert_eq!(split_route("/p//chat/x"), None);
         assert_eq!(split_route("/v1/chat"), None);

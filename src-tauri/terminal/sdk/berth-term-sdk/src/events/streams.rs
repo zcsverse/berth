@@ -84,8 +84,6 @@ const POLL_INITIAL_DELAY: Duration = Duration::from_millis(2);
 const POLL_MAX_DELAY: Duration = Duration::from_millis(50);
 // daemon 端单次等待上限；等待中同连接有新请求时 daemon 会提前作答，不拖慢其他调用。
 const CURSOR_WAIT_TIMEOUT_MS: u32 = 1_000;
-#[cfg(feature = "available")]
-const LINE_BUFFER_MAX: usize = 1_048_576;
 
 /// Where a pane-output stream should anchor its cursor at subscription time.
 ///
@@ -192,25 +190,6 @@ pub enum PaneOutputChunk {
     Lag(PaneLagNotice),
 }
 
-/// One item delivered by [`PaneLineStream`].
-#[cfg(feature = "available")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum PaneLineItem {
-    /// Decoded line text, with `String::from_utf8_lossy` already applied.
-    /// The trailing `\n` and any other line-terminator bytes have been
-    /// stripped from `Line.text`.
-    Line {
-        /// Rendered line text.
-        text: String,
-    },
-    /// A daemon-side gap report propagated unchanged from the underlying
-    /// raw byte stream. The line stream drops its partial-line buffer
-    /// when this fires; subsequent line splitting starts from a clean
-    /// state.
-    Lag(PaneLagNotice),
-}
-
 /// Opaque live stream of pane output bytes plus sequence/lag notices.
 ///
 /// Construction goes through [`Pane::output_stream`](crate::Pane::output_stream).
@@ -226,19 +205,6 @@ pub struct PaneOutputStream {
     cursor_wait: Option<bool>,
     /// 订阅建立时服务端游标报告的初始缺口数（如 `FromSequence` 超前于服务端水位时非 0）。
     initial_missed_events: u64,
-}
-
-/// Opaque live stream of rendered pane output lines.
-///
-/// Construction goes through [`Pane::line_stream`](crate::Pane::line_stream).
-/// See the module docs for the lossy UTF-8 and partial-line buffering
-/// rules.
-#[cfg(feature = "available")]
-pub struct PaneLineStream {
-    inner: PaneOutputStream,
-    line_buffer: Vec<u8>,
-    line_buffer_force_flushed: bool,
-    pending: VecDeque<PaneLineItem>,
 }
 
 struct PaneSubscription {
@@ -502,93 +468,6 @@ fn is_subscription_gone(error: &TerminalError) -> bool {
     }
 }
 
-#[cfg(feature = "available")]
-impl PaneLineStream {
-    pub(crate) fn wrap(inner: PaneOutputStream) -> Self {
-        Self {
-            inner,
-            line_buffer: Vec::new(),
-            line_buffer_force_flushed: false,
-            pending: VecDeque::new(),
-        }
-    }
-
-    /// Returns the next line or lag notice, awaiting daemon output if
-    /// necessary.
-    ///
-    /// Returns `Ok(None)` when the underlying subscription is gone. Any
-    /// trailing partial-line bytes that were never terminated by `\n`
-    /// are dropped at end-of-stream because the daemon never delivered a
-    /// terminator — they did not represent a complete line.
-    pub async fn next(&mut self) -> Result<Option<PaneLineItem>> {
-        loop {
-            if let Some(item) = self.pending.pop_front() {
-                return Ok(Some(item));
-            }
-            match self.inner.next().await? {
-                Some(PaneOutputChunk::Bytes { bytes, .. }) => {
-                    split_lines_bounded(
-                        &mut self.line_buffer,
-                        &mut self.line_buffer_force_flushed,
-                        &bytes,
-                        &mut self.pending,
-                    );
-                }
-                Some(PaneOutputChunk::Lag(notice)) => {
-                    // Drop partial-line buffer because the byte stream is
-                    // discontinuous after a lag — the next bytes may not
-                    // begin at a line boundary, so concatenating them
-                    // would produce a synthetic line.
-                    self.line_buffer.clear();
-                    self.line_buffer_force_flushed = false;
-                    self.pending.push_back(PaneLineItem::Lag(notice));
-                }
-                None => return Ok(None),
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "available"))]
-fn split_lines(buffer: &mut Vec<u8>, bytes: &[u8], out: &mut VecDeque<PaneLineItem>) {
-    let mut force_flushed = false;
-    split_lines_bounded(buffer, &mut force_flushed, bytes, out);
-}
-
-#[cfg(feature = "available")]
-fn split_lines_bounded(
-    buffer: &mut Vec<u8>,
-    force_flushed: &mut bool,
-    bytes: &[u8],
-    out: &mut VecDeque<PaneLineItem>,
-) {
-    for byte in bytes {
-        if *byte == b'\n' {
-            if buffer.is_empty() && *force_flushed {
-                *force_flushed = false;
-                continue;
-            }
-            push_line(buffer, out);
-            *force_flushed = false;
-        } else {
-            buffer.push(*byte);
-            *force_flushed = false;
-            if buffer.len() >= LINE_BUFFER_MAX {
-                push_line(buffer, out);
-                *force_flushed = true;
-            }
-        }
-    }
-}
-
-#[cfg(feature = "available")]
-fn push_line(buffer: &mut Vec<u8>, out: &mut VecDeque<PaneLineItem>) {
-    let line_bytes = std::mem::take(buffer);
-    out.push_back(PaneLineItem::Line {
-        text: String::from_utf8_lossy(&line_bytes).into_owned(),
-    });
-}
-
 impl std::fmt::Debug for PaneOutputStream {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -599,21 +478,10 @@ impl std::fmt::Debug for PaneOutputStream {
     }
 }
 
-#[cfg(feature = "available")]
-impl std::fmt::Debug for PaneLineStream {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PaneLineStream")
-            .field("buffered_bytes", &self.line_buffer.len())
-            .field("pending_items", &self.pending.len())
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(all(test, feature = "available"))]
+#[cfg(test)]
 #[path = "streams_contract_tests.rs"]
 mod streams_contract_tests;
 
-#[cfg(all(test, feature = "available"))]
+#[cfg(test)]
 #[path = "streams_tests.rs"]
 mod streams_tests;

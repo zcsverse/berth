@@ -723,9 +723,9 @@ export default {
     try {
       const { args, env } = await assemble(ctx, home, true)
       args.push(
-        // 回合结束 / 待审批时发 OSC 9，termd 记为 attention；默认 unfocused 在 termd 里不触发。
+        // 只在等用户处理时发 OSC 9，termd 记为 attention；回合结束由 hook 报告。默认 unfocused 在 termd 里不触发。
         "-c",
-        "tui.notifications=true",
+        'tui.notifications=["approval-requested","plan-mode-prompt","async-question"]',
         "-c",
         'tui.notification_condition="always"'
       )

@@ -1,6 +1,6 @@
-//! 文件工具插件的宿主侧：解析 `org.berth.install` 声明的程序、执行包内安装脚本，
-//! 以及 Office 实时预览（watch）命令。程序名、后缀、参数、安装脚本都来自插件
-//! （`berth_tool_core::file_tools`），这里不写死任何工具。
+//! 插件程序的安装与更新：解析 `org.berth.install` 声明的程序、执行包内安装脚本。
+//! 程序名、参数、安装脚本都来自插件（`berth_tool_core::file_tools`），这里不写死任何工具。
+//! 命令名与事件名里的 `preview_tool` 是历史叫法，新旧版本互连要用，不改。
 
 use crate::call_steps::{TimedOutput, TimedSend};
 use std::io;
@@ -12,7 +12,6 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::app_error::AppCommandError;
 use crate::event_bridge::EventEmitter;
 use crate::platform::process::{collect_lines_lossy, tokio_command};
 use berth_tool_core::file_tools::{self, FileTool, Install, Latest};
@@ -21,8 +20,6 @@ use berth_tool_core::file_tools::{self, FileTool, Install, Latest};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PreviewToolsError {
-    #[error("no enabled plugin provides this file type")]
-    NoProvider,
     #[error("io error: {0}")]
     Io(String),
     #[error("command failed: {0}")]
@@ -227,19 +224,17 @@ fn emit_preview_install_event(
     );
 }
 
-/// Tauri command: run the preview plugin's installer, streaming progress as
+/// Tauri command: run the plugin's installer, streaming progress as
 /// `app://preview-tool-install` events tagged with `task_id`. The work lives in
 /// `install_preview_tool_core` so the web handler can share it with its own emitter.
 pub async fn install_preview_tool(
     task_id: String,
-    path: String,
-    tool_id: Option<String>,
+    tool_id: String,
     update: Option<bool>,
     emitter: crate::event_bridge::EventEmitter,
 ) -> Result<PreviewToolInfo, PreviewToolsError> {
     install_preview_tool_core(
         task_id,
-        path,
         tool_id,
         update.unwrap_or(false),
         &emitter,
@@ -331,12 +326,11 @@ pub async fn preview_tool_status(tool_id: String) -> Option<PreviewToolInfo> {
     Some(detect(&tool).await)
 }
 
-/// 为插件 `tool_id`（未给时取预览 `path` 这类文件的插件）运行其包内安装脚本，输出按行流成
+/// 为插件 `tool_id` 运行其包内安装脚本，输出按行流成
 /// `app://preview-tool-install` 事件。下载、校验、安装位置、PATH 都归脚本。
 pub async fn install_preview_tool_core(
     task_id: String,
-    path: String,
-    tool_id: Option<String>,
+    tool_id: String,
     update: bool,
     emitter: &EventEmitter,
 ) -> Result<PreviewToolInfo, PreviewToolsError> {
@@ -345,12 +339,8 @@ pub async fn install_preview_tool_core(
         emit_preview_install_event(emitter, &task_id, PreviewInstallEventKind::Failed, &msg);
         PreviewToolsError::CommandFailed(msg)
     };
-    let tool = match tool_id.as_deref() {
-        Some(id) => file_tools::installable(id)
-            .ok_or_else(|| fail(format!("plugin {id} declares no installable program")))?,
-        None => file_tools::provider_for(file_tools::PREVIEW, Path::new(&path))
-            .ok_or_else(|| fail(PreviewToolsError::NoProvider.to_string()))?,
-    };
+    let tool = file_tools::installable(&tool_id)
+        .ok_or_else(|| fail(format!("plugin {tool_id} declares no installable program")))?;
     let name = &tool.name;
     let manual = tool
         .homepage
@@ -561,58 +551,13 @@ async fn stream_install_or_kill_tree(
     Ok((Some(status), stdout_tail, stderr_tail))
 }
 
-// ─── Commands: live file preview (watch) ─────────────────────────────
-
-/// Start (or share, by ref-count) a long-lived watch HTTP preview server —
-/// started from the enabled plugin's `org.berth.preview` declaration — for an
-/// office file and return its loopback port. The preview tool drives its own
-/// SSE refresh, so it never races the agent's edits for the file on disk.
-/// See `crate::preview_watch`.
-/// Also starts forwarding the watch's own pushes (content / marks / goto) to
-/// the webview as `app://preview-watch-update`, so agent edits show before the
-/// disk flush, and returns the watch's latest marks for a remounting preview.
-pub async fn start_preview_watch(
-    root_path: String,
-    path: String,
-    emitter: crate::event_bridge::EventEmitter,
-) -> Result<crate::preview_watch::PreviewWatchStarted, AppCommandError> {
-    let mut started = crate::preview_watch::start_preview_watch_core(root_path, path).await?;
-    crate::preview_watch::ensure_update_pump(started.port, emitter);
-    started.marks = crate::preview_watch::last_marks(started.port);
-    Ok(started)
-}
-
-/// Release one reference to the watch preview for an office file; kills the
-/// server when the last viewer goes away.
-pub async fn stop_preview_watch(root_path: String, path: String) -> Result<(), AppCommandError> {
-    crate::preview_watch::stop_preview_watch_core(root_path, path)
-        .await
-        .map_err(Into::into)
-}
-
-/// Re-fetch the current preview HTML of a live preview server by
-/// port (server-side GET of the loopback origin). The desktop preview moved
-/// from a visible child WebView to a sandboxed srcdoc document, so refreshes
-/// pull a fresh snapshot instead of reloading the loopback page in place.
-/// `start_preview_watch` already returns the first snapshot; this covers
-/// subsequent refreshes (watch SSE / file-change driven).
-pub async fn preview_watch_refresh_html(port: u16) -> Result<String, AppCommandError> {
-    crate::preview_watch::preview_watch_html_core(port)
-        .await
-        .map_err(Into::into)
-}
-
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
-        install_preview_tool(core, task_id: String, path: String, tool_id: Option<String>, update: Option<bool>) =>
-            install_preview_tool(task_id, path, tool_id, update, core.emitter.clone());
-        start_preview_watch(core, root_path: String, path: String) =>
-            start_preview_watch(root_path, path, core.emitter.clone());
+        install_preview_tool(core, task_id: String, tool_id: String, update: Option<bool>) =>
+            install_preview_tool(task_id, tool_id, update, core.emitter.clone());
         tool_update_check(core, tool_id: String) => tool_update_check(tool_id);
         preview_tool_status(core, tool_id: String) => async { Ok::<_, crate::app_error::AppCommandError>(preview_tool_status(tool_id).await) };
-        stop_preview_watch(core, root_path: String, path: String) => stop_preview_watch(root_path, path);
-        preview_watch_refresh_html(core, port: u16) => preview_watch_refresh_html(port);
     }
 }
 
@@ -638,7 +583,6 @@ mod tests {
                 "id": "fixture",
                 "identity": { "name": "Fixture" },
                 "extensions": {
-                    "org.berth.preview": { "extensions": ["fx"], "argv": ["watch", "{file}"], "protocol": "watch/1" },
                     "org.berth.install": {
                         "bin": "berth-fixture-not-on-path",
                         "paths": { "unix": [bin.to_string_lossy()] },
@@ -664,7 +608,7 @@ mod tests {
         )
         .unwrap();
 
-        // 只声明程序、不接入预览的包（如 Agent）也能按 id 查到。
+        // 只声明程序、不带安装脚本的包（如 Agent）也能按 id 查到。
         let agent = home.path().join("tools/agentish");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(
@@ -685,24 +629,7 @@ mod tests {
         std::env::set_var("BERTH_HOME", home.path());
         let info = install_preview_tool_core(
             "t".into(),
-            "doc.fx".into(),
-            None,
-            false,
-            &EventEmitter::Noop,
-        )
-        .await;
-        let missing = install_preview_tool_core(
-            "t".into(),
-            "doc.txt".into(),
-            None,
-            false,
-            &EventEmitter::Noop,
-        )
-        .await;
-        let by_id = install_preview_tool_core(
-            "t".into(),
-            String::new(),
-            Some("fixture".into()),
+            "fixture".into(),
             false,
             &EventEmitter::Noop,
         )
@@ -710,8 +637,7 @@ mod tests {
         let agentish = file_tools::installable("agentish");
         let unknown_id = install_preview_tool_core(
             "t".into(),
-            String::new(),
-            Some("nope".into()),
+            "nope".into(),
             false,
             &EventEmitter::Noop,
         )
@@ -724,11 +650,6 @@ mod tests {
         assert!(info.installed);
         assert_eq!(info.version.as_deref(), Some("9.9"));
         assert_eq!(info.path.as_deref(), Some(bin.to_string_lossy().as_ref()));
-        assert!(missing
-            .unwrap_err()
-            .to_string()
-            .contains("no enabled plugin"));
-        assert_eq!(by_id.unwrap().version.as_deref(), Some("9.9"));
         let agentish = agentish.expect("install-only package is installable");
         assert_eq!(agentish.name, "Agentish");
         let agentish = detect(&agentish).await;

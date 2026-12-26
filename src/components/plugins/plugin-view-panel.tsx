@@ -205,6 +205,7 @@ export function PluginViewPanel({
           tabs={list.filters.map((item) => ({
             id: item.id,
             label: item.title,
+            icon: item.icon,
           }))}
           // 没选过筛选时插件按第一个渲染。
           value={filter ?? list.filters[0].id}

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use berth_control_proto::{FindParams, FoundTerminal};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 
@@ -46,6 +47,8 @@ pub(super) fn handle_of(entry: &Value) -> String {
 /// 调用者所在位置，用来认出自己和当前工作区；操作别的设备时两者都没有意义。
 #[derive(Default)]
 struct Here {
+    /// 操作别的设备时的设备名，写进短名里，回传时直接认得。
+    device: Option<String>,
     own_ref: Option<String>,
     cwd: Option<String>,
 }
@@ -53,12 +56,18 @@ struct Here {
 impl Here {
     fn new(device: &Option<String>) -> Self {
         if device.is_some() {
-            return Self::default();
+            return Self { device: device.clone(), ..Self::default() };
         }
         Self {
+            device: None,
             own_ref: std::env::var("BERTH_TARGET_REF").ok(),
             cwd: current_dir().ok(),
         }
+    }
+
+    /// 别的设备上的写成 `设备/项目:编号`。
+    fn name(&self, handle: &str) -> String {
+        self.device.as_ref().map_or_else(|| handle.to_owned(), |device| format!("{device}/{handle}"))
     }
 
     fn is_self(&self, entry: &Value) -> bool {
@@ -166,11 +175,17 @@ fn find<'a>(
         return only(others).unwrap_or(Err(Miss::None));
     }
     let query = target.to_lowercase();
-    let has = |text: &str| text.to_lowercase().contains(&query);
+    // 每个词都要对上，各词可以落在不同的地方。
+    let all_words = |entry: &Value, agent: &str| {
+        let texts = ["title", "cwd", "project_name"].map(|key| field(entry, key).to_lowercase());
+        let agent = agent.to_lowercase();
+        let mut words = query.split_whitespace().peekable();
+        words.peek().is_some() && words.all(|word| agent.contains(word) || texts.iter().any(|text| text.contains(word)))
+    };
     let by_name = others
         .iter()
         .copied()
-        .filter(|e| ["title", "cwd", "project_name"].iter().any(|key| has(field(e, key))))
+        .filter(|entry| all_words(entry, ""))
         .collect();
     if let Some(found) = only(by_name) {
         return found;
@@ -180,7 +195,8 @@ fn find<'a>(
         .copied()
         .filter(|entry| {
             previews.get(field(entry, "target_ref")).is_some_and(|preview| {
-                has(&preview.agent) || (!for_input && has(&preview.last_line))
+                all_words(entry, &preview.agent)
+                    || (!for_input && preview.last_line.to_lowercase().contains(&query))
             })
         })
         .collect();
@@ -209,7 +225,7 @@ fn describe(entries: &[&Value], previews: &Previews, here: &Here) -> String {
         .iter()
         .zip(handles(entries))
         .map(|(entry, handle)| {
-            let mut line = format!("- {handle}");
+            let mut line = format!("- {}", here.name(&handle));
             let preview = previews.get(field(entry, "target_ref"));
             let state = preview.map_or(field(entry, "status"), |preview| preview.state.as_str());
             let own = if here.is_self(entry) { "SELF, " } else { "" };
@@ -231,7 +247,7 @@ fn describe(entries: &[&Value], previews: &Previews, here: &Here) -> String {
 async fn remote(device: &str, args: &[&str]) -> Result<Value, String> {
     let mut args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     args.push("--json".to_owned());
-    let out = crate::mesh_ops::run_remote_terminal_cli(device, args, false)
+    let out = crate::mesh_ops::run_remote_terminal_reusing(device, args)
         .await
         .map_err(|error| error.message)?;
     let (stdout, stderr) = (out.stdout.trim(), out.stderr.trim());
@@ -335,12 +351,86 @@ struct Target {
     handle: String,
 }
 
+fn is_handle(target: &str) -> bool {
+    target.rsplit_once(':').is_some_and(|(project, pane)| !project.is_empty() && pane.parse::<u32>().is_ok())
+}
+
+/// `设备/项目:编号` → 设备与短名；`/` 开头的是项目路径。
+fn split_device(target: &str) -> Option<(&str, &str)> {
+    target.split_once('/').filter(|(device, handle)| !device.is_empty() && is_handle(handle))
+}
+
+/// 能不能拿去全部设备上找。编号、短名、引用说的是确切的一个，找不到就是没有，不能退成模糊匹配。
+fn is_keyword(target: &str) -> bool {
+    !(is_handle(target)
+        || target.starts_with("v1.")
+        || target.parse::<u64>().is_ok()
+        || matches!(target, "other" | "auto"))
+}
+
+/// 宿主找到的终端该去哪台设备、用什么写法找；定不下来为 `None`。
+fn locate(hits: &[FoundTerminal], query: &str) -> Option<(Option<String>, String)> {
+    let first = hits.first()?;
+    if let ([_], Some(handle)) = (hits, &first.handle) {
+        return Some((first.device.clone(), handle.clone()));
+    }
+    // 旧版节点不报编号：都在同一台上，就去那台用剩下的词找。
+    let device = first.device.as_ref()?;
+    if !hits.iter().all(|hit| hit.handle.is_none() && hit.device.as_ref() == Some(device)) {
+        return None;
+    }
+    let name = device.to_lowercase();
+    let rest: Vec<&str> = query.split_whitespace().filter(|word| !name.contains(&word.to_lowercase())).collect();
+    Some((Some(device.clone()), if rest.is_empty() { "other".to_owned() } else { rest.join(" ") }))
+}
+
+/// 本工作区里没有：让宿主在本机其他项目和其他设备上找。`miss` 是本机没找到的说法。
+async fn resolve_elsewhere(args: &Value, query: &str, miss: String, for_input: bool) -> Result<Target, String> {
+    let params = FindParams {
+        find: query.to_owned(),
+        own_ref: std::env::var("BERTH_TARGET_REF").ok(),
+        ..Default::default()
+    };
+    let found = match super::list::ask(params).await {
+        Ok(found) => found,
+        Err(error) => return Err(format!("{miss}\nOther devices were not searched: {error}")),
+    };
+    if let Some((device, target)) = locate(&found.terminals, query) {
+        return resolve_on(args, device, &target, for_input).await.map_err(|(error, _)| error);
+    }
+    if found.terminals.is_empty() {
+        // 没找到的来源（离线的设备等）写在宿主的最后一行。
+        let missed = found.text.lines().find(|line| line.starts_with("Not searched: ")).unwrap_or_default();
+        return Err(format!("{miss}\n{missed}").trim_end().to_owned());
+    }
+    let lines: Vec<&str> = found.terminals.iter().take(MAX_PREVIEWS).map(|hit| hit.line.as_str()).collect();
+    Err(format!("`{query}` matches {} terminals; add a word or use one of these:\n{}", found.terminals.len(), lines.join("\n")))
+}
+
 async fn resolve(args: &Value, for_input: bool) -> Result<Target, String> {
     let target = opt_str(args, "target").ok_or("`target` is required")?;
     let target = target.strip_prefix("terminal:").unwrap_or(&target);
-    let device = opt_str(args, "device");
+    let (device, target) = match (opt_str(args, "device"), split_device(target)) {
+        (None, Some((device, handle))) => (Some(device.to_owned()), handle),
+        (Some(device), Some((named, handle))) if named == device => (Some(device), handle),
+        (device, _) => (device, target),
+    };
+    let anywhere = device.is_none() && is_keyword(target);
+    match resolve_on(args, device, target, for_input).await {
+        Err((miss, true)) if anywhere => resolve_elsewhere(args, target, miss, for_input).await,
+        found => found.map_err(|(error, _)| error),
+    }
+}
+
+/// 在一台设备上找。错误里的标记表示一个都没有对上。
+async fn resolve_on(
+    args: &Value,
+    device: Option<String>,
+    target: &str,
+    for_input: bool,
+) -> Result<Target, (String, bool)> {
     let here = Here::new(&device);
-    let entries = fetch(&device).await?;
+    let entries = fetch(&device).await.map_err(|error| (error, false))?;
     let mut previews = Previews::new();
     let mut found = find(&entries, target, &here, &previews, for_input);
     if let Err(miss) = &found {
@@ -352,21 +442,33 @@ async fn resolve(args: &Value, for_input: bool) -> Result<Target, String> {
         found = find(&entries, target, &here, &previews, for_input);
     }
     let entry = found.map_err(|miss| match miss {
-        Miss::None => format!(
-            "no running terminal matches `{target}`. Available:\n{}",
-            describe(&here.workspace(&entries), &previews, &here)
+        Miss::None => (
+            format!(
+                "no running terminal matches `{target}`. Available:\n{}",
+                describe(&here.workspace(&entries), &previews, &here)
+            ),
+            true,
         ),
-        Miss::Many(hits) => format!(
-            "`{target}` matches {} terminals; retry with one of these handles:\n{}",
-            hits.len(),
-            describe(&hits, &previews, &here)
+        Miss::Many(hits) => (
+            format!(
+                "`{target}` matches {} terminals; retry with one of these handles:\n{}",
+                hits.len(),
+                describe(&hits, &previews, &here)
+            ),
+            false,
         ),
     })?;
-    let handle = handle_of(entry);
+    let handle = here.name(&handle_of(entry));
     if for_input && here.is_self(entry) && opt_bool(args, "allowSelf") != Some(true) {
-        return Err(format!(
-            "{handle} is your own terminal; pass allowSelf=true if you really mean it"
-        ));
+        let error = format!("{handle} is your own terminal; pass allowSelf=true if you really mean it");
+        return Err((error, false));
+    }
+    if field(entry, "target_ref").is_empty() {
+        let reason = match &device {
+            Some(device) => format!("{device} runs an older Berth that cannot operate it; update it with `berth mesh update {device}`"),
+            None => "it is a leftover whose owner is unknown".to_owned(),
+        };
+        return Err((format!("{handle} was found but cannot be used: {reason}"), false));
     }
     Ok(Target { device, target_ref: field(entry, "target_ref").to_owned(), handle })
 }
@@ -559,8 +661,8 @@ pub(super) async fn send(args: &Value) -> Result<String, String> {
 }
 
 pub(super) fn definitions() -> Vec<Value> {
-    let target = json!({ "type": "string", "description": "Handle (`proj:3`), pane number in this workspace (`3`), a keyword from its title, directory or agent (`dev`, `codex`), or `other` when only one other terminal is running. No match or several matches return the candidates." });
-    let device = json!({ "type": "string", "description": "Optional target mesh device name or node_id (omit for local machine; requires controller role)." });
+    let target = json!({ "type": "string", "description": "Handle (`proj:3`, or `device/proj:3` on another device), pane number in this workspace (`3`), keywords (`dev`, `macmini claude`), or `other` when only one other terminal is running. Keywords are tried in this workspace first, then in all projects and devices. No match or several matches return the candidates." });
+    let device = json!({ "type": "string", "description": "Look only on this mesh device (name or node_id). Requires controller role." });
     let grep = json!({ "type": "string", "description": "Case-insensitive regex; return only matching lines with context." });
     let context = json!({ "type": "integer", "minimum": 0, "maximum": 20, "description": "Lines around each `grep` match (default 2)." });
     vec![
@@ -625,7 +727,7 @@ mod tests {
     }
 
     fn here() -> Here {
-        Here { own_ref: Some("v1.1.1".into()), cwd: Some("/demo".into()) }
+        Here { device: None, own_ref: Some("v1.1.1".into()), cwd: Some("/demo".into()) }
     }
 
     fn preview(target_ref: &str, agent: &str, last_line: &str) -> Previews {
@@ -653,6 +755,8 @@ mod tests {
             // 编号与关键词只在当前工作区里找，别的项目的同名终端不算。
             ("2", "v1.1.2"),
             ("DEV", "v1.1.2"),
+            // 几个词可以分别落在标题和目录上。
+            ("web pnpm", "v1.1.2"),
         ] {
             assert_eq!(found(target, &none, true).as_deref(), Some(expected), "{target}");
         }
@@ -661,11 +765,50 @@ mod tests {
     }
 
     #[test]
+    fn only_keywords_are_searched_on_all_devices() {
+        for exact in ["3", "demo:3", "/p/demo:3", "v1.abc", "other", "auto"] {
+            assert!(!is_keyword(exact), "{exact}");
+        }
+        assert!(is_keyword("macmini claude") && is_keyword("dev"));
+        assert_eq!(split_device("macmini/小工具:9"), Some(("macmini", "小工具:9")));
+        for local in ["demo:3", "/p/demo:3", "src/web", "/p/demo"] {
+            assert_eq!(split_device(local), None, "{local}");
+        }
+    }
+
+    #[test]
+    fn a_search_hit_is_used_only_when_it_is_the_one() {
+        let hit = |device: Option<&str>, handle: Option<&str>| FoundTerminal {
+            device: device.map(str::to_owned),
+            handle: handle.map(str::to_owned),
+            line: String::new(),
+        };
+        let at = |device: Option<&str>, target: &str| Some((device.map(str::to_owned), target.to_owned()));
+        assert_eq!(locate(&[], "x"), None);
+        assert_eq!(locate(&[hit(None, Some("a:1"))], "x"), at(None, "a:1"));
+        assert_eq!(locate(&[hit(Some("mac"), Some("a:1"))], "mac x"), at(Some("mac"), "a:1"));
+        assert_eq!(locate(&[hit(None, Some("a:1")), hit(Some("mac"), Some("a:1"))], "x"), None);
+        // 旧版节点：去那台用设备名以外的词找。
+        let old = || hit(Some("mac"), None);
+        assert_eq!(locate(&[old(), old()], "Mac 小工具 pi"), at(Some("mac"), "小工具 pi"));
+        assert_eq!(locate(&[old()], "mac"), at(Some("mac"), "other"));
+        assert_eq!(locate(&[old(), hit(Some("vps"), None)], "x"), None);
+    }
+
+    #[test]
+    fn handles_on_another_device_carry_its_name() {
+        let entries = entries();
+        let there = Here::new(&Some("macmini".into()));
+        assert!(describe(&[&entries[1]], &Previews::new(), &there).starts_with("- macmini/demo:2 "));
+    }
+
+    #[test]
     fn output_text_never_decides_where_input_goes() {
         let previews = preview("v1.1.3", "codex", "listening on 3000");
         assert_eq!(found("codex", &previews, true).as_deref(), Some("v1.1.3"));
         assert_eq!(found("3000", &previews, false).as_deref(), Some("v1.1.3"));
         assert_eq!(found("listening", &previews, true), None);
+        assert_eq!(found("demo codex", &previews, true).as_deref(), Some("v1.1.3"));
     }
 
     #[test]

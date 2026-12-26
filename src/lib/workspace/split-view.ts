@@ -289,7 +289,7 @@ export function solveSplitLayout(
   }
 }
 
-/** 将分隔线增量应用到一个 handle 两侧的相邻 pane。 */
+/** 将分隔线增量应用到一个 handle 两侧的相邻 pane；收起的 pane 没有宽度可让，越过它找下一个。 */
 export function resizeSplitLayout(
   sizes: readonly number[],
   bounds: readonly SplitPaneBounds[],
@@ -299,8 +299,11 @@ export function resizeSplitLayout(
   const next = sizes.map((size, index) =>
     clamp(finiteOr(size, 0), bounds[index]?.min ?? 0, bounds[index]?.max ?? 0)
   )
-  const leftIndex = handleIndex
-  const rightIndex = handleIndex + 1
+  let leftIndex = handleIndex
+  let rightIndex = handleIndex + 1
+  while (leftIndex > 0 && bounds[leftIndex]?.collapsed) leftIndex -= 1
+  while (rightIndex < sizes.length - 1 && bounds[rightIndex]?.collapsed)
+    rightIndex += 1
   if (!bounds[leftIndex] || !bounds[rightIndex] || !Number.isFinite(delta)) {
     return next
   }

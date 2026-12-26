@@ -22,6 +22,9 @@ pub(super) struct Screen {
     screenshot: Option<PathBuf>,
     screenshot_error: Option<String>,
     page: Option<Page>,
+    /// 页面回话了，但自己出错。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_error: Option<String>,
     /// 问不到窗口的原因。
     error: Option<String>,
 }
@@ -148,7 +151,7 @@ impl Screen {
 
     /// 页面给的最近操作；拿不到时说明原因。
     pub(super) fn into_timeline(self) -> Result<Vec<Action>, String> {
-        match (self.page, self.error) {
+        match (self.page, self.error.or(self.page_error)) {
             (Some(page), _) => Ok(page.timeline),
             (None, Some(error)) => Err(error),
             (None, None) => Err("the page did not answer".to_owned()),
@@ -177,7 +180,8 @@ impl Screen {
             (None, reason) => format!("no screenshot: {}", reason.as_deref().unwrap_or("unknown reason")),
         };
         let Some(page) = &self.page else {
-            return format!("window: the page did not answer, so it may be frozen or closed\n  {shot}");
+            let reason = self.page_error.as_deref().unwrap_or("the page did not answer, so it may be frozen or closed");
+            return format!("window: {reason}\n  {shot}");
         };
         let kind = if page.desktop { "desktop window" } else { "browser page" };
         let hidden = if page.visible { "" } else { ", in the background" };
@@ -265,6 +269,8 @@ mod tests {
         let frozen: Screen = serde_json::from_value(json!({ "screenshot": null, "screenshotError": "the window is hidden", "page": null })).unwrap();
         let text = frozen.render();
         assert!(text.contains("did not answer") && text.contains("no screenshot: the window is hidden"), "{text}");
+        let broken: Screen = serde_json::from_value(json!({ "page": null, "pageError": "TypeError: boom" })).unwrap();
+        assert!(broken.render().starts_with("window: TypeError: boom"));
         let old = Screen { error: Some("too old".into()), ..Screen::default() };
         assert!(old.render().contains("! too old"));
     }

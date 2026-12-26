@@ -116,35 +116,6 @@ export function formatPriceTag(
   return suffix ? `${prefix}/${suffix}` : prefix
 }
 
-/** 延迟色块颜色类：丢包红、`< 80ms` 绿、`80..200ms` 黄、`>= 200ms` 橙红。 */
-export function rttBlockClass(rttMs: number | null): string {
-  if (rttMs == null) return "bg-destructive/85"
-  if (rttMs < 80) return "bg-emerald-500"
-  if (rttMs < 200) return "bg-amber-500"
-  return "bg-orange-500"
-}
-
-/** 延迟数值文字颜色类。 */
-export function rttToneClass(rttMs: number | null): string {
-  if (rttMs == null) return "text-destructive"
-  if (rttMs < 80) return "text-emerald-600 dark:text-emerald-400"
-  if (rttMs < 200) return "text-amber-600 dark:text-amber-400"
-  return "text-orange-600 dark:text-orange-400"
-}
-
-/** 丢包色块颜色类：通为绿，丢包为红。 */
-export function lossBlockClass(rttMs: number | null): string {
-  return rttMs == null ? "bg-destructive/85" : "bg-emerald-500/85"
-}
-
-/** 流量配额进度条颜色类。 */
-export function quotaBarClass(usedPct: number): string {
-  if (usedPct >= 95) return "bg-destructive"
-  if (usedPct >= 85) return "bg-orange-500"
-  if (usedPct >= 70) return "bg-amber-500"
-  return "bg-emerald-500"
-}
-
 /** 字节数按 GB / TB 拆分，便于前端表单编辑。 */
 export function splitBytesToQuotaInput(bytes?: number | null): {
   value: string
@@ -175,7 +146,7 @@ export function quotaInputToBytes(
   return Math.round(num * factor)
 }
 
-/** 紧凑字节格式化（与概览页风格一致）。 */
+/** 紧凑字节格式化。 */
 export function formatBytes(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) return "—"
   const units = ["B", "KB", "MB", "GB", "TB"]
@@ -186,11 +157,4 @@ export function formatBytes(n: number | null | undefined): string {
     i += 1
   }
   return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`
-}
-
-/** 格式化采样时刻 `HH:MM:SS`。 */
-export function formatSampleTime(atMs: number): string {
-  const d = new Date(atMs)
-  const pad = (n: number) => String(n).padStart(2, "0")
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }

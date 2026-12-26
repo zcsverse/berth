@@ -21,48 +21,11 @@ pub async fn get_folder_core(db: &AppDatabase, folder_id: i32) -> Result<FolderD
         .ok_or_else(|| DbError::Migration(format!("Folder {} not found", folder_id)))
 }
 
-pub async fn load_folder_history_core(
-    db: &AppDatabase,
-) -> Result<Vec<FolderHistoryEntry>, AppCommandError> {
-    // 列表只暴露仍存在的目录；历史记录保留，不改数据库。
-    folder_service::list_folders(&db.conn)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .filter(|row| PathBuf::from(&row.path).is_dir())
-                .collect()
-        })
-        .map_err(AppCommandError::from)
-}
-
 pub async fn add_folder_to_history_core(
     db: &AppDatabase,
     path: String,
 ) -> Result<FolderHistoryEntry, DbError> {
     folder_service::add_folder(&db.conn, &path).await
-}
-
-pub async fn remove_folder_from_history_core(
-    db: &AppDatabase,
-    path: String,
-) -> Result<(), AppCommandError> {
-    folder_service::remove_folder(&db.conn, &path)
-        .await
-        .map_err(AppCommandError::from)
-}
-
-pub async fn list_open_folders_core(
-    db: &AppDatabase,
-) -> Result<Vec<FolderHistoryEntry>, AppCommandError> {
-    // 列表只暴露仍存在的目录；历史记录保留，不改数据库。
-    folder_service::list_open_folders(&db.conn)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .filter(|row| PathBuf::from(&row.path).is_dir())
-                .collect()
-        })
-        .map_err(AppCommandError::from)
 }
 
 pub async fn list_open_folder_details_core(
@@ -161,9 +124,6 @@ pub async fn remove_folder_from_workspace_core(
     folder_id: i32,
     terminal_manager: Option<&crate::terminal::manager::TerminalSessionManager>,
 ) -> Result<(), AppCommandError> {
-    // Capture the folder path before flipping it closed, so we can stop any
-    // office watch preview servers rooted under it — belt-and-suspenders over
-    // the frontend's per-tab unmount teardown.
     let folder = folder_service::get_folder_by_id(&db.conn, folder_id)
         .await
         .map_err(AppCommandError::from)?
@@ -231,7 +191,6 @@ pub async fn remove_folder_from_workspace_core(
         .map_err(DbError::from)
         .map_err(AppCommandError::from)?;
 
-    crate::preview_watch::stop_preview_watches_under_root(&source_path);
     Ok(())
 }
 
@@ -410,12 +369,6 @@ pub async fn rename_worktree_core(
     Ok(detail)
 }
 
-pub async fn reorder_folders_core(db: &AppDatabase, ids: Vec<i32>) -> Result<(), AppCommandError> {
-    folder_service::reorder_folders(&db.conn, ids)
-        .await
-        .map_err(AppCommandError::from)
-}
-
 pub async fn update_folder_alias_core(
     db: &AppDatabase,
     folder_id: i32,
@@ -439,17 +392,6 @@ pub async fn update_folder_alias_core(
     .ok_or_else(|| AppCommandError::not_found("Folder not found"))
 }
 
-pub async fn update_folder_default_agent_core(
-    db: &AppDatabase,
-    folder_id: i32,
-    default_agent_type: Option<crate::models::agent::AgentType>,
-) -> Result<FolderDetail, AppCommandError> {
-    folder_service::update_folder_default_agent(&db.conn, folder_id, default_agent_type)
-        .await
-        .map_err(AppCommandError::from)?
-        .ok_or_else(|| AppCommandError::not_found("Folder not found"))
-}
-
 // ---------------------------------------------------------------------------
 
 pub async fn get_folder(
@@ -458,23 +400,6 @@ pub async fn get_folder(
 ) -> Result<FolderDetail, DbError> {
     let db = &core.db;
     get_folder_core(db, folder_id).await
-}
-
-pub async fn load_folder_history(
-    core: &crate::Core,
-) -> Result<Vec<FolderHistoryEntry>, AppCommandError> {
-    let db = &core.db;
-    load_folder_history_core(db).await
-}
-
-pub async fn remove_folder_from_history(
-    core: &crate::Core,
-    path: String,
-) -> Result<(), AppCommandError> {
-    let db = &core.db;
-    remove_folder_from_history_core(db, path).await?;
-    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
-    Ok(())
 }
 
 pub async fn list_open_folder_details(
@@ -597,14 +522,6 @@ pub async fn list_project_members(
     Ok(members)
 }
 
-pub async fn reorder_folders(
-    core: &crate::Core,
-    ids: Vec<i32>,
-) -> Result<(), AppCommandError> {
-    let db = &core.db;
-    reorder_folders_core(db, ids).await
-}
-
 pub async fn update_folder_alias(
     core: &crate::Core,
     folder_id: i32,
@@ -616,21 +533,6 @@ pub async fn update_folder_alias(
     let folder = update_folder_alias_core(db, folder_id, alias, update_alias, pinned).await?;
     crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
     Ok(folder)
-}
-
-pub async fn update_folder_default_agent(
-    core: &crate::Core,
-    folder_id: i32,
-    default_agent_type: Option<crate::models::agent::AgentType>,
-) -> Result<FolderDetail, AppCommandError> {
-    let db = &core.db;
-    update_folder_default_agent_core(db, folder_id, default_agent_type).await
-}
-
-pub async fn create_folder_directory(
-    path: String,
-) -> Result<(), AppCommandError> {
-    std::fs::create_dir_all(&path).map_err(AppCommandError::io)
 }
 
 /// Resolve where `branch` is checked out and which registered folder owns that
@@ -719,8 +621,6 @@ pub async fn resolve_worktree_folder(
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
         get_folder(core, folder_id: i32) => get_folder(&core, folder_id);
-        load_folder_history(core) => load_folder_history(&core);
-        remove_folder_from_history(core, path: String) => remove_folder_from_history(&core, path);
         list_open_folder_details(core) => list_open_folder_details(&core);
         list_all_folder_details(core) => list_all_folder_details(&core);
         open_folder(core, path: String) => open_folder(&core, path);
@@ -730,10 +630,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         remove_folder_from_workspace(core, folder_id: i32, delete_worktree: Option<bool>, force: Option<bool>) => remove_folder_from_workspace(&core, folder_id, delete_worktree, force);
         rename_worktree(core, folder_id: i32, name: String) => rename_worktree(&core, folder_id, name);
         list_project_members(core, project_ids: Vec<i32>) => list_project_members(&core, project_ids);
-        reorder_folders(core, ids: Vec<i32>) => reorder_folders(&core, ids);
         update_folder_alias(core, folder_id: i32, alias: Option<String>, update_alias: Option<bool>, pinned: Option<bool>) => update_folder_alias(&core, folder_id, alias, update_alias, pinned);
-        update_folder_default_agent(core, folder_id: i32, default_agent_type: Option<crate::models::agent::AgentType>) => update_folder_default_agent(&core, folder_id, default_agent_type);
-        create_folder_directory(core, path: String) => create_folder_directory(path);
         resolve_worktree_folder(core, repo_path: String, branch: String) => resolve_worktree_folder(&core, repo_path, branch);
     }
 }
@@ -746,7 +643,6 @@ mod tests {
 
     use super::*;
     use crate::db::test_helpers::fresh_in_memory_db;
-    use crate::models::agent::AgentType;
 
     #[tokio::test]
     async fn forget_project_preserves_disk_files_and_readd_identity() {
@@ -852,29 +748,12 @@ mod tests {
             .expect("add 2nd");
         assert_eq!(first.id, second.id, "duplicate path must reuse id");
 
-        let history = load_folder_history_core(&db).await.expect("history");
+        let history = folder_service::list_folders(&db.conn).await.expect("history");
         // 比返回的 path：服务端会规范化路径，macOS 上 /var 是 /private/var 的软链。
         assert_eq!(
             history.iter().filter(|f| f.path == first.path).count(),
             1,
             "no duplicate rows for same path"
-        );
-    }
-
-    #[tokio::test]
-    async fn remove_folder_from_history_core_soft_deletes() {
-        let db = fresh_in_memory_db().await;
-        let path = "/tmp/codeg-remove-test".to_string();
-        add_folder_to_history_core(&db, path.clone())
-            .await
-            .expect("add");
-        remove_folder_from_history_core(&db, path.clone())
-            .await
-            .expect("remove");
-        let history = load_folder_history_core(&db).await.expect("history");
-        assert!(
-            history.iter().all(|f| f.path != path),
-            "soft-deleted folder must not appear in list"
         );
     }
 
@@ -1030,22 +909,5 @@ mod tests {
             Some(root.id),
             "plain open_folder must preserve an existing worktree parent"
         );
-    }
-
-    #[tokio::test]
-    async fn update_folder_default_agent_core_set_then_clear() {
-        let db = fresh_in_memory_db().await;
-        let entry = add_folder_to_history_core(&db, "/tmp/codeg-agent-test".into())
-            .await
-            .expect("add");
-        let set =
-            update_folder_default_agent_core(&db, entry.id, Some(AgentType::new("claude_code")))
-                .await
-                .expect("set agent");
-        assert_eq!(set.default_agent_type, Some(AgentType::new("claude_code")));
-        let cleared = update_folder_default_agent_core(&db, entry.id, None)
-            .await
-            .expect("clear agent");
-        assert_eq!(cleared.default_agent_type, None);
     }
 }

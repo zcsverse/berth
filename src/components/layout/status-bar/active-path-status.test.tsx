@@ -6,6 +6,7 @@ import {
   getRelativeOrCleanPath,
 } from "@/components/layout/status-bar/active-path-status"
 import { useDiffOverviewStatusStore } from "@/lib/files/diff-overview-status"
+import { useAppUiStore } from "@/stores/app-ui-store"
 
 const layoutMocks = vi.hoisted(() => ({
   activeWorkspaceTab: null as unknown,
@@ -150,7 +151,7 @@ describe("ActivePathStatus component", () => {
     render(<ActivePathStatus />)
 
     expect(screen.getByText("MyRepo")).toBeTruthy()
-    expect(screen.getByText("src/App.tsx")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "src/App.tsx" })).toBeTruthy()
     expect(screen.getByTestId("active-location-status")).toHaveAttribute(
       "title",
       "/home/user/repo/src/App.tsx"
@@ -214,7 +215,7 @@ describe("ActivePathStatus component", () => {
 
     render(<ActivePathStatus part="path" />)
 
-    expect(screen.getByText("src/App.tsx")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "src/App.tsx" })).toBeTruthy()
     expect(screen.queryByText(/claude/)).toBeNull()
   })
 
@@ -249,30 +250,36 @@ describe("ActivePathStatus component", () => {
     expect(screen.getByText("location.settings")).toBeTruthy()
   })
 
-  it("directly copies item absolute path on click", async () => {
+  it("writes the whole path as folders and name, and locates it on click", async () => {
     const user = userEvent.setup()
-    const writeTextSpy = vi.fn().mockResolvedValue(undefined)
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText: writeTextSpy },
-      configurable: true,
-      writable: true,
-    })
+    layoutMocks.activeWorkspaceTab = { kind: "file", id: "f-1" }
+    const path = "/home/user/repo/src/components/tabs/item.tsx"
+    fileStoreMocks.fileTabs = [{ id: "f-1", path, title: "item.tsx" }]
+    appWorkspaceMocks.activeFolderId = 1
 
+    render(<ActivePathStatus />)
+
+    const button = screen.getByRole("button", {
+      name: "src/components/tabs/item.tsx",
+    })
+    expect(button.textContent).toBe("src › components › tabs › item.tsx")
+    expect(button).toHaveAttribute("title", path)
+
+    await user.click(button)
+    expect(useAppUiStore.getState().pendingRevealPath).toBe(
+      "src/components/tabs/item.tsx"
+    )
+  })
+
+  it("is plain text when the file can be located neither in the tree nor on this machine", () => {
     layoutMocks.activeWorkspaceTab = { kind: "file", id: "f-1" }
     fileStoreMocks.fileTabs = [
-      { id: "f-1", path: "/home/user/repo/src/App.tsx", title: "App.tsx" },
+      { id: "f-1", path: "/home/user/notes/a.md", title: "a.md" },
     ]
 
     render(<ActivePathStatus />)
 
-    const pathBtn = screen.getByRole("button", { name: "src/App.tsx" })
-    expect(pathBtn).toHaveAttribute(
-      "title",
-      'copyAbsolutePathHint:{"path":"/home/user/repo/src/App.tsx"}'
-    )
-    await user.click(pathBtn)
-
-    expect(writeTextSpy).toHaveBeenCalledWith("/home/user/repo/src/App.tsx")
+    expect(screen.getByRole("button", { name: "~/notes/a.md" })).toBeDisabled()
   })
 
   it("renders diff overview badge and line count stats in the bottom status bar", async () => {

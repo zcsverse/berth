@@ -8,10 +8,7 @@ mod project;
 mod reader;
 
 pub use project::{
-    list_project_agent_sessions_core, project_token_usage, TokenUsageRow,
-};
-pub use project::{
-    build_agent_parser, forget_project_index, ProjectAgentSessionDbCursor,
-    ProjectAgentSessionDbIdentity,
+    build_agent_parser, forget_project_index, list_project_agent_sessions_core,
+    ProjectAgentSessionDbCursor, ProjectAgentSessionDbIdentity,
 };
 pub use reader::*;

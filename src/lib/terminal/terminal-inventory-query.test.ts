@@ -31,6 +31,7 @@ import {
   getTerminalInventoryQueryState,
   getTerminalInventorySnapshot,
   refreshTerminalInventory,
+  rereadInventoryAfterChange,
   subscribeTerminalInventory,
 } from "./terminal-inventory-query"
 
@@ -232,7 +233,79 @@ describe("device inventory authority", () => {
   })
 })
 
+describe("一台设备卡住时", () => {
+  const remote = descriptor("device-t")
+  const deviceRead = (descriptors: TerminalDescriptor[]) => ({
+    descriptors,
+    authoritative: [3],
+  })
+  const ids = (list: TerminalDescriptor[]) => list.map((d) => d.terminalId)
+
+  /** 先正常读一轮，再让设备那边挂起；返回放行函数。 */
+  async function stallDevice() {
+    api.listTerminalSessions.mockResolvedValue([descriptor("t1")])
+    transport.listDeviceTerminals.mockResolvedValueOnce(deviceRead([remote]))
+    await refreshTerminalInventory()
+    let release!: (value: ReturnType<typeof deviceRead>) => void
+    transport.listDeviceTerminals.mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve
+      })
+    )
+    return release
+  }
+
+  it("本机清单先发布，设备终端沿用上一轮且不作准", async () => {
+    const release = await stallDevice()
+    api.listTerminalSessions.mockResolvedValue([descriptor("t2")])
+    const full = refreshTerminalInventory()
+
+    await vi.waitFor(() =>
+      expect(getTerminalInventoryQueryState()).toMatchObject({
+        status: "ready",
+        authoritativeDevices: [],
+      })
+    )
+    expect(ids(getTerminalInventorySnapshot())).toEqual(["t2", "device-t"])
+
+    release(deviceRead([]))
+    expect(ids(await full)).toEqual(["t2"])
+    expect(getTerminalInventoryQueryState().authoritativeDevices).toEqual([3])
+  })
+
+  it("等待期间的本机变化立即读到，旧的一轮读完也不盖回去", async () => {
+    const release = await stallDevice()
+    const seen: string[][] = []
+    const read = () => {
+      const apply = (list: TerminalDescriptor[]) => void seen.push(ids(list))
+      void fetchTerminalInventory(apply).then(apply)
+    }
+    read()
+    await vi.waitFor(() => expect(seen).toEqual([["t1", "device-t"]]))
+
+    api.listTerminalSessions.mockResolvedValue([descriptor("t2")])
+    rereadInventoryAfterChange(read)
+    await vi.waitFor(() =>
+      expect(seen[seen.length - 1]).toEqual(["t2", "device-t"])
+    )
+
+    release(deviceRead([remote]))
+    await vi.waitFor(() => expect(seen.length).toBeGreaterThan(3))
+    expect(seen.slice(1).every((list) => list[0] === "t2")).toBe(true)
+  })
+})
+
 describe("terminal://inventory-changed", () => {
+  it("同一次变化唤醒几处界面时只读一轮", async () => {
+    api.listTerminalSessions.mockResolvedValue([descriptor("t1")])
+    const read = () => void fetchTerminalInventory()
+    rereadInventoryAfterChange(read)
+    rereadInventoryAfterChange(read)
+    rereadInventoryAfterChange(read)
+    await new Promise((resolve) => setTimeout(resolve))
+    expect(api.listTerminalSessions).toHaveBeenCalledTimes(1)
+  })
+
   it("rereads after a change, again when a read was already in flight", async () => {
     api.listTerminalSessions.mockResolvedValue([descriptor("t1")])
     await refreshTerminalInventory()
@@ -252,6 +325,7 @@ describe("terminal://inventory-changed", () => {
       })
     )
     const stale = refreshTerminalInventory()
+    await Promise.resolve()
     api.listTerminalSessions.mockResolvedValue([descriptor("t2")])
     changed!()
     resolveStale([])

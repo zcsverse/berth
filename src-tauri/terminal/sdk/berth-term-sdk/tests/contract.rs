@@ -17,9 +17,9 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use berth_term_sdk::{
-    EnsureSession, EnsureSessionPolicy, Pane, PaneCloseOutcome, PaneRespawnOptions, Result,
-    Session, SessionName, Terminal, TerminalClientBuilder, TerminalEndpoint, TerminalError, Window,
-    WindowCloseOutcome, WindowPane,
+    EnsureSession, EnsureSessionPolicy, Pane, PaneCloseOutcome, Result, Session, SessionName,
+    Terminal, TerminalClientBuilder, TerminalEndpoint, TerminalError, Window, WindowCloseOutcome,
+    WindowPane,
 };
 
 fn assert_send<T: Send>() {}
@@ -80,13 +80,6 @@ fn _assert_bounds() {
     assert_clone::<PaneCloseOutcome>();
     assert_eq_hash::<PaneCloseOutcome>();
     assert_debug::<PaneCloseOutcome>();
-
-    assert_send::<PaneRespawnOptions>();
-    assert_sync::<PaneRespawnOptions>();
-    assert_static::<PaneRespawnOptions>();
-    assert_default::<PaneRespawnOptions>();
-    assert_clone::<PaneRespawnOptions>();
-    assert_debug::<PaneRespawnOptions>();
 
     assert_send::<WindowPane>();
     assert_sync::<WindowPane>();

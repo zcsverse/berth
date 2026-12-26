@@ -9,7 +9,6 @@ mod discovery;
 mod provider;
 mod query;
 mod reconcile;
-mod usage;
 
 pub use cursor::{
     clamp_project_agent_session_page_limit, ProjectAgentSessionCursor, ProjectAgentSessionDbCursor,
@@ -18,7 +17,6 @@ pub use discovery::forget_project_index;
 pub use provider::build_agent_parser;
 pub use query::list_project_agent_sessions_core;
 pub use reconcile::{reconcile_project_agent_session_page, ProjectAgentSessionDbIdentity};
-pub use usage::{project_token_usage, TokenUsageRow};
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, TimeZone, Utc};

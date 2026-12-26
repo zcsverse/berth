@@ -26,6 +26,8 @@ describe("workspace commands live behind the unified command palette", () => {
       'document.addEventListener("keydown", handleKeyDown, true)'
     )
     expect(controllerSource).toMatch(/paletteOpen/)
+    // 远程浏览器里“打开项目”靠它选目录，没渲染就点了没反应
+    expect(controllerSource).toContain("{browserDialog}")
     expect(controllerSource).toMatch(/const run = useCallback/)
     expect(controllerSource).toMatch(/selectWorkspaceTab\(/)
     expect(controllerSource).toMatch(/closeTab\(/)

@@ -36,6 +36,8 @@ mod launch_environment_tests;
 #[derive(Debug, Clone)]
 pub(super) struct RemoteDescriptor {
     pub(super) title: String,
+    /// 终端里的程序自己写的标题（OSC 0/2）；只有 Agent 在跑时才用作 [`Self::title`]。
+    pub(super) pane_title: Option<String>,
     pub(super) initial_cwd: String,
     pub(super) shell: String,
     pub(super) status: TerminalStatus,
@@ -51,6 +53,8 @@ pub(super) struct RemoteDescriptor {
     pub(super) generation: u64,
     pub(super) agent_id: Option<String>,
     pub(super) session_id: Option<String>,
+    /// 只含 Agent 自己上报的会话，不含启动命令里的。
+    pub(super) reported_session: Option<String>,
     pub(super) launch_inputs: Option<serde_json::Value>,
     pub(super) agent_signal: Option<TerminalAgentSignal>,
     /// 前台进程名（termd `pane_current_command`）。
@@ -275,6 +279,12 @@ pub(super) async fn scan_terminals(
                     .then(|| command.to_owned());
             }
         }
+        // 普通终端的标题是 shell 提示符写的，用处不如「程序 · 目录」；Agent 写的是任务名。
+        if scanned.remote.agent_id.is_some() {
+            if let Some(title) = agent_title(scanned.remote.pane_title.as_deref()) {
+                scanned.remote.title = title.to_owned();
+            }
+        }
         result.push(scanned);
     }
     Ok(result)
@@ -335,6 +345,7 @@ pub(super) async fn scan_live_terminals_remote(
                 agent_signal: remote.agent_signal,
                 foreground_command: remote.foreground_command,
                 launch_inputs: remote.launch_inputs,
+                session_id: remote.reported_session,
                 cwd: remote.cwd,
                 tail: None,
                 target_ref: super::model::encode_target_ref(&binding),
@@ -366,6 +377,10 @@ pub struct OverviewTerminal {
     pub backend_instance_id: String,
     /// pane 的 shell；termd 没报时为 `None`（不编空串）。
     pub shell: Option<String>,
+    /// 终端短名 `项目:编号` 里的编号。新增字段：旧节点不带。
+    pub pane_id: u32,
+    /// `attention` / `working` / `idle`；没跑 Agent 或 termd 没报为 `None`。
+    pub agent_state: Option<String>,
 }
 
 impl OverviewTerminal {
@@ -382,6 +397,8 @@ impl OverviewTerminal {
             status: remote.status,
             backend_instance_id: backend_instance_id.to_owned(),
             shell: Some(remote.shell).filter(|shell| !shell.is_empty()),
+            pane_id: remote.pane_id.as_u32(),
+            agent_state: remote.agent_signal.map(|signal| signal.state),
         }
     }
 }
@@ -458,13 +475,15 @@ async fn describe_remote_pane(
     let title = readable_terminal_title(
         terminal_id,
         window_name.as_deref(),
-        None,
         &shell,
         &initial_cwd,
         Some(&process_name),
     );
+    // `插件 会话 进程号`
+    let reported_session = pane_info.and_then(|pane| pane.agent.session.split(' ').nth(1).map(str::to_owned));
     Ok(RemoteDescriptor {
         title,
+        pane_title: pane_info.and_then(|pane| pane.title.clone()),
         initial_cwd,
         shell,
         status,
@@ -476,10 +495,11 @@ async fn describe_remote_pane(
         pane_id,
         generation,
         agent_id: command.and_then(|cmd| berth_tool_core::paths::launch_tool_id(cmd)),
-        // Agent 自己上报的在前（`插件 会话 进程号`）：新开的、中途换过的会话，启动命令里都没有。
-        session_id: pane_info
-            .and_then(|pane| pane.agent.session.split(' ').nth(1).map(str::to_owned))
+        // Agent 自己上报的在前：新开的、中途换过的会话，启动命令里都没有。
+        session_id: reported_session
+            .clone()
             .or_else(|| command.and_then(|cmd| berth_tool_core::paths::launch_session_id(cmd))),
+        reported_session,
         launch_inputs: command.and_then(|cmd| berth_tool_core::paths::launch_inputs(cmd)),
         agent_signal: pane_info.and_then(|pane| agent_signal(&pane.agent)),
         foreground_command: pane_info.and_then(|pane| pane.foreground_command.clone()),
@@ -673,41 +693,32 @@ fn tool_display_name(tool_id: &str) -> String {
     resolved
 }
 
+/// Agent 写进终端标题的任务名。手动启动又不写标题的 Agent，留着的是 shell 提示符写的
+/// `用户@主机: 目录`，不算。
+pub(super) fn agent_title(pane_title: Option<&str>) -> Option<&str> {
+    let title = pane_title?.trim();
+    let from_prompt = title
+        .split_once(':')
+        .is_some_and(|(head, _)| head.contains('@') && !head.contains(char::is_whitespace));
+    (!title.is_empty() && !from_prompt && !looks_like_terminal_id(title)).then_some(title)
+}
+
 /// Build a human label for GUI tabs / descriptors without changing the wire
 /// window name (which remains `terminal_id` for stable attach targets).
 pub(super) fn readable_terminal_title(
     terminal_id: &str,
     window_name: Option<&str>,
-    pane_title: Option<&str>,
     shell: &str,
     cwd: &str,
     command0: Option<&str>,
 ) -> String {
     let window_name = window_name.map(str::trim).filter(|value| !value.is_empty());
-    let pane_title = pane_title
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .filter(|value| !looks_like_terminal_id(value));
-
     // Explicit human rename of the Berth terminal window wins.
     if let Some(name) = window_name {
         if !looks_like_terminal_id(name) && name != terminal_id {
             return name.to_owned();
         }
     }
-    if let Some(title) = pane_title {
-        let is_generic = title == "Terminal"
-            || title.starts_with("python3 ·")
-            || title.starts_with("python ·")
-            || title.starts_with("bash ·")
-            || title.starts_with("sh ·")
-            || title.starts_with("zsh ·")
-            || title.starts_with("node ·");
-        if !is_generic {
-            return title.to_owned();
-        }
-    }
-
     let process = command0
         .or(Some(shell))
         .map(short_process_name)
@@ -787,6 +798,7 @@ mod overview_tests {
             },
             remote: RemoteDescriptor {
                 title: "zsh".into(),
+                pane_title: None,
                 initial_cwd: String::new(),
                 shell: "zsh".into(),
                 status: TerminalStatus::Exited,
@@ -797,6 +809,7 @@ mod overview_tests {
                 generation: 1,
                 agent_id: Some("codex".into()),
                 session_id: None,
+                reported_session: None,
                 launch_inputs: None,
                 agent_signal: None,
                 foreground_command: None,
@@ -818,6 +831,8 @@ mod overview_tests {
                 "status": "exited",
                 "backendInstanceId": "/run/berth-termd.sock",
                 "shell": "zsh",
+                "paneId": 1,
+                "agentState": null,
             })
         );
     }

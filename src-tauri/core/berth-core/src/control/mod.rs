@@ -19,7 +19,7 @@ use berth_control_proto::{
     GuiStatus, HelloParams, HelloResult, HelloServer, RpcRequest, RpcResponse,
     CAPABILITY_FILE_OPEN, CAPABILITY_FILE_OPEN_WAIT, CAPABILITY_GUI_STATUS, CAPABILITY_PROJECT,
     CAPABILITY_CONTENT, CAPABILITY_KNOWLEDGE_DIGEST, CAPABILITY_AGENT_CHANGED, CAPABILITY_EDITOR_RENDER,
-    CAPABILITY_HOST_STATE, CAPABILITY_MESH_DIAL, CAPABILITY_UI_INSPECT,
+    CAPABILITY_FIND, CAPABILITY_HOST_STATE, CAPABILITY_MESH_DIAL, CAPABILITY_SPACE_EDIT, CAPABILITY_UI_INSPECT,
     CONTROL_WIRE_VERSION,
     MAX_FRAME_BYTES, METHOD_HELLO,
 };
@@ -29,6 +29,8 @@ use berth_term_ipc::{endpoint_for_label, LocalEndpoint, LocalListener, LocalStre
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub mod content;
+mod find;
+mod space;
 pub(crate) mod handlers;
 pub mod open_targets;
 mod inspect;
@@ -149,6 +151,8 @@ impl ControlContext {
             CAPABILITY_MESH_DIAL.to_owned(),
             CAPABILITY_UI_INSPECT.to_owned(),
             CAPABILITY_HOST_STATE.to_owned(),
+            CAPABILITY_FIND.to_owned(),
+            CAPABILITY_SPACE_EDIT.to_owned(),
         ];
         // 只有桌面端注册了内置浏览器才声明（无头宿主没有）。
         if handlers::browser_registered() {
@@ -311,6 +315,8 @@ pub(crate) async fn dial_for_test(
         host: handlers::HostView {
             main_window: Arc::new(|| None),
             terminal_manager: Arc::new(|| None),
+            hub_sync: None,
+            projects_changed: Arc::new(|| {}),
         },
     });
     let (ours, theirs) = LocalStream::pair().expect("socket pair");
@@ -385,6 +391,9 @@ async fn dispatch_request(request: &RpcRequest, context: &ControlContext) -> Rpc
         berth_control_proto::METHOD_PROJECT_LIST => handlers::project_list(request, context).await,
         berth_control_proto::METHOD_PROJECT_ADD => handlers::project_add(request, context).await,
         berth_control_proto::METHOD_FILE_OPEN => handlers::file_open(request, context).await,
+        berth_control_proto::METHOD_FIND => find::find(request, context).await,
+        berth_control_proto::METHOD_SPACE_EDIT => space::edit(request, context).await,
+        // 只给升级前就开着的 Agent：它们的 `berth mcp serve` 还是旧进程。
         berth_control_proto::METHOD_CONTENT_LIST => content::content_list(context).await,
         berth_control_proto::METHOD_UI_INSPECT => inspect::ui_inspect(context, &request.params).await,
         berth_control_proto::METHOD_HOST_STATE => inspect::host_state(context).await,
@@ -1129,6 +1138,8 @@ mod tests {
                 CAPABILITY_MESH_DIAL.to_owned(),
                 CAPABILITY_UI_INSPECT.to_owned(),
                 CAPABILITY_HOST_STATE.to_owned(),
+                CAPABILITY_FIND.to_owned(),
+            CAPABILITY_SPACE_EDIT.to_owned(),
             ]
         );
         assert!(status.pid > 0);

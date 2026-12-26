@@ -10,7 +10,7 @@ Berth 是一个以**项目 × Agent**为主线的本地桌面工作台。项目�
 读  tools/<id>/sessions.json → Rust sessions domain → 会话列表 → 启动栏继续
 配  tool.json + launchbar.json + provider / expert 用户资产
 跑  typed inputs → launch.js → berth-term-sdk → termd → PTY
-收  文件 / Git / Trellis tasks / Automation / Knowledge
+收  文件 / Git / 待办 / Knowledge
 ```
 
 当前不提供生产 Web/server、ACP GUI 对话、Chat Channels、Agent 品牌配置中心、
@@ -21,7 +21,7 @@ Berth 是一个以**项目 × Agent**为主线的本地桌面工作台。项目�
 ```text
 Next.js 16 / React 19 static export
   → src/lib/transport/
-  → Tauri 2 commands
+  → berth-desktop-host（桌面）/ berth serve（无头）
   → Rust domain services
   → SQLite / filesystem / keyring / berth-term-sdk
                                       ↓
@@ -34,7 +34,8 @@ Next.js 16 / React 19 static export
 
 | 单元 | 职责 |
 |---|---|
-| `berth-gui` | Tauri 桌面应用 |
+| `electron/` | 桌面壳：窗口、内置浏览器、更新、剪贴板等原生能力 |
+| `berth-desktop-host` | 桌面宿主进程，承载 `berth-core` |
 | `berth-cli` / `berth` | CLI、Tool action、GUI control 与内置终端守护进程（`--__internal-daemon`，PTY 权威） |
 | `berth-tool-core` | Tool Asset 解析、校验和 plan |
 | `berth-control-proto` | CLI ↔ GUI 的 typed 本地控制协议 |
@@ -74,32 +75,25 @@ $BERTH_HOME/
 | [`model-providers.md`](./model-providers.md) | 在脚本、外部工具、外部 Agent 里使用已存服务商 |
 | [`verification.md`](./verification.md) | 局部检查和资源约束 |
 | [`REMOVED.md`](./REMOVED.md) | 历史删除和恢复方式，只作历史证据 |
-| [`.trellis/spec/`](../.trellis/spec/) | 修改具体模块前读取的可执行契约 |
 
 ## 架构图
 
 - [框架结构图](./diagrams/framework.svg)
 - [工作区布局图](./diagrams/workspace-layout.svg)
 - [核心数据流图](./diagrams/data-flow.svg)
+- [界面原型](./design/ui-prototype/index.html)：可点的单文件网页，浏览器直接打开；加图标见同目录 `icons.mjs`
 
 ## 开发
 
-要求 Node.js 22+、pnpm、Rust stable 和 Tauri 2 平台依赖。
+要求 Node.js 22+、pnpm、Rust stable。
 
 ```bash
 pnpm install
-pnpm dev          # 用户运行：前端开发服务器
-pnpm tauri dev    # 用户运行：完整桌面实例
-pnpm tauri:prepare-sidecars
+pnpm dev              # 用户运行：前端开发服务器
+pnpm electron:start   # 用户运行：完整桌面实例（含宿主增量编译与热替换）
 ```
 
-在正式版 Berth 终端里启动 dev 时，终端注入的 `BERTH_*` 指向正式数据，脚本会拒绝
-启动；先去掉它们：
-
-```bash
-env -u BERTH_HOME -u BERTH_DATA_DIR -u BERTH_DATA_FILE \
-  -u BERTH_TMPDIR -u BERTH_GUI_ENDPOINT pnpm tauri dev
-```
+`electron:start` 会清掉从正式版 Berth 终端继承的 `BERTH_*`，把 dev 隔离到 `~/.berth-dev`。
 
 Agent 日常验证只运行直接相关的 Vitest、目标 ESLint、过滤 Rust 测试和
 `git diff --check`。禁止把全量 build/test 当作普通迭代基线，详情见
@@ -109,7 +103,6 @@ Agent 日常验证只运行直接相关的 Vitest、目标 ESLint、过滤 Rust 
 
 - `$BERTH_HOME`：用户可维护资产；
 - `$BERTH_DATA_DIR`：数据库、uploads、logs、cache；
-- 项目 `.trellis/`：Trellis specs 与 tasks；
 - 项目 `.berth/`：knowledge、canvas 等项目状态；
 - termd 本地 IPC：live terminal runtime。
 

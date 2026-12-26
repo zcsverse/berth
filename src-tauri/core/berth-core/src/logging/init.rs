@@ -187,6 +187,35 @@ fn init_file_writer(dir: &Path, prefix: &str) -> Option<(NonBlocking, WorkerGuar
 /// 单天日志文件上限（#20）。按份数的保留由 `max_log_files` 管，这里防的是某一天被刷屏撑大。
 const MAX_DAY_BYTES: u64 = 20 * 1024 * 1024;
 
+/// 往日日志合计上限（#31）。加上当天的宿主（20 MB）与渲染进程（10 MB），整个目录不超过约 100 MB。
+const MAX_PAST_BYTES: u64 = 70 * 1024 * 1024;
+
+/// 往日的 `<前缀>.YYYY-MM-DD.log`（含渲染进程写的）从最旧的删起，直到合计不超过 `cap`。
+/// 今天及以后的、名字不带日期的（审计、panic）不碰；删不掉就留着，不影响写日志。
+fn prune_past_logs(dir: &Path, today: chrono::NaiveDate, cap: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut past: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (_, day) = name.strip_suffix(".log")?.rsplit_once('.')?;
+            let day = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+            let bytes = entry.metadata().ok()?.len();
+            (day < today).then(|| (day, bytes, entry.path()))
+        })
+        .collect();
+    past.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let mut total = 0;
+    for (_, bytes, path) in past {
+        total += bytes;
+        if total > cap {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// 包住滚动文件：当天写满 `cap` 记一行说明后丢弃到次日（UTC，与 tracing-appender 换文件同一天界）。
 /// 计数起点取当天文件已有大小，重启不清零。
 struct DailyCap<W> {
@@ -217,6 +246,7 @@ impl<W: Write> Write for DailyCap<W> {
         let today = now.date_naive();
         if self.day != Some(today) {
             self.day = Some(today);
+            prune_past_logs(&self.dir, today, MAX_PAST_BYTES);
             let file = format!("{}.{}.log", self.prefix, today.format("%Y-%m-%d"));
             self.bytes = std::fs::metadata(self.dir.join(file)).map_or(0, |m| m.len());
         }
@@ -474,6 +504,37 @@ mod tests {
         assert!(!text(&terminal).contains("line dropped"));
         assert!(text(&terminal).contains("certificate broken"));
         assert!(text(&file).contains("line dropped") && text(&file).contains("certificate broken"));
+    }
+
+    #[test]
+    fn a_new_day_drops_the_oldest_logs_over_the_total_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let day = |ago: i64| (today - chrono::Duration::days(ago)).format("%Y-%m-%d");
+        let file = |name: String, mb: u64| {
+            let file = std::fs::File::create(dir.path().join(&name)).unwrap();
+            file.set_len(mb * 1024 * 1024).unwrap();
+            name
+        };
+        let mut kept = vec![
+            file(format!("berth.{}.log", day(0)), 15),
+            file(format!("berth.{}.log", day(1)), 40),
+            file(format!("renderer.{}.log", day(2)), 20),
+            file("remote-exec-audit.jsonl".into(), 90),
+            file("panic.log".into(), 1),
+        ];
+        file(format!("berth.{}.log", day(3)), 20);
+        file(format!("renderer.{}.log", day(4)), 1);
+
+        DailyCap::new(Vec::new(), dir.path(), "berth", 100).write_all(b"x").unwrap();
+
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept);
     }
 
     #[test]

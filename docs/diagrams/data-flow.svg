@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1160" viewBox="0 0 1800 1160" role="img" aria-labelledby="title desc">
   <title id="title">Berth 核心数据流图</title>
-  <desc id="desc">展示项目读取、配置、运行、收集四条主线以及前端、Tauri、领域、存储和终端之间的数据流。</desc>
+  <desc id="desc">展示项目读取、配置、运行、收集四条主线以及前端、宿主、领域、存储和终端之间的数据流。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#07111f"/><stop offset="1" stop-color="#152238"/></linearGradient>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L0 6 L9 3 z" fill="#94a3b8"/></marker>
@@ -33,7 +33,7 @@
   <path d="M340 420 H400" class="line"/><path d="M660 420 H720" class="line"/><path d="M970 420 H1030" class="line"/><path d="M1290 420 H1350" class="line"/>
 
   <text x="75" y="545" class="laneTitle">跑 · Terminal Runtime</text>
-  <rect x="70" y="570" width="245" height="100" rx="15" class="node run"/><text x="192" y="602" text-anchor="middle" class="h">terminal_create</text><text x="192" y="627" text-anchor="middle" class="t">Tauri adapter + core</text><text x="192" y="651" text-anchor="middle" class="p">commands/terminal*.rs</text>
+  <rect x="70" y="570" width="245" height="100" rx="15" class="node run"/><text x="192" y="602" text-anchor="middle" class="h">terminal_create</text><text x="192" y="627" text-anchor="middle" class="t">berth-core</text><text x="192" y="651" text-anchor="middle" class="p">commands/terminal*.rs</text>
   <rect x="365" y="570" width="270" height="100" rx="15" class="node run"/><text x="500" y="602" text-anchor="middle" class="h">launch.py</text><text x="500" y="627" text-anchor="middle" class="t">拼目标 CLI argv</text><text x="500" y="651" text-anchor="middle" class="p">--berth-launch-inputs JSON</text>
   <rect x="685" y="570" width="265" height="100" rx="15" class="node run"/><text x="817" y="602" text-anchor="middle" class="h">TerminalSessionManager</text><text x="817" y="627" text-anchor="middle" class="t">GUI live handles / adapter</text><text x="817" y="651" text-anchor="middle" class="p">not PTY authority</text>
   <rect x="1000" y="570" width="220" height="100" rx="15" class="node run"/><text x="1110" y="602" text-anchor="middle" class="h">berth-term-sdk</text><text x="1110" y="627" text-anchor="middle" class="t">local IPC</text><text x="1110" y="651" text-anchor="middle" class="p">GUI / CLI peer</text>
@@ -45,7 +45,7 @@
   <text x="75" y="775" class="laneTitle">收 · 项目产出与工作台</text>
   <rect x="70" y="800" width="250" height="105" rx="15" class="node collect"/><text x="195" y="833" text-anchor="middle" class="h">项目文件</text><text x="195" y="858" text-anchor="middle" class="t">workspace_files / CodeMirror</text><text x="195" y="882" text-anchor="middle" class="p">project filesystem</text>
   <rect x="370" y="800" width="250" height="105" rx="15" class="node collect"/><text x="495" y="833" text-anchor="middle" class="h">Git</text><text x="495" y="858" text-anchor="middle" class="t">status / diff / branch / worktree</text><text x="495" y="882" text-anchor="middle" class="p">commands/git.rs</text>
-  <rect x="670" y="800" width="250" height="105" rx="15" class="node collect"/><text x="795" y="833" text-anchor="middle" class="h">Project Tasks</text><text x="795" y="858" text-anchor="middle" class="t">只读 .trellis / .berth 投影</text><text x="795" y="882" text-anchor="middle" class="p">berth_tasks::read</text>
+  <rect x="670" y="800" width="250" height="105" rx="15" class="node collect"/><text x="795" y="833" text-anchor="middle" class="h">Project Tasks</text><text x="795" y="858" text-anchor="middle" class="t">只读 .berth 投影</text><text x="795" y="882" text-anchor="middle" class="p">berth_tasks::read</text>
   <rect x="970" y="800" width="250" height="105" rx="15" class="node collect"/><text x="1095" y="833" text-anchor="middle" class="h">Automation</text><text x="1095" y="858" text-anchor="middle" class="t">schedule → terminal → settle</text><text x="1095" y="882" text-anchor="middle" class="p">SQLite run history</text>
   <rect x="1270" y="800" width="250" height="105" rx="15" class="node collect"/><text x="1395" y="833" text-anchor="middle" class="h">Knowledge</text><text x="1395" y="858" text-anchor="middle" class="t">snapshot / search / graph</text><text x="1395" y="882" text-anchor="middle" class="p">Markdown · Canvas · Trellis</text>
   <rect x="1570" y="800" width="160" height="105" rx="15" class="node collect"/><text x="1650" y="833" text-anchor="middle" class="h">Workbench</text><text x="1650" y="858" text-anchor="middle" class="t">Git / Tasks</text><text x="1650" y="882" text-anchor="middle" class="t">Memory / Collab</text>
@@ -54,7 +54,7 @@
   <rect x="70" y="970" width="1660" height="125" rx="20" class="node shared"/>
   <text x="900" y="1005" text-anchor="middle" class="laneTitle">共享边界与事实层</text>
   <text x="260" y="1045" text-anchor="middle" class="h">Frontend Transport</text><text x="260" y="1070" text-anchor="middle" class="p">invoke / event only</text>
-  <text x="650" y="1045" text-anchor="middle" class="h">Tauri Commands</text><text x="650" y="1070" text-anchor="middle" class="p">thin adapter / *_core</text>
+  <text x="650" y="1045" text-anchor="middle" class="h">命令路由表</text><text x="650" y="1070" text-anchor="middle" class="p">thin adapter / *_core</text>
   <text x="1050" y="1045" text-anchor="middle" class="h">Durable Truth</text><text x="1050" y="1070" text-anchor="middle" class="p">SQLite · keyring · project files · $BERTH_HOME</text>
   <text x="1500" y="1045" text-anchor="middle" class="h">Transient Runtime</text><text x="1500" y="1070" text-anchor="middle" class="p">Zustand/localStorage caches · termd live state</text>
 </svg>

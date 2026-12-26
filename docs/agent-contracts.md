@@ -55,6 +55,10 @@ Contract 层只“读懂资产”，不启动进程、不写配置、不建软�
 `|file_path` 把 `file://` URI 转成本地路径（如 `workspace_uris#/0|file_path`：JSON 文本列取第一项再解码）。
 Berth 固定投影用户/助手文本、thinking、tool call/result 与 usage；声明不执行脚本、任意 SQL，也不会为该来源注册常驻 watcher。
 `log` 供 `berth_sessions` 完整读出会话（注入、压缩、成败、子会话等），写法见 `docs/plugin-development.md`。
+顶层 `usage` 是一组声明，说明用量记在哪些记录里（`berth_sessions` 的 `usage`）：`when` 写法同 `log.rows`，命中后取
+`usage`（一次请求报回的用量）、`id`（请求 id，相同的只算一次、后写的为准）、`model`、`window`（上下文上限），都可省略。
+会话文件里没有上限的 Agent，由插件写到 `~/.cache/berth/context-window/<会话 id>`：
+`{"window": 上限 token 数, "usedPercent": 离自动压缩的百分比，可省略}`；都没有就只显示已用，不猜。
 JSONL 可以省略 `message.record`，用 `role` 或 `variant` + `roleMap` 归一化混合事件流；
 session selector 还允许受限的 `@path.parent.name`、`@path.parent.parent.url_decode.name`
 文件路径元数据投影。它们不提供表达式或任意文件扫描能力。
@@ -89,7 +93,7 @@ session selector 还允许受限的 `@path.parent.name`、`@path.parent.parent.u
 `usage.md`、`icon.svg|png`、`private/`、`README.md`、`LICENSE`、`.gitignore`）加 `base: package` 声明资源，其余文件不属于插件；
 tools 根下只应有带 `tool.json` 的目录。`berth tools check [<id>] [--json]` 只读报告越界项
 （`clean`、`rootFindings`、`tools[].findings`），发现问题不改退出码。会话级部署不变量与
-扩展阶梯见 `src-tauri/tool/AGENTS.md`。
+扩展顺序见根 `AGENTS.md`「插件」。
 
 启用状态与安装来源记在 `$BERTH_HOME/plugins.json`：
 `{"version":1,"plugins":{"<id>":{"enabled":false,"source":"<git>","rev":"<sha>"}}}`，缺条目即启用，
@@ -131,6 +135,10 @@ statusline 经 `tools/claude/private/statusline.js` 落盘）、`command`（包�
 记录里摘额度，如 Codex 会话 `rate_limits`、Grok 日志 `billing`；stdout 为 JSON，可带顶层
 `updatedAt` 毫秒）或 `request`（联网，只留给 API Key 余额类，订阅登录不再使用），三选一。
 `path` / `command` 不出网、不读凭证。
+Token 用量 `telemetry.otlp` 声明 Agent 自带 OTLP 日志到统计字段的映射（`logEvents` / `toolEvents`）：
+`eventName` 与日志记录的 `event.name` 属性精确匹配（不是正文里带前缀的名字），上游输入数已含缓存时写
+`inputIncludesCache: true`；声明前先抓一次真实上报，并在 `telemetry.rs` 补样本测试。声明后代理不再旁路记账，
+launch.js 须按 `ctx.telemetry` 打开上报；只入库统计数字，不存对话内容。没有自带上报的 Agent 只有经 Berth 代理时才计。
 登录凭证卡完全由 `logins` 声明生成、不落库：每条声明一个该 Agent 可用的登录来源
 （`id` / `label` / `credentialFile` / 可选 `credentialKey` JSON 指针 / 可选 `models`），
 跨包同 `id` 在设置页并为一张卡，与 API 服务商并列。Berth 只回答凭证在不在，不读取、
@@ -163,8 +171,8 @@ GUI 不自动为全部 action 生成工具面板。Terminal action 的持续输�
 | `idle` | 一轮被打断 / 出错结束，没有回答 | — |
 
 `berth group hook` 往 `BERTH_AGENT_TTY`（宿主启动时从 stdin 的 `ttyname` 导出；hook 进程没有
-控制终端）写 OSC 9;4 进度 / OSC 9 通知，termd 据此给出状态；报告过进度的 pane 不再用「近期有输出」
-兜底，再经 `agent.changed` 唤醒 GUI 立即重读（GUI 没开就跳过）。hook 与群组无关：终端里的 Agent
+控制终端）写 OSC 9;4 进度 / OSC 9 通知，termd 据此给出状态；进度信号（一轮开始或结束）会清除 `attention`；报告过进度的 pane 不再用「近期有输出」
+兜底，响铃也不算 `attention`，再经 `agent.changed` 唤醒 GUI 立即重读（GUI 没开就跳过）。hook 与群组无关：终端里的 Agent
 不进群，群成员走下面的 ACP 模式。
 接法：Claude 写进 `--settings` 的 `hooks`；Codex 写会话目录 `hooks.json`，并用
 `codex app-server` 的 `hooks/list` 取得这几条的信任键与哈希写进会话 `config.toml`（不用

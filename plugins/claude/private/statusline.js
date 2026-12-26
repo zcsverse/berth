@@ -7,6 +7,9 @@
 // 收到首个响应后）时覆盖快照，API Key / 中转会话不会把订阅额度冲掉。快照只保留 `rate_limits` 与 `model`。
 
 const SNAPSHOT = "~/.cache/berth/claude-statusline.json"
+// 会话的上下文上限与离自动压缩多远：会话文件里没有，`berth_sessions` 的 usage 从这里取（约定见
+// docs/agent-contracts.md）。Claude Code 的 used_percentage 以自动压缩窗口为分母，不是模型上限。
+const WINDOWS = "~/.cache/berth/context-window"
 
 const paint = (/** @type {string} */ text, /** @type {string} */ code) =>
   `\x1b[${code}m${text}\x1b[0m`
@@ -66,6 +69,15 @@ export default async function () {
     // 快照失败不能拖垮状态栏。
     await berth.fs.writeText(SNAPSHOT, JSON.stringify(snapshot)).catch(() => {})
   }
+  const { context_window_size: window, used_percentage: usedPercent } =
+    data.context_window ?? {}
+  if (window > 0 && /^[\w-]+$/.test(data.session_id ?? ""))
+    await berth.fs
+      .writeText(
+        `${WINDOWS}/${data.session_id}`,
+        JSON.stringify({ window, usedPercent })
+      )
+      .catch(() => {})
   console.log(render(data))
   return 0
 }

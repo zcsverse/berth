@@ -121,6 +121,19 @@ describe("AuxPanel", () => {
     ).toBeNull()
   })
 
+  it("占满中间且侧栏收起时，tab 栏左侧给 macOS 红绿灯让位", () => {
+    const leftReserve = () =>
+      screen.getByTestId("mock-tab-bar").parentElement!.previousElementSibling
+    useAppUiStore.setState({ sidebarOpen: false })
+    const { rerender } = render(<AuxPanel fillsCenter />)
+    expect(leftReserve()).toHaveStyle({ width: "28px" })
+    act(() => useAppUiStore.setState({ sidebarOpen: true }))
+    expect(leftReserve()).toBeNull()
+    act(() => useAppUiStore.setState({ sidebarOpen: false }))
+    rerender(<AuxPanel />)
+    expect(leftReserve()).toBeNull()
+  })
+
   it("returns null when closed and not forced via present", () => {
     useAppUiStore.setState({ auxPanelOpen: false })
     const { container } = render(<AuxPanel />)

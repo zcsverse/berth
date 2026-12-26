@@ -85,16 +85,13 @@ describe("DOCUMENT_CONTEXT_BRIDGE_SCRIPT element context", () => {
       '<p data-path="/body/p[1]"><span id="p1">第一段</span></p>',
       '<p data-path="/body/p[2]"><span id="p2">第二段</span></p>',
       '<div data-path="/slide[1]/picture[@id=2]" id="pic"></div>',
-      "<table><tr>",
-      '<td data-path="/Sheet1/A1" id="a1">1</td><td data-path="/Sheet1/B1" id="b1">2</td>',
-      '</tr><tr><td data-path="/Sheet1/A2" id="a2">3</td><td data-path="/Sheet1/B2" id="b2">4</td>',
-      "</tr></table>",
     ].join("")
     window.addEventListener("message", (event) => {
       messages.push(event.data as Record<string, unknown>)
     })
-    ;(window as unknown as Record<string, unknown>).__BERTH_ELEMENT_PICK__ =
-      true
+    ;(window as unknown as Record<string, unknown>).__BERTH_ELEMENT_PICK__ = {
+      attr: "data-path",
+    }
     // Bind globals as params so late MutationObserver callbacks survive env teardown.
     new Function("window", "document", DOCUMENT_CONTEXT_BRIDGE_SCRIPT)(
       window,
@@ -149,65 +146,6 @@ describe("DOCUMENT_CONTEXT_BRIDGE_SCRIPT element context", () => {
     })
   })
 
-  it("picks a sheet range with Shift+click", async () => {
-    click("b2")
-    click("a1", { shiftKey: true })
-    await tick()
-    expect(last()).toMatchObject({
-      text: "1\t2\n3\t4",
-      dataPaths: ["/Sheet1/A1:B2"],
-    })
-  })
-
-  it("draws host-sent officecli marks and reveals a path", async () => {
-    const scrolled: string[] = []
-    Element.prototype.scrollIntoView = function (this: Element) {
-      scrolled.push(this.getAttribute("data-path") ?? this.id)
-    }
-    // jsdom leaves MessageEvent.source empty on postMessage; the bridge only
-    // trusts its parent window (=== window here), so dispatch explicitly.
-    const fromHost = (data: unknown) =>
-      window.dispatchEvent(
-        new MessageEvent("message", { data, source: window })
-      )
-    fromHost({
-      type: "berth:preview-view",
-      marks: [
-        {
-          path: "/body/p[2]",
-          color: "red",
-          note: "换个词",
-          find: "第二",
-          tofix: "次",
-        },
-        { path: "/missing", note: "ignored" },
-      ],
-      revealPath: "/body/p[2]",
-    })
-    await tick()
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    const notes = Array.from(
-      document.querySelectorAll("[data-berth-note]"),
-      (box) => box.getAttribute("data-berth-note")
-    )
-    // Collapsed to the mark number until the element is hovered.
-    expect(notes).toEqual(["1"])
-    expect(scrolled).toEqual(["/body/p[2]"])
-    byId("p2").dispatchEvent(new MouseEvent("mousemove", { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(
-      document
-        .querySelector("[data-berth-note]")
-        ?.getAttribute("data-berth-note")
-    ).toBe("1 · 换个词 「第二」 → 「次」")
-
-    // A later empty list clears the marks.
-    fromHost({ type: "berth:preview-view", marks: [] })
-    await tick()
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(document.querySelectorAll("[data-berth-note]")).toHaveLength(0)
-  })
-
   it("right-click on an element without text selection sends its path", async () => {
     window.getSelection()!.removeAllRanges()
     const event = new MouseEvent("contextmenu", {
@@ -231,7 +169,7 @@ describe("DOCUMENT_CONTEXT_BRIDGE_SCRIPT element context", () => {
 
 describe("DOCUMENT_CONTEXT_BRIDGE_SCRIPT source-line picking", () => {
   // HTML previews: a separate frame window, since the bridge installs once
-  // per window and the suite above already configured Office picking.
+  // per window and the suite above already configured picking.
   const messages: Record<string, unknown>[] = []
   let win: Window & typeof globalThis
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0))

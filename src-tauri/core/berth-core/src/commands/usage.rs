@@ -95,6 +95,56 @@ pub async fn read_provider_token_usage(
     .map_err(AppCommandError::task_execution_failed)
 }
 
+/// 全部账号与 API 近 `days` 天的 Token 总量（没用过的不返回）。
+pub async fn read_provider_token_totals(
+    core: &crate::Core,
+    days: u32,
+) -> Result<Vec<crate::model_provider::telemetry::ProviderTokenTotal>, AppCommandError> {
+    crate::model_provider::telemetry::query_totals(&core.db.conn, days)
+        .await
+        .map_err(AppCommandError::task_execution_failed)
+}
+
+/// 终端里正在跑的会话的用量（`berth_tool_core::session_usage`）与它走的账号或 API。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionUsage {
+    #[serde(flatten)]
+    pub usage: berth_tool_core::session_usage::SessionUsage,
+    pub agent_id: String,
+    /// 走哪个 API；`None` 是 Agent 自己的登录，`account_known` 为假时是不知道。
+    pub provider: Option<String>,
+    pub account_known: bool,
+}
+
+/// 现算，不缓存；余量由界面从 `read_account_usage` 的缓存取，这里不联网。
+pub async fn read_session_usage(
+    core: &crate::Core,
+    terminal_id: String,
+) -> Result<TerminalSessionUsage, AppCommandError> {
+    let request = super::terminal::TerminalIdRequest { terminal_id };
+    let terminal = super::terminal::get_terminal_core(&core.terminals, request, None).await?;
+    let (Some(agent_id), Some(session)) = (terminal.agent_id, terminal.session_id) else {
+        return Err(AppCommandError::not_found("this terminal has no agent session"));
+    };
+    let read = move || {
+        let spec = berth_tool_core::session_files::readable_spec(&agent_id)?;
+        let (path, _) = berth_tool_core::session_files::find_session(&spec, &session)
+            .ok_or_else(|| format!("no session {session}"))?;
+        let usage = berth_tool_core::session_usage::session_usage(&spec, &path, &session)
+            .ok_or_else(|| format!("{agent_id} does not record token usage in its sessions"))?;
+        let account = terminal.target_ref.and_then(|target| {
+            berth_tool_core::experts::launch_provider(&berth_tool_core::paths::berth_home_dir(), &target, &agent_id)
+        });
+        let account_known = account.is_some();
+        Ok::<_, String>(TerminalSessionUsage { usage, agent_id, provider: account.flatten(), account_known })
+    };
+    crate::rt::spawn_blocking(read)
+        .await
+        .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
+        .map_err(AppCommandError::not_found)
+}
+
 /// 声明式登录凭证卡（不落库）：每条 = 一个 Agent 的一个登录来源。
 pub async fn list_login_cards() -> Result<Vec<crate::model_provider::login::LoginEntry>, AppCommandError> {
     Ok(
@@ -132,6 +182,8 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         fetch_official_account_usage(core, agent_type: String) => fetch_official_account_usage(&core, agent_type);
         set_usage_visibility(core, subject: String, visible: bool) => set_usage_visibility(&core, subject, visible);
         read_provider_token_usage(core, provider_key: String, days: Option<u32>) => read_provider_token_usage(&core, provider_key, days);
+        read_provider_token_totals(core, days: u32) => read_provider_token_totals(&core, days);
+        read_session_usage(core, terminal_id: String) => read_session_usage(&core, terminal_id);
         list_login_cards(core) => list_login_cards();
         fetch_login_models(core, agent_id: String, login_id: String) => fetch_login_models(agent_id, login_id);
         save_login_presets(core, agent_id: String, login_id: String, models: Vec<crate::model_provider::login::LoginModel>) => save_login_presets(agent_id, login_id, models);

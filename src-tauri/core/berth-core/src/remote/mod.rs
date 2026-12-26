@@ -43,7 +43,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
@@ -124,6 +124,8 @@ const LARGE_EVENT_BYTES: usize = 64 * 1024;
 /// 远程 SSE 上 `folder://workspace-state-event` 超过此阈值时退化为轻量 `requires_resync` 通知，
 /// 避免整棵目录树 JSON 堵住慢链路 SSE；前端收到后走带压缩与 ETag 的 HTTP/2 快照拉取。
 const REMOTE_WORKSPACE_EVENT_COMPACT_BYTES: usize = 16 * 1024;
+/// 远程页面这么久什么都没收下就断开；比页面自己判定断线（`remote-line.js` 的 `DEAD_MS`）久。
+const SEND_STUCK: Duration = Duration::from_secs(30);
 const SLOW_SEND: Duration = Duration::from_secs(1);
 /// 内核里没发出的数据上限（约一个 TLS 记录 / h2 帧）：其余留在 h2 的各流队列里，按流轮转发出，
 /// 小响应、终端回显不排在内核里几 MB 的大响应后面。
@@ -417,6 +419,35 @@ struct Client {
     revoked: AtomicBool,
     /// 页面从哪来（`100.64.0.10 iOS Safari`）：页面日志带上它，多设备同时连着时分得清。
     peer: Mutex<Option<String>>,
+    /// 这一页在用的目录监听（路径、要不要文件树与 Git）；页面没了就归还。
+    watches: Mutex<Vec<(String, bool)>>,
+}
+
+tokio::task_local! {
+    /// 正在执行的命令是哪一页发来的。
+    static PAGE: Arc<Client>;
+}
+
+/// 当前命令那一页在用的目录监听；不是页面发来的（没带调用编号）为 `None`。
+pub(crate) fn page_watches<R>(edit: impl FnOnce(&mut Vec<(String, bool)>) -> R) -> Option<R> {
+    PAGE.try_with(|page| edit(&mut page.watches.lock().expect("client watches"))).ok()
+}
+
+/// 刷新、崩溃、被系统杀掉的页面不会自己来停监听。
+impl Drop for Client {
+    fn drop(&mut self) {
+        let watches = std::mem::take(self.watches.get_mut().unwrap_or_else(PoisonError::into_inner));
+        if watches.is_empty() {
+            return;
+        }
+        crate::rt::spawn(async move {
+            for (root, full) in watches {
+                if let Err(error) = crate::workspace_state::stop_workspace_state_stream_core(root, full).await {
+                    tracing::warn!("[remote] cannot stop watching for a closed page: {error}");
+                }
+            }
+        });
+    }
 }
 
 /// 页面的调用：页面 id 内调用 id 唯一；断线后页面用同一 id 重发。
@@ -768,8 +799,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             async { listeners(&core)?.update(settings, password).await };
         create_remote_pairing(core, device_name: Option<String>) =>
             async { listeners(&core)?.create_pairing(device_name).await };
-        list_remote_sessions(core) =>
-            async { listeners(&core)?.list_sessions().await };
         revoke_remote_session(core, session_id: String) =>
             async { listeners(&core)?.revoke_session(&session_id).await };
         revoke_all_remote_sessions(core) =>
@@ -825,6 +854,7 @@ async fn accept_loop(
         // 终端回显一个字节也立刻发，不等 Nagle 攒包。
         let _ = socket.set_nodelay(true);
         limit_unsent(&socket);
+        drop_when_stuck(&socket, SEND_STUCK);
         let remote = remote.clone();
         let peer_ip = Some(peer.ip());
         match &tls {
@@ -907,34 +937,50 @@ where
 /// 4MB，在 ~200kbps 的链路上要排几分钟：按流轮转失效，宿主 8ms 的命令浏览器等了 26s。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn limit_unsent(socket: &tokio::net::TcpStream) {
-    use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
     use libc::TCP_NOTSENT_LOWAT;
     // libc crate 没给 apple 导出；值取自 macOS `<netinet/tcp.h>`。
     #[cfg(target_os = "macos")]
     const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
-    let lowat = UNSENT_BYTES as libc::c_int;
+    tcp_option(socket, TCP_NOTSENT_LOWAT, UNSENT_BYTES as libc::c_int, "TCP_NOTSENT_LOWAT");
+}
+
+/// 发出的数据这么久没有一点被对方收下就断开。手机挂起页面后连接还在、却不再收，默认要等系统重传
+/// 约 17 分钟才报错：这期间写一直卡着，宿主当它连着，消息攒满队列。看的是有没有进展，慢但在收的
+/// 不会断；h2 自己有 PING，WebSocket 只能靠它。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn drop_when_stuck(socket: &tokio::net::TcpStream, after: Duration) {
+    #[cfg(target_os = "linux")]
+    let (option, value) = (libc::TCP_USER_TIMEOUT, after.as_millis());
+    // 同样的作用，单位是秒；值取自 macOS `<netinet/tcp.h>` 的 `TCP_RXT_CONNDROPTIME`。
+    #[cfg(target_os = "macos")]
+    let (option, value) = (0x80, after.as_secs());
+    tcp_option(socket, option, value as libc::c_int, "send timeout");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tcp_option(socket: &tokio::net::TcpStream, option: libc::c_int, value: libc::c_int, name: &str) {
+    use std::os::fd::AsRawFd;
     // SAFETY: fd 在 socket 存活期间有效，参数是指向 c_int 的指针与其长度。
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_TCP,
-            TCP_NOTSENT_LOWAT,
-            std::ptr::addr_of!(lowat).cast(),
+            option,
+            std::ptr::addr_of!(value).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
     if result != 0 {
-        tracing::warn!(
-            "[remote] TCP_NOTSENT_LOWAT failed: {}",
-            std::io::Error::last_os_error()
-        );
+        tracing::warn!("[remote] {name} failed: {}", std::io::Error::last_os_error());
     }
 }
 
 // ponytail: Windows 没有这个选项，有 Windows 宿主的弱网实测再定。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn limit_unsent(_socket: &tokio::net::TcpStream) {}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn drop_when_stuck(_socket: &tokio::net::TcpStream, _after: Duration) {}
 
 /// 丢掉断线太久的页面：接收端随之释放，挂在上面的终端推流发送失败后 detach。
 async fn reap(remote: Arc<Remote>) {
@@ -979,6 +1025,7 @@ impl Client {
             session_id: Mutex::new(None),
             revoked: AtomicBool::new(false),
             peer: Mutex::new(None),
+            watches: Mutex::default(),
         }
     }
 
@@ -1037,12 +1084,13 @@ impl Client {
     /// 条数，之后每次重连都对不上（一直 `resumed: false`，或者条数凑巧够了就补错内容）。
     fn connect(&self, received: u64) -> (u64, bool, Vec<Bytes>, u64) {
         self.takeover.notify_waiters();
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = {
+            // 与 `disconnect` 同在这把锁里改：旧连接不会在新连接接上之后才标记断线
+            let mut disconnected_at = self.disconnected_at.lock().expect("client disconnected_at");
+            *disconnected_at = None;
+            self.generation.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let lagged = self.lagged.swap(false, Ordering::Relaxed);
-        *self
-            .disconnected_at
-            .lock()
-            .expect("client disconnected_at") = None;
         let (missing, count) = {
             let sent = self.sent.lock().expect("client sent");
             (sent.missing(received), sent.count)
@@ -1055,13 +1103,11 @@ impl Client {
 
     /// 连接结束；被新连接接管的不算断线。
     fn disconnect(&self, generation: u64) -> bool {
+        let mut disconnected_at = self.disconnected_at.lock().expect("client disconnected_at");
         if self.generation.load(Ordering::SeqCst) != generation {
             return false;
         }
-        *self
-            .disconnected_at
-            .lock()
-            .expect("client disconnected_at") = Some(Instant::now());
+        *disconnected_at = Some(Instant::now());
         true
     }
 
@@ -1688,7 +1734,10 @@ async fn call_buffered(
     let steps = Steps::new(name, cmd.clone(), from);
     let run = execute(remote.clone(), steps, term, cmd, json, forwarded, body).instrument(span.clone());
     let reply = match id {
-        Some((page, id)) => once(remote.client(&page), id, run).await,
+        Some((page, id)) => {
+            let client = remote.client(&page);
+            once(client.clone(), id, PAGE.scope(client, run)).await
+        }
         None => Arc::new(run.await),
     };
     let status = if reply.ok {
@@ -2647,6 +2696,9 @@ async fn forward_host_events_ws(
     out: mpsc::Sender<String>,
 ) {
     let (generation, resumed, missing, from) = client.connect(received);
+    // 合并线路断开时这个任务是被中止的，走不到末尾：靠放手时标记，否则这一页永远算连着，
+    // 消息攒满队列、它占的东西也不归还。
+    let _line = EventLine { client: client.clone(), generation };
     let takeover = client.takeover.notified();
     tokio::pin!(takeover);
     takeover.as_mut().enable();
@@ -2659,14 +2711,12 @@ async fn forward_host_events_ws(
     })
     .to_string();
     if out.send(hello).await.is_err() {
-        client.disconnect(generation);
         return;
     }
 
     for message in missing {
         if let Some(frame) = sse_bytes_to_ws_frame(&stream, &message) {
             if out.send(frame).await.is_err() {
-                client.disconnect(generation);
                 return;
             }
         }
@@ -2698,7 +2748,17 @@ async fn forward_host_events_ws(
             }
         }
     }
-    client.disconnect(generation);
+}
+
+struct EventLine {
+    client: Arc<Client>,
+    generation: u64,
+}
+
+impl Drop for EventLine {
+    fn drop(&mut self) {
+        self.client.disconnect(self.generation);
+    }
 }
 
 fn sse_bytes_to_ws_frame(stream: &str, sse: &[u8]) -> Option<String> {
@@ -4139,6 +4199,42 @@ mod tests {
         assert!(client.lagged.load(Ordering::Relaxed));
     }
 
+    /// 页面挂起后不再收数据：写要很快报错，宿主才知道它断了；一直在收的慢连接不断。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_peer_that_stops_taking_data_is_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn run(reads: bool, limit: Duration) -> Result<std::io::Error, tokio::time::error::Elapsed> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            limit_unsent(&socket);
+            drop_when_stuck(&socket, Duration::from_secs(1));
+            let reader = tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if reads && peer.read(&mut buffer).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+            });
+            let write = async {
+                loop {
+                    if let Err(error) = socket.write_all(&[0; 64 * 1024]).await {
+                        break error;
+                    }
+                }
+            };
+            let ended = tokio::time::timeout(limit, write).await;
+            reader.abort();
+            ended
+        }
+        let (stuck, slow) = tokio::join!(run(false, Duration::from_secs(20)), run(true, Duration::from_secs(3)));
+        assert_eq!(stuck.expect("must not hang").kind(), std::io::ErrorKind::TimedOut);
+        assert!(slow.is_err(), "slow but reading must stay connected: {slow:?}");
+    }
+
     #[test]
     fn pages_disconnected_past_the_ttl_expire() {
         let client = subscribed("e");
@@ -4482,6 +4578,65 @@ mod tests {
         assert!(line["fields"]["ms"].as_u64().unwrap() >= 1000, "{log}");
         assert!(line["fields"]["steps"].as_str().unwrap().contains("remote/mod.rs:"), "{log}");
         assert!(line["filename"].as_str().unwrap().ends_with("remote/mod.rs") && line["line_number"].is_u64(), "{log}");
+    }
+
+    /// 合并线路断开时事件任务是被中止的：这一页也要算断线，否则永远收着消息、不被清理。
+    #[tokio::test]
+    async fn an_aborted_event_line_counts_as_disconnected() {
+        let client = Arc::new(subscribed("e"));
+        let (out, mut lines) = mpsc::channel(8);
+        let task = tokio::spawn(forward_host_events_ws("s".into(), client.clone(), 0, out));
+        assert!(lines.recv().await.unwrap().contains("hello"));
+        assert!(client.away_for().is_none());
+        task.abort();
+        let _ = task.await;
+        assert!(client.away_for().is_some());
+    }
+
+    /// 刷新、崩溃的页面不会来停监听：清理它时归还，别的页面照常用；归还过的再停不减别人的。
+    #[tokio::test]
+    async fn a_page_that_is_gone_gives_back_the_folders_it_watched() {
+        let (remote, _tmp) = test_remote().await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().to_str().unwrap().to_owned();
+        let calls = AtomicU64::new(1);
+        let call = |page: &'static str, cmd: &'static str| {
+            let mut headers = HeaderMap::new();
+            let id = calls.fetch_add(1, Ordering::Relaxed);
+            headers.insert("berth-call", HeaderValue::from_str(&format!("{page}:{id}")).unwrap());
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON_MIME));
+            let body = serde_json::json!({ "rootPath": root }).to_string();
+            let remote = remote.clone();
+            async move { call_buffered(&remote, headers, body.into(), cmd.into()).await.status() }
+        };
+        let users = || {
+            let watched = crate::workspace_state::watched().unwrap();
+            let project = watched["projects"].as_array().unwrap().iter().find(|project| project["root"] == *root).cloned();
+            project.map_or(0, |project| project["users"].as_u64().unwrap())
+        };
+        let becomes = |count: u64| async move {
+            for _ in 0..200 {
+                if users() == count {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        };
+        for page in ["gone", "open"] {
+            assert_eq!(call(page, "start_workspace_state_stream").await, StatusCode::OK);
+        }
+        assert_eq!(users(), 2);
+        remote.clients.lock().unwrap().remove("gone");
+        assert!(becomes(1).await, "{} still held", users());
+
+        // 断线太久被清理的又回来了：先报没有让它重新登记，停也不动别人的
+        assert_ne!(call("gone", "get_workspace_snapshot").await, StatusCode::OK);
+        assert_eq!(call("gone", "stop_workspace_state_stream").await, StatusCode::OK);
+        assert_eq!(users(), 1);
+        assert_eq!(call("open", "get_workspace_snapshot").await, StatusCode::OK);
+        assert_eq!(call("open", "stop_workspace_state_stream").await, StatusCode::OK);
+        assert_eq!(users(), 0);
     }
 
     #[tokio::test]

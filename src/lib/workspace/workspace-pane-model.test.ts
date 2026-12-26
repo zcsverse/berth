@@ -9,4 +9,11 @@ describe("workspace pane model", () => {
     expect(reconcilePaneActiveTab(file, [primary, file])).toEqual(file)
     expect(reconcilePaneActiveTab(file, [primary])).toEqual(primary)
   })
+
+  it("全局 tab（设置）没被点名时不补位", () => {
+    const settings = { kind: "global" as const, id: "settings" }
+    expect(reconcilePaneActiveTab(settings, [settings, file])).toEqual(settings)
+    expect(reconcilePaneActiveTab(null, [settings, file])).toEqual(file)
+    expect(reconcilePaneActiveTab(file, [settings])).toBeNull()
+  })
 })

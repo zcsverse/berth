@@ -212,6 +212,20 @@ before(async () => {
       )
       return
     }
+    if (req.url === "/keys" || req.url === "/keys-frame") {
+      const { port } = server.address()
+      res.end(
+        `<title>Keys</title><body style="margin:0;height:100vh;overflow:hidden">
+        <form onsubmit="event.preventDefault(); sent = this.q.value"><input name="q"></form>
+        <select id="s"><option value="1">One</option><option value="2">Two  words</option></select>
+        <div id="list" style="height:200px;overflow:auto"><div style="height:2000px">rows</div><p id="last">last</p></div>
+        <script>var sent, keys = [], picked; onkeydown = (e) => keys.push((e.ctrlKey ? "C-" : "") + e.key); s.onchange = () => picked = s.value</script>` +
+          (req.url === "/keys"
+            ? `<iframe src="http://localhost:${port}/keys-frame" width="400" height="200"></iframe>`
+            : "")
+      )
+      return
+    }
     if (req.url === "/child") {
       res.end(
         "<title>Child</title><script>opener.postMessage('token-from-child', '*')</script>"
@@ -437,6 +451,117 @@ test("网页贴住面板；地址历史与弹窗盖在网页上，网页照常�
     await page.keyboard.press("Escape")
     await dialog.waitFor({ state: "detached" })
   }
+})
+
+test("Agent 按键、滚动、选下拉项：跨域 iframe 里同样落在目标上（#22）", async () => {
+  const act = (action, args = {}) =>
+    page.evaluate(
+      async ([action, args]) => {
+        const { tabs } = await window.berthDesktop.browser.action("list", {})
+        return window.berthDesktop.browser.action(action, {
+          tabId: tabs[0].tabId,
+          ...args,
+        })
+      },
+      [action, args]
+    )
+  await page.evaluate(() => {
+    window.strayKeys = []
+    window.addEventListener(
+      "keydown",
+      (e) => window.strayKeys.push(e.key),
+      true
+    )
+  })
+  await act("navigate", { url: `${pageUrl}keys` })
+  await page.waitForTimeout(800)
+
+  for (const [prefix, frameIndex] of [
+    ["", null],
+    ["f1:", 0],
+  ]) {
+    const inTarget = (script) =>
+      frameIndex === null
+        ? inGuest(script)
+        : app.evaluate(
+            ({ webContents }, js) =>
+              webContents
+                .getAllWebContents()
+                .find((wc) => wc.getType() === "webview")
+                .mainFrame.frames[0].executeJavaScript(js),
+            script
+          )
+    const snap = await act("snapshot")
+    const elements = prefix ? snap.frames[0].elements : snap.elements
+    const ref = (role) =>
+      `@${elements.find((item) => item.role === role).ref.replace(/^(f1:)?/, prefix)}`
+
+    await act("fill", { selector: ref("input"), text: "hi" })
+    await act("press_key", { selector: ref("input"), key: "End" })
+    for (const key of ["X", "Enter", "Control+k", "Control+w"])
+      await act("press_key", { selector: ref("input"), key })
+    await page.waitForTimeout(300)
+    assert.equal(await inTarget("sent"), "hiX", `frame ${prefix}`)
+    assert.deepEqual(await inTarget("keys"), [
+      "End",
+      "X",
+      "Enter",
+      "C-k",
+      "C-w",
+    ])
+
+    await act("fill", { selector: ref("select"), text: "Two words" })
+    assert.equal(await inTarget("picked"), "2")
+    const missing = await act("fill", { selector: ref("select"), text: "Nope" })
+    assert.match(missing.error, /One \| Two words/)
+  }
+
+  // 按键只进网页：没落到主界面，Ctrl+W 也没把窗口关掉
+  assert.deepEqual(await page.evaluate(() => window.strayKeys), [])
+
+  const first = await act("scroll")
+  assert.ok(first.ok && first.top > 0 && !first.atEnd, JSON.stringify(first))
+  assert.equal((await act("scroll", { selector: "#last" })).atEnd, true)
+  assert.equal(
+    (await act("scroll", { selector: "#last", deltaY: -99999 })).top,
+    0
+  )
+
+  // 回车提交并跳转、按键弹出对话框：都及时返回，不报超时
+  await act("navigate", { url: `${pageUrl}login` })
+  await inGuest("document.forms[0].noValidate = true")
+  const submitted = await act("press_key", {
+    selector: "input[name=email]",
+    key: "Enter",
+  })
+  assert.equal(submitted.ok, true)
+  await page.waitForTimeout(800)
+  assert.equal(await inGuest("document.title"), "Welcome")
+  await inGuest("onkeydown = () => alert('hey'); 0")
+  const alerted = await act("press_key", { key: "a" })
+  // 弹窗随后由 Playwright 自动关掉，不用再答
+  assert.equal(alerted.dialog?.message, "hey")
+
+  await act("navigate", { url: pageUrl })
+  await page.waitForTimeout(800)
+})
+
+test("远程投屏发来的快捷键只进网页，不触发应用菜单（Ctrl+R 会重载主窗口）", async () => {
+  await page.evaluate(() => (window.notReloaded = true))
+  await inGuest("window.got = []; onkeydown = (e) => got.push(e.key); 0")
+  await page.evaluate(async () => {
+    const { action } = window.berthDesktop.browser
+    const { tabs } = await action("list", {})
+    for (const kind of ["down", "up"])
+      await action("streamControl", {
+        tabId: tabs[0].tabId,
+        control: { type: "key", kind, key: "r", modifiers: 2 },
+      })
+  })
+  await page.waitForTimeout(1500)
+  assert.equal(await page.evaluate(() => window.notReloaded), true)
+  assert.deepEqual(await inGuest("window.got"), ["r"])
+  await inGuest("onkeydown = null; 0")
 })
 
 test("切走再切回：网页不重载、草稿还在；隐藏时照样能截图", async () => {

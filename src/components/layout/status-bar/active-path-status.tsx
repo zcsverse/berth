@@ -31,6 +31,11 @@ import { isTextFileTab } from "@/lib/files/file-workspace-tab"
 import { useDiffOverviewStatusStore } from "@/lib/files/diff-overview-status"
 import { FileStatusInfo } from "@/components/layout/status-bar/file-status-info"
 import { SETTINGS_GLOBAL_TAB_ID } from "@/lib/workspace/settings-tab"
+import { toErrorMessage } from "@/lib/app-error"
+import { toast } from "@/lib/notify"
+import { isLocalDesktop, revealItemInDir } from "@/lib/platform"
+import { deviceOf } from "@/lib/transport/device"
+import { useAppUiStore } from "@/stores/app-ui-store"
 
 interface LocationPresentation {
   icon: LucideIcon
@@ -84,7 +89,7 @@ function mainAreaTab(projection: WorkspaceLayoutProjection) {
 
 /**
  * 底部状态栏的当前焦点页面位置与项目信息投影。
- * 舒展展示所属项目与相对路径，点击直接复制绝对路径，简洁快速无多余弹窗。
+ * 文件路径写成「目录 › 文件名」，点击在文件树中定位。
  */
 /** "path" = location only. */
 export type ActivePathPart = "all" | "path"
@@ -289,7 +294,15 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
 
   if (!presentation) return null
 
-  const { icon: Icon, projectName, subInfo, rawPath, tooltip } = presentation
+  const {
+    icon: Icon,
+    kind,
+    projectName,
+    subInfo,
+    rawPath,
+    relativePath,
+    tooltip,
+  } = presentation
 
   return (
     <div
@@ -312,27 +325,34 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
         </span>
       ) : null}
 
-      {/* 3. SubInfo / Active Path Item - Click to directly copy item absolute path */}
+      {/* 3. 文件 / 目录：点击定位；标号类（commit、来源）点击复制 */}
       {subInfo ? (
-        <button
-          type="button"
-          onClick={(e) => handleCopy(rawPath || tooltip, e)}
-          className="group flex min-w-0 shrink items-center gap-1.5 rounded px-1.5 py-0.5 text-xs text-foreground/80 hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer overflow-hidden font-mono text-[11px]"
-          title={
-            rawPath || tooltip
-              ? t("copyAbsolutePathHint", { path: rawPath || tooltip })
-              : tooltip
-          }
-        >
-          {copied ? (
-            <Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-          ) : (
-            <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground group-hover:text-primary transition-colors" />
-          )}
-          <span className="truncate text-foreground/80 group-hover:text-foreground">
-            {subInfo}
+        kind === "file" && !relativePath && !rawPath?.includes("/") ? (
+          <button
+            type="button"
+            onClick={(e) => handleCopy(rawPath || tooltip, e)}
+            className={LOCATION}
+            title={tooltip}
+          >
+            {copied ? (
+              <Check className="size-3.5 shrink-0 text-success" />
+            ) : (
+              <Icon className="size-3.5 shrink-0" />
+            )}
+            <span className="truncate">{subInfo}</span>
+          </button>
+        ) : rawPath ? (
+          <PathLocation
+            path={rawPath}
+            text={subInfo}
+            icon={kind === "file" ? null : Icon}
+          />
+        ) : (
+          <span className="flex min-w-0 items-center gap-1.5 px-1.5">
+            <Icon className="size-3.5 shrink-0" />
+            <span className="truncate">{subInfo}</span>
           </span>
-        </button>
+        )
       ) : null}
       {activeFile && isTextFileTab(activeFile) ? (
         <div className="ml-auto pl-2">
@@ -342,14 +362,14 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
       {diffOverviewStatus ? (
         <div
           data-testid="diff-status-info"
-          className="ml-auto flex shrink-0 items-center gap-3 pl-2 font-mono text-[11px] text-muted-foreground"
+          className="ml-auto flex shrink-0 items-center gap-3 pl-2 tabular-nums text-muted-foreground"
         >
           {diffOverviewStatus.pushed !== null && (
             <span
               className={cn(
                 diffOverviewStatus.pushed
                   ? "text-muted-foreground"
-                  : "text-amber-600 dark:text-amber-400"
+                  : "text-warning"
               )}
             >
               {diffOverviewStatus.pushed
@@ -358,7 +378,7 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
             </span>
           )}
           {diffOverviewStatus.author && (
-            <span className="max-w-[140px] truncate font-sans">
+            <span className="max-w-[140px] truncate">
               {diffOverviewStatus.author}
             </span>
           )}
@@ -371,16 +391,81 @@ export function ActivePathStatus({ part = "all" }: { part?: ActivePathPart }) {
             {t("diff.fileCount", { count: diffOverviewStatus.fileCount })}
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="text-green-600 dark:text-green-400">
+            <span className="text-success">
               +{diffOverviewStatus.additions}
             </span>
-            <span className="text-red-600 dark:text-red-400">
+            <span className="text-destructive">
               -{diffOverviewStatus.deletions}
             </span>
           </span>
         </div>
       ) : null}
     </div>
+  )
+}
+
+const LOCATION =
+  "flex h-[22px] min-w-0 items-center gap-1.5 rounded px-1.5 outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none"
+
+/**
+ * 文件或目录的位置，写成「目录 › 文件名」。点一下在文件树中定位；不在当前目录里的在系统文件管理器里显示，
+ * 两样都做不到（对方设备上别的目录）就只是文字。
+ */
+function PathLocation({
+  path,
+  text,
+  icon: Icon,
+}: {
+  path: string
+  text: string
+  /** 文件不带图标，直接写成面包屑。 */
+  icon: LucideIcon | null
+}) {
+  const t = useTranslations("Folder.fileTreeTab")
+  const revealInFileTree = useAppUiStore((state) => state.revealInFileTree)
+  const treePath = useAppWorkspaceStore((state) => {
+    const active = state.allFolders.find(
+      (folder) => folder.id === state.activeFolderId
+    )
+    return active && path.startsWith(`${active.path}/`)
+      ? path.slice(active.path.length + 1)
+      : null
+  })
+  const segments = Icon ? [text] : text.split("/").filter(Boolean)
+  const name = segments.pop() ?? text
+
+  const locate = async () => {
+    if (treePath) return revealInFileTree(treePath)
+    try {
+      await revealItemInDir(path)
+    } catch (error) {
+      toast.error(t("toasts.openDirectoryFailed"), {
+        description: toErrorMessage(error),
+      })
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      className={LOCATION}
+      title={path}
+      aria-label={text}
+      disabled={!treePath && !(isLocalDesktop() && deviceOf(path) === 0)}
+      onClick={() => void locate()}
+    >
+      {Icon ? <Icon className="size-3.5 shrink-0" /> : null}
+      <span className="flex min-w-0">
+        {segments.length > 0 ? (
+          <span className="min-w-0 overflow-hidden text-ellipsis whitespace-pre">
+            {segments.map((dir) => `${dir} › `).join("")}
+          </span>
+        ) : null}
+        <span className="max-w-80 shrink-0 truncate font-medium text-foreground">
+          {name}
+        </span>
+      </span>
+    </button>
   )
 }
 

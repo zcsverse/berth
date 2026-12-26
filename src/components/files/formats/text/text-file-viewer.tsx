@@ -31,7 +31,7 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
-  ContextMenuTrigger,
+  ContextMenuTextTrigger,
 } from "@/components/ui/context-menu"
 import { HtmlPreview } from "@/components/files/formats/html/html-preview"
 import { useCtrlWheelZoom } from "@/components/files/file-viewer-runtime"
@@ -310,7 +310,7 @@ export function TextFileViewer({
       <div className="h-full min-h-0 min-w-0 max-w-full overflow-hidden">
         {content !== "" || !tab.loading ? (
           <ContextMenu>
-            <ContextMenuTrigger asChild>
+            <ContextMenuTextTrigger asChild>
               <div
                 className="h-full min-h-0 min-w-0 max-w-full overflow-hidden"
                 data-pointer-surface=""
@@ -352,7 +352,7 @@ export function TextFileViewer({
                   />
                 </Suspense>
               </div>
-            </ContextMenuTrigger>
+            </ContextMenuTextTrigger>
             <ContextMenuContent>
               <ContextMenuItem
                 disabled={!hasEditorSelection}

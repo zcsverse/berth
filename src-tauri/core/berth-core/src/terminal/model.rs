@@ -96,6 +96,9 @@ pub struct TerminalDescriptor {
     /// launch.js 启动时启动栏选中的输入（专家、模型等），取自 pane 启动 argv；手动启动为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_inputs: Option<serde_json::Value>,
+    /// Agent 自己上报的、正在用的会话；`/clear` 等换了会话会跟着变。没上报就是 `None`，不从启动命令猜。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// pane 前台进程的当前目录；用于把终端归到所在 worktree。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -211,6 +214,7 @@ mod tests {
             agent_signal: None,
             foreground_command: None,
             launch_inputs: None,
+            session_id: None,
             cwd: None,
             tail: None,
             target_ref: Some(encoded.clone()),

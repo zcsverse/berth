@@ -5,10 +5,8 @@ import {
   expiryLevel,
   formatBytes,
   formatPriceTag,
-  lossBlockClass,
   quotaInputToBytes,
   regionFlag,
-  rttBlockClass,
   splitBytesToQuotaInput,
 } from "./probe-format"
 
@@ -63,15 +61,6 @@ describe("probe-format", () => {
     expect(formatPriceTag(99.5, "EUR", "year", labels)).toBe("EUR 99.5/年")
     expect(formatPriceTag(199, "CNY", "onetime", labels)).toBe("¥199 · 一次性")
     expect(formatPriceTag(undefined, "USD", "month", labels)).toBeNull()
-  })
-
-  it("classifies RTT and loss block colors by threshold", () => {
-    expect(rttBlockClass(null)).toContain("destructive")
-    expect(rttBlockClass(32)).toContain("emerald")
-    expect(rttBlockClass(120)).toContain("amber")
-    expect(rttBlockClass(240)).toContain("orange")
-    expect(lossBlockClass(null)).toContain("destructive")
-    expect(lossBlockClass(18)).toContain("emerald")
   })
 
   it("converts quota GB/TB inputs and formats bytes", () => {

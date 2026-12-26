@@ -18,6 +18,15 @@ import {
   SidebarHeaderButton,
 } from "@/components/layout/sidebar/sidebar-header"
 import { GitFileTree } from "@/components/layout/git/git-file-tree"
+import {
+  LIST_ROW_ACTIONS,
+  LIST_ROW_MAIN,
+  LIST_ROW_STATUS,
+  listRowClass,
+  listRowIndent,
+  MiddleTruncate,
+  RowAction,
+} from "@/components/ui/list-row"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
@@ -29,6 +38,7 @@ import {
   gitCheckpointRestore,
 } from "@/lib/api"
 import type { GitCheckpoint } from "@/lib/types"
+import { cn } from "@/lib/utils"
 
 function formatCheckpointTime(ms: number): string {
   if (!ms) return ""
@@ -187,7 +197,7 @@ export function GitChangesTab() {
           </button>
         </form>
       )}
-      <ScrollArea className="min-h-0 flex-1 p-2">
+      <ScrollArea className="min-h-0 flex-1 px-1.5 pb-1.5">
         {git.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">
             {loading && seq === 0 ? tCommon("loading") : t("noChanges")}
@@ -195,9 +205,6 @@ export function GitChangesTab() {
         ) : (
           <GitFileTree
             files={git}
-            folderName={folder.name}
-            className="max-h-none overflow-visible border-0"
-            defaultCollapsed
             onOpenDiff={(path) =>
               void openWorkingTreeDiff(path, { folderId: folder.id })
             }
@@ -209,74 +216,66 @@ export function GitChangesTab() {
             <button
               type="button"
               onClick={() => setCheckpointsOpen((open) => !open)}
-              className="flex w-full items-center gap-1 rounded px-1.5 py-1 text-left text-xs font-medium text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+              aria-expanded={checkpointsOpen}
+              className={listRowClass(false, "gap-2 px-2")}
             >
               {checkpointsOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                <ChevronDown className="size-3 shrink-0" />
               ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                <ChevronRight className="size-3 shrink-0" />
               )}
-              <span className="truncate">
-                {t("checkpoints", { count: checkpoints.length })}
-              </span>
+              <span className="truncate">{t("checkpoints")}</span>
             </button>
             {checkpointsOpen && (
-              <div className="mt-0.5 space-y-0.5">
-                {checkpoints.map((cp) => (
-                  <div
-                    key={cp.id}
-                    className="group flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-accent/50"
-                  >
-                    <button
-                      type="button"
-                      title={t("compareCheckpoint")}
-                      onClick={() =>
-                        void openBranchDiff(cp.refName, undefined, {
-                          folderId: folder.id,
-                        })
-                      }
-                      className="min-w-0 flex-1 truncate text-left text-foreground hover:underline"
-                    >
-                      {cp.label}
-                    </button>
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                      {formatCheckpointTime(cp.createdAtMs)}
-                    </span>
-                    <button
-                      type="button"
-                      title={t("compareCheckpoint")}
-                      aria-label={t("compareCheckpoint")}
-                      onClick={() =>
-                        void openBranchDiff(cp.refName, undefined, {
-                          folderId: folder.id,
-                        })
-                      }
-                      className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                    >
-                      <GitCompare className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title={t("restoreCheckpoint")}
-                      aria-label={t("restoreCheckpoint")}
-                      disabled={checkpointBusy}
-                      onClick={() => void handleRestoreCheckpoint(cp.id)}
-                      className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title={t("deleteCheckpoint")}
-                      aria-label={t("deleteCheckpoint")}
-                      disabled={checkpointBusy}
-                      onClick={() => void handleDeleteCheckpoint(cp.id)}
-                      className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
+              <div>
+                {checkpoints.map((cp) => {
+                  const compare = () =>
+                    void openBranchDiff(cp.refName, undefined, {
+                      folderId: folder.id,
+                    })
+                  return (
+                    <div key={cp.id} className={listRowClass(false)}>
+                      <button
+                        type="button"
+                        title={cp.label}
+                        aria-label={cp.label}
+                        onClick={compare}
+                        className={LIST_ROW_MAIN}
+                        style={{ paddingLeft: listRowIndent(0) }}
+                      >
+                        <MiddleTruncate text={cp.label} />
+                      </button>
+                      <span
+                        className={cn(
+                          LIST_ROW_STATUS,
+                          "text-[0.6875rem] text-muted-foreground tabular-nums"
+                        )}
+                      >
+                        {formatCheckpointTime(cp.createdAtMs)}
+                      </span>
+                      <span className={LIST_ROW_ACTIONS}>
+                        <RowAction
+                          icon={GitCompare}
+                          label={t("compareCheckpoint")}
+                          onClick={compare}
+                        />
+                        <RowAction
+                          icon={RotateCcw}
+                          label={t("restoreCheckpoint")}
+                          disabled={checkpointBusy}
+                          onClick={() => void handleRestoreCheckpoint(cp.id)}
+                        />
+                        <RowAction
+                          icon={Trash2}
+                          label={t("deleteCheckpoint")}
+                          disabled={checkpointBusy}
+                          onClick={() => void handleDeleteCheckpoint(cp.id)}
+                          className="hover:text-destructive"
+                        />
+                      </span>
+                    </div>
+                  )
+                })}
               </div>
             )}
           </div>

@@ -7,6 +7,7 @@ import { ActivityBar } from "@/components/layout/sidebar/activity-bar"
 import { useSidebarViewStore } from "@/components/layout/sidebar/views"
 import { useWorkbenchLayout } from "@/hooks/workspace/use-workbench-layout"
 import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
+import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 
@@ -32,6 +33,8 @@ describe("ActivityBar settings mode", () => {
       </NextIntlClientProvider>
     )
     const gear = screen.getByRole("button", { name: "Open Settings" })
+    // 收起侧栏靠再点一次当前视图，不另放按钮
+    expect(screen.queryByRole("button", { name: "Hide Sidebar" })).toBeNull()
     // 活动栏不再放独立的 Tools / General 图标，统一由单个齿轮进入设置。
     expect(screen.queryByRole("button", { name: "Tools" })).toBeNull()
     expect(screen.queryByRole("button", { name: "General" })).toBeNull()
@@ -50,6 +53,78 @@ describe("ActivityBar settings mode", () => {
     expect(screen.queryByRole("button", { name: "Git" })).toBeNull()
     expect(screen.queryByRole("button", { name: "Files" })).toBeNull()
     expect(screen.queryByRole("button", { name: "Devices" })).toBeNull()
+  })
+})
+
+describe("活动栏的视图与告警", () => {
+  const renderBar = () =>
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ActivityBar />
+      </NextIntlClientProvider>
+    )
+
+  it("有插件视图时才在内置视图后加分隔", () => {
+    usePluginViewsStore.setState({ views: [], load: async () => {} })
+    const { rerender } = renderBar()
+    expect(screen.queryByRole("separator")).toBeNull()
+    act(() =>
+      usePluginViewsStore.setState({
+        views: [
+          {
+            plugin: "demo",
+            id: "main",
+            title: "Demo",
+            location: "sidebar",
+            permissions: [],
+          },
+        ],
+      })
+    )
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ActivityBar />
+      </NextIntlClientProvider>
+    )
+    const separator = screen.getByRole("separator")
+    expect(separator.previousElementSibling?.ariaLabel).toBe("Memory")
+    expect(separator.nextElementSibling?.ariaLabel).toBe("Demo")
+    act(() => usePluginViewsStore.setState({ views: [] }))
+  })
+
+  it("告警在设置上方，有告警才显示数字，错误与警告标红；待处理的不能清除或关掉", async () => {
+    const user = userEvent.setup()
+    useAppUiStore.getState().resetAppUi()
+    const { container } = renderBar()
+    const bell = screen.getByRole("button", { name: "Alerts" })
+    const gear = screen.getByRole("button", { name: "Open Settings" })
+    expect(
+      bell.compareDocumentPosition(gear) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    const badge = () =>
+      container.querySelector<HTMLElement>("[data-alert-badge]")
+    expect(badge()).toBeNull()
+
+    act(() => void useAppUiStore.getState().pushAlert("info", "copied"))
+    expect(badge()?.dataset.alertBadge).toBe("info")
+    act(() =>
+      useAppUiStore
+        .getState()
+        .syncPendingAlerts("ask:", [
+          { id: "ask:1", level: "warning", message: "waiting" },
+        ])
+    )
+    expect(badge()?.dataset.alertBadge).toBe("problem")
+    expect(badge()?.textContent).toBe("2")
+
+    await user.click(screen.getByRole("button", { name: "Alerts 2" }))
+    // 两条提醒，只有普通的那条能关
+    expect(screen.getAllByRole("button", { name: "Dismiss" })).toHaveLength(1)
+    await user.click(screen.getByRole("button", { name: "Clear all" }))
+    expect(screen.queryByText("copied")).toBeNull()
+    expect(screen.getByText("waiting")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Clear all" })).toBeNull()
+    act(() => useAppUiStore.getState().resetAppUi())
   })
 })
 

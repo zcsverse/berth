@@ -218,6 +218,9 @@ pub struct PaneInfo {
     /// 前台进程当前目录（`pane_current_path`），用于把终端归到所在 worktree。
     #[serde(default)]
     pub foreground_path: Option<String>,
+    /// 终端里的程序写的标题（`pane_title`）；还是 termd 默认的主机名时为空。
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// pane 的 Agent 协议状态；不认识这些格式变量的旧 daemon 返回空值。
@@ -264,6 +267,7 @@ impl PaneInfo {
             agent: PaneAgentSignal::default(),
             foreground_command: None,
             foreground_path: None,
+            title: None,
         }
     }
 }

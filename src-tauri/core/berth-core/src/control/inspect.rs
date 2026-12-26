@@ -22,10 +22,19 @@ const MAX_SCREENSHOTS: usize = 10;
 /// `screenshot: false` 只要时间线：不截图，也就不会挤掉留着对比的旧截图。
 pub(super) async fn ui_inspect(context: &ControlContext, params: &Value) -> Result<Value, (ErrorKind, String)> {
     if params["screenshot"] == false {
-        let page = content::ask_page(content::deps(context)?, "ui").await;
-        return Ok(json!({ "logsDir": paths::berth_logs_root(), "page": page }));
+        let (page, error) = ask_ui(context).await?;
+        return Ok(json!({ "logsDir": paths::berth_logs_root(), "page": page, "pageError": error }));
     }
     inspect(context, handlers::window_capture(), &paths::screenshots_dir()).await
+}
+
+/// 页面给的界面状态；它自己报错时第二项是原因，都没有就是没回话。
+async fn ask_ui(context: &ControlContext) -> Result<(Option<Value>, Option<String>), (ErrorKind, String)> {
+    Ok(match content::ask_page(content::deps(context)?, "ui").await {
+        Some(Ok(page)) => (Some(page), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    })
 }
 
 async fn inspect(
@@ -33,7 +42,7 @@ async fn inspect(
     capture: Option<&BrowserActionHandler>,
     dir: &Path,
 ) -> Result<Value, (ErrorKind, String)> {
-    let page = content::ask_page(content::deps(context)?, "ui").await;
+    let (page, page_error) = ask_ui(context).await?;
     // 页面不回话（卡死、白屏）时更要截图。
     let elsewhere = page.as_ref().is_some_and(|page| page["desktop"] != true);
     let screenshot = match capture {
@@ -47,6 +56,7 @@ async fn inspect(
         "logsDir": paths::berth_logs_root(),
         "sourceDir": source_dir(),
         "page": page,
+        "pageError": page_error,
         "screenshot": screenshot.as_ref().ok(),
         "screenshotError": screenshot.as_ref().err(),
     }))

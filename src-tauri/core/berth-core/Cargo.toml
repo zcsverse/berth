@@ -20,7 +20,6 @@ argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
 dirs = "6"
 flate2 = "1"
 futures = "0.3"
@@ -75,7 +74,7 @@ berth-provider-proxy = { path = "../../provider/berth-provider-proxy" }
 berth-project-core = { path = "../../project/berth-project-core", features = ["mesh"] }
 berth-term-ipc = { path = "../../terminal/shared/berth-term-ipc" }
 berth-term-os = { path = "../../terminal/shared/berth-term-os" }
-berth-term-sdk = { path = "../../terminal/sdk/berth-term-sdk", default-features = false }
+berth-term-sdk = { path = "../../terminal/sdk/berth-term-sdk" }
 berth-tool-core = { path = "../../tool/berth-tool-core" }
 
 [target.'cfg(unix)'.dependencies]

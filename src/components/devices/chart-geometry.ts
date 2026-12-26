@@ -1,13 +1,8 @@
-import {
-  LEVEL_STROKE_COLORS,
-  type MetricThresholds,
-} from "@/components/devices/device-health"
-
 /** 默认趋势图时间窗口：30 分钟。 */
 export const CHART_WINDOW_MS = 30 * 60_000
 
 /** 相邻采样点超过此间隔视为断档，折线断开留白。 */
-export const CHART_GAP_MS = 35_000
+export const CHART_GAP_MS = 60_000
 
 export interface TimedValue {
   /** 采样时间戳（毫秒）。 */
@@ -21,14 +16,6 @@ export interface PlacedPoint {
   value: number
   x: number
   y: number
-}
-
-export interface SeriesStats {
-  count: number
-  avg: number
-  peak: number
-  peakPoint: TimedValue | null
-  latest: TimedValue | null
 }
 
 const fmt = (n: number) => (Math.round(n * 10) / 10).toString()
@@ -201,63 +188,39 @@ export function areaPath(
   return `${line}L${fmt(last.x)} ${fmt(baseY)}L${fmt(first.x)} ${fmt(baseY)}Z`
 }
 
-/** 计算窗口内均值、峰值点与最新点。 */
-export function computeSeriesStats(
+/** 每 20 秒取一个平均值：曲线不随单次采样抖动。 */
+const SMOOTH_MS = 20_000
+
+export function smoothSeries(
   points: readonly TimedValue[],
-  start?: number
-): SeriesStats {
+  start: number
+): TimedValue[] {
+  const out: TimedValue[] = []
   let sum = 0
   let count = 0
-  let peak = -Infinity
-  let peakPoint: TimedValue | null = null
-  let latest: TimedValue | null = null
-
-  for (const p of points) {
-    if (!Number.isFinite(p.at) || !Number.isFinite(p.value)) continue
-    if (start != null && p.at < start) continue
-    sum += p.value
+  let bucket = NaN
+  for (const point of points) {
+    if (point.at < start || !Number.isFinite(point.value)) continue
+    const next = Math.floor(point.at / SMOOTH_MS)
+    if (next !== bucket) {
+      bucket = next
+      sum = 0
+      count = 0
+      out.push(point)
+    }
+    sum += point.value
     count += 1
-    if (p.value >= peak) {
-      peak = p.value
-      peakPoint = p
-    }
-    if (!latest || p.at >= latest.at) {
-      latest = p
-    }
+    out[out.length - 1] = { at: point.at, value: sum / count }
   }
-
-  return {
-    count,
-    avg: count > 0 ? sum / count : 0,
-    peak: count > 0 ? peak : 0,
-    peakPoint,
-    latest,
-  }
+  return out
 }
 
-export interface GradientStop {
-  /** 从底部（0%）到顶部（100%）的偏移百分比字符串。 */
-  offset: string
-  color: string
-}
-
-/**
- * 为垂直 SVG 线性渐变（y1="100%" y2="0%"）生成按健康阈值分段的硬切渐变 stop，
- * 使曲线在穿越 busy / strained / critical 阈值时自动切换对应颜色。
- */
-export function thresholdGradientStops(
-  thresholds: MetricThresholds,
-  max = 100
-): GradientStop[] {
-  const pct = (v: number) => `${clamp((v / max) * 100, 0, 100).toFixed(1)}%`
-  return [
-    { offset: "0%", color: LEVEL_STROKE_COLORS.ok },
-    { offset: pct(thresholds.busy), color: LEVEL_STROKE_COLORS.ok },
-    { offset: pct(thresholds.busy), color: LEVEL_STROKE_COLORS.busy },
-    { offset: pct(thresholds.strained), color: LEVEL_STROKE_COLORS.busy },
-    { offset: pct(thresholds.strained), color: LEVEL_STROKE_COLORS.strained },
-    { offset: pct(thresholds.critical), color: LEVEL_STROKE_COLORS.strained },
-    { offset: pct(thresholds.critical), color: LEVEL_STROKE_COLORS.critical },
-    { offset: "100%", color: LEVEL_STROKE_COLORS.critical },
-  ]
+/** 网速纵轴的上限：不小于 `value` 的整数刻度（1 / 2 / 5 / 10 … KB、MB）。 */
+export function niceBytesCeiling(value: number): number {
+  let unit = 1024
+  while (value > unit * 500) unit *= 1024
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500].find(
+    (item) => item * unit >= value
+  )
+  return (step ?? 500) * unit
 }

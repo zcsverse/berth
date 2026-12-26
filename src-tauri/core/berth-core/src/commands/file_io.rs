@@ -52,11 +52,6 @@ pub async fn save_binary_file(body: InvokeBody, headers: HeaderMap) -> Result<()
     write_blocking(path, bytes).await
 }
 
-/// 将 UTF-8 文本写入用户选定的磁盘路径（导出会话为 Markdown / HTML 等）。
-pub async fn save_text_file(path: String, contents: String) -> Result<(), AppCommandError> {
-    write_blocking(path, contents.into_bytes()).await
-}
-
 /// 整份写盘放到阻塞线程池，大文件不占住异步 worker。原子替换：写到一半进程被杀
 /// （如宿主重启）不会留下半截文件。
 async fn write_blocking(path: String, bytes: Vec<u8>) -> Result<(), AppCommandError> {
@@ -94,9 +89,6 @@ fn splice_file(
 }
 
 pub(crate) fn routes(table: &mut crate::router::Table) {
-    crate::routes! { table;
-        save_text_file(_core, path: String, contents: String) => save_text_file(path, contents);
-    }
     crate::router::register(
         table,
         "save_binary_file",
@@ -131,11 +123,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_text_file_writes_utf8_payload() {
+    async fn write_writes_utf8_payload() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("out.md");
         let contents = "# Title\n\n中文内容 emoji 🎉\n".to_string();
-        save_text_file(path.to_string_lossy().into_owned(), contents.clone())
+        write_blocking(path.to_string_lossy().into_owned(), contents.clone().into_bytes())
             .await
             .expect("write");
         let read = std::fs::read_to_string(&path).expect("read");
@@ -143,21 +135,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_text_file_overwrites_existing() {
+    async fn write_overwrites_existing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("out.md");
         std::fs::write(&path, "old").expect("seed");
-        save_text_file(path.to_string_lossy().into_owned(), "new".into())
+        write_blocking(path.to_string_lossy().into_owned(), b"new".to_vec())
             .await
             .expect("overwrite");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "new");
     }
 
     #[tokio::test]
-    async fn save_text_file_surfaces_io_error_on_missing_parent() {
+    async fn write_surfaces_io_error_on_missing_parent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bad = dir.path().join("does/not/exist/out.md");
-        let err = save_text_file(bad.to_string_lossy().into_owned(), "x".into())
+        let err = write_blocking(bad.to_string_lossy().into_owned(), b"x".to_vec())
             .await
             .expect_err("must fail");
         assert!(matches!(err.code, crate::app_error::AppErrorCode::NotFound));

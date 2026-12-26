@@ -48,14 +48,6 @@ pub fn start(core: &Arc<Core>) {
         });
     }
 
-    // 插件预览服务：回收死掉的子进程与无人引用的残留（`BERTH_PREVIEW_WATCH_IDLE_TIMEOUT_SECS`，0 关闭）。
-    if let Some(idle_timeout) = crate::preview_watch::idle_timeout_from_env() {
-        crate::rt::spawn(crate::preview_watch::preview_idle_sweep_task(
-            idle_timeout,
-            std::time::Duration::from_secs(crate::preview_watch::SWEEP_INTERVAL_SECS),
-        ));
-    }
-
     // 旧 ACP 垃圾位于正式版共享缓存；dev 实例不清扫正式版目录。
     if !crate::instance::is_dev() {
         std::thread::spawn(|| {

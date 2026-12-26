@@ -5,12 +5,11 @@ import { useAppUiStore } from "@/stores/app-ui-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { mainFolderId } from "@/lib/workspace/projects"
 import { useActiveFolder } from "@/contexts/active-folder-context"
-import { SidebarProjectList } from "@/components/conversations/sidebar/sidebar-project-list"
+import { SidebarProjectList } from "@/components/sidebar/sidebar-project-list"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
-import { isDesktop } from "@/lib/platform"
-import { leftChromeReserve } from "@/lib/window-chrome"
+import { hasNativeWindowChrome, leftChromeReserve } from "@/lib/window-chrome"
 import { cn } from "@/lib/utils"
 import {
   FooterNav,
@@ -40,14 +39,14 @@ import {
 import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary"
 
 const LazyTasksPage = lazy(() =>
-  import("@/components/project-management/pages/berth-tasks").then((m) => ({
+  import("@/components/todos/berth-tasks").then((m) => ({
     default: m.BerthTasksPage,
   }))
 )
 const LazyGroupPanel = lazy(() =>
-  import("@/components/project-management/berth-tasks/group-members-panel").then(
-    (m) => ({ default: m.GroupMembersPanel })
-  )
+  import("@/components/experts/group-members-panel").then((m) => ({
+    default: m.GroupMembersPanel,
+  }))
 )
 
 const LazyMemoryPage = lazy(() =>
@@ -173,12 +172,11 @@ export const Sidebar = memo(function Sidebar() {
   const showPanel = useProjectPanelStore((s) => s.showPanel)
   const fileSearchRequest = useAppUiStore((s) => s.projectFileSearchRequest)
   const getViewLabel = useSidebarViewLabel()
-  // On desktop the header's top-left is owned by the fixed window-chrome overlay
-  // (sidebar toggle + folder); reserve exactly its width so the view
-  // controls and drag region clear it. The reserve scales
-  // with the app zoom to track the rem-sized overlay buttons. Mobile has no
-  // overlay (the sidebar is a Sheet).
-  const leftReserve = leftChromeReserve(platformIsMac && isDesktop(), zoomLevel)
+  // macOS 窗口按钮比活动栏宽，多出来的部分压在侧栏顶部，标签从它后面开始。
+  const leftReserve = leftChromeReserve(
+    platformIsMac && hasNativeWindowChrome(),
+    zoomLevel
+  )
 
   const settingsTitle = useSettingsTitle()
   const currentViewLabel =

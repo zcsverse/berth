@@ -1,15 +1,13 @@
 "use client"
 
-import { type ReactElement, useCallback, useMemo, useState } from "react"
+import { type ReactElement, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { ChevronsDownUp, ChevronsUpDown } from "lucide-react"
-import { CommitFiles } from "@/components/ai-elements/commit"
 import {
   FileTree,
   FileTreeFile,
   FileTreeFolder,
 } from "@/components/ai-elements/file-tree"
-import { Button } from "@/components/ui/button"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -17,17 +15,16 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
 import {
-  getDirectoryGitDecoration,
-  getGitFileDecoration,
-  getGitFileStateClassName,
-} from "@/components/layout/file-tree/git-file-state"
-import { cn } from "@/lib/utils"
+  SidebarHeaderActions,
+  SidebarHeaderButton,
+} from "@/components/layout/sidebar/sidebar-header"
+import { getGitFileDecoration } from "@/components/layout/file-tree/git-file-state"
+import { RowMore } from "@/components/ui/list-row"
 import type { GitLogFileChange } from "@/lib/types"
 
 /**
- * 提交详情与「变更」视图共用的文件树：按目录分组、单子目录链压缩、
- * 状态颜色与角标复用文件树目录的 `git-file-state`（文件名着色 + 右侧 U/M/A/D/R，
- * 目录取子孙里优先级最高的状态），点击看 diff，右键「查看差异 / 打开文件」。
+ * 「变更」视图的文件树：按目录分组、单子目录链压缩，目录默认折叠，刷新时保留展开状态；
+ * 文件右侧是 `git-file-state` 的 U/M/A/D/R，增减行数在悬停提示里。点击看 diff，右键或 ⋯「查看差异 / 打开文件」。
  */
 
 type GitFileTreeDirNode = {
@@ -155,79 +152,37 @@ function collectExpandedDirectoryPaths(
   return expanded
 }
 
-function collectStatuses(node: GitFileTreeNode, out: string[] = []): string[] {
-  if (node.kind === "file") out.push(node.change.status)
-  else node.children.forEach((child) => collectStatuses(child, out))
-  return out
-}
-
 export function GitFileTree({
   files,
-  folderName,
   onOpenDiff,
   onOpenFilePreview,
-  className,
-  defaultCollapsed = false,
 }: {
   files: GitLogFileChange[]
-  folderName: string
   onOpenDiff: (path: string) => void
   onOpenFilePreview: (path: string) => void
-  /** 覆盖树容器样式（默认 max-h-[32rem] 适合嵌在提交详情里）。 */
-  className?: string
-  /** 仅展开根目录，子目录默认折叠；文件列表刷新时保留用户的展开状态。 */
-  defaultCollapsed?: boolean
 }) {
   const t = useTranslations("Folder.gitLogTab")
   const tCommon = useTranslations("Folder.common")
-  const rootPath = "__commit_file_tree_root__"
   const treeNodes = useMemo(() => buildGitFileTree(files), [files])
-  const allDirectoryPaths = useMemo(() => {
-    const paths = collectExpandedDirectoryPaths(treeNodes)
-    paths.add(rootPath)
-    return paths
-  }, [treeNodes])
+  const allDirectoryPaths = useMemo(
+    () => collectExpandedDirectoryPaths(treeNodes),
+    [treeNodes]
+  )
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
-    defaultCollapsed ? new Set([rootPath]) : allDirectoryPaths
+    () => new Set()
   )
 
-  // 文件列表变化时（渲染期同步，避免 effect 里 setState）重置为全展开；
-  // defaultCollapsed 模式保留用户当前的展开状态。
-  const [prevPaths, setPrevPaths] = useState(allDirectoryPaths)
-  if (prevPaths !== allDirectoryPaths) {
-    setPrevPaths(allDirectoryPaths)
-    if (!defaultCollapsed) setExpandedPaths(allDirectoryPaths)
-  }
-
-  const canExpandAll = useMemo(() => {
-    if (allDirectoryPaths.size === 0) return false
-    for (const path of allDirectoryPaths) {
-      if (!expandedPaths.has(path)) return true
-    }
-    return false
-  }, [allDirectoryPaths, expandedPaths])
-
-  const canCollapseAll = expandedPaths.size > 0
-
-  const toggleExpanded = useCallback(() => {
-    if (canExpandAll) {
-      setExpandedPaths(new Set(allDirectoryPaths))
-      return
-    }
-    setExpandedPaths(new Set())
-  }, [allDirectoryPaths, canExpandAll])
+  const canExpandAll = [...allDirectoryPaths].some(
+    (path) => !expandedPaths.has(path)
+  )
 
   const renderNode = (node: GitFileTreeNode): ReactElement => {
     if (node.kind === "dir") {
-      const dirDecoration = getDirectoryGitDecoration(collectStatuses(node))
       return (
         <FileTreeFolder
           key={node.path}
           path={node.path}
           name={node.name}
-          nameClassName={dirDecoration?.className}
-          suffix={dirDecoration?.badge}
-          suffixClassName={dirDecoration?.className}
           title={node.path}
         >
           {node.children.map(renderNode)}
@@ -237,42 +192,23 @@ export function GitFileTree({
 
     const file = node.change
     const decoration = getGitFileDecoration(file.status)
-    const hasCounts = file.additions > 0 || file.deletions > 0
     return (
       <ContextMenu key={file.path}>
         <ContextMenuTrigger>
           <FileTreeFile
-            className={cn(
-              "w-full min-w-0 cursor-pointer",
-              getGitFileStateClassName(file.status)
-            )}
             name={node.name}
             onClick={() => {
               void onOpenDiff(file.path)
             }}
             path={node.path}
-            title={file.path}
-            suffix={
-              hasCounts || decoration ? (
-                <span className="flex items-center gap-1.5">
-                  {file.additions > 0 ? (
-                    <span className="text-emerald-600 dark:text-emerald-400">
-                      +{file.additions}
-                    </span>
-                  ) : null}
-                  {file.deletions > 0 ? (
-                    <span className="text-red-600 dark:text-red-400">
-                      -{file.deletions}
-                    </span>
-                  ) : null}
-                  {decoration ? (
-                    <span className={decoration.className}>
-                      {decoration.badge}
-                    </span>
-                  ) : null}
-                </span>
-              ) : null
+            title={
+              file.additions > 0 || file.deletions > 0
+                ? `${file.path}\n+${file.additions} −${file.deletions}`
+                : file.path
             }
+            suffix={decoration?.badge}
+            suffixClassName={decoration?.className}
+            actions={<RowMore tabIndex={-1} />}
           />
         </ContextMenuTrigger>
         <ContextMenuContent>
@@ -296,49 +232,25 @@ export function GitFileTree({
   }
 
   return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground">{t("filesTitle")}</p>
-        <div className="flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-5"
-            onClick={toggleExpanded}
-            disabled={!canExpandAll && !canCollapseAll}
-            title={canExpandAll ? t("expandAllFiles") : t("collapseAllFiles")}
-            aria-label={
-              canExpandAll ? t("expandAllFiles") : t("collapseAllFiles")
+    <>
+      {allDirectoryPaths.size > 0 ? (
+        <SidebarHeaderActions>
+          <SidebarHeaderButton
+            icon={canExpandAll ? ChevronsUpDown : ChevronsDownUp}
+            label={canExpandAll ? t("expandAllFiles") : t("collapseAllFiles")}
+            onClick={() =>
+              setExpandedPaths(canExpandAll ? allDirectoryPaths : new Set())
             }
-          >
-            {canExpandAll ? (
-              <ChevronsUpDown className="size-3.5" />
-            ) : (
-              <ChevronsDownUp className="size-3.5" />
-            )}
-          </Button>
-        </div>
-      </div>
-      <CommitFiles>
-        <FileTree
-          className={cn(
-            "max-h-[32rem] overflow-auto rounded-md border-border/60 bg-transparent text-xs [&>div]:p-1",
-            className
-          )}
-          expanded={expandedPaths}
-          onExpandedChange={setExpandedPaths}
-        >
-          <FileTreeFolder
-            path={rootPath}
-            name={folderName}
-            suffix={`(${files.length})`}
-            suffixClassName="text-muted-foreground/45"
-            title={folderName}
-          >
-            {treeNodes.map(renderNode)}
-          </FileTreeFolder>
-        </FileTree>
-      </CommitFiles>
-    </div>
+          />
+        </SidebarHeaderActions>
+      ) : null}
+      <FileTree
+        className="rounded-none border-0 bg-transparent"
+        expanded={expandedPaths}
+        onExpandedChange={setExpandedPaths}
+      >
+        {treeNodes.map(renderNode)}
+      </FileTree>
+    </>
   )
 }

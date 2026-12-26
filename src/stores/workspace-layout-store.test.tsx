@@ -202,6 +202,60 @@ describe("workspace layout store", () => {
     })
   })
 
+  it("离开设置：回到之前的 tab 并让出中间；没有可回的就留空，设置还能点回", () => {
+    const store = () => useWorkspaceLayoutStore.getState()
+    const shown = () => {
+      const { activeWorkspaceTab, activeTabByPane, globalTabs } =
+        projectWorkspaceLayout(store(), {
+          primaryTabs: useTabStore.getState().tabs,
+          rawPrimaryTabs: useTabStore.getState().rawTabs,
+          fileTabs: useWorkspaceFileStore.getState().fileTabs,
+          activeFolderId: 1,
+          allFolders: [],
+        })
+      return {
+        focus: activeWorkspaceTab?.id ?? null,
+        files: activeTabByPane.files?.id ?? null,
+        open: globalTabs.length,
+      }
+    }
+    const terminal = { kind: "primary", id: terminalTab.id } as const
+
+    // 从终端进的设置：焦点回终端，设置不再盖着中间
+    store().selectWorkspaceTab(terminal)
+    store().openGlobalTab("settings")
+    store().leaveGlobalTab()
+    expect(shown()).toEqual({ focus: "term-home", files: null, open: 1 })
+
+    // 焦点在终端、设置并排开着：不算离开
+    store().selectWorkspaceTab({ kind: "global", id: "settings" })
+    expect(shown().files).toBe("settings")
+    store().selectWorkspaceTab(terminal)
+    store().leaveGlobalTab()
+    expect(shown().files).toBe("settings")
+
+    // 之前的 tab 已关、什么都没有：留空，设置点得回
+    store().selectWorkspaceTab({ kind: "global", id: "settings" })
+    useTabStore.setState({ tabs: [], rawTabs: [], activeTabId: null })
+    store().leaveGlobalTab()
+    expect(shown()).toEqual({ focus: null, files: null, open: 1 })
+    store().selectWorkspaceTab({ kind: "global", id: "settings" })
+    expect(shown().files).toBe("settings")
+
+    // 中间还有文件：换回正在看的那个
+    configureWorkspaceLayoutFileActivator(() => true)
+    useWorkspaceFileStore.setState({
+      fileTabs: ["file:a", "file:b"].map((id) => ({
+        id,
+        kind: "file",
+        folderId: 1,
+      })) as never,
+      activeFileTabId: "file:b",
+    })
+    store().leaveGlobalTab()
+    expect(shown()).toEqual({ focus: "file:b", files: "file:b", open: 1 })
+  })
+
   it("returns false without an activator and keeps state untouched", () => {
     const before = useWorkspaceLayoutStore.getState().activeWorkspaceTab
     expect(useWorkspaceLayoutStore.getState().activateFileTab("file:x")).toBe(

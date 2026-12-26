@@ -1,3 +1,4 @@
+import { Boxes, Puzzle, SlidersHorizontal, type LucideIcon } from "lucide-react"
 import { create } from "zustand"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { isLocalDesktop } from "@/lib/platform"
@@ -10,10 +11,11 @@ export type SettingsNavId = "model-providers" | "tools" | "general"
 export const SETTINGS_NAV: {
   id: SettingsNavId
   labelKey: "modelProviders" | "tools" | "general"
+  icon: LucideIcon
 }[] = [
-  { id: "model-providers", labelKey: "modelProviders" },
-  { id: "tools", labelKey: "tools" },
-  { id: "general", labelKey: "general" },
+  { id: "model-providers", labelKey: "modelProviders", icon: Boxes },
+  { id: "tools", labelKey: "tools", icon: Puzzle },
+  { id: "general", labelKey: "general", icon: SlidersHorizontal },
 ]
 
 /** 「通用」的分节：每页一组，侧栏点一节，中间只显示这一节。 */

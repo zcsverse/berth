@@ -1008,12 +1008,18 @@ fn osc_agent_signal_notifications_mark_attention() {
     parse(&mut screen, b"\x1b]777;preexec\x07");
     assert_eq!(screen.agent_signal().notification, "only body");
 
-    // 新一轮进度清除「需要关注」，但保留最近通知文本；清除进度不影响关注。
+    // 新一轮进度清除「需要关注」，但保留最近通知文本。
     parse(&mut screen, b"\x1b]9;4;1;10\x07");
     assert_eq!(screen.agent_signal().state(false), "working");
     assert_eq!(screen.agent_signal().notification, "only body");
-    parse(&mut screen, b"\x07\x1b]9;4;0\x07");
+    // 报告过进度的 pane 响铃不算；等用户处理时算，本轮结束即清除。
+    parse(&mut screen, b"\x07");
+    assert_eq!(screen.agent_signal().state(false), "working");
+    parse(&mut screen, b"\x1b]9;approve\x07");
     assert_eq!(screen.agent_signal().state(false), "attention");
+    parse(&mut screen, b"\x1b]9;4;0\x07");
+    assert_eq!(screen.agent_signal().state(false), "idle");
+    parse(&mut screen, b"\x1b]9;only body\x07");
     // 「需要关注」优先于近期输出。
     assert_eq!(screen.agent_signal().state(true), "attention");
 

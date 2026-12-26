@@ -4,7 +4,11 @@ import { useEffect } from "react"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore } from "@/contexts/tab-context"
 import { subscribe } from "@/lib/platform"
-import { FOLDER_OPEN_IN_WORKSPACE_EVENT } from "@/lib/api"
+import {
+  FOLDER_OPEN_IN_WORKSPACE_EVENT,
+  FOLDERS_CHANGED_EVENT,
+} from "@/lib/api"
+import { MEMBERS_CHANGED } from "@/components/sidebar/untracked-checkouts"
 import type { FolderDetail } from "@/lib/types"
 
 /**
@@ -22,7 +26,24 @@ import type { FolderDetail } from "@/lib/types"
 export function WorkspaceOpenFolderListener() {
   useEffect(() => {
     let disposed = false
-    let unlisten: (() => void) | undefined
+    const unlisten: (() => void)[] = []
+    // The effect may have torn down while an async subscribe was in flight;
+    // dispose immediately so we don't leak a subscription.
+    const keep = (dispose: () => void) => {
+      if (disposed) dispose()
+      else unlisten.push(dispose)
+    }
+
+    // `berth space …` 改了空间：后端已写库，重取列表，并关掉移出项目的标签。
+    void subscribe<{ removed: number[] }>(
+      FOLDERS_CHANGED_EVENT,
+      async ({ removed }) => {
+        await useAppWorkspaceStore.getState().fetchFolders()
+        const { closeTabsByFolder } = useTabStore.getState()
+        for (const id of removed) closeTabsByFolder(id)
+        window.dispatchEvent(new Event(MEMBERS_CHANGED))
+      }
+    ).then(keep)
 
     void (async () => {
       const dispose = await subscribe<FolderDetail>(
@@ -42,15 +63,12 @@ export function WorkspaceOpenFolderListener() {
           void store.refreshConversations([detail.id], false)
         }
       )
-      // The effect may have torn down while the async subscribe was in
-      // flight; dispose immediately so we don't leak a subscription.
-      if (disposed) dispose()
-      else unlisten = dispose
+      keep(dispose)
     })()
 
     return () => {
       disposed = true
-      unlisten?.()
+      for (const dispose of unlisten) dispose()
     }
   }, [])
 

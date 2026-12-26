@@ -328,11 +328,11 @@ export function PluginSidebarPage({
     openSessionRef.current = openSession
   })
   const [header, setHeader] = useState<{
-    tabs: { id: string; label: string }[]
+    tabs: { id: string; label: string; icon?: string }[]
     value: string
   }>({ tabs: [], value: "" })
   const setHeaderTabs = useCallback(
-    (tabs: { id: string; label: string }[], value: string) =>
+    (tabs: { id: string; label: string; icon?: string }[], value: string) =>
       setHeader({ tabs, value }),
     []
   )

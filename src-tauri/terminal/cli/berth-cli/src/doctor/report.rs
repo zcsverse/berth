@@ -16,6 +16,8 @@ const REPO: &str = "zcsverse/berth";
 /// 只剩登录页；用户自己的 Cookie 会更长，再留些余量。
 const MAX_URL: usize = 5000;
 const MAX_TITLE_CHARS: usize = 120;
+/// 链接放不下全文时，让 Agent 把全文填进已经打开的页面，不用用户手动粘贴。
+const CUT: &str = "\n\nThe text was too long for a link and was cut on the page. Use berth_browser `snapshot`, then `fill` the description box with everything below the title line, exactly as given. If the user is not signed in to GitHub yet, do it after they sign in.";
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_SIMILAR: usize = 5;
 
@@ -64,7 +66,7 @@ pub(crate) async fn report(issue: Issue) -> Result<String, String> {
         Err(error) => format!("\n\nCould not check for similar issues: {error}"),
     };
     if cut {
-        out += "\n\nThe text was too long for a link and was cut on the page. The user can paste the full text below.";
+        out += CUT;
     }
     Ok(out + &format!("\n\nTitle: {}\n\n{}\n\n{}", draft.title, draft.story, draft.checks))
 }

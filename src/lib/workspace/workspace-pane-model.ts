@@ -17,6 +17,7 @@ export function workspaceTabRefEqual(
   return left?.kind === right?.kind && left?.id === right?.id
 }
 
+/** 记住的 tab 不在了就换同组第一个；全局 tab（设置）只在被点名时激活，不拿来补位。 */
 export function reconcilePaneActiveTab(
   remembered: WorkspaceTabRef | null,
   tabs: readonly WorkspaceTabRef[]
@@ -27,5 +28,5 @@ export function reconcilePaneActiveTab(
   ) {
     return remembered
   }
-  return tabs[0] ?? null
+  return tabs.find((tab) => tab.kind !== "global") ?? null
 }

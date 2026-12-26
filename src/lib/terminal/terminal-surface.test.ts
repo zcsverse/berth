@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Terminal } from "@xterm/xterm"
 import {
   bindMobileKeyboardPan,
@@ -653,16 +653,19 @@ describe("bindTouchTapFocus", () => {
         textarea.blur()
       }),
     }
+    const onLongPress = vi.fn()
     const disposable = bindTouchTapFocus({
       host,
       term,
       isSoftKeyboardOpen: () => softKeyboardOpen,
+      onLongPress,
     })
     return {
       host,
       textarea,
       term,
       calls,
+      onLongPress,
       setKeyboardOpen: (open: boolean) => {
         softKeyboardOpen = open
       },
@@ -672,6 +675,54 @@ describe("bindTouchTapFocus", () => {
       },
     }
   }
+
+  describe("long press", () => {
+    const at = { clientX: 50, clientY: 80 }
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it("fires while the finger is held still and does not count as a tap", () => {
+      const ctx = setup()
+      ctx.host.dispatchEvent(touchEvent("touchstart", [at]))
+      vi.advanceTimersByTime(499)
+      expect(ctx.onLongPress).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      expect(ctx.onLongPress).toHaveBeenCalledTimes(1)
+      ctx.host.dispatchEvent(touchEvent("touchend", [], [at]))
+      expect(ctx.calls).toEqual([])
+      ctx.dispose()
+    })
+
+    it.each([
+      ["scrolling", touchEvent("touchmove", [{ clientX: 50, clientY: 92 }])],
+      [
+        "pinching",
+        touchEvent("touchstart", [at, { clientX: 120, clientY: 80 }]),
+      ],
+      ["lifting early", touchEvent("touchend", [], [at])],
+      ["a system cancel", touchEvent("touchcancel", [], [at])],
+    ])("is cancelled by %s", (_name, event) => {
+      const ctx = setup()
+      ctx.host.dispatchEvent(touchEvent("touchstart", [at]))
+      vi.advanceTimersByTime(200)
+      ctx.host.dispatchEvent(event)
+      vi.advanceTimersByTime(1000)
+      expect(ctx.onLongPress).not.toHaveBeenCalled()
+      ctx.dispose()
+    })
+
+    it("is cancelled when the terminal is disposed", () => {
+      const ctx = setup()
+      ctx.host.dispatchEvent(touchEvent("touchstart", [at]))
+      ctx.dispose()
+      vi.advanceTimersByTime(1000)
+      expect(ctx.onLongPress).not.toHaveBeenCalled()
+    })
+  })
 
   it("focuses the terminal on a single-finger tap", () => {
     const ctx = setup()

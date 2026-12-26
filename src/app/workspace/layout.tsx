@@ -48,7 +48,7 @@ import { FileWorkspaceTabBar } from "@/components/files/file-workspace-tab-bar"
 import { ExternalConflictDialog } from "@/components/files/external-conflict-dialog"
 import { DeepLinkBootstrap } from "@/components/workspace/deep-link-bootstrap"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
-import { GroupPermissionAlerts } from "@/components/project-management/group/group-permission-alerts"
+import { GroupPermissionAlerts } from "@/components/experts/group-permission-alerts"
 import { WorkspaceOpenFileListener } from "@/components/workspace/workspace-open-file-listener"
 import { ReadingAreaResponder } from "@/components/workspace/reading-area-responder"
 import { HeavyPluginsWarmup } from "@/components/ai-elements/heavy-plugins-warmup"
@@ -217,7 +217,7 @@ function MainGroupColumn({
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       {/* Tab strip + edge reserves for the fixed window-corner overlays */}
-      <div className="flex h-10 shrink-0 items-stretch border-b border-border/50 bg-muted ws-transparent-bg">
+      <div className="flex h-10 shrink-0 items-stretch border-b border-border/50 bg-sidebar ws-transparent-bg">
         {reserveLeft && <EdgeReserve side="left" />}
         <div className="flex min-w-0 flex-1 items-stretch">{strip}</div>
         {reserveRight && <EdgeReserve side="right" />}
@@ -241,7 +241,7 @@ function FilesPaneContent() {
       activeTabByPane.files.id === SETTINGS_GLOBAL_TAB_ID
   )
   const isSettingsActive = settingsActive && settingsInFiles
-  const paneResetKey = `${activeFolder?.id ?? ""}:${activeFilesTab ? `${activeFilesTab.kind}:${activeFilesTab.id}` : "home"}`
+  const paneResetKey = `${activeFolder?.id ?? ""}:${activeFilesTab ? `${activeFilesTab.kind}:${activeFilesTab.id}` : "empty"}`
   return (
     <>
       <PanelErrorBoundary
@@ -368,7 +368,7 @@ const WorkspaceContent = memo(function WorkspaceContent() {
   )
 })
 
-// 手机：主区与桌面中间左栏同一个内容宿主与 tab 条（没有 tab 时是项目首页，设置盖在上面）；群组、终端等
+// 手机：主区与桌面中间左栏同一个内容宿主与 tab 条（没有 tab 时留空，设置盖在上面）；群组、终端等
 // 辅助面板 tab 只在全屏的辅助面板里，不能在主区再渲染一份（同一终端挂两次，主区那份空白却仍收输入）。
 function MobileWorkspaceContent() {
   return (
@@ -391,8 +391,6 @@ const ABOVE_STATUS_BAR =
   "bottom-[calc(var(--vv-gap,0px)+env(safe-area-inset-bottom)+var(--spacing)*8)]"
 const LEFT_ABOVE_STATUS_BAR =
   "data-[side=left]:bottom-[calc(var(--vv-gap,0px)+env(safe-area-inset-bottom)+var(--spacing)*8)]"
-const RIGHT_ABOVE_STATUS_BAR =
-  "data-[side=right]:bottom-[calc(var(--vv-gap,0px)+env(safe-area-inset-bottom)+var(--spacing)*8)]"
 
 // 手机浏览器不挂标题栏（开关已在 tab 栏两端），桌面窄窗口保留（拖动与窗口按钮）
 function MobileFolderTitleBar() {
@@ -407,7 +405,7 @@ function MobileFolderWorkspaceShell() {
   const toggleSidebar = useAppUiStore((state) => state.toggleSidebar)
   const auxOpen = useAppUiStore((state) => state.auxPanelOpen)
   const auxRestored = useAppUiStore((state) => state.auxPanelRestored)
-  const toggleAux = useAppUiStore((state) => state.toggleAuxPanel)
+  const auxVisible = auxRestored && auxOpen
   const keyboardOpen = useAppUiStore((state) => state.softKeyboardOpen)
   const hideBottomBar = keyboardOpen
 
@@ -445,32 +443,24 @@ function MobileFolderWorkspaceShell() {
         <MobileWorkspaceContent />
       </main>
 
-      {/* 辅助面板（群组、终端）在手机上是主要工作区：铺满标题栏以下（手机浏览器铺满顶部）。
-          非模态、点外面不关，「切换辅助面板」同一个按钮开和关。 */}
-      <Sheet
-        open={auxRestored && auxOpen}
-        onOpenChange={toggleAux}
-        modal={false}
+      {/* 辅助面板（终端）在手机上是主要工作区：铺满标题栏以下（手机浏览器铺满顶部），「切换辅助面板」同一个按钮开和关。
+          关着只隐藏、尺寸不变：侧栏与它互斥，每次开侧栏都会关掉它，卸载会让终端重连重画（所以不用 Sheet）。 */}
+      <div
+        data-slot="mobile-aux-panel"
+        className={cn(
+          "fixed inset-x-0 z-50 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg transition-[opacity,translate,visibility] duration-200 ease-in-out",
+          auxVisible ? "" : "invisible translate-x-10 opacity-0",
+          // 有标题栏时让出它的高度，开关留在外面；没有时开关在面板自己的 tab 栏里
+          inlineChrome
+            ? "top-[calc(var(--vv-top,0px)+env(safe-area-inset-top))]"
+            : "top-[calc(var(--vv-top,0px)+env(safe-area-inset-top)+var(--spacing)*10)]",
+          hideBottomBar
+            ? "bottom-[var(--vv-gap,0px)] pb-[env(safe-area-inset-bottom)]"
+            : ABOVE_STATUS_BAR
+        )}
       >
-        <SheetContent
-          side="right"
-          showCloseButton={false}
-          onInteractOutside={(event) => event.preventDefault()}
-          className={cn(
-            "p-0 data-[side=right]:h-auto data-[side=right]:w-full data-[side=right]:sm:max-w-none",
-            // 有标题栏时让出它的高度，开关留在外面；没有时开关在面板自己的 tab 栏里
-            inlineChrome
-              ? "data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top))]"
-              : "data-[side=right]:top-[calc(var(--vv-top,0px)+env(safe-area-inset-top)+var(--spacing)*10)]",
-            hideBottomBar
-              ? "pb-[env(safe-area-inset-bottom)] data-[side=right]:bottom-[var(--vv-gap,0px)]"
-              : RIGHT_ABOVE_STATUS_BAR
-          )}
-        >
-          <SheetTitle className="sr-only">Panel</SheetTitle>
-          <AuxPanel />
-        </SheetContent>
-      </Sheet>
+        <AuxPanel />
+      </div>
     </div>
   )
 }
@@ -490,6 +480,14 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
   const auxMaxWidth = useAppUiStore((state) => state.auxPanelMaxWidth)
   const setAuxWidth = useAppUiStore((state) => state.setAuxPanelWidth)
 
+  // 中间一个 tab 都没有时，打开着的终端面板占满中间；只改两栏的宽度，终端不重建。
+  // 设置 tab 还在就不占满，否则点不回去。
+  const centerEmpty = useWorkspaceLayoutProjection(
+    ({ tabsByPane, splitActive }) =>
+      tabsByPane.files.length === 0 && !splitActive
+  )
+  const auxFills = auxOpen && centerEmpty
+
   // The shell and its nested workspace share one scoped transaction. A sidebar
   // drag therefore defers terminal/native geometry until the committed track,
   // just like the files/conversation divider.
@@ -508,7 +506,6 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
 
   const shellGroupRef = useRef<SplitViewHandle | null>(null)
   const shellContainerRef = useRef<HTMLDivElement | null>(null)
-  const shellOuterRef = useRef<HTMLDivElement | null>(null)
   const [shellWidth, setShellWidth] = useState(0)
 
   useEffect(() => {
@@ -539,6 +536,14 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
       : 0
     const totalWidth =
       shellWidth > 0 ? shellWidth : requestedLeft + requestedRight + 960
+    if (auxFills) {
+      const left = Math.min(
+        requestedLeft,
+        Math.max(0, totalWidth - MIN_CENTER_WIDTH_PX)
+      )
+      const leftPercent = (left / totalWidth) * 100
+      return [leftPercent, 0, 100 - leftPercent]
+    }
 
     let left = requestedLeft
     let right = requestedRight
@@ -554,6 +559,7 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
     const total = left + center + right
     return [(left / total) * 100, (center / total) * 100, (right / total) * 100]
   }, [
+    auxFills,
     auxMaxWidth,
     auxMinWidth,
     auxOpen,
@@ -597,43 +603,6 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
     sidebarWidth,
   ])
 
-  // Align the status bar's segments with the side panes. Written straight to
-  // CSS variables so pane drags/slides never re-render the status bar.
-  // 变量写在状态栏自己身上：写在外层会让整个 shell 每帧重算继承样式。
-  useEffect(() => {
-    const shell = shellContainerRef.current
-    const statusBar = shellOuterRef.current?.querySelector<HTMLElement>(
-      '[data-slot="status-bar"]'
-    )
-    if (!shell || !statusBar) return
-    const left = shell.querySelector<HTMLElement>(
-      `[data-split-pane-id="${FOLDER_SHELL_LEFT_PANEL_ID}"]`
-    )
-    const right = shell.querySelector<HTMLElement>(
-      `[data-split-pane-id="${FOLDER_SHELL_RIGHT_PANEL_ID}"]`
-    )
-    if (!left || !right) return
-    const measure = () => {
-      const box = shell.getBoundingClientRect()
-      statusBar.style.setProperty(
-        "--status-left",
-        sidebarOpen
-          ? `${left.getBoundingClientRect().right - box.left}px`
-          : "auto"
-      )
-      statusBar.style.setProperty(
-        "--status-right",
-        auxOpen ? `${box.right - right.getBoundingClientRect().left}px` : "auto"
-      )
-    }
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(shell)
-    observer.observe(left)
-    observer.observe(right)
-    return () => observer.disconnect()
-  }, [auxOpen, sidebarOpen])
-
   const handleShellLayout = useCallback(
     (layout: number[]) => {
       if (shellWidth <= 0 || layout.length !== 3) return
@@ -650,7 +619,8 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
           setSidebarWidth(clamped)
         }
       }
-      if (auxOpen) {
+      // 占满时的宽度不是用户拖出来的，不记，点开文件后回到原宽度
+      if (auxOpen && !auxFills) {
         const clamped = clamp(
           ((layout[2] ?? 0) * shellWidth) / 100,
           auxMinWidth,
@@ -673,6 +643,7 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
       }
     },
     [
+      auxFills,
       auxMaxWidth,
       auxMinWidth,
       auxOpen,
@@ -688,10 +659,7 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
   )
 
   return (
-    <div
-      ref={shellOuterRef}
-      className="flex flex-1 min-h-0 flex-col overflow-hidden"
-    >
+    <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <ActivityBar />
         <div
@@ -738,6 +706,7 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
                   id={FOLDER_SHELL_MAIN_PANEL_ID}
                   order={2}
                   defaultSize={64}
+                  visible={!auxFills}
                   minSizePx={MIN_CENTER_WIDTH_PX}
                 >
                   <main className="flex h-full min-h-0 flex-col overflow-hidden">
@@ -746,9 +715,11 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
                 </SplitPane>
 
                 <SplitHandle
-                  disabled={!auxOpen}
+                  disabled={!auxOpen || auxFills}
                   className={
-                    auxOpen ? "" : "pointer-events-none w-0 opacity-0 -mx-0"
+                    auxOpen && !auxFills
+                      ? ""
+                      : "pointer-events-none w-0 opacity-0 -mx-0"
                   }
                 />
 
@@ -758,13 +729,16 @@ const FolderWorkspaceShell = memo(function FolderWorkspaceShell() {
                   defaultSize={18}
                   collapsed={!auxOpen}
                   minSizePx={auxOpen ? auxMinWidth : 0}
-                  maxSizePx={auxOpen ? auxMaxWidth : 0}
+                  maxSizePx={auxFills ? undefined : auxOpen ? auxMaxWidth : 0}
                 >
                   {/* Keep the backing surface during the collapse animation so the
                   auxiliary panel never reveals a white gap. */}
                   <div className="h-full min-h-0 overflow-hidden bg-background ws-transparent-bg">
                     <PerfProfiler id="aux-panel">
-                      <AuxPanel present={auxOpen || auxAnimating} />
+                      <AuxPanel
+                        present={auxOpen || auxAnimating}
+                        fillsCenter={auxFills}
+                      />
                     </PerfProfiler>
                   </div>
                 </SplitPane>

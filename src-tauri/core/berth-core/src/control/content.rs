@@ -9,10 +9,10 @@
 //! 能在 Berth 里打开的都能读，这里不按路径、项目或终端是否显示做限制；
 //! 需要保密的内容由内容本身加密。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use berth_control_proto::{ErrorKind, RpcRequest};
 use serde::Deserialize;
@@ -33,6 +33,7 @@ pub const CONTENT_QUERY_EVENT: &str = "workspace://content-query";
 const PAGE_TIMEOUT: Duration = Duration::from_millis(2_500);
 #[cfg(test)]
 const PAGE_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_UNANSWERED: usize = 16;
 /// 正在看的那份一定等它准备好；其余只等这么久，没好的在后台继续，下次列出时就有。
 const OTHERS_WAIT: Duration = Duration::from_millis(1_000);
 /// 同时抽取的份数。
@@ -48,6 +49,8 @@ struct Registry {
     /// 用户最后操作过的页面；只由真实的键鼠输入更新，不看窗口焦点。
     active_page: Option<String>,
     waiters: HashMap<u64, oneshot::Sender<Value>>,
+    /// 最近几次没等到回话的查询，晚到时记下晚了多久。
+    unanswered: VecDeque<(u64, Instant)>,
 }
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -65,15 +68,22 @@ pub fn page_active(client_id: String) {
     }
 }
 
-/// 页面交回查询结果；未知或已超时的编号忽略。
+/// 页面交回查询结果；未知编号忽略，已超时的只记下晚了多久。
 pub fn content_query_complete(request_id: u64, result: Value) {
-    let waiter = registry().waiters.remove(&request_id);
+    let (waiter, asked) = {
+        let mut registry = registry();
+        let late = registry.unanswered.iter().position(|(id, _)| *id == request_id);
+        (registry.waiters.remove(&request_id), late.and_then(|at| registry.unanswered.remove(at)))
+    };
     if let Some(waiter) = waiter {
         let _ = waiter.send(result);
+    } else if let Some((_, asked)) = asked {
+        tracing::warn!(request_id, elapsed_ms = asked.elapsed().as_millis() as u64, "page answered a content query too late");
     }
 }
 
-async fn ask(deps: &ControlDeps, what: &str, client: Option<&str>) -> Option<Value> {
+/// 没有页面回话为 `None`；里层的错误是页面自己报的。
+async fn ask(deps: &ControlDeps, what: &str, client: Option<&str>) -> Option<Result<Value, String>> {
     let (request_id, receiver) = {
         let mut registry = registry();
         registry.next_id += 1;
@@ -87,14 +97,28 @@ async fn ask(deps: &ControlDeps, what: &str, client: Option<&str>) -> Option<Val
         CONTENT_QUERY_EVENT,
         json!({ "requestId": request_id, "clientId": client, "what": what }),
     );
+    let asked = Instant::now();
     let answer = tokio::time::timeout(PAGE_TIMEOUT, receiver).await;
-    registry().waiters.remove(&request_id);
-    answer.ok()?.ok()
+    if answer.is_err() {
+        tracing::warn!(request_id, what, client, "no page answered a content query");
+        let mut registry = registry();
+        registry.waiters.remove(&request_id);
+        registry.unanswered.push_back((request_id, asked));
+        if registry.unanswered.len() > MAX_UNANSWERED {
+            registry.unanswered.pop_front();
+        }
+    }
+    let answer = answer.ok()?.ok()?;
+    if let Some(error) = answer["error"].as_str() {
+        tracing::warn!(request_id, what, client, error, "page failed to answer a content query");
+        return Some(Err(format!("the Berth window failed to answer: {error}")));
+    }
+    Some(Ok(answer))
 }
 
 /// 向页面要一样东西（`what`：`content` 打开的内容，`ui` 最近的操作与报错）。
 /// 先问用户最后操作的页面；它不回话（关了、断线）就问所有页面，取最先答的。
-pub(super) async fn ask_page(deps: &ControlDeps, what: &str) -> Option<Value> {
+pub(super) async fn ask_page(deps: &ControlDeps, what: &str) -> Option<Result<Value, String>> {
     let active = registry().active_page.clone();
     if let Some(client) = active {
         if let Some(answer) = ask(deps, what, Some(&client)).await {
@@ -126,13 +150,13 @@ struct PageAnswer {
 /// 会话记录、任务等）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct PageTab {
-    id: String,
-    kind: String,
-    title: String,
-    path: Option<String>,
-    url: Option<String>,
-    active: bool,
+pub(super) struct PageTab {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) title: String,
+    pub(super) path: Option<String>,
+    pub(super) url: Option<String>,
+    pub(super) active: bool,
     unsaved: bool,
     /// 正在看的 PDF 停在哪一页。
     page: Option<usize>,
@@ -149,21 +173,35 @@ struct Selection {
     location: Option<String>,
 }
 
-/// 列出打开的标签；正在看的那个带页码、选区。没有页面连着也是正常结果。
-pub async fn content_list(context: &ControlContext) -> HandlerResult {
-    let Some(answer) = ask_page(deps(context)?, "content").await else {
-        return Ok(json!({ "open": [], "note": "no Berth window answered" }));
+/// 页面上打开的标签，还没准备可读的文字；没问到时里层是原因。
+pub(super) async fn open_tabs(context: &ControlContext) -> Result<Result<Vec<PageTab>, String>, (ErrorKind, String)> {
+    let answer = match ask_page(deps(context)?, "content").await {
+        Some(Ok(answer)) => answer,
+        Some(Err(error)) => return Ok(Err(error)),
+        None => return Ok(Err("no Berth window answered".into())),
     };
     let answer: PageAnswer = serde_json::from_value(answer)
         .map_err(|error| (ErrorKind::Internal, format!("invalid page answer: {error}")))?;
-    let live = if answer.open.iter().any(|tab| tab.kind == "browser") {
+    Ok(Ok(answer.open))
+}
+
+/// 列出打开的标签；正在看的那个带页码、选区。没有页面连着也是正常结果。
+pub async fn content_list(context: &ControlContext) -> HandlerResult {
+    Ok(match open_tabs(context).await? {
+        Ok(tabs) => json!({ "open": readable(tabs).await }),
+        Err(note) => json!({ "open": [], "note": note }),
+    })
+}
+
+/// 给这些标签各准备一份能直接读的文字，正在看的排第一。
+pub(super) async fn readable(tabs: Vec<PageTab>) -> Vec<Value> {
+    let live = if tabs.iter().any(|tab| tab.kind == "browser") {
         live_pages().await
     } else {
         HashSet::new()
     };
     let started = tokio::time::Instant::now();
-    let tasks: Vec<_> = answer
-        .open
+    let tasks: Vec<_> = tabs
         .into_iter()
         .map(|mut tab| {
             // 准备超时时仍要给出标题等，正文不必留。
@@ -193,7 +231,7 @@ pub async fn content_list(context: &ControlContext) -> HandlerResult {
     let given: Vec<PathBuf> =
         open.iter().filter_map(|item| item["read"].as_str().map(PathBuf::from)).collect();
     prune_copies(&given);
-    Ok(json!({ "open": open }))
+    open
 }
 
 /// 已经加载着的网页标签。休眠和还没显示过的不为了列个清单去加载。
@@ -360,6 +398,8 @@ pub(super) mod tests {
             host: handlers::HostView {
                 main_window: Arc::new(|| Some(false)),
                 terminal_manager: Arc::new(|| None),
+                hub_sync: None,
+                projects_changed: Arc::new(|| {}),
             },
         });
         context
@@ -398,6 +438,15 @@ pub(super) mod tests {
         // 一个页面都不在：列表为空，不是错误。
         let silent = context(|_| None);
         assert_eq!(content_list(&silent).await.unwrap()["open"], json!([]));
+    }
+
+    /// 页面自己出错时说出原因，不当成什么都没打开。
+    #[tokio::test]
+    async fn a_page_that_fails_says_why() {
+        let _lock = LOCK.lock().await;
+        let ctx = context(|_| Some(json!({ "error": "TypeError: boom" })));
+        let listed = content_list(&ctx).await.unwrap();
+        assert!(listed["note"].as_str().unwrap().ends_with("TypeError: boom"), "{listed}");
     }
 
     /// 主窗口不可见、文件在任何项目之外、名字像密钥：都照常给原路径。

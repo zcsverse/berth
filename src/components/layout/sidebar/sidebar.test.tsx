@@ -23,7 +23,7 @@ const spies = vi.hoisted(() => ({
 
 // The project explorer is irrelevant here — stub it so the test exercises only
 // the sidebar's header and visibility wiring.
-vi.mock("@/components/conversations/sidebar/sidebar-project-list", () => ({
+vi.mock("@/components/sidebar/sidebar-project-list", () => ({
   SidebarProjectList: (props: { visible?: boolean; summaryOnly?: boolean }) => {
     spies.listProps = props
     return <button type="button">Mock project explorer</button>

@@ -2,7 +2,14 @@
 
 import { useEffect, useState } from "react"
 import { useTranslations } from "next-intl"
-import { Maximize2, Minimize2, Search } from "lucide-react"
+import {
+  FileDiff,
+  Files,
+  History,
+  Maximize2,
+  Minimize2,
+  Search,
+} from "lucide-react"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useIsActiveChatMode } from "@/hooks/use-is-active-chat-mode"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -12,6 +19,10 @@ import { FileTreeTab } from "@/components/layout/aux-panel/aux-panel-file-tree-t
 import { GitChangesTab } from "@/components/layout/aux-panel/aux-panel-git-changes-tab"
 import { GitLogTab } from "@/components/layout/aux-panel/aux-panel-git-log-tab"
 import { AuxPanelNoFolderEmpty } from "@/components/layout/aux-panel/aux-panel-no-folder-empty"
+import {
+  SidebarIconTabs,
+  type SidebarTab,
+} from "@/components/layout/sidebar/sidebar-header"
 import { useProjectPanelStore, type ProjectPanelTab } from "./views"
 
 const HEADER_BUTTON =
@@ -60,12 +71,20 @@ export function ProjectPanel({
     }
   }, [fileSearchRequest, fileSearchQuery, consumeFileSearch])
 
-  const tabs: { id: ProjectPanelTab; label: string }[] = [
-    { id: "files", label: tTabs("files") },
+  const tabs: SidebarTab<ProjectPanelTab>[] = [
+    { id: "files", label: tTabs("files"), icon: Files },
     ...(isRepo
       ? [
-          { id: "changes" as const, label: tTabs("changes") },
-          { id: "commits" as const, label: tTabs("commits") },
+          {
+            id: "changes" as const,
+            label: tTabs("changes"),
+            icon: FileDiff,
+          },
+          {
+            id: "commits" as const,
+            label: tTabs("commits"),
+            icon: History,
+          },
         ]
       : []),
   ]
@@ -80,26 +99,13 @@ export function ProjectPanel({
       className="flex h-full min-h-0 flex-col border-t border-border/50"
     >
       <div className="flex shrink-0 items-center gap-1 px-1.5 py-1">
-        <div
-          role="tablist"
-          aria-label={t("label")}
-          className="flex min-w-0 flex-1 items-center gap-0.5"
-        >
-          {tabs.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={current === item.id}
-              onClick={() => setTab(item.id)}
-              className={cn(
-                "h-6 rounded px-2 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
-                current === item.id && "bg-accent text-foreground"
-              )}
-            >
-              {item.label}
-            </button>
-          ))}
+        <div className="flex min-w-0 flex-1">
+          <SidebarIconTabs
+            tabs={tabs}
+            value={current}
+            onChange={setTab}
+            label={t("label")}
+          />
         </div>
         <button
           type="button"

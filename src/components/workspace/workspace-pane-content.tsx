@@ -1,6 +1,6 @@
 "use client"
 
-import { lazy, Suspense, useEffect, useState } from "react"
+import { useEffect, useState } from "react"
 import { cn } from "@/lib/utils"
 import { editorDocumentRegistry } from "@/lib/editor/document-registry"
 import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
@@ -13,18 +13,8 @@ import {
 import { FileWorkspacePanel } from "@/components/files/file-workspace-panel"
 import { FileViewerRuntimeProvider } from "@/components/files/file-viewer-runtime"
 import { PerfProfiler } from "@/lib/perf/profiler"
-import {
-  workspaceTabKey,
-  type WorkspacePane,
-} from "@/lib/workspace/workspace-tab-placement"
+import type { WorkspacePane } from "@/lib/workspace/workspace-tab-placement"
 import { isRemoteResourceId } from "@/lib/terminal/warm-terminals"
-import { useAppUiStore } from "@/stores/app-ui-store"
-
-const LazyProjectHome = lazy(() =>
-  import("@/components/workspace/project-home/project-home").then((m) => ({
-    default: m.ProjectHome,
-  }))
-)
 
 const MAX_HOSTS = 3
 
@@ -77,16 +67,14 @@ export function WorkspacePaneContent({
   /** Another surface (settings, the aux group view) covers this pane. */
   hidden?: boolean
 }) {
-  const { activeKey, activeFileTabId, paneFileTabIds, otherPaneFileTabIds } =
+  const { activeFileTabId, paneFileTabIds, otherPaneFileTabIds } =
     useWorkspaceLayoutProjection(({ activeTabByPane, tabsByPane }) => {
       const fileIds = (refs: readonly { kind: string; id: string }[]) =>
         refs
           .filter((tab) => tab.kind === "file")
           .map((tab) => tab.id)
           .join("\n")
-      const active = activeTabByPane[pane]
       return {
-        activeKey: active ? workspaceTabKey(active) : "",
         activeFileTabId:
           activeTabByPane[pane]?.kind === "file"
             ? activeTabByPane[pane].id
@@ -138,19 +126,7 @@ export function WorkspacePaneContent({
   const hostIds = recentHostIds
     .filter((id) => inPane.has(id) || (!inOtherPane.has(id) && open.has(id)))
     .sort()
-  // 项目首页只在中间左栏：没有 tab 时自动显示；叫出后盖在当时的 tab 上，激活 tab 一变就让位
-  const homeOver = useAppUiStore((state) => state.projectHomeOver)
-  // 只由左栏判断：右栏 / 辅助面板的激活 tab 不同，若也参与会一叫出就被清掉
-  useEffect(() => {
-    if (pane === "files" && homeOver !== null && homeOver !== activeKey)
-      useAppUiStore.setState({ projectHomeOver: null })
-  }, [pane, activeKey, homeOver])
-  const showHome =
-    pane === "files" && !hidden && (activeKey === "" || homeOver === activeKey)
-  // 首页是群对话：显示过就一直挂着（隐藏），切去文件再切回来草稿、滚动位置都在。
-  const [homeMounted, setHomeMounted] = useState(showHome)
-  if (showHome && !homeMounted) setHomeMounted(true)
-  const fileVisible = !hidden && !showHome && activeFileTabId !== null
+  const fileVisible = !hidden && activeFileTabId !== null
   // Exactly one file panel owns save shortcuts and the document context.
   const fileActive = fileVisible && activeFileTabId === storeActiveFileTabId
 
@@ -189,16 +165,6 @@ export function WorkspacePaneContent({
       <div className="pointer-events-none absolute inset-0">
         <ConversationDetailPanel pane={pane} hidden={hidden} />
       </div>
-      {homeMounted && (
-        <div
-          className={cn("absolute inset-0 z-10", !showHome && "hidden")}
-          inert={!showHome || undefined}
-        >
-          <Suspense fallback={null}>
-            <LazyProjectHome visible={showHome} />
-          </Suspense>
-        </div>
-      )}
     </div>
   )
 }

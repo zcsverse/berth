@@ -9,7 +9,7 @@ import {
   openSharedDeviceProject,
   parseMeshNodeId,
 } from "./hub-device-projects"
-import { shownDeviceFolders } from "@/components/conversations/sidebar/device-projects"
+import { shownDeviceFolders } from "@/components/sidebar/device-projects"
 
 function makeDevice(id: number, name: string, nodeId: string): Device {
   return {

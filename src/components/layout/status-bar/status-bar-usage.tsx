@@ -1,6 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { CircleAlert, RefreshCw, Server } from "lucide-react"
 import { useTranslations } from "next-intl"
 import {
@@ -145,6 +152,65 @@ function balanceWindow(state: UsageState): UsageWindow | null {
   return null
 }
 
+const BALANCE_BASE_KEY = "berth.statusBarUsage.balanceBase.v1"
+
+/** 余额账号的满额：接口只给余额，取上次充值后的余额；`last` 是最近一次读到的，用来认出充值。 */
+type BalanceBases = Record<string, { base: number; last: number }>
+
+function readBalanceBases(): BalanceBases {
+  if (typeof window === "undefined") return {}
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(BALANCE_BASE_KEY) ?? "{}"
+    )
+    return parsed && typeof parsed === "object" ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+// 换了币种就是另一笔余额
+const balanceKey = (state: UsageState, balance: UsageWindow) =>
+  `${state.subject}:${balance.unit ?? ""}`
+
+/** 按新读到的余额更新满额：涨了 5% 以上算充值，从新余额重新算起；小幅回升（退款、舍入）不算。 */
+export function nextBalanceBases(
+  prev: BalanceBases,
+  states: readonly UsageState[]
+): BalanceBases {
+  const next = { ...prev }
+  for (const state of states) {
+    const balance = balanceWindow(state)
+    if (state.status !== "ready" || typeof balance?.remaining !== "number")
+      continue
+    const { remaining } = balance
+    const key = balanceKey(state, balance)
+    const old = prev[key]
+    const recharged = !old || remaining - old.last > old.base * 0.05
+    next[key] = {
+      base: recharged ? remaining : Math.max(old.base, remaining),
+      last: remaining,
+    }
+  }
+  return next
+}
+
+/** 余额账号用掉的百分比；同时给了已用与余额的直接算。 */
+function balancePercent(
+  state: UsageState,
+  balance: UsageWindow,
+  bases: BalanceBases
+): number {
+  const { used, remaining } = balance
+  if (typeof remaining !== "number") return 0
+  if (remaining <= 0) return 100
+  const base =
+    typeof used === "number"
+      ? used + remaining
+      : (bases[balanceKey(state, balance)]?.base ?? remaining)
+  return Math.max(0, Math.round((1 - remaining / base) * 100))
+}
+
 function formatCompactBalance(window: UsageWindow): string {
   const value =
     typeof window.remaining === "number" ? window.remaining : window.used
@@ -185,26 +251,48 @@ function SubjectIcon({
   )
 }
 
-/** 状态栏迷你条:48×6 轨道 + 按用量宽度的填充。 */
-export function MiniBar({
+/** 圆环颜色：绿 → 60% 黄 → 75% 红。 */
+function ringColor(percent: number): string {
+  if (percent >= 75) return "destructive"
+  return percent >= 60 ? "warning" : "success"
+}
+
+/** 状态栏的一个账号：图标外套一圈用量，名称与数字在悬停提示里；读取失败的没有圈，跟一个告警图标。 */
+function UsageItem({
+  state,
+  title,
   percent,
-  className,
+  children,
 }: {
-  percent: number
-  className?: string
+  state: UsageState
+  title: string
+  percent?: number
+  children?: ReactNode
 }) {
   return (
     <span
-      data-usage-bar
-      className={cn(
-        "h-[6px] w-12 shrink-0 overflow-hidden rounded-full bg-muted",
-        className
-      )}
+      role="img"
+      aria-label={title}
+      title={title}
+      className="flex items-center gap-1.5"
     >
-      <span
-        className={`block h-full rounded-full transition-all duration-300 ${barColor(percent)}`}
-        style={{ width: `${percent}%` }}
-      />
+      {percent == null ? (
+        <SubjectIcon state={state} className="size-3.5 shrink-0" />
+      ) : (
+        <span className="relative flex size-5 shrink-0 items-center justify-center">
+          <span
+            data-usage-ring={ringColor(percent)}
+            data-percent={percent}
+            className="absolute inset-0 rounded-full"
+            style={{
+              background: `conic-gradient(var(--${ringColor(percent)}) ${percent}%, color-mix(in oklab, var(--foreground) 14%, transparent) 0)`,
+              mask: "radial-gradient(closest-side, transparent calc(100% - 2.5px), black calc(100% - 2px))",
+            }}
+          />
+          <SubjectIcon state={state} className="size-[0.6875rem] shrink-0" />
+        </span>
+      )}
+      {children}
     </span>
   )
 }
@@ -311,6 +399,20 @@ export function StatusBarUsage({
     onStatesChange?.(states)
   }, [states, onStatesChange])
 
+  const [balanceBases, setBalanceBases] = useState(readBalanceBases)
+  useEffect(() => {
+    if (!states) return
+    // 以存着的为准：别的窗口可能已经认出过充值
+    const next = nextBalanceBases(readBalanceBases(), states)
+    try {
+      window.localStorage.setItem(BALANCE_BASE_KEY, JSON.stringify(next))
+    } catch {
+      // 存不下只影响下次启动后的满额
+    }
+
+    setBalanceBases(next)
+  }, [states])
+
   useEffect(() => {
     const timeout = window.setTimeout(() => void load(false), 0)
     const tick = () => {
@@ -400,74 +502,44 @@ export function StatusBarUsage({
             "flex items-center gap-3 transition-colors hover:text-foreground",
             className
           )}
-          title={t("title")}
-          aria-label={t("title")}
           data-berth-status-usage-trigger
         >
+          <span className="sr-only">{t("title")}</span>
           {barStates.map((state) => {
-            const top = topWindow(state)
-            const balance = top === null ? balanceWindow(state) : null
             const name = subjectDisplayName(subjects, state)
-            if (
-              state.status === "error" ||
-              (top === null && balance === null)
-            ) {
+            const top = state.status === "error" ? null : topWindow(state)
+            if (top) {
+              const countdown =
+                typeof top.resetsAt === "number" && top.resetsAt > 0
+                  ? formatResetDuration(top.resetsAt - now)
+                  : null
               return (
-                <span
+                <UsageItem
                   key={state.subject}
-                  className="flex items-center gap-1.5"
-                  title={name}
-                >
-                  <SubjectIcon state={state} className="size-3.5 shrink-0" />
-                  <CircleAlert className="size-3.5 shrink-0 text-red-500" />
-                </span>
-              )
-            }
-            if (top === null && balance !== null) {
-              const summary = formatCompactBalance(balance)
-              return (
-                <span
-                  key={state.subject}
-                  className="flex items-center gap-1.5"
-                  title={`${name} · ${summary}`}
-                >
-                  <SubjectIcon state={state} className="size-3.5 shrink-0" />
-                  <span className="tabular-nums text-[11px] text-foreground">
-                    {summary}
-                  </span>
-                </span>
-              )
-            }
-            const resolvedTop = top!
-            const countdown =
-              typeof resolvedTop.resetsAt === "number" &&
-              resolvedTop.resetsAt > 0
-                ? formatResetDuration(resolvedTop.resetsAt - now)
-                : null
-            const hoverTitle = [
-              name,
-              `${resolvedTop.label} ${resolvedTop.percent}%`,
-              countdown,
-            ]
-              .filter(Boolean)
-              .join(" · ")
-            return (
-              <span
-                key={state.subject}
-                className="flex items-center gap-1.5"
-                title={hoverTitle}
-              >
-                <SubjectIcon state={state} className="size-3.5 shrink-0" />
-                <MiniBar
-                  percent={resolvedTop.percent}
-                  className="max-md:hidden"
+                  state={state}
+                  title={[name, `${top.label} ${top.percent}%`, countdown]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  percent={top.percent}
                 />
-                <span
-                  className={`tabular-nums text-[11px] ${usageTextColorClass(resolvedTop.percent)}`}
-                >
-                  {resolvedTop.percent}%
-                </span>
-              </span>
+              )
+            }
+            const balance =
+              state.status === "error" ? null : balanceWindow(state)
+            if (balance) {
+              return (
+                <UsageItem
+                  key={state.subject}
+                  state={state}
+                  title={`${name} · ${formatCompactBalance(balance)}`}
+                  percent={balancePercent(state, balance, balanceBases)}
+                />
+              )
+            }
+            return (
+              <UsageItem key={state.subject} state={state} title={name}>
+                <CircleAlert className="size-3.5 shrink-0 text-destructive" />
+              </UsageItem>
             )
           })}
         </button>

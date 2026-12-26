@@ -130,12 +130,10 @@ export function PreviewSelectionLayer({
           ? { unit: "page", page }
           : sourceLines
             ? sourceLinesSpan(message?.dataPaths)
-            : documentKind === "office" && message?.dataPaths?.length
-              ? { unit: "office", paths: message.dataPaths }
-              : undefined
+            : undefined
       return { identity, span, excerpt: text }
     },
-    [documentKind, identityFor, sourceLines]
+    [identityFor, sourceLines]
   )
 
   const report = useCallback(

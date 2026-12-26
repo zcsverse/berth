@@ -14,9 +14,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use berth_term_sdk::{
-    bootstrap::discovery::SDK_DAEMON_BINARY_ENV, EnsureSession, EnsureSessionPolicy, PaneExitState,
-    PaneOutputChunk, PaneOutputStart, PaneOutputStream, PaneProcessState, ProcessSpec, SessionName,
-    SplitDirection, Terminal, TerminalClientBuilder, TerminalError,
+    bootstrap::discovery::SDK_DAEMON_BINARY_ENV, EnsureSession, EnsureSessionPolicy,
+    PaneOutputChunk, PaneOutputStart, PaneOutputStream, ProcessSpec, SessionName, Terminal,
+    TerminalClientBuilder, TerminalError,
 };
 use tokio::time::{sleep, timeout, Instant};
 
@@ -44,172 +44,17 @@ async fn rust_app_autostarts_and_drives_a_session() -> TestResult {
         .await?;
     assert!(session.exists().await?);
 
-    let pane = session.pane(0, 0).split(SplitDirection::Down).await?;
+    let pane = session.pane(0, 0);
     let marker = "RMUX_FULL_RUST_APP_OK";
     let mut output = pane.output_stream_starting_at(PaneOutputStart::Now).await?;
     pane.send_text(format!("printf '{marker}\\n'\n")).await?;
     wait_for_output_marker(&mut output, marker.as_bytes()).await?;
     drop(output);
-    pane.wait_for_text(marker).await?;
+    common::wait_for_text(&pane, marker).await?;
     assert!(
         pane.snapshot().await?.visible_text().contains(marker),
         "driven pane did not expose marker in the rendered snapshot"
     );
-
-    harness.finish().await
-}
-
-#[tokio::test]
-async fn ci_runner_collects_command_output_and_exit() -> TestResult {
-    let _lock = LIVE_DAEMON_LOCK.lock().await;
-    let harness = Harness::start("ci-collect").await?;
-    let terminal = harness.terminal();
-    let _keeper = keepalive_session(terminal, "sdkfullcollectkeep").await?;
-    let session = terminal
-        .ensure_session(
-            EnsureSession::named(session_name("sdkfullcollect"))
-                .create_only()
-                .detached(true),
-        )
-        .await?;
-    let pane = session.pane(0, 0);
-    let ready_marker = "RMUX_FULL_COLLECT_READY";
-    pane.send_text(format!("printf '{ready_marker}\\n'\n"))
-        .await?;
-    pane.wait_for_text(ready_marker).await?;
-    let ready_snapshot = pane.info().await?;
-    let ready_info = ready_snapshot
-        .panes
-        .first()
-        .ok_or("collector pane should still be listed after ready marker")?;
-    assert!(
-        !matches!(ready_info.process, PaneProcessState::Exited) && ready_info.exit_state.is_none(),
-        "collector pane should still be running after ready marker: {ready_info:?}"
-    );
-
-    pane.send_text("printf 'hello from rmux\\n'; sleep 1; exit 0\n")
-        .await?;
-    let collected = pane
-        .collect_output_until_exit_starting_at(PaneOutputStart::Oldest, OUTPUT_BUDGET)
-        .await?;
-
-    assert!(
-        String::from_utf8_lossy(&collected.bytes).contains("hello from rmux"),
-        "collected transcript did not contain command output: {:?}",
-        collected.bytes
-    );
-    match exit_code(collected.exit_state.as_ref()) {
-        Some(0) => {}
-        Some(code) => return Err(format!("expected exit code 0, got {code}").into()),
-        None => wait_for_pane_absent(&pane).await?,
-    }
-    assert!(!collected.truncated);
-
-    harness.finish().await
-}
-
-#[tokio::test]
-async fn ci_runner_collects_immediate_burst_output_oldest_without_keepalive() -> TestResult {
-    let _lock = LIVE_DAEMON_LOCK.lock().await;
-    let harness = Harness::start("ci-burst-collect").await?;
-    let terminal = harness.terminal();
-    let session = terminal
-        .ensure_session(
-            EnsureSession::named(session_name("sdkfullburstcollect"))
-                .create_only()
-                .detached(true),
-        )
-        .await?;
-    let pane = session.pane(0, 0);
-
-    pane.send_text(
-        "printf 'RMUX_COLLECT_BURST_START\\n'; \
-         i=1; while [ \"$i\" -le 1000 ]; do printf 'line-%04d\\n' \"$i\"; i=$((i + 1)); done; \
-         printf 'RMUX_COLLECT_BURST_END\\n'; \
-         exit 7\n",
-    )
-    .await?;
-    let collected = pane
-        .collect_output_until_exit_starting_at(PaneOutputStart::Oldest, OUTPUT_BUDGET)
-        .await?;
-    let output = String::from_utf8_lossy(&collected.bytes);
-
-    assert!(
-        output.contains("RMUX_COLLECT_BURST_START"),
-        "missing burst start: {output:?}"
-    );
-    assert!(
-        output.contains("line-1000"),
-        "missing burst tail: {output:?}"
-    );
-    assert!(
-        output.contains("RMUX_COLLECT_BURST_END"),
-        "missing burst end: {output:?}"
-    );
-    match exit_code(collected.exit_state.as_ref()) {
-        Some(7) => {}
-        Some(code) => return Err(format!("expected exit code 7, got {code}").into()),
-        None => wait_for_pane_absent(&pane).await?,
-    }
-    assert!(!collected.truncated);
-    assert!(!collected.lagged);
-
-    harness.finish().await
-}
-
-#[tokio::test]
-async fn ci_runner_collects_initial_process_burst_oldest_without_keepalive() -> TestResult {
-    let _lock = LIVE_DAEMON_LOCK.lock().await;
-    let harness = Harness::start("ci-process-burst").await?;
-    let terminal = harness.terminal();
-    let session = terminal
-        .ensure_session(
-            EnsureSession::named(session_name("sdkfullprocessburst"))
-                .create_only()
-                .detached(true)
-                .process(ProcessSpec {
-                    command: Some(vec![
-                        "sh".to_owned(),
-                        "-c".to_owned(),
-                        concat!(
-                            "printf 'RMUX_PROCESS_BURST_START\\n'; ",
-                            "i=1; while [ \"$i\" -le 1000 ]; do printf 'line-%04d\\n' \"$i\"; i=$((i + 1)); done; ",
-                            "printf 'RMUX_PROCESS_BURST_END\\n'; ",
-                            "exit 7"
-                        )
-                        .to_owned(),
-                    ]),
-                    process_command: None,
-                    environment: None,
-                }),
-        )
-        .await?;
-    let pane = session.pane(0, 0);
-
-    let collected = pane
-        .collect_output_until_exit_starting_at(PaneOutputStart::Oldest, OUTPUT_BUDGET)
-        .await?;
-    let output = String::from_utf8_lossy(&collected.bytes);
-
-    assert!(
-        output.contains("RMUX_PROCESS_BURST_START"),
-        "missing process burst start: {output:?}"
-    );
-    assert!(
-        output.contains("line-1000"),
-        "missing process burst tail: {output:?}"
-    );
-    assert!(
-        output.contains("RMUX_PROCESS_BURST_END"),
-        "missing process burst end: {output:?}"
-    );
-    match exit_code(collected.exit_state.as_ref()) {
-        Some(7) => {}
-        Some(code) => return Err(format!("expected exit code 7, got {code}").into()),
-        None => wait_for_pane_absent(&pane).await?,
-    }
-    assert!(!collected.truncated);
-    assert!(!collected.lagged);
 
     harness.finish().await
 }
@@ -251,10 +96,7 @@ async fn ci_runner_streams_immediate_burst_output_without_keepalive() -> TestRes
         output.contains("RMUX_BURST_END"),
         "missing burst end: {output:?}"
     );
-    match pane.wait_exit().await? {
-        Some(exit) => assert_eq!(exit.code, Some(7), "expected exit code 7"),
-        None => wait_for_pane_absent(&pane).await?,
-    }
+    wait_for_pane_absent(&pane).await?;
 
     harness.finish().await
 }
@@ -295,19 +137,13 @@ while True:
         )
         .await?;
     let pane = session.pane(0, 0);
-    pane.wait_for_text("ready").await?;
+    common::wait_for_text(&pane, "ready").await?;
     let mut output = pane.output_stream_starting_at(PaneOutputStart::Now).await?;
     pane.send_key("C-c").await?;
     wait_for_output_marker(&mut output, b"interrupted").await?;
     drop(output);
 
-    match pane.wait_exit().await? {
-        Some(exit) => assert!(
-            exit.code == Some(130) || exit.signal == Some(2),
-            "expected SIGINT-style Python termination, got {exit:?}"
-        ),
-        None => wait_for_pane_absent(&pane).await?,
-    }
+    wait_for_pane_absent(&pane).await?;
 
     harness.finish().await
 }
@@ -539,17 +375,13 @@ async fn sdk_daemon_continues_stopped_initial_pane_process() -> TestResult {
         )
         .await?;
 
-    session.pane(0, 0).wait_for_text(marker).await?;
+    common::wait_for_text(&session.pane(0, 0), marker).await?;
 
     harness.finish().await
 }
 
 fn session_name(value: &str) -> SessionName {
     SessionName::new(value).expect("valid smoke session name")
-}
-
-fn exit_code(exit: Option<&PaneExitState>) -> Option<i32> {
-    exit.and_then(|state| state.code)
 }
 
 fn python3() -> Option<String> {
@@ -944,9 +776,7 @@ fn resolve_berth_termd_binary() -> TestResult<PathBuf> {
         .env("CARGO_TARGET_DIR", &target_dir)
         .status()?;
     if !status.success() {
-        return Err(
-            format!("failed to build berth binary for full SDK smoke: {status}").into(),
-        );
+        return Err(format!("failed to build berth binary for full SDK smoke: {status}").into());
     }
     if !candidate.is_file() {
         return Err(format!(

@@ -1,14 +1,7 @@
 use crate::handles::session::unexpected_response;
 use crate::{Pane, PaneCloseOutcome, Result, TerminalError};
-#[cfg(feature = "available")]
-use crate::{PaneRef, PaneRespawnOptions};
 use berth_term_proto::{
     KillPaneRequest, PaneKillRequest, Request, Response, CAPABILITY_SDK_PANE_BY_ID,
-};
-#[cfg(feature = "available")]
-use berth_term_proto::{
-    OptionName, PaneRespawnRequest, RespawnPaneRequest, ScopeSelector, SetOptionMode,
-    SetOptionRequest,
 };
 
 use super::target::is_already_closed_pane_error;
@@ -49,66 +42,5 @@ pub(super) async fn close_pane(pane: Pane) -> Result<PaneCloseOutcome> {
             Ok(PaneCloseOutcome::AlreadyClosed { target })
         }
         Err(error) => Err(error),
-    }
-}
-
-#[cfg(feature = "available")]
-pub(super) async fn respawn_pane(pane: &Pane, options: PaneRespawnOptions) -> Result<PaneRef> {
-    let (command, process_command, environment) = options.process.into_proto_parts();
-    crate::capabilities::require_process_command_if_present(
-        pane.transport(),
-        process_command.as_ref(),
-    )
-    .await?;
-    let response = if pane.stable_id.is_some() {
-        crate::capabilities::require(pane.transport(), &[CAPABILITY_SDK_PANE_BY_ID]).await?;
-        pane.transport()
-            .request(Request::PaneRespawn(Box::new(PaneRespawnRequest {
-                target: pane.proto_target_ref(),
-                kill: options.kill,
-                start_directory: options.start_directory,
-                environment,
-                command,
-                process_command,
-                keep_alive_on_exit: options.keep_alive_on_exit,
-            })))
-            .await?
-    } else {
-        if let Some(keep_alive) = options.keep_alive_on_exit {
-            set_slot_keep_alive_on_exit(pane, keep_alive).await?;
-        }
-        pane.transport()
-            .request(Request::RespawnPane(Box::new(RespawnPaneRequest {
-                target: pane.target().into(),
-                kill: options.kill,
-                start_directory: options.start_directory,
-                environment,
-                command,
-                process_command,
-            })))
-            .await?
-    };
-
-    match response {
-        Response::RespawnPane(response) => Ok(response.target.into()),
-        response => Err(unexpected_response("respawn-pane", response)),
-    }
-}
-
-#[cfg(feature = "available")]
-async fn set_slot_keep_alive_on_exit(pane: &Pane, keep_alive: bool) -> Result<()> {
-    let response = pane
-        .transport()
-        .request(Request::SetOption(SetOptionRequest {
-            scope: ScopeSelector::Pane(pane.target().to_proto()),
-            option: OptionName::RemainOnExit,
-            value: if keep_alive { "on" } else { "off" }.to_owned(),
-            mode: SetOptionMode::Replace,
-        }))
-        .await?;
-
-    match response {
-        Response::SetOption(_) => Ok(()),
-        response => Err(unexpected_response("set-option", response)),
     }
 }

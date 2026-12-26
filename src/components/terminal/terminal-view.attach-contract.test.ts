@@ -241,6 +241,7 @@ describe("TerminalView renderer contract", () => {
     expect(terminalViewSource).not.toMatch(/<ScrollArea/)
     expect(terminalViewSource).not.toMatch(/scrollToLine\(/)
     expect(terminalViewSource).toMatch(/scrollbarSliderBackground/)
+    expect(terminalViewSource).toMatch(/overviewRulerBorder: "#00000000"/)
     expect(globalsCss).not.toMatch(
       /\.xterm-scrollable-element\s*>\s*\.scrollbar\s*\{[^}]*display:\s*none/s
     )

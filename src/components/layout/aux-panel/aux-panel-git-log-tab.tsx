@@ -21,7 +21,6 @@ import {
   CloudOff,
   GitBranch,
   GitBranchPlus,
-  Hash,
   RefreshCw,
   RotateCcw,
   User,
@@ -84,6 +83,12 @@ import {
 import type { GitBranchList, GitLogEntry, GitResetMode } from "@/lib/types"
 import { toast } from "@/lib/notify"
 import { isNotAGitRepoError, toErrorMessage } from "@/lib/app-error"
+import {
+  LIST_ROW_ACTIONS,
+  LIST_ROW_MAIN,
+  listRowClass,
+  RowMore,
+} from "@/components/ui/list-row"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   buildBranchTree,
@@ -235,7 +240,7 @@ function getPushStatusMeta(
     return {
       label: labels.pushed,
       icon: CloudCheck,
-      className: "text-emerald-500",
+      className: "text-muted-foreground",
     }
   }
 
@@ -243,7 +248,7 @@ function getPushStatusMeta(
     return {
       label: labels.notPushed,
       icon: CloudOff,
-      className: "text-amber-500",
+      className: "text-sidebar-foreground",
     }
   }
 
@@ -1477,7 +1482,7 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
     }
   }, [folder?.path, visible, refreshBranches, refreshCurrentUser, fetchLog])
 
-  // Refresh branches & log on branch change, commit, or push. Keyed on the
+  // Refresh branches & log on branch change or commit. Keyed on the
   // numeric folder id (not the folder object) so a same-id object replacement
   // from the active-folder context can't churn the subscriptions or open a brief
   // window where a git event is missed. subscribe() is async (a host round
@@ -1495,7 +1500,6 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
     const events = [
       "folder://git-branch-changed",
       "folder://git-commit-succeeded",
-      "folder://git-push-succeeded",
     ] as const
 
     events.forEach((eventName) => {
@@ -1644,7 +1648,7 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
                   ref={virtualizerRef}
                   scrollRef={viewportRef}
                   data={entries}
-                  itemSize={56}
+                  itemSize={46}
                   bufferSize={400}
                   onScroll={handleVirtuaScroll}
                 >
@@ -1660,90 +1664,84 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
                       <div key={entry.full_hash}>
                         <ContextMenu>
                           <ContextMenuTrigger asChild>
-                            {/* px-2 floats the row off both rims; the first row
-                                adds pt-2 so its gap below the header matches the
-                                8px side gaps. 侧栏只列提交，点击在中间阅读区打开
-                                提交总览（信息 + 改动文件）；右键整行（含 padding）
-                                出菜单。透明边框保持推送图标落在 13px 对齐线上。 */}
+                            {/* 侧栏只列提交，点击在中间阅读区打开提交总览（信息 +
+                                改动文件）；整行（含边距）右键出菜单。行高 44px，
+                                加间距 46px，与 itemSize 一致。 */}
                             <div
                               className={cn(
-                                "px-2 py-0.5",
-                                index === 0 && "pt-2"
+                                "px-1.5 pb-[0.125rem]",
+                                index === 0 && "pt-1.5"
                               )}
                             >
-                              <button
-                                type="button"
-                                className="group flex w-full items-start gap-2 rounded-lg border border-transparent px-1 py-2 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring"
-                                onClick={() =>
-                                  void openCommitDiff(
-                                    entry.full_hash,
-                                    undefined,
-                                    entry.message
-                                  )
-                                }
+                              <div
+                                className={listRowClass(false, "h-[2.75rem]")}
                               >
-                                {/* Push-status glyph leads the row — pushed /
-                                      not-pushed / unknown, tinted by
-                                      getPushStatusMeta. mt-0.5 centers it on the
-                                      first message line. */}
-                                <span
-                                  className="mt-0.5 flex shrink-0"
-                                  title={pushStatus.label}
-                                  aria-label={pushStatus.label}
-                                  role="img"
+                                <button
+                                  type="button"
+                                  title={entry.message}
+                                  className={cn(LIST_ROW_MAIN, "pl-2")}
+                                  onClick={() =>
+                                    void openCommitDiff(
+                                      entry.full_hash,
+                                      undefined,
+                                      entry.message
+                                    )
+                                  }
                                 >
-                                  <PushStatusIcon
-                                    className={cn(
-                                      "size-4",
-                                      pushStatus.className
-                                    )}
-                                    aria-hidden
-                                  />
-                                </span>
-                                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                  {/* Dim by default, darken on hover/open
-                                        (group = CommitHeader) instead of a hover
-                                        background — widens the readable area.
-                                        Single line: the subject. */}
-                                  <p className="truncate text-[13px] font-medium leading-snug text-foreground/70 transition-colors group-hover:text-foreground group-data-[state=open]:text-foreground">
-                                    {entry.message}
-                                  </p>
-                                  <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-                                    <span className="min-w-0 truncate">
-                                      {entry.author}
-                                    </span>
-                                    <span className="shrink-0 opacity-50">
-                                      ·
-                                    </span>
-                                    <time
-                                      className="shrink-0"
-                                      dateTime={commitDate?.toISOString()}
-                                      title={
-                                        commitDate
-                                          ? commitDate.toLocaleString()
-                                          : entry.date
-                                      }
-                                    >
-                                      {formatRelativeTime(entry.date, t)}
-                                    </time>
-                                    <LineCounts
-                                      additions={entry.additions}
-                                      deletions={entry.deletions}
+                                  {/* 是否已推送靠图标形状和深浅区分，不用强调色 */}
+                                  <span
+                                    className="flex shrink-0"
+                                    title={pushStatus.label}
+                                    aria-label={pushStatus.label}
+                                    role="img"
+                                  >
+                                    <PushStatusIcon
+                                      className={cn(
+                                        "size-[1rem]",
+                                        pushStatus.className
+                                      )}
+                                      aria-hidden
                                     />
-                                    {/* Short hash pinned to this line's end:
-                                          a # glyph + the abbrev, no chip
-                                          background. ms-auto (not ml-auto) so it
-                                          stays on the trailing edge under RTL. */}
-                                    <span
-                                      className="ms-auto flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-primary/80"
-                                      title={entry.full_hash}
-                                    >
-                                      <Hash className="size-2.5" aria-hidden />
-                                      <code>{entry.hash}</code>
+                                  </span>
+                                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                    <span className="truncate font-medium leading-snug text-sidebar-foreground">
+                                      {entry.message}
                                     </span>
-                                  </div>
-                                </div>
-                              </button>
+                                    <span className="flex min-w-0 items-center gap-1.5 text-[0.6875rem] leading-snug text-muted-foreground">
+                                      <span className="min-w-0 truncate">
+                                        {entry.author}
+                                      </span>
+                                      <span className="shrink-0 opacity-50">
+                                        ·
+                                      </span>
+                                      <time
+                                        className="shrink-0"
+                                        dateTime={commitDate?.toISOString()}
+                                        title={
+                                          commitDate
+                                            ? commitDate.toLocaleString()
+                                            : entry.date
+                                        }
+                                      >
+                                        {formatRelativeTime(entry.date, t)}
+                                      </time>
+                                      <LineCounts
+                                        additions={entry.additions}
+                                        deletions={entry.deletions}
+                                      />
+                                    </span>
+                                  </span>
+                                </button>
+                                <span className={LIST_ROW_ACTIONS}>
+                                  <code
+                                    className="text-[0.6875rem] text-muted-foreground"
+                                    title={entry.full_hash}
+                                  >
+                                    {entry.hash}
+                                  </code>
+                                  <RowMore />
+                                </span>
+                              </div>
                             </div>
                           </ContextMenuTrigger>
                           <ContextMenuContent>

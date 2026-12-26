@@ -250,7 +250,6 @@ impl TerminalProfile {
         );
         set_environment_value(&mut resolved, "BERTH".to_owned(), mux_env.clone());
         set_environment_value(&mut resolved, "TMUX".to_owned(), mux_env);
-        crate::tmux_shim::apply_tmux_shim_environment(&mut resolved, socket_path);
 
         if let Some(overrides) = overrides {
             for (name, value) in parse_environment_assignments(overrides)? {
@@ -394,7 +393,6 @@ impl TerminalProfile {
         );
         set_environment_value(&mut resolved, "BERTH".to_owned(), mux_env.clone());
         set_environment_value(&mut resolved, "TMUX".to_owned(), mux_env);
-        crate::tmux_shim::apply_tmux_shim_environment(&mut resolved, socket_path);
         if let Some(pane_id) = pane_id {
             let pane_env = format!("%{}", pane_id.as_u32());
             set_environment_value(&mut resolved, "BERTH_PANE".to_owned(), pane_env.clone());

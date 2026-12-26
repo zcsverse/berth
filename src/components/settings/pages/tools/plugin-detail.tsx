@@ -52,7 +52,6 @@ const POINT_LABEL_KEYS = {
   "agent.promptInput": "agentPromptInput",
   "agent.interruptKey": "agentInterruptKey",
   "agent.acp": "agentAcp",
-  preview: "preview",
   extract: "extract",
   view: "view",
   editor: "editor",
@@ -73,7 +72,6 @@ const AGENT_FEATURES = [
 ] as const
 
 const EXTENSION_POINTS = [
-  "preview",
   "extract",
   "view",
   "editor",
@@ -90,7 +88,6 @@ const PERMISSION_LABEL_KEYS = {
   knowledge: "knowledge",
   agent: "agent",
   network: "network",
-  devices: "devices",
 } as const
 
 function fileExtensions(raw: Record<string, unknown>, point: string): string {

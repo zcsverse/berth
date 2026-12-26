@@ -2,7 +2,7 @@ use std::error::Error as StdError;
 use std::fmt::Debug;
 use std::io;
 
-use berth_term_sdk::{CollectError, TerminalError};
+use berth_term_sdk::TerminalError;
 
 fn assert_error_bounds_without_clone<T>()
 where
@@ -26,7 +26,6 @@ macro_rules! assert_not_clone {
 }
 
 assert_not_clone!(TerminalError);
-assert_not_clone!(CollectError);
 
 #[test]
 fn result_alias_uses_sdk_facade_error() {
@@ -46,7 +45,6 @@ fn result_alias_uses_sdk_facade_error() {
 #[test]
 fn sdk_errors_have_required_bounds_without_clone() {
     assert_error_bounds_without_clone::<TerminalError>();
-    assert_error_bounds_without_clone::<CollectError>();
 }
 
 #[test]
@@ -204,116 +202,5 @@ fn transport_error_display_wraps_source() {
             .expect("transport wrapper must expose its source")
             .to_string(),
         "socket refused"
-    );
-}
-
-#[test]
-fn collect_error_empty_display_is_stable() {
-    let error = CollectError::default();
-
-    assert_eq!(error.to_string(), "no SDK diagnostics were collected");
-    assert_eq!(error.len(), 0);
-    assert!(error.is_empty());
-    assert!(StdError::source(&error).is_none());
-}
-
-#[test]
-fn collect_error_single_display_preserves_hint() {
-    let error = CollectError::new(vec![TerminalError::unsupported(
-        "operation.attach",
-        "start a daemon that supports attach-session",
-    )]);
-
-    assert_eq!(
-        error.to_string(),
-        "1 SDK diagnostic collected:\n1. unsupported feature `operation.attach`\n   hint: start a \
-         daemon that supports attach-session"
-    );
-    assert_eq!(error.len(), 1);
-    assert_eq!(
-        error.errors()[0].hint(),
-        Some("start a daemon that supports attach-session")
-    );
-    assert!(StdError::source(&error).is_none());
-}
-
-#[test]
-fn collect_error_multiple_display_preserves_all_hints() {
-    let error = CollectError::new(vec![
-        TerminalError::unsupported(
-            "operation.attach",
-            "start a daemon that supports attach-session",
-        ),
-        TerminalError::unsupported(
-            "operation.snapshot",
-            "upgrade the daemon before requesting pane snapshots",
-        ),
-    ]);
-    let rendered = error.to_string();
-
-    assert_eq!(
-        rendered,
-        "2 SDK diagnostics collected:\n1. unsupported feature `operation.attach`\n   hint: start a \
-         daemon that supports attach-session\n2. unsupported feature `operation.snapshot`\n   hint: \
-         upgrade the daemon before requesting pane snapshots"
-    );
-    assert!(rendered.contains("hint: start a daemon that supports attach-session"));
-    assert!(rendered.contains("hint: upgrade the daemon before requesting pane snapshots"));
-}
-
-#[test]
-fn collect_error_public_constructors_preserve_individual_hints() {
-    let mut error = CollectError::from_iter([
-        TerminalError::unsupported(
-            "operation.attach",
-            "start a daemon that supports attach-session",
-        ),
-        TerminalError::unsupported(
-            "operation.snapshot",
-            "upgrade the daemon before requesting pane snapshots",
-        ),
-    ]);
-    error.push(TerminalError::protocol(
-        berth_term_proto::TerminalError::SessionNotFound("demo".to_owned()),
-    ));
-
-    assert_eq!(
-        error
-            .errors()
-            .iter()
-            .filter_map(TerminalError::hint)
-            .collect::<Vec<_>>(),
-        [
-            "start a daemon that supports attach-session",
-            "upgrade the daemon before requesting pane snapshots",
-            "check the request and daemon state, then retry after correcting the request",
-        ]
-    );
-
-    let rendered = error.to_string();
-    assert!(rendered.contains("hint: start a daemon that supports attach-session"));
-    assert!(rendered.contains("hint: upgrade the daemon before requesting pane snapshots"));
-    assert!(rendered.contains(
-        "hint: check the request and daemon state, then retry after correcting the request"
-    ));
-}
-
-#[test]
-fn terminal_error_collect_display_wraps_aggregate_source() {
-    let collect = CollectError::new(vec![TerminalError::unsupported(
-        "operation.snapshot",
-        "upgrade the daemon before requesting pane snapshots",
-    )]);
-    let aggregate_display = collect.to_string();
-    let error = TerminalError::from(collect);
-
-    assert_eq!(error.to_string(), aggregate_display);
-    assert_eq!(error.feature(), None);
-    assert_eq!(error.hint(), None);
-    assert_eq!(
-        StdError::source(&error)
-            .expect("aggregate wrapper must expose CollectError as its source")
-            .to_string(),
-        aggregate_display
     );
 }

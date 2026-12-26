@@ -256,7 +256,7 @@ mod tests {
             .set(
                 ScopeSelector::Global,
                 OptionName::SetClipboard,
-                "external".to_owned(),
+                "on".to_owned(),
                 SetOptionMode::Replace,
             )
             .expect("set-clipboard set succeeds");

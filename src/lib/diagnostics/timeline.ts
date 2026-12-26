@@ -10,6 +10,8 @@ import type { CallOptions, Transport } from "@/lib/transport/types"
 
 const KEEP_MS = 10 * 60_000
 const MAX_ENTRIES = 300
+/** 一条最多合并这么久：否则一直轮询的那条会带着很早以前的开始时间和最长耗时。 */
+const MERGE_MS = 2 * 60_000
 /** 出错文字与控件名的上限。 */
 const MAX_ERROR = 200
 
@@ -33,17 +35,19 @@ export interface TimelineEntry {
 }
 
 let entries: TimelineEntry[] = []
+/** 结束时间在时限内才算最近；合并过的按开始那次算，不带出更早的记录。 */
+const isRecent = (entry: TimelineEntry, now: number) =>
+  entry.at + (entry.ms ?? 0) >= now - KEEP_MS
+
 /** 上次操作之后出现过的同类项：轮询和重复报错并进第一条，用户再动一下就重新开始。 */
 let merged = new Map<string, TimelineEntry>()
 const running = new Set<TimelineEntry>()
 
 function push(entry: TimelineEntry) {
   entries.push(entry)
-  const oldest = Date.now() - KEEP_MS
-  if (entries.length > MAX_ENTRIES || entries[0].at < oldest) {
-    entries = entries
-      .filter((item) => (item.until ?? item.at) >= oldest)
-      .slice(-MAX_ENTRIES)
+  const now = Date.now()
+  if (entries.length > MAX_ENTRIES || !isRecent(entries[0], now)) {
+    entries = entries.filter((item) => isRecent(item, now)).slice(-MAX_ENTRIES)
   }
 }
 
@@ -51,7 +55,7 @@ function merge(entry: TimelineEntry) {
   const key = `${entry.kind}\u0000${entry.text}\u0000${entry.failed ?? ""}`
   const first = merged.get(key)
   // 已经被挤出时间线的不能再并进去，否则这一条就丢了。
-  if (first && entries.includes(first)) {
+  if (first && entry.at - first.at < MERGE_MS && entries.includes(first)) {
     first.count = (first.count ?? 1) + 1
     first.until = entry.at
     if (entry.ms !== undefined && entry.ms > (first.ms ?? 0)) {
@@ -84,10 +88,9 @@ export function readTimeline(): TimelineEntry[] {
     ms: now - entry.at,
     pending: true as const,
   }))
-  return [
-    ...entries.filter((entry) => (entry.until ?? entry.at) >= now - KEEP_MS),
-    ...waiting,
-  ].sort((a, b) => a.at - b.at)
+  return [...entries.filter((entry) => isRecent(entry, now)), ...waiting].sort(
+    (a, b) => a.at - b.at
+  )
 }
 
 /** 诊断自己用的，记下来只会冲淡真正的操作。 */

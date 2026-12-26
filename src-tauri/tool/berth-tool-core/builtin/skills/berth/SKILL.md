@@ -9,7 +9,7 @@ description: 用 Berth 做这些事之前读：待办；操作另一台设备；
 
 | 要做的事 | 读 |
 |---|---|
-| 记待办、开新终端、读别的会话 | `todos.md` |
+| 记待办、开新终端、整理空间、读别的会话 | `todos.md` |
 | 操作另一台设备 | `devices.md` |
 | 查或写知识库；把 PDF、Word、网页、会话存进知识库 | `knowledge.md` |
 | 改或新建 .docx / .pptx / .xlsx | `office.md` |

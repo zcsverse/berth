@@ -1,11 +1,14 @@
 import { renderHook } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import {
+  type AgentPaneRow,
   buildAgentPaneRows,
-  countAttention,
   paneAgentState,
+  paneDot,
   paneFolderId,
   sameTerminalDescriptor,
+  useAgentPaneStore,
+  useMarkAttentionSeen,
 } from "@/lib/terminal/agent-panes"
 import type { TerminalAgentSignal, TerminalDescriptor } from "@/lib/types"
 
@@ -38,6 +41,12 @@ function pane(
     ...extra,
   }
 }
+
+/** 显示蓝点的行数。 */
+const countAttention = (
+  rows: AgentPaneRow[],
+  seen: Parameters<typeof paneDot>[1] = {}
+) => rows.filter((row) => paneDot(row, seen) === "attention").length
 
 describe("agent panes", () => {
   it("maps pane state, exit wins and missing signal is idle", () => {
@@ -142,8 +151,41 @@ describe("agent panes", () => {
     expect(same[0].since).toBe(1_000)
     const idle = buildAgentPaneRows([pane("a", "idle")], same, 9_000)
     expect(idle[0].since).toBe(9_000)
-    const attention = buildAgentPaneRows([pane("a", "attention")], idle, 9_500)
+    const attention = buildAgentPaneRows(
+      [pane("a", "attention")],
+      buildAgentPaneRows([pane("a", "idle")], [], 9_000),
+      9_500
+    )
     expect(attention[0].since).toBe(100_000)
+  })
+
+  it("marks a finished pane unviewed until seen, once per round of work", () => {
+    const next = (
+      state: "working" | "idle" | "attention",
+      rows: ReturnType<typeof buildAgentPaneRows>,
+      now: number
+    ) => buildAgentPaneRows([pane("a", state)], rows, now)
+
+    // 首次读到就空闲：没有「刚完成」。
+    const initial = next("idle", [], 1_000)
+    expect(paneDot(initial[0], {})).toBeNull()
+
+    const working = next("working", initial, 2_000)
+    expect(paneDot(working[0], {})).toBe("working")
+    const done = next("idle", working, 3_000)
+    expect(paneDot(done[0], {})).toBe("attention")
+    expect(next("idle", done, 4_000)).toBe(done)
+
+    // 看过即消失；停下后的久等提醒不再亮。
+    const seen = { a: done[0].since }
+    expect(paneDot(done[0], seen)).toBeNull()
+    const nudged = next("attention", done, 5_000)
+    expect(paneDot(nudged[0], seen)).toBeNull()
+    expect(paneDot(next("attention", nudged, 6_000)[0], seen)).toBeNull()
+
+    // 重新工作后停下是新的一轮。
+    const again = next("idle", next("working", nudged, 7_000), 8_000)
+    expect(paneDot(again[0], seen)).toBe("attention")
   })
 
   it("compares descriptors shallowly without replacing descriptor reference when unchanged", () => {
@@ -179,6 +221,23 @@ describe("agent panes", () => {
 })
 
 describe("seen attention", () => {
+  it("marks a finished pane seen only once its terminal is visible", () => {
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true)
+    const working = buildAgentPaneRows([pane("v", "working")], [], 1_000)
+    const rows = buildAgentPaneRows([pane("v", "idle")], working, 2_000)
+    useAgentPaneStore.setState({ rows, seen: {} })
+    const { rerender, unmount } = renderHook(
+      ({ visible }) => useMarkAttentionSeen("v", visible),
+      { initialProps: { visible: false } }
+    )
+    const dot = () => paneDot(rows[0], useAgentPaneStore.getState().seen)
+    expect(dot()).toBe("attention")
+    rerender({ visible: true })
+    expect(dot()).toBeNull()
+    unmount()
+    focus.mockRestore()
+  })
+
   it("survives a reload", async () => {
     const first = await import("@/lib/terminal/agent-panes")
     first.useAgentPaneStore.setState({ seen: { t1: 6_000 } })
@@ -188,18 +247,24 @@ describe("seen attention", () => {
   })
 })
 
-describe("agent panes polling", () => {
-  it("0 终端时暂停 10s 轮询，事件唤醒且有运行态终端后恢复轮询并在后台跳过", async () => {
+describe("agent panes reading", () => {
+  it("有终端在跑也不定时读：变化通知才读，后台不读、回到前台补读，读失败才重试", async () => {
     vi.useFakeTimers()
     vi.resetModules()
 
     const handlers = new Map<string, Set<() => void>>()
     const deviceLineWatchers = new Set<() => void>()
     const fetchTerminalInventory = vi.fn<() => Promise<TerminalDescriptor[]>>()
-    fetchTerminalInventory.mockResolvedValue([])
+    fetchTerminalInventory.mockResolvedValue([pane("t1", "working")])
+    const missed = new Set<() => void>()
 
     vi.doMock("@/lib/terminal/terminal-inventory-query", () => ({
       fetchTerminalInventory,
+      rereadInventoryAfterChange: (read: () => void) => read(),
+      onHostEventsMissed: (handler: () => void) => {
+        missed.add(handler)
+        return () => missed.delete(handler)
+      },
     }))
     vi.doMock("@/lib/platform", () => ({
       subscribe: vi.fn(async (event: string, handler: () => void) => {
@@ -239,48 +304,41 @@ describe("agent panes polling", () => {
 
     try {
       const mod = await import("@/lib/terminal/agent-panes")
-      const { unmount } = renderHook(() => mod.useAttentionCount())
+      const { unmount } = renderHook(() => mod.useAllAgentPanes())
 
-      // 首次挂载拉取一次，返回 0 终端
+      const inventoryChanged = () => {
+        for (const handler of handlers.get("terminal://inventory-changed") ??
+          [])
+          handler()
+      }
+
       await vi.advanceTimersByTimeAsync(0)
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(1)
-
-      // 0 终端且上次拉取成功：推进 30s 不应触发周期轮询
-      await vi.advanceTimersByTimeAsync(30_000)
+      await vi.advanceTimersByTimeAsync(60_000)
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(1)
 
-      // 设备上线事件唤醒拉取，仍为 0 终端，继续保持暂停
+      // 设备上线
       for (const watcher of deviceLineWatchers) watcher()
       await vi.advanceTimersByTimeAsync(0)
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(2)
-      await vi.advanceTimersByTimeAsync(20_000)
-      expect(fetchTerminalInventory).toHaveBeenCalledTimes(2)
 
-      // terminal://inventory-changed 唤醒并返回运行态终端：恢复 10s 兜底轮询
-      fetchTerminalInventory.mockResolvedValue([pane("t1", "working")])
-      for (const handler of handlers.get("terminal://inventory-changed") ??
-        []) {
-        handler()
-      }
-      await vi.advanceTimersByTimeAsync(0)
-      expect(fetchTerminalInventory).toHaveBeenCalledTimes(3)
-
+      // 读失败：隔 10 秒重试，成功后停
+      fetchTerminalInventory.mockRejectedValueOnce(new Error("down"))
+      inventoryChanged()
       await vi.advanceTimersByTimeAsync(10_000)
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(4)
-
-      // 页面切后台（document.hidden = true）：跳过当次轮询
-      setHidden(true)
-      await vi.advanceTimersByTimeAsync(20_000)
+      await vi.advanceTimersByTimeAsync(60_000)
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(4)
 
-      // 切回前台且终端归零：立刻拉取一次并重新暂停 10s 轮询
-      fetchTerminalInventory.mockResolvedValue([])
-      setHidden(false)
-      await vi.advanceTimersByTimeAsync(0)
+      // 通知漏收了要补读
+      for (const watcher of missed) watcher()
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(5)
 
-      await vi.advanceTimersByTimeAsync(30_000)
+      setHidden(true)
+      inventoryChanged()
       expect(fetchTerminalInventory).toHaveBeenCalledTimes(5)
+      setHidden(false)
+      expect(fetchTerminalInventory).toHaveBeenCalledTimes(6)
 
       unmount()
     } finally {

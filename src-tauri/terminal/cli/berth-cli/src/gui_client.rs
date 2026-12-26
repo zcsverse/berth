@@ -456,15 +456,27 @@ pub(crate) fn status(cli_override: Option<&OsString>, json: bool) -> Result<(), 
 /// 首次抽取 PDF / Office 可能要几十秒，页面回话另有自己的上限。
 const CONTENT_BUDGET: Duration = Duration::from_secs(45);
 
-/// `content.list`：只问已运行的 GUI，不拉起。
-pub(crate) fn content(request: RpcRequest) -> Result<serde_json::Value, GuiClientError> {
-    let mut session = open_session(
-        berth_control_proto::CAPABILITY_CONTENT,
-        None,
-        LaunchPolicy::ProbeOnly,
-        None,
-    )?;
+/// `berth.find`：在 Berth 里找东西；`text` 直接给人和 Agent 读。只问已运行的 GUI，不拉起。
+pub(crate) fn find(
+    cli_override: Option<&OsString>,
+    params: &berth_control_proto::FindParams,
+) -> Result<berth_control_proto::FindResult, GuiClientError> {
+    let mut session =
+        open_session(berth_control_proto::CAPABILITY_FIND, cli_override, LaunchPolicy::ProbeOnly, None)?;
+    let request = RpcRequest::find(session.next_request_id(), params);
     session.call_workspace_probe(request, CONTENT_BUDGET)
+}
+
+/// `space.edit`：整理空间，返回一句结果。
+pub(crate) fn space_edit(
+    cli_override: Option<&OsString>,
+    params: &berth_control_proto::SpaceParams,
+) -> Result<String, GuiClientError> {
+    let mut session =
+        open_session(berth_control_proto::CAPABILITY_SPACE_EDIT, cli_override, LaunchPolicy::ProbeOnly, None)?;
+    let request = RpcRequest::space_edit(session.next_request_id(), params);
+    let done: serde_json::Value = session.call(request)?;
+    Ok(done["text"].as_str().unwrap_or_default().to_owned())
 }
 
 /// 页面卡死时要等两轮问话再加一次截图。

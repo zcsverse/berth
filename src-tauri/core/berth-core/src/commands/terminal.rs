@@ -559,6 +559,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         terminal_get_session(core, terminal_id: String, tail_lines: Option<u32>) => async move {
             get_terminal_core(&core.terminals, TerminalIdRequest { terminal_id }, tail_lines).await
         };
+        // 本版页面不用；v0.40.3 及更早的页面连到新版宿主时仍会调。
         terminal_send_key(core, terminal_id: String, key: String) => async move {
             send_terminal_key_core(&core.terminals, TerminalIdRequest { terminal_id }, &key).await
         };

@@ -36,7 +36,7 @@ pub struct AgentSignal {
     pub progress_state: u8,
     /// OSC 9;4 最近一次给出的进度百分比（0-100）。
     pub progress: u8,
-    /// 收到 BEL / OSC 9 / OSC 777 后置位，直到下一次非清除的进度信号。
+    /// 收到 OSC 9 / OSC 777 通知（没报告过进度的 pane 还有 BEL）后置位，直到下一次进度信号或用户输入。
     pub attention: bool,
     /// 最近一条 OSC 9 / OSC 777 通知文本。
     pub notification: String,

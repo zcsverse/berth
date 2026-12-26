@@ -42,14 +42,20 @@ fn with_provider(script: &Path, args: &[String]) -> Result<Vec<String>, String> 
             _ => rest.push(arg.clone()),
         }
     }
-    if id.is_none() {
-        return Ok(rest);
-    }
     let agent = script
         .parent()
         .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .ok_or("launch script has no tool directory")?;
+        .and_then(|name| name.to_str());
+    if id.is_none() {
+        // 用订阅登录的群成员：补上用量上报（终端启动的参数里已由启动方带好）。
+        if rest.iter().any(|arg| arg == "--acp") {
+            if let (Some(agent), Ok(instance)) = (agent, crate::project::resolve_instance(false)) {
+                rest.extend(crate::provider_launch::telemetry_args(&instance, agent, None));
+            }
+        }
+        return Ok(rest);
+    }
+    let agent = agent.ok_or("launch script has no tool directory")?;
     let instance = crate::project::resolve_instance(false).map_err(|error| error.message)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

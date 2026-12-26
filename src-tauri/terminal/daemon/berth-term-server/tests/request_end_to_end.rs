@@ -19,7 +19,7 @@ use common::{send_request, session_name, start_server, wait_for_socket_removal, 
 use tokio::time::sleep;
 
 const COMMAND_SURFACE_COUNT: usize = 40;
-const INTERNAL_REQUEST_COMMANDS: [&str; 37] = [
+const INTERNAL_REQUEST_COMMANDS: [&str; 38] = [
     "attach-session-ext",
     "attach-session-ext2",
     "attach-session-ext3",
@@ -57,6 +57,7 @@ const INTERNAL_REQUEST_COMMANDS: [&str; 37] = [
     "set-option-by-name",
     "split-window-ext",
     "split-window-target-action",
+    "wait-lifecycle-event",
 ];
 const COMMAND_SURFACE: [&str; COMMAND_SURFACE_COUNT] = [
     "new-session",

@@ -2,7 +2,7 @@
 //! CLI `berth session` 与桌面会话视图共用；桌面 transcript 阅读器仍走 GUI 的声明式 reader。
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -125,28 +125,6 @@ pub fn parse_line(line: &[u8]) -> Option<Value> {
         };
     }
     if changed { serde_json::from_slice(&fixed).ok() } else { None }
-}
-
-/// JSONL 文件从 `offset` 起新追加的完整行（还没写完的末行留到下次）：记录与下次的起点。
-/// 正在写的大会话文件只读增量，不必每次从头解析。
-pub fn appended_records(path: &Path, offset: u64) -> (Vec<Value>, u64) {
-    let mut bytes = Vec::new();
-    let read = fs::File::open(path).and_then(|mut file| {
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_to_end(&mut bytes)
-    });
-    let Some(end) = read
-        .ok()
-        .and_then(|_| bytes.iter().rposition(|b| *b == b'\n'))
-    else {
-        return (Vec::new(), offset);
-    };
-    let records = bytes[..end]
-        .split(|b| *b == b'\n')
-        .filter(|line| line.len() <= MAX_LINE_BYTES)
-        .filter_map(parse_line)
-        .collect();
-    (records, offset + end as u64 + 1)
 }
 
 /// 文件的会话记录：（canonicalize 后的 project，会话 id）；没有会话记录返回 `None`。

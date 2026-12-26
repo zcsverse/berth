@@ -18,6 +18,29 @@ fn skills_of(id: &str) -> Vec<berth_tool_core::package::PackageSkill> {
         .unwrap_or_default()
 }
 
+/// 插件给 Agent 看的用法（`usage.md`）与一句说明。
+pub(crate) struct Guide {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) text: String,
+    pub(crate) description: String,
+}
+
+/// 说明取 `usage.md` 的 frontmatter，没写就用清单里的说明，再没有就用名字：用户自己加的插件不必多填什么。
+pub(crate) fn guide(id: &str) -> Option<Guide> {
+    let path = berth_tool_core::repository::tool_package_dir(id).ok()?.join("usage.md");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let description = berth_tool_core::experts::description(&text)
+        .or_else(|| {
+            let asset = berth_tool_core::repository::load_tool_asset(id).ok()??;
+            super::localized(asset.raw().pointer("/identity/description"))
+                .or_else(|| asset.identity_name().map(str::to_owned))
+        })
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| id.to_owned());
+    Some(Guide { path, text, description })
+}
+
 /// 插件接入了哪些位置（`package::contributions`，读不到包目录时为空）。
 fn contributions_of(id: &str, raw: &Value) -> Vec<String> {
     berth_tool_core::repository::tool_package_dir(id)
@@ -52,6 +75,9 @@ pub(crate) fn list(json: bool) -> Result<(), CliError> {
             }),
         };
         entry["enabled"] = json!(!disabled.contains(id));
+        if let Some(guide) = guide(id) {
+            entry["description"] = json!(guide.description);
+        }
         entries.push(entry);
     }
     if json {
@@ -97,6 +123,9 @@ pub(crate) fn list(json: bool) -> Result<(), CliError> {
                 contributes.join(", ")
             },
         );
+        if let Some(description) = entry["description"].as_str() {
+            println!("  {description}");
+        }
     }
     Ok(())
 }
@@ -186,6 +215,7 @@ pub(crate) fn show(tool: &str, json: bool) -> Result<(), CliError> {
                 "operation": "tools.show",
                 "path": path,
                 "contributes": contributions_of(tool, asset.raw()),
+                "usage": guide(tool).map(|guide| guide.path.display().to_string()),
                 "skills": skills_of(tool).iter().map(|skill| json!({ "name": skill.name, "description": skill.description, "path": skill.path.display().to_string() })).collect::<Vec<_>>(),
                 "diagnostics": asset.diagnostics().iter().map(|d| json!({ "location": d.location, "message": d.message })).collect::<Vec<_>>(),
             }),
@@ -230,7 +260,15 @@ pub(crate) fn show(tool: &str, json: bool) -> Result<(), CliError> {
             skill.path.display()
         );
     }
-    for (id, entry) in related_knowledge(&asset) {
+    let knowledge = related_knowledge(&asset);
+    // 没在 `knowledge` 里登记的 usage.md 也要给出来。
+    if !knowledge.iter().any(|(_, entry)| entry["path"] == "usage.md") {
+        if let Some(guide) = guide(tool) {
+            println!("\nusage:");
+            print_capped(&guide.text, MAX_KNOWLEDGE_BYTES as usize, "  ");
+        }
+    }
+    for (id, entry) in knowledge {
         println!("\nknowledge {id}: {}", localized_title(&entry));
         if let Some(text) = entry.get("text").and_then(Value::as_str) {
             print_capped(text, MAX_KNOWLEDGE_BYTES as usize, "  ");
@@ -333,6 +371,9 @@ mod tests {
         let asset = super::super::load_asset("sample", "tools.show", true).expect("asset loads");
         assert_eq!(asset.identity_name(), Some("Sample"));
         assert_eq!(super::contributions_of("sample", asset.raw()), ["guide"]);
+        assert_eq!(super::guide("sample").unwrap().description, "Sample");
+        std::fs::write(dir.join("usage.md"), "---\ndescription: When to read\n---\n# Usage").unwrap();
+        assert_eq!(super::guide("sample").unwrap().description, "When to read");
         let skills = super::skills_of("sample");
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].description.as_deref(), Some("Draw"));

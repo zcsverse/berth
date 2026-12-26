@@ -5,7 +5,6 @@ import { Plus, Settings } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
-import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { WorkspaceTabShell } from "@/components/tabs/workspace-tab-shell"
 import {
   PANE_POPOVER_FIT,
@@ -35,13 +34,11 @@ import {
   usePluginViewsStore,
   type PluginView,
 } from "@/lib/plugins/plugin-views"
-import { workspaceTabKey } from "@/lib/workspace/workspace-tab-placement"
 import {
   addPersonalTodo,
   notifyPersonalTodosChanged,
 } from "@/lib/todos/personal-todos"
-import { openTodoTab } from "@/components/project-management/berth-tasks/todo-workspace-tabs"
-import { useAppUiStore } from "@/stores/app-ui-store"
+import { openTodoTab } from "@/components/todos/todo-workspace-tabs"
 import {
   looksLikeBrowserUrl,
   normalizeBrowserUrl,
@@ -49,7 +46,6 @@ import {
 } from "@/components/browser/browser-actions"
 import { openExternalUrl } from "@/lib/platform"
 import { useBuiltinBrowserAvailable } from "@/lib/desktop/platform"
-import { showProjectHome } from "@/lib/workspace/project-home"
 import { cn } from "@/lib/utils"
 import {
   AuxPanelToggleButton,
@@ -57,14 +53,9 @@ import {
   TAB_BAR_TOGGLE,
   useInlineMobileChrome,
 } from "@/components/layout/chrome/folder-title-bar"
-import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 
-// Desktop main-workspace tab strip. Settings, once opened, shows as a fixed tab
-// next to the home tab so it can be switched back to.
+// 中间左栏的 tab 条。设置打开后是条首的固定 tab，切走还能点回。
 export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
-  const activeKey = useWorkspaceLayoutProjection(({ activeTabByPane }) =>
-    activeTabByPane.files ? workspaceTabKey(activeTabByPane.files) : ""
-  )
   const {
     isOpen: settingsOpen,
     isActive: settingsActive,
@@ -72,43 +63,17 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
     closeSettings,
   } = useSettingsWorkspace()
   const inlineChrome = useInlineMobileChrome()
-  const tHome = useTranslations("ProjectHome")
   const tSettings = useTranslations("SettingsShell")
   const tTabs = useTranslations("Folder.tabs")
-  const homeOver = useAppUiStore((state) => state.projectHomeOver)
-  const homeShown = activeKey === "" || homeOver === activeKey
-  // 「空间」tab（软件图标）：固定在条首、不可关闭，点它切到空间首页；设置激活时首页盖在设置上，设置 tab 留着。
-  const showHome = showProjectHome
-  // 与 Agent tab 同一外壳的图标 tab，固定在条首；尾部带全部标签菜单。新建文件跟在最后一个 tab 后面。
-  const homeTab = (tabListMenu: ReactNode) => (
+  // 条首：手机的侧栏开关、全部标签菜单、设置 tab。新建文件跟在最后一个 tab 后面。
+  const leadingTabs = (tabListMenu: ReactNode) => (
     <div role="tablist" className="flex shrink-0 items-stretch pl-2 pt-1.5">
-      {inlineChrome && (
-        <div className="flex shrink-0 items-center pb-1.5 pr-1">
-          <SidebarToggleButton className={TAB_BAR_TOGGLE} />
+      {(inlineChrome || tabListMenu) && (
+        <div className="flex shrink-0 items-center gap-0.5 pb-1.5 pr-1">
+          {inlineChrome && <SidebarToggleButton className={TAB_BAR_TOGGLE} />}
+          {tabListMenu}
         </div>
       )}
-      <WorkspaceTabShell
-        dataAttributes={{ "data-home-tab": "" }}
-        fit
-        active={homeShown}
-        title={tHome("home")}
-        ariaLabel={tHome("home")}
-        closeLabel=""
-        onSelect={showHome}
-        icon={
-          // eslint-disable-next-line @next/next/no-img-element -- 静态导出，直接引用软件图标
-          <img
-            src="/icon-32x32.png"
-            alt=""
-            className={cn(
-              "size-4 transition-opacity",
-              !homeShown && "opacity-70 group-hover/tab:opacity-100"
-            )}
-          />
-        }
-        label={null}
-        actions={tabListMenu}
-      />
       {settingsOpen && (
         <WorkspaceTabShell
           dataAttributes={{ "data-settings-tab": "" }}
@@ -130,17 +95,11 @@ export const FileWorkspaceTabBar = memo(function FileWorkspaceTabBar() {
     <WorkspaceTabStrip
       pane="files"
       className="w-full"
-      leadingTabs={homeTab}
+      leadingTabs={leadingTabs}
       afterTabs={<NewFileButton />}
       trailing={
         inlineChrome ? (
-          <>
-            <StatusBarAlerts
-              hideWhenEmpty
-              className="h-9 rounded-md px-1.5 hover:bg-accent"
-            />
-            <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
-          </>
+          <AuxPanelToggleButton className={TAB_BAR_TOGGLE} />
         ) : null
       }
     />

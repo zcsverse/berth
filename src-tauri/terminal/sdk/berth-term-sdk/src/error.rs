@@ -8,11 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
-#[cfg(feature = "available")]
-use crate::broadcast::PartialBroadcastFailure;
 use crate::diagnostics;
-#[cfg(feature = "available")]
-use crate::wait::WaitTimeoutError;
 use crate::{PaneId, SessionName};
 
 const PROTOCOL_HINT: &str =
@@ -52,26 +48,6 @@ pub enum TerminalError {
         /// Underlying I/O failure preserved as the source error.
         source: io::Error,
     },
-    /// Multiple SDK diagnostics collected while evaluating one operation.
-    #[non_exhaustive]
-    Collect {
-        /// Aggregated diagnostics preserved as the source error.
-        source: CollectError,
-    },
-    /// A broadcast reached at least one pane and failed for at least one pane.
-    #[cfg(feature = "available")]
-    #[non_exhaustive]
-    PartialBroadcast {
-        /// Per-pane successes and failures.
-        source: PartialBroadcastFailure,
-    },
-    /// A visible wait timed out and retained the last observed snapshot.
-    #[cfg(feature = "available")]
-    #[non_exhaustive]
-    WaitTimeout {
-        /// Timeout details and last visible snapshot.
-        source: WaitTimeoutError,
-    },
     /// A stable pane id no longer resolves in the addressed session.
     #[non_exhaustive]
     PaneNotFound {
@@ -90,14 +66,6 @@ pub enum TerminalError {
     #[non_exhaustive]
     SpawnFailed {
         /// Server diagnostic describing the spawn failure.
-        message: String,
-    },
-    /// A caller supplied an invalid regular expression.
-    #[non_exhaustive]
-    InvalidRegex {
-        /// Pattern supplied by the caller.
-        pattern: String,
-        /// Regex compiler diagnostic.
         message: String,
     },
     /// A daemon-side owned-session lease was not found or no longer matches.
@@ -165,26 +133,6 @@ impl TerminalError {
         }
     }
 
-    /// Creates an SDK aggregate error from collected diagnostics.
-    #[must_use]
-    pub fn collect(source: CollectError) -> Self {
-        Self::Collect { source }
-    }
-
-    /// Creates a partial-broadcast error with per-pane results.
-    #[cfg(feature = "available")]
-    #[must_use]
-    pub fn partial_broadcast(source: PartialBroadcastFailure) -> Self {
-        Self::PartialBroadcast { source }
-    }
-
-    /// Creates a visible-wait timeout error.
-    #[cfg(feature = "available")]
-    #[must_use]
-    pub fn wait_timeout(source: WaitTimeoutError) -> Self {
-        Self::WaitTimeout { source }
-    }
-
     /// Creates a typed stable-pane-missing error.
     #[must_use]
     pub fn pane_not_found(session_name: SessionName, pane_id: PaneId) -> Self {
@@ -194,20 +142,8 @@ impl TerminalError {
         }
     }
 
-    /// Creates a typed regex validation error.
-    #[must_use]
-    pub fn invalid_regex(pattern: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::InvalidRegex {
-            pattern: pattern.into(),
-            message: message.into(),
-        }
-    }
-
     /// Returns the visible recovery hint associated with this error,
     /// if one is recorded for the variant.
-    ///
-    /// Aggregate errors return `None`; inspect the contained diagnostics with
-    /// [`CollectError::errors`] to read each individual hint.
     #[must_use]
     pub fn hint(&self) -> Option<&str> {
         match self {
@@ -217,11 +153,7 @@ impl TerminalError {
             Self::PaneNotFound { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
-            | Self::InvalidRegex { .. }
-            | Self::OwnedSessionLeaseLost { .. }
-            | Self::Collect { .. } => None,
-            #[cfg(feature = "available")]
-            Self::PartialBroadcast { .. } | Self::WaitTimeout { .. } => None,
+            | Self::OwnedSessionLeaseLost { .. } => None,
         }
     }
 
@@ -234,14 +166,10 @@ impl TerminalError {
             Self::Unsupported { feature, .. } => Some(feature),
             Self::Protocol { .. }
             | Self::Transport { .. }
-            | Self::Collect { .. }
             | Self::PaneNotFound { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
-            | Self::InvalidRegex { .. }
             | Self::OwnedSessionLeaseLost { .. } => None,
-            #[cfg(feature = "available")]
-            Self::PartialBroadcast { .. } | Self::WaitTimeout { .. } => None,
         }
     }
 }
@@ -291,101 +219,6 @@ impl From<io::Error> for TerminalError {
     }
 }
 
-impl From<CollectError> for TerminalError {
-    fn from(error: CollectError) -> Self {
-        Self::collect(error)
-    }
-}
-
-/// Aggregated SDK diagnostics produced by collection-style operations.
-///
-/// The individual diagnostics remain available through [`CollectError::errors`]
-/// and their display output is preserved when the aggregate is formatted,
-/// including per-error `hint:` lines.
-#[derive(Debug, Default)]
-pub struct CollectError {
-    errors: Vec<TerminalError>,
-}
-
-impl CollectError {
-    /// Creates an aggregate from SDK diagnostics.
-    #[must_use]
-    pub fn new(errors: Vec<TerminalError>) -> Self {
-        Self { errors }
-    }
-
-    /// Returns the collected diagnostics.
-    #[must_use]
-    pub fn errors(&self) -> &[TerminalError] {
-        &self.errors
-    }
-
-    /// Returns the number of collected diagnostics.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.errors.len()
-    }
-
-    /// Returns `true` when no diagnostics were collected.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.errors.is_empty()
-    }
-
-    /// Appends one SDK diagnostic to the aggregate.
-    pub fn push(&mut self, error: TerminalError) {
-        self.errors.push(error);
-    }
-
-    /// Consumes the aggregate and returns the collected diagnostics.
-    #[must_use]
-    pub fn into_errors(self) -> Vec<TerminalError> {
-        self.errors
-    }
-}
-
-impl From<Vec<TerminalError>> for CollectError {
-    fn from(errors: Vec<TerminalError>) -> Self {
-        Self::new(errors)
-    }
-}
-
-impl FromIterator<TerminalError> for CollectError {
-    fn from_iter<T: IntoIterator<Item = TerminalError>>(iter: T) -> Self {
-        Self::new(iter.into_iter().collect())
-    }
-}
-
-impl Extend<TerminalError> for CollectError {
-    fn extend<T: IntoIterator<Item = TerminalError>>(&mut self, iter: T) {
-        self.errors.extend(iter);
-    }
-}
-
-impl fmt::Display for CollectError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.errors.as_slice() {
-            [] => write!(formatter, "no SDK diagnostics were collected"),
-            [error] => {
-                writeln!(formatter, "1 SDK diagnostic collected:")?;
-                write_numbered_error(formatter, 1, error)
-            }
-            errors => {
-                writeln!(formatter, "{} SDK diagnostics collected:", errors.len())?;
-                for (index, error) in errors.iter().enumerate() {
-                    if index > 0 {
-                        writeln!(formatter)?;
-                    }
-                    write_numbered_error(formatter, index + 1, error)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-impl Error for CollectError {}
-
 impl fmt::Display for TerminalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -404,11 +237,6 @@ impl fmt::Display for TerminalError {
                     "berth transport error while {operation}: {source}\nhint: {TRANSPORT_HINT}"
                 )
             }
-            Self::Collect { source } => source.fmt(formatter),
-            #[cfg(feature = "available")]
-            Self::PartialBroadcast { source } => source.fmt(formatter),
-            #[cfg(feature = "available")]
-            Self::WaitTimeout { source } => source.fmt(formatter),
             Self::PaneNotFound {
                 session_name,
                 pane_id,
@@ -421,9 +249,6 @@ impl fmt::Display for TerminalError {
                 write!(formatter, "pane process still running: {message}")
             }
             Self::SpawnFailed { message } => write!(formatter, "pane spawn failed: {message}"),
-            Self::InvalidRegex { pattern, message } => {
-                write!(formatter, "invalid regex `{pattern}`: {message}")
-            }
             Self::OwnedSessionLeaseLost { message } => {
                 write!(formatter, "owned session lease lost: {message}")
             }
@@ -437,15 +262,9 @@ impl Error for TerminalError {
             Self::Unsupported { .. } => None,
             Self::Protocol { source } => Some(source),
             Self::Transport { source, .. } => Some(source),
-            Self::Collect { source } => Some(source),
-            #[cfg(feature = "available")]
-            Self::PartialBroadcast { source } => Some(source),
-            #[cfg(feature = "available")]
-            Self::WaitTimeout { source } => Some(source),
             Self::PaneNotFound { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
-            | Self::InvalidRegex { .. }
             | Self::OwnedSessionLeaseLost { .. } => None,
         }
     }
@@ -458,7 +277,6 @@ trait NonCloneGuard {}
 
 impl<T: Clone> NonCloneGuard for T {}
 impl NonCloneGuard for TerminalError {}
-impl NonCloneGuard for CollectError {}
 
 const _: fn() = sdk_errors_remain_non_clone;
 
@@ -467,24 +285,4 @@ fn sdk_errors_remain_non_clone() {
     fn assert_non_clone_guard<T: NonCloneGuard>() {}
 
     assert_non_clone_guard::<TerminalError>();
-    assert_non_clone_guard::<CollectError>();
-}
-
-fn write_numbered_error(
-    formatter: &mut fmt::Formatter<'_>,
-    index: usize,
-    error: &TerminalError,
-) -> fmt::Result {
-    let rendered = error.to_string();
-    let mut lines = rendered.lines();
-
-    let Some(first) = lines.next() else {
-        return write!(formatter, "{index}. <empty SDK diagnostic>");
-    };
-
-    write!(formatter, "{index}. {first}")?;
-    for line in lines {
-        write!(formatter, "\n   {line}")?;
-    }
-    Ok(())
 }

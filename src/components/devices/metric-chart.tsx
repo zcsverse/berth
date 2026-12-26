@@ -1,426 +1,212 @@
 "use client"
 
 import {
+  Fragment,
   useId,
   useMemo,
   useState,
   type KeyboardEvent,
-  type MouseEvent,
+  type ReactNode,
 } from "react"
+import { useTranslations } from "next-intl"
 import {
   areaPath,
   CHART_WINDOW_MS,
-  computeSeriesStats,
   monotonePath,
+  niceBytesCeiling,
   placeSeries,
-  thresholdGradientStops,
-  yForValue,
-  type PlacedPoint,
+  smoothSeries,
   type TimedValue,
 } from "@/components/devices/chart-geometry"
-import {
-  LEVEL_STROKE_COLORS,
-  metricValueToneClass,
-  type HealthLevel,
-  type MetricThresholds,
-} from "@/components/devices/device-health"
-import { cn } from "@/lib/utils"
+import { formatHourMinute } from "@/components/devices/latency-slots"
 
-const SVG_WIDTH = 280
-const SVG_HEIGHT = 76
-const SVG_PAD = 6
-
-export interface MetricChartLabels {
-  avg: string
-  peak: string
-  now: string
-  agoMin: (mins: number) => string
-  agoSec: (secs: number) => string
-}
+const WIDTH = 300
+const HEIGHT = 96
 
 interface MetricChartProps {
   title: string
-  subtitle?: string
-  /** 当前展示的大号主数值（例如 `86%` 或 `4.2 MB/s`）。 */
-  currentDisplay: string
-  /** 仅用于百分比类图表的健康染色；OK 保持正文色。 */
-  level?: HealthLevel
-  /** 30 分钟内的带时间戳采样序列。 */
-  points: readonly TimedValue[]
-  /** 窗口右边界时间戳（毫秒）。 */
+  /** 标题右侧的说明；指着曲线时换成那一刻的时间与读数。 */
+  detail?: ReactNode
+  /** 标题下的主读数。 */
+  children: ReactNode
+  series: ReadonlyArray<{
+    color: string
+    /** 多条线时读数前的标记（`↓`）。 */
+    mark?: string
+    points: readonly TimedValue[]
+  }>
+  /** 最近一次采样的时刻，曲线右端。 */
   now: number
-  /** 若提供阈值，则按 0..100 百分比模式绘制阈值参考带与分段色渐变。 */
-  thresholds?: MetricThresholds
-  /** 自适应模式下的主色（用于网速等无健康阈值的曲线）。 */
-  accentColor?: string
-  /** 格式化单个数值（用于 avg / peak / hover 读数）。 */
-  formatValue: (value: number) => string
-  /** 底部附加信息区（如 Swap 明细或收发速率拆解）。 */
-  footer?: React.ReactNode
-  labels: MetricChartLabels
+  /** 纵轴上限；不给就按字节数自适应。 */
+  max?: number
+  format: (value: number) => string
 }
 
-function formatPointAge(
-  now: number,
-  at: number,
-  labels: MetricChartLabels
-): string {
-  const diffSec = Math.max(0, Math.round((now - at) / 1000))
-  if (diffSec < 5) return labels.now
-  if (diffSec < 60) return labels.agoSec(diffSec)
-  return labels.agoMin(Math.round(diffSec / 60))
-}
-
-/**
- * 原生 SVG 30 分钟趋势图：
- * - 单调三次插值（无过冲）
- * - 断档自动留白，少于 2 个点不画假线
- * - 阈值参考带 + 垂直渐变分段着色 + 峰值标注
- * - 鼠标 hover 与键盘左右方向键逐点读数
- */
+/** 近 30 分钟的曲线：左侧是刻度，下面是时刻；断档留白。指针或左右方向键逐点看读数。 */
 export function MetricChart({
   title,
-  subtitle,
-  currentDisplay,
-  level = "ok",
-  points,
+  detail,
+  children,
+  series,
   now,
-  thresholds,
-  accentColor = "#38bdf8",
-  formatValue,
-  footer,
-  labels,
+  max,
+  format,
 }: MetricChartProps) {
-  const gradBaseId = useId().replace(/:/g, "")
-  const strokeGradId = `fm-stroke-${gradBaseId}`
-  const fillGradId = `fm-fill-${gradBaseId}`
-
+  const t = useTranslations("Folder.devicesPanel")
+  const gradient = useId().replace(/:/g, "")
   const start = now - CHART_WINDOW_MS
-
-  const stats = useMemo(
-    () => computeSeriesStats(points, start),
-    [points, start]
+  const smooth = useMemo(
+    () => series.map((line) => smoothSeries(line.points, start)),
+    [series, start]
   )
-
-  const maxVal = useMemo(() => {
-    if (thresholds) return 100
-    return Math.max(1024, stats.peak * 1.15)
-  }, [thresholds, stats.peak])
-
-  const runs = useMemo(
+  const top =
+    max ??
+    niceBytesCeiling(
+      smooth.flat().reduce((peak, point) => Math.max(peak, point.value), 0)
+    )
+  const lines = useMemo(
     () =>
-      placeSeries(points, {
-        start,
-        end: now,
-        width: SVG_WIDTH,
-        height: SVG_HEIGHT,
-        pad: SVG_PAD,
-        max: maxVal,
-      }),
-    [points, start, now, maxVal]
+      smooth.map((points) =>
+        placeSeries(points, {
+          start,
+          end: now,
+          width: WIDTH,
+          height: HEIGHT,
+          pad: 2,
+          max: top,
+        })
+      ),
+    [smooth, start, now, top]
   )
+  const placed = lines.map((runs) => runs.flat())
+  const count = placed[0]?.length ?? 0
+  const [index, setIndex] = useState<number | null>(null)
+  const at = index == null ? undefined : placed[0]?.[index]
 
-  const flatPlaced = useMemo<PlacedPoint[]>(() => runs.flat(), [runs])
-
-  const [inspectIdx, setInspectIdx] = useState<number | null>(null)
-  const inspected =
-    inspectIdx != null && inspectIdx >= 0 && inspectIdx < flatPlaced.length
-      ? flatPlaced[inspectIdx]
-      : null
-
-  const peakPlaced = useMemo(() => {
-    if (!stats.peakPoint || flatPlaced.length < 2) return null
-    let best: PlacedPoint | null = null
-    for (const p of flatPlaced) {
-      if (!best || p.value >= best.value) best = p
-    }
-    return best
-  }, [flatPlaced, stats.peakPoint])
-
-  const latestPlaced =
-    flatPlaced.length > 0 ? flatPlaced[flatPlaced.length - 1] : null
-
-  const gradientStops = useMemo(
-    () => (thresholds ? thresholdGradientStops(thresholds, 100) : null),
-    [thresholds]
-  )
-
-  const handleMouseMove = (e: MouseEvent<SVGSVGElement>) => {
-    if (flatPlaced.length === 0) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    if (rect.width <= 0) return
-    const svgX = ((e.clientX - rect.left) / rect.width) * SVG_WIDTH
-    let nearestIdx = 0
-    let nearestDist = Infinity
-    for (let i = 0; i < flatPlaced.length; i += 1) {
-      const dist = Math.abs(flatPlaced[i].x - svgX)
-      if (dist < nearestDist) {
-        nearestDist = dist
-        nearestIdx = i
-      }
-    }
-    setInspectIdx(nearestIdx)
+  const onKeyDown = (event: KeyboardEvent) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key]
+    if (event.key === "Escape") setIndex(null)
+    if (!step || count === 0) return
+    event.preventDefault()
+    setIndex((current) =>
+      Math.min(count - 1, Math.max(0, (current ?? count) + step))
+    )
   }
-
-  const handleKeyDown = (e: KeyboardEvent<SVGSVGElement>) => {
-    if (flatPlaced.length === 0) return
-    if (e.key === "ArrowLeft") {
-      e.preventDefault()
-      setInspectIdx((curr) =>
-        curr == null ? flatPlaced.length - 1 : Math.max(0, curr - 1)
-      )
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault()
-      setInspectIdx((curr) =>
-        curr == null
-          ? flatPlaced.length - 1
-          : Math.min(flatPlaced.length - 1, curr + 1)
-      )
-    } else if (e.key === "Escape") {
-      setInspectIdx(null)
-    }
-  }
-
-  const strokeRef = gradientStops ? `url(#${strokeGradId})` : accentColor
-  const baseY = SVG_HEIGHT - SVG_PAD
-  const latestDotColor = thresholds
-    ? LEVEL_STROKE_COLORS[level === "offline" ? "ok" : level]
-    : accentColor
 
   return (
-    <div className="flex flex-col rounded border border-border/60 bg-card/40 p-2.5">
-      {/* 标题与副信息 */}
-      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-        <span className="font-medium text-foreground">{title}</span>
-        {subtitle && (
-          <span className="truncate font-mono text-[11px]">{subtitle}</span>
-        )}
-      </div>
-
-      {/* 主数字 + 均值/峰值（或当前巡检点位读数） */}
-      <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-        <span
-          className={cn(
-            "font-mono text-lg font-semibold leading-none tabular-nums",
-            inspected ? "text-foreground" : metricValueToneClass(level)
-          )}
-        >
-          {inspected ? formatValue(inspected.value) : currentDisplay}
-        </span>
-
-        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-          {inspected ? (
+    <section className="flex min-w-0 flex-col rounded-xl bg-card px-4 py-3.5 ring-1 ring-border">
+      <div className="flex items-baseline justify-between gap-3">
+        <h3 className="shrink-0 font-semibold">{title}</h3>
+        <span className="truncate text-xs text-muted-foreground tabular-nums">
+          {at ? (
             <span className="text-foreground">
-              {formatPointAge(now, inspected.at, labels)}
+              {formatHourMinute(at.at)}
+              {series.map((line, i) => {
+                const point = placed[i][index!]
+                return point ? (
+                  <Fragment key={i}>
+                    {" · "}
+                    {line.mark} {format(point.value)}
+                  </Fragment>
+                ) : null
+              })}
             </span>
-          ) : stats.count >= 2 ? (
-            <>
-              {labels.avg} {formatValue(stats.avg)} · {labels.peak}{" "}
-              {formatValue(stats.peak)}
-            </>
-          ) : null}
+          ) : (
+            detail
+          )}
         </span>
       </div>
-
-      {/* SVG 趋势图 */}
-      <div className="mt-2">
+      <div className="mt-2 mb-3 flex h-12 items-center">{children}</div>
+      <div
+        role="img"
+        aria-label={title}
+        tabIndex={count > 0 ? 0 : -1}
+        className="relative mt-auto h-24 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onKeyDown={onKeyDown}
+        onBlur={() => setIndex(null)}
+        onMouseLeave={() => setIndex(null)}
+        onMouseMove={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect()
+          if (rect.width <= 0 || count === 0) return
+          const x = ((event.clientX - rect.left) / rect.width) * WIDTH
+          let nearest = 0
+          placed[0].forEach((point, i) => {
+            if (Math.abs(point.x - x) < Math.abs(placed[0][nearest].x - x))
+              nearest = i
+          })
+          setIndex(nearest)
+        }}
+      >
         <svg
-          viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
-          className="h-[76px] w-full select-none overflow-visible rounded-sm focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          role="img"
-          tabIndex={flatPlaced.length > 0 ? 0 : -1}
-          aria-label={`${title} ${currentDisplay}`}
-          onMouseMove={handleMouseMove}
-          onMouseLeave={() => setInspectIdx(null)}
-          onBlur={() => setInspectIdx(null)}
-          onKeyDown={handleKeyDown}
+          viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+          preserveAspectRatio="none"
+          aria-hidden
+          className="absolute inset-0 size-full"
+          fill="none"
         >
           <defs>
-            {gradientStops && (
+            {series.map((line, i) => (
               <linearGradient
-                id={strokeGradId}
+                key={i}
+                id={`${gradient}-${i}`}
                 x1="0"
-                y1={baseY}
+                y1="0"
                 x2="0"
-                y2={SVG_PAD}
+                y2={HEIGHT}
                 gradientUnits="userSpaceOnUse"
               >
-                {gradientStops.map((stop, idx) => (
-                  <stop
-                    key={`${stop.offset}-${idx}`}
-                    offset={stop.offset}
-                    stopColor={stop.color}
-                  />
-                ))}
+                <stop stopColor={line.color} stopOpacity="0.28" />
+                <stop offset="1" stopColor={line.color} stopOpacity="0" />
               </linearGradient>
-            )}
-            <linearGradient id={fillGradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={latestDotColor} stopOpacity="0.20" />
-              <stop
-                offset="100%"
-                stopColor={latestDotColor}
-                stopOpacity="0.01"
-              />
-            </linearGradient>
+            ))}
           </defs>
-
-          {/* 基准底线与 50% 辅助线 */}
-          <line
-            x1={0}
-            y1={baseY}
-            x2={SVG_WIDTH}
-            y2={baseY}
-            className="stroke-border/60"
-            strokeWidth="1"
+          <path
+            d={`M0 0.5H${WIDTH}M0 ${HEIGHT / 2}H${WIDTH}M0 ${HEIGHT - 0.5}H${WIDTH}`}
+            className="stroke-border"
+            strokeDasharray="3 4"
+            vectorEffect="non-scaling-stroke"
           />
-          {thresholds && (
-            <>
-              <line
-                x1={0}
-                y1={yForValue(50, 100, SVG_HEIGHT, SVG_PAD)}
-                x2={SVG_WIDTH}
-                y2={yForValue(50, 100, SVG_HEIGHT, SVG_PAD)}
-                className="stroke-border/40"
-                strokeWidth="0.75"
-                strokeDasharray="2 3"
-              />
-              {/* 阈值色带与参考线 */}
-              <rect
-                x={0}
-                y={yForValue(thresholds.strained, 100, SVG_HEIGHT, SVG_PAD)}
-                width={SVG_WIDTH}
-                height={
-                  yForValue(thresholds.busy, 100, SVG_HEIGHT, SVG_PAD) -
-                  yForValue(thresholds.strained, 100, SVG_HEIGHT, SVG_PAD)
-                }
-                fill={LEVEL_STROKE_COLORS.busy}
-                fillOpacity="0.06"
-              />
-              <rect
-                x={0}
-                y={yForValue(thresholds.critical, 100, SVG_HEIGHT, SVG_PAD)}
-                width={SVG_WIDTH}
-                height={
-                  yForValue(thresholds.strained, 100, SVG_HEIGHT, SVG_PAD) -
-                  yForValue(thresholds.critical, 100, SVG_HEIGHT, SVG_PAD)
-                }
-                fill={LEVEL_STROKE_COLORS.strained}
-                fillOpacity="0.08"
-              />
-              <rect
-                x={0}
-                y={SVG_PAD}
-                width={SVG_WIDTH}
-                height={
-                  yForValue(thresholds.critical, 100, SVG_HEIGHT, SVG_PAD) -
-                  SVG_PAD
-                }
-                fill={LEVEL_STROKE_COLORS.critical}
-                fillOpacity="0.10"
-              />
-              <line
-                x1={0}
-                y1={yForValue(thresholds.busy, 100, SVG_HEIGHT, SVG_PAD)}
-                x2={SVG_WIDTH}
-                y2={yForValue(thresholds.busy, 100, SVG_HEIGHT, SVG_PAD)}
-                stroke={LEVEL_STROKE_COLORS.busy}
-                strokeOpacity="0.35"
-                strokeWidth="0.75"
-              />
-              <line
-                x1={0}
-                y1={yForValue(thresholds.strained, 100, SVG_HEIGHT, SVG_PAD)}
-                x2={SVG_WIDTH}
-                y2={yForValue(thresholds.strained, 100, SVG_HEIGHT, SVG_PAD)}
-                stroke={LEVEL_STROKE_COLORS.strained}
-                strokeOpacity="0.4"
-                strokeWidth="0.75"
-              />
-              <line
-                x1={0}
-                y1={yForValue(thresholds.critical, 100, SVG_HEIGHT, SVG_PAD)}
-                x2={SVG_WIDTH}
-                y2={yForValue(thresholds.critical, 100, SVG_HEIGHT, SVG_PAD)}
-                stroke={LEVEL_STROKE_COLORS.critical}
-                strokeOpacity="0.45"
-                strokeWidth="0.75"
-              />
-            </>
+          {lines.map((runs, i) =>
+            runs.map((run, j) => (
+              <Fragment key={`${i}-${j}`}>
+                <path
+                  d={areaPath(run, HEIGHT)}
+                  fill={`url(#${gradient}-${i})`}
+                />
+                <path
+                  d={monotonePath(run)}
+                  stroke={series[i].color}
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </Fragment>
+            ))
           )}
-
-          {/* 分段单调曲线与柔和渐变填充 */}
-          {runs.map((run, idx) => (
-            <g key={idx}>
-              {run.length >= 2 && (
-                <path d={areaPath(run, baseY)} fill={`url(#${fillGradId})`} />
-              )}
-              <path
-                d={monotonePath(run)}
-                fill="none"
-                stroke={strokeRef}
-                strokeWidth="1.75"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </g>
-          ))}
-
-          {/* 峰值空心标记点 */}
-          {peakPlaced && peakPlaced !== latestPlaced && !inspected && (
-            <circle
-              cx={peakPlaced.x}
-              cy={peakPlaced.y}
-              r={2.5}
-              className="fill-background"
-              stroke={strokeRef}
-              strokeWidth="1.5"
+          {at ? (
+            <path
+              d={`M${at.x} 0V${HEIGHT}`}
+              className="stroke-foreground/40"
+              vectorEffect="non-scaling-stroke"
             />
-          )}
-
-          {/* 最新读数实心点 */}
-          {latestPlaced && !inspected && (
-            <circle
-              cx={latestPlaced.x}
-              cy={latestPlaced.y}
-              r={2.75}
-              fill={latestDotColor}
-            />
-          )}
-
-          {/* 鼠标 / 键盘巡检准星 */}
-          {inspected && (
-            <g>
-              <line
-                x1={inspected.x}
-                y1={SVG_PAD}
-                x2={inspected.x}
-                y2={baseY}
-                className="stroke-foreground/40"
-                strokeWidth="1"
-                strokeDasharray="2 2"
-              />
-              <circle
-                cx={inspected.x}
-                cy={inspected.y}
-                r={3.25}
-                className="fill-background stroke-foreground"
-                strokeWidth="1.75"
-              />
-            </g>
-          )}
+          ) : null}
         </svg>
-
-        {/* 时间轴刻度 */}
-        <div className="mt-1 flex justify-between font-mono text-[10px] text-muted-foreground/80">
-          <span>-30m</span>
-          <span>-15m</span>
-          <span>{labels.now}</span>
-        </div>
+        {[top, top / 2].map((value, i) => (
+          <span
+            key={i}
+            className="pointer-events-none absolute left-0 rounded-sm bg-card/80 pr-1 text-[10px] leading-3.5 text-muted-foreground tabular-nums"
+            style={{ top: `calc(${i * 50}% + 1px)` }}
+          >
+            {format(value)}
+          </span>
+        ))}
       </div>
-
-      {footer && (
-        <div className="mt-2 border-t border-border/40 pt-1.5">{footer}</div>
-      )}
-    </div>
+      <div className="mt-1.5 flex justify-between text-[11px] text-muted-foreground tabular-nums">
+        <span>{formatHourMinute(start)}</span>
+        <span>{formatHourMinute(now - CHART_WINDOW_MS / 2)}</span>
+        <span>{t("now")}</span>
+      </div>
+    </section>
   )
 }

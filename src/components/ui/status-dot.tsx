@@ -7,7 +7,8 @@ import { cn } from "@/lib/utils"
 export type StatusDotKind = "attention" | "working" | "new" | "pinned"
 
 const STATUS_DOT_CLASS: Record<StatusDotKind, string> = {
-  attention: "bg-amber-500",
+  // 刚完成或停下、用户还没看
+  attention: "bg-info",
   working: "bg-emerald-500 berth-slow-blink",
   new: "bg-emerald-500",
   pinned: "bg-primary",
@@ -20,7 +21,7 @@ const PRIORITY: readonly StatusDotKind[] = [
   "pinned",
 ]
 
-/** 同时成立多个状态时只显示一个：需要关注 > 工作中 > 新开未看 > 钉住。 */
+/** 同时成立多个状态时只显示一个：还没看过 > 工作中 > 新开未看 > 钉住。 */
 export function pickStatusDot(
   ...states: (StatusDotKind | null | false | undefined)[]
 ): StatusDotKind | null {

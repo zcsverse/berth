@@ -13,12 +13,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use berth_term_proto::{
-    encode_frame, FrameDecoder, HasSessionRequest, ListSessionsRequest, Request, Response,
+    encode_frame, FrameDecoder, HasSessionRequest, ListSessionsRequest, NewSessionRequest, Request,
+    Response,
 };
 use berth_term_sdk::bootstrap::discovery::{SDK_ENDPOINT_ENV, SDK_TIMEOUT_MS_ENV};
 use berth_term_sdk::{
-    EnsureSession, InfoSnapshot, NewSessionSpec, ProcessSpec, SessionName, TerminalClientBuilder,
-    TerminalError, TerminalSizeSpec,
+    EnsureSession, InfoSnapshot, ProcessSpec, SessionName, TerminalClientBuilder, TerminalError,
+    TerminalSizeSpec,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -96,10 +97,7 @@ async fn ensure_session_command_preserves_legacy_and_explicit_modes_are_clear() 
         .command(["printf 'sdk_ensure_legacy_shell\\n'; sleep 2"])
         .ensure(&terminal)
         .await?;
-    legacy
-        .pane(0, 0)
-        .wait_for_text("sdk_ensure_legacy_shell")
-        .await?;
+    common::wait_for_text(&legacy.pane(0, 0), "sdk_ensure_legacy_shell").await?;
 
     let direct = EnsureSession::named(direct_name.clone())
         .create_only()
@@ -107,10 +105,7 @@ async fn ensure_session_command_preserves_legacy_and_explicit_modes_are_clear() 
         .argv([executable.to_string_lossy().into_owned()])
         .ensure(&terminal)
         .await?;
-    direct
-        .pane(0, 0)
-        .wait_for_text("sdk_ensure_direct_argv")
-        .await?;
+    common::wait_for_text(&direct.pane(0, 0), "sdk_ensure_direct_argv").await?;
 
     let shell = EnsureSession::named(shell_name.clone())
         .create_only()
@@ -118,7 +113,7 @@ async fn ensure_session_command_preserves_legacy_and_explicit_modes_are_clear() 
         .shell("printf 'sdk_ensure_shell\\n'; sleep 2")
         .ensure(&terminal)
         .await?;
-    shell.pane(0, 0).wait_for_text("sdk_ensure_shell").await?;
+    common::wait_for_text(&shell.pane(0, 0), "sdk_ensure_shell").await?;
 
     assert!(legacy.kill().await?);
     assert!(direct.kill().await?);
@@ -301,12 +296,6 @@ fn process_related_debug_output_redacts_environment_values() {
     };
     assert_no_secret("process debug", &format!("{process:?}"), secret);
 
-    let spec = NewSessionSpec {
-        process: process.clone(),
-        ..NewSessionSpec::default()
-    };
-    assert_no_secret("new-session spec debug", &format!("{spec:?}"), secret);
-
     let ensure = EnsureSession::named(session_name("debugsecret")).process(process);
     let ensure_debug = format!("{ensure:?}");
     assert!(
@@ -390,18 +379,14 @@ async fn raw_list_session_names(socket_path: &Path) -> TestResult<Vec<SessionNam
 }
 
 async fn raw_new_session(socket_path: &Path, name: SessionName) -> TestResult {
-    let request = NewSessionSpec {
-        session_name: Some(name.clone()),
+    let request = NewSessionRequest {
+        session_name: name.clone(),
         detached: true,
-        ..NewSessionSpec::default()
+        size: None,
+        environment: None,
     };
 
-    match framed_request(
-        socket_path,
-        Request::NewSessionExt(Box::new(request.into())),
-    )
-    .await?
-    {
+    match framed_request(socket_path, Request::NewSession(request)).await? {
         Response::NewSession(response) => {
             assert_eq!(response.session_name, name);
             Ok(())
@@ -592,9 +577,7 @@ fn resolve_berth_termd_binary() -> TestResult<PathBuf> {
             .env("CARGO_TARGET_DIR", &target_dir)
             .status()?;
     if !status.success() {
-        return Err(
-            format!("failed to build berth binary for daemon tests: {status}").into(),
-        );
+        return Err(format!("failed to build berth binary for daemon tests: {status}").into());
     }
 
     Ok(candidate)

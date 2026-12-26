@@ -54,9 +54,11 @@
   `usage.json`、`icon.svg` / `icon.png`、`private/`、`skills/`、`README.md`、`LICENSE`）、视图 / 编辑器引用的脚本与页面（所在的
   顶层目录整个放行）。其他文件 `check` 会报出。
 - 包目录只读（更新会整个覆盖）：插件自己的数据用 `berth.storage`（`get` / `set`），文件放 `berth.storage.dir`。
-- 包内 skill：`skills/<name>/SKILL.md`（frontmatter 写 `name`、`description`）。Agent 简报只列带 `usage.md` 的插件，
+- 包内 skill：`skills/<name>/SKILL.md`（frontmatter 写 `name`、`description`）。`usage.md` 开头同样写
+  `name`（= 插件 id）和 `description`（一句话说什么时候读）：`berth tools list` 显示这句说明，不写就用
+  `tool.json` 里的；Berth 的 MCP 也把它作为 skill 提供，都是 Agent 需要时才查。
   Agent 要用时跑 `berth tools show <id>`，看到 usage.md 和每个 skill 的说明与绝对路径，再按需读对应 SKILL.md。
-  所以 usage.md 只指路（什么场景读哪个 skill、命令怎么调、产物放哪），细节写进 skill。停用插件后简报里就没有它。
+  所以 usage.md 只指路（什么场景读哪个 skill、命令怎么调、产物放哪），细节写进 skill。停用后 `berth tools list` 标 disabled，MCP 不再提供。
 
 ## 脚本（视图、动作、`berth tools run`）
 

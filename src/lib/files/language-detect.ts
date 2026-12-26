@@ -185,9 +185,8 @@ export function isHtmlPreviewable(path: string | null | undefined): boolean {
   return fileOpenStrategyFromPath(path).previewKind === "html"
 }
 
-// Office documents (.docx/.xlsx/.pptx) rendered in the in-app preview by the
-// enabled `org.berth.preview` plugin. These are binary OpenXML files — there is no text
-// editor view, so a matching tab is always preview-only.
+// Office documents (.docx/.xlsx/.pptx) opened by the built-in Office
+// viewer. These are binary OpenXML files — there is no text editor view.
 export function isOfficePreviewable(path: string | null | undefined): boolean {
   if (!path) return false
   return fileOpenStrategyFromPath(path).previewKind === "office"

@@ -5,7 +5,11 @@ import { create } from "zustand"
 import { useShallow } from "zustand/react/shallow"
 import { AGENT_CHANGED_EVENT } from "@/lib/api"
 import { subscribe } from "@/lib/platform"
-import { fetchTerminalInventory } from "@/lib/terminal/terminal-inventory-query"
+import {
+  fetchTerminalInventory,
+  onHostEventsMissed,
+  rereadInventoryAfterChange,
+} from "@/lib/terminal/terminal-inventory-query"
 import { subscribeDevices, watchDeviceLines } from "@/lib/transport/device"
 import type { TerminalAgentSignal, TerminalDescriptor } from "@/lib/types"
 
@@ -15,18 +19,16 @@ export type PaneAgentState = "working" | "idle" | "attention" | "exited"
 export interface AgentPaneRow {
   descriptor: TerminalDescriptor
   state: PaneAgentState
-  /** 当前状态开始的毫秒时间戳。 */
+  /** 当前状态开始的毫秒时间戳；停下之后在 idle / attention 之间变化仍算同一轮，不变。 */
   since: number
+  /** idle 是从工作中停下来的：没看过就有蓝点。首次读到就空闲的不算。 */
+  finished?: boolean
 }
 
 const TERMINAL_INVENTORY_CHANGED_EVENT = "terminal://inventory-changed"
 const DEVICE_NODE_EVENT = "device://node"
-/**
- * 兜底轮询：本机与各设备的清单变化由 `terminal://inventory-changed`、Agent hook 由 `agent.changed`、
- * 设备上线由 `watchDeviceLines` / `device://node` 即时唤醒；
- * 仅在存在运行态终端或上次拉取失败时启用 10s 兜底轮询（0 终端且拉取成功时暂停轮询）。
- */
-const POLL_MS = 10_000
+/** 读失败后隔这么久再试；平时不定时读，状态变化由宿主通知（`start_lifecycle_watcher`、Agent hook）。 */
+const RETRY_MS = 10_000
 
 export function paneAgentState(descriptor: TerminalDescriptor): PaneAgentState {
   if (descriptor.status !== "running") return "exited"
@@ -34,22 +36,8 @@ export function paneAgentState(descriptor: TerminalDescriptor): PaneAgentState {
   return descriptor.agentSignal?.state ?? "idle"
 }
 
-/** terminalId → 用户已看过的那一轮 attention 的 `since`。 */
+/** terminalId → 用户已看过的那一轮停下的 `since`。 */
 export type SeenAttention = Readonly<Record<string, number>>
-
-/**
- * 未读的「需要关注」Agent 数：用户看过该 pane 的这一轮即不计；下一轮 attention 的
- * `since` 不同，自动重新计入。普通终端（如 shell 的 BEL）不计，与项目列表状态点一致。
- * 只影响角标，termd 的 attention（门铃 / 收集器依赖）不动。
- */
-export function countAttention(
-  rows: AgentPaneRow[],
-  seen: SeenAttention = {}
-): number {
-  return rows.filter(
-    (row) => row.descriptor.agentId && paneDot(row, seen) === "attention"
-  ).length
-}
 
 function sameAgentSignal(
   a: TerminalAgentSignal | null | undefined,
@@ -106,6 +94,7 @@ export function sameTerminalDescriptor(
     a.cwd === b.cwd &&
     a.tail === b.tail &&
     a.targetRef === b.targetRef &&
+    a.sessionId === b.sessionId &&
     sameAgentSignal(a.agentSignal, b.agentSignal) &&
     sameLaunchInputs(a.launchInputs, b.launchInputs)
   )
@@ -114,6 +103,9 @@ export function sameTerminalDescriptor(
 /**
  * 由本轮描述符与上一轮结果得出行。协议层 attention 用 termd 的变化时间；
  * 兜底层 working / idle 没有时间戳，取本端第一次观察到该状态的时刻。
+ * 停下（工作中 → 空闲，或 attention）算一轮：停下后再来的 attention（如久等提醒）沿用这一轮的 `since`，
+ * 看过的不会再亮；重新工作后才是下一轮。
+ * ponytail: 停下只在本端看着时认得出，重启前后完成的不补蓝点；termd 给 idle 报变化时间后可改为按它判断。
  */
 export function buildAgentPaneRows(
   descriptors: TerminalDescriptor[],
@@ -123,24 +115,33 @@ export function buildAgentPaneRows(
   const before = new Map(
     previous.map((row) => [row.descriptor.terminalId, row])
   )
-  // 每次唤醒或轮询都重建；行没变就复用旧对象、整表没变就复用旧数组，
+  // 每次唤醒都重建；行没变就复用旧对象、整表没变就复用旧数组，
   // 否则项目列表每一行的角标都会跟着重渲染。
   const rows = descriptors.map((descriptor) => {
     const state = paneAgentState(descriptor)
     const prior = before.get(descriptor.terminalId)
     const changedAt = descriptor.agentSignal?.stateChangedAt
-    const since =
-      state === "attention" && changedAt
+    const stopped =
+      prior != null && (prior.state === "attention" || prior.finished === true)
+    const finished = state === "idle" && (prior?.state === "working" || stopped)
+    const sameRound =
+      prior != null &&
+      (prior.state === "attention" && state === "attention"
+        ? prior.descriptor.agentSignal?.stateChangedAt === changedAt
+        : prior.state === state ||
+          (stopped && (state === "idle" || state === "attention")))
+    const since = sameRound
+      ? prior.since
+      : state === "attention" && changedAt
         ? changedAt * 1000
-        : prior?.state === state
-          ? prior.since
-          : now
+        : now
     return prior &&
       prior.state === state &&
       prior.since === since &&
+      (prior.finished ?? false) === finished &&
       sameTerminalDescriptor(prior.descriptor, descriptor)
       ? prior
-      : { descriptor, state, since }
+      : { descriptor, state, since, ...(finished ? { finished } : {}) }
   })
   return rows.length === previous.length &&
     rows.every((row, index) => row === previous[index])
@@ -164,19 +165,16 @@ function loadSeen(): SeenAttention {
 interface AgentPaneStore {
   /** 全部项目的 pane 行（termd 清单顺序）。 */
   rows: AgentPaneRow[]
-  /** 本轮读取时刻；页面以它计算持续时长。 */
-  polledAt: number
   seen: SeenAttention
 }
 
 /**
- * 项目列表、协作页与两个角标共用的唯一数据源。只在有消费者、窗口可见时每 2 秒
- * 读一次全部项目的终端清单（与共享 inventory 同一个合并请求），不写回 inventory，
+ * 项目列表、协作页与两个角标共用的唯一数据源。只在有消费者、窗口可见时，收到变化通知
+ * 才读全部项目的终端清单（与共享 inventory 同一个合并请求），不写回 inventory，
  * 以免 agent 状态抖动触发标签页对账。
  */
 export const useAgentPaneStore = create<AgentPaneStore>(() => ({
   rows: [],
-  polledAt: 0,
   seen: loadSeen(),
 }))
 
@@ -190,8 +188,7 @@ useAgentPaneStore.subscribe((state, previous) => {
 })
 
 let refCount = 0
-let timer: number | null = null
-let lastFetchSucceeded = false
+let retryTimer: number | null = null
 let stopListening: (() => void) | null = null
 
 function isPageVisible(): boolean {
@@ -210,7 +207,7 @@ function subscribeAsyncEvent(event: string, handler: () => void): () => void {
       else dispose = unsubscribe
     })
     .catch(() => {
-      // 订阅不上时保留兜底轮询与显式刷新。
+      // 订阅不上时靠回到前台与显式刷新。
     })
   return () => {
     disposed = true
@@ -218,56 +215,28 @@ function subscribeAsyncEvent(event: string, handler: () => void): () => void {
   }
 }
 
-/**
- * 按当前已知终端状态同步 10s 周期定时器：
- * - 上次拉取成功且无运行态终端（含 0 终端）时暂停轮询，依赖事件唤醒；
- * - 存在运行态终端或上次拉取失败时启用 10s 兜底轮询。
- */
-function syncPollingTimer(): void {
-  if (refCount === 0) {
-    if (timer != null) {
-      window.clearInterval(timer)
-      timer = null
-    }
-    return
-  }
-  const rows = useAgentPaneStore.getState().rows
-  const hasRunning = rows.some((row) => row.descriptor.status === "running")
-  const needPoll = !lastFetchSucceeded || hasRunning
-  if (needPoll) {
-    if (timer == null) {
-      timer = window.setInterval(tick, POLL_MS)
-    }
-  } else if (timer != null) {
-    window.clearInterval(timer)
-    timer = null
-  }
-}
-
-/** Agent hook 报告变化时立即回调（`agent.changed` 唤醒）；返回同步的取消函数。 */
-export function onAgentChanged(handler: () => void): () => void {
-  return subscribeAsyncEvent(AGENT_CHANGED_EVENT, handler)
-}
-
 function tick(): void {
   if (refCount === 0 || !isPageVisible()) return
-  fetchTerminalInventory()
-    .then((all) => {
-      if (refCount === 0) return
-      lastFetchSucceeded = true
-      const polledAt = Date.now()
-      useAgentPaneStore.setState((state) => ({
-        polledAt,
-        rows: buildAgentPaneRows(all, state.rows, polledAt),
-      }))
-      syncPollingTimer()
-    })
+  const apply = (all: TerminalDescriptor[]) => {
+    if (refCount === 0) return
+    useAgentPaneStore.setState((state) => ({
+      rows: buildAgentPaneRows(all, state.rows, Date.now()),
+    }))
+  }
+  if (retryTimer != null) window.clearTimeout(retryTimer)
+  retryTimer = null
+  fetchTerminalInventory(apply)
+    .then(apply)
     .catch(() => {
-      if (refCount === 0) return
-      lastFetchSucceeded = false
-      // 保留上一轮结果；下一轮重试。
-      syncPollingTimer()
+      // 保留上一轮结果；隐藏时不排，回到前台会重读。
+      if (refCount === 0 || retryTimer != null) return
+      retryTimer = window.setTimeout(tick, RETRY_MS)
     })
+}
+
+/** 事件唤醒：正在读的一轮可能早于这次变化，不能只并进去。 */
+function wake(): void {
+  rereadInventoryAfterChange(tick)
 }
 
 function onVisibility(): void {
@@ -277,27 +246,26 @@ function onVisibility(): void {
 function acquire(): () => void {
   refCount += 1
   if (refCount === 1) {
-    lastFetchSucceeded = false
     tick()
-    syncPollingTimer()
-    const stopLocal = onAgentChanged(tick)
+    const stopLocal = subscribeAsyncEvent(AGENT_CHANGED_EVENT, wake)
     const stopInventory = subscribeAsyncEvent(
       TERMINAL_INVENTORY_CHANGED_EVENT,
-      tick
+      wake
     )
-    const stopNode = subscribeAsyncEvent(DEVICE_NODE_EVENT, tick)
-    const stopDeviceLines = watchDeviceLines(() => tick())
+    const stopNode = subscribeAsyncEvent(DEVICE_NODE_EVENT, wake)
+    const stopDeviceLines = watchDeviceLines(wake)
+    const stopMissed = onHostEventsMissed(wake)
     // 清单含各设备的终端：设备上 hook 报告变化、终端增删与设备上线同样唤醒（事件不带路径，不按项目过滤）。
-    // 旧版设备不发清单事件，存在运行态终端时靠兜底轮询。
     const stopDevices = [
       AGENT_CHANGED_EVENT,
       TERMINAL_INVENTORY_CHANGED_EVENT,
-    ].map((event) => subscribeDevices(event, () => tick(), false))
+    ].map((event) => subscribeDevices(event, wake, false))
     stopListening = () => {
       stopLocal()
       stopInventory()
       stopNode()
       stopDeviceLines()
+      stopMissed()
       for (const stop of stopDevices) stop()
     }
     document.addEventListener("visibilitychange", onVisibility)
@@ -305,9 +273,8 @@ function acquire(): () => void {
   return () => {
     refCount -= 1
     if (refCount !== 0) return
-    if (timer != null) window.clearInterval(timer)
-    timer = null
-    lastFetchSucceeded = false
+    if (retryTimer != null) window.clearTimeout(retryTimer)
+    retryTimer = null
     stopListening?.()
     stopListening = null
     document.removeEventListener("visibilitychange", onVisibility)
@@ -333,17 +300,13 @@ export function useAgentPanesWhere(
   return useAgentPaneStore(useShallow((state) => state.rows.filter(match)))
 }
 
-/** 全部项目未读「需要关注」的 pane 数；只在数字变化时触发渲染。 */
-export function useAttentionCount(): number {
-  useEffect(acquire, [])
-  return useAgentPaneStore((state) => countAttention(state.rows, state.seen))
-}
-
-/** 项目列表状态点：未读的需要关注 > 工作中；其余不显示。 */
+/** 状态只有两种：`attention` = 刚完成或停下、用户还没看；`working` = 工作中。其余不显示。 */
 export type PaneDot = "attention" | "working" | null
 
 export function paneDot(row: AgentPaneRow, seen: SeenAttention): PaneDot {
-  if (row.state === "attention") {
+  // 普通终端响铃不算
+  if (!row.descriptor.agentId) return null
+  if (row.state === "attention" || row.finished) {
     return seen[row.descriptor.terminalId] === row.since ? null : "attention"
   }
   return row.state === "working" ? "working" : null
@@ -377,7 +340,7 @@ export function paneFolderId(
 }
 
 /**
- * 终端可见且窗口有焦点时，把该 pane 当前这一轮 attention 记为已读；
+ * 终端可见且窗口有焦点时，把该 pane 当前这一轮停下记为已读；
  * 窗口在后台时等重新获得焦点再记。
  */
 export function useMarkAttentionSeen(
@@ -388,7 +351,8 @@ export function useMarkAttentionSeen(
     (state) =>
       state.rows.find(
         (row) =>
-          row.descriptor.terminalId === terminalId && row.state === "attention"
+          row.descriptor.terminalId === terminalId &&
+          (row.state === "attention" || row.finished)
       )?.since ?? null
   )
   useEffect(() => {

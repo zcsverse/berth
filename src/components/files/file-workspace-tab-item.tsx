@@ -44,6 +44,36 @@ interface FileWorkspaceTabItemProps {
   onMoveToGroup: (ref: WorkspaceTabRef, pane: "files-split" | "files") => void
 }
 
+/** 阅读区 tab 的图标：tab 栏与「全部标签」列表同一份。 */
+export function FileTabIcon({ tab }: { tab: FileWorkspaceTab }) {
+  const fileConfig = getFileIconConfig(tab.title)
+  const FileIcon = fileConfig.icon
+  return tab.kind === "plugin-page" && tab.icon ? (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={tab.icon}
+      alt=""
+      className="h-3.5 w-3.5 shrink-0 rounded-xs object-contain"
+    />
+  ) : tab.kind === "devices" ? (
+    <Server className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "browser" ? (
+    <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "hub-note" ? (
+    <BookOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "todo" ? (
+    <CheckSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "thread" ? (
+    <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "expert" ? (
+    <UserCog className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "diff" || tab.kind === "rich-diff" ? (
+    <GitCompare className="h-3.5 w-3.5 shrink-0 text-orange-500 dark:text-orange-400" />
+  ) : (
+    <FileIcon className={cn("h-3.5 w-3.5 shrink-0", fileConfig.colorClass)} />
+  )
+}
+
 export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
   tab,
   member,
@@ -61,7 +91,6 @@ export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
 }: FileWorkspaceTabItemProps) {
   const t = useTranslations("Folder.tabs")
   const tFile = useTranslations("Folder.fileWorkspace")
-  const isDiff = tab.kind === "diff" || tab.kind === "rich-diff"
   const isDirty = isTextFileTab(tab) && tab.isDirty
   const isGlobal = tab.lifetime === "global"
   const unseen = useWorkspaceFileStore((state) =>
@@ -72,8 +101,6 @@ export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
     if (active && unseen)
       useWorkspaceFileStore.getState().setFileTabUnseen(tab.id, false)
   }, [active, unseen, tab.id])
-  const fileConfig = getFileIconConfig(tab.title)
-  const FileIcon = fileConfig.icon
 
   return (
     <WorkspaceTabShell
@@ -82,34 +109,7 @@ export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
       active={active}
       adjacentActive={adjacentActive}
       status={pickStatusDot(unseen && "new", isGlobal && "pinned")}
-      icon={
-        tab.kind === "plugin-page" && tab.icon ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={tab.icon}
-            alt=""
-            className="h-3.5 w-3.5 shrink-0 rounded-xs object-contain"
-          />
-        ) : tab.kind === "devices" ? (
-          <Server className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : tab.kind === "browser" ? (
-          <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : tab.kind === "hub-note" ? (
-          <BookOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : tab.kind === "todo" ? (
-          <CheckSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : tab.kind === "thread" ? (
-          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : tab.kind === "expert" ? (
-          <UserCog className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : isDiff ? (
-          <GitCompare className="h-3.5 w-3.5 shrink-0 text-orange-500 dark:text-orange-400" />
-        ) : (
-          <FileIcon
-            className={cn("h-3.5 w-3.5 shrink-0", fileConfig.colorClass)}
-          />
-        )
-      }
+      icon={<FileTabIcon tab={tab} />}
       label={`${tab.title}${member ? ` · ${member}` : ""}${isDirty ? " *" : ""}`}
       title={tab.description ?? tab.title}
       closeLabel={tFile("closeFileTab")}

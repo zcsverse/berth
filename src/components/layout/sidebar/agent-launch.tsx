@@ -553,7 +553,9 @@ function AgentLaunchChooser({
           <span className="min-w-0 flex-1 truncate">{agent.name}</span>
         </button>
       ))}
-      <div role="separator" className="-mx-1 my-1 h-px bg-border" />
+      {agents.length > 0 ? (
+        <div role="separator" className="-mx-1 my-1 h-px bg-border" />
+      ) : null}
       <button
         type="button"
         role="menuitem"

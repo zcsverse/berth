@@ -4,151 +4,103 @@ export interface TerminalGridSize {
 }
 
 export interface TerminalResizeCoordinator {
-  /** Schedule a resize from an ordinary, potentially unstable observation. */
+  /** 尺寸可能变了：画面当场重排，停稳后再通知程序。 */
   request: () => void
-  /** Schedule a resize whose current measurement is already layout-stable. */
-  requestStable: () => void
+  /** 尺寸已定（松开分栏、侧栏动画结束）：立即通知程序。 */
+  flush: () => void
+  /** 最新尺寸还没得到宿主确认；此时画上的快照可能是旧网格，画完要再 request 一次。 */
+  isPending: () => boolean
   dispose: () => void
 }
 
-type ScheduledFrame = ReturnType<typeof requestAnimationFrame>
+/** 尺寸停多久算停稳。 */
+const SETTLE_MS = 100
+const RETRY_MS = 500
+const MAX_RETRIES = 3
 
-const MAX_STABILITY_FRAMES = 8
-
-function sameGrid(a: TerminalGridSize, b: TerminalGridSize): boolean {
-  return a.cols === b.cols && a.rows === b.rows
-}
-
-function isValidGrid(size: TerminalGridSize | null): size is TerminalGridSize {
-  return Boolean(size && size.cols >= 1 && size.rows >= 1)
+function sameGrid(a: TerminalGridSize | null, b: TerminalGridSize): boolean {
+  return a !== null && a.cols === b.cols && a.rows === b.rows
 }
 
 /**
- * Coalesces layout observations and serializes backend-authoritative resizes.
- * Measuring is deliberately separate from applying: `measure` must not mutate
- * xterm, while `apply` may wait for the backend to confirm the new geometry.
+ * 所有尺寸变化（拖分栏、拖窗口、侧栏动画、字号）共用的一条路：本地网格立即跟上，
+ * 程序只收停稳后的尺寸，避免反复 SIGWINCH 整屏重画。
+ * 在途请求的合并由 terminal-runtime-store 负责，这里不等回执。
  */
 export function createTerminalResizeCoordinator(options: {
   measure: () => TerminalGridSize | null
-  apply: (size: TerminalGridSize) => Promise<void | boolean>
-  onDuplicate?: (size: TerminalGridSize) => void
-  onError?: (error: unknown) => void
+  /** 当前屏幕能否无损重排。全屏界面不折行，缩窄即裁掉内容，要等停稳后与程序一起改。 */
+  canReflow: () => boolean
+  resizeLocal: (size: TerminalGridSize) => void
+  /** 返回宿主是否已应用。 */
+  resizePty: (size: TerminalGridSize) => Promise<boolean>
+  /** 拖动或动画进行中：停顿也不通知程序，等 flush。 */
+  isHeld: () => boolean
 }): TerminalResizeCoordinator {
   let disposed = false
-  let applying = false
-  let requestedWhileBusy = false
-  let stableRequested = false
-  let scheduled: ScheduledFrame | null = null
-  let lastApplied: TerminalGridSize | null = null
+  let target: TerminalGridSize | null = null
+  let sent: TerminalGridSize | null = null
+  let confirmed: TerminalGridSize | null = null
+  let retries = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
 
-  const cancelScheduled = (): void => {
-    if (scheduled === null) return
-    cancelAnimationFrame(scheduled)
-    scheduled = null
+  const arm = (delay: number): void => {
+    if (timer !== null) clearTimeout(timer)
+    timer = setTimeout(() => void settle(), delay)
   }
 
-  const applyStableSize = async (size: TerminalGridSize): Promise<void> => {
-    if (disposed) return
-    if (applying) {
-      requestedWhileBusy = true
-      return
-    }
-    if (lastApplied && sameGrid(lastApplied, size)) {
-      options.onDuplicate?.(size)
-      return
-    }
-
-    applying = true
-    try {
-      const applied = await options.apply(size)
-      if (!disposed && applied !== false) lastApplied = size
-    } finally {
-      applying = false
-      if (requestedWhileBusy) {
-        requestedWhileBusy = false
-        schedule()
-      }
-    }
-  }
-
-  const reportApplyError = (error: unknown): void => {
-    if (options.onError) {
-      options.onError(error)
-    } else {
+  const settle = async (): Promise<void> => {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+    if (disposed || !target || options.isHeld()) return
+    options.resizeLocal(target)
+    if (sameGrid(sent, target)) return
+    const size = target
+    sent = size
+    confirmed = null
+    const applied = await options.resizePty(size).catch((error) => {
       console.error("[TerminalResizeCoordinator] resize failed", error)
+      return false
+    })
+    // 期间已发出更新的尺寸，以那一次的结果为准。
+    if (disposed || sent !== size) return
+    if (applied) {
+      confirmed = size
+      retries = 0
+      return
+    }
+    // 本地已改而程序没改，两边行数不一致（TUI 只画半屏），要重试；已退出等持续失败的情况封顶。
+    sent = null
+    if (retries < MAX_RETRIES) {
+      retries += 1
+      arm(RETRY_MS)
+    } else {
+      console.warn(
+        `[TerminalResizeCoordinator] PTY resize to ${size.cols}x${size.rows} gave up`
+      )
     }
   }
 
-  const waitForStableGrid = (
-    previous: TerminalGridSize,
-    frameCount: number
-  ): void => {
-    scheduled = requestAnimationFrame(() => {
-      scheduled = null
-      if (disposed) return
-      const next = options.measure()
-      if (!isValidGrid(next)) return
-
-      // A divider commit has already flushed the final CSS geometry. Let it
-      // cut through the ordinary observer stability window while retaining
-      // the window for font, zoom, visibility, and browser resize changes.
-      if (stableRequested) {
-        stableRequested = false
-        void applyStableSize(next).catch(reportApplyError)
-        return
-      }
-      if (sameGrid(previous, next) || frameCount >= MAX_STABILITY_FRAMES) {
-        void applyStableSize(next).catch(reportApplyError)
-        return
-      }
-      waitForStableGrid(next, frameCount + 1)
-    })
-  }
-
-  function schedule(): void {
-    if (disposed || scheduled !== null) return
-    scheduled = requestAnimationFrame(() => {
-      scheduled = null
-      if (disposed) return
-      if (applying) {
-        requestedWhileBusy = true
-        return
-      }
-      const size = options.measure()
-      if (!isValidGrid(size)) return
-      if (stableRequested) {
-        stableRequested = false
-        void applyStableSize(size).catch(reportApplyError)
-        return
-      }
-      waitForStableGrid(size, 1)
-    })
+  const request = (): void => {
+    if (disposed) return
+    const size = options.measure()
+    if (!size) return
+    target = size
+    if (options.canReflow()) options.resizeLocal(size)
+    arm(SETTLE_MS)
   }
 
   return {
-    request() {
-      if (disposed) return
-      if (applying) {
-        requestedWhileBusy = true
-        return
-      }
-      schedule()
+    request,
+    flush() {
+      request()
+      void settle()
     },
-    requestStable() {
-      if (disposed) return
-      stableRequested = true
-      if (applying) {
-        requestedWhileBusy = true
-        return
-      }
-      schedule()
-    },
+    isPending: () => target !== null && !sameGrid(confirmed, target),
     dispose() {
-      if (disposed) return
       disposed = true
-      requestedWhileBusy = false
-      stableRequested = false
-      cancelScheduled()
+      if (timer !== null) clearTimeout(timer)
+      timer = null
     },
   }
 }

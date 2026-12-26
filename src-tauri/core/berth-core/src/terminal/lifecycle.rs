@@ -604,6 +604,7 @@ mod tests {
                 agent_signal: None,
                 foreground_command: None,
                 launch_inputs: None,
+                session_id: None,
                 cwd: None,
                 tail: None,
                 target_ref: None,

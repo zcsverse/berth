@@ -234,6 +234,8 @@ function getTerminalTheme(): ITheme {
       "--muted-foreground",
       "rgba(128, 128, 128, 0.7)"
     ),
+    // xterm 默认用前景色在滚动条左侧画一条贯穿的竖线
+    overviewRulerBorder: "#00000000",
   }
 }
 
@@ -284,18 +286,10 @@ export function TerminalView({
   const [loading, setLoading] = useState(true)
   const pointer = useOptionalPointer()
   const layoutTransaction = useSplitLayoutTransaction()
-  const requestResizeNow = useCallback(
+  const requestResize = useCallback(
     () => resizeCoordinatorRef.current?.request(),
     []
   )
-  const requestResizeStable = useCallback(
-    () => resizeCoordinatorRef.current?.requestStable(),
-    []
-  )
-  const requestResize = useCallback(() => {
-    if (layoutTransaction) layoutTransaction.schedule(requestResizeNow)
-    else requestResizeNow()
-  }, [layoutTransaction, requestResizeNow])
   const pointerRef = useRef(pointer)
   pointerRef.current = pointer
 
@@ -442,6 +436,7 @@ export function TerminalView({
         cursorBlink: false,
         scrollback: resolveTerminalScrollback(isVisibleRef.current),
         scrollSensitivity: 1,
+        lineHeight: 1.15,
         fastScrollSensitivity: 5,
         fontSize: computeTerminalFontSize(
           terminalSizeRef.current,
@@ -572,6 +567,7 @@ export function TerminalView({
         host: hostEl,
         term,
         isSoftKeyboardOpen: () => useAppUiStore.getState().softKeyboardOpen,
+        onLongPress: openSelect,
       })
       const disposeKeyboardPan = hostEl.parentElement
         ? bindMobileKeyboardPan({
@@ -642,26 +638,7 @@ export function TerminalView({
       const paintSnapshot = snapshotPainter.paintSnapshot
       liveOutputRef.current = writeLiveOutput
       let resizeEnabled = false
-      let resizeAwaitingSnapshot = false
-      // PTY resize 失败时 xterm 已先改了本地网格，两边行数不一致（TUI 只画半屏）；
-      // 隔一会儿重试，终端已退出等持续失败的情况封顶。
-      let resizeRetryTimer: ReturnType<typeof setTimeout> | null = null
-      let resizeRetries = 0
       let snapshotLiveOverflowed = false
-      let previewFrame: ReturnType<typeof requestAnimationFrame> | null = null
-      let cancelRestoreFrame: ReturnType<typeof requestAnimationFrame> | null =
-        null
-      let cancelRestoreReleaseFrame: ReturnType<
-        typeof requestAnimationFrame
-      > | null = null
-      let cancelRestorePending = false
-      let lastPreviewGrid: TerminalGridSize | null = null
-      let previewCandidate: TerminalGridSize | null = null
-      let previewCandidateFrames = 0
-      let lastPreviewDirection = { cols: 0, rows: 0 }
-
-      const sameGrid = (left: TerminalGridSize, right: TerminalGridSize) =>
-        left.cols === right.cols && left.rows === right.rows
 
       const measureGrid = (): TerminalGridSize | null => {
         const el = containerRef.current
@@ -690,179 +667,22 @@ export function TerminalView({
         }
       }
 
-      const resetPreviewHysteresis = () => {
-        previewCandidate = null
-        previewCandidateFrames = 0
-        lastPreviewDirection = { cols: 0, rows: 0 }
-      }
-
-      const shouldApplyPreviewGrid = (next: TerminalGridSize): boolean => {
-        if (!lastPreviewGrid) {
-          const currentGrid =
-            typeof term.cols === "number" && typeof term.rows === "number"
-              ? { cols: term.cols, rows: term.rows }
-              : null
-          lastPreviewGrid = currentGrid
-        }
-        if (!lastPreviewGrid) {
-          resetPreviewHysteresis()
-          return true
-        }
-        if (sameGrid(lastPreviewGrid, next)) {
-          resetPreviewHysteresis()
-          return false
-        }
-
-        const colsDelta = next.cols - lastPreviewGrid.cols
-        const rowsDelta = next.rows - lastPreviewGrid.rows
-        const smallChange = Math.abs(colsDelta) <= 1 && Math.abs(rowsDelta) <= 1
-        const reversesRecentMovement =
-          (colsDelta !== 0 &&
-            lastPreviewDirection.cols !== 0 &&
-            Math.sign(colsDelta) !== lastPreviewDirection.cols) ||
-          (rowsDelta !== 0 &&
-            lastPreviewDirection.rows !== 0 &&
-            Math.sign(rowsDelta) !== lastPreviewDirection.rows)
-
-        if (!smallChange || !reversesRecentMovement) {
-          previewCandidate = null
-          previewCandidateFrames = 0
-          return true
-        }
-
-        if (previewCandidate && sameGrid(previewCandidate, next)) {
-          previewCandidateFrames += 1
-        } else {
-          previewCandidate = { ...next }
-          previewCandidateFrames = 1
-        }
-        if (previewCandidateFrames < 2) return false
-        previewCandidate = null
-        previewCandidateFrames = 0
-        return true
-      }
-
-      const applyLocalGrid = (
-        next: TerminalGridSize,
-        precise: boolean
-      ): void => {
-        if (!precise && !shouldApplyPreviewGrid(next)) return
-        if (precise) resetPreviewHysteresis()
-        const previous = lastPreviewGrid
-        lastPreviewGrid = { ...next }
-        if (previous) {
-          lastPreviewDirection = {
-            cols: Math.sign(next.cols - previous.cols),
-            rows: Math.sign(next.rows - previous.rows),
-          }
-        }
-        if (precise) {
-          // Commit/cancel restore: authoritative grid change, repaint now.
-          snapshotPainter.requestLocalResize(next)
-        }
-        // Preview (non-precise): container CSS already tracks the pointer
-        // (layout layer); the xterm grid stays frozen for the drag. Each
-        // frozen preview step previously cost a full-buffer reflow
-        // (~51ms p50 measured); the final commit performs exactly one.
-      }
-
-      const cancelFrame = (
-        frame: ReturnType<typeof requestAnimationFrame> | null
-      ) => {
-        if (frame === null) return
-        cancelAnimationFrame(frame)
-      }
-
-      const schedulePreviewLocalFit = () => {
-        if (previewFrame !== null) return
-        previewFrame = requestAnimationFrame(() => {
-          previewFrame = null
-          if (cancelled || !layoutTransaction?.isPreviewing()) return
-          const next = measureGrid()
-          if (next) applyLocalGrid(next, false)
-        })
-      }
-
-      const scheduleCancelLocalFit = () => {
-        cancelRestorePending = true
-        if (cancelRestoreFrame !== null) return
-        cancelRestoreFrame = requestAnimationFrame(() => {
-          cancelRestoreFrame = null
-          if (!cancelled) {
-            const next = measureGrid()
-            if (next) applyLocalGrid(next, true)
-          }
-          if (cancelRestoreReleaseFrame === null) {
-            cancelRestoreReleaseFrame = requestAnimationFrame(() => {
-              cancelRestoreReleaseFrame = null
-              cancelRestorePending = false
-            })
-          }
-        })
-      }
-
       const resizeCoordinator = createTerminalResizeCoordinator({
         measure: measureGrid,
-        apply: async ({ cols, rows }) => {
+        canReflow: () => term.buffer.active.type !== "alternate",
+        resizeLocal: snapshotPainter.requestLocalResize,
+        resizePty: async ({ cols, rows }) => {
           recordTerminalResize(terminalId, performanceMode, "requested")
-          // Commit：先在本地改网格（reflow 只要几毫秒），避免 PTY 往返期间画面停在裁切/留边的
-          // 中间态。后端确认帧在输出流内按序到达，等回执期间输出照常显示，不扣住。
-          snapshotPainter.requestLocalResize({ cols, rows })
-          const applied = await (async () => {
-            const sourceGeneration =
-              useTerminalRuntimeStore.getState().sessions[terminalId]
-                ?.attachmentGeneration ?? 0
-            const snapshot = await getTerminalRuntimeActions().resize(
-              terminalId,
-              rows,
-              cols
-            )
-            if (cancelled || !snapshot) {
-              resizeAwaitingSnapshot = true
-              if (!cancelled && resizeRetries >= 3)
-                console.warn(
-                  `[TerminalView] PTY resize to ${cols}x${rows} gave up, local grid ${term.cols}x${term.rows}`,
-                  terminalId
-                )
-              if (
-                !cancelled &&
-                resizeRetryTimer === null &&
-                resizeRetries < 3
-              ) {
-                resizeRetries += 1
-                resizeRetryTimer = setTimeout(() => {
-                  resizeRetryTimer = null
-                  if (!cancelled) requestResize()
-                }, 500)
-              }
-              return false
-            }
-            const currentSession =
-              useTerminalRuntimeStore.getState().sessions[terminalId]
-            if (
-              !currentSession ||
-              currentSession.attachmentGeneration !== sourceGeneration
-            ) {
-              resizeAwaitingSnapshot = true
-              return false
-            }
-            resizeAwaitingSnapshot = false
-            resizeRetries = 0
-            return true
-          })()
-          if (applied) {
-            lastPreviewGrid = { cols, rows }
-            resetPreviewHysteresis()
-            recordTerminalResize(terminalId, performanceMode, "applied")
-          }
-          return applied
+          const snapshot = await getTerminalRuntimeActions().resize(
+            terminalId,
+            rows,
+            cols
+          )
+          if (!snapshot) return false
+          recordTerminalResize(terminalId, performanceMode, "applied")
+          return true
         },
-        onDuplicate: (size) => {
-          // A duplicate PTY size still needs to finish a one-cell preview that
-          // hysteresis deliberately held back. This remains local-only.
-          applyLocalGrid(size, true)
-          recordTerminalResize(terminalId, performanceMode, "duplicate")
-        },
+        isHeld: () => layoutTransaction?.isPreviewing() ?? false,
       })
       resizeCoordinatorRef.current = resizeCoordinator
       if (terminalLigaturesRef.current) {
@@ -885,9 +705,7 @@ export function TerminalView({
       })
 
       // Fit whenever the surface has a real box (including inactive tiles in
-      // tile mode). Preview only changes xterm's local grid; PTY resize is
-      // reserved for the transaction's final commit or ordinary external
-      // geometry changes.
+      // tile mode). 回调在绘制前触发，当场重排，文字与边框同一帧到位。
       let lastObservedWidth = hostEl.clientWidth
       const onObservedResize = () => {
         const nextWidth = hostEl.clientWidth
@@ -903,29 +721,13 @@ export function TerminalView({
         ) {
           return
         }
-        if (layoutTransaction?.isPreviewing()) {
-          schedulePreviewLocalFit()
-        } else if (cancelRestorePending) {
-          scheduleCancelLocalFit()
-        } else {
-          requestResizeNow()
-        }
+        requestResize()
       }
       const disposeLayoutCommit = layoutTransaction?.subscribeCommit(
-        (commit) => {
-          cancelFrame(previewFrame)
-          previewFrame = null
-          resetPreviewHysteresis()
-          if (commit.reason === "divider") requestResizeStable()
-          else requestResizeNow()
-        }
+        resizeCoordinator.flush
       )
-      const disposeLayoutCancel = layoutTransaction?.subscribeCancel(() => {
-        cancelFrame(previewFrame)
-        previewFrame = null
-        resetPreviewHysteresis()
-        scheduleCancelLocalFit()
-      })
+      const disposeLayoutCancel =
+        layoutTransaction?.subscribeCancel(requestResize)
       const resizeObserver = new ResizeObserver(onObservedResize)
       resizeObserver.observe(containerRef.current)
       // 分栏展开时终端先半露着画完、再整块移进来：WebGL 画布没有下一帧，移进来后一直空白
@@ -967,8 +769,6 @@ export function TerminalView({
           }
           return false
         }
-        lastPreviewGrid = { cols: snapshot.cols, rows: snapshot.rows }
-        resetPreviewHysteresis()
         invokeTerminalWriteCallback(() =>
           actions.acknowledgeOutput(
             terminalId,
@@ -981,9 +781,7 @@ export function TerminalView({
         invokeTerminalWriteCallback(() =>
           actions.activateOutputSink(terminalId, sourceGeneration)
         )
-        if (resizeAwaitingSnapshot) {
-          requestResize()
-        }
+        if (resizeCoordinator.isPending()) requestResize()
         return true
       }
       snapshotHooks.onLiveOverflow = (sourceGeneration) => {
@@ -1164,9 +962,7 @@ export function TerminalView({
         // Fit after attach so cols/rows match the pane.
         if (!cancelled) {
           resizeEnabled = true
-          requestAnimationFrame(() => {
-            if (!cancelled) requestResize()
-          })
+          requestAnimationFrame(resizeCoordinator.flush)
         }
       } catch (err) {
         const msg =
@@ -1197,16 +993,9 @@ export function TerminalView({
         predictiveEcho?.dispose()
         resizeObserver.disconnect()
         fullyVisibleObserver?.disconnect()
-        cancelFrame(previewFrame)
-        cancelFrame(cancelRestoreFrame)
-        cancelFrame(cancelRestoreReleaseFrame)
-        previewFrame = null
-        cancelRestoreFrame = null
-        cancelRestoreReleaseFrame = null
         disposeLayoutCommit?.()
         disposeLayoutCancel?.()
         resizeCoordinator.dispose()
-        if (resizeRetryTimer !== null) clearTimeout(resizeRetryTimer)
         requestDirtyRecoveryRef.current = null
         disposeHostWheel()
         imeWorkarounds.dispose()
@@ -1232,16 +1021,9 @@ export function TerminalView({
         predictiveEcho?.dispose()
         resizeObserver.disconnect()
         fullyVisibleObserver?.disconnect()
-        cancelFrame(previewFrame)
-        cancelFrame(cancelRestoreFrame)
-        cancelFrame(cancelRestoreReleaseFrame)
-        previewFrame = null
-        cancelRestoreFrame = null
-        cancelRestoreReleaseFrame = null
         disposeLayoutCommit?.()
         disposeLayoutCancel?.()
         resizeCoordinator.dispose()
-        if (resizeRetryTimer !== null) clearTimeout(resizeRetryTimer)
         requestDirtyRecoveryRef.current = null
         disposeHostWheel()
         imeWorkarounds.dispose()
@@ -1264,10 +1046,9 @@ export function TerminalView({
     }
   }, [
     layoutTransaction,
+    openSelect,
     pasteIntoSurface,
     requestResize,
-    requestResizeNow,
-    requestResizeStable,
     terminalId,
   ])
 
@@ -1350,7 +1131,7 @@ export function TerminalView({
 
   return (
     <div
-      className="absolute inset-0 h-full w-full bg-card p-2 pb-0"
+      className="absolute inset-0 h-full w-full bg-card px-3.5 pt-2.5 max-md:px-2 max-md:pt-2"
       style={{
         // isVisible covers active + tiled peers so non-selected tiles still
         // paint; warmed-but-background tabs pass isVisible=false and stay hidden.

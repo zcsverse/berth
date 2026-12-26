@@ -12,9 +12,7 @@ const statusContext = read(
   "src/components/layout/status-bar/status-bar-context.tsx"
 )
 const fileHeader = read("src/components/files/file-workspace-header.tsx")
-const projectList = read(
-  "src/components/conversations/sidebar/sidebar-project-list.tsx"
-)
+const projectList = read("src/components/sidebar/sidebar-project-list.tsx")
 
 describe("unified active path placement", () => {
   it("has one status-bar owner for every workspace path source", () => {

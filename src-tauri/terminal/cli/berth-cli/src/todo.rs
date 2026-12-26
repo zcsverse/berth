@@ -102,9 +102,18 @@ pub(crate) fn run(command: TodoCommand) -> Result<(), CliError> {
         .build()
         .map_err(CliError::from_runtime)?
         .block_on(execute(&engine, command))
-        .map_err(CliError::user)?;
+        .map_err(command_error)?;
     println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()));
     Ok(())
+}
+
+/// 目标不存在单独一个退出码，其余是参数问题。
+fn command_error(message: String) -> CliError {
+    if message == "Todo not found" {
+        CliError::not_found(message)
+    } else {
+        CliError::user(message)
+    }
 }
 
 async fn execute(engine: &HubSyncEngine, command: TodoCommand) -> Result<Value, String> {
@@ -207,5 +216,10 @@ mod tests {
         todo(&engine, &["update", id, "--schedule", "daily"]).await.unwrap_err();
         todo(&engine, &["delete", id]).await.unwrap();
         assert_eq!(todo(&engine, &["list"]).await.unwrap()["items"], json!([]));
+
+        for args in [vec!["read", id], vec!["update", id, "--title", "x"], vec!["delete", id]] {
+            let error = todo(&engine, &args).await.unwrap_err();
+            assert_eq!(command_error(error).exit_code, crate::EXIT_TARGET_NOT_FOUND, "{args:?}");
+        }
     }
 }

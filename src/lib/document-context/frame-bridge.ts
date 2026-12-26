@@ -14,12 +14,12 @@ export interface DocumentFrameContextMessage {
   /** event === "contextmenu" 时沙箱内右键的视口坐标（frame 内部）。 */
   clientX?: number | null
   clientY?: number | null
-  /** 选区/拾取覆盖的预览插件元素路径（预览 HTML 的 `data-path`）。 */
+  /** 选区/拾取覆盖的元素标记（HTML 预览是源码行号，如 `5-8`）。 */
   dataPaths?: string[] | null
 }
 
 /**
- * Small renderer-neutral bridge for sandboxed HTML/Office-style frames.
+ * Small renderer-neutral bridge for sandboxed HTML frames.
  * Native WebViews use the same payload contract from Rust; browser frames use
  * this script and the parent validates the exact iframe window before use.
  */
@@ -56,22 +56,18 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
       );
     } catch (_) {}
   };
-  // 预览插件给每个元素标了 data-path（watch/1，如 /slide[1]/shape[@id=12]），
-  // 随选区上报，Agent 可直接用它定位要改的元素。整段落在同一元素内取该
-  // 元素；跨元素取所有相交的最内层元素。
-  // 宿主脚本（晚于本脚本执行）用 __BERTH_ELEMENT_PICK__ 配置拾取：true =
-  // Office（data-path，始终开启）；对象 { attr, lines, toggle } = HTML 预览
-  // （attr 值是源码行号，lines 时上报元素行范围，toggle 时默认关闭、由宿主
-  // 消息开关）。首次用到时读取。
+  // 预览给每个元素标了拾取属性，随选区上报，Agent 可直接用它定位要改的元素。
+  // 整段落在同一元素内取该元素；跨元素取所有相交的最内层元素。
+  // 宿主脚本（晚于本脚本执行）用 __BERTH_ELEMENT_PICK__ = { attr, lines, toggle }
+  // 配置拾取：attr 值是源码行号，lines 时上报元素行范围，toggle 时默认关闭、由宿主
+  // 消息开关。首次用到时读取。
   let pickConfig;
   const config = () => {
     if (pickConfig !== undefined) return pickConfig;
     const raw = window.__BERTH_ELEMENT_PICK__;
-    pickConfig = !raw
-      ? null
-      : raw === true
-        ? { attr: "data-path", lines: false, toggle: false }
-        : { attr: String(raw.attr || "data-path"), lines: Boolean(raw.lines), toggle: Boolean(raw.toggle) };
+    pickConfig = raw
+      ? { attr: String(raw.attr || "data-path"), lines: Boolean(raw.lines), toggle: Boolean(raw.toggle) }
+      : null;
     return pickConfig;
   };
   const attrName = () => (config() ? config().attr : "data-path");
@@ -147,8 +143,7 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
     emit("contextmenu", { text, dataPaths: dataPathsOf(selection), ...point });
   };
   // ---- 元素拾取：仅宿主显式开启且文档带拾取属性时启用 ----
-  // 悬停虚线框、单击选中、Ctrl/⌘ 单击增减、Shift 单击（表格）选区域、Esc 清空。
-  // 同一层还画 Agent 的标注（watch/1 的 mark-update，宿主 postMessage 下发）。
+  // 悬停虚线框、单击选中、Ctrl/⌘ 单击增减、Esc 清空。
   // toggle 模式下拾取开启时拦下页面自身的点击（检查器语义）。
   const setupElementPick = () => {
     const pick = config();
@@ -156,11 +151,6 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
     let active = !pick.toggle;
     const layer = document.createElement("div");
     layer.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483647";
-    // 标注文字走 ::before + attr()：不进 innerText，也不触发正文重读。
-    // 标签挂在框右上角，平时只显示编号，悬停到该元素时展开备注，避免压住正文。
-    const style = document.createElement("style");
-    style.textContent = "[data-berth-note]::before{content:attr(data-berth-note);position:absolute;right:-2px;bottom:100%;margin-bottom:2px;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px/1.6 system-ui,sans-serif;color:#111;background:#fff;border:1px solid var(--berth-mark,#f59e0b);border-left-width:4px;border-radius:3px;padding:0 6px;box-shadow:0 1px 3px rgba(0,0,0,.25)}";
-    layer.appendChild(style);
     document.body.appendChild(layer);
     // 框只改 style（attribute 变更不触发正文 MutationObserver 重读）。
     const boxes = [];
@@ -174,63 +164,20 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
       return boxes[i];
     };
     let picks = [];
-    let marks = [];
     let hovered = null;
     // 宿主定位（revealLine）后短暂高亮的元素；不是拾取，不上报。
     let flashed = null;
     let flashTimer = 0;
-    let anchorCell = null;
     const targetOf = (node) => {
       const el = node && (node.nodeType === 1 ? node : node.parentElement);
       return el && el.closest ? el.closest(attrSelector()) : null;
     };
-    // 表格单元格路径 /<Sheet>/<Col><Row>（watch/1 约定）；sheet 名可含 "/"，取最后一段。
-    const cellOf = (path) => {
-      const cut = path ? path.lastIndexOf("/") : -1;
-      const match = cut > 0 ? /^([A-Z]+)([0-9]+)$/.exec(path.slice(cut + 1)) : null;
-      if (!match) return null;
-      let col = 0;
-      for (const ch of match[1]) col = col * 26 + ch.charCodeAt(0) - 64;
-      return { sheet: path.slice(0, cut), col, row: Number(match[2]) };
-    };
-    const colName = (col) => {
-      let name = "";
-      for (; col > 0; col = Math.floor((col - 1) / 26)) {
-        name = String.fromCharCode(65 + ((col - 1) % 26)) + name;
-      }
-      return name;
-    };
     const textOf = (el) => clip(el.innerText || el.textContent, MAX_TEXT).trim();
     const single = (el) => ({ path: spanOf(el), elements: [el], text: textOf(el) || "[" + spanOf(el) + "]" });
-    const rangePick = (a, b) => {
-      const top = Math.min(a.row, b.row), bottom = Math.max(a.row, b.row);
-      const left = Math.min(a.col, b.col), right = Math.max(a.col, b.col);
-      const cells = Array.prototype.filter.call(document.querySelectorAll(attrSelector()), (el) => {
-        const cell = cellOf(el.getAttribute(attrName()));
-        return cell && cell.sheet === a.sheet && cell.row >= top && cell.row <= bottom && cell.col >= left && cell.col <= right;
-      });
-      const rows = {};
-      cells.forEach((el) => {
-        const cell = cellOf(el.getAttribute(attrName()));
-        (rows[cell.row] = rows[cell.row] || []).push(textOf(el));
-      });
-      const text = Object.keys(rows).map((row) => rows[row].join("\\t")).join("\\n").trim();
-      const path = a.sheet + "/" + colName(left) + top + ":" + colName(right) + bottom;
-      return { path, elements: cells, text: text || "[" + path + "]" };
-    };
     let frame = 0;
     const draw = () => {
       frame = 0;
-      const items = marks.map((mark, index) => ({
-        elements: [mark.element],
-        border: mark.stale ? "2px dashed #9ca3af" : "2px solid " + mark.color,
-        background: "transparent",
-        color: mark.stale ? "#9ca3af" : mark.color,
-        note:
-          hovered && mark.note && mark.element.contains(hovered)
-            ? index + 1 + " · " + mark.note
-            : String(index + 1),
-      }));
+      const items = [];
       if (flashed) {
         items.push({ elements: [flashed], border: "2px solid #f59e0b", background: "rgba(245,158,11,0.12)" });
       }
@@ -250,8 +197,6 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
         const box = boxAt(index);
         const visible = r > l && b > t;
         box.style.display = visible ? "block" : "none";
-        if (item.note) box.setAttribute("data-berth-note", item.note);
-        else box.removeAttribute("data-berth-note");
         if (!visible) return;
         box.style.left = l + "px";
         box.style.top = t + "px";
@@ -259,11 +204,9 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
         box.style.height = b - t + "px";
         box.style.border = item.border;
         box.style.background = item.background;
-        box.style.setProperty("--berth-mark", item.color || "#f59e0b");
       });
       for (let i = items.length; i < boxes.length; i++) {
         boxes[i].style.display = "none";
-        boxes[i].removeAttribute("data-berth-note");
       }
     };
     const redraw = () => {
@@ -280,7 +223,6 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
     clearPicks = () => {
       if (!picks.length) return;
       picks = [];
-      anchorCell = null;
       redraw();
     };
     const pickAt = (event) => {
@@ -290,25 +232,16 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
         return;
       }
       const path = pathOf(el);
-      const cell = cellOf(path);
-      if (event.shiftKey && anchorCell && cell && cell.sheet === anchorCell.sheet) {
-        picks = [rangePick(anchorCell, cell)];
-      } else if (event.ctrlKey || event.metaKey) {
+      if (event.ctrlKey || event.metaKey) {
         const at = picks.findIndex((item) => item.path === path);
         if (at >= 0) picks.splice(at, 1);
         else picks.push(single(el));
-        anchorCell = cell;
       } else {
         picks = [single(el)];
-        anchorCell = cell;
       }
       redraw();
       if (picks.length) emitPicks("selection");
     };
-    // Shift 单击默认会扩展文字选区，先拦掉，交给区域拾取。
-    document.addEventListener("mousedown", (event) => {
-      if (active && event.button === 0 && event.shiftKey && targetOf(event.target)) event.preventDefault();
-    }, true);
     document.addEventListener("click", (event) => {
       if (!active || event.button !== 0) return;
       const selection = window.getSelection ? window.getSelection() : null;
@@ -324,7 +257,6 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
       const el = targetOf(event.target);
       if (el && !picks.some((item) => item.elements.indexOf(el) >= 0)) {
         picks = [single(el)];
-        anchorCell = cellOf(pathOf(el));
         redraw();
       }
       if (!picks.length) return false;
@@ -346,13 +278,7 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
     }, true);
     window.addEventListener("scroll", redraw, true);
     window.addEventListener("resize", redraw);
-    // 宿主下发：{ marks?: [{path,color,note,find,tofix,stale}], revealPath?, revealAnchor? }。
-    // 路径按属性值逐个比较，不拼选择器。
-    const byPath = (path) =>
-      Array.prototype.find.call(
-        document.querySelectorAll(attrSelector()),
-        (el) => el.getAttribute(attrName()) === path
-      ) || null;
+    // 宿主下发：{ pick?, revealLine? }。
     window.addEventListener("message", (event) => {
       const data = event.data;
       if (event.source !== window.parent || !data || data.type !== "berth:preview-view") return;
@@ -360,34 +286,10 @@ export const DOCUMENT_CONTEXT_BRIDGE_SCRIPT = `
         active = data.pick;
         if (!active) {
           picks = [];
-          anchorCell = null;
           hovered = null;
         }
         redraw();
       }
-      if (Array.isArray(data.marks)) {
-        marks = data.marks.slice(0, 200).map((mark) => {
-          const find = clip(mark && mark.find, 120);
-          const tofix = clip(mark && mark.tofix, 120);
-          const note = [
-            clip(mark && mark.note, 200),
-            find ? "「" + find + "」" + (tofix ? " → 「" + tofix + "」" : "") : "",
-          ].filter(Boolean).join(" ");
-          return {
-            element: byPath(String((mark && mark.path) || "")),
-            color: clip(mark && mark.color, 64) || "#f59e0b",
-            note,
-            stale: Boolean(mark && mark.stale),
-          };
-        }).filter((mark) => mark.element);
-        redraw();
-      }
-      const target = typeof data.revealPath === "string"
-        ? byPath(data.revealPath)
-        : typeof data.revealAnchor === "string"
-          ? document.getElementById(data.revealAnchor.replace(/^#/, ""))
-          : null;
-      if (target && target.scrollIntoView) target.scrollIntoView({ block: "center" });
       // lines 模式：定位到起始行 ≤ 目标行的最后一个元素（光标所在或之前最近的元素）。
       if (pick.lines && Number.isFinite(data.revealLine)) {
         let best = null;

@@ -39,9 +39,16 @@ use crate::terminal::protocol::{TerminalSnapshot, TerminalStatus};
 
 /// 默认 termd 端点；它的路径同时是 `backend_instance_id`（见 `with_endpoint`）。
 /// 设备概览据此给出与对方 GUI `terminal_list_sessions` 相同的值，两处必须同源。
+///
+/// 解析不出来时仍留在 `BERTH_TMPDIR` 指定的目录里（连接会失败并报错），不退到各实例共用的临时目录。
 pub(super) fn default_endpoint() -> PathBuf {
-    default_endpoint_path()
-        .unwrap_or_else(|_| std::env::temp_dir().join("berth-termd-default.sock"))
+    default_endpoint_path().unwrap_or_else(|error| {
+        tracing::error!("[terminal] 终端服务地址不可用：{error}");
+        std::env::var_os("BERTH_TMPDIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("berth-termd-default.sock")
+    })
 }
 
 /// Shared Berth terminal manager backed by the bundled Berth terminal daemon.
@@ -280,6 +287,7 @@ impl TerminalSessionManager {
             agent_signal: descriptor.agent_signal,
             foreground_command: descriptor.foreground_command,
             launch_inputs: descriptor.launch_inputs,
+            session_id: descriptor.reported_session,
             cwd: descriptor.cwd,
             tail: None,
             target_ref: super::model::encode_target_ref(&binding),
@@ -306,8 +314,9 @@ impl TerminalSessionManager {
         Ok(descriptor)
     }
 
-    /// 启动后台本机生命周期订阅：新 termd 支持 `WaitLifecycleEvent` 时维护内存清单并推送
-    /// `terminal://inventory-changed`；旧 termd 自动退回轮询。
+    /// 启动后台本机清单监视，前端不轮询，全靠这里通知：终端增删退出由 termd 的 `WaitLifecycleEvent`
+    /// 即时唤醒，推 `terminal://inventory-changed`；termd 不通知的变化（当前目录、前台命令、OSC 报的
+    /// Agent 状态）每 `INVENTORY_CHECK` 在本机比对一次，变了才推 `agent://changed`。旧 termd 两样都靠比对。
     pub fn start_lifecycle_watcher(&self, emitter: EventEmitter) {
         if self
             .inner
@@ -318,9 +327,15 @@ impl TerminalSessionManager {
         }
         let manager = self.clone_ref();
         let fut = async move {
-            const WAIT_TIMEOUT_MS: u32 = 25_000;
             const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
-            const LEGACY_REPROBE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+            // 上次通知过的清单
+            let mut known: Vec<TerminalDescriptor> = Vec::new();
+            let announce = |known: &mut Vec<TerminalDescriptor>, next: Vec<TerminalDescriptor>, lifecycle| {
+                if let Some(event) = inventory_event(known, &next, lifecycle) {
+                    crate::event_bridge::emit_event(&emitter, event, ());
+                }
+                *known = next;
+            };
 
             loop {
                 let terminal = match manager.connect_terminal(false, None).await {
@@ -335,7 +350,10 @@ impl TerminalSessionManager {
                     Ok(true) => {}
                     Ok(false) => {
                         manager.set_inventory_push_inactive();
-                        tokio::time::sleep(LEGACY_REPROBE_DELAY).await;
+                        if let Ok(next) = manager.try_list().await {
+                            announce(&mut known, next, false);
+                        }
+                        tokio::time::sleep(INVENTORY_CHECK).await;
                         continue;
                     }
                     Err(_) => {
@@ -346,30 +364,29 @@ impl TerminalSessionManager {
                 }
 
                 // 首次建立推送时填充内存清单，让后续 `try_list` 直接读内存。
-                if manager.refresh_inventory_cache().await.is_ok() {
-                    crate::event_bridge::emit_event(&emitter, "terminal://inventory-changed", ());
+                if let Ok(next) = manager.refresh_inventory_cache().await {
+                    announce(&mut known, next, true);
                 }
 
                 let mut version = 0u64;
                 loop {
-                    match terminal.wait_lifecycle_event(version, WAIT_TIMEOUT_MS).await {
+                    match terminal
+                        .wait_lifecycle_event(version, INVENTORY_CHECK.as_millis() as u32)
+                        .await
+                    {
                         Ok((next_version, changed)) => {
                             version = next_version;
-                            if changed && manager.refresh_inventory_cache().await.is_ok() {
-                                crate::event_bridge::emit_event(
-                                    &emitter,
-                                    "terminal://inventory-changed",
-                                    (),
-                                );
+                            // 一个终端都没有时没什么可比，等 termd 唤醒
+                            if !changed && known.is_empty() {
+                                continue;
+                            }
+                            if let Ok(next) = manager.refresh_inventory_cache().await {
+                                announce(&mut known, next, changed);
                             }
                         }
                         Err(_) => {
                             manager.set_inventory_push_inactive();
-                            crate::event_bridge::emit_event(
-                                &emitter,
-                                "terminal://inventory-changed",
-                                (),
-                            );
+                            crate::event_bridge::emit_event(&emitter, INVENTORY_CHANGED_EVENT, ());
                             tokio::time::sleep(RECONNECT_DELAY).await;
                             break;
                         }
@@ -561,7 +578,7 @@ impl TerminalSessionManager {
         })
     }
 
-    async fn scan_live_terminals(&self) -> Result<Vec<TerminalDescriptor>, TerminalError> {
+    pub(crate) async fn scan_live_terminals(&self) -> Result<Vec<TerminalDescriptor>, TerminalError> {
         Ok(self
             .scan_live_entries()
             .await?
@@ -594,6 +611,25 @@ impl TerminalSessionManager {
     fn clear_runtime_index(&self) {
         clear_runtime_index_inner(&self.inner);
     }
+}
+
+const INVENTORY_CHANGED_EVENT: &str = "terminal://inventory-changed";
+/// termd 不通知的变化多久在本机比对一次。
+const INVENTORY_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 清单从 `known` 变成 `next` 该发哪个事件：`lifecycle` 是 termd 说有增删退出；没变为 `None`。
+fn inventory_event(
+    known: &[TerminalDescriptor],
+    next: &[TerminalDescriptor],
+    lifecycle: bool,
+) -> Option<&'static str> {
+    let membership = |list: &[TerminalDescriptor]| -> Vec<_> {
+        list.iter().map(|item| (item.terminal_id.clone(), item.status)).collect()
+    };
+    if lifecycle || membership(known) != membership(next) {
+        return Some(INVENTORY_CHANGED_EVENT);
+    }
+    (known != next).then_some(crate::control::handlers::AGENT_CHANGED_EVENT)
 }
 
 impl Default for TerminalSessionManager {

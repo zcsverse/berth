@@ -13,18 +13,12 @@
 //! producer, and the daemon-side ordering rules documented on
 //! [`PaneEvent`] match that producer's behaviour.
 
-#[cfg(feature = "available")]
-pub mod render;
 pub mod streams;
 pub mod types;
 
-#[cfg(feature = "available")]
-pub use render::{PaneRenderStream, RenderUpdate};
 pub use streams::{
     PaneLagNotice, PaneOutputChunk, PaneOutputStart, PaneOutputStream, PaneRecentOutput,
 };
-#[cfg(feature = "available")]
-pub use streams::{PaneLineItem, PaneLineStream};
 pub use types::{
     PaneCommandStatus, PaneCommandSummary, PaneDisconnectReason, PaneEvent, PaneExitReason,
     PaneNotification, PanePermissionScope,

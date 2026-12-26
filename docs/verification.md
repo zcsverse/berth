@@ -16,47 +16,43 @@
 | 单文件 / 单目录 Vitest | 全量 `pnpm test` |
 | 目标文件 `eslint` / `prettier` | 全仓库 `pnpm lint` |
 | `git diff --check`、只读探查 | `pnpm build`（静态导出） |
-| 小 crate 的过滤测试（`-p berth-cli` 等） | 对 `berth-gui` / workspace 跑任何 `cargo check\|test\|build`（过滤名不减少编译量） |
+| 小 crate 的过滤测试（`-p berth-cli` 等） | 对 workspace 跑任何 `cargo check\|test\|build`（过滤名不减少编译量） |
 | 读 dev 终端输出判断编译结果 | 与 dev 编译、或彼此**并行**跑 cargo / 全项目 `tsc` |
-| — | `pnpm tauri build` |
+| — | `pnpm electron:build:linux` |
 
-**dev 进程归用户**：`pnpm tauri dev --features debug-bridge` 由用户常驻；Agent 复用它的编译结果与运行时，
+**dev 进程归用户**：`pnpm dev` + `pnpm electron:start` 由用户常驻；Agent 复用它的编译结果与运行时，
 不另起、不杀，也不用 `cargo build` 代替。
 
 ### 用 dev 终端验证 Rust 编译（首选，零额外内存）
 
-`tauri dev` 监听 `src-tauri/`，保存后自动重编。改完 Rust 后：
+`electron:start` 监听 `src-tauri/`，保存后增量编译 `berth-desktop-host` 并热替换。改完 Rust 后：
 
 ```bash
-berth terminal ls                          # 找到跑 tauri dev 的终端，如 berth-dev:1
-berth terminal capture -t berth-dev:1 --lines 60   # 看最新输出：error[...] 还是 Finished / Running
-stat -c %y ~/.cargo/target-shared/debug/berth-gui   # 二进制时间晚于改动 = 已重编成功
+berth terminal ls                                  # 找到跑 electron:start 的终端，如 berth-dev:1
+berth terminal capture -t berth-dev:1 --lines 60   # 看最新输出：error[...] 还是编译完成、宿主已替换
 ```
-
-为什么不自己 `cargo test -p berth-gui --lib <filter>`：测试用 `cfg(test)` 与不同 feature 编译，
-dev 的产物不能复用，会把最大的 `berth_lib` 重新编译并链接一个测试二进制；过滤名只决定运行哪些测试。
 
 ---
 
 ## 试合并：worktree 分支在 dev 实例里验证（`scripts/dev-trial`）
 
-多个 Agent 各占一个 worktree 并行开发时，**只有主 checkout（用户跑 `pnpm tauri dev` 的那份）编译和运行**。
+多个 Agent 各占一个 worktree 并行开发时，**只有主 checkout（用户跑 dev 的那份）编译和运行**。
 worktree 没有 `node_modules` / `target`，也不该有：cargo 用全局共享的 `~/.cargo/target-shared`，
 worktree 里跑 cargo 会和 dev 抢构建锁、互相覆盖产物。
 
 worktree 里允许：`git diff --check`、纯 Python 的 pytest，以及小 crate 检查
 `scripts/dev-trial cargo check -p <crate>` / `scripts/dev-trial cargo test -p <crate> <过滤>`
 （berth-cli、berth-project-core、berth-tool-core 等）。它全局串行（`berth lock build`），并用**独立 target 目录**
-（`~/.cache/berth-worktree-target`）：直接 `cargo` 会和 tauri dev 共用 `target-shared`，两边环境变量不同，
+（`~/.cache/berth-worktree-target`）：直接 `cargo` 会和 dev 共用 `target-shared`，两边环境变量不同，
 build script 互相判过期，dev 实例被迫全量重编（2026-10-04 实测）。
-禁止：对 berth-gui / workspace 的任何 cargo、pnpm install / build / vitest / tsc、`scripts/init-worktree.sh`。
+禁止：对 workspace 的任何 cargo、pnpm install / build / vitest / tsc、`scripts/init-worktree.sh`。
 
 验证流程（每个步骤 S<n> 一次，不攒到整个任务做完）：
 
 ```bash
 git rebase $(scripts/dev-trial base)   # 只 rebase 到稳定基线；试合并进行中 dev 的 HEAD 是未确认的合并提交
 scripts/dev-trial start <分支>          # 排队拿全局锁 → merge --no-ff 进 dev → 有 CLI 改动则构建 sidecar → 等 GUI 重编
-#   在 dev 实例里验证：tauri-browser（见下文）、dev 版 CLI、主 checkout 里的单文件 vitest
+#   在 dev 实例里验证：`berth doctor --state` / `--trace`、dev 版 CLI、主 checkout 里的单文件 vitest
 scripts/dev-trial berth <参数...>       # 调 dev 实例的 CLI（自动清掉继承自正式版的 BERTH_* 环境）
 scripts/dev-trial keep <分支>           # 通过：保留合并，释放锁，向用户汇报等验收
 scripts/dev-trial rollback <分支>       # 失败：reset --keep 回到合并前（分支提交不丢），回 worktree 修
@@ -65,7 +61,7 @@ scripts/dev-trial status                # 当前试合并状态
 
 - 同一时刻只有一个试合并；`start` 会排队，30 分钟（`DEV_TRIAL_TIMEOUT`）内不 keep 自动回退。
 - 合并失败（与主 checkout 未提交改动重叠、或与刚合入的改动冲突）不改 dev，提示回 worktree rebase。
-- CLI（`src-tauri/terminal/cli/`）改动由试合并在锁内跑 `pnpm tauri:prepare-sidecars`，构建失败自动回退。
+- CLI（`src-tauri/terminal/cli/`）改动由试合并在锁内构建，构建失败自动回退。
 - **keep 之后用户验收不通过：向前修复**（补提交再试合并），不回退——其他人可能已合并在其上。
 - **数据库迁移、`.berth/local` 格式迁移回退不干净**：试合并前先备份 `~/.berth-dev/` 与主项目 `.berth/local/`，并告诉用户。
 - 持锁进程被强杀时锁不会自动释放：`berth lock dev-trial --release`。
@@ -90,17 +86,12 @@ git diff --check
 
 ### Rust
 
-`berth-gui`（`berth_lib`）的测试只在用户明确要求时跑，且不与 dev 编译同时进行。
-
 ```bash
 # 小 crate：日常可跑
 ../scripts/cargo-scoped test -p berth-cli <filter>
 
-# berth_lib 单个过滤测试（需用户同意；共享核心路径，不链接 Tauri）
-CARGO_BUILD_JOBS=4 cargo test --no-default-features --features test-utils --lib <filter>
-
-# 单个集成测试
-CARGO_BUILD_JOBS=4 cargo test --no-default-features --features test-utils --lib sessions::declarative::tests
+# 核心：带过滤名
+../scripts/cargo-scoped test -p berth-core --lib <filter>
 ```
 
 会话 reader 的过滤入口是 `sessions::declarative::tests`；项目会话分页、索引和
@@ -118,26 +109,17 @@ endpoint；测试须使用独立临时 socket 并关闭自己启动的 daemon。
 
 ### 触发信号
 
-无过滤的 `cargo test --features test-utils` 长时间停在 `berth_lib`、CPU 满载
-且 swap 增长 —— **这不是死锁**，是 Tauri 大 crate 的 debug 编译与
-测试二进制链接开销，极易 OOM。
-
-### 正确做法
-
-| 场景 | 命令 |
-|------|------|
-| 共享核心迭代 | `cargo test --no-default-features --features test-utils --lib <filter>` |
-| 集成测试 | `cargo test --no-default-features --features test-utils --test <name>` |
-| 桌面专属代码 | `cargo check` |
-| 确需 Tauri 类型 / WebView 行为 | 默认 feature 的**单个过滤测试**，不可无过滤 |
+无过滤的 `cargo test -p berth-core` 长时间停在编译或链接、CPU 满载且 swap 增长 ——
+**这不是死锁**，是大 crate 的 debug 编译与测试二进制链接开销，极易 OOM。
+正确做法：`scripts/cargo-scoped check -p <crate>`，或带过滤名的 `test -p <crate> --lib <filter>`。
 
 ### 禁止
 
-- 把无过滤的 `cargo test --features test-utils` 或 `cargo test --lib` 当日常基线
+- 把无过滤的 `cargo test` 当日常基线
 - 并行运行多个 Cargo 命令（争抢 target lock），或与 dev 自动重编、全项目 `tsc` 并行
 - 并行运行 Next production build 与 Cargo link
 
-Agent 跑 cargo 一律用 `scripts/cargo-scoped` 代替 `cargo`（本文其他 `CARGO_BUILD_JOBS=4 cargo …` 示例同样替换）。
+Agent 跑 cargo 一律用 `scripts/cargo-scoped` 代替 `cargo`。
 它把编译放进独立的 `berth-cargo-<pid>.scope`，并行数默认 2，可用 `CARGO_BUILD_JOBS` 覆盖。
 systemd-oomd 按 cgroup 整组击杀，编译留在 Agent 终端里会连对话一起被杀；
 查是否发生过：`journalctl -u systemd-oomd | grep Killed`。
@@ -148,61 +130,23 @@ systemd-oomd 按 cgroup 整组击杀，编译留在 Agent 终端里会连对话�
 
 ---
 
-## 运行时验证：`tauri-browser` debug bridge
+## 运行时验证
 
-项目集成了 `tauri-plugin-debug-bridge`（Cargo feature `debug-bridge`），
-配合已安装的 `tauri-browser` CLI（`cargo install tauri-browser`），
-agent 可以在用户启动 dev 实例后**远程检查运行时状态**——截图、查 DOM、
-执行 JS、调用 Tauri command、看日志，无需用户手动反馈。
-
-**启动（用户执行一次）**：
-
-```bash
-pnpm tauri dev --features debug-bridge
-```
-
-**agent 常用命令**（在另一个终端执行，按顺序用；不要截图）：
-
-```bash
-# 检查连接
-tauri-browser connect
-
-# 1. 先看报错：JS 控制台输出 / 错误、Rust 侧日志
-tauri-browser errors
-tauri-browser console
-tauri-browser logs
-
-# 2. 查 DOM 无障碍树（验证组件渲染、文案、元素是否存在）
-tauri-browser snapshot
-
-# 3. 在 webview 执行 JS（读状态、模拟点击）
-tauri-browser run-js "document.title"
-
-# 4. 调用 Tauri command（列出全部：tauri-browser commands）
-tauri-browser invoke <command_name> '{"arg": "value"}'
-
-# 最后才截图：只用于纯视觉问题（间距、颜色、对齐），上面几步能确认的不截图
-# ⚠ Linux 上不可用：插件 0.5.1 只实现了 macOS，会报 "not yet implemented on this platform"。
-#   Linux 改用系统截图后 Read 图片：flameshot full -p /tmp/shot.png
-tauri-browser screenshot
-
-# 列出打开的窗口
-tauri-browser windows
-```
-
-所有命令支持 `--format json` 输出结构化数据，方便 agent 解析。
-
-**注意**：`debug-bridge` feature 仅在 dev 构建生效，release 不会携带。
-用户未加 `--features debug-bridge` 启动时，`tauri-browser` 无法连接。
+- **先问宿主**：`berth doctor`（检查）、`berth doctor --state`（此刻在执行什么、监听与连接）、
+  `berth doctor --trace`（按时间列出页面与宿主的一次次命令）。只读，不需要重启 dev。
+- **界面**：前端可在独立浏览器里用 Playwright 打开 `http://localhost:3000`；不在用户开着的窗口里点。
+- **调试协议**：启动前设 `BERTH_DEBUG_PORT=<端口>` 才开 Chrome 调试协议，只监听回环地址；由用户决定是否重启带上。
+- **壳**：`node --test electron/*.test.cjs`；端到端 `pnpm test:e2e` 需要用户同意。
 
 ## 指令文件核对
 
 全仓库只有根目录一份 `AGENTS.md`，每次会话注入。里面写了不存在的路径或符号会直接误导 agent，
-改完 `AGENTS.md` 或删改模块后跑一遍：
+改完 `AGENTS.md`、文档或删改模块后跑一遍：
 
 ```bash
-# 反引号里的仓库路径都应存在，有输出就是坏路径：改指向或删句子
-grep -oE '`(src|src-tauri|docs|scripts|\.trellis|\.berth)/[^`*<{ ]+`' AGENTS.md | tr -d '`' | sort -u |
+# 反引号里的仓库路径都应存在，有输出就是坏路径：改指向或删句子（`src-tauri/target` 是构建产物，除外）
+grep -ohE '`(src|src-tauri|electron|plugins|docs|scripts)/[^`*<{ ]+`' AGENTS.md README*.md $(ls docs/*.md docs/*/*.md | grep -vE 'REMOVED|ideas/') |
+  tr -d '`' | sed 's/[:#].*//' | sort -u |
   while read p; do [ -e "$p" ] || echo "缺失: $p"; done
 ```
 
@@ -215,10 +159,10 @@ grep -oE '`(src|src-tauri|docs|scripts|\.trellis|\.berth)/[^`*<{ ]+`' AGENTS.md 
 自动统计经统一 Transport 发出的 IPC command：count、failures、p50、p95、max
 和有界 timeline。**不记录参数、返回值或用户内容；生产环境恒定关闭。**
 
-在 Tauri dev WebView 控制台中使用：
+在 dev 窗口控制台中使用：
 
 ```js
-__perf.on()             // 写入启用标记；需重载 WebView 才生效
+__perf.on()             // 写入启用标记；需重载页面 才生效
 __perf.status()         // 应为 { configured: true, active: true }
 __perf.reset()          // 清空上一轮数据
 __perf.begin("scene")   // 开始命名测量区间
@@ -226,12 +170,12 @@ __perf.begin("scene")   // 开始命名测量区间
 __perf.end()            // 结束区间
 __perf.dump()           // 返回结构化测量对象
 await __perf.copy()     // 返回 JSON，并在可用时复制到剪贴板
-__perf.off()            // 写入关闭标记；重载 WebView 后恢复原 Transport
+__perf.off()            // 写入关闭标记；重载页面 后恢复原 Transport
 ```
 
 **使用要点**：
 
-- 开关变更后需由用户重载 WebView
+- 开关变更后需由用户重载页面
 - 一次只观察一个操作，测量前先 `reset()`
 - `dump()` 中 scene wall-clock 表示用户等待区间；
   **并发 command 的 duration 不得相加后冒充 wall-clock**
@@ -318,7 +262,6 @@ INSTA_UPDATE=auto CARGO_BUILD_JOBS=4 cargo test --no-default-features --features
 **Rust 改动**
 
 - [ ] 相关过滤测试通过
-- [ ] 条件编译标记正确（`tauri-runtime` feature）
 - [ ] 解析器快照已评审（如有变化）
 
 **数据库改动**

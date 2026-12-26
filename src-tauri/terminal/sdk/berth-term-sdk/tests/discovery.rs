@@ -329,18 +329,14 @@ fn unix_explicit_paths_bypass_auto_discovery_safety_checks() {
 
 #[cfg(unix)]
 #[test]
-fn unix_unresolved_terminal_tmpdir_still_falls_back_to_tmp() {
+fn unix_missing_terminal_tmpdir_is_an_error() {
     let _lock = lock_env();
-    let root = TestRoot::new("tmpdir-fallback");
+    let root = TestRoot::new("tmpdir-missing");
     let missing = root.path().join("does-not-exist");
     let _tmpdir = EnvGuard::set_os("BERTH_TMPDIR", missing.as_os_str());
     let _endpoint = EnvGuard::remove(SDK_ENDPOINT_ENV);
 
-    let default_path = expect_unix_endpoint(TerminalClientBuilder::new().resolved_endpoint());
-    let tmp = std::fs::canonicalize("/tmp").expect("canonical /tmp");
-
-    assert!(default_path.starts_with(tmp));
-    assert_eq!(default_path.file_name(), Some(OsStr::new("default")));
+    assert!(TerminalClientBuilder::new().resolved_endpoint().is_err());
 }
 
 #[cfg(windows)]

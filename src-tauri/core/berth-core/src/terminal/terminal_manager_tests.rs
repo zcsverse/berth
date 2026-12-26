@@ -1,9 +1,9 @@
-use super::super::remote::{readable_terminal_title, resolve_process_name};
+use super::super::remote::{agent_title, readable_terminal_title, resolve_process_name};
 use super::super::snapshot::{
     normalize_snapshot_line_endings_for_xterm, runtime_sequence_is_snapshot_covered,
     terminal_sequence_from_runtime,
 };
-use super::{CreateTerminalRequest, TerminalError, TerminalSessionManager};
+use super::{inventory_event, CreateTerminalRequest, TerminalError, TerminalSessionManager};
 #[cfg(unix)]
 use crate::terminal::error::TerminalErrorCode;
 #[cfg(unix)]
@@ -41,7 +41,6 @@ fn readable_terminal_title_prefers_shell_and_cwd_over_uuid_window_name() {
         readable_terminal_title(
             "123e4567-e89b-12d3-a456-426614174000",
             Some("123e4567-e89b-12d3-a456-426614174000"),
-            None,
             "/bin/zsh",
             "/workspace/demo-app",
             Some("/bin/zsh"),
@@ -52,13 +51,20 @@ fn readable_terminal_title_prefers_shell_and_cwd_over_uuid_window_name() {
         readable_terminal_title(
             "123e4567-e89b-12d3-a456-426614174000",
             Some("logs"),
-            None,
             "/bin/zsh",
             "/tmp",
             None,
         ),
         "logs"
     );
+}
+
+#[test]
+fn agent_title_keeps_task_name_and_drops_shell_prompt() {
+    assert_eq!(agent_title(Some("✳ 修复登录: 超时")), Some("✳ 修复登录: 超时"));
+    assert_eq!(agent_title(Some("me@host: ~/demo")), None);
+    assert_eq!(agent_title(Some(" ")), None);
+    assert_eq!(agent_title(None), None);
 }
 
 #[test]
@@ -701,6 +707,56 @@ async fn folder_id_reuses_one_terminal_session_and_folder_close_kills_all_window
     kill_test_daemon().await;
 }
 
+/// 升级安装包会换掉守护进程的程序文件：协议没变就继续用它，已有终端不能断。
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn replacing_the_daemon_binary_keeps_running_terminals() {
+    let _env_lock = env_lock();
+    let built = env::current_exe()
+        .ok()
+        .and_then(|current| Some(current.parent()?.parent()?.join("berth")))
+        .filter(|path| is_test_daemon_binary(path));
+    let Some(built) = built else {
+        eprintln!("skipping terminal integration test: berth-cli is not built");
+        return;
+    };
+    // 与编译产物同盘才能硬链接，不必复制几百 MB。
+    let install = tempfile::tempdir_in(built.parent().expect("target dir")).expect("install dir");
+    let daemon = install.path().join("berth-cli");
+    std::fs::hard_link(&built, &daemon).expect("install daemon");
+    let socket_root = tempfile::tempdir().expect("socket root");
+    let _environment = EnvironmentGuard::set(socket_root.path(), daemon.clone());
+    let manager = project_manager(socket_root.path()).await;
+    manager
+        .create(terminal_request(socket_root.path(), "before-upgrade"))
+        .await
+        .expect("create terminal before upgrade");
+
+    std::fs::remove_file(&daemon).expect("remove old binary");
+    std::fs::hard_link(&built, &daemon).expect("install new binary");
+    manager
+        .create(terminal_request(socket_root.path(), "after-upgrade"))
+        .await
+        .expect("create terminal after upgrade");
+    let listed = manager.sessions_for_folder(1).await;
+    kill_test_daemon().await;
+
+    let mut ids: Vec<_> = listed.iter().map(|terminal| terminal.terminal_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["after-upgrade", "before-upgrade"]);
+}
+
+/// 指定的目录不存在时，界面侧的端点也不能落到各实例共用的临时目录。
+#[cfg(unix)]
+#[test]
+fn missing_tmpdir_never_uses_a_shared_endpoint() {
+    let _env_lock = env_lock();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let missing = temp.path().join("missing");
+    let _environment = EnvironmentGuard::set(&missing, temp.path().join("no-daemon"));
+    assert!(super::default_endpoint().starts_with(&missing));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn active_pane_inventory_refresh_keeps_snapshot_on_original_binding() {
     let _env_lock = env_lock();
@@ -726,6 +782,15 @@ async fn active_pane_inventory_refresh_keeps_snapshot_on_original_binding() {
         .create(terminal_request(socket_root.path(), terminal_id))
         .await
         .expect("create terminal");
+    // 会话只认 Agent 自己上报的，换了会话跟着变。
+    assert_eq!(manager.describe(terminal_id).await.expect("describe").session_id, None);
+    for session in ["s-1", "s-2"] {
+        let resolved = manager.resolve_terminal(terminal_id).await.expect("resolve");
+        let terminal = manager.connect_terminal(false, Some(terminal_id)).await.expect("connect");
+        let pane = super::pane_for_binding(&terminal, &resolved).await.expect("pane");
+        pane.set_agent_session(format!("claude {session} 1")).await.expect("report session");
+        assert_eq!(manager.describe(terminal_id).await.expect("describe").session_id.as_deref(), Some(session));
+    }
     let (descriptor, target, original_binding, sequence) = {
         let sessions = manager.inner.sessions.lock().expect("index lock");
         let record = sessions.get(terminal_id).expect("created record");
@@ -1948,4 +2013,26 @@ mod sink_tests {
         assert!(detached.is_ok(), "input is rejected once the page is gone");
         h.finish().await;
     }
+}
+
+/// 前端不轮询：termd 不通知的变化（目录、前台命令、Agent 状态）也要发出事件，没变不发。
+#[test]
+fn inventory_event_covers_changes_termd_does_not_report() {
+    use super::{TerminalDescriptor, TerminalStatus};
+    let one: TerminalDescriptor = serde_json::from_value(serde_json::json!({
+        "terminalId": "t1", "backendInstanceId": "b", "folderId": null, "title": "zsh",
+        "initialCwd": "/tmp", "shell": "/bin/zsh", "status": "running", "processId": 1,
+        "createdAt": "2026-01-01T00:00:00Z", "exitedAt": null, "cwd": "/tmp",
+    }))
+    .unwrap();
+    let known = [one.clone()];
+    assert_eq!(inventory_event(&known, &known, false), None);
+
+    let moved = [TerminalDescriptor { cwd: Some("/srv".into()), ..one.clone() }];
+    assert_eq!(inventory_event(&known, &moved, false), Some("agent://changed"));
+
+    let exited = [TerminalDescriptor { status: TerminalStatus::Exited, ..one }];
+    assert_eq!(inventory_event(&known, &exited, false), Some("terminal://inventory-changed"));
+    assert_eq!(inventory_event(&known, &[], false), Some("terminal://inventory-changed"));
+    assert_eq!(inventory_event(&known, &known, true), Some("terminal://inventory-changed"));
 }

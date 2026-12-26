@@ -35,7 +35,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use super::{
-    PaneLagNotice, PaneLineItem, PaneLineStream, PaneOutputChunk, PaneOutputStart,
+    PaneLagNotice, PaneOutputChunk, PaneOutputStart,
     PaneOutputStream, PaneRecentOutput as SdkRecentOutput,
 };
 use crate::transport::TransportClient;
@@ -61,17 +61,9 @@ fn _assert_bounds() {
     assert_static::<PaneOutputStream>();
     assert_debug::<PaneOutputStream>();
 
-    assert_send::<PaneLineStream>();
-    assert_static::<PaneLineStream>();
-    assert_debug::<PaneLineStream>();
-
     assert_send::<PaneOutputChunk>();
     assert_static::<PaneOutputChunk>();
     assert_debug::<PaneOutputChunk>();
-
-    assert_send::<PaneLineItem>();
-    assert_static::<PaneLineItem>();
-    assert_debug::<PaneLineItem>();
 
     assert_send::<PaneLagNotice>();
     assert_static::<PaneLagNotice>();
@@ -87,8 +79,6 @@ fn _assert_bounds() {
 fn pane_output_stream_handles_are_send_and_static() {
     assert_send::<PaneOutputStream>();
     assert_static::<PaneOutputStream>();
-    assert_send::<PaneLineStream>();
-    assert_static::<PaneLineStream>();
 }
 
 fn alpha_target() -> PaneRef {
@@ -129,18 +119,6 @@ where
         start,
     )
     .await
-}
-
-async fn pane_line_stream_from_duplex<S>(
-    target: PaneRef,
-    stream: S,
-    start: PaneOutputStart,
-) -> Result<PaneLineStream>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let inner = pane_output_stream_from_duplex(target, stream, start).await?;
-    Ok(PaneLineStream::wrap(inner))
 }
 
 /// 读下一条请求，并以旧 daemon（不支持 cursor 等待）身份应答途中的能力握手。
@@ -690,146 +668,6 @@ async fn output_stream_drop_after_transport_close_does_not_panic_or_error() {
 }
 
 #[tokio::test]
-async fn line_stream_buffers_partial_lines_and_renders_lossy_utf8() {
-    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let mut stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    // Server delivers two cursor batches; the line stream must buffer
-    // the partial first line until the LF in the second batch arrives.
-    let next_two_lines = tokio::spawn(async move {
-        let mut lines = Vec::new();
-        lines.push(stream.next().await.expect("first line"));
-        lines.push(stream.next().await.expect("second line"));
-        (stream, lines)
-    });
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 1,
-            bytes: b"hel".to_vec(),
-        }],
-    )
-    .await;
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 2,
-            bytes: b"lo\r\n\xff!\n".to_vec(),
-        }],
-    )
-    .await;
-    let (stream, lines) = next_two_lines.await.expect("next task");
-    let mut lines = lines.into_iter().map(|item| item.expect("line"));
-
-    match lines.next().unwrap() {
-        PaneLineItem::Line { text } => assert_eq!(text, "hello\r"),
-        other => panic!("expected first line, got {other:?}"),
-    }
-    match lines.next().unwrap() {
-        PaneLineItem::Line { text } => {
-            assert!(text.contains('\u{FFFD}'), "lossy UTF-8 must render U+FFFD");
-            assert!(text.ends_with('!'), "non-LF bytes must survive");
-        }
-        other => panic!("expected second line, got {other:?}"),
-    }
-    drop(stream);
-}
-
-#[tokio::test]
-async fn line_stream_lag_drops_partial_buffer_and_forwards_notice() {
-    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let mut stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    let next_task = tokio::spawn(async move {
-        let mut items = Vec::new();
-        items.push(stream.next().await.expect("first item"));
-        items.push(stream.next().await.expect("second item"));
-        (stream, items)
-    });
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 1,
-            bytes: b"partial-without-lf".to_vec(),
-        }],
-    )
-    .await;
-    drive_cursor_with_lag(
-        &mut server_stream,
-        PaneOutputLagNotice {
-            expected_sequence: 2,
-            resume_sequence: 9,
-            missed_events: 6,
-            newest_sequence: 12,
-            recent: PaneRecentOutput {
-                bytes: b"recent\n".to_vec(),
-                oldest_sequence: Some(8),
-                newest_sequence: Some(9),
-            },
-        },
-    )
-    .await;
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 9,
-            bytes: b"clean\n".to_vec(),
-        }],
-    )
-    .await;
-    let (stream, items) = next_task.await.expect("next task");
-    let mut items = items.into_iter().map(|item| item.expect("item"));
-
-    match items.next().unwrap() {
-        PaneLineItem::Lag(notice) => {
-            assert_eq!(notice.expected_sequence, 2);
-            assert_eq!(notice.resume_sequence, 9);
-            assert_eq!(notice.missed_events, 6);
-        }
-        other => panic!("expected lag first, got {other:?}"),
-    }
-    match items.next().unwrap() {
-        PaneLineItem::Line { text } => {
-            assert_eq!(text, "clean");
-            assert!(
-                !text.contains("partial"),
-                "lag must drop the buffered partial-line bytes"
-            );
-        }
-        other => panic!("expected clean line, got {other:?}"),
-    }
-    drop(stream);
-}
-
-#[tokio::test]
 async fn poll_once_returns_empty_without_blocking_when_no_events_ready() {
     let (client_stream, mut server_stream) = tokio::io::duplex(8192);
     let target = alpha_target();
@@ -855,70 +693,6 @@ async fn poll_once_returns_empty_without_blocking_when_no_events_ready() {
     drive_cursor_with_events(&mut server_stream, Vec::new()).await;
     let (stream, drained) = poll_task.await.expect("poll task");
     assert!(drained.is_empty(), "empty cursor batch yields empty drain");
-    drop(stream);
-}
-
-#[tokio::test]
-async fn line_stream_drop_emits_exactly_one_unsubscribe() {
-    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    drop(stream);
-    let unsubscribe = read_request(&mut server_stream).await;
-    match unsubscribe {
-        Request::UnsubscribePaneOutput(UnsubscribePaneOutputRequest {
-            subscription_id: id,
-        }) => assert_eq!(id, subscription_id()),
-        other => panic!("expected unsubscribe on line-stream drop, got {other:?}"),
-    }
-
-    // Wrapping a line stream around the byte stream must not duplicate the
-    // unsubscribe — the inner byte stream's drop guard is the sole source.
-    let extra = try_read_request(&mut server_stream, Duration::from_millis(80)).await;
-    assert!(
-        extra.is_none(),
-        "line-stream drop must emit exactly one unsubscribe; saw {extra:?}"
-    );
-}
-
-#[tokio::test]
-async fn line_stream_drop_after_transport_close_does_not_panic_or_error() {
-    let (client_stream, server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let mut server_stream = server_stream;
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    // Closing the daemon side first means a subsequent drop has no live
-    // transport. The drop must still complete cleanly even for the line
-    // wrapper — the inner byte stream owns the guard.
-    drop(server_stream);
     drop(stream);
 }
 
@@ -966,142 +740,6 @@ async fn output_stream_next_after_subscription_gone_is_idempotent_none() {
     assert!(
         extra.is_none(),
         "no extra cursor requests should fire after subscription-gone; saw {extra:?}"
-    );
-}
-
-#[tokio::test]
-async fn line_stream_drops_trailing_partial_bytes_when_subscription_ends() {
-    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let mut stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    // The line stream must not synthesize a final line from bytes the
-    // daemon never terminated with `\n` — even when those bytes were the
-    // only payload before subscription teardown.
-    let next_task = tokio::spawn(async move {
-        let item = stream.next().await.expect("cursor result");
-        (stream, item)
-    });
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 1,
-            bytes: b"trailing-without-lf".to_vec(),
-        }],
-    )
-    .await;
-    drive_cursor_with_subscription_gone(&mut server_stream).await;
-    let (_stream, item) = next_task.await.expect("next task");
-    assert!(
-        item.is_none(),
-        "trailing partial bytes must be dropped silently at end-of-stream; got {item:?}"
-    );
-}
-
-#[tokio::test]
-async fn line_stream_preserves_nul_and_carriage_return_bytes_inside_lines() {
-    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let mut stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    // Embedded NUL is valid UTF-8 (`U+0000`) and must survive lossy
-    // decoding verbatim; only invalid byte sequences become `U+FFFD`.
-    let next_task = tokio::spawn(async move {
-        let item = stream.next().await.expect("cursor").expect("line item");
-        (stream, item)
-    });
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 1,
-            bytes: b"a\0b\rc\n".to_vec(),
-        }],
-    )
-    .await;
-    let (_stream, item) = next_task.await.expect("next task");
-    match item {
-        PaneLineItem::Line { text } => {
-            assert_eq!(text, "a\0b\rc");
-            assert!(
-                !text.contains('\u{FFFD}'),
-                "valid UTF-8 must not produce U+FFFD; got `{text}`"
-            );
-        }
-        other => panic!("expected line item, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn line_stream_emits_multiple_lines_from_single_event() {
-    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
-    let target = alpha_target();
-    let proto_target = target.to_proto();
-    let subscribe_task = tokio::spawn(async move {
-        pane_line_stream_from_duplex(target, client_stream, PaneOutputStart::Now).await
-    });
-    drive_subscribe_response(
-        &mut server_stream,
-        &proto_target,
-        PaneOutputSubscriptionStart::Now,
-    )
-    .await;
-    let mut stream = subscribe_task
-        .await
-        .expect("subscribe task")
-        .expect("subscribe succeeds");
-
-    let next_task = tokio::spawn(async move {
-        let mut items = Vec::new();
-        for _ in 0..3 {
-            items.push(stream.next().await.expect("cursor").expect("item"));
-        }
-        (stream, items)
-    });
-    drive_cursor_with_events(
-        &mut server_stream,
-        vec![PaneOutputEvent {
-            sequence: 1,
-            bytes: b"alpha\n\nbeta\n".to_vec(),
-        }],
-    )
-    .await;
-    let (_stream, items) = next_task.await.expect("next task");
-    let texts: Vec<String> = items
-        .into_iter()
-        .map(|item| match item {
-            PaneLineItem::Line { text } => text,
-            other => panic!("expected line item, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        texts,
-        vec!["alpha".to_owned(), String::new(), "beta".to_owned()]
     );
 }
 

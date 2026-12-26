@@ -343,5 +343,15 @@
       "attachment/session_cron_carry",
       "attachment/thinking_drop"
     ]
-  }
+  },
+  "usage": [
+    {
+      "when": {
+        "/type": "assistant"
+      },
+      "id": "/message/id",
+      "usage": "/message/usage",
+      "model": "/message/model"
+    }
+  ]
 }

@@ -222,6 +222,9 @@ pub struct SessionSpec {
     /// 读会话过程（`berth_sessions`）时 `message` 表达不了的部分，见 [`crate::session_events`]。
     #[serde(default)]
     pub log: crate::session_events::LogSpec,
+    /// 每次请求的用量、模型与上下文上限记在哪些记录里，见 [`crate::session_usage`]。
+    #[serde(default)]
+    pub usage: Vec<crate::session_usage::UsageSpec>,
 }
 
 /// `sessionIndex`：会话元数据所在的 SQLite 表。`match` 从会话文件路径取出键值（`@path.…` 投影），
@@ -390,7 +393,8 @@ pub fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// 一次请求报回的 token 用量，各家字段名归一后的四项。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub input: u64,
     pub output: u64,

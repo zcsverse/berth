@@ -107,14 +107,6 @@ pub async fn backup_restore_stage(
     result
 }
 
-pub async fn backup_cancel(
-    core: &crate::Core,
-    op_id: String,
-) -> Result<bool, AppCommandError> {
-    let transfer = &core.transfer;
-    Ok(transfer.cancel(&op_id).await)
-}
-
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
@@ -122,6 +114,5 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         backup_inspect(core, src_path: String, passphrase: Option<String>) => backup_inspect(src_path, passphrase);
         backup_scan_external_conflicts(core, src_path: String, passphrase: Option<String>) => backup_scan_external_conflicts(src_path, passphrase);
         backup_restore_stage(core, src_path: String, passphrase: Option<String>, external_mode: Option<ExternalRestoreMode>) => backup_restore_stage(&core, src_path, passphrase, external_mode);
-        backup_cancel(core, op_id: String) => backup_cancel(&core, op_id);
     }
 }

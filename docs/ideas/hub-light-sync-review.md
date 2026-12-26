@@ -26,7 +26,7 @@ R11–R17 是上一轮发现，按本次提交重新定位。O01–O06 是新增
   - **已拍板策略**：默认仅同步用户显式勾选的项目（提供“共享到 Hub”开关），不自动上传全机历史目录。验收：A 选共享、B 私有、C 仅历史存在；重启/重连后仅 A 出现在另一端，取消勾选后远端软删除且本地目录不受影响。同步更新使用说明。
   - **已修复**：新增 `hub_shared_folders.json` 白名单与 `hub_sync_list_shared_folders` / `hub_sync_set_folder_shared`，`reconcile_local_device_projects` 仅同步白名单项目，侧栏本机项目菜单提供“共享到 Hub / 取消共享到 Hub”开关；`berth-core` `commands::hub_sync` 8/8 通过。
 - [x] **R13 · 原 P0-03：已配置 Hub 时本地入口被替代（已拍板）**
-  - [任务页面](../../src/components/project-management/pages/berth-tasks.tsx#L48)和[知识侧栏](../../src/knowledge/pages/knowledge-sidebar.tsx#L227) 按 configured 二选一。已配置但离线时仍可能只能看 Hub 视图。
+  - [任务页面](../../src/components/todos/berth-tasks.tsx#L48)和[知识侧栏](../../src/knowledge/pages/knowledge-sidebar.tsx#L227) 按 configured 二选一。已配置但离线时仍可能只能看 Hub 视图。
   - **已拍板策略**：在现有任务页和知识侧栏顶部增加“本机 / Hub 共享”来源切换（未配置 Hub 时不显示切换）。验收：未入网、在线、已配置但离线、撤权四态均能访问本机任务、个人提醒/打卡、归档与仓库知识；共享写入按状态禁用，断线时不把共享草稿误写入本机。
   - **已修复**：任务页在 `SidebarHeaderTabs` 追加“共享”页签（保留今天/待办/归档），知识侧栏在顶栏通过 `SidebarHeaderTabs` 切换“本机 / Hub 共享”，未配置 Hub 时不展示切换入口；ESLint 0 错误。
 
@@ -37,7 +37,7 @@ R11–R17 是上一轮发现，按本次提交重新定位。O01–O06 是新增
   - 验收：添加→移除→重启→同路径明确重新注册，另一端只见一个有效实例；只有 Applied 计成功，冲突可诊断，不按最新版本强行覆盖或无授权复活。
   - **已修复**：新增 `HubSyncEngine::catalog_header` 读取含墓碑版本，显式重新共享时携带墓碑 `revision`；`ReconcileSummary` 新增 `conflicts` 严格区分 `Applied` / `Conflict`；`berth-core` 回归通过。
 - [x] **R15 · 原 P1-02 / R08：同设备同名 checkout 被侧栏隐藏**
-  - [侧栏](../../src/components/conversations/sidebar/sidebar-project-list.tsx#L290)按设备及小写名称排重，而不是按实例。改用统一的实例标识，名称只作展示，避免为了排重逐项下载正文。
+  - [侧栏](../../src/components/sidebar/sidebar-project-list.tsx#L290)按设备及小写名称排重，而不是按实例。改用统一的实例标识，名称只作展示，避免为了排重逐项下载正文。
   - 验收：同一设备两个不同路径均名为 backend，第一个已经显示时第二个仍可见；分别点击进入正确目录；加入后同一实例不重复。必须测渲染后的列表，不只测地址簿函数。
   - **已修复**：新增 `computeDeviceProjectItemId` 与 `filterUnshownHubRemoteProjects`，侧栏改按 `<node_id>:<sha256(path)[..16B]>` 精确排重（0 正文下载）；`hub-device-projects.test.ts` 8/8 通过。
 - [x] **R16 · 原 P1-03 / R06：目录单调不代表正文单调（含 304 缓存缺失误判）**
@@ -56,7 +56,7 @@ R11–R17 是上一轮发现，按本次提交重新定位。O01–O06 是新增
 | ID | 发现与影响 | 建议及验收 |
 |---|---|---|
 | O01 · P1 · 与 R14 同修（已修复） | [对齐逻辑](../../src-tauri/core/berth-core/src/commands/hub_sync.rs#L174)遇到目录不可访问即跳过，随后删除不在期望集合中的记录。磁盘暂时卸载可能被误判为用户取消注册，且引发 R14。 | 区分“未授权/已移除”和“暂不可用”。已通过 `temporarily_unavailable` 保护并在 `berth-core` 单测中模拟目录移走后恢复验证不误删。 |
-| O02 · P1 · 与 R15 同修（已修复） | [打开共享目录](../../src/lib/hub-device-projects.ts#L282)提交目标路径，但[本机投影](../../src/components/conversations/sidebar/device-projects.tsx#L252)从主项目路径确定可见成员。首次直接选 worktree，主目录未显示时可能一直等不到目标。 | `shownDeviceFolders` 改为按 `mainFolderId(item)` 反查所属主项目并连同 worktree 成员加载；`pendingRemoteFocusRef` 增加 15s 超时、设备离线及切换项目自动取消；`hub-device-projects.test.ts` 通过。 |
+| O02 · P1 · 与 R15 同修（已修复） | [打开共享目录](../../src/lib/hub-device-projects.ts#L282)提交目标路径，但[本机投影](../../src/components/sidebar/device-projects.tsx#L252)从主项目路径确定可见成员。首次直接选 worktree，主目录未显示时可能一直等不到目标。 | `shownDeviceFolders` 改为按 `mainFolderId(item)` 反查所属主项目并连同 worktree 成员加载；`pendingRemoteFocusRef` 增加 15s 超时、设备离线及切换项目自动取消；`hub-device-projects.test.ts` 通过。 |
 | O03 · P1 · 与 R16/R17 同修（已修复） | [任务 Hook](../../src/lib/hub-tasks.ts#L450)、[项目 Hook](../../src/lib/hub-device-projects.ts#L343)、[知识 Hook](../../src/lib/hub-knowledge.ts#L470) 和 [服务商 Hook](../../src/lib/hub-providers.ts#L188) 均先读目录再订阅，慢快照还会整表替换；且服务商变更回调未做版本单调合并。后端 R05 修复不覆盖组件挂载空窗。 | 四类 Hook 统一改为先订阅就绪再拉取快照，并通过 `mergeCatalogSnapshotMonotonic` + `mergeSyncHeaderMonotonic` 按会话代次与 `(revision, seq)` 单调合并；`hub-sync.test.ts` 4/4 与 `e2e_hub_sync` 9/9 通过。 |
 | O04 · P1 · 服务商重复操作与写保护 | [发布和应用按钮](../../src/components/hub-sync/hub-shared-providers-section.tsx#L46)未传已有共享 ID/本地 ID，后端分别走[新建 UUID](../../src-tauri/core/berth-core/src/commands/hub_sync.rs#L727)和[本地新建](../../src-tauri/core/berth-core/src/commands/hub_sync.rs#L823)；[删除命令](../../src-tauri/core/berth-core/src/commands/hub_sync.rs#L876) 缺省 `base_rev` 时仍静默读目录最新 rev 绕过乐观锁；[应用命令](../../src-tauri/core/berth-core/src/commands/hub_sync.rs#L835) 硬编码 `kind = "custom"` 丢失原始类型字段。 | 区分首次发布、更新已有、另存副本；重复应用可定位已导入目标；删除必须显式携带前端看到的 `base_rev`；导入保留原始 `provider_type` 等字段。同一配置连续操作两次不得意外新增或覆盖；不能按名称自动匹配凭据。 |
 | O05 · P2 · 目录写放大与线程阻塞 | [每次推送](../../src-tauri/device/berth-mesh/src/sync_client.rs#L1314)可能在状态锁内复制、排序全目录，再[序列化并同步落盘](../../src-tauri/device/berth-mesh/src/sync_client.rs#L1395)；另 [Argon2 密钥派生](../../src-tauri/core/berth-core/src/commands/hub_sync.rs#L592) 直接在 Tokio 异步线程同步执行。低网络带宽不代表低本机 I/O 或低主线程开销。 | 用 1 万条目录、连续 100 次变更记录写入次数、字节、列表读取 P95。若瓶颈成立，合并持久化并缩短持锁区间；中断后游标不得领先于已保存目录，重连后可补齐；Argon2 移入 `spawn_blocking`。 |
@@ -127,11 +127,11 @@ R11–R17 是上一轮发现，按本次提交重新定位。O01–O06 是新增
   - 验收：A 打开条目后离线，B 修改或删除，A 重连只收到目录追平事件。A 能识别过期/删除，未保存内容不能被静默覆盖，不能继续把旧正文当最新版；无正文时不额外整库下载。
 
 - [x] **R08 “打开项目”未证明已真正切换至目标工作现场**（待运行时验证）
-  - 依据：[openSharedDeviceProject](../../src/lib/hub-device-projects.ts#L180) 连接后调用 showDeviceProject 并返回路径；原设备页按钮（已迁至[项目侧栏](../../src/components/conversations/sidebar/sidebar-project-list.tsx#L343)） 未消费返回值做显式定位。canOpen 主要依据在线与节点匹配。现有单测未证明用户焦点已切换。
+  - 依据：[openSharedDeviceProject](../../src/lib/hub-device-projects.ts#L180) 连接后调用 showDeviceProject 并返回路径；原设备页按钮（已迁至[项目侧栏](../../src/components/sidebar/sidebar-project-list.tsx#L343)） 未消费返回值做显式定位。canOpen 主要依据在线与节点匹配。现有单测未证明用户焦点已切换。
   - 验收：从另一个项目开始，目标已在侧栏和首次加入各测一次。点击后选中正确设备的目标目录，可直接读目标标识文件；离线、无权、目录失效不误开同名目录，给出可恢复结果。
 
 - [x] **R09 共享任务与真实执行状态仍脱节**（与轻量版“真实状态”目标有差距）
-  - 依据：[任务入口](../../src/components/project-management/pages/berth-tasks.tsx) 在本地任务与独立共享视图之间切换；[共享任务编辑器](../../src/components/hub-sync/hub-shared-tasks-view.tsx#L89) 新建只提交标题、阶段、正文，编辑仅沿用既有 projectIds。未见该页选择项目或读取关联实例的真实活动。
+  - 依据：[任务入口](../../src/components/todos/berth-tasks.tsx) 在本地任务与独立共享视图之间切换；[共享任务编辑器](../../src/components/hub-sync/hub-shared-tasks-view.tsx#L89) 新建只提交标题、阶段、正文，编辑仅沿用既有 projectIds。未见该页选择项目或读取关联实例的真实活动。
   - 验收：从界面新建无项目任务，绑定两个已注册项目，再解绑且保留同一 ID；手选阶段不代表正在运行。若本期不接执行事实，明确标为工作阶段，不能宣称实时执行。不得新增模型调用补状态。
 
 - [x] **R10 初始化失败后使用固定临时目录，恢复路径不可靠**（代码路径明确）

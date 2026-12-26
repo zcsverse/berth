@@ -89,6 +89,43 @@ export async function setUsageVisibility(
   return getTransport().call("set_usage_visibility", { subject, visible })
 }
 
+/** 终端里正在跑的会话的用量（与后端 `TerminalSessionUsage` 一致）。 */
+export interface SessionUsage {
+  agentId: string
+  /** 走哪个 API；null 是 Agent 自己的登录，`accountKnown` 为假时是不知道。 */
+  provider: string | null
+  accountKnown: boolean
+  model: string | null
+  /** 最近一次请求的上下文；压缩后还没有新请求时为空。 */
+  context: number | null
+  /** 上下文上限；不知道就是空。 */
+  window: number | null
+  /** 离自动压缩多远（Agent 自己报的百分比）。 */
+  compactPercent: number | null
+  requests: number
+  total: {
+    input: number
+    output: number
+    cacheRead: number
+    cacheWrite: number
+  }
+  compactions: number
+  /** 上次压缩以来的工具调用，token 是估算，从大到小。 */
+  tools: {
+    name: string
+    calls: number
+    tokens: number
+    largest: number
+    largestCall: string
+  }[]
+}
+
+export async function readSessionUsage(
+  terminalId: string
+): Promise<SessionUsage> {
+  return getTransport().call("read_session_usage", { terminalId })
+}
+
 /** 聚合 Token 用量汇总（与后端 `telemetry::TokenUsageSummary` 一致）。 */
 export interface TokenUsageSummary {
   requests: number
@@ -114,7 +151,6 @@ export interface DailyTokenUsage {
 
 export interface ModelTokenUsage {
   model: string
-  agent: string
   requests: number
   inputTokens: number
   outputTokens: number
@@ -123,14 +159,6 @@ export interface ModelTokenUsage {
   reasoningTokens: number
   totalTokens: number
   avgTtftMs: number
-}
-
-export interface ToolUsageSummary {
-  toolName: string
-  agent: string
-  calls: number
-  successCalls: number
-  avgDurationMs: number
 }
 
 export interface TelemetryEventRow {
@@ -156,7 +184,6 @@ export interface ProviderTokenUsageReport {
   summary: TokenUsageSummary
   daily: DailyTokenUsage[]
   byModel: ModelTokenUsage[]
-  byTool: ToolUsageSummary[]
   recent: TelemetryEventRow[]
 }
 
@@ -169,6 +196,18 @@ export async function readProviderTokenUsage(
     providerKey,
     days,
   })
+}
+
+/** 全部账号与 API 近 `days` 天的 Token 总量，键为 `login:<id>` / `provider:<id>`。 */
+export async function readProviderTokenTotals(
+  days: number
+): Promise<Record<string, number>> {
+  const rows = await getTransport().call<
+    Array<{ providerKey: string; totalTokens: number }>
+  >("read_provider_token_totals", { days })
+  return Object.fromEntries(
+    rows.map((row) => [row.providerKey, row.totalTokens])
+  )
 }
 
 /** 订阅后端推送的单条 Provider 用量/余额更新事件（设置页刷新后状态栏秒同步）。 */

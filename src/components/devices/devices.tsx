@@ -1,8 +1,8 @@
 "use client"
 
 /**
- * 设备的共用部件：设备列表与在线状态、错误文案、打开设备面板（官方 `devices` 插件）。
- * 侧栏项目列表按设备分组显示；设备管理在插件面板里。
+ * 设备的共用部件：设备列表与在线状态、错误文案。侧栏项目列表按设备分组显示；
+ * 单台设备的监控与管理在 `device-page.tsx`。
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
@@ -18,13 +18,11 @@ import {
   needsKeySetup,
   nodeOnline,
   useDeviceSnapshotStore,
-  useDevicesPanelStore,
   type Device,
   type DeviceCheck,
   type DeviceState,
   type NodeChannelStatus,
 } from "@/lib/devices"
-import { openDevicesOverviewTab } from "@/components/devices/device-actions"
 import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 
 export type DeviceStatus = DeviceState["state"]
@@ -50,6 +48,7 @@ const ERROR_KEYS = {
   "device.berthOutdated": "errors.berthOutdated",
   "device.desktopInstall": "errors.desktopInstall",
   "device.notController": "errors.notController",
+  "device.windowUnavailable": "remote.windowUnavailable",
 } as const
 
 export function useDeviceErrorText() {
@@ -264,13 +263,4 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     void meshStatus().catch(() => {})
   }, [devices])
   return children
-}
-
-/** 打开中心区多机设备面板并选中 `deviceId`。 */
-export function openDevicesPanel(deviceId?: number) {
-  if (deviceId != null) {
-    // 先清再设：同一台设备再点一次也通知面板
-    useDevicesPanelStore.setState({ selected: null })
-  }
-  openDevicesOverviewTab(deviceId)
 }

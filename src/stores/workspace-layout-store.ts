@@ -74,6 +74,8 @@ export interface WorkspaceLayoutState {
   selectWorkspaceTab: (tab: WorkspaceTabRef) => void
   openGlobalTab: (id: GlobalWorkspaceTabId) => void
   closeGlobalTab: (id: GlobalWorkspaceTabId) => void
+  /** 离开激活的全局 tab 但不关：回到之前的 tab，中间左栏换回文件 tab；都没有就留空。 */
+  leaveGlobalTab: () => void
   reorderWorkspaceTabs: (pane: WorkspacePane, tabs: WorkspaceTabRef[]) => void
   moveWorkspaceTab: (tab: WorkspaceTabRef, pane: WorkspacePane) => void
   beginWorkspaceTabDrag: (
@@ -420,6 +422,28 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>()(
       } else {
         get().activateFilePane()
       }
+    },
+
+    leaveGlobalTab: () => {
+      const state = get()
+      // 焦点在终端时设置只是并排开着，不算离开
+      if (state.activeWorkspaceTab?.kind !== "global") return
+      const { activeFileTabId } = useWorkspaceFileStore.getState()
+      const filesTabs = currentProjection(state).tabsByPane.files.filter(
+        (tab) => tab.kind !== "global"
+      )
+      const shown =
+        filesTabs.find((tab) => tab.id === activeFileTabId) ??
+        filesTabs[0] ??
+        null
+      const back = state.globalTabReturn
+      set({
+        activeWorkspaceTab: null,
+        globalTabReturn: null,
+        activeTabByPane: { ...state.activeTabByPane, files: shown },
+      })
+      const next = back && isVisibleTab(get(), back) ? back : shown
+      if (next) get().selectWorkspaceTab(next)
     },
 
     reorderWorkspaceTabs: (pane, tabs) => {

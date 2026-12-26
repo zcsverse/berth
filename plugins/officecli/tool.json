@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "officecli",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "engines": {
     "berth": ">=0.37"
   },
@@ -17,23 +17,8 @@
         "xlsx",
         "pptx"
       ],
-      "description": "AI-friendly CLI for .docx/.xlsx/.pptx: inspect, edit by element path, validate and render. Berth previews Office files through `officecli watch`; element paths picked in the preview feed straight into officecli get/set.",
+      "description": "AI-friendly CLI for .docx/.xlsx/.pptx: inspect, edit by element path, validate and render. Gives Berth agents a readable text version of Office files.",
       "homepage": "https://officecli.ai"
-    },
-    "preview": {
-      "extensions": [
-        "docx",
-        "xlsx",
-        "pptx"
-      ],
-      "argv": [
-        "watch",
-        "{file}",
-        "--port",
-        "{port}"
-      ],
-      "protocol": "watch/1",
-      "script": "preview.js"
     },
     "extract": {
       "extensions": [

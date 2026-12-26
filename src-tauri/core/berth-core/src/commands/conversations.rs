@@ -191,26 +191,6 @@ pub async fn list_project_agent_sessions(
     list_project_agent_sessions_core(&db.conn, request).await
 }
 
-/// 首页「Token 用量」：本项目近 `days` 天会话的用量，按天 × Agent × 模型。
-pub async fn project_token_usage(
-    core: &crate::Core,
-    folder_id: i32,
-    days: u32,
-) -> Result<Vec<crate::sessions::TokenUsageRow>, AppCommandError> {
-    let db = &core.db;
-    let folder = folder_service::get_folder_by_id(&db.conn, folder_id)
-        .await
-        .map_err(AppCommandError::from)?
-        .ok_or_else(|| AppCommandError::not_found("Folder not found"))?;
-    let days = days.clamp(1, 90);
-    crate::rt::spawn_blocking(move || {
-        crate::sessions::project_token_usage(std::path::Path::new(&folder.path), days)
-    })
-    .await
-    .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
-    .map_err(AppCommandError::task_execution_failed)
-}
-
 pub async fn list_folders_core(
     conn: &sea_orm::DatabaseConnection,
 ) -> Result<Vec<FolderInfo>, AppCommandError> {
@@ -1010,7 +990,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
         list_all_conversations(core, folder_ids: Option<Vec<i32>>, agent_type: Option<AgentType>, search: Option<String>, sort_by: Option<String>, include_children: Option<bool>) => list_all_conversations(&core, folder_ids, agent_type, search, sort_by, include_children);
         list_project_agent_sessions(core, request: ProjectAgentSessionPageRequest) => list_project_agent_sessions(&core, request);
-        project_token_usage(core, folder_id: i32, days: u32) => project_token_usage(&core, folder_id, days);
         list_folders(core) => list_folders(&core);
         resolve_project_agent_session(core, folder_id: i32, agent_type: AgentType, external_id: String) => resolve_project_agent_session(&core, folder_id, agent_type, external_id);
         get_conversation_source_revision(core, conversation_id: i32) => get_conversation_source_revision(&core, conversation_id);

@@ -195,6 +195,8 @@ export function bindMobileKeyboardPan(options: {
 
 /** 触屏轻点允许的最大手指位移（与触摸滚动的 6px 死区对齐）。 */
 const TOUCH_TAP_SLOP_PX = 6
+/** 单指按住不动这么久算长按（同 iOS / Android 系统长按）。 */
+const TOUCH_LONG_PRESS_MS = 500
 
 type TouchTapFocusTerminal = {
   textarea?: HTMLTextAreaElement
@@ -211,28 +213,39 @@ type TouchTapFocusTerminal = {
  *    `activeElement` 但软键盘已收起；此时直接再调 `focus()` 在移动浏览器上为空操作，需在
  *    `touchend` 用户手势内先 `blur()` 再 `focus()` 重新唤起（键盘已弹起时则不 `blur()`，
  *    避免闪烁或打断正在进行的 IME 组合）。
+ *
+ * 单指按住不动则触发 `onLongPress`，松手不再当轻点；滚动、双指捏合都会取消它。
  */
 export function bindTouchTapFocus(options: {
   host: HTMLElement
   term: TouchTapFocusTerminal
   isSoftKeyboardOpen: () => boolean
+  onLongPress: () => void
 }): IDisposable {
-  const { host, term, isSoftKeyboardOpen } = options
+  const { host, term, isSoftKeyboardOpen, onLongPress } = options
   let start: { x: number; y: number } | null = null
   let moved = false
   let multiTouch = false
+  let longPressTimer: ReturnType<typeof setTimeout> | undefined
 
   const reset = () => {
+    clearTimeout(longPressTimer)
     start = null
     moved = false
     multiTouch = false
   }
 
   const onTouchStart = (event: TouchEvent) => {
+    clearTimeout(longPressTimer)
     if (event.touches.length === 1 && !multiTouch) {
       const touch = event.touches[0]
       start = { x: touch.clientX, y: touch.clientY }
       moved = false
+      longPressTimer = setTimeout(() => {
+        // 清掉起点：随后的松手不算轻点，不弹键盘。
+        start = null
+        onLongPress()
+      }, TOUCH_LONG_PRESS_MS)
       return
     }
     multiTouch = true
@@ -241,6 +254,7 @@ export function bindTouchTapFocus(options: {
 
   const onTouchMove = (event: TouchEvent) => {
     if (event.touches.length > 1) {
+      clearTimeout(longPressTimer)
       multiTouch = true
       start = null
       return
@@ -253,6 +267,7 @@ export function bindTouchTapFocus(options: {
       Math.abs(touch.clientY - start.y) >= TOUCH_TAP_SLOP_PX
     ) {
       moved = true
+      clearTimeout(longPressTimer)
     }
   }
 
@@ -284,6 +299,7 @@ export function bindTouchTapFocus(options: {
   host.addEventListener("touchcancel", reset, { passive: true })
   return {
     dispose: () => {
+      clearTimeout(longPressTimer)
       host.removeEventListener("touchstart", onTouchStart)
       host.removeEventListener("touchmove", onTouchMove)
       host.removeEventListener("touchend", onTouchEnd)

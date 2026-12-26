@@ -277,9 +277,6 @@ pub async fn tool_assets(
         ToolAssetsRequest::SetEnabled { id, enabled } => {
             berth_tool_core::plugins::set_enabled(&id, enabled)
                 .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
-            if !enabled {
-                crate::preview_watch::stop_watches_without_provider();
-            }
             list()
         }
         ToolAssetsRequest::Pack { id, path } => {
@@ -309,7 +306,6 @@ pub async fn tool_assets(
         ToolAssetsRequest::Remove { id } => {
             berth_tool_core::plugins::remove(&id)
                 .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
-            crate::preview_watch::stop_watches_without_provider();
             list()
         }
         ToolAssetsRequest::ListRepositories => Ok(ToolAssetsResponse::Repositories {
@@ -351,7 +347,6 @@ pub async fn tool_assets(
                 let outcome =
                     berth_tool_core::plugins::set_tools_directory(directory.as_deref(), migrate)
                         .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
-                crate::preview_watch::stop_watches_without_provider();
                 let default_dir = berth_tool_core::paths::default_tools_root();
                 let tools = collect_summaries();
                 Ok(ToolAssetsResponse::DirectoryUpdated {
@@ -835,7 +830,8 @@ fn load(id: &str) -> Result<ToolAssetsResponse, AppCommandError> {
         .ok_or_else(|| AppCommandError::not_found(format!("no tool.json registered for '{id}'")))?;
     let package = crate::tool::asset_repository::tool_package_dir(id)?;
     let mut summary = summary(id, &asset);
-    let usage = read_document_or_diagnostic(&package, "usage.md", &mut summary);
+    let usage = read_document_or_diagnostic(&package, "usage.md", &mut summary)
+        .map(|text| berth_tool_core::package::without_frontmatter(&text).to_owned());
     let state_dir = berth_tool_core::paths::plugin_state_dir(id)
         .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     let state_files = berth_tool_core::plugins::list_plugin_state_files(id).unwrap_or_default();
@@ -1049,7 +1045,7 @@ mod tests {
             r#"{"protocol":"berth.tool/1","id":"demo","identity":{"name":"Demo","description":"Example"},"permissions":["network"],"contributes":{"settings":{"fields":[{"key":"apiKey","label":"API Key","type":"secret"}]}}}"#,
         )
         .unwrap();
-        std::fs::write(package.join("usage.md"), "# Usage\nRun it").unwrap();
+        std::fs::write(package.join("usage.md"), "---\nname: demo\ndescription: x\n---\n\n# Usage\nRun it").unwrap();
         std::env::set_var("BERTH_HOME", &home);
 
         let ToolAssetsResponse::List {
@@ -1079,7 +1075,7 @@ mod tests {
         let ToolAssetsResponse::Detail { detail } = load("demo").unwrap() else {
             panic!("expected detail");
         };
-        assert!(detail.usage.unwrap().contains("Run it"));
+        assert_eq!(detail.usage.as_deref(), Some("# Usage\nRun it"));
         assert_eq!(detail.raw["id"], "demo");
         assert_eq!(detail.summary.permissions, ["network"]);
         assert!(detail.settings.is_some());

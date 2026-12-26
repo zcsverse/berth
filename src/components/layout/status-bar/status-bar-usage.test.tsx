@@ -22,7 +22,13 @@ vi.mock("@/hooks/use-agent-profiles", async (importOriginal) => ({
   useAgentProfile: () => undefined,
 }))
 
-import { StatusBarUsage } from "@/components/layout/status-bar/status-bar-usage"
+import {
+  nextBalanceBases,
+  StatusBarUsage,
+} from "@/components/layout/status-bar/status-bar-usage"
+
+const ringPercent = () =>
+  document.querySelector("[data-usage-ring]")?.getAttribute("data-percent")
 
 function renderUsage() {
   return render(
@@ -75,18 +81,33 @@ describe("StatusBarUsage", () => {
     ])
     renderUsage()
     await vi.waitFor(() => {
-      const trigger = screen.getByLabelText("Account usage")
-      // 徽章形态:图标 + 迷你进度条 + 百分比；0% 也照常显示；名字与倒计时放在悬停提示和弹层里
-      expect(trigger.textContent).toContain("71%")
-      expect(trigger.textContent).not.toContain("3h")
-      expect(trigger.textContent).toContain("0%")
-      expect(trigger.textContent).not.toContain("codex")
-      expect(trigger.textContent).not.toContain("grok")
+      const trigger = screen.getByRole("button", { name: /^Account usage/ })
+      // 图标外套圆环、不写字，0% 也照常显示；名称、数字与倒计时在悬停提示里
+      expect(trigger.querySelectorAll("[data-usage-ring]")).toHaveLength(2)
+      expect(trigger.textContent).not.toContain("%")
       const withTooltip = trigger.querySelector('[title*="codex · 7d 71%"]')
       expect(withTooltip?.getAttribute("title")).toContain("3h")
-      const bar = trigger.querySelector("[data-usage-bar], .h-\\[6px\\]")
-      expect(bar).not.toBeNull()
+      expect(trigger.querySelector('[title*="grok · 7d 0%"]')).not.toBeNull()
     })
+  })
+
+  it("达到 75% 标红", async () => {
+    readAccountUsageMock.mockResolvedValue(
+      [74, 75].map((usedPercent, index) => ({
+        subject: `agent${index}`,
+        status: "ready",
+        planType: null,
+        windows: [{ id: "session", label: "5h", usedPercent }],
+        diagnostics: [],
+      }))
+    )
+    renderUsage()
+    const ring = (item: HTMLElement) =>
+      item.querySelector("[data-usage-ring]")?.getAttribute("data-usage-ring")
+    expect(ring(await screen.findByRole("img", { name: /75%/ }))).toBe(
+      "destructive"
+    )
+    expect(ring(screen.getByRole("img", { name: /74%/ }))).toBe("warning")
   })
 
   it("opens popover with detailed agent usage info and no jump buttons", async () => {
@@ -109,10 +130,12 @@ describe("StatusBarUsage", () => {
     ])
     renderUsage()
     await vi.waitFor(() => {
-      expect(screen.getByLabelText("Account usage")).toBeDefined()
+      expect(
+        screen.getByRole("button", { name: /^Account usage/ })
+      ).toBeDefined()
     })
 
-    const trigger = screen.getByLabelText("Account usage")
+    const trigger = screen.getByRole("button", { name: /^Account usage/ })
     fireEvent.click(trigger)
 
     // 弹层已展开，检查详细信息
@@ -144,8 +167,8 @@ describe("StatusBarUsage", () => {
     ])
     renderUsage()
     await vi.waitFor(() => {
-      const trigger = screen.getByLabelText("Account usage")
-      expect(trigger.textContent).toContain("55%")
+      const trigger = screen.getByRole("button", { name: /^Account usage/ })
+      expect(trigger.querySelector('[title*="55%"]')).not.toBeNull()
     })
 
     // 发生网络故障，返回 error 状态
@@ -162,7 +185,7 @@ describe("StatusBarUsage", () => {
     ])
 
     // 打开弹层后点击手动刷新按钮触发强刷
-    const trigger = screen.getByLabelText("Account usage")
+    const trigger = screen.getByRole("button", { name: /^Account usage/ })
     fireEvent.click(trigger)
     const refreshBtn = document.querySelector(
       "[data-berth-status-usage-refresh]"
@@ -172,7 +195,7 @@ describe("StatusBarUsage", () => {
 
     // SWR 容错：依然保留 55% 的进度条，而不是把触发器打成红警叹号
     await vi.waitFor(() => {
-      expect(trigger.textContent).toContain("55%")
+      expect(trigger.querySelector('[title*="55%"]')).not.toBeNull()
       const content = document.querySelector(
         "[data-berth-status-usage-content]"
       )
@@ -208,6 +231,25 @@ describe("StatusBarUsage", () => {
     expect(readAccountUsageMock).toHaveBeenCalledTimes(1)
   })
 
+  it("充值后满额从新余额重新算起，小幅回升不算充值", () => {
+    const read = (remaining: number) => [
+      {
+        subject: "provider:12",
+        status: "ready" as const,
+        windows: [{ id: "balance", label: "Balance", remaining, unit: "CNY" }],
+        diagnostics: [],
+      },
+    ]
+    const at = (...values: number[]) =>
+      values.reduce(
+        (bases, value) => nextBalanceBases(bases, read(value)),
+        {} as ReturnType<typeof nextBalanceBases>
+      )["provider:12:CNY"].base
+    expect(at(100, 40)).toBe(100)
+    expect(at(100, 40, 41)).toBe(100)
+    expect(at(100, 40, 60)).toBe(60)
+  })
+
   it("renders balance-only API provider usage with label and reacts to push events", async () => {
     const { act } = await import("@testing-library/react")
     let pushHandler: ((state: unknown) => void) | null = null
@@ -232,10 +274,10 @@ describe("StatusBarUsage", () => {
     ])
     renderUsage()
     await vi.waitFor(() => {
-      const trigger = screen.getByLabelText("Account usage")
-      // 底栏不显示名字，只显示图标和余量；名字在 title 里
-      expect(trigger.textContent).not.toContain("DeepSeek")
-      expect(trigger.textContent).toContain("42.50 CNY")
+      const trigger = screen.getByRole("button", { name: /^Account usage/ })
+      // 与订阅账号一样只有圆环，名称与余额在悬停提示里；第一次读到的余额算满额
+      expect(trigger.textContent).toBe("Account usage")
+      expect(ringPercent()).toBe("0")
       expect(
         trigger.querySelector('[title="DeepSeek · 42.50 CNY"]')
       ).not.toBeNull()
@@ -256,8 +298,12 @@ describe("StatusBarUsage", () => {
       })
     })
     await vi.waitFor(() => {
-      const trigger = screen.getByLabelText("Account usage")
-      expect(trigger.textContent).toContain("38 CNY")
+      const trigger = screen.getByRole("button", { name: /^Account usage/ })
+      expect(
+        trigger.querySelector('[title="DeepSeek · 38 CNY"]')
+      ).not.toBeNull()
+      // 42.5 → 38，用掉约 11%
+      expect(ringPercent()).toBe("11")
     })
   })
 })

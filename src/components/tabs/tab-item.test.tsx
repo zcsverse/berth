@@ -76,38 +76,20 @@ describe("primary tab chrome union awareness", () => {
     expect(tabItemSource).toContain("onDoubleClick={() => onPin(tab.id)}")
     expect(fileTabItemSource).toContain("onDoubleClick={() => onPin(tab.id)}")
     // 钉住与 Agent 状态、新开未看统一为一个状态点。
-    expect(tabItemSource).toContain('tab.isPinned && "pinned"')
+    expect(tabItemSource).toContain('tab.isPinned ? "pinned"')
     expect(shellSource).toContain("<StatusDot")
     expect(shellSource).not.toContain("<Pin")
   })
 
-  it("renders agent and terminal tabs as compact badges with a hover-only close", () => {
-    const globalsCssSource = readFileSync(
-      resolve(process.cwd(), "src/app/globals.css"),
-      "utf8"
-    )
-
+  it("shows terminal tabs with their live title and inline status", () => {
+    // 多个终端只有图标时分不清
+    expect(tabItemSource).toContain("label={label}")
+    expect(tabItemSource).toContain("sessionTitle(")
     expect(tabItemSource).toContain(
-      "isIconOnlyTab = isAgentTab || isTerminalTab(tab)"
+      "trailing={<SessionStatus dot={paneStatus} />}"
     )
-    expect(tabItemSource).toContain("compact={isIconOnlyTab}")
-    expect(tabItemSource).toContain('className="size-5 shrink-0"')
-    expect(tabItemSource).toContain("<ColorTerminalIcon")
-    expect(shellSource).toContain(
-      'data-agent-tab={compact ? "true" : undefined}'
-    )
-    expect(shellSource).toContain("basis-10 w-10")
-    expect(shellSource).toContain("{!compact && label != null && (")
-
-    // Compact tabs keep their icon when active; close is a hover-only corner
-    // badge so a click on the active tab body never closes it.
-    expect(shellSource).toContain("active && !compact")
-    expect(shellSource).toContain("group-hover/tab:pointer-events-auto")
-
-    // globals.css excludes agent/icon-only tabs from forced padding-right
-    expect(globalsCssSource).toContain(
-      '.browser-tab-item[data-active="true"]:not([data-agent-tab="true"])'
-    )
+    expect(shellSource).toContain("{trailing}")
+    expect(shellSource).not.toContain("compact")
 
     // Context menu: closeToRight before pinGlobal, no copyShareLink/closeAll.
     expect(tabItemSource).not.toContain("copyShareLink")

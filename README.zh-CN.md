@@ -33,8 +33,8 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
 - **🔁 原生 MCP Server，Agent 反过来操作工作台**
   内置标准 stdio MCP Server（`berth mcp serve`）与 `berth` CLI。在 Berth 终端里跑的 Agent 可以直接在你面前打开写好的报告并跳到指定行、读取另一个终端的输出、检索项目知识库、更新待办、修改 Office 文件，甚至操控内置浏览器。协作不再靠你当传话筒。
 
-- **🌐 内置 CEF 浏览器 + 远程 `localhost` 代理**
-  HTTP(S) 链接与本地开发服务直接在工作台内置 Chromium（CEF）标签页中打开，不用跳出窗口。在手机或另一台设备远程访问时，支持反代主机 `localhost` 并通过主机 CEF 实时交互渲染，出门在外也能调试本地网页。
+- **🌐 内置浏览器 + 远程 `localhost` 代理**
+  HTTP(S) 链接与本地开发服务直接在工作台内置 Chromium标签页中打开，不用跳出窗口。在手机或另一台设备远程访问时，支持反代主机 `localhost` 并通过主机浏览器实时交互渲染，出门在外也能调试本地网页。
 
 - **📝 原地审阅与编辑：Office、PDF、笔记、待办全内置**
   在 Agent 旁边直接查看和编辑产出：代码、Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、**内置 `.docx` / `.pptx` / `.xlsx` Office 编辑器**、内置笔记本与待办、Excalidraw 画板（插件），以及完整的 Git 变更、提交、分支、贮藏与 Checkpoint 快照。知识库是普通 Markdown 文件，换 Agent 也不丢。
@@ -43,7 +43,7 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
   终端由独立守护进程管理，关闭 Berth 窗口不会中断正在工作的 Agent，重新打开即接上。手机浏览器打开同一个工作台自动启用 **Remote-Lite 远程轻量模式**（低流量、零卡顿，随时可切完整版）；还提供单二进制无头宿主 **`berth-host`**，可在无显示器的 Linux 服务器常驻运行。
 
 - **🛰️ 多台设备 + VPS 探针监控，一个工作台管到底**
-  经 SSH 添加装了 Berth 的另一台电脑，它的全部项目、终端、会话、知识库直接出现在侧栏，Agent 在对方机器上跑，拖拽文件可断点续传。内置**设备总览与 VPS 探针监控**（延迟 SVG 折线图、健康度分级、手机端零横滚适配），不挂载、不经中心服务器。
+  经 SSH 添加装了 Berth 的另一台电脑，它的全部项目、终端、会话、知识库直接出现在侧栏，Agent 在对方机器上跑，拖拽文件可断点续传。侧栏直接看每台设备的网速与 CPU / 内存 / 硬盘，**设备页面**里看曲线、网络延迟与本月流量，不挂载、不经中心服务器。
 
 - **📊 统一模型服务商、OTLP 用量统计与额度告警**
   模型服务商配置一次，各 Agent 通用，密钥存系统 keyring。内置基于 OTLP 与旁路响应的 Token / 工具用量统计，支持套餐订阅到期、重置卡追踪与额度告警，避免写到一半突然断额。
@@ -52,7 +52,7 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
   Berth 的代码里没有一行按 Agent 品牌写的分支。每个 Agent 是一个独立插件包（`tool.json` + `launch.js`），由内嵌 JS 引擎执行，不依赖本机 Node 或 Python。
 
 - **🪶 原生 Rust 后端 + 统一 Chromium 渲染**
-  Tauri 3 + Rust 原生后端，Linux / macOS / Windows 三平台统一内置 Chromium（CEF）渲染，摆脱系统 WebView 差异。
+  Electron 只负责窗口与渲染，业务都在独立的 Rust 宿主进程里；Linux / macOS / Windows 三平台统一内置 Chromium渲染，摆脱系统 WebView 差异。
 
 ## 功能一览
 
@@ -64,12 +64,12 @@ Claude Code、Codex CLI、Pi、Grok、Cline 这些编码 Agent 越来越强，�
 
 | 模块 | 核心能力 |
 |---|---|
-| **首页** | 项目脉搏、「需要你处理」清单、按提交分组的最近变更（行内 diff）、知识图谱 |
+| **项目** | 项目树列出每个终端的任务与状态，worktree 作为成员；文件树、变更、提交记录同在侧栏 |
 | **启动与服务商** | 选 Agent、模型服务商、专家包一键启动；密钥存系统 keyring；OTLP Token 用量统计、套餐订阅与重置卡追踪、额度告警 |
 | **会话** | 读取各 Agent 本地历史会话，按项目归类、随时恢复；支持部分 Agent 的账户用量与额度重置倒计时 |
 | **终端** | 独立守护进程、分栏、标签组；右键「复制终端 ID」交给 Agent 精准定位 |
 | **专家对话** | 不分项目、点名发送、就地审批、同一会话可在终端打开；手机上也能流畅对话 |
-| **审阅与编辑** | 代码、Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、图片、**内置 `.docx`/`.pptx`/`.xlsx` 编辑器**、内置笔记本与待办、Excalidraw 画板（插件）、**内置 CEF 浏览器**、Git 改动/提交/分支/贮藏/**Checkpoint 快照**、系统文件关联 |
+| **审阅与编辑** | 代码、Markdown、HTML（沙箱）、PDF（选中、高亮、批注）、图片、**内置 `.docx`/`.pptx`/`.xlsx` 编辑器**、内置笔记本与待办、Excalidraw 画板（插件）、**内置浏览器**、Git 改动/提交/分支/贮藏/**Checkpoint 快照**、系统文件关联 |
 | **沉淀与待办** | 双链 Markdown 知识库（搜索、反向链接、待维护提示）；待办可设截止时间，也可定时启动 Agent |
 | **多设备与监控** | 经 SSH 接入另一台 Berth（远端项目、终端、会话、知识库），先出缓存再刷新、离线可读、拖拽断点续传；VPS 延迟/健康度 SVG 探针监控 |
 | **远程与无头** | 浏览器凭密码 HTTPS 访问、PWA 全屏、**手机 Remote-Lite 轻量模式**、手机原生选中终端文字；`berth-host` 无显示器服务器模式 |
@@ -147,7 +147,7 @@ tailscale cert <机器名>.<tailnet>.ts.net
 
 ## 在另一台电脑上使用与设备监控
 
-在「设备」面板里添加一台能 SSH 登录且装了 Berth 的电脑，侧栏就会列出它的全部项目；打开后终端、Agent、文件、会话、知识库都在对方机器上运行，本机只是原生操作界面，对方的模型服务商和密钥不外传。即使对方未安装 Berth，也可通过内置 **VPS 探针**监控延迟与健康状态，并一键开启 SSH 终端。配合 [Tailscale 插件](https://github.com/zcsverse/berth-plugins/tree/main/tailscale)，跨网络设备也能直接互通。
+在侧栏顶部的「＋」里添加一台能 SSH 登录且装了 Berth 的电脑，侧栏就会列出它的全部项目；打开后终端、Agent、文件、会话、知识库都在对方机器上运行，本机只是原生操作界面，对方的模型服务商和密钥不外传。即使对方未安装 Berth，也可通过内置 **VPS 探针**监控延迟与健康状态，并一键开启 SSH 终端。配合 [Tailscale 插件](https://github.com/zcsverse/berth-plugins/tree/main/tailscale)，跨网络设备也能直接互通。
 
 ## 插件
 
@@ -191,12 +191,13 @@ Berth 不自带插件，按需从官方插件仓库 **[zcsverse/berth-plugins](h
 
 ## 从源码构建
 
-需要 Node.js 22+、pnpm、Rust 1.96.1，以及 Tauri + CEF 平台依赖（Ubuntu 24.04+：`libgtk-4-dev`、`libdbus-1-dev`）。
+需要 Node.js 22+、pnpm、Rust 1.96.1（Ubuntu 24.04+ 另需 `libdbus-1-dev`）。
 
 ```bash
 pnpm install
-pnpm tauri dev          # 开发模式
-pnpm release:deb        # Linux：打 .deb 包
+npm --prefix electron ci     # 桌面壳依赖
+pnpm electron:start          # 开发模式
+pnpm build && pnpm electron:build:linux   # Linux：构建 AppImage 与 .deb
 pnpm build:headless     # Linux：构建单二进制无头服务器（berth-host）
 ```
 

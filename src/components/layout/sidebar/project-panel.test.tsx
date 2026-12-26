@@ -117,7 +117,7 @@ describe("ProjectPanel", () => {
     })
     useProjectPanelStore.setState({ maximized: true })
     renderPanel(true)
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    expect(screen.getAllByRole("tab").map((tab) => tab.ariaLabel)).toEqual([
       tabs.files,
     ])
 

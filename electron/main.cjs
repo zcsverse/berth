@@ -557,13 +557,14 @@ async function createMainWindow() {
     show: false,
     title: "Berth",
     // 与前端 CSS --background（暖炭灰 / 暖米色）对齐，避免启动白屏闪烁。
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#201d1a" : "#f5f1ea",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#251f1b" : "#faf6f0",
     ...(windowIconPath ? { icon: windowIconPath } : {}),
     ...(isMac
       ? {
           titleBarStyle: "hiddenInset",
-          // 40px FolderTitleBar 高度下红绿灯（12px 高）垂直居中：y = (40 - 12) / 2 = 14
-          trafficLightPosition: { x: 12, y: 14 },
+          // 顶栏是 h-10，按界面密度实际高 36.8px，按钮（12px 高）垂直居中：y = (36.8 - 12) / 2 ≈ 12。
+          // 按钮占到 x = 64，侧栏顶部从 76 起（src/lib/window-chrome.ts 的 MAC_TRAFFIC_LIGHT_INSET）。
+          trafficLightPosition: { x: 12, y: 12 },
         }
       : {
           // Linux / Windows 使用前端自定义顶栏与窗口按钮，禁用原生边框避免双标题栏。

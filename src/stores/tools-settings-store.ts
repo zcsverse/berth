@@ -109,7 +109,7 @@ export const useToolsSettingsStore = create<{
       })
       .catch(() => null)
     try {
-      get().setProgram(id, await installPreviewTool(taskId, "", id, update))
+      get().setProgram(id, await installPreviewTool(taskId, id, update))
       get().setUpdateCheck(id, undefined)
       patch({ running: false, log: null })
     } catch (cause) {

@@ -66,7 +66,6 @@ fn cleanup_socket_artifacts(socket_path: &Path, socket_identity: Option<SocketFi
     for lock_path in startup_lock_paths(socket_path) {
         let _ = remove_regular_file_if_present(&lock_path);
     }
-    crate::tmux_shim::cleanup_tmux_shim(socket_path);
 }
 
 #[cfg(unix)]

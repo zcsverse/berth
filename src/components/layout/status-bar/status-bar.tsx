@@ -6,17 +6,18 @@ import { StatusBarUpdate } from "@/components/layout/status-bar/status-bar-updat
 import { StatusBarUsage } from "@/components/layout/status-bar/status-bar-usage"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
+import { StatusBarDevice } from "@/components/layout/status-bar/status-bar-device"
 import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
 import { StatusBarContext } from "@/components/layout/status-bar/status-bar-context"
 import { StatusBarProject } from "@/components/layout/status-bar/status-bar-project"
 import { StatusBarRemoteConnection } from "@/components/layout/status-bar/status-bar-remote-connection"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
 
 /**
- * 窗口通栏状态栏，各段对齐上方各栏：视图栏下方为告警，侧栏段显示项目与分支（兼作下方面板的开关）、设备，
- * 工作区段显示当前文件位置、远程连接状态、更新与后台任务，辅助段只读显示 Agent 用量；
- * Agent 启动入口在视图栏，启动表单显示在侧栏。
- * 手机上不随抽屉切换，固定为「告警 | 项目 | 更新与任务 | 用量」，文件位置交给 tab 栏；软键盘弹出时整条让出来。
+ * 窗口通栏状态栏。左：分支（兼作侧栏下方面板的开关）、未提交文件数、设备与远程连接、
+ * 当前文件位置；右：文件信息、更新、后台任务、用量。告警在活动栏底部。
+ * 手机上侧栏是抽屉，告警留在这里最左，文件位置与设备交给别处；软键盘弹出时整条让出来。
  */
 export const StatusBar = memo(function StatusBar({
   className,
@@ -24,50 +25,39 @@ export const StatusBar = memo(function StatusBar({
   className?: string
 }) {
   const setUsageStates = useStatusBarLaunchStore((s) => s.setUsageStates)
+  const isMobile = useIsMobile()
   // 只用 CSS 藏：用量段卸载会停掉启动栏依赖的用量同步；仅软键盘弹出时让出空间。
-  const keyboardOpen = useAppUiStore((s) => s.softKeyboardOpen)
-  const hidden = keyboardOpen
+  const hidden = useAppUiStore((s) => s.softKeyboardOpen)
 
   return (
     <div className={cn("relative shrink-0", hidden && "hidden", className)}>
-      {/* Segment widths track the sidebar / aux panes via CSS variables the
-          shell writes (--status-left / --status-right); a collapsed pane
-          falls back to content width so its segment never disappears. */}
       <div
         data-slot="status-bar"
-        className="flex h-8 items-stretch border-t border-border ws-chrome-border ws-surface-muted text-xs text-muted-foreground overflow-hidden select-none"
+        className="flex h-[1.75rem] items-center gap-3 overflow-hidden border-t border-border/50 px-2 text-xs text-muted-foreground ws-chrome-border ws-surface-sidebar select-none max-md:h-8"
       >
-        {/* Under the ActivityBar (same w-12): alerts sit at the junction. */}
         <div
-          data-status-segment="alerts"
-          className="flex w-12 shrink-0 items-center justify-center border-r max-md:w-10 border-border/50 ws-chrome-border"
+          data-status-side="left"
+          className="flex h-full min-w-0 shrink-0 items-center gap-1 max-md:flex-1"
         >
-          <StatusBarAlerts />
-        </div>
-        <div
-          data-status-segment="project"
-          className="flex min-w-0 shrink-0 items-center justify-center overflow-hidden border-r border-border/50 ws-chrome-border px-2 max-md:flex-1 max-md:justify-start max-md:border-r-0"
-          style={{ width: "var(--status-left, auto)" }}
-        >
+          {isMobile ? <StatusBarAlerts className="px-1.5" /> : null}
           <StatusBarProject />
+          {isMobile ? null : <StatusBarDevice />}
+          <StatusBarRemoteConnection visible={!hidden} />
+        </div>
+        {/* 占满中间：位置靠左，文件的光标 / 语言信息靠右 */}
+        <div className="h-full min-w-0 flex-1 max-md:hidden">
+          <StatusBarContext part="path" />
         </div>
         <div
-          data-status-segment="workspace"
-          className="flex min-w-0 flex-1 items-center justify-end gap-2 overflow-hidden px-3 max-md:flex-none max-md:px-1"
+          data-status-side="right"
+          className="flex h-full shrink-0 items-center gap-3"
         >
-          <div className="min-w-0 flex-1 overflow-hidden max-md:hidden">
-            <StatusBarContext part="path" />
-          </div>
-          <StatusBarRemoteConnection visible={!hidden} />
           <StatusBarUpdate />
           <StatusBarTasks />
-        </div>
-        <div
-          data-status-segment="agents"
-          className="flex min-w-0 shrink-0 items-center justify-center overflow-hidden border-l border-border/50 ws-chrome-border px-2 max-md:border-l-0"
-          style={{ width: "var(--status-right, auto)" }}
-        >
-          <StatusBarUsage onStatesChange={setUsageStates} />
+          <StatusBarUsage
+            onStatesChange={setUsageStates}
+            className="shrink-0"
+          />
         </div>
       </div>
     </div>

@@ -100,7 +100,7 @@ export type ListItem = {
   actions?: ViewAction[]
 }
 
-type Choice = { id: string; title: string }
+type Choice = { id: string; title: string; icon?: string }
 
 export type ListView = {
   type: "list"
@@ -222,12 +222,20 @@ const text = (value: unknown): string | undefined =>
 const iconOf = (value: unknown): ViewIcon | undefined =>
   VIEW_ICONS.find((icon) => icon === value)
 
+/** 插件给的图标 data URL；会拼进 CSS `url("…")`，带引号等字符的不收。 */
+export const dataUrlIcon = (value: unknown): string | undefined =>
+  typeof value === "string" && /^data:image\/[^"\\\s]+$/.test(value)
+    ? value
+    : undefined
+
 const choicesOf = (value: unknown): Choice[] =>
   Array.isArray(value)
     ? value.flatMap((choice) => {
         const id = text(choice?.id)
         const title = text(choice?.title)
-        return id && title ? [{ id, title }] : []
+        return id && title
+          ? [{ id, title, icon: dataUrlIcon(choice?.icon) }]
+          : []
       })
     : []
 

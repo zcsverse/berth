@@ -139,11 +139,11 @@ function matchesFilter(
 function levelBadgeClasses(level: string): string {
   switch (level.toUpperCase()) {
     case "ERROR":
-      return "text-red-400"
+      return "text-destructive"
     case "WARN":
-      return "text-amber-400"
+      return "text-warning"
     case "INFO":
-      return "text-sky-400"
+      return "text-info"
     case "DEBUG":
       return "text-muted-foreground"
     default:
@@ -652,7 +652,7 @@ export function LogsSettings() {
           )}
         </div>
         {envLocked && (
-          <p className="text-[11px] text-amber-500">{t("captureEnvLocked")}</p>
+          <p className="text-[11px] text-warning">{t("captureEnvLocked")}</p>
         )}
 
         {/* Per-module overrides */}

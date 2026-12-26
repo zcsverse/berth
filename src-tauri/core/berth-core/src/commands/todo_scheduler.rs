@@ -518,7 +518,7 @@ pub enum SignalOutcome {
 
 /// 纯函数：根据终端 `agent_signal.state` 判定交互式 Agent 是否已完成或需人工介入。
 ///
-/// 注意：部分 Agent（如 `pi` 等发 OSC 9 `Ready for input` 的工具）回答完毕后会发出 `"attention"` 信号，
+/// 注意：部分没接 hook 的 Agent（如 `grok`）回答完毕后会发出 `"attention"` 信号，
 /// 因此只要已经历过 `"working"`，进入 `"idle"` 或 `"attention"` 持续满 4 秒均判定为本轮完成。
 pub fn evaluate_running_signal(
     signal_state: Option<&str>,
@@ -551,7 +551,7 @@ pub fn evaluate_running_signal(
         }
         Some("attention") => {
             if *saw_working {
-                // 已经历 working 后进入 attention（如 OSC 9 Ready for input），稳定 4 秒即判定回答完成
+                // 已经历 working 后进入 attention（没接 hook 的 Agent 用通知报告回答完），稳定 4 秒即判定回答完成
                 *attention_since = None;
                 let since = *idle_since.get_or_insert(now);
                 if now.duration_since(since) >= IDLE_AFTER_WORKING {
@@ -2295,7 +2295,7 @@ mod tests {
             Some(SignalOutcome::Completed)
         );
 
-        // 已经历 working 后进入 attention（如 pi 发 OSC 9 Ready for input），持续 4 秒 -> Completed
+        // 已经历 working 后进入 attention（没接 hook 的 Agent 用通知报告回答完），持续 4 秒 -> Completed
         let mut saw3 = true;
         let mut idle3 = None;
         let mut attn3 = None;

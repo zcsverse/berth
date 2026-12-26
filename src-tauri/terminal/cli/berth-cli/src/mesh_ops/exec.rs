@@ -12,7 +12,8 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    load_controller_context, map_node_error, resolve_peer_target, MeshPeerSession, CONNECT_TIMEOUT,
+    load_controller_context, map_node_error, resolve_peer_target, reuse, MeshPeerSession,
+    CONNECT_TIMEOUT,
 };
 use crate::{CliError, EXIT_OPERATION_TIMEOUT};
 
@@ -20,7 +21,6 @@ use crate::{CliError, EXIT_OPERATION_TIMEOUT};
 pub(crate) const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
 /// 单路输出截断上限（64 KiB），防止超大输出撑爆终端或 Agent 上下文。
 pub(crate) const MAX_EXEC_OUTPUT_BYTES: usize = 64 * 1024;
-const EXEC_STREAM_ID: u64 = 1;
 
 /// 远端非交互命令执行结果。
 #[derive(Debug, Clone, Serialize)]
@@ -169,7 +169,7 @@ pub(crate) async fn run_remote_exec(
     result
 }
 
-/// 跨设备转发 `berth terminal ...`（供 CLI `berth terminal --device` 与 MCP `berth_terminal_*` 共用）。
+/// 跨设备转发 `berth terminal ...`（供 CLI `berth terminal --device`）。
 pub(crate) async fn run_remote_terminal_cli(
     device: &str,
     terminal_sub_args: Vec<String>,
@@ -211,8 +211,34 @@ pub(crate) async fn run_remote_terminal_cli(
     result
 }
 
+/// 同 [`run_remote_terminal_cli`] 的非交互形式，供常驻的 MCP：连续操作同一台设备时复用连接。
+pub(crate) async fn run_remote_terminal_reusing(
+    device: &str,
+    terminal_sub_args: Vec<String>,
+) -> Result<RemoteExecOutput, CliError> {
+    let (mut session, target) = match reuse::take(device) {
+        Some(kept) => kept,
+        None => {
+            let (data_dir, _membership, resp) = load_controller_context(None).await?;
+            let target = resolve_peer_target(&resp.peers, device)?.clone();
+            (MeshPeerSession::connect(&data_dir, &resp.relay_url, &target).await?, target)
+        }
+    };
+    let argv = ["berth".to_owned(), "terminal".to_owned()].into_iter().chain(terminal_sub_args).collect();
+    let timeout = Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS);
+    let result = exec_command(&mut session, &target, argv, timeout, MAX_EXEC_OUTPUT_BYTES).await;
+    // 出错的连接不留。不在这里重试：发送类命令可能已经送达。
+    if result.is_ok() && session.reusable() {
+        reuse::keep(device, session, target);
+    } else {
+        session.close().await;
+    }
+    result
+}
+
 async fn send_exec_frame(
     client: &berth_node::client::Client,
+    stream: u64,
     offset: &mut u64,
     frame: &ExecFrame,
     timeout: Duration,
@@ -224,7 +250,7 @@ async fn send_exec_frame(
     client
         .request(
             &Request::Send {
-                stream: EXEC_STREAM_ID,
+                stream,
                 lane: Lane::Interactive,
                 offset: *offset,
             },
@@ -237,6 +263,11 @@ async fn send_exec_frame(
     Ok(())
 }
 
+/// 「输入结束」一帧的长度：之后再写同一条流要从这里接着算。
+fn eof_len() -> u64 {
+    ExecFrame::StdinEof.encode().map_or(0, |frame| frame.len() as u64)
+}
+
 async fn exec_command(
     session: &mut MeshPeerSession,
     target: &PeerInfo,
@@ -245,12 +276,13 @@ async fn exec_command(
     max_output_bytes: usize,
 ) -> Result<RemoteExecOutput, CliError> {
     let started = Instant::now();
-    session.open_exec(EXEC_STREAM_ID, argv, None).await?;
+    let stream_id = session.open_exec(argv, None).await?;
 
-    // 非交互命令立即关闭远端 stdin，避免等待输入卡死。
-    let mut send_offset = 0u64;
-    let _ = send_exec_frame(&session.client, &mut send_offset, &ExecFrame::StdinEof, CONNECT_TIMEOUT)
-        .await;
+    // 非交互命令立即关闭远端 stdin，避免等待输入卡死。不等回应：等一次就多一个来回。
+    let client = session.client.clone();
+    tokio::spawn(async move {
+        let _ = send_exec_frame(&client, stream_id, &mut 0, &ExecFrame::StdinEof, CONNECT_TIMEOUT).await;
+    });
 
     let mut decoder = ExecFrameDecoder::new();
     let mut stdout_buf = BoundedOutputBuffer::new(max_output_bytes);
@@ -260,7 +292,7 @@ async fn exec_command(
     let waited = tokio::time::timeout(timeout, async {
         while let Some((push, data)) = session.pushes.recv().await {
             match push {
-                Push::Data { stream, .. } if stream == EXEC_STREAM_ID => {
+                Push::Data { stream, .. } if stream == stream_id => {
                     decoder.push(&data);
                     while let Some(frame) = decoder
                         .next_frame()
@@ -277,7 +309,7 @@ async fn exec_command(
                         }
                     }
                 }
-                Push::Closed { stream, .. } if stream == EXEC_STREAM_ID => break,
+                Push::Closed { stream, .. } if stream == stream_id => break,
                 _ => {}
             }
         }
@@ -287,8 +319,10 @@ async fn exec_command(
 
     let shut_timeout = Duration::from_secs(2);
     if waited.is_err() {
+        let mut send_offset = eof_len();
         let _ = send_exec_frame(
             &session.client,
+            stream_id,
             &mut send_offset,
             &ExecFrame::Signal(SIGNAL_SIGTERM),
             shut_timeout,
@@ -296,7 +330,7 @@ async fn exec_command(
         .await;
         let _ = session
             .client
-            .request(&Request::Shut { stream: EXEC_STREAM_ID }, &[], shut_timeout)
+            .request(&Request::Shut { stream: stream_id }, &[], shut_timeout)
             .await;
         return Err(CliError {
             exit_code: EXIT_OPERATION_TIMEOUT,
@@ -310,10 +344,8 @@ async fn exec_command(
     }
     waited.expect("checked above")?;
 
-    let _ = session
-        .client
-        .request(&Request::Shut { stream: EXEC_STREAM_ID }, &[], shut_timeout)
-        .await;
+    // 命令已经结束，关流只是清理，同样不等。
+    tokio::spawn(session.client.request(&Request::Shut { stream: stream_id }, &[], shut_timeout));
 
     let (exit_code, signal) = exit_status.unwrap_or((-1, None));
     let (stdout_truncated, stderr_truncated) = (stdout_buf.is_truncated(), stderr_buf.is_truncated());
@@ -331,14 +363,14 @@ async fn exec_command(
 }
 
 async fn exec_interactive(session: &mut MeshPeerSession, argv: Vec<String>) -> Result<i32, CliError> {
-    session.open_exec(EXEC_STREAM_ID, argv, Some((24, 80))).await?;
+    let stream_id = session.open_exec(argv, Some((24, 80))).await?;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ExecFrame>(64);
     let client_for_writer = session.client.clone();
     let writer_task = tokio::spawn(async move {
         let mut offset = 0u64;
         while let Some(frame) = rx.recv().await {
-            if send_exec_frame(&client_for_writer, &mut offset, &frame, CONNECT_TIMEOUT)
+            if send_exec_frame(&client_for_writer, stream_id, &mut offset, &frame, CONNECT_TIMEOUT)
                 .await
                 .is_err()
             {
@@ -378,7 +410,7 @@ async fn exec_interactive(session: &mut MeshPeerSession, argv: Vec<String>) -> R
 
     'recv: while let Some((push, data)) = session.pushes.recv().await {
         match push {
-            Push::Data { stream, .. } if stream == EXEC_STREAM_ID => {
+            Push::Data { stream, .. } if stream == stream_id => {
                 decoder.push(&data);
                 while let Some(frame) = decoder
                     .next_frame()
@@ -401,7 +433,7 @@ async fn exec_interactive(session: &mut MeshPeerSession, argv: Vec<String>) -> R
                     }
                 }
             }
-            Push::Closed { stream, .. } if stream == EXEC_STREAM_ID => break,
+            Push::Closed { stream, .. } if stream == stream_id => break,
             _ => {}
         }
     }

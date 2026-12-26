@@ -26,8 +26,6 @@ interface WorkspaceTabShellProps {
    *  flares 0.5rem over this neighbour; the strip drives this so the neighbour can
    *  inset its baseline to meet the foot instead of poking a stub under it. */
   adjacentActive?: "before" | "after"
-  /** Icon-only 40px badge (agent / terminal tabs). */
-  compact?: boolean
   /** 宽度随内容（固定在条首、不可关的 tab，如「群组」）：不参与等宽挤压。 */
   fit?: boolean
   /** 左上角状态点（已按优先级取好一个）；null 不显示。 */
@@ -41,6 +39,8 @@ interface WorkspaceTabShellProps {
   /** Omit to make the tab non-closable. */
   onClose?: () => void
   onDoubleClick?: () => void
+  /** 标题后的状态（圆环 / 蓝点），没有就不占位。 */
+  trailing?: ReactNode
   /** 标签内尾部的小按钮（全部标签、新建）；点击不触发选中。 */
   actions?: ReactNode
   /** Context-menu items; omit for no menu. */
@@ -53,7 +53,6 @@ export function WorkspaceTabShell({
   dataAttributes,
   active,
   adjacentActive,
-  compact = false,
   fit = false,
   status = null,
   icon,
@@ -64,6 +63,7 @@ export function WorkspaceTabShell({
   onSelect,
   onClose,
   onDoubleClick,
+  trailing,
   actions,
   menu,
 }: WorkspaceTabShellProps) {
@@ -81,7 +81,6 @@ export function WorkspaceTabShell({
       className={cn(
         "group/tab relative flex items-center h-full gap-1.5 text-xs",
         "cursor-pointer select-none transition-colors",
-        compact && "justify-center",
         // Browser-style tab: seats against the shaded strip with a
         // white (bg-background) active fill and a rounded top, reaching
         // the strip's bottom so it merges into the detail header below.
@@ -100,10 +99,9 @@ export function WorkspaceTabShell({
         // `.browser-tab-content:hover` widens the mask so the close
         // button never covers the title).
         "browser-tab-content w-full min-w-0 overflow-hidden rounded-t-lg px-2 pb-1.5",
-        compact && "!px-0",
         // 宽度随内容：不可关的不给关闭按钮留右侧（globals.css 激活 tab 的 padding-right），可关的固定留出；
         // 普通 tab 也随内容，同样固定留出关闭按钮位，激活与否宽度不跳。
-        fit ? (onClose ? "!pr-7" : "!pr-3") : !compact && onClose && "!pr-7",
+        fit ? (onClose ? "!pr-7" : "!pr-3") : onClose && "!pr-7",
         active
           ? "bg-background ws-transparent-bg text-foreground"
           : "isolate browser-tab-hover text-muted-foreground hover:text-foreground ws-strip-line"
@@ -111,7 +109,7 @@ export function WorkspaceTabShell({
     >
       {status && <StatusDot kind={status} className="left-1 top-1" />}
       {icon}
-      {!compact && label != null && (
+      {label != null && (
         // Grows + shrinks with the tab; the overflowing title fades out on
         // the right (browser-tab-label mask) toward the close button.
         <span
@@ -123,6 +121,7 @@ export function WorkspaceTabShell({
           {label}
         </span>
       )}
+      {trailing}
       {actions != null && (
         <span
           className="flex shrink-0 items-center gap-0.5"
@@ -137,16 +136,12 @@ export function WorkspaceTabShell({
           type="button"
           className={cn(
             "rounded-md hover:bg-foreground/10",
-            // Compact tabs keep their icon when active; close is a small
-            // hover-only corner badge so clicking the tab body never closes it.
-            // Otherwise an absolute overlay pinned to the right edge, claiming
+            // An absolute overlay pinned to the right edge, claiming
             // no row space (no transform → crisp on WebKit; `bottom-1.5`
             // mirrors the content's `pb-1.5`).
-            compact
-              ? "absolute right-0 top-0.5 flex h-3.5 w-3.5 items-center justify-center"
-              : "absolute right-2 top-0 bottom-1.5 my-auto flex h-4 w-4 items-center justify-center",
+            "absolute right-2 top-0 bottom-1.5 my-auto flex h-4 w-4 items-center justify-center",
             // Hidden close buttons gate pointer events so they can't eat clicks.
-            active && !compact
+            active
               ? "opacity-100"
               : "opacity-0 pointer-events-none group-hover/tab:opacity-100 group-hover/tab:pointer-events-auto"
           )}
@@ -173,23 +168,18 @@ export function WorkspaceTabShell({
         dragRef ? (event) => startWorkspaceTabDrag(event, dragRef) : undefined
       }
       data-tab-item
-      data-agent-tab={compact ? "true" : undefined}
       data-active={active ? "true" : undefined}
       data-adjacent-active={adjacentActive}
       className={cn(
         dragRef && "cursor-grab active:cursor-grabbing",
-        // Compact tabs are fixed 40px badges; other tabs size to their title
+        // Tabs size to their title
         // (VS Code `fit`), capped at `max-w-48`, and `shrink` together (down to
-        // `min-w-24`, the label fades; past that the strip scrolls) once the row fills. Tabs sit flush; `browser-tab-item`
+        // `min-w-20`, the label fades; past that the strip scrolls) once the row fills. Tabs sit flush; `browser-tab-item`
         // draws the hairline separator (globals.css). The active tab is raised
         // (`z-10`) so its reverse-corner seat is never covered by a hovered
         // neighbour's flare.
         "browser-tab-item grow-0 data-[active=true]:z-10",
-        compact
-          ? "shrink-0 basis-10 w-10"
-          : fit
-            ? "shrink-0"
-            : "min-w-24 max-w-48 shrink"
+        fit ? "shrink-0" : "min-w-20 max-w-48 shrink"
       )}
     >
       {/* Reverse (concave) bottom corners — the browser-tab seat (globals.css).

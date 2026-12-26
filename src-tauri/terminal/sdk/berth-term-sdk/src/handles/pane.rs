@@ -6,23 +6,10 @@
 //! the id against the daemon's current view before issuing the request.
 
 use std::fmt;
-#[cfg(feature = "available")]
-use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(feature = "available")]
-use crate::events::render::PaneRenderStream;
-#[cfg(feature = "available")]
-use crate::events::streams::PaneLineStream;
 use crate::events::streams::{PaneOutputStart, PaneOutputStream};
-#[cfg(feature = "available")]
-use crate::handles::split::SplitDirection;
 use crate::transport::TransportClient;
-#[cfg(feature = "available")]
-use crate::{
-    ArmedWait, CollectedPaneOutput, PaneExitState, PaneTextMatch, ProcessSpec,
-    VisibleTextExpectation,
-};
 use crate::{
     InfoSnapshot, PaneId, PaneRef, PaneSnapshot, Result, TerminalEndpoint, TerminalError,
     TerminalSizeSpec,
@@ -39,15 +26,6 @@ mod input;
 mod lifecycle;
 #[path = "pane/snapshot.rs"]
 mod snapshot;
-#[cfg(feature = "available")]
-#[path = "pane/spawn.rs"]
-mod spawn;
-#[cfg(feature = "available")]
-#[path = "pane/split.rs"]
-mod split;
-#[cfg(feature = "available")]
-#[path = "pane/split_builder.rs"]
-mod split_builder;
 #[path = "pane/target.rs"]
 mod target;
 #[path = "pane/title.rs"]
@@ -55,23 +33,10 @@ mod title;
 
 pub use capture_pane::{PaneCapture, PaneCaptureBuilder};
 use info::{current_pane_entry, current_pane_ref_for_id, pane_info_snapshot};
-#[cfg(feature = "available")]
 pub(crate) use info::{pane_info_snapshot_with_parents, session_info_snapshot};
-#[cfg(feature = "available")]
-use input::{cancel_copy_mode, scroll_history};
 use input::{resize_to_size, send_key, send_text};
 use lifecycle::close_pane;
-#[cfg(feature = "available")]
-use lifecycle::respawn_pane;
 use snapshot::pane_snapshot;
-#[cfg(feature = "available")]
-pub use spawn::PaneSpawnBuilder;
-#[cfg(feature = "available")]
-use split::split_pane;
-#[cfg(feature = "available")]
-pub use split_builder::PaneSplitBuilder;
-#[cfg(feature = "available")]
-pub(crate) use target::is_already_closed_pane_error;
 use title::{display_format, get_title, set_title};
 
 pub(crate) async fn resolve_pane_ref_for_id(
@@ -98,20 +63,6 @@ pub enum PaneCloseOutcome {
         /// The stale target consumed by the close call.
         target: PaneRef,
     },
-}
-
-/// Process and policy fields for [`Pane::respawn`].
-#[cfg(feature = "available")]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct PaneRespawnOptions {
-    /// Whether a running pane should be killed before respawning.
-    pub kill: bool,
-    /// Optional working-directory override for the new process.
-    pub start_directory: Option<PathBuf>,
-    /// Process argv and per-spawn environment overrides.
-    pub process: ProcessSpec,
-    /// Optional keep-dead-pane policy applied before respawn.
-    pub keep_alive_on_exit: Option<bool>,
 }
 
 /// Opaque handle for one daemon pane slot.
@@ -241,11 +192,6 @@ impl Pane {
         }
     }
 
-    #[cfg(feature = "available")]
-    pub(crate) const fn is_stable_id(&self) -> bool {
-        self.stable_id.is_some()
-    }
-
     pub(crate) async fn current_target(&self) -> Result<PaneRef> {
         if self.is_generation_guarded() {
             return Err(TerminalError::unsupported(
@@ -276,12 +222,6 @@ impl Pane {
     }
 }
 
-#[cfg(feature = "available")]
-#[path = "../available/pane/automation.rs"]
-mod available_automation;
-#[cfg(feature = "available")]
-#[path = "../available/pane/control.rs"]
-mod available_control;
 #[path = "pane/berth.rs"]
 mod berth_api;
 

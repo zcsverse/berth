@@ -1,13 +1,14 @@
 "use client"
 
 import { useState } from "react"
-import { CircleAlert, Info, X, Trash2 } from "lucide-react"
+import { Bell, CircleAlert, Info, TriangleAlert, X, Trash2 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import {
   useAppUiStore,
   type AlertLevel,
   type AlertAction,
 } from "@/stores/app-ui-store"
+import { Button } from "@/components/ui/button"
 import {
   Popover,
   PopoverContent,
@@ -20,8 +21,6 @@ import { openUrl } from "@/lib/platform"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { requestAgentLaunch } from "@/stores/agent-launch-store"
 import { AGENT_LABELS, type AgentType } from "@/lib/types"
-import { useAttentionCount } from "@/lib/terminal/agent-panes"
-import { StatusBarAttention } from "@/components/layout/status-bar/status-bar-attention"
 
 const KNOWN_AGENT_TYPES = new Set<AgentType>(
   Object.keys(AGENT_LABELS) as AgentType[]
@@ -57,12 +56,12 @@ function parseOpenAgentsSettingsPayload(payload: string): {
 
 function AlertLevelIcon({ level }: { level: AlertLevel }) {
   if (level === "info") {
-    return <Info className="h-3 w-3 shrink-0 text-muted-foreground" />
+    return <Info className="mt-0.5 size-3.5 shrink-0 text-info" />
   }
   if (level === "error") {
-    return <CircleAlert className="h-3 w-3 shrink-0 text-red-500" />
+    return <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-destructive" />
   }
-  return <CircleAlert className="h-3 w-3 shrink-0 text-yellow-500" />
+  return <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning" />
 }
 
 function AlertActionButton({ action }: { action: AlertAction }) {
@@ -103,12 +102,12 @@ function AlertActionButton({ action }: { action: AlertAction }) {
   )
 }
 
+/**
+ * 告警入口：桌面在活动栏底部，列表从右侧弹出；手机上侧栏是抽屉，入口在状态栏，列表从底部弹出。
+ */
 export function StatusBarAlerts({
-  hideWhenEmpty = false,
   className,
 }: {
-  /** 无告警且无待关注 Agent 时不渲染（用于移动端顶栏不占位）。 */
-  hideWhenEmpty?: boolean
   className?: string
 } = {}) {
   const t = useTranslations("Folder.statusBar.alerts")
@@ -116,44 +115,29 @@ export function StatusBarAlerts({
   const [sheetOpen, setSheetOpen] = useState(false)
   const alerts = useAppUiStore((state) => state.alerts)
   const hasAlerts = alerts.length > 0
-  // 只有错误 / 警告标红；Agent 需要关注标琥珀；普通提示只显示条数。
+  // 只有错误 / 警告标红；普通提示只显示条数。
   const hasProblems = alerts.some((alert) => alert.level !== "info")
-  const attention = useAttentionCount()
   const dismissAlert = useAppUiStore((state) => state.dismissAlert)
   const clearAll = useAppUiStore((state) => state.clearAlerts)
 
-  if (hideWhenEmpty && !hasAlerts && attention === 0) return null
-
-  const triggerClassName = cn(
-    "flex h-full items-center gap-1.5 shrink-0 transition-colors",
-    hasProblems
-      ? "text-red-500 hover:text-red-600"
-      : attention > 0
-        ? "text-amber-600 dark:text-amber-400"
-        : hasAlerts
-          ? "text-sidebar-foreground"
-          : "text-muted-foreground hover:text-foreground",
-    className
-  )
+  const label = hasAlerts ? `${t("title")} ${alerts.length}` : t("title")
 
   const body = (
     <>
       <div className="flex items-center justify-between mb-2">
         <span className="text-xs font-medium">{t("title")}</span>
-        {hasAlerts && (
+        {alerts.some((alert) => !alert.pending) && (
           <button
+            type="button"
             onClick={clearAll}
+            title={t("clearAll")}
+            aria-label={t("clearAll")}
             className="text-muted-foreground hover:text-foreground transition-colors"
           >
             <Trash2 className="h-3 w-3" />
           </button>
         )}
       </div>
-      {attention > 0 ? (
-        <div className="mb-2 text-xs">
-          <StatusBarAttention />
-        </div>
-      ) : null}
       {!hasAlerts ? (
         <div className="text-xs text-muted-foreground py-2">{t("empty")}</div>
       ) : (
@@ -179,12 +163,17 @@ export function StatusBarAlerts({
                   </div>
                 )}
               </div>
-              <button
-                onClick={() => dismissAlert(alert.id)}
-                className="shrink-0 opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 text-muted-foreground hover:text-foreground transition-opacity"
-              >
-                <X className="h-3 w-3" />
-              </button>
+              {alert.pending ? null : (
+                <button
+                  type="button"
+                  onClick={() => dismissAlert(alert.id)}
+                  title={t("dismiss")}
+                  aria-label={t("dismiss")}
+                  className="shrink-0 opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-foreground transition-opacity"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
           ))}
         </div>
@@ -198,15 +187,21 @@ export function StatusBarAlerts({
       <>
         <button
           type="button"
-          className={triggerClassName}
+          className={cn(
+            "flex h-full shrink-0 items-center gap-1.5 transition-colors",
+            hasProblems
+              ? "text-destructive"
+              : "text-muted-foreground hover:text-foreground",
+            className
+          )}
           title={t("title")}
-          aria-label={t("title")}
+          aria-label={label}
           onClick={() => setSheetOpen(true)}
         >
-          <CircleAlert className="size-4 shrink-0" />
-          {hasAlerts || attention > 0 ? (
-            <span className="font-mono text-[11px] font-semibold">
-              {alerts.length + attention}
+          <Bell className="size-4 shrink-0" />
+          {hasAlerts ? (
+            <span className="text-[11px] font-semibold tabular-nums">
+              {alerts.length}
             </span>
           ) : null}
         </button>
@@ -227,24 +222,37 @@ export function StatusBarAlerts({
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <button
-          className={triggerClassName}
+        <Button
+          variant="ghost"
+          size="icon"
+          className={cn(
+            "relative text-muted-foreground aria-expanded:bg-foreground/10 aria-expanded:text-foreground",
+            className
+          )}
           title={t("title")}
-          aria-label={t("title")}
+          aria-label={label}
         >
-          <CircleAlert className="size-4 shrink-0" />
-          {hasAlerts || attention > 0 ? (
-            <span className="font-mono text-[11px] font-semibold">
-              {alerts.length + attention}
+          <Bell className="size-[1.125rem]" />
+          {hasAlerts ? (
+            <span
+              data-alert-badge={hasProblems ? "problem" : "info"}
+              className={cn(
+                "absolute top-0.5 right-0.5 min-w-3.5 rounded-full px-[3px] text-center text-[9.5px] leading-[14px] font-semibold tabular-nums ring-2 ring-sidebar",
+                hasProblems
+                  ? "bg-destructive text-background"
+                  : "bg-muted-foreground text-background"
+              )}
+            >
+              {alerts.length}
             </span>
           ) : null}
-        </button>
+        </Button>
       </PopoverTrigger>
       <PopoverContent
         data-berth-status-alerts-content
-        side="top"
-        align="start"
-        className="w-96 p-3"
+        side="right"
+        align="end"
+        className="w-96 gap-0 p-3"
       >
         {body}
       </PopoverContent>

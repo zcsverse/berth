@@ -2,8 +2,8 @@
 
 默认都在本机做。只有用户点名另一台设备（或当前任务明确在那台上）才用下面的办法。
 
-1. 看有哪些设备、谁在线：`berth mesh status`（或 `berth_list` 带 `include: ["devices"]`）。名字按这里的写。
-2. 看它的终端：`berth terminal --device <设备> ls`；读和写用 `berth_terminal_capture`、`berth_terminal_send` 的 `device` 参数。
+1. 找设备、它上面的终端和项目：`berth_list` 带 `find`（如 `macmini claude`），结果里有下一步怎么调用。全部设备用 `include: ["devices"]`，资源占用看 `berth mesh status`。
+2. 读和写终端用 `berth_terminal_capture`、`berth_terminal_send`，`target` 直接写关键词（`macmini claude`）或 `macmini/项目:编号`，不必先找。
 3. 跑一条命令：`berth mesh exec --device <设备> -- <命令>`（非交互，默认 30 秒超时，用 `--timeout` 调）。对方装了 Berth，它的 `berth` 命令也能这样跑。
 4. 检查它的 Berth：`berth doctor --device <设备>`。
 

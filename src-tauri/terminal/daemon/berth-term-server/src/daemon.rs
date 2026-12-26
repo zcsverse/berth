@@ -1,7 +1,5 @@
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
-#[cfg(all(test, unix))]
-use std::fs;
 use std::io;
 #[cfg(windows)]
 use std::io::Read;
@@ -39,35 +37,12 @@ use crate::unix_socket::{
     ensure_parent_directory, indicates_stale_socket, remove_stale_socket_if_needed,
 };
 
-#[cfg(all(test, unix))]
-const FALLBACK_SOCKET_ROOT: &str = "/tmp";
-
 /// Computes the default Berth terminal daemon socket path.
 ///
 /// The path uses an terminal-specific per-user directory so it cannot collide with
 /// a real tmux server socket.
 pub fn default_socket_path() -> io::Result<PathBuf> {
     berth_term_ipc::default_endpoint().map(LocalEndpoint::into_path)
-}
-
-#[cfg(all(test, unix))]
-fn socket_root_from_env(tmpdir: Option<&std::ffi::OsStr>) -> io::Result<PathBuf> {
-    let tmpdir = tmpdir
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .into_iter();
-    let candidates = tmpdir.chain(std::iter::once(PathBuf::from(FALLBACK_SOCKET_ROOT)));
-
-    for candidate in candidates {
-        if let Ok(resolved) = fs::canonicalize(&candidate) {
-            return Ok(resolved);
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no suitable Berth terminal socket directory",
-    ))
 }
 
 /// Daemon configuration for a single Berth terminal server instance.

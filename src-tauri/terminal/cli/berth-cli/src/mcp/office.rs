@@ -6,22 +6,19 @@ use super::{req_str, skills};
 
 const GUIDE: &str = "office.md";
 
-/// 说明里只写参数形状；步骤与注意事项在 skill 的 `office.md`。
+/// 说明里写参数形状和最容易弄错的几条，不必先读文件；全部写法在 skill 的 `office.md`，参数不对时报错里给出。
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_office",
-        "description": format!(
-            "Inspect, read, edit or create .docx, .pptx and .xlsx files; only the elements you name change. Use this instead of Python or editing the XML.{}",
-            skills::read_first(GUIDE)
-        ),
+        "description": "Change an existing .docx, .pptx or .xlsx in place: only the elements you name change, everything else keeps its formatting. Prefer it over Python or XML edits for that; for just reading, or a new file with complex layout, your own tools are fine. Take element paths from `inspect`, put all changes in one `edit`: change text first, then insert, then delete from the end, since earlier ops shift later paths. Charts, comments, tracked changes, animations and merged cells: `officecli --help`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["inspect", "read", "edit", "create"], "description": "inspect: outline with element paths; read: text and formatting; edit: apply `ops` all or nothing; create: new file from `spec`." },
                 "path": { "type": "string", "description": "The file." },
                 "targetPath": { "type": "string", "description": "read: element path from inspect, e.g. /body/p[2], /slide[1]/shape[@id=2], /sheet[Sheet1]/cell[B3]." },
-                "ops": { "type": "array", "items": { "type": "object" }, "description": "edit, in order: set_text{path,text,format?} (text is the full new text; unchanged words keep their formatting), set_format{path,format}, insert_paragraph{afterPath?,text,heading?}, insert_table_row{tablePath,afterRow?,cells[]}, delete_node{path}, add_slide{afterSlide?,title?,body? string}, delete_slide{slide}, set_cell{path,value} (xlsx only). Each is {op: name, ...}." },
-                "spec": { "type": "object", "description": "create: {format: docx, title?, blocks} | {format: pptx, slides} | {format: xlsx, sheets}." },
+                "ops": { "type": "array", "items": { "type": "object" }, "description": "edit, in order: set_text{path,text,format?} (text is the full new text; unchanged words keep their formatting), set_format{path,format} (format: {bold,italic,fontSizePt,color: #RRGGBB,align}, whole paragraph), insert_paragraph{afterPath?,text,heading?}, insert_table_row{tablePath,afterRow?,cells[]}, delete_node{path}, add_slide{afterSlide?,title?,body? string}, delete_slide{slide}, set_cell{path,value} (xlsx only). Each is {op: name, ...}." },
+                "spec": { "type": "object", "description": "create: {format: docx, title?, blocks: [{type: heading, level, text} | {type: paragraph, text} | {type: table, rows: string[][]}]} | {format: pptx, slides: [{title, body: string[]}]} | {format: xlsx, sheets: [{name, rows: cell[][]}]}." },
                 "maxItems": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "inspect: default 200." },
                 "maxBytes": { "type": "integer", "minimum": 512, "maximum": 262144, "description": "inspect: default 32768." }
             },
@@ -51,14 +48,7 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
                     max_items: limit("maxItems", 2000, 1).unwrap_or(defaults.max_items),
                     max_bytes: limit("maxBytes", 256 * 1024, 512).unwrap_or(defaults.max_bytes),
                 };
-                office::inspect(&path, options).map(|found| {
-                    // 实测 agent 会略过工具说明里的指路直接改；改之前必看的是这份结果。
-                    let mut found = json!(found);
-                    if let Some(guide) = skills::path(GUIDE) {
-                        found["readBeforeEditing"] = json!(guide);
-                    }
-                    found
-                })
+                office::inspect(&path, options).map(|found| json!(found))
             }
             "read" => office::read(&path, super::opt_str(&args, "targetPath").as_deref()).map(|found| json!(found)),
             "edit" => office::edit(&path, &parse::<Vec<office::OfficeEditOp>>(&args, "ops")?).map(|done| json!(done)),

@@ -31,7 +31,7 @@ describe("workspace three-column layout ownership", () => {
       "utf8"
     )
 
-    expect(source).toContain("<AuxPanel present={auxOpen || auxAnimating} />")
+    expect(source).toContain("present={auxOpen || auxAnimating}")
     expect(auxSource).toContain("if (!mounted) return null")
     expect(auxSource).toContain("<TabBar")
     expect(auxSource).toMatch(/<WorkspacePaneContent\s+pane="conversation"/)

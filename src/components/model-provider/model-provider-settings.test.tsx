@@ -64,6 +64,14 @@ vi.mock("@/lib/model-provider", async (importOriginal) => {
   }
 })
 
+vi.mock("@/lib/transport/usage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport/usage")>()),
+  readProviderTokenTotals: async () => ({
+    "login:chatgpt": 1_500_000,
+    "provider:2": 2_000,
+  }),
+}))
+
 // 档位选项来自各 Agent tool.json 的 providerInjection.slots
 vi.mock("@/hooks/use-agent-profiles", () => ({
   useAgentProfiles: () => ({
@@ -599,5 +607,19 @@ describe("ModelProviderSettings key groups", () => {
     await user.click(screen.getByRole("button", { name: "Save" }))
     const cleared = mocks.updateModelProvider.mock.lastCall?.[0]
     expect(JSON.parse(cleared.discoveryJson)).not.toHaveProperty("viaProxy")
+  })
+
+  it("账号与 API 都在列表里显示近 7 天总量", async () => {
+    mocks.listModelProviders.mockResolvedValue([relay, groupedProvider])
+    renderPage()
+    expect(
+      await screen.findByLabelText("1.5M tokens in the last 7 days")
+    ).toBeInTheDocument()
+    expect(
+      await screen.findByLabelText("2K tokens in the last 7 days")
+    ).toBeInTheDocument()
+    expect(screen.getAllByLabelText(/tokens in the last 7 days/)).toHaveLength(
+      2
+    )
   })
 })

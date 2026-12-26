@@ -13,6 +13,7 @@ import {
 } from "react"
 import { CornerDownLeft, Delete, Keyboard, X } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { useTouchPrimary } from "@/hooks/use-touch-primary"
 import { updateBrowserTabMeta } from "./browser-actions"
 
 /** 判定为轻触点击而非拖动滚动的最大位移（像素）。 */
@@ -175,7 +176,7 @@ export function RemoteBrowserCanvas({
 }: RemoteBrowserCanvasProps) {
   const t = useTranslations("Browser")
   const [error, setError] = useState<string | null>(null)
-  const [isTouchDevice, setIsTouchDevice] = useState(false)
+  const isTouchDevice = useTouchPrimary()
   const [touchInputOpen, setTouchInputOpen] = useState(false)
   const [touchInputText, setTouchInputText] = useState("")
 
@@ -211,15 +212,6 @@ export function RemoteBrowserCanvas({
     lastY: number
     moved: boolean
   } | null>(null)
-
-  useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return
-    const mq = window.matchMedia("(pointer: coarse)")
-    const sync = () => setIsTouchDevice(mq.matches)
-    sync()
-    mq.addEventListener?.("change", sync)
-    return () => mq.removeEventListener?.("change", sync)
-  }, [])
 
   const sendControl = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current

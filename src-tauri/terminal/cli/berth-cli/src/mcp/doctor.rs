@@ -8,10 +8,7 @@ use crate::doctor;
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_doctor",
-        "description": format!(
-            "Find out why Berth itself misbehaves, is slow or looks wrong: check its state and window, trace what happened around a click, a command or a moment, or see what it is doing right now. Or prepare a bug report for its developers. Reporting only opens a prefilled page; the user submits it.{}",
-            skills::read_first("doctor.md")
-        ),
+        "description": "Find out why Berth itself misbehaves, is slow or looks wrong: check its state and window, trace what happened around a click, a command or a moment, or see what it is doing right now. Or prepare a bug report for its developers. Reporting only opens a prefilled page; the user submits it. Never put conversation text, file contents, secrets or project names in a report.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -38,15 +35,20 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
         gui: opt_str(args, "gui").map(Into::into),
         no_ui: false,
     };
+    // 结果大多一看就懂；看不懂时才需要读说明。
+    let explained = |text: String| match skills::path("doctor.md") {
+        Some(path) => format!("{text}\n\nHow to read this, if unclear: {}", path.display()),
+        None => text,
+    };
     match req_str(args, "action")?.as_str() {
         "trace" => {
             let filter = doctor::Filter { find: opt_str(args, "find"), min_ms: args["min_ms"].as_u64() };
-            doctor::trace(options, filter).await.map_err(|error| error.message)
+            doctor::trace(options, filter).await.map(explained).map_err(|error| error.message)
         }
-        "state" => doctor::state(options, opt_str(args, "find")).await.map_err(|error| error.message),
+        "state" => doctor::state(options, opt_str(args, "find")).await.map(explained).map_err(|error| error.message),
         "check" => {
             let report = doctor::check(options).await.map_err(|error| error.message)?;
-            Ok(report.render())
+            Ok(explained(report.render()))
         }
         "report" => {
             let issue = doctor::report::Issue {

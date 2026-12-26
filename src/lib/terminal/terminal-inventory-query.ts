@@ -2,6 +2,11 @@
 
 import { useSyncExternalStore } from "react"
 import { listTerminalSessions } from "@/lib/api"
+import {
+  HOST_EVENTS_LOST_EVENT,
+  HOST_REPLACED_EVENT,
+  subscribeLocalAppEvent,
+} from "@/lib/desktop/platform"
 import { subscribe } from "@/lib/platform"
 import { useDeviceSnapshotStore, type NodeOverview } from "@/lib/devices"
 import {
@@ -56,8 +61,25 @@ interface InventoryRead {
   authoritativeDevices: readonly number[]
 }
 
+/** 一轮读取。`local`：本机先读完时的清单（设备部分沿用上一轮、不作准），设备已一起读完或本机失败为 null。 */
+interface InventoryRound {
+  local: Promise<InventoryRead | null>
+  full: Promise<InventoryRead>
+  /** 刚在这一刻发起：同一刻收到的变化它都读得到。 */
+  fresh: boolean
+}
+
 /** Coalesce overlapping low-level API calls, without persistent stale caching. */
-let inFlight: Promise<InventoryRead> | null = null
+let inFlight: InventoryRound | null = null
+
+// 两轮可能重叠（见 `rereadInventoryAfterChange`）：本机与设备各留序号最大的一次结果，旧的一轮不盖新的。
+let roundSeq = 0
+let latestLocal = { seq: 0, descriptors: EMPTY_TERMINAL_INVENTORY }
+let latestDevices = {
+  seq: 0,
+  descriptors: EMPTY_TERMINAL_INVENTORY,
+  authoritative: NO_DEVICES,
+}
 
 function sameDescriptor(
   left: TerminalDescriptor,
@@ -184,18 +206,26 @@ let inventoryChangedFeed = false
 
 /**
  * termd 清单变化推送（本机生命周期、各设备转发）：任何入口关闭 / 新建、进程退出都即时重读，
- * 不靠各关闭入口各自刷新。正在读的那一轮可能早于这次变化：读完再读一轮。
+ * 不靠各关闭入口各自刷新。
  */
 function ensureInventoryChangedFeed(): void {
   if (inventoryChangedFeed) return
   inventoryChangedFeed = true
-  const refresh = () => {
-    const run = () => void refreshTerminalInventory().catch(() => {})
-    if (inFlight) void inFlight.then(run, run)
-    else run()
-  }
+  const refresh = () =>
+    rereadInventoryAfterChange(
+      () => void refreshTerminalInventory().catch(() => {})
+    )
   void subscribe(TERMINAL_INVENTORY_CHANGED_EVENT, refresh).catch(() => {})
   subscribeDevices(TERMINAL_INVENTORY_CHANGED_EVENT, refresh, false)
+  onHostEventsMissed(refresh)
+}
+
+/** 本机或设备有通知没收到（断线太久、宿主换了一个）：清单与状态都要重读，不能等下一次变化。 */
+export function onHostEventsMissed(handler: () => void): () => void {
+  return subscribeLocalAppEvent(({ event }) => {
+    if (event === HOST_EVENTS_LOST_EVENT || event === HOST_REPLACED_EVENT)
+      handler()
+  })
 }
 
 /**
@@ -232,39 +262,83 @@ function ensureNodeTerminalFeed(): void {
 
 /**
  * Coalesces concurrent inventory reads into a single in-flight request.
- * Additional callers receive the same Promise. Failures release the slot so
+ * Additional callers receive the same round. Failures release the slot so
  * the next caller retries a fresh request.
  */
-function readInventory(): Promise<InventoryRead> {
+function readInventory(): InventoryRound {
   if (inFlight) return inFlight
   ensureNodeTerminalFeed()
 
   // 本机终端 + 各设备终端清单（本机身份，`transport/device.ts`）：所有终端界面读同一份清单。
   // 对方设备拿不到时只影响它自己（不作准），本机清单失败才算整轮失败。
-  const promise = Promise.all([
-    listTerminalSessions(),
-    listDeviceTerminals(deviceOnline).catch(() => ({
-      descriptors: [] as TerminalDescriptor[],
-      authoritative: [] as number[],
-    })),
-  ])
-    .then(([local, devices]) => ({
-      descriptors: [...local, ...devices.descriptors],
-      authoritativeDevices: devices.authoritative,
+  const seq = ++roundSeq
+  let devicesDone = false
+  const localRead = listTerminalSessions().then((descriptors) => {
+    if (seq > latestLocal.seq) latestLocal = { seq, descriptors }
+  })
+  const devicesRead = listDeviceTerminals(deviceOnline)
+    .catch(() => ({
+      descriptors: EMPTY_TERMINAL_INVENTORY,
+      authoritative: NO_DEVICES,
     }))
-    .finally(() => {
-      // Identity-safe cleanup: a later request must not be clobbered by an older
-      // Promise's finally callback.
-      if (inFlight === promise) inFlight = null
+    .then((devices) => {
+      devicesDone = true
+      if (seq > latestDevices.seq) latestDevices = { seq, ...devices }
     })
-
-  inFlight = promise
-  return promise
+  const combined = (authoritativeDevices: readonly number[]) => ({
+    descriptors: [...latestLocal.descriptors, ...latestDevices.descriptors],
+    authoritativeDevices,
+  })
+  const round: InventoryRound = {
+    // 上一轮的设备清单可能缺刚开的终端：不作准，不能据此关 tab。
+    local: localRead.then(
+      () => (devicesDone ? null : combined(NO_DEVICES)),
+      () => null
+    ),
+    full: Promise.all([localRead, devicesRead])
+      .then(() => combined(latestDevices.authoritative))
+      .finally(() => {
+        // Identity-safe cleanup: a later request must not be clobbered by an older
+        // Promise's finally callback.
+        if (inFlight === round) inFlight = null
+      }),
+    fresh: true,
+  }
+  queueMicrotask(() => {
+    round.fresh = false
+  })
+  inFlight = round
+  return round
 }
 
-/** Low-level read of the combined inventory; does not cache or publish. */
-export function fetchTerminalInventory(): Promise<TerminalDescriptor[]> {
-  return readInventory().then((read) => read.descriptors)
+/**
+ * 收到变化推送后重读。正在读的一轮可能早于这次变化：本机部分读完就另起一轮，不等卡住的设备；
+ * 设备部分读完再读一次，补上那台设备自己的变化。同一次变化会唤醒几处界面：都用刚发起的那一轮，不各读一遍。
+ */
+export function rereadInventoryAfterChange(read: () => void): void {
+  const round = inFlight
+  if (!round || round.fresh) {
+    read()
+    return
+  }
+  void round.local.then(() => {
+    if (inFlight === round) inFlight = null
+    read()
+  })
+  void round.full.then(read, () => {})
+}
+
+/**
+ * Low-level read of the combined inventory; does not cache or publish.
+ * `onLocal`：设备还没读完时先给一次本机的新清单。
+ */
+export function fetchTerminalInventory(
+  onLocal?: (descriptors: TerminalDescriptor[]) => void
+): Promise<TerminalDescriptor[]> {
+  const round = readInventory()
+  if (onLocal)
+    void round.local.then((read) => read && onLocal(read.descriptors))
+  return round.full.then((read) => read.descriptors)
 }
 
 /** Refresh the shared snapshot and return its stable published array. */
@@ -283,7 +357,18 @@ export async function refreshTerminalInventory(): Promise<
     })
   }
   try {
-    const read = await readInventory()
+    const round = readInventory()
+    // 本机清单先发布：一台设备卡住时，本机终端不跟着等。
+    void round.local.then((read) => {
+      if (!read || generation !== snapshotGeneration) return
+      publishState({
+        ...read,
+        status: "ready",
+        hasSuccessfulSnapshot: true,
+        error: null,
+      })
+    })
+    const read = await round.full
     if (generation !== snapshotGeneration) return snapshot
     publishState({
       ...read,
@@ -314,4 +399,10 @@ export function _resetTerminalInventoryQuery(): void {
   snapshot = EMPTY_TERMINAL_INVENTORY
   queryState = EMPTY_TERMINAL_INVENTORY_STATE
   inFlight = null
+  latestLocal = { seq: roundSeq, descriptors: EMPTY_TERMINAL_INVENTORY }
+  latestDevices = {
+    seq: roundSeq,
+    descriptors: EMPTY_TERMINAL_INVENTORY,
+    authoritative: NO_DEVICES,
+  }
 }

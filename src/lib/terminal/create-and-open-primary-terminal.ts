@@ -112,14 +112,6 @@ export function tabFromDescriptor(
   }
 }
 
-/** 切到这个终端的 tab；还没有 tab 就打开一个。 */
-export function focusTerminalTab(desc: TerminalDescriptor): void {
-  const tabs = useTabStore.getState()
-  const tabId = `terminal:${desc.terminalId}`
-  if (tabs.rawTabs.some((item) => item.id === tabId)) tabs.switchTab(tabId)
-  else tabs.openTerminalTab(tabFromDescriptor(desc), true)
-}
-
 /**
  * 将 daemon descriptor 映射为 Tab；调用方可显式传入 UI display scope。
  *

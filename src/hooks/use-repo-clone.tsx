@@ -1,13 +1,12 @@
 "use client"
 
-import { useCallback, useRef, useState } from "react"
+import { useCallback, useState } from "react"
 import { useTranslations } from "next-intl"
 import { cloneRepository, openFolderInWorkspace } from "@/lib/api"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
-import { isLocalDesktop, openFileDialog } from "@/lib/platform"
 import { useGitCredential } from "@/contexts/git-credential-context"
-import { DirectoryBrowserDialog } from "@/components/shared/directory-browser-dialog"
+import { useDirectoryPicker } from "@/hooks/use-directory-picker"
 
 /** 上次 clone 的目标目录，重启后沿用（键名沿用内置发现时期，记住的目录不丢）。 */
 const TARGET_DIR_KEY = "github:clone-target-dir"
@@ -40,8 +39,7 @@ export function useRepoClone() {
   const t = useTranslations("RepoClone")
   const { withCredentialRetry } = useGitCredential()
   const [targetDir, setTargetDirState] = useState(loadTargetDir)
-  const [browserOpen, setBrowserOpen] = useState(false)
-  const pickResolver = useRef<((dir: string | null) => void) | null>(null)
+  const { pick, dialog } = useDirectoryPicker()
 
   const setTargetDir = useCallback((dir: string) => {
     try {
@@ -52,32 +50,12 @@ export function useRepoClone() {
     setTargetDirState(dir)
   }, [])
 
-  const settlePick = useCallback((dir: string | null) => {
-    pickResolver.current?.(dir)
-    pickResolver.current = null
-  }, [])
-
-  const pickTargetDir = useCallback(async (): Promise<string | null> => {
-    if (isLocalDesktop()) {
-      const selected = await openFileDialog({
-        directory: true,
-        multiple: false,
-      })
-      const dir = Array.isArray(selected) ? selected[0] : selected
-      if (dir) setTargetDir(dir)
-      return dir ?? null
-    }
-    return new Promise((resolve) => {
-      pickResolver.current = resolve
-      setBrowserOpen(true)
-    })
-  }, [setTargetDir])
-
   const clone = useCallback(
     async (url: string, options?: { pickDirectory?: boolean }) => {
-      const base =
-        !options?.pickDirectory && targetDir ? targetDir : await pickTargetDir()
+      const remembered = options?.pickDirectory ? "" : targetDir
+      const base = remembered || (await pick())
       if (!base) return
+      setTargetDir(base)
       const fullPath = `${base.replace(/\/+$/, "")}/${repoDirName(url)}`
       try {
         await withCredentialRetry(
@@ -99,21 +77,7 @@ export function useRepoClone() {
         }
       }
     },
-    [withCredentialRetry, targetDir, pickTargetDir, t]
-  )
-
-  const dialog = (
-    <DirectoryBrowserDialog
-      open={browserOpen}
-      onOpenChange={(open) => {
-        setBrowserOpen(open)
-        if (!open) settlePick(null)
-      }}
-      onSelect={(path) => {
-        setTargetDir(path)
-        settlePick(path)
-      }}
-    />
+    [withCredentialRetry, targetDir, pick, setTargetDir, t]
   )
 
   return { targetDir, clone, dialog }

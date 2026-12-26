@@ -9,8 +9,7 @@
 use std::fmt::Debug;
 
 use berth_term_sdk::{
-    PaneLagNotice, PaneLineItem, PaneLineStream, PaneOutputChunk, PaneOutputStart,
-    PaneOutputStream, PaneRecentOutput, PaneRenderStream, RenderUpdate,
+    PaneLagNotice, PaneOutputChunk, PaneOutputStart, PaneOutputStream, PaneRecentOutput,
 };
 
 fn assert_send<T: Send>() {}
@@ -23,17 +22,9 @@ fn pane_output_stream_public_types_are_send_static_and_debuggable() {
     assert_static::<PaneOutputStream>();
     assert_debug::<PaneOutputStream>();
 
-    assert_send::<PaneLineStream>();
-    assert_static::<PaneLineStream>();
-    assert_debug::<PaneLineStream>();
-
     assert_send::<PaneOutputChunk>();
     assert_static::<PaneOutputChunk>();
     assert_debug::<PaneOutputChunk>();
-
-    assert_send::<PaneLineItem>();
-    assert_static::<PaneLineItem>();
-    assert_debug::<PaneLineItem>();
 
     assert_send::<PaneLagNotice>();
     assert_static::<PaneLagNotice>();
@@ -46,12 +37,4 @@ fn pane_output_stream_public_types_are_send_static_and_debuggable() {
     assert_send::<PaneOutputStart>();
     assert_static::<PaneOutputStart>();
     assert_debug::<PaneOutputStart>();
-
-    assert_send::<PaneRenderStream>();
-    assert_static::<PaneRenderStream>();
-    assert_debug::<PaneRenderStream>();
-
-    assert_send::<RenderUpdate>();
-    assert_static::<RenderUpdate>();
-    assert_debug::<RenderUpdate>();
 }

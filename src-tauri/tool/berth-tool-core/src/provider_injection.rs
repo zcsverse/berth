@@ -180,6 +180,35 @@ impl DiscoveryConfig {
     }
 }
 
+/// 工具包是否声明自带用量上报（`contributes.agent.telemetry`）：已声明时代理不再旁路记账，避免重复计数。
+pub fn has_telemetry(extension: Option<&serde_json::Value>) -> bool {
+    extension.is_some_and(|extension| extension.get("telemetry").is_some())
+}
+
+/// 用量归属：选了服务商记到该档案，否则记到工具包声明的首个登录；两者都没有则不上报。
+pub fn telemetry_provider_key(
+    extension: Option<&serde_json::Value>,
+    provider_id: Option<i32>,
+) -> Option<String> {
+    if let Some(id) = provider_id {
+        return Some(format!("provider:{id}"));
+    }
+    let login = extension?.pointer("/logins/0/id")?.as_str()?.trim();
+    (!login.is_empty()).then(|| format!("login:{login}"))
+}
+
+/// 交给 launch.js 的会话级用量上报参数（GUI 与 CLI 启动共用）。
+pub fn telemetry_args(endpoint: String, token: String, provider_key: String) -> Vec<String> {
+    vec![
+        "--berth-telemetry-endpoint".to_owned(),
+        endpoint,
+        "--berth-telemetry-token".to_owned(),
+        token,
+        "--berth-telemetry-provider".to_owned(),
+        provider_key,
+    ]
+}
+
 /// 档案是否开启「经 Berth 代理」（`discovery_json.viaProxy`）。
 pub fn via_proxy(discovery_json: Option<&str>) -> bool {
     DiscoveryConfig::parse(discovery_json).via_proxy
@@ -1081,5 +1110,21 @@ mod tests {
             "agentType": "pi", "apis": ["anthropic", "openai-response", "bogus"]}}))
         .unwrap();
         assert_eq!(spec.apis.unwrap(), ["anthropic", "openai-responses"]);
+    }
+
+    #[test]
+    fn telemetry_attribution_prefers_provider_then_first_login() {
+        let extension = serde_json::json!({"logins": [{"id": "xai"}], "telemetry": {}});
+        assert_eq!(
+            telemetry_provider_key(Some(&extension), Some(7)).as_deref(),
+            Some("provider:7")
+        );
+        assert_eq!(
+            telemetry_provider_key(Some(&extension), None).as_deref(),
+            Some("login:xai")
+        );
+        assert_eq!(telemetry_provider_key(Some(&serde_json::json!({})), None), None);
+        assert!(has_telemetry(Some(&extension)));
+        assert!(!has_telemetry(None));
     }
 }

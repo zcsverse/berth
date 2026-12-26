@@ -12,52 +12,7 @@ use crate::event_bridge::EventEmitter;
 use crate::git::repo::ensure_git_repo;
 use crate::models::GitCredentials;
 
-async fn prepare_remote_git_cmd(
-    cmd: &mut tokio::process::Command,
-    repo_path: &str,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-    data_dir: &std::path::Path,
-) {
-    prepare_remote_git_cmd_with_remote(cmd, repo_path, None, credentials, db, data_dir).await;
-}
-
-/// Same as `prepare_remote_git_cmd` but allows specifying a remote name
-/// to match credentials against the correct remote URL.
-async fn prepare_remote_git_cmd_with_remote(
-    cmd: &mut tokio::process::Command,
-    repo_path: &str,
-    remote_name: Option<&str>,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-    data_dir: &std::path::Path,
-) {
-    cmd.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
-
-    if let Some(creds) = credentials {
-        // Explicit credentials provided (e.g. from credential dialog)
-        if let Ok(askpass) = crate::git::credential::ensure_askpass_script(data_dir) {
-            crate::git::credential::inject_credentials(
-                cmd,
-                &creds.username,
-                &creds.password,
-                &askpass,
-            );
-        }
-    } else {
-        // Fall back to stored accounts, matching against the specified remote
-        crate::git::credential::try_inject_for_repo_remote(
-            cmd,
-            repo_path,
-            remote_name,
-            &db.conn,
-            data_dir,
-        )
-        .await;
-    }
-}
-
-/// Same as `prepare_remote_git_cmd` but for clone (URL only, no repo yet).
+/// 给克隆命令挂上凭据（只有地址，还没有仓库）。
 async fn prepare_remote_git_cmd_for_url(
     cmd: &mut tokio::process::Command,
     clone_url: &str,
@@ -79,40 +34,6 @@ async fn prepare_remote_git_cmd_for_url(
     } else {
         crate::git::credential::try_inject_for_url(cmd, clone_url, &db.conn, data_dir).await;
     }
-}
-
-/// Classify a git remote command error, detecting authentication failures.
-fn classify_remote_git_error(operation: &str, stderr: &[u8]) -> AppCommandError {
-    let msg = String::from_utf8_lossy(stderr).trim().to_string();
-    tracing::error!("[GIT_CMD] {} failed, stderr: {}", operation, msg);
-    let lower = msg.to_lowercase();
-
-    if lower.contains("authentication failed")
-        || lower.contains("invalid credentials")
-        || lower.contains("could not read username")
-        || lower.contains("could not read password")
-        || lower.contains("logon failed")
-        || lower.contains("terminal prompts disabled")
-        || lower.contains("the requested url returned error: 401")
-        || lower.contains("the requested url returned error: 403")
-        || lower.contains("http basic: access denied")
-    {
-        return AppCommandError::authentication_failed(format!(
-            "git {operation}: authentication failed. Configure a GitHub account in Settings → Version Control."
-        ))
-        .with_detail(msg);
-    }
-
-    if lower.contains("could not resolve host")
-        || lower.contains("unable to access")
-        || lower.contains("connection refused")
-        || lower.contains("network is unreachable")
-    {
-        return AppCommandError::network(format!("git {operation}: network error"))
-            .with_detail(msg);
-    }
-
-    AppCommandError::external_command(format!("git {operation} failed"), msg)
 }
 
 #[derive(Debug, Serialize)]
@@ -143,65 +64,9 @@ pub struct WorktreeResolution {
 }
 
 #[derive(Debug, Serialize)]
-pub struct GitConflictInfo {
-    pub has_conflicts: bool,
-    pub conflicted_files: Vec<String>,
-    pub operation: String,
-    pub upstream_commit: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitPullResult {
-    pub updated_files: usize,
-    pub conflict: Option<GitConflictInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitPushResult {
-    pub pushed_commits: usize,
-    pub upstream_set: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitPushInfo {
-    pub branch: String,
-    pub remotes: Vec<GitRemote>,
-    pub tracking_remote: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitMergeResult {
-    pub merged_commits: usize,
-    pub conflict: Option<GitConflictInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitRebaseResult {
-    pub message: String,
-    pub conflict: Option<GitConflictInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitConflictFileVersions {
-    pub base: String,
-    pub ours: String,
-    pub theirs: String,
-    pub merged: String,
-}
-
-#[derive(Debug, Serialize)]
 pub struct GitCommitResult {
     pub committed_files: usize,
     pub hash: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GitStashEntry {
-    pub index: usize,
-    pub message: String,
-    pub branch: String,
-    pub date: String,
-    pub ref_name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,13 +79,6 @@ pub struct GitRemote {
 struct GitCommitSucceededEvent {
     folder_id: i32,
     committed_files: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct GitPushSucceededEvent {
-    folder_id: i32,
-    pushed_commits: usize,
-    upstream_set: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -261,52 +119,9 @@ fn count_non_empty_lines(content: &str) -> usize {
         .count()
 }
 
-fn parse_count_from_output(stdout: &[u8]) -> Option<usize> {
-    String::from_utf8_lossy(stdout).trim().parse::<usize>().ok()
-}
-
 pub fn git_command_error(operation: &str, stderr: &[u8]) -> AppCommandError {
     let stderr = String::from_utf8_lossy(stderr).trim().to_string();
     AppCommandError::external_command(format!("git {operation} failed"), stderr)
-}
-
-pub(crate) async fn detect_conflicts(path: &str) -> Result<Vec<String>, AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["-c", "core.quotePath=false"])
-        .args(["diff", "--name-only", "--diff-filter=U"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Ok(vec![]);
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(unquote_git_path)
-        .filter(|l| !l.is_empty())
-        .collect())
-}
-
-async fn get_head_hash(path: &str) -> Result<Option<String>, AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Ok(None);
-    }
-
-    let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if head.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(head))
 }
 
 async fn count_files_in_commit(path: &str, commit: &str) -> Result<usize, AppCommandError> {
@@ -324,90 +139,6 @@ async fn count_files_in_commit(path: &str, commit: &str) -> Result<usize, AppCom
     Ok(count_non_empty_lines(&String::from_utf8_lossy(
         &output.stdout,
     )))
-}
-
-async fn count_changed_files_between(
-    path: &str,
-    base: &str,
-    head: &str,
-) -> Result<usize, AppCommandError> {
-    let range = format!("{}..{}", base, head);
-    let output = crate::platform::process::tokio_command("git")
-        .args(["diff", "--name-only", &range])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("diff", &output.stderr));
-    }
-
-    Ok(count_non_empty_lines(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
-}
-
-async fn estimate_push_commit_count(path: &str) -> usize {
-    let upstream_ahead = crate::platform::process::tokio_command("git")
-        .args(["rev-list", "--count", "@{push}..HEAD"])
-        .current_dir(path)
-        .timed_output()
-        .await;
-    if let Ok(output) = upstream_ahead {
-        if output.status.success() {
-            if let Some(count) = parse_count_from_output(&output.stdout) {
-                return count;
-            }
-        }
-    }
-
-    let branch_output = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(path)
-        .timed_output()
-        .await;
-    let Ok(branch_output) = branch_output else {
-        return 0;
-    };
-    if !branch_output.status.success() {
-        return 0;
-    }
-
-    let branch = String::from_utf8_lossy(&branch_output.stdout)
-        .trim()
-        .to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        return 0;
-    }
-
-    let remote_key = format!("branch.{}.remote", branch);
-    let remote_output = crate::platform::process::tokio_command("git")
-        .args(["config", "--get", &remote_key])
-        .current_dir(path)
-        .timed_output()
-        .await;
-    let remote = remote_output
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "origin".to_string());
-
-    let remote_arg = format!("--remotes={}", remote);
-    let output = crate::platform::process::tokio_command("git")
-        .args(["rev-list", "--count", "HEAD", "--not", &remote_arg])
-        .current_dir(path)
-        .timed_output()
-        .await;
-    let Ok(output) = output else {
-        return 0;
-    };
-    if !output.status.success() {
-        return 0;
-    }
-
-    parse_count_from_output(&output.stdout).unwrap_or(0)
 }
 
 pub async fn clone_repository(
@@ -626,341 +357,6 @@ pub async fn get_git_branch(path: String) -> Result<Option<String>, AppCommandEr
     Ok(resolve_git_head(&path).await?.branch)
 }
 
-pub async fn git_init(path: String) -> Result<(), AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["init"])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("init", &output.stderr));
-    }
-    Ok(())
-}
-
-pub async fn git_pull(
-    path: &str,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-    data_dir: &std::path::Path,
-) -> Result<GitPullResult, AppCommandError> {
-    let head_before = get_head_hash(path).await?;
-
-    // Step 1: fetch from remote
-    let mut fetch_cmd = crate::platform::process::tokio_command("git");
-    fetch_cmd.args(["fetch"]).current_dir(path);
-    prepare_remote_git_cmd(&mut fetch_cmd, path, credentials, db, data_dir).await;
-
-    let fetch_output = fetch_cmd.timed_output().await.map_err(AppCommandError::io)?;
-
-    if !fetch_output.status.success() {
-        return Err(classify_remote_git_error("fetch", &fetch_output.stderr));
-    }
-
-    // Step 2: check if upstream exists
-    let upstream_check = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "@{u}"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !upstream_check.status.success() {
-        return Ok(GitPullResult {
-            updated_files: 0,
-            conflict: None,
-        });
-    }
-    let upstream_commit = String::from_utf8_lossy(&upstream_check.stdout)
-        .trim()
-        .to_string();
-
-    // Step 3: check if we can fast-forward
-    let merge_base = crate::platform::process::tokio_command("git")
-        .args(["merge-base", "HEAD", "@{u}"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-    let head_hash = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    let base_hash = String::from_utf8_lossy(&merge_base.stdout)
-        .trim()
-        .to_string();
-    let current_head = String::from_utf8_lossy(&head_hash.stdout)
-        .trim()
-        .to_string();
-
-    if base_hash == current_head {
-        let ff_output = crate::platform::process::tokio_command("git")
-            .args(["merge", "--ff-only", "@{u}"])
-            .current_dir(path)
-            .timed_output()
-            .await
-            .map_err(AppCommandError::io)?;
-
-        if !ff_output.status.success() {
-            return Err(git_command_error("merge --ff-only", &ff_output.stderr));
-        }
-    } else {
-        let merge_output = crate::platform::process::tokio_command("git")
-            .args(["merge", "--no-commit", "@{u}"])
-            .current_dir(path)
-            .timed_output()
-            .await
-            .map_err(AppCommandError::io)?;
-
-        if !merge_output.status.success() {
-            let conflicted_files = detect_conflicts(path).await?;
-            if !conflicted_files.is_empty() {
-                let _ = crate::platform::process::tokio_command("git")
-                    .args(["merge", "--abort"])
-                    .current_dir(path)
-                    .timed_output()
-                    .await;
-
-                return Ok(GitPullResult {
-                    updated_files: 0,
-                    conflict: Some(GitConflictInfo {
-                        has_conflicts: true,
-                        conflicted_files,
-                        operation: "pull".to_string(),
-                        upstream_commit: Some(upstream_commit),
-                    }),
-                });
-            }
-            return Err(git_command_error("merge", &merge_output.stderr));
-        }
-
-        let commit_output = crate::platform::process::tokio_command("git")
-            .args(["commit", "--no-edit"])
-            .current_dir(path)
-            .timed_output()
-            .await
-            .map_err(AppCommandError::io)?;
-
-        if !commit_output.status.success() {
-            let stderr = String::from_utf8_lossy(&commit_output.stderr);
-            let stdout = String::from_utf8_lossy(&commit_output.stdout);
-            if !stderr.contains("nothing to commit") && !stdout.contains("nothing to commit") {
-                return Err(git_command_error("commit", &commit_output.stderr));
-            }
-        }
-    }
-
-    let head_after = get_head_hash(path).await?;
-    let updated_files = match (head_before.as_deref(), head_after.as_deref()) {
-        (Some(before), Some(after)) if before != after => {
-            count_changed_files_between(path, before, after).await?
-        }
-        (None, Some(after)) => count_files_in_commit(path, after).await?,
-        _ => 0,
-    };
-
-    Ok(GitPullResult {
-        updated_files,
-        conflict: None,
-    })
-}
-
-/// Start a merge with the upstream branch (used by merge workspace after pull conflict detection).
-/// This recreates the conflict state so that :1:, :2:, :3: stage entries are available.
-/// If `upstream_commit` is provided, merge against that specific commit instead of `@{u}`.
-pub async fn git_start_pull_merge(
-    path: String,
-    upstream_commit: Option<String>,
-) -> Result<(), AppCommandError> {
-    let target = upstream_commit.as_deref().unwrap_or("@{u}");
-    let output = crate::platform::process::tokio_command("git")
-        .args(["merge", "--no-commit", target])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    // It's expected to fail with conflicts — that's the point.
-    // We just need the merge state to be active so stage entries exist.
-    if !output.status.success() {
-        let conflicted_files = detect_conflicts(&path).await?;
-        if !conflicted_files.is_empty() {
-            return Ok(()); // Conflict state is now active — merge workspace can proceed
-        }
-        return Err(git_command_error("merge", &output.stderr));
-    }
-
-    Ok(())
-}
-
-pub async fn git_has_merge_head(path: String) -> Result<bool, AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "--verify", "MERGE_HEAD"])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-    Ok(output.status.success())
-}
-
-pub async fn git_fetch(
-    path: &str,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-    data_dir: &std::path::Path,
-) -> Result<String, AppCommandError> {
-    let mut cmd = crate::platform::process::tokio_command("git");
-    cmd.args(["fetch", "--all"]).current_dir(path);
-    prepare_remote_git_cmd(&mut cmd, path, credentials, db, data_dir).await;
-
-    let output = cmd.timed_output().await.map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(classify_remote_git_error("fetch --all", &output.stderr));
-    }
-    Ok(String::from_utf8_lossy(&output.stderr).trim().to_string())
-}
-
-pub async fn git_push_info(path: String) -> Result<GitPushInfo, AppCommandError> {
-    ensure_git_repo(&path)?;
-
-    // Get current branch name
-    let branch_output = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-    let branch = String::from_utf8_lossy(&branch_output.stdout)
-        .trim()
-        .to_string();
-
-    // Get tracking remote for current branch
-    let remote_key = format!("branch.{}.remote", branch);
-    let remote_output = crate::platform::process::tokio_command("git")
-        .args(["config", "--get", &remote_key])
-        .current_dir(&path)
-        .timed_output()
-        .await;
-    let tracking_remote = remote_output
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|v| !v.is_empty());
-
-    // Get all remotes
-    let remotes = git_list_remotes(path).await?;
-
-    Ok(GitPushInfo {
-        branch,
-        remotes,
-        tracking_remote,
-    })
-}
-
-pub async fn git_push(
-    data_dir: &std::path::Path,
-    emitter: &EventEmitter,
-    folder_id: Option<i32>,
-    path: &str,
-    remote: Option<&str>,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-) -> Result<GitPushResult, AppCommandError> {
-    let pushed_commits = estimate_push_commit_count(path).await;
-
-    let target_remote = remote.filter(|s| !s.is_empty()).unwrap_or("origin");
-
-    let branch_output = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-    let branch = String::from_utf8_lossy(&branch_output.stdout)
-        .trim()
-        .to_string();
-
-    let upstream_check = crate::platform::process::tokio_command("git")
-        .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .current_dir(path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    let current_upstream = if upstream_check.status.success() {
-        Some(
-            String::from_utf8_lossy(&upstream_check.stdout)
-                .trim()
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    let needs_set_upstream = match &current_upstream {
-        None => true,
-        Some(upstream) => !upstream.starts_with(&format!("{}/", target_remote)),
-    };
-
-    let output = if needs_set_upstream {
-        let mut cmd = crate::platform::process::tokio_command("git");
-        cmd.args(["push", "--set-upstream", target_remote, &branch])
-            .current_dir(path);
-        prepare_remote_git_cmd_with_remote(
-            &mut cmd,
-            path,
-            Some(target_remote),
-            credentials,
-            db,
-            data_dir,
-        )
-        .await;
-        cmd.timed_output().await.map_err(AppCommandError::io)?
-    } else {
-        let mut cmd = crate::platform::process::tokio_command("git");
-        cmd.args(["push", target_remote, &branch]).current_dir(path);
-        prepare_remote_git_cmd_with_remote(
-            &mut cmd,
-            path,
-            Some(target_remote),
-            credentials,
-            db,
-            data_dir,
-        )
-        .await;
-        cmd.timed_output().await.map_err(AppCommandError::io)?
-    };
-
-    if !output.status.success() {
-        return Err(classify_remote_git_error("push", &output.stderr));
-    }
-
-    let upstream_set = needs_set_upstream;
-
-    if let Some(folder_id) = folder_id {
-        crate::event_bridge::emit_event(
-            emitter,
-            "folder://git-push-succeeded",
-            GitPushSucceededEvent {
-                folder_id,
-                pushed_commits,
-                upstream_set,
-            },
-        );
-    }
-
-    Ok(GitPushResult {
-        pushed_commits,
-        upstream_set,
-    })
-}
-
 pub async fn git_new_branch(
     path: String,
     branch_name: String,
@@ -983,50 +379,6 @@ pub async fn git_new_branch(
 
     if !output.status.success() {
         return Err(git_command_error("checkout -b", &output.stderr));
-    }
-    Ok(())
-}
-
-pub async fn git_worktree_add(
-    path: String,
-    branch_name: String,
-    worktree_path: String,
-) -> Result<(), AppCommandError> {
-    // 校验分支是否已存在
-    let check = crate::platform::process::tokio_command("git")
-        .args([
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{}", branch_name),
-        ])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-    if check.status.success() {
-        return Err(
-            AppCommandError::already_exists("Branch already exists").with_detail(branch_name)
-        );
-    }
-
-    // 校验目录是否已存在
-    if std::path::Path::new(&worktree_path).exists() {
-        return Err(
-            AppCommandError::already_exists("Worktree directory already exists")
-                .with_detail(worktree_path),
-        );
-    }
-
-    // 执行 git worktree add -b <branch> <path>
-    let output = crate::platform::process::tokio_command("git")
-        .args(["worktree", "add", "-b", &branch_name, &worktree_path])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("worktree add", &output.stderr));
     }
     Ok(())
 }
@@ -1069,37 +421,6 @@ pub async fn git_reset(path: String, commit: String, mode: String) -> Result<(),
 
     Ok(())
 }
-
-pub async fn git_list_branches(path: String) -> Result<Vec<String>, AppCommandError> {
-    ensure_git_repo(&path)?;
-
-    let output = crate::platform::process::tokio_command("git")
-        .args(["branch", "--format=%(refname:short)"])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("branch", &output.stderr));
-    }
-
-    let branches = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    Ok(branches)
-}
-
-pub use super::conflicts::{
-    git_abort_operation, git_conflict_file_versions, git_continue_operation, git_list_conflicts,
-    git_resolve_conflict,
-};
-pub use super::stash::{
-    git_stash_apply, git_stash_clear, git_stash_drop, git_stash_list, git_stash_pop,
-    git_stash_push, git_stash_show,
-};
 
 pub async fn git_status(
     path: String,
@@ -1650,197 +971,6 @@ pub async fn git_list_remotes(path: String) -> Result<Vec<GitRemote>, AppCommand
     Ok(remotes)
 }
 
-pub async fn git_fetch_remote(
-    path: &str,
-    name: &str,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-    data_dir: &std::path::Path,
-) -> Result<String, AppCommandError> {
-    let mut cmd = crate::platform::process::tokio_command("git");
-    cmd.args(["fetch", name]).current_dir(path);
-    prepare_remote_git_cmd_with_remote(&mut cmd, path, Some(name), credentials, db, data_dir).await;
-
-    let output = cmd.timed_output().await.map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(classify_remote_git_error("fetch", &output.stderr));
-    }
-    Ok(String::from_utf8_lossy(&output.stderr).trim().to_string())
-}
-
-pub async fn git_add_remote(
-    path: String,
-    name: String,
-    url: String,
-) -> Result<(), AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["remote", "add", &name, &url])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("remote add", &output.stderr));
-    }
-    Ok(())
-}
-
-pub async fn git_remove_remote(path: String, name: String) -> Result<(), AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["remote", "remove", &name])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("remote remove", &output.stderr));
-    }
-    Ok(())
-}
-
-pub async fn git_set_remote_url(
-    path: String,
-    name: String,
-    url: String,
-) -> Result<(), AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["remote", "set-url", &name, &url])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("remote set-url", &output.stderr));
-    }
-    Ok(())
-}
-
-pub async fn git_merge(
-    path: String,
-    branch_name: String,
-) -> Result<GitMergeResult, AppCommandError> {
-    // Count commits to be merged before performing merge
-    let count_output = crate::platform::process::tokio_command("git")
-        .args(["rev-list", "--count", &format!("HEAD..{}", branch_name)])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    let merged_commits = if count_output.status.success() {
-        String::from_utf8_lossy(&count_output.stdout)
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let output = crate::platform::process::tokio_command("git")
-        .args(["merge", &branch_name])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        let conflicted_files = detect_conflicts(&path).await?;
-        if !conflicted_files.is_empty() {
-            return Ok(GitMergeResult {
-                merged_commits,
-                conflict: Some(GitConflictInfo {
-                    has_conflicts: true,
-                    conflicted_files,
-                    operation: "merge".to_string(),
-                    upstream_commit: None,
-                }),
-            });
-        }
-        return Err(git_command_error("merge", &output.stderr));
-    }
-    Ok(GitMergeResult {
-        merged_commits,
-        conflict: None,
-    })
-}
-
-pub async fn git_rebase(
-    path: String,
-    branch_name: String,
-) -> Result<GitRebaseResult, AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["rebase", &branch_name])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        let conflicted_files = detect_conflicts(&path).await?;
-        if !conflicted_files.is_empty() {
-            return Ok(GitRebaseResult {
-                message: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-                conflict: Some(GitConflictInfo {
-                    has_conflicts: true,
-                    conflicted_files,
-                    operation: "rebase".to_string(),
-                    upstream_commit: None,
-                }),
-            });
-        }
-        return Err(git_command_error("rebase", &output.stderr));
-    }
-    Ok(GitRebaseResult {
-        message: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        conflict: None,
-    })
-}
-
-pub async fn git_delete_branch(
-    path: String,
-    branch_name: String,
-    force: bool,
-) -> Result<String, AppCommandError> {
-    let flag = if force { "-D" } else { "-d" };
-    let output = crate::platform::process::tokio_command("git")
-        .args(["branch", flag, &branch_name])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error(&format!("branch {flag}"), &output.stderr));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-pub async fn git_delete_remote_branch(
-    path: &str,
-    remote: &str,
-    branch: &str,
-    credentials: Option<&GitCredentials>,
-    db: &AppDatabase,
-    data_dir: &std::path::Path,
-) -> Result<String, AppCommandError> {
-    let mut cmd = crate::platform::process::tokio_command("git");
-    cmd.args(["push", remote, "--delete", branch])
-        .current_dir(path);
-    prepare_remote_git_cmd_with_remote(&mut cmd, path, Some(remote), credentials, db, data_dir)
-        .await;
-
-    let output = cmd.timed_output().await.map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(classify_remote_git_error("push --delete", &output.stderr));
-    }
-    Ok(String::from_utf8_lossy(&output.stderr).trim().to_string())
-}
-
 fn to_git_literal_pathspec(path: &str) -> String {
     format!(":(literal){path}")
 }
@@ -1859,48 +989,6 @@ pub(crate) fn unquote_git_path(path: &str) -> String {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct GitCommitDay {
-    /// 本地日期 `YYYY-MM-DD`
-    pub date: String,
-    pub count: u32,
-}
-
-/// 近 `days` 天每天的提交数（所有分支，按作者日期），首页提交热力用。不是 git 仓库时为空。
-pub async fn git_commit_days(
-    path: String,
-    days: u32,
-) -> Result<Vec<GitCommitDay>, AppCommandError> {
-    let output = crate::platform::process::tokio_command("git")
-        .args(["log", "--all", "--format=%ad", "--date=short"])
-        .arg(format!("--since={days}.days"))
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-    Ok(count_commit_days(&String::from_utf8_lossy(&output.stdout)))
-}
-
-fn count_commit_days(stdout: &str) -> Vec<GitCommitDay> {
-    let mut days = std::collections::BTreeMap::<&str, u32>::new();
-    for line in stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        *days.entry(line).or_default() += 1;
-    }
-    days.into_iter()
-        .map(|(date, count)| GitCommitDay {
-            date: date.to_owned(),
-            count,
-        })
-        .collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn git_log(
     path: String,
@@ -1911,7 +999,6 @@ pub async fn git_log(
     author: Option<String>,
     all_branches: Option<bool>,
     with_files: Option<bool>,
-    include_unpushed: Option<bool>,
 ) -> Result<GitLogResult, AppCommandError> {
     ensure_git_repo(&path)?;
 
@@ -1925,7 +1012,6 @@ pub async fn git_log(
     // git_commit_files) pass with_files=false to skip it. Defaults to true for
     // back-compat (e.g. the push window renders files inline).
     let with_files = with_files.unwrap_or(true);
-    let include_unpushed = include_unpushed.unwrap_or(true);
 
     // Offset for paginated (infinite-scroll) loading: the frontend requests
     // successive pages by their running commit count.
@@ -1942,9 +1028,8 @@ pub async fn git_log(
         args.push("--raw".to_string());
         args.push("--numstat".to_string());
         args.push("--no-renames".to_string());
-    } else if include_unpushed {
+    } else {
         // 列表也要显示每个提交的 +/- 行数：shortstat 只出一行合计，不列文件。
-        // 当调用方连 unpushed 都不要（如首页 worktree 最近提交摘要）时连 shortstat 也跳过，零 diff 开销。
         args.push("--shortstat".to_string());
     }
     if skip > 0 {
@@ -1979,21 +1064,14 @@ pub async fn git_log(
             .current_dir(&path)
             .output(),
     );
-    let unpushed_fut = async {
-        if include_unpushed {
-            get_unpushed_hashes(
-                &path,
-                log_limit,
-                remote.as_deref(),
-                branch.as_deref(),
-                all_branches,
-                author.as_deref(),
-            )
-            .await
-        } else {
-            Ok((None, false))
-        }
-    };
+    let unpushed_fut = get_unpushed_hashes(
+        &path,
+        log_limit,
+        remote.as_deref(),
+        branch.as_deref(),
+        all_branches,
+        author.as_deref(),
+    );
     let (log_output, unpushed_result) = tokio::join!(log_fut, unpushed_fut);
     let output = log_output.map_err(AppCommandError::io)?;
 
@@ -2090,48 +1168,6 @@ pub async fn git_log(
         has_upstream,
         has_more,
     })
-}
-
-pub async fn git_commit_branches(
-    path: String,
-    commit: String,
-) -> Result<Vec<String>, AppCommandError> {
-    ensure_git_repo(&path)?;
-
-    let contains_arg = format!("--contains={commit}");
-    let output = crate::platform::process::tokio_command("git")
-        .args([
-            "for-each-ref",
-            &contains_arg,
-            "--format=%(refname:short)",
-            "refs/heads",
-            "refs/remotes",
-        ])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("for-each-ref", &output.stderr));
-    }
-
-    let mut seen = HashSet::new();
-    let mut branches = Vec::new();
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let branch = line.trim();
-        if branch.is_empty() || branch.ends_with("/HEAD") {
-            continue;
-        }
-
-        if seen.insert(branch.to_string()) {
-            branches.push(branch.to_string());
-        }
-    }
-
-    branches.sort();
-    Ok(branches)
 }
 
 /// Build a `git log --author` pattern matching EXACTLY the given author name
@@ -2254,61 +1290,6 @@ pub async fn git_search_authors(
     ))
 }
 
-/// File changes for a single commit, loaded on demand when a commit row is
-/// expanded (git_log with with_files=false omits these to keep the list fast).
-/// Same `--raw`/`--numstat` shape as git_log so the same parsing applies.
-pub async fn git_commit_files(
-    path: String,
-    commit: String,
-) -> Result<Vec<GitLogFileChange>, AppCommandError> {
-    ensure_git_repo(&path)?;
-
-    // `--first-parent` keeps merge commits on a normal (first-parent) diff
-    // instead of git show's default combined (`--cc`) output, whose `--raw`
-    // section uses a different shape that would mis-parse (files defaulting to
-    // "M"). This matches the first-parent diff git_log itself produces.
-    let output = crate::platform::process::tokio_command("git")
-        .args(["-c", "core.quotePath=false"])
-        .args([
-            "show",
-            "--format=",
-            "--first-parent",
-            "--raw",
-            "--numstat",
-            "--no-renames",
-            &commit,
-        ])
-        .current_dir(&path)
-        .timed_output()
-        .await
-        .map_err(AppCommandError::io)?;
-
-    if !output.status.success() {
-        return Err(git_command_error("show", &output.stderr));
-    }
-
-    // `git show` for a single commit emits the same `:`-prefixed raw lines and
-    // numstat lines git_log parses; reuse the same builder to merge them.
-    let mut builder = GitLogFilesBuilder::default();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with(':') {
-            if let Some((status, file_path)) = parse_raw_file_line(line) {
-                builder.get_or_insert_file(file_path).status = status;
-            }
-            continue;
-        }
-        if let Some((additions, deletions, file_path)) = parse_numstat_file_line(line) {
-            let file = builder.get_or_insert_file(file_path);
-            file.additions = additions;
-            file.deletions = deletions;
-        }
-    }
-
-    Ok(builder.files)
-}
 #[derive(Default)]
 struct GitLogFilesBuilder {
     files: Vec<GitLogFileChange>,
@@ -2678,13 +1659,6 @@ async fn get_unpushed_hashes(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn commit_days_are_counted_per_date() {
-        let days = super::count_commit_days("2026-11-02\n2026-11-01\n2026-11-02\n\n");
-        let pairs: Vec<_> = days.iter().map(|d| (d.date.as_str(), d.count)).collect();
-        assert_eq!(pairs, [("2026-11-01", 1), ("2026-11-02", 2)]);
-    }
-
-    #[test]
     fn shortstat_line_counts_insertions_and_deletions() {
         assert_eq!(
             super::parse_shortstat_line(" 3 files changed, 10 insertions(+), 2 deletions(-)"),
@@ -2942,7 +1916,6 @@ mod tests {
             None,        // author
             Some(true),  // all_branches
             Some(false), // with_files
-            None,        // include_unpushed
         )
         .await
         .expect("git_log");
@@ -2986,7 +1959,6 @@ mod tests {
             None,
             Some(true),
             Some(false),
-            None,
         )
         .await
         .expect("git_log");
@@ -3051,7 +2023,6 @@ mod tests {
             Some("Alice".to_string()), // author filter
             Some(true),
             Some(false),
-            None,
         )
         .await
         .expect("git_log");
@@ -3103,7 +2074,6 @@ mod tests {
             None,
             Some(true),
             Some(false),
-            Some(false),
         )
         .await
         .unwrap();
@@ -3119,7 +2089,6 @@ mod tests {
             Some(0),
             None,
             Some(true),
-            Some(false),
             Some(false),
         )
         .await

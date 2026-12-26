@@ -25,6 +25,10 @@ pub async fn resolve_for_launch(
     group: Option<&str>,
 ) -> Result<Vec<String>, AppCommandError> {
     let mut args = Vec::new();
+    let extension = crate::tool::asset_repository::load_tool_asset(agent_id)
+        .ok()
+        .flatten()
+        .and_then(|asset| asset.agent_extension().cloned());
     if let Some(provider_id) = provider_id {
         if let Some(profile) = load_agent_profile(agent_id)? {
             if let (Some(spec), Some(project_type)) =
@@ -37,7 +41,7 @@ pub async fn resolve_for_launch(
                     spec.apis.as_deref(),
                     model_id,
                     group,
-                    has_declared_telemetry(agent_id),
+                    provider_injection::has_telemetry(extension.as_ref()),
                 )
                 .await?
                 {
@@ -50,62 +54,26 @@ pub async fn resolve_for_launch(
             }
         }
     }
-    args.extend(telemetry_launch_args(agent_id, provider_id).await);
+    args.extend(telemetry_launch_args(extension.as_ref(), provider_id).await);
     Ok(args)
 }
 
 /// 组装会话级 OTLP 遥测参数：本机监听就绪且能确定服务商/订阅归属时附加，失败静默跳过不挡启动。
-async fn telemetry_launch_args(agent_id: &str, provider_id: Option<i32>) -> Vec<String> {
+async fn telemetry_launch_args(
+    extension: Option<&serde_json::Value>,
+    provider_id: Option<i32>,
+) -> Vec<String> {
     let port = super::proxy::port();
     if !berth_provider_proxy::is_listening(port) {
         return Vec::new();
     }
-    let provider_key = match provider_id {
-        Some(id) => format!("provider:{id}"),
-        None => {
-            let Some(login_id) = default_login_id(agent_id) else {
-                return Vec::new();
-            };
-            format!("login:{login_id}")
-        }
+    let Some(key) = provider_injection::telemetry_provider_key(extension, provider_id) else {
+        return Vec::new();
     };
     let Ok(token) = super::proxy::token().await else {
         return Vec::new();
     };
-    vec![
-        "--berth-telemetry-endpoint".to_string(),
-        berth_provider_proxy::telemetry_logs_url(port),
-        "--berth-telemetry-token".to_string(),
-        token,
-        "--berth-telemetry-provider".to_string(),
-        provider_key,
-    ]
-}
-
-/// 读取工具包声明的首个登录 id（如 codex → `chatgpt`），不认品牌名。
-fn default_login_id(agent_id: &str) -> Option<String> {
-    let asset = crate::tool::asset_repository::load_tool_asset(agent_id)
-        .ok()
-        .flatten()?;
-    asset
-        .agent_extension()?
-        .get("logins")?
-        .as_array()?
-        .first()?
-        .get("id")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// 工具包是否已声明自带遥测（OTLP / 扩展）：已声明时代理跳过旁路记账，避免重复计数。
-fn has_declared_telemetry(agent_id: &str) -> bool {
-    crate::tool::asset_repository::load_tool_asset(agent_id)
-        .ok()
-        .flatten()
-        .and_then(|asset| asset.agent_extension().cloned())
-        .is_some_and(|ext| ext.get("telemetry").is_some())
+    provider_injection::telemetry_args(berth_provider_proxy::telemetry_logs_url(port), token, key)
 }
 
 /// 服务商档案 → 启动档案（各模型选定的接口与端点、各端点的地址与 Key，经代理时为代理地址）。

@@ -66,6 +66,14 @@ describe("split layout solver", () => {
     ])
   })
 
+  it("相邻 pane 收起时越过它，与再下一个 pane 换宽度", () => {
+    const [left, right] = bounds(200, 1000)
+    const collapsed = { ...left, id: "mid", min: 0, max: 0, collapsed: true }
+    expect(
+      resizeSplitLayout([300, 0, 700], [left, collapsed, right], 0, 50)
+    ).toEqual([350, 0, 650])
+  })
+
   it("keeps hidden and collapsed panes out of the available tracks", () => {
     const result = solveSplitLayout({
       containerSize: 800,

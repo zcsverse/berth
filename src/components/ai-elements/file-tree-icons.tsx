@@ -113,111 +113,111 @@ export interface IconStyleConfig {
 const EXACT_FILE_NAME_MAP: Record<string, IconStyleConfig> = {
   "package.json": {
     icon: Package,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   "package-lock.json": {
     icon: FileLock2,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   "pnpm-lock.yaml": {
     icon: FileLock2,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   "yarn.lock": {
     icon: FileLock2,
-    colorClass: "text-blue-700 dark:text-blue-400",
+    colorClass: "text-info",
   },
   "cargo.toml": {
     icon: Package,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-primary",
   },
   "cargo.lock": {
     icon: FileLock2,
-    colorClass: "text-orange-700 dark:text-orange-500",
+    colorClass: "text-primary",
   },
   "tsconfig.json": {
     icon: FileSliders,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-info",
   },
   "tsconfig.node.json": {
     icon: FileSliders,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-info",
   },
   "jsconfig.json": {
     icon: FileSliders,
-    colorClass: "text-yellow-600 dark:text-yellow-400",
+    colorClass: "text-chart-3",
   },
   ".gitignore": {
     icon: GitBranch,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-primary",
   },
   ".gitmodules": {
     icon: GitBranch,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-primary",
   },
   ".gitattributes": {
     icon: GitBranch,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-primary",
   },
   dockerfile: {
     icon: Container,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-info",
   },
   "docker-compose.yml": {
     icon: Container,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-info",
   },
   "docker-compose.yaml": {
     icon: Container,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-info",
   },
   license: {
     icon: Scale,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   "license.md": {
     icon: Scale,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   "license.txt": {
     icon: Scale,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   "readme.md": {
     icon: BookOpen,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-info",
   },
   readme: {
     icon: BookOpen,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-info",
   },
   "tauri.conf.json": {
     icon: FileSliders,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   "components.json": {
     icon: FileSliders,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   "vite.config.ts": {
     icon: FileSliders,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   "vite.config.js": {
     icon: FileSliders,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   "next.config.ts": {
     icon: FileSliders,
-    colorClass: "text-slate-700 dark:text-slate-300",
+    colorClass: "text-muted-foreground",
   },
   "next.config.js": {
     icon: FileSliders,
-    colorClass: "text-slate-700 dark:text-slate-300",
+    colorClass: "text-muted-foreground",
   },
   "next.config.mjs": {
     icon: FileSliders,
-    colorClass: "text-slate-700 dark:text-slate-300",
+    colorClass: "text-muted-foreground",
   },
 }
 
@@ -228,37 +228,37 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   // TypeScript & React
   ts: {
     icon: FileCode2,
-    colorClass: "text-[#3178c6] dark:text-[#58a6ff]",
+    colorClass: "text-info",
   },
   tsx: {
     icon: Code2,
-    colorClass: "text-[#23b3eb] dark:text-[#61dafb]",
+    colorClass: "text-info",
   },
   // JavaScript & React
   js: {
     icon: FileCode2,
-    colorClass: "text-[#d49a00] dark:text-[#f1e05a]",
+    colorClass: "text-chart-3",
   },
   jsx: {
     icon: Code2,
-    colorClass: "text-[#23b3eb] dark:text-[#61dafb]",
+    colorClass: "text-info",
   },
   mjs: {
     icon: FileCode2,
-    colorClass: "text-[#d49a00] dark:text-[#f1e05a]",
+    colorClass: "text-chart-3",
   },
   cjs: {
     icon: FileCode2,
-    colorClass: "text-[#d49a00] dark:text-[#f1e05a]",
+    colorClass: "text-chart-3",
   },
   // Systems & backend
   rs: {
     icon: FileCode2,
-    colorClass: "text-[#e43717] dark:text-[#f34b28]",
+    colorClass: "text-primary",
   },
   py: {
     icon: FileCode2,
-    colorClass: "text-[#3572A5] dark:text-[#54a3ff]",
+    colorClass: "text-info",
   },
   pyc: {
     icon: FileDigit,
@@ -266,109 +266,109 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   },
   go: {
     icon: FileCode2,
-    colorClass: "text-[#00ADD8] dark:text-[#29beb0]",
+    colorClass: "text-info",
   },
   c: {
     icon: FileCode2,
-    colorClass: "text-[#555555] dark:text-[#a0a0a0]",
+    colorClass: "text-muted-foreground",
   },
   cpp: {
     icon: FileCode2,
-    colorClass: "text-[#f34b7d] dark:text-[#f34b7d]",
+    colorClass: "text-chart-4",
   },
   h: {
     icon: FileCode2,
-    colorClass: "text-[#a074c4] dark:text-[#a074c4]",
+    colorClass: "text-chart-4",
   },
   hpp: {
     icon: FileCode2,
-    colorClass: "text-[#a074c4] dark:text-[#a074c4]",
+    colorClass: "text-chart-4",
   },
   java: {
     icon: FileCode2,
-    colorClass: "text-[#b07219] dark:text-[#e08b26]",
+    colorClass: "text-chart-3",
   },
   kt: {
     icon: FileCode2,
-    colorClass: "text-[#A97BFF] dark:text-[#A97BFF]",
+    colorClass: "text-chart-4",
   },
   kts: {
     icon: FileCode2,
-    colorClass: "text-[#A97BFF] dark:text-[#A97BFF]",
+    colorClass: "text-chart-4",
   },
   rb: {
     icon: FileCode2,
-    colorClass: "text-[#701516] dark:text-[#ea4335]",
+    colorClass: "text-chart-4",
   },
   php: {
     icon: FileCode2,
-    colorClass: "text-[#4F5D95] dark:text-[#777bb4]",
+    colorClass: "text-info",
   },
   swift: {
     icon: FileCode2,
-    colorClass: "text-[#F05138] dark:text-[#F05138]",
+    colorClass: "text-primary",
   },
   dart: {
     icon: FileCode2,
-    colorClass: "text-[#00B4AB] dark:text-[#00B4AB]",
+    colorClass: "text-success",
   },
   // Web markup & styling
   html: {
     icon: CodeXml,
-    colorClass: "text-[#e34c26] dark:text-[#ff7b72]",
+    colorClass: "text-primary",
   },
   htm: {
     icon: CodeXml,
-    colorClass: "text-[#e34c26] dark:text-[#ff7b72]",
+    colorClass: "text-primary",
   },
   xml: {
     icon: CodeXml,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   svg: {
     icon: FileImage,
-    colorClass: "text-[#e34c26] dark:text-[#ff7b72]",
+    colorClass: "text-primary",
   },
   css: {
     icon: Palette,
-    colorClass: "text-[#563d7c] dark:text-[#bc8cff]",
+    colorClass: "text-chart-4",
   },
   scss: {
     icon: Palette,
-    colorClass: "text-[#c6538c] dark:text-[#ff79c6]",
+    colorClass: "text-chart-4",
   },
   sass: {
     icon: Palette,
-    colorClass: "text-[#c6538c] dark:text-[#ff79c6]",
+    colorClass: "text-chart-4",
   },
   less: {
     icon: Palette,
-    colorClass: "text-[#1d365d] dark:text-[#569cd6]",
+    colorClass: "text-info",
   },
   // Data, config & serializers
   json: {
     icon: Braces,
-    colorClass: "text-[#cb8e00] dark:text-[#f5c042]",
+    colorClass: "text-chart-3",
   },
   jsonc: {
     icon: Braces,
-    colorClass: "text-[#cb8e00] dark:text-[#f5c042]",
+    colorClass: "text-chart-3",
   },
   json5: {
     icon: Braces,
-    colorClass: "text-[#cb8e00] dark:text-[#f5c042]",
+    colorClass: "text-chart-3",
   },
   yaml: {
     icon: Sliders,
-    colorClass: "text-[#cb171e] dark:text-[#f85149]",
+    colorClass: "text-chart-4",
   },
   yml: {
     icon: Sliders,
-    colorClass: "text-[#cb171e] dark:text-[#f85149]",
+    colorClass: "text-chart-4",
   },
   toml: {
     icon: Sliders,
-    colorClass: "text-[#9c4221] dark:text-[#f0883e]",
+    colorClass: "text-primary",
   },
   ini: {
     icon: Sliders,
@@ -376,7 +376,7 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   },
   env: {
     icon: KeyRound,
-    colorClass: "text-amber-600 dark:text-amber-400",
+    colorClass: "text-chart-3",
   },
   properties: {
     icon: Sliders,
@@ -385,19 +385,19 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   // Shell scripts
   sh: {
     icon: SquareTerminal,
-    colorClass: "text-[#2e7d32] dark:text-[#7ee787]",
+    colorClass: "text-success",
   },
   bash: {
     icon: SquareTerminal,
-    colorClass: "text-[#2e7d32] dark:text-[#7ee787]",
+    colorClass: "text-success",
   },
   zsh: {
     icon: SquareTerminal,
-    colorClass: "text-[#2e7d32] dark:text-[#7ee787]",
+    colorClass: "text-success",
   },
   fish: {
     icon: SquareTerminal,
-    colorClass: "text-[#2e7d32] dark:text-[#7ee787]",
+    colorClass: "text-success",
   },
   bat: {
     icon: SquareTerminal,
@@ -409,16 +409,16 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   },
   ps1: {
     icon: SquareTerminal,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-info",
   },
   // Documents & notes
   md: {
     icon: FileText,
-    colorClass: "text-[#0969da] dark:text-[#58a6ff]",
+    colorClass: "text-info",
   },
   mdx: {
     icon: FileText,
-    colorClass: "text-[#0969da] dark:text-[#58a6ff]",
+    colorClass: "text-info",
   },
   txt: {
     icon: FileText,
@@ -426,13 +426,13 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   },
   pdf: {
     icon: FileText,
-    colorClass: "text-rose-600 dark:text-rose-400",
+    colorClass: "text-chart-4",
   },
   doc: WORD_ICON_CONFIG,
   docx: WORD_ICON_CONFIG,
   csv: {
     icon: FileSpreadsheet,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
+    colorClass: "text-success",
   },
   xlsx: EXCEL_ICON_CONFIG,
   xls: EXCEL_ICON_CONFIG,
@@ -440,107 +440,107 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
   ppt: POWERPOINT_ICON_CONFIG,
   sql: {
     icon: Database,
-    colorClass: "text-[#00758f] dark:text-[#388bfd]",
+    colorClass: "text-info",
   },
   // Images
   png: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   jpg: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   jpeg: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   gif: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   webp: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   ico: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   bmp: {
     icon: FileImage,
-    colorClass: "text-purple-600 dark:text-purple-400",
+    colorClass: "text-chart-4",
   },
   // Audio / Video
   mp3: {
     icon: FileAudio,
-    colorClass: "text-violet-600 dark:text-violet-400",
+    colorClass: "text-chart-4",
   },
   wav: {
     icon: FileAudio,
-    colorClass: "text-violet-600 dark:text-violet-400",
+    colorClass: "text-chart-4",
   },
   ogg: {
     icon: FileAudio,
-    colorClass: "text-violet-600 dark:text-violet-400",
+    colorClass: "text-chart-4",
   },
   flac: {
     icon: FileAudio,
-    colorClass: "text-violet-600 dark:text-violet-400",
+    colorClass: "text-chart-4",
   },
   mp4: {
     icon: FileVideo,
-    colorClass: "text-pink-600 dark:text-pink-400",
+    colorClass: "text-chart-4",
   },
   mkv: {
     icon: FileVideo,
-    colorClass: "text-pink-600 dark:text-pink-400",
+    colorClass: "text-chart-4",
   },
   webm: {
     icon: FileVideo,
-    colorClass: "text-pink-600 dark:text-pink-400",
+    colorClass: "text-chart-4",
   },
   mov: {
     icon: FileVideo,
-    colorClass: "text-pink-600 dark:text-pink-400",
+    colorClass: "text-chart-4",
   },
   // Archives
   zip: {
     icon: FileArchive,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   tar: {
     icon: FileArchive,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   gz: {
     icon: FileArchive,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   "7z": {
     icon: FileArchive,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   rar: {
     icon: FileArchive,
-    colorClass: "text-amber-700 dark:text-amber-500",
+    colorClass: "text-chart-3",
   },
   // Fonts
   woff: {
     icon: FileType,
-    colorClass: "text-slate-600 dark:text-slate-400",
+    colorClass: "text-muted-foreground",
   },
   woff2: {
     icon: FileType,
-    colorClass: "text-slate-600 dark:text-slate-400",
+    colorClass: "text-muted-foreground",
   },
   ttf: {
     icon: FileType,
-    colorClass: "text-slate-600 dark:text-slate-400",
+    colorClass: "text-muted-foreground",
   },
   otf: {
     icon: FileType,
-    colorClass: "text-slate-600 dark:text-slate-400",
+    colorClass: "text-muted-foreground",
   },
 }
 
@@ -550,11 +550,11 @@ const EXTENSION_MAP: Record<string, IconStyleConfig> = {
 const SPECIAL_FOLDER_MAP: Record<string, IconStyleConfig> = {
   ".git": {
     icon: FolderGit2,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-chart-3",
   },
   ".github": {
     icon: FolderGit2,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-chart-3",
   },
   node_modules: {
     icon: FolderArchive,
@@ -582,51 +582,51 @@ const SPECIAL_FOLDER_MAP: Record<string, IconStyleConfig> = {
   },
   src: {
     icon: FolderCode,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-chart-3",
   },
   app: {
     icon: FolderCode,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-chart-3",
   },
   components: {
     icon: FolderCode,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-chart-3",
   },
   lib: {
     icon: FolderCode,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-chart-3",
   },
   packages: {
     icon: FolderCode,
-    colorClass: "text-blue-600 dark:text-blue-400",
+    colorClass: "text-chart-3",
   },
   crates: {
     icon: FolderCode,
-    colorClass: "text-orange-600 dark:text-orange-400",
+    colorClass: "text-chart-3",
   },
   docs: {
     icon: FolderRoot,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-chart-3",
   },
   documentation: {
     icon: FolderRoot,
-    colorClass: "text-sky-600 dark:text-sky-400",
+    colorClass: "text-chart-3",
   },
   test: {
     icon: FolderCheck,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
+    colorClass: "text-chart-3",
   },
   tests: {
     icon: FolderCheck,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
+    colorClass: "text-chart-3",
   },
   __tests__: {
     icon: FolderCheck,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
+    colorClass: "text-chart-3",
   },
   spec: {
     icon: FolderCheck,
-    colorClass: "text-emerald-600 dark:text-emerald-400",
+    colorClass: "text-chart-3",
   },
 }
 
@@ -638,7 +638,7 @@ const DEFAULT_FILE_ICON_CONFIG: IconStyleConfig = {
 const DEFAULT_FOLDER_ICON_CONFIG: IconStyleConfig = {
   icon: FolderIcon,
   openIcon: FolderOpenIcon,
-  colorClass: "text-blue-500 dark:text-blue-400",
+  colorClass: "text-chart-3",
 }
 
 /**
@@ -656,7 +656,7 @@ export function getFileIconConfig(fileName: string): IconStyleConfig {
   if (normalized.startsWith(".env")) {
     return {
       icon: KeyRound,
-      colorClass: "text-amber-600 dark:text-amber-400",
+      colorClass: "text-chart-3",
     }
   }
 
