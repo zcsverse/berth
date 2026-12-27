@@ -517,8 +517,8 @@ fn neutral_mcp(mut spec: Value) -> Value {
     spec
 }
 
-/// MCP 定义里的 `"$NAME"` 换成环境变量（缺失报错），`${BERTH_HOME}` / `${BERTH_EXPERT}` / `${BERTH_BIN}`
-/// 换成资产目录 / 专家 id / 当前 berth 可执行文件路径。
+/// MCP 定义里的 `"$NAME"` 换成环境变量（缺失报错），`${BERTH_HOME}` / `${BERTH_EXPERT}` / `${BERTH_BIN}` /
+/// `${HOME}` 换成资产目录 / 专家 id / 当前 berth 可执行文件路径 / 用户目录。
 fn expand_env(value: Value, home: &Path, expert: &str) -> Result<Value, String> {
     Ok(match value {
         Value::Object(map) => {
@@ -540,13 +540,16 @@ fn expand_env(value: Value, home: &Path, expert: &str) -> Result<Value, String> 
         Value::String(text)
             if text.contains("${BERTH_HOME}")
                 || text.contains("${BERTH_EXPERT}")
-                || text.contains("${BERTH_BIN}") =>
+                || text.contains("${BERTH_BIN}")
+                || text.contains("${HOME}") =>
         {
             let bin = std::env::current_exe()
                 .ok()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "berth".to_owned());
+            let user = berth_tool_core::paths::expand_tilde("~");
             json!(text
+                .replace("${HOME}", &user.to_string_lossy())
                 .replace("${BERTH_HOME}", &home.to_string_lossy())
                 .replace("${BERTH_EXPERT}", expert)
                 .replace("${BERTH_BIN}", &bin))

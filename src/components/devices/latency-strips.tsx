@@ -42,7 +42,7 @@ export function LatencyStrips({
   const start = hovered ? rows[0]?.slots[hovered.slot]?.start : undefined
   // 窄时名称与读数在上，色块占满下一行
   const grid =
-    "grid grid-cols-[1fr_auto] items-center gap-x-3 @min-[560px]/page:grid-cols-[4rem_1fr_7.5rem]"
+    "grid grid-cols-[1fr_auto] items-center gap-x-3 @min-[440px]/page:grid-cols-[4rem_1fr_7.5rem]"
   return (
     <div className="mt-2.5 tabular-nums" onMouseLeave={() => setHovered(null)}>
       {rows.map(({ monitor, slots }) => {
@@ -63,7 +63,7 @@ export function LatencyStrips({
             <span
               role="img"
               aria-label={monitor.name}
-              className="order-last col-span-full mt-1 flex h-6 @min-[560px]/page:order-none @min-[560px]/page:col-span-1 @min-[560px]/page:mt-0"
+              className="order-last col-span-full mt-1 flex h-6 @min-[440px]/page:order-none @min-[440px]/page:col-span-1 @min-[440px]/page:mt-0"
             >
               {slots.map((item, index) => (
                 <span
@@ -101,7 +101,7 @@ export function LatencyStrips({
         )
       })}
       <div className={cn(grid, "text-[11px] text-muted-foreground")}>
-        <span className="col-span-full flex justify-between px-px @min-[560px]/page:col-span-1 @min-[560px]/page:col-start-2">
+        <span className="col-span-full flex justify-between px-px @min-[440px]/page:col-span-1 @min-[440px]/page:col-start-2">
           <span>{t("dayAgo")}</span>
           {start != null ? (
             <span className="font-medium text-foreground">

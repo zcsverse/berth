@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderOverlayInfo {
     pub agent_type: String,
     pub models: String,
@@ -26,6 +26,14 @@ pub struct ModelProviderInfo {
     pub overlays: Vec<ProviderOverlayInfo>,
     pub created_at: String,
     pub updated_at: String,
+    /// 来自 Hub 的共享条目，而本机不是管理端：只能用，不能改。
+    #[serde(default)]
+    pub read_only: bool,
+    /// 对应 Hub 上哪一条（只在后端用）。
+    #[serde(skip)]
+    pub hub_id: Option<String>,
+    #[serde(skip)]
+    pub hub_revision: Option<i64>,
 }
 
 fn mask_api_key(key: &str) -> String {
@@ -81,6 +89,9 @@ impl From<berth_project_core::entities::model_provider::Model> for ModelProvider
             overlays: Vec::new(),
             created_at: m.created_at.to_rfc3339(),
             updated_at: m.updated_at.to_rfc3339(),
+            read_only: false,
+            hub_id: m.hub_id,
+            hub_revision: m.hub_revision,
         }
     }
 }

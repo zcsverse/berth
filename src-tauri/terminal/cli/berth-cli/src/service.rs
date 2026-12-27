@@ -16,7 +16,7 @@ pub(crate) enum ServiceCommand {
     Start,
     /// 停止常驻服务。
     Stop,
-    /// 重启常驻服务。
+    /// 重启本机全部运行中的 Berth 常驻服务（`serve` / `node` / `hub`，不动 `berth-termd`）。
     Restart,
     /// 查看服务状态、linger 状态与单宿主锁状态。
     Status,
@@ -311,11 +311,16 @@ fn stop() -> Result<(), CliError> {
 
 #[cfg(target_os = "linux")]
 fn restart() -> Result<(), CliError> {
-    run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])
+    let installed = systemd_unit_path().is_ok_and(|path| path.exists());
+    crate::self_update::restart_all_services(SYSTEMD_UNIT_NAME, installed)
 }
 
 #[cfg(target_os = "macos")]
 fn restart() -> Result<(), CliError> {
+    let restarted = crate::self_update::restart_active_launchd_services();
+    if restarted.contains(&"com.berth.serve") || !(launchd_plist_path()?.exists() || restarted.is_empty()) {
+        return Ok(());
+    }
     start()
 }
 

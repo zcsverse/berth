@@ -2,6 +2,7 @@ import {
   workspaceTabDefinition,
   type WorkspacePane,
   type WorkspaceTabCollection,
+  type WorkspaceTabSection,
   type WorkspaceTabType,
 } from "@/lib/workspace/workspace-tab-registry"
 import {
@@ -26,7 +27,13 @@ export interface GlobalWorkspaceTab {
 
 export type WorkspaceTabRef =
   | { kind: "primary"; id: string; type?: WorkspaceTabType }
-  | { kind: "file"; id: string; type?: WorkspaceTabType }
+  | {
+      kind: "file"
+      id: string
+      type?: WorkspaceTabType
+      /** 文件类 tab 逐个决定分区；缺省按类型。 */
+      section?: WorkspaceTabSection
+    }
   | GlobalWorkspaceTab
 
 export type WorkspaceTabPlacement = Record<string, WorkspacePane>

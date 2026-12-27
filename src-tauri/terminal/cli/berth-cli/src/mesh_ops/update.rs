@@ -1,19 +1,16 @@
 //! 远程单机 / 批量 `berth self-update` 触发。
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use berth_mesh::protocol::PeerInfo;
 use berth_node::api::Request;
+use berth_node::server::maintain::UPDATE_REPLY_TIMEOUT;
 use serde::Serialize;
 
 use super::{
     load_controller_context, map_node_error, resolve_peer_target, MeshPeerSession,
 };
 use crate::CliError;
-
-/// `berth mesh update` 等待远端执行 `berth self-update` 的超时时间。
-const UPDATE_RPC_TIMEOUT: Duration = Duration::from_secs(130);
 
 /// 远端升级目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +96,7 @@ pub(crate) async fn run_remote_update(
                     version: version.clone(),
                 },
                 &[],
-                UPDATE_RPC_TIMEOUT,
+                UPDATE_REPLY_TIMEOUT,
             )
             .await
             .map_err(map_node_error);

@@ -14,6 +14,8 @@ pub mod entities;
 pub mod error;
 pub mod instance;
 #[cfg(feature = "mesh")]
+pub mod hub_plugins;
+#[cfg(feature = "mesh")]
 pub mod local_import;
 #[cfg(feature = "mesh")]
 pub mod sources;

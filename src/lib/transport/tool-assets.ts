@@ -18,6 +18,24 @@ export type CatalogRepositoryStatus = PluginRepository & {
   error?: string | null
 }
 
+/** 本机此刻能对插件做什么。 */
+export type ToolAccess = {
+  /** 能改 Hub 上的插件（管理设备、在线）。 */
+  manage: boolean
+  /** 能装新插件；普通设备用 Hub 上的，不单独装。 */
+  install: boolean
+}
+
+/** 插件在 Hub 上的情况。 */
+export type ToolHubState = {
+  version?: string | null
+  /** 改动写到 Hub、全网生效。 */
+  managed: boolean
+  /** Hub 上那版要求的 Berth 版本，本机不满足时才有。 */
+  requires?: string | null
+  canRollback: boolean
+}
+
 export type ToolAssetSummary = {
   id: string
   name: string
@@ -35,6 +53,12 @@ export type ToolAssetSummary = {
   contributes: string[]
   enabled: boolean
   diagnostics: ToolAssetDiagnostic[]
+  /** 没入网，或 Hub 上没有时为空。 */
+  hub?: ToolHubState | null
+  /** 本机与 Hub 还没对上时的原因。 */
+  notSynced?: string | null
+  /** 入网后仍只在本机。 */
+  localOnly?: boolean
 }
 
 export type ToolPackageSkill = {
@@ -116,6 +140,8 @@ export type ToolAssetDetail = {
   views?: ToolViewSummary[]
   editors?: ToolEditorSummary[]
   settings?: PluginSettingsSpec | null
+  /** 本机这份可以传到 Hub：Hub 上没有，或内容不同。 */
+  publishable?: boolean
 }
 
 /** 插件仓库里的一个插件条目。 */
@@ -146,6 +172,8 @@ export type ToolAssetsRequest =
   | { type: "install"; source: string }
   | { type: "update"; id: string }
   | { type: "remove"; id: string }
+  | { type: "publish"; id: string }
+  | { type: "rollback"; id: string }
   | { type: "list_repositories" }
   | { type: "add_repository"; name: string; url: string }
   | {
@@ -173,6 +201,7 @@ export type ToolAssetsResponse =
       defaultDirectory?: string
       isCustomDirectory?: boolean
       repositories?: PluginRepository[]
+      access?: ToolAccess
     }
   | { type: "detail"; detail: ToolAssetDetail }
   | { type: "packed"; path: string }

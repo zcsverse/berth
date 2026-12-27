@@ -1,0 +1,24 @@
+<!doctype html>
+<title>Orders</title>
+<nav id="nav"></nav>
+<h1>Orders waiting for approval</h1>
+<table>
+  <thead><tr><th>Order</th><th>Customer</th><th>Total</th><th></th></tr></thead>
+  <tbody></tbody>
+</table>
+<script>
+  const names = ["Ada", "Ben", "Cleo", "Dov", "Eve", "Finn", "Gus"]
+  for (let n = 1; n <= 15; n++) document.querySelector("nav").insertAdjacentHTML("beforeend", `<a href="#s${n}">Section ${n}</a> `)
+  for (let n = 1; n <= 60; n++) {
+    const row = document.querySelector("tbody").insertRow()
+    for (const text of [`A-${1000 + n * 7}`, names[n % 7], `$${(n * 37) % 500}`]) row.insertCell().textContent = text
+    const cell = row.insertCell()
+    for (const verb of ["Approve", "Reject"]) {
+      const button = document.createElement(verb === "Approve" ? "button" : "span")
+      button.textContent = verb
+      button.style.cursor = "pointer"
+      button.onclick = () => did(`${verb.toLowerCase()} ${row.cells[0].textContent}`)
+      cell.append(button, " ")
+    }
+  }
+</script>

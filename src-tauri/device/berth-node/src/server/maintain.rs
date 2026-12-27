@@ -9,7 +9,10 @@ use super::{answer, Answer};
 use crate::api::ApiError;
 
 const LOGS_TIMEOUT: Duration = Duration::from_secs(20);
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 慢网络要下很久；超时后设备上的下载仍会继续，再次升级会接上。
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// 调用方等升级回复的上限：比节点自己的上限略长，先收到节点报的错。
+pub const UPDATE_REPLY_TIMEOUT: Duration = Duration::from_secs(15 * 60 + 10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `berth service logs`，没有常驻服务时退回 `~/.berth/logs`（与 ssh 路径同一条命令）。
@@ -32,7 +35,7 @@ pub(super) async fn restart() -> Answer {
     answer(Ok(serde_json::json!({ "ok": true, "output": "" })))
 }
 
-/// 升级不重启，回复输出后再在后台重启 `berth serve`（没装常驻服务时重启失败无害）。
+/// 升级不重启，回复输出后再在后台重启本机常驻服务（没装时重启失败无害）。
 pub(super) async fn self_update(version: Option<String>) -> Answer {
     let version = match version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) if v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) => {

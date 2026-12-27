@@ -6,15 +6,51 @@ const { EventEmitter } = require("node:events")
 const {
   DEFAULT_PARTITION,
   DEFAULT_AUTO_SLEEP_MS,
-  SNAPSHOT_SCRIPT,
   createBrowserManager,
   normalizeBrowserUrl,
-  resolveBrowserTarget,
-  buildFillScript,
   parseKeyCombo,
-  readUploadFiles,
+  checkUploadFiles,
   isHostExcluded,
 } = require("./browser-manager.cjs")
+const { resolveBrowserTarget } = require("./browser-page.cjs")
+
+/** 网页的 CDP 连接：执行脚本交给 `wc.evalImpl`，抛出的错误当作网页里的错误。 */
+class MockDebugger extends EventEmitter {
+  constructor(wc) {
+    super()
+    this.wc = wc
+    this.attached = false
+    this.commands = []
+  }
+  isAttached() {
+    return this.attached
+  }
+  attach() {
+    this.attached = true
+  }
+  async sendCommand(method, params) {
+    this.commands.push([method, params])
+    if (method === "Page.handleJavaScriptDialog")
+      this.emit("message", {}, "Page.javascriptDialogClosed", {})
+    if (method === "Page.getFrameTree")
+      return { frameTree: { frame: { id: "main", url: this.wc.currentUrl } } }
+    if (method === "Target.getTargets") return { targetInfos: [] }
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 1 }
+    if (method === "Runtime.evaluate")
+      try {
+        const value = await this.wc.evalImpl(params.expression)
+        return { result: { type: typeof value, value } }
+      } catch (error) {
+        return {
+          exceptionDetails: { exception: { description: String(error) } },
+        }
+      }
+    return {}
+  }
+  openDialog(params) {
+    this.emit("message", {}, "Page.javascriptDialogOpening", params)
+  }
+}
 
 /** 创建可控的 Mock Electron 环境（WebContentsView + session + BrowserWindow） */
 function createMockEnv({
@@ -55,7 +91,8 @@ function createMockEnv({
       this.insertedTexts = []
       this.insertedCss = new Map()
       this.nextCssKey = 1
-      this.evalImpl = async (script) => ({ executed: script })
+      this.evalImpl = async (script) => ({ executed: script, tree: [] })
+      this.debugger = new MockDebugger(this)
       this.frameCounter = 0
       this.fixedFrame = null
       this.backgroundThrottling = null
@@ -70,6 +107,16 @@ function createMockEnv({
         canGoBack: () => this.historyIndex > 0,
         canGoForward: () =>
           this.historyIndex >= 0 && this.historyIndex < this.history.length - 1,
+        getAllEntries: () =>
+          this.history.map((url) => ({ url, title: "", pageState: "form" })),
+        getActiveIndex: () => this.historyIndex,
+        restore: async ({ entries, index }) => {
+          this.restored = { entries, index }
+          this.history = entries.map(({ url }) => url)
+          this.historyIndex = index
+          this.currentUrl = this.history[index]
+          this.emit("did-navigate", {}, this.currentUrl)
+        },
         goBack: () => {
           if (this.historyIndex > 0) {
             this.historyIndex -= 1
@@ -335,19 +382,19 @@ test("工具函数：URL 规范化与 @eN 选择器解析", () => {
 
   assert.deepEqual(resolveBrowserTarget("@e12"), {
     frameId: null,
-    selector: '[data-berth-ref="e12"]',
+    target: { ref: "e12", shown: "@e12" },
   })
   assert.deepEqual(resolveBrowserTarget("ref=e3"), {
     frameId: null,
-    selector: '[data-berth-ref="e3"]',
+    target: { ref: "e3", shown: "@e3" },
   })
   assert.deepEqual(resolveBrowserTarget("@f2:e5"), {
     frameId: "f2",
-    selector: '[data-berth-ref="e5"]',
+    target: { ref: "e5", shown: "@f2:e5" },
   })
   assert.deepEqual(resolveBrowserTarget("button.primary"), {
     frameId: null,
-    selector: "button.primary",
+    target: { css: "button.primary" },
   })
 })
 
@@ -616,7 +663,7 @@ test("Phase 3：截图、受控 JS 注入、Console、Click/Fill、权限边界�
 
   wc.evalImpl = async (script) => ({
     ok: true,
-    hasRef: script.includes(JSON.stringify('[data-berth-ref="e5"]')),
+    hasRef: script.includes('.click({"ref":"e5"'),
   })
   const evalRes = await manager.handleAction("eval", {
     tabId: "browser:main",
@@ -902,7 +949,7 @@ test("FR-010：手动休眠与唤醒恢复（URL/标题/滚动位置/缩放/隔�
   manager.dispose()
 })
 
-test("隐藏的 Tab 默认不自动销毁：重新加载会丢导航历史与页面内状态", async () => {
+test("没有开启时隐藏的 Tab 不自动休眠", async () => {
   const { manager, createdViews } = createMockEnv({
     sleepPolicy: { idleTimeoutMs: 20, checkIntervalMs: 10 },
   })
@@ -911,7 +958,6 @@ test("隐藏的 Tab 默认不自动销毁：重新加载会丢导航历史与页
     url: "https://example.com/draft",
     visible: false,
   })
-  // React 受控输入框里的草稿在脏表单检测里就是「干净」
   createdViews[0].webContents.dirtyFormResult = { dirty: false }
   await new Promise((resolve) => setTimeout(resolve, 120))
   const { tabs } = await manager.handleAction("list")
@@ -923,8 +969,7 @@ test("隐藏的 Tab 默认不自动销毁：重新加载会丢导航历史与页
 test("FR-010：显式开启后超时自动休眠与策略配置（可动态调整）", async () => {
   const { manager, createdViews, events } = createMockEnv()
 
-  // 验证默认常量为 10 分钟
-  assert.equal(DEFAULT_AUTO_SLEEP_MS, 10 * 60 * 1000)
+  assert.equal(DEFAULT_AUTO_SLEEP_MS, 30 * 60 * 1000)
 
   // 配置短超时以触发自动休眠
   const policy = await manager.handleAction("set_sleep_policy", {
@@ -978,6 +1023,100 @@ test("FR-010：显式开启后超时自动休眠与策略配置（可动态调�
     )
   )
 
+  manager.dispose()
+})
+
+const SLEEPY = {
+  sleepPolicy: { enabled: true, idleTimeoutMs: 200, checkIntervalMs: 20 },
+}
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test("醒来后前进后退照旧；睡着时换了地址的接在原来的记录后面", async () => {
+  const { manager, createdViews } = createMockEnv()
+  const act = (action, args) =>
+    manager.handleAction(action, { tabId: "t", ...args })
+  const [a, b, c] = ["a", "b", "c"].map((at) => `https://example.com/${at}`)
+  await act("open", { url: a, visible: true })
+  await act("navigate", { url: b })
+  await act("navigate", { url: c })
+  await act("back")
+  createdViews[0].webContents.emit("did-navigate", {}, b)
+
+  await act("sleep")
+  await act("wake")
+  const woken = createdViews[1].webContents
+  // 提交过的表单不能跟着恢复，否则会再提交一次
+  assert.deepEqual(woken.restored, {
+    entries: [a, b, c].map((url) => ({ url, title: "" })),
+    index: 1,
+  })
+  assert.equal(woken.getURL(), b)
+
+  await act("sleep")
+  await act("navigate", { url: "https://example.com/d" })
+  assert.deepEqual(createdViews[2].webContents.history, [
+    a,
+    b,
+    "https://example.com/d",
+  ])
+  manager.dispose()
+})
+
+test("内嵌框换锚点不改标签地址", async () => {
+  const { manager, createdViews } = createMockEnv()
+  await manager.handleAction("open", { tabId: "t", url: "https://a.com/" })
+  createdViews[0].webContents.emit(
+    "did-navigate-in-page",
+    {},
+    "https://ad.com/#1",
+    false
+  )
+  const { tabs } = await manager.handleAction("list")
+  assert.equal(tabs[0].url, "https://a.com/")
+  manager.dispose()
+})
+
+test("Agent 还在用的后台网页不休眠，停下来才重新计时", async () => {
+  const { manager, createdViews } = createMockEnv(SLEEPY)
+  await manager.handleAction("open", {
+    tabId: "t",
+    url: "https://example.com/",
+    visible: false,
+  })
+  const wc = createdViews[0].webContents
+  wc.dirtyFormResult = { dirty: false }
+  for (let i = 0; i < 8; i++) {
+    await wait(50)
+    await manager.handleAction("screenshot", { tabId: "t" }, "cli")
+    // 界面自己的查询不算在用
+    await manager.handleAction("nav_state", { tabId: "t" })
+  }
+  assert.equal(wc.isDestroyed(), false)
+  await wait(400)
+  assert.equal(wc.isDestroyed(), true)
+  manager.dispose()
+})
+
+test("开着开发者工具、用着摄像头的网页不休眠；离开那个网页后可以", async () => {
+  const { manager, createdViews } = createMockEnv(SLEEPY)
+  for (const tabId of ["devtools", "camera"])
+    await manager.handleAction("open", {
+      tabId,
+      url: "https://example.com/",
+      visible: false,
+    })
+  const [devtools, camera] = createdViews.map((view) => view.webContents)
+  devtools.dirtyFormResult = camera.dirtyFormResult = { dirty: false }
+  devtools.openDevTools()
+  manager.markMediaCapture(camera.id)
+  await wait(400)
+  assert.equal(devtools.isDestroyed(), false)
+  assert.equal(camera.isDestroyed(), false)
+  devtools.closeDevTools()
+  camera.emit("did-navigate", {}, "https://example.com/left")
+  await wait(400)
+  assert.equal(devtools.isDestroyed(), true)
+  assert.equal(camera.isDestroyed(), true)
   manager.dispose()
 })
 
@@ -1124,10 +1263,7 @@ test("R11 安全豁免白名单：5 类场景均不得被自动销毁", async ()
         resolve({
           url: "https://example.com/5",
           title: "",
-          text: "",
-          links: [],
-          inputs: [],
-          elements: [],
+          tree: [],
         })
     })
   const pendingSnapshot = manager.handleAction(
@@ -1389,96 +1525,6 @@ test("P1-8：sweepIdleTabs 脏表单豁免指数退避，且在激活或导航�
   manager.dispose()
 })
 
-test("P1-9：SNAPSHOT_SCRIPT 先只读收集再批量 setAttribute，消除 Layout Thrashing", () => {
-  const { JSDOM } = require("jsdom")
-  const dom = new JSDOM(
-    `<!doctype html><html><body>
-      <main>
-        <a href="https://example.com/1">Link One</a>
-        <button aria-label="Submit">Submit</button>
-        <input type="text" placeholder="Search" />
-        <button style="display:none">Hidden</button>
-        <a href="https://example.com/2">Link Two</a>
-      </main>
-    </body></html>`,
-    { url: "https://example.com/", runScripts: "outside-only" }
-  )
-
-  const ops = []
-  const origGetRect = dom.window.Element.prototype.getBoundingClientRect
-  const origSetAttr = dom.window.Element.prototype.setAttribute
-
-  dom.window.Element.prototype.getBoundingClientRect = function (...args) {
-    ops.push("read:rect")
-    const rect = origGetRect.apply(this, args)
-    // JSDOM 默认宽高为 0，这里模拟可见元素非零几何尺寸
-    return { ...rect, width: 100, height: 24 }
-  }
-  dom.window.Element.prototype.setAttribute = function (name, value) {
-    if (name === "data-berth-ref") ops.push(`write:${value}`)
-    return origSetAttr.call(this, name, value)
-  }
-
-  const snap = dom.window.eval(SNAPSHOT_SCRIPT)
-  assert.equal(snap.elements.length, 4)
-
-  const firstWriteIdx = ops.findIndex((op) => op.startsWith("write:"))
-  const lastReadIdx = ops.lastIndexOf("read:rect")
-  assert.ok(firstWriteIdx > 0, "应存在 data-berth-ref 写入")
-  assert.ok(
-    lastReadIdx < firstWriteIdx,
-    `所有只读几何查询应在首次 setAttribute 之前完成，实际序列: ${ops.join(",")}`
-  )
-
-  // 验证 DOM 上已批量写好 data-berth-ref
-  const marked = dom.window.document.querySelectorAll("[data-berth-ref]")
-  assert.equal(marked.length, 4)
-  assert.equal(marked[0].getAttribute("data-berth-ref"), "e1")
-  assert.equal(marked[3].getAttribute("data-berth-ref"), "e4")
-
-  dom.window.close()
-})
-
-test("fill 让 React 受控输入框感知到新值：绕过实例上记录旧值的 setter", () => {
-  const { JSDOM } = require("jsdom")
-  const dom = new JSDOM(`<!doctype html><input id="name" value="old" />`, {
-    runScripts: "outside-only",
-  })
-  const { window } = dom
-  window.HTMLElement.prototype.scrollIntoView = () => {}
-  const el = window.document.getElementById("name")
-  // 模拟 React 的 inputValueTracking：实例 setter 记下写入值，input 事件时与 DOM 值比较
-  const native = Object.getOwnPropertyDescriptor(
-    window.HTMLInputElement.prototype,
-    "value"
-  )
-  let tracked = "old"
-  Object.defineProperty(el, "value", {
-    configurable: true,
-    get() {
-      return native.get.call(this)
-    },
-    set(v) {
-      tracked = String(v)
-      native.set.call(this, v)
-    },
-  })
-  const seen = []
-  el.addEventListener("input", () => {
-    const current = native.get.call(el)
-    if (current !== tracked) seen.push(current)
-    tracked = current
-  })
-  let blurred = false
-  el.addEventListener("blur", () => (blurred = true))
-
-  const res = window.eval(buildFillScript("#name", "Alice"))
-  assert.equal(res.ok, true)
-  assert.deepEqual(seen, ["Alice"], "React 应收到一次值变化")
-  assert.equal(blurred, true)
-  dom.window.close()
-})
-
 test("press_key 认组合键与 + 键，不认识的键报错；只对可见 Tab 生效", async () => {
   const key = (raw) => {
     const { key, text, modifiers } = parseKeyCombo(raw)
@@ -1513,7 +1559,9 @@ test("press_key 认组合键与 + 键，不认识的键报错；只对可见 Tab
   )
   // 聚焦失败时不能把键按到别处
   const wc = createdViews[0].webContents
-  wc.evalImpl = async () => ({ ok: false, error: "element not found" })
+  wc.evalImpl = async () => {
+    throw new Error("element not found")
+  }
   const missed = await manager.handleAction(
     "press_key",
     { tabId: "browser:shown", key: "Enter", selector: "#gone" },
@@ -1541,102 +1589,6 @@ test("press_key 认组合键与 + 键，不认识的键报错；只对可见 Tab
   ])
 })
 
-test("snapshot 收进可见子 frame 并加前缀，click 按前缀路由到那个 frame", async () => {
-  const { manager, createdViews } = createMockEnv()
-  await manager.handleAction("open", {
-    tabId: "browser:oa",
-    url: "https://oa.example.com",
-    width: 1024,
-    height: 768,
-    visible: true,
-  })
-  const wc = createdViews[0].webContents
-  const frameSnap = (url, visible) => ({
-    url,
-    title: url,
-    text: "x".repeat(20_000),
-    links: [],
-    inputs: [],
-    elements: [{ ref: "e1", role: "input" }],
-    visible,
-  })
-  const makeFrame = (snap) => ({
-    detached: false,
-    scripts: [],
-    async executeJavaScript(script) {
-      this.scripts.push(script)
-      return script.includes("innerWidth") ? snap : { ok: true, from: snap.url }
-    },
-  })
-  const mainFrame = { detached: false }
-  const hidden = makeFrame(frameSnap("https://oa.example.com/hidden", false))
-  const form = makeFrame(frameSnap("https://oa.example.com/form", true))
-  mainFrame.framesInSubtree = [mainFrame, hidden, form]
-  wc.mainFrame = mainFrame
-  wc.evalImpl = async (script) =>
-    script.includes("innerWidth")
-      ? { url: "https://oa.example.com", elements: [], visible: true }
-      : { ok: true, from: "main" }
-
-  const snap = await manager.handleAction("snapshot", { tabId: "browser:oa" })
-  assert.equal(snap.visible, undefined)
-  assert.equal(snap.frames.length, 1, "display:none 的 frame 不收")
-  assert.equal(snap.frames[0].id, "f1")
-  assert.equal(snap.frames[0].url, "https://oa.example.com/form")
-  assert.equal(snap.frames[0].elements[0].ref, "f1:e1")
-  assert.equal(snap.frames[0].text.length, 8_000)
-
-  const clicked = await manager.handleAction(
-    "click",
-    { tabId: "browser:oa", selector: "@f1:e1" },
-    "cli"
-  )
-  assert.equal(clicked.from, "https://oa.example.com/form")
-  assert.ok(form.scripts.at(-1).includes('[data-berth-ref=\\"e1\\"]'))
-
-  const onMain = await manager.handleAction(
-    "click",
-    { tabId: "browser:oa", selector: "@e1" },
-    "cli"
-  )
-  assert.equal(onMain.from, "main")
-
-  form.detached = true
-  await assert.rejects(
-    () =>
-      manager.handleAction(
-        "fill",
-        { tabId: "browser:oa", selector: "@f1:e1", text: "a" },
-        "cli"
-      ),
-    /frame f1 is gone; take a new snapshot/
-  )
-  manager.dispose()
-})
-
-class MockDebugger extends EventEmitter {
-  constructor() {
-    super()
-    this.attached = false
-    this.commands = []
-  }
-  isAttached() {
-    return this.attached
-  }
-  attach() {
-    this.attached = true
-  }
-  async sendCommand(method, params) {
-    this.commands.push([method, params])
-    if (method === "Page.handleJavaScriptDialog")
-      this.emit("message", {}, "Page.javascriptDialogClosed", {})
-    return {}
-  }
-  openDialog(params) {
-    this.emit("message", {}, "Page.javascriptDialogOpening", params)
-  }
-}
-
 test("页面弹窗不再卡住 Agent：click 立即带回弹窗，答复前拒绝页面脚本，handle_dialog 后恢复", async () => {
   const { manager, createdViews } = createMockEnv()
   await manager.handleAction("open", {
@@ -1645,16 +1597,16 @@ test("页面弹窗不再卡住 Agent：click 立即带回弹窗，答复前拒�
     visible: true,
   })
   const wc = createdViews[0].webContents
-  const dbg = (wc.debugger = new MockDebugger())
+  const dbg = wc.debugger
   wc.evalImpl = (script) => {
-    if (script.includes("el.click()")) {
+    if (script.includes("__berthPage.click(")) {
       // 真实页面里 confirm() 会让这次执行一直挂到弹窗被答复
       setImmediate(() =>
         dbg.openDialog({ type: "confirm", message: "确定删除？" })
       )
       return new Promise(() => {})
     }
-    return { url: "https://oa.example.com", elements: [], visible: true }
+    return { url: "https://oa.example.com", tree: [] }
   }
 
   const clicked = await manager.handleAction(
@@ -1734,7 +1686,6 @@ test("Agent 打开的网页迟迟加载不完：到时返回 loading 而不是�
   assert.match(tabId, /^browser:agent-/)
   const short = tabId.slice("browser:".length)
   const wc = createdViews[0].webContents
-  wc.debugger = new MockDebugger()
   wc.loadURL = () => new Promise(() => {})
   assert.deepEqual(
     await manager.handleAction(
@@ -1752,62 +1703,30 @@ test("Agent 打开的网页迟迟加载不完：到时返回 loading 而不是�
   )
 })
 
-test("upload_file 只收绝对路径的普通文件，带上 MIME，并按 ref 路由到子 frame", async () => {
-  const fs = require("node:fs")
-  const os = require("node:os")
-  const path = require("node:path")
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "berth-upload-"))
-  const pdf = path.join(dir, "论文.PDF")
-  fs.writeFileSync(pdf, "%PDF-1")
-  try {
-    const [file] = await readUploadFiles([pdf])
-    assert.deepEqual(file, {
-      name: "论文.PDF",
-      type: "application/pdf",
-      data: Buffer.from("%PDF-1").toString("base64"),
-    })
-    await assert.rejects(() => readUploadFiles(["a.pdf"]), /must be absolute/)
-    await assert.rejects(() => readUploadFiles([dir]), /not a regular file/)
-    await assert.rejects(() => readUploadFiles([]), /paths is required/)
+test("upload_file 只收绝对路径的普通文件", async () => {
+  assert.deepEqual(await checkUploadFiles([` ${__filename} `]), [__filename])
+  await assert.rejects(() => checkUploadFiles(["a.pdf"]), /must be absolute/)
+  await assert.rejects(
+    () => checkUploadFiles([__dirname]),
+    /not a regular file/
+  )
+  await assert.rejects(() => checkUploadFiles([]), /paths is required/)
+})
 
-    const { manager, createdViews } = createMockEnv()
-    await manager.handleAction("open", {
-      tabId: "browser:form",
-      url: "https://form.example.com",
-      visible: true,
-    })
-    const wc = createdViews[0].webContents
-    const frame = {
-      detached: false,
-      scripts: [],
-      async executeJavaScript(script) {
-        this.scripts.push(script)
-        return script.includes("innerWidth")
-          ? {
-              url: "https://form.example.com/upload",
-              text: "",
-              inputs: [],
-              elements: [{ ref: "e1", role: "input" }],
-              visible: true,
-            }
-          : { ok: true, files: ["论文.PDF"] }
-      },
-    }
-    wc.mainFrame = { detached: false }
-    wc.mainFrame.framesInSubtree = [wc.mainFrame, frame]
-    wc.evalImpl = async () => ({ url: "", elements: [], visible: true })
-    await manager.handleAction("snapshot", { tabId: "browser:form" }, "cli")
-    const res = await manager.handleAction(
-      "upload_file",
-      { tabId: "browser:form", selector: "@f1:e1", paths: [pdf] },
-      "cli"
-    )
-    assert.deepEqual(res, { ok: true, files: ["论文.PDF"] })
-    assert.ok(frame.scripts.at(-1).includes("new DataTransfer()"))
-    manager.dispose()
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
+test("只有宿主的控制面能指定往本机哪里写文件", async () => {
+  const { manager } = createMockEnv()
+  await manager.handleAction("open", {
+    tabId: "browser:shot",
+    url: "https://example.com",
+    visible: true,
+  })
+  const shot = await manager.handleAction(
+    "screenshot",
+    { tabId: "browser:shot", path: "/nope/a.png" },
+    "remote"
+  )
+  assert.ok(shot.dataUrl)
+  manager.dispose()
 })
 
 test("网页右键弹系统菜单：按链接 / 图片 / 输入框 / 选区 / 空白给不同项，动作作用于该网页", async () => {
@@ -2095,4 +2014,31 @@ test("远程投屏的鼠标、键盘、输入法与缩放能传到网页", async
     /Unsupported/
   )
   manager.dispose()
+})
+
+test("上一个网页迟到的加载完成不算数：等新网页真正打开才返回", async () => {
+  const { manager, createdViews } = createMockEnv()
+  await manager.handleAction("open", {
+    tabId: "browser:late-finish",
+    url: "https://example.com/a",
+    width: 800,
+    height: 600,
+    visible: true,
+  })
+  const wc = createdViews[0].webContents
+  let loading = true
+  wc.loadURL = async () => {}
+  wc.isLoadingMainFrame = () => loading
+  let done = false
+  const going = manager
+    .handleAction("navigate", {
+      tabId: "browser:late-finish",
+      url: "https://example.com/b",
+    })
+    .then(() => (done = true))
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(done, false)
+  loading = false
+  wc.emit("did-stop-loading")
+  await going
 })

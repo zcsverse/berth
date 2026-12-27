@@ -39,6 +39,7 @@ pub const AGENT_KEYS: &[(&str, &str)] = &[
     ("projectType", "agent"),
     ("sessions", "agent.sessions"),
     ("usage", "agent.usage"),
+    ("usageAccount", "agent.usageAccount"),
     ("providerInjection", "agent.providerInjection"),
     ("logins", "agent.logins"),
     ("capabilityStores", "agent.capabilityStores"),
@@ -51,7 +52,8 @@ pub const AGENT_KEYS: &[(&str, &str)] = &[
 /// 宿主认识的 `extensions` 命名空间。
 const KNOWN_EXTENSIONS: &[&str] = &[
     "org.berth.agent",
-    crate::file_tools::EXTRACT,
+    // 已停用：没升级的设备还在读，插件里可能仍带着。
+    "org.berth.extract",
     crate::file_tools::INSTALL,
     crate::file_tools::OFFICE_ACTIONS,
     crate::views::VIEW,
@@ -60,12 +62,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     crate::settings::SETTINGS,
 ];
 
-/// 文件工具接入点：与宿主同一个判定（`file_tools::parse`：非空 `argv` + `install.bin`）。
-const FILE_TOOL_POINTS: [(&str, &str); 1] = [
-    (crate::file_tools::EXTRACT, "extract"),
-];
-
-/// 插件接入了宿主的哪些位置（只读推导；文件工具按宿主的解析规则判定）。
+/// 插件接入了宿主的哪些位置（只读推导）。
 pub fn contributions(dir: &Path, raw: &Value) -> Vec<String> {
     let mut points = Vec::new();
     let has_launch = dir.join(crate::paths::LAUNCH_SCRIPT).is_file();
@@ -82,11 +79,6 @@ pub fn contributions(dir: &Path, raw: &Value) -> Vec<String> {
                 .filter(|(key, _)| agent.contains_key(*key))
                 .map(|(_, point)| point.to_string()),
         );
-    }
-    for (namespace, point) in FILE_TOOL_POINTS {
-        if crate::file_tools::parse("", dir, raw, namespace).is_some() {
-            points.push(point.to_string());
-        }
     }
     if raw.pointer("/extensions/org.berth.install").is_some() {
         points.push("install".to_string());
@@ -249,36 +241,8 @@ pub fn check_package(dir: &Path, raw: &Value) -> Vec<AssetDiagnostic> {
     findings.extend(crate::editors::parse(raw).1);
     findings.extend(crate::selection_actions::parse(raw).1);
     findings.extend(crate::settings::parse(raw).1);
+    findings.extend(crate::placement::check(raw));
     findings.extend(crate::file_tools::parse_office_actions("", dir, raw).1);
-    findings.extend(
-        FILE_TOOL_POINTS
-            .iter()
-            .filter(|(namespace, _)| {
-                raw.get("extensions")
-                    .and_then(|ext| ext.get(namespace))
-                    .is_some()
-                    && crate::file_tools::parse("", dir, raw, namespace).is_none()
-            })
-            .map(|(namespace, _)| AssetDiagnostic {
-                location: format!("tool.json#/extensions/{namespace}"),
-                message: "declared but not used: needs a non-empty argv and org.berth.install.bin"
-                    .into(),
-            }),
-    );
-    findings.extend(FILE_TOOL_POINTS.iter().flat_map(|(namespace, _)| {
-        crate::file_tools::parse("", dir, raw, namespace)
-            .map(|tool| tool.extensions)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|ext| !crate::file_tools::DOCUMENT_FORMATS.contains(&ext.as_str()))
-            .map(move |ext| AssetDiagnostic {
-                location: format!("tool.json#/extensions/{namespace}/extensions"),
-                message: format!(
-                    "`{ext}` is not a Berth document format ({}); the host never routes it to plugins",
-                    crate::file_tools::DOCUMENT_FORMATS.join(", ")
-                ),
-            })
-    }));
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -428,25 +392,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 没升级的设备还要用它，所以插件里可以留着：不算接入，也不报错。
     #[test]
-    fn file_tool_without_install_is_reported_not_contributed() {
-        let dir = temp_dir("filetool");
-        let mut raw = json!({ "extensions": {
-            "org.berth.extract": { "extensions": ["docx"], "argv": ["{file}"] }
+    fn the_retired_extract_point_is_ignored_without_a_finding() {
+        let dir = temp_dir("extract");
+        let raw = json!({ "extensions": {
+            "org.berth.extract": { "extensions": ["docx"], "argv": ["{file}"] },
+            "org.berth.install": { "bin": "pandoc" }
         } });
-        assert!(contributions(&dir, &raw).is_empty());
-        assert_eq!(
-            locations(&check_package(&dir, &raw)),
-            ["tool.json#/extensions/org.berth.extract"]
-        );
-        raw["extensions"]["org.berth.install"] = json!({ "bin": "pandoc" });
-        assert_eq!(contributions(&dir, &raw), ["extract", "install"]);
+        assert_eq!(contributions(&dir, &raw), ["install"]);
         assert!(check_package(&dir, &raw).is_empty());
-        raw["extensions"]["org.berth.extract"]["extensions"] = json!(["docx", "odt"]);
-        assert_eq!(
-            locations(&check_package(&dir, &raw)),
-            ["tool.json#/extensions/org.berth.extract/extensions"]
-        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -13,6 +13,7 @@ type Update = any
 import { useLocale, useTranslations } from "next-intl"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { toast } from "@/lib/notify"
+import { AgentGuidesSection } from "@/components/settings/agent-guides-section"
 import { BackupSettings } from "@/components/settings/backup-settings"
 import { BrowserPasswordsSettings } from "@/components/settings/browser-passwords-settings"
 import { BrowserSitePermissionsSettings } from "@/components/settings/browser-site-permissions-settings"
@@ -421,6 +422,7 @@ export function AdvancedSettings() {
             </>
           )}
           {shown("git") && <GitSettingsSection />}
+          {shown("agentGuides") && <AgentGuidesSection />}
           {shown("runtime") && <SystemRuntimeSettings />}
           {shown("backup") && <BackupSettings />}
           {shown("logs") && <LogsSettings />}

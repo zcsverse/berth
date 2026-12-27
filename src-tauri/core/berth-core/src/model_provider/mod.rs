@@ -23,7 +23,6 @@
 //! 宿主不按品牌分支;命令挂在领域模块内(同 `skills` 先例),lib.rs 直接注册。
 
 pub mod balance;
-pub mod binding;
 pub mod declared;
 pub mod hub_sync;
 pub mod usage;
@@ -36,6 +35,7 @@ pub mod secrets;
 pub mod subscription;
 pub mod systemone;
 pub mod telemetry;
+pub mod usage_share;
 
 /// 契约与 wire 类型。声明是用户资产的一部分,类型保持可达以便其他模块与测试引用。
 pub use declared::{AuthHeaderSpec, DeclaredJsonRequest, QueryValue, UsageCredentialSpec};

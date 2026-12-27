@@ -3,14 +3,17 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::pace::{Pace, PacedBody};
 use crate::protocol::{
-    GetItemOutcome, HeartbeatRequest, HeartbeatResponse, ImportSyncItem, JoinRequest, JoinResponse,
-    PeersResponse, PutSyncItemRequest, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader,
-    SyncKind, WriteItemOutcome,
+    GetItemOutcome, HeartbeatRequest, HeartbeatResponse, HubStatusResponse, ImportSyncItem, JoinRequest, JoinResponse,
+    PeersResponse, PutSyncItemRequest, SetControllerRequest, SyncChangesResponse, SyncConflict,
+    SyncItem, SyncItemHeader, SyncKind, WriteItemOutcome, MAX_STORED_CHUNK_BYTES,
 };
 use crate::{MeshError, NodeId, NodeIdentity};
 
@@ -138,6 +141,12 @@ fn repair_wildcard_relay(relay: &mut String, hub_url: &str) {
     }
 }
 
+/// 一块在匀速发送之外还可以用多久。每块单独计时，线路再慢，传完的块也不用重来。
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 插件包按 MB 计，慢线路上 15 秒的默认超时传不完。
+const PLUGIN_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// 守望节点 Hub 控制面 HTTP/HTTPS 客户端。
 #[derive(Debug, Clone)]
 pub struct HubClient {
@@ -173,6 +182,19 @@ impl HubClient {
     /// 返回归一化后的 Hub 基地址。
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// 调用 `GET /hub/status` 读取守望节点概况与能力。
+    pub async fn status(&self) -> Result<HubStatusResponse, MeshError> {
+        self.http
+            .get(format!("{}/hub/status", self.base_url))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| MeshError::Hub(format!("读取守望节点状态失败: {err}")))?
+            .json()
+            .await
+            .map_err(|err| MeshError::Hub(format!("解析 /hub/status 响应失败: {err}")))
     }
 
     /// 调用 `POST /hub/join` 注册本机设备。
@@ -254,6 +276,29 @@ impl HubClient {
             repair_wildcard_relay(&mut peer.relay_url, &self.base_url);
         }
         Ok(peers)
+    }
+
+    /// 调用 `PUT /hub/devices/<node_id>/controller` 设置其他设备的角色（只有管理端可以，且不能改自己）。
+    pub async fn set_controller(
+        &self,
+        credential: &str,
+        node_id: &str,
+        controller: bool,
+    ) -> Result<(), MeshError> {
+        let resp = self
+            .http
+            .put(format!("{}/hub/devices/{node_id}/controller", self.base_url))
+            .bearer_auth(credential)
+            .json(&SetControllerRequest { controller })
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("修改设备角色失败: {err}")))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        Err(classify_hub_http_error(status, "修改设备角色被拒绝", &text))
     }
 
     /// 调用 `GET /hub/sync/changes` 增量拉取轻量目录与状态（绝不返回 `body`）。
@@ -389,6 +434,9 @@ impl HubClient {
         }
 
         let mut req = self.http.get(&url).bearer_auth(credential);
+        if kind.is_bulky() {
+            req = req.timeout(PLUGIN_TRANSFER_TIMEOUT);
+        }
         if let Some(rev) = if_none_match_rev {
             req = req.header("If-None-Match", format!("\"{rev}\""));
         }
@@ -435,10 +483,11 @@ impl HubClient {
             kind.as_str(),
             encoded_id
         );
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(credential)
+        let mut req = self.http.put(&url).bearer_auth(credential);
+        if kind.is_bulky() {
+            req = req.timeout(PLUGIN_TRANSFER_TIMEOUT);
+        }
+        let resp = req
             .json(&PutSyncItemRequest {
                 base_rev,
                 meta,
@@ -471,6 +520,66 @@ impl HubClient {
                 ))
             }
         }
+    }
+
+    /// 这些块里守望节点还没有的。
+    pub(crate) async fn missing_chunks(
+        &self,
+        credential: &str,
+        hashes: &[&str],
+    ) -> Result<Vec<String>, MeshError> {
+        self.sync_batch(credential, "chunks/missing", hashes)
+            .await?
+            .ok_or_else(|| MeshError::Rejected("守望节点不支持分块".into()))
+    }
+
+    /// 按 `pace` 的速度传一块（已压缩）。
+    pub(crate) async fn put_chunk(
+        &self,
+        credential: &str,
+        hash: &str,
+        stored: Bytes,
+        pace: &Arc<Pace>,
+    ) -> Result<(), MeshError> {
+        let (size, live, start) = (stored.len(), pace.clone(), Instant::now());
+        let body = reqwest::Body::wrap(PacedBody::new(stored, move || live.rate()));
+        self.chunk_request(credential, self.http.put(self.chunk_url(hash)).body(body), pace.rate()).await?;
+        pace.finished(size, start.elapsed());
+        Ok(())
+    }
+
+    /// 取一块（压缩过的字节，未核对）；由守望节点按 `pace` 的速度发。
+    pub(crate) async fn get_chunk(&self, credential: &str, hash: &str, pace: &Pace) -> Result<Bytes, MeshError> {
+        let (rate, start) = (pace.rate(), Instant::now());
+        let url = format!("{}?rate={}", self.chunk_url(hash), rate as u64);
+        let response = self.chunk_request(credential, self.http.get(url), rate).await?;
+        let bytes = response.bytes().await.map_err(|err| MeshError::Hub(format!("读取内容块失败: {err}")))?;
+        pace.finished(bytes.len(), start.elapsed());
+        Ok(bytes)
+    }
+
+    fn chunk_url(&self, hash: &str) -> String {
+        format!("{}/hub/sync/chunks/{hash}", self.base_url)
+    }
+
+    async fn chunk_request(
+        &self,
+        credential: &str,
+        request: reqwest::RequestBuilder,
+        rate: f64,
+    ) -> Result<reqwest::Response, MeshError> {
+        let response = request
+            .bearer_auth(credential)
+            .timeout(CHUNK_TIMEOUT + Duration::from_secs_f64(MAX_STORED_CHUNK_BYTES as f64 / rate))
+            .send()
+            .await
+            .map_err(|err| MeshError::Hub(format!("传输内容块失败: {err}")))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(classify_hub_http_error(status, "传输内容块被拒绝", &text))
     }
 
     /// 调用 `DELETE /hub/sync/items/{kind}/{id}` 乐观锁软删除单条资源。
@@ -702,8 +811,10 @@ pub async fn join_hub(
 
 fn classify_hub_http_error(status: reqwest::StatusCode, action: &str, body: &str) -> MeshError {
     let msg = format!("{action}（HTTP {status}）: {}", extract_error_message(body));
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
         MeshError::Unauthorized(msg)
+    } else if status.is_client_error() {
+        MeshError::Rejected(msg)
     } else {
         MeshError::Hub(msg)
     }

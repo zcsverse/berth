@@ -9,10 +9,41 @@ export type PersistedFileReaderTab =
       path: string
       folderId: number | null
       lifetime?: "global" | "project"
+      /** 只写在全局文件上；旧数据没有这一项，按手动固定处理。 */
+      pinnedByUser?: boolean
       openedInFolderId?: number | null
       readonly: boolean
     }
-  | { kind: "browser"; id: string; url: string; title: string; folderId: null }
+  | ({
+      kind: "browser"
+      id: string
+      url: string
+      title: string
+      folderId: null
+    } & PersistedScope)
+  | (PersistedPage & { title: string } & PersistedScope)
+
+/** 设为「仅在本项目中显示」的才有；没有就是全局的。 */
+interface PersistedScope {
+  openedInFolderId?: number | null
+}
+
+/** 内容在各自的库里，这里只存重新打开要用的标识；插件权限不存，以插件当前声明为准。 */
+type PersistedPage =
+  | { kind: "devices"; deviceId: number }
+  | { kind: "hub-note"; noteId: string }
+  | { kind: "todo"; todoId: string }
+  | { kind: "thread"; threadName: string; expertId: string | null }
+  | { kind: "expert"; expertId: string }
+  | {
+      kind: "plugin-page"
+      plugin: string
+      viewId: string
+      page: string
+      params: Record<string, string>
+      icon: string | null
+      description: string | null
+    }
 
 export interface PersistedFileReaderState {
   version: 2
@@ -25,9 +56,75 @@ function isFolderId(value: unknown): value is number | null {
   return value === null || (typeof value === "number" && Number.isFinite(value))
 }
 
+const isText = (value: unknown): value is string =>
+  typeof value === "string" && value !== ""
+
+function parsePage(tab: Record<string, unknown>): PersistedPage | null {
+  switch (tab.kind) {
+    case "devices":
+      return typeof tab.deviceId === "number"
+        ? { kind: "devices", deviceId: tab.deviceId }
+        : null
+    case "hub-note":
+      return isText(tab.noteId)
+        ? { kind: "hub-note", noteId: tab.noteId }
+        : null
+    case "todo":
+      return isText(tab.todoId) ? { kind: "todo", todoId: tab.todoId } : null
+    case "thread":
+      return isText(tab.threadName)
+        ? {
+            kind: "thread",
+            threadName: tab.threadName,
+            expertId: isText(tab.expertId) ? tab.expertId : null,
+          }
+        : null
+    case "expert":
+      return isText(tab.expertId)
+        ? { kind: "expert", expertId: tab.expertId }
+        : null
+    case "plugin-page":
+      return isText(tab.plugin) && isText(tab.viewId) && isText(tab.page)
+        ? {
+            kind: "plugin-page",
+            plugin: tab.plugin,
+            viewId: tab.viewId,
+            page: tab.page,
+            params: Object.fromEntries(
+              Object.entries(tab.params ?? {}).filter(
+                (entry): entry is [string, string] =>
+                  typeof entry[1] === "string"
+              )
+            ),
+            icon: isText(tab.icon) ? tab.icon : null,
+            description: isText(tab.description) ? tab.description : null,
+          }
+        : null
+    default:
+      return null
+  }
+}
+
+const parseScope = (tab: Record<string, unknown>): PersistedScope =>
+  tab.openedInFolderId !== undefined && isFolderId(tab.openedInFolderId)
+    ? { openedInFolderId: tab.openedInFolderId }
+    : {}
+
+const serializeScope = (tab: FileWorkspaceTab): PersistedScope =>
+  tab.lifetime === "project"
+    ? { openedInFolderId: tab.openedInFolderId ?? tab.folderId }
+    : {}
+
 function parseTab(value: unknown): PersistedFileReaderTab | null {
   if (!value || typeof value !== "object") return null
   const tab = value as Record<string, unknown>
+  const page = parsePage(tab)
+  if (page)
+    return {
+      ...page,
+      title: typeof tab.title === "string" ? tab.title : "",
+      ...parseScope(tab),
+    }
   if (!isFolderId(tab.folderId)) return null
 
   if (tab.kind === "file" && typeof tab.path === "string") {
@@ -41,6 +138,9 @@ function parseTab(value: unknown): PersistedFileReaderTab | null {
       path: tab.path,
       folderId: tab.folderId,
       ...(lifetime ? { lifetime } : {}),
+      ...(lifetime === "global"
+        ? { pinnedByUser: tab.pinnedByUser !== false }
+        : {}),
       ...(tab.openedInFolderId !== undefined && isFolderId(tab.openedInFolderId)
         ? { openedInFolderId: tab.openedInFolderId }
         : {}),
@@ -60,6 +160,7 @@ function parseTab(value: unknown): PersistedFileReaderTab | null {
       url: tab.url,
       title: tab.title,
       folderId: null,
+      ...parseScope(tab),
     }
   }
 
@@ -84,6 +185,9 @@ export function serializeFileReaderState(
             path: tab.path,
             folderId: tab.folderId,
             ...(tab.lifetime ? { lifetime: tab.lifetime } : {}),
+            ...(tab.lifetime === "global"
+              ? { pinnedByUser: Boolean(tab.pinnedByUser) }
+              : {}),
             ...(tab.openedInFolderId !== undefined
               ? { openedInFolderId: tab.openedInFolderId }
               : {}),
@@ -99,10 +203,13 @@ export function serializeFileReaderState(
             url: tab.url,
             title: tab.title,
             folderId: null,
+            ...serializeScope(tab),
           },
         ]
       }
-      return []
+      // 没保存过的新笔记（noteId 为 null）、对比视图等解析不出标识，不存
+      const page = parsePage(tab as unknown as Record<string, unknown>)
+      return page ? [{ ...page, title: tab.title, ...serializeScope(tab) }] : []
     }),
     activeTabId,
     activeTabIdByFolder: { ...activeTabIdByFolder },

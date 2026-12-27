@@ -4,6 +4,7 @@ import {
   getPreviewToolStatus,
   installPreviewTool,
 } from "@/lib/api"
+import { useAgentProfilesStore } from "@/hooks/use-agent-profiles"
 import { toErrorMessage } from "@/lib/app-error"
 import { getTransport } from "@/lib/transport"
 import { randomUUID } from "@/lib/utils"
@@ -112,6 +113,9 @@ export const useToolsSettingsStore = create<{
       get().setProgram(id, await installPreviewTool(taskId, id, update))
       get().setUpdateCheck(id, undefined)
       patch({ running: false, log: null })
+      // 启动栏不列没装程序的 Agent：装好后重读，马上能启动。
+      const profiles = useAgentProfilesStore.getState()
+      if (profiles.byDevice[0]) void profiles.reload(0)
     } catch (cause) {
       patch({ running: false, error: toErrorMessage(cause) })
     } finally {

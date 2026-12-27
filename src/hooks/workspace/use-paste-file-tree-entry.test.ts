@@ -6,7 +6,7 @@ import { toast } from "@/lib/notify"
 import { readClipboardFiles, writeClipboardFiles } from "@/lib/platform"
 import { useFileTreeClipboardStore } from "@/stores/file-tree-clipboard-store"
 import {
-  copyEntryToClipboard,
+  copyEntriesToClipboard,
   readPasteEntries,
   usePasteFileTreeEntry,
 } from "./use-paste-file-tree-entry"
@@ -33,7 +33,7 @@ const ROOT = "berth-device://1/home/a"
 async function paste(kind: "file" | "dir", rootPath = ROOT) {
   useFileTreeClipboardStore
     .getState()
-    .copy({ absPath: `${ROOT}/x`, name: "x", kind })
+    .copy([{ absPath: `${ROOT}/x`, name: "x", kind }])
   const { result } = renderHook(() => usePasteFileTreeEntry())
   return result.current(rootPath, "sub")
 }
@@ -97,14 +97,14 @@ describe("clipboard source", () => {
   })
 
   it("files copied in another app win over the internal entry", async () => {
-    copyEntryToClipboard(local)
+    copyEntriesToClipboard([local])
     expect(writeClipboardFiles).toHaveBeenCalledWith(["/a/x"])
     vi.mocked(readClipboardFiles).mockResolvedValue([outside])
     await expect(readPasteEntries()).resolves.toEqual([outside])
   })
 
   it("falls back to the internal entry, also when reading fails", async () => {
-    copyEntryToClipboard({ ...local, absPath: `${ROOT}/x` })
+    copyEntriesToClipboard([{ ...local, absPath: `${ROOT}/x` }])
     expect(writeClipboardFiles).not.toHaveBeenCalled()
     vi.mocked(readClipboardFiles).mockRejectedValue("no clipboard")
     await expect(readPasteEntries()).resolves.toHaveLength(1)

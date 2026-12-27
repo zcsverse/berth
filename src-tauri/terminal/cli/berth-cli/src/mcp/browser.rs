@@ -8,9 +8,12 @@ use serde_json::{json, Value};
 
 use super::{opt_bool, opt_str, opt_u64, req_str, text};
 
-const MAX_ELEMENTS: usize = 25;
-const MAX_ELEMENTS_ONLY: usize = 200;
+/// 直接给出的内容里一行最多这么长；整行在文件里。
+const MAX_LINE_CHARS: usize = 800;
 const MAX_URLS: usize = 6;
+
+/// 操作用的编号，如 `@e12`、`@f1:e3`。
+static REF: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"@(?:f\d+:)?e\d+ ?").expect("valid"));
 
 /// 标签 → 快照（网址、各行）。
 type Pages = HashMap<String, (String, HashSet<String>)>;
@@ -146,65 +149,115 @@ fn element_line(element: &Value) -> String {
     line
 }
 
-/// 页面快照整理成文本。`tab` 为空表示后台读取，不参与 `diff`。
+/// 宿主写好的文字版。
+struct Written {
+    /// 去掉开头说明的全部内容。
+    whole: String,
+    /// 正文之后的部分：正文在页面结构里还会出现一次。
+    rest: String,
+    /// 文件在哪、各段从第几行开始。
+    file: String,
+}
+
+fn written(view: &Value) -> Option<Written> {
+    let path = view["read"].as_str()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let parts: Vec<(&str, u64)> = view["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| Some((part[0].as_str()?, part[1].as_u64()?)))
+        .collect();
+    let mut file = format!("Full text: {path} ({} lines", text.lines().count());
+    for (title, line) in &parts {
+        file += &format!("; {title} from line {line}");
+    }
+    file += ")";
+    if let Some(source) = view["source"].as_str() {
+        file += &format!("\nOriginal file: {source}");
+    }
+    let after = |line: u64| text.lines().skip(line as usize - 1).collect::<Vec<_>>().join("\n");
+    let first = parts.first().map_or(1, |part| part.1);
+    let next = parts.get(1).filter(|_| parts[0].0 == "Main text").map_or(first, |part| part.1);
+    Some(Written { whole: after(first), rest: after(next), file })
+}
+
+/// 宿主还是旧版，或文件不在这台机器上：用平铺的字段拼一份。
+fn flat(data: &Value) -> String {
+    let elements = |part: &Value| -> String {
+        part["elements"].as_array().into_iter().flatten().map(|element| element_line(element) + "\n").collect()
+    };
+    let trimmed: Vec<&str> = field(data, "text").lines().map(str::trim).collect();
+    let mut body = format!("{}\n\n{}", text::clean(&trimmed.join("\n")), elements(data));
+    for frame in data["frames"].as_array().into_iter().flatten() {
+        body += &format!("\n[iframe {} | {}]\n", field(frame, "id"), field(frame, "url"));
+        body += &format!("{}\n{}", text::clean(field(frame, "text")), elements(frame));
+    }
+    body.trim().to_owned()
+}
+
+/// 页面快照整理成文本。`tab` 为空表示后台读取：编号用不上，正文放在最前，也不参与 `diff`。
 fn page(data: &Value, label: &str, tab: Option<&str>, view: &View, diff: bool) -> String {
     let url = field(data, "url");
     let mut head = format!("{label} | {} | {url}", field(data, "title"));
-    let trimmed: Vec<&str> = field(data, "text").lines().map(str::trim).collect();
-    let mut body = text::clean(&trimmed.join("\n"));
-    let elements = data["elements"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut elements: Vec<String> = elements.iter().map(element_line).collect();
+    let found = written(&data["view"]);
+    let mut tail = found.as_ref().map(|found| format!("\n\n{}", found.file)).unwrap_or_default();
+    // PDF 不分段，整份照给，说明已经在开头。
+    let notes = data["view"]["notes"].as_array().filter(|_| data["view"]["sections"].is_array());
+    let notes = notes.into_iter().flatten().filter_map(Value::as_str);
+    let notes: String = notes.map(|note| format!("{note}\n")).collect();
+    let mut body = match &found {
+        Some(found) if tab.is_some() => found.rest.clone(),
+        Some(found) => found.whole.clone(),
+        None => flat(data),
+    };
+    if found.is_none() {
+        if let Some(note) = data["view"]["note"].as_str() {
+            tail = format!("\n\nNot read: {note}");
+        }
+        if let Some(source) = data["view"]["source"].as_str() {
+            tail += &format!("\nOriginal file: {source}");
+        }
+    }
 
     if let Some(tab) = tab {
-        let seen = body.lines().map(str::to_owned).chain(elements.iter().cloned()).collect();
+        let seen = body.lines().map(str::to_owned).collect();
         let previous = last_pages().insert(tab.to_owned(), (url.to_owned(), seen));
         if let Some((_, old)) = previous.filter(|(old_url, _)| diff && old_url == url) {
             head += " | changes only";
             body = body.lines().filter(|line| !line.is_empty() && !old.contains(*line)).collect::<Vec<_>>().join("\n");
-            elements.retain(|line| !old.contains(line));
-            if body.is_empty() && elements.is_empty() {
-                return format!("[{head}] (nothing changed)");
+            if body.is_empty() {
+                return format!("[{head}] (nothing changed){tail}");
             }
         }
     }
 
-    // iframe 单独成段；其中的元素 ref 自带前缀（`@f1:e3`）。
-    let frames = data["frames"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|frame| {
-            let mut part = format!("\n\n[iframe {} | {}]", field(frame, "id"), field(frame, "url"));
-            if !view.only_elements {
-                part += &format!("\n{}", text::clean(field(frame, "text")));
-            }
-            for element in frame["elements"].as_array().into_iter().flatten() {
-                part += &format!("\n{}", element_line(element));
-            }
-            part
-        })
-        .collect::<String>();
     if view.only_elements {
-        let total = elements.len();
-        elements.truncate(MAX_ELEMENTS_ONLY);
-        head += &format!(" | {}/{total} elements", elements.len());
-        let body = view.filter(&mut head, elements.join("\n") + &frames, 0);
-        return format!("[{head}]\n{}", text::keep_head(body, view.max_chars));
+        body = body.lines().filter(|line| REF.is_match(line)).collect::<Vec<_>>().join("\n");
     }
     if view.grep.is_some() {
-        let body = view.filter(&mut head, format!("{body}\n{}{frames}", elements.join("\n")), view.context);
-        return format!("[{head}]\n{}", text::keep_head(body, view.max_chars));
+        let context = if view.only_elements { 0 } else { view.context };
+        let mut hits = view.filter(&mut head, body, context);
+        // 页面结构里没有，正文里可能有
+        if let Some(found) = found.filter(|_| hits.is_empty() && !diff) {
+            head.truncate(head.rfind(" | grep=").unwrap_or(head.len()));
+            hits = view.filter(&mut head, found.whole, context);
+        }
+        body = hits;
+    } else if !view.only_elements {
+        body = body.lines().map(short).collect::<Vec<_>>().join("\n");
     }
-    let mut out = format!("[{head}]\n{}", text::keep_head(body, view.max_chars));
-    if view.links && !elements.is_empty() {
-        let total = elements.len();
-        elements.truncate(MAX_ELEMENTS);
-        out += &format!("\n\nInteractive ({}/{total}, interactiveOnly=true for more):\n{}", elements.len(), elements.join("\n"));
+    if !view.links || tab.is_none() {
+        body = REF.replace_all(&body, "").into_owned();
     }
-    if view.links {
-        out += &text::keep_head(frames, view.max_chars);
+    format!("[{head}]\n{notes}{}{tail}", text::keep_head(body, view.max_chars))
+}
+
+fn short(line: &str) -> String {
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        Some((end, _)) => format!("{}… (cut; the whole line is in the full text)", &line[..end]),
+        None => line.to_owned(),
     }
-    out
 }
 
 fn console(data: &Value, tab: &str, view: &View) -> String {
@@ -221,6 +274,19 @@ fn console(data: &Value, tab: &str, view: &View) -> String {
     let mut head = format!("console {tab} | {} entries", lines.len());
     let body = view.filter(&mut head, lines.join("\n"), 0);
     format!("[{head}]\n{}", text::keep_tail(body, view.max_chars))
+}
+
+/// 说清点到了什么：页面看不出变化时，只回「完成」会让 Agent 以为没点上，再点一次。
+fn clicked(result: &Value, tab: &str) -> String {
+    let named = |label: &str, name: &str| {
+        let text = field(result, name).split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() { String::new() } else { format!("{label} {}", Value::from(text)) }
+    };
+    format!(
+        "Clicked{}{} on tab {tab}. The click was delivered, so do not repeat it even if the page looks the same.",
+        named("", "text"),
+        named(" in the row", "row")
+    )
 }
 
 fn unread(what: &str, error: &str) -> String {
@@ -285,20 +351,24 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
     let tab = pick_tab(&tabs().await?, opt_str(args, "tabId").as_deref())?;
     payload["tabId"] = tab.clone().into();
     let result = match action.as_str() {
-        "snapshot" | "console" => act(payload).await?,
+        "snapshot" | "console" | "screenshot" => act(payload).await?,
         _ => change(payload).await?,
     };
     let diff = opt_bool(args, "diff");
     Ok(match action.as_str() {
         "snapshot" => page(&result, &tab, Some(&tab), &view, diff == Some(true)),
         "console" => console(&result, &tab, &view),
+        "screenshot" => format!("Screenshot of tab {tab} ({}x{}): {}", result["width"], result["height"], field(&result, "path")),
         "close" => {
             last_pages().remove(&tab);
             format!("Closed tab {tab}.")
         }
         _ => {
             let diff = diff.unwrap_or(matches!(action.as_str(), "click" | "fill" | "press_key" | "scroll"));
-            let mut done = format!("Done: {action} on tab {tab}.");
+            let mut done = match action.as_str() {
+                "click" => clicked(&result, &tab),
+                _ => format!("Done: {action} on tab {tab}."),
+            };
             if action == "scroll" {
                 let end = if result["atEnd"] == true { ", at the end" } else { "" };
                 done += &format!(" Now at {} of {}{end}.", result["top"], result["max"]);
@@ -317,7 +387,6 @@ async fn fetch_rendered(args: &Value, mut view: View) -> Result<String, String> 
         return Err(format!("at most {MAX_URLS} URLs per call"));
     }
     view.max_chars = (view.max_chars / urls.len()).max(800);
-    view.links &= urls.len() == 1;
     let mut parts = Vec::new();
     for url in &urls {
         let mut payload = json!({ "action": "fetch_rendered", "url": url });
@@ -336,37 +405,35 @@ async fn fetch_rendered(args: &Value, mut view: View) -> Result<String, String> 
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_browser",
-        "description": "Control Berth's built-in Chromium browser (the user's logged-in session, shared across projects). Use it for the pages the user has open, and pages that need their login, JavaScript or interaction; for ordinary public pages use your own search or fetch tool. `fetch_rendered` reads JS- or login-walled pages in the background without opening a tab. For interaction, `snapshot` returns readable text plus refs (`@e12`) to pass as `selector` to click/fill/press_key/scroll/upload_file. Add `waitMs`, `includeSnapshot` or `includeConsole` to an action to get the resulting page or console in the same call.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click", "fill", "press_key", "scroll", "upload_file", "handle_dialog", "fetch_rendered", "close"],
-                    "description": "Browser operation to execute."
+                    "enum": ["open", "list", "navigate", "back", "forward", "reload", "snapshot", "console", "click", "fill", "press_key", "scroll", "upload_file", "handle_dialog", "fetch_rendered", "screenshot", "close"]
                 },
-                "tabId": { "type": "string", "description": "Tab ID, or a keyword from its URL or title. Defaults to the only or visible tab; omit for `open` to open a new tab." },
-                "url": { "type": "string", "description": "URL or search query (for `open`, `navigate`, `fetch_rendered`)." },
-                "urls": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_URLS, "description": "Several URLs for `fetch_rendered`." },
-                "reuse": { "type": "boolean", "description": "For `open`: reuse a tab already on this URL (default true)." },
-                "selector": { "type": "string", "description": "Target for `click` / `fill` / `press_key` / `scroll` / `upload_file`: a ref from `snapshot` (`@e12` in the top page, `@f1:e3` inside iframe `f1` listed in its own [iframe f1] section), or a CSS selector in the top page. Refs expire on the next `snapshot`." },
-                "text": { "type": "string", "description": "Text to input (for `fill`); for a dropdown, the option's label or value." },
-                "key": { "type": "string", "description": "For `press_key`: `Enter`, `Escape`, `ArrowDown`, `a`, `Control+A`... Goes to `selector` if given, else to whatever is focused (`fill` leaves nothing focused)." },
-                "deltaY": { "type": "number", "description": "For `scroll`: pixels, negative is up. Omit to bring `selector` into view, or to go one screen down." },
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute local file paths to put into the file input (for `upload_file`)." },
-                "accept": { "type": "boolean", "description": "For `handle_dialog`: true (default) presses OK, false presses Cancel." },
-                "promptText": { "type": "string", "description": "Text to enter into a `prompt` dialog (for `handle_dialog`)." },
-                "waitMs": { "type": "integer", "minimum": 0, "maximum": 15000, "description": "After an action, wait this long and return the page." },
+                "tabId": { "type": "string", "description": "Id, or a word from its URL or title. Default: the visible tab." },
+                "url": { "type": "string", "description": "URL or search words." },
+                "urls": { "type": "array", "items": { "type": "string" }, "description": "For fetch_rendered." },
+                "reuse": { "type": "boolean", "description": "For open: use a tab already on this URL (default true)." },
+                "selector": { "type": "string", "description": "Ref from a snapshot or berth_list (`@e12`; `@f1:e3` in an iframe), or CSS." },
+                "text": { "type": "string", "description": "For fill; for a dropdown, the option's label." },
+                "key": { "type": "string", "description": "For press_key: `Enter`, `Control+A`. Goes to `selector`, else to the focused element." },
+                "deltaY": { "type": "number", "description": "For scroll, in pixels. Omit to show `selector` or go down one screen." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "For upload_file, absolute." },
+                "accept": { "type": "boolean", "description": "For handle_dialog (default true)." },
+                "promptText": { "type": "string", "description": "For handle_dialog." },
+                "waitMs": { "type": "integer", "description": "After an action, wait this long and return the page." },
                 "includeSnapshot": { "type": "boolean", "description": "Return the page after an action." },
-                "includeConsole": { "type": "boolean", "description": "Return console messages after an action." },
-                "interactiveOnly": { "type": "boolean", "description": "Return only interactive elements and their refs." },
-                "diff": { "type": "boolean", "description": "Return only what changed since your last snapshot of the same URL (default true after click/fill/press_key/scroll)." },
-                "includeLinks": { "type": "boolean", "description": "Include interactive elements (default true)." },
-                "onlyErrors": { "type": "boolean", "description": "Only console errors and warnings." },
-                "grep": { "type": "string", "description": "Case-insensitive regex; return only matching lines with context." },
-                "contextLines": { "type": "integer", "minimum": 0, "maximum": 20, "description": "Lines around each `grep` match (default 2)." },
-                "maxChars": { "type": "integer", "minimum": 500, "maximum": 50000, "description": "Maximum page text returned (default 6000)." },
-                "timeoutMs": { "type": "integer", "description": "Optional timeout in milliseconds." }
+                "includeConsole": { "type": "boolean" },
+                "interactiveOnly": { "type": "boolean", "description": "Only lines with refs." },
+                "diff": { "type": "boolean", "description": "Only what changed since your last snapshot." },
+                "includeLinks": { "type": "boolean" },
+                "onlyErrors": { "type": "boolean", "description": "For console." },
+                "grep": { "type": "string", "description": "Regex; return only matching lines." },
+                "contextLines": { "type": "integer" },
+                "maxChars": { "type": "integer", "description": "Default 6000." },
+                "timeoutMs": { "type": "integer" }
             },
             "required": ["action"]
         }
@@ -422,20 +489,66 @@ mod tests {
         assert_eq!(out, "[console t | 1 entries]\n[error] boom");
     }
 
+    /// 旧宿主没有文字版，照样能读能点。
     #[test]
-    fn pages_show_refs_frames_and_only_changes_on_diff() {
+    fn an_older_desktop_still_shows_refs_and_frames() {
         let view = View::new(&json!({}));
-        let mut data = json!({
+        let data = json!({
             "title": "T", "url": "https://x/", "text": "  hello \n\n\n world",
             "elements": [{ "ref": "e1", "role": "button", "text": "Go" }],
             "frames": [{ "id": "f1", "url": "https://y/", "text": "inner", "elements": [{ "ref": "f1:e1", "role": "link" }] }],
         });
-        let first = page(&data, "t", Some("diff-test"), &view, true);
-        assert!(first.contains("hello\n\nworld") && first.contains("- @e1 [button] \"Go\""), "{first}");
-        assert!(first.contains("[iframe f1 | https://y/]\ninner\n- @f1:e1 [link]"), "{first}");
-        data["text"] = "hello\nworld\nnew line".into();
-        let changed = page(&data, "t", Some("diff-test"), &view, true);
-        assert!(changed.contains("new line") && !changed.contains("hello"), "{changed}");
-        assert!(page(&data, "t", Some("diff-test"), &view, true).contains("nothing changed"));
+        let out = page(&data, "t", Some("old-host"), &view, false);
+        assert!(out.contains("hello\n\nworld") && out.contains("- @e1 [button] \"Go\""), "{out}");
+        assert!(out.contains("[iframe f1 | https://y/]\ninner\n- @f1:e1 [link]"), "{out}");
+    }
+
+    #[test]
+    fn a_page_is_shown_from_its_text_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.txt");
+        let write = |rows: &str| {
+            std::fs::write(&path, format!("Web page.\n--- Main text ---\nhello article\n--- Page structure ---\nhello\n{rows}")).unwrap();
+            json!({ "title": "T", "url": "https://x/", "text": "flat", "view": {
+                "read": path, "sections": [["Main text", 2], ["Page structure", 4]], "notes": ["Still loading."] } })
+        };
+        let show = |data: &Value, args: Value| page(data, "t", Some("file-test"), &View::new(&args), args["diff"] == true);
+        let data = write("- Order 1 | @e1 button \"Edit\"\n@f1:e2 link \"More\"\n");
+        let file = format!("Full text: {} (7 lines; Main text from line 2; Page structure from line 4)", path.display());
+        assert_eq!(
+            show(&data, json!({})),
+            format!("[t | T | https://x/]\nStill loading.\n--- Page structure ---\nhello\n- Order 1 | @e1 button \"Edit\"\n@f1:e2 link \"More\"\n\n{file}")
+        );
+        let only = show(&data, json!({ "interactiveOnly": true }));
+        assert!(only.contains("@e1") && only.contains("@f1:e2") && !only.contains("hello"), "{only}");
+        let plain = show(&data, json!({ "includeLinks": false }));
+        assert!(plain.contains("- Order 1 | button \"Edit\"\nlink"), "{plain}");
+        // 结构里没有的，到整份里找。
+        let found = show(&data, json!({ "grep": "article", "contextLines": 0 }));
+        assert!(found.contains("1 matches]\nStill loading.\nhello article\n"), "{found}");
+        // 后台读取：正文在前，编号用不上。
+        let fetched = page(&data, "page", None, &View::new(&json!({})), false);
+        assert!(fetched.contains("--- Main text ---\nhello article\n") && !fetched.contains('@'), "{fetched}");
+
+        assert!(show(&data, json!({ "diff": true })).contains("(nothing changed)"));
+        let changed = show(&write("- Order 2 | @e3 button \"Edit\"\n"), json!({ "diff": true }));
+        assert!(changed.contains("changes only") && changed.contains("@e3") && !changed.contains("hello\n"), "{changed}");
+
+        let long = write(&format!("links: @e1 {}\n", "x".repeat(MAX_LINE_CHARS)));
+        assert!(show(&long, json!({})).contains("… (cut;"));
+    }
+
+    #[test]
+    fn a_click_says_what_it_hit() {
+        let out = clicked(&json!({ "ok": true, "text": "Approve\n", "row": "A-1329" }), "t");
+        assert!(out.starts_with(r#"Clicked "Approve" in the row "A-1329" on tab t. "#) && out.contains("do not repeat"), "{out}");
+        // 旧宿主和没有文字的图标按钮。
+        assert!(clicked(&json!({ "ok": true, "text": "" }), "t").starts_with("Clicked on tab t. "));
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_read_says_why() {
+        let data = json!({ "title": "T", "url": "https://x/a.pdf", "text": "", "view": { "note": "login expired" } });
+        assert!(page(&data, "t", None, &View::new(&json!({})), false).ends_with("Not read: login expired"));
     }
 }

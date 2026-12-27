@@ -4,9 +4,8 @@
  * / commit / agent mentions) and folded by the backend's
  * `user_blocks_from_prompt`.
  *
- * This module is the single source of truth for three operations that used to be
+ * This module is the single source of truth for operations that used to be
  * re-implemented per consumer (and had drifted apart):
- *  - building a `file://` uri from a path ({@link buildFileUri}),
  *  - reversing the serializer's label escaping ({@link unescapeReferenceLabel}),
  *  - parsing a raw string into prose/link tokens ({@link tokenizeReferenceLinks})
  *    and folding those links to their labels ({@link foldReferenceLinks}).
@@ -18,65 +17,12 @@
  */
 
 /**
- * Build a `file://` uri from an absolute path (POSIX or Windows), percent-
- * encoding each path segment so spaces / `#` / `?` / `%` can't corrupt the uri.
- * A POSIX path (leading `/`) yields `file://<encoded>`; anything else (a Windows
- * `C:\…` path) yields `file:///<encoded>` so the drive segment is encoded.
- *
- * A UNC path (`//server/share/…`) yields the canonical authority form
- * `file://server/share/…` (host = server). Emitting `file:////…` instead
- * would parse back with an EMPTY authority and a `//`-prefixed pathname —
- * indistinguishable from a protocol-relative web url once re-serialized
- * into chat markdown, so the reference would open as a web link.
- */
-export function buildFileUri(absolutePath: string): string {
-  const normalized = absolutePath.replace(/\\/g, "/")
-  if (normalized.startsWith("//")) {
-    const encoded = normalized
-      .slice(2)
-      .split("/")
-      .map(encodeURIComponent)
-      .join("/")
-    return `file://${encoded}`
-  }
-  const encoded = normalized.split("/").map(encodeURIComponent).join("/")
-  return normalized.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`
-}
-
-/**
  * A 1-based, inclusive line span selected in the editor. `end === start` is a
  * single line; `end > start` is a range. Callers normalize so `end >= start`.
  */
 export interface FileLineRange {
   start: number
   end: number
-}
-
-/**
- * The `#L…` uri fragment for a line span: `L10` for one line, `L10-25` for a
- * range. Mirrors the GitHub/VS Code convention so the destination stays human-
- * readable and the agent can recover the lines from the link.
- */
-function lineRangeFragment(range: FileLineRange): string {
-  return range.end > range.start
-    ? `L${range.start}-${range.end}`
-    : `L${range.start}`
-}
-
-/**
- * {@link buildFileUri} with an optional `#L<start>[-<end>]` line-range fragment
- * appended. The fragment is concatenated AFTER per-segment encoding (and is
- * never itself encoded) so the `#` stays a literal fragment delimiter rather
- * than a percent-encoded path character. Encoding the range in the uri — not
- * just the label — is what lets two different selections of the same file
- * coexist as distinct badges (the composer dedupes file references by uri).
- */
-export function buildFileUriWithRange(
-  absolutePath: string,
-  range?: FileLineRange | null
-): string {
-  const base = buildFileUri(absolutePath)
-  return range ? `${base}#${lineRangeFragment(range)}` : base
 }
 
 /**

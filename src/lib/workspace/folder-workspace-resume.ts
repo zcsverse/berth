@@ -1,4 +1,4 @@
-import { sameProject } from "@/lib/workspace/tab-scope"
+import { isDevicePageTerminal, sameProject } from "@/lib/workspace/tab-scope"
 
 export type FolderWorkspacePane = "conversation" | "file"
 
@@ -20,6 +20,7 @@ type ResumeTab = {
   id: string
   folderId: number | null
   kind: string
+  isPinned?: boolean
 }
 
 /**
@@ -97,10 +98,11 @@ export function pickTabInFolder(
   folderId: number | null,
   preferredId?: string | null
 ): string | null {
-  const scope =
+  const scope = tabs.filter((tab) =>
     folderId == null
-      ? tabs
-      : tabs.filter((tab) => sameProject(tab.folderId, folderId))
+      ? !isDevicePageTerminal(tab)
+      : sameProject(tab.folderId, folderId)
+  )
   if (preferredId != null && scope.some((tab) => tab.id === preferredId)) {
     return preferredId
   }

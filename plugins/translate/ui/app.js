@@ -1300,6 +1300,16 @@ async function init() {
       }
     }
   })
+  // Agent 或别的设备改了收藏；正在输入时重画会丢掉光标，等输完再读
+  let stale = false
+  const reload = () => {
+    stale = !!document.activeElement?.matches("input, textarea")
+    if (!stale && state.tab !== "grammar") void loadNotebook()
+  }
+  berth.storage.onChange?.(reload)
+  document.addEventListener("focusout", () => {
+    if (stale) setTimeout(reload)
+  })
   await loadNotebook()
 }
 

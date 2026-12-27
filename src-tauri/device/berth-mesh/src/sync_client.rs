@@ -6,8 +6,9 @@
 //! - **正文**：知识及待办按目录版本存入本机 hub_sync_text.db，由变更、撤权和切换身份失效。其他资源使用纯内存有界淘汰（默认上限 `200` 条且总字节数 `<= 50 MiB`），按最久未读淘汰；
 //! - **会话代次隔离（R01）**：完整比对 `hub_url` + `node_id` + 凭据摘要；退网、切换 Hub 或同地址换身份时立即递增 `generation`、清空目录与缓存、取消旧 SSE 流，所有在途响应在写回前必须匹配当前 `generation` 与身份指纹；
 //! - **未入网本机库**：未入网时知识与待办直接读写 `<data_dir>/hub/hub_sync.db`（[`HubSyncStore`]），与本机运行 Hub 时是同一文件，不经目录与正文缓存；其他资源仍为未配置（见 ADR-003）；
-//! - **撤权闭环（R04）**：收到 HTTP `401`/`403`（[`MeshError::Unauthorized`]）时立即置 `unauthorized = true`、清空受限缓存并拒绝回显；真正网络中断仍维持离线只读缓存策略。
+//! - **撤权闭环（R04）**：收到 HTTP `401`（[`MeshError::Unauthorized`]）时立即置 `unauthorized = true`、清空受限缓存并拒绝回显；真正网络中断仍维持离线只读缓存策略。
 
+mod chunks;
 mod text_cache;
 use text_cache::TextCache;
 
@@ -55,8 +56,13 @@ const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
 /// 后台重连最大退避时长。
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(15);
 
-/// 未配置 Hub 或已被撤权时的低频轮询间隔（外部可通过 `notify_refresh` 立刻唤醒）。
-const UNCONFIGURED_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// 其他进程（CLI）入网、退网、换身份时本进程多久发现：低频重读凭据的间隔，已被撤权时也按它重试
+/// （外部可通过 `notify_refresh` 立刻唤醒）。
+const MEMBERSHIP_POLL_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(30)
+};
 
 /// 客户端正文有界 LRU 缓存配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +115,19 @@ pub struct HubSyncStatus {
     /// 未入网且本机库可用：知识与待办直接读写本机库，可写。
     #[serde(default)]
     pub local: bool,
+    /// 本机能不能改共享配置（服务商、插件、专家……）。单机、旧版守望节点为 `true`；是否在线另看 `readonly`。
+    #[serde(default = "default_true")]
+    pub can_configure: bool,
+    /// 守望节点会按角色拦截写入（0.46 起）。旧版来者不拒，不能放插件，界面也不给对应的入口。
+    #[serde(default)]
+    pub enforces_access: bool,
+    /// 守望节点能存分块的大条目（[`HubSyncEngine::upload_chunks`]）。
+    #[serde(default)]
+    pub chunks: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// 按需读取单条资源的结果。
@@ -161,7 +180,7 @@ pub enum HubSyncClientError {
     /// 本机未加入任何 Hub（单机模式）。
     #[error("当前未配置 Hub，处于单机模式")]
     NotConfigured,
-    /// 本机设备凭据已失效或被 Hub 吊销（HTTP 401/403），禁止继续读写或回显受限缓存。
+    /// 本机设备凭据已失效或被 Hub 吊销（HTTP 401），禁止继续读写或回显受限缓存。
     #[error("Hub 鉴权失效: {0}")]
     Unauthorized(String),
     /// 当前处于离线只读状态，禁止写入或删除。
@@ -396,6 +415,9 @@ struct EngineState {
     session: Option<SessionIdentity>,
     online: bool,
     unauthorized: bool,
+    /// 守望节点最近一次告知的角色；没说过（离线启动、旧版）为 `None`。
+    can_configure: Option<bool>,
+    chunks: bool,
     last_seq: u64,
     last_error: Option<String>,
     /// 内存轻量目录（含已删除条目的最小墓碑版本依据，防止迟到旧事件复活已删记录）。
@@ -437,6 +459,9 @@ impl EngineState {
             last_error: self.last_error.clone(),
             session_generation: self.generation,
             local,
+            can_configure: !configured || self.can_configure != Some(false),
+            enforces_access: self.can_configure.is_some(),
+            chunks: self.chunks,
         }
     }
 
@@ -453,6 +478,8 @@ impl EngineState {
         self.session = next;
         self.online = false;
         self.unauthorized = false;
+        self.can_configure = None;
+        self.chunks = false;
         self.last_seq = 0;
         self.last_error = None;
         self.catalog.clear();
@@ -519,7 +546,8 @@ impl EngineState {
             }
             if item.kind.is_text() {
                 texts.push(item);
-            } else {
+            } else if !item.kind.is_plugin() {
+                // 插件包有几 MB，下载后就落到插件目录，不留在内存里。
                 self.body_cache.put(item);
             }
         }
@@ -584,6 +612,8 @@ pub struct HubSyncEngine {
     wake_texts: Arc<Notify>,
     /// 未入网本机库连接，需要时打开；入网后释放，免得并入后改名存档时仍指向旧文件。
     local: Arc<Mutex<Option<HubSyncStore>>>,
+    /// 下载到一半的大条目已取到的块，下次接着取。
+    partial: chunks::Partial,
 }
 
 impl std::fmt::Debug for HubSyncEngine {
@@ -652,6 +682,8 @@ impl HubSyncEngine {
                 session,
                 online: false,
                 unauthorized: false,
+                can_configure: None,
+                chunks: false,
                 last_seq,
                 last_error: None,
                 catalog,
@@ -663,6 +695,7 @@ impl HubSyncEngine {
             wake_loop: Arc::new(Notify::new()),
             wake_texts: Arc::new(Notify::new()),
             local: Arc::default(),
+            partial: Default::default(),
         })
         .inspect(|engine| {
             // 未入网时立即打开本机库，状态从启动起就是本机模式。
@@ -689,6 +722,8 @@ impl HubSyncEngine {
                         session: None,
                         online: false,
                         unauthorized: false,
+                        can_configure: None,
+                        chunks: false,
                         last_seq: 0,
                         last_error: Some(err.to_string()),
                         catalog: HashMap::new(),
@@ -700,6 +735,7 @@ impl HubSyncEngine {
                     wake_loop: Arc::new(Notify::new()),
                     wake_texts: Arc::new(Notify::new()),
                     local: Arc::default(),
+                    partial: Default::default(),
                 }
             }
         }
@@ -752,6 +788,11 @@ impl HubSyncEngine {
     /// 获取当前同步状态快照（含 `online`、`readonly`、`unauthorized`、`last_seq` 与缓存统计）。
     pub fn status(&self) -> HubSyncStatus {
         self.state.lock().expect("sync engine lock").status_snapshot()
+    }
+
+    /// 当前入的是哪个守望节点；没入网为 `None`。本机缓存据此认出换了守望节点。
+    pub fn hub_identity(&self) -> Result<Option<String>, MeshError> {
+        Ok(MeshMembership::load(&self.data_dir)?.map(|m| m.hub_node_id.unwrap_or(m.hub_url)))
     }
 
     /// 列出本地已同步的轻量目录条目（不含 `body`，离线可用；撤权后为空）。
@@ -873,6 +914,7 @@ impl HubSyncEngine {
         let mut snapshot_items: Vec<SyncItemHeader> = Vec::new();
         let mut delta_items: Vec<SyncItemHeader> = Vec::new();
         let final_latest_seq: u64;
+        let (mut can_configure, mut chunks);
 
         loop {
             let page = match client
@@ -890,6 +932,7 @@ impl HubSyncEngine {
                 }
             };
 
+            (can_configure, chunks) = (page.can_configure, page.chunks);
             let last_page_seq = page.items.last().map(|h| h.seq);
             let latest_seq = page.latest_seq;
             if is_full_snapshot {
@@ -945,6 +988,8 @@ impl HubSyncEngine {
             state.last_seq = state.last_seq.max(final_latest_seq);
             state.online = true;
             state.unauthorized = false;
+            state.can_configure = can_configure;
+            state.chunks = chunks;
             state.last_error = None;
             state.persist_catalog()?;
             (state.status_snapshot(), state.active_catalog_count())
@@ -1429,6 +1474,7 @@ impl HubSyncEngine {
                     self.mark_unauthorized(expected_gen, &expected_session, msg.clone());
                     return Err(HubSyncClientError::Unauthorized(msg));
                 }
+                Err(err) if kind.is_bulky() && self.reachable().await => return Err(err.into()),
                 Err(err) => {
                     self.mark_offline(expected_gen, &expected_session, err.to_string());
                     let cached = {
@@ -1473,6 +1519,7 @@ impl HubSyncEngine {
         }
         let (membership, expected_gen, expected_session) = self.require_online_session()?;
         let client = HubClient::new(&membership.hub_url)?;
+        let large = kind.is_bulky();
 
         match client
             .put_item(
@@ -1509,11 +1556,20 @@ impl HubSyncEngine {
                 self.mark_unauthorized(expected_gen, &expected_session, msg.clone());
                 Err(HubSyncClientError::Unauthorized(msg))
             }
+            // 守望节点在线、只是不接受这次写入：原因要给到用户，不能当成断网。
+            Err(err @ MeshError::Rejected(_)) => Err(err.into()),
+            Err(err) if large && self.reachable().await => Err(err.into()),
             Err(err) => {
                 self.mark_offline(expected_gen, &expected_session, err.to_string());
                 Err(HubSyncClientError::OfflineReadOnly)
             }
         }
+    }
+
+    /// 几 MB 的条目没传完就失败，多半只是线路慢：用一次很小的请求问问守望节点还在不在。
+    /// 在的话不算断线，知识、待办照常能改；不在时这次请求自己会标成断线。
+    async fn reachable(&self) -> bool {
+        self.sync_once().await.is_ok_and(|status| status.online)
     }
 
     /// 乐观锁软删除 Hub 条目；离线、未配置或撤权时直接拒绝。
@@ -1558,6 +1614,8 @@ impl HubSyncEngine {
                 self.mark_unauthorized(expected_gen, &expected_session, msg.clone());
                 Err(HubSyncClientError::Unauthorized(msg))
             }
+            // 守望节点在线、只是不接受这次写入：原因要给到用户，不能当成断网。
+            Err(err @ MeshError::Rejected(_)) => Err(err.into()),
             Err(err) => {
                 self.mark_offline(expected_gen, &expected_session, err.to_string());
                 Err(HubSyncClientError::OfflineReadOnly)
@@ -1588,7 +1646,7 @@ impl HubSyncEngine {
                             _ = shutdown_rx.changed() => break,
                             _ = gen_rx.changed() => continue,
                             _ = engine.wake_loop.notified() => continue,
-                            _ = tokio::time::sleep(UNCONFIGURED_POLL_INTERVAL) => continue,
+                            _ = tokio::time::sleep(MEMBERSHIP_POLL_INTERVAL) => continue,
                         }
                     }
                     Err(err) => {
@@ -1653,7 +1711,7 @@ impl HubSyncEngine {
                                 backoff = RECONNECT_MIN_DELAY;
                                 continue;
                             }
-                            _ = tokio::time::sleep(UNCONFIGURED_POLL_INTERVAL) => continue,
+                            _ = tokio::time::sleep(MEMBERSHIP_POLL_INTERVAL) => continue,
                         }
                     }
                     Err(err) => {
@@ -1691,7 +1749,7 @@ impl HubSyncEngine {
                                 backoff = RECONNECT_MIN_DELAY;
                                 continue;
                             }
-                            _ = tokio::time::sleep(UNCONFIGURED_POLL_INTERVAL) => continue,
+                            _ = tokio::time::sleep(MEMBERSHIP_POLL_INTERVAL) => continue,
                         }
                     }
                     Err(_) => {
@@ -1724,8 +1782,13 @@ impl HubSyncEngine {
                 // 正文预取独立于 SSE 读取，断线、退网或关闭引擎时随内层循环取消。
                 let prefetch = engine.prefetch_texts();
                 tokio::pin!(prefetch);
+                let mut membership_check = tokio::time::interval(MEMBERSHIP_POLL_INTERVAL);
                 loop {
                     tokio::select! {
+                        // CLI 退网只删本机凭据，推送流不会断：定期核对，变了由 `gen_rx` 结束旧流。
+                        _ = membership_check.tick() => {
+                            let _ = engine.reload_membership();
+                        }
                         _ = &mut prefetch => break,
                         _ = shutdown_rx.changed() => {
                             if *shutdown_rx.borrow() {
@@ -1749,7 +1812,10 @@ impl HubSyncEngine {
                                     engine.handle_pushed_change(expected_gen, &expected_session, header);
                                 }
                                 Ok(Some(SyncStreamEvent::Lagged { .. })) => {
-                                    let _ = engine.sync_once().await;
+                                    // 这条通知不会再发第二次：没追平成功就重连，重连后会再追平。
+                                    if engine.sync_once().await.is_err() {
+                                        break;
+                                    }
                                 }
                                 Ok(None) => {
                                     // 流被服务端主动关闭（可能是撤权踢断或服务端重启）：
@@ -2112,6 +2178,38 @@ mod tests {
         assert!(byte_lru.total_bytes() <= 500);
         assert_eq!(byte_lru.peek_revision(SyncKind::Knowledge, "k1"), None);
         assert_eq!(byte_lru.peek_revision(SyncKind::Knowledge, "k3"), Some(1));
+    }
+
+    #[cfg(feature = "hub")]
+    #[tokio::test]
+    async fn leaving_from_another_process_is_noticed_while_the_stream_stays_up() {
+        use crate::hub::{HubConfig, HubServer};
+        let (hub_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let any = "127.0.0.1:0".parse().unwrap();
+        let hub = HubServer::start(HubConfig::new(any, any, hub_dir.path().to_path_buf()))
+            .await
+            .unwrap();
+        let token = hub.store().create_token(None, Some(600)).unwrap().token;
+        let url = format!("http://{}", hub.api_addr());
+        crate::join_hub(dir.path(), &url, &token, "dev", "0.45.0").await.unwrap();
+        let engine = HubSyncEngine::open(dir.path(), HubSyncCacheConfig::default()).unwrap();
+        let background = engine.spawn_background_loop();
+        let until = async |online: bool| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while engine.status().online != online {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("status should follow the membership file");
+        };
+        until(true).await;
+        // CLI 的 `berth mesh leave` 只删本机凭据，不通知这个进程，也不断开推送流。
+        MeshMembership::remove(dir.path()).unwrap();
+        until(false).await;
+        assert!(!engine.status().configured);
+        background.shutdown().await;
+        hub.shutdown().await.unwrap();
     }
 
     #[tokio::test]

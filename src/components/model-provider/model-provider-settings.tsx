@@ -99,6 +99,7 @@ import {
   fetchProviderBalance,
   readAccountUsage,
   readProviderTokenTotals,
+  subscribeProviderSubscriptionChanged,
   subscribeProviderUsageUpdated,
   type UsageState,
 } from "@/lib/transport/usage"
@@ -109,6 +110,8 @@ import {
   saveFileDialog,
 } from "@/lib/platform"
 import { type ModelProviderInfo } from "@/lib/types"
+import { useCanConfigureHub } from "@/hooks/use-can-configure-hub"
+import { useSharedAccountUsage } from "@/hooks/use-shared-account-usage"
 import { cn } from "@/lib/utils"
 import { SettingsSplit } from "@/components/settings/settings-split"
 import {
@@ -166,7 +169,21 @@ export function ModelProviderSettings() {
   const [subscriptions, setSubscriptions] = useState<
     Record<string, ProviderSubscriptionPayload>
   >({})
-  const [usageByKey, setUsageByKey] = useState<Record<string, UsageState>>({})
+  const [ownUsage, setOwnUsage] = useState<Record<string, UsageState>>({})
+  const sharedUsage = useSharedAccountUsage()
+  /** 本机查到的与共用的取较新的。 */
+  const usageByKey = useMemo(() => {
+    const next = { ...ownUsage }
+    for (const state of sharedUsage) {
+      if (!state.own) continue
+      const key = state.subject.startsWith("provider:")
+        ? state.subject
+        : `login:${state.subject}`
+      if ((next[key]?.updatedAt ?? 0) < (state.updatedAt ?? 0))
+        next[key] = state
+    }
+    return next
+  }, [ownUsage, sharedUsage])
   /** 各账号 / API 近 7 天 Token 总量。 */
   const [tokenTotals, setTokenTotals] = useState<Record<string, number>>({})
   useEffect(() => {
@@ -211,7 +228,17 @@ export function ModelProviderSettings() {
         ),
         evaluateProviderAlerts(false).catch(() => null),
       ])
-      setSubscriptions(subs ?? {})
+      // 内容没变的沿用原来的对象，不然每次用量更新都会冲掉没保存的修改。
+      setSubscriptions((prev) =>
+        Object.fromEntries(
+          Object.entries(subs ?? {}).map(([key, value]) => [
+            key,
+            JSON.stringify(prev[key]) === JSON.stringify(value)
+              ? prev[key]
+              : value,
+          ])
+        )
+      )
       if (snap) {
         setAlerts(snap.alerts ?? [])
         if (snap.prefs) setAlertPrefs(snap.prefs)
@@ -222,6 +249,20 @@ export function ModelProviderSettings() {
   }, [])
   useEffect(() => {
     void loadSubscriptionsAndAlerts()
+    let alive = true
+    let unsub: (() => void) | null = null
+    void subscribeProviderSubscriptionChanged(
+      () => void loadSubscriptionsAndAlerts()
+    )
+      .then((off) => {
+        if (alive) unsub = off
+        else off()
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+      unsub?.()
+    }
   }, [loadSubscriptionsAndAlerts])
   useEffect(() => {
     let alive = true
@@ -235,7 +276,7 @@ export function ModelProviderSettings() {
           next[`login:${state.subject}`] = state
         }
       }
-      setUsageByKey(next)
+      setOwnUsage(next)
     }
     void readAccountUsage()
       .then(applyStates)
@@ -246,7 +287,7 @@ export function ModelProviderSettings() {
       const key = state.subject.startsWith("provider:")
         ? state.subject
         : `login:${state.subject}`
-      setUsageByKey((prev) => ({ ...prev, [key]: state }))
+      setOwnUsage((prev) => ({ ...prev, [key]: state }))
       void loadSubscriptionsAndAlerts()
     })
       .then((fn) => {
@@ -460,6 +501,9 @@ export function ModelProviderSettings() {
     }
   }, [loadProviders])
 
+  // 已入网但不是管理设备：不能往共享配置里新建或导入；角色一变就重读，条目的只读标记跟着变。
+  const canConfigure = useCanConfigureHub(loadProviders)
+
   // 选中行被删/被过滤时回落到空态。
   useEffect(() => {
     if (selected === "new" || selected === "new-ledger") return
@@ -548,62 +592,70 @@ export function ModelProviderSettings() {
           <>
             <div className="space-y-1.5 border-b p-2">
               <div className="flex items-center gap-1.5">
-                <Button
-                  size="sm"
-                  className="h-7 flex-1 text-xs"
-                  onClick={() => selectProvider("new")}
-                >
-                  <Plus className="mr-1 h-3.5 w-3.5" />
-                  {t("newProvider")}
-                </Button>
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 w-7 shrink-0 px-0"
-                      title={t("moreActions")}
-                      aria-label={t("moreActions")}
-                      disabled={importing}
-                    >
-                      {importing ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <MoreHorizontal className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onSelect={() => selectProvider("new-ledger")}
-                    >
-                      <CalendarClock className="h-3.5 w-3.5" />
-                      {t("sub.newLedger")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => void handleImportCcSwitch()}
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      {t("importCcSwitch")}
-                    </DropdownMenuItem>
-                    {isLocalDesktop() && (
-                      <>
+                {canConfigure ? (
+                  <Button
+                    size="sm"
+                    className="h-7 flex-1 text-xs"
+                    onClick={() => selectProvider("new")}
+                  >
+                    <Plus className="mr-1 h-3.5 w-3.5" />
+                    {t("newProvider")}
+                  </Button>
+                ) : null}
+                {canConfigure || isLocalDesktop() ? (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 w-7 shrink-0 px-0"
+                        title={t("moreActions")}
+                        aria-label={t("moreActions")}
+                        disabled={importing}
+                      >
+                        {importing ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <MoreHorizontal className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      {canConfigure ? (
+                        <>
+                          <DropdownMenuItem
+                            onSelect={() => selectProvider("new-ledger")}
+                          >
+                            <CalendarClock className="h-3.5 w-3.5" />
+                            {t("sub.newLedger")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onSelect={() => void handleImportCcSwitch()}
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            {t("importCcSwitch")}
+                          </DropdownMenuItem>
+                        </>
+                      ) : null}
+                      {canConfigure && isLocalDesktop() ? (
                         <DropdownMenuItem
                           onSelect={() => void handleTransfer("import")}
                         >
                           <FileInput className="h-3.5 w-3.5" />
                           {t("transfer.import")}
                         </DropdownMenuItem>
+                      ) : null}
+                      {isLocalDesktop() ? (
                         <DropdownMenuItem
                           onSelect={() => void handleTransfer("export")}
                         >
                           <FileOutput className="h-3.5 w-3.5" />
                           {t("transfer.export")}
                         </DropdownMenuItem>
-                      </>
-                    )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                      ) : null}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                ) : null}
                 <Button
                   size="sm"
                   variant={showAlertPrefs ? "secondary" : "outline"}
@@ -622,7 +674,10 @@ export function ModelProviderSettings() {
               </div>
 
               {showAlertPrefs && (
-                <div className="space-y-2 rounded-md border bg-muted/20 p-2 text-[11px]">
+                <fieldset
+                  disabled={!canConfigure}
+                  className="space-y-2 rounded-md border bg-muted/20 p-2 text-[11px]"
+                >
                   <label className="flex items-center justify-between gap-2">
                     <span>{t("sub.osNotifications")}</span>
                     <Switch
@@ -674,7 +729,7 @@ export function ModelProviderSettings() {
                       />
                     </div>
                   )}
-                </div>
+                </fieldset>
               )}
 
               {(monthlyTotals.length > 0 ||
@@ -867,6 +922,14 @@ export function ModelProviderSettings() {
                 checkedAt={loginCheckedAt}
                 onRecheck={() => void loadLogins()}
                 subscription={subscriptions[loginKey]}
+                subscriptionReadOnly={!canConfigure}
+                otherAccounts={sharedUsage.filter(
+                  (item) =>
+                    !item.own &&
+                    selectedLogin.some(
+                      (entry) => entry.agentId === item.subject
+                    )
+                )}
                 onSubscriptionChange={(next) => {
                   setSubscriptions((prev) => ({ ...prev, [loginKey]: next }))
                   void loadSubscriptionsAndAlerts()
@@ -883,7 +946,12 @@ export function ModelProviderSettings() {
           />
         ) : selectedProvider ? (
           <ProviderDetailForm
-            key={selectedProvider.id}
+            // 只读表单没有草稿，管理设备改过后按新内容重建。
+            key={
+              selectedProvider.read_only
+                ? `${selectedProvider.id}:${selectedProvider.updated_at}`
+                : selectedProvider.id
+            }
             provider={selectedProvider}
             subscription={subscriptions[`provider:${selectedProvider.id}`]}
             usageState={usageByKey[`provider:${selectedProvider.id}`] ?? null}
@@ -1096,6 +1164,7 @@ function ProviderDetailForm({
 }) {
   const t = useTranslations("ModelProviderSettings")
   const isLedger = (provider?.kind ?? initialKind) === "ledger"
+  const readOnly = provider?.read_only ?? false
   const [name, setName] = useState(provider?.name ?? "")
   const [website, setWebsite] = useState(provider?.website ?? "")
   const [subDraft, setSubDraft] = useState<ProviderSubscriptionPayload>(
@@ -1517,6 +1586,7 @@ function ProviderDetailForm({
               </label>
               <Input
                 id="mp-name"
+                readOnly={readOnly}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={t("providerNamePlaceholder")}
@@ -1529,6 +1599,7 @@ function ProviderDetailForm({
               <div className="flex items-center gap-1.5">
                 <Input
                   id="mp-website"
+                  readOnly={readOnly}
                   value={website}
                   onChange={(e) => setWebsite(e.target.value)}
                   placeholder={t("websitePlaceholder")}
@@ -1566,8 +1637,12 @@ function ProviderDetailForm({
                   onChange={setEndpoints}
                   providerId={provider?.id}
                   access={proxyAccess}
+                  readOnly={readOnly}
                 />
-                <div className="space-y-1 border-t pt-2.5">
+                <fieldset
+                  disabled={readOnly}
+                  className="space-y-1 border-t pt-2.5"
+                >
                   <span className="text-xs font-medium text-foreground/90">
                     {t("defaultApis")}
                   </span>
@@ -1578,7 +1653,7 @@ function ProviderDetailForm({
                     }
                     onChange={setDefaultApis}
                   />
-                </div>
+                </fieldset>
               </div>
 
               {/* 经 Berth 代理启动：Agent 只拿到本机代理地址与占位令牌 */}
@@ -1592,6 +1667,7 @@ function ProviderDetailForm({
                 <Switch
                   id="mp-via-proxy"
                   checked={viaProxy}
+                  disabled={readOnly}
                   onCheckedChange={setViaProxy}
                 />
               </div>
@@ -1607,6 +1683,7 @@ function ProviderDetailForm({
                 <Switch
                   id="mp-show-in-status-bar"
                   checked={showInStatusBar}
+                  disabled={readOnly}
                   onCheckedChange={setShowInStatusBar}
                 />
               </div>
@@ -1627,6 +1704,7 @@ function ProviderDetailForm({
                       <div className="flex items-center justify-between gap-2 border-b pb-2">
                         <Input
                           value={group.name}
+                          readOnly={readOnly}
                           onChange={(e) =>
                             handleUpdateKeyGroupName(group.id, e.target.value)
                           }
@@ -1634,7 +1712,7 @@ function ProviderDetailForm({
                           aria-label={t("groupName")}
                           className="h-7 w-40 text-xs"
                         />
-                        {keyGroups.length > 1 ? (
+                        {keyGroups.length > 1 && !readOnly ? (
                           <Button
                             type="button"
                             variant="ghost"
@@ -1677,6 +1755,7 @@ function ProviderDetailForm({
                         </div>
                         <Input
                           value={group.key}
+                          readOnly={readOnly}
                           onChange={(e) =>
                             handleUpdateKeyGroupKey(group.id, e.target.value)
                           }
@@ -1735,24 +1814,27 @@ function ProviderDetailForm({
                               {t("modelsCount", { count: group.models.length })}
                             </span>
                           </div>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            disabled={fetchingGroupId === group.id}
-                            onClick={() => void handleFetchGroupModels(group)}
-                          >
-                            {fetchingGroupId === group.id ? (
-                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                            ) : (
-                              <CloudDownload className="mr-1 h-3 w-3" />
-                            )}
-                            {t("fetchModels")}
-                          </Button>
+                          {readOnly ? null : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-6 px-2 text-[11px]"
+                              disabled={fetchingGroupId === group.id}
+                              onClick={() => void handleFetchGroupModels(group)}
+                            >
+                              {fetchingGroupId === group.id ? (
+                                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                              ) : (
+                                <CloudDownload className="mr-1 h-3 w-3" />
+                              )}
+                              {t("fetchModels")}
+                            </Button>
+                          )}
                         </div>
                         <ModelMappingEditor
                           details={modelDetails}
+                          readOnly={readOnly}
                           value={group.models}
                           onChange={(m) =>
                             handleUpdateKeyGroupModels(group.id, m)
@@ -1767,16 +1849,18 @@ function ProviderDetailForm({
                     </div>
                   ))}
 
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-8 w-full border-dashed gap-1 text-xs"
-                    onClick={handleAddKeyGroup}
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    {t("addGroupKey")}
-                  </Button>
+                  {readOnly ? null : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 w-full border-dashed gap-1 text-xs"
+                      onClick={handleAddKeyGroup}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      {t("addGroupKey")}
+                    </Button>
+                  )}
                 </div>
               </div>
             </div>
@@ -1789,6 +1873,7 @@ function ProviderDetailForm({
             websiteUrl={websiteUrl}
             usageState={usageState}
             defaultPlanOpen={isLedger && !provider}
+            readOnly={readOnly}
             onDraftChange={setSubDraft}
             onUpdated={(next) => {
               setSubDraft(next)
@@ -1808,39 +1893,41 @@ function ProviderDetailForm({
         </div>
       ) : null}
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t p-3">
-        {provider ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 text-xs text-destructive hover:text-destructive"
-            onClick={() => setConfirmDelete(true)}
-          >
-            <Trash2 className="mr-1 h-3.5 w-3.5" />
-            {t("delete")}
-          </Button>
-        ) : (
-          <span />
-        )}
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={onCancel}
-            disabled={saving}
-          >
-            {t("cancel")}
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => void handleSubmit()}
-            disabled={saving}
-          >
-            {saving && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
-            {provider ? t("save") : t("create")}
-          </Button>
+      {readOnly ? null : (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t p-3">
+          {provider ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs text-destructive hover:text-destructive"
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2 className="mr-1 h-3.5 w-3.5" />
+              {t("delete")}
+            </Button>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onCancel}
+              disabled={saving}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void handleSubmit()}
+              disabled={saving}
+            >
+              {saving && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+              {provider ? t("save") : t("create")}
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
 
       <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <AlertDialogContent>

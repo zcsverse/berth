@@ -329,6 +329,33 @@ describe("workspace runtime", () => {
     )
   })
 
+  it.each([
+    ["关闭其他", "a", ["a", "web", "pinned"], "a"],
+    ["关闭所有", null, ["web", "pinned"], "web"],
+  ] as const)("%s不关全局标签", async (_name, keep, left, active) => {
+    useAppWorkspaceStore.setState({
+      allFolders: folders as never,
+      activeFolderId: 1,
+    })
+    const tab = (id: string, kind: string, lifetime: string) =>
+      ({ id, kind, lifetime, title: id, folderId: 1, path: null }) as never
+    useWorkspaceFileStore
+      .getState()
+      .setFileTabs([
+        tab("a", "diff", "project"),
+        tab("web", "browser", "global"),
+        tab("b", "diff", "project"),
+        tab("pinned", "diff", "global"),
+      ])
+    useWorkspaceFileStore.getState().setActiveFileTabId("b")
+    const runtime = createWorkspaceRuntime()
+    if (keep) await runtime.closeOtherFileTabs(keep, deps)
+    else await runtime.closeAllFileTabs(deps)
+    const state = useWorkspaceFileStore.getState()
+    expect(state.fileTabs.map((item) => item.id)).toEqual(left)
+    expect(state.activeFileTabId).toBe(active)
+  })
+
   it("cancels a pending receipt when its file tab is closed", async () => {
     vi.spyOn(api, "readFileBase64").mockResolvedValue("aW1hZ2U=")
     const runtime = createWorkspaceRuntime()
@@ -506,6 +533,122 @@ describe("workspace runtime", () => {
     await runtime.openFilePreview("/repo/nonexistent.png", undefined, deps)
 
     expect(useWorkspaceFileStore.getState().fileTabs).toHaveLength(0)
+  })
+
+  it("closes clean tabs across scopes and marks dirty tabs missingOnDisk on deletion", async () => {
+    const multiFolders = [
+      { id: 1, path: "/repo" },
+      { id: 2, path: "/other" },
+    ]
+    useAppWorkspaceStore.setState({
+      allFolders: multiFolders as never,
+      activeFolderId: 1,
+    })
+    useWorkspaceFileStore.getState().restoreFileTabs({
+      tabs: [
+        {
+          id: "file:%2Frepo%2Fdocs%2Fclean.md",
+          kind: "file",
+          dataMode: "text",
+          previewKind: "markdown",
+          folderId: 1,
+          openedInFolderId: 1,
+          title: "clean.md",
+          description: "/repo/docs/clean.md",
+          path: "/repo/docs/clean.md",
+          language: "markdown",
+          content: "a",
+          savedContent: "a",
+          isDirty: false,
+          etag: "e1",
+          mtimeMs: 1,
+          readonly: false,
+          lineEnding: "lf",
+          loading: false,
+          saveState: "idle",
+          saveError: null,
+        },
+        {
+          id: "file:%2Frepo%2Fdocs%2Fdirty.md",
+          kind: "file",
+          dataMode: "text",
+          previewKind: "markdown",
+          folderId: 1,
+          openedInFolderId: 1,
+          title: "dirty.md",
+          description: "/repo/docs/dirty.md",
+          path: "/repo/docs/dirty.md",
+          language: "markdown",
+          content: "edited",
+          savedContent: "orig",
+          isDirty: true,
+          etag: "e2",
+          mtimeMs: 1,
+          readonly: false,
+          lineEnding: "lf",
+          loading: false,
+          saveState: "idle",
+          saveError: null,
+        },
+        {
+          id: "file:%2Frepo%2Fdocs-v2%2Fsafe.md",
+          kind: "file",
+          dataMode: "text",
+          previewKind: "markdown",
+          folderId: 1,
+          openedInFolderId: 1,
+          title: "safe.md",
+          description: "/repo/docs-v2/safe.md",
+          path: "/repo/docs-v2/safe.md",
+          language: "markdown",
+          content: "keep",
+          savedContent: "keep",
+          isDirty: false,
+          etag: "e3",
+          mtimeMs: 1,
+          readonly: false,
+          lineEnding: "lf",
+          loading: false,
+          saveState: "idle",
+          saveError: null,
+        },
+        {
+          id: "file:%2Fother%2Fpaper.pdf",
+          kind: "file",
+          dataMode: "resource",
+          folderId: 2,
+          openedInFolderId: 2,
+          title: "paper.pdf",
+          description: "/other/paper.pdf",
+          path: "/other/paper.pdf",
+          preview: { kind: "pdf", revision: 0 },
+          readonly: true,
+          loading: false,
+          saveState: "idle",
+          saveError: null,
+        },
+      ],
+      activeTabId: "file:%2Frepo%2Fdocs%2Fclean.md",
+      activeTabIdByScope: { "2": "file:%2Fother%2Fpaper.pdf" },
+    })
+
+    const runtime = createWorkspaceRuntime()
+    runtime.handleFilesMissing(["/repo/docs", "/other/paper.pdf"], {
+      ...deps,
+      folders: multiFolders,
+    })
+
+    const remaining = useWorkspaceFileStore.getState().fileTabs
+    // 干净的当前项目与跨项目 PDF Tab 均关闭；相似前缀目录 docs-v2 不受影响；脏 Tab 保留并标已删除。
+    expect(remaining.map((t) => t.id)).toEqual([
+      "file:%2Frepo%2Fdocs%2Fdirty.md",
+      "file:%2Frepo%2Fdocs-v2%2Fsafe.md",
+    ])
+    expect(remaining[0].missingOnDisk).toBe(true)
+    expect(remaining[0].stale).toBe(true)
+    expect(
+      useWorkspaceFileStore.getState().activeTabIdByScope["2"]
+    ).toBeUndefined()
   })
 })
 

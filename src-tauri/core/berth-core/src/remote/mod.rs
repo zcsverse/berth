@@ -368,6 +368,14 @@ pub(crate) fn pages() -> Result<Vec<serde_json::Value>, String> {
     Ok(pages)
 }
 
+/// 有没有页面会收到这个事件：桌面窗口和远程浏览器都经这里订阅，没有订阅的就收不到。
+/// 断线不久的也算，它可能正在重连。
+pub(crate) fn has_listener(event: &str) -> bool {
+    let hosts: Vec<Arc<Remote>> =
+        HOSTS.lock().expect("remote hosts").iter().filter_map(std::sync::Weak::upgrade).collect();
+    hosts.iter().any(|remote| remote.clients.lock().expect("remote clients").values().any(|client| client.listens(event)))
+}
+
 struct Remote {
     core: Arc<Core>,
     shell: Arc<dyn Shell>,
@@ -1057,6 +1065,12 @@ impl Client {
             CLIENT_TTL
         };
         self.away_for().is_some_and(|away| away > ttl)
+    }
+
+    /// 订阅了这个事件，而且连着或断线不久。
+    fn listens(&self, event: &str) -> bool {
+        self.events.lock().expect("client events").contains(event)
+            && self.away_for().is_none_or(|away| away <= EVENT_GRACE)
     }
 
     /// 这一页要不要收这条事件：断线超过 `EVENT_GRACE` 的浏览器页不再排队，记下错过了，重连时 `resumed: false`。
@@ -4241,6 +4255,20 @@ mod tests {
         assert!(!client.expired());
         away(&client, CLIENT_TTL + Duration::from_secs(1));
         assert!(client.expired());
+    }
+
+    /// 桌面窗口、远程浏览器、经设备 socket 来的都算；没订阅的、早就离开的不算。
+    #[test]
+    fn only_pages_that_can_still_answer_count_as_listening() {
+        let client = subscribed("e");
+        assert!(client.listens("e") && !client.listens("other"));
+        away(&client, Duration::from_secs(5));
+        assert!(client.listens("e"), "可能正在重连");
+        client.trusted.store(true, Ordering::Relaxed);
+        assert!(client.listens("e"));
+        away(&client, EVENT_GRACE + Duration::from_secs(1));
+        assert!(!client.listens("e"));
+        assert!(!client.lagged.load(Ordering::Relaxed), "只是看一眼，不改状态");
     }
 
     #[test]

@@ -50,12 +50,13 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useRepoClone } from "@/hooks/use-repo-clone"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
-import { toErrorMessage } from "@/lib/app-error"
+import { usePluginErrorText } from "@/hooks/use-plugin-error-text"
 import { toast } from "@/lib/notify"
 import { openUrl } from "@/lib/platform"
 import { copyTextFromMenu, cn } from "@/lib/utils"
 import {
   localizedTitle,
+  pluginDevice,
   renderCache,
   renderPluginView,
   runPluginAction,
@@ -65,6 +66,7 @@ import {
   type ViewIcon,
   type ViewResult,
 } from "@/lib/plugins/plugin-views"
+import { PluginGate } from "./plugin-gate"
 
 /** 插件可用的图标名 → 宿主图标（`star-filled` 是已加星的琥珀色实心星）。 */
 const ICONS: Record<ViewIcon, ComponentType<{ className?: string }>> = {
@@ -98,14 +100,17 @@ function ViewIconGlyph({
  * 筛选项进顶栏 tab，刷新进顶栏按钮，下拉在正文顶部，列表行与内置列表同一套样式；插件只给数据与动作。
  * 切回看过的组合时先显示上次结果（`renderCache`），后台重新渲染。
  */
-export function PluginViewPanel({
-  plugin,
-  view,
-}: {
-  plugin: string
-  view: string
-}) {
+export function PluginViewPanel(props: { plugin: string; view: string }) {
+  return (
+    <PluginGate plugin={props.plugin}>
+      <ViewPanel {...props} />
+    </PluginGate>
+  )
+}
+
+function ViewPanel({ plugin, view }: { plugin: string; view: string }) {
   const t = useTranslations("PluginViews")
+  const errorText = usePluginErrorText()
   const locale = useLocale()
   const project = useProject()
   const {
@@ -115,7 +120,8 @@ export function PluginViewPanel({
   } = usePluginActionRunner(plugin)
   const [filter, setFilter] = useState<string | null>(null)
   const [dropdown, setDropdown] = useState<string | null>(null)
-  const cacheKey = `${plugin}/${view}|${filter ?? ""}|${dropdown ?? ""}`
+  // 不同设备上的结果不同，切换项目时不能拿别的设备的顶上。
+  const cacheKey = `${pluginDevice(plugin, project?.root)}|${plugin}/${view}|${filter ?? ""}|${dropdown ?? ""}`
   const [result, setResult] = useState<ViewResult | null>(
     () => renderCache.get(cacheKey) ?? null
   )
@@ -155,7 +161,7 @@ export function PluginViewPanel({
         setError(null)
       })
       .catch((err) => {
-        if (!cancelled) setError(toErrorMessage(err))
+        if (!cancelled) setError(errorText(err))
       })
       .finally(() => {
         if (cancelled) return
@@ -168,7 +174,7 @@ export function PluginViewPanel({
     }
     // project 按 id 比较，避免每次渲染新对象触发重拉。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, locale, project?.id, revision])
+  }, [cacheKey, locale, project?.id, revision, errorText])
 
   const refresh = useCallback(
     () => setRevision((value) => ({ count: value.count + 1, refresh: true })),
@@ -457,6 +463,7 @@ function useProject() {
 function usePluginActionRunner(plugin: string) {
   const t = useTranslations("PluginViews")
   const tClone = useTranslations("RepoClone")
+  const errorText = usePluginErrorText()
   const workspace = useWorkspaceRuntimeActions()
   const locale = useLocale()
   const project = useProject()
@@ -545,7 +552,7 @@ function usePluginActionRunner(plugin: string) {
             }).catch((err) => {
               open(
                 action.tabTitle ?? action.title,
-                t("failed", { error: toErrorMessage(err) })
+                t("failed", { error: errorText(err) })
               )
               throw err
             })
@@ -561,10 +568,10 @@ function usePluginActionRunner(plugin: string) {
           }
         }
       } catch (err) {
-        toast.error(toErrorMessage(err))
+        toast.error(errorText(err))
       }
     },
-    [plugin, project, workspace, t, locale, clone, sendText]
+    [plugin, project, workspace, t, errorText, locale, clone, sendText]
   )
   return { run, describe, dialog }
 }

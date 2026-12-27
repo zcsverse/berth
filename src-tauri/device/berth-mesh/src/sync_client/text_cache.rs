@@ -1,8 +1,9 @@
 //! 知识和待办正文是 Hub 的只读副本。目录按版本引用正文，未命中由同步循环补齐。
 //! 仅缓存文本类型；其他资源仍走按需 LRU，不在这里落盘。
 
-use super::{enforce_owner_only_permissions, ItemKey, SessionIdentity};
+use super::{ItemKey, SessionIdentity};
 use crate::protocol::{SyncItem, SyncItemHeader, SyncKind};
+use crate::sync_store::prepare_private_db;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -51,9 +52,8 @@ impl TextCache {
         path: &Path,
         catalog: &HashMap<ItemKey, SyncItemHeader>,
     ) -> rusqlite::Result<()> {
+        prepare_private_db(path).map_err(|_| rusqlite::Error::InvalidPath(path.to_owned()))?;
         let conn = Connection::open(path)?;
-        enforce_owner_only_permissions(path)
-            .map_err(|_| rusqlite::Error::InvalidPath(path.to_owned()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA journal_size_limit=1048576;

@@ -69,6 +69,13 @@ export function extractAppCommandError(error: unknown): AppCommandError | null {
 // If the backend enum ever renames, both sides must change together.
 export const NOT_A_GIT_REPO_CODE = "not_a_git_repository"
 
+// 与 `AppErrorCode::NotFound` 保持一致。
+export const NOT_FOUND_ERROR_CODE = "not_found"
+
+export function isNotFoundError(error: unknown): boolean {
+  return extractAppCommandError(error)?.code === NOT_FOUND_ERROR_CODE
+}
+
 export function isNotAGitRepoError(error: unknown): boolean {
   const appError = extractAppCommandError(error)
   if (appError?.code === NOT_A_GIT_REPO_CODE) return true

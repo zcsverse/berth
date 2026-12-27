@@ -9,7 +9,7 @@ import {
   boundedDeviceReplica,
   replicaScopeFromDeviceId,
 } from "@/lib/replica/bounded-device-replica"
-import { forgetDevice } from "@/lib/transport/device"
+import { deviceOf, forgetDevice } from "@/lib/transport/device"
 import { useDeviceMetricsStore } from "@/stores/device-metrics-store"
 import type { FolderDetail } from "@/lib/types"
 
@@ -226,12 +226,35 @@ export interface DeviceCheck {
   node?: DeviceNode | null
 }
 
-/** 设备页面当前显示的设备；经 `openDevicePage` 写入。 */
-export const useDevicesPanelStore = create<{ selected: number | null }>()(
-  () => ({
-    selected: null,
-  })
-)
+/** 设备页面的显示状态，只在内存；`selected` 经 `openDevicePage` 写入。 */
+export const useDevicesPanelStore = create<{
+  selected: number | null
+  /** 各设备当前显示的终端：设备 id → 标签 id。 */
+  terminals: Record<number, string>
+  /** 终端放大，收起监控。 */
+  maximized: boolean
+  /** 监控区拖出来的高度上限（像素）；没拖过为 null。 */
+  monitorHeight: number | null
+}>()(() => ({
+  selected: null,
+  terminals: {},
+  maximized: false,
+  monitorHeight: null,
+}))
+
+/** 不属于项目的终端在哪台设备上：对方的看 id，从设备开的 SSH 终端按起始目录认，其余是本机 0。 */
+export function terminalDeviceId(
+  terminal: { terminalId: string; initialCwd: string },
+  devices: readonly Device[]
+): number {
+  return (
+    deviceOf(terminal.terminalId) ||
+    (devices.find(
+      (device) => device.localDir && device.localDir === terminal.initialCwd
+    )?.id ??
+      0)
+  )
+}
 
 /** 设备在线状态。 */
 export interface DeviceState {
@@ -400,6 +423,8 @@ export interface MeshStatus {
   hubError?: string
   /** 本机是否管理端；未入网、连不上守望节点或守望节点是旧版时为空 */
   controller?: boolean | null
+  /** 管理设备能在这里改其他设备的角色；旧版守望节点没有 */
+  assignableRoles?: boolean
   peers: MeshPeerInfo[]
 }
 
@@ -445,6 +470,10 @@ export async function meshStatus(): Promise<MeshStatus> {
     }
   }
 }
+
+/** 把同网另一台设为管理设备或普通设备（守望节点只允许管理设备改，且不能改自己）。 */
+export const meshSetController = (nodeId: string, controller: boolean) =>
+  call<null>("device.meshSetController", { nodeId, controller })
 
 /** 凭入网令牌加入守望节点组网并自动同步同网设备。 */
 export const meshJoin = (hubUrl: string, token: string, name?: string) =>

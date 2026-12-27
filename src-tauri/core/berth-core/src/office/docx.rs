@@ -239,7 +239,7 @@ fn apply_rpr_tag(e: &quick_xml::events::BytesStart<'_>, fmt: &mut TextFormat) {
 
 /// 解析整个 `<w:tc>` 单元格内的文本与首个段落的格式。
 fn parse_cell_info(tc_xml: &str) -> Result<(String, Option<String>, TextFormat), OfficeError> {
-    let p_spans = scan_direct_children(tc_xml, b"p")?;
+    let p_spans = cell_paragraphs(tc_xml)?;
     if p_spans.is_empty() {
         return Ok((String::new(), None, TextFormat::default()));
     }
@@ -514,9 +514,22 @@ fn set_paragraph_text(p_xml: &str, text: &str) -> Result<String, OfficeError> {
     Ok(out)
 }
 
+/// 单元格里的段落；只有文本框或隐藏文字的段落不算一行。
+fn cell_paragraphs(cell_xml: &str) -> Result<Vec<Span>, OfficeError> {
+    let all = scan_direct_children(cell_xml, b"p")?;
+    let mut shown = Vec::with_capacity(all.len());
+    for span in &all {
+        let p_xml = &cell_xml[span.start..span.end];
+        if !text_edit::joined(&text_edit::segments(p_xml, BREAKS)?).is_empty() || !text_edit::has_unseen(p_xml) {
+            shown.push(*span);
+        }
+    }
+    Ok(if shown.is_empty() { all } else { shown })
+}
+
 /// 改单元格文字：一行对应一段，各段自己的样式不变。
 fn set_cell_text(cell_xml: &str, text: &str) -> Result<String, OfficeError> {
-    let spans = scan_direct_children(cell_xml, b"p")?;
+    let spans = cell_paragraphs(cell_xml)?;
     let mut old = Vec::with_capacity(spans.len());
     for span in &spans {
         old.push(text_edit::joined(&text_edit::segments(&cell_xml[span.start..span.end], BREAKS)?));
@@ -529,8 +542,11 @@ fn set_cell_text(cell_xml: &str, text: &str) -> Result<String, OfficeError> {
         }
     }
     let mut out = cell_xml.to_string();
-    for (span, pieces) in spans.iter().zip(plan).rev() {
+    for (span, mut pieces) in spans.iter().zip(plan).rev() {
         let p_xml = &cell_xml[span.start..span.end];
+        if pieces.is_empty() && text_edit::has_unseen(p_xml) {
+            pieces.push(Piece::Edit(String::new()));
+        }
         let mut replaced = String::new();
         for piece in pieces {
             match piece {
@@ -620,11 +636,12 @@ fn apply_format_to_run(r_xml: &str, fmt: &TextFormat) -> Result<String, OfficeEr
     Ok(out)
 }
 
+/// 新写的字照哪种格式；不照隐藏。
 fn extract_first_rpr(p_xml: &str) -> Option<String> {
     let runs = scan_direct_children(p_xml, b"r").ok()?;
     for r in runs {
         if let Some(rpr) = first_direct_child(&p_xml[r.start..r.end], b"rPr") {
-            return Some(rpr);
+            return Some(strip_child_tags(&rpr, &[b"vanish"]));
         }
     }
     None
@@ -780,9 +797,10 @@ fn build_table_row(cells: &[String]) -> String {
 }
 
 /// 批量原子编辑 `.docx`；任一操作失败则整体回滚，不写盘。
-pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<usize, OfficeError> {
+pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<Vec<String>, OfficeError> {
+    let mut warnings = Vec::new();
     if ops.is_empty() {
-        return Ok(0);
+        return Ok(warnings);
     }
     let mut zip = SafeOoxmlZip::open(path)?;
     let mut xml = zip
@@ -790,13 +808,76 @@ pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<usize, OfficeError> {
         .ok_or_else(|| OfficeError::Corrupted("missing word/document.xml".into()))?;
 
     for op in ops {
+        let before = xml.clone();
         apply_docx_op(&mut xml, op)?;
+        if xml != before {
+            warnings.extend(touched_markup(&before, op)?);
+        }
     }
 
     let mut overrides = BTreeMap::new();
     overrides.insert(DOCUMENT_XML.to_string(), xml.into_bytes());
     rewrite_zip_atomic(path, &overrides, &BTreeSet::new())?;
-    Ok(ops.len())
+    Ok(warnings)
+}
+
+/// 改掉或删掉的地方原来带着哪些批注和修订；改动本身不会记成修订。连带删掉的文本框、隐藏文字也说。
+fn touched_markup(xml: &str, op: &OfficeEditOp) -> Result<Vec<String>, OfficeError> {
+    let (path, is_deleted) = match op {
+        OfficeEditOp::SetText { path, .. } => (path, false),
+        OfficeEditOp::DeleteNode { path } => (path, true),
+        _ => return Ok(Vec::new()),
+    };
+    let (nodes, ..) = scan_body_nodes(xml)?;
+    let span = match parse_docx_path(path)? {
+        DocxPath::Paragraph(idx) => find_paragraph_span(&nodes, idx)?,
+        DocxPath::Table(idx) => find_table_span(&nodes, idx)?,
+        DocxPath::TableCell { table, row, cell } => find_table_cell_span(xml, &nodes, table, row, cell)?,
+        DocxPath::TableRow { table, row } => {
+            let table = find_table_span(&nodes, table)?;
+            let row = scan_direct_children(&xml[table.start..table.end], b"tr")?[row - 1];
+            Span { start: table.start + row.start, end: table.start + row.end }
+        }
+    };
+
+    // 批注的范围可以从前面的段落开始，所以从头数。
+    let (mut comments, mut authors): (Vec<String>, Vec<String>) = Default::default();
+    let mut reader = Reader::from_str(xml);
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().map_err(|e| OfficeError::Corrupted(format!("malformed word/document.xml: {e}")))?;
+        if start >= span.end || matches!(event, Event::Eof) {
+            break;
+        }
+        let (Event::Start(e) | Event::Empty(e)) = &event else { continue };
+        let id = || get_attr(e, b"w:id").unwrap_or_default();
+        match local_name(e.name().as_ref()) {
+            b"commentRangeStart" => comments.push(id()),
+            b"commentRangeEnd" if start < span.start => comments.retain(|open| *open != id()),
+            b"commentReference" if start >= span.start && !comments.contains(&id()) => comments.push(id()),
+            b"ins" | b"del" | b"moveFrom" | b"moveTo" if start >= span.start => {
+                let author = get_attr(e, b"w:author").unwrap_or_else(|| "unknown".into());
+                if !authors.contains(&author) {
+                    authors.push(author);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (comments, authors) = (comments.join(", "), authors.join(", "));
+    let mut warnings = Vec::new();
+    if !comments.is_empty() {
+        let effect = if is_deleted { "the text it was about is gone" } else { "check that it still fits the new text" };
+        warnings.push(format!("{path} carried comment {comments}: {effect}."));
+    }
+    if is_deleted && text_edit::has_unseen(&xml[span.start..span.end]) {
+        warnings.push(format!("{path} also held a text box or hidden text: it was deleted with it."));
+    }
+    if !authors.is_empty() {
+        let effect = if is_deleted { "they were deleted with it" } else { "this edit went over them and is not itself tracked" };
+        warnings.push(format!("{path} had tracked changes by {authors}: {effect}."));
+    }
+    Ok(warnings)
 }
 
 fn apply_docx_op(xml: &mut String, op: &OfficeEditOp) -> Result<(), OfficeError> {

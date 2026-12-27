@@ -25,6 +25,17 @@ fn without_host(error: &str, terminals: Result<Vec<Value>, String>, find: &str) 
     out
 }
 
+/// 宿主不在，或太旧不认识 `path`。
+fn not_read(path: &str, error: &str) -> String {
+    format!("{path} was not read: {error}. Berth has to be running and up to date (restart it after an update); until then read the file with your own tools.")
+}
+
+/// Agent 给的路径按它的当前目录补全：宿主不知道它在哪个目录。
+fn absolute(path: &str) -> Result<String, String> {
+    let path = std::path::absolute(berth_tool_core::paths::expand_tilde(path)).map_err(|error| error.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// 问宿主。
 pub(super) async fn ask(params: FindParams) -> Result<FindResult, String> {
     super::blocking(move || crate::gui_client::find(None, &params).map_err(|error| error.message)).await
@@ -36,7 +47,11 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
         find: opt_str(args, "find").unwrap_or_default(),
         include: include.filter_map(Value::as_str).map(str::to_owned).collect(),
         own_ref: std::env::var("BERTH_TARGET_REF").ok(),
+        path: opt_str(args, "path").map(|path| absolute(&path)).transpose()?,
     };
+    if let Some(path) = params.path.clone() {
+        return ask(params).await.map(|found| found.text).map_err(|error| not_read(&path, &error));
+    }
     let find = params.find.clone();
     match ask(params).await {
         Ok(found) => Ok(found.text),
@@ -47,23 +62,21 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_list",
-        // 有的客户端不把 `instructions` 交给模型（实测 pi-mcp-adapter），同一句指路在这里再给一次。
-        // 不逐个列参数取值与来源：以后能找的变多，客户端缓存着的这份说明也还对。
-        "description": format!(
-            "Start here for anything in Berth. Without arguments: what the user is looking at now (\"this file\", \"this page\", \"what I selected\") with the path of a plain-text file to read, and how many terminals, devices and tabs there are. With `find`: locates a space, project, terminal, tab, device or todo by name or state, on this and the user's other devices, and says what to use next.{}",
-            super::skills::pointer()
-        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "find": {
                     "type": "string",
-                    "description": "Keywords separated by spaces; all must match a name, place, kind or state, e.g. `macmini claude` or `terminal working`."
+                    "description": "Keywords that must all match, e.g. `macmini claude` or `terminal working`."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "A PDF, Office file or drawing to read as text."
                 },
                 "include": {
                     "type": "array",
                     "items": { "type": "string", "enum": ["all", "projects", "devices"] },
-                    "description": "Without `find`: also list every tab and terminal, every space and project, or every device."
+                    "description": "Also list all tabs and terminals, all projects, or all devices."
                 }
             }
         }
@@ -73,6 +86,15 @@ pub(super) fn definition() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_completed_from_the_agents_directory() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(absolute("docs/a.pdf").unwrap(), here.join("docs/a.pdf").to_string_lossy());
+        let home = berth_tool_core::paths::expand_tilde("~");
+        assert_eq!(absolute("~/a.pdf").unwrap(), home.join("a.pdf").to_string_lossy());
+        assert_eq!(absolute("/p/a.pdf").unwrap(), "/p/a.pdf");
+    }
 
     #[test]
     fn without_a_host_local_terminals_are_still_found_and_the_gap_is_said() {

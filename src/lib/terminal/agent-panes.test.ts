@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import {
   type AgentPaneRow,
   buildAgentPaneRows,
+  busyTerminalCount,
   paneAgentState,
   paneDot,
   paneFolderId,
@@ -358,4 +359,22 @@ describe("agent panes reading", () => {
       vi.useRealTimers()
     }
   })
+})
+
+it("批量结束前只数还没干完的终端", () => {
+  const row = (terminalId: string, state: AgentPaneRow["state"]) => ({
+    descriptor: { terminalId } as TerminalDescriptor,
+    state,
+    since: 0,
+  })
+  const rows = [
+    row("working", "working"),
+    row("attention", "attention"),
+    row("idle", "idle"),
+    row("exited", "exited"),
+    row("not-closing", "working"),
+  ]
+  expect(
+    busyTerminalCount(rows, new Set(["working", "attention", "idle", "exited"]))
+  ).toBe(2)
 })

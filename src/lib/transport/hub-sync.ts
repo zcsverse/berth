@@ -19,6 +19,7 @@ export type KnownSyncKind =
   | "memory"
   | "expert"
   | "prompt"
+  | "guide"
   | "skill"
 
 /**
@@ -71,6 +72,8 @@ export interface HubSyncStatus {
   sessionGeneration?: number
   /** 未入网且本机库可用：知识与待办直接读写本机库（ADR-003）。 */
   local?: boolean
+  /** 本机能不能改共享配置（服务商、专家等）；单机为 `true`，是否在线另看 `readonly`。 */
+  canConfigure?: boolean
 }
 
 /**
@@ -333,7 +336,6 @@ export function isHubSyncConflict<TMeta = Record<string, unknown>>(
   return result.status === "conflict"
 }
 
-/** 判断当前状态是否允许发起在线写操作（未配置或离线只读均返回 `false`）。 */
 /** 知识与待办是否有库可读：入网读 Hub，未入网读本机库。 */
 export function hasTextLibrary(
   status: HubSyncStatus | null | undefined
@@ -350,6 +352,14 @@ export function canWriteTextLibrary(
   return Boolean(status?.local) || canWriteHubSync(status)
 }
 
+/** 能否改 Hub 上的共享配置：在线，且本机是管理设备。 */
+export function canConfigureHub(
+  status: HubSyncStatus | null | undefined
+): boolean {
+  return canWriteHubSync(status) && status?.canConfigure !== false
+}
+
+/** 能否发起在线写操作（未入网或离线均为 `false`）。 */
 export function canWriteHubSync(
   status: HubSyncStatus | null | undefined
 ): boolean {
@@ -426,90 +436,20 @@ export function isHubSyncOfflineError(error: unknown): boolean {
   )
 }
 
-/** 本机专家 / 提示词 / Skills 轻量摘要快照。 */
-export type HubAssetKind = "expert" | "prompt" | "skill" | "mcp"
-
-export interface LocalExpertAsset {
-  id: string
-  name: string
-  prompt: string | null
-  skills: string[]
-  contentHash: string
+/** 专家、提示词、Skill、MCP 的共享状态；条目写作 `<类型>/<id>`，如 `skill/foo`。 */
+export interface HubAssetsState {
+  /** 本机能不能改来自 Hub 的那些。 */
+  canEdit: boolean
+  /** 来自 Hub 的条目。 */
+  shared: string[]
+  /** 入网后仍只在本机的条目；旧版 Berth 的设备没有。 */
+  localOnly?: string[]
+  /** 没同步成的条目与原因。 */
+  problems: Record<string, string>
 }
 
-export interface LocalPromptAsset {
-  id: string
-  sizeBytes: number
-  contentHash: string
-}
-
-export interface LocalSkillAsset {
-  id: string
-  description: string | null
-  fileCount: number
-  contentHash: string | null
-}
-
-/** 本机 MCP（配置加同名脚本目录）；`contentHash` 为空表示不能轻量同步。 */
-export interface LocalMcpAsset {
-  id: string
-  contentHash: string | null
-}
-
-export interface LocalHubAssetsSnapshot {
-  experts: LocalExpertAsset[]
-  prompts: LocalPromptAsset[]
-  skills: LocalSkillAsset[]
-  mcp: LocalMcpAsset[]
-}
-
-export interface PublishHubAssetResult {
-  writeResult: HubSyncWriteResult
-  bundledSkillsPublished: string[]
-  bundledSkillsSkipped: string[]
-}
-
-export interface ApplyHubAssetResult {
-  assetKind: HubAssetKind
-  id: string
-  writtenFiles: string[]
-  appliedSkills: string[]
-  skippedSkills: string[]
-}
-
-/** 扫描本机专家、提示词与 Skills 轻量摘要。 */
-export async function hubSyncListLocalAssets(): Promise<LocalHubAssetsSnapshot> {
-  return getTransport().call<LocalHubAssetsSnapshot>(
-    "hub_sync_list_local_assets"
-  )
-}
-
-/** 发布本机专家（含其提示词及可选关联 Skills）、独立提示词或 Skill 到 Hub。 */
-export async function hubSyncPublishAsset(params: {
-  assetKind: HubAssetKind
-  id: string
-  baseRev?: number
-  includeSkills?: boolean
-}): Promise<PublishHubAssetResult> {
-  return getTransport().call<PublishHubAssetResult>("hub_sync_publish_asset", {
-    assetKind: params.assetKind,
-    id: params.id,
-    baseRev: params.baseRev ?? null,
-    includeSkills: params.includeSkills ?? true,
-  })
-}
-
-/** 从 Hub 拉取共享专家（含提示词及可选关联 Skills）、提示词或 Skill 并落盘到本机。 */
-export async function hubSyncApplyAsset(params: {
-  assetKind: HubAssetKind
-  id: string
-  includeSkills?: boolean
-}): Promise<ApplyHubAssetResult> {
-  return getTransport().call<ApplyHubAssetResult>("hub_sync_apply_asset", {
-    assetKind: params.assetKind,
-    id: params.id,
-    includeSkills: params.includeSkills ?? true,
-  })
+export async function hubAssetsState(): Promise<HubAssetsState> {
+  return getTransport().call<HubAssetsState>("hub_assets_state")
 }
 
 /** 判断错误是否因单机未配置 Hub 导致。 */

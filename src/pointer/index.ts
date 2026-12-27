@@ -16,7 +16,6 @@ export {
   normalizeSourceRef,
   parseSourcePayload,
   serializeSourcePlain,
-  sourceBadgeLabel,
   sourceToPayload,
 } from "./serialize"
 export {
@@ -41,7 +40,6 @@ export {
   shouldInterceptContextMenu,
   sourceFromDomSelection,
 } from "./capture"
-export { sourceRefToReference } from "./source-reference"
 export {
   ELEMENT_SOURCE_BUDGET,
   elementSpanFromGrab,

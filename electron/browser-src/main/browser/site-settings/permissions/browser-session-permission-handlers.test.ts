@@ -38,12 +38,14 @@ let guest: Electron.WebContents
 let sent: { event: string; payload: Record<string, unknown> }[]
 let ask: (permission: string, details?: object) => Promise<boolean>
 let check: NonNullable<Check>
+let mediaGuests: number[]
 
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "berth-site-permissions-"))
   configureBrowserSitePermissionStore(directory)
   guest = contents(nextGuest++, "https://meet.example.com/room")
   sent = []
+  mediaGuests = []
   setBrowserGuestHost({
     tabIdOf: (id) => (id === guest.id ? "tab" : null),
     guestIdOf: () => guest.id,
@@ -54,6 +56,7 @@ beforeEach(() => {
     renderer: () => renderer,
     isUrlAllowed: () => true,
     onPopup: () => {},
+    onMediaGranted: (wc) => mediaGuests.push(wc.id),
     locale: () => "en",
   })
   let request!: NonNullable<Request>
@@ -103,6 +106,7 @@ it("摄像头先问用户，允许后记住并落盘；同一网站不再问", a
   ).toBe("rejected")
   expect(await answer("allow")).toBe("answered")
   expect(await asked).toBe(true)
+  expect(mediaGuests).toEqual([guest.id])
   expect(await ask("media", { mediaTypes: ["video"] })).toBe(true)
   expect(sent).toHaveLength(1)
   expect(
@@ -125,6 +129,7 @@ it("阻止会记住；没问过的和不认识的权限都不给", async () => {
   expect(sent).toHaveLength(1)
   expect(await ask("serial")).toBe(false)
   expect(await ask("fullscreen")).toBe(true)
+  expect(mediaGuests).toEqual([])
 })
 
 it("不属于任何标签的后台网页没有人可问，直接拒绝", async () => {
@@ -139,6 +144,7 @@ it("不属于任何标签的后台网页没有人可问，直接拒绝", async (
     renderer: () => renderer,
     isUrlAllowed: () => true,
     onPopup: () => {},
+    onMediaGranted: (wc) => mediaGuests.push(wc.id),
     locale: () => "en",
   })
   expect(await ask("geolocation")).toBe(false)

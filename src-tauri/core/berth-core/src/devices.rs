@@ -518,6 +518,7 @@ pub async fn dispatch(
         "device.meshStatus" => device_mesh_status(mount_root).await,
         "device.meshJoin" => device_mesh_join(conn, mount_root, params).await,
         "device.meshLeave" => device_mesh_leave(conn, mount_root).await,
+        "device.meshSetController" => device_mesh_set_controller(mount_root, params).await,
         "device.meshSync" => device_mesh_sync(conn, mount_root).await,
         _ => Err(format!("unsupported device operation: {method}")),
     }
@@ -624,7 +625,6 @@ async fn device_stats(
         let stats = crate::rt::spawn_blocking(berth_node::stats::collect)
             .await
             .map_err(|error| error.to_string())??;
-        let _ = local_probe(mount_root).record_net_sample(stats.net.rx, stats.net.tx);
         return serde_json::to_value(stats).map_err(|error| error.to_string());
     }
     let active_node = {
@@ -1812,6 +1812,7 @@ async fn device_self_update(
     mount_root: &Path,
     params: &Value,
 ) -> Result<Value, String> {
+    use berth_node::server::maintain::{is_desktop_cli, UPDATE_REPLY_TIMEOUT};
     let row = load_device_row(conn, params).await?;
     let version = params["version"]
         .as_str()
@@ -1821,18 +1822,18 @@ async fn device_self_update(
     if let Some(node) = online_node(row.id) {
         // 节点回复后自己在后台重启 serve，连接随之断开重连，不必这里 retry。
         let request = Request::SelfUpdate { version };
-        return node_maintain(&node, &request, Duration::from_secs(130)).await;
+        return node_maintain(&node, &request, UPDATE_REPLY_TIMEOUT).await;
     }
     let target = ssh_fallback_target(&row)?;
     let berth = stored_berth(mount_root, row.id).unwrap_or_else(|| "berth".into());
-    if berth_node::server::maintain::is_desktop_cli(&berth) {
+    if is_desktop_cli(&berth) {
         return Err("device.desktopInstall".into());
     }
     let version_arg = version
         .map(|v| format!(" --version {}", sh_quote(&v)))
         .unwrap_or_default();
     let cmd = format!("{} self-update{version_arg}", sh_quote(&berth));
-    let out = ssh_exec_remote(target, &cmd, Duration::from_secs(120)).await?;
+    let out = ssh_exec_remote(target, &cmd, UPDATE_REPLY_TIMEOUT).await?;
     if let Ok(found) = probe(target, Some(&berth)).await {
         store_berth(mount_root, row.id, found.as_deref());
     }
@@ -1936,7 +1937,7 @@ static LOCAL_PROBE: LazyLock<LocalProbeSlot> = LazyLock::new(|| Mutex::new(None)
 
 fn probe_dir(mount_root: &Path, device_id: i32) -> PathBuf {
     if device_id == 0 {
-        mount_root.with_file_name("devices").join("local")
+        ProbeRuntime::local_dir(mount_root.parent().unwrap_or(mount_root))
     } else {
         node_dir(mount_root, device_id)
     }
@@ -1991,6 +1992,11 @@ fn save_probe_config(
     let _ = std::fs::remove_file(&tmp);
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
     Ok(merged)
+}
+
+/// 宿主的本机探针（流量账本与延迟探测），全进程只有这一份；首次调用即开始后台采集。
+pub fn host_probe(data_dir: &Path) -> Arc<ProbeRuntime> {
+    local_probe(&data_dir.join("remote"))
 }
 
 fn local_probe(mount_root: &Path) -> Arc<ProbeRuntime> {
@@ -2258,6 +2264,14 @@ pub async fn stop_mesh_inbound(data_dir: &Path) {
     }
 }
 
+/// 宿主退出前调用。句柄留在缓存里：退出途中的重拨直接失败，不会再起一个新端点。
+pub async fn close_mesh_on_exit(data_dir: &Path) {
+    let handle = MESH_INBOUND.lock().await.get(data_dir).cloned();
+    if let Some(handle) = handle {
+        handle.shutdown_on_exit().await;
+    }
+}
+
 /// 未入网返回 `Ok(None)`。
 async fn get_or_start_mesh_handle(
     data_dir: &Path,
@@ -2429,7 +2443,7 @@ impl MeshHost {
                 }))
             }
             request => {
-                let probe = local_probe(&self.data_dir.join("remote"));
+                let probe = host_probe(&self.data_dir);
                 berth_node::server::common_request(probe, self.scope(), request, body).await
             }
         }
@@ -2542,6 +2556,8 @@ async fn device_mesh_status(mount_root: &Path) -> Result<Value, String> {
             "relayUrl": resp.relay_url,
             // 本机是否管理端（只有管理端能操作同网其他设备）；旧版守望节点不报角色时为 null
             "controller": resp.peers.iter().find(|p| p.node_id == membership.node_id).and_then(|p| p.controller),
+            // 角色能在界面里改；旧版守望节点没有这个接口
+            "assignableRoles": resp.assignable_roles,
             "peers": resp.peers,
         })),
         Err(err) => Ok(json!({
@@ -2554,6 +2570,19 @@ async fn device_mesh_status(mount_root: &Path) -> Result<Value, String> {
             "peers": [],
         })),
     }
+}
+
+/// 管理设备把同网另一台设为管理设备或普通设备；权限由守望节点把关。
+async fn device_mesh_set_controller(mount_root: &Path, params: &Value) -> Result<Value, String> {
+    let node_id = params["nodeId"].as_str().ok_or("nodeId is required")?;
+    let controller = params["controller"].as_bool().ok_or("controller is required")?;
+    let membership = berth_mesh::MeshMembership::load(data_dir_from_mount(mount_root))
+        .map_err(|e| e.to_string())?
+        .ok_or("device.meshNotJoined")?;
+    let client = berth_mesh::HubClient::new(&membership.hub_url).map_err(|e| e.to_string())?;
+    let change = client.set_controller(&membership.device_credential, node_id, controller);
+    step("mesh hub", change).await.map_err(|e| e.to_string())?;
+    Ok(Value::Null)
 }
 
 async fn device_mesh_join(

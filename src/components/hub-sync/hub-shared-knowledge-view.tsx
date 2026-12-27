@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   ChevronDown,
@@ -26,7 +26,12 @@ import {
 import { Input } from "@/components/ui/input"
 import { buildHubNoteTabId } from "@/lib/files/file-workspace-tab"
 import { getHubSessionKey } from "@/lib/transport"
-import { findKnowledgeFileUri } from "@/lib/knowledge-files"
+import { KNOWLEDGE_FILES_TOPIC, useDataReload } from "@/lib/data-watch"
+import {
+  findKnowledgeFileUri,
+  knowledgeFileProblems,
+} from "@/lib/knowledge-files"
+import { SyncMark } from "@/components/hub/sync-mark"
 import {
   buildKnowledgeFolderTree,
   loadSharedNote,
@@ -57,6 +62,13 @@ export function HubSharedKnowledgeView() {
   const { status, canWrite, notes, staleNoteIds, refresh } = useSharedKnowledge(
     query ? { query } : null
   )
+  const [fileProblems, setFileProblems] = useState<Record<string, string>>({})
+  const loadFileProblems = useCallback(
+    () => void knowledgeFileProblems().then(setFileProblems),
+    []
+  )
+  useEffect(loadFileProblems, [loadFileProblems, notes.length])
+  useDataReload(KNOWLEDGE_FILES_TOPIC, loadFileProblems)
   const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
   const openLinkOrFile = useOpenLinkOrFile()
 
@@ -131,6 +143,7 @@ export function HubSharedKnowledgeView() {
             {note.tags[0]}
           </span>
         ) : null}
+        <SyncMark problem={fileProblems[note.id]} />
         {stale ? (
           <span
             title={t("stale")}

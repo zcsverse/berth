@@ -46,6 +46,8 @@ export interface PageHost {
     tabs: { id: string; label: string; icon?: string }[],
     value: string
   ) => void
+  /** 调用失败时给页面的文字；省略时用错误自己的。 */
+  errorText?: (error: unknown) => string
   /** 编辑器页面交来新内容。 */
   onChange?: (content: string) => void
   /** `files.open`：在工作区打开（绝对路径）。 */
@@ -592,7 +594,7 @@ export function connectPluginPage(
               error: {
                 code: -32001,
                 // 传输层报的是 `{ code, message }` 普通对象，不是 Error
-                message: toErrorMessage(error),
+                message: (host.errorText ?? toErrorMessage)(error),
                 data: {
                   reason:
                     error instanceof PageError ? error.reason : "internal",

@@ -52,6 +52,7 @@
       "remote": "远程访问",
       "browser": "内置浏览器",
       "git": "Git",
+      "agentGuides": "Agent 说明",
       "runtime": "系统运行时",
       "backup": "备份",
       "logs": "运行日志"
@@ -72,6 +73,28 @@
       "shortcuts": "快捷键",
       "translate": "翻译",
       "berth_agents": "项目 Agents"
+    }
+  },
+  "AgentGuides": {
+    "rules": "我的要求",
+    "topics": "主题",
+    "tools": "工具",
+    "default": "默认",
+    "own": "{name}，我写的",
+    "edited": "已修改",
+    "restore": "恢复默认",
+    "restoreConfirm": "把「{name}」恢复为默认？你写的内容会删除。",
+    "discard": "撤销修改",
+    "save": "保存",
+    "changedElsewhere": "已在别处修改，先撤销这里的修改",
+    "names": {
+      "guide": "每次会话",
+      "todos": "待办、终端与空间",
+      "devices": "其他设备",
+      "knowledge": "知识库",
+      "office": "Word、PPT、Excel",
+      "doctor": "检查 Berth",
+      "sessions": "以前的会话"
     }
   },
   "Workbench": {
@@ -740,8 +763,8 @@
       "mesh": "组网",
       "meshHubPlaceholder": "https://hub.example.com:7443",
       "meshTokenPlaceholder": "入网令牌",
-      "meshController": "本机 · 设备管理端",
-      "meshMember": "本机 · 普通成员",
+      "meshController": "本机 · 管理设备",
+      "meshMember": "本机 · 普通设备",
       "meshUnconfirmed": "本机 · 权限未确认",
       "meshHubUnavailable": "守望节点不可用",
       "meshJoin": "入网",
@@ -779,7 +802,6 @@
       "disks": "磁盘",
       "swap": "交换区",
       "system": {
-        "os": "系统",
         "load": "负载",
         "uptime": "运行",
         "days": "{count} 天",
@@ -821,7 +843,6 @@
         "modeTx": "仅出站",
         "modeRx": "仅入站",
         "modeMax": "单向最大",
-        "trafficRemaining": "剩余 {remaining}",
         "resetInDays": "{days} 天后重置",
         "addMonitor": "添加目标",
         "monitorName": "名称",
@@ -844,11 +865,18 @@
       "info": "信息",
       "service": "Berth 服务",
       "address": "连接地址",
+      "manage": "管理",
+      "monitoring": "监控设置",
+      "resizeMonitor": "调整监控区高度",
+      "maximizeTerminal": "放大终端",
+      "restoreTerminal": "还原终端",
       "removeDevice": "移除设备",
       "removeConfirm": "移除设备“{name}”？",
       "checking": "检测中",
       "dayAgo": "24 小时前",
-      "now": "现在"
+      "now": "现在",
+      "meshRoleController": "管理设备",
+      "meshRoleMember": "普通设备"
     },
     "windowControls": {
       "minimizeWindow": "最小化窗口",
@@ -867,6 +895,7 @@
       "closeOthers": "关闭其它",
       "closeAll": "关闭所有",
       "closeToRight": "关闭右侧",
+      "confirmEndBusy": "有 {count} 个终端还没完成，关闭会结束它们。确定关闭吗？",
       "dropTabHere": "将标签拖放到此处",
       "moveTabHere": "移到这里",
       "splitRight": "向右拆分",
@@ -877,7 +906,18 @@
       "unpinGlobal": "仅在本项目中显示",
       "allTabs": "全部标签",
       "searchTabs": "搜索已打开的标签",
-      "noTabsFound": "没有匹配的标签"
+      "noTabsFound": "没有匹配的标签",
+      "groups": {
+        "project": "当前项目",
+        "browser": "网页",
+        "todo": "待办",
+        "hub-note": "知识",
+        "thread": "对话",
+        "expert": "专家",
+        "devices": "设备",
+        "plugin-page": "插件",
+        "pinned": "固定"
+      }
     },
     "fileWorkspace": {
       "files": "文件",
@@ -1038,7 +1078,7 @@
       "htmlPreviewTrust": "允许脚本和联网",
       "htmlPreviewTrustHint": "运行此文件的脚本并允许网络访问。仅对可信任的文件启用。",
       "htmlShowInSource": "在源码中定位",
-      "previewElementGrab": "选取元素发给智能体",
+      "previewElementGrab": "选取元素",
       "previewOpenExternalFailed": "无法在外部打开 Office 文档",
       "pdfPrevious": "上一页",
       "pdfNext": "下一页",
@@ -1389,6 +1429,9 @@
       "pasteCount": "粘贴 {count} 项",
       "pasteNamed": "粘贴“{name}”",
       "copyPath": "复制路径",
+      "copyCount": "复制 {count} 项",
+      "copyPathCount": "复制 {count} 个路径",
+      "deleteCount": "删除 {count} 项",
       "symlinkTooltip": "符号链接 → {target}",
       "hasChanges": "有未提交改动",
       "upload": "上传文件/目录",
@@ -1430,6 +1473,7 @@
         "pullingFromDevice": "正在从对方设备取 {name}…",
         "pulledDragAgain": "{name} 已取到本机，再拖一次即可放到文件管理器。",
         "copied": "已复制 {name}，可到其他目录或项目粘贴",
+        "copiedCount": "已复制 {count} 项，可到其他目录或项目粘贴",
         "pasted": "已粘贴 {name}",
         "pasteNeedsUpgrade": "对方设备的 Berth 版本过旧，升级后才能粘贴。",
         "pastedCount": "已粘贴 {count} 项",
@@ -1525,6 +1569,7 @@
       "deleteConfirm": {
         "title": "确认删除",
         "descriptionWithTarget": "确定删除{kind} \"{name}\" 吗？此操作不可撤销。",
+        "descriptionCount": "确定删除这 {count} 项吗？此操作不可撤销。",
         "descriptionFallback": "此操作不可撤销。",
         "kindDirectory": "目录",
         "kindFile": "文件"
@@ -2000,6 +2045,7 @@
     "website": "官网",
     "websitePlaceholder": "https://provider.example",
     "newProvider": "新建供应商",
+    "otherAccounts": "其他设备上的账号",
     "loginSection": "登录凭证",
     "loginSourceNote": "由各 Agent 工具包声明，不存数据库。Berth 只检查凭证在不在，不读取、不转发、不联网验证。",
     "loginPresent": "凭证存在",
@@ -2192,6 +2238,8 @@
   },
   "ExpertsSettings": {
     "title": "专家",
+    "changedElsewhere": "已在别处修改，先撤销这里的修改",
+    "notSynced": "{id} 没有同步到 Hub：{reason}",
     "loading": "加载专家中…",
     "empty": "还没有专家，点上方「+」新建。",
     "select": "选择左侧的专家进行装配。",
@@ -2385,7 +2433,6 @@
       "agentPromptInput": "可从 Berth 向它发送提示词",
       "agentInterruptKey": "可从 Berth 中断它正在执行的任务",
       "agentAcp": "支持以 ACP 协议加入群组协作",
-      "extract": "让 Agent 读取 {exts} 文件里的文本",
       "view": "在 Berth 界面中提供 {count} 个自定义视图",
       "editor": "接管 {exts} 文件的编辑与渲染",
       "selectionAction": "在划词菜单中添加快捷操作",
@@ -2547,7 +2594,15 @@
     "storageInvalidJson": "JSON 格式无效，请必须是合法的 JSON 对象。",
     "sourceInfoTitle": "安装来源与版本",
     "sourceLabel": "来源地址",
-    "revLabel": "修订版本"
+    "revLabel": "修订版本",
+    "hubTitle": "组网",
+    "hubVersion": "组网版本 {version}",
+    "hubMissing": "未发布",
+    "hubRequires": "组网版本需要 Berth {range}",
+    "hubPublish": "发布到组网",
+    "hubRollback": "退回上一版",
+    "sharedBadge": "组网共用",
+    "removeSharedBody": "会从组网里的所有设备删除这个插件。"
   },
   "SessionUsage": {
     "ownLogin": "自己的登录",
@@ -2872,6 +2927,10 @@
     "sendTo": "交给 {name}",
     "dismiss": "关闭"
   },
+  "HubSyncMark": {
+    "notSynced": "没有同步到 Hub：{reason}",
+    "localOnly": "仅本机"
+  },
   "PluginViews": {
     "refresh": "刷新",
     "retry": "重试",
@@ -2880,7 +2939,12 @@
     "search": "筛选",
     "more": "更多操作",
     "failed": "加载失败：{error}",
-    "tabNeedsDetail": "这个视图只能在侧栏显示。"
+    "tabNeedsDetail": "这个视图只能在侧栏显示。",
+    "problem": {
+      "offline": "{device} 离线",
+      "missing": "{device} 未安装此插件",
+      "version": "{device} 上的插件是 {there}，这台是 {here}"
+    }
   },
   "RepoClone": {
     "cloneInto": "克隆到 {dir}",
@@ -2988,20 +3052,21 @@
     "reload": "刷新",
     "stop": "停止",
     "devtools": "开发者工具",
+    "zoomIn": "放大",
+    "zoomOut": "缩小",
+    "find": "页内查找",
+    "more": "更多",
+    "notSecure": "连接未加密",
     "zoomReset": "重置缩放",
     "findPlaceholder": "页内查找…",
     "findPrev": "上一个匹配项",
     "findNext": "下一个匹配项",
     "findClose": "关闭查找",
     "addressPlaceholder": "输入网址、:3000 或搜索词…",
-    "sendToAgent": "发送当前页给 Agent",
     "openExternal": "在系统浏览器打开",
     "revealDownload": "在文件管理器中显示",
     "downloadFailed": "失败",
     "dismissDownload": "关闭下载提示",
-    "agentPage": "当前浏览器页面：{title} ({url})",
-    "agentConsole": "Console 日志：",
-    "agentExcerpt": "页面正文摘录：",
     "remoteInputPlaceholder": "向页面输入文字…",
     "remoteSendEnter": "发送并回车",
     "remoteBackspace": "退格",
@@ -3175,47 +3240,18 @@
   "HubSync": {
     "offline": "离线",
     "readonly": "只读",
-    "online": "在线",
     "refresh": "刷新",
     "reload": "重拉",
-    "save": "保存",
-    "create": "新建",
     "delete": "删除",
-    "cancel": "取消",
-    "open": "打开",
-    "edit": "编辑",
-    "preview": "预览",
     "search": "搜索",
     "closeSearch": "关闭搜索",
     "newNote": "新建笔记",
     "openArticle": "打开文章",
-    "publish": "发布",
-    "apply": "应用",
-    "applyToLocal": "应用到本机",
-    "sharedAssets": "Hub 共享资产",
-    "assetsExperts": "专家",
-    "assetsPrompts": "提示词",
-    "assetsSkills": "Skills",
-    "includeExpertSkills": "附带关联 Skills",
-    "assetPublishedPartial": "已发布，跳过 {count} 个过大的 Skill",
-    "publishToHub": "发布到 Hub",
-    "fromHub": "从 Hub 选用",
-    "diffWithHub": "与 Hub 不同",
-    "pullFromHub": "拉取 Hub",
-    "pushToHub": "推送到 Hub",
-    "pickHubPrompt": "选用 Hub 提示词",
     "conflict": "版本冲突（v{rev}）",
     "stale": "远端已更新",
     "deletedRemotely": "远端已删除",
-    "projects": "关联项目",
-    "sharedProviders": "Hub 服务商",
-    "selectLocalProvider": "本机服务商",
-    "passphrase": "共享口令",
     "titlePlaceholder": "标题",
     "folder": "目录",
-    "searchPlaceholder": "筛选",
-    "markdownPlaceholder": "Markdown",
-    "shareProject": "共享到 Hub",
-    "unshareProject": "取消共享到 Hub"
+    "searchPlaceholder": "筛选"
   }
 }

@@ -107,8 +107,8 @@ function planTerminalSelection(
     const fallback =
       selection?.text?.trim() ||
       (selection?.range
-        ? `${reference.absolutePath}:${selection.range.start}-${selection.range.end}`
-        : reference.absolutePath)
+        ? `${normalizeAbsolutePath(reference.absolutePath)}:${selection.range.start}-${selection.range.end}`
+        : normalizeAbsolutePath(reference.absolutePath))
     return {
       kind: "copy-only",
       text: sanitizeTerminalPaste(fallback),

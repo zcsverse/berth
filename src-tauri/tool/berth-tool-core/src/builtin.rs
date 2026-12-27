@@ -40,6 +40,15 @@ pub fn skill_files() -> impl Iterator<Item = (&'static str, &'static str)> {
     FILES.iter().filter_map(|(path, text)| Some((path.strip_prefix(SKILL_DIR)?, *text)))
 }
 
+/// `<dir>/<id>` 是不是随程序内置的资产：跟着程序版本走，不参与组网同步。
+pub fn owns(dir: &str, id: &str) -> bool {
+    FILES.iter().any(|(path, _)| {
+        path.strip_prefix(dir)
+            .and_then(|rest| rest.strip_prefix('/')?.strip_prefix(id))
+            .is_some_and(|rest| rest.starts_with(['.', '/']))
+    })
+}
+
 /// 对齐内置文件；返回本次写入的文件。
 pub fn ensure() -> Result<Vec<&'static str>, ToolCoreError> {
     ensure_in(&berth_home_dir(), FILES, RETIRED)
@@ -154,7 +163,9 @@ mod tests {
         let (name, entry) = files[0];
         assert_eq!(name, "SKILL.md");
         assert!(entry.starts_with(&format!("---\nname: {SKILL}\ndescription: ")));
-        let mentioned: Vec<_> = entry
+        // 只看目录表；正文里还会提到用户自己的 `guides/*.md`。
+        let table: String = entry.lines().filter(|line| line.starts_with('|')).collect();
+        let mentioned: Vec<_> = table
             .split('`')
             .skip(1)
             .step_by(2)

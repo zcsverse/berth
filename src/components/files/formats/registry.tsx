@@ -1,6 +1,13 @@
 "use client"
 
-import { lazy, Suspense, useMemo, useState, type ReactNode } from "react"
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react"
 import { useLocale } from "next-intl"
 import { toast } from "@/lib/notify"
 import type { FileViewerKind } from "@/lib/files/file-viewer-definition"
@@ -58,6 +65,17 @@ function ImageFileViewer({ tab, visible }: FileViewerProps) {
 
 function OfficeFileViewer({ tab, visible, active }: FileViewerProps) {
   useFileReveal({ tab, visible, textBuffer: false, revealLine: null })
+  const { handleFileTabMissing, setResourceTabDirty } =
+    useWorkspaceRuntimeActions()
+  const handleMissing = useCallback(() => {
+    handleFileTabMissing(tab.id)
+  }, [handleFileTabMissing, tab.id])
+  const handleDirtyChange = useCallback(
+    (isDirty: boolean) => {
+      setResourceTabDirty(tab.id, isDirty)
+    },
+    [setResourceTabDirty, tab.id]
+  )
   if (!isResourceFileTab(tab)) return null
   const io = splitAbsPath(tab.path)
   return (
@@ -76,6 +94,8 @@ function OfficeFileViewer({ tab, visible, active }: FileViewerProps) {
           title={tab.title}
           visible={visible}
           active={active}
+          onFileMissing={handleMissing}
+          onDirtyChange={handleDirtyChange}
         />
       </Suspense>
     </PreviewSelectionLayer>

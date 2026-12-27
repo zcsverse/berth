@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { useTranslations } from "next-intl"
+import { useFormatter, useTranslations } from "next-intl"
 import { ExternalLink, Loader2, RefreshCw } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
@@ -28,6 +28,7 @@ import {
   readAccountUsage,
   setUsageVisibility,
   subscribeProviderUsageUpdated,
+  type SharedUsage,
   type UsageState,
 } from "@/lib/transport/usage"
 import { toErrorMessage } from "@/lib/app-error"
@@ -89,21 +90,30 @@ export function clearLoginModelsCache(): void {
   modelsMemoryCache.clear()
 }
 
+/** 固定一个对象：每次渲染都新建的话，没保存的填写会被冲掉。 */
+const EMPTY_SUBSCRIPTION = emptySubscriptionPayload()
+
 /** 一张订阅登录凭证卡：统一展示用量进度条、凭据状态与去重模型列表，不再按 Agent 重复平铺。 */
 export function LoginCardDetail({
   entries,
   checkedAt,
   onRecheck,
   subscription,
+  subscriptionReadOnly,
+  otherAccounts = [],
   onSubscriptionChange,
 }: {
   entries: LoginEntry[]
   checkedAt: Date | null
   onRecheck: () => void
   subscription?: ProviderSubscriptionPayload
+  subscriptionReadOnly?: boolean
+  /** 其他设备上登录的别的账号。 */
+  otherAccounts?: SharedUsage[]
   onSubscriptionChange?: (next: ProviderSubscriptionPayload) => void
 }) {
   const t = useTranslations("ModelProviderSettings")
+  const format = useFormatter()
   const first = entries[0]
 
   // 选定主用量来源（声明了 hasUsage 的条目）
@@ -425,6 +435,35 @@ export function LoginCardDetail({
             </section>
           ) : null}
 
+          {otherAccounts.length > 0 ? (
+            <section className="space-y-3 rounded-lg border bg-muted/20 p-3">
+              <div className="text-xs font-medium">{t("otherAccounts")}</div>
+              {otherAccounts.map((account) => (
+                <div
+                  key={`${account.device}:${account.updatedAt}`}
+                  className="space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="min-w-0 truncate">{account.device}</span>
+                    {account.planType ? (
+                      <Badge variant="secondary" className="h-5 text-[10px]">
+                        {account.planType}
+                      </Badge>
+                    ) : null}
+                    {account.updatedAt ? (
+                      <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">
+                        {format.relativeTime(account.updatedAt, now)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {account.windows.map((window) => (
+                    <WindowRow key={window.id} window={window} now={now} />
+                  ))}
+                </div>
+              ))}
+            </section>
+          ) : null}
+
           {/* 按时间 × 模型的 Token 用量（来自 OTLP 遥测；无数据时自动不显示） */}
           {loginId ? (
             <ProviderTokenUsage providerKey={`login:${loginId}`} />
@@ -524,10 +563,11 @@ export function LoginCardDetail({
 
           <ProviderSubscriptionSection
             targetKey={`login:${usageEntry?.agentType || first?.agentType || first?.loginId || ""}`}
-            value={subscription ?? emptySubscriptionPayload()}
+            value={subscription ?? EMPTY_SUBSCRIPTION}
             hasAutoUsage={Boolean(usageEntry)}
             websiteUrl={first?.website ?? null}
             usageState={usage}
+            readOnly={subscriptionReadOnly}
             onUpdated={onSubscriptionChange}
           />
         </div>

@@ -33,6 +33,7 @@ export const GENERAL_SECTIONS = {
     "remote",
     "browser",
     "git",
+    "agentGuides",
     "runtime",
     "backup",
     "logs",

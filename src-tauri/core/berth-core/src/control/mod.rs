@@ -19,7 +19,7 @@ use berth_control_proto::{
     GuiStatus, HelloParams, HelloResult, HelloServer, RpcRequest, RpcResponse,
     CAPABILITY_FILE_OPEN, CAPABILITY_FILE_OPEN_WAIT, CAPABILITY_GUI_STATUS, CAPABILITY_PROJECT,
     CAPABILITY_CONTENT, CAPABILITY_KNOWLEDGE_DIGEST, CAPABILITY_AGENT_CHANGED, CAPABILITY_EDITOR_RENDER,
-    CAPABILITY_FIND, CAPABILITY_HOST_STATE, CAPABILITY_MESH_DIAL, CAPABILITY_SPACE_EDIT, CAPABILITY_UI_INSPECT,
+    CAPABILITY_FIND, CAPABILITY_FIND_PATH, CAPABILITY_HOST_STATE, CAPABILITY_MESH_DIAL, CAPABILITY_SPACE_EDIT, CAPABILITY_UI_INSPECT,
     CONTROL_WIRE_VERSION,
     MAX_FRAME_BYTES, METHOD_HELLO,
 };
@@ -152,6 +152,7 @@ impl ControlContext {
             CAPABILITY_UI_INSPECT.to_owned(),
             CAPABILITY_HOST_STATE.to_owned(),
             CAPABILITY_FIND.to_owned(),
+            CAPABILITY_FIND_PATH.to_owned(),
             CAPABILITY_SPACE_EDIT.to_owned(),
         ];
         // 只有桌面端注册了内置浏览器才声明（无头宿主没有）。
@@ -314,6 +315,7 @@ pub(crate) async fn dial_for_test(
         data_dir: data_dir.to_path_buf(),
         host: handlers::HostView {
             main_window: Arc::new(|| None),
+            page_listens: Arc::new(|| false),
             terminal_manager: Arc::new(|| None),
             hub_sync: None,
             projects_changed: Arc::new(|| {}),
@@ -402,7 +404,7 @@ async fn dispatch_request(request: &RpcRequest, context: &ControlContext) -> Rpc
         }
         berth_control_proto::METHOD_AGENT_CHANGED => handlers::agent_changed(context),
         berth_control_proto::METHOD_EDITOR_RENDER => render::editor_render(request, context).await,
-        berth_control_proto::METHOD_BROWSER_ACTION => handlers::browser_action(request).await,
+        berth_control_proto::METHOD_BROWSER_ACTION => content::browser_action(request).await,
         _ => {
             return RpcResponse::failure(
                 request.id,
@@ -1122,8 +1124,10 @@ mod tests {
 
     #[test]
     fn status_contains_only_stable_control_fields() {
-        let status = ControlContext::current().status();
+        let mut status = ControlContext::current().status();
         assert_eq!(status.wire_version, CONTROL_WIRE_VERSION);
+        // 浏览器由桌面端登记；同一进程里别的测试可能登记过。
+        status.capabilities.retain(|name| name != berth_control_proto::CAPABILITY_BROWSER);
         assert_eq!(
             status.capabilities,
             vec![
@@ -1139,6 +1143,7 @@ mod tests {
                 CAPABILITY_UI_INSPECT.to_owned(),
                 CAPABILITY_HOST_STATE.to_owned(),
                 CAPABILITY_FIND.to_owned(),
+                CAPABILITY_FIND_PATH.to_owned(),
             CAPABILITY_SPACE_EDIT.to_owned(),
             ]
         );

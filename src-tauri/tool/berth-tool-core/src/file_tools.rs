@@ -1,6 +1,5 @@
 //! 文件工具接入点（`docs/contribution-points.md`）：
 //!
-//! - `extensions["org.berth.extract"]`：`{ "extensions": [...], "argv": [...] }`
 //! - `extensions["org.berth.office.actions"]`：`[{ "id", "label", "icon"?, "extensions": [...], "script"?, "argv"?, "paramsSchema"? }]`
 //!   Office 页面工具栏动作扩展点：动作可指向包内脚本（`script`，经安全路径校验）或外部命令参数模板（`argv`），
 //!   支持 `{file}` 与 `{paths}` 占位符。
@@ -21,7 +20,6 @@ use crate::repository::{list_tool_asset_ids, load_tool_asset, tool_package_dir};
 use crate::sessions::safe_package_path;
 use crate::views::{valid_id, valid_title};
 
-pub const EXTRACT: &str = "org.berth.extract";
 pub const INSTALL: &str = "org.berth.install";
 pub const OFFICE_ACTIONS: &str = "org.berth.office.actions";
 
@@ -29,15 +27,13 @@ pub const OFFICE_ACTIONS: &str = "org.berth.office.actions";
 /// 前端 `src/lib/files/file-viewer-definition.ts` 的 `OFFICE_EXTENSIONS` 必须同步（前端测试比对）。
 pub const DOCUMENT_FORMATS: &[&str] = &["docx", "xlsx", "pptx"];
 
-/// 某插件对某接入点的声明，连同它的程序安装信息。
+/// 插件声明的程序与安装信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTool {
     pub id: String,
     pub name: String,
     pub homepage: Option<String>,
     pub dir: PathBuf,
-    pub extensions: Vec<String>,
-    pub argv: Vec<String>,
     pub install: Install,
 }
 
@@ -122,41 +118,7 @@ fn identity_str<'a>(raw: &'a Value, key: &str) -> Option<&'a str> {
     raw.get("identity")?.get(key)?.as_str()
 }
 
-/// 解析一个插件对 `kind` 的声明；缺 install 或 argv 视为未接入。
-pub fn parse(id: &str, dir: &Path, raw: &Value, kind: &str) -> Option<FileTool> {
-    let decl = raw.get("extensions")?.get(kind)?;
-    let argv = strings(decl.get("argv"));
-    if argv.is_empty() {
-        return None;
-    }
-    Some(FileTool {
-        id: id.to_string(),
-        name: identity_str(raw, "name").unwrap_or(id).to_string(),
-        homepage: identity_str(raw, "homepage").map(str::to_string),
-        dir: dir.to_path_buf(),
-        extensions: strings(decl.get("extensions"))
-            .into_iter()
-            .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
-            .collect(),
-        argv,
-        install: parse_install(raw)?,
-    })
-}
-
-/// 启用插件里声明了 `kind` 的全部提供者（按 id 排序）。
-pub fn providers(kind: &str) -> Vec<FileTool> {
-    list_tool_asset_ids()
-        .into_iter()
-        .filter_map(|id| {
-            let asset = load_tool_asset(&id).ok().flatten()?;
-            let dir = tool_package_dir(&id).ok()?;
-            parse(&id, &dir, asset.raw(), kind)
-        })
-        .collect()
-}
-
-/// 按插件 id 取它声明的程序（含停用插件，供设置页查看安装状态与安装）；
-/// 只看 `org.berth.install`，不要求接入提取，所以 argv 与后缀为空。
+/// 按插件 id 取它声明的程序（含停用插件，供设置页查看安装状态与安装）。
 pub fn installable(id: &str) -> Option<FileTool> {
     let asset = load_tool_asset(id).ok().flatten()?;
     let raw = asset.raw();
@@ -165,18 +127,8 @@ pub fn installable(id: &str) -> Option<FileTool> {
         name: identity_str(raw, "name").unwrap_or(id).to_string(),
         homepage: identity_str(raw, "homepage").map(str::to_string),
         dir: tool_package_dir(id).ok()?,
-        extensions: Vec::new(),
-        argv: Vec::new(),
         install: parse_install(raw)?,
     })
-}
-
-/// 按文件后缀找第一个启用的提供者。
-pub fn provider_for(kind: &str, path: &Path) -> Option<FileTool> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    providers(kind)
-        .into_iter()
-        .find(|tool| tool.extensions.contains(&ext))
 }
 
 /// 插件通过 `extensions["org.berth.office.actions"]` 注册的 Office 页面工具栏动作。
@@ -385,7 +337,6 @@ mod tests {
         json!({
             "identity": { "name": "OfficeCLI", "homepage": "https://officecli.ai" },
             "extensions": {
-                "org.berth.extract": { "extensions": ["docx", ".PPTX"], "argv": ["view", "{file}", "text"] },
                 "org.berth.install": {
                     "bin": "officecli",
                     "paths": { "unix": ["~/.local/bin/officecli"], "windows": ["%LOCALAPPDATA%/OfficeCLI/officecli.exe"] },
@@ -396,26 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_extract_and_normalizes_extensions() {
-        let tool = parse("officecli", Path::new("/p"), &officecli(), EXTRACT).unwrap();
-        assert_eq!(tool.extensions, ["docx", "pptx"]);
-        assert_eq!(tool.install.bin, "officecli");
-        assert_eq!(tool.install.version, ["--version"]);
+    fn parses_install_and_needs_a_program_name() {
+        let mut raw = officecli();
+        let install = parse_install(&raw).unwrap();
+        assert_eq!((install.bin.as_str(), install.version.as_slice()), ("officecli", ["--version".to_owned()].as_slice()));
         #[cfg(not(windows))]
-        assert!(tool.install.paths[0].ends_with(".local/bin/officecli"));
-    }
-
-    #[test]
-    fn empty_argv_or_missing_install_is_not_a_provider() {
-        let mut raw = officecli();
-        raw["extensions"]["org.berth.extract"]["argv"] = json!([]);
-        assert!(parse("officecli", Path::new("/p"), &raw, EXTRACT).is_none());
-        let mut raw = officecli();
-        raw["extensions"]
-            .as_object_mut()
-            .unwrap()
-            .remove("org.berth.install");
-        assert!(parse("officecli", Path::new("/p"), &raw, EXTRACT).is_none());
+        assert!(install.paths[0].ends_with(".local/bin/officecli"));
+        raw["extensions"]["org.berth.install"]["bin"] = json!(" ");
+        assert_eq!(parse_install(&raw), None);
     }
 
     #[test]
@@ -423,9 +362,7 @@ mod tests {
         let mut raw = officecli();
         raw["extensions"]["org.berth.install"]["update"] = json!(["update"]);
         raw["extensions"]["org.berth.install"]["latest"] = json!({ "npm": "@scope/pkg" });
-        let install = parse("officecli", Path::new("/p"), &raw, EXTRACT)
-            .unwrap()
-            .install;
+        let install = parse_install(&raw).unwrap();
         assert_eq!(install.update, ["update"]);
         assert_eq!(install.latest, Some(Latest::Npm("@scope/pkg".into())));
         for bad in [
@@ -434,8 +371,7 @@ mod tests {
             json!({ "npm": "x y" }),
         ] {
             raw["extensions"]["org.berth.install"]["latest"] = bad;
-            let tool = parse("officecli", Path::new("/p"), &raw, EXTRACT).unwrap();
-            assert_eq!(tool.install.latest, None);
+            assert_eq!(parse_install(&raw).unwrap().latest, None);
         }
     }
 

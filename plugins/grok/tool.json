@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "grok",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "engines": {
     "berth": ">=0.37"
   },
@@ -55,6 +55,13 @@
         }
       },
       "sessions": "session-spec",
+      "usageAccount": {
+        "kind": "json-file",
+        "path": "${home}/.grok/auth.json",
+        "tokenPointer": "/user_id",
+        "fromObjectValues": true,
+        "preferKeyPrefix": "https://auth.x.ai"
+      },
       "usage": {
         "label": "xAI 订阅用量",
         "command": [

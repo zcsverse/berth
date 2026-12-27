@@ -159,6 +159,7 @@ export function HubSharedNoteViewer({
   const sessionKey = status ? getHubSessionKey(status) : null
   const sessionKeyRef = useRef(sessionKey)
   const loadSeqRef = useRef(0)
+  const loadedOnceRef = useRef(false)
   useEffect(() => {
     if (!sessionKey) return
     const previous = sessionKeyRef.current
@@ -196,6 +197,12 @@ export function HubSharedNoteViewer({
         ) {
           return
         }
+        // 打开时就读不到：笔记已被删除（重启恢复的标签会遇到）
+        if (!loaded && !loadedOnceRef.current) {
+          closeHubWorkspaceTab(tab.id)
+          return
+        }
+        loadedOnceRef.current = true
         setDetail(loaded)
         if (loaded) {
           syncFormFromDetail(loaded)

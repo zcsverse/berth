@@ -11,7 +11,7 @@ use berth_project_core::service::app_metadata_service;
 
 use crate::model_provider::subscription::{ProviderAlertPrefs, ProviderSubscriptionPayload};
 
-const ALERT_PREFS_METADATA_KEY: &str = "provider_alert_prefs";
+pub(crate) const ALERT_PREFS_METADATA_KEY: &str = "provider_alert_prefs";
 
 pub async fn list_all(
     conn: &DatabaseConnection,
@@ -65,6 +65,7 @@ pub async fn upsert(
         let active = provider_subscription::ActiveModel {
             target_key: Set(target_key.to_string()),
             payload_json: Set(payload_json),
+            hub_revision: Set(None),
             updated_at: Set(now),
         };
         active.insert(conn).await?;

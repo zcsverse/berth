@@ -18,6 +18,24 @@ pub fn start(core: &Arc<Core>) {
         core.emitter.clone(),
     );
     start_todo_scheduler(core);
+    // 登录账号的额度：没有窗口打开的设备也定时读，好让组网里的其他设备看到。
+    // 服务商余额要联网，且各设备共用同一份，留给开着窗口的设备查。
+    {
+        let engine = core.hub_sync.clone();
+        crate::rt::spawn(async move {
+            loop {
+                if engine.status().configured {
+                    crate::model_provider::usage::read_all_with_providers(None, false, None).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
+            }
+        });
+    }
+    // 本机流量账本与延迟探测：没有页面打开也持续采集。
+    {
+        let data_dir = core.data_dir.clone();
+        crate::rt::spawn(async move { drop(crate::devices::host_probe(&data_dir)) });
+    }
     // 服务商凭据代理与用量遥测（OTLP）：端口被占（CLI 代理在跑）则跳过。
     crate::rt::spawn(crate::model_provider::proxy::host(core.db.conn.clone()));
     #[cfg(feature = "os-keyring")]

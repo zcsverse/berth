@@ -4,6 +4,7 @@ import type {
   ButtonHTMLAttributes,
   HTMLAttributes,
   ReactNode,
+  SyntheticEvent,
   Ref,
 } from "react"
 
@@ -44,7 +45,8 @@ interface FileTreeContextType {
   expandedPaths: Set<string>
   togglePath: (path: string) => void
   selectedPath?: string
-  onSelect?: (path: string) => void
+  selectedPaths?: ReadonlySet<string>
+  onSelect?: (path: string, event?: SyntheticEvent) => void
   /** Per-instance id namespace so row element ids stay unique across trees. */
   treeId: string
   /**
@@ -94,7 +96,10 @@ export type FileTreeProps = Omit<HTMLAttributes<HTMLDivElement>, "onSelect"> & {
   expanded?: Set<string>
   defaultExpanded?: Set<string>
   selectedPath?: string
-  onSelect?: (path: string) => void
+  /** 可多选的树：高亮这些行，`selectedPath` 只表示方向键所在的行。 */
+  selectedPaths?: ReadonlySet<string>
+  /** 目录行的点击里 `preventDefault` 就不展开 / 收起。 */
+  onSelect?: (path: string, event?: SyntheticEvent) => void
   onExpandedChange?: (expanded: Set<string>) => void
   /** Opt into single-widget roving keyboard focus (see {@link FileTreeContextType.keyboardNavigation}). */
   keyboardNavigation?: boolean
@@ -105,6 +110,7 @@ export const FileTree = ({
   expanded: controlledExpanded,
   defaultExpanded = new Set(),
   selectedPath,
+  selectedPaths,
   onSelect,
   onExpandedChange,
   keyboardNavigation = false,
@@ -136,6 +142,7 @@ export const FileTree = ({
       expandedPaths,
       onSelect,
       selectedPath,
+      selectedPaths,
       togglePath,
       treeId,
       keyboardNavigation,
@@ -144,6 +151,7 @@ export const FileTree = ({
       expandedPaths,
       onSelect,
       selectedPath,
+      selectedPaths,
       togglePath,
       treeId,
       keyboardNavigation,
@@ -159,6 +167,7 @@ export const FileTree = ({
         )}
         {...props}
         role="tree"
+        aria-multiselectable={selectedPaths ? true : undefined}
         ref={ref}
         // In roving mode the container is the single tab stop and points at the
         // active row via aria-activedescendant; otherwise honor any caller
@@ -242,12 +251,13 @@ export const FileTreeFolder = ({
     expandedPaths,
     togglePath,
     selectedPath,
+    selectedPaths,
     onSelect,
     treeId,
     keyboardNavigation,
   } = useContext(FileTreeContext)
   const isExpanded = expandedPaths.has(path)
-  const isSelected = selectedPath === path
+  const isSelected = selectedPaths?.has(path) ?? selectedPath === path
   const depth = useContext(FileTreeDepthContext)
 
   const folderConfig = getFolderIconConfig(name)
@@ -265,9 +275,10 @@ export const FileTreeFolder = ({
     togglePath(path)
   }, [togglePath, path])
 
-  const handleSelect = useCallback(() => {
-    onSelect?.(path)
-  }, [onSelect, path])
+  const handleSelect = useCallback(
+    (event: SyntheticEvent) => onSelect?.(path, event),
+    [onSelect, path]
+  )
 
   return (
     <Collapsible onOpenChange={handleOpenChange} open={isExpanded}>
@@ -359,6 +370,7 @@ export type FileTreeFileProps = HTMLAttributes<HTMLDivElement> & {
    * of the default file icon.
    */
   symlink?: boolean
+  nameClassName?: string
   suffix?: ReactNode
   suffixClassName?: string
   /** 右侧操作：悬停时替换 `suffix`。 */
@@ -370,6 +382,7 @@ export const FileTreeFile = ({
   name,
   icon,
   symlink = false,
+  nameClassName,
   suffix,
   suffixClassName,
   actions,
@@ -378,16 +391,17 @@ export const FileTreeFile = ({
   children,
   ...props
 }: FileTreeFileProps) => {
-  const { selectedPath, onSelect, treeId, keyboardNavigation } =
+  const { selectedPath, selectedPaths, onSelect, treeId, keyboardNavigation } =
     useContext(FileTreeContext)
-  const isSelected = selectedPath === path
+  const isSelected = selectedPaths?.has(path) ?? selectedPath === path
   const depth = useContext(FileTreeDepthContext)
   const fileConfig = getFileIconConfig(name)
   const ResolvedIcon = symlink ? FileSymlink : fileConfig.icon
 
-  const handleClick = useCallback(() => {
-    onSelect?.(path)
-  }, [onSelect, path])
+  const handleClick = useCallback(
+    (event: SyntheticEvent) => onSelect?.(path, event),
+    [onSelect, path]
+  )
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -426,7 +440,7 @@ export const FileTreeFile = ({
                 )}
               />
             )}
-            <MiddleTruncate text={name} />
+            <MiddleTruncate text={name} className={nameClassName} />
           </span>
           {suffix ? (
             <span

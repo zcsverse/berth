@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 在独立、有内存上限的 systemd scope 里跑一条命令，参数与退出码原样透传：
+#   scripts/capped <命令…>                                  # 最多 2G 内存
+#   MEMORY_MAX=3G TIME_MAX=100 scripts/capped <命令…>       # 自定上限；到 100 秒连子进程一起结束
+#
+# 吃内存的命令留在 Agent 终端里时，涨满后 systemd-oomd 会连对话一起杀。放在这里，超限只结束它自己；
+# 上层超时退出、留下没人管的子进程时也一样受限。
+# 没有可用的 systemd 用户实例（macOS、容器、CI）时直接跑。
+set -eu
+
+scope=(systemd-run --user --scope --quiet --collect)
+if command -v systemd-run >/dev/null 2>&1 && "${scope[@]}" true >/dev/null 2>&1; then
+  exec "${scope[@]}" --unit="${SCOPE_NAME:-berth-capped}-$$" -p MemoryMax="${MEMORY_MAX:-2G}" \
+    -p MemorySwapMax=512M -p RuntimeMaxSec="${TIME_MAX:-infinity}" "$@"
+fi
+exec "$@"

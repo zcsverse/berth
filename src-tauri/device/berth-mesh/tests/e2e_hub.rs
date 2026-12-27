@@ -981,3 +981,146 @@ async fn ac_m09_mobile_https_gateway_proxies_http_and_websocket_over_iroh() {
     let _ = tokio::time::timeout(Duration::from_secs(5), inner_task).await;
     hub.shutdown().await.expect("shutdown hub");
 }
+
+/// 对端进程：独立运行时里的端点，接受全部连接并一直持有；丢弃运行时等同进程直接退出。
+struct PeerProcess {
+    runtime: tokio::runtime::Runtime,
+    endpoint: MeshEndpoint,
+}
+
+impl PeerProcess {
+    fn start(identity: NodeIdentity, relay_url: RelayUrl) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let endpoint = runtime.block_on(async {
+            let endpoint = MeshEndpoint::bind(
+                MeshEndpointConfig::new(identity).with_relay_url(Some(relay_url)),
+            )
+            .await
+            .expect("bind peer");
+            tokio::time::timeout(Duration::from_secs(10), endpoint.endpoint().online())
+                .await
+                .expect("peer online");
+            endpoint
+        });
+        let accepting = endpoint.endpoint().clone();
+        runtime.spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        let _streams = conn.accept_bi().await;
+                        conn.closed().await;
+                    }
+                });
+            }
+        });
+        Self { runtime, endpoint }
+    }
+
+    fn exit(self, notify: bool) {
+        if notify {
+            self.runtime.block_on(self.endpoint.close());
+        }
+        self.runtime.shutdown_background();
+    }
+}
+
+async fn reconnect_after_peer_restart(notify: bool) -> Duration {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = HubServer::start(HubConfig::new(
+        localhost_any_port(),
+        localhost_any_port(),
+        dir.path().to_path_buf(),
+    ))
+    .await
+    .expect("start hub");
+    let relay_url: RelayUrl = hub.relay_url().clone();
+    let created = hub
+        .store()
+        .create_token(Some("restart-test".into()), None)
+        .expect("create token");
+    let (id_a, id_b) = (NodeIdentity::generate(), NodeIdentity::generate());
+    for (id, name) in [(&id_a, "node-a"), (&id_b, "node-b")] {
+        let join = serde_json::to_vec(&JoinRequest {
+            token: created.token.clone(),
+            node_id: id.node_id().to_string(),
+            name: name.into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            version: "0.40.5".into(),
+        })
+        .unwrap();
+        let (st, _) = http_json(hub.api_addr(), Method::POST, "/hub/join", None, Some(join)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let start_peer = |identity: NodeIdentity, relay: RelayUrl| async move {
+        tokio::task::spawn_blocking(move || PeerProcess::start(identity, relay))
+            .await
+            .unwrap()
+    };
+
+    let ep_a =
+        MeshEndpoint::bind(MeshEndpointConfig::new(id_a).with_relay_url(Some(relay_url.clone())))
+            .await
+            .expect("bind ep A");
+    let peer = start_peer(id_b.clone(), relay_url.clone()).await;
+    let mut connect = iroh_connector_with_relay(
+        ep_a.endpoint().clone(),
+        id_b.node_id(),
+        Some(relay_url.clone()),
+    );
+
+    // 同一对设备之间常有不止一条连接（双向各一条、命令借用的连接）。
+    let link = connect().await.expect("first link");
+    let _other = connect().await.expect("second link");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while link.mesh_path.as_ref().and_then(|path| path())
+            != Some(berth_node::client::MeshPath::Direct)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("upgrade to direct path");
+
+    tokio::task::spawn_blocking(move || peer.exit(notify))
+        .await
+        .unwrap();
+    let restarted = start_peer(id_b, relay_url).await;
+    drop(link);
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while tokio::time::timeout(Duration::from_secs(20), connect())
+            .await
+            .is_err()
+        {}
+    })
+    .await
+    .expect("reconnect");
+    let elapsed = started.elapsed();
+    tokio::task::spawn_blocking(move || restarted.exit(true))
+        .await
+        .unwrap();
+    ep_a.close().await;
+    hub.shutdown().await.expect("shutdown hub");
+    elapsed
+}
+
+/// 对端正常退出会通知（宿主退出前关闭端点）：重启后立刻连回来。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnects_at_once_when_the_peer_restarts_and_said_goodbye() {
+    let elapsed = reconnect_after_peer_restart(true).await;
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+/// 对端没来得及通知就没了（崩溃、断电），另一条旧连接还挂着：不能等它 30 秒超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnects_soon_when_the_peer_vanished_with_another_connection_open() {
+    let elapsed = reconnect_after_peer_restart(false).await;
+    println!("silent restart: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+}

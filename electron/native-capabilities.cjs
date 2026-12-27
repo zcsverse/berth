@@ -901,6 +901,31 @@ function createRenderCrashRecovery(options = {}) {
 }
 
 /**
+ * 记住最近一次按键落在哪个页面，返回取它的函数；要在建窗口之前调用。
+ * 不用 `webContents.getFocusedWebContents()`：焦点从 <webview> 回到主界面后，它仍说是网页。
+ */
+function trackKeyTarget(app) {
+  let target = null
+  app.on("web-contents-created", (_event, wc) => {
+    wc.on("before-input-event", () => {
+      target = wc
+    })
+  })
+  return () => target
+}
+
+/** 焦点在内置浏览器的网页里时也要管用的键，与 browser-workspace-view.tsx 的 `BrowserShortcut` 一致。 */
+const BROWSER_SHORTCUTS = [
+  ["F12", "devtools"],
+  ["CmdOrCtrl+F", "find"],
+  ["CmdOrCtrl+L", "address"],
+  ["CmdOrCtrl+=", "zoomIn"],
+  ["CmdOrCtrl+Plus", "zoomIn"],
+  ["CmdOrCtrl+-", "zoomOut"],
+  ["CmdOrCtrl+0", "zoomReset"],
+]
+
+/**
  * 构建跨平台应用菜单模板：macOS 补齐标准系统角色（about/hide/hideOthers/unhide/zoom/front/togglefullscreen）。
  */
 function buildAppMenuTemplate({
@@ -908,6 +933,7 @@ function buildAppMenuTemplate({
   onReload,
   onToggleDevTools,
   onQuit,
+  onBrowserShortcut,
 } = {}) {
   const isMac = platform === "darwin"
   const appSubmenu = [
@@ -915,7 +941,10 @@ function buildAppMenuTemplate({
     {
       label: "Reload Window",
       accelerator: "CmdOrCtrl+R",
-      click: () => {
+      click: (_item, _window, event) => {
+        // 用鼠标点的就是要重载窗口；用快捷键按的，要看按在哪里
+        const byKey = Boolean(event?.triggeredByAccelerator)
+        if (byKey && onBrowserShortcut?.("reload")) return
         if (typeof onReload === "function") onReload()
       },
     },
@@ -926,6 +955,15 @@ function buildAppMenuTemplate({
         if (typeof onToggleDevTools === "function") onToggleDevTools()
       },
     },
+    // 网页里的按键传不到主界面，网页自己没处理的会落到菜单；不显示，只收按键
+    ...BROWSER_SHORTCUTS.map(([accelerator, shortcut]) => ({
+      label: shortcut,
+      accelerator,
+      visible: false,
+      click: () => {
+        if (typeof onBrowserShortcut === "function") onBrowserShortcut(shortcut)
+      },
+    })),
     ...(isMac
       ? [
           { type: "separator" },
@@ -1046,6 +1084,7 @@ module.exports = {
   shouldInjectHostAuthHeader,
   createRenderCrashRecovery,
   buildAppMenuTemplate,
+  trackKeyTarget,
   parseFileUriList,
   formatFileUriList,
   parseMacPlistPaths,

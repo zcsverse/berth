@@ -301,6 +301,18 @@ export function useAgentPanesWhere(
 }
 
 /** 状态只有两种：`attention` = 刚完成或停下、用户还没看；`working` = 工作中。其余不显示。 */
+/** 这些终端里有几个还没干完（工作中，或停下等用户处理）：批量结束前据此确认。 */
+export function busyTerminalCount(
+  rows: readonly AgentPaneRow[],
+  terminalIds: ReadonlySet<string>
+): number {
+  return rows.filter(
+    (row) =>
+      terminalIds.has(row.descriptor.terminalId) &&
+      (row.state === "working" || row.state === "attention")
+  ).length
+}
+
 export type PaneDot = "attention" | "working" | null
 
 export function paneDot(row: AgentPaneRow, seen: SeenAttention): PaneDot {

@@ -1,7 +1,11 @@
 import { renderHook, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useOpenFileTabsWatch } from "./use-open-file-tabs-watch"
-import type { TextFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import type {
+  FileWorkspaceTab,
+  ResourceFileWorkspaceTab,
+  TextFileWorkspaceTab,
+} from "@/lib/files/file-workspace-tab"
 import { workspaceFileRuntime } from "@/lib/workspace/workspace-file-runtime"
 import * as workspaceStateStore from "@/hooks/workspace/use-workspace-state-store"
 
@@ -31,6 +35,30 @@ function textTabFixture(
     saveState: "idle",
     saveError: null,
     ...overrides,
+  }
+}
+
+function resourceTabFixture(
+  id: string,
+  path: string,
+  kind: "pdf" | "office" | "image"
+): ResourceFileWorkspaceTab {
+  return {
+    id,
+    kind: "file",
+    dataMode: "resource",
+    folderId: 1,
+    title: id,
+    description: path,
+    path,
+    preview:
+      kind === "image"
+        ? { kind: "image", revision: 0, blob: null }
+        : { kind, revision: 0 },
+    readonly: true,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
   }
 }
 
@@ -237,5 +265,168 @@ describe("useOpenFileTabsWatch", () => {
       ["/home/me/.app/notes"],
       ["/home/me/repo"],
     ])
+  })
+
+  it("converges background text, PDF, office and image tabs immediately when removed_paths arrive", async () => {
+    let subscriber:
+      | ((envelope: {
+          changed_paths: string[]
+          removed_paths?: string[]
+          kind?: string
+        }) => void)
+      | null = null
+    vi.spyOn(workspaceStateStore, "getWorkspaceStateStore").mockReturnValue({
+      acquire: vi.fn(() => 1),
+      release: vi.fn(),
+      subscribeEnvelopes: vi.fn((cb) => {
+        subscriber = cb
+        return () => {}
+      }),
+    } as never)
+
+    const active = textTabFixture("t-active", "/repo/keep.ts")
+    const bgText = textTabFixture("t-bg", "/repo/docs/notes.md")
+    const pdf = resourceTabFixture("t-pdf", "/repo/docs/spec.pdf", "pdf")
+    const office = resourceTabFixture("t-office", "/repo/report.docx", "office")
+    const image = resourceTabFixture("t-img", "/repo/docs/pic.png", "image")
+    const tabs: FileWorkspaceTab[] = [active, bgText, pdf, office, image]
+    const handleFilesMissing = vi.fn()
+    const bumpResourceRevision = vi.fn()
+    const markTabsStaleBatch = vi.fn()
+
+    renderHook(() =>
+      useOpenFileTabsWatch({
+        fileTabs: tabs,
+        fileTabsRef: { current: tabs },
+        activeFileTabIdRef: { current: active.id },
+        activeFileTab: active,
+        allFolders: [{ id: 1, path: "/repo" }],
+        openFilePreview: vi.fn(),
+        closeFileTab: vi.fn(),
+        handleFilesMissing,
+        bumpResourceRevision,
+        applyExternalReload: vi.fn(),
+        markTabsStale: vi.fn(),
+        markTabsStaleBatch,
+        rejectFileTab: vi.fn(),
+        enqueueExternalConflict: vi.fn(),
+        consumeSelfWriteEcho: vi.fn(() => false),
+      })
+    )
+
+    // 删除目录 `docs` 与单个文件 `report.docx`
+    subscriber!({
+      changed_paths: ["docs", "report.docx"],
+      removed_paths: ["docs", "report.docx"],
+      kind: "fs_delta",
+    })
+
+    await waitFor(() => {
+      expect(handleFilesMissing).toHaveBeenCalledWith([
+        "/repo/docs/notes.md",
+        "/repo/docs/spec.pdf",
+        "/repo/report.docx",
+        "/repo/docs/pic.png",
+      ])
+    })
+    expect(bumpResourceRevision).not.toHaveBeenCalled()
+    expect(markTabsStaleBatch).not.toHaveBeenCalled()
+  })
+
+  it("checks disk existence on overflow/fullScan events and converges vanished tabs", async () => {
+    let subscriber:
+      | ((envelope: {
+          changed_paths: string[]
+          removed_paths?: string[]
+          kind?: string
+        }) => void)
+      | null = null
+    vi.spyOn(workspaceStateStore, "getWorkspaceStateStore").mockReturnValue({
+      acquire: vi.fn(() => 1),
+      release: vi.fn(),
+      subscribeEnvelopes: vi.fn((cb) => {
+        subscriber = cb
+        return () => {}
+      }),
+    } as never)
+
+    const kept = textTabFixture("t-kept", "/repo/kept.ts")
+    const gonePdf = resourceTabFixture("t-gone", "/repo/gone.pdf", "pdf")
+    const tabs: FileWorkspaceTab[] = [kept, gonePdf]
+    const handleFilesMissing = vi.fn()
+    const checkMissingFiles = vi.fn(async () => ["/repo/gone.pdf"])
+    const bumpResourceRevision = vi.fn()
+
+    renderHook(() =>
+      useOpenFileTabsWatch({
+        fileTabs: tabs,
+        fileTabsRef: { current: tabs },
+        activeFileTabIdRef: { current: kept.id },
+        activeFileTab: kept,
+        allFolders: [{ id: 1, path: "/repo" }],
+        openFilePreview: vi.fn(),
+        closeFileTab: vi.fn(),
+        handleFilesMissing,
+        checkMissingFiles,
+        bumpResourceRevision,
+        applyExternalReload: vi.fn(),
+        markTabsStale: vi.fn(),
+        markTabsStaleBatch: vi.fn(),
+        rejectFileTab: vi.fn(),
+        enqueueExternalConflict: vi.fn(),
+        consumeSelfWriteEcho: vi.fn(() => false),
+      })
+    )
+
+    vi.spyOn(workspaceFileRuntime, "inspectExternalChange").mockResolvedValue({
+      kind: "none",
+    })
+
+    subscriber!({ changed_paths: [], kind: "resync_hint" })
+
+    await waitFor(() => {
+      expect(checkMissingFiles).toHaveBeenCalledWith([
+        "/repo/kept.ts",
+        "/repo/gone.pdf",
+      ])
+      expect(handleFilesMissing).toHaveBeenCalledWith(["/repo/gone.pdf"])
+    })
+    expect(bumpResourceRevision).not.toHaveBeenCalledWith("/repo/gone.pdf")
+  })
+
+  it("checks existence for unwatched resource tabs on activation", async () => {
+    const outsidePdf = resourceTabFixture(
+      "t-outside-pdf",
+      "/tmp/external.pdf",
+      "pdf"
+    )
+    const handleFilesMissing = vi.fn()
+    const checkMissingFiles = vi.fn(async () => ["/tmp/external.pdf"])
+
+    renderHook(() =>
+      useOpenFileTabsWatch({
+        fileTabs: [outsidePdf],
+        fileTabsRef: { current: [outsidePdf] },
+        activeFileTabIdRef: { current: outsidePdf.id },
+        activeFileTab: outsidePdf,
+        allFolders: [{ id: 1, path: "/repo" }],
+        openFilePreview: vi.fn(),
+        closeFileTab: vi.fn(),
+        handleFilesMissing,
+        checkMissingFiles,
+        bumpResourceRevision: vi.fn(),
+        applyExternalReload: vi.fn(),
+        markTabsStale: vi.fn(),
+        markTabsStaleBatch: vi.fn(),
+        rejectFileTab: vi.fn(),
+        enqueueExternalConflict: vi.fn(),
+        consumeSelfWriteEcho: vi.fn(() => false),
+      })
+    )
+
+    await waitFor(() => {
+      expect(checkMissingFiles).toHaveBeenCalledWith(["/tmp/external.pdf"])
+      expect(handleFilesMissing).toHaveBeenCalledWith(["/tmp/external.pdf"])
+    })
   })
 })

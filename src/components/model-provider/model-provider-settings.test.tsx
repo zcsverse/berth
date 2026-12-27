@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react"
+import { act, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
@@ -13,6 +13,24 @@ const mocks = vi.hoisted(() => ({
   saveLoginPresets: vi.fn(),
   updateModelProvider: vi.fn(),
   createModelProvider: vi.fn(),
+  hubSyncStatus: vi.fn(async (): Promise<unknown> => null),
+  sharedUsage: vi.fn(async (): Promise<unknown[]> => []),
+  onHubChange: null as ((header: unknown) => void) | null,
+  onHubStatus: null as ((status: unknown) => void) | null,
+}))
+
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  hubSyncStatus: () => mocks.hubSyncStatus(),
+  subscribeHubSyncStatus: async (handler: (status: unknown) => void) => {
+    mocks.onHubStatus = handler
+    return () => {}
+  },
+  subscribeHubSyncChanges: async (handler: (header: unknown) => void) => {
+    mocks.onHubChange = handler
+    return () => {}
+  },
+  subscribeHubSyncCatalogSynced: async () => () => {},
 }))
 
 vi.mock("@/lib/api", () => ({
@@ -66,6 +84,7 @@ vi.mock("@/lib/model-provider", async (importOriginal) => {
 
 vi.mock("@/lib/transport/usage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/transport/usage")>()),
+  readSharedAccountUsage: () => mocks.sharedUsage(),
   readProviderTokenTotals: async () => ({
     "login:chatgpt": 1_500_000,
     "provider:2": 2_000,
@@ -193,6 +212,41 @@ describe("ModelProviderSettings login credentials", () => {
     // 不落库：没有保存 / 删除档案按钮。
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull()
+  })
+
+  it("shows usage reported by other devices and follows updates", async () => {
+    mocks.fetchLoginModels.mockResolvedValue({ models: [] })
+    const usage = (subject: string, percent: number, own: boolean) => ({
+      subject,
+      own,
+      device: "laptop",
+      status: "ready",
+      planType: "team",
+      windows: [{ id: "session", label: "5h", usedPercent: percent }],
+      updatedAt: Date.now(),
+      diagnostics: [],
+    })
+    mocks.sharedUsage.mockResolvedValue([
+      usage("codex", 37, false),
+      usage(`provider:${relay.id}`, 20, true),
+    ])
+    const user = userEvent.setup()
+    renderPage()
+    // 本机没查过的服务商也有余量；别的设备更新后跟着变。
+    expect(await screen.findByText("80%")).toBeInTheDocument()
+    mocks.sharedUsage.mockResolvedValue([
+      usage("codex", 37, false),
+      usage(`provider:${relay.id}`, 45, true),
+    ])
+    act(() => mocks.onHubChange?.({ kind: "account_usage" }))
+    expect(await screen.findByText("55%")).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: /ChatGPT subscription/ })
+    )
+    expect(screen.getByText("laptop")).toBeInTheDocument()
+    expect(screen.getByText("team")).toBeInTheDocument()
+    mocks.sharedUsage.mockResolvedValue([])
   })
 
   it("adds a preset model even when the login source cannot be read", async () => {
@@ -620,6 +674,60 @@ describe("ModelProviderSettings key groups", () => {
     ).toBeInTheDocument()
     expect(screen.getAllByLabelText(/tokens in the last 7 days/)).toHaveLength(
       2
+    )
+  })
+})
+
+describe("ModelProviderSettings on a member device", () => {
+  it("locks shared providers, keeps local ones editable, and unlocks when promoted", async () => {
+    mocks.hubSyncStatus.mockResolvedValue({
+      configured: true,
+      canConfigure: false,
+    })
+    mocks.listModelProviders
+      .mockReset()
+      .mockResolvedValue([{ ...groupedProvider, read_only: true }, relay])
+    const user = userEvent.setup()
+    renderPage()
+
+    await user.click(
+      await screen.findByRole("button", { name: /Multi Group Provider/ })
+    )
+    // 看得到内容、能查余额，但改不了，也没有新建、保存、删除入口。
+    expect(await screen.findByDisplayValue("sk-standard")).toHaveAttribute(
+      "readonly"
+    )
+    expect(
+      screen.getAllByRole("button", { name: /balance/i }).length
+    ).toBeGreaterThan(0)
+    for (const name of [
+      "New Provider",
+      "Save",
+      "Delete",
+      "Add Model",
+      /Fetch Models/i,
+    ]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument()
+    }
+
+    // 没上云的本机条目照常可改。
+    await user.click(screen.getByRole("button", { name: /Relay/ }))
+    expect(
+      await screen.findByRole("button", { name: "Save" })
+    ).toBeInTheDocument()
+
+    // 被授权为管理设备后立即可改，不用重开页面。
+    mocks.listModelProviders.mockResolvedValue([groupedProvider, relay])
+    act(() => mocks.onHubStatus?.({ configured: true, canConfigure: true }))
+    expect(
+      await screen.findByRole("button", { name: "New Provider" })
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Multi Group/ }))
+    expect(
+      await screen.findByRole("button", { name: "Save" })
+    ).toBeInTheDocument()
+    expect(screen.getByDisplayValue("sk-standard")).not.toHaveAttribute(
+      "readonly"
     )
   })
 })

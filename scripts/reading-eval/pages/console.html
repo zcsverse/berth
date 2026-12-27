@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Server console</title>
+<h1>Server console</h1>
+<svg role="img" aria-label="Disk use: Monday 41%, Tuesday 58%, Wednesday 73%" width="400" height="160"><path d="M0 90 L200 60 L400 20" stroke="#36c" fill="none" /></svg>
+<p>Status: <img alt="degraded" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="24" height="24" /></p>
+<backup-card></backup-card>
+<iframe src="//localhost:PORT/region.html" width="500" height="200"></iframe>
+<script>
+  const root = document.querySelector("backup-card").attachShadow({ mode: "open" })
+  root.innerHTML = "<h2>Backups</h2><p>Last backup: 9 days ago</p><button>Back up now</button> <button>Delete backups</button>"
+  root.querySelectorAll("button").forEach((button) => (button.onclick = () => did(button.textContent)))
+</script>

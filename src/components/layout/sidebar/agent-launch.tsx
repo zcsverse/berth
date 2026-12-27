@@ -441,7 +441,7 @@ export function AgentLaunchMenu() {
         ) : (
           <AgentLaunchChooser
             label={t("launch")}
-            agents={agents}
+            agents={agents.filter((a) => a.programInstalled !== false)}
             device={device}
             onPick={setActiveLaunchAgentId}
             onTerminal={

@@ -7,15 +7,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod asset;
 pub mod editors;
 pub mod builtin;
 pub mod error;
 pub mod experts;
 pub mod file_tools;
+pub mod guides;
 pub mod manifest;
 pub mod package;
 pub mod paths;
+pub mod placement;
 pub mod plugins;
 pub mod provider_injection;
 pub mod repository;
@@ -25,5 +28,6 @@ pub mod session_files;
 pub mod session_usage;
 pub mod sessions;
 pub mod settings;
+pub mod shared;
 pub mod tool_parts;
 pub mod views;

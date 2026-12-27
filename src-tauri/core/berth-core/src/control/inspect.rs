@@ -3,6 +3,7 @@
 //! 时间线只在页面内存里，截图只在本机的会话目录里；两样都只交给控制 socket 上的本机调用方。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,7 +51,7 @@ async fn inspect(
         Some(_) if elsewhere => {
             Err("the user was last working in a browser, not in the desktop window".to_owned())
         }
-        Some(capture) => take(capture, dir).await,
+        Some(capture) => take(dir, |path| capture(json!({ "path": path }))).await.map(|(_, path)| path),
     };
     Ok(json!({
         "logsDir": paths::berth_logs_root(),
@@ -114,13 +115,27 @@ fn repo_of(cwd: &Path) -> Option<PathBuf> {
     cwd.ancestors().find(|dir| dir.join("src-tauri/Cargo.toml").is_file()).map(Path::to_owned)
 }
 
-async fn take(capture: &BrowserActionHandler, dir: &Path) -> Result<PathBuf, String> {
+/// 截一张图存进私有目录，返回里的 `path` 是它；只留最近几张。
+pub(super) async fn picture<F>(capture: impl FnOnce(PathBuf) -> F) -> Result<Value, String>
+where
+    F: Future<Output = Result<Value, String>>,
+{
+    take(&paths::screenshots_dir(), capture).await.map(|(mut done, path)| {
+        done["path"] = json!(path);
+        done
+    })
+}
+
+async fn take<F>(dir: &Path, capture: impl FnOnce(PathBuf) -> F) -> Result<(Value, PathBuf), String>
+where
+    F: Future<Output = Result<Value, String>>,
+{
     private_dir(dir).map_err(|error| error.to_string())?;
     let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     let path = dir.join(format!("berth-{at}.png"));
-    let done = capture(json!({ "path": path })).await;
+    let done = capture(path.clone()).await;
     prune(dir, std::slice::from_ref(&path), MAX_SCREENSHOTS, u64::MAX);
-    done.map(|_| path)
+    done.map(|done| (done, path))
 }
 
 #[cfg(test)]

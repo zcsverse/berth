@@ -9,6 +9,9 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub content: String,
     pub sort_order: i32,
+    /// 对应 Hub 上哪一条、投影到哪一版；`None` = 只在本机。
+    pub hub_id: Option<String>,
+    pub hub_revision: Option<i64>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

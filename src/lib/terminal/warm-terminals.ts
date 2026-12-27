@@ -1,10 +1,10 @@
+import { deviceOf } from "@/lib/transport/device"
+
 /** 每个 tab 组最多挂着的终端 xterm 数（含当前可见的；可见的多于此数时全部保留）；每个约 15 MB。 */
 export const MAX_WARM_TERMINALS = 4
 
-const REMOTE_PREFIX = "berth-device://"
-
 export function isRemoteResourceId(id: string): boolean {
-  return id.startsWith(REMOTE_PREFIX)
+  return deviceOf(id) !== 0
 }
 
 /**

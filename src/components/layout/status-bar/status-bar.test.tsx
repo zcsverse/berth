@@ -62,6 +62,7 @@ vi.mock("@/hooks/use-agent-profiles", async (importOriginal) => {
 })
 
 vi.mock("@/lib/transport/usage", () => ({
+  readSharedAccountUsage: vi.fn().mockResolvedValue([]),
   readAccountUsage: vi.fn().mockResolvedValue([
     {
       subject: "claude",

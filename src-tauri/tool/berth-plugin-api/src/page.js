@@ -140,6 +140,7 @@
     "view.drop": "drop",
     "view.editorChange": "editorChange",
     "ui.headerTab": "headerTab",
+    "storage.change": "storageChange",
   }
 
   window.addEventListener("message", (event) => {
@@ -228,6 +229,12 @@
         call("storage.get", { key }).then((value) => value ?? undefined),
       set: (key, value) => call("storage.set", { key, value }),
       remove: (key) => call("storage.remove", { key }),
+      entries: (collection) => call("storage.entries", { collection }),
+      putEntry: (collection, id, value) =>
+        call("storage.putEntry", { collection, id, value }),
+      removeEntry: (collection, id) =>
+        call("storage.removeEntry", { collection, id }),
+      onChange: (listener) => on("storageChange", () => listener()),
       dir: null,
     },
     scripts: {

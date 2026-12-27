@@ -5,6 +5,10 @@ import type { PageHost } from "@/lib/plugins/plugin-page"
 
 const connections: { send: ReturnType<typeof vi.fn>; disposed: boolean }[] = []
 
+vi.mock("next-intl", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next-intl")>()),
+  useTranslations: () => (key: string) => key,
+}))
 vi.mock("@/lib/plugins/plugin-page", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/plugins/plugin-page")>()),
   connectPluginPage: () => {

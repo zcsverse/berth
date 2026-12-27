@@ -135,6 +135,9 @@ statusline 经 `tools/claude/private/statusline.js` 落盘）、`command`（包�
 记录里摘额度，如 Codex 会话 `rate_limits`、Grok 日志 `billing`；stdout 为 JSON，可带顶层
 `updatedAt` 毫秒）或 `request`（联网，只留给 API Key 余额类，订阅登录不再使用），三选一。
 `path` / `command` 不出网、不读凭证。
+与 `usage` 并列的 `usageAccount` 说明本机登录的是哪个账号（写法同 `usage.credential`，`tokenPointer` 指向账号编号，
+不是凭证）：有它，同一账号的额度才在组网里共用，Hub 上只存摘要。本机记录（`path` / `command` 的输出）可带顶层
+`account`，与现在登录的不同就不用；没带的只有晚于登录文件最后一次改动才上报。
 Token 用量 `telemetry.otlp` 声明 Agent 自带 OTLP 日志到统计字段的映射（`logEvents` / `toolEvents`）：
 `eventName` 与日志记录的 `event.name` 属性精确匹配（不是正文里带前缀的名字），上游输入数已含缓存时写
 `inputIncludesCache: true`；声明前先抓一次真实上报，并在 `telemetry.rs` 补样本测试。声明后代理不再旁路记账，

@@ -3,6 +3,7 @@
 const crypto = require("node:crypto")
 const fs = require("node:fs")
 const path = require("node:path")
+const querystring = require("node:querystring")
 const {
   DEFAULT_IMAGE_MAX_BYTES,
   DEFAULT_IMAGE_TIMEOUT_MS,
@@ -11,7 +12,14 @@ const {
   decodeDataImageUrl,
   fetchImageWithSession,
   buildExtractArticleScript,
+  readResponseBufferWithLimit,
 } = require("./article-extractor.cjs")
+const { PageError, connectPage } = require("./browser-frames.cjs")
+const {
+  flatTree,
+  legacyFields,
+  resolveBrowserTarget,
+} = require("./browser-page.cjs")
 const { buildBrowserContextMenu } = require("./browser-context-menu.cjs")
 
 const DEFAULT_PARTITION = "persist:berth-browser"
@@ -22,10 +30,11 @@ const GUEST_MOUNT_TIMEOUT_MS = 10_000
 // 隐藏网页在一次操作结束后继续出画面的时长
 const PAINT_LINGER_MS = 1_000
 const DEFAULT_EVAL_TIMEOUT_MS = 10_000
+const PDF_TIMEOUT_MS = 15_000
 const MAX_FETCH_TIMEOUT_MS = 30_000
 const MAX_CONSOLE_LOGS = 100
 const ZOOM_STEPS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]
-const DEFAULT_AUTO_SLEEP_MS = 10 * 60 * 1000
+const DEFAULT_AUTO_SLEEP_MS = 30 * 60 * 1000
 const DEFAULT_SLEEP_CHECK_INTERVAL_MS = 30_000
 const DEFAULT_SCROLL_CAPTURE_TIMEOUT_MS = 1_000
 const DEFAULT_DIRTY_CHECK_TIMEOUT_MS = 1_500
@@ -41,9 +50,23 @@ const READ_SCROLL_SCRIPT = `(() => ({
   scrollY: Math.max(0, Math.round(window.scrollY || document.documentElement?.scrollTop || 0)),
 }))()`
 
-// R11 轻量只读脏表单检测：发现任何未保存输入或异常时返回 dirty=true，保守跳过自动休眠
-const DIRTY_FORM_CHECK_SCRIPT = `(() => {
+// R11 轻量只读脏表单检测：发现任何未保存输入或异常时返回 dirty=true，保守跳过自动休眠。
+// `typed`：这个网页里有过输入。React 等框架会把草稿同步成初始值，比不出改没改，
+// 这时文本框里还有字就当作没提交。
+const dirtyFormCheckScript = (typed) => `(() => {
   try {
+    if (${Boolean(typed)}) {
+      const other = /^(hidden|submit|button|reset|image|checkbox|radio|range|color|file)$/;
+      const hasText = (root) => {
+        for (const el of root.querySelectorAll("*")) {
+          if (el.shadowRoot && hasText(el.shadowRoot)) return true;
+          const text = el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !other.test(el.type));
+          if (text && !el.disabled && !el.readOnly && el.value) return true;
+        }
+        return false;
+      };
+      if (hasText(document)) return { dirty: true, reason: "typed-text" };
+    }
     if (typeof window.onbeforeunload === "function") return { dirty: true, reason: "beforeunload" };
     const fields = document.querySelectorAll("input, textarea, select");
     for (const el of fields) {
@@ -79,6 +102,18 @@ const DIRTY_FORM_CHECK_SCRIPT = `(() => {
   }
 })()`
 
+// 会往网页里填内容的动作
+const TYPING_ACTIONS = new Set(["fill", "press_key", "input", "upload_file"])
+// 不算在用这个网页的动作：界面自己查询、摆放
+const PASSIVE_ACTIONS = new Set([
+  "bounds",
+  "pin",
+  "nav_state",
+  "attach_guest",
+  "sleep",
+  "theme_selection",
+])
+
 // Agent / CLI 控制面最小动作白名单（禁止 eval / bounds / devtools）
 const CONTROL_ACTIONS = new Set([
   "open",
@@ -100,6 +135,7 @@ const CONTROL_ACTIONS = new Set([
   "upload_file",
   "handle_dialog",
   "fetch_rendered",
+  "screenshot",
   "close",
 ])
 
@@ -129,34 +165,10 @@ const PAGE_SCRIPT_ACTIONS = new Set([
   "upload_file",
 ])
 
-// 一次 upload_file 读进内存再交给页面的总字节上限
-// ponytail: 文件内容经 executeJavaScript 字符串传入，大文件改走 CDP DOM.setFileInputFiles（跨域 iframe 需另挂子 target）
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-const UPLOAD_MIME = {
-  pdf: "application/pdf",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  svg: "image/svg+xml",
-  txt: "text/plain",
-  csv: "text/csv",
-  json: "application/json",
-  zip: "application/zip",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-}
-
 // 远程 Web 客户端额外允许投屏交互，但仍禁止 eval / bounds / devtools
 const REMOTE_ACTIONS = new Set([
   ...CONTROL_ACTIONS,
   "nav_state",
-  "screenshot",
   "mouse",
   "input",
   "streamControl",
@@ -302,53 +314,13 @@ function toInputEvents(control) {
   ]
 }
 
-// 提取页面正文、链接、输入控件与 @eN 可交互引用的快照脚本
-const SNAPSHOT_SCRIPT = `(() => {
-  const title = document.title || "", url = location.href;
-  const root = document.querySelector("article, main, [role='main']") || document.body;
-  const text = ((root && root.innerText) || "").replace(/\\n{3,}/g, "\\n\\n").trim().slice(0, 24000);
-  const links = Array.from(document.querySelectorAll("a[href]")).slice(0, 60)
-    .map((a) => ({ text: (a.innerText || a.getAttribute("aria-label") || "").trim().slice(0, 120), href: a.href }))
-    .filter((l) => l.href.startsWith("http") && l.text);
-  const inputs = Array.from(document.querySelectorAll("input, textarea, select")).slice(0, 30)
-    .map((el) => ({
-      tag: el.tagName.toLowerCase(), type: el.getAttribute("type") || "",
-      name: el.getAttribute("name") || "", placeholder: el.getAttribute("placeholder") || "",
-      ariaLabel: el.getAttribute("aria-label") || "",
-    }));
-  for (const prev of document.querySelectorAll("[data-berth-ref]")) prev.removeAttribute("data-berth-ref");
-  const sel = "a[href],button,input:not([type='hidden']),textarea,select,[role='button'],[role='link'],[role='tab'],[role='checkbox'],[role='menuitem'],[contenteditable='true']";
-  const elements = [];
-  const pendingRefs = [];
-  let seq = 1;
-  // 第一步：只读遍历收集可见元素与几何/样式信息，避免读写交错触发强制回流
-  for (const el of document.querySelectorAll(sel)) {
-    if (elements.length >= 80) break;
-    const st = window.getComputedStyle(el), r = el.getBoundingClientRect();
-    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0" || (r.width === 0 && r.height === 0)) continue;
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
-    const label = (el.getAttribute("aria-label") || el.innerText || el.getAttribute("title") || el.getAttribute("placeholder") || el.getAttribute("name") || "").replace(/\\s+/g, " ").trim().slice(0, 100);
-    const href = tag === "a" && el.href && el.href.startsWith("http") ? el.href : "";
-    if (!label && !href && tag !== "input" && tag !== "textarea" && tag !== "select") continue;
-    const refId = "e" + seq++;
-    pendingRefs.push([el, refId]);
-    const item = { ref: refId, role };
-    if (label) item.text = label;
-    if (href) item.href = href;
-    if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
-    elements.push(item);
-  }
-  // 第二步：循环结束后统一批量写入 data-berth-ref，消除 Layout Thrashing
-  for (const [el, refId] of pendingRefs) el.setAttribute("data-berth-ref", refId);
-  // visible 只用于丢弃 display:none 的 iframe（其 innerText 仍会吐出隐藏文本）
-  return { url, title, text, links, inputs, elements, visible: innerWidth > 0 && innerHeight > 0 };
-})()`
-
-// 子 frame 最多收几个、每个保留多少正文；广告 iframe 多的页面可能挤掉业务 frame
-// ponytail: 按出现顺序截断，真遇到被挤掉再按可交互元素数排序
-const MAX_SNAPSHOT_FRAMES = 8
+// 一次最多读几个可见的子 frame；嵌套的也算
+const MAX_FRAMES = 20
 const FRAME_TEXT_CHARS = 8_000
+const MAX_ARTICLE_CHARS = 2_000_000
+const MAX_PDF_BYTES = 50 * 1024 * 1024
+// 元素滚到看得见之后，等画面跟上再截图
+const REVEAL_MS = 200
 
 /** 规范化用户输入 URL，并强制仅允许 http/https 协议。 */
 function normalizeBrowserUrl(raw) {
@@ -378,155 +350,19 @@ function normalizeBrowserUrl(raw) {
   return parsed.toString()
 }
 
-/**
- * 解析 click / fill 的目标：@e12 / ref=e12 指主文档，@f2:e5 指快照里第 2 个子 frame；
- * 其余按 CSS 选择器在主文档查找。
- */
-function resolveBrowserTarget(selector) {
-  const trimmed = String(selector || "").trim()
-  const m = /^(?:@|ref=)(?:(f\d+):)?(e\d+)$/.exec(trimmed)
-  return m
-    ? { frameId: m[1] ?? null, selector: `[data-berth-ref="${m[2]}"]` }
-    : { frameId: null, selector: trimmed }
-}
-
-function buildClickScript(selector) {
-  return `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) return { ok: false, error: "element not found" };
-    if (el.disabled || el.getAttribute("aria-disabled") === "true") return { ok: false, error: "element is disabled" };
-    el.scrollIntoView({ block: "center" }); el.click();
-    return { ok: true, tag: el.tagName, text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 120) };
-  })()`
-}
-
-/**
- * 填值走原型链上的 value setter：React 在元素实例上挂了记录旧值的 setter，
- * 直接 el.value = x 会让它以为值没变，input 事件被吞、提交时仍是旧值。
- * 最后 blur 一次，让依赖失焦校验 / 同步隐藏域的表单库（EasyUI、Layui）跟上。
- */
-function buildFillScript(selector, text) {
-  return `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) return { ok: false, error: "element not found" };
-    if (el.disabled) return { ok: false, error: "element is disabled" };
-    let text = ${JSON.stringify(String(text ?? ""))};
-    if (el.tagName === "SELECT") {
-      const options = Array.from(el.options);
-      const label = (o) => o.text.replace(/\\s+/g, " ").trim();
-      const hit = options.find((o) => o.value === text) || options.find((o) => label(o) === text.trim());
-      if (!hit) return { ok: false, error: "no such option; choose one of: " + options.slice(0, 50).map(label).join(" | ") };
-      if (hit.disabled) return { ok: false, error: "option is disabled" };
-      text = hit.value;
-    }
-    el.scrollIntoView({ block: "center" }); el.focus();
-    if (el.isContentEditable) {
-      el.textContent = text;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-    } else if ("value" in el) {
-      let proto = Object.getPrototypeOf(el), desc;
-      while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, "value"))) proto = Object.getPrototypeOf(proto);
-      if (desc && desc.set) desc.set.call(el, text); else el.value = text;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    el.blur();
-    return { ok: true };
-  })()`
-}
-
-/** 聚焦元素；`mark` 是临时记号，用来认出它在哪个 iframe。 */
-function buildFocusScript(selector, mark = "") {
-  return `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) return { ok: false, error: "element not found" };
-    el.scrollIntoView({ block: "center" }); el.focus();
-    if (!el.matches(":focus, :focus-within")) return { ok: false, error: "element cannot be focused" };
-    if (${JSON.stringify(mark)}) el.setAttribute("data-berth-focus", ${JSON.stringify(mark)});
-    return { ok: true };
-  })()`
-}
-
-/**
- * 滚动：给了 deltaY 就滚那么多像素，只给元素则滚到它；都没给往下翻一屏。
- * 滚的是元素所在的滚动容器；没给元素时滚页面，页面本身滚不动（单页应用的外壳）就滚面积最大的容器。
- */
-function buildScrollScript(selector, deltaY) {
-  const delta = Number.isFinite(deltaY) ? deltaY : null
-  return `(() => {
-    const selector = ${JSON.stringify(selector || null)}, delta = ${delta};
-    const page = document.scrollingElement || document.documentElement;
-    const scrollable = (el) => el.scrollHeight > el.clientHeight + 1 &&
-      (el === page || /auto|scroll|overlay/.test(getComputedStyle(el).overflowY));
-    let box = page;
-    if (selector) {
-      const el = document.querySelector(selector);
-      if (!el) return { ok: false, error: "element not found" };
-      if (delta === null) el.scrollIntoView({ block: "center", behavior: "instant" });
-      box = el;
-      while (box && !scrollable(box)) box = box.parentElement;
-      box = box || page;
-    } else if (!scrollable(page)) {
-      let best = 0;
-      for (const el of document.querySelectorAll("body *")) {
-        const area = el.clientWidth * el.clientHeight;
-        if (area > best && scrollable(el)) { best = area; box = el; }
-      }
-    }
-    if (delta !== null || !selector)
-      box.scrollBy({ top: delta ?? Math.round(box.clientHeight * 0.9), behavior: "instant" });
-    const top = Math.round(box.scrollTop), max = Math.max(0, box.scrollHeight - box.clientHeight);
-    return { ok: true, top, max, atEnd: top >= max - 1 };
-  })()`
-}
-
-/** 读出要上传的本地文件；只收绝对路径的普通文件，总大小受 MAX_UPLOAD_BYTES 限制。 */
-async function readUploadFiles(paths) {
-  const list = Array.isArray(paths) ? paths : [paths]
-  if (!list.length || list.some((p) => typeof p !== "string" || !p.trim()))
-    throw new Error("paths is required")
-  const files = []
-  let total = 0
-  for (const raw of list) {
-    const file = raw.trim()
+/** 要上传的本地文件；只收绝对路径的普通文件。 */
+async function checkUploadFiles(paths) {
+  const files = (Array.isArray(paths) ? paths : [paths]).map((file) =>
+    typeof file === "string" ? file.trim() : ""
+  )
+  if (!files.length || files.includes("")) throw new Error("paths is required")
+  for (const file of files) {
     if (!path.isAbsolute(file))
       throw new Error(`path must be absolute: ${file}`)
-    const stat = await fs.promises.stat(file)
-    if (!stat.isFile()) throw new Error(`not a regular file: ${file}`)
-    total += stat.size
-    if (total > MAX_UPLOAD_BYTES)
-      throw new Error(`upload exceeds ${MAX_UPLOAD_BYTES} bytes`)
-    const name = path.basename(file)
-    const ext = path.extname(name).slice(1).toLowerCase()
-    files.push({
-      name,
-      type: UPLOAD_MIME[ext] || "",
-      data: (await fs.promises.readFile(file)).toString("base64"),
-    })
+    if (!(await fs.promises.stat(file)).isFile())
+      throw new Error(`not a regular file: ${file}`)
   }
   return files
-}
-
-/** 用 DataTransfer 把文件放进 <input type=file>，跨域 iframe 里也能用，不弹系统文件框。 */
-function buildUploadScript(selector, files) {
-  return `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) return { ok: false, error: "element not found" };
-    if (el.tagName !== "INPUT" || el.type !== "file") return { ok: false, error: "element is not a file input" };
-    if (el.disabled) return { ok: false, error: "element is disabled" };
-    const files = ${JSON.stringify(files)};
-    if (files.length > 1 && !el.multiple) return { ok: false, error: "input accepts a single file" };
-    const dt = new DataTransfer();
-    for (const f of files) {
-      const bin = atob(f.data), bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      dt.items.add(new File([bytes], f.name, { type: f.type }));
-    }
-    el.files = dt.files;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { ok: true, files: files.map((f) => f.name) };
-  })()`
 }
 
 /** 校验选区主题色，拒绝可能逃逸 CSS 的字符。 */
@@ -603,7 +439,7 @@ function navigateHistory(wc, direction) {
  * 断网、域名错误等照常抛出。打断时 loadURL 也会 reject（ERR_ABORTED / ERR_FAILED），
  * 与真失败的区别是没有主框架的 did-fail-load。
  */
-async function loadPage(entry, url) {
+async function loadPage(entry, url, start = (wc) => wc.loadURL(url)) {
   const wc = entry.view.webContents
   let failed = false
   const onFail = (_event, _code, _description, _url, isMainFrame) => {
@@ -612,7 +448,13 @@ async function loadPage(entry, url) {
   wc.on?.("did-fail-load", onFail)
   entry.blockedRedirect = false
   try {
-    await wc.loadURL(url)
+    await start(wc)
+    // 上一个网页迟到的 did-finish-load 会让 loadURL 提前完成，这时读到的还是旧网页
+    if (!wc.isDestroyed?.() && wc.isLoadingMainFrame?.())
+      await new Promise((resolve) => {
+        wc.once("did-stop-loading", resolve)
+        wc.once("destroyed", resolve)
+      })
   } catch (error) {
     if (entry.blockedRedirect || failed) throw error
     if (error?.code !== "ERR_ABORTED" && error?.code !== "ERR_FAILED")
@@ -881,6 +723,8 @@ function createBrowserManager({
       event.preventDefault()
       return
     }
+    // 加载过任何网页（空白页也算）就不能恢复浏览记录了
+    params.src = ""
     delete params.preload
     delete webPreferences.preloadURL
     delete webPreferences.additionalArguments
@@ -906,6 +750,40 @@ function createBrowserManager({
     const entry = tabs.get(tabId)
     if (!entry) throw new Error(`Browser tab not found: ${tabId}`)
     return entry
+  }
+
+  /** 记下浏览记录，网页销毁后（休眠、主界面重载）重建时用。 */
+  const rememberHistory = (entry, wc) => {
+    const history = wc.navigationHistory
+    if (!history?.getAllEntries || !history.restore) return
+    const active = history.getActiveIndex()
+    const kept = history
+      .getAllEntries()
+      .map(({ url, title }, at) => ({ url, title, at }))
+      .filter(({ url }) => url !== GUEST_BLANK_URL && isUrlAllowed(url))
+    const index = kept.findIndex(({ at }) => at === active)
+    entry.history =
+      index < 0
+        ? null
+        : {
+            // 不留 pageState：里面可能有提交过的表单，恢复时会再提交一次
+            entries: kept.map(({ url, title }) => ({ url, title })),
+            index,
+          }
+  }
+
+  /** 重建后的网页回到 `entry.url`，前进后退照旧；睡着时换了地址的接在后面。 */
+  const reloadPage = async (entry) => {
+    const { history, url } = entry
+    if (!history) return await loadPage(entry, url)
+    if (history.entries[history.index].url === url)
+      return await loadPage(entry, url, (wc) =>
+        wc.navigationHistory.restore(history)
+      )
+    void entry.view.webContents.navigationHistory
+      .restore(history)
+      .catch(() => {})
+    await loadPage(entry, url)
   }
 
   const applySelectionCss = async (entry, color) => {
@@ -1107,6 +985,8 @@ function createBrowserManager({
   const attachGuest = (entry, wc) => {
     entry.view = { webContents: wc }
     entry.selectionCssKey = null
+    entry.typed = false
+    entry.usingMedia = false
     setPainting(wc, entry.painting, !entry.visible)
     // 主界面重载会连网页一起销毁：当作休眠，下次用到时按地址重新加载
     wc.once?.("destroyed", () => {
@@ -1133,15 +1013,31 @@ function createBrowserManager({
       if (!isUrlAllowed(targetUrl)) entry.blockedRedirect = true
     })
 
+    // 用按键判断有没有输入过：输入法和跨站内嵌框里的也收得到；右键粘贴没有按键
+    wc.on?.("before-input-event", (_event, input) => {
+      if (input.type === "keyDown") entry.typed = true
+    })
+    wc.on?.("context-menu", (_event, params) => {
+      if (params?.isEditable) entry.typed = true
+    })
+
     const onNavigated = (_event, nextUrl) => {
       if (typeof nextUrl === "string" && nextUrl) entry.url = nextUrl
+      rememberHistory(entry, wc)
       entry.navigationRevision += 1
       resetDirtyExemptionBackoff(entry)
       emitEvent("browser://navigated", { tabId: entry.tabId, url: entry.url })
       emitNavState(entry)
     }
-    wc.on?.("did-navigate", onNavigated)
-    wc.on?.("did-navigate-in-page", onNavigated)
+    wc.on?.("did-navigate", (event, nextUrl) => {
+      entry.typed = false
+      entry.usingMedia = false
+      onNavigated(event, nextUrl)
+    })
+    wc.on?.("did-navigate-in-page", (event, nextUrl, isMainFrame) => {
+      // 内嵌框换锚点不是这个标签换了地址
+      if (isMainFrame !== false) onNavigated(event, nextUrl)
+    })
     wc.on?.("page-title-updated", (_event, title) => {
       entry.title = typeof title === "string" ? title : ""
       emitEvent("browser://title-changed", {
@@ -1195,16 +1091,21 @@ function createBrowserManager({
     if (entry.activeDownloads > 0) return "active-download"
     if (hasActiveStream(entry.tabId)) return "active-stream"
     if (entry.activeAutomationOps > 0) return "active-automation"
+    // 用过摄像头或麦克风（到离开这个网页为止）
+    if (entry.usingMedia) return "media-capture"
     // 2. 正在播放媒体
     const wc = entry.view.webContents
     if (!wc || wc.isDestroyed?.()) return "view-destroyed"
     if (wc.isCurrentlyAudible?.()) return "audible"
+    if (wc.isDevToolsOpened?.()) return "devtools"
     // 5. 未保存表单/脏输入只读检测（无法可靠判断时保守跳过销毁）
     if (typeof wc.executeJavaScript !== "function")
       return "dirty-form-uncertain"
     try {
+      const lastActiveAt = entry.lastActiveAt
+      const script = dirtyFormCheckScript(entry.typed)
       const result = await withTimeout(
-        wc.executeJavaScript(DIRTY_FORM_CHECK_SCRIPT, true),
+        wc.executeJavaScript(script, true),
         DEFAULT_DIRTY_CHECK_TIMEOUT_MS,
         "browser dirty form check"
       )
@@ -1216,6 +1117,21 @@ function createBrowserManager({
         return "dirty-form-uncertain"
       }
       if (result.dirty) return "dirty-form"
+      const main = wc.mainFrame
+      const frames = main?.framesInSubtree?.filter((frame) => frame !== main)
+      for (const frame of await Promise.all(
+        (frames ?? []).map((frame) =>
+          withTimeout(
+            frame.executeJavaScript(script, true),
+            DEFAULT_DIRTY_CHECK_TIMEOUT_MS,
+            "browser frame dirty form check"
+            // 禁了脚本的内嵌框读不到：有过输入才当作可能没提交
+          ).catch(() => ({ dirty: entry.typed }))
+        )
+      ))
+        if (frame?.dirty) return "dirty-form"
+      // 检测期间又被用过
+      if (entry.lastActiveAt !== lastActiveAt) return "state-changed"
     } catch {
       return "dirty-form-uncertain"
     }
@@ -1229,7 +1145,9 @@ function createBrowserManager({
       entry.activeDownloads > 0 ||
       hasActiveStream(entry.tabId) ||
       entry.activeAutomationOps > 0 ||
-      entry.view.webContents?.isCurrentlyAudible?.()
+      entry.usingMedia ||
+      entry.view.webContents?.isCurrentlyAudible?.() ||
+      entry.view.webContents?.isDevToolsOpened?.()
     ) {
       return "state-changed"
     }
@@ -1361,7 +1279,7 @@ function createBrowserManager({
       entry.lastActiveAt = Date.now()
       resetDirtyExemptionBackoff(entry)
       if (!opts.skipLoadUrl) {
-        await loadPage(entry, entry.url)
+        await reloadPage(entry)
         if (entry.pendingScrollRestore) await restoreScrollPosition(entry)
       }
       const status = {
@@ -1408,7 +1326,8 @@ function createBrowserManager({
           entry.visible
         )
           continue
-        const idleSince = entry.hiddenAt ?? entry.lastActiveAt
+        // Agent 在后台用的网页一直没显示过，要连同最近一次操作一起算
+        const idleSince = Math.max(entry.hiddenAt ?? 0, entry.lastActiveAt)
         if (now - idleSince < sleepPolicy.idleTimeoutMs) continue
         // 脏表单豁免退避期内跳过 JS 注入检查，避免每 30s 唤醒已降频渲染进程
         if (entry.dirtyExemptionUntil > now) continue
@@ -1520,6 +1439,9 @@ function createBrowserManager({
       activeDownloads: 0,
       activeAutomationOps: 0,
       navigationRevision: 0,
+      history: null,
+      typed: false,
+      usingMedia: false,
       transitioning: false,
       dirtyExemptionUntil: 0,
       dirtyExemptionBackoffMs: 0,
@@ -1581,61 +1503,234 @@ function createBrowserManager({
       view.setBounds?.({ x: 0, y: 0, width: 1280, height: 900 })
       view.setVisible?.(false)
       await withTimeout(wc.loadURL(url), timeoutMs, "fetch_rendered loadURL")
-      const { visible: _visible, ...snap } = await withTimeout(
-        wc.executeJavaScript(SNAPSHOT_SCRIPT, true),
-        5_000,
-        "fetch_rendered snapshot"
-      )
-      return snap
+      return await readPage({ view }, { ...args, timeoutMs: 5_000 })
     } finally {
       destroyView(view)
     }
   }
 
   /**
-   * 主文档快照外，再对每个可见子 frame 跑同一脚本，ref 加 frame 前缀（f1:e3）。
-   * frame 对象按本次快照记在 entry 上，click / fill 凭前缀找回；下次快照整体替换。
+   * 读一次页面：主文档、看得见的子 frame，各自的正文、音视频与带编号的结构。
+   * 没要 `structure` 时只给早先的那些字段。子 frame 的编号带前缀（f1:e3），`f1` 在这个标签里一直指同一个 frame。
    */
-  async function snapshotTab(entry, timeoutMs) {
+  async function readPage(entry, args) {
     const wc = entry.view.webContents
-    const { visible: _mainVisible, ...main } = await withTimeout(
-      wc.executeJavaScript(SNAPSHOT_SCRIPT, true),
-      timeoutMs,
-      "browser snapshot"
-    )
-    const children = (wc.mainFrame?.framesInSubtree ?? []).filter(
-      (frame) => frame !== wc.mainFrame && !frame.detached
-    )
-    const results = await Promise.allSettled(
-      children.map((frame) =>
-        withTimeout(
-          frame.executeJavaScript(SNAPSHOT_SCRIPT, true),
-          timeoutMs,
-          "browser snapshot frame"
+    const deadline =
+      Date.now() + (Number(args.timeoutMs) || DEFAULT_EVAL_TIMEOUT_MS)
+    const left = () => Math.max(100, deadline - Date.now())
+    const page = await withTimeout(connectPage(wc), left(), "browser snapshot")
+    // 截止后才返回的结果没人要了，也不能变成未处理的异常
+    const timed = (work) => withTimeout(work, left(), "browser snapshot")
+    entry.frameRefs ??= new Map()
+    const media = Boolean(args.structure)
+    const articles = []
+    const unread = []
+
+    const readFrame = async (frame) => {
+      const id = frame === page.main ? "" : frameName(entry, frame.id)
+      // 标签休眠后再唤醒，顶层 frame 会换；编号照样接着往下数
+      const key = id ? frame.id : "main"
+      const seen = entry.frameRefs.get(key)
+      const read = await timed(
+        page.call(
+          frame,
+          "read",
+          [{ from: seen?.next ?? 1, prefix: id && `${id}:`, media }],
+          { timeoutMs: left() }
         )
       )
-    )
-    entry.snapshotFrames = new Map()
-    const frames = []
-    results.forEach((result, index) => {
-      const snap = result.status === "fulfilled" ? result.value : null
-      if (!snap?.visible || frames.length >= MAX_SNAPSHOT_FRAMES) return
-      if (!snap.elements?.length && !snap.text) return
-      const id = `f${frames.length + 1}`
-      entry.snapshotFrames.set(id, children[index])
-      frames.push({
-        id,
-        url: snap.url,
-        title: snap.title,
-        text: String(snap.text || "").slice(0, FRAME_TEXT_CHARS),
-        inputs: snap.inputs,
-        elements: (snap.elements || []).map((el) => ({
-          ...el,
-          ref: `${id}:${el.ref}`,
-        })),
+      entry.frameRefs.set(key, { ...seen, next: read.next ?? seen?.next ?? 1 })
+      if (media && read.tree) {
+        const at = articles.push({ frame: id, url: read.url, markdown: "" })
+        const script = buildExtractArticleScript({
+          includeCleanHtml: false,
+          maxTextChars: MAX_ARTICLE_CHARS,
+        })
+        // 正文提取失败或太慢时结构仍然完整
+        const share = left() / 2
+        const article = await withTimeout(
+          page.evaluate(frame, script, { timeoutMs: share }),
+          share,
+          "article"
+        ).catch(() => null)
+        articles[at - 1].markdown = article?.value?.markdown ?? ""
+      }
+      return { id, frame, ...read }
+    }
+
+    try {
+      const main = await readFrame(page.main)
+      if (main.contentType === "application/pdf")
+        return {
+          url: main.url,
+          title: main.title || entry.title || "",
+          ...legacyFields({}),
+          ...(media
+            ? {
+                structure: {
+                  pdf: await fetchPdf(entry, main.url, args.fileDir),
+                },
+              }
+            : {}),
+        }
+      if (!main.tree) throw new Error("the page is empty")
+      const legacy = { url: main.url, title: main.title, ...legacyFields(main) }
+
+      const reads = new Map([[page.main, main]])
+      const waiting = await timed(page.childFrames())
+      let skipped = 0
+      while (waiting.length) {
+        // 上级读过了才知道这个 iframe 看不看得见；同一层的一起读
+        const level = waiting.filter((frame) => reads.has(frame.parent))
+        const batch = level.length ? level : waiting
+        for (const frame of batch) waiting.splice(waiting.indexOf(frame), 1)
+        await Promise.all(
+          batch.map(async (frame) => {
+            const parent = reads.get(frame.parent)
+            if (!parent) return
+            const ref = await timed(
+              page.callOwner(frame, "refOfElement")
+            ).catch(() => null)
+            const holder = ref && findNode(parent.tree, ref, parent.id)
+            if (!holder) return
+            if (reads.size > MAX_FRAMES) {
+              skipped += 1
+              return
+            }
+            reads.set(frame, null)
+            try {
+              const read = await readFrame(frame)
+              reads.set(frame, read)
+              holder.frame = read.id
+              if (read.url) holder.url = read.url
+              holder.children = read.tree ?? []
+              if (read.contentType === "application/pdf")
+                unread.push(
+                  `${read.url} (a PDF inside the page; open this address in a tab to read it)`
+                )
+            } catch (error) {
+              reads.delete(frame)
+              unread.push(`${frame.url || "iframe"} (${error.message})`)
+            }
+          })
+        )
+      }
+      if (skipped) unread.push(`${skipped} more iframes`)
+
+      const frames = [...reads.values()]
+        .slice(1)
+        .filter((read) => read?.tree?.length)
+        .map((read) => {
+          const { text, inputs, elements } = legacyFields(read)
+          return {
+            id: read.id,
+            url: read.url,
+            title: read.title,
+            text: text.slice(0, FRAME_TEXT_CHARS),
+            inputs,
+            elements,
+          }
+        })
+      const all = [...reads.values()].filter(Boolean)
+      return {
+        ...legacy,
+        ...(frames.length ? { frames } : {}),
+        ...(media
+          ? {
+              structure: {
+                nodes: flatTree(main.tree),
+                articles: articles.filter((article) => article.markdown),
+                media: all.flatMap((read) => read.media ?? []),
+                selection: all.find((read) => read.selection)?.selection ?? "",
+                hidden: all.reduce((sum, read) => sum + (read.hidden ?? 0), 0),
+                loading: Boolean(wc.isLoading?.()),
+                unread,
+              },
+            }
+          : {}),
+      }
+    } finally {
+      page.close()
+    }
+  }
+
+  /** 子 frame 在这个标签里的短名；换页后同一个 frame 名字不变，别的 frame 也不会用到它。 */
+  function frameName(entry, frameId) {
+    const seen = entry.frameRefs.get(frameId)
+    if (seen?.name) return seen.name
+    entry.frameSeq = (entry.frameSeq ?? 0) + 1
+    entry.frameRefs.set(frameId, { name: `f${entry.frameSeq}`, next: 1 })
+    return `f${entry.frameSeq}`
+  }
+
+  function findNode(tree, ref, prefix) {
+    const wanted = prefix ? `${prefix}:${ref}` : ref
+    const stack = [...tree]
+    while (stack.length) {
+      const node = stack.pop()
+      if (node.ref === wanted) return node
+      if (node.children) stack.push(...node.children)
+    }
+    return null
+  }
+
+  /**
+   * 标签里打开的 PDF：用这个标签的登录状态取原文件，存进宿主给的私有目录（由宿主清理）。
+   * 没再导航就用上次取到的那份。
+   */
+  async function fetchPdf(entry, url, dir) {
+    if (!dir) return { error: "the original file was not requested" }
+    const revision = entry.navigationRevision
+    const got = entry.pdf
+    if (got && got.revision === revision && fs.existsSync(got.path))
+      return { path: got.path }
+    if (!/^https?:/.test(url))
+      return { error: "it was generated inside the page and has no address" }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), PDF_TIMEOUT_MS)
+    try {
+      const response = await entry.view.webContents.session.fetch(url, {
+        // 浏览器刚下载过，缓存里有就不再下
+        cache: "force-cache",
+        signal: controller.signal,
       })
-    })
-    return frames.length ? { ...main, frames } : main
+      if (!response.ok)
+        return { error: `the server answered HTTP ${response.status}` }
+      const body = await readResponseBufferWithLimit(
+        response,
+        MAX_PDF_BYTES,
+        controller
+      )
+      if (!body.ok) return { error: body.error }
+      if (!body.buffer.subarray(0, 1024).includes("%PDF-"))
+        return {
+          error:
+            "asking for it again returned something else (login expired, or it was made by submitting a form)",
+        }
+      const name = querystring
+        .unescape(new URL(url).pathname.split("/").pop())
+        .replace(/\.pdf$/i, "")
+        .replace(/[^\p{L}\p{N}]+/gu, "-")
+        .slice(0, 40)
+      const file = path.join(
+        dir,
+        `${name || "page"}-${crypto.randomUUID().slice(0, 8)}.pdf`
+      )
+      await fs.promises.writeFile(file, body.buffer, {
+        mode: 0o600,
+        flag: "wx",
+      })
+      entry.pdf = { revision, path: file }
+      return { path: file }
+    } catch (error) {
+      return {
+        error: controller.signal.aborted
+          ? `downloading it took over ${PDF_TIMEOUT_MS / 1000} seconds`
+          : error.message,
+      }
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -1725,18 +1820,73 @@ function createBrowserManager({
     }
   }
 
-  /** 在主文档或快照记下的子 frame 里执行脚本；frame 已被导航替换时让 Agent 重新快照。 */
-  function runInTarget(entry, frameId, script, timeoutMs, label) {
-    if (!frameId)
-      return withTimeout(
-        entry.view.webContents.executeJavaScript(script, true),
-        timeoutMs,
-        label
-      )
-    const frame = entry.snapshotFrames?.get(frameId)
-    if (!frame || frame.detached)
-      throw new Error(`frame ${frameId} is gone; take a new snapshot`)
-    return withTimeout(frame.executeJavaScript(script, true), timeoutMs, label)
+  /** 连上网页并找到目标所在的 frame，做完断开；网页自己报的错当作结果交给 Agent。 */
+  async function inTarget(entry, selector, work) {
+    const { frameId, target } = resolveBrowserTarget(selector)
+    const page = await connectPage(entry.view.webContents)
+    try {
+      let frame = page.main
+      if (frameId) {
+        frame = (await page.childFrames()).find(
+          (item) => entry.frameRefs?.get(item.id)?.name === frameId
+        )
+        if (!frame)
+          throw new PageError(`frame ${frameId} is gone; take a new snapshot`)
+      }
+      return await work(page, frame, target)
+    } catch (error) {
+      if (error instanceof PageError) return { ok: false, error: error.message }
+      throw error
+    } finally {
+      page.close()
+    }
+  }
+
+  /** 在目标 frame 里调用 browser-page.cjs 的一个动作。 */
+  const actOn = (entry, selector, method, args, timeoutMs) =>
+    withTimeout(
+      inTarget(entry, selector, (page, frame, target) =>
+        page.call(frame, method, [target, ...args], { act: true })
+      ),
+      timeoutMs,
+      `browser ${method}`
+    )
+
+  /** 目标在标签画面里的位置（缩放后的像素）；先滚到看得见。 */
+  async function revealTarget(entry, selector) {
+    const wc = entry.view.webContents
+    const found = await inTarget(
+      entry,
+      selector,
+      async (page, frame, target) => {
+        const box = await page.call(frame, "box", [target])
+        for (let at = frame; at.parent; at = at.parent) {
+          const { x, y } = await page.callOwner(at, "contentOrigin")
+          box.x += x
+          box.y += y
+        }
+        const view = await page.evaluate(
+          page.main,
+          "({ width: innerWidth, height: innerHeight })"
+        )
+        return { box, view: view.value }
+      }
+    )
+    if (found.error) throw new Error(found.error)
+    const { box, view } = found
+    const zoom = wc.getZoomFactor?.() ?? 1
+    const x = Math.max(0, box.x)
+    const y = Math.max(0, box.y)
+    const width = Math.min(view.width, box.x + box.width) - x
+    const height = Math.min(view.height, box.y + box.height) - y
+    if (width < 1 || height < 1) throw new Error("the element is not visible")
+    await new Promise((resolve) => setTimeout(resolve, REVEAL_MS))
+    return {
+      x: Math.floor(x * zoom),
+      y: Math.floor(y * zoom),
+      width: Math.ceil(width * zoom),
+      height: Math.ceil(height * zoom),
+    }
   }
 
   /**
@@ -1763,95 +1913,60 @@ function createBrowserManager({
    * 按一个键。不能对网页自己的 CDP 会话发按键：<webview> 没有焦点时会落到 Berth 主界面。
    * 主文档用 sendInputEvent；跨域 iframe 它送不到，改连那个 iframe 自己的 CDP 会话。
    */
-  async function pressKey(entry, target, { text, ...key }) {
+  async function pressKey(entry, selector, { text, ...key }) {
     const wc = entry.view.webContents
-    const mark = target.frameId ? crypto.randomUUID() : ""
-    const run = (script) =>
-      runInTarget(entry, target.frameId, script, 5_000, "browser press_key")
-    const focused = await run(
-      target.selector
-        ? buildFocusScript(target.selector, mark)
-        : `(/^I?FRAME$/.test(document.activeElement?.tagName ?? "")
-            ? { ok: false, error: "the focus is inside an iframe; pass selector" }
-            : { ok: true })`
-    )
-    if (!focused.ok) return focused
-
-    injectingInput.add(wc)
-    const releaseMenu = holdMenuShortcuts(wc)
-    try {
-      const sessionId = mark && (await frameSession(entry, target, mark))
-      if (sessionId) {
-        const send = (params) =>
-          wc.debugger.sendCommand(
-            "Input.dispatchKeyEvent",
-            { ...key, ...params },
-            sessionId
-          )
-        try {
+    return inTarget(entry, selector, async (page, frame, target) => {
+      await page.call(frame, "focus", [target], { act: true })
+      injectingInput.add(wc)
+      const releaseMenu = holdMenuShortcuts(wc)
+      try {
+        if (frame.session) {
+          const send = (params) =>
+            page.send(
+              "Input.dispatchKeyEvent",
+              { ...key, ...params },
+              frame.session
+            )
           await send(text ? { type: "keyDown", text } : { type: "rawKeyDown" })
           await send({ type: "keyUp" })
-        } finally {
-          wc.debugger
-            .sendCommand("Target.detachFromTarget", { sessionId })
-            .catch(() => {})
+        } else {
+          for (const kind of ["down", "up"])
+            for (const event of toInputEvents({
+              ...key,
+              text,
+              type: "key",
+              kind,
+            }))
+              wc.sendInputEvent(event)
         }
-      } else {
-        for (const kind of ["down", "up"])
-          for (const event of toInputEvents({
-            ...key,
-            text,
-            type: "key",
-            kind,
-          }))
-            wc.sendInputEvent(event)
+      } finally {
+        const handled = releaseMenu()
+        void handled.then(() => injectingInput.delete(wc))
+        await Promise.race([
+          handled,
+          new Promise((resolve) => setTimeout(resolve, 1_000)),
+        ])
       }
-    } finally {
-      const handled = releaseMenu()
-      void handled.then(() => injectingInput.delete(wc))
-      await Promise.race([
-        handled,
-        new Promise((resolve) => setTimeout(resolve, 1_000)),
-      ])
-    }
-    return { ok: true }
+      return { ok: true }
+    })
   }
 
-  /** 焦点元素带着 `mark` 的跨域 iframe 的 CDP 会话；与主文档同进程的 iframe 没有单独的会话，返回 null。 */
-  async function frameSession(entry, target, mark) {
-    const { debugger: cdp, mainFrame } = entry.view.webContents
-    const frame = entry.snapshotFrames.get(target.frameId)
-    try {
-      const { targetInfos } = await cdp.sendCommand("Target.getTargets")
-      const origin = new URL(frame.url).origin
-      for (const info of targetInfos) {
-        if (info.type !== "iframe" || new URL(info.url).origin !== origin)
-          continue
-        const { sessionId } = await cdp.sendCommand("Target.attachToTarget", {
-          targetId: info.targetId,
-          flatten: true,
-        })
-        const { result } = await cdp.sendCommand(
-          "Runtime.evaluate",
-          {
-            expression: `!!document.querySelector('[data-berth-focus="${mark}"]')`,
-          },
-          sessionId
-        )
-        if (result.value) return sessionId
-        await cdp.sendCommand("Target.detachFromTarget", { sessionId })
-      }
-    } finally {
-      frame
-        .executeJavaScript(
-          `document.querySelector('[data-berth-focus="${mark}"]')?.removeAttribute("data-berth-focus")`
-        )
-        .catch(() => {})
-    }
-    if (frame.processId !== mainFrame.processId)
-      throw new Error("cannot send keys to this iframe")
-    return null
-  }
+  /** 直接把文件交给上传框（跨源 iframe 里也行），不弹系统文件框。 */
+  const uploadFiles = (entry, selector, files) =>
+    inTarget(entry, selector, async (page, frame, target) => {
+      const { objectId } = await page.call(
+        frame,
+        "uploadTarget",
+        [target, files.length],
+        { byValue: false }
+      )
+      await page.send(
+        "DOM.setFileInputFiles",
+        { files, objectId },
+        frame.session
+      )
+      return { ok: true, files: files.map((file) => path.basename(file)) }
+    })
 
   async function handleAction(action, payload = {}, caller = "main") {
     if (disposed) throw new Error("BrowserManager has been disposed")
@@ -1911,6 +2026,11 @@ function createBrowserManager({
     } else if (caller === "remote" && !REMOTE_ACTIONS.has(act)) {
       throw new Error(`Unsupported browser action for remote: ${act}`)
     }
+    // 往本机写文件的位置只由宿主的控制面给出
+    if (caller !== "cli") {
+      delete args.path
+      delete args.fileDir
+    }
 
     // 网页还没接上时，除关闭与摆放外都等它接上
     const addressed = typeof args.tabId === "string" && tabs.get(args.tabId)
@@ -1932,6 +2052,12 @@ function createBrowserManager({
         ? tabs.get(args.tabId)
         : null
     if (trackedTab) trackedTab.activeAutomationOps += 1
+    const usedTab =
+      !PASSIVE_ACTIONS.has(act) && typeof args.tabId === "string"
+        ? tabs.get(args.tabId)
+        : null
+    if (usedTab) usedTab.lastActiveAt = Date.now()
+    if (usedTab && TYPING_ACTIONS.has(act)) usedTab.typed = true
     const paintedTab =
       trackedTab || (PAINTED_ACTIONS.has(act) && tabs.get(args.tabId))
     const releasePaint = paintedTab ? holdPaint(paintedTab) : null
@@ -2192,10 +2318,7 @@ function createBrowserManager({
           return requireTab(args.tabId).consoleLogs.slice()
         case "snapshot": {
           const entry = await ensureAwake(requireTab(args.tabId))
-          return await snapshotTab(
-            entry,
-            args.timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS
-          )
+          return await readPage(entry, args)
         }
         case "extract_article": {
           const entry = await ensureAwake(requireTab(args.tabId))
@@ -2229,47 +2352,30 @@ function createBrowserManager({
             preferTempFile: Boolean(args.preferTempFile),
           })
         }
-        case "click": {
-          const entry = await ensureAwake(requireTab(args.tabId))
-          if (!args.selector) throw new Error("selector is required")
-          const target = resolveBrowserTarget(args.selector)
-          if (caller === "cli" || caller === "plugin") watchDialogs(entry)
-          return await raceDialog(
-            entry,
-            runInTarget(
-              entry,
-              target.frameId,
-              buildClickScript(target.selector),
-              args.timeoutMs ?? 5_000,
-              "browser click"
-            )
-          )
-        }
+        case "click":
         case "fill": {
           const entry = await ensureAwake(requireTab(args.tabId))
           if (!args.selector) throw new Error("selector is required")
-          const target = resolveBrowserTarget(args.selector)
           if (caller === "cli" || caller === "plugin") watchDialogs(entry)
           return await raceDialog(
             entry,
-            runInTarget(
+            actOn(
               entry,
-              target.frameId,
-              buildFillScript(target.selector, args.text),
-              args.timeoutMs ?? 5_000,
-              "browser fill"
+              args.selector,
+              act,
+              act === "fill" ? [args.text] : [],
+              args.timeoutMs ?? 5_000
             )
           )
         }
         case "press_key": {
           const key = parseKeyCombo(args.key)
           const entry = await ensureAwake(requireTab(args.tabId))
-          const target = resolveBrowserTarget(args.selector)
           watchDialogs(entry)
           return await raceDialog(
             entry,
             withTimeout(
-              pressKey(entry, target, key),
+              pressKey(entry, args.selector, key),
               args.timeoutMs ?? 5_000,
               "browser press_key"
             )
@@ -2277,27 +2383,24 @@ function createBrowserManager({
         }
         case "scroll": {
           const entry = await ensureAwake(requireTab(args.tabId))
-          const target = resolveBrowserTarget(args.selector)
-          return await runInTarget(
+          const delta = Number.isFinite(args.deltaY) ? args.deltaY : null
+          return await actOn(
             entry,
-            target.frameId,
-            buildScrollScript(target.selector, args.deltaY),
-            args.timeoutMs ?? 5_000,
-            "browser scroll"
+            args.selector,
+            act,
+            [delta],
+            args.timeoutMs ?? 5_000
           )
         }
         case "upload_file": {
           const entry = await ensureAwake(requireTab(args.tabId))
           if (!args.selector) throw new Error("selector is required")
-          const target = resolveBrowserTarget(args.selector)
-          const files = await readUploadFiles(args.paths)
+          const files = await checkUploadFiles(args.paths)
           if (caller === "cli" || caller === "plugin") watchDialogs(entry)
           return await raceDialog(
             entry,
-            runInTarget(
-              entry,
-              target.frameId,
-              buildUploadScript(target.selector, files),
+            withTimeout(
+              uploadFiles(entry, args.selector, files),
               args.timeoutMs ?? 15_000,
               "browser upload_file"
             )
@@ -2346,10 +2449,28 @@ function createBrowserManager({
             Math.min(95, Math.round(args.quality ?? 72))
           )
           const image = await withTimeout(
-            entry.view.webContents.capturePage(),
+            (async () => {
+              const area = args.selector
+                ? await revealTarget(entry, args.selector)
+                : undefined
+              return entry.view.webContents.capturePage(area)
+            })(),
             args.timeoutMs ?? 8_000,
             "browser screenshot"
           )
+          if (args.path) {
+            if (image.isEmpty()) throw new Error("the page has no picture yet")
+            await fs.promises.writeFile(args.path, image.toPNG(), {
+              mode: 0o600,
+              flag: "wx",
+            })
+            return {
+              path: args.path,
+              ...image.getSize(),
+              url: entry.url,
+              title: entry.title,
+            }
+          }
           return {
             dataUrl: `data:image/jpeg;base64,${image.toJPEG(quality).toString("base64")}`,
             ...frameSize(entry, image),
@@ -2432,6 +2553,7 @@ function createBrowserManager({
       }
     } finally {
       releasePaint?.()
+      if (usedTab) usedTab.lastActiveAt = Date.now()
       if (trackedTab && trackedTab.activeAutomationOps > 0)
         trackedTab.activeAutomationOps -= 1
     }
@@ -2704,12 +2826,26 @@ function createBrowserManager({
     browserSession?.removeListener?.("will-download", onWillDownload)
   }
 
+  /** 按在网页里、网页没处理的快捷键，交给它的标签；不是标签里的网页时返回 false。 */
+  function sendShortcut(wc, shortcut) {
+    const tabId = wc && webContentsToTab.get(wc.id)
+    if (!tabId) return false
+    emitEvent("browser://shortcut", { tabId, shortcut })
+    return true
+  }
+
   return {
     isAvailable: () => !disposed,
     handleAction,
+    sendShortcut,
     startStream,
     stopStream,
     tabIdOf: (webContentsId) => webContentsToTab.get(webContentsId) ?? null,
+    /** 网页拿到了摄像头或麦克风。 */
+    markMediaCapture: (id) => {
+      const entry = tabs.get(webContentsToTab.get(id))
+      if (entry) entry.usingMedia = true
+    },
     webContentsIdOf: (tabId) => tabs.get(tabId)?.view?.webContents?.id ?? null,
     isInjectingInput: (wc) => injectingInput.has(wc),
     isUrlAllowed,
@@ -2726,16 +2862,11 @@ module.exports = {
   DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS,
   DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS,
   DEFAULT_STREAM_BACKPRESSURE_BYTES,
-  SNAPSHOT_SCRIPT,
   CONTROL_ACTIONS,
   REMOTE_ACTIONS,
   normalizeBrowserUrl,
-  resolveBrowserTarget,
-  buildFillScript,
-  buildScrollScript,
   parseKeyCombo,
-  buildUploadScript,
-  readUploadFiles,
+  checkUploadFiles,
   isHostExcluded,
   isBlockedPrivateHost,
   validateImageFetchUrl,

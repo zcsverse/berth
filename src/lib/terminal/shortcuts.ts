@@ -6,6 +6,8 @@ export interface Shortcut {
   id: number
   name: string
   content: string
+  /** 来自 Hub 而本机不能改。 */
+  readOnly?: boolean
 }
 
 export async function loadTerminalShortcuts(
@@ -27,6 +29,7 @@ export async function loadTerminalShortcuts(
       id: message.id,
       name: message.title,
       content: message.content,
+      readOnly: message.read_only,
     })),
   ]
 }

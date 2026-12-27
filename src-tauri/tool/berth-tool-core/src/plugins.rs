@@ -21,6 +21,7 @@ use crate::paths::{
 use crate::repository::{tool_asset_file_path, MAX_TOOL_JSON_BYTES};
 
 const STATE_FILE: &str = "plugins.json";
+const STATE_LOCK_FILE: &str = "plugins.json.lock";
 const STAGING_DIR: &str = ".plugin-staging";
 const STORAGE_FILE: &str = "storage.json";
 
@@ -101,7 +102,16 @@ fn state_path() -> PathBuf {
     berth_home_dir().join(STATE_FILE)
 }
 
-fn read_state() -> Result<Value, ToolCoreError> {
+/// 跨进程串行化 `plugins.json` 的读改写：宿主后台同步与 CLI、设置页会同时改它。
+/// 持有返回值期间有效；不可重入。
+fn lock_state() -> Result<std::fs::File, ToolCoreError> {
+    std::fs::create_dir_all(berth_home_dir())?;
+    let file = std::fs::File::create(berth_home_dir().join(STATE_LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn read_state() -> Result<Value, ToolCoreError> {
     match std::fs::read(state_path()) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
             ToolCoreError::invalid_input(format!("{STATE_FILE} is not valid JSON: {error}"))
@@ -127,10 +137,11 @@ fn write_state(state: &Value) -> Result<(), ToolCoreError> {
 }
 
 /// 读改写一个插件条目；`edit` 返回 false 表示删除该条目。
-fn update_entry(
+pub(crate) fn update_entry(
     id: &str,
     edit: impl FnOnce(&mut Map<String, Value>) -> bool,
 ) -> Result<(), ToolCoreError> {
+    let _lock = lock_state()?;
     let mut state = read_state()?;
     let root = state.as_object_mut().ok_or_else(|| {
         ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
@@ -257,6 +268,7 @@ pub fn set_tools_directory(
         }
     }
 
+    let _lock = lock_state()?;
     let mut state = read_state()?;
     let root = state.as_object_mut().ok_or_else(|| {
         ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
@@ -311,7 +323,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// 移动目录：优先同盘 rename，遇到跨设备错误回退到复制后删除。
-fn move_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
@@ -518,6 +530,7 @@ pub fn add_repository(name: &str, url: &str) -> Result<PluginRepository, ToolCor
     let existing_ids: Vec<String> = existing.iter().map(|r| r.id.clone()).collect();
     let id = slugify_repo_id(&display_name, &existing_ids);
 
+    let _lock = lock_state()?;
     let mut state = read_state()?;
     let root = state.as_object_mut().ok_or_else(|| {
         ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
@@ -553,6 +566,7 @@ pub fn update_repository(
     url: Option<&str>,
     enabled: Option<bool>,
 ) -> Result<PluginRepository, ToolCoreError> {
+    let _lock = lock_state()?;
     let mut state = read_state()?;
     let root = state.as_object_mut().ok_or_else(|| {
         ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
@@ -651,6 +665,7 @@ pub fn remove_repository(id: &str) -> Result<(), ToolCoreError> {
             "cannot remove the built-in official repository; disable it instead",
         ));
     }
+    let _lock = lock_state()?;
     let mut state = read_state()?;
     let root = state.as_object_mut().ok_or_else(|| {
         ToolCoreError::invalid_input(format!("{STATE_FILE} must be a JSON object"))
@@ -762,7 +777,8 @@ pub fn ensure_enabled(id: &str) -> Result<(), ToolCoreError> {
     }
 }
 
-fn require_installed(id: &str) -> Result<PathBuf, ToolCoreError> {
+/// 已安装插件的目录；没有就报错。
+pub fn require_installed(id: &str) -> Result<PathBuf, ToolCoreError> {
     let manifest = tool_asset_file_path(id)?;
     if !manifest.is_file() {
         return Err(ToolCoreError::invalid_input(format!(
@@ -773,8 +789,19 @@ fn require_installed(id: &str) -> Result<PathBuf, ToolCoreError> {
     Ok(manifest.parent().map(Path::to_path_buf).unwrap_or_default())
 }
 
+/// 组网共用的插件只在 Hub 上改；本机这份是缓存，单独改了下次同步也会被换掉。
+fn ensure_not_shared(id: &str) -> Result<(), ToolCoreError> {
+    if crate::shared::is_shared(id) {
+        return Err(ToolCoreError::invalid_input(format!(
+            "plugin '{id}' is shared through the Hub; change it there from a managing device"
+        )));
+    }
+    Ok(())
+}
+
 pub fn set_enabled(id: &str, enabled: bool) -> Result<(), ToolCoreError> {
     require_installed(id)?;
+    ensure_not_shared(id)?;
     update_entry(id, |entry| {
         entry.insert("enabled".into(), Value::Bool(enabled));
         true
@@ -826,7 +853,7 @@ fn git(args: &[&str]) -> Result<String, ToolCoreError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn read_staged_id(dir: &Path) -> Result<String, ToolCoreError> {
+pub(crate) fn read_staged_id(dir: &Path) -> Result<String, ToolCoreError> {
     let manifest = dir.join("tool.json");
     let metadata = std::fs::metadata(&manifest)
         .map_err(|_| ToolCoreError::invalid_input("source has no tool.json at its root"))?;
@@ -856,7 +883,7 @@ fn read_staged_id(dir: &Path) -> Result<String, ToolCoreError> {
 }
 
 /// staging 下一个不重名的新路径（尚未创建）。
-fn staging_path(prefix: &str) -> Result<PathBuf, ToolCoreError> {
+pub(crate) fn staging_path(prefix: &str) -> Result<PathBuf, ToolCoreError> {
     let staging = berth_home_dir().join(STAGING_DIR);
     std::fs::create_dir_all(&staging)?;
     let nanos = std::time::SystemTime::now()
@@ -1051,12 +1078,9 @@ fn ensure_not_source(id: &str, dir: &Path) -> Result<(), ToolCoreError> {
     Ok(())
 }
 
-/// 按记录的来源重装（手工拷入、没有来源的按官方仓库 `#<id>`）；新包无效或就位失败时保留旧包。
-pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
-    let target = require_installed(id)?;
-    ensure_not_source(id, &target)?;
-    let source = stored_source(read_state()?.pointer(&format!("/plugins/{id}")))
-        .unwrap_or_else(|| format!("{OFFICIAL_REPO}#{id}"));
+/// 取插件 `id` 的最新包到 staging；没有记录来源的按官方仓库 `#<id>`。返回 (目录, 来源, rev)。
+fn stage_latest(id: &str, source: Option<String>) -> Result<(PathBuf, String, String), ToolCoreError> {
+    let source = source.unwrap_or_else(|| format!("{OFFICIAL_REPO}#{id}"));
     let (dir, staged_id, rev) = stage(&source)?;
     if staged_id != id {
         let _ = std::fs::remove_dir_all(&dir);
@@ -1064,6 +1088,34 @@ pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
             "source now declares id '{staged_id}', not '{id}'"
         )));
     }
+    Ok((dir, source, rev))
+}
+
+/// 从来源取插件 `id` 的最新包打好，不动本机已装的那份；组网共用的插件更新时传到 Hub。
+pub fn pack_latest(
+    id: &str,
+    source: Option<String>,
+) -> Result<(crate::archive::PluginArchive, Installed), ToolCoreError> {
+    let (dir, source, rev) = stage_latest(id, source)?;
+    let archive = crate::archive::pack(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok((archive?, Installed { id: id.to_owned(), source, rev }))
+}
+
+/// 已安装插件的 `(来源, rev)`；没有记录，或目录是 git 仓库里的源码（内容不等于来源的那版）时为 `None`。
+pub fn origin(id: &str) -> Option<(String, String)> {
+    let dir = require_installed(id).ok()?;
+    let record = plugin_record(id);
+    record.source.zip(record.rev).filter(|_| !tracked_by_git(&dir))
+}
+
+/// 按记录的来源重装；新包无效或就位失败时保留旧包。
+pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
+    let target = require_installed(id)?;
+    ensure_not_source(id, &target)?;
+    ensure_not_shared(id)?;
+    let recorded = stored_source(read_state()?.pointer(&format!("/plugins/{id}")));
+    let (dir, source, rev) = stage_latest(id, recorded)?;
     let backup = dir.with_extension("previous");
     move_dir(&target, &backup).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&dir);
@@ -1087,12 +1139,13 @@ pub fn update(id: &str) -> Result<Installed, ToolCoreError> {
 pub fn remove(id: &str) -> Result<(), ToolCoreError> {
     let dir = require_installed(id)?;
     ensure_not_source(id, &dir)?;
+    ensure_not_shared(id)?;
     std::fs::remove_dir_all(&dir)?;
     update_entry(id, |_| false)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn stored_source_maps_legacy_official_repo() {
         let legacy = serde_json::json!({ "source": "https://github.com/zqverse0/berth-plugins#pi" });
@@ -1111,7 +1164,7 @@ mod tests {
     use super::*;
     use crate::paths::TEST_ENV_LOCK;
 
-    fn with_home(test: impl FnOnce(&Path)) {
+    pub(crate) fn with_home(test: impl FnOnce(&Path)) {
         let lock = TEST_ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()));
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::env::var_os("BERTH_HOME");
@@ -1337,6 +1390,13 @@ mod tests {
             assert!(home.join("tools/demo/usage.md").is_file());
             assert_eq!(read_state().unwrap()["plugins"]["demo"]["rev"], second.rev);
             assert!(staging_is_empty(home));
+
+            // 只打包不落地：组网共用的插件更新用，本机那份不动。
+            assert!(pack_latest("demo", Some(source.clone())).is_err());
+            let (archive, latest) = pack_latest("other", Some(source)).unwrap();
+            assert_eq!((archive.id.as_str(), latest.id.as_str()), ("other", "other"));
+            assert!(staging_is_empty(home) && !home.join("tools/other").exists());
+            assert_eq!(origin("demo"), Some((second.source, second.rev)));
 
             remove("demo").unwrap();
             assert!(!home.join("tools/demo").exists());

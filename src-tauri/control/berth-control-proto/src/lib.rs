@@ -52,6 +52,8 @@ pub const CAPABILITY_HOST_STATE: &str = "host.state.v1";
 pub const METHOD_FIND: &str = "berth.find";
 /// 宿主支持 [`METHOD_FIND`]。
 pub const CAPABILITY_FIND: &str = "berth.find.v1";
+/// [`METHOD_FIND`] 认识 [`FindParams::path`]；没声明的宿主会忽略它，答成正在看的内容。
+pub const CAPABILITY_FIND_PATH: &str = "berth.find.path.v1";
 /// 整理空间：加项目、设主项目、改名、移出。
 pub const METHOD_SPACE_EDIT: &str = "space.edit";
 /// 宿主支持 [`METHOD_SPACE_EDIT`]。
@@ -144,6 +146,9 @@ pub struct FindParams {
     pub include: Vec<String>,
     /// 提问的 Agent 所在终端（`BERTH_TARGET_REF`）：认出自己，同空间的排前面。
     pub own_ref: Option<String>,
+    /// 只读这一个文件（绝对路径），其余参数不看。宿主要声明 [`CAPABILITY_FIND_PATH`]。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// [`METHOD_FIND`] 的结果：给 Agent 与人直接读的文本，排版只在宿主一处。
@@ -1139,6 +1144,15 @@ mod tests {
         let (excerpt, truncated) = excerpt_tail("alpha\nbeta\n", 80, 8192);
         assert_eq!(excerpt, "alpha\nbeta\n");
         assert!(!truncated);
+    }
+
+    /// 旧 CLI 不带 `path`，新 CLI 没用到时也不带。
+    #[test]
+    fn find_params_without_a_path_keep_their_old_shape() {
+        let old = serde_json::json!({ "find": "x", "include": [], "own_ref": null });
+        let params: FindParams = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(params.path, None);
+        assert_eq!(serde_json::json!(params), old);
     }
 
     #[test]

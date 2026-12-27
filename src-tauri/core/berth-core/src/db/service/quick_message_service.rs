@@ -1,8 +1,7 @@
 use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ConnectionTrait, DbBackend, EntityTrait,
-    IntoActiveModel, QueryOrder, Set, Statement,
+    ActiveModelTrait, ActiveValue::NotSet, EntityTrait, IntoActiveModel, QueryOrder, Set,
 };
 
 use berth_project_core::entities::quick_message;
@@ -15,6 +14,8 @@ fn to_info(m: quick_message::Model) -> QuickMessageInfo {
         title: m.title,
         content: m.content,
         sort_order: m.sort_order,
+        hub_id: m.hub_id,
+        read_only: false,
         created_at: m.created_at,
         updated_at: m.updated_at,
     }
@@ -23,6 +24,7 @@ fn to_info(m: quick_message::Model) -> QuickMessageInfo {
 pub async fn list(conn: &DatabaseConnection) -> Result<Vec<QuickMessageInfo>, DbError> {
     let rows = quick_message::Entity::find()
         .order_by_asc(quick_message::Column::SortOrder)
+        .order_by_asc(quick_message::Column::Id)
         .all(conn)
         .await?;
 
@@ -48,6 +50,8 @@ pub async fn create(
         title: Set(title.to_string()),
         content: Set(content.to_string()),
         sort_order: Set(max_order + 1),
+        hub_id: Set(None),
+        hub_revision: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     };
@@ -82,33 +86,5 @@ pub async fn update(
 
 pub async fn delete(conn: &DatabaseConnection, id: i32) -> Result<(), DbError> {
     quick_message::Entity::delete_by_id(id).exec(conn).await?;
-    Ok(())
-}
-
-pub async fn reorder(conn: &DatabaseConnection, ids: Vec<i32>) -> Result<(), DbError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-
-    let now = Utc::now();
-    let now_str = now.format("%Y-%m-%d %H:%M:%S %:z").to_string();
-    let case_expr = ids
-        .iter()
-        .enumerate()
-        .map(|(idx, id)| format!("WHEN {} THEN {}", id, idx))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let id_list = ids
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let sql = format!(
-        "UPDATE quick_message SET sort_order = CASE id {case_expr} END, updated_at = '{now_str}' WHERE id IN ({id_list})"
-    );
-    conn.execute(Statement::from_string(DbBackend::Sqlite, sql))
-        .await?;
-
     Ok(())
 }

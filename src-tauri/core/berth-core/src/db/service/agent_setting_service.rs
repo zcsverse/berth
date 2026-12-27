@@ -178,58 +178,6 @@ pub async fn set_installed_version(
     Ok(())
 }
 
-/// 设置 / 清除一个 agent 的模型服务商绑定(窄接口,不触碰 enabled /
-/// env_json 等其他列)。`model_key` 是档案内选中的具体模型键(claude
-/// 档案 model 为角色 JSON);清绑定时两者都传 `None`。行不存在时按默认
-/// 值插入(upsert),保证启动栏对从未开过会话的 agent 也能直接绑定。
-pub async fn set_model_binding(
-    conn: &DatabaseConnection,
-    agent_type: AgentType,
-    model_provider_id: Option<i32>,
-    model_key: Option<String>,
-) -> Result<(), DbError> {
-    let agent_type_str = serde_json::to_string(&agent_type)
-        .map_err(|e| DbError::Migration(format!("agent_type serialize failed: {e}")))?;
-    // loop 而非递归重试:并发插入撞唯一约束时,下一轮会查到对手插入的行
-    // 并走更新路径(async fn 递归需 Box::pin,这里不值得)。
-    loop {
-        if let Some(model) = agent_setting::Entity::find()
-            .filter(agent_setting::Column::AgentType.eq(agent_type_str.clone()))
-            .one(conn)
-            .await?
-        {
-            let mut active = model.into_active_model();
-            active.model_provider_id = Set(model_provider_id);
-            active.model_key = Set(model_key.clone());
-            active.updated_at = Set(Utc::now());
-            active.update(conn).await?;
-            return Ok(());
-        }
-        let now = Utc::now();
-        let active = agent_setting::ActiveModel {
-            id: NotSet,
-            agent_type: Set(agent_type_str.clone()),
-            registry_id: Set(String::new()),
-            enabled: Set(default_enabled(agent_type)),
-            sort_order: Set(i32::MAX),
-            installed_version: Set(None),
-            env_json: Set(None),
-            model_provider_id: Set(model_provider_id),
-            model_key: Set(model_key.clone()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        match active.insert(conn).await {
-            Ok(_) => return Ok(()),
-            Err(e) if e.to_string().contains("UNIQUE constraint failed") => {
-                // 并发插入已建行;下一轮走更新路径。
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
 pub async fn reorder(conn: &DatabaseConnection, agent_types: &[AgentType]) -> Result<(), DbError> {
     if agent_types.is_empty() {
         return Ok(());
@@ -272,41 +220,6 @@ async fn reorder_once(conn: &DatabaseConnection, agent_types: &[AgentType]) -> R
         }
     }
     Ok(())
-}
-
-pub async fn find_by_model_provider_id(
-    conn: &DatabaseConnection,
-    model_provider_id: i32,
-) -> Result<Vec<agent_setting::Model>, DbError> {
-    let rows = agent_setting::Entity::find()
-        .filter(agent_setting::Column::ModelProviderId.eq(Some(model_provider_id)))
-        .all(conn)
-        .await?;
-    Ok(rows)
-}
-
-/// 删除服务商前清掉历史全局绑定残留。
-///
-/// 启动注入已改为只信当次 `provider_id`/`model_id`，`agent_setting.model_provider_id`
-/// 不再是「必须解除关联才能删」的硬依赖；这里只做脏数据清理，避免 FK 语义残留。
-pub async fn clear_model_provider_bindings(
-    conn: &DatabaseConnection,
-    model_provider_id: i32,
-) -> Result<usize, DbError> {
-    let rows = find_by_model_provider_id(conn, model_provider_id).await?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let now = Utc::now();
-    let cleared = rows.len();
-    for model in rows {
-        let mut active = model.into_active_model();
-        active.model_provider_id = Set(None);
-        active.model_key = Set(None);
-        active.updated_at = Set(now);
-        active.update(conn).await?;
-    }
-    Ok(cleared)
 }
 
 fn is_sqlite_full_error(err: &DbError) -> bool {

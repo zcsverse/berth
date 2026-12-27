@@ -1,10 +1,19 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { FileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import {
+  goneTabIds,
   hasFileReaderMetaChanged,
   hasSplitRelevantFileStateChanged,
+  restoreTab,
   type FileReaderMetaSnapshot,
 } from "./workspace-runtime-host"
+import {
+  parseFileReaderState,
+  serializeFileReaderState,
+} from "@/lib/files/file-tab-persistence"
+import * as devices from "@/lib/devices"
+import * as bridge from "@/lib/runtime-bridge"
+import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 
 function makeTextTab(
   overrides: Partial<
@@ -104,5 +113,100 @@ describe("WorkspaceRuntimeHost 编辑器热路径短路判定", () => {
         fileTabs: [readonlyA, tabB],
       })
     ).toBe(false)
+  })
+})
+
+describe("重启后恢复全局标签", () => {
+  const page = (id: string, kind: string, extra: object) =>
+    ({
+      id,
+      kind,
+      folderId: null,
+      lifetime: "global",
+      title: `标题 ${id}`,
+      description: `标题 ${id}`,
+      path: null,
+      readonly: true,
+      loading: false,
+      saveState: "idle",
+      saveError: null,
+      ...extra,
+    }) as FileWorkspaceTab
+  const pages = [
+    page("devices:overview", "devices", { deviceId: 3 }),
+    page("hub-note:n1", "hub-note", { noteId: "n1" }),
+    page("todo:t1", "todo", { todoId: "t1" }),
+    page("thread:x", "thread", { threadName: "x", expertId: "e1" }),
+    page("expert:e1", "expert", { expertId: "e1" }),
+    page("plugin-page:p/v?a=1", "plugin-page", {
+      plugin: "p",
+      viewId: "v",
+      page: "index.html",
+      params: { a: "1" },
+      icon: null,
+      permissions: [],
+    }),
+  ]
+  const restart = (tabs: FileWorkspaceTab[]) =>
+    parseFileReaderState(
+      JSON.stringify(serializeFileReaderState(tabs, null))
+    ).tabs.map(restoreTab)
+
+  it("原样恢复；仅本项目显示的仍归原项目，插件权限和未保存的新笔记不存", () => {
+    expect(restart(pages)).toEqual(pages)
+    const local = page("browser:1", "browser", {
+      url: "https://a.b",
+      lifetime: "project",
+      openedInFolderId: 7,
+    })
+    expect(restart([local])[0]).toMatchObject({
+      lifetime: "project",
+      openedInFolderId: 7,
+    })
+    const plugin = { ...pages[5], permissions: ["run"] } as FileWorkspaceTab
+    expect(restart([plugin])[0]).toMatchObject({ permissions: [] })
+    expect(
+      restart([page("hub-note:new", "hub-note", { noteId: null })])
+    ).toEqual([])
+  })
+
+  it("标题或所看设备变了会重新保存", () => {
+    const snapshot = (tab: FileWorkspaceTab): FileReaderMetaSnapshot => ({
+      fileTabs: [tab],
+      activeFileTabId: null,
+      activeTabIdByScope: {},
+    })
+    const changed = (patch: object) =>
+      hasFileReaderMetaChanged(
+        snapshot(pages[0]),
+        snapshot({ ...pages[0], ...patch } as FileWorkspaceTab)
+      )
+    expect(changed({ title: "新" })).toBe(true)
+    expect(changed({ deviceId: 4 })).toBe(true)
+    expect(changed({})).toBe(false)
+  })
+
+  it("只关掉确认已不在的，没问到的留着", async () => {
+    const catalog = vi.spyOn(bridge, "runtimeBridgeOperation")
+    const list = vi.spyOn(devices, "listDevices")
+    const plugins = (loaded: object[]) =>
+      usePluginViewsStore.setState({
+        plugins: loaded as never,
+        views: [],
+        load: async () => {},
+      })
+    catalog.mockResolvedValue({ ok: true, result: { experts: [] } } as never)
+    list.mockResolvedValue([])
+    plugins([{ id: "other" }])
+    expect(await goneTabIds(pages)).toEqual([
+      "expert:e1",
+      "devices:overview",
+      "plugin-page:p/v?a=1",
+    ])
+    expect(catalog).toHaveBeenCalledWith({ method: "expert.catalog" })
+    catalog.mockRejectedValue(new Error("offline"))
+    list.mockRejectedValue(new Error("offline"))
+    plugins([])
+    expect(await goneTabIds(pages)).toEqual([])
   })
 })

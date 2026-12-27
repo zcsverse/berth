@@ -17,6 +17,7 @@ use futures::future::join_all;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::event_bridge::{emit_event, EventEmitter};
@@ -24,9 +25,10 @@ use crate::tool::path::is_valid_manifest_id;
 
 use super::declared::{
     declared_credential, fetch_prepared_json, first_string, first_value, prepare_declared_query,
-    resolve_agent_subject, resolve_home_path, DeclaredJsonRequest, DeclaredQueryError,
+    read_account, resolve_agent_subject, resolve_home_path, DeclaredJsonRequest, DeclaredQueryError,
     UsageCredentialSpec,
 };
+use super::usage_share::{self, ShareKey};
 
 /// 后端用量/余额更新事件名（设置页与状态栏共同订阅）。
 pub const EVENT_PROVIDER_USAGE_UPDATED: &str = "provider-usage:updated";
@@ -155,6 +157,56 @@ pub fn cache_put(key: &str, state: UsageState, cooldown_until_ms: Option<i64>) -
     merged
 }
 
+/// 读到了额度（不是报错、未登录或空的）。
+pub(super) fn has_data(state: &UsageState) -> bool {
+    state.status == UsageStatus::Ready && !state.windows.is_empty()
+}
+
+/// 换成其他设备刚查到的；本机同一账号的数据不比它旧就不动。
+pub(super) fn cache_adopt(state: &UsageState) -> bool {
+    let Ok(mut guard) = quota_cache().lock() else {
+        return false;
+    };
+    let current = guard.get(&state.subject).is_some_and(|cached| {
+        has_data(&cached.state)
+            && cached.state.account == state.account
+            && cached.state.updated_at >= state.updated_at
+    });
+    if !current {
+        guard.insert(
+            state.subject.clone(),
+            CachedQuota {
+                state: state.clone(),
+                fetched_at_ms: state.updated_at.unwrap_or_default(),
+                cooldown_until_ms: None,
+            },
+        );
+    }
+    !current
+}
+
+/// 本机查到的与组网里共用的取较新的；本机没查成时用共用的，附上本机的错误。
+fn newest(local: UsageState, shared: Option<UsageState>) -> UsageState {
+    let Some(shared) = shared else { return local };
+    if has_data(&local) && local.updated_at >= shared.updated_at {
+        return local;
+    }
+    let failed = local.status == UsageStatus::Error;
+    UsageState {
+        plan_type: shared.plan_type,
+        windows: shared.windows,
+        updated_at: shared.updated_at,
+        status: UsageStatus::Ready,
+        diagnostics: if failed { local.diagnostics } else { Vec::new() },
+        ..local
+    }
+}
+
+/// 其他设备在缓存有效期内查过，不用再查一次。
+fn still_fresh(shared: &UsageState) -> bool {
+    shared.updated_at.is_some_and(|at| now_ms() - at < NETWORK_CACHE_TTL_MS)
+}
+
 /// 清除单条或全部缓存（档案删除/配置修改后可调用）。
 #[allow(dead_code)]
 pub fn cache_invalidate(key: &str) {
@@ -247,6 +299,9 @@ pub struct UsageDeclaration {
     pub plan_type_pointers: Vec<String>,
     #[serde(default = "default_windows")]
     pub windows: Vec<UsageWindowSpec>,
+    /// 本机登录的是哪个账号，来自并列的 `usageAccount`（写进 `usage` 里旧版会整份拒绝）。
+    #[serde(skip)]
+    pub account: Option<UsageCredentialSpec>,
 }
 
 fn default_windows() -> Vec<UsageWindowSpec> {
@@ -335,6 +390,9 @@ pub struct UsageState {
     pub windows: Vec<UsageWindow>,
     pub updated_at: Option<i64>,
     pub diagnostics: Vec<UsageDiagnostic>,
+    /// 这份数据属于哪个账号（摘要）；说不准就是空，不与其他设备共用。
+    #[serde(skip)]
+    pub account: Option<String>,
 }
 
 impl UsageState {
@@ -348,6 +406,7 @@ impl UsageState {
             windows: Vec::new(),
             updated_at: None,
             diagnostics: Vec::new(),
+            account: None,
         }
     }
 
@@ -438,12 +497,12 @@ pub async fn read_all_with_providers(
                     if let (false, Some(emitter)) = (force, emitter) {
                         let (conn, emitter) = (conn.clone(), emitter.clone());
                         tokio::spawn(async move {
-                            refresh_provider(&conn, &row, Some(&emitter)).await;
+                            refresh_provider(&conn, &row, false, Some(&emitter)).await;
                         });
                         return cached.state;
                     }
                 }
-                refresh_provider(conn, &row, emitter).await
+                refresh_provider(conn, &row, force, emitter).await
             });
 
             states.extend(join_all(provider_tasks).await);
@@ -458,6 +517,7 @@ pub async fn read_all_with_providers(
 async fn refresh_provider(
     conn: &DatabaseConnection,
     row: &berth_project_core::entities::model_provider::Model,
+    force: bool,
     emitter: Option<&EventEmitter>,
 ) -> UsageState {
     let cache_key = format!("provider:{}", row.id);
@@ -465,6 +525,18 @@ async fn refresh_provider(
         InFlightSlot::Leader(guard) => guard,
         InFlightSlot::Follower(rx) => return wait_in_flight(&cache_key, rx).await,
     };
+    let share = ShareKey::provider(row);
+    let shared = usage_share::lookup(share.as_ref());
+    if let Some(mut state) = shared.clone().filter(|state| !force && still_fresh(state)) {
+        state.subject = cache_key;
+        state.label = Some(row.name.clone());
+        state.provider_id = Some(row.id);
+        cache_adopt(&state);
+        if let Some(emitter) = emitter {
+            emit_event(emitter, EVENT_PROVIDER_USAGE_UPDATED, &state);
+        }
+        return guard.finish(state);
+    }
     let api_key = super::secrets::load_api_key(conn, row)
         .await
         .unwrap_or_default();
@@ -485,11 +557,24 @@ async fn refresh_provider(
     state.label = Some(row.name.clone());
     state.provider_id = Some(row.id);
     let cooldown = cooldown_from_state(&state);
-    let merged = cache_put(&cache_key, state, cooldown);
+    let merged = cache_put(&cache_key, newest(state, shared), cooldown);
+    usage_share::publish(share, &merged);
     if let Some(emitter) = emitter {
         emit_event(emitter, EVENT_PROVIDER_USAGE_UPDATED, &merged);
     }
     guard.finish(merged)
+}
+
+/// 设置页手动查到的余额也共用；用的是没保存的密钥就不算这个服务商的。
+pub async fn share_saved_provider(conn: &DatabaseConnection, id: i32, key: &str, state: &UsageState) {
+    let Ok(Some(row)) = crate::db::service::model_provider_service::get_by_id(conn, id).await else {
+        return;
+    };
+    let saved = super::secrets::load_api_key(conn, &row).await.unwrap_or_default();
+    let discovery = super::secrets::load_discovery(conn, &row).await.ok().flatten();
+    if provider_balance_key(&saved, discovery.as_deref()) == key.trim() {
+        usage_share::publish(ShareKey::provider(&row), state);
+    }
 }
 
 async fn read_cached_declaration(
@@ -505,7 +590,11 @@ async fn read_cached_declaration(
         LOCAL_CACHE_TTL_MS
     };
     let now = now_ms();
-    if let Some(cached) = cache_get(subject) {
+    let account = declared_account(subject, declaration);
+    // 换过账号的不能再用上一个账号的数据。
+    let same_account =
+        |cached: &CachedQuota| account.is_none() || cached.state.account.is_none() || cached.state.account == account;
+    if let Some(cached) = cache_get(subject).filter(same_account) {
         if cached.cooldown_until_ms.is_some_and(|until| now < until) {
             return cached.state;
         }
@@ -519,24 +608,40 @@ async fn read_cached_declaration(
             let (subject, declaration, emitter) =
                 (subject.to_owned(), declaration.clone(), emitter.clone());
             tokio::spawn(async move {
-                refresh_declaration(&subject, &declaration, Some(&emitter)).await;
+                refresh_declaration(&subject, &declaration, false, Some(&emitter)).await;
             });
             return cached.state;
         }
     }
-    refresh_declaration(subject, declaration, emitter).await
+    refresh_declaration(subject, declaration, force, emitter).await
 }
 
 /// 按声明拉一次用量，写缓存并推送；同一主体并发只拉一次。
 async fn refresh_declaration(
     subject: &str,
     declaration: &UsageDeclaration,
+    force: bool,
     emitter: Option<&EventEmitter>,
 ) -> UsageState {
     let guard = match InFlightGuard::acquire_or_follow(subject) {
         InFlightSlot::Leader(guard) => guard,
         InFlightSlot::Follower(rx) => return wait_in_flight(subject, rx).await,
     };
+    let shared = usage_share::lookup(
+        ShareKey::login(subject, declared_account(subject, declaration).as_deref()).as_ref(),
+    );
+    // 要联网才能查的，其他设备刚查过就直接用。
+    if let Some(mut state) =
+        shared.filter(|state| !force && !declaration.request.url.is_empty() && still_fresh(state))
+    {
+        state.subject = subject.to_owned();
+        state.account = declared_account(subject, declaration);
+        cache_adopt(&state);
+        if let Some(emitter) = emitter {
+            emit_event(emitter, EVENT_PROVIDER_USAGE_UPDATED, &state);
+        }
+        return guard.finish(state);
+    }
     let (state, cooldown) = match execute_with_cooldown(subject, declaration, None).await {
         Ok(result) => result,
         Err(reason) => (
@@ -544,11 +649,59 @@ async fn refresh_declaration(
             None,
         ),
     };
-    let merged = cache_put(subject, state, cooldown);
+    let merged = put_login(subject, state, cooldown);
     if let Some(emitter) = emitter {
         emit_event(emitter, EVENT_PROVIDER_USAGE_UPDATED, &merged);
     }
     guard.finish(merged)
+}
+
+/// 登录账号查完的收尾：与组网里共用的取较新的，写缓存，再上报。
+fn put_login(subject: &str, state: UsageState, cooldown: Option<i64>) -> UsageState {
+    let share = ShareKey::login(subject, state.account.as_deref());
+    let shared = usage_share::lookup(share.as_ref());
+    let merged = cache_put(subject, newest(state, shared), cooldown);
+    usage_share::publish(share, &merged);
+    merged
+}
+
+/// 账号标识：不可还原的摘要，只用来认出是不是同一个账号。
+fn account_id(subject: &str, raw: &str) -> String {
+    let digest = Sha256::digest(format!("{subject}\0{raw}").as_bytes());
+    digest[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn declared_account(subject: &str, declaration: &UsageDeclaration) -> Option<String> {
+    let (raw, _) = read_account(declaration.account.as_ref()?)?;
+    Some(account_id(subject, &raw))
+}
+
+/// 本机这个 Agent 现在登录的账号；没登录、没声明都是空。
+pub(super) fn current_account(subject: &str) -> Option<String> {
+    if !is_valid_manifest_id(subject) {
+        return None;
+    }
+    declared_account(subject, &read_declaration(subject).ok()??)
+}
+
+/// 本机记录（CLI 写的快照、日志）属于哪个账号。记录里带了账号就以它为准，不是现在登录的那个就不能用；
+/// 没带的，只有晚于登录文件最后一次改动才能确定是现在这个账号的。
+fn attribute_local(state: UsageState, account: Option<&(String, i64)>) -> UsageState {
+    let Some((current, signed_in_at)) = account else {
+        return UsageState { account: None, ..state };
+    };
+    match state.account.as_ref() {
+        Some(own) if own != current => UsageState {
+            account: Some(current.clone()),
+            ..UsageState::new(&state.subject, UsageStatus::Missing)
+                .with_diagnostic("info", "usage snapshot belongs to another account")
+        },
+        Some(_) => state,
+        None => {
+            let known = !has_data(&state) || state.updated_at.is_some_and(|at| at >= *signed_in_at);
+            UsageState { account: known.then(|| current.clone()), ..state }
+        }
+    }
 }
 
 fn cooldown_from_state(state: &UsageState) -> Option<i64> {
@@ -570,6 +723,18 @@ fn cooldown_from_state(state: &UsageState) -> Option<i64> {
         return Some(now_ms() + NETWORK_CACHE_TTL_MS);
     }
     None
+}
+
+/// 会话所用账号或服务商（按名字）的额度，走状态栏那份缓存；服务商没查过就没有。
+pub async fn read_for_session(agent: &str, provider: Option<&str>, emitter: &EventEmitter) -> Option<UsageState> {
+    if let Some(name) = provider {
+        return cache_snapshot()
+            .into_values()
+            .find(|state| state.provider_id.is_some() && state.label.as_deref() == Some(name));
+    }
+    let subject = resolve_agent_subject(agent);
+    let declaration = is_valid_manifest_id(&subject).then(|| read_declaration(&subject).ok().flatten()).flatten()?;
+    Some(read_cached_declaration(&subject, &declaration, false, Some(emitter)).await)
 }
 
 pub async fn read_for_agent(agent: &str) -> Result<UsageState, String> {
@@ -594,7 +759,7 @@ pub async fn read_for_agent(agent: &str) -> Result<UsageState, String> {
         InFlightSlot::Follower(rx) => return Ok(wait_in_flight(&subject, rx).await),
     };
     let (state, cooldown) = execute_with_cooldown(&subject, &declaration, None).await?;
-    Ok(guard.finish(cache_put(&subject, state, cooldown)))
+    Ok(guard.finish(put_login(&subject, state, cooldown)))
 }
 
 fn read_declaration(subject: &str) -> Result<Option<UsageDeclaration>, String> {
@@ -630,6 +795,10 @@ fn parse_declaration(subject: &str, extension: &Value) -> Result<Option<UsageDec
             .ok_or_else(|| "credential reference is invalid".to_string())?;
         declaration.credential = declared_credential(subject, id)?;
     }
+    if let Some(account) = extension.get("usageAccount") {
+        declaration.account =
+            Some(serde_json::from_value(account.clone()).map_err(|error| error.to_string())?);
+    }
     Ok(Some(declaration))
 }
 
@@ -651,6 +820,11 @@ async fn execute_with_cooldown(
     provider_key: Option<&str>,
 ) -> Result<(UsageState, Option<i64>), String> {
     let has_request = !declaration.request.url.is_empty();
+    let account = declaration
+        .account
+        .as_ref()
+        .and_then(read_account)
+        .map(|(raw, signed_in_at)| (account_id(subject, &raw), signed_in_at));
 
     // 若声明了本地快照/命令：先读本地；若同时声明了 request，只有本地新鲜（< 5 分钟）才直接命中，
     // 否则继续走单次 request（既在用 CLI 时零网络请求，又在不用 CLI 时能拿到最新额度）。
@@ -663,7 +837,7 @@ async fn execute_with_cooldown(
     };
 
     let mut stale_local: Option<UsageState> = None;
-    if let Some(local) = local_state {
+    if let Some(local) = local_state.map(|state| attribute_local(state, account.as_ref())) {
         if !has_request {
             return Ok((local, None));
         }
@@ -698,6 +872,7 @@ async fn execute_with_cooldown(
             (usage_state_for_error(subject, error), cooldown)
         }
     };
+    state.account = account.map(|(id, _)| id);
     // 冷启动兜底：网络查询失败时，若本地历史快照里仍有未过期的窗口则保留展示；
     // 若快照窗口全部已过期（被归零为 0%），则保留 error 诊断提示实时查询失败，避免误导用户以为额度真是 0%。
     if state.status == UsageStatus::Error {
@@ -814,6 +989,8 @@ fn map_usage_response(subject: &str, declaration: &UsageDeclaration, json: Value
         .filter_map(|spec| map_window(spec, &json))
         .collect::<Vec<_>>();
     let plan_type = first_string(&json, &declaration.plan_type_pointers);
+    // 本机记录可以自带账号（`account`）；联网查到的随后以登录凭据为准。
+    let account = json.get("account").and_then(Value::as_str).map(|raw| account_id(subject, raw));
     UsageState {
         subject: subject.to_string(),
         label: None,
@@ -823,6 +1000,7 @@ fn map_usage_response(subject: &str, declaration: &UsageDeclaration, json: Value
         windows,
         updated_at: Some(now_ms()),
         diagnostics: Vec::new(),
+        account,
     }
 }
 
@@ -852,14 +1030,7 @@ fn map_window(spec: &UsageWindowSpec, json: &Value) -> Option<UsageWindow> {
     if used_percent.is_none() && remaining.is_none() && used.is_none() && resets_at.is_none() {
         return None;
     }
-    // 重置时间已过：快照还是上个窗口的数（CLI 下次响应才会刷新），本窗口按 0 计。
-    // 余量（中转站余额）不随窗口清零，保持原值。
-    let (used_percent, used) = if resets_at.is_some_and(|at| at <= now_ms()) {
-        (used_percent.map(|_| 0), used.map(|_| 0.0))
-    } else {
-        (used_percent, used)
-    };
-    Some(UsageWindow {
+    let mut window = UsageWindow {
         id: spec.id.clone(),
         label: spec.label.clone(),
         used_percent,
@@ -868,7 +1039,18 @@ fn map_window(spec: &UsageWindowSpec, json: &Value) -> Option<UsageWindow> {
         unit: spec.unit.clone(),
         window_minutes: spec.window_minutes,
         resets_at,
-    })
+    };
+    zero_after_reset(&mut window);
+    Some(window)
+}
+
+/// 重置时间已过：数据还是上个窗口的数（CLI 下次响应才会刷新），本窗口按 0 计。
+/// 余量（中转站余额）不随窗口清零，保持原值。
+pub(super) fn zero_after_reset(window: &mut UsageWindow) {
+    if window.resets_at.is_some_and(|at| at <= now_ms()) {
+        window.used_percent = window.used_percent.map(|_| 0);
+        window.used = window.used.map(|_| 0.0);
+    }
 }
 
 fn as_finite_f64(value: &Value) -> Option<f64> {
@@ -924,7 +1106,7 @@ fn number_to_timestamp_ms(value: f64) -> Option<i64> {
     })
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -932,7 +1114,7 @@ fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::io::Write;
@@ -1054,6 +1236,7 @@ mod tests {
             command: None,
             plan_type_pointers: Vec::new(),
             windows: Vec::new(),
+            account: None,
         }
     }
 
@@ -1075,6 +1258,7 @@ mod tests {
             command: None,
             plan_type_pointers: Vec::new(),
             windows: Vec::new(),
+            account: None,
         }
     }
 
@@ -1100,6 +1284,7 @@ mod tests {
                 body: None,
             },
             plan_type_pointers: vec!["/planType".into()],
+            account: None,
             windows: vec![
                 UsageWindowSpec {
                     id: "session".into(),
@@ -1574,5 +1759,68 @@ mod tests {
         let received = wait_task.await.unwrap();
         assert_eq!(received.status, UsageStatus::Ready);
         assert_eq!(received.plan_type.as_deref(), Some("plus"));
+    }
+
+    /// 本机记录只有确定属于现在登录的账号才拿来共用；换过账号后不再当成当前账号的。
+    #[test]
+    fn local_records_are_only_attributed_to_the_account_they_belong_to() {
+        let state = |account: Option<&str>, at| UsageState {
+            windows: vec![window(40, None)],
+            updated_at: Some(at),
+            account: account.map(Into::into),
+            ..UsageState::new("a", UsageStatus::Ready)
+        };
+        let current = ("me".to_owned(), 100);
+        let account = |state| attribute_local(state, Some(&current)).account;
+        assert_eq!(account(state(None, 150)).as_deref(), Some("me"));
+        assert_eq!(account(state(None, 50)), None);
+        assert_eq!(account(state(Some("me"), 50)).as_deref(), Some("me"));
+        let other = attribute_local(state(Some("other"), 150), Some(&current));
+        assert!(other.status == UsageStatus::Missing && other.windows.is_empty());
+        assert_eq!(attribute_local(state(Some("me"), 150), None).account, None);
+    }
+
+    #[tokio::test]
+    async fn a_session_on_an_api_gets_that_apis_balance_only() {
+        let state = UsageState {
+            label: Some("session-api".into()),
+            provider_id: Some(987_654),
+            windows: vec![window(77, None)],
+            updated_at: Some(now_ms()),
+            ..UsageState::new("provider:987654", UsageStatus::Ready)
+        };
+        cache_adopt(&state);
+        let read = |name| async move { read_for_session("claude", Some(name), &EventEmitter::Noop).await };
+        assert_eq!(read("session-api").await, Some(state));
+        assert_eq!(read("another-api").await, None);
+    }
+
+    #[test]
+    fn the_newer_of_local_and_shared_usage_wins() {
+        let state = |percent, at| UsageState {
+            windows: vec![window(percent, None)],
+            updated_at: Some(at),
+            ..UsageState::new("a", UsageStatus::Ready)
+        };
+        let percent = |state: &UsageState| state.windows[0].used_percent.unwrap();
+        assert_eq!(percent(&newest(state(10, 2), Some(state(20, 1)))), 10);
+        assert_eq!(percent(&newest(state(10, 1), Some(state(20, 2)))), 20);
+        // 本机没查成：用共用的，错误照样留着。
+        let failed = UsageState::new("a", UsageStatus::Error).with_diagnostic("error", "HTTP 401");
+        let shown = newest(failed, Some(state(20, 2)));
+        assert!(percent(&shown) == 20 && shown.status == UsageStatus::Ready && shown.diagnostics.len() == 1);
+    }
+
+    pub(crate) fn window(percent: i32, resets_at: Option<i64>) -> UsageWindow {
+        UsageWindow {
+            id: "session".into(),
+            label: "5h".into(),
+            used_percent: Some(percent),
+            used: None,
+            remaining: None,
+            unit: None,
+            window_minutes: Some(300),
+            resets_at,
+        }
     }
 }

@@ -46,6 +46,7 @@ pub async fn fetch_provider_balance(
             state.label = Some(name);
         }
         let merged = crate::model_provider::usage::cache_put(&key, state, None);
+        crate::model_provider::usage::share_saved_provider(&core.db.conn, id, &api_key, &merged).await;
         let emitter = core.emitter.clone();
         emit_event(&emitter, EVENT_PROVIDER_USAGE_UPDATED, &merged);
         return Ok(merged);
@@ -64,6 +65,12 @@ pub async fn fetch_official_account_usage(
     let emitter = core.emitter.clone();
     emit_event(&emitter, EVENT_PROVIDER_USAGE_UPDATED, &state);
     Ok(state)
+}
+
+/// 组网里每个账号的额度，包括本机没登录的。
+pub async fn read_shared_account_usage(
+) -> Result<Vec<crate::model_provider::usage_share::SharedUsage>, AppCommandError> {
+    Ok(crate::model_provider::usage_share::list().await)
 }
 
 /// 切换订阅类账号用量在状态栏的可见性，并通知状态栏立即刷新。
@@ -115,9 +122,11 @@ pub struct TerminalSessionUsage {
     /// 走哪个 API；`None` 是 Agent 自己的登录，`account_known` 为假时是不知道。
     pub provider: Option<String>,
     pub account_known: bool,
+    /// 这个账号或 API 的额度，由会话所在的设备给出；没有就是空。
+    pub quota: Option<UsageState>,
 }
 
-/// 现算，不缓存；余量由界面从 `read_account_usage` 的缓存取，这里不联网。
+/// 用量现算，不缓存；额度走状态栏那份缓存。
 pub async fn read_session_usage(
     core: &crate::Core,
     terminal_id: String,
@@ -137,12 +146,18 @@ pub async fn read_session_usage(
             berth_tool_core::experts::launch_provider(&berth_tool_core::paths::berth_home_dir(), &target, &agent_id)
         });
         let account_known = account.is_some();
-        Ok::<_, String>(TerminalSessionUsage { usage, agent_id, provider: account.flatten(), account_known })
+        Ok::<_, String>(TerminalSessionUsage { usage, agent_id, provider: account.flatten(), account_known, quota: None })
     };
-    crate::rt::spawn_blocking(read)
+    let mut seen = crate::rt::spawn_blocking(read)
         .await
         .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
-        .map_err(AppCommandError::not_found)
+        .map_err(AppCommandError::not_found)?;
+    if seen.account_known {
+        seen.quota =
+            crate::model_provider::usage::read_for_session(&seen.agent_id, seen.provider.as_deref(), &core.emitter)
+                .await;
+    }
+    Ok(seen)
 }
 
 /// 声明式登录凭证卡（不落库）：每条 = 一个 Agent 的一个登录来源。
@@ -178,6 +193,7 @@ pub async fn save_login_presets(
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
         read_account_usage(core, force: Option<bool>) => read_account_usage(&core, force);
+        read_shared_account_usage(core) => read_shared_account_usage();
         fetch_provider_balance(core, api_url: String, api_key: String, provider_id: Option<i32>, provider_name: Option<String>) => fetch_provider_balance(&core, api_url, api_key, provider_id, provider_name);
         fetch_official_account_usage(core, agent_type: String) => fetch_official_account_usage(&core, agent_type);
         set_usage_visibility(core, subject: String, visible: bool) => set_usage_visibility(&core, subject, visible);

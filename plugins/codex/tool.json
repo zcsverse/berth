@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "codex",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "engines": {
     "berth": ">=0.37"
   },
@@ -55,6 +55,11 @@
         }
       },
       "sessions": "session-spec",
+      "usageAccount": {
+        "kind": "json-file",
+        "path": "${home}/.codex/auth.json",
+        "tokenPointer": "/tokens/account_id"
+      },
       "usage": {
         "label": "ChatGPT 订阅用量",
         "command": [

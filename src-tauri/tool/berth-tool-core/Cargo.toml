@@ -20,6 +20,11 @@ rusqlite = "0.32"
 semver = "1"
 # 新会话的启动 id（`assign_launch_session`）。
 uuid = { version = "1", features = ["v4"] }
+# 插件包归档（`archive`）：组网共用的插件存在守望节点里，按包传输与校验；均已在 Cargo.lock。
+base64 = "0.22"
+flate2 = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

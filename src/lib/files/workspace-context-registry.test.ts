@@ -104,6 +104,7 @@ const ALL_TABS: FileWorkspaceTab[] = [
     ...BASE,
     id: DEVICES_TAB_ID,
     kind: "devices",
+    deviceId: 0,
     title: "Devices",
     path: null,
     readonly: true,

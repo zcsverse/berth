@@ -10,10 +10,10 @@ import {
   expandHomePath,
   findOwningFolder,
   isHomeRelativePath,
-  isUncPath,
   joinRootRel,
   normalizeAbsPath,
   resetHomeDirCacheForTests,
+  resolveLocalRef,
   isVirtualPreviewPath,
   splitAbsPath,
   VIRTUAL_PREVIEW_ROOT,
@@ -61,19 +61,6 @@ describe("normalizeAbsPath", () => {
     expect(normalizeAbsPath("//server/share/../x")).toBe("//server/share/x")
     expect(normalizeAbsPath("//server/share/sub/../x")).toBe("//server/share/x")
     expect(normalizeAbsPath("//server/share/..")).toBe("//server/share")
-  })
-})
-
-describe("isUncPath", () => {
-  it("detects UNC paths, including backslash form", () => {
-    expect(isUncPath("//server/share/x.ts")).toBe(true)
-    expect(isUncPath("\\\\server\\share\\x.ts")).toBe(true)
-  })
-
-  it("is false for POSIX, drive, and relative paths", () => {
-    expect(isUncPath("/repo/a.ts")).toBe(false)
-    expect(isUncPath("C:/repo/a.ts")).toBe(false)
-    expect(isUncPath("src/a.ts")).toBe(false)
   })
 })
 
@@ -142,6 +129,46 @@ describe("joinRootRel", () => {
 
   it("returns the root itself for an empty relative part", () => {
     expect(joinRootRel("/repo", "")).toBe("/repo")
+  })
+})
+
+describe("resolveLocalRef", () => {
+  // 同一组引用在四种位置上结果一致：本机、Windows、UNC、其他设备（#36）
+  it.each([
+    "/home/me/app",
+    "C:/work/app",
+    "//server/share/app",
+    "berth-device://3/home/me/app",
+  ])("resolves document references under %s", (root) => {
+    const at = (ref: string) => resolveLocalRef(ref, `${root}/docs`, root)
+    expect(at("a.png")).toBe(`${root}/docs/a.png`)
+    expect(at("./a.png?v=1#x")).toBe(`${root}/docs/a.png`)
+    expect(at("../img/a.png")).toBe(`${root}/img/a.png`)
+    expect(at("..\\img\\a.png")).toBe(`${root}/img/a.png`)
+    expect(at("/img/a.png")).toBe(`${root}/img/a.png`)
+    expect(at("%E5%9B%BE%20%231.png")).toBe(`${root}/docs/图 #1.png`)
+    expect(at("100%.png")).toBe(`${root}/docs/100%.png`)
+    expect(at("#only")).toBeNull()
+  })
+
+  it("keeps an absolute path that already points inside the root", () => {
+    expect(resolveLocalRef("/repo/a.png", "/repo/docs", "/repo")).toBe(
+      "/repo/a.png"
+    )
+    expect(
+      resolveLocalRef(
+        "/repo/a.png",
+        "berth-device://3/repo/docs",
+        "berth-device://3/repo"
+      )
+    ).toBe("berth-device://3/repo/a.png")
+  })
+
+  it("never climbs out of the device, and needs a base", () => {
+    expect(
+      resolveLocalRef("../../../../etc/x", "berth-device://3/repo", null)
+    ).toBe("berth-device://3/etc/x")
+    expect(resolveLocalRef("a.png", null, "/repo")).toBeNull()
   })
 })
 

@@ -977,3 +977,8 @@ function renderField(key, entry) {
 }
 
 render()
+
+// Agent 搜的、别的设备同步来的记录
+berth.storage.onChange?.(() => {
+  if (model.tab === "records" && !model.records.open) loadRecords()
+})

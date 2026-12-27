@@ -35,8 +35,6 @@ export {
   type LaunchModelOption,
 } from "./overlays"
 export {
-  getAgentProviderBinding,
-  setAgentProviderBinding,
   fetchProviderModels,
   type FetchedModel,
   evaluateDecision,
@@ -54,7 +52,6 @@ export {
   getProxyAccess,
   type ProxyAccess,
   type ProviderTransferSummary,
-  type AgentProviderBinding,
   type ImportCcSwitchSummary,
 } from "./api"
 export {

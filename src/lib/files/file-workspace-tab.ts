@@ -16,11 +16,15 @@ export interface BaseWorkspaceTab {
   saveState: FileSaveState
   saveError: string | null
   stale?: boolean
+  /** 磁盘文件已被外部删除，但因有未保存修改而保留该 Tab（不持久化）。 */
+  missingOnDisk?: boolean
   /**
    * Global config (central skills, expert packages) stays visible across
    * projects. Project files follow the owning folder. Omitted = project.
    */
   lifetime?: FileTabLifetime
+  /** 用户手动设为「在所有项目中显示」的文件；打开时就是全局的不带。 */
+  pinnedByUser?: boolean
   /**
    * 文件 tab 在哪个项目打开（null = 无项目）；非全局 tab 只在这里显示，与文件
    * 归属（folderId）无关。缺省时按归属显示（旧数据）。
@@ -63,6 +67,8 @@ export interface ResourceFileWorkspaceTab extends BaseWorkspaceTab {
   path: string
   preview: ResourcePreviewState
   readonly: true
+  /** 可编辑资源阅读器（如 Office）同步上来的未保存标记，不持久化。 */
+  isDirty?: boolean
 }
 
 export type ImageResourceFileWorkspaceTab = ResourceFileWorkspaceTab & {
@@ -101,6 +107,8 @@ export interface PluginPageWorkspaceTab extends BaseWorkspaceTab {
 /** 多设备状态总览与单机配置面板（单实例）。 */
 export interface DevicesWorkspaceTab extends BaseWorkspaceTab {
   kind: "devices"
+  /** 正在看哪台设备（0 为本机），重启后按它恢复。 */
+  deviceId: number
   path: null
   readonly: true
 }
@@ -196,6 +204,13 @@ export type FileWorkspaceTab =
   | TodoWorkspaceTab
   | ThreadWorkspaceTab
   | ExpertWorkspaceTab
+
+/** 打开时就是全局的（网页、待办、知识库原件…），不是用户手动固定的。 */
+export function isBornGlobalTab(
+  tab: Pick<BaseWorkspaceTab, "lifetime" | "pinnedByUser">
+): boolean {
+  return tab.lifetime === "global" && !tab.pinnedByUser
+}
 
 export function isTextFileTab(
   tab: FileWorkspaceTab

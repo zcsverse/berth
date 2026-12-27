@@ -35,6 +35,7 @@ const {
 const { createTrayIcon } = require("./tray-icon.cjs")
 const { createRendererLog } = require("./renderer-log.cjs")
 const { createLeaveGuard } = require("./leave-guard.cjs")
+const { retryFailedDevPage } = require("./dev-page-retry.cjs")
 const {
   createBrowserFeatures,
   initializeBrowserProcessUserAgent,
@@ -47,6 +48,7 @@ const {
   shouldInjectHostAuthHeader,
   createRenderCrashRecovery,
   buildAppMenuTemplate,
+  trackKeyTarget,
   createElectronUpdaterProvider,
   createUpdateController,
   registerPowerMonitorEvents,
@@ -55,6 +57,7 @@ const {
 } = require("./native-capabilities.cjs")
 
 const STARTED_AT = Date.now()
+const keyTarget = trackKeyTarget(app)
 const REPO_ROOT = path.resolve(__dirname, "..")
 
 // 在 app ready 前注册固定安全协议 berth-app://app/，确保打包静态模式 localStorage 来源稳定。
@@ -336,6 +339,8 @@ function buildAppMenu() {
   const template = buildAppMenuTemplate({
     platform: process.platform,
     onReload: () => triggerWindowReload(),
+    onBrowserShortcut: (shortcut) =>
+      Boolean(browserManager?.sendShortcut(keyTarget(), shortcut)),
     onToggleDevTools: () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.toggleDevTools()
@@ -412,6 +417,7 @@ function loadOptionalBrowserManager(win) {
             : null,
         isUrlAllowed: (url) => Boolean(browserManager?.isUrlAllowed(url)),
         onPopup: (wc) => browserManager?.attachPopup(wc),
+        onMediaGranted: (wc) => browserManager?.markMediaCapture(wc.id),
         locale: () => trayLocale,
       },
     })
@@ -422,6 +428,8 @@ function loadOptionalBrowserManager(win) {
       sendBrowserEvent,
       guestPreload: path.join(__dirname, "browser-guest-preload.cjs"),
       onGuestAttached: (wc) => browserFeatures.attachGuest(wc),
+      // 忘了关的网页不一直占内存；点回来按原地址重新加载
+      sleepPolicy: { enabled: true },
     })
   } catch (err) {
     process.stderr.write(
@@ -744,6 +752,7 @@ async function createMainWindow() {
     win.webContents.on("will-attach-webview", (event) => event.preventDefault())
   }
 
+  if (process.env.BERTH_RENDERER_URL) retryFailedDevPage(win, targetUrl)
   await win.loadURL(targetUrl)
 }
 

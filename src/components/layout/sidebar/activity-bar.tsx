@@ -17,6 +17,7 @@ import {
   pluginSidebarViewId,
   usePluginViewsStore,
 } from "@/lib/plugins/plugin-views"
+import { onDataChanged, PLUGINS_TOPIC } from "@/lib/data-watch"
 import { listenForEditorRenders } from "@/lib/plugins/plugin-embed"
 import { MaskIcon } from "@/components/layout/sidebar/sidebar-header"
 import { StatusBarAlerts } from "@/components/layout/status-bar/status-bar-alerts"
@@ -52,6 +53,10 @@ export function SidebarViewNav({ className }: { className?: string }) {
   useEffect(() => {
     if (!settingsActive) void loadPluginViews()
   }, [settingsActive, loadPluginViews])
+  useEffect(
+    () => onDataChanged(PLUGINS_TOPIC, () => void loadPluginViews()),
+    [loadPluginViews]
+  )
   // 插件编辑器的渲染请求（`berth.editor.render`）跟插件视图一起在主窗口就绪
   useEffect(listenForEditorRenders, [])
 

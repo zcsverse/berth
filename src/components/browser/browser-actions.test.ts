@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  browserAddressParts,
   looksLikeBrowserUrl,
   nextPlacementSeq,
   normalizeBrowserUrl,
@@ -133,5 +134,28 @@ describe("browser actions", () => {
     )
     expect(failed?.fileName).toBe("download")
     expect(failed?.state).toBe("failed")
+  })
+})
+
+describe("browserAddressParts", () => {
+  it("省掉协议、分出域名，只提醒传到别的机器上的明文网页", () => {
+    expect(browserAddressParts("https://a.com/")).toEqual({
+      host: "a.com",
+      rest: "",
+      insecure: false,
+    })
+    expect(browserAddressParts("http://a.com:8080/x?y#z")).toEqual({
+      host: "a.com:8080",
+      rest: "/x?y#z",
+      insecure: true,
+    })
+    expect(browserAddressParts("http://localhost:3000/")?.insecure).toBe(false)
+    expect(browserAddressParts("http://127.0.0.1:3000/")?.insecure).toBe(false)
+    // 冒充本机的域名照样提醒
+    expect(browserAddressParts("http://127.0.0.1.evil.com/")?.insecure).toBe(
+      true
+    )
+    expect(browserAddressParts("about:blank")).toBeNull()
+    expect(browserAddressParts("随便写的")).toBeNull()
   })
 })

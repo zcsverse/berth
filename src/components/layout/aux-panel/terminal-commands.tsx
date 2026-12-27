@@ -318,28 +318,37 @@ export function TerminalCommands({
                   </span>
                 </span>
               </button>
-              <div className="absolute inset-y-0 right-2 hidden items-center gap-0.5 group-focus-within:flex group-hover:flex">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-5 w-5 text-muted-foreground"
-                  onClick={() => setDraft({ ...item })}
-                  title={tTools("edit")}
-                  aria-label={`${tTools("edit")} ${item.name}`}
-                >
-                  <Pencil className="h-3 w-3" aria-hidden="true" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-5 w-5 text-muted-foreground hover:text-destructive"
-                  onClick={() => void remove(item)}
-                  title={tCommon("delete")}
-                  aria-label={`${tCommon("delete")} ${item.name}`}
-                >
-                  <Trash2 className="h-3 w-3" aria-hidden="true" />
-                </Button>
-              </div>
+              {item.readOnly ? null : (
+                <div className="absolute inset-y-0 right-2 hidden items-center gap-0.5 group-focus-within:flex group-hover:flex">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-5 w-5 text-muted-foreground"
+                    onClick={() =>
+                      setDraft({
+                        scope,
+                        id: item.id,
+                        name: item.name,
+                        content: item.content,
+                      })
+                    }
+                    title={tTools("edit")}
+                    aria-label={`${tTools("edit")} ${item.name}`}
+                  >
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-5 w-5 text-muted-foreground hover:text-destructive"
+                    onClick={() => void remove(item)}
+                    title={tCommon("delete")}
+                    aria-label={`${tCommon("delete")} ${item.name}`}
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                  </Button>
+                </div>
+              )}
             </li>
           )
         )}

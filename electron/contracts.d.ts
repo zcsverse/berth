@@ -236,6 +236,62 @@ export interface BerthDesktopBridge {
   }
 }
 
+/**
+ * 内置浏览器 `snapshot` 与 `fetch_rendered` action 返回结果。
+ * 编号（`e12`、`f1:e3`）是 click / fill / press_key / scroll / upload_file / screenshot 的 `selector`，写作 `@e12`；
+ * 同一标签里不重复使用，元素变了就报错要求重新 snapshot。
+ */
+export interface BrowserPageSnapshot {
+  url: string
+  title: string
+  text: string
+  links: { text: string; href: string }[]
+  inputs: {
+    tag: string
+    type: string
+    name: string
+    placeholder: string
+    ariaLabel: string
+  }[]
+  elements: BrowserPageElement[]
+  /** 看得见的 iframe，嵌套的也在这一层。 */
+  frames?: (Omit<BrowserPageSnapshot, "links" | "frames"> & { id: string })[]
+  /** 传 `structure: true` 才有；宿主据此写成文字版（`berth-core/src/reading/web.rs`），再以 `view` 给调用方。 */
+  structure?:
+    | {
+        /** 按先后排好，`depth` 是层级。 */
+        nodes: { depth: number; role?: string; name: string; ref?: string }[]
+        articles: { frame: string; url: string; markdown: string }[]
+        media: {
+          kind: "video" | "audio"
+          ref?: string
+          title: string
+          duration: number | null
+          live: boolean
+          position: number
+          paused: boolean
+          subtitles: { name: string; cues: [number, string][] } | null
+          otherSubtitles: string[]
+        }[]
+        selection: string
+        hidden: number
+        loading: boolean
+        unread: string[]
+      }
+    /** 标签里是 PDF：原文件存进宿主给的 `fileDir`，取不到就说明原因。 */
+    | { pdf: { path: string } | { error: string } }
+}
+
+export interface BrowserPageElement {
+  ref: string
+  role: string
+  text?: string
+  value?: string
+  placeholder?: string
+  href?: string
+  disabled?: true
+}
+
 /** 内置浏览器正文提取图片项 */
 export interface BrowserArticleImage {
   src: string

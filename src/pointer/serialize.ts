@@ -1,3 +1,4 @@
+import { hostPath } from "@/lib/transport/device"
 import {
   formatElementLocationLines,
   normalizeElementSpan,
@@ -8,12 +9,6 @@ import {
   type SourceRef,
   type SourceSpan,
 } from "./types"
-
-function fileNameFromPath(path: string): string {
-  const normalized = path.replace(/\\/g, "/")
-  const parts = normalized.split("/")
-  return parts[parts.length - 1] || path
-}
 
 function normalizeExcerpt(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/\s+$/g, "")
@@ -234,7 +229,7 @@ export function serializeSourcePlain(ref: SourceRef): string {
   if (!normalized) return ""
   const lines: string[] = []
   if (normalized.identity.type === "file") {
-    const path = normalized.identity.path
+    const path = hostPath(normalized.identity.path)
     const span = normalized.span
     if (span?.unit === "lines") {
       lines.push(
@@ -258,7 +253,7 @@ export function serializeSourcePlain(ref: SourceRef): string {
   } else if (normalized.identity.type === "terminal") {
     const title =
       normalized.identity.title?.trim() || normalized.identity.terminalId
-    const cwd = normalized.identity.cwd?.trim()
+    const cwd = hostPath(normalized.identity.cwd?.trim() ?? "")
     lines.push(cwd ? `Terminal: ${title} (${cwd})` : `Terminal: ${title}`)
     lines.push(`Backend: ${normalized.identity.backendInstanceId}`)
     const pane = normalized.identity.pane
@@ -275,31 +270,4 @@ export function serializeSourcePlain(ref: SourceRef): string {
   lines.push("---")
   lines.push(normalized.excerpt)
   return lines.join("\n")
-}
-
-export function sourceBadgeLabel(ref: SourceRef): string {
-  if (ref.identity.type === "url") {
-    return ref.identity.title?.trim() || ref.identity.url
-  }
-  if (ref.identity.type === "terminal") {
-    return ref.identity.title?.trim() || ref.identity.terminalId
-  }
-  const name = fileNameFromPath(ref.identity.path)
-  const span = ref.span
-  if (span?.unit === "lines") {
-    return span.start === span.end
-      ? `${name}:${span.start}`
-      : `${name}:${span.start}-${span.end}`
-  }
-  if (span?.unit === "page") {
-    return `${name}:p${span.page}`
-  }
-  if (span?.unit === "element") {
-    return `${name} · ${span.tagName}`
-  }
-  if (span?.unit === "office") {
-    const more = span.paths.length > 1 ? ` +${span.paths.length - 1}` : ""
-    return `${name} · ${span.paths[0]}${more}`
-  }
-  return name
 }

@@ -13,6 +13,7 @@ import {
   deviceSession,
   hasRemoteDevices,
   parseDeviceRef,
+  PREFIX,
   routeArgs,
   routeHeaders,
   subscribeDevice,
@@ -45,10 +46,12 @@ export {
   HUB_SYNC_CHANGE_EVENT,
   HUB_SYNC_STATUS_EVENT,
   MODEL_PROVIDERS_CHANGED_EVENT,
+  canConfigureHub,
   canWriteHubSync,
   canWriteTextLibrary,
   hasTextLibrary,
   getHubSessionKey,
+  hubAssetsState,
   hubSyncDeleteItem,
   hubSyncGetItem,
   hubSyncList,
@@ -58,9 +61,6 @@ export {
   hubSyncSetFolderShared,
   hubSyncStatus,
   isHubSyncConflict,
-  hubSyncApplyAsset,
-  hubSyncListLocalAssets,
-  hubSyncPublishAsset,
   isHubSyncNotConfiguredError,
   isHubSyncOfflineError,
   mergeCatalogSnapshotMonotonic,
@@ -70,21 +70,15 @@ export {
   subscribeHubSyncChanges,
   subscribeHubSyncStatus,
   subscribeModelProvidersChanged,
-  type ApplyHubAssetResult,
   type DeviceProjectBody,
   type DeviceProjectMeta,
-  type HubAssetKind,
+  type HubAssetsState,
   type HubSyncCatalogSyncedPayload,
   type HubSyncErrorCode,
   type HubSyncReadResult,
   type HubSyncStatus,
   type HubSyncWriteResult,
-  type LocalExpertAsset,
-  type LocalHubAssetsSnapshot,
-  type LocalPromptAsset,
-  type LocalSkillAsset,
   type ParsedHubSyncError,
-  type PublishHubAssetResult,
   type SyncConflict,
   type SyncItem,
   type SyncItemHeader,
@@ -167,7 +161,7 @@ export function withDeviceRouting(base: Transport): Transport {
     },
     async subscribe<T>(event: string, handler: (payload: T) => void) {
       // 按对方终端 id 订阅的事件（如 `terminal://exit/<id>`）只在那台设备上订。
-      const at = event.indexOf("berth-device://")
+      const at = event.indexOf(PREFIX)
       const ref = at < 0 ? null : parseDeviceRef(event.slice(at))
       const handle = handler as (payload: unknown) => void
       if (ref)

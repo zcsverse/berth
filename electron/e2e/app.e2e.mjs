@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process"
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -27,6 +28,7 @@ import { createInterface } from "node:readline"
 import { after, before, test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { _electron } from "playwright-core"
+import { isolatedEnv } from "./isolated-env.mjs"
 
 const electronDir =
   process.env.BERTH_E2E_SHELL ||
@@ -42,33 +44,6 @@ let server
 let pageUrl
 let secureServer
 let secureUrl
-
-function isolatedEnv() {
-  const env = {
-    PATH: process.env.PATH,
-    DISPLAY: process.env.DISPLAY,
-    XAUTHORITY: process.env.XAUTHORITY,
-    HOME: tmp,
-    BERTH_HOME: join(tmp, "home"),
-    BERTH_DATA_DIR: join(tmp, "data"),
-    BERTH_TMPDIR: join(tmp, "run"),
-    BERTH_GUI_ENDPOINT: join(tmp, "run", "gui.sock"),
-    XDG_CONFIG_HOME: join(tmp, "config"),
-    XDG_CACHE_HOME: join(tmp, "cache"),
-    XDG_DATA_HOME: join(tmp, "share"),
-    XDG_RUNTIME_DIR: join(tmp, "run"),
-  }
-  // 开发态宿主按 CARGO_TARGET_DIR 找；换前端产物 / 宿主二进制用 BERTH_STATIC_DIR / BERTH_HOST_BIN
-  for (const name of [
-    "CARGO_TARGET_DIR",
-    "BERTH_STATIC_DIR",
-    "BERTH_HOST_BIN",
-    "BERTH_RENDERER_URL",
-  ]) {
-    if (process.env[name]) env[name] = process.env[name]
-  }
-  return env
-}
 
 /** 界面上所有网页（<webview>）：地址、是否显示、位置。 */
 function guests() {
@@ -279,7 +254,7 @@ before(async () => {
       "--no-sandbox",
       "--enable-unsafe-swiftshader",
     ],
-    env: isolatedEnv(),
+    env: isolatedEnv(tmp),
     cwd: tmp,
     timeout: 60_000,
   })
@@ -466,6 +441,39 @@ test("网页贴住面板；地址历史与弹窗盖在网页上，网页照常�
     await page.keyboard.press("Escape")
     await dialog.waitFor({ state: "detached" })
   }
+})
+
+test("顶栏的菜单与页内查找盖在网页上，选了查找直接能打字", async () => {
+  const shot = (name) =>
+    process.env.BERTH_E2E_SHOT_BROWSER
+      ? page.screenshot({
+          path: `${process.env.BERTH_E2E_SHOT_BROWSER}-${name}.png`,
+        })
+      : null
+  await shot("bar")
+  await page.getByRole("button", { name: "More", exact: true }).last().click()
+  const item = page.getByRole("menuitem", { name: "Find in page" })
+  await item.waitFor()
+  await page.waitForTimeout(300)
+  const at = await item.boundingBox()
+  assert.equal(await topIsGuest(at.x + 20, at.y + at.height / 2), false)
+  await shot("menu")
+  // 缩放连点不关菜单
+  await page.getByRole("menuitem", { name: "Zoom in" }).click()
+  await page.getByRole("menuitem", { name: /Reset zoom 1[1-9]\d%/ }).click()
+  await page.getByRole("menuitem", { name: /Reset zoom 100%/ }).waitFor()
+  await item.click()
+
+  const find = page.getByRole("textbox", { name: "Find in page…" })
+  await find.waitFor()
+  await page.waitForTimeout(400)
+  await page.keyboard.type("hello")
+  assert.equal(await find.inputValue(), "hello")
+  const box = await find.boundingBox()
+  assert.equal(await topIsGuest(box.x + 20, box.y + box.height / 2), false)
+  await shot("find")
+  await page.keyboard.press("Escape")
+  await find.waitFor({ state: "detached" })
 })
 
 test("Agent 按键、滚动、选下拉项：跨域 iframe 里同样落在目标上（#22）", async () => {
@@ -917,6 +925,45 @@ test("网页密码：登录后保存、加密落盘、按网站填充；设置�
   await row.getByRole("button", { name: /^Delete/ }).click()
   await row.waitFor({ state: "detached" })
   assert.deepEqual(await command("list"), [])
+  await closeSettings()
+})
+
+test("设置里改 Agent 说明：看得到默认，写进共享目录，恢复后不留文件", async () => {
+  await page.getByRole("button", { name: "Open Settings" }).click()
+  await page.getByRole("tab", { name: "General" }).click()
+  const nav = page.getByRole("button", { name: "Agent instructions" })
+  await nav.click()
+  const guides = join(tmp, "home", "guides")
+  const read = (name) => readFileSync(join(guides, name), "utf8")
+
+  await page.getByRole("button", { name: "Every session" }).click()
+  await page.getByText("You are in a terminal inside Berth").waitFor()
+  await page.getByLabel("Every session, my text").fill("Answer in French.")
+  await page.getByRole("button", { name: "Save", exact: true }).click()
+  await page.getByRole("button", { name: "Every session Edited" }).waitFor()
+  assert.equal(read("guide.md"), "Answer in French.\n")
+
+  await page.getByRole("button", { name: "berth_office" }).click()
+  const office = page.getByLabel("berth_office, my text")
+  assert.match(await office.inputValue(), /^Change an existing/)
+  await office.fill("Only when I ask.")
+  await page.getByRole("button", { name: "Save", exact: true }).click()
+  await page.getByRole("button", { name: "berth_office Edited" }).waitFor()
+  assert.equal(read("tools.md"), "## berth_office\nOnly when I ask.\n")
+  if (process.env.BERTH_E2E_SHOT)
+    await page.screenshot({ path: process.env.BERTH_E2E_SHOT })
+
+  await app.evaluate(({ dialog }) => {
+    dialog.showMessageBox = async () => ({
+      response: 1,
+      checkboxChecked: false,
+    })
+  })
+  for (const name of ["Every session", "berth_office"]) {
+    await page.getByRole("button", { name: "Restore default" }).first().click()
+    await page.getByRole("button", { name, exact: true }).waitFor()
+  }
+  assert.deepEqual(readdirSync(guides), [])
   await closeSettings()
 })
 

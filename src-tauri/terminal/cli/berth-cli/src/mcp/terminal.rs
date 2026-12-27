@@ -661,23 +661,22 @@ pub(super) async fn send(args: &Value) -> Result<String, String> {
 }
 
 pub(super) fn definitions() -> Vec<Value> {
-    let target = json!({ "type": "string", "description": "Handle (`proj:3`, or `device/proj:3` on another device), pane number in this workspace (`3`), keywords (`dev`, `macmini claude`), or `other` when only one other terminal is running. Keywords are tried in this workspace first, then in all projects and devices. No match or several matches return the candidates." });
-    let device = json!({ "type": "string", "description": "Look only on this mesh device (name or node_id). Requires controller role." });
-    let grep = json!({ "type": "string", "description": "Case-insensitive regex; return only matching lines with context." });
-    let context = json!({ "type": "integer", "minimum": 0, "maximum": 20, "description": "Lines around each `grep` match (default 2)." });
+    let target = json!({ "type": "string", "description": "`project:3`, `device/project:3`, or keywords like `macmini claude`. If several match, you get the candidates." });
+    let device = json!({ "type": "string", "description": "Look only on this device." });
+    let grep = json!({ "type": "string", "description": "Regex; return only matching lines." });
+    let context = json!({ "type": "integer" });
     vec![
         json!({
             "name": "berth_terminal_capture",
-            "description": "Read recent output from a terminal. Use `grep` to hunt for errors, and `sinceSeq` with the `seq` of your previous read to get only what is new.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": target,
-                    "lines": { "type": "integer", "minimum": 1, "description": "Trailing lines to read (default 40)." },
+                    "lines": { "type": "integer", "description": "Default 40." },
                     "grep": grep,
                     "contextLines": context,
-                    "sinceSeq": { "type": "integer", "minimum": 0, "description": "`seq` from your previous read of this terminal; return only newer output." },
-                    "raw": { "type": "boolean", "description": "Keep blank lines and spinner frames (default false)." },
+                    "sinceSeq": { "type": "integer", "description": "`seq` of your previous read, to get only newer output." },
+                    "raw": { "type": "boolean", "description": "Keep blank lines and spinner frames." },
                     "device": device,
                 },
                 "required": ["target"]
@@ -685,20 +684,19 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "berth_terminal_send",
-            "description": "Send text and/or a key to another terminal. `text` is followed by Enter unless `enter` is false or `key` is given; multi-line text is pasted. Pass `waitMs` to wait for and return the new output. A result starting with \"Sent\" means the input was delivered, even if no output came back: do not send it again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": target,
-                    "text": { "type": "string", "description": "Text or command to type." },
-                    "enter": { "type": "boolean", "description": "Press Enter after `text` (default true)." },
-                    "key": { "type": "string", "description": "Named key to send after `text`, instead of Enter (e.g. C-c, Escape, Tab)." },
-                    "paste": { "type": "boolean", "description": "Use bracketed paste (default: only for multi-line text)." },
-                    "waitMs": { "type": "integer", "minimum": 0, "maximum": 15000, "description": "Wait up to this long for output to settle and return what is new." },
-                    "captureLines": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Trailing lines to look at when waiting (default 30)." },
+                    "text": { "type": "string" },
+                    "enter": { "type": "boolean" },
+                    "key": { "type": "string", "description": "e.g. C-c, Escape, Tab." },
+                    "paste": { "type": "boolean", "description": "Bracketed paste (default for multi-line text)." },
+                    "waitMs": { "type": "integer", "description": "Wait up to this long and return the new output." },
+                    "captureLines": { "type": "integer" },
                     "grep": grep,
                     "contextLines": context,
-                    "allowSelf": { "type": "boolean", "description": "Allow sending to your own terminal (default false)." },
+                    "allowSelf": { "type": "boolean", "description": "Allow your own terminal." },
                     "device": device,
                 },
                 "required": ["target"]

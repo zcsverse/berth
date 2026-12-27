@@ -110,6 +110,7 @@ vi.mock("@/components/editor/code-editor", () => ({
 }))
 
 import { HubSharedNoteViewer } from "./hub-shared-note-viewer"
+import { closeHubWorkspaceTab } from "./hub-workspace-tabs"
 
 const SAMPLE_DETAIL: SharedNoteDetail = {
   summary: {
@@ -156,6 +157,18 @@ describe("HubSharedNoteViewer", () => {
   afterEach(() => {
     vi.useRealTimers()
     cleanup()
+  })
+
+  it("笔记已被删除时关掉标签；读取失败不关", async () => {
+    loadNoteMock.mockRejectedValue(new Error("offline"))
+    const { unmount } = render(<HubSharedNoteViewer tab={SAMPLE_TAB} />)
+    await act(async () => {})
+    expect(closeHubWorkspaceTab).not.toHaveBeenCalled()
+    unmount()
+    loadNoteMock.mockResolvedValue(null)
+    render(<HubSharedNoteViewer tab={SAMPLE_TAB} />)
+    await act(async () => {})
+    expect(closeHubWorkspaceTab).toHaveBeenCalledWith(SAMPLE_TAB.id)
   })
 
   it("直接以 CodeEditor Live Preview 渲染笔记并保留顶部标题与元信息，停笔自动保存", async () => {

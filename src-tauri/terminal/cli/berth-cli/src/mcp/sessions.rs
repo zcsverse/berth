@@ -10,14 +10,14 @@ use crate::CliError;
 fn params() -> [(&'static str, &'static [&'static str], Value); 9] {
     let text = |about: &str| json!({ "type": "string", "description": about });
     [
-        ("query", &["find"], text("words that appear in the same message or call; omit to list the newest sessions.")),
-        ("tool", &["find"], text("only sessions that called this tool (part of its name).")),
-        ("project", &["find"], text("project name, ID or path; default all.")),
-        ("since", &["find"], text("last active at or after `14:32`, `2026-12-23` or RFC 3339.")),
-        ("until", &["find"], text("last active before this; also continues an unfinished search.")),
+        ("query", &["find"], text("words in the same message or call; omit for the newest.")),
+        ("tool", &["find"], text("called this tool.")),
+        ("project", &["find"], text("name or path; default all.")),
+        ("since", &["find"], text("`14:32`, `2026-12-23` or RFC 3339.")),
+        ("until", &["find"], text("same; also continues an unfinished search.")),
         ("limit", &["find"], json!({ "type": "integer", "minimum": 1, "maximum": 50, "description": format!("default {FIND_LIMIT}.") })),
-        ("agent", &["find", "open", "usage"], text("agent id, e.g. `claude`, `codex`.")),
-        ("session", &["open", "usage"], text("session id from find; usage defaults to your own session.")),
+        ("agent", &["find", "open", "usage"], text("e.g. `claude`, `codex`.")),
+        ("session", &["open", "usage"], text("id from find; for usage, default your own.")),
         ("action", ACTIONS, json!({ "type": "string", "enum": ACTIONS })),
     ]
 }
@@ -36,7 +36,6 @@ pub(super) fn definition() -> Value {
         .collect();
     json!({
         "name": "berth_sessions",
-        "description": "Use when the user asks what an agent did or why it did something badly, or wants past sessions found, reviewed or summarized. Covers every agent and project on this machine, running sessions included; do not trust an agent's own summary or parse session files yourself. {\"action\":\"find\"} lists the newest sessions, {\"action\":\"find\",\"query\":\"words\"} searches them; {\"action\":\"open\",\"session\":\"<id>\"} returns one session organized for reading in full: a short one whole, a long one as an index of turns plus dialogue files that carry each call's change, command, result and errors. {\"action\":\"usage\"} reports your own running session, or the given one: account or API it runs on, context used, tokens so far and which tools fill the context.",
         "inputSchema": { "type": "object", "properties": properties, "required": ["action"] }
     })
 }

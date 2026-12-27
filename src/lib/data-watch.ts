@@ -11,6 +11,12 @@ const listeners = new Map<string, Set<() => void>>()
 let unlisten: Promise<() => void> | null = null
 
 export const pluginTopic = (plugin: string) => `plugin:${plugin}`
+/** 本机的插件从 Hub 同步后有变化。 */
+export const PLUGINS_TOPIC = "plugins"
+/** 本机的专家、提示词、Skill、MCP 与 Hub 对齐后有变化，或共享状态变了。 */
+export const EXPERTS_TOPIC = "experts"
+/** 哪些知识库原件没传到 Hub 有变化。 */
+export const KNOWLEDGE_FILES_TOPIC = "knowledge-files"
 export const PERSONAL_TODOS_TOPIC = "personal:todos"
 export const GLOBAL_THREADS_TOPIC = "global:threads"
 

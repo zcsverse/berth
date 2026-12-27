@@ -8,8 +8,15 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type SyntheticEvent,
   type ReactNode,
 } from "react"
+import {
+  selectOne,
+  selectRange,
+  toggleSelected,
+  withoutNested,
+} from "@/lib/files/file-tree-selection"
 import { startFileDrag } from "@/lib/platform"
 import { subscribeDesktopFileDrop } from "@/lib/desktop/platform"
 import {
@@ -36,7 +43,7 @@ import {
   treeDropOverAt,
 } from "@/hooks/workspace/file-tree-pane-drop"
 import {
-  copyEntryToClipboard,
+  copyEntriesToClipboard,
   usePasteFileTreeEntry,
 } from "@/hooks/workspace/use-paste-file-tree-entry"
 import {
@@ -118,7 +125,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { joinFsPath } from "@/lib/files/path-utils"
 import { pullDeviceFile, transferInto } from "@/lib/devices"
-import { deviceOf, parseDeviceRef } from "@/lib/transport/device"
+import { deviceOf, hostPath, parseDeviceRef } from "@/lib/transport/device"
 import {
   invalidateGitFolderCache,
   loadCachedGitStatus,
@@ -134,15 +141,19 @@ import {
   parentDir,
   prefixFileTreeNodePaths,
 } from "@/components/layout/file-tree/path-utils"
+import { gitDirStatuses } from "@/components/layout/file-tree/git-file-state"
 import { fileTreeStateCache } from "@/components/layout/file-tree/file-tree-state-cache"
 import {
+  copyPathToClipboard,
   DropDirContext,
+  TreeMultiSelectionContext,
   compactDragImagePng,
   NewEntryMenuItem,
   PasteMenuItem,
   RenderNode,
   applyCompactDragImage,
   type FileActionTarget,
+  type TreeMultiSelection,
   type TreeDndHandlers,
 } from "@/components/layout/file-tree/file-tree-node"
 import {
@@ -340,8 +351,13 @@ export function FileTreeTab({
     )
     return active?.path ?? null
   })
-  const { closeFileTab, openBranchDiff, openFilePreview, openWorkingTreeDiff } =
-    useWorkspaceRuntimeActions()
+  const {
+    closeFileTab,
+    handleFilesMissing,
+    openBranchDiff,
+    openFilePreview,
+    openWorkingTreeDiff,
+  } = useWorkspaceRuntimeActions()
   // File tab paths are absolute; the tree's node paths are relative to
   // THIS panel's folder — derive the relative form (undefined when the
   // active file lives outside this folder, which correctly unselects).
@@ -360,8 +376,12 @@ export function FileTreeTab({
   // selection highlight so a clicked directory looks focused too — the active
   // *file* alone (selectedTreePath) can't, since directories are never opened.
   // Kept in sync with the externally-active file by the effect below.
-  const [focusedTreePath, setFocusedTreePath] = useState<string | undefined>(
-    undefined
+  const [treeSelection, setTreeSelection] = useState(() => selectOne(undefined))
+  const focusedTreePath = treeSelection.focused
+  /** 只选中这一行，多选随之取消。 */
+  const setFocusedTreePath = useCallback(
+    (path: string | undefined) => setTreeSelection(selectOne(path)),
+    []
   )
   // The tree's single roving-focus host. Keyboard navigation keeps DOM focus
   // here — not on individual rows, which unmount on lazy-load / git refresh and
@@ -383,9 +403,7 @@ export function FileTreeTab({
   const [createKind, setCreateKind] = useState<"file" | "dir">("file")
   const [createName, setCreateName] = useState("")
   const [creating, setCreating] = useState(false)
-  const [deleteTarget, setDeleteTarget] = useState<FileActionTarget | null>(
-    null
-  )
+  const [deleteTargets, setDeleteTargets] = useState<FileActionTarget[]>([])
   const [deleting, setDeleting] = useState(false)
   const [rollbackTarget, setRollbackTarget] = useState<FileActionTarget | null>(
     null
@@ -524,7 +542,14 @@ export function FileTreeTab({
   // by handleTreeSelect survives until the active file next changes. Keyed on
   // folder?.path too, so a folder switch re-derives (or clears) focus.
   useEffect(() => {
-    setFocusedTreePath(selectedTreePath)
+    // 刚点开的文件加载好才成为当前文件，这期间加选的不能丢
+    setTreeSelection((prev) =>
+      selectedTreePath !== undefined &&
+      prev.paths.size > 1 &&
+      prev.paths.has(selectedTreePath)
+        ? prev
+        : selectOne(selectedTreePath)
+    )
   }, [selectedTreePath, folder?.path])
 
   // Handle pending reveal path: expand all ancestor directories once tree is loaded
@@ -846,22 +871,10 @@ export function FileTreeTab({
     filePathSetRef.current = filePathSet
   }, [filePathSet])
 
-  const gitChangedDirPaths = useMemo(() => {
-    const dirs = new Set<string>()
-    for (const filePath of gitStatusByPath.keys()) {
-      let current = filePath
-      // Walk up the path collecting all parent directories
-      while (true) {
-        const slashIdx = current.lastIndexOf("/")
-        const backslashIdx = current.lastIndexOf("\\")
-        const splitIdx = Math.max(slashIdx, backslashIdx)
-        if (splitIdx <= 0) break
-        current = current.slice(0, splitIdx)
-        dirs.add(current)
-      }
-    }
-    return dirs
-  }, [gitStatusByPath])
+  const gitStatusByDir = useMemo(
+    () => gitDirStatuses(gitStatusByPath),
+    [gitStatusByPath]
+  )
 
   // Directories that are entirely untracked (from git status -unormal)
   const untrackedDirPaths = useMemo(() => {
@@ -877,8 +890,31 @@ export function FileTreeTab({
     return dirs
   }, [gitStatusByPath, dirChildrenByPath])
 
+  // ─── File-tree keyboard navigation (IDEA-style project tree) ───
+  // Flatten what is actually on screen (root + descendants of expanded dirs) so
+  // arrow keys can move by visible row.
+  const visibleTreeRows = useMemo(
+    () => buildVisibleTreeRows(nodes, expandedPaths),
+    [nodes, expandedPaths]
+  )
+
   const handleTreeSelect = useCallback(
-    (path: string) => {
+    (path: string, event?: SyntheticEvent) => {
+      const click = event?.nativeEvent
+      if (
+        click instanceof MouseEvent &&
+        (click.shiftKey || click.ctrlKey || click.metaKey)
+      ) {
+        // 加选、连选只选中：不打开文件，也不展开目录
+        event?.preventDefault()
+        treeContainerRef.current?.focus({ preventScroll: true })
+        setTreeSelection((prev) =>
+          click.shiftKey
+            ? selectRange(prev, visibleTreeRows, path)
+            : toggleSelected(prev, path)
+        )
+        return
+      }
       // Focus any clicked row (file or directory); only files open a preview.
       setFocusedTreePath(path)
       // Home keyboard focus to the stable container so arrow keys work right
@@ -890,7 +926,13 @@ export function FileTreeTab({
       // 手机上盖住主区的面板由运行时打开文件时收起（revealMainArea）。
       void openFilePreview(path, { folderId })
     },
-    [filePathSet, folderId, openFilePreview]
+    [
+      filePathSet,
+      folderId,
+      openFilePreview,
+      setFocusedTreePath,
+      visibleTreeRows,
+    ]
   )
 
   const handleFileSearchSelect = useCallback(
@@ -919,14 +961,6 @@ export function FileTreeTab({
     ]
   )
 
-  // ─── File-tree keyboard navigation (IDEA-style project tree) ───
-  // Flatten what is actually on screen (root + descendants of expanded dirs) so
-  // arrow keys can move by visible row.
-  const visibleTreeRows = useMemo(
-    () => buildVisibleTreeRows(nodes, expandedPaths),
-    [nodes, expandedPaths]
-  )
-
   useEffect(() => {
     const target = revealTargetRef.current
     if (!target || !visibleTreeRows.some((row) => row.path === target)) return
@@ -935,7 +969,7 @@ export function FileTreeTab({
     treeContainerRef.current
       ?.querySelector(`[data-tree-row-path="${CSS.escape(target)}"]`)
       ?.scrollIntoView({ block: "nearest" })
-  }, [visibleTreeRows])
+  }, [setFocusedTreePath, visibleTreeRows])
 
   const expandTreePath = useCallback((path: string) => {
     setExpandedPaths((prev) => {
@@ -964,8 +998,7 @@ export function FileTreeTab({
     })
   }, [])
 
-  const focusTreeRow = useCallback((path: string) => {
-    setFocusedTreePath(path)
+  const scrollToTreeRow = useCallback((path: string) => {
     treeContainerRef.current?.focus({ preventScroll: true })
     // Navigation only ever lands on an already-mounted visible row, so scroll it
     // into view synchronously against the current DOM.
@@ -975,18 +1008,62 @@ export function FileTreeTab({
     row?.scrollIntoView({ block: "nearest" })
   }, [])
 
-  const handleCopyEntry = useCallback(
-    (target: FileActionTarget) => {
-      if (!folder?.path) return
-      copyEntryToClipboard({
-        absPath: joinFsPath(folder.path, target.path),
-        name: target.name,
-        kind: target.kind,
-      })
-      toast.success(t("toasts.copied", { name: target.name }))
+  const focusTreeRow = useCallback(
+    (path: string) => {
+      setFocusedTreePath(path)
+      scrollToTreeRow(path)
+    },
+    [scrollToTreeRow, setFocusedTreePath]
+  )
+
+  const handleCopyEntries = useCallback(
+    (targets: FileActionTarget[]) => {
+      const root = folder?.path
+      if (!root || targets.length === 0) return
+      copyEntriesToClipboard(
+        targets.map((target) => ({
+          absPath: joinFsPath(root, target.path),
+          name: target.name,
+          kind: target.kind,
+        }))
+      )
+      toast.success(
+        targets.length === 1
+          ? t("toasts.copied", { name: targets[0].name })
+          : t("toasts.copiedCount", { count: targets.length })
+      )
     },
     [folder?.path, t]
   )
+
+  // 只算看得见的：收起目录后，里面选过的不参与任何操作
+  const selectedEntries = useMemo<FileActionTarget[]>(
+    () =>
+      visibleTreeRows
+        .filter((row) => treeSelection.paths.has(row.path))
+        .map(({ kind, path }) => ({
+          kind,
+          path,
+          name: path.split("/").pop() ?? path,
+        })),
+    [treeSelection.paths, visibleTreeRows]
+  )
+  const multiSelection = useMemo<TreeMultiSelection | null>(() => {
+    const root = folder?.path
+    if (!root || selectedEntries.length < 2) return null
+    const targets = withoutNested(selectedEntries)
+    return {
+      paths: new Set(selectedEntries.map(({ path }) => path)),
+      count: targets.length,
+      onCopy: () => handleCopyEntries(targets),
+      onCopyPaths: () =>
+        void copyPathToClipboard(
+          selectedEntries.map(({ path }) => joinFsPath(root, path)),
+          t("toasts.copyPathFailed")
+        ),
+      onDelete: () => setDeleteTargets(targets),
+    }
+  }, [folder?.path, handleCopyEntries, selectedEntries, t])
 
   const pasteEntry = usePasteFileTreeEntry()
   const handlePasteInto = useCallback(
@@ -1001,7 +1078,7 @@ export function FileTreeTab({
         void fetchTree()
       })
     },
-    [fetchTree, folder?.path, pasteEntry]
+    [fetchTree, folder?.path, pasteEntry, setFocusedTreePath]
   )
 
   const handleTreeKeyDown = useCallback(
@@ -1016,19 +1093,20 @@ export function FileTreeTab({
           (item) => item.path === focusedTreePath
         )
         if (event.key === "c") {
-          if (!row) return
+          if (selectedEntries.length === 0) return
           event.preventDefault()
-          handleCopyEntry({
-            kind: row.kind,
-            path: row.path,
-            name: row.path.split("/").pop() ?? row.path,
-          })
+          handleCopyEntries(withoutNested(selectedEntries))
         } else {
           event.preventDefault()
           handlePasteInto(
             !row ? "" : row.kind === "dir" ? row.path : parentDir(row.path)
           )
         }
+        return
+      }
+      if (event.key === "Escape" && multiSelection) {
+        event.preventDefault()
+        setFocusedTreePath(focusedTreePath)
         return
       }
       const action = resolveTreeKeyboardAction(
@@ -1041,7 +1119,12 @@ export function FileTreeTab({
       event.preventDefault()
       switch (action.kind) {
         case "focus":
-          focusTreeRow(action.path)
+          if (event.shiftKey) {
+            setTreeSelection((prev) =>
+              selectRange(prev, visibleTreeRows, action.path)
+            )
+            scrollToTreeRow(action.path)
+          } else focusTreeRow(action.path)
           break
         case "expand":
           expandTreePath(action.path)
@@ -1071,8 +1154,12 @@ export function FileTreeTab({
       toggleTreePath,
       folderId,
       openFilePreview,
-      handleCopyEntry,
+      handleCopyEntries,
       handlePasteInto,
+      multiSelection,
+      scrollToTreeRow,
+      selectedEntries,
+      setFocusedTreePath,
     ]
   )
 
@@ -1215,7 +1302,7 @@ export function FileTreeTab({
       // this survives the whole drag.
       setFocusedTreePath(node.path)
     },
-    [dragDeviceFileOut, folder?.path]
+    [dragDeviceFileOut, folder?.path, setFocusedTreePath]
   )
 
   const onEntryDragEnd = useCallback(() => {
@@ -1242,8 +1329,7 @@ export function FileTreeTab({
       if (!rootPath) return
       const absPath = joinFsPath(rootPath, relPath)
       if (over.action === "paste") {
-        const path = parseDeviceRef(absPath)?.value ?? absPath
-        if (!(await pastePathsIntoPane(over.pane, [path]))) {
+        if (!(await pastePathsIntoPane(over.pane, [hostPath(absPath)]))) {
           toast.error(t("toasts.dropPathFailed"))
         }
         return
@@ -1472,7 +1558,7 @@ export function FileTreeTab({
   }, [])
 
   const handleRequestDelete = useCallback((target: FileActionTarget) => {
-    setDeleteTarget(target)
+    setDeleteTargets([target])
   }, [])
 
   const resetDirectoryGitActionDialog = useCallback(() => {
@@ -1494,7 +1580,7 @@ export function FileTreeTab({
     loadGenRef.current++
     setRenameTarget(null)
     setCreateParentPath(null)
-    setDeleteTarget(null)
+    setDeleteTargets([])
     setRollbackTarget(null)
     setCompareTarget(null)
     // Also drop the loaded branch list so a compare dialog reopened under the
@@ -1946,33 +2032,25 @@ export function FileTreeTab({
   }, [closeFileTab, fetchTree, folder?.path, renameTarget, renameValue, t])
 
   const handleDeleteConfirm = useCallback(async () => {
-    if (!folder?.path || !deleteTarget) return
+    if (!folder?.path || deleteTargets.length === 0) return
     setDeleting(true)
-    try {
-      await deleteFileTreeEntry(folder.path, deleteTarget.path)
-      const targetAbs = joinFsPath(folder.path, deleteTarget.path)
-      const tabsToClose = useWorkspaceFileStore
-        .getState()
-        .fileTabs.filter(
-          (tab) =>
-            tab.kind === "file" &&
-            tab.path &&
-            (deleteTarget.kind === "dir"
-              ? tab.path === targetAbs || tab.path.startsWith(`${targetAbs}/`)
-              : tab.path === targetAbs)
-        )
-      for (const tab of tabsToClose) {
-        void closeFileTab(tab.id)
+    let deleted = 0
+    for (const target of deleteTargets) {
+      try {
+        await deleteFileTreeEntry(folder.path, target.path)
+        const targetAbs = joinFsPath(folder.path, target.path)
+        handleFilesMissing([targetAbs])
+        deleted += 1
+      } catch (error) {
+        toast.error(t("toasts.deleteFailed"), {
+          description: `${target.name}: ${toErrorMessage(error)}`,
+        })
       }
-      setDeleteTarget(null)
-      await fetchTree()
-    } catch (error) {
-      const message = toErrorMessage(error)
-      toast.error(t("toasts.deleteFailed"), { description: message })
-    } finally {
-      setDeleting(false)
     }
-  }, [closeFileTab, deleteTarget, fetchTree, folder?.path, t])
+    setDeleteTargets([])
+    setDeleting(false)
+    if (deleted > 0) await fetchTree()
+  }, [deleteTargets, fetchTree, folder?.path, handleFilesMissing, t])
 
   const handleRollbackConfirm = useCallback(async () => {
     if (!folder?.path || !rollbackTarget) return
@@ -2221,6 +2299,7 @@ export function FileTreeTab({
             <FileTree
               key={folder?.path ?? "file-tree-empty"}
               ref={treeContainerRef}
+              data-file-tree-root={folder?.path}
               keyboardNavigation
               onKeyDown={handleTreeKeyDown}
               className={cn(
@@ -2231,7 +2310,22 @@ export function FileTreeTab({
               expanded={expandedPaths}
               onExpandedChange={setExpandedPaths}
               selectedPath={focusedTreePath}
+              selectedPaths={treeSelection.paths}
               onSelect={handleTreeSelect}
+              onContextMenuCapture={(event) => {
+                // 在多选之外的行上右键：改为只选中那一行
+                const row = (event.target as Element).closest(
+                  '[role="treeitem"]'
+                )
+                if (row?.getAttribute("aria-selected") !== "false") return
+                if (!multiSelection) return
+                const at = row.matches("[data-tree-row-path]")
+                  ? row
+                  : row.querySelector("[data-tree-row-path]")
+                setFocusedTreePath(
+                  at?.getAttribute("data-tree-row-path") ?? undefined
+                )
+              }}
               data-tree-drop-dir=""
               onContextMenu={(event) => {
                 // 菜单键 / Shift+F10：焦点在容器上，转给键盘选中的那一行
@@ -2285,44 +2379,46 @@ export function FileTreeTab({
             >
               {folder?.path && (
                 <DropDirContext.Provider value={dropDir}>
-                  {nodes.map((node) => (
-                    <RenderNode
-                      key={node.path}
-                      node={node}
-                      expandedPaths={expandedPaths}
-                      workspacePath={folder.path}
-                      dnd={treeDndValue}
-                      gitEnabled={gitEnabled}
-                      gitStatusByPath={gitStatusByPath}
-                      gitChangedDirPaths={gitChangedDirPaths}
-                      untrackedDirPaths={untrackedDirPaths}
-                      gitSubmodulePaths={gitSubmodulePaths}
-                      ancestorGitignoreIgnored={false}
-                      ancestorUntracked={false}
-                      onOpenFileDiff={(path) => {
-                        if (folderId == null) return
-                        void openWorkingTreeDiff(path, { folderId })
-                      }}
-                      onOpenDirDiff={(path) => {
-                        if (folderId == null) return
-                        void openWorkingTreeDiff(path, {
-                          mode: "overview",
-                          folderId,
-                        })
-                      }}
-                      onRequestCompareWithBranch={
-                        handleRequestCompareWithBranch
-                      }
-                      onRequestRollback={handleRequestRollback}
-                      onOpenDirInTerminal={handleOpenDirInTerminal}
-                      onRequestCreate={handleRequestCreate}
-                      onRequestAddToVcs={handleAddToVcs}
-                      onRequestRename={handleRequestRename}
-                      onRequestDelete={handleRequestDelete}
-                      onCopyEntry={handleCopyEntry}
-                      onPasteInto={handlePasteInto}
-                    />
-                  ))}
+                  <TreeMultiSelectionContext.Provider value={multiSelection}>
+                    {nodes.map((node) => (
+                      <RenderNode
+                        key={node.path}
+                        node={node}
+                        expandedPaths={expandedPaths}
+                        workspacePath={folder.path}
+                        dnd={treeDndValue}
+                        gitEnabled={gitEnabled}
+                        gitStatusByPath={gitStatusByPath}
+                        gitStatusByDir={gitStatusByDir}
+                        untrackedDirPaths={untrackedDirPaths}
+                        gitSubmodulePaths={gitSubmodulePaths}
+                        ancestorGitignoreIgnored={false}
+                        ancestorUntracked={false}
+                        onOpenFileDiff={(path) => {
+                          if (folderId == null) return
+                          void openWorkingTreeDiff(path, { folderId })
+                        }}
+                        onOpenDirDiff={(path) => {
+                          if (folderId == null) return
+                          void openWorkingTreeDiff(path, {
+                            mode: "overview",
+                            folderId,
+                          })
+                        }}
+                        onRequestCompareWithBranch={
+                          handleRequestCompareWithBranch
+                        }
+                        onRequestRollback={handleRequestRollback}
+                        onOpenDirInTerminal={handleOpenDirInTerminal}
+                        onRequestCreate={handleRequestCreate}
+                        onRequestAddToVcs={handleAddToVcs}
+                        onRequestRename={handleRequestRename}
+                        onRequestDelete={handleRequestDelete}
+                        onCopyEntry={(target) => handleCopyEntries([target])}
+                        onPasteInto={handlePasteInto}
+                      />
+                    ))}
+                  </TreeMultiSelectionContext.Provider>
                 </DropDirContext.Provider>
               )}
             </FileTree>
@@ -2828,26 +2924,37 @@ export function FileTreeTab({
       </Dialog>
 
       <AlertDialog
-        open={Boolean(deleteTarget)}
+        open={deleteTargets.length > 0}
         onOpenChange={(open) => {
           if (open) return
-          setDeleteTarget(null)
+          setDeleteTargets([])
         }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("deleteConfirm.title")}</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteTarget
-                ? t("deleteConfirm.descriptionWithTarget", {
-                    kind:
-                      deleteTarget.kind === "dir"
-                        ? t("deleteConfirm.kindDirectory")
-                        : t("deleteConfirm.kindFile"),
-                    name: deleteTarget.name,
+              {deleteTargets.length > 1
+                ? t("deleteConfirm.descriptionCount", {
+                    count: deleteTargets.length,
                   })
-                : t("deleteConfirm.descriptionFallback")}
+                : deleteTargets[0]
+                  ? t("deleteConfirm.descriptionWithTarget", {
+                      kind:
+                        deleteTargets[0].kind === "dir"
+                          ? t("deleteConfirm.kindDirectory")
+                          : t("deleteConfirm.kindFile"),
+                      name: deleteTargets[0].name,
+                    })
+                  : t("deleteConfirm.descriptionFallback")}
             </AlertDialogDescription>
+            {deleteTargets.length > 1 && (
+              <ul className="max-h-48 overflow-y-auto text-left text-sm break-all">
+                {deleteTargets.map(({ path }) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>

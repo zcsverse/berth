@@ -12,6 +12,17 @@ const NUL_IN_TEMPLATE = {
     "模板字符串里的 NUL 写 \\u0000，不写 \\0 / \\x00（SWC 会压成非法 \\00）。",
 }
 
+// “在哪台设备上”只由 src/lib/transport/device.ts 编解码、路径只由 src/lib/files/file-open-target.ts 拼：
+// 手拼设备前缀或 `file://` 会把其他设备的路径拆坏（#36）。
+const HAND_MADE_PATHS = [
+  "Literal[value=/berth-device:\\/\\//]",
+  "TemplateElement[value.raw=/(berth-device|file):\\/\\//]",
+].map((selector) => ({
+  selector,
+  message:
+    "设备身份用 src/lib/transport/device.ts 的函数，本地路径用 src/lib/files/file-open-target.ts，不手拼前缀。",
+}))
+
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
@@ -91,7 +102,7 @@ const eslintConfig = defineConfig([
           message: "调后端走 src/lib/transport/，不直接 fetch。",
         },
       ],
-      "no-restricted-syntax": ["error", NUL_IN_TEMPLATE],
+      "no-restricted-syntax": ["error", NUL_IN_TEMPLATE, ...HAND_MADE_PATHS],
     },
   },
   {
@@ -106,10 +117,12 @@ const eslintConfig = defineConfig([
       "src/components/conversations/**",
       "src/components/sidebar/**",
     ],
+    ignores: ["src/**/*.test.{ts,tsx}"],
     rules: {
       "no-restricted-syntax": [
         "error",
         NUL_IN_TEMPLATE,
+        ...HAND_MADE_PATHS,
         {
           selector: "CallExpression[callee.name='useWorkspaceContext']",
           message:

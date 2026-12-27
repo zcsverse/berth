@@ -60,17 +60,12 @@ vi.mock("@/lib/notify", () => ({
   },
 }))
 
-vi.mock("@/hooks/use-send-to-agent", () => ({
-  useSendToAgent: () => ({ send: vi.fn(async () => {}) }),
-}))
-
 vi.mock("@/contexts/settings-workspace-context", () => ({
   useSettingsWorkspace: () => ({ isActive: false }),
 }))
 
 vi.mock("@/components/files/file-viewer-runtime", () => ({
   FILE_TOOLBAR_BUTTON: "toolbar-btn",
-  FileTabButton: () => null,
   FileViewerToolbar: ({ children }: { children?: React.ReactNode }) => (
     <div>{children}</div>
   ),
@@ -213,6 +208,57 @@ describe("BrowserWorkspaceView 文档上下文同步", () => {
     mocks.remote = true
     view.rerender(<BrowserWorkspaceView tab={tab} visible active />)
     expect(screen.queryByRole("button", { name: "saveToSource" })).toBeNull()
+  })
+
+  it("地址栏平时只突出域名，没提交的输入不留着", async () => {
+    const tab = makeBrowserTab({ url: "http://example.com/guide?a=1" })
+    const view = render(<BrowserWorkspaceView tab={tab} visible active />)
+    const shown = () => view.container.querySelector("[data-browser-address]")
+    expect(shown()?.textContent).toBe("example.com/guide?a=1")
+    expect(screen.getByRole("img", { name: "notSecure" })).toBeTruthy()
+
+    const input = screen.getByRole("textbox")
+    fireEvent.focus(input)
+    expect(shown()).toBeNull()
+    fireEvent.change(input, { target: { value: "https://bank.example" } })
+    fireEvent.blur(input)
+    expect(shown()?.textContent).toBe("example.com/guide?a=1")
+  })
+
+  it("切到别的窗口再回来，地址栏输到一半的还在", () => {
+    render(<BrowserWorkspaceView tab={makeBrowserTab()} visible active />)
+    const input = screen.getByRole<HTMLInputElement>("textbox")
+    act(() => input.focus())
+    fireEvent.change(input, { target: { value: "half-typed" } })
+    // 窗口失焦：派发 blur，但 activeElement 不变
+    fireEvent.blur(input)
+    fireEvent.focus(input)
+    expect(input.value).toBe("half-typed")
+    act(() => input.blur())
+    expect(input.value).toBe("https://example.com/guide")
+  })
+
+  it("焦点在网页里时，主进程转来的快捷键只作用于那个标签", async () => {
+    render(<BrowserWorkspaceView tab={makeBrowserTab()} visible active />)
+    await act(async () => {})
+    const send = (tabId: string, shortcut: string) =>
+      act(() => mocks.emit("browser://shortcut", { tabId, shortcut }))
+    const did = (action: string) =>
+      mocks.browserAction.mock.calls.some(([args]) => args.action === action)
+    send("browser:other", "reload")
+    expect(did("reload")).toBe(false)
+    send("browser:tab-1", "reload")
+    expect(did("reload")).toBe(true)
+    send("browser:tab-1", "devtools")
+    expect(did("devtools")).toBe(true)
+    send("browser:tab-1", "find")
+    expect(
+      screen.getByRole("textbox", { name: "findPlaceholder" })
+    ).toBeTruthy()
+    send("browser:tab-1", "address")
+    expect(document.activeElement).toBe(
+      screen.getByRole("textbox", { name: "addressPlaceholder" })
+    )
   })
 
   it("可见但失去 active（切项目 / 分屏点另一侧）时网页与地址栏仍显示", async () => {

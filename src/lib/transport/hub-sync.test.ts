@@ -15,15 +15,14 @@ import {
   HUB_SYNC_CATALOG_SYNCED_EVENT,
   HUB_SYNC_CHANGE_EVENT,
   HUB_SYNC_STATUS_EVENT,
+  canConfigureHub,
   canWriteHubSync,
   getHubSessionKey,
-  hubSyncApplyAsset,
+  hubAssetsState,
   hubSyncDeleteItem,
   hubSyncGetItem,
   hubSyncImportLocalAssets,
   hubSyncList,
-  hubSyncListLocalAssets,
-  hubSyncPublishAsset,
   hubSyncPutItem,
   hubSyncRefresh,
   hubSyncStatus,
@@ -154,56 +153,9 @@ describe("hub-sync transport facade", () => {
     await hubSyncRefresh()
     expect(mockCall).toHaveBeenLastCalledWith("hub_sync_refresh")
 
-    mockCall.mockResolvedValueOnce({ experts: [], prompts: [], skills: [] })
-    await hubSyncListLocalAssets()
-    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list_local_assets")
-
-    mockCall.mockResolvedValueOnce({
-      writeResult: {
-        status: "applied",
-        header: {
-          kind: "expert",
-          id: "reviewer",
-          revision: 1,
-          seq: 15,
-          meta: { name: "Reviewer" },
-          updated_at: 1700000002000,
-          updated_by: "node-a",
-          deleted: false,
-        },
-      },
-      bundledSkillsPublished: ["code-review"],
-      bundledSkillsSkipped: [],
-    })
-    await hubSyncPublishAsset({
-      assetKind: "expert",
-      id: "reviewer",
-      baseRev: 0,
-      includeSkills: false,
-    })
-    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_publish_asset", {
-      assetKind: "expert",
-      id: "reviewer",
-      baseRev: 0,
-      includeSkills: false,
-    })
-
-    mockCall.mockResolvedValueOnce({
-      assetKind: "prompt",
-      id: "collab-lead",
-      writtenFiles: ["prompts/collab-lead.md"],
-      appliedSkills: [],
-      skippedSkills: [],
-    })
-    await hubSyncApplyAsset({
-      assetKind: "prompt",
-      id: "collab-lead",
-    })
-    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_apply_asset", {
-      assetKind: "prompt",
-      id: "collab-lead",
-      includeSkills: true,
-    })
+    mockCall.mockResolvedValueOnce({ canEdit: true, shared: [], problems: {} })
+    await hubAssetsState()
+    expect(mockCall).toHaveBeenLastCalledWith("hub_assets_state")
   })
 
   it("订阅三类轻量同步事件并透传取消函数", async () => {
@@ -316,6 +268,18 @@ describe("hub-sync transport facade", () => {
         lastError: null,
       })
     ).toBe(true)
+
+    // 普通设备：知识与待办可写，共享配置不可写；旧版后端不报角色时按可写处理。
+    const online = {
+      configured: true,
+      online: true,
+      readonly: false,
+    } as HubSyncStatus
+    expect(canWriteHubSync({ ...online, canConfigure: false })).toBe(true)
+    expect(canConfigureHub({ ...online, canConfigure: false })).toBe(false)
+    expect(canConfigureHub({ ...online, canConfigure: true })).toBe(true)
+    expect(canConfigureHub(online)).toBe(true)
+    expect(canConfigureHub({ ...online, online: false })).toBe(false)
 
     // 对象形式结构化错误
     expect(

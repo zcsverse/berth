@@ -263,6 +263,7 @@ async fn sync_realtime_sse_broadcasts_lightweight_headers_without_body() {
     let (hub, client, token) = start_test_hub(dir.path()).await;
     let (node_a, cred_a) = join_device(&client, &token, "writer").await;
     let (_node_b, cred_b) = join_device(&client, &token, "subscriber").await;
+    hub.store().set_controller(&node_a, true).expect("grant");
 
     let mut stream = client
         .subscribe_sync_events(&cred_b)
@@ -413,12 +414,14 @@ async fn sync_rejects_unauthenticated_and_revoked_devices() {
     assert!(client.subscribe_sync_events(fake).await.is_err());
 
     // 3. 合法设备写入成功，被吊销后立即拒绝访问。
+    let project = format!("{node_a}:proj-1");
+    let project = project.as_str();
     assert!(matches!(
         client
             .put_item(
                 &cred_a,
                 SyncKind::DeviceProject,
-                "proj-1",
+                project,
                 0,
                 json!({"name": "berth", "nodeId": node_a}),
                 json!({"path": "/work/berth"}),
@@ -433,15 +436,15 @@ async fn sync_rejects_unauthenticated_and_revoked_devices() {
 
     assert!(client.sync_changes(&cred_a, 0, None, None).await.is_err());
     assert!(client
-        .get_item(&cred_a, SyncKind::DeviceProject, "proj-1", None)
+        .get_item(&cred_a, SyncKind::DeviceProject, project, None)
         .await
         .is_err());
     assert!(client
-        .put_item(&cred_a, SyncKind::DeviceProject, "proj-1", 1, json!({}), json!({}))
+        .put_item(&cred_a, SyncKind::DeviceProject, project, 1, json!({}), json!({}))
         .await
         .is_err());
     assert!(client
-        .delete_item(&cred_a, SyncKind::DeviceProject, "proj-1", 1)
+        .delete_item(&cred_a, SyncKind::DeviceProject, project, 1)
         .await
         .is_err());
     assert!(client.subscribe_sync_events(&cred_a).await.is_err());
@@ -1016,9 +1019,13 @@ async fn sync_kind_supports_memory_expert_custom_namespaces_and_rejects_invalid_
 
     let (hub, client, token) = start_test_hub(hub_dir.path()).await;
     let hub_url = format!("http://{}", hub.api_addr());
-    let (_, membership) = berth_mesh::join_hub(dev_dir.path(), &hub_url, &token, "dev-kind", "0.42.0")
-        .await
-        .expect("join hub");
+    let (identity, membership) =
+        berth_mesh::join_hub(dev_dir.path(), &hub_url, &token, "dev-kind", "0.42.0")
+            .await
+            .expect("join hub");
+    hub.store()
+        .set_controller(&identity.node_id().to_string(), true)
+        .expect("grant");
     let cred = &membership.device_credential;
 
     let custom_kind = SyncKind::Custom("prompt_template_v1".into());
@@ -1459,4 +1466,302 @@ async fn local_library_merges_into_hub_on_join_and_returns_on_leave() {
     engine.reload_membership().expect("reload");
     engine.sync_once().await.expect("sync");
     assert!(dev_dir.path().join(HUB_DATA_SUBDIR).exists());
+}
+
+/// 插件会在每台设备上执行：只有管理端能写，批量导入与直接写上一版都不是旁路；
+/// 覆盖、删除时守望节点自己留下上一版。
+#[tokio::test]
+async fn only_controllers_write_plugins_and_the_hub_keeps_the_previous_version() {
+    use berth_mesh::MeshError;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (hub, client, token) = start_test_hub(dir.path()).await;
+    let (node, cred) = join_device(&client, &token, "member").await;
+    assert!(client.status().await.expect("status").plugin_store);
+
+    let put = |kind: SyncKind, base_rev: u64, enabled: bool, archive: &str| {
+        let (client, cred, archive) = (client.clone(), cred.clone(), archive.to_owned());
+        async move {
+            client
+                .put_item(&cred, kind, "demo", base_rev, json!({"enabled": enabled}), json!({"archive": archive}))
+                .await
+        }
+    };
+    let previous = || match hub.sync_store().get_item(SyncKind::PluginPrevious, "demo", None) {
+        Ok(GetItemOutcome::Item(item)) => Some(item.body["archive"].as_str().unwrap().to_owned()),
+        _ => None,
+    };
+
+    // 普通成员：写、删、批量导入都被拒，且不是「凭据失效」。
+    assert!(matches!(put(SyncKind::Plugin, 0, true, "v1").await, Err(MeshError::Rejected(_))));
+    assert!(matches!(
+        client.delete_item(&cred, SyncKind::Plugin, "demo", 1).await,
+        Err(MeshError::Rejected(_))
+    ));
+    hub.store().set_controller(&node, true).expect("grant");
+    for kind in [SyncKind::Plugin, SyncKind::PluginPrevious] {
+        let status = reqwest::Client::new()
+            .post(format!("http://{}/hub/sync/import", hub.api_addr()))
+            .bearer_auth(&cred)
+            .json(&json!([{"kind": kind, "id": "demo", "meta": {}, "body": {}}]))
+            .send()
+            .await
+            .expect("import")
+            .status();
+        assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    }
+    assert!(matches!(put(SyncKind::PluginPrevious, 0, true, "x").await, Err(MeshError::Rejected(_))));
+
+    // 管理端：覆盖时转存上一版；只改启用状态不转存。
+    assert!(matches!(put(SyncKind::Plugin, 0, true, "v1").await, Ok(WriteItemOutcome::Applied(_))));
+    assert_eq!(previous(), None);
+    assert!(matches!(put(SyncKind::Plugin, 1, true, "v2").await, Ok(WriteItemOutcome::Applied(_))));
+    assert_eq!(previous().as_deref(), Some("v1"));
+    assert!(matches!(put(SyncKind::Plugin, 2, false, "v2").await, Ok(WriteItemOutcome::Applied(_))));
+    assert_eq!(previous().as_deref(), Some("v1"));
+    // 版本冲突的写入不动上一版。
+    assert!(matches!(put(SyncKind::Plugin, 1, true, "v3").await, Ok(WriteItemOutcome::Conflict(_))));
+    assert_eq!(previous().as_deref(), Some("v1"));
+    // 删除也留一版；从墓碑重建不会用空内容把它挤掉。
+    client.delete_item(&cred, SyncKind::Plugin, "demo", 3).await.expect("delete");
+    assert_eq!(previous().as_deref(), Some("v2"));
+    assert!(matches!(put(SyncKind::Plugin, 4, true, "v3").await, Ok(WriteItemOutcome::Applied(_))));
+    assert_eq!(previous().as_deref(), Some("v2"));
+
+    // 成员都能读。
+    let (_, reader) = join_device(&client, &token, "reader").await;
+    assert!(matches!(
+        client.get_item(&reader, SyncKind::Plugin, "demo", None).await,
+        Ok(GetItemOutcome::Item(item)) if item.body["archive"] == "v3"
+    ));
+    hub.shutdown().await.expect("shutdown");
+}
+
+/// 权限表：普通设备只能改共享内容和自己的上报，共享配置只读；授权为管理端后已连上的设备马上知道。
+#[tokio::test]
+async fn members_share_content_and_report_themselves_but_only_controllers_configure() {
+    use berth_mesh::MeshError;
+
+    let hub_dir = tempfile::tempdir().expect("hub dir");
+    let dev_dir = tempfile::tempdir().expect("dev dir");
+    let (hub, client, token) = start_test_hub(hub_dir.path()).await;
+    let hub_url = format!("http://{}", hub.api_addr());
+    let (identity, membership) =
+        berth_mesh::join_hub(dev_dir.path(), &hub_url, &token, "member", "0.45.0")
+            .await
+            .expect("join");
+    let node = identity.node_id().to_string();
+    let cred = membership.device_credential.clone();
+    let (admin, admin_cred) = join_device(&client, &token, "admin").await;
+    hub.store().set_controller(&admin, true).expect("grant");
+
+    let put = |cred: &str, kind: SyncKind, id: &str| {
+        let (client, cred, id) = (client.clone(), cred.to_owned(), id.to_owned());
+        async move {
+            match client.put_item(&cred, kind, &id, 0, json!({}), json!({})).await {
+                Ok(WriteItemOutcome::Applied(_)) => true,
+                Err(MeshError::Rejected(_)) => false,
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    };
+    let config = [
+        SyncKind::Provider,
+        SyncKind::Expert,
+        SyncKind::Custom("prompt".into()),
+        SyncKind::Custom("not_registered_yet".into()),
+    ];
+    for kind in config.clone() {
+        assert!(!put(&cred, kind.clone(), "a").await, "{kind:?}");
+        assert!(put(&admin_cred, kind.clone(), "a").await, "{kind:?}");
+        assert!(matches!(
+            client.delete_item(&cred, kind, "a", 1).await,
+            Err(MeshError::Rejected(_))
+        ));
+    }
+    for kind in [SyncKind::Knowledge, SyncKind::Todo] {
+        assert!(put(&cred, kind, "a").await);
+    }
+    // 上报只能写自己名下的；别人的前缀、冒充相近前缀都不行。管理端只能删，不能替别人报。
+    for kind in [SyncKind::DeviceProject, SyncKind::Custom("device_quota".into())] {
+        let own = format!("{node}:x");
+        assert!(put(&cred, kind.clone(), &own).await);
+        for other in [format!("{admin}:x"), format!("{node}x"), "x".to_owned()] {
+            assert!(!put(&cred, kind.clone(), &other).await, "{other}");
+        }
+        assert!(!put(&admin_cred, kind.clone(), &format!("{node}:y")).await);
+        client.delete_item(&admin_cred, kind, &own, 1).await.expect("cleanup");
+    }
+    // 批量导入同一套规则：混进一条没权限的就整批拒绝。
+    let import = |body: serde_json::Value| {
+        reqwest::Client::new()
+            .post(format!("{hub_url}/hub/sync/import"))
+            .bearer_auth(&cred)
+            .json(&body)
+            .send()
+    };
+    let todo = json!({"kind": "todo", "id": "b", "meta": {}, "body": {}});
+    let expert = json!({"kind": "expert", "id": "b", "meta": {}, "body": {}});
+    let mixed = import(json!([todo, expert])).await.expect("import").status();
+    assert_eq!(mixed, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        hub.sync_store().get_item(SyncKind::Todo, "b", None).expect("get"),
+        GetItemOutcome::NotFound
+    );
+    assert!(import(json!([todo])).await.expect("import").status().is_success());
+
+    // 角色随目录下发；正在连接时授权、连上后撤权，都不用重连就生效。
+    let engine = berth_mesh::HubSyncEngine::open(dev_dir.path(), Default::default()).expect("open");
+    assert!(!engine.sync_once().await.expect("sync").can_configure);
+    assert!(engine.status().enforces_access);
+
+    // 角色由另一台管理端在自己那边改：普通设备改不了别人，管理端也撤不掉自己。
+    let (admin, admin_cred) = join_device(&client, &token, "admin").await;
+    hub.store().set_controller(&admin, true).expect("bootstrap admin");
+    assert!(client.peers(&cred).await.expect("peers").assignable_roles);
+    for (credential, target) in [(&cred, &node), (&cred, &admin), (&admin_cred, &admin)] {
+        let denied = client.set_controller(credential, target, false).await;
+        assert!(matches!(denied, Err(berth_mesh::MeshError::Rejected(_))), "{denied:?}");
+    }
+    assert!(client.set_controller(&admin_cred, "unknown", true).await.is_err());
+    assert!(hub.store().is_controller(&admin).expect("role"));
+
+    let handle = engine.spawn_background_loop();
+    for granted in [true, false] {
+        client.set_controller(&admin_cred, &node, granted).await.expect("change role");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while engine.status().can_configure != granted {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("role change reaches the device");
+    }
+    handle.shutdown().await;
+    hub.shutdown().await.expect("shutdown");
+}
+
+/// 转发到守望节点的一小段线路：`cut` 里的方法一出现就断开，其余照常，用来模拟传到一半失败。
+async fn flaky_line(hub: SocketAddr, cut: &'static str) -> SocketAddr {
+    use tokio::io::{copy, AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(loopback_ephemeral()).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_hub, mut to_hub) = tokio::net::TcpStream::connect(hub).await.unwrap().into_split();
+                let replies = tokio::spawn(async move { copy(&mut from_hub, &mut to_client).await });
+                // 连接会复用，每个请求都要看。
+                let mut data = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = from_client.read(&mut data).await {
+                    if data[..read].starts_with(cut.as_bytes()) || to_hub.write_all(&data[..read]).await.is_err() {
+                        break;
+                    }
+                }
+                replies.abort();
+            });
+        }
+    });
+    address
+}
+
+/// 大条目没传成不等于断线：知识照常能改；守望节点真没了才算。
+#[tokio::test]
+async fn a_failed_large_transfer_does_not_take_the_device_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _, token) = start_test_hub(dir.path()).await;
+    let (client_dir, line) = (tempfile::tempdir().unwrap(), flaky_line(hub.api_addr(), "PUT /hub/sync/items/skill/").await);
+    let (identity, _) =
+        berth_mesh::join_hub(client_dir.path(), &format!("http://{line}"), &token, "d", "0.46.0").await.unwrap();
+    hub.store().set_controller(&identity.node_id().to_string(), true).unwrap();
+    let engine = berth_mesh::HubSyncEngine::open(client_dir.path(), Default::default()).unwrap();
+    engine.sync_once().await.unwrap();
+    let skill = || SyncKind::Custom("skill".into());
+    assert!(engine.put_item(skill(), "big", 0, json!({}), json!({})).await.is_err());
+    assert!(engine.status().online);
+    engine.put_item(SyncKind::Knowledge, "note", 0, json!({"title": "n"}), json!({"markdown": "x"})).await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert!(engine.put_item(skill(), "big", 0, json!({}), json!({})).await.is_err());
+    assert!(!engine.status().online);
+}
+
+/// 压不动、没有重复的内容。
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    (0..len.div_ceil(8)).flat_map(|_| next().to_le_bytes()).take(len).collect()
+}
+
+/// 大条目按块传：改一点只传附近几块，本机已有的不下载，超过单个请求上限也行；没人引用的块会清掉。
+#[tokio::test]
+async fn large_items_travel_in_chunks_and_only_the_changed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _, token) = start_test_hub(dir.path()).await;
+    let join = |name: &'static str, url: String| {
+        let (hub, token) = (&hub, &token);
+        async move {
+            let home = tempfile::tempdir().unwrap();
+            let (identity, _) = berth_mesh::join_hub(home.path(), &url, token, name, "0.46.0").await.unwrap();
+            hub.store().set_controller(&identity.node_id().to_string(), true).unwrap();
+            let engine = berth_mesh::HubSyncEngine::open(home.path(), Default::default()).unwrap();
+            engine.sync_once().await.unwrap();
+            (home, engine)
+        }
+    };
+    let direct = format!("http://{}", hub.api_addr());
+    let (_a, a) = join("a", direct.clone()).await;
+    let skill = || SyncKind::Custom("skill".into());
+
+    let v1 = noise(12 * 1024 * 1024, 7);
+    let mut v2 = v1.clone();
+    v2.splice(5_000_000..5_000_000, *b"inserted in the middle");
+    let first = a.upload_chunks(v1.clone()).await.unwrap().unwrap();
+    a.put_item(skill(), "big", 0, json!({}), first.clone()).await.unwrap();
+    let second = a.upload_chunks(v2.clone()).await.unwrap().unwrap();
+    let hashes = |body: &Value| -> std::collections::HashSet<String> {
+        let chunks = body["chunked"]["chunks"].as_array().unwrap();
+        chunks.iter().map(|chunk| chunk["hash"].as_str().unwrap().to_owned()).collect()
+    };
+    let changed = hashes(&second).difference(&hashes(&first)).count();
+    assert!(hashes(&second).len() > 20 && changed <= 3, "{changed}");
+
+    // 这条线路传不了块：都已经有的不用传，也不用下载。
+    let no_put = flaky_line(hub.api_addr(), "PUT /hub/sync/chunks/").await;
+    let (_b, b) = join("b", format!("http://{no_put}")).await;
+    assert_eq!(b.upload_chunks(v2.clone()).await.unwrap().unwrap(), second);
+    let no_get = flaky_line(hub.api_addr(), "GET /hub/sync/chunks/").await;
+    let (_c, c) = join("c", format!("http://{no_get}")).await;
+    assert_eq!(c.download_chunks(&second, v2.clone()).await.unwrap().unwrap(), v2);
+    assert!(c.download_chunks(&second, v1.clone()).await.is_err(), "缺的几块要下载");
+    assert!(c.status().online, "块没传成不算断线");
+    assert_eq!(a.download_chunks(&second, Vec::new()).await.unwrap().unwrap(), v2);
+    assert_eq!(a.download_chunks(&json!({"files": {}}), Vec::new()).await.unwrap(), None);
+
+    // 条目换成第二版后，只有第一版用的块没人引用；刚用过的先不清。
+    a.put_item(skill(), "big", 1, json!({}), second.clone()).await.unwrap();
+    let store = hub.sync_store();
+    assert_eq!(store.sweep_chunks(Duration::from_secs(3600)).unwrap(), 0);
+    let stale = hashes(&first).difference(&hashes(&second)).count();
+    assert!(stale > 0);
+    assert_eq!(store.sweep_chunks(Duration::ZERO).unwrap(), stale);
+    assert_eq!(a.download_chunks(&second, Vec::new()).await.unwrap().unwrap(), v2);
+
+    // 引用了不存在的块：不写，也不当成永久失败。
+    let error = a.put_item(skill(), "big", 2, json!({}), first).await.unwrap_err();
+    assert!(!matches!(error, berth_mesh::HubSyncClientError::Mesh(berth_mesh::MeshError::Rejected(_))), "{error}");
+    // 清单不合规矩、块与哈希对不上：拒绝。
+    let forged = json!({"chunked": {"size": 1, "chunks": [{"hash": "../x", "size": 1}]}});
+    assert!(a.put_item(skill(), "bad", 0, json!({}), forged).await.is_err());
+    let credential = berth_mesh::MeshMembership::load(_a.path()).unwrap().unwrap().device_credential;
+    let put = |auth: String| {
+        let url = format!("{direct}/hub/sync/chunks/{}", "a".repeat(64));
+        reqwest::Client::new().put(url).bearer_auth(auth).body("junk").send()
+    };
+    assert_eq!(put(credential).await.unwrap().status().as_u16(), 400);
+    assert_eq!(put("nobody".into()).await.unwrap().status().as_u16(), 401);
 }

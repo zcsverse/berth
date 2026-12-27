@@ -25,6 +25,8 @@ export type AgentProfileSummary = {
   interruptKey?: string | null
   /** `org.berth.agent.acp`：能进群当 ACP 成员。 */
   acp?: boolean
+  /** 那台设备装没装它声明的程序；null = 没有安装声明，旧版设备不报。启动栏只隐藏 `false` 的。 */
+  programInstalled?: boolean | null
 }
 
 export type LaunchbarRequest =

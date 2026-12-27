@@ -18,7 +18,10 @@ import {
   SidebarHeaderActions,
   SidebarHeaderButton,
 } from "@/components/layout/sidebar/sidebar-header"
-import { getGitFileDecoration } from "@/components/layout/file-tree/git-file-state"
+import {
+  getGitFileDecoration,
+  gitDirStatuses,
+} from "@/components/layout/file-tree/git-file-state"
 import { RowMore } from "@/components/ui/list-row"
 import type { GitLogFileChange } from "@/lib/types"
 
@@ -164,6 +167,16 @@ export function GitFileTree({
   const t = useTranslations("Folder.gitLogTab")
   const tCommon = useTranslations("Folder.common")
   const treeNodes = useMemo(() => buildGitFileTree(files), [files])
+  const statusByDir = useMemo(
+    () =>
+      gitDirStatuses(
+        files.map((file) => [
+          normalizePathSegments(file.path).join("/"),
+          file.status,
+        ])
+      ),
+    [files]
+  )
   const allDirectoryPaths = useMemo(
     () => collectExpandedDirectoryPaths(treeNodes),
     [treeNodes]
@@ -184,6 +197,9 @@ export function GitFileTree({
           path={node.path}
           name={node.name}
           title={node.path}
+          nameClassName={
+            getGitFileDecoration(statusByDir.get(node.path))?.className
+          }
         >
           {node.children.map(renderNode)}
         </FileTreeFolder>
@@ -206,6 +222,7 @@ export function GitFileTree({
                 ? `${file.path}\n+${file.additions} −${file.deletions}`
                 : file.path
             }
+            nameClassName={decoration?.className}
             suffix={decoration?.badge}
             suffixClassName={decoration?.className}
             actions={<RowMore tabIndex={-1} />}

@@ -20,6 +20,7 @@ import {
   selfUpdateDevice,
   setDeviceProbeConfig,
   showDeviceProject,
+  terminalDeviceId,
   useDevicesPanelStore,
   useDeviceSnapshotStore,
   type Device,
@@ -27,6 +28,7 @@ import {
 } from "@/lib/devices"
 import { DEVICES_TAB_ID } from "@/lib/files/file-workspace-tab"
 import { devicePath } from "@/lib/transport/device"
+import type { TerminalTab } from "@/lib/workspace/primary-tabs"
 import { createAndOpenPrimaryTerminal } from "@/lib/terminal/create-and-open-primary-terminal"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
@@ -50,6 +52,7 @@ export function openDevicePage(deviceId: number): void {
     id: DEVICES_TAB_ID,
     folderId: null,
     kind: "devices",
+    deviceId,
     lifetime: "global",
     title,
     description: title,
@@ -61,7 +64,9 @@ export function openDevicePage(deviceId: number): void {
   })
   fileStore.setFileTabs((tabs) =>
     tabs.map((tab) =>
-      tab.id === DEVICES_TAB_ID ? { ...tab, title, description: title } : tab
+      tab.kind === "devices"
+        ? { ...tab, deviceId, title, description: title }
+        : tab
     )
   )
   fileStore.setActiveFileTabId(DEVICES_TAB_ID)
@@ -70,6 +75,16 @@ export function openDevicePage(deviceId: number): void {
     id: DEVICES_TAB_ID,
     type: "devices",
   })
+}
+
+/** 在它所在设备的页面显示一个终端；标签仓库打开没有项目的终端时调用（`DevicesProvider` 注入）。 */
+export function revealDeviceTerminal(tab: TerminalTab): void {
+  const { devices } = useDeviceSnapshotStore.getState()
+  const deviceId = terminalDeviceId(tab, devices)
+  useDevicesPanelStore.setState((state) => ({
+    terminals: { ...state.terminals, [deviceId]: tab.id },
+  }))
+  openDevicePage(deviceId)
 }
 
 /** 保存设备探针配置的一部分，其余部分照磁盘上现有的留着。 */
@@ -95,7 +110,7 @@ async function openHostTerminal(
   cwd?: string
 ) {
   await createAndOpenPrimaryTerminal({
-    cwd: cwd ?? (await getHomeDirectory()),
+    cwd: cwd || (await getHomeDirectory()),
     title,
     executable,
     args,
@@ -147,17 +162,19 @@ export async function openDeviceTerminal(deviceId: number): Promise<void> {
   )
 }
 
-/** 生成/读取本机公钥并打开终端执行 ssh-copy-id。 */
+/** 生成/读取本机公钥并打开终端执行 ssh-copy-id；`localDir` 让这个终端归到那台设备的页面。 */
 export async function setupDeviceSshKey(
   target: string,
-  title?: string
+  title?: string,
+  localDir?: string
 ): Promise<void> {
   const { publicKey } = await ensureSshKey()
-  await openHostTerminal(title || target, "ssh-copy-id", [
-    "-i",
-    publicKey,
-    target,
-  ])
+  await openHostTerminal(
+    title || target,
+    "ssh-copy-id",
+    ["-i", publicKey, target],
+    localDir
+  )
 }
 
 /** 给设备添加工作项目（本机桌面端无路径时弹目录选择器；远程浏览器或指定路径直接打开；远端经 project_add 注册）。 */

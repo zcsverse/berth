@@ -52,6 +52,7 @@
       "remote": "Remote access",
       "browser": "Built-in browser",
       "git": "Git",
+      "agentGuides": "Agent instructions",
       "runtime": "System runtime",
       "backup": "Backup",
       "logs": "Runtime logs"
@@ -72,6 +73,28 @@
       "shortcuts": "Shortcuts",
       "translate": "Translate",
       "berth_agents": "Project Agents"
+    }
+  },
+  "AgentGuides": {
+    "rules": "My rules",
+    "topics": "Topics",
+    "tools": "Tools",
+    "default": "Default",
+    "own": "{name}, my text",
+    "edited": "Edited",
+    "restore": "Restore default",
+    "restoreConfirm": "Restore the default for {name}? Your text will be deleted.",
+    "discard": "Discard changes",
+    "save": "Save",
+    "changedElsewhere": "Changed elsewhere since you started editing. Discard your changes first.",
+    "names": {
+      "guide": "Every session",
+      "todos": "Todos, terminals and spaces",
+      "devices": "Other devices",
+      "knowledge": "Knowledge base",
+      "office": "Word, PowerPoint and Excel",
+      "doctor": "Checking Berth",
+      "sessions": "Past sessions"
     }
   },
   "Workbench": {
@@ -740,8 +763,8 @@
       "mesh": "Mesh",
       "meshHubPlaceholder": "https://hub.example.com:7443",
       "meshTokenPlaceholder": "Join token",
-      "meshController": "This device · Controller",
-      "meshMember": "This device · Member",
+      "meshController": "This device · managing device",
+      "meshMember": "This device · member",
       "meshUnconfirmed": "This device · Unverified permissions",
       "meshHubUnavailable": "Hub unavailable",
       "meshJoin": "Join",
@@ -779,7 +802,6 @@
       "disks": "Disks",
       "swap": "Swap",
       "system": {
-        "os": "OS",
         "load": "Load",
         "uptime": "Uptime",
         "days": "{count, plural, one {# day} other {# days}}",
@@ -821,7 +843,6 @@
         "modeTx": "TX only",
         "modeRx": "RX only",
         "modeMax": "Max direction",
-        "trafficRemaining": "{remaining} left",
         "resetInDays": "resets in {days}d",
         "addMonitor": "Add target",
         "monitorName": "Name",
@@ -844,11 +865,18 @@
       "info": "Info",
       "service": "Berth service",
       "address": "Address",
+      "manage": "Manage",
+      "monitoring": "Monitoring",
+      "resizeMonitor": "Resize monitoring area",
+      "maximizeTerminal": "Maximize terminal",
+      "restoreTerminal": "Restore terminal",
       "removeDevice": "Remove device",
       "removeConfirm": "Remove “{name}”?",
       "checking": "Checking",
       "dayAgo": "24h ago",
-      "now": "Now"
+      "now": "Now",
+      "meshRoleController": "Managing device",
+      "meshRoleMember": "Member"
     },
     "windowControls": {
       "minimizeWindow": "Minimize window",
@@ -867,6 +895,7 @@
       "closeOthers": "Close Others",
       "closeAll": "Close All",
       "closeToRight": "Close to the Right",
+      "confirmEndBusy": "{count, plural, one {# terminal has} other {# terminals have}} unfinished work and will be ended. Close anyway?",
       "dropTabHere": "Drop tab here",
       "moveTabHere": "Move here",
       "splitRight": "Split right",
@@ -877,7 +906,18 @@
       "unpinGlobal": "Only show in this project",
       "allTabs": "All tabs",
       "searchTabs": "Search open tabs",
-      "noTabsFound": "No matching tabs"
+      "noTabsFound": "No matching tabs",
+      "groups": {
+        "project": "This project",
+        "browser": "Web pages",
+        "todo": "To-dos",
+        "hub-note": "Knowledge",
+        "thread": "Conversations",
+        "expert": "Experts",
+        "devices": "Devices",
+        "plugin-page": "Plugins",
+        "pinned": "Pinned"
+      }
     },
     "fileWorkspace": {
       "files": "Files",
@@ -1038,7 +1078,7 @@
       "htmlPreviewTrust": "Allow scripts and network",
       "htmlPreviewTrustHint": "Run this file's scripts and allow network access. Enable only for files you trust.",
       "htmlShowInSource": "Show in source",
-      "previewElementGrab": "Select an element for the agent",
+      "previewElementGrab": "Select element",
       "previewOpenExternalFailed": "Couldn't open the Office document externally",
       "pdfPrevious": "Previous",
       "pdfNext": "Next",
@@ -1389,6 +1429,9 @@
       "pasteCount": "Paste {count} items",
       "pasteNamed": "Paste “{name}”",
       "copyPath": "Copy path",
+      "copyCount": "Copy {count} items",
+      "copyPathCount": "Copy {count} paths",
+      "deleteCount": "Delete {count} items",
       "symlinkTooltip": "Symbolic link → {target}",
       "hasChanges": "Has uncommitted changes",
       "upload": "Upload files/folder",
@@ -1430,6 +1473,7 @@
         "pullingFromDevice": "Fetching {name} from the device…",
         "pulledDragAgain": "{name} is ready here — drag it again to drop it in your file manager.",
         "copied": "Copied {name}. Paste it into another folder or project.",
+        "copiedCount": "Copied {count} items. Paste them into another folder or project.",
         "pasted": "Pasted {name}",
         "pasteNeedsUpgrade": "Berth on that device is too old — update it to paste this.",
         "pastedCount": "Pasted {count} items",
@@ -1525,6 +1569,7 @@
       "deleteConfirm": {
         "title": "Confirm deletion",
         "descriptionWithTarget": "Delete {kind} \"{name}\"? This action cannot be undone.",
+        "descriptionCount": "Delete these {count} items? This action cannot be undone.",
         "descriptionFallback": "This action cannot be undone.",
         "kindDirectory": "directory",
         "kindFile": "file"
@@ -2000,6 +2045,7 @@
     "website": "Website",
     "websitePlaceholder": "https://provider.example",
     "newProvider": "New Provider",
+    "otherAccounts": "Accounts on other devices",
     "loginSection": "Login credentials",
     "loginSourceNote": "Declared by each agent tool package, never stored in the database. Berth only checks whether the credential exists; it never reads, forwards, or verifies it online.",
     "loginPresent": "Credential found",
@@ -2192,6 +2238,8 @@
   },
   "ExpertsSettings": {
     "title": "Experts",
+    "changedElsewhere": "Changed elsewhere since you started editing. Revert your changes first.",
+    "notSynced": "{id} is not synced to the Hub: {reason}",
     "loading": "Loading experts…",
     "empty": "No experts yet. Create one with \"+\" above.",
     "select": "Select an expert on the left to edit it.",
@@ -2385,7 +2433,6 @@
       "agentPromptInput": "Berth can send prompts to it",
       "agentInterruptKey": "Berth can interrupt its running task",
       "agentAcp": "Can join group collaboration via ACP protocol",
-      "extract": "Lets agents read the text of {exts} files",
       "view": "Provides {count, plural, one {# custom view} other {# custom views}} in Berth",
       "editor": "Handles editing and rendering for {exts} files",
       "selectionAction": "Adds quick actions to the text selection menu",
@@ -2547,7 +2594,15 @@
     "storageInvalidJson": "Invalid JSON. Storage data must be a JSON object.",
     "sourceInfoTitle": "Install source & revision",
     "sourceLabel": "Source",
-    "revLabel": "Revision"
+    "revLabel": "Revision",
+    "hubTitle": "Mesh",
+    "hubVersion": "Mesh version {version}",
+    "hubMissing": "Not published",
+    "hubRequires": "The mesh version needs Berth {range}",
+    "hubPublish": "Publish to mesh",
+    "hubRollback": "Restore previous version",
+    "sharedBadge": "Shared",
+    "removeSharedBody": "This removes the plugin from every device in the mesh."
   },
   "SessionUsage": {
     "ownLogin": "Own login",
@@ -2872,6 +2927,10 @@
     "sendTo": "Hand to {name}",
     "dismiss": "Dismiss"
   },
+  "HubSyncMark": {
+    "notSynced": "Not synced to the Hub: {reason}",
+    "localOnly": "Only on this device"
+  },
   "PluginViews": {
     "refresh": "Refresh",
     "retry": "Try again",
@@ -2880,7 +2939,12 @@
     "search": "Filter",
     "more": "More actions",
     "failed": "Failed to load: {error}",
-    "tabNeedsDetail": "This view can only be shown in the sidebar."
+    "tabNeedsDetail": "This view can only be shown in the sidebar.",
+    "problem": {
+      "offline": "{device} is offline",
+      "missing": "This plugin is not installed on {device}",
+      "version": "{device} has version {there} of this plugin, this device has {here}"
+    }
   },
   "RepoClone": {
     "cloneInto": "Clone into {dir}",
@@ -2988,20 +3052,21 @@
     "reload": "Reload",
     "stop": "Stop",
     "devtools": "DevTools",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "find": "Find in page",
+    "more": "More",
+    "notSecure": "Not secure",
     "zoomReset": "Reset zoom",
     "findPlaceholder": "Find in page…",
     "findPrev": "Previous match",
     "findNext": "Next match",
     "findClose": "Close find",
     "addressPlaceholder": "Enter URL, :3000, or search…",
-    "sendToAgent": "Send page to Agent",
     "openExternal": "Open in system browser",
     "revealDownload": "Show in file manager",
     "downloadFailed": "Failed",
     "dismissDownload": "Dismiss download",
-    "agentPage": "Current browser page: {title} ({url})",
-    "agentConsole": "Console log:",
-    "agentExcerpt": "Page text excerpt:",
     "remoteInputPlaceholder": "Type into page…",
     "remoteSendEnter": "Send & Enter",
     "remoteBackspace": "Backspace",
@@ -3175,47 +3240,18 @@
   "HubSync": {
     "offline": "Offline",
     "readonly": "Read-only",
-    "online": "Online",
     "refresh": "Refresh",
     "reload": "Reload",
-    "save": "Save",
-    "create": "New",
     "delete": "Delete",
-    "cancel": "Cancel",
-    "open": "Open",
-    "edit": "Edit",
-    "preview": "Preview",
     "search": "Search",
     "closeSearch": "Close Search",
     "newNote": "New Note",
     "openArticle": "Open Article",
-    "publish": "Publish",
-    "apply": "Apply",
-    "applyToLocal": "Apply Locally",
-    "sharedAssets": "Hub Shared Assets",
-    "assetsExperts": "Experts",
-    "assetsPrompts": "Prompts",
-    "assetsSkills": "Skills",
-    "includeExpertSkills": "Include Skills",
-    "assetPublishedPartial": "Published, skipped {count} oversized skill(s)",
-    "publishToHub": "Publish to Hub",
-    "fromHub": "From Hub",
-    "diffWithHub": "Differs from Hub",
-    "pullFromHub": "Pull from Hub",
-    "pushToHub": "Push to Hub",
-    "pickHubPrompt": "Use Hub prompt",
     "conflict": "Version conflict (v{rev})",
     "stale": "Updated remotely",
     "deletedRemotely": "Deleted remotely",
-    "projects": "Projects",
-    "sharedProviders": "Hub Providers",
-    "selectLocalProvider": "Local provider",
-    "passphrase": "Sync passphrase",
     "titlePlaceholder": "Title",
     "folder": "Folder",
-    "searchPlaceholder": "Filter",
-    "markdownPlaceholder": "Markdown",
-    "shareProject": "Share to Hub",
-    "unshareProject": "Stop sharing to Hub"
+    "searchPlaceholder": "Filter"
   }
 }

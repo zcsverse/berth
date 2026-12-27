@@ -1,12 +1,15 @@
 //! 将 `iroh` 双向流适配为 [`berth_node::client::Connector`] 与 [`berth_node::client::Link`]。
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use berth_node::client::{Connector, Link, MeshPath};
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, RemoteInfo, SendStream};
+use iroh::endpoint::{
+    Connection, ConnectionError, RecvStream, RemoteInfo, SendStream, WeakConnectionHandle,
+};
 use iroh::{Endpoint, EndpointAddr, RelayUrl};
 use tokio::task::JoinHandle;
 
@@ -98,6 +101,8 @@ pub fn link_from_connection(conn: Connection, send: SendStream, recv: RecvStream
         }
     });
 
+    track(&conn);
+
     // 中继连接可在握手后切换为直连；每次都只读取当前选中的路径。
     let active = conn.clone();
     Link {
@@ -119,6 +124,47 @@ pub fn link_from_connection(conn: Connection, send: SendStream, recv: RecvStream
     }
 }
 
+/// 每个对端现有的连接（出站与入站）。只存弱引用，连接的生命周期仍归各自的 [`Link`]。
+static CONNECTIONS: LazyLock<Mutex<HashMap<NodeId, Vec<WeakConnectionHandle>>>> =
+    LazyLock::new(Default::default);
+
+fn track(conn: &Connection) {
+    let mut all = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|_, list| {
+        list.retain(|conn| {
+            conn.upgrade()
+                .is_some_and(|conn| conn.close_reason().is_none())
+        });
+        !list.is_empty()
+    });
+    all.entry(conn.remote_id())
+        .or_default()
+        .push(conn.weak_handle());
+}
+
+/// 活着的连接每 5 秒有一次保活应答：建连卡了这么久、期间又一个包都没收到的旧连接就是死的。
+const SILENT_AFTER: Duration = Duration::from_secs(6);
+
+/// 对端崩溃、断电或休眠后换了端口：只要还有一条旧连接没断，iroh 就把新连接的握手包只发往旧地址，
+/// 不试别的地址也不走中继，要等它 30 秒超时。建连卡住时关掉这些旧连接，握手随即改发全部地址。
+async fn close_silent_connections(peer: NodeId) {
+    let received = |conn: &Connection| conn.stats().udp_rx.datagrams;
+    let before: Vec<(WeakConnectionHandle, u64)> = CONNECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&peer)
+        .into_iter()
+        .flatten()
+        .filter_map(|weak| Some((weak.clone(), received(&weak.upgrade()?))))
+        .collect();
+    tokio::time::sleep(SILENT_AFTER).await;
+    for (weak, count) in before {
+        if let Some(conn) = weak.upgrade().filter(|conn| received(conn) == count) {
+            conn.close(CLOSE_CODE_NORMAL.into(), b"peer silent");
+        }
+    }
+}
+
 /// 构造基于 `iroh` 的 [`berth_node::client::Connector`]。
 ///
 /// 每次重连时向 `target` 发起 `ALPN_BERTH_MESH` QUIC 连接并打开一条双向流，
@@ -135,13 +181,17 @@ pub fn iroh_connector(endpoint: Endpoint, target: impl Into<EndpointAddr>) -> Co
                 .await
                 .map(|info| known_addrs(&info));
             let mut attempt = ConnectAttempt::new(target_addr.id.fmt_short().to_string(), known);
-            let conn = endpoint
-                .connect(target_addr, ALPN_BERTH_MESH)
-                .await
-                .map_err(|err| {
-                    let kind = error_kind(&err, io::ErrorKind::ConnectionRefused);
-                    attempt.failed(io::Error::new(kind, err.to_string()))
-                })?;
+            let peer = target_addr.id;
+            let connect = endpoint.connect(target_addr, ALPN_BERTH_MESH);
+            tokio::pin!(connect);
+            let conn = tokio::select! {
+                conn = &mut connect => conn,
+                () = close_silent_connections(peer) => connect.await,
+            }
+            .map_err(|err| {
+                let kind = error_kind(&err, io::ErrorKind::ConnectionRefused);
+                attempt.failed(io::Error::new(kind, err.to_string()))
+            })?;
 
             attempt.stage = "open_bi";
             let (send, recv) = conn.open_bi().await.map_err(|err| {

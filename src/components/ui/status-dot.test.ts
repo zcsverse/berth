@@ -1,16 +1,7 @@
 import { createElement } from "react"
 import { act, render } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { BusyRing, pickStatusDot, StatusDot } from "@/components/ui/status-dot"
-
-describe("pickStatusDot", () => {
-  it("shows the highest-priority state only", () => {
-    expect(pickStatusDot("pinned", "working")).toBe("working")
-    expect(pickStatusDot("new", "pinned")).toBe("new")
-    expect(pickStatusDot("pinned", "attention", "new")).toBe("attention")
-    expect(pickStatusDot(null, false, undefined)).toBeNull()
-  })
-})
+import { BusyRing, StatusDot } from "@/components/ui/status-dot"
 
 describe("working dot slow blink", () => {
   afterEach(() => vi.useRealTimers())

@@ -20,17 +20,6 @@ import {
 
 const WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:/
 
-/**
- * True for a Windows UNC path (`//server/share/…`). Callers that resolve
- * sub-resources through a URL round-trip (markdown/HTML preview) cannot
- * carry the `//server/share` authority and must disable local resolution
- * for such documents rather than collapse them to a wrong single-slash
- * local path.
- */
-export function isUncPath(path: string): boolean {
-  return normalizeSlashPath(path).startsWith("//")
-}
-
 /** In-memory generated documents (README preview, expert proposed files). */
 export const VIRTUAL_PREVIEW_ROOT = "/__berth_preview__"
 
@@ -146,6 +135,35 @@ export function joinRootRel(rootPath: string, relPath: string): string {
   return normalizeAbsPath(
     root.endsWith("/") ? `${root}${rel}` : `${root}/${rel}`
   )
+}
+
+/**
+ * 文档里的本地引用（链接、图片、样式……）→ 绝对路径：相对引用从文档目录起，`/x` 从 `rootDir` 起，
+ * 已经写成 `rootDir` 下绝对路径的原样认。去掉 `?query` / `#fragment` 并解码百分号。
+ * 本机、Windows、UNC、其他设备同一套；要限制在根内的调用方再用 `isPathUnderRoot` 查结果。
+ */
+export function resolveLocalRef(
+  ref: string,
+  docDir: string | null,
+  rootDir: string | null
+): string | null {
+  const target = normalizeSlashPath(safeDecode(ref.replace(/[#?].*$/, "")))
+  const rooted = target.startsWith("/")
+  const base = rooted ? rootDir : docDir
+  if (!target || !base) return null
+  if (rooted) {
+    const absolute = `${deviceRoot(base) ?? ""}${target}`
+    if (isPathUnderRoot(absolute, base)) return normalizeAbsPath(absolute)
+  }
+  return joinRootRel(base, target)
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
 }
 
 export interface OwningFolderMatch {

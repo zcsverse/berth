@@ -351,7 +351,7 @@ pub fn run(args: HostArgs) -> Result<(), String> {
     berth_core::rt::watch_stalls(runtime.handle().clone());
 
     let result = runtime.block_on(async move {
-        let (_core, mut handle) = start_local_desktop_core(data_dir, static_dir).await?;
+        let (_core, mut handle) = start_local_desktop_core(data_dir.clone(), static_dir).await?;
         let handshake = HandshakeInfo {
             protocol: DESKTOP_HOST_PROTOCOL_VERSION,
             host_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -380,6 +380,7 @@ pub fn run(args: HostArgs) -> Result<(), String> {
         wait_for_shutdown(stdin_eof_rx).await;
         tracing::info!("[berth-desktop-host] shutting down gracefully (termd left untouched)");
         handle.shutdown();
+        berth_core::devices::close_mesh_on_exit(&data_dir).await;
         Ok::<(), String>(())
     });
 

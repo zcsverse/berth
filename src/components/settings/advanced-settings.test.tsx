@@ -38,6 +38,7 @@ vi.mock("@/components/settings/mobile-general-settings-shell", () => ({
   MobileGeneralSettingsShell: ({ children }: { children: React.ReactNode }) =>
     children,
 }))
+vi.mock("./agent-guides-section", () => ({ AgentGuidesSection: () => null }))
 vi.mock("./backup-settings", () => ({ BackupSettings: () => null }))
 vi.mock("./browser-passwords-settings", () => ({
   BrowserPasswordsSettings: () => null,

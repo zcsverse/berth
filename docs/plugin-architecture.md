@@ -117,7 +117,7 @@
 | `files` | 两者 | `project.files` | 项目内文件：读、写、列、监听变化、在工作区打开 |
 | `knowledge` | 两者 | `knowledge` | 知识库搜索、记想法；脚本里读写「来源」主题：`findSource` / `addSource` / `listSources` / `getSource` / `updateSource` / `deleteSource`（只认这个主题，改删带版本）；原件用 `filesDir` / `fileLink`（本机资料目录与 `berth://file/` 链接） |
 | `agent` | 两者 | `agent` | 把内容作为引用交给当前 Agent（用户确认后发送） |
-| `storage` | 两者 | 无 | 插件自己的键值数据（`$BERTH_HOME/state/<id>/`） |
+| `storage` | 两者 | 无 | 插件自己的数据（`$BERTH_HOME/state/<id>/`）：键值 `get` / `set` / `remove`；一条一个文件的 `entries` / `putEntry` / `removeEntry`；页面另有 `onChange` |
 | `scripts` | 页面 | 无 | 运行本包脚本，拿返回值 |
 | `ui` | 页面 | 无 | 主题、通知、标签标题、打开本插件的其他页面 |
 | `env` | 两者 | 无 | 平台、Berth 版本、当前项目、调用方 Agent（`agent()`） |
@@ -135,7 +135,6 @@
 | `view` | 标题、图标、位置；`script`（第 1 层）或 `page`（第 2 层）二选一 | `view.render`（第 1 层） | 侧栏 / 标签页入口、加载与错误态、刷新、执行动作（§4.1） |
 | `editor` | 后缀、页面、可选「新建」项与 `embed` | `editor.externalChange`、`editor.drop`、`editor.render` | 读写文件、保存、脏标记、外部修改、新建菜单、Markdown 嵌入（§4.2） |
 | `selectionAction` | `id`、标题、图标、脚本 | 默认导出函数收 `{ text, locale }` | 划词胶囊菜单按钮、原生结果面板、复制、跳转插件设置与取消中断 |
-| `extract` | 后缀、程序参数 | — | 文档文本进 Agent 上下文 |
 | `install` | 程序名、路径、版本参数、更新来源；包内安装脚本 | — | 一键安装 / 更新 |
 | `guide` | 包内 `usage.md` | — | `berth tools list` / `berth tools show` |
 | `settings` | 声明式 `fields`（可选 `script` / `storageKey` / `actions`）与/或自定义 `page`（包内 HTML） | — | 设置 → 工具页的配置表单、自定义设置页、数据持久化（`storage.json`） |
@@ -243,6 +242,33 @@
 - `embed`：宿主为每个（插件, 编辑器, 根）开一个隐藏页面，`context.mode` 为 `"embed"`，页面在 `onRender` 里把
   `{ path, content, theme }` 渲染成图片 data URL。
 - 插件停用或没装时，这些后缀按宿主自己的分类打开（文本 / Markdown）。
+
+### 4.4 在哪台设备上运行、哪些数据共享
+
+tool.json 的两个顶层键，都可省略：
+
+```json
+"runsOn": "current",
+"sharedData": ["notebook/*", "records/*/*"]
+```
+
+**`runsOn`**：后端脚本与 `storage` 在哪台设备上。
+
+| 值 | 在哪 | 适合 |
+|---|---|---|
+| `project`（默认） | 当前项目所在的设备 | 读写项目文件、用那台设备上的程序（LaTeX、GitHub CLI） |
+| `current` | 正在使用的这台设备 | 与项目无关的工具（翻译、搜索、本机代理） |
+
+- 判断只有一处：`src/lib/plugins/plugin-views.ts` 的 `runPluginBackend`，所有调用都经过它，不为单个插件另写。页面资源总从正在使用的这台加载。
+- 脚本拿到的 `env.project()` 是那个项目在它自己设备上的编号与路径。`current` 插件打开远程项目时，`root` 不是这台设备上的目录，只能当标识用。
+- 要去别的设备时先核对：设备离线、没装这个插件、版本与这台不同，侧栏与标签页里只显示原因，好了自动出现（`PluginGate`）；其他地方的调用以同样的文字失败。图标不因此隐藏。
+- 换过 `runsOn` 的插件，以前存在其他设备上的数据留在原处，不移动、不删除。
+
+**`sharedData`**：数据目录（`$BERTH_HOME/state/<id>/`）里哪些条目经 Hub 在各设备共享，见 `hub-light-sync.md` §9。
+
+- 写法是「目录 + 一到多层 `*`」，匹配到的每个文件或目录各是一条，单独同步。没声明的（配置、密钥、`storage.json`）不出本机。
+- 一条里只放会一起改的内容：两台设备同时改同一条，只留后改的那份。所以列表要一项一个文件，用 `storage.putEntry`，不要整份存成一个键。
+- 页面用 `berth.storage.onChange` 得知别的设备、Agent 或脚本改了数据。
 
 ## 5. 权限
 

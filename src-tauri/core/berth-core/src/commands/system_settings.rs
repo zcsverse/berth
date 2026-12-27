@@ -231,9 +231,13 @@ pub async fn update_system_language_settings(
             .with_detail(e.to_string())
     })?;
 
-    app_metadata_service::upsert_value(&db.conn, SYSTEM_LANGUAGE_SETTINGS_KEY, &serialized)
-        .await
-        .map_err(AppCommandError::from)?;
+    crate::hub_settings::edit(core, crate::hub_settings::Setting::Language, Some(""), async {
+        app_metadata_service::upsert_value(&db.conn, SYSTEM_LANGUAGE_SETTINGS_KEY, &serialized)
+            .await
+            .map_err(AppCommandError::from)?;
+        Ok((String::new(), ()))
+    })
+    .await?;
 
     let emitter = core.emitter.clone();
     crate::event_bridge::emit_event(&emitter, LANGUAGE_SETTINGS_UPDATED_EVENT, settings.clone());

@@ -23,7 +23,7 @@ pub struct Stats {
     pub cpu: Cpu,
     /// 1 / 5 / 15 分钟负载；Windows 没有则为 `null`。
     pub load: Option<[f64; 3]>,
-    /// 内存。已用 = 总量 − 可用。
+    /// 内存。已用 = 总量 − 可用；macOS 与「活动监视器」同口径。
     pub memory: Bytes,
     /// 交换区。
     pub swap: Bytes,
@@ -231,7 +231,12 @@ impl Sampler {
                 .ok()
                 .map(|avg| [avg.one, avg.five, avg.fifteen]),
             memory: Bytes {
-                used: total.saturating_sub(self.system.available_memory()),
+                // macOS 的 available 把正在用的活跃页也算进去；used 与「活动监视器」的已使用内存同口径。
+                used: if cfg!(target_os = "macos") {
+                    self.system.used_memory()
+                } else {
+                    total.saturating_sub(self.system.available_memory())
+                },
                 total,
             },
             swap: Bytes {

@@ -9,6 +9,7 @@ use crate::CliError;
 
 mod describe;
 pub(crate) use describe::{guide, Guide};
+mod hub;
 pub(crate) mod inputs;
 mod lifecycle;
 mod scripts;
@@ -55,6 +56,17 @@ pub(crate) enum ToolsCommand {
     Update(lifecycle::TargetArgs),
     /// 删除插件目录与它在 plugins.json 中的记录。
     Remove(lifecycle::TargetArgs),
+    /// 把插件传到守望节点，成为组网里所有设备共用的版本（只有管理端可以）；内容没变则不写。
+    Push {
+        /// 已安装的插件 id，或带 tool.json 的目录；可以给多个。
+        #[arg(required = true)]
+        plugins: Vec<String>,
+        /// 输出一个机器可读的 JSON 对象。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 把组网共用的插件退回守望节点留着的上一版（只有管理端可以）；再退一次就回到现在这版。
+    Rollback(lifecycle::TargetArgs),
     /// 管理插件仓库源（官方仓库 + 自定义仓库链接）。
     Repo {
         #[command(subcommand)]
@@ -151,6 +163,8 @@ pub(crate) fn run(command: ToolsCommand) -> Result<(), CliError> {
         ToolsCommand::Install { source, json } => lifecycle::install(&source, json),
         ToolsCommand::Update(args) => lifecycle::update(args),
         ToolsCommand::Remove(args) => lifecycle::remove(args),
+        ToolsCommand::Push { plugins, json } => hub::push(&plugins, json),
+        ToolsCommand::Rollback(args) => hub::rollback(args),
         ToolsCommand::Repo { command } => match command {
             RepoCommand::List { json } => lifecycle::repo_list(json),
             RepoCommand::Add { url, name, json } => lifecycle::repo_add(&name, &url, json),

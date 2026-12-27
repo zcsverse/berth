@@ -11,7 +11,11 @@ import {
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 import { cn } from "@/lib/utils"
 import { isTerminalTab } from "@/lib/workspace/primary-tabs"
-import { sortFolderTabs, tabsForFolderScope } from "@/lib/workspace/tab-scope"
+import {
+  isDevicePageTerminal,
+  sortFolderTabs,
+  tabsForFolderScope,
+} from "@/lib/workspace/tab-scope"
 import { TerminalView } from "@/components/terminal/terminal-view"
 import { nextWarmTerminalIds } from "@/lib/terminal/warm-terminals"
 import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
@@ -66,7 +70,8 @@ export const ConversationDetailPanel = memo(function ConversationDetailPanel({
   // Moving a tab to another group remounts its view there; terminals repaint
   // from the runtime snapshot, so nothing is lost.
   const tabs = useMemo(() => {
-    if (!hostPane) return allTabs
+    // 没有分组（手机）时也不挂设备页面上的终端：同一个终端只挂一份
+    if (!hostPane) return allTabs.filter((tab) => !isDevicePageTerminal(tab))
     const allowed = new Set(
       panePrimaryIdsKey ? panePrimaryIdsKey.split("\n") : []
     )

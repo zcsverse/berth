@@ -76,6 +76,7 @@ pub struct HubServer {
     store: HubStore,
     sync_store: HubSyncStore,
     allowlist: PeerAllowlist,
+    sweeper: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for HubServer {
@@ -85,6 +86,22 @@ impl std::fmt::Debug for HubServer {
             .field("api_addr", &self.api.local_addr)
             .field("relay_url", self.relay.relay_url())
             .finish()
+    }
+}
+
+/// 每天清一次没人引用的内容块（条目更新、删除后留下的）。
+async fn sweep_chunks(store: HubSyncStore) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let mut daily = tokio::time::interval(DAY);
+    loop {
+        daily.tick().await;
+        let store = store.clone();
+        match tokio::task::spawn_blocking(move || store.sweep_chunks(DAY)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(count)) => tracing::info!("Hub 清掉了 {count} 个没人引用的内容块"),
+            Ok(Err(err)) => tracing::warn!("Hub 清理内容块失败: {err}"),
+            Err(err) => tracing::warn!("Hub 清理内容块失败: {err}"),
+        }
     }
 }
 
@@ -155,6 +172,7 @@ impl HubServer {
             }
         };
 
+        let sweeper = tokio::spawn(sweep_chunks(sync_store.clone()));
         Ok(Self {
             api,
             relay,
@@ -163,6 +181,7 @@ impl HubServer {
             store,
             sync_store,
             allowlist,
+            sweeper,
         })
     }
 
@@ -213,6 +232,7 @@ impl HubServer {
 
     /// 优雅停止控制面、网关连接池与内嵌中继服务。
     pub async fn shutdown(self) -> Result<(), MeshError> {
+        self.sweeper.abort();
         self.api.shutdown().await;
         if let Ok(pool) = Arc::try_unwrap(self.gateway) {
             pool.shutdown().await;

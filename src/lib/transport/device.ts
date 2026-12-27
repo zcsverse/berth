@@ -69,7 +69,8 @@ export async function deviceStats(id: number): Promise<DeviceStats> {
   return response.result
 }
 
-const PREFIX = "berth-device://"
+/** 对方身份的统一前缀；只有本目录能写它，别处用下面的函数（eslint 把关）。 */
+export const PREFIX = "berth-device://"
 const ID_SPAN = 1_000_000
 
 /** 设备路径的根前缀 `berth-device://<设备 id>`（其后是对方的绝对路径）；不是设备路径返回 `null`。 */
@@ -126,6 +127,11 @@ export function parseDeviceRef(
     deviceId,
     value: rest[end] === "#" ? rest.slice(end + 1) : rest.slice(end),
   }
+}
+
+/** 文件在它所在设备上的真实路径：给终端、Agent、剪贴板用（它们不认识本机身份）；本机路径原样返回。 */
+export function hostPath(path: string): string {
+  return parseDeviceRef(path)?.value ?? path
 }
 
 // 会话 id 与项目 id 同样取负（`deviceConversationId`）。按键名认是通用兜底（参数、事件、结果都适用）；

@@ -10,13 +10,13 @@ use crate::CliError;
 #[derive(Debug, Args)]
 pub(crate) struct TargetArgs {
     /// 插件 id（tools/ 下的目录名）。
-    tool: String,
+    pub(super) tool: String,
     /// 输出一个机器可读的 JSON 对象。
     #[arg(long)]
-    json: bool,
+    pub(super) json: bool,
 }
 
-fn report(operation: &str, json: bool, result: serde_json::Value, text: String) {
+pub(super) fn report(operation: &str, json: bool, result: serde_json::Value, text: String) {
     if json {
         let mut envelope = json!({ "operation": operation, "status": "ok" });
         if let (Some(envelope), Some(result)) = (envelope.as_object_mut(), result.as_object()) {

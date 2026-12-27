@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use berth_tool_core::builtin::{skill_files, SKILL};
-use berth_tool_core::{experts, package, paths, repository};
+use berth_tool_core::{experts, guides, package, paths, repository};
 use rmcp::model::{
     GetSkillResult, ListResourcesResult, ListSkillsResult, ReadResourceResponse,
     ReadResourceResult, Resource, ResourceContents, Skill, SkillFrontmatter, SkillResource,
@@ -18,6 +18,7 @@ use rmcp::model::{
 };
 use rmcp::ErrorData as McpError;
 
+use crate::guide::{supplement, with_supplement, DEFAULT_PART};
 use crate::tools::{guide, Guide};
 
 const MIME: &str = "text/markdown";
@@ -30,12 +31,17 @@ struct File {
     text: String,
 }
 
-/// 磁盘上现有的内置文件，每次现读：用户可以改内容。只认发布时的文件名，客户端给的路径不参与拼接。
+/// 内置文件对应的用户补充主题（`$BERTH_HOME/guides/<主题>.md`）。
+fn topic(name: &str) -> &str {
+    if name == ENTRY { DEFAULT_PART } else { name.trim_end_matches(".md") }
+}
+
+/// 磁盘上现有的内置文件，后面附上用户补充，每次现读。只认发布时的文件名，客户端给的路径不参与拼接。
 fn files() -> impl Iterator<Item = File> {
     let root = paths::berth_home_dir().join("skills").join(SKILL);
     skill_files().filter_map(move |(name, _)| {
         let path = root.join(name);
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = with_supplement(topic(name), &std::fs::read_to_string(&path).ok()?);
         Some(File { name: name.to_owned(), uri: format!("skill://{SKILL}/{name}"), path, text })
     })
 }
@@ -111,19 +117,43 @@ pub(super) fn path(name: &str) -> Option<PathBuf> {
 pub(super) fn pointer() -> String {
     let mut text = path(ENTRY).map_or_else(String::new, |path| {
         format!(
-            " The user's knowledge base, todos, other agents and other devices are kept by Berth, not in project files. For any request about them, even just saving something there, read {} first, then the one file it names.",
+            " The user's knowledge base, todos, other agents and devices are kept by Berth, not in project files: for any request about them, even just saving something, first read {} and the one file it names.",
             path.display()
         )
     });
     if plugins().next().is_some() {
-        text += " The user may have installed plugins that add abilities. Only when a request needs something you cannot already do, run `berth tools list` to see them, then `berth tools show <id>` for the one you pick.";
+        text += " For an ability you lack, see `berth tools list`.";
+    }
+    let own: Vec<String> = skill_files()
+        .filter_map(|(name, _)| Some(supplement(topic(name))?.0.display().to_string()))
+        .collect();
+    if !own.is_empty() {
+        text += &format!(" The user's own rules, which override Berth's; read the one that fits: {}.", own.join(", "));
+    }
+    text
+}
+
+/// 用户对所有会话的要求（`guides/guide.md`），原样放进 `instructions`。
+pub(super) fn user_rules() -> String {
+    supplement(DEFAULT_PART).map_or_else(String::new, |(_, text)| format!("\n\nThe user's own rules for Berth:\n{text}"))
+}
+
+/// 工具说明：用户换掉的，没有就用默认的。
+pub(super) fn description(tool: &str) -> String {
+    let mut text = guides::own_description(&paths::berth_home_dir(), tool).unwrap_or_else(|| {
+        guides::TOOLS.iter().find(|(name, _)| *name == tool).map(|(_, text)| (*text).to_owned()).unwrap_or_default()
+    });
+    // 有的客户端不把 `instructions` 交给模型（实测 pi-mcp-adapter），同一句指路在这里再给一次。
+    if tool == "berth_list" {
+        text += &pointer();
     }
     text
 }
 
 /// 接在参数报错后面的一句：先读哪个文件。
 pub(super) fn read_first(name: &str) -> String {
-    path(name).map_or_else(String::new, |path| format!(" Read {} first.", path.display()))
+    let own = supplement(topic(name)).map_or_else(String::new, |(path, _)| format!(", then the user's own rules in {}, which override it", path.display()));
+    path(name).map_or_else(String::new, |path| format!(" Read {}{own}.", path.display()))
 }
 
 pub(super) fn list() -> ListSkillsResult {

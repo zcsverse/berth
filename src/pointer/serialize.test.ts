@@ -5,7 +5,6 @@ import {
   normalizeSourceRef,
   parseSourcePayload,
   serializeSourcePlain,
-  sourceBadgeLabel,
   sourceToPayload,
 } from "./serialize"
 
@@ -159,9 +158,15 @@ describe("source payload", () => {
     expect(serializeSourcePlain(ref!)).toBe(
       "File: `/repo/deck.pptx`\nElements: `/slide[1]/shape[@id=12]`, `/slide[1]/picture[@id=2]` (preview element paths)\n---\n组会汇报"
     )
-    expect(sourceBadgeLabel(ref!)).toBe(
-      "deck.pptx · /slide[1]/shape[@id=12] +1"
-    )
+  })
+
+  it("shows the path as it is on the other device, keeping the identity in the payload", () => {
+    const ref = normalizeSourceRef({
+      identity: { type: "file", path: "berth-device://3/repo/a.ts" },
+      excerpt: "x",
+    })!
+    expect(serializeSourcePlain(ref)).toBe("File: `/repo/a.ts`\n---\nx")
+    expect(parseSourcePayload(sourceToPayload(ref))).toEqual(ref)
   })
 
   it("rejects empty excerpt and unknown versions", () => {
@@ -219,45 +224,5 @@ describe("source payload", () => {
         excerpt: "ls",
       })
     ).toBeNull()
-  })
-
-  it("labels file ranges and pages", () => {
-    expect(
-      sourceBadgeLabel({
-        identity: { type: "file", path: "/x/foo.ts" },
-        span: { unit: "lines", start: 10, end: 25 },
-        excerpt: "x",
-      })
-    ).toBe("foo.ts:10-25")
-    expect(
-      sourceBadgeLabel({
-        identity: { type: "file", path: "paper.pdf" },
-        span: { unit: "page", page: 5 },
-        excerpt: "x",
-      })
-    ).toBe("paper.pdf:p5")
-    expect(
-      sourceBadgeLabel({
-        identity: { type: "file", path: "reports/q3.docx" },
-        span: {
-          unit: "element",
-          selector: "td",
-          tagName: "td",
-        },
-        excerpt: "1,280",
-      })
-    ).toBe("q3.docx · td")
-    expect(
-      sourceBadgeLabel({
-        identity: {
-          type: "terminal",
-          backendInstanceId: "backend-a",
-          terminalId: "term-1",
-          pane: { session: "7", window: "term-1", index: 0 },
-          title: "codex",
-        },
-        excerpt: "x",
-      })
-    ).toBe("codex")
   })
 })

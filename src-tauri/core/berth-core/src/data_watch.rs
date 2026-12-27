@@ -7,11 +7,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+use std::sync::{mpsc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
+use tokio::sync::broadcast;
 
 use crate::event_bridge::{emit_event, EventEmitter};
 
@@ -26,6 +27,9 @@ static EMITTER: OnceLock<EventEmitter> = OnceLock::new();
 /// 目录（canonical）→ 登记。
 static TOPICS: Mutex<Option<HashMap<PathBuf, Watched>>> = Mutex::new(None);
 static WATCHER: Mutex<Option<RecommendedWatcher>> = Mutex::new(None);
+
+/// 同一批主题，给宿主里要跟着动的后台任务（[`subscribe`]）。
+static CHANGES: LazyLock<broadcast::Sender<BTreeSet<String>>> = LazyLock::new(|| broadcast::channel(64).0);
 
 struct Watched {
     /// 登记时目录的创建时间，用来认出同一路径上换了个目录；文件系统不提供时为空。
@@ -51,6 +55,16 @@ pub fn watch(dir: &Path, topic: &str) {
     if register(dir, topic) {
         push(&BTreeSet::from([topic.to_owned()]));
     }
+}
+
+/// 宿主自己的后台任务也按主题跟着数据变动走。
+pub(crate) fn subscribe() -> broadcast::Receiver<BTreeSet<String>> {
+    CHANGES.subscribe()
+}
+
+/// 由写入方直接推送：目录整个换掉（插件同步）而没有登记监视时用。
+pub(crate) fn changed(topic: &str) {
+    push(&BTreeSet::from([topic.to_owned()]));
 }
 
 /// 返回是不是刚登记上。
@@ -89,6 +103,9 @@ fn register(dir: &Path, topic: &str) -> bool {
 }
 
 fn push(topics: &BTreeSet<String>) {
+    if !topics.is_empty() {
+        let _ = CHANGES.send(topics.clone());
+    }
     if let (Some(emitter), false) = (EMITTER.get(), topics.is_empty()) {
         emit_event(emitter, DATA_CHANGED_EVENT, json!({ "topics": topics }));
     }

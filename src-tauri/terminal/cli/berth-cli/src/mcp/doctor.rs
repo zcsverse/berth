@@ -8,20 +8,19 @@ use crate::doctor;
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_doctor",
-        "description": "Find out why Berth itself misbehaves, is slow or looks wrong: check its state and window, trace what happened around a click, a command or a moment, or see what it is doing right now. Or prepare a bug report for its developers. Reporting only opens a prefilled page; the user submits it. Never put conversation text, file contents, secrets or project names in a report.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["check", "trace", "state", "report"], "description": "check: read-only look at install, running parts, running Agents with their session ids, config, devices, logs and a screenshot of the window; trace: slow or failed commands in time order, each with the click before it, where the time went, the steps in the host and the log lines written during it (with source file and line); state: what Berth is doing right now: commands running and the step each is in, watched directories, connected pages and devices, database connections, threads; report: open a prefilled issue page." },
-                "device": { "type": "string", "description": "check, trace, state: another mesh device (its window is not included)." },
-                "at": { "type": "string", "description": "check, trace: only within 5 minutes of this time, `14:32` local or RFC 3339." },
-                "gui": { "type": "string", "description": "check, trace, state: control socket of another Berth on this machine, to look at that one instead." },
-                "find": { "type": "string", "description": "trace: only commands, clicks or log lines containing this: a command or control name, device, log text or call id. Also lists fast ones. state: only lines containing this." },
-                "min_ms": { "type": "integer", "description": "trace: only commands that took at least this long." },
+                "action": { "type": "string", "enum": ["check", "trace", "state", "report"] },
+                "device": { "type": "string", "description": "Another of the user's devices." },
+                "at": { "type": "string", "description": "check, trace: around this time, `14:32` or RFC 3339." },
+                "gui": { "type": "string", "description": "Control socket of another Berth on this machine." },
+                "find": { "type": "string", "description": "trace, state: only entries containing this." },
+                "min_ms": { "type": "integer", "description": "trace: at least this slow." },
                 "title": { "type": "string", "description": "report: the symptom in one line." },
-                "problem": { "type": "string", "description": "report: what happened." },
-                "steps": { "type": "string", "description": "report: how to reproduce it." },
-                "expected": { "type": "string", "description": "report: what should have happened." }
+                "problem": { "type": "string", "description": "report." },
+                "steps": { "type": "string", "description": "report." },
+                "expected": { "type": "string", "description": "report." }
             },
             "required": ["action"]
         }

@@ -6,6 +6,7 @@ import { useDocumentContext } from "@/contexts/document-context"
 import { splitAbsPath, normalizeAbsPath } from "@/lib/files/file-open-target"
 import type { ResourceFileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
+import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { PreviewSelectionLayer } from "@/components/content-reference/preview-selection-layer"
 import { useFileReveal } from "../shared/use-file-reveal"
 import { ViewerLoading } from "../shared/viewer-states"
@@ -26,6 +27,10 @@ export function PdfFileViewer({
   active: boolean
 }) {
   const { registerDocument } = useDocumentContext()
+  const { handleFileTabMissing } = useWorkspaceRuntimeActions()
+  const handleMissing = useCallback(() => {
+    handleFileTabMissing(tab.id)
+  }, [handleFileTabMissing, tab.id])
   const pendingPage = useWorkspaceFileStore((state) => {
     const reveal = state.pendingFileReveal
     return reveal &&
@@ -68,6 +73,7 @@ export function PdfFileViewer({
         file={{ rootPath: io.rootPath, path: io.ioPath }}
         sourceRevision={revision}
         onTextContent={visible && active ? handleTextContent : undefined}
+        onFileMissing={handleMissing}
         initialPage={pendingPage}
       />
     </PreviewSelectionLayer>

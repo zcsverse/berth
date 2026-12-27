@@ -12,6 +12,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { useCanConfigureHub } from "@/hooks/use-can-configure-hub"
 import { updateSystemLanguageSettings } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { APP_LOCALES } from "@/lib/i18n"
@@ -29,6 +30,7 @@ export function LanguageSection() {
   const { languageSettings, languageSettingsLoaded, setLanguageSettings } =
     useAppI18n()
   const [saving, setSaving] = useState(false)
+  const canConfigure = useCanConfigureHub()
 
   const value: LanguageSelectValue =
     languageSettings.mode === "system" ? "system" : languageSettings.language
@@ -68,7 +70,7 @@ export function LanguageSection() {
           onValueChange={(next) => {
             if (next === "system" || isAppLocale(next)) void save(next)
           }}
-          disabled={saving || !languageSettingsLoaded}
+          disabled={saving || !languageSettingsLoaded || !canConfigure}
         >
           <SelectTrigger className="w-full sm:w-56">
             <SelectValue />

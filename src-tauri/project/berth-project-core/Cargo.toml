@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 berth-mesh = { path = "../../device/berth-mesh", default-features = false, optional = true }
-tokio = { version = "1", features = ["rt"], optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
 async-trait = "0.1"
 # 专家与 Agent 插件的目录、启用状态。
 berth-tool-core = { path = "../../tool/berth-tool-core" }
@@ -34,6 +34,7 @@ sea-orm-migration = { version = "1.1", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 sha2 = "0.10"
 thiserror = "2"
 # 迁移/连接失败时的诊断；与 GUI 侧同一后端，不做第二套日志栈。
@@ -46,6 +47,8 @@ mesh = ["dep:berth-mesh", "dep:tokio"]
 testing = []
 
 [dev-dependencies]
+# `hub_plugins` 的测试在本进程里起一个守望节点。
+berth-mesh = { path = "../../device/berth-mesh", features = ["hub"] }
 temp-env = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }

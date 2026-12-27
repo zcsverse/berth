@@ -34,6 +34,7 @@ const confirmDialog = vi.fn()
 
 vi.mock("@/lib/platform", () => ({
   isLocalDesktop: () => true,
+  subscribe: () => Promise.resolve(() => undefined),
   openPath: vi.fn(),
   openUrl: vi.fn(),
   revealItemInDir: vi.fn(),
@@ -187,7 +188,7 @@ describe("ToolsSettingsPage", () => {
       id: "officecli",
       name: "OfficeCLI",
       protocol: "berth.tool/1",
-      contributes: ["extract", "install"],
+      contributes: ["guide", "install"],
       enabled: true,
       diagnostics: [],
     }
@@ -200,11 +201,7 @@ describe("ToolsSettingsPage", () => {
               detail: {
                 summary: officecli,
                 directory: "/t/officecli",
-                raw: {
-                  extensions: {
-                    "org.berth.extract": { extensions: ["docx", "pptx"] },
-                  },
-                },
+                raw: {},
               },
             }
       )
@@ -233,9 +230,7 @@ describe("ToolsSettingsPage", () => {
     )
 
     expect(
-      await screen.findByText(
-        "Lets agents read the text of .docx / .pptx files"
-      )
+      await screen.findByText("Provides usage instructions for agents")
     ).toBeInTheDocument()
     await user.click(screen.getByRole("tab", { name: "Configure" }))
     expect(
@@ -785,5 +780,70 @@ describe("ToolsSettingsPage", () => {
       id: "smart-search",
       data: { customFlag: true },
     })
+  })
+
+  /** 一个归组网管的插件；`access` 决定本机能不能改。 */
+  function shared(manage: boolean) {
+    const summary = {
+      id: "codex",
+      name: "Codex CLI",
+      version: "1.0.0",
+      source: "https://github.com/zcsverse/berth-plugins#codex",
+      contributes: ["agent"],
+      enabled: true,
+      diagnostics: [],
+      hub: { version: "1.0.0", managed: true, canRollback: true },
+    }
+    toolAssets.mockImplementation((request: { type: string }) =>
+      Promise.resolve(
+        request.type === "load"
+          ? {
+              type: "detail",
+              detail: {
+                summary,
+                directory: "/t/codex",
+                raw: {},
+                publishable: false,
+              },
+            }
+          : {
+              type: "list",
+              directory: "/t",
+              tools: [summary],
+              access: { manage, install: manage },
+            }
+      )
+    )
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ToolsSettingsPage />
+      </NextIntlClientProvider>
+    )
+  }
+
+  it("shows shared plugins read-only on a member device", async () => {
+    const user = userEvent.setup()
+    shared(false)
+    expect(await screen.findByText("Mesh version 1.0.0")).toBeInTheDocument()
+    expect(screen.getByRole("switch")).toBeDisabled()
+    for (const name of ["Update plugin", "Restore previous version"])
+      expect(screen.queryByRole("button", { name })).toBeNull()
+    expect(screen.queryByText("Plugin repository")).toBeNull()
+    await user.click(screen.getByRole("tab", { name: "Develop" }))
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull()
+  })
+
+  it("restores the previous network version from a managing device", async () => {
+    const user = userEvent.setup()
+    shared(true)
+    await user.click(
+      await screen.findByRole("button", { name: "Restore previous version" })
+    )
+    expect(toolAssets).toHaveBeenCalledWith({ type: "rollback", id: "codex" })
+    expect(screen.getByRole("switch")).toBeEnabled()
+    await user.click(screen.getByRole("tab", { name: "Develop" }))
+    expect(
+      screen.getByText("This removes the plugin from every device in the mesh.")
+    ).toBeInTheDocument()
   })
 })

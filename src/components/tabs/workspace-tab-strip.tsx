@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react"
 import { defaultFilter } from "cmdk"
-import { ChevronDown } from "lucide-react"
+import { ChevronDown, X } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { create } from "zustand"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -23,11 +23,21 @@ import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runt
 import { useWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
-import type { FileWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import {
+  isBornGlobalTab,
+  type FileWorkspaceTab,
+} from "@/lib/files/file-workspace-tab"
+import { isVirtualPreviewPath } from "@/lib/files/file-open-target"
 import { isTerminalTab } from "@/lib/workspace/primary-tabs"
-import { fileTabFolderScope } from "@/lib/workspace/tab-scope"
-import { memberLabel } from "@/lib/workspace/projects"
+import { fileTabFolderScope, otherTabsToClose } from "@/lib/workspace/tab-scope"
+import { memberLabel, projectName } from "@/lib/workspace/projects"
+import { useAppUiStore } from "@/stores/app-ui-store"
 import { terminateTerminalSession } from "@/lib/api"
+import { confirmDialog } from "@/lib/platform"
+import {
+  busyTerminalCount,
+  useAgentPaneStore,
+} from "@/lib/terminal/agent-panes"
 import {
   workspaceTabKey,
   type WorkspacePane,
@@ -45,6 +55,7 @@ import { cn } from "@/lib/utils"
 import {
   Command,
   CommandEmpty,
+  CommandGroup,
   CommandInput,
   CommandItem,
   CommandList,
@@ -103,6 +114,28 @@ interface WorkspaceTabEntry {
   fileTab?: FileWorkspaceTab
 }
 
+function tabEntries(
+  refs: readonly WorkspaceTabRef[],
+  primaryTabs: readonly TabItemData[],
+  fileTabs: readonly FileWorkspaceTab[]
+): WorkspaceTabEntry[] {
+  const primaryById = new Map(primaryTabs.map((tab) => [tab.id, tab]))
+  const fileById = new Map(fileTabs.map((tab) => [tab.id, tab]))
+  return refs.flatMap<WorkspaceTabEntry>((ref) => {
+    if (ref.kind === "global") return []
+    if (ref.kind === "primary") {
+      const primaryTab = primaryById.get(ref.id)
+      return primaryTab ? [{ key: workspaceTabKey(ref), ref, primaryTab }] : []
+    }
+    const fileTab = fileById.get(ref.id)
+    return fileTab ? [{ key: workspaceTabKey(ref), ref, fileTab }] : []
+  })
+}
+
+// 钉住的终端和全局的文件类标签不随批量关闭，只能单独关
+const closesWithOthers = (entry: WorkspaceTabEntry) =>
+  entry.primaryTab?.isPinned !== true && entry.fileTab?.lifetime !== "global"
+
 /**
  * Both panes use one ordered workspace-tab projection. Domain adapters retain
  * close/pin/file semantics, while selection, ordering and cross-pane movement
@@ -117,11 +150,14 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
   trailing,
   className,
 }: WorkspaceTabStripProps) {
+  const t = useTranslations("Folder.tabs")
   const primaryTabs = useTabStore((state) => state.tabs)
   // 只订阅本 pane 相关的切片，避免其他分栏切 tab / 拖拽带动无关 tab 条重渲染。
   const {
     paneFileTabs,
     paneOrderedTabs,
+    allFileTabs,
+    allOrderedTabs,
     activeWorkspaceTab,
     paneActiveTabRef,
     dragging,
@@ -132,6 +168,7 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     ({
       fileTabsByPane,
       orderedTabsByPane,
+      orderedWorkspaceTabs,
       activeWorkspaceTab,
       activeTabByPane,
       dragging,
@@ -140,6 +177,9 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     }) => ({
       paneFileTabs: fileTabsByPane[pane],
       paneOrderedTabs: orderedTabsByPane[pane],
+      // 主栏的「全部标签」列出所有打开的，含右栏和辅助面板的终端
+      allFileTabs: pane === "files" ? fileTabsByPane : null,
+      allOrderedTabs: pane === "files" ? orderedWorkspaceTabs : null,
       activeWorkspaceTab,
       paneActiveTabRef: activeTabByPane[pane],
       dragging,
@@ -164,21 +204,21 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
   const branches = useAppWorkspaceStore((state) => state.branches)
   const isMobile = useIsMobile()
 
-  const entries = useMemo<WorkspaceTabEntry[]>(() => {
-    const primaryById = new Map(primaryTabs.map((tab) => [tab.id, tab]))
-    const fileById = new Map(paneFileTabs.map((tab) => [tab.id, tab]))
-    return paneOrderedTabs.flatMap<WorkspaceTabEntry>((ref) => {
-      if (ref.kind === "global") return []
-      if (ref.kind === "primary") {
-        const primaryTab = primaryById.get(ref.id)
-        return primaryTab
-          ? [{ key: workspaceTabKey(ref), ref, primaryTab }]
-          : []
-      }
-      const fileTab = fileById.get(ref.id)
-      return fileTab ? [{ key: workspaceTabKey(ref), ref, fileTab }] : []
-    })
-  }, [paneFileTabs, paneOrderedTabs, primaryTabs])
+  const entries = useMemo(
+    () => tabEntries(paneOrderedTabs, primaryTabs, paneFileTabs),
+    [paneFileTabs, paneOrderedTabs, primaryTabs]
+  )
+  const listedEntries = useMemo(
+    () =>
+      allOrderedTabs && allFileTabs
+        ? tabEntries(
+            allOrderedTabs,
+            primaryTabs,
+            Object.values(allFileTabs).flat()
+          )
+        : entries,
+    [allFileTabs, allOrderedTabs, entries, primaryTabs]
+  )
 
   const paneActiveTab = leadingActive ? null : paneActiveTabRef
   const selectTab = useCallback(
@@ -187,6 +227,15 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
       onTabSelected?.()
     },
     [onTabSelected, selectWorkspaceTab]
+  )
+  const selectListed = useCallback(
+    (ref: WorkspaceTabRef) => {
+      selectTab(ref)
+      // 选的是辅助面板里的终端：面板收着就展开
+      if (useWorkspaceLayoutStore.getState().activePane === "conversation")
+        useAppUiStore.getState().setAuxPanelOpen(true)
+    },
+    [selectTab]
   )
   const folderIndex = useMemo(() => {
     const map = new Map<number, { name: string }>()
@@ -224,6 +273,10 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     [draggingKey, entries]
   )
   const gapIndex = draggingKey && dragOverPane === pane ? dragInsertIndex : null
+  // 打开时就是全局的排在最前，与项目自己的标签之间隔一条细线
+  const firstRegular = displayedEntries.findIndex(
+    (entry) => !entry.fileTab || !isBornGlobalTab(entry.fileTab)
+  )
   const activeIndex = displayedEntries.findIndex(
     (entry) =>
       paneActiveTab != null &&
@@ -257,10 +310,48 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     return () => cancelAnimationFrame(frame)
   }, [activeWorkspaceTab])
 
+  // 批量关闭会结束终端进程：里面有没干完的先确认
+  const confirmEnding = useCallback(
+    async (tabs: readonly TabItemData[]) => {
+      const count = busyTerminalCount(
+        useAgentPaneStore.getState().rows,
+        new Set(
+          tabs.flatMap((tab) => (isTerminalTab(tab) ? [tab.terminalId] : []))
+        )
+      )
+      return count === 0 || confirmDialog(t("confirmEndBusy", { count }))
+    },
+    [t]
+  )
+
+  const handleCloseOthers = useCallback(
+    async (tabId: string) => {
+      const closing = otherTabsToClose(
+        useTabStore.getState().tabs,
+        tabId,
+        activeFolderId
+      )
+      if (await confirmEnding(closing)) closeOtherTabs(tabId)
+    },
+    [activeFolderId, closeOtherTabs, confirmEnding]
+  )
+
+  const closeListed = useCallback(
+    async (entry: WorkspaceTabEntry) => {
+      if (!entry.primaryTab) closeFileTab(entry.ref.id)
+      else if (await confirmEnding([entry.primaryTab])) closeTab(entry.ref.id)
+    },
+    [closeFileTab, closeTab, confirmEnding]
+  )
+
   const handleCloseToRight = useCallback(
-    (targetIndex: number) => {
-      const rightEntries = displayedEntries.slice(targetIndex + 1)
+    async (targetIndex: number) => {
+      const rightEntries = displayedEntries
+        .slice(targetIndex + 1)
+        .filter(closesWithOthers)
       if (rightEntries.length === 0) return
+      const closing = rightEntries.flatMap((entry) => entry.primaryTab ?? [])
+      if (!(await confirmEnding(closing))) return
 
       const currentActiveKey =
         paneActiveTab != null ? workspaceTabKey(paneActiveTab) : null
@@ -289,6 +380,7 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     [
       closeFileTab,
       closeTab,
+      confirmEnding,
       displayedEntries,
       paneActiveTab,
       primaryTabs,
@@ -306,7 +398,7 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     const index = latest.current.displayedEntries.findIndex(
       (entry) => entry.key === key
     )
-    if (index >= 0) latest.current.handleCloseToRight(index)
+    if (index >= 0) void latest.current.handleCloseToRight(index)
   }, [])
   const pinFileTab = useCallback(
     (tabId: string) => toggleFileTabGlobal(tabId, activeFolderId),
@@ -374,12 +466,26 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
     </div>
   )
 
+  const sectionLine = (
+    <div
+      key="section-line"
+      data-workspace-tab-section-line
+      aria-hidden
+      className="flex h-full shrink-0 items-center px-2.5 pb-1.5 ws-strip-line"
+    >
+      <div className="h-5 w-px bg-foreground/50" />
+    </div>
+  )
+  const draggingGlobal =
+    dragging?.kind === "file" && dragging.section === "global"
+
   const tabListMenu =
-    displayedEntries.length > 1 ? (
+    listedEntries.length > 1 ? (
       <TabListMenu
-        entries={displayedEntries}
+        entries={listedEntries}
         activeKey={paneActiveTab ? workspaceTabKey(paneActiveTab) : null}
-        onSelect={selectTab}
+        onSelect={selectListed}
+        onClose={closeListed}
       />
     ) : null
 
@@ -426,7 +532,9 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
             const active =
               paneActiveTab != null &&
               workspaceTabKey(entry.ref) === workspaceTabKey(paneActiveTab)
-            const hasTabsToRight = index < displayedEntries.length - 1
+            const hasTabsToRight = displayedEntries
+              .slice(index + 1)
+              .some(closesWithOthers)
             const item = entry.primaryTab ? (
               <TabItem
                 key={entry.key}
@@ -445,7 +553,7 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
                 }
                 onSwitch={selectTab}
                 onClose={closeTab}
-                onCloseOthers={closeOtherTabs}
+                onCloseOthers={handleCloseOthers}
                 onCloseToRight={closeToRightOf}
                 hasTabsToRight={hasTabsToRight}
                 onPin={pinTab}
@@ -471,7 +579,12 @@ export const WorkspaceTabStrip = memo(function WorkspaceTabStrip({
                 onMoveToGroup={moveWorkspaceTab}
               />
             ) : null
-            return index === gapIndex ? [gap, item] : [item]
+            const line = index > 0 && index === firstRegular
+            if (index !== gapIndex) return line ? [sectionLine, item] : [item]
+            if (!line) return [gap, item]
+            return draggingGlobal
+              ? [gap, sectionLine, item]
+              : [sectionLine, gap, item]
           })}
           {gapIndex !== null && gapIndex >= displayedEntries.length && gap}
         </div>
@@ -563,12 +676,14 @@ interface TabListRowProps {
   entryKey: string
   active: boolean
   onSelect: () => void
+  onClose: () => void
 }
 
 function TabListRow({
   entryKey,
   active,
   onSelect,
+  onClose,
   icon,
   label,
   detail,
@@ -579,6 +694,7 @@ function TabListRow({
   detail?: string
   trailing?: ReactNode
 }) {
+  const t = useTranslations("Folder.tabs")
   return (
     <CommandItem
       ref={active ? revealRow : undefined}
@@ -589,7 +705,7 @@ function TabListRow({
       aria-current={active || undefined}
       onSelect={onSelect}
       className={cn(
-        "h-[1.75rem] rounded-md py-0 text-[0.8125rem]",
+        "group/row h-[1.75rem] rounded-md py-0 pr-1 text-[0.8125rem]",
         active
           ? "bg-primary/14 font-medium data-[selected=true]:bg-primary/20 dark:bg-primary/18"
           : "hover:bg-foreground/6"
@@ -604,6 +720,23 @@ function TabListRow({
         />
       ) : null}
       {trailing ? <span className="ml-auto shrink-0">{trailing}</span> : null}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={`${t("close")} ${label}`}
+        // 不抢搜索框的焦点，关完能接着搜、接着关
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={(event) => {
+          event.stopPropagation()
+          onClose()
+        }}
+        className={cn(
+          "flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 hover:bg-foreground/10 hover:text-foreground group-hover/row:opacity-100 [@media(hover:none)]:opacity-100",
+          !detail && !trailing && "ml-auto"
+        )}
+      >
+        <X className="size-3" />
+      </button>
     </CommandItem>
   )
 }
@@ -623,20 +756,80 @@ function PrimaryTabListRow({
   )
 }
 
-/** tab 多时按名字搜索跳转。 */
+const TAB_LIST_GROUPS = [
+  "project",
+  "browser",
+  "todo",
+  "hub-note",
+  "thread",
+  "expert",
+  "devices",
+  "plugin-page",
+  "pinned",
+] as const
+type TabListGroup = (typeof TAB_LIST_GROUPS)[number]
+
+/** 列表里的分类：项目自己的、手动固定的，其余全局标签按种类。 */
+function tabListGroup({
+  primaryTab,
+  fileTab,
+}: WorkspaceTabEntry): TabListGroup {
+  if (primaryTab) return primaryTab.isPinned ? "pinned" : "project"
+  if (!fileTab || fileTab.lifetime !== "global") return "project"
+  if (!isBornGlobalTab(fileTab)) return "pinned"
+  switch (fileTab.kind) {
+    case "file":
+      // 打开时就是全局的文件只有两种来源：插件生成的只读预览、知识库原件
+      return isVirtualPreviewPath(fileTab.path) ? "plugin-page" : "hub-note"
+    case "diff":
+    case "rich-diff":
+      return "pinned"
+    default:
+      return fileTab.kind
+  }
+}
+
+/** 所有打开的标签：按种类分组，可搜索、跳转、关闭。 */
 export function TabListMenu({
   entries,
   activeKey,
   onSelect,
+  onClose,
 }: {
   entries: WorkspaceTabEntry[]
   activeKey: string | null
   onSelect: (ref: WorkspaceTabRef) => void
+  onClose: (entry: WorkspaceTabEntry) => void
 }) {
   const t = useTranslations("Folder.tabs")
   const [open, setOpen] = useState(false)
   const folders = useAppWorkspaceStore((state) => state.allFolders)
+  const { activeFolder } = useActiveFolder()
   const { trackTrigger, content: paneContent } = usePaneBoundary()
+  const renderRow = (entry: WorkspaceTabEntry) => {
+    const row = {
+      entryKey: entry.key,
+      active: entry.key === activeKey,
+      onSelect: () => {
+        onSelect(entry.ref)
+        setOpen(false)
+      },
+      onClose: () => onClose(entry),
+    }
+    if (entry.primaryTab)
+      return (
+        <PrimaryTabListRow key={entry.key} {...row} tab={entry.primaryTab} />
+      )
+    return entry.fileTab ? (
+      <TabListRow
+        key={entry.key}
+        {...row}
+        icon={<FileTabIcon tab={entry.fileTab} />}
+        label={entry.fileTab.title}
+        detail={tabListDetail(entry.fileTab, folders)}
+      />
+    ) : null
+  }
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -670,32 +863,27 @@ export function TabListMenu({
           <CommandInput placeholder={t("searchTabs")} className="h-9 py-2" />
           <CommandList className="scrollbar-thin max-h-[min(24rem,calc(var(--radix-popover-content-available-height,100vh)-3rem))] scroll-py-1 overscroll-contain p-1">
             <CommandEmpty>{t("noTabsFound")}</CommandEmpty>
-            {entries.map((entry) => {
-              const row = {
-                entryKey: entry.key,
-                active: entry.key === activeKey,
-                onSelect: () => {
-                  onSelect(entry.ref)
-                  setOpen(false)
-                },
-              }
-              if (entry.primaryTab)
-                return (
-                  <PrimaryTabListRow
-                    key={entry.key}
-                    {...row}
-                    tab={entry.primaryTab}
-                  />
-                )
-              return entry.fileTab ? (
-                <TabListRow
-                  key={entry.key}
-                  {...row}
-                  icon={<FileTabIcon tab={entry.fileTab} />}
-                  label={entry.fileTab.title}
-                  detail={tabListDetail(entry.fileTab, folders)}
-                />
-              ) : null
+            {TAB_LIST_GROUPS.map((group) => {
+              const rows = entries.filter(
+                (entry) => tabListGroup(entry) === group
+              )
+              if (rows.length === 0) return null
+              return (
+                <CommandGroup
+                  key={group}
+                  value={group}
+                  heading={
+                    group === "project" && activeFolder
+                      ? projectName(activeFolder)
+                      : t(`groups.${group}`)
+                  }
+                  className="p-0"
+                >
+                  {/* 同一组里终端在前、文件在后 */}
+                  {rows.filter((entry) => entry.primaryTab).map(renderRow)}
+                  {rows.filter((entry) => !entry.primaryTab).map(renderRow)}
+                </CommandGroup>
+              )
             })}
           </CommandList>
         </Command>

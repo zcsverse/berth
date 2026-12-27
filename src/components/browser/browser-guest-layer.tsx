@@ -68,20 +68,24 @@ function mount(tabId: string): void {
   webview.style.position = "fixed"
   webview.style.zIndex = "0"
   webview.style.setProperty("position-anchor", browserGuestAnchorName(tabId))
-  webview.addEventListener(
-    "dom-ready",
-    () => {
-      if (webviews.get(tabId) !== webview) return
-      void browserAction({
-        action: "attach_guest",
-        tabId,
-        webContentsId: webview.getWebContentsId(),
-      }).catch((error) => {
+  const attach = () => {
+    if (webviews.get(tabId) !== webview) return
+    let webContentsId: number
+    try {
+      webContentsId = webview.getWebContentsId()
+    } catch {
+      // did-attach 可能比编号先到
+      setTimeout(attach, 10)
+      return
+    }
+    void browserAction({ action: "attach_guest", tabId, webContentsId }).catch(
+      (error) => {
         console.warn("[BrowserGuest] attach failed", tabId, error)
-      })
-    },
-    { once: true }
-  )
+      }
+    )
+  }
+  // 主进程不加载空白页（加载过就不能恢复浏览记录），所以没有 dom-ready 可等
+  webview.addEventListener("did-attach", attach, { once: true })
   webviews.set(tabId, webview)
   applyStyle(tabId)
   layer?.appendChild(webview)

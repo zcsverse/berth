@@ -145,6 +145,20 @@ describe("workspace file zoom", () => {
 describe("workspace file pin", () => {
   beforeEach(() => useWorkspaceFileStore.getState().reset())
 
+  it("只有手动设为全局的文件算固定", () => {
+    const tab = (id: string, kind: string) =>
+      ({ id, kind, lifetime: "project" }) as never
+    const store = useWorkspaceFileStore.getState()
+    store.setFileTabs([tab("a", "file"), tab("w", "browser")])
+    store.toggleFileTabGlobal("a", 1)
+    store.toggleFileTabGlobal("w", 1)
+    const flags = () =>
+      useWorkspaceFileStore.getState().fileTabs.map((t) => t.pinnedByUser)
+    expect(flags()).toEqual([true, false])
+    store.toggleFileTabGlobal("a", 1)
+    expect(flags()).toEqual([false, false])
+  })
+
   it("keeps an unpinned tab in the project it was unpinned from", () => {
     useWorkspaceFileStore.getState().setFileTabs([
       {

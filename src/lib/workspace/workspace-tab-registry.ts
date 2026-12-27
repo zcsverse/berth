@@ -18,7 +18,7 @@ export interface WorkspaceTabDefinition {
 
 /**
  * Workspace Tab 的唯一策略注册表。业务组件只负责内容和生命周期；默认位置
- * 与分区在这里登记，新增 Tab 类型时必须先补齐本表。
+ * 与分区在这里登记（文件类里打开时就是全局的排到全局区，见 `isBornGlobalTab`），新增 Tab 类型时必须先补齐本表。
  */
 export const WORKSPACE_TAB_REGISTRY = {
   file: {

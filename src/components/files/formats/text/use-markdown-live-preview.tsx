@@ -3,9 +3,9 @@
 import { useEffect, useRef, useState } from "react"
 import type { Extension } from "@codemirror/state"
 import {
-  isUncPath,
   isVirtualPreviewPath,
   joinRootRel,
+  resolveLocalRef,
   splitAbsPath,
 } from "@/lib/files/file-open-target"
 import { fileViewerKindFromPath } from "@/lib/files/file-viewer-definition"
@@ -22,14 +22,6 @@ import {
   inlineCodePathUrl,
   projectPathHref,
 } from "@/components/ai-elements/remark-inline-code-paths"
-
-function safeDecodeUri(value: string) {
-  try {
-    return decodeURI(value)
-  } catch {
-    return value
-  }
-}
 
 const isRemote = (url: string) => /^[a-z][a-z0-9+.-]*:|^\/\//i.test(url)
 
@@ -79,18 +71,9 @@ export function useMarkdownLivePreview({
     // 本地引用解析口径：相对文档目录，"/x" 相对预览根
     const resolveLocal = (url: string): string | null => {
       const { path, docDir, previewRoot } = context.current
-      const target = url.replace(/[#?].*$/, "")
-      const base = target.startsWith("/") ? previewRoot : docDir
-      // 虚拟只读文档没有真实目录；UNC 文档的相对路径无法安全还原
-      if (!target || !base || isUncPath(base) || isVirtualPreviewPath(path))
-        return null
-      if (target.startsWith(`${base}/`)) return target
-      return safeDecodeUri(
-        new URL(
-          target.startsWith("/") ? `.${target}` : target,
-          `file://${base.replace(/\/+$/, "")}/`
-        ).pathname
-      )
+      // 虚拟只读文档没有真实目录
+      if (isVirtualPreviewPath(path)) return null
+      return resolveLocalRef(url, docDir, previewRoot)
     }
     // 插件编辑器接管的文件（`embed: true`）由插件页面渲染成图片；读不到 → null
     const renderEmbed = async (absPath: string) => {

@@ -32,6 +32,7 @@ import {
   normalizeAbsPath,
   splitAbsPath,
 } from "@/lib/files/file-open-target"
+import { findMissingFiles } from "@/lib/api"
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { getWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
 import type { FileWorkspaceTab } from "@/lib/files/file-workspace-tab"
@@ -104,6 +105,14 @@ export interface UseOpenFileTabsWatchParams {
     }
   ) => Promise<void>
   closeFileTab: (tabId: string) => Promise<void> | void
+  /** 磁盘文件/目录消失后的统一收敛：干净 Tab 跨作用域关闭，脏 Tab 保留并标已删除。 */
+  handleFilesMissing?: (paths: readonly string[]) => void
+  /** 磁盘文件重新出现后清除已删除标记。 */
+  clearFileTabsMissing?: (paths: readonly string[]) => void
+  /** 后台静默重读（如图片外部被改写后刷新内存 blob）。 */
+  reloadOpenFileBackground?: (path: string) => Promise<void>
+  /** 批量存在性校验（默认调后端 `findMissingFiles`，单测可注入）。 */
+  checkMissingFiles?: (paths: string[]) => Promise<string[]>
   bumpResourceRevision: (path: string) => void
   applyExternalReload: (
     path: string,
@@ -125,6 +134,10 @@ export function useOpenFileTabsWatch({
   allFolders,
   openFilePreview,
   closeFileTab,
+  handleFilesMissing,
+  clearFileTabsMissing,
+  reloadOpenFileBackground,
+  checkMissingFiles = findMissingFiles,
   bumpResourceRevision,
   applyExternalReload,
   markTabsStale,
@@ -165,6 +178,7 @@ export function useOpenFileTabsWatch({
       // in-flight loop. Resource envelopes are retained individually because
       // each delivery advances the renderer's source revision exactly once.
       const pendingPaths = new Set<string>()
+      const pendingRemovedPaths = new Set<string>()
       let pendingFullScan = false
       const pendingResourceEnvelopes: Array<{
         paths: string[]
@@ -174,8 +188,28 @@ export function useOpenFileTabsWatch({
       let flushPromise: Promise<void> | null = null
       let disposed = false
 
+      const reportMissingTabs = (tabs: ReadonlyArray<FileWorkspaceTab>) => {
+        if (tabs.length === 0) return
+        if (handleFilesMissing) {
+          const paths = tabs
+            .map((tab) => tab.path)
+            .filter((path): path is string => Boolean(path))
+          if (paths.length > 0) handleFilesMissing(paths)
+          return
+        }
+        for (const tab of tabs) {
+          if (!tab.path) continue
+          if (isTextFileTab(tab) && tab.isDirty) {
+            markTabsStale(tab.path)
+          } else {
+            void closeFileTab(tab.id)
+          }
+        }
+      }
+
       const reconcileChanges = async (
         paths: string[],
+        removedPaths: string[],
         fullScan: boolean,
         resourceEnvelopes: ReadonlyArray<{
           paths: string[]
@@ -196,24 +230,90 @@ export function useOpenFileTabsWatch({
         )
         if (openFileTabs.length === 0) return
 
+        const handledMissingIds = new Set<string>()
+
+        // ① 优先处理后端在防抖后确认已从磁盘消失的路径（覆盖所有文件类型、后台与跨项目 Tab）。
+        if (removedPaths.length > 0) {
+          const removedSet = new Set(
+            removedPaths.map((rel) => joinRootRel(rootPath, rel))
+          )
+          const removedTabs = openFileTabs.filter(
+            (t) => t.path && tabPathAffected(t.path, removedSet)
+          )
+          if (removedTabs.length > 0) {
+            for (const tab of removedTabs) handledMissingIds.add(tab.id)
+            reportMissingTabs(removedTabs)
+          }
+        }
+
+        // ② 溢出批次 / resync_hint（如 git checkout 批量切换）无逐路径清单：
+        // 对该根下仍然打开的磁盘 Tab 做一次轻量批量存在性复核，清理已消失的 Tab。
+        if (fullScan) {
+          const remainingTabs = openFileTabs.filter(
+            (t) => !handledMissingIds.has(t.id) && Boolean(t.path)
+          )
+          if (remainingTabs.length > 0) {
+            const checkedPaths = remainingTabs
+              .map((t) => t.path)
+              .filter((p): p is string => Boolean(p))
+            const missing = await checkMissingFiles(checkedPaths).catch(
+              () => []
+            )
+            if (disposed) return
+            if (missing.length > 0) {
+              const missingSet = new Set(missing.map(normalizeAbsPath))
+              const missingTabs = remainingTabs.filter(
+                (t) => t.path && missingSet.has(normalizeAbsPath(t.path))
+              )
+              for (const tab of missingTabs) handledMissingIds.add(tab.id)
+              reportMissingTabs(missingTabs)
+            }
+          }
+        }
+
+        const liveOpenTabs = openFileTabs.filter(
+          (t) => !handledMissingIds.has(t.id)
+        )
+        if (liveOpenTabs.length === 0) return
+
         const candidates = (() => {
-          if (fullScan) return openFileTabs
+          if (fullScan) return liveOpenTabs
           // changed_paths are root-relative; join onto the stream root so
           // they compare byte-identically with tab identities.
           const changedSet = new Set(
             paths.map((rel) => joinRootRel(rootPath, rel))
           )
-          return openFileTabs.filter(
+          return liveOpenTabs.filter(
             (t) => t.path && tabPathAffected(t.path, changedSet)
           )
         })()
         if (candidates.length === 0) return
+
+        // ③ 曾被标记 missingOnDisk 的脏 Tab 若在磁盘重新出现，清除删除态。
+        if (clearFileTabsMissing) {
+          const restoredPaths = candidates
+            .filter((tab) => tab.missingOnDisk && tab.path)
+            .map((tab) => tab.path as string)
+          if (restoredPaths.length > 0) {
+            clearFileTabsMissing(restoredPaths)
+          }
+        }
+
         const resourceChanges = resourceEnvelopes.map((envelope) => ({
           fullScan: envelope.fullScan,
           changedSet: envelope.fullScan
             ? null
             : new Set(envelope.paths.map((rel) => joinRootRel(rootPath, rel))),
         }))
+
+        const matchesResource = (
+          path: string,
+          change: { fullScan: boolean; changedSet: Set<string> | null }
+        ) =>
+          (change.fullScan ||
+            (change.changedSet != null &&
+              tabPathAffected(path, change.changedSet))) &&
+          !consumeSelfWriteEcho(path)
 
         // Apply resource policy before splitting text tabs by activation.
         // Background text tabs cost zero disk reads (batched stale mark),
@@ -225,15 +325,13 @@ export function useOpenFileTabsWatch({
           if (!tab.path) continue
           const strategy = fileOpenStrategyFromPath(tab.path)
           if (strategy.reloadPolicy === "workspace-resource") {
-            for (const change of resourceChanges) {
-              if (
-                (change.fullScan ||
-                  (change.changedSet &&
-                    tabPathAffected(tab.path, change.changedSet))) &&
-                // 页面自己写回（如 PDF 手写保存）的回声：内存里已是最新，不从头重载。
-                !consumeSelfWriteEcho(tab.path)
-              ) {
-                bumpResourceRevision(tab.path)
+            if (strategy.previewKind === "image" && reloadOpenFileBackground) {
+              if (resourceChanges.some((c) => matchesResource(tab.path!, c)))
+                void reloadOpenFileBackground(tab.path)
+            } else {
+              for (const change of resourceChanges) {
+                if (matchesResource(tab.path, change))
+                  bumpResourceRevision(tab.path)
               }
             }
             continue
@@ -282,10 +380,8 @@ export function useOpenFileTabsWatch({
             const liveTab = (fileTabsRef.current ?? []).find(
               (t) => t.id === tab.id
             )
-            if (liveTab && isTextFileTab(liveTab) && liveTab.isDirty) {
-              markTabsStale(decision.path)
-            } else {
-              void closeFileTab(tab.id)
+            if (liveTab) {
+              reportMissingTabs([liveTab])
             }
             continue
           }
@@ -320,15 +416,23 @@ export function useOpenFileTabsWatch({
               while (
                 !disposed &&
                 (pendingPaths.size > 0 ||
+                  pendingRemovedPaths.size > 0 ||
                   pendingFullScan ||
                   pendingResourceEnvelopes.length > 0)
               ) {
                 const paths = Array.from(pendingPaths)
                 pendingPaths.clear()
+                const removedPaths = Array.from(pendingRemovedPaths)
+                pendingRemovedPaths.clear()
                 const fullScan = pendingFullScan
                 pendingFullScan = false
                 const resourceEnvelopes = pendingResourceEnvelopes.splice(0)
-                await reconcileChanges(paths, fullScan, resourceEnvelopes)
+                await reconcileChanges(
+                  paths,
+                  removedPaths,
+                  fullScan,
+                  resourceEnvelopes
+                )
               }
             } finally {
               flushPromise = null
@@ -338,7 +442,7 @@ export function useOpenFileTabsWatch({
       }
 
       const unsubscribe = store.subscribeEnvelopes(
-        ({ changed_paths, kind }) => {
+        ({ changed_paths, removed_paths, kind }) => {
           const fullScan =
             kind === "resync_hint" ||
             !changed_paths ||
@@ -347,6 +451,11 @@ export function useOpenFileTabsWatch({
             paths: changed_paths ?? [],
             fullScan,
           })
+          if (removed_paths && removed_paths.length > 0) {
+            for (const path of removed_paths) {
+              pendingRemovedPaths.add(path)
+            }
+          }
           if (fullScan) {
             // Resync or untargeted event — we cannot scope work, so cover
             // every open tab under this root. Targeted paths from later
@@ -365,6 +474,7 @@ export function useOpenFileTabsWatch({
         disposed = true
         unsubscribe()
         pendingPaths.clear()
+        pendingRemovedPaths.clear()
         pendingResourceEnvelopes.length = 0
         store.release(token)
       }
@@ -378,6 +488,10 @@ export function useOpenFileTabsWatch({
     fileTabsRef,
     activeFileTabIdRef,
     closeFileTab,
+    handleFilesMissing,
+    clearFileTabsMissing,
+    reloadOpenFileBackground,
+    checkMissingFiles,
     bumpResourceRevision,
     applyExternalReload,
     markTabsStale,
@@ -436,23 +550,40 @@ export function useOpenFileTabsWatch({
         } else if (decision.kind === "missing") {
           // File vanished while the dirty buffer sat in a non-active tab.
           // The buffer is still dirty here (this branch only runs for
-          // tab.isDirty === true) so we keep the stale flag on the tab —
-          // refusing to silently lose the user's unsaved edits. The user
-          // discovers the deletion on save (backend recreates or errors).
-          markTabsStale(decision.path)
+          // tab.isDirty === true) so we keep the tab with a deleted marker —
+          // refusing to silently lose the user's unsaved edits.
+          if (handleFilesMissing) {
+            handleFilesMissing([decision.path])
+          } else {
+            markTabsStale(decision.path)
+          }
         }
       })()
       return
     }
 
-    // Branch ③ — activation freshness for unwatched tabs.
+    // Branch ③ — activation freshness for unwatched tabs (outside registered folders).
     if (!isTransition) return
     if (tab.loading || tab.saveState === "saving") return
-    if (!isTextFileTab(tab)) return
     if (findOwningFolder(tab.path, allFolders)) return
+    if (!isTextFileTab(tab)) {
+      const targetPath = tab.path
+      void checkMissingFiles([targetPath])
+        .then((missing) => {
+          if (missing.length === 0) return
+          if (handleFilesMissing) {
+            handleFilesMissing(missing)
+          } else {
+            void closeFileTab(tab.id)
+          }
+        })
+        .catch(() => undefined)
+      return
+    }
     void (async () => {
       const decision = await workspaceFileRuntime.inspectExternalChange(tab.id)
       if (decision.kind === "conflict") {
+        clearFileTabsMissing?.([decision.path])
         enqueueExternalConflict({
           path: decision.path,
           diskContent: decision.diskContent,
@@ -463,7 +594,10 @@ export function useOpenFileTabsWatch({
         void applyExternalReload(decision.path, decision.latest)
       } else if (decision.kind === "missing") {
         const liveTab = (fileTabsRef.current ?? []).find((t) => t.id === tab.id)
-        if (liveTab && isTextFileTab(liveTab) && liveTab.isDirty) {
+        if (!liveTab) return
+        if (handleFilesMissing) {
+          handleFilesMissing([decision.path])
+        } else if (isTextFileTab(liveTab) && liveTab.isDirty) {
           markTabsStale(decision.path)
         } else {
           void closeFileTab(tab.id)
@@ -476,6 +610,9 @@ export function useOpenFileTabsWatch({
     allFolders,
     openFilePreview,
     closeFileTab,
+    handleFilesMissing,
+    clearFileTabsMissing,
+    checkMissingFiles,
     applyExternalReload,
     enqueueExternalConflict,
     markTabsStale,

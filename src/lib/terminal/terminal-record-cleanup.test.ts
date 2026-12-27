@@ -22,6 +22,7 @@ import {
   closeLocalTerminalTabs,
   isTerminalGoneError,
   removeTerminalRecordIdempotent,
+  terminateTerminalProcess,
   terminateTerminalSessionIdempotent,
 } from "./terminal-record-cleanup"
 
@@ -58,6 +59,19 @@ describe("terminal-record-cleanup", () => {
     expect(api.removeTerminalRecord).toHaveBeenCalledWith("term-a")
     expect(tabs.closeTab).toHaveBeenCalledWith("tab-a")
     expect(tabs.closeTab).not.toHaveBeenCalledWith("tab-b")
+  })
+
+  it("does not report closing a terminal whose process is already gone", async () => {
+    api.terminateTerminalSession.mockRejectedValueOnce({
+      code: "terminal_instance_expired",
+      message: "Terminal server instance has expired",
+      detail: "pane no longer exists",
+    })
+    await expect(terminateTerminalProcess("term-a")).resolves.toBeUndefined()
+
+    const busy = { code: "internal", message: "busy" }
+    api.terminateTerminalSession.mockRejectedValueOnce(busy)
+    await expect(terminateTerminalProcess("term-a")).rejects.toBe(busy)
   })
 
   it("terminates, removes, and closes the terminal without hiding failures", async () => {

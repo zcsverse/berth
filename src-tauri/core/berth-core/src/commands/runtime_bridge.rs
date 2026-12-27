@@ -126,9 +126,20 @@ pub async fn runtime_bridge_operation(
                 } else {
                     // 读写专家目录是同步 IO：不占 async 运行时的工作线程
                     let method = method.clone();
-                    crate::rt::spawn_blocking(move || expert_operation(&method, &params))
-                        .await
-                        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?
+                    let engine = core.hub_sync.clone();
+                    let editing = is_expert_edit(&method);
+                    let result =
+                        crate::rt::spawn_blocking(move || expert_operation(&engine, &method, &params))
+                            .await
+                            .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+                    // 马上传到 Hub，不等下一轮扫描。
+                    if editing && result.is_ok() {
+                        crate::commands::hub_sync::spawn_asset_sync(
+                            core.db.conn.clone(),
+                            core.hub_sync.clone(),
+                        );
+                    }
+                    result
                 }
             } else if let Some(action) = method.strip_prefix("personal.") {
                 // 开启定时若未显式指定 device_id，默认填入当前本机稳定 NodeId，防止多设备重复触发。
@@ -295,10 +306,27 @@ async fn project_member(
     }
 }
 
-fn expert_operation(method: &str, params: &Value) -> Result<Value, String> {
+fn is_expert_edit(method: &str) -> bool {
+    matches!(method, "expert.save" | "expert.create" | "expert.delete")
+}
+
+fn expert_operation(
+    engine: &berth_mesh::HubSyncEngine,
+    method: &str,
+    params: &Value,
+) -> Result<Value, String> {
     use berth_tool_core::experts;
     let home = crate::platform::paths::berth_home_dir();
     let id = params["id"].as_str().unwrap_or_default();
+    // 共享的专家、提示词先看能不能改。
+    if is_expert_edit(method) {
+        let mut labels = vec![format!("expert/{id}")];
+        if params["promptText"].is_string() {
+            let prompt = params["expert"]["prompt"].as_str().filter(|name| !name.is_empty());
+            labels.push(format!("prompt/{}", prompt.unwrap_or(id)));
+        }
+        crate::hub_assets::require_editable(&home, engine, &labels)?;
+    }
     match method {
         "expert.catalog" => experts::catalog(&home),
         // 只要 id 与名字（群组「添加专家」下拉）：不像 catalog 那样读提示词正文与技能
@@ -562,9 +590,19 @@ async fn expert_global_operation(
             }
 
             match scope {
+                // 全局默认写在专家文件里，跟着专家共享。
                 "global" => {
+                    crate::hub_assets::require_editable(
+                        &home,
+                        &core.hub_sync,
+                        &[format!("expert/{expert_id}")],
+                    )?;
                     global_experts::write_global_runtime(&home, expert_id, Some(&rt))
                         .map_err(|e| e.message)?;
+                    crate::commands::hub_sync::spawn_asset_sync(
+                        core.db.conn.clone(),
+                        core.hub_sync.clone(),
+                    );
                 }
                 "local" => {
                     global_experts::write_local_override(&app_data_dir, expert_id, Some(&rt))

@@ -1,5 +1,6 @@
 //! 命令层：每个文件实现一个领域的命令，并在自己的 `routes` 里登记进核心路由表。
 
+pub mod agent_guides;
 pub mod background;
 pub mod backup;
 pub mod conversations;
@@ -31,6 +32,7 @@ pub mod workspace_state;
 pub use crate::git::commands as git;
 
 pub(crate) fn routes(table: &mut crate::router::Table) {
+    agent_guides::routes(table);
     background::routes(table);
     backup::routes(table);
     conversations::routes(table);

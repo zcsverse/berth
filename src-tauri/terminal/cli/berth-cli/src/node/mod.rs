@@ -23,6 +23,7 @@ use berth_node::server::{self, exec, files, Answer, BoxFuture, Duplex, Handler, 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::{CliError, EXIT_DAEMON_UNAVAILABLE, EXIT_TARGET_NOT_FOUND, EXIT_USER_ERROR};
@@ -39,12 +40,12 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
-    /// 按数据目录初始化节点环境，流量账本落盘于 `<data_dir>/probe-traffic.json`。
+    /// 按数据目录初始化节点环境；探针数据与宿主同一份（`<data_dir>/devices/local`）。
     pub(crate) fn new(data_dir: &Path) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
-            probe: Arc::new(berth_node::probe::ProbeRuntime::new(
-                data_dir.join("probe-traffic.json"),
+            probe: Arc::new(berth_node::probe::ProbeRuntime::in_dir(
+                berth_node::probe::ProbeRuntime::local_dir(data_dir),
             )),
         }
     }
@@ -231,9 +232,11 @@ pub(crate) fn serve() -> Result<(), CliError> {
         .and_then(|path| Executable::new(path).ok());
     let data = data_dir();
     let ctx = Ctx::new(&data);
-    runtime()?
-        .block_on(serve_at(&path, ctx, LINGER, executable, Some(data)))
-        .map_err(CliError::from_runtime)
+    let runtime = runtime()?;
+    let result = runtime.block_on(serve_at(&path, ctx, LINGER, executable, Some(data)));
+    // 收到停止信号就要退出，不等还卡着的阻塞任务。
+    runtime.shutdown_background();
+    result.map_err(CliError::from_runtime)
 }
 
 struct Executable {
@@ -286,9 +289,18 @@ async fn serve_at(
     ctx.probe.start_background();
     let hub = Hub::new(Arc::new(ctx), linger);
     let mesh_held = Arc::new(AtomicBool::new(false));
-    if let Some(data) = mesh {
-        tokio::spawn(mesh_fallback(data, hub.clone(), mesh_held.clone()));
-    }
+    let (stop_mesh, stopped) = oneshot::channel();
+    let serves_mesh = mesh.is_some();
+    let mesh =
+        mesh.map(|data| tokio::spawn(mesh_fallback(data, hub.clone(), mesh_held.clone(), stopped)));
+    let signal = async {
+        if serves_mesh {
+            crate::hub::wait_shutdown_signal().await;
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(signal);
     let mut idle_since = Some(Instant::now());
     let socket = std::fs::metadata(path)?;
     let mut check = tokio::time::interval(Duration::from_secs(5).min(linger));
@@ -302,26 +314,37 @@ async fn serve_at(
                 false
             }
             _ = check.tick() => true,
+            () = &mut signal => break,
         };
         if check_executable && executable.as_ref().is_some_and(Executable::replaced) {
-            remove_socket(path, &socket);
-            return Ok(());
+            break;
         }
         if !mesh_held.load(Ordering::Relaxed) && hub.is_idle() {
             let since = *idle_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= linger {
-                remove_socket(path, &socket);
-                return Ok(());
+                break;
             }
         } else {
             idle_since = None;
         }
     }
+    let _ = stop_mesh.send(());
+    if let Some(mesh) = mesh {
+        // 正在探测宿主时不会马上响应，不为它拖住退出。
+        let _ = tokio::time::timeout(Duration::from_secs(1), mesh).await;
+    }
+    remove_socket(path, &socket);
+    Ok(())
 }
 
 /// 已入网时 mesh 身份归宿主：宿主没在跑就拉起无头宿主；拉不起（只装了 CLI，或有显示器而 GUI 没开）
 /// 由节点兜底持有身份（`held` 期间不因空闲退出），宿主出现后 2 秒内让出（宿主每 1 秒重试接手）。
-async fn mesh_fallback(data: PathBuf, hub: Arc<Hub>, held: Arc<AtomicBool>) {
+async fn mesh_fallback(
+    data: PathBuf,
+    hub: Arc<Hub>,
+    held: Arc<AtomicBool>,
+    mut stopped: oneshot::Receiver<()>,
+) {
     let socket = data.join("remote.sock");
     let mut daemon: Option<berth_mesh::MeshInboundHandle> = None;
     loop {
@@ -350,7 +373,15 @@ async fn mesh_fallback(data: PathBuf, hub: Arc<Hub>, held: Arc<AtomicBool>) {
         } else {
             Duration::from_secs(10)
         };
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            _ = &mut stopped => {
+                if let Some(daemon) = daemon {
+                    daemon.shutdown_on_exit().await;
+                }
+                return;
+            }
+        }
     }
 }
 

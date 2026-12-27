@@ -65,6 +65,8 @@ pub async fn create_with_kind(
         flavor: Set(flavor.to_string()),
         discovery_json: Set(None),
         agent_allowlist: Set(allowlist),
+        hub_id: Set(None),
+        hub_revision: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     };
@@ -139,6 +141,57 @@ pub async fn update_meta(
     }
     active.updated_at = Set(Utc::now());
     Ok(active.update(conn).await?)
+}
+
+/// 本机编号 → Hub 上的 id。
+pub async fn hub_links(
+    conn: &DatabaseConnection,
+) -> Result<std::collections::BTreeMap<i64, Option<String>>, DbError> {
+    let rows = model_provider::Entity::find().all(conn).await?;
+    Ok(rows.into_iter().map(|row| (i64::from(row.id), row.hub_id)).collect())
+}
+
+/// 记下这一行对应 Hub 上哪条、投影到哪一版；`None` 改回只在本机。
+pub async fn set_hub_link(
+    conn: &DatabaseConnection,
+    id: i32,
+    link: Option<(String, i64)>,
+) -> Result<(), DbError> {
+    let (hub_id, hub_revision) = link.unzip();
+    model_provider::ActiveModel {
+        id: Set(id),
+        hub_id: Set(hub_id),
+        hub_revision: Set(hub_revision),
+        ..Default::default()
+    }
+    .update(conn)
+    .await?;
+    Ok(())
+}
+
+/// Hub 投影的收尾：写普通更新接口清不掉的字段，并记下版本。
+pub async fn finish_projection(
+    conn: &DatabaseConnection,
+    id: i32,
+    agent_type: String,
+    website: Option<String>,
+    clear_discovery: bool,
+    link: Option<(String, i64)>,
+) -> Result<(), DbError> {
+    let (hub_id, hub_revision) = link.unzip();
+    model_provider::ActiveModel {
+        id: Set(id),
+        agent_types_json: Set(serde_json::json!([&agent_type]).to_string()),
+        agent_type: Set(agent_type),
+        website: Set(website),
+        discovery_json: if clear_discovery { Set(None) } else { NotSet },
+        hub_id: Set(hub_id),
+        hub_revision: Set(hub_revision),
+        ..Default::default()
+    }
+    .update(conn)
+    .await?;
+    Ok(())
 }
 
 pub async fn delete(conn: &DatabaseConnection, id: i32) -> Result<(), DbError> {

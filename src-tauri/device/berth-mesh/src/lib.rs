@@ -19,6 +19,7 @@ pub mod hub;
 mod identity;
 mod inbound;
 mod listener;
+mod pace;
 pub mod protocol;
 pub mod sync_client;
 pub mod sync_store;
@@ -70,9 +71,12 @@ pub enum MeshError {
     /// 守望节点 Hub 控制面、持久化或中继错误。
     #[error("Hub 错误: {0}")]
     Hub(String),
-    /// 守望节点 Hub 鉴权失败（设备凭据无效或已被吊销，HTTP 401/403）。
+    /// 守望节点 Hub 鉴权失败（设备凭据无效或已被吊销，HTTP 401）。
     #[error("Hub 鉴权失败: {0}")]
     Unauthorized(String),
+    /// 凭据有效、守望节点在线，但拒绝了这次请求（没有权限、内容过大或不合法，其余 HTTP 4xx）。
+    #[error("{0}")]
+    Rejected(String),
     /// 本数据目录的 mesh 身份已由另一进程持有（入站守护每个数据目录只能有一份）。
     #[error("mesh 身份已被另一进程持有")]
     InboundBusy,

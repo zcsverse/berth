@@ -1,5 +1,6 @@
 import { isConversationPaneShown } from "@/hooks/workspace/use-conversation-pane-shown"
 import { readWorkspaceLayoutProjection } from "@/hooks/workspace/use-workspace-layout"
+import { useDeviceSnapshotStore } from "@/lib/devices"
 import {
   isTextFileTab,
   type FileWorkspaceTab,
@@ -9,7 +10,9 @@ import {
   workspaceTabContextDocumentId,
 } from "@/lib/files/workspace-context-registry"
 import { splitAbsPath } from "@/lib/files/file-open-target"
+import { joinFsPath } from "@/lib/files/path-utils"
 import { loadPdfReadingPosition } from "@/lib/pdf/pdf-reading-position"
+import { parseDeviceRef } from "@/lib/transport/device"
 import { WORKSPACE_PANES } from "@/lib/workspace/workspace-pane-model"
 import type { SourceSpan } from "@/pointer"
 import { useReportedSelection } from "@/pointer/reported-selection"
@@ -39,6 +42,14 @@ export interface ReadingTab {
   content?: string
   truncated?: true
   selection?: ReadingSelection
+}
+
+export interface TreeSelection {
+  /** 在它所在设备上的路径。 */
+  path: string
+  kind: "file" | "folder"
+  /** 设备名；别的设备上的项目才有。 */
+  device?: string
 }
 
 /** 查看器定位转成人和 Agent 都看得懂的写法。 */
@@ -145,10 +156,56 @@ function describe(
   }
 }
 
-/** 所有打开的标签；正在看的那个另带页码和选区。 */
-export function listReadingArea(): { open: ReadingTab[] } {
+/** 文件树里选中的行；树没显示、或只选中了正在看的文件时不给。 */
+function selectedInTree(
+  active: FileWorkspaceTab | null
+): TreeSelection[] | undefined {
+  const tree = document.querySelector<HTMLElement>("[data-file-tree-root]")
+  const root = tree?.dataset.fileTreeRoot
+  // 侧栏收起时整块 inert，搜索文件时树是 display: none
+  if (!tree || !root || tree.closest("[inert]")) return undefined
+  if (tree.checkVisibility?.() === false) return undefined
+  const items = [
+    ...tree.querySelectorAll('[role="treeitem"][aria-selected="true"]'),
+  ].flatMap((item): TreeSelection[] => {
+    // 文件的路径在这一行上，目录的在它里面的标题按钮上
+    const row = item.matches("[data-tree-row-path]")
+      ? item
+      : item.querySelector("[data-tree-row-path]")
+    const relPath = row?.getAttribute("data-tree-row-path")
+    if (relPath == null) return []
+    return [
+      {
+        path: joinFsPath(root, relPath),
+        kind: item.hasAttribute("aria-expanded") ? "folder" : "file",
+      },
+    ]
+  })
+  if (items.length === 0) return undefined
+  if (items.length === 1 && items[0].path === active?.path) return undefined
+  return items.map((item) => {
+    const device = parseDeviceRef(item.path)
+    if (!device) return item
+    const name = useDeviceSnapshotStore
+      .getState()
+      .devices.find(({ id }) => id === device.deviceId)?.name
+    return {
+      ...item,
+      path: device.value,
+      device: name ?? String(device.deviceId),
+    }
+  })
+}
+
+/** 所有打开的标签，正在看的那个另带页码和选区；以及文件树里选中的。 */
+export function listReadingArea(): {
+  open: ReadingTab[]
+  tree?: TreeSelection[]
+} {
   const active = activeReadingTab()
+  const tree = selectedInTree(active)
   return {
+    ...(tree && { tree }),
     open: useWorkspaceFileStore
       .getState()
       .fileTabs.map((tab) => describe(tab, active)),

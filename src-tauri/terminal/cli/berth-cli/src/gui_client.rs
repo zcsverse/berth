@@ -457,12 +457,16 @@ pub(crate) fn status(cli_override: Option<&OsString>, json: bool) -> Result<(), 
 const CONTENT_BUDGET: Duration = Duration::from_secs(45);
 
 /// `berth.find`：在 Berth 里找东西；`text` 直接给人和 Agent 读。只问已运行的 GUI，不拉起。
+/// 带 `path` 时宿主必须声明认识它，否则旧宿主会拿正在看的内容当答案。
 pub(crate) fn find(
     cli_override: Option<&OsString>,
     params: &berth_control_proto::FindParams,
 ) -> Result<berth_control_proto::FindResult, GuiClientError> {
-    let mut session =
-        open_session(berth_control_proto::CAPABILITY_FIND, cli_override, LaunchPolicy::ProbeOnly, None)?;
+    let capability = match params.path {
+        Some(_) => berth_control_proto::CAPABILITY_FIND_PATH,
+        None => berth_control_proto::CAPABILITY_FIND,
+    };
+    let mut session = open_session(capability, cli_override, LaunchPolicy::ProbeOnly, None)?;
     let request = RpcRequest::find(session.next_request_id(), params);
     session.call_workspace_probe(request, CONTENT_BUDGET)
 }
@@ -1432,6 +1436,44 @@ mod tests {
         );
         server.join().expect("fixture server");
         result
+    }
+
+    /// 旧宿主会忽略 `path`、答成正在看的内容：握手时就要拦下，不发请求。
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_does_not_know_paths_is_never_asked_for_one() {
+        use std::os::unix::net::UnixListener;
+
+        let ask = |path: Option<&str>| {
+            let dir = tempfile::tempdir().expect("synthetic control directory");
+            let socket = dir.path().join("gui.sock");
+            let listener = UnixListener::bind(&socket).expect("fixture listener");
+            let answers = path.is_none();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("fixture accept");
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let hello: RpcRequest = read_fixture_frame(&mut stream);
+                let result = HelloResult {
+                    wire_version: CONTROL_WIRE_VERSION,
+                    server: berth_control_proto::HelloServer { name: "old-gui".into(), version: "test".into(), pid: 123 },
+                    capabilities: vec![berth_control_proto::CAPABILITY_FIND.into()],
+                };
+                let response = RpcResponse::success(hello.id, &result).unwrap();
+                stream.write_all(&encode_frame(&response).unwrap()).unwrap();
+                if answers {
+                    let request: RpcRequest = read_fixture_frame(&mut stream);
+                    let found = berth_control_proto::FindResult { text: "Viewing: other.md".into(), terminals: vec![] };
+                    let response = RpcResponse::success(request.id, &found).unwrap();
+                    stream.write_all(&encode_frame(&response).unwrap()).unwrap();
+                }
+            });
+            let params = berth_control_proto::FindParams { path: path.map(str::to_owned), ..Default::default() };
+            let result = find(Some(&socket.into_os_string()), &params);
+            server.join().expect("fixture server");
+            result
+        };
+        assert_eq!(ask(None).expect("old requests still work").text, "Viewing: other.md");
+        assert_eq!(ask(Some("/p/a.pdf")).expect_err("must not answer").kind, "incompatible_version");
     }
 
     #[cfg(unix)]

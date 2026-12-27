@@ -96,6 +96,11 @@
         call("storage.get", { key }).then((value) => value ?? undefined),
       set: (key, value) => call("storage.set", { key, value }),
       remove: (key) => call("storage.remove", { key }),
+      entries: (collection) => call("storage.entries", { collection }),
+      putEntry: (collection, id, value) =>
+        call("storage.putEntry", { collection, id, value }),
+      removeEntry: (collection, id) =>
+        call("storage.removeEntry", { collection, id }),
       dir: statics.storageDir,
     }),
     env: Object.freeze({

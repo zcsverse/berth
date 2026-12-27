@@ -10,13 +10,7 @@ import {
 } from "@/components/layout/status-bar/status-bar-usage"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { toErrorMessage } from "@/lib/app-error"
-import { deviceOf } from "@/lib/transport/device"
-import {
-  readAccountUsage,
-  readSessionUsage,
-  type SessionUsage,
-  type UsageState,
-} from "@/lib/transport/usage"
+import { readSessionUsage, type SessionUsage } from "@/lib/transport/usage"
 
 /** 列几个工具。 */
 const TOOLS = 5
@@ -59,7 +53,6 @@ export function SessionUsagePopover({
   const format = useFormatter()
   const [usage, setUsage] = useState<SessionUsage | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [accounts, setAccounts] = useState<UsageState[]>([])
   const [now] = useState(() => Date.now())
   const anchor = useRef({
     getBoundingClientRect: () =>
@@ -74,13 +67,6 @@ export function SessionUsagePopover({
       (next) => live && setUsage(next),
       (cause: unknown) => live && setError(toErrorMessage(cause))
     )
-    // 余量走状态栏的缓存，是本机账号的；对方设备上的终端不拿本机的充数。
-    if (deviceOf(terminalId) === 0) {
-      readAccountUsage(false).then(
-        (next) => live && setAccounts(next),
-        () => {}
-      )
-    }
     return () => {
       live = false
     }
@@ -88,18 +74,11 @@ export function SessionUsagePopover({
 
   const tokens = (value: number) =>
     format.number(value, { notation: "compact", maximumFractionDigits: 1 })
-  const quota =
-    usage?.accountKnown &&
-    accounts.find((state) =>
-      usage.provider
-        ? state.providerId != null && state.label === usage.provider
-        : state.subject === usage.agentId
-    )
   const share = (part: number, whole: number) =>
     whole > 0 ? Math.floor((part * 100) / whole) : 0
 
   const body = (usage: SessionUsage) => {
-    const { context, window, total } = usage
+    const { context, window, total, quota } = usage
     const percent = context != null && window ? share(context, window) : null
     // 两个百分比差不多时，压缩窗口就是上限，不重复显示。
     const compact =

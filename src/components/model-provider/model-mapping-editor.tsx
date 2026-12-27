@@ -49,12 +49,14 @@ export function ModelMappingEditor({
   onChange,
   details,
   onDecide,
+  readOnly = false,
 }: {
   value: ProviderModel[]
   onChange: (next: ProviderModel[]) => void
   details?: ModelDetailOptions
   /** 服务商声明了决策端点时给出：模型行出现「决策」入口。 */
   onDecide?: (model: ProviderModel) => void
+  readOnly?: boolean
 }) {
   const t = useTranslations("ModelProviderSettings")
   const [filter, setFilter] = useState("")
@@ -87,6 +89,7 @@ export function ModelMappingEditor({
           <div className="flex items-center gap-1.5">
             <Input
               value={item.id}
+              readOnly={readOnly}
               onChange={(event) => {
                 const id = event.target.value
                 update(index, { id, name: id })
@@ -132,42 +135,48 @@ export function ModelMappingEditor({
                 <Scale className="h-3.5 w-3.5" aria-hidden />
               </Button>
             ) : null}
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="h-8 w-6 shrink-0"
-              aria-label={t("removeModel")}
-              onClick={() => {
-                setOpen(null)
-                onChange(value.filter((_, i) => i !== index))
-              }}
-            >
-              <X className="h-3.5 w-3.5" aria-hidden />
-            </Button>
+            {readOnly ? null : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-8 w-6 shrink-0"
+                aria-label={t("removeModel")}
+                onClick={() => {
+                  setOpen(null)
+                  onChange(value.filter((_, i) => i !== index))
+                }}
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+              </Button>
+            )}
           </div>
           {details && open === index ? (
-            <ModelDetails
-              item={item}
-              details={details}
-              onChange={(patch) => update(index, patch)}
-            />
+            <fieldset disabled={readOnly} className="contents">
+              <ModelDetails
+                item={item}
+                details={details}
+                onChange={(patch) => update(index, patch)}
+              />
+            </fieldset>
           ) : null}
         </div>
       ))}
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="h-7 w-full text-xs"
-        onClick={() => {
-          setFilter("")
-          onChange([...value, { name: "", id: "" }])
-        }}
-      >
-        <Plus className="mr-1 h-3 w-3" aria-hidden />
-        {t("addModel")}
-      </Button>
+      {readOnly ? null : (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-7 w-full text-xs"
+          onClick={() => {
+            setFilter("")
+            onChange([...value, { name: "", id: "" }])
+          }}
+        >
+          <Plus className="mr-1 h-3 w-3" aria-hidden />
+          {t("addModel")}
+        </Button>
+      )}
     </div>
   )
 }

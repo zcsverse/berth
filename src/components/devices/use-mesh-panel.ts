@@ -41,5 +41,8 @@ export function useMeshPanel(open: boolean, busy: boolean) {
     setAttempt((n) => n + 1)
   }
 
-  return { info, error, refresh }
+  /** 重新核对但不清空当前内容（改完一台设备的角色后用）。 */
+  const reload = () => setAttempt((n) => n + 1)
+
+  return { info, error, refresh, reload }
 }

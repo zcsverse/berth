@@ -14,6 +14,8 @@ import {
   useDeviceSnapshotStore,
   type Device,
 } from "@/lib/devices"
+import type { TerminalTab } from "@/lib/workspace/primary-tabs"
+import { useTabStore } from "@/stores/tab-store"
 import { DevicePage } from "./device-page"
 
 const { calls, replies, confirmDialog } = vi.hoisted(() => ({
@@ -34,6 +36,11 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
   confirmDialog,
   subscribe: async () => () => {},
 }))
+vi.mock("@/components/terminal/terminal-view", () => ({
+  TerminalView: ({ terminalId }: { terminalId: string }) => (
+    <div data-testid="terminal">{terminalId}</div>
+  ),
+}))
 vi.mock("./use-device-polling", () => ({
   useDevicePolling: () => {},
   pollDevicesNow: () => {},
@@ -48,6 +55,29 @@ const device = (patch: Partial<Device>): Device => ({
   node: { berth: "berth", status: null },
   ...patch,
 })
+
+const terminal = (
+  id: string,
+  patch: Partial<TerminalTab> = {}
+): TerminalTab => ({
+  kind: "terminal",
+  id: `terminal:${id}`,
+  terminalId: id,
+  backendInstanceId: "b",
+  folderId: null,
+  launchSource: { kind: "shell" },
+  agentType: null,
+  title: id,
+  initialCwd: "/home/me",
+  shell: "bash",
+  detachedFolderLabel: null,
+  detachedFolderPath: null,
+  isPinned: false,
+  ...patch,
+})
+
+const manage = () =>
+  fireEvent.click(screen.getByRole("button", { name: "Manage" }))
 
 const sent = (method: string) => calls.filter((call) => call.method === method)
 
@@ -69,6 +99,12 @@ beforeEach(() => {
   calls.length = 0
   for (const key of Object.keys(replies)) delete replies[key]
   confirmDialog.mockClear()
+  useTabStore.setState({ tabs: [] })
+  useDevicesPanelStore.setState({
+    terminals: {},
+    maximized: false,
+    monitorHeight: null,
+  })
 })
 afterEach(cleanup)
 
@@ -94,8 +130,7 @@ describe("DevicePage", () => {
     expect(screen.getByText("38 ms")).toBeTruthy()
     expect(screen.queryByRole("button", { name: /^Edit/ })).toBeNull()
     expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull()
-    expect(screen.queryByText("Berth service")).toBeNull()
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Manage" })).toBeNull()
   })
 
   it("所有设备的状态同时在页面上，点一台换成它的详情", () => {
@@ -119,6 +154,57 @@ describe("DevicePage", () => {
     fireEvent.click(tile)
     expect(tile.getAttribute("aria-current")).toBe("true")
     expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("vps")
+    // 离线才需要重连，也开不了新终端
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull()
+  })
+
+  it("只列这台设备没有项目、没钉住的终端；SSH 终端按起始目录认", () => {
+    useTabStore.setState({
+      tabs: [
+        terminal("local"),
+        terminal("ssh", { initialCwd: "/remote/3" }),
+        terminal("berth-device://3#node"),
+        terminal("berth-device://4#other"),
+        terminal("berth-device://3#pinned", { isPinned: true }),
+        terminal("berth-device://3#project", { folderId: -3_000_001 }),
+      ],
+    })
+    show(device({ localDir: "/remote/3" }))
+    const tabs = screen
+      .getAllByRole("button", { name: /^Close terminal tab · / })
+      .map((item) => item.getAttribute("aria-label")?.split(" · ")[1])
+    expect(tabs).toEqual(["ssh", "berth-device://3#node"])
+
+    fireEvent.click(screen.getByRole("button", { name: "ssh" }))
+    expect(screen.getByTestId("terminal").textContent).toBe("ssh")
+  })
+
+  it("掉线时终端还在，只是不能新开", () => {
+    useTabStore.setState({ tabs: [terminal("berth-device://3#node")] })
+    show(device({}))
+    expect(screen.getByRole("button", { name: "Open terminal" })).toBeTruthy()
+    act(() =>
+      useDeviceSnapshotStore.setState({
+        statusOf: () => ({
+          state: "offline",
+          message: null,
+          keyMissing: false,
+        }),
+      })
+    )
+    expect(screen.getByTestId("terminal")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull()
+  })
+
+  it("放大终端收起监控，再点还原", () => {
+    useTabStore.setState({ tabs: [terminal("berth-device://3#node")] })
+    show(device({}))
+    expect(screen.getByRole("separator")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Maximize terminal" }))
+    expect(screen.queryByRole("separator")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Restore terminal" }))
+    expect(screen.getByRole("separator")).toBeTruthy()
   })
 
   it("只改一块：流量的保存不动探测目标与信息", async () => {
@@ -128,6 +214,7 @@ describe("DevicePage", () => {
     }
     replies["device.probeConfigGet"] = saved
     show(device({}))
+    manage()
     fireEvent.click(
       screen.getByRole("button", { name: "Edit · Traffic this month" })
     )
@@ -152,6 +239,7 @@ describe("DevicePage", () => {
 
   it("用到全部设备：先存这台，再加到全部", async () => {
     show(device({}))
+    manage()
     fireEvent.click(
       screen.getByRole("button", { name: "Edit · Network latency" })
     )
@@ -177,6 +265,7 @@ describe("DevicePage", () => {
 
   it("移除设备要先确认", async () => {
     show(device({}))
+    manage()
     const remove = screen.getByRole("button", { name: "Remove" })
     await act(async () => fireEvent.click(remove))
     expect(confirmDialog).toHaveBeenCalledWith("Remove “nas”?")

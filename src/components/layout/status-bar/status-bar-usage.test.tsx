@@ -1,13 +1,15 @@
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it, vi } from "vitest"
 import enMessages from "@/i18n/messages/en.json"
 
 const readAccountUsageMock = vi.hoisted(() => vi.fn())
+const readSharedMock = vi.hoisted(() => vi.fn())
 const subscribeUpdatedMock = vi.hoisted(() => vi.fn())
 const subscribeChangedMock = vi.hoisted(() => vi.fn())
 vi.mock("@/lib/transport/usage", () => ({
   readAccountUsage: readAccountUsageMock,
+  readSharedAccountUsage: readSharedMock,
   subscribeProviderUsageUpdated: subscribeUpdatedMock,
   subscribeProviderUsageChanged: subscribeChangedMock,
 }))
@@ -42,6 +44,7 @@ describe("StatusBarUsage", () => {
   beforeEach(() => {
     window.localStorage.clear()
     readAccountUsageMock.mockReset()
+    readSharedMock.mockReset().mockResolvedValue([])
     subscribeUpdatedMock.mockReset().mockResolvedValue(() => {})
     subscribeChangedMock.mockReset().mockResolvedValue(() => {})
   })
@@ -89,6 +92,35 @@ describe("StatusBarUsage", () => {
       expect(withTooltip?.getAttribute("title")).toContain("3h")
       expect(trigger.querySelector('[title*="grok · 7d 0%"]')).not.toBeNull()
     })
+  })
+
+  it("其他设备上的账号只在弹层里列，标明设备", async () => {
+    const state = (subject: string, usedPercent: number) => ({
+      subject,
+      status: "ready",
+      windows: [{ id: "session", label: "5h", usedPercent }],
+      diagnostics: [],
+      updatedAt: Date.now(),
+    })
+    readAccountUsageMock.mockResolvedValue([state("claude", 10)])
+    readSharedMock.mockResolvedValue([
+      { ...state("claude", 10), device: "laptop", own: true },
+      { ...state("claude", 64), device: "macmini", own: false },
+    ])
+    renderUsage()
+    const trigger = await screen.findByRole("button", {
+      name: /^Account usage/,
+    })
+    expect(trigger.querySelectorAll("[data-usage-ring]")).toHaveLength(1)
+    fireEvent.click(trigger)
+    const others = await vi.waitFor(() => {
+      const found = document.querySelector("[data-berth-status-usage-others]")
+      expect(found).not.toBeNull()
+      return found!
+    })
+    expect(others.textContent).toContain("macmini")
+    expect(others.textContent).toContain("64%")
+    expect(others.textContent).not.toContain("laptop")
   })
 
   it("达到 75% 标红", async () => {

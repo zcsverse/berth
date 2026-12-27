@@ -329,7 +329,7 @@ berth tools dir <仓库>/plugins
 ## 9. 发布与安装
 
 - 最简单：插件目录放进 `$BERTH_HOME/tools/` 就能用，设置 → 工具点「刷新」即出现；没有 `plugins.json` 条目即启用。
-  设置 → 工具 → 某插件「打包」生成 `<id>-<version>.zip`（条目都在 `<id>/` 下，保留文件权限，跳过 `.git`），
+  设置 → 工具 → 某插件「打包」生成 `<id>-<version>.zip`（条目都在 `<id>/` 下，保留文件权限；选文件的规则同下面的组网共用），
   对方解压进插件目录（页头「打开插件目录」）即可。
 - 官方插件：源码在 berth 仓库 `plugins/<id>/`，`scripts/publish-plugins` 同步到公开的插件仓库
   zcsverse/berth-plugins（根下每个子目录一个插件）。Berth 不自带插件，用户在设置 → 工具「插件仓库」点选，
@@ -337,4 +337,8 @@ berth tools dir <仓库>/plugins
   改了 `plugins/` 并发布 Berth 后要再跑一次 `scripts/publish-plugins`；页面插件由它先构建，发布 `page/`、去掉 `src/`。
 - 第三方：插件目录放进一个 git 仓库，用户 `berth tools install <git 地址>`；`berth tools update` / `remove` /
   `enable` / `disable` 管理生命周期，状态记在 `$BERTH_HOME/plugins.json`。
+- 组网共用：在管理端执行 `berth tools push <id 或目录>…`，插件存进守望节点（`docs/hub-light-sync.md` §5）。之后改好了把
+  `version` 加上去并提交，管理端自动传（页面插件先构建），不用再 push。源码仓库里的
+  插件按 git 的忽略规则打包，没提交的改动也会带上；页面插件要先构建。`berth tools rollback <id>` 退回上一版，再退一次就回来。
+  其余设备自动装上、跟着更新；共用后在本机不能单独改。设置 → 工具的插件详情里也能发布、退回、更新、停用和删除（管理设备）。
 - 发布前：`berth tools check` clean；`requires` 写全；密钥不进包（MCP 里写 `$ENV_NAME`）。

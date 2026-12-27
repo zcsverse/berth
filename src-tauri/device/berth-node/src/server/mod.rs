@@ -117,10 +117,7 @@ pub async fn common_request(
         Request::Dirs { path } => blocking(move || answer(files::dirs(path.as_deref()))).await,
         Request::Stats => {
             blocking(move || {
-                let stats = crate::stats::collect()
-                    .map_err(|message| ApiError::new("internal", message))?;
-                let _ = probe.record_net_sample(stats.net.rx, stats.net.tx);
-                answer(Ok(stats))
+                answer(crate::stats::collect().map_err(|message| ApiError::new("internal", message)))
             })
             .await
         }

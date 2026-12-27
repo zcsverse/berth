@@ -1,7 +1,8 @@
-//! 给终端 Agent 准备「能直接当文本读」的文件路径（`content.list`）。
+//! 给终端 Agent 准备「能直接当文本读」的文件路径（`content.list`、`berth.find`）。
 //!
-//! 本来就是文本的文件给原路径；PDF（pdftotext）、Office（启用插件的 `org.berth.extract`）、
-//! 网页、面板和未保存的修改写成一份文字版，放在 [`paths::reading_copies_dir`]。
+//! 本来就是文本的文件给原路径；PDF（pdftotext）、Office、
+//! 画板、网页、面板和未保存的修改写成一份文字版，放在 [`paths::reading_copies_dir`]；
+//! 文件类先解析成 [`Document`]，写法只在 [`crate::reading`] 一处。
 //! 文字版只是缓存：文件类从源文件派生，源的大小或修改时间一变就重抽；其余每次用现取的正文比对，
 //! 变了才重写。目录超过上限时淘汰最久没用的。
 
@@ -14,14 +15,16 @@ use std::time::{Duration, SystemTime};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::platform::paths;
+use crate::reading::{self, drawing, office, truncate_text, Block, Document, Section, Summary, MAX_TEXT_BYTES, TRUNCATED_SUFFIX};
 
-/// 单份文字版的正文上限；超过时截断并注明。
-const MAX_DOCUMENT_CONTENT_CHARS: usize = 16 * 1024 * 1024;
-const OFFICE_MAX_LINES: &str = "100000";
 const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_EXTRACTOR_STDERR_BYTES: u64 = 16 * 1024;
+const MAX_OFFICE_BYTES: u64 = 256 * 1024 * 1024;
+/// 一次只解析一份 Office 文件：最坏的坏文件一份就要近 1 GB。解析停不下来，超时后仍占着名额到跑完。
+static OFFICE_READER: Semaphore = Semaphore::const_new(1);
 /// 探测未知二进制文件的前缀字节数。
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 /// 文字版目录的上限（正在列出的不淘汰）。
@@ -32,9 +35,7 @@ const MAX_COPIES_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TextCopy {
     pub path: PathBuf,
-    pub truncated: bool,
-    /// PDF 每页标记行（`--- Page N ---`）的行号，从 1 开始。
-    pub pages: Vec<usize>,
+    pub summary: Summary,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,9 +53,9 @@ static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 
 /// 为一个磁盘文件准备可读路径。
 pub(crate) async fn readable_file(path: &Path) -> Readable {
-    use berth_tool_core::file_tools;
     let is_pdf = has_extension(path, &["pdf"]);
-    if !is_pdf && file_tools::provider_for(file_tools::EXTRACT, path).is_none() {
+    let is_drawing = drawing::is_drawing(path);
+    if !is_pdf && !is_drawing && !office::is_office(path) {
         return classify(path).await;
     }
     let version = tokio::fs::metadata(path)
@@ -74,31 +75,29 @@ pub(crate) async fn readable_file(path: &Path) -> Readable {
             }
         }
     }
-    let (text, truncated, note) = if is_pdf {
-        extract_with_pdftotext(path).await
-    } else {
-        extract_with_plugin(path).await
-    };
-    let Some(text) = text else {
-        // 失败不缓存：装好工具后再取应当成功。
-        return Readable::None(note.unwrap_or_else(|| "no text could be extracted".into()));
-    };
-    let result = if text.trim().is_empty() {
-        Readable::None(if is_pdf {
-            "scanned PDF without a text layer".into()
-        } else {
-            "the document has no text".into()
-        })
-    } else {
-        // officecli 按行数截断时，末尾自带一行说明。
-        let truncated = truncated
-            || (!is_pdf && text.trim_end().lines().last().is_some_and(|line| line.starts_with("... (showed")));
-        let (text, pages) = if is_pdf { mark_pages(&text) } else { (text, Vec::new()) };
-        let title = path.file_name().unwrap_or_default().to_string_lossy();
-        match write_copy(&title, &path.to_string_lossy(), "txt", &text) {
-            Ok(path) => Readable::Copy(TextCopy { path, truncated, pages }),
-            Err(error) => return Readable::None(format!("cannot write the text copy: {error}")),
+    let document = if is_pdf {
+        extract_with_pdftotext(path).await.map(|text| pdf_document(&text))
+    } else if is_drawing {
+        match read_drawing(path).await {
+            Some(document) => Ok(Some(document)),
+            // 空文件、写坏的画板：照普通文件给原文。
+            None => return classify(path).await,
         }
+    } else {
+        read_office(path).await.map(Some)
+    };
+    let result = match document {
+        Ok(Some(document)) => {
+            let title = path.file_name().unwrap_or_default().to_string_lossy();
+            match readable_document(&title, &path.to_string_lossy(), document) {
+                copy @ Readable::Copy(_) => copy,
+                failed => return failed,
+            }
+        }
+        Ok(None) if is_pdf => Readable::None("scanned PDF without a text layer".into()),
+        Ok(None) => Readable::None("the document has no text".into()),
+        // 失败不缓存：装好工具后再取应当成功。
+        Err(reason) => return Readable::None(reason),
     };
     if let Some((len, modified)) = version {
         PREPARED
@@ -110,15 +109,46 @@ pub(crate) async fn readable_file(path: &Path) -> Readable {
     result
 }
 
-/// 为磁盘上没有的正文（未保存修改、网页、面板）准备文字版。`key` 标识来源，决定文件名。
+/// 把解析好的内容写成文字版。`key` 标识来源，决定文件名。
+pub(crate) fn readable_document(title: &str, key: &str, document: Document) -> Readable {
+    let (text, summary) = reading::write(document, MAX_TEXT_BYTES);
+    match write_copy(title, key, "txt", &text) {
+        Ok(path) => Readable::Copy(TextCopy { path, summary }),
+        Err(error) => Readable::None(format!("cannot write the text copy: {error}")),
+    }
+}
+
+/// 为什么这个路径读不了；能读时为 `None`。
+pub(crate) async fn unreadable(path: &Path) -> Option<String> {
+    let checked = async {
+        // 先看类型再打开：打开管道会一直等。
+        let meta = tokio::fs::metadata(path).await?;
+        if meta.is_file() {
+            tokio::fs::File::open(path).await?;
+        }
+        Ok::<_, std::io::Error>(meta)
+    };
+    match checked.await {
+        Ok(meta) if meta.is_dir() => Some("this is a directory, not a file".into()),
+        Ok(meta) if !meta.is_file() => Some("this is not a regular file".into()),
+        Ok(_) => None,
+        Err(error) => Some(match error.kind() {
+            std::io::ErrorKind::NotFound => "the file does not exist".into(),
+            std::io::ErrorKind::PermissionDenied => "no permission to read it".into(),
+            _ => error.to_string(),
+        }),
+    }
+}
+
+/// 为磁盘上没有的正文（未保存修改、网页、面板）准备文字版，原样写出，行号与编辑器里一致。
 pub(crate) fn readable_text(title: &str, key: &str, ext: &str, text: String, cut: bool) -> Readable {
     if text.trim().is_empty() {
         return Readable::None("no text".into());
     }
-    let (text, over) = truncate_text(text, MAX_DOCUMENT_CONTENT_CHARS);
+    let (text, over) = truncate_text(text, MAX_TEXT_BYTES);
     let text = if cut && !over { text + TRUNCATED_SUFFIX } else { text };
     match write_copy(title, key, ext, &text) {
-        Ok(path) => Readable::Copy(TextCopy { path, truncated: cut || over, pages: Vec::new() }),
+        Ok(path) => Readable::Copy(TextCopy { path, summary: Summary { truncated: cut || over, ..Summary::default() } }),
         Err(error) => Readable::None(format!("cannot write the text copy: {error}")),
     }
 }
@@ -147,21 +177,48 @@ async fn classify(path: &Path) -> Readable {
     }
 }
 
-/// pdftotext 用换页符分页；换成独占一行的页标记，行号才能和页码对上。
-fn mark_pages(text: &str) -> (String, Vec<usize>) {
-    let body = text.strip_suffix('\u{c}').unwrap_or(text);
-    let (mut out, mut pages, mut line) = (String::with_capacity(body.len()), Vec::new(), 1);
-    for (index, page) in body.split('\u{c}').enumerate() {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-            line += 1;
-        }
-        pages.push(line);
-        out.push_str(&format!("--- Page {} ---\n", index + 1));
-        out.push_str(page);
-        line += 1 + page.matches('\n').count();
+/// pdftotext 用换页符分页，一页一段；整份都没有文字时为 `None`。
+fn pdf_document(text: &str) -> Option<Document> {
+    if text.trim().is_empty() {
+        return None;
     }
-    (out, pages)
+    let pages: Vec<&str> = text.strip_suffix('\u{c}').unwrap_or(text).split('\u{c}').collect();
+    let blank: Vec<usize> =
+        pages.iter().enumerate().filter(|(_, page)| page.trim().is_empty()).map(|(index, _)| index + 1).collect();
+    // 取到上限就停，后面还有几页不知道。
+    let truncated = text.len() > MAX_TEXT_BYTES;
+    Some(Document {
+        about: format!(
+            "PDF, {}{} page{}",
+            if truncated { "at least " } else { "" },
+            pages.len(),
+            if pages.len() == 1 { "" } else { "s" }
+        ),
+        notes: (!blank.is_empty())
+            .then(|| format!("No text on page{} {} (scanned or blank).", if blank.len() == 1 { "" } else { "s" }, ranges(&blank)))
+            .into_iter()
+            .collect(),
+        // 分栏正文要按阅读顺序，选中的文字才定位得到，所以不默认用 `-layout`。
+        origin: "Table cells are listed one per line; `pdftotext -layout -f PAGE -l PAGE ORIGINAL -` keeps the columns.".into(),
+        truncated,
+        sections: pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| Section {
+                at: Some(format!("Page {}", index + 1)),
+                blocks: vec![Block::Text((*page).to_owned())],
+            })
+            .collect(),
+    })
+}
+
+/// `[1, 3, 4, 5]` → `1, 3-5`；数字已从小到大排好。
+fn ranges(numbers: &[usize]) -> String {
+    let runs = numbers.chunk_by(|a, b| a + 1 == *b);
+    let shown: Vec<String> = runs
+        .map(|run| if run.len() == 1 { run[0].to_string() } else { format!("{}-{}", run[0], run[run.len() - 1]) })
+        .collect();
+    shown.join(", ")
 }
 
 /// 刷新修改时间（淘汰时按它排先后）；文件已不在时返回 false。
@@ -237,135 +294,58 @@ pub(crate) fn prune(dir: &Path, keep: &[PathBuf], max_files: usize, max_bytes: u
     }
 }
 
-/// 在文字版里找选中的文字，返回起止行号。只比较字母数字（大写化同时拆开 ﬁ 这类连字），
-/// 所以断行、连字符、Markdown 标记都不影响。`from`、`to` 是所在页的行范围，优先在里面找；
-/// 找不到或有多处都返回 `None`，不猜。
-pub(crate) fn locate(text: &str, wanted: &str, page: Option<(usize, usize)>) -> Option<(usize, usize)> {
-    fn fold(text: &str) -> impl Iterator<Item = char> + '_ {
-        text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase)
-    }
-    let needle: String = fold(wanted).collect();
-    if needle.is_empty() {
-        return None;
-    }
-    let mut folded = String::with_capacity(text.len());
-    let mut starts = Vec::new();
-    for line in text.lines() {
-        starts.push(folded.len());
-        let is_mark = line.strip_prefix("--- Page ").is_some_and(|rest| rest.ends_with(" ---"));
-        if !is_mark {
-            folded.extend(fold(line));
-        }
-    }
-    let line_at = |offset: usize| starts.partition_point(|start| *start <= offset);
-    let hits: Vec<_> = folded
-        .match_indices(&needle)
-        .map(|(at, _)| (line_at(at), line_at(at + needle.len() - 1)))
-        .collect();
-    let on_page: Vec<_> = hits
-        .iter()
-        .filter(|(line, _)| page.is_some_and(|(from, to)| (from..to).contains(line)))
-        .collect();
-    match (on_page.as_slice(), hits.as_slice()) {
-        ([hit], _) => Some(**hit),
-        ([], [hit]) => Some(*hit),
-        _ => None,
-    }
+async fn read_drawing(path: &Path) -> Option<Document> {
+    let path = path.to_owned();
+    crate::rt::spawn_blocking(move || drawing::parse(&std::fs::read_to_string(path).ok()?)).await.ok()?
 }
 
-const TRUNCATED_SUFFIX: &str = "\n[… truncated by Berth …]";
-
-/// Return `(text, truncated)` while preserving valid UTF-8 boundaries.
-fn truncate_text(mut text: String, limit: usize) -> (String, bool) {
-    if text.len() <= limit {
-        return (text, false);
-    }
-    if limit <= TRUNCATED_SUFFIX.len() {
-        let mut end = limit;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        return (text, true);
-    }
-    let mut end = limit.saturating_sub(TRUNCATED_SUFFIX.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text.push_str(TRUNCATED_SUFFIX);
-    (text, true)
-}
-
-/// Office 文本抽取由启用插件的 `org.berth.extract` 提供（`{file}` / `{maxLines}` 占位）。
-async fn extract_with_plugin(path: &Path) -> (Option<String>, bool, Option<String>) {
-    use berth_tool_core::file_tools;
-    let Some(tool) = file_tools::provider_for(file_tools::EXTRACT, path) else {
-        return (
-            None,
-            false,
-            Some("no enabled plugin extracts text from this file type".into()),
-        );
+async fn read_office(path: &Path) -> Result<Document, String> {
+    let path = path.to_owned();
+    let work = async {
+        let permit = OFFICE_READER.acquire().await.map_err(|error| error.to_string())?;
+        crate::rt::spawn_blocking(move || {
+            let _permit = permit;
+            let failed = |error: std::io::Error| format!("cannot be read: {error}");
+            if std::fs::metadata(&path).map_err(failed)?.len() > MAX_OFFICE_BYTES {
+                return Err("the file is too large to read".into());
+            }
+            office::parse(&path, std::fs::read(&path).map_err(failed)?, MAX_TEXT_BYTES)
+        })
+        .await
+        .map_err(|error| format!("cannot be read: {error}"))?
     };
-    let Some(binary) = crate::commands::preview_tools::resolve_bin(&tool.install) else {
-        return (
-            None,
-            false,
-            Some(format!(
-                "{} is not installed, so its text is not available",
-                tool.name
-            )),
-        );
-    };
-    let file = path.to_string_lossy();
-    run_text_extractor(
-        Command::new(binary).args(file_tools::expand_argv(
-            &tool.argv,
-            &[("file", &file), ("maxLines", OFFICE_MAX_LINES)],
-        )),
-        &tool.name,
-    )
-    .await
+    tokio::time::timeout(EXTRACTOR_TIMEOUT, work)
+        .await
+        .unwrap_or_else(|_| Err(format!("reading it took more than {} seconds", EXTRACTOR_TIMEOUT.as_secs())))
 }
 
-async fn extract_with_pdftotext(path: &Path) -> (Option<String>, bool, Option<String>) {
+async fn extract_with_pdftotext(path: &Path) -> Result<String, String> {
     let Some(binary) = locate_binary("pdftotext") else {
-        return (
-            None,
-            false,
-            Some("pdftotext is not installed, so its text is not available".into()),
-        );
+        return Err("pdftotext is not installed, so its text is not available".into());
     };
 
     run_text_extractor(Command::new(binary).arg(path).arg("-"), "pdftotext").await
 }
 
-async fn run_text_extractor(
-    command: &mut Command,
-    name: &str,
-) -> (Option<String>, bool, Option<String>) {
+async fn run_text_extractor(command: &mut Command, name: &str) -> Result<String, String> {
     let mut child = match command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
     {
         Ok(child) => child,
-        Err(error) => return (None, false, Some(format!("Unable to run {name}: {error}"))),
+        Err(error) => return Err(format!("Unable to run {name}: {error}")),
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        return (
-            None,
-            false,
-            Some(format!("{name} did not provide a stdout pipe")),
-        );
+        return Err(format!("{name} did not provide a stdout pipe"));
     };
     let stderr = child.stderr.take();
     let mut stdout_task = tokio::spawn(async move {
         let mut bytes = Vec::new();
         stdout
-            .take((MAX_DOCUMENT_CONTENT_CHARS + 1) as u64)
+            .take((MAX_TEXT_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await
             .map(|_| bytes)
@@ -388,38 +368,23 @@ async fn run_text_extractor(
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = stderr_task.await;
-            return (
-                None,
-                false,
-                Some(format!("{name} output read failed: {error}")),
-            );
+            return Err(format!("{name} output read failed: {error}"));
         }
         Ok(Err(error)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = stderr_task.await;
-            return (
-                None,
-                false,
-                Some(format!("{name} output task failed: {error}")),
-            );
+            return Err(format!("{name} output task failed: {error}"));
         }
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
-            return (
-                None,
-                false,
-                Some(format!(
-                    "{name} timed out after {} seconds",
-                    EXTRACTOR_TIMEOUT.as_secs()
-                )),
-            );
+            return Err(format!("{name} timed out after {} seconds", EXTRACTOR_TIMEOUT.as_secs()));
         }
     };
-    let output_truncated = stdout.len() > MAX_DOCUMENT_CONTENT_CHARS;
+    let output_truncated = stdout.len() > MAX_TEXT_BYTES;
     if output_truncated {
         let _ = child.kill().await;
     }
@@ -427,16 +392,12 @@ async fn run_text_extractor(
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             let _ = stderr_task.await;
-            return (None, false, Some(format!("{name} wait failed: {error}")));
+            return Err(format!("{name} wait failed: {error}"));
         }
         Err(_) => {
             let _ = child.kill().await;
             let _ = stderr_task.await;
-            return (
-                None,
-                false,
-                Some(format!("{name} timed out while finishing")),
-            );
+            return Err(format!("{name} timed out while finishing"));
         }
     };
     let stderr = stderr_task
@@ -452,13 +413,11 @@ async fn run_text_extractor(
         } else {
             format!("{name} failed: {stderr}")
         };
-        return (None, false, Some(detail));
+        return Err(detail);
     }
 
-    let text = String::from_utf8_lossy(&stdout).into_owned();
-    let (text, truncated) = truncate_text(text, MAX_DOCUMENT_CONTENT_CHARS);
-    let note = output_truncated.then(|| format!("{name} output exceeded the context limit"));
-    (Some(text), truncated || output_truncated, note)
+    // 多取的那一点让 `reading::write` 看出超限，截断和注明都在那里。
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 fn locate_binary(name: &str) -> Option<PathBuf> {
@@ -469,91 +428,31 @@ fn locate_binary(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Office 抽取走启用插件的 `org.berth.extract`：占位符替换后运行 `install.bin`；
-    /// 停用后返回说明而不是报错。Unix-only（fixture 是 sh 脚本）。
-    #[cfg(unix)]
+    /// 不靠插件也不靠外部程序；读不了的说原因，不把原文件当文本给出去。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn office_extraction_uses_the_enabled_plugin() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let home = tempfile::tempdir().unwrap();
-        let package = home.path().join("tools/fixture");
-        let bin = home.path().join("fixture-extract");
-        std::fs::create_dir_all(&package).unwrap();
-        std::fs::write(&bin, "#!/bin/sh\necho \"$1|$2\"\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            package.join("tool.json"),
-            serde_json::json!({
-                "id": "fixture",
-                "identity": { "name": "Fixture" },
-                "extensions": {
-                    "org.berth.extract": { "extensions": ["docx"], "argv": ["{file}", "{maxLines}"] },
-                    "org.berth.install": { "bin": "berth-fixture-not-on-path", "paths": { "unix": [bin.to_string_lossy()] } }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let doc = home.path().join("a.docx");
-        std::fs::write(&doc, b"x").unwrap();
-
-        let lock = berth_tool_core::paths::TEST_ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = std::env::var_os("BERTH_HOME");
-        std::env::set_var("BERTH_HOME", home.path());
-        let text = match readable_file(&doc).await {
-            Readable::Copy(copy) => std::fs::read_to_string(copy.path).unwrap(),
-            other => panic!("{other:?}"),
-        };
-        std::fs::write(
-            home.path().join("plugins.json"),
-            r#"{"version":1,"plugins":{"fixture":{"enabled":false}}}"#,
-        )
-        .unwrap();
-        std::fs::write(&doc, b"\0binary").unwrap();
-        let disabled = readable_file(&doc).await;
-        match previous {
-            Some(value) => std::env::set_var("BERTH_HOME", value),
-            None => std::env::remove_var("BERTH_HOME"),
-        }
-
-        assert_eq!(
-            text.trim(),
-            format!("{}|{OFFICE_MAX_LINES}", doc.display())
-        );
-        assert!(matches!(disabled, Readable::None(note) if note.contains("binary")));
+    async fn office_files_are_read_by_berth_itself() {
+        use crate::office::{create, CreateSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        create(&path, &CreateSpec::Docx { title: Some("合同".into()), blocks: vec![] }).unwrap();
+        let Readable::Copy(copy) = readable_file(&path).await else { panic!("Office files have a text version") };
+        let text = std::fs::read_to_string(&copy.path).unwrap();
+        assert_eq!((copy.summary.titles, text.lines().nth(copy.summary.sections[0])), (vec!["合同".into()], Some("/body/p[1] # 合同")));
+        std::fs::write(&path, "not a document").unwrap();
+        assert!(matches!(readable_file(&path).await, Readable::None(why) if why.contains("damaged")));
     }
 
     #[test]
-    fn truncation_preserves_utf8() {
-        let (text, truncated) = truncate_text("界".repeat(10), 5);
-        assert!(truncated);
-        assert!(text.is_char_boundary(text.len()));
-    }
-
-    #[test]
-    fn pages_are_marked_on_their_own_lines() {
-        let (text, pages) = mark_pages("a\nb\n\u{c}c\u{c}\u{c}");
-        assert_eq!(text, "--- Page 1 ---\na\nb\n--- Page 2 ---\nc\n--- Page 3 ---\n");
-        assert_eq!(pages, [1, 4, 6]);
+    fn pages_without_text_are_named() {
+        let document = pdf_document("a\nb\n\u{c} \n\u{c}c\u{c}\u{c}\n\u{c}\u{c}d\u{c}").unwrap();
+        assert_eq!(document.about, "PDF, 7 pages");
+        assert_eq!(document.notes, ["No text on pages 2, 4-6 (scanned or blank)."]);
+        let (text, summary) = reading::write(document, 1_000);
         let lines: Vec<_> = text.lines().collect();
-        assert!(pages.iter().enumerate().all(|(i, line)| lines[line - 1] == format!("--- Page {} ---", i + 1)));
-    }
-
-    #[test]
-    fn selections_are_located_across_line_breaks_and_hyphens() {
-        let text = "--- Page 1 ---\nThe model is ef\u{FB01}-\ncient and\nfast.\n--- Page 2 ---\nfast.\n选中的\n中文。\n";
-        assert_eq!(locate(text, "efficient AND  fast", None), Some((2, 4)));
-        assert_eq!(locate(text, "选中的中文", None), Some((7, 8)));
-        // 两处相同：知道页码才定得下来，否则不猜。
-        assert_eq!(locate(text, "fast", None), None);
-        assert_eq!(locate(text, "fast", Some((5, 9))), Some((6, 6)));
-        assert_eq!(locate(text, "absent", Some((5, 9))), None);
-        assert_eq!(locate(text, " — ", None), None);
-        // 页标记不是正文。
-        assert_eq!(locate(text, "Page 2", None), None);
+        assert_eq!(summary.sections.len(), 7);
+        assert!(summary.sections.iter().enumerate().all(|(i, line)| lines[line - 1] == format!("--- Page {} ---", i + 1)));
+        assert!(pdf_document("a\u{c}").unwrap().notes.is_empty());
+        assert_eq!(pdf_document("\u{c}\n\u{c}"), None);
     }
 
     #[test]
@@ -580,7 +479,7 @@ mod tests {
         assert!(matches!(readable_text("t", "k", "md", " \n".into(), false), Readable::None(_)));
         // 页面已经截断过的正文，文件末尾也要写明。
         let Readable::Copy(cut) = readable_text("t", "cut", "md", "x".into(), true) else { panic!() };
-        assert!(cut.truncated && std::fs::read_to_string(cut.path).unwrap().ends_with(TRUNCATED_SUFFIX));
+        assert!(cut.summary.truncated && std::fs::read_to_string(cut.path).unwrap().ends_with(TRUNCATED_SUFFIX));
     }
 
     #[cfg(unix)]
@@ -596,8 +495,43 @@ mod tests {
         assert_eq!(readable_file(&file("a.PNG", b"\x89PNG")).await, Readable::None("image".into()));
         assert!(matches!(readable_file(&file("a.bin", b"a\0b")).await, Readable::None(_)));
         assert!(matches!(readable_file(&dir.path().join("gone.md")).await, Readable::None(_)));
+        let board = file("a.excalidraw", br#"{"elements":[{"id":"a","type":"rectangle","x":1,"y":2,"width":3,"height":4}]}"#);
+        let Readable::Copy(copy) = readable_file(&board).await else { panic!("drawings are converted") };
+        assert!(std::fs::read_to_string(copy.path).unwrap().contains("#0 rectangle [1,2,3,4]"));
+        assert_eq!(readable_file(&file("bad.excalidraw", b"{")).await, Readable::Original);
         // 坏 PDF 也不能把原文件当文本给出去。
         assert!(matches!(readable_file(&file("a.pdf", b"%PDF-1.4 broken")).await, Readable::None(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_unreadable_path_has_its_own_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(unreadable(&file).await, None);
+        assert_eq!(unreadable(dir.path()).await.as_deref(), Some("this is a directory, not a file"));
+        assert_eq!(unreadable(&dir.path().join("gone")).await.as_deref(), Some("the file does not exist"));
+        assert_eq!(unreadable(Path::new("/dev/null")).await.as_deref(), Some("this is not a regular file"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root 不受权限位限制。
+        if std::fs::File::open(&file).is_err() {
+            assert_eq!(unreadable(&file).await.as_deref(), Some("no permission to read it"));
+        }
+    }
+
+    /// `scripts/reading-eval/run.py` 用它把样本转成文字版：输入、输出目录由环境变量给出。
+    #[tokio::test]
+    #[ignore = "由 scripts/reading-eval/run.py 调用"]
+    async fn write_reading_eval_texts() {
+        let dir = |name| PathBuf::from(std::env::var_os(name).unwrap());
+        let (samples, out) = (dir("READING_EVAL_SAMPLES"), dir("READING_EVAL_OUT"));
+        for sample in std::fs::read_dir(samples).unwrap() {
+            let sample = sample.unwrap().path();
+            let Readable::Copy(copy) = readable_file(&sample).await else { panic!("no text for {sample:?}") };
+            std::fs::copy(copy.path, out.join(sample.file_name().unwrap()).with_extension("txt")).unwrap();
+        }
     }
 
     #[test]

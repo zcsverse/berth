@@ -38,6 +38,8 @@ pub struct ControlDeps {
 pub struct HostView {
     /// 主窗口：不存在为 `None`，否则为是否可见。
     pub main_window: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    /// 有没有页面在听 [`super::content::CONTENT_QUERY_EVENT`]。
+    pub page_listens: Arc<dyn Fn() -> bool + Send + Sync>,
     pub terminal_manager:
         Arc<dyn Fn() -> Option<crate::terminal::manager::TerminalManager> + Send + Sync>,
     /// 待办与本机的组网身份；测试里没有。
@@ -53,6 +55,7 @@ impl HostView {
     ) -> Self {
         Self {
             main_window: Arc::new(main_window),
+            page_listens: Arc::new(|| crate::remote::has_listener(super::content::CONTENT_QUERY_EVENT)),
             hub_sync: Some(core.hub_sync.clone()),
             projects_changed: {
                 let core = core.clone();

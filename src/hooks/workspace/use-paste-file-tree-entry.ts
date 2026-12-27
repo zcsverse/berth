@@ -8,7 +8,7 @@ import { pullDeviceFile, transferInto } from "@/lib/devices"
 import { joinFsPath } from "@/lib/files/path-utils"
 import { dismissToast, toast } from "@/lib/notify"
 import { readClipboardFiles, writeClipboardFiles } from "@/lib/platform"
-import { parseDeviceRef } from "@/lib/transport/device"
+import { hostPath, parseDeviceRef } from "@/lib/transport/device"
 import { copyTextFromMenu } from "@/lib/utils"
 import {
   useFileTreeClipboardStore,
@@ -21,22 +21,25 @@ const SENT = "\0sent"
 
 /**
  * 文件树「复制」。本机文件写进系统剪贴板，文件管理器能粘贴；对方设备的文件系统剪贴板放不了，
- * 写入路径文本把旧的文件列表顶掉，粘贴时才会落到内部剪贴板这一条（见 {@link readPasteEntries}）。
+ * 写入路径文本把旧的文件列表顶掉，粘贴时才会落到内部剪贴板这一份（见 {@link readPasteEntries}）。
  */
-export function copyEntryToClipboard(entry: FileTreeClipboardEntry): void {
-  useFileTreeClipboardStore.getState().copy(entry)
-  const device = parseDeviceRef(entry.absPath)
-  if (device) void copyTextFromMenu(device.value)
+export function copyEntriesToClipboard(
+  entries: FileTreeClipboardEntry[]
+): void {
+  useFileTreeClipboardStore.getState().copy(entries)
+  const paths = entries.map((entry) => entry.absPath)
+  // 一次复制的都在同一个项目里，也就在同一台设备上。
+  if (paths.some((path) => parseDeviceRef(path)))
+    void copyTextFromMenu(paths.map(hostPath).join("\n"))
   // 写失败（如纯 Wayland 下读写不了）时内部剪贴板仍可粘贴。
-  else void writeClipboardFiles([entry.absPath]).catch(() => {})
+  else void writeClipboardFiles(paths).catch(() => {})
 }
 
 /** 现在能粘贴什么：系统剪贴板里有文件就用它（谁后复制谁赢），否则用内部剪贴板。 */
 export async function readPasteEntries(): Promise<FileTreeClipboardEntry[]> {
   const system = await readClipboardFiles().catch(() => [])
   if (system.length > 0) return system
-  const entry = useFileTreeClipboardStore.getState().entry
-  return entry ? [entry] : []
+  return useFileTreeClipboardStore.getState().entries
 }
 
 /**

@@ -6,7 +6,7 @@ use std::ops::Range;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use super::xml_util::{local_name, text_of, Span};
+use super::xml_util::{get_attr, local_name, text_of, Span};
 use super::OfficeError;
 
 /// 段落里承载可见文字的一个元素：`<x:t>`，或算作一个字符的换行 / 制表符。
@@ -21,14 +21,37 @@ pub struct Segment {
     pub text: String,
 }
 
-/// 按文档顺序列出段落里的文字元素。`breaks` 是算作一个字符的元素名与对应字符。
+/// 里面的字不属于这一段：文本框另有自己的段落；删掉和移走的修订已经不在正文里。
+const APART: [&[u8]; 3] = [b"txbxContent", b"del", b"moveFrom"];
+
+/// 有没有开着的 `<w:vanish>`。
+fn hides(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    local_name(e.name().as_ref()) == b"vanish" && !matches!(get_attr(e, b"w:val").as_deref(), Some("0" | "false"))
+}
+
+/// 段落里有没有不列出来的字（文本框、隐藏文字）；改字时要留着它们。
+pub fn has_unseen(p_xml: &str) -> bool {
+    let mut reader = Reader::from_str(p_xml);
+    while let Ok(event) = reader.read_event() {
+        match &event {
+            Event::Start(e) | Event::Empty(e) if hides(e) || local_name(e.name().as_ref()) == b"txbxContent" => return true,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 按文档顺序列出段落里看得见的文字元素，文本框、隐藏文字、删掉的修订不算（[`has_unseen`]）。`breaks` 是算作一个字符的元素名与对应字符。
 /// 读取与修改都以此为准，读到什么就能按什么改。
 pub fn segments(p_xml: &str, breaks: &[(&[u8], char)]) -> Result<Vec<Segment>, OfficeError> {
     let mut reader = Reader::from_str(p_xml);
     let mut segs: Vec<Segment> = Vec::new();
-    // 未闭合的 run：起点、是否域、其内第一个文字元素的序号
-    let mut runs: Vec<(usize, bool, usize)> = Vec::new();
+    // 未闭合的 run：起点、是否域、其内第一个文字元素的序号、是否隐藏
+    let mut runs: Vec<(usize, bool, usize, bool)> = Vec::new();
     let mut props = 0usize;
+    // 在 `APART` 里面有几层
+    let mut apart = 0usize;
     // 未闭合的文字元素
     let mut open: Option<Segment> = None;
     loop {
@@ -37,18 +60,36 @@ pub fn segments(p_xml: &str, breaks: &[(&[u8], char)]) -> Result<Vec<Segment>, O
             .read_event()
             .map_err(|e| OfficeError::Corrupted(format!("malformed paragraph: {e}")))?;
         let end = reader.buffer_position() as usize;
+        if apart > 0 && !matches!(event, Event::Eof) {
+            match event {
+                Event::Start(_) => apart += 1,
+                Event::End(_) => apart -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match &event {
             Event::Start(e) | Event::Empty(e) => {
                 let is_empty = matches!(event, Event::Empty(_));
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
+                if APART.contains(&name) {
+                    apart = usize::from(!is_empty);
+                    continue;
+                }
+                // 只认 run 现在的属性，不认里面记着的旧属性
+                if props == 1 && hides(e) {
+                    if let Some(run) = runs.last_mut() {
+                        run.3 = true;
+                    }
+                }
                 if matches!(name, b"pPr" | b"rPr") {
                     // 段落属性里的制表位也叫 `tab`，不是文字
                     props += usize::from(!is_empty);
                 } else if props > 0 || open.is_some() {
                 } else if matches!(name, b"r" | b"fld") {
                     if !is_empty {
-                        runs.push((start, name == b"fld", segs.len()));
+                        runs.push((start, name == b"fld", segs.len(), false));
                     }
                 } else {
                     let brk = breaks.iter().find(|(tag, _)| *tag == name);
@@ -73,7 +114,10 @@ pub fn segments(p_xml: &str, breaks: &[(&[u8], char)]) -> Result<Vec<Segment>, O
                 match local_name(qname.as_ref()) {
                     b"pPr" | b"rPr" => props = props.saturating_sub(1),
                     b"r" | b"fld" if props == 0 => {
-                        if let Some((run_start, is_field, first)) = runs.pop() {
+                        if let Some((run_start, is_field, first, is_hidden)) = runs.pop() {
+                            if is_hidden {
+                                segs.truncate(first);
+                            }
                             for seg in segs[first..].iter_mut().filter(|seg| seg.run.is_none()) {
                                 seg.run = Some(Span { start: run_start, end });
                                 seg.is_field = is_field;

@@ -15,13 +15,15 @@ import type { FileWorkspaceTab } from "@/hooks/workspace/use-workspace-runtime"
 import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
 import { cn } from "@/lib/utils"
 import { getFileIconConfig } from "@/components/ai-elements/file-tree-icons"
-import { isTextFileTab } from "@/lib/files/file-workspace-tab"
+import {
+  isResourceFileTab,
+  isTextFileTab,
+} from "@/lib/files/file-workspace-tab"
 import {
   ContextMenuItem,
   ContextMenuSeparator,
 } from "@/components/ui/context-menu"
 import { WorkspaceTabShell } from "@/components/tabs/workspace-tab-shell"
-import { pickStatusDot } from "@/components/ui/status-dot"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 
 interface FileWorkspaceTabItemProps {
@@ -91,7 +93,9 @@ export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
 }: FileWorkspaceTabItemProps) {
   const t = useTranslations("Folder.tabs")
   const tFile = useTranslations("Folder.fileWorkspace")
-  const isDirty = isTextFileTab(tab) && tab.isDirty
+  const isDirty =
+    (isTextFileTab(tab) || isResourceFileTab(tab)) && Boolean(tab.isDirty)
+  const isMissing = tab.kind === "file" && Boolean(tab.missingOnDisk)
   const isGlobal = tab.lifetime === "global"
   const unseen = useWorkspaceFileStore((state) =>
     state.unseenFileTabIds.has(tab.id)
@@ -102,20 +106,28 @@ export const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
       useWorkspaceFileStore.getState().setFileTabUnseen(tab.id, false)
   }, [active, unseen, tab.id])
 
+  const labelText = `${tab.title}${member ? ` · ${member}` : ""}${isDirty ? " *" : ""}`
+
   return (
     <WorkspaceTabShell
       dragRef={dragRef}
       dataAttributes={{ "data-file-tab-id": tab.id }}
       active={active}
       adjacentActive={adjacentActive}
-      status={pickStatusDot(unseen && "new", isGlobal && "pinned")}
+      status={unseen ? "new" : null}
+      pinnedLabel={isGlobal && tab.pinnedByUser ? t("pinGlobal") : undefined}
       icon={<FileTabIcon tab={tab} />}
-      label={`${tab.title}${member ? ` · ${member}` : ""}${isDirty ? " *" : ""}`}
+      label={
+        isMissing ? (
+          <span className="line-through opacity-70">{labelText}</span>
+        ) : (
+          labelText
+        )
+      }
       title={tab.description ?? tab.title}
       closeLabel={tFile("closeFileTab")}
       onSelect={() => onSwitch(dragRef)}
       onClose={() => onClose(tab.id)}
-      onDoubleClick={() => onPin(tab.id)}
       menu={
         <>
           <ContextMenuItem onSelect={() => onClose(tab.id)}>

@@ -55,6 +55,8 @@ interface ProviderSubscriptionSectionProps {
   usageState?: UsageState | null
   /** 默认展开编辑（如新建纯台账订阅时）。 */
   defaultPlanOpen?: boolean
+  /** 来自 Hub 而本机不能改。 */
+  readOnly?: boolean
   onUpdated?: (next: ProviderSubscriptionPayload) => void
   onDraftChange?: (next: ProviderSubscriptionPayload) => void
 }
@@ -75,6 +77,7 @@ export function ProviderSubscriptionSection({
   websiteUrl = null,
   usageState = null,
   defaultPlanOpen = false,
+  readOnly = false,
   onUpdated,
   onDraftChange,
 }: ProviderSubscriptionSectionProps) {
@@ -410,7 +413,7 @@ export function ProviderSubscriptionSection({
               {t("openConsole")}
             </Button>
           )}
-          {isLocalDesktop() && builtinBrowserAvailable && (
+          {!readOnly && isLocalDesktop() && builtinBrowserAvailable && (
             <Button
               type="button"
               size="sm"
@@ -427,7 +430,7 @@ export function ProviderSubscriptionSection({
               {extracting ? t("syncingPage") : t("syncFromPage")}
             </Button>
           )}
-          {!sub && (
+          {!readOnly && !sub && (
             <Button
               type="button"
               size="sm"
@@ -439,16 +442,18 @@ export function ProviderSubscriptionSection({
               {t("addPlan")}
             </Button>
           )}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-6 px-2 text-[11px]"
-            onClick={handleAddResetCard}
-          >
-            <Plus className="mr-1 h-3 w-3" />
-            {t("addResetCard")}
-          </Button>
+          {!readOnly && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              onClick={handleAddResetCard}
+            >
+              <Plus className="mr-1 h-3 w-3" />
+              {t("addResetCard")}
+            </Button>
+          )}
           {targetKey && dirty && (
             <Button
               type="button"
@@ -463,487 +468,445 @@ export function ProviderSubscriptionSection({
         </div>
       </div>
 
-      {/* 从内置浏览器提取的结果预览确认条 */}
-      {extracted && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2 text-foreground">
-            {extracted.expiresAt && (
-              <span>
-                {t("expiresAt")}: <strong>{extracted.expiresAt}</strong>
-              </span>
-            )}
-            {extracted.price !== undefined && (
-              <span>
-                {extracted.currency || "USD"} {extracted.price}
-              </span>
-            )}
-            {extracted.resetCardCount !== undefined && (
-              <span>
-                {t("resetCards")}: <strong>{extracted.resetCardCount}</strong>
-              </span>
-            )}
-            {extracted.remainingBalance !== undefined && (
-              <span>
-                {extracted.balanceCurrency || ""} {extracted.remainingBalance}
-              </span>
-            )}
-            {extracted.remainingPercent !== undefined && (
-              <span>{extracted.remainingPercent}%</span>
-            )}
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            className="h-6 px-2 text-[11px]"
-            onClick={handleApplyExtracted}
-          >
-            <Check className="mr-1 h-3 w-3" />
-            {t("syncApply")}
-          </Button>
-        </div>
-      )}
-      {extractMessage && (
-        <div className="text-[11px] text-muted-foreground">
-          {extractMessage}
-        </div>
-      )}
-
-      {/* 来自后端缓存的真实实时配额窗口（有数据时展示，无数据不占位） */}
-      {liveWindows.length > 0 && (
-        <div className="space-y-1.5 rounded-md border bg-muted/15 p-2.5">
-          <div className="text-[11px] font-medium text-muted-foreground">
-            {t("liveUsage")}
-          </div>
-          <div className="space-y-1.5">
-            {liveWindows.map((win) => {
-              const remPct =
-                win.usedPercent != null
-                  ? Math.max(0, Math.min(100, 100 - win.usedPercent))
-                  : null
-              const resetSecs =
-                win.resetsAt != null
-                  ? (win.resetsAt > 1_000_000_000_000
-                      ? Math.floor(win.resetsAt / 1000)
-                      : win.resetsAt) - Math.floor(tick / 1000)
-                  : null
-              return (
-                <div key={win.id} className="space-y-1 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium">{win.label}</span>
-                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                      {remPct !== null && <span>{remPct}%</span>}
-                      {win.remaining != null && (
-                        <span>
-                          {win.remaining.toFixed(2)}
-                          {win.unit ? ` ${win.unit}` : ""}
-                        </span>
-                      )}
-                      {resetSecs != null && resetSecs > 0 && (
-                        <span>{formatCountdownSeconds(resetSecs)}</span>
-                      )}
-                    </div>
-                  </div>
-                  {remPct !== null && (
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                      <div
-                        className={cn(
-                          "h-full rounded-full transition-all",
-                          remPct <= 15
-                            ? "bg-destructive"
-                            : remPct <= 35
-                              ? "bg-amber-500"
-                              : "bg-primary"
-                        )}
-                        style={{ width: `${remPct}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* 订阅账单与到期日 */}
-      {sub && (
-        <div className="space-y-2.5 rounded-md border bg-muted/20 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <select
-                value={sub.billingMode}
-                onChange={(e) => {
-                  const billingMode = e.target.value as BillingMode
-                  updateDraft((prev) => ({
-                    ...prev,
-                    subscription: prev.subscription
-                      ? { ...prev.subscription, billingMode }
-                      : null,
-                  }))
-                }}
-                aria-label={t("billingMode")}
-                className="h-7 rounded-md border bg-background px-2 text-xs"
-              >
-                <option value="subscription">{t("modeSubscription")}</option>
-                <option value="quota_pack">{t("modeQuotaPack")}</option>
-                <option value="pay_as_you_go">{t("modePayAsYouGo")}</option>
-              </select>
-
-              {daysLeft !== null && (
-                <span
-                  className={cn(
-                    "rounded px-1.5 py-0.5 text-[11px] font-medium",
-                    daysLeft < 0
-                      ? "bg-destructive/15 text-destructive"
-                      : daysLeft <= sub.remindDaysBefore
-                        ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                        : "bg-muted text-muted-foreground"
-                  )}
-                >
-                  {daysLeft < 0
-                    ? t("daysOverdue", { days: Math.abs(daysLeft) })
-                    : daysLeft === 0
-                      ? t("dueToday")
-                      : t("daysLeft", { days: daysLeft })}
+      <fieldset disabled={readOnly} className="min-w-0 space-y-3">
+        {/* 从内置浏览器提取的结果预览确认条 */}
+        {extracted && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-foreground">
+              {extracted.expiresAt && (
+                <span>
+                  {t("expiresAt")}: <strong>{extracted.expiresAt}</strong>
                 </span>
               )}
+              {extracted.price !== undefined && (
+                <span>
+                  {extracted.currency || "USD"} {extracted.price}
+                </span>
+              )}
+              {extracted.resetCardCount !== undefined && (
+                <span>
+                  {t("resetCards")}: <strong>{extracted.resetCardCount}</strong>
+                </span>
+              )}
+              {extracted.remainingBalance !== undefined && (
+                <span>
+                  {extracted.balanceCurrency || ""} {extracted.remainingBalance}
+                </span>
+              )}
+              {extracted.remainingPercent !== undefined && (
+                <span>{extracted.remainingPercent}%</span>
+              )}
             </div>
+            <Button
+              type="button"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={handleApplyExtracted}
+            >
+              <Check className="mr-1 h-3 w-3" />
+              {t("syncApply")}
+            </Button>
+          </div>
+        )}
+        {extractMessage && (
+          <div className="text-[11px] text-muted-foreground">
+            {extractMessage}
+          </div>
+        )}
 
-            <div className="flex items-center gap-1.5">
-              {targetKey && sub.expiresAt && (
+        {/* 来自后端缓存的真实实时配额窗口（有数据时展示，无数据不占位） */}
+        {liveWindows.length > 0 && (
+          <div className="space-y-1.5 rounded-md border bg-muted/15 p-2.5">
+            <div className="text-[11px] font-medium text-muted-foreground">
+              {t("liveUsage")}
+            </div>
+            <div className="space-y-1.5">
+              {liveWindows.map((win) => {
+                const remPct =
+                  win.usedPercent != null
+                    ? Math.max(0, Math.min(100, 100 - win.usedPercent))
+                    : null
+                const resetSecs =
+                  win.resetsAt != null
+                    ? (win.resetsAt > 1_000_000_000_000
+                        ? Math.floor(win.resetsAt / 1000)
+                        : win.resetsAt) - Math.floor(tick / 1000)
+                    : null
+                return (
+                  <div key={win.id} className="space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">{win.label}</span>
+                      <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                        {remPct !== null && <span>{remPct}%</span>}
+                        {win.remaining != null && (
+                          <span>
+                            {win.remaining.toFixed(2)}
+                            {win.unit ? ` ${win.unit}` : ""}
+                          </span>
+                        )}
+                        {resetSecs != null && resetSecs > 0 && (
+                          <span>{formatCountdownSeconds(resetSecs)}</span>
+                        )}
+                      </div>
+                    </div>
+                    {remPct !== null && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className={cn(
+                            "h-full rounded-full transition-all",
+                            remPct <= 15
+                              ? "bg-destructive"
+                              : remPct <= 35
+                                ? "bg-amber-500"
+                                : "bg-primary"
+                          )}
+                          style={{ width: `${remPct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 订阅账单与到期日 */}
+        {sub && (
+          <div className="space-y-2.5 rounded-md border bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <select
+                  value={sub.billingMode}
+                  onChange={(e) => {
+                    const billingMode = e.target.value as BillingMode
+                    updateDraft((prev) => ({
+                      ...prev,
+                      subscription: prev.subscription
+                        ? { ...prev.subscription, billingMode }
+                        : null,
+                    }))
+                  }}
+                  aria-label={t("billingMode")}
+                  className="h-7 rounded-md border bg-background px-2 text-xs"
+                >
+                  <option value="subscription">{t("modeSubscription")}</option>
+                  <option value="quota_pack">{t("modeQuotaPack")}</option>
+                  <option value="pay_as_you_go">{t("modePayAsYouGo")}</option>
+                </select>
+
+                {daysLeft !== null && (
+                  <span
+                    className={cn(
+                      "rounded px-1.5 py-0.5 text-[11px] font-medium",
+                      daysLeft < 0
+                        ? "bg-destructive/15 text-destructive"
+                        : daysLeft <= sub.remindDaysBefore
+                          ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                          : "bg-muted text-muted-foreground"
+                    )}
+                  >
+                    {daysLeft < 0
+                      ? t("daysOverdue", { days: Math.abs(daysLeft) })
+                      : daysLeft === 0
+                        ? t("dueToday")
+                        : t("daysLeft", { days: daysLeft })}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {targetKey && sub.expiresAt && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={saving}
+                    onClick={() => void handleRenew()}
+                  >
+                    <RotateCw className="mr-1 h-3 w-3" />
+                    {t("renewOnce")}
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
-                  className="h-6 px-2 text-[11px]"
-                  disabled={saving}
-                  onClick={() => void handleRenew()}
+                  variant="ghost"
+                  className="h-6 w-6 px-0 text-muted-foreground hover:text-destructive"
+                  title={t("removePlan")}
+                  aria-label={t("removePlan")}
+                  onClick={handleRemovePlan}
                 >
-                  <RotateCw className="mr-1 h-3 w-3" />
-                  {t("renewOnce")}
+                  <Trash2 className="h-3.5 w-3.5" />
                 </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-6 w-6 px-0 text-muted-foreground hover:text-destructive"
-                title={t("removePlan")}
-                aria-label={t("removePlan")}
-                onClick={handleRemovePlan}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted-foreground">
-                {t("price")}
-              </span>
-              <Input
-                type="number"
-                step="0.01"
-                min="0"
-                className="h-7 text-xs"
-                value={sub.price ?? ""}
-                onChange={(e) => {
-                  const val =
-                    e.target.value === "" ? null : Number(e.target.value)
-                  updateDraft((prev) => ({
-                    ...prev,
-                    subscription: prev.subscription
-                      ? { ...prev.subscription, price: val }
-                      : null,
-                  }))
-                }}
-              />
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted-foreground">
-                {t("currency")}
-              </span>
-              <select
-                value={(sub.currency || "USD").toUpperCase()}
-                onChange={(e) => {
-                  const currency = e.target.value
-                  updateDraft((prev) => ({
-                    ...prev,
-                    subscription: prev.subscription
-                      ? { ...prev.subscription, currency }
-                      : null,
-                  }))
-                }}
-                className="h-7 w-full rounded-md border bg-background px-2 text-xs"
-              >
-                <option value="USD">USD ($)</option>
-                <option value="CNY">CNY (¥)</option>
-                <option value="EUR">EUR (€)</option>
-                <option value="JPY">JPY (¥)</option>
-              </select>
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted-foreground">
-                {t("cycle")}
-              </span>
-              <div className="flex gap-1">
-                <Input
-                  type="number"
-                  min="1"
-                  className="h-7 w-14 text-xs"
-                  value={sub.cycle?.interval ?? 1}
-                  onChange={(e) => {
-                    const interval = Math.max(1, Number(e.target.value) || 1)
-                    updateDraft((prev) => ({
-                      ...prev,
-                      subscription: prev.subscription
-                        ? {
-                            ...prev.subscription,
-                            cycle: {
-                              unit: prev.subscription.cycle?.unit ?? "month",
-                              interval,
-                            },
-                          }
-                        : null,
-                    }))
-                  }}
-                />
-                <select
-                  value={sub.cycle?.unit ?? "month"}
-                  onChange={(e) => {
-                    const unit = e.target.value as CycleUnit
-                    updateDraft((prev) => ({
-                      ...prev,
-                      subscription: prev.subscription
-                        ? {
-                            ...prev.subscription,
-                            cycle: {
-                              unit,
-                              interval: prev.subscription.cycle?.interval ?? 1,
-                            },
-                          }
-                        : null,
-                    }))
-                  }}
-                  className="h-7 flex-1 rounded-md border bg-background px-1.5 text-xs"
-                >
-                  <option value="day">{t("unitDay")}</option>
-                  <option value="week">{t("unitWeek")}</option>
-                  <option value="month">{t("unitMonth")}</option>
-                  <option value="year">{t("unitYear")}</option>
-                </select>
               </div>
-            </label>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted-foreground">
-                {t("expiresAt")}
-              </span>
-              <Input
-                type="date"
-                className="h-7 text-xs"
-                value={sub.expiresAt ?? ""}
-                onChange={(e) => {
-                  const expiresAt = e.target.value || null
-                  updateDraft((prev) => ({
-                    ...prev,
-                    subscription: prev.subscription
-                      ? { ...prev.subscription, expiresAt }
-                      : null,
-                  }))
-                }}
-              />
-            </label>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-4 pt-0.5">
-            <label className="flex items-center gap-2 text-xs">
-              <Switch
-                checked={sub.autoRenew}
-                onCheckedChange={(autoRenew) => {
-                  updateDraft((prev) => ({
-                    ...prev,
-                    subscription: prev.subscription
-                      ? { ...prev.subscription, autoRenew }
-                      : null,
-                  }))
-                }}
-              />
-              <span>{t("autoRenew")}</span>
-            </label>
-
-            <label className="flex items-center gap-1.5 text-xs">
-              <span className="text-muted-foreground">{t("remindDays")}</span>
-              <Input
-                type="number"
-                min="0"
-                max="30"
-                className="h-6 w-14 text-xs"
-                value={sub.remindDaysBefore}
-                onChange={(e) => {
-                  const remindDaysBefore = Math.min(
-                    30,
-                    Math.max(0, Number(e.target.value) || 0)
-                  )
-                  updateDraft((prev) => ({
-                    ...prev,
-                    subscription: prev.subscription
-                      ? { ...prev.subscription, remindDaysBefore }
-                      : null,
-                  }))
-                }}
-              />
-            </label>
-          </div>
-        </div>
-      )}
-
-      {/* 配额重置与预警（有订阅或有自动用量时展示） */}
-      {(sub || effectiveHasAutoUsage || draft.quotaReset) && (
-        <div className="space-y-2 rounded-md border bg-muted/10 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="flex items-center gap-2 text-xs">
-              <Switch
-                checked={quota.wasteAlertEnabled}
-                onCheckedChange={(wasteAlertEnabled) => {
-                  updateDraft((prev) => ({
-                    ...prev,
-                    quotaReset: {
-                      manualCycle: prev.quotaReset?.manualCycle ?? null,
-                      lowBalanceThreshold:
-                        prev.quotaReset?.lowBalanceThreshold ?? null,
-                      wasteAlertEnabled,
-                    },
-                  }))
-                }}
-              />
-              <span>{t("wasteAlert")}</span>
-            </label>
-
-            {sub?.billingMode === "pay_as_you_go" && (
-              <label className="flex items-center gap-1.5 text-xs">
-                <span className="text-muted-foreground">
-                  {t("lowBalanceThreshold")}
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <label className="space-y-1">
+                <span className="text-[11px] text-muted-foreground">
+                  {t("price")}
                 </span>
                 <Input
                   type="number"
-                  step="0.5"
+                  step="0.01"
                   min="0"
-                  className="h-6 w-20 text-xs"
-                  value={quota.lowBalanceThreshold ?? ""}
+                  className="h-7 text-xs"
+                  value={sub.price ?? ""}
                   onChange={(e) => {
-                    const lowBalanceThreshold =
+                    const val =
                       e.target.value === "" ? null : Number(e.target.value)
                     updateDraft((prev) => ({
                       ...prev,
-                      quotaReset: {
-                        manualCycle: prev.quotaReset?.manualCycle ?? null,
-                        wasteAlertEnabled:
-                          prev.quotaReset?.wasteAlertEnabled ?? true,
-                        lowBalanceThreshold,
-                      },
+                      subscription: prev.subscription
+                        ? { ...prev.subscription, price: val }
+                        : null,
                     }))
                   }}
                 />
               </label>
-            )}
-          </div>
 
-          {!effectiveHasAutoUsage && (
-            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-              <span className="text-muted-foreground">{t("manualReset")}</span>
-              <select
-                value={quota.manualCycle?.unit ?? "none"}
-                onChange={(e) => {
-                  const val = e.target.value
-                  const manualCycle: ManualResetCycle | null =
-                    val === "none"
-                      ? null
-                      : {
-                          unit: val as ManualResetCycle["unit"],
-                          interval: quota.manualCycle?.interval ?? 1,
-                          anchorTime: quota.manualCycle?.anchorTime ?? "00:00",
-                          anchorDay: quota.manualCycle?.anchorDay ?? 1,
-                        }
-                  updateDraft((prev) => ({
-                    ...prev,
-                    quotaReset: {
-                      wasteAlertEnabled:
-                        prev.quotaReset?.wasteAlertEnabled ?? true,
-                      lowBalanceThreshold:
-                        prev.quotaReset?.lowBalanceThreshold ?? null,
-                      manualCycle,
-                    },
-                  }))
-                }}
-                className="h-7 rounded-md border bg-background px-2 text-xs"
-              >
-                <option value="none">{t("manualResetNone")}</option>
-                <option value="hour">{t("unitHour")}</option>
-                <option value="day">{t("unitDay")}</option>
-                <option value="week">{t("unitWeek")}</option>
-                <option value="month">{t("unitMonth")}</option>
-              </select>
+              <label className="space-y-1">
+                <span className="text-[11px] text-muted-foreground">
+                  {t("currency")}
+                </span>
+                <select
+                  value={(sub.currency || "USD").toUpperCase()}
+                  onChange={(e) => {
+                    const currency = e.target.value
+                    updateDraft((prev) => ({
+                      ...prev,
+                      subscription: prev.subscription
+                        ? { ...prev.subscription, currency }
+                        : null,
+                    }))
+                  }}
+                  className="h-7 w-full rounded-md border bg-background px-2 text-xs"
+                >
+                  <option value="USD">USD ($)</option>
+                  <option value="CNY">CNY (¥)</option>
+                  <option value="EUR">EUR (€)</option>
+                  <option value="JPY">JPY (¥)</option>
+                </select>
+              </label>
 
-              {quota.manualCycle && (
-                <>
+              <label className="space-y-1">
+                <span className="text-[11px] text-muted-foreground">
+                  {t("cycle")}
+                </span>
+                <div className="flex gap-1">
                   <Input
                     type="number"
                     min="1"
                     className="h-7 w-14 text-xs"
-                    value={quota.manualCycle.interval}
+                    value={sub.cycle?.interval ?? 1}
                     onChange={(e) => {
                       const interval = Math.max(1, Number(e.target.value) || 1)
                       updateDraft((prev) => ({
                         ...prev,
+                        subscription: prev.subscription
+                          ? {
+                              ...prev.subscription,
+                              cycle: {
+                                unit: prev.subscription.cycle?.unit ?? "month",
+                                interval,
+                              },
+                            }
+                          : null,
+                      }))
+                    }}
+                  />
+                  <select
+                    value={sub.cycle?.unit ?? "month"}
+                    onChange={(e) => {
+                      const unit = e.target.value as CycleUnit
+                      updateDraft((prev) => ({
+                        ...prev,
+                        subscription: prev.subscription
+                          ? {
+                              ...prev.subscription,
+                              cycle: {
+                                unit,
+                                interval:
+                                  prev.subscription.cycle?.interval ?? 1,
+                              },
+                            }
+                          : null,
+                      }))
+                    }}
+                    className="h-7 flex-1 rounded-md border bg-background px-1.5 text-xs"
+                  >
+                    <option value="day">{t("unitDay")}</option>
+                    <option value="week">{t("unitWeek")}</option>
+                    <option value="month">{t("unitMonth")}</option>
+                    <option value="year">{t("unitYear")}</option>
+                  </select>
+                </div>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[11px] text-muted-foreground">
+                  {t("expiresAt")}
+                </span>
+                <Input
+                  type="date"
+                  className="h-7 text-xs"
+                  value={sub.expiresAt ?? ""}
+                  onChange={(e) => {
+                    const expiresAt = e.target.value || null
+                    updateDraft((prev) => ({
+                      ...prev,
+                      subscription: prev.subscription
+                        ? { ...prev.subscription, expiresAt }
+                        : null,
+                    }))
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 pt-0.5">
+              <label className="flex items-center gap-2 text-xs">
+                <Switch
+                  checked={sub.autoRenew}
+                  onCheckedChange={(autoRenew) => {
+                    updateDraft((prev) => ({
+                      ...prev,
+                      subscription: prev.subscription
+                        ? { ...prev.subscription, autoRenew }
+                        : null,
+                    }))
+                  }}
+                />
+                <span>{t("autoRenew")}</span>
+              </label>
+
+              <label className="flex items-center gap-1.5 text-xs">
+                <span className="text-muted-foreground">{t("remindDays")}</span>
+                <Input
+                  type="number"
+                  min="0"
+                  max="30"
+                  className="h-6 w-14 text-xs"
+                  value={sub.remindDaysBefore}
+                  onChange={(e) => {
+                    const remindDaysBefore = Math.min(
+                      30,
+                      Math.max(0, Number(e.target.value) || 0)
+                    )
+                    updateDraft((prev) => ({
+                      ...prev,
+                      subscription: prev.subscription
+                        ? { ...prev.subscription, remindDaysBefore }
+                        : null,
+                    }))
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {/* 配额重置与预警（有订阅或有自动用量时展示） */}
+        {(sub || effectiveHasAutoUsage || draft.quotaReset) && (
+          <div className="space-y-2 rounded-md border bg-muted/10 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs">
+                <Switch
+                  checked={quota.wasteAlertEnabled}
+                  onCheckedChange={(wasteAlertEnabled) => {
+                    updateDraft((prev) => ({
+                      ...prev,
+                      quotaReset: {
+                        manualCycle: prev.quotaReset?.manualCycle ?? null,
+                        lowBalanceThreshold:
+                          prev.quotaReset?.lowBalanceThreshold ?? null,
+                        wasteAlertEnabled,
+                      },
+                    }))
+                  }}
+                />
+                <span>{t("wasteAlert")}</span>
+              </label>
+
+              {sub?.billingMode === "pay_as_you_go" && (
+                <label className="flex items-center gap-1.5 text-xs">
+                  <span className="text-muted-foreground">
+                    {t("lowBalanceThreshold")}
+                  </span>
+                  <Input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    className="h-6 w-20 text-xs"
+                    value={quota.lowBalanceThreshold ?? ""}
+                    onChange={(e) => {
+                      const lowBalanceThreshold =
+                        e.target.value === "" ? null : Number(e.target.value)
+                      updateDraft((prev) => ({
+                        ...prev,
                         quotaReset: {
+                          manualCycle: prev.quotaReset?.manualCycle ?? null,
                           wasteAlertEnabled:
                             prev.quotaReset?.wasteAlertEnabled ?? true,
-                          lowBalanceThreshold:
-                            prev.quotaReset?.lowBalanceThreshold ?? null,
-                          manualCycle: prev.quotaReset?.manualCycle
-                            ? { ...prev.quotaReset.manualCycle, interval }
-                            : null,
+                          lowBalanceThreshold,
                         },
                       }))
                     }}
                   />
-                  {quota.manualCycle.unit !== "hour" && (
-                    <Input
-                      type="time"
-                      className="h-7 w-24 text-xs"
-                      value={quota.manualCycle.anchorTime ?? "00:00"}
-                      onChange={(e) => {
-                        const anchorTime = e.target.value || "00:00"
-                        updateDraft((prev) => ({
-                          ...prev,
-                          quotaReset: {
-                            wasteAlertEnabled:
-                              prev.quotaReset?.wasteAlertEnabled ?? true,
-                            lowBalanceThreshold:
-                              prev.quotaReset?.lowBalanceThreshold ?? null,
-                            manualCycle: prev.quotaReset?.manualCycle
-                              ? { ...prev.quotaReset.manualCycle, anchorTime }
-                              : null,
-                          },
-                        }))
-                      }}
-                    />
-                  )}
-                  {(quota.manualCycle.unit === "week" ||
-                    quota.manualCycle.unit === "month") && (
+                </label>
+              )}
+            </div>
+
+            {!effectiveHasAutoUsage && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                <span className="text-muted-foreground">
+                  {t("manualReset")}
+                </span>
+                <select
+                  value={quota.manualCycle?.unit ?? "none"}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    const manualCycle: ManualResetCycle | null =
+                      val === "none"
+                        ? null
+                        : {
+                            unit: val as ManualResetCycle["unit"],
+                            interval: quota.manualCycle?.interval ?? 1,
+                            anchorTime:
+                              quota.manualCycle?.anchorTime ?? "00:00",
+                            anchorDay: quota.manualCycle?.anchorDay ?? 1,
+                          }
+                    updateDraft((prev) => ({
+                      ...prev,
+                      quotaReset: {
+                        wasteAlertEnabled:
+                          prev.quotaReset?.wasteAlertEnabled ?? true,
+                        lowBalanceThreshold:
+                          prev.quotaReset?.lowBalanceThreshold ?? null,
+                        manualCycle,
+                      },
+                    }))
+                  }}
+                  className="h-7 rounded-md border bg-background px-2 text-xs"
+                >
+                  <option value="none">{t("manualResetNone")}</option>
+                  <option value="hour">{t("unitHour")}</option>
+                  <option value="day">{t("unitDay")}</option>
+                  <option value="week">{t("unitWeek")}</option>
+                  <option value="month">{t("unitMonth")}</option>
+                </select>
+
+                {quota.manualCycle && (
+                  <>
                     <Input
                       type="number"
                       min="1"
-                      max={quota.manualCycle.unit === "week" ? 7 : 31}
                       className="h-7 w-14 text-xs"
-                      aria-label={t("anchorDay")}
-                      value={quota.manualCycle.anchorDay ?? 1}
+                      value={quota.manualCycle.interval}
                       onChange={(e) => {
-                        const anchorDay = Math.max(
+                        const interval = Math.max(
                           1,
                           Number(e.target.value) || 1
                         )
@@ -955,143 +918,194 @@ export function ProviderSubscriptionSection({
                             lowBalanceThreshold:
                               prev.quotaReset?.lowBalanceThreshold ?? null,
                             manualCycle: prev.quotaReset?.manualCycle
-                              ? { ...prev.quotaReset.manualCycle, anchorDay }
+                              ? { ...prev.quotaReset.manualCycle, interval }
                               : null,
                           },
                         }))
                       }}
                     />
-                  )}
-                  {manualResetCountdown && (
-                    <span className="ml-auto text-[11px] text-muted-foreground">
-                      {t("nextReset")}: {manualResetCountdown}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 重置卡列表（文件列表行风格，库存 0 弱化） */}
-      {draft.resetCards.length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-medium text-muted-foreground">
-            {t("resetCards")}
+                    {quota.manualCycle.unit !== "hour" && (
+                      <Input
+                        type="time"
+                        className="h-7 w-24 text-xs"
+                        value={quota.manualCycle.anchorTime ?? "00:00"}
+                        onChange={(e) => {
+                          const anchorTime = e.target.value || "00:00"
+                          updateDraft((prev) => ({
+                            ...prev,
+                            quotaReset: {
+                              wasteAlertEnabled:
+                                prev.quotaReset?.wasteAlertEnabled ?? true,
+                              lowBalanceThreshold:
+                                prev.quotaReset?.lowBalanceThreshold ?? null,
+                              manualCycle: prev.quotaReset?.manualCycle
+                                ? { ...prev.quotaReset.manualCycle, anchorTime }
+                                : null,
+                            },
+                          }))
+                        }}
+                      />
+                    )}
+                    {(quota.manualCycle.unit === "week" ||
+                      quota.manualCycle.unit === "month") && (
+                      <Input
+                        type="number"
+                        min="1"
+                        max={quota.manualCycle.unit === "week" ? 7 : 31}
+                        className="h-7 w-14 text-xs"
+                        aria-label={t("anchorDay")}
+                        value={quota.manualCycle.anchorDay ?? 1}
+                        onChange={(e) => {
+                          const anchorDay = Math.max(
+                            1,
+                            Number(e.target.value) || 1
+                          )
+                          updateDraft((prev) => ({
+                            ...prev,
+                            quotaReset: {
+                              wasteAlertEnabled:
+                                prev.quotaReset?.wasteAlertEnabled ?? true,
+                              lowBalanceThreshold:
+                                prev.quotaReset?.lowBalanceThreshold ?? null,
+                              manualCycle: prev.quotaReset?.manualCycle
+                                ? { ...prev.quotaReset.manualCycle, anchorDay }
+                                : null,
+                            },
+                          }))
+                        }}
+                      />
+                    )}
+                    {manualResetCountdown && (
+                      <span className="ml-auto text-[11px] text-muted-foreground">
+                        {t("nextReset")}: {manualResetCountdown}
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </div>
-          <div className="divide-y rounded-md border">
-            {draft.resetCards.map((card) => {
-              const cardDays = daysUntilYmd(card.expiresAt)
-              const depleted = card.remaining === 0
-              return (
-                <div
-                  key={card.id}
-                  className={cn(
-                    "flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs",
-                    depleted && "opacity-55"
-                  )}
-                >
-                  <Input
-                    className="h-6 min-w-[90px] flex-1 text-xs"
-                    value={card.label}
-                    aria-label={t("cardLabel")}
-                    onChange={(e) => {
-                      const label = e.target.value
-                      updateDraft((prev) => ({
-                        ...prev,
-                        resetCards: prev.resetCards.map((c) =>
-                          c.id === card.id ? { ...c, label } : c
-                        ),
-                      }))
-                    }}
-                  />
-                  <label className="flex items-center gap-1">
-                    <span className="text-[11px] text-muted-foreground">
-                      {t("cardRemaining")}
-                    </span>
+        )}
+
+        {/* 重置卡列表（文件列表行风格，库存 0 弱化） */}
+        {draft.resetCards.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-medium text-muted-foreground">
+              {t("resetCards")}
+            </div>
+            <div className="divide-y rounded-md border">
+              {draft.resetCards.map((card) => {
+                const cardDays = daysUntilYmd(card.expiresAt)
+                const depleted = card.remaining === 0
+                return (
+                  <div
+                    key={card.id}
+                    className={cn(
+                      "flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs",
+                      depleted && "opacity-55"
+                    )}
+                  >
                     <Input
-                      type="number"
-                      min="0"
-                      className="h-6 w-14 text-xs"
-                      value={card.remaining}
+                      className="h-6 min-w-[90px] flex-1 text-xs"
+                      value={card.label}
+                      aria-label={t("cardLabel")}
                       onChange={(e) => {
-                        const remaining = Math.max(
-                          0,
-                          Number(e.target.value) || 0
-                        )
+                        const label = e.target.value
                         updateDraft((prev) => ({
                           ...prev,
                           resetCards: prev.resetCards.map((c) =>
-                            c.id === card.id ? { ...c, remaining } : c
+                            c.id === card.id ? { ...c, label } : c
                           ),
                         }))
                       }}
                     />
-                  </label>
-                  <Input
-                    type="date"
-                    className="h-6 w-32 text-xs"
-                    aria-label={t("cardExpiresAt")}
-                    value={card.expiresAt ?? ""}
-                    onChange={(e) => {
-                      const expiresAt = e.target.value || null
-                      updateDraft((prev) => ({
-                        ...prev,
-                        resetCards: prev.resetCards.map((c) =>
-                          c.id === card.id ? { ...c, expiresAt } : c
-                        ),
-                      }))
-                    }}
-                  />
-                  {!depleted &&
-                    cardDays !== null &&
-                    cardDays <= card.remindDaysBefore && (
-                      <span
-                        className={cn(
-                          "rounded px-1 py-0.5 text-[10px] font-medium",
-                          cardDays < 0
-                            ? "bg-destructive/15 text-destructive"
-                            : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                        )}
-                      >
-                        {cardDays < 0
-                          ? t("badgeCardExpired")
-                          : t("badgeCardExpiring", { days: cardDays })}
+                    <label className="flex items-center gap-1">
+                      <span className="text-[11px] text-muted-foreground">
+                        {t("cardRemaining")}
                       </span>
-                    )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-6 px-2 text-[11px]"
-                    disabled={depleted}
-                    onClick={() => void handleConsumeCard(card)}
-                  >
-                    <Minus className="mr-0.5 h-3 w-3" />1
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 w-6 px-0 text-muted-foreground hover:text-destructive"
-                    onClick={() => {
-                      updateDraft((prev) => ({
-                        ...prev,
-                        resetCards: prev.resetCards.filter(
-                          (c) => c.id !== card.id
-                        ),
-                      }))
-                    }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              )
-            })}
+                      <Input
+                        type="number"
+                        min="0"
+                        className="h-6 w-14 text-xs"
+                        value={card.remaining}
+                        onChange={(e) => {
+                          const remaining = Math.max(
+                            0,
+                            Number(e.target.value) || 0
+                          )
+                          updateDraft((prev) => ({
+                            ...prev,
+                            resetCards: prev.resetCards.map((c) =>
+                              c.id === card.id ? { ...c, remaining } : c
+                            ),
+                          }))
+                        }}
+                      />
+                    </label>
+                    <Input
+                      type="date"
+                      className="h-6 w-32 text-xs"
+                      aria-label={t("cardExpiresAt")}
+                      value={card.expiresAt ?? ""}
+                      onChange={(e) => {
+                        const expiresAt = e.target.value || null
+                        updateDraft((prev) => ({
+                          ...prev,
+                          resetCards: prev.resetCards.map((c) =>
+                            c.id === card.id ? { ...c, expiresAt } : c
+                          ),
+                        }))
+                      }}
+                    />
+                    {!depleted &&
+                      cardDays !== null &&
+                      cardDays <= card.remindDaysBefore && (
+                        <span
+                          className={cn(
+                            "rounded px-1 py-0.5 text-[10px] font-medium",
+                            cardDays < 0
+                              ? "bg-destructive/15 text-destructive"
+                              : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                          )}
+                        >
+                          {cardDays < 0
+                            ? t("badgeCardExpired")
+                            : t("badgeCardExpiring", { days: cardDays })}
+                        </span>
+                      )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={depleted}
+                      onClick={() => void handleConsumeCard(card)}
+                    >
+                      <Minus className="mr-0.5 h-3 w-3" />1
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 w-6 px-0 text-muted-foreground hover:text-destructive"
+                      onClick={() => {
+                        updateDraft((prev) => ({
+                          ...prev,
+                          resetCards: prev.resetCards.filter(
+                            (c) => c.id !== card.id
+                          ),
+                        }))
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                )
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </fieldset>
     </div>
   )
 }

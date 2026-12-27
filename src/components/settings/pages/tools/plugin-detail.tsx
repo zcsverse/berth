@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Check,
   ChevronRight,
+  CloudOff,
   ExternalLink,
   FileCode2,
   FileJson,
@@ -19,6 +20,8 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Undo2,
+  Upload,
 } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 
@@ -30,18 +33,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useOpenWorkbenchPanel } from "@/hooks/workspace/use-open-workbench-panel"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { openPath, openUrl } from "@/lib/platform"
-import type { ToolAssetDetail } from "@/lib/transport/tool-assets"
+import type { ToolAccess, ToolAssetDetail } from "@/lib/transport/tool-assets"
 import type { SettingsPageId } from "@/lib/workspace/settings-tab"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useToolsSettingsStore } from "@/stores/tools-settings-store"
 import { PluginConfigTab } from "./plugin-config-tab"
-import {
-  asRecord,
-  Card,
-  classifySource,
-  PluginIcon,
-  resolveLocalized,
-} from "./shared"
+import { Card, classifySource, PluginIcon, resolveLocalized } from "./shared"
 
 const POINT_LABEL_KEYS = {
   "agent.sessions": "agentSessions",
@@ -52,7 +49,6 @@ const POINT_LABEL_KEYS = {
   "agent.promptInput": "agentPromptInput",
   "agent.interruptKey": "agentInterruptKey",
   "agent.acp": "agentAcp",
-  extract: "extract",
   view: "view",
   editor: "editor",
   selectionAction: "selectionAction",
@@ -72,7 +68,6 @@ const AGENT_FEATURES = [
 ] as const
 
 const EXTENSION_POINTS = [
-  "extract",
   "view",
   "editor",
   "selectionAction",
@@ -90,12 +85,6 @@ const PERMISSION_LABEL_KEYS = {
   network: "network",
 } as const
 
-function fileExtensions(raw: Record<string, unknown>, point: string): string {
-  const decl = asRecord(asRecord(raw.extensions)[`org.berth.${point}`])
-  const exts = Array.isArray(decl.extensions) ? decl.extensions : []
-  return exts.map((ext) => `.${String(ext)}`).join(" / ")
-}
-
 type PointLink = {
   labelKey: "goModelProviders"
   page: SettingsPageId
@@ -109,25 +98,31 @@ const POINT_LINKS: Partial<Record<keyof typeof POINT_LABEL_KEYS, PointLink>> = {
   "agent.logins": { labelKey: "goModelProviders", page: "model-providers" },
 }
 
+type PackageAction = "update" | "publish" | "rollback"
+
 export function PluginDetailView({
   detail,
   enabled,
-  updatingPackage,
+  access,
+  busy,
   onSetEnabled,
-  onUpdatePackage,
+  onAction,
   onPack,
   onRemove,
 }: {
   detail: ToolAssetDetail
   enabled: boolean
-  updatingPackage: boolean
+  access: ToolAccess
+  /** 正在进行的整包操作；进行中其他的不能点。 */
+  busy: PackageAction | null
   onSetEnabled: (enabled: boolean) => void
-  onUpdatePackage: () => void
+  onAction: (action: PackageAction) => void
   /** 打包到本机文件：没有（远程浏览器里选不了宿主上的保存位置）就不显示。 */
   onPack?: () => void
   onRemove: () => void
 }) {
   const t = useTranslations("ToolsSettings")
+  const tSync = useTranslations("HubSyncMark")
   const locale = useLocale()
   const [activeTab, setActiveTab] = useState("overview")
   const desiredTab = useToolsSettingsStore((state) => state.desiredTab)
@@ -155,8 +150,11 @@ export function PluginDetailView({
     homepage,
     source,
     rev,
+    hub,
   } = detail.summary
-  const raw = asRecord(detail.raw)
+  // 归 Hub 管的只有管理设备能改；本机没有这个插件时，下面只剩 Hub 上的信息。
+  const editable = !hub?.managed || access.manage
+  const onDevice = detail.directory !== ""
   const isAgent = contributes.includes("agent")
   const views = detail.views ?? []
   const editors = detail.editors ?? []
@@ -174,15 +172,14 @@ export function PluginDetailView({
     if (point === "editor") {
       return t("points.editor", { exts: editorExts || "*" })
     }
-    return t(`points.${POINT_LABEL_KEYS[point]}`, {
-      exts: fileExtensions(raw, point),
-    })
+    return t(`points.${POINT_LABEL_KEYS[point]}`)
   }
 
   const points = [...AGENT_FEATURES, ...EXTENSION_POINTS].filter((point) =>
     contributes.includes(point)
   )
   const empty =
+    onDevice &&
     !isAgent &&
     !contributes.includes("install") &&
     points.length === 0 &&
@@ -216,6 +213,11 @@ export function PluginDetailView({
                     : t("sourceCustom")}
                 </Badge>
               ) : null}
+              {hub?.managed ? (
+                <Badge variant="outline" className="text-[11px]">
+                  {t("sharedBadge")}
+                </Badge>
+              ) : null}
             </div>
             {description ? (
               <p className="mt-1 text-sm text-muted-foreground">
@@ -234,25 +236,29 @@ export function PluginDetailView({
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-2.5">
-            {source ? (
+            {source && editable ? (
               <Button
                 size="sm"
                 variant="outline"
                 className="h-7 text-xs"
-                disabled={updatingPackage}
-                onClick={onUpdatePackage}
+                disabled={busy !== null}
+                onClick={() => onAction("update")}
               >
-                {updatingPackage ? (
+                {busy === "update" ? (
                   <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                 )}
-                {updatingPackage ? t("updatingPackage") : t("updatePackage")}
+                {busy === "update" ? t("updatingPackage") : t("updatePackage")}
               </Button>
             ) : null}
             <label className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
               {t("enabled")}
-              <Switch checked={enabled} onCheckedChange={onSetEnabled} />
+              <Switch
+                checked={enabled}
+                disabled={!editable || busy !== null}
+                onCheckedChange={onSetEnabled}
+              />
             </label>
           </div>
         </div>
@@ -269,12 +275,14 @@ export function PluginDetailView({
             <TabsTrigger value="overview" className="px-3 text-xs">
               {t("tabOverview")}
             </TabsTrigger>
-            <TabsTrigger value="config" className="px-3 text-xs">
-              {t("tabConfig")}
-              {hasRichConfig ? (
-                <SlidersHorizontal className="ml-1.5 h-3 w-3 text-primary" />
-              ) : null}
-            </TabsTrigger>
+            {onDevice ? (
+              <TabsTrigger value="config" className="px-3 text-xs">
+                {t("tabConfig")}
+                {hasRichConfig ? (
+                  <SlidersHorizontal className="ml-1.5 h-3 w-3 text-primary" />
+                ) : null}
+              </TabsTrigger>
+            ) : null}
             {detail.usage ? (
               <TabsTrigger value="agent" className="px-3 text-xs">
                 {t("tabAgent")}
@@ -293,6 +301,63 @@ export function PluginDetailView({
           value="overview"
           className="min-h-0 flex-1 space-y-3 overflow-auto p-4"
         >
+          {hub || detail.publishable ? (
+            <Card
+              title={t("hubTitle")}
+              action={
+                <div className="flex flex-wrap justify-end gap-2">
+                  {hub?.canRollback && access.manage ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy !== null}
+                      onClick={() => onAction("rollback")}
+                    >
+                      {busy === "rollback" ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Undo2 className="mr-1.5 h-3.5 w-3.5" />
+                      )}
+                      {t("hubRollback")}
+                    </Button>
+                  ) : null}
+                  {detail.publishable ? (
+                    <Button
+                      size="sm"
+                      disabled={busy !== null}
+                      onClick={() => onAction("publish")}
+                    >
+                      {busy === "publish" ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="mr-1.5 h-3.5 w-3.5" />
+                      )}
+                      {t("hubPublish")}
+                    </Button>
+                  ) : null}
+                </div>
+              }
+            >
+              <p className="text-muted-foreground">
+                {hub
+                  ? t("hubVersion", { version: hub.version ?? "-" })
+                  : t("hubMissing")}
+              </p>
+              {detail.summary.notSynced ? (
+                <p className="mt-1 flex items-center gap-1.5 text-amber-600 dark:text-amber-500">
+                  <CloudOff className="h-3.5 w-3.5 shrink-0" />
+                  {tSync("notSynced", { reason: detail.summary.notSynced })}
+                </p>
+              ) : null}
+              {hub?.requires ? (
+                <p className="mt-1 flex items-center gap-1.5 text-amber-600 dark:text-amber-500">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  {t("hubRequires", { range: hub.requires })}
+                </p>
+              ) : null}
+            </Card>
+          ) : null}
+
           {isAgent ? (
             <Card
               title={t("launchTitle")}
@@ -539,67 +604,73 @@ export function PluginDetailView({
             </Card>
           ) : null}
 
-          <Card title={t("packageDir")}>
-            <p className="break-all font-mono text-xs text-muted-foreground">
-              {detail.directory}
-            </p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7"
-                onClick={() => void openPath(detail.directory)}
-              >
-                <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
-                {t("openPackageDir")}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7"
-                onClick={() =>
-                  void openFilePreview(
-                    `${detail.directory.replace(/[\\/]+$/, "")}/tool.json`
-                  )
-                }
-              >
-                <FileJson className="mr-1.5 h-3.5 w-3.5" />
-                {t("openManifest")}
-              </Button>
-              {onPack && (
+          {onDevice ? (
+            <Card title={t("packageDir")}>
+              <p className="break-all font-mono text-xs text-muted-foreground">
+                {detail.directory}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
                 <Button
                   size="sm"
                   variant="outline"
                   className="h-7"
-                  onClick={onPack}
+                  onClick={() => void openPath(detail.directory)}
                 >
-                  <Package className="mr-1.5 h-3.5 w-3.5" />
-                  {t("pack")}
+                  <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+                  {t("openPackageDir")}
                 </Button>
-              )}
-            </div>
-            <p className="mt-3 text-xs text-muted-foreground">
-              {t("contributes")}
-            </p>
-            <p className="font-mono text-xs">{contributes.join(", ") || "-"}</p>
-          </Card>
-
-          <Card title={t("dangerTitle")}>
-            <div className="flex items-center gap-3">
-              <p className="flex-1 text-xs text-muted-foreground">
-                {t("removeBody")}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7"
+                  onClick={() =>
+                    void openFilePreview(
+                      `${detail.directory.replace(/[\\/]+$/, "")}/tool.json`
+                    )
+                  }
+                >
+                  <FileJson className="mr-1.5 h-3.5 w-3.5" />
+                  {t("openManifest")}
+                </Button>
+                {onPack && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7"
+                    onClick={onPack}
+                  >
+                    <Package className="mr-1.5 h-3.5 w-3.5" />
+                    {t("pack")}
+                  </Button>
+                )}
+              </div>
+              <p className="mt-3 text-xs text-muted-foreground">
+                {t("contributes")}
               </p>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 shrink-0 text-destructive hover:text-destructive"
-                onClick={onRemove}
-              >
-                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                {t("remove")}
-              </Button>
-            </div>
-          </Card>
+              <p className="font-mono text-xs">
+                {contributes.join(", ") || "-"}
+              </p>
+            </Card>
+          ) : null}
+
+          {editable ? (
+            <Card title={t("dangerTitle")}>
+              <div className="flex items-center gap-3">
+                <p className="flex-1 text-xs text-muted-foreground">
+                  {t(hub?.managed ? "removeSharedBody" : "removeBody")}
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 text-destructive hover:text-destructive"
+                  onClick={onRemove}
+                >
+                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                  {t("remove")}
+                </Button>
+              </div>
+            </Card>
+          ) : null}
         </TabsContent>
       </Tabs>
     </>

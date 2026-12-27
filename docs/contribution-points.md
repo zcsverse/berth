@@ -27,7 +27,6 @@ Berth 插件（`$BERTH_HOME/tools/<id>/`）只能往本表列出的位置接入�
 | `agent.acp` | `…acp`（布尔）+ `launch.js` 导出 `acp(ctx)` | 能否在专家对话里当 ACP 成员（`src-tauri/project/berth-group/src/acp.rs`） |
 | `guide` | `usage.md` | 设置页「工具」详情、`berth tools show <id>`；Berth 的 MCP 把它作为 skill `skill://<id>/SKILL.md` 提供（自带的 `skills/` 是附属文件），启动时不注入：MCP 的说明只提 `berth tools list`（列出各插件的 `description`），由 Agent 需要时去查（`src-tauri/terminal/cli/berth-cli/src/mcp/skills.rs`） |
 | `office.actions` | `extensions["org.berth.office.actions"]`：动作数组 `[{ id, label, icon?, extensions, script?, argv?, paramsSchema? }]` | 内置 Office 文档查看器工具栏动作（`src-tauri/core/berth-core/src/commands/office.rs`、`src/components/files/formats/office/office-toolbar.tsx`） |
-| `extract` | `extensions["org.berth.extract"]`：`extensions`、`argv` | 文件转文字，`berth_list` 据此给 Agent 一份能直接读的文字版（`workspace_state/extract.rs`） |
 | `install` | `extensions["org.berth.install"]`：`bin`、`paths.unix/windows`、`version`，可选 `update`、`latest`；包内 `install.sh` / `install.ps1` | 设置 → 工具 的安装、安装状态、检查更新与更新（`commands/preview_tools.rs`） |
 | `view` | `contributes.view`：`id`、`title`、`icon`、`location`（`sidebar` / `tab`）、`script`（第 1 层）或 `page`（第 2 层，只在侧栏） | 侧栏活动栏入口与原生渲染（`src-tauri/core/berth-core/src/commands/plugin_views.rs`、`src/components/plugins/plugin-view-panel.tsx`），页面在 `plugin-page-frame.tsx`；视图数据格式见 `docs/plugin-architecture.md` §4.1，调试用 `berth tools call <id> <脚本> --hook render` |
 | `editor` | `contributes.editor`：`id`、`title`、`suffixes`、`page`，可选 `new`、`embed` | 按后缀接管文件标签页（`src/components/files/formats/registry.tsx` 的 `PluginEditorViewer`）、新建文件菜单、Markdown 嵌入（`src/lib/plugins/plugin-embed.ts`）；页面资源 `berth-plugin` 协议（`plugin_views.rs` `page_asset`）；约定见 `docs/plugin-architecture.md` §2.4、§4.2 |
@@ -35,7 +34,7 @@ Berth 插件（`$BERTH_HOME/tools/<id>/`）只能往本表列出的位置接入�
 
 封闭键表在 `berth-tool-core/src/package.rs` 的 `AGENT_KEYS` / `KNOWN_EXTENSIONS`，改动时与本表同步。
 
-### 文件工具（office.actions / extract / install）
+### 文件工具（office.actions / install）
 
 `.docx` / `.pptx` / `.xlsx` 由 Berth 内置的 Office 查看器打开，插件不能接管文件预览；要按后缀接管整个标签页用 `editor`。
 
@@ -58,18 +57,15 @@ Berth 插件（`$BERTH_HOME/tools/<id>/`）只能往本表列出的位置接入�
 - 字段：`id`（`[a-z0-9-]+`，同插件内唯一）、`label`（非空字符串或 `{ "<语言>": "<文本>" }`）、`icon`（可选）、`extensions`（`docx` / `pptx` / `xlsx`）、`script`（可选，包内脚本相对路径，不得逃逸插件目录；`.js`/`.mjs`/`.cjs` 用 `node`、`.py` 用 `python3`、其余直接执行）、`argv`（命令参数模板；省略 `script` 时配合 `org.berth.install` 指定的程序或 `argv[0]` 执行）、`paramsSchema`（可选 JSON Schema 对象）。
 - 占位符与环境变量：宿主在执行时展开 `argv` 中的整段 `{file}`（文档绝对路径）与 `{paths}`（当前选中元素的 `data-path` 数组的 JSON 字符串），若使用 `script` 且 `argv` 为空则默认传入 `[file, pathsJson]`；同时注入环境变量 `BERTH_OFFICE_FILE` 与 `BERTH_OFFICE_PATHS`，工作目录设为插件包目录。
 
-**边界（extract / install）**：哪些格式算「文档」由宿主的 `file_tools::DOCUMENT_FORMATS` 定
-（docx / xlsx / pptx，前端 `OFFICE_EXTENSIONS` 同步），插件的 `extensions` 只在目录内挑格式；写了目录外的
-后缀，`tools check` 报出。支持新格式是宿主的产品决定（加进目录），不是插件声明。
+**边界**：哪些格式算「文档」由宿主的 `file_tools::DOCUMENT_FORMATS` 定（docx / xlsx / pptx，前端
+`OFFICE_EXTENSIONS` 同步），动作的 `extensions` 只能在里面挑。支持新格式是宿主的产品决定，不是插件声明。
+Agent 读 Office 文件由 Berth 自己解析（`berth-core/src/reading/office.rs`），不经插件；旧插件里的
+`org.berth.extract` 声明忽略，不报错。
 
-解析在 `berth-tool-core/src/file_tools.rs`，只看**启用**的插件，按文件后缀取第一个提供者；停用插件即
-没有提供者（抽取返回说明，不报错）。`argv` 不含程序名，程序由
-`install.bin` 解析（先 PATH，再 `paths`）；整段 `{file}`、`{maxLines}` 占位符由宿主替换。
-`extract` 必须同时声明 `install`，否则不算接入。安装行为只在包内脚本里，宿主负责执行、
-流式输出、600s 总超时（杀整棵进程树）与互斥。
+安装行为只在包内脚本里，宿主负责执行、流式输出、600s 总超时（杀整棵进程树）与互斥；程序由 `install.bin`
+解析（先 PATH，再 `paths`）。
 
 ```json
-"org.berth.extract": { "extensions": ["docx", "xlsx", "pptx"], "argv": ["view", "{file}", "text", "--max-lines", "{maxLines}"] },
 "org.berth.install": { "bin": "officecli", "paths": { "unix": ["~/.local/bin/officecli"], "windows": ["%LOCALAPPDATA%/OfficeCLI/officecli.exe"] }, "version": ["--version"] }
 ```
 
@@ -95,12 +91,13 @@ tools/aider/
 完整例子、`ctx` 字段与调试方法见 `docs/plugin-development.md` §4。会话列表、用量、服务商注入等再按上表加
 `org.berth.agent` 的键。
 
-### 文件工具插件：接入 extract、install
+### 命令行程序插件：接入 install、guide
 
 ```text
 tools/pandoc/
 ├── tool.json
-└── install.sh
+├── install.sh
+└── usage.md
 ```
 
 ```json
@@ -109,15 +106,14 @@ tools/pandoc/
   "protocol": "berth.tool/1",
   "id": "pandoc",
   "revision": "1",
-  "identity": { "name": "Pandoc", "description": "Plain-text extraction for .docx." },
+  "identity": { "name": "Pandoc", "description": "Convert documents between formats." },
   "extensions": {
-    "org.berth.extract": { "extensions": ["docx"], "argv": ["{file}", "-t", "plain"] },
     "org.berth.install": { "bin": "pandoc" }
   }
 }
 ```
 
-`install.sh` 写安装步骤（宿主只负责执行与流式输出）；`install.paths` / `version` 可省。
+`usage.md` 写给 Agent 的用法。`install.sh` 写安装步骤（宿主只负责执行与流式输出）；`install.paths` / `version` 可省。
 
 更新与最新版本（都可省）：
 
@@ -127,9 +123,6 @@ tools/pandoc/
   的 `latest` / GitHub `releases/latest` 的 tag）。宿主取两边第一个形如 `1.2.3` 的数字段比较；省略时不显示
   “有新版本”，只给更新按钮。
 
-`extensions` 只能取 Berth 的文档格式（docx / xlsx / pptx，见上文「边界」），目录外的后缀 `tools check` 会报出；
-同一后缀有多个启用的提供者时取 id 排序的第一个（上例与 officecli 同时启用时，docx 由 officecli 处理）。
-
 ### 自检
 
 ```bash
@@ -138,8 +131,7 @@ berth tools check aider
 # clean: 1 plugin(s) in ~/.berth/tools
 ```
 
-`contributes` 应列出你想接入的每个位置；缺了说明声明没被宿主认出（如 `extract` 缺 `install`、
-`launchbar` 缺 `launch.js`）。只有末行出现 `clean:` 才算通过；每条 `<id>/<位置>: …` 都是宿主不读或找不到
+`contributes` 应列出你想接入的每个位置；缺了说明声明没被宿主认出（如 `launchbar` 缺 `launch.js`）。只有末行出现 `clean:` 才算通过；每条 `<id>/<位置>: …` 都是宿主不读或找不到
 的东西（退役键、未知命名空间、未声明的文件、缺失的包内资源）。`--json` 输出同样的结果，看 `clean` 字段。
 `check` 只读，不执行插件；`tool.json` 本身写坏时直接报加载错误。
 
@@ -152,7 +144,7 @@ berth tools check aider
 
 | 能力 | 现状 | 计划 |
 |---|---|---|
-| PDF 文本抽取 | `workspace_state/extract.rs` 写死 `pdftotext` | 按需改走 `extract` |
+| PDF 文本抽取 | `workspace_state/extract.rs` 写死 `pdftotext` | 改为内置解析 |
 | 启动栏选项来源 | `optionsFrom`：`experts`、`projectSessions`、`providerModels`、`providerVendor` | 按需 |
 
-前端按 Berth 的文档格式目录把 docx / xlsx / pptx 归为 Office 文档（标签页类型、拾取单元 `office`），默认由内置 Office 查看器处理，并通过 `org.berth.office.actions` 挂载启用的插件工具栏动作；文本抽取由上面的 `extract` / `install` 声明决定。
+前端按 Berth 的文档格式目录把 docx / xlsx / pptx 归为 Office 文档（标签页类型、拾取单元 `office`），默认由内置 Office 查看器处理，并通过 `org.berth.office.actions` 挂载启用的插件工具栏动作；给 Agent 的文字版由 `berth-core/src/reading/office.rs` 解析，不经插件。

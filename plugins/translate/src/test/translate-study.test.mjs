@@ -19,8 +19,16 @@ import speak, {
   resolveSpeechLang,
 } from "../../scripts/tts.js"
 
-function createMockBerth({ settings = {}, fetchImpl, fetchFirstImpl } = {}) {
+function createMockBerth({
+  settings = {},
+  legacyNotebook,
+  oldBerth = false,
+  fetchImpl,
+  fetchFirstImpl,
+} = {}) {
   const store = new Map()
+  const entries = new Map()
+  if (legacyNotebook) store.set("notebook", legacyNotebook)
   if (Object.keys(settings).length > 0) {
     store.set("settings", settings)
   }
@@ -35,6 +43,19 @@ function createMockBerth({ settings = {}, fetchImpl, fetchFirstImpl } = {}) {
       async remove(key) {
         store.delete(key)
       },
+      ...(oldBerth
+        ? {}
+        : {
+            async entries() {
+              return [...entries].map(([id, value]) => ({ id, value }))
+            },
+            async putEntry(_collection, id, value) {
+              entries.set(id, structuredClone(value))
+            },
+            async removeEntry(_collection, id) {
+              entries.delete(id)
+            },
+          }),
     },
     http: {
       async fetch(url, options) {
@@ -165,6 +186,78 @@ test("notebook script supports save, dedupe, update, toggleMastered, remove", as
   })
   assert.equal(removed.removed, true)
   assert.equal(removed.items.length, 0)
+})
+
+const legacyItem = (id, text, day, extra = {}) => ({
+  id,
+  text,
+  lang: "en",
+  kind: "word",
+  translation: "",
+  note: "",
+  mastered: false,
+  createdAt: `2026-01-0${day}T00:00:00.000Z`,
+  updatedAt: `2026-01-0${day}T00:00:00.000Z`,
+  ...extra,
+})
+
+test("the notebook stored as one value moves into separate entries once", async () => {
+  const items = [legacyItem("b", "two", 2), legacyItem("a", "one", 1)]
+  globalThis.berth = createMockBerth({ legacyNotebook: items })
+  assert.deepEqual(
+    (await notebook({ action: "list" })).items.map((item) => item.id),
+    ["b", "a"]
+  )
+  assert.equal(await berth.storage.get("notebook"), undefined)
+  assert.equal((await berth.storage.entries()).length, 2)
+
+  // 改动只写那一条：别的设备刚同步进来的条目不会被盖掉。
+  const { putEntry } = berth.storage
+  const written = []
+  berth.storage.putEntry = (collection, id, value) => {
+    written.push(id)
+    return putEntry(collection, id, value)
+  }
+  const { items: after } = await notebook({ action: "toggleMastered", id: "a" })
+  assert.deepEqual(written, ["a"])
+  assert.deepEqual(
+    after.map((item) => [item.id, item.mastered]),
+    [
+      ["b", false],
+      ["a", true],
+    ]
+  )
+})
+
+test("the same word saved on two devices becomes one entry", async () => {
+  globalThis.berth = createMockBerth()
+  await berth.storage.putEntry(
+    "notebook",
+    "a",
+    legacyItem("a", "Word", 1, { note: "kept" })
+  )
+  await berth.storage.putEntry(
+    "notebook",
+    "b",
+    legacyItem("b", "word", 2, { translation: "词" })
+  )
+  const { items } = await notebook({ action: "list" })
+  assert.deepEqual(
+    items.map((item) => [item.id, item.translation, item.note]),
+    [["b", "词", "kept"]]
+  )
+  await notebook({ action: "remove", id: "b" })
+  assert.deepEqual(await berth.storage.entries(), [])
+})
+
+test("older Berth without entries keeps the notebook as one value", async () => {
+  globalThis.berth = createMockBerth({ oldBerth: true })
+  const { item } = await notebook({ action: "save", text: "word" })
+  await notebook({ action: "save", text: "other" })
+  await notebook({ action: "toggleMastered", id: item.id })
+  const stored = await berth.storage.get("notebook")
+  assert.equal(stored.length, 2)
+  assert.equal(stored.find((entry) => entry.id === item.id).mastered, true)
 })
 
 test("translate returns save footer action and reflects already-saved state", async () => {

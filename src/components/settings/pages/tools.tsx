@@ -29,6 +29,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { SettingsSplit } from "@/components/settings/settings-split"
 import { toErrorMessage } from "@/lib/app-error"
+import { onDataChanged, PLUGINS_TOPIC } from "@/lib/data-watch"
 import { toast } from "@/lib/notify"
 import {
   isLocalDesktop,
@@ -40,9 +41,12 @@ import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
 import {
   toolAssets,
   type PluginRepository,
+  type ToolAccess,
   type ToolAssetDetail,
   type ToolAssetSummary,
 } from "@/lib/transport/tool-assets"
+import { SyncMark } from "@/components/hub/sync-mark"
+import { subscribeHubSyncStatus } from "@/lib/transport/hub-sync"
 import { cn } from "@/lib/utils"
 import {
   programReady,
@@ -52,6 +56,8 @@ import { CatalogView } from "./tools/catalog-view"
 import { DirectoryConfigDialog } from "./tools/directory-dialog"
 import { PluginDetailView } from "./tools/plugin-detail"
 import { classifySource, PluginIcon, ToolStatusLine } from "./tools/shared"
+
+type PackageAction = "update" | "publish" | "rollback"
 
 type ToolFilter = "all" | "agents" | "extensions" | "tools" | "disabled"
 
@@ -68,6 +74,9 @@ function isExtensionPlugin(tool: ToolAssetSummary): boolean {
   )
 }
 
+/** 没入网时：插件都归本机，能自由安装。 */
+const LOCAL_ACCESS: ToolAccess = { manage: false, install: true }
+
 export function ToolsSettingsPage() {
   const t = useTranslations("ToolsSettings")
   const [tools, setTools] = useState<ToolAssetSummary[]>([])
@@ -83,7 +92,9 @@ export function ToolsSettingsPage() {
   const [loading, setLoading] = useState(true)
   const [detailLoading, setDetailLoading] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
-  const [updatingPackage, setUpdatingPackage] = useState(false)
+  const [access, setAccess] = useState(LOCAL_ACCESS)
+  /** 正在进行的整包操作（更新、发布、退回）。 */
+  const [busy, setBusy] = useState<PackageAction | null>(null)
   const [error, setError] = useState<string | null>(null)
   // 右侧显示插件仓库还是选中插件的详情；没装任何插件时默认进仓库。
   const [showCatalog, setShowCatalog] = useState(false)
@@ -126,7 +137,10 @@ export function ToolsSettingsPage() {
       if (response.repositories) {
         setRepositories(response.repositories)
       }
-      if (response.tools.length === 0) setShowCatalog(true)
+      const nextAccess = response.access ?? LOCAL_ACCESS
+      setAccess(nextAccess)
+      if (!nextAccess.install) setShowCatalog(false)
+      else if (response.tools.length === 0) setShowCatalog(true)
       syncPrograms(response.tools)
       const current = useToolsSettingsStore.getState().selectedToolId
       setSelectedId(
@@ -143,6 +157,25 @@ export function ToolsSettingsPage() {
 
   useEffect(() => {
     void reload()
+  }, [reload])
+
+  // 其他设备改了 Hub 上的插件，或本机上下线、角色有变：重读列表与详情。
+  useEffect(() => {
+    const refresh = () => {
+      void reload()
+      setDetailVersion((v) => v + 1)
+    }
+    const offPlugins = onDataChanged(PLUGINS_TOPIC, refresh)
+    let last: string | null = null
+    const status = subscribeHubSyncStatus((next) => {
+      const key = `${next.configured}|${next.online}|${next.canConfigure}`
+      if (key !== last) refresh()
+      last = key
+    }).catch(() => () => {})
+    return () => {
+      offPlugins()
+      void status.then((off) => off())
+    }
   }, [reload])
 
   // 重查所有已装程序的最新版本（会联网，只在用户点按钮时做）。
@@ -172,21 +205,23 @@ export function ToolsSettingsPage() {
     [t]
   )
 
-  const updatePackage = useCallback(
-    async (summary: ToolAssetSummary) => {
-      setUpdatingPackage(true)
+  const runPackageAction = useCallback(
+    async (action: PackageAction, summary: ToolAssetSummary) => {
+      setBusy(action)
       setError(null)
       try {
-        const response = await toolAssets({ type: "update", id: summary.id })
+        const response = await toolAssets({ type: action, id: summary.id })
         if (response.type !== "list") throw new Error(t("unexpectedResponse"))
         setTools(response.tools)
         setDetailVersion((v) => v + 1)
         void usePluginViewsStore.getState().load()
-        toast.success(t("packageUpdated", { name: summary.name }))
+        // 发布、退回的结果直接看得见。
+        if (action === "update")
+          toast.success(t("packageUpdated", { name: summary.name }))
       } catch (cause) {
         setError(toErrorMessage(cause))
       } finally {
-        setUpdatingPackage(false)
+        setBusy(null)
       }
     },
     [t]
@@ -226,14 +261,14 @@ export function ToolsSettingsPage() {
         if (response.type !== "list") throw new Error(t("unexpectedResponse"))
         setTools(response.tools)
         setSelectedId(response.tools[0]?.id ?? null)
-        if (response.tools.length === 0) setShowCatalog(true)
+        if (response.tools.length === 0) setShowCatalog(access.install)
         void usePluginViewsStore.getState().load()
         toast.success(t("removed", { name: summary.name }))
       } catch (cause) {
         setError(toErrorMessage(cause))
       }
     },
-    [setSelectedId, t]
+    [access.install, setSelectedId, t]
   )
 
   const installed = useCallback(
@@ -273,10 +308,10 @@ export function ToolsSettingsPage() {
           : (result.tools[0]?.id ?? null)
       setSelectedId(nextSelected)
       setDetailVersion((v) => v + 1)
-      if (result.tools.length === 0) setShowCatalog(true)
+      if (result.tools.length === 0) setShowCatalog(access.install)
       void usePluginViewsStore.getState().load()
     },
-    [setSelectedId, syncPrograms]
+    [access.install, setSelectedId, syncPrograms]
   )
 
   const selectedEnabled =
@@ -311,6 +346,9 @@ export function ToolsSettingsPage() {
       active = false
     }
   }, [detailVersion, selectedId, t])
+
+  // 后台重读同一个插件时保留当前内容，不闪、不跳回第一个页签。
+  const detailReady = detail !== null && detail.summary.id === selectedId
 
   const counts = useMemo(
     () => ({
@@ -467,27 +505,31 @@ export function ToolsSettingsPage() {
         list={
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="shrink-0 space-y-2 border-b p-2">
-              <button
-                type="button"
-                onClick={() => setShowCatalog(true)}
-                className={cn(
-                  "flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm font-medium hover:bg-muted",
-                  showCatalog && "bg-muted"
-                )}
-              >
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
-                  <Store className="h-4 w-4" />
-                </span>
-                <span className="min-w-0 flex-1 truncate">{t("catalog")}</span>
-                {enabledRepoCount > 1 ? (
-                  <Badge
-                    variant="secondary"
-                    className="h-4 shrink-0 px-1.5 text-[10px]"
-                  >
-                    {t("repoCount", { count: enabledRepoCount })}
-                  </Badge>
-                ) : null}
-              </button>
+              {access.install ? (
+                <button
+                  type="button"
+                  onClick={() => setShowCatalog(true)}
+                  className={cn(
+                    "flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm font-medium hover:bg-muted",
+                    showCatalog && "bg-muted"
+                  )}
+                >
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <Store className="h-4 w-4" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {t("catalog")}
+                  </span>
+                  {enabledRepoCount > 1 ? (
+                    <Badge
+                      variant="secondary"
+                      className="h-4 shrink-0 px-1.5 text-[10px]"
+                    >
+                      {t("repoCount", { count: enabledRepoCount })}
+                    </Badge>
+                  ) : null}
+                </button>
+              ) : null}
 
               {tools.length > 1 || searchQuery || filter !== "all" ? (
                 <div className="space-y-1.5 px-1">
@@ -585,7 +627,12 @@ export function ToolsSettingsPage() {
                                 {t("disabledBadge")}
                               </Badge>
                             ) : null}
-                            {tool.diagnostics.length > 0 ? (
+                            <SyncMark
+                              problem={tool.notSynced}
+                              localOnly={tool.localOnly}
+                            />
+                            {tool.diagnostics.length > 0 ||
+                            tool.hub?.requires ? (
                               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                             ) : null}
                           </span>
@@ -622,20 +669,23 @@ export function ToolsSettingsPage() {
               onOpen={openTool}
             />
           ) : null}
-          {!showCatalog && detailLoading ? (
+          {!showCatalog && detailLoading && !detailReady ? (
             <div className="flex flex-1 items-center justify-center text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin" />
             </div>
           ) : null}
-          {!showCatalog && !detailLoading && detail ? (
+          {!showCatalog && detailReady && detail ? (
             <PluginDetailView
               detail={detail}
               enabled={selectedEnabled}
-              updatingPackage={updatingPackage}
+              access={access}
+              busy={busy}
               onSetEnabled={(checked) =>
                 void setEnabled(detail.summary.id, checked)
               }
-              onUpdatePackage={() => void updatePackage(detail.summary)}
+              onAction={(action) =>
+                void runPackageAction(action, detail.summary)
+              }
               onPack={
                 isLocalDesktop() ? () => void pack(detail.summary) : undefined
               }
@@ -668,7 +718,9 @@ export function ToolsSettingsPage() {
             <AlertDialogTitle>
               {t("removeTitle", { name: removing?.name ?? "" })}
             </AlertDialogTitle>
-            <AlertDialogDescription>{t("removeBody")}</AlertDialogDescription>
+            <AlertDialogDescription>
+              {t(removing?.hub?.managed ? "removeSharedBody" : "removeBody")}
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>

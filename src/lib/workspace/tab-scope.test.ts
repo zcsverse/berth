@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  isDevicePageTerminal,
   fileTabIsInFolderScope,
   fileTabsForFolderScope,
   mergeFileTabsForFolderScope,
@@ -97,11 +98,18 @@ describe("tabsForFolderScope", () => {
     useAppWorkspaceStore.setState({ allFolders: [] })
   })
 
-  it("shows only folderless terminals in the null scope", () => {
-    const tabs = [terminalTab(null, "personal"), terminalTab(3, "project")]
+  it("无项目终端归设备页面：无项目 scope 里只有钉住的", () => {
+    const tabs = [
+      terminalTab(null, "device"),
+      terminalTab(null, "pinned", true),
+      terminalTab(3, "project"),
+    ]
 
     expect(tabsForFolderScope(tabs, null).map((tab) => tab.id)).toEqual([
-      "personal",
+      "pinned",
+    ])
+    expect(tabs.filter(isDevicePageTerminal).map((tab) => tab.id)).toEqual([
+      "device",
     ])
   })
 
@@ -113,7 +121,7 @@ describe("tabsForFolderScope", () => {
 
     expect(tabsForFolderScope([detached], 1)).toEqual([])
     expect(tabsForFolderScope([detached], 2)).toEqual([])
-    expect(tabsForFolderScope([detached], null)).toEqual([detached])
+    expect(tabsForFolderScope([detached], null)).toEqual([])
   })
 
   it("shows pinned tabs in every folder scope (pin = global)", () => {

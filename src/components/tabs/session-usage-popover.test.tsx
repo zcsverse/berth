@@ -1,13 +1,12 @@
 import { render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
-import { beforeEach, expect, it, vi } from "vitest"
+import { expect, it, vi } from "vitest"
 import messages from "@/i18n/messages/zh-CN.json"
-import type { SessionUsage } from "@/lib/transport/usage"
+import type { SessionUsage, UsageState } from "@/lib/transport/usage"
 import { SessionUsagePopover } from "./session-usage-popover"
 
 const api = vi.hoisted(() => ({
   readSessionUsage: vi.fn(),
-  readAccountUsage: vi.fn(),
 }))
 vi.mock("@/lib/transport/usage", async (original) => ({
   ...(await original<object>()),
@@ -29,10 +28,8 @@ const usage: SessionUsage = {
     { name: "Bash", calls: 32, tokens: 900, largest: 5, largestCall: "ls" },
   ],
 }
-const account = (subject: string, label: string, percent: number) => ({
+const quota = (subject: string, percent: number): UsageState => ({
   subject,
-  label,
-  providerId: subject.startsWith("provider:") ? 3 : null,
   status: "ready",
   windows: [{ id: "w", label: "5h", usedPercent: percent }],
   diagnostics: [],
@@ -51,26 +48,17 @@ const open = (over: Partial<SessionUsage>, terminalId = "t1") => {
   )
 }
 
-beforeEach(() => {
-  api.readAccountUsage.mockResolvedValue([
-    account("claude", "Claude", 15),
-    account("provider:3", "Deepseek", 77),
-  ])
-})
-
-it("shows the compact window apart from the model limit, and the login's own quota", async () => {
-  open({})
+it("shows the compact window apart from the model limit, and the quota", async () => {
+  open({ quota: quota("claude", 15) })
   expect(await screen.findByText("19%")).toBeTruthy()
   expect(screen.getByText("49%")).toBeTruthy()
   expect(screen.getByText("95%")).toBeTruthy()
-  expect(await screen.findByText("15%")).toBeTruthy()
-  expect(screen.queryByText("77%")).toBeNull()
+  expect(screen.getByText("15%")).toBeTruthy()
 })
 
-it("shows the quota of the API the session runs on", async () => {
-  open({ provider: "Deepseek" })
-  expect(await screen.findByText("77%")).toBeTruthy()
-  expect(screen.queryByText("15%")).toBeNull()
+it("shows the quota another device reports for its own session", async () => {
+  open({ quota: quota("claude", 33) }, "berth-device://7#t1")
+  expect(await screen.findByText("33%")).toBeTruthy()
 })
 
 it("gives no percentage when the limit is unknown", async () => {

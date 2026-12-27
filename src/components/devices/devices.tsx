@@ -23,6 +23,8 @@ import {
   type DeviceState,
   type NodeChannelStatus,
 } from "@/lib/devices"
+import { revealDeviceTerminal } from "@/components/devices/device-actions"
+import { useTabStore } from "@/stores/tab-store"
 import { useTerminalRuntimeStore } from "@/stores/terminal-runtime-store"
 
 export type DeviceStatus = DeviceState["state"]
@@ -256,6 +258,9 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     void localDevice()
       .then((local) => useDeviceSnapshotStore.setState({ local }))
       .catch(() => {})
+  }, [])
+  useEffect(() => {
+    useTabStore.getState().setSideEffects({ revealDeviceTerminal })
   }, [])
   // 管理端身份随设备列表一起刷新（授予 / 取消后点刷新或下次重读列表即生效）
   useEffect(() => {

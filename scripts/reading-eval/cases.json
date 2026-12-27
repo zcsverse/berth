@@ -1,0 +1,158 @@
+[
+  {
+    "id": "flow-inside",
+    "sample": "flow.excalidraw",
+    "ask": "Which labelled shapes are drawn directly inside the Storage box?",
+    "answer": ["Orders DB", "Cache"]
+  },
+  {
+    "id": "flow-both-ways",
+    "sample": "flow.excalidraw",
+    "ask": "Which two shapes are joined by an arrow with heads at both ends?",
+    "answer": ["API", "Orders DB"]
+  },
+  {
+    "id": "flow-loose-arrow",
+    "sample": "flow.excalidraw",
+    "ask": "One arrow is not attached to any shape. At which x, y does it end? Give the two numbers.",
+    "answer": ["300", "-20"]
+  },
+  {
+    "id": "flow-rename",
+    "sample": "flow.excalidraw",
+    "do": "Rename the box \"Worker\" to \"Runner\". Change nothing else.",
+    "change": { "index": 1, "set": { "text": "Runner", "originalText": "Runner" } }
+  },
+  {
+    "id": "map-zone",
+    "sample": "map.excalidraw",
+    "ask": "Which boxes are drawn inside the South zone?",
+    "answer": ["Billing", "Ledger", "Invoices", "Refunds", "Tax", "Payouts", "Fraud"]
+  },
+  {
+    "id": "map-incoming",
+    "sample": "map.excalidraw",
+    "ask": "Which boxes have an arrow pointing to Ledger?",
+    "answer": ["Billing", "Refunds", "Payouts"]
+  },
+  {
+    "id": "map-chain",
+    "sample": "map.excalidraw",
+    "ask": "Start at Support and keep following the arrows in their direction. Which boxes do you pass, not counting Support?",
+    "answer": ["Returns", "Refunds", "Ledger", "Digest", "Reviews"]
+  },
+  {
+    "id": "map-relabel",
+    "sample": "map.excalidraw",
+    "do": "Several arrows are labelled \"sync\". Change the label of the one from Payouts to Ledger to \"nightly\". Change nothing else.",
+    "change": { "index": 87, "set": { "text": "nightly", "originalText": "nightly" } }
+  },
+  {
+    "id": "pdf-blank-page",
+    "sample": "report.pdf",
+    "ask": "Which page has no text on it? Give the page number.",
+    "answer": ["3"]
+  },
+  {
+    "id": "pdf-lookup",
+    "sample": "report.pdf",
+    "ask": "How many chairs were sold in Q4, and on which page is the number of days within which goods can be returned? Give the number of chairs and the page number.",
+    "answer": ["130", "4"]
+  },
+  {
+    "id": "xlsx-typed-total",
+    "sample": "sales.xlsx",
+    "ask": "In the Total column of the Sales sheet, every data row but one calculates its value with a formula. Which cell holds a typed-in number instead? Give only its cell reference, like A1.",
+    "answer": ["D5"]
+  },
+  {
+    "id": "xlsx-hidden-sheet",
+    "sample": "sales.xlsx",
+    "ask": "One sheet of this workbook is hidden. Give the name of that sheet and the exact number stored in its cell B2, as a decimal like 0.5 and not as a percentage.",
+    "answer": ["Rates", "0.125"]
+  },
+  {
+    "id": "xlsx-edit-cell",
+    "sample": "sales.xlsx",
+    "do": "On the Sales sheet, set the Q1 value of the South region to the number 1025. Change nothing else.",
+    "cell": { "sheet": "Sales", "at": "B3", "value": 1025 }
+  },
+  {
+    "id": "docx-tracked",
+    "sample": "contract.docx",
+    "ask": "The total price has tracked changes that are not accepted yet. Which number was deleted, and which number was inserted? Give the two numbers without separators or currency.",
+    "answer": ["18400", "17250"]
+  },
+  {
+    "id": "docx-comment",
+    "sample": "contract.docx",
+    "ask": "The document has numbered clauses and one comment. What is the full name of the comment's author, and what is the number of the clause it is attached to?",
+    "answer": ["Mara Lin", "4"]
+  },
+  {
+    "id": "pptx-arrows-in",
+    "sample": "approval.pptx",
+    "ask": "On the slide \"Approval\", which shapes are connected to the shape \"Archive\" by a line whose arrowhead points at Archive? Look at which end of each line has the arrowhead. Give the text of those shapes.",
+    "answer": ["Director review", "Auto approve", "Audit log"]
+  },
+  {
+    "id": "xlsx-plain",
+    "sample": "sales.xlsx",
+    "ask": "Which region has the highest total sales, and what is that total? Give the region and the number without separators.",
+    "answer": ["West", "2820"]
+  },
+  {
+    "id": "docx-plain",
+    "sample": "contract.docx",
+    "ask": "How many desks are delivered, and how many days of notice does ending the agreement take? Give the two numbers in that order.",
+    "answer": ["40", "60"]
+  },
+  {
+    "id": "docx-price",
+    "sample": "contract.docx",
+    "ask": "What is the total price in this contract? Give one number without separators or currency.",
+    "answer": ["17250"]
+  },
+  {
+    "id": "pptx-plain",
+    "sample": "approval.pptx",
+    "ask": "In the approval flow, what happens to a request over 10k right after the check, and what is the very last step? Give the text of the two shapes.",
+    "answer": ["Director review", "Notify requester"]
+  },
+  {
+    "id": "web-form-state",
+    "page": "signup.html",
+    "ask": "Which city, which plan and which full name does the form hold right now?",
+    "answer": ["Lille", "Solo", "Dan"]
+  },
+  {
+    "id": "web-form-submit",
+    "page": "signup.html",
+    "do": "Create a workspace for Dana Reed in Lyon on the Team plan, without the newsletter.",
+    "did": ["create Dana Reed / Lyon / Team / news off"]
+  },
+  {
+    "id": "web-row",
+    "page": "orders.html",
+    "do": "Approve order A-1329 and reject order A-1392. Touch no other order.",
+    "did": ["approve A-1329", "reject A-1392"]
+  },
+  {
+    "id": "web-pictures",
+    "page": "console.html",
+    "ask": "What was the disk use on Tuesday, what is the server's status, and how many days ago was the last backup? Give the percentage, the one-word status and the number of days.",
+    "answer": ["58%", "degraded", "9"]
+  },
+  {
+    "id": "web-parts",
+    "page": "console.html",
+    "do": "Start a backup now, and move the region to Turin.",
+    "did": ["Back up now", "move to Turin"]
+  },
+  {
+    "id": "web-pdf",
+    "page": "report.pdf",
+    "ask": "How many chairs were sold in Q4, and on which page is the number of days within which goods can be returned? Give the number of chairs and the page number.",
+    "answer": ["130", "4"]
+  }
+]

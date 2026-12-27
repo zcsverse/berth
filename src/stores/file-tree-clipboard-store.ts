@@ -9,9 +9,9 @@ export interface FileTreeClipboardEntry {
 }
 
 export const useFileTreeClipboardStore = create<{
-  entry: FileTreeClipboardEntry | null
-  copy: (entry: FileTreeClipboardEntry) => void
+  entries: FileTreeClipboardEntry[]
+  copy: (entries: FileTreeClipboardEntry[]) => void
 }>((set) => ({
-  entry: null,
-  copy: (entry) => set({ entry }),
+  entries: [],
+  copy: (entries) => set({ entries }),
 }))

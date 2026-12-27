@@ -72,20 +72,4 @@ describe("useSendToAgent", () => {
     )
     expect(copyTextFromMenu).not.toHaveBeenCalled()
   })
-
-  it("sends a whole file as one line with the path relative to the Agent cwd", async () => {
-    activeTerminal("claude_code")
-    const { result } = renderHook(() => useSendToAgent(), { wrapper })
-
-    await act(() =>
-      result.current.sendFile({
-        absolutePath: "/tmp/src/app.ts",
-        fileName: "app.ts",
-      })
-    )
-    const sent = pasteText.mock.calls[0]?.[1] as string
-    expect(sent).toContain("src/app.ts")
-    expect(sent).not.toContain("/tmp/")
-    expect(sent).not.toMatch(/[\r\n]/)
-  })
 })

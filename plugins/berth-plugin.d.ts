@@ -579,11 +579,24 @@ declare module "berth" {
     run(input: { prompt: string; label?: string }): Promise<{ seq: number }>
   }
 
-  /** storage@1 · 两者 · 无需权限。插件自己的键值数据。 */
+  /**
+   * storage@1 · 两者 · 无需权限。插件自己的数据：键值整份存一个文件，适合配置；条目一条一个文件，
+   * 几个进程、几台设备同时写不同的条目互不覆盖。集合名与条目 id 只用字母、数字、`.`、`_`、`-`。
+   */
   export interface StorageApi {
     get<T = unknown>(key: string): Promise<T | undefined>
     set(key: string, value: unknown): Promise<void>
     remove(key: string): Promise<void>
+    /** 一个集合的全部条目，按 id 排序；0.46 起。 */
+    entries<T = unknown>(
+      collection: string
+    ): Promise<{ id: string; value: T }[]>
+    /** 写一条（同 id 覆盖）；0.46 起。 */
+    putEntry(collection: string, id: string, value: unknown): Promise<void>
+    /** 删一条，没有也不报错；0.46 起。 */
+    removeEntry(collection: string, id: string): Promise<void>
+    /** 仅页面：数据被脚本、Agent 或别的设备改了；返回退订。0.46 起。 */
+    onChange?(listener: () => void): () => void
     /** 插件数据目录（`$BERTH_HOME/state/<id>/`，第一次写入时创建）；仅脚本环境有值。 */
     readonly dir: string | null
   }

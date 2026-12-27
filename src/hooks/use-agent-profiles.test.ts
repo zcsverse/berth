@@ -1,11 +1,19 @@
 import { act, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-const { launchbar, lineState } = vi.hoisted(() => ({
+const { launchbar, lineState, dataListeners } = vi.hoisted(() => ({
+  dataListeners: new Map<string, () => void>(),
   launchbar: vi.fn(),
   lineState: vi.fn(),
 }))
 vi.mock("@/lib/transport/launchbar", () => ({ launchbar }))
+vi.mock("@/lib/data-watch", () => ({
+  PLUGINS_TOPIC: "plugins",
+  onDataChanged: (topic: string, listener: () => void) => {
+    dataListeners.set(topic, listener)
+    return () => dataListeners.delete(topic)
+  },
+}))
 vi.mock("@/lib/transport/device", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   deviceLineState: lineState,
@@ -46,6 +54,20 @@ describe("agent profiles by device", () => {
     expect(findAgentProfile(agents, "b")?.name).toBe("B")
     expect(findAgentProfile(agents, "c")?.name).toBe("B")
     expect(findAgentProfile(agents, null)).toBeUndefined()
+  })
+
+  it("rereads this device's tools when the Hub changed its plugins", async () => {
+    const local = renderHook(() => useAgentProfiles(0))
+    await waitFor(() => expect(local.result.current.fresh).toBe(true))
+    launchbar.mockResolvedValue({
+      type: "agents",
+      agents: [{ id: "pi", name: "Pi", projectType: "pi" }],
+      directory: "/local/tools",
+    })
+    act(() => dataListeners.get("plugins")!())
+    await waitFor(() =>
+      expect(local.result.current.agents.map((a) => a.id)).toEqual(["pi"])
+    )
   })
 
   it("reads each device's own tools, once for every hook on that device", async () => {

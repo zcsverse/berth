@@ -81,6 +81,13 @@ export async function fetchOfficialAccountUsage(params: {
   })
 }
 
+/** 组网里一个账号或服务商的额度；`own` 是本机正登录着的账号，或本机也有的服务商。 */
+export type SharedUsage = UsageState & { device: string; own: boolean }
+
+export async function readSharedAccountUsage(): Promise<SharedUsage[]> {
+  return getTransport().call("read_shared_account_usage")
+}
+
 /** 切换订阅类账号用量在状态栏的可见性。 */
 export async function setUsageVisibility(
   subject: string,
@@ -95,6 +102,8 @@ export interface SessionUsage {
   /** 走哪个 API；null 是 Agent 自己的登录，`accountKnown` 为假时是不知道。 */
   provider: string | null
   accountKnown: boolean
+  /** 这个账号或 API 的额度，由会话所在的设备给出；旧版设备没有这一项。 */
+  quota?: UsageState | null
   model: string | null
   /** 最近一次请求的上下文；压缩后还没有新请求时为空。 */
   context: number | null
@@ -215,6 +224,13 @@ export async function subscribeProviderUsageUpdated(
   handler: (state: UsageState) => void
 ): Promise<UnsubscribeFn> {
   return getTransport().subscribe<UsageState>("provider-usage:updated", handler)
+}
+
+/** 订阅记录或提醒设置有变化（本机改的，或从 Hub 更新的）。 */
+export async function subscribeProviderSubscriptionChanged(
+  handler: () => void
+): Promise<UnsubscribeFn> {
+  return getTransport().subscribe("provider-subscription:changed", handler)
 }
 
 /** 订阅 Provider 档案配置变更事件（如切换「在状态栏显示用量」后触发重读）。 */

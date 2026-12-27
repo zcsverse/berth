@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { FileWarning, Loader2 } from "lucide-react"
 import { toast } from "@/lib/notify"
-import { toErrorMessage } from "@/lib/app-error"
+import { isNotFoundError, toErrorMessage } from "@/lib/app-error"
 import {
   officeEditDocument,
   officeInspectDocument,
@@ -53,6 +53,10 @@ export interface OfficeDocumentViewerProps {
   title: string
   visible: boolean
   active: boolean
+  /** 文件从磁盘消失（not_found）时由外层统一收敛（干净 Tab 关闭、脏 Tab 标已删除）。 */
+  onFileMissing?: () => void
+  /** 将编辑态未保存标记同步给 Tab 元数据，防外部删除误关未保存文档。 */
+  onDirtyChange?: (isDirty: boolean) => void
 }
 
 function cloneEditsMap(
@@ -82,7 +86,17 @@ export function OfficeDocumentViewer({
   title,
   visible,
   active,
+  onFileMissing,
+  onDirtyChange,
 }: OfficeDocumentViewerProps) {
+  const onFileMissingRef = useRef(onFileMissing)
+  useEffect(() => {
+    onFileMissingRef.current = onFileMissing
+  }, [onFileMissing])
+  const onDirtyChangeRef = useRef(onDirtyChange)
+  useEffect(() => {
+    onDirtyChangeRef.current = onDirtyChange
+  }, [onDirtyChange])
   const t = useTranslations("Office")
   const errorText = useCallback(
     (err: unknown) => {
@@ -155,6 +169,7 @@ export function OfficeDocumentViewer({
 
   useEffect(() => {
     isDirtyRef.current = isDirty
+    onDirtyChangeRef.current?.(isDirty)
   }, [isDirty])
 
   const sheetNames = useMemo(() => {
@@ -300,6 +315,10 @@ export function OfficeDocumentViewer({
         }
       } catch (err) {
         if (cancelled) return
+        if (isNotFoundError(err) && onFileMissingRef.current) {
+          onFileMissingRef.current()
+          return
+        }
         setErrorKind(resolveOfficeErrorKind(err))
         setErrorMessage(toErrorMessage(err))
       } finally {
@@ -325,6 +344,10 @@ export function OfficeDocumentViewer({
       })
       .catch((err) => {
         if (!cancelled) {
+          if (isNotFoundError(err) && onFileMissingRef.current) {
+            onFileMissingRef.current()
+            return
+          }
           setErrorKind(resolveOfficeErrorKind(err))
           setErrorMessage(toErrorMessage(err))
         }
@@ -340,21 +363,29 @@ export function OfficeDocumentViewer({
     if (!rootPath || !relPath) return
     const target = normalizeComparePath(relPath)
     let timer: ReturnType<typeof setTimeout> | null = null
-    const unsubscribe = subscribeEnvelopes(({ changed_paths }) => {
-      if (!changed_paths || changed_paths.length === 0) return
-      if (!changed_paths.some((p) => normalizeComparePath(p) === target)) return
-      if (Date.now() - selfWriteAtRef.current < SELF_WRITE_GRACE_MS) return
+    const unsubscribe = subscribeEnvelopes(
+      ({ changed_paths, removed_paths }) => {
+        const matchesPath = (raw: string) => {
+          const normalized = normalizeComparePath(raw)
+          return normalized === target || target.startsWith(`${normalized}/`)
+        }
+        // 已确认为磁盘删除的条目交由外层 useOpenFileTabsWatch 统一收敛，避免无意义重载闪出错误页。
+        if (removed_paths && removed_paths.some(matchesPath)) return
+        if (!changed_paths || changed_paths.length === 0) return
+        if (!changed_paths.some(matchesPath)) return
+        if (Date.now() - selfWriteAtRef.current < SELF_WRITE_GRACE_MS) return
 
-      if (isDirtyRef.current) {
-        setConflictOpen(true)
-        return
+        if (isDirtyRef.current) {
+          setConflictOpen(true)
+          return
+        }
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          timer = null
+          setReloadTick((tick) => tick + 1)
+        }, 150)
       }
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => {
-        timer = null
-        setReloadTick((tick) => tick + 1)
-      }, 150)
-    })
+    )
     return () => {
       if (timer) clearTimeout(timer)
       unsubscribe()

@@ -282,6 +282,9 @@ pub struct TrafficLedger {
     pub last_rx: u64,
     /// 上一次采样观测到的网卡累计出站字节。
     pub last_tx: u64,
+    /// 上一次采样时刻（Unix 秒）；旧版账本没有，为 0。
+    #[serde(default)]
+    pub last_at: i64,
     /// 本周期累计入站字节。
     pub cycle_rx: u64,
     /// 本周期累计出站字节。
@@ -304,12 +307,13 @@ impl TrafficLedger {
         atomic_write_json(path, self)
     }
 
-    /// 喂入一次网卡累计收发采样，推进账单周期并返回当前流量快照。
+    /// 喂入一次网卡累计收发采样，推进账单周期并返回当前流量快照。`booted_at` 是本次开机时刻（Unix 秒）。
     pub fn record(
         &mut self,
         rx: u64,
         tx: u64,
         now_unix_secs: i64,
+        booted_at: i64,
         config: &TrafficQuotaConfig,
     ) -> TrafficCycleSnapshot {
         let cfg = config.normalized();
@@ -323,23 +327,29 @@ impl TrafficLedger {
             self.cycle_tx = 0;
             self.initialized = true;
         } else {
-            let delta_rx = if rx >= self.last_rx {
-                rx - self.last_rx
+            // 只有上次采样之后开过机，计数器才是从零重来；其余变小（网卡被移除等）只重设基线，
+            // 否则会把整机累计值重复加进本周期。旧账本没有采样时刻，沿用「变小即重启」。
+            let rebooted = if self.last_at > 0 {
+                booted_at > self.last_at
             } else {
-                rx
+                rx < self.last_rx || tx < self.last_tx
             };
-            let delta_tx = if tx >= self.last_tx {
-                tx - self.last_tx
-            } else {
-                tx
-            };
+            let delta = |now: u64, last: u64| if rebooted { now } else { now.saturating_sub(last) };
+            let delta_rx = delta(rx, self.last_rx);
+            let delta_tx = delta(tx, self.last_tx);
             self.cycle_rx = self.cycle_rx.saturating_add(delta_rx);
             self.cycle_tx = self.cycle_tx.saturating_add(delta_tx);
             self.last_rx = rx;
             self.last_tx = tx;
         }
+        self.last_at = now_unix_secs;
 
         self.to_snapshot(&cfg, days_until_reset)
+    }
+
+    /// 本周期用量大过开机以来的累计值。
+    fn inflated(&self) -> bool {
+        self.cycle_rx > self.last_rx || self.cycle_tx > self.last_tx
     }
 
     /// 仅按当前账本状态计算快照（不修改采样计数）。
@@ -647,6 +657,23 @@ impl ProbeInner {
         }
     }
 
+    /// 采一次网卡计数并记账。采样与记账在同一把锁里：分开做时并发的旧样本会晚到，
+    /// 数字「变小」被当成重启，整机累计值又加一遍。没有配置流量配额时不采样。
+    fn record_traffic(&mut self) -> Option<TrafficCycleSnapshot> {
+        let cfg = self.config.traffic.clone()?;
+        let now = now_unix_secs();
+        let sample = crate::stats::collect_net()
+            .and_then(|net| Ok((net, sysinfo::System::boot_time().map_err(|e| e.to_string())?)));
+        let Ok((net, booted_at)) = sample else {
+            return Some(self.ledger.snapshot(now, &cfg));
+        };
+        let snapshot = self
+            .ledger
+            .record(net.rx, net.tx, now, booted_at as i64, &cfg);
+        let _ = self.ledger.save(&self.state_path);
+        Some(snapshot)
+    }
+
     fn maybe_flush_history(&mut self) {
         if !self.history_dirty {
             return;
@@ -703,6 +730,14 @@ impl ProbeRuntime {
                 history_dirty: false,
             })),
         }
+    }
+
+    /// 本机的探针目录 `<data_dir>/devices/local`。宿主与 `berth node` 共用这一份；
+    /// 旧版无头宿主直接写在 `data_dir` 下，首次用到时移过来。
+    pub fn local_dir(data_dir: &Path) -> PathBuf {
+        let dir = data_dir.join("devices").join("local");
+        adopt_legacy_files(data_dir, &dir);
+        dir
     }
 
     /// 以目录创建运行时（账本、配置与历史均保存在该目录下）。
@@ -785,69 +820,27 @@ impl ProbeRuntime {
                 }
 
                 if has_traffic {
-                    if let Ok(net) = tokio::task::spawn_blocking(crate::stats::collect_net)
-                        .await
-                        .unwrap_or(Err(String::new()))
-                    {
-                        let mut guard = shared
+                    let shared = Arc::clone(&shared);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        shared
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(cfg) = guard.config.traffic.clone() {
-                            guard.ledger.record(net.rx, net.tx, now_unix_secs(), &cfg);
-                            let state_path = guard.state_path.clone();
-                            let _ = guard.ledger.save(&state_path);
-                        }
-                    }
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .record_traffic();
+                    })
+                    .await;
                 }
             }
         });
         guard.traffic_task = Some(handle.abort_handle());
     }
 
-    /// 喂入一次网卡累计收发字节，推进账本并持久化（仅在配置了流量配额时生效）。
-    pub fn record_net_sample(&self, rx: u64, tx: u64) -> Option<TrafficCycleSnapshot> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let traffic_cfg = guard.config.traffic.clone()?;
-        let snapshot = guard.ledger.record(rx, tx, now_unix_secs(), &traffic_cfg);
-        let state_path = guard.state_path.clone();
-        let _ = guard.ledger.save(&state_path);
-        Some(snapshot)
-    }
-
     /// 采集当前探针轻量快照（周期流量 + 各目标最近 30 点环形历史）。
     pub fn snapshot(&self) -> ProbeSnapshot {
-        let has_traffic = {
-            let guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.config.traffic.is_some()
-        };
-
-        let net = if has_traffic {
-            crate::stats::collect_net().ok()
-        } else {
-            None
-        };
-
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now_secs = now_unix_secs();
-        let traffic = guard.config.traffic.clone().map(|cfg| {
-            if let Some(net) = net {
-                let snap = guard.ledger.record(net.rx, net.tx, now_secs, &cfg);
-                let state_path = guard.state_path.clone();
-                let _ = guard.ledger.save(&state_path);
-                snap
-            } else {
-                guard.ledger.snapshot(now_secs, &cfg)
-            }
-        });
+        let traffic = guard.record_traffic();
 
         let monitors = guard
             .config
@@ -931,6 +924,28 @@ impl Drop for ProbeRuntime {
                 handle.abort();
             }
         }
+    }
+}
+
+/// 把旧位置的探针文件并进 `dir`，之后旧位置不再有文件。
+fn adopt_legacy_files(legacy: &Path, dir: &Path) {
+    const TRAFFIC: &str = "probe-traffic.json";
+    for name in [TRAFFIC, "probe-config.json", "probe-history.json"] {
+        let (from, to) = (legacy.join(name), dir.join(name));
+        if !from.is_file() {
+            continue;
+        }
+        // 两本账都在时：旧版按「变小即重启」记账会虚高，本周期用量大过开机累计值就换成没虚高的那本。
+        let replace = !to.exists() || name == TRAFFIC && {
+            let (old, new) = (TrafficLedger::load(&from), TrafficLedger::load(&to));
+            old.cycle_start == new.cycle_start && new.inflated() && !old.inflated()
+        };
+        // 失败时旧文件还在原处，下次启动再试。
+        let _ = if replace {
+            std::fs::create_dir_all(dir).and_then(|()| std::fs::rename(&from, &to))
+        } else {
+            std::fs::remove_file(&from)
+        };
     }
 }
 
@@ -1144,7 +1159,7 @@ mod tests {
         };
 
         let t1 = unix_secs(2026, 5, 16);
-        let s1 = ledger.record(100, 200, t1, &cfg);
+        let s1 = ledger.record(100, 200, t1, t1 - 9, &cfg);
         assert_eq!(s1.cycle_start, "2026-05-15");
         assert_eq!(s1.cycle_rx, 0);
         assert_eq!(s1.cycle_tx, 0);
@@ -1152,20 +1167,20 @@ mod tests {
         assert_eq!(s1.remaining_bytes, 1_000);
         assert_eq!(s1.days_until_reset, 30);
 
-        let s2 = ledger.record(150, 270, t1 + 60, &cfg);
+        let s2 = ledger.record(150, 270, t1 + 60, t1 - 9, &cfg);
         assert_eq!(s2.cycle_rx, 50);
         assert_eq!(s2.cycle_tx, 70);
         assert_eq!(s2.used_bytes, 120);
         assert_eq!(s2.remaining_bytes, 880);
 
-        let s3 = ledger.record(20, 30, t1 + 120, &cfg);
+        let s3 = ledger.record(20, 30, t1 + 120, t1 + 90, &cfg);
         assert_eq!(s3.cycle_rx, 70);
         assert_eq!(s3.cycle_tx, 100);
         assert_eq!(s3.used_bytes, 170);
         assert_eq!(s3.remaining_bytes, 830);
 
         let t2 = unix_secs(2026, 6, 15);
-        let s4 = ledger.record(500, 600, t2, &cfg);
+        let s4 = ledger.record(500, 600, t2, t1 + 90, &cfg);
         assert_eq!(s4.cycle_start, "2026-06-15");
         assert_eq!(s4.cycle_rx, 0);
         assert_eq!(s4.cycle_tx, 0);
@@ -1179,6 +1194,61 @@ mod tests {
     }
 
     #[test]
+    fn traffic_ledger_does_not_recount_when_counters_drop_without_reboot() {
+        let cfg = TrafficQuotaConfig {
+            limit_bytes: 10_000,
+            reset_day: 1,
+            mode: TrafficMode::Both,
+        };
+        let t = unix_secs(2026, 5, 20);
+        let boot = t - 86_400;
+        let mut ledger = TrafficLedger::default();
+        ledger.record(1_000, 1_000, t, boot, &cfg);
+        ledger.record(1_100, 1_100, t + 60, boot, &cfg);
+        // 没有重启而数字变小：不能把 900 整个加进来。
+        let dropped = ledger.record(900, 1_150, t + 120, boot, &cfg);
+        assert_eq!((dropped.cycle_rx, dropped.cycle_tx), (100, 150));
+        let next = ledger.record(950, 1_160, t + 180, boot, &cfg);
+        assert_eq!((next.cycle_rx, next.cycle_tx), (150, 160));
+        // 重启后首个样本已经超过旧值：仍从零算起。
+        let rebooted = ledger.record(2_000, 2_000, t + 600, t + 300, &cfg);
+        assert_eq!((rebooted.cycle_rx, rebooted.cycle_tx), (2_150, 2_160));
+    }
+
+    #[test]
+    fn legacy_probe_files_move_once_and_replace_an_inflated_ledger() {
+        let data = std::env::temp_dir().join(format!("berth-node-probe-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let local = data.join("devices/local");
+        let ledger = |cycle: u64| TrafficLedger {
+            cycle_start: "2026-12-18".into(),
+            last_rx: 132,
+            last_tx: 137,
+            cycle_rx: cycle,
+            cycle_tx: cycle,
+            initialized: true,
+            ..Default::default()
+        };
+        ledger(36).save(&data.join("probe-traffic.json")).unwrap();
+        ledger(751).save(&local.join("probe-traffic.json")).unwrap();
+        std::fs::write(data.join("probe-config.json"), "{}").unwrap();
+
+        assert_eq!(ProbeRuntime::local_dir(&data), local);
+        let adopted = TrafficLedger::load(&local.join("probe-traffic.json"));
+        assert_eq!(adopted, ledger(36));
+        assert!(local.join("probe-config.json").exists());
+        assert!(!data.join("probe-traffic.json").exists());
+        assert!(!data.join("probe-config.json").exists());
+
+        // 新位置没有虚高就保留新的，旧文件只清掉。
+        ledger(5).save(&data.join("probe-traffic.json")).unwrap();
+        ProbeRuntime::local_dir(&data);
+        assert_eq!(TrafficLedger::load(&local.join("probe-traffic.json")), ledger(36));
+        assert!(!data.join("probe-traffic.json").exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn traffic_modes_calculate_correctly() {
         let mut ledger = TrafficLedger::default();
         let t = unix_secs(2026, 5, 20);
@@ -1187,8 +1257,8 @@ mod tests {
             reset_day: 1,
             mode: TrafficMode::Both,
         };
-        ledger.record(100, 100, t, &base_cfg);
-        ledger.record(180, 350, t + 10, &base_cfg);
+        ledger.record(100, 100, t, 0, &base_cfg);
+        ledger.record(180, 350, t + 10, 0, &base_cfg);
 
         assert_eq!(ledger.snapshot(t + 10, &base_cfg).used_bytes, 330);
         assert_eq!(
@@ -1244,8 +1314,8 @@ mod tests {
         };
         let t = unix_secs(2026, 7, 5);
         let mut ledger = TrafficLedger::default();
-        ledger.record(1000, 2000, t, &cfg);
-        ledger.record(1400, 2600, t + 5, &cfg);
+        ledger.record(1000, 2000, t, 0, &cfg);
+        ledger.record(1400, 2600, t + 5, 0, &cfg);
         ledger.save(&path).unwrap();
 
         let reloaded = TrafficLedger::load(&path);

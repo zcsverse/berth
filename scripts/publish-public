@@ -8,7 +8,7 @@ set -euo pipefail
 
 PUBLIC=git@github.com:zcsverse/berth.git
 # 不公开的内部资料；.trellis 只保留 spec/（AGENTS.md 引用的开发规范）
-EXCLUDE=(.berth .claude .agents perf outputs docs/REMOVED.md docs/design)
+EXCLUDE=(.berth .claude .agents perf outputs docs/REMOVED.md docs/design docs/ideas)
 
 tag=false
 if [ "${1:-}" = "--tag" ]; then tag=true; shift; fi

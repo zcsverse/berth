@@ -30,6 +30,7 @@ import {
 
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import { toErrorMessage } from "@/lib/app-error"
+import { usePluginErrorText } from "@/hooks/use-plugin-error-text"
 import {
   cancelPluginAction,
   localizedTitle,
@@ -405,6 +406,7 @@ function PanelBody({
 
 export function PointerProvider({ children }: { children: ReactNode }) {
   const t = useTranslations("Pointer")
+  const pluginErrorText = usePluginErrorText()
   const locale = useLocale()
   const { openSettings } = useSettingsWorkspace()
   const { openFilePreview } = useWorkspaceRuntimeActions()
@@ -873,10 +875,10 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         })
         .catch((error) => {
           setStatus(footerAction.repeatable ? "idle" : "error")
-          toast.error(toErrorMessage(error) || t("actionFailed"))
+          toast.error(pluginErrorText(error) || t("actionFailed"))
         })
     },
-    [activeFolder, t]
+    [activeFolder, t, pluginErrorText]
   )
 
   const handleRunPluginAction = useCallback(
@@ -947,7 +949,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
         .catch((error) => {
           if (pluginActionRunRef.current.gen !== gen) return
           pluginActionRunRef.current.runId = null
-          const message = toErrorMessage(error) || t("actionFailed")
+          const message = pluginErrorText(error) || t("actionFailed")
           setMenu((prev) =>
             prev
               ? {
@@ -970,6 +972,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       locale,
       menu,
       t,
+      pluginErrorText,
     ]
   )
 

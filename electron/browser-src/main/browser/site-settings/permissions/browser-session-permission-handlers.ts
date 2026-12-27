@@ -1,4 +1,5 @@
 import type { Session } from "electron"
+import { getBrowserGuestHost } from "../../browser-guest-host"
 import { browserManager } from "../../guest-lifecycle/manager/browser-manager"
 import { allowsBrowserWebAuthnPermission } from "../../webauthn/browser-webauthn-access"
 import {
@@ -96,7 +97,9 @@ export function installBrowserSessionPermissionHandlers(
           return allowed
         }
         // macOS also gates camera and mic per app.
-        return requestSystemMediaAccess(mediaRequest)
+        const granted = await requestSystemMediaAccess(mediaRequest)
+        if (granted) getBrowserGuestHost().onMediaGranted(webContents)
+        return granted
       }
       void decide().then(callback, (error: unknown) => {
         console.error("[permissions] Browser site permission failed:", error)

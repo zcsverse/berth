@@ -57,10 +57,13 @@ export function RuntimeSourceBadge({
 export function ExpertRuntimePanel({
   expertId,
   entry,
+  readOnly = false,
   onSaved,
 }: {
   expertId: string
   entry: ExpertRuntimeEntry | null
+  /** 专家来自 Hub 而本机不能改：全局默认跟着专家走，只能设本机覆盖。 */
+  readOnly?: boolean
   onSaved?: () => void
 }) {
   const t = useTranslations("BerthTasks.group.memberSettings")
@@ -77,7 +80,8 @@ export function ExpertRuntimePanel({
     })
   }, [allFolders])
 
-  const [scope, setScope] = useState<"global" | "local">("global")
+  const [chosenScope, setScope] = useState<"global" | "local">("global")
+  const scope = readOnly ? "local" : chosenScope
   const [resolvedHome, setResolvedHome] = useState("")
   const [clearing, setClearing] = useState(false)
 
@@ -174,12 +178,13 @@ export function ExpertRuntimePanel({
               <button
                 key={item}
                 type="button"
+                disabled={readOnly && item === "global"}
                 onClick={() => handleScopeChange(item)}
                 className={cn(
                   "rounded px-2 py-0.5 text-[11px] transition-colors",
                   scope === item
                     ? "bg-background font-medium text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
+                    : "text-muted-foreground enabled:hover:text-foreground disabled:opacity-50"
                 )}
               >
                 {item === "global" ? t("scopeGlobal") : t("scopeLocal")}

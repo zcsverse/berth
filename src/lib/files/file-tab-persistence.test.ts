@@ -61,6 +61,33 @@ describe("file reader persistence", () => {
     })
   })
 
+  it("分得清手动固定的和打开时就是全局的；旧数据按手动固定", () => {
+    const restored = (extra: Partial<FileWorkspaceTab>) =>
+      parseFileReaderState(
+        JSON.stringify(
+          serializeFileReaderState(
+            [{ ...textTab("/k/a.md"), ...extra } as FileWorkspaceTab],
+            null
+          )
+        )
+      ).tabs[0]
+    expect(restored({ lifetime: "global" })).toMatchObject({
+      pinnedByUser: false,
+    })
+    expect(restored({ lifetime: "global", pinnedByUser: true })).toMatchObject({
+      pinnedByUser: true,
+    })
+    const legacy = { kind: "file", path: "/k/a.md", folderId: 7 }
+    expect(
+      parseFileReaderState(
+        JSON.stringify({
+          version: 2,
+          tabs: [{ ...legacy, lifetime: "global" }],
+        })
+      ).tabs[0]
+    ).toMatchObject({ pinnedByUser: true })
+  })
+
   it("drops virtual and malformed tabs while parsing", () => {
     const state = parseFileReaderState(
       JSON.stringify({

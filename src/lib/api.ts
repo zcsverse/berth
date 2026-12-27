@@ -1,5 +1,6 @@
 import { saveFileDialog } from "./platform"
 import { getTransport, isHeadlessHost, type CallOptions } from "./transport"
+import { deviceOf, devicePath, hostPath } from "./transport/device"
 import { sha256Hex } from "./utils"
 import type {
   AgentType,
@@ -1168,6 +1169,42 @@ export async function deleteFileTreeEntry(
   path: string
 ): Promise<void> {
   return getTransport().call("delete_file_tree_entry", { rootPath, path })
+}
+
+/**
+ * 批量检查一组绝对路径中哪些已从磁盘消失；按所属设备分组请求，
+ * 远端设备离线或单次请求失败时不误报为已删除。
+ */
+export async function findMissingFiles(paths: string[]): Promise<string[]> {
+  if (paths.length === 0) return []
+  const byDevice = new Map<number, string[]>()
+  for (const raw of paths) {
+    const device = deviceOf(raw)
+    const list = byDevice.get(device)
+    if (list) list.push(raw)
+    else byDevice.set(device, [raw])
+  }
+  const results = await Promise.all(
+    Array.from(byDevice.entries()).map(async ([device, group]) => {
+      try {
+        if (device === 0) {
+          return await getTransport().call<string[]>("find_missing_files", {
+            paths: group,
+          })
+        }
+        const hostPaths = group.map(hostPath)
+        const missing = await getTransport().call<string[]>(
+          "find_missing_files",
+          { paths: hostPaths },
+          { device }
+        )
+        return missing.map((p) => devicePath(device, p))
+      } catch {
+        return []
+      }
+    })
+  )
+  return results.flat()
 }
 
 export async function createFileTreeEntry(

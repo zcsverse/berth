@@ -27,6 +27,7 @@ import {
 } from "@/lib/files/file-creation-registry"
 import type { WorkspaceFileOpenOptions } from "@/lib/workspace/workspace-runtime"
 import { toErrorMessage } from "@/lib/app-error"
+import { usePluginErrorText } from "@/hooks/use-plugin-error-text"
 import { toast } from "@/lib/notify"
 import {
   localizedTitle,
@@ -138,6 +139,7 @@ function NewFileMenuRow({
 /** 在当前项目根目录新建文件并打开：输入完整文件名，或点预设类型。 */
 export function NewFileButton() {
   const t = useTranslations("Folder.fileTreeTab")
+  const pluginErrorText = usePluginErrorText()
   const { activeFolder } = useActiveFolder()
   const { openFilePreview } = useWorkspaceRuntimeActions()
   const [open, setOpen] = useState(false)
@@ -174,7 +176,7 @@ export function NewFileButton() {
       void openFilePreview(path, options(path))
     } catch (error) {
       toast.error(t("toasts.createFailed"), {
-        description: toErrorMessage(error),
+        description: pluginErrorText(error),
       })
     } finally {
       setCreating(false)

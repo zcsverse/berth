@@ -30,9 +30,8 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
 import { RowMore } from "@/components/ui/list-row"
-import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { readPasteEntries } from "@/hooks/workspace/use-paste-file-tree-entry"
-import { deviceOf } from "@/lib/transport/device"
+import { deviceOf, hostPath } from "@/lib/transport/device"
 import type { FileTreeClipboardEntry } from "@/stores/file-tree-clipboard-store"
 import { parentDir } from "@/components/layout/file-tree/path-utils"
 import {
@@ -41,12 +40,14 @@ import {
 } from "@/components/layout/file-tree/git-file-state"
 
 export async function copyPathToClipboard(
-  absolutePath: string,
+  absolutePath: string | string[],
   failure: string
 ) {
   // copyTextFromMenu defers the write until this context menu has closed, so
   // the execCommand clipboard fallback works in non-secure web contexts.
-  const ok = await copyTextFromMenu(absolutePath)
+  const ok = await copyTextFromMenu(
+    [absolutePath].flat().map(hostPath).join("\n")
+  )
   if (!ok) toast.error(failure)
 }
 const GITIGNORE_MUTED_CLASS = "text-muted-foreground/55"
@@ -56,6 +57,41 @@ const GITIGNORE_MUTED_CLASS = "text-muted-foreground/55"
  * 树内拖动来自容器的 dragover，系统拖动来自桌面拖放事件。
  */
 export const DropDirContext = createContext<string | null>(null)
+
+/** 选中了多行时给出它们；在其中一行上右键，菜单作用于全部。 */
+export interface TreeMultiSelection {
+  paths: ReadonlySet<string>
+  /** 复制、删除的项数：所在目录也选中的不另算。 */
+  count: number
+  onCopy: () => void
+  onCopyPaths: () => void
+  onDelete: () => void
+}
+export const TreeMultiSelectionContext =
+  createContext<TreeMultiSelection | null>(null)
+
+function MultiSelectionMenuContent({
+  selection,
+}: {
+  selection: TreeMultiSelection
+}) {
+  const t = useTranslations("Folder.fileTreeTab")
+  const { count } = selection
+  return (
+    <ContextMenuContent>
+      <ContextMenuItem onSelect={selection.onCopy}>
+        {t("copyCount", { count })}
+      </ContextMenuItem>
+      <ContextMenuItem onSelect={selection.onCopyPaths}>
+        {t("copyPathCount", { count: selection.paths.size })}
+      </ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem onSelect={selection.onDelete} variant="destructive">
+        {t("deleteCount", { count })}
+      </ContextMenuItem>
+    </ContextMenuContent>
+  )
+}
 
 /** 菜单里的「新建 → 文件 / 目录」；`parent` 是建在哪个目录下，`""` 为项目根。 */
 export function NewEntryMenuItem({
@@ -144,7 +180,8 @@ interface RenderNodeProps {
   dnd: TreeDndHandlers
   gitEnabled: boolean
   gitStatusByPath: ReadonlyMap<string, string>
-  gitChangedDirPaths: ReadonlySet<string>
+  /** 含有变更的目录 → 代表它的状态码（{@link gitDirStatuses}）。 */
+  gitStatusByDir: ReadonlyMap<string, string>
   untrackedDirPaths: ReadonlySet<string>
   gitSubmodulePaths: ReadonlySet<string>
   ancestorGitignoreIgnored: boolean
@@ -170,7 +207,7 @@ export function RenderNode({
   dnd,
   gitEnabled,
   gitStatusByPath,
-  gitChangedDirPaths,
+  gitStatusByDir,
   untrackedDirPaths,
   gitSubmodulePaths,
   ancestorGitignoreIgnored,
@@ -192,6 +229,10 @@ export function RenderNode({
   // `dragging` dims this row while it is the drag source.
   const [dragging, setDragging] = useState(false)
   const dropDir = useContext(DropDirContext)
+  const multi = useContext(TreeMultiSelectionContext)
+  const multiMenu = multi?.paths.has(node.path) ? (
+    <MultiSelectionMenuContent selection={multi} />
+  ) : null
   const isGitignoreIgnored = ancestorGitignoreIgnored || node.ignored === true
   // 对方项目的路径在本机的文件管理器里打不开。
   const isDeviceProject = deviceOf(workspacePath) !== 0
@@ -240,6 +281,7 @@ export function RenderNode({
               isGitignoreIgnored && GITIGNORE_MUTED_CLASS,
               dragging && "opacity-70"
             )}
+            nameClassName={gitDecoration?.className}
             suffix={gitDecoration?.badge}
             suffixClassName={gitDecoration?.className}
             actions={<RowMore tabIndex={-1} />}
@@ -257,81 +299,83 @@ export function RenderNode({
             }}
           />
         </ContextMenuTrigger>
-        <ContextMenuContent>
-          <SendToAgentMenuItem
-            absolutePath={absolutePath}
-            workspacePath={node.path}
-            fileName={node.name}
-          />
-          {/* 建在这个文件旁边 */}
-          <NewEntryMenuItem
-            parent={parentDir(node.path)}
-            onCreate={onRequestCreate}
-          />
-          <ContextMenuSeparator />
-          <ContextMenuItem onSelect={() => onCopyEntry(node)}>
-            {t("copy")}
-          </ContextMenuItem>
-          <PasteMenuItem onPaste={() => onPasteInto(parentDir(node.path))} />
-          <ContextMenuItem
-            onSelect={() =>
-              void copyPathToClipboard(absolutePath, t("toasts.copyPathFailed"))
-            }
-          >
-            {t("copyPath")}
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          <ContextMenuItem onSelect={() => onRequestRename(node)}>
-            {tCommon("rename")}
-          </ContextMenuItem>
-          {isDeviceProject || !isLocalDesktop() ? null : (
-            <ContextMenuItem onSelect={() => void handleOpenInSystemExplorer()}>
-              {systemExplorerLabel}
+        {multiMenu ?? (
+          <ContextMenuContent>
+            {/* 建在这个文件旁边 */}
+            <NewEntryMenuItem
+              parent={parentDir(node.path)}
+              onCreate={onRequestCreate}
+            />
+            <ContextMenuSeparator />
+            <ContextMenuItem onSelect={() => onCopyEntry(node)}>
+              {t("copy")}
             </ContextMenuItem>
-          )}
-          <ContextMenuSub>
-            <ContextMenuSubTrigger disabled={isGitMenuDisabled}>
-              {t("git")}
-            </ContextMenuSubTrigger>
-            <ContextMenuSubContent>
+            <PasteMenuItem onPaste={() => onPasteInto(parentDir(node.path))} />
+            <ContextMenuItem
+              onSelect={() =>
+                void copyPathToClipboard(
+                  absolutePath,
+                  t("toasts.copyPathFailed")
+                )
+              }
+            >
+              {t("copyPath")}
+            </ContextMenuItem>
+            <ContextMenuSeparator />
+            <ContextMenuItem onSelect={() => onRequestRename(node)}>
+              {tCommon("rename")}
+            </ContextMenuItem>
+            {isDeviceProject || !isLocalDesktop() ? null : (
               <ContextMenuItem
-                onSelect={() => onRequestAddToVcs(node)}
-                disabled={
-                  isGitMenuDisabled ||
-                  classifyGitFileState(gitStatusCode ?? "") !== "untracked"
-                }
+                onSelect={() => void handleOpenInSystemExplorer()}
               >
-                {t("actions.addToVcs")}
+                {systemExplorerLabel}
               </ContextMenuItem>
-              <ContextMenuItem
-                onSelect={() => onOpenFileDiff(node.path)}
-                disabled={isGitMenuDisabled}
-              >
-                {tCommon("viewDiff")}
-              </ContextMenuItem>
-              <ContextMenuItem
-                onSelect={() => onRequestCompareWithBranch(node)}
-                disabled={isGitMenuDisabled}
-              >
-                {t("compareWithBranch")}
-              </ContextMenuItem>
-              <ContextMenuItem
-                variant="destructive"
-                onSelect={() => onRequestRollback(node)}
-                disabled={isGitMenuDisabled}
-              >
-                {t("actions.rollback")}
-              </ContextMenuItem>
-            </ContextMenuSubContent>
-          </ContextMenuSub>
-          <ContextMenuSeparator />
-          <ContextMenuItem
-            onSelect={() => onRequestDelete(node)}
-            variant="destructive"
-          >
-            {tCommon("delete")}
-          </ContextMenuItem>
-        </ContextMenuContent>
+            )}
+            <ContextMenuSub>
+              <ContextMenuSubTrigger disabled={isGitMenuDisabled}>
+                {t("git")}
+              </ContextMenuSubTrigger>
+              <ContextMenuSubContent>
+                <ContextMenuItem
+                  onSelect={() => onRequestAddToVcs(node)}
+                  disabled={
+                    isGitMenuDisabled ||
+                    classifyGitFileState(gitStatusCode ?? "") !== "untracked"
+                  }
+                >
+                  {t("actions.addToVcs")}
+                </ContextMenuItem>
+                <ContextMenuItem
+                  onSelect={() => onOpenFileDiff(node.path)}
+                  disabled={isGitMenuDisabled}
+                >
+                  {tCommon("viewDiff")}
+                </ContextMenuItem>
+                <ContextMenuItem
+                  onSelect={() => onRequestCompareWithBranch(node)}
+                  disabled={isGitMenuDisabled}
+                >
+                  {t("compareWithBranch")}
+                </ContextMenuItem>
+                <ContextMenuItem
+                  variant="destructive"
+                  onSelect={() => onRequestRollback(node)}
+                  disabled={isGitMenuDisabled}
+                >
+                  {t("actions.rollback")}
+                </ContextMenuItem>
+              </ContextMenuSubContent>
+            </ContextMenuSub>
+            <ContextMenuSeparator />
+            <ContextMenuItem
+              onSelect={() => onRequestDelete(node)}
+              variant="destructive"
+            >
+              {tCommon("delete")}
+            </ContextMenuItem>
+          </ContextMenuContent>
+        )}
       </ContextMenu>
     )
   }
@@ -339,11 +383,13 @@ export function RenderNode({
   const absolutePath = joinFsPath(workspacePath, node.path)
   const isThisDirUntracked =
     ancestorUntracked || untrackedDirPaths.has(node.path)
-  const dirHasChanges =
-    !isGitignoreIgnored &&
-    (gitChangedDirPaths.has(node.path) ||
-      gitStatusByPath.has(node.path) ||
-      isThisDirUntracked)
+  const dirDecoration = isGitignoreIgnored
+    ? null
+    : getGitFileDecoration(
+        isThisDirUntracked
+          ? "??"
+          : (gitStatusByDir.get(node.path) ?? gitStatusByPath.get(node.path))
+      )
   const isGitSubmodule = gitSubmodulePaths.has(node.path)
   // 嵌套 git 仓库（后端 isRepo 标记：含 .git 的目录，非 submodule 也能识别）。
   const isNestedRepo = node.kind === "dir" && node.isRepo === true
@@ -361,7 +407,6 @@ export function RenderNode({
     }
   }
 
-  // 目录有改动不常驻显示，写在悬停提示里
   const title = [
     node.path,
     isRepoDir
@@ -369,7 +414,7 @@ export function RenderNode({
       : node.linkTarget
         ? t("symlinkTooltip", { target: node.linkTarget })
         : null,
-    dirHasChanges ? t("hasChanges") : null,
+    dirDecoration ? t("hasChanges") : null,
   ]
     .filter(Boolean)
     .join("\n")
@@ -381,7 +426,11 @@ export function RenderNode({
           path={node.path}
           name={node.name}
           symlink={Boolean(node.linkTarget)}
-          nameClassName={isGitignoreIgnored ? GITIGNORE_MUTED_CLASS : undefined}
+          nameClassName={
+            isGitignoreIgnored
+              ? GITIGNORE_MUTED_CLASS
+              : dirDecoration?.className
+          }
           gitSubmodule={isRepoDir}
           iconClassName={isGitignoreIgnored ? GITIGNORE_MUTED_CLASS : undefined}
           dropActive={dropDir === node.path}
@@ -411,7 +460,7 @@ export function RenderNode({
                   dnd={dnd}
                   gitEnabled={gitEnabled}
                   gitStatusByPath={gitStatusByPath}
-                  gitChangedDirPaths={gitChangedDirPaths}
+                  gitStatusByDir={gitStatusByDir}
                   untrackedDirPaths={untrackedDirPaths}
                   gitSubmodulePaths={gitSubmodulePaths}
                   ancestorGitignoreIgnored={isGitignoreIgnored}
@@ -432,81 +481,78 @@ export function RenderNode({
             : null}
         </FileTreeFolder>
       </ContextMenuTrigger>
-      <ContextMenuContent>
-        <SendToAgentMenuItem
-          absolutePath={absolutePath}
-          workspacePath={node.path}
-          fileName={node.name}
-        />
-        <NewEntryMenuItem parent={node.path} onCreate={onRequestCreate} />
-        <ContextMenuSeparator />
-        <ContextMenuItem onSelect={() => onCopyEntry(node)}>
-          {t("copy")}
-        </ContextMenuItem>
-        <PasteMenuItem onPaste={() => onPasteInto(node.path)} />
-        <ContextMenuItem
-          onSelect={() =>
-            void copyPathToClipboard(absolutePath, t("toasts.copyPathFailed"))
-          }
-        >
-          {t("copyPath")}
-        </ContextMenuItem>
-        <ContextMenuSeparator />
-        <ContextMenuItem onSelect={() => onRequestRename(node)}>
-          {tCommon("rename")}
-        </ContextMenuItem>
-        {isDeviceProject || !isLocalDesktop() ? null : (
-          <ContextMenuItem
-            onSelect={() => void handleOpenDirInSystemExplorer()}
-          >
-            {systemExplorerLabel}
+      {multiMenu ?? (
+        <ContextMenuContent>
+          <NewEntryMenuItem parent={node.path} onCreate={onRequestCreate} />
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={() => onCopyEntry(node)}>
+            {t("copy")}
           </ContextMenuItem>
-        )}
-        <ContextMenuItem
-          onSelect={() => void onOpenDirInTerminal(absolutePath, node.name)}
-        >
-          {t("openInTerminal")}
-        </ContextMenuItem>
-        <ContextMenuSub>
-          <ContextMenuSubTrigger disabled={isGitMenuDisabled}>
-            {t("git")}
-          </ContextMenuSubTrigger>
-          <ContextMenuSubContent>
+          <PasteMenuItem onPaste={() => onPasteInto(node.path)} />
+          <ContextMenuItem
+            onSelect={() =>
+              void copyPathToClipboard(absolutePath, t("toasts.copyPathFailed"))
+            }
+          >
+            {t("copyPath")}
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={() => onRequestRename(node)}>
+            {tCommon("rename")}
+          </ContextMenuItem>
+          {isDeviceProject || !isLocalDesktop() ? null : (
             <ContextMenuItem
-              onSelect={() => onRequestAddToVcs(node)}
-              disabled={isGitMenuDisabled}
+              onSelect={() => void handleOpenDirInSystemExplorer()}
             >
-              {t("actions.addToVcs")}
+              {systemExplorerLabel}
             </ContextMenuItem>
-            <ContextMenuItem
-              onSelect={() => onOpenDirDiff(node.path)}
-              disabled={isGitMenuDisabled}
-            >
-              {tCommon("viewDiff")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              onSelect={() => onRequestCompareWithBranch(node)}
-              disabled={isGitMenuDisabled}
-            >
-              {t("compareWithBranch")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              variant="destructive"
-              onSelect={() => onRequestRollback(node)}
-              disabled={isGitMenuDisabled}
-            >
-              {t("actions.rollback")}
-            </ContextMenuItem>
-          </ContextMenuSubContent>
-        </ContextMenuSub>
-        <ContextMenuSeparator />
-        <ContextMenuItem
-          onSelect={() => onRequestDelete(node)}
-          variant="destructive"
-        >
-          {tCommon("delete")}
-        </ContextMenuItem>
-      </ContextMenuContent>
+          )}
+          <ContextMenuItem
+            onSelect={() => void onOpenDirInTerminal(absolutePath, node.name)}
+          >
+            {t("openInTerminal")}
+          </ContextMenuItem>
+          <ContextMenuSub>
+            <ContextMenuSubTrigger disabled={isGitMenuDisabled}>
+              {t("git")}
+            </ContextMenuSubTrigger>
+            <ContextMenuSubContent>
+              <ContextMenuItem
+                onSelect={() => onRequestAddToVcs(node)}
+                disabled={isGitMenuDisabled}
+              >
+                {t("actions.addToVcs")}
+              </ContextMenuItem>
+              <ContextMenuItem
+                onSelect={() => onOpenDirDiff(node.path)}
+                disabled={isGitMenuDisabled}
+              >
+                {tCommon("viewDiff")}
+              </ContextMenuItem>
+              <ContextMenuItem
+                onSelect={() => onRequestCompareWithBranch(node)}
+                disabled={isGitMenuDisabled}
+              >
+                {t("compareWithBranch")}
+              </ContextMenuItem>
+              <ContextMenuItem
+                variant="destructive"
+                onSelect={() => onRequestRollback(node)}
+                disabled={isGitMenuDisabled}
+              >
+                {t("actions.rollback")}
+              </ContextMenuItem>
+            </ContextMenuSubContent>
+          </ContextMenuSub>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            onSelect={() => onRequestDelete(node)}
+            variant="destructive"
+          >
+            {tCommon("delete")}
+          </ContextMenuItem>
+        </ContextMenuContent>
+      )}
     </ContextMenu>
   )
 }
@@ -547,19 +593,5 @@ export function PasteMenuItem({
     <Item disabled={entries.length === 0} onSelect={onPaste}>
       {label}
     </Item>
-  )
-}
-
-/** 菜单打开时才挂载，避免每个树节点常驻订阅 tab 状态。 */
-function SendToAgentMenuItem(props: {
-  absolutePath: string
-  workspacePath: string
-  fileName: string
-}) {
-  const { label, sendFile } = useSendToAgent()
-  return (
-    <ContextMenuItem onSelect={() => void sendFile(props)}>
-      {label}
-    </ContextMenuItem>
   )
 }

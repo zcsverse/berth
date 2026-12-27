@@ -858,7 +858,8 @@
 .browser-tab-item[data-active="true"]::before,
 .browser-tab-item:hover::before,
 .browser-tab-item[data-active="true"] + .browser-tab-item::before,
-.browser-tab-item:hover + .browser-tab-item::before {
+.browser-tab-item:hover + .browser-tab-item::before,
+[data-workspace-tab-section-line] + .browser-tab-item::before {
   opacity: 0;
 }
 
@@ -1524,6 +1525,25 @@ html[data-berth-tab-dragging="true"] iframe {
   .berth-orbit-draw {
     animation: none;
     stroke-dashoffset: 0;
+  }
+}
+
+/* 内置浏览器加载进度：细条从左滑到右 */
+.berth-loading-slide {
+  animation: berth-loading-slide 1.2s ease-in-out infinite;
+}
+@keyframes berth-loading-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .berth-loading-slide {
+    width: 100%;
+    animation: none;
   }
 }
 

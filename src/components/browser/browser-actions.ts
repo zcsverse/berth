@@ -180,6 +180,31 @@ export function normalizeBrowserUrl(raw: string): string {
   return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`
 }
 
+/**
+ * 地址栏没在编辑时的样子：突出域名，省掉协议。`insecure`：明文传到别的机器上，要提醒；
+ * 本机地址不经过网络，不算。不是网页地址时为 null，照原文显示。
+ */
+export function browserAddressParts(
+  raw: string
+): { host: string; rest: string; insecure: boolean } | null {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return null
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null
+  const loopback = /^(localhost|.+\.localhost|127(\.\d+){3}|\[::1\])$/.test(
+    url.hostname
+  )
+  const rest = url.pathname + url.search + url.hash
+  return {
+    host: url.host,
+    rest: rest === "/" ? "" : rest,
+    insecure: url.protocol === "http:" && !loopback,
+  }
+}
+
 /** 判断一段输入是否看起来像网址或本地端口（用于在 Tab 栏 `+` 输入框直开浏览器）。 */
 export function looksLikeBrowserUrl(raw: string): boolean {
   const trimmed = raw.trim()

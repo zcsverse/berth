@@ -10,26 +10,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::Argon2;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
 use berth_mesh::protocol::{SyncItemHeader, SyncKind};
 use berth_mesh::{
     HubSyncClientError, HubSyncEngine, HubSyncEngineEvent,
     HubSyncReadResult, HubSyncStatus, HubSyncWriteResult, MeshMembership,
 };
 use berth_project_core::local_import::{import_local_light_assets, LocalImportReport};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::commands::model_provider::{create_model_provider_core, update_model_provider_core};
-use crate::db::service::model_provider_service;
 use crate::db::AppDatabase;
 use crate::event_bridge::{emit_event, EventEmitter};
 
@@ -114,11 +106,39 @@ pub fn start_background_bridge(
         // 在 Tokio runtime 上下文内启动后台同步循环，并随进程生命周期常驻持有句柄。
         let _keep_loop_alive = engine.spawn_background_loop();
         let mut was_online = engine.status().online;
+        let usage = crate::model_provider::usage_share::attach(engine.clone(), conn.clone(), data_dir.clone());
+        // 停机期间退过网：不会再有状态变化的通知，启动时对齐一次。
+        spawn_plugin_sync(engine.clone());
+        spawn_file_watch(conn.clone(), engine.clone());
+        spawn_periodic_sync(conn.clone(), data_dir.clone(), engine.clone(), emitter.clone());
         loop {
             match rx.recv().await {
                 Ok(HubSyncEngineEvent::Change(header)) => {
                     let is_provider = header.kind == SyncKind::Provider;
+                    let is_plugin = header.kind == SyncKind::Plugin;
+                    let is_setting = crate::hub_settings::handles(&header.kind);
+                    if crate::hub_assets::handles(&header.kind) {
+                        spawn_asset_sync(conn.clone(), engine.clone());
+                    }
+                    if crate::hub_plugin_data::handles(&header.kind) {
+                        spawn_plugin_data_sync(engine.clone());
+                    }
                     emit_event(&emitter, EVENT_HUB_SYNC_CHANGE, &header);
+                    if is_plugin {
+                        spawn_plugin_sync(engine.clone());
+                    }
+                    if crate::model_provider::usage_share::handles(&header.kind) {
+                        let (usage, emitter, header) = (usage.clone(), emitter.clone(), header.clone());
+                        crate::rt::spawn(async move { usage.apply(&[header], &emitter).await });
+                    }
+                    if is_setting {
+                        let (conn, engine, emitter) = (conn.clone(), engine.clone(), emitter.clone());
+                        crate::rt::spawn(async move {
+                            if let Err(err) = crate::hub_settings::reconcile(&conn, &engine, &emitter).await {
+                                tracing::warn!("[hub_settings] 与 Hub 对齐失败，稍后重试: {err}");
+                            }
+                        });
+                    }
                     if is_provider {
                         let conn = conn.clone();
                         let data_dir = data_dir.clone();
@@ -141,6 +161,13 @@ pub fn start_background_bridge(
                         EVENT_HUB_SYNC_CATALOG_SYNCED,
                         json!({ "latestSeq": latest_seq, "count": count }),
                     );
+                    {
+                        let (usage, emitter) = (usage.clone(), emitter.clone());
+                        crate::rt::spawn(async move { usage.apply_all(&emitter).await });
+                    }
+                    spawn_plugin_sync(engine.clone());
+                    spawn_asset_sync(conn.clone(), engine.clone());
+                    spawn_plugin_data_sync(engine.clone());
                     spawn_reconcile_task(
                         conn.clone(),
                         data_dir.clone(),
@@ -151,7 +178,14 @@ pub fn start_background_bridge(
                 Ok(HubSyncEngineEvent::Status(status)) => {
                     let became_online = !was_online && status.configured && status.online;
                     was_online = status.online;
+                    // 退网后插件改归本机自管。
+                    if !status.configured {
+                        spawn_plugin_sync(engine.clone());
+                    }
                     emit_event(&emitter, EVENT_HUB_SYNC_STATUS, &status);
+                    // 上线、退网、角色变化。
+                    spawn_asset_sync(conn.clone(), engine.clone());
+                    spawn_plugin_data_sync(engine.clone());
                     if became_online {
                         spawn_reconcile_task(
                             conn.clone(),
@@ -168,11 +202,305 @@ pub fn start_background_bridge(
                         EVENT_HUB_SYNC_CATALOG_SYNCED,
                         json!({ "latestSeq": status.last_seq, "count": status.catalog_count }),
                     );
+                    spawn_plugin_sync(engine.clone());
+                    spawn_asset_sync(conn.clone(), engine.clone());
+                    spawn_plugin_data_sync(engine.clone());
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
+}
+
+/// 插件变更的推送主题（`data_watch`）：界面据此重读 Agent 列表与插件视图。
+pub(crate) const PLUGINS_TOPIC: &str = "plugins";
+/// 插件下载失败后的重试间隔：从 1 分钟起翻倍，最长 1 小时；重新连上或目录有变化时立即重试。
+const PLUGIN_RETRY_MIN: Duration = Duration::from_secs(60);
+const PLUGIN_RETRY_MAX: Duration = Duration::from_secs(3600);
+
+static PLUGIN_GATE: LazyLock<Arc<SingleFlightGate<Arc<HubSyncEngine>>>> =
+    LazyLock::new(|| Arc::new(SingleFlightGate::new()));
+static PLUGIN_RETRY: Mutex<Option<Duration>> = Mutex::new(None);
+
+/// 本机与 Hub 还没对上的插件和原因：改了还没传上去的，没下载成的。
+static PLUGIN_PROBLEMS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn plugin_problem(id: &str) -> Option<String> {
+    PLUGIN_PROBLEMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(id).cloned()
+}
+
+/// 管理设备上改好的插件传到 Hub，再把本机插件对齐到 Hub，有变化就通知界面；返回是否全部下载成功。
+pub(crate) async fn sync_plugins(engine: &HubSyncEngine) -> bool {
+    let (published, waiting) = berth_project_core::hub_plugins::publish_updates(engine).await;
+    for change in &published {
+        let version = change.version.as_deref().unwrap_or("-");
+        tracing::info!("[plugins] 已更新到 Hub: {} {version}", change.id);
+    }
+    let mut outcome = berth_project_core::hub_plugins::sync(engine).await;
+    let problems: BTreeMap<_, _> = waiting.into_iter().chain(outcome.failed.iter().cloned()).collect();
+    {
+        let mut known = PLUGIN_PROBLEMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *known != problems {
+            outcome.changed = true;
+            *known = problems;
+        }
+    }
+    for backup in &outcome.backups {
+        tracing::info!("[plugins] 本机插件已由 Hub 版本替换，原目录备份在 {}", backup.display());
+    }
+    for (id, error) in &outcome.failed {
+        tracing::warn!("[plugins] 从 Hub 同步插件 `{id}` 失败，稍后重试: {error}");
+    }
+    if outcome.changed {
+        crate::data_watch::changed(PLUGINS_TOPIC);
+    }
+    outcome.failed.is_empty()
+}
+
+/// 后台把本机插件对齐到 Hub（`hub_plugins::sync`）；与项目、服务商的对齐分开，下载慢不拖住它们。
+fn spawn_plugin_sync(engine: Arc<HubSyncEngine>) {
+    PLUGIN_GATE.trigger(engine, |engine| async move {
+        let complete = sync_plugins(&engine).await;
+        let delay = {
+            let mut retry = PLUGIN_RETRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *retry = (!complete)
+                .then(|| retry.map_or(PLUGIN_RETRY_MIN, |last| (last * 2).min(PLUGIN_RETRY_MAX)));
+            *retry
+        };
+        if let Some(delay) = delay {
+            crate::rt::spawn(async move {
+                tokio::time::sleep(delay).await;
+                // 这期间已经成功过，或另一次失败排了更晚的重试，就不用再跑。
+                let due = *PLUGIN_RETRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if due == Some(delay) {
+                    spawn_plugin_sync(engine);
+                }
+            });
+        }
+    });
+}
+
+/// 专家、提示词、Skill、MCP 变更的推送主题（`data_watch`）。
+const EXPERTS_TOPIC: &str = "experts";
+/// 本机文件一改就对齐（[`spawn_file_watch`]），这里只补监视漏掉的；没变时只比对文件大小与时间。
+const ASSET_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+/// 共享资产目录的监视主题。
+const ASSET_FILES_TOPIC: &str = "hub:assets";
+/// 停笔这么久才对齐，一直在写时最多等 [`FILES_MAX_WAIT`]：存一个 Skill 常是连着写好几个文件。
+const FILES_QUIET: Duration = Duration::from_secs(2);
+const FILES_MAX_WAIT: Duration = Duration::from_secs(10);
+
+type AssetRequest = (sea_orm::DatabaseConnection, Arc<HubSyncEngine>);
+static ASSET_GATE: LazyLock<Arc<SingleFlightGate<AssetRequest>>> =
+    LazyLock::new(|| Arc::new(SingleFlightGate::new()));
+
+/// 后台把本机的专家、提示词、Skill、MCP 与 Hub 对齐（[`crate::hub_assets::sync`]），有变化就通知界面。
+pub(crate) fn spawn_asset_sync(conn: sea_orm::DatabaseConnection, engine: Arc<HubSyncEngine>) {
+    /// 上次告诉界面的共享状态。
+    static SHOWN: Mutex<Option<crate::hub_assets::AssetState>> = Mutex::new(None);
+    ASSET_GATE.trigger((conn, engine), |(conn, engine)| async move {
+        // 权威目录是 BERTH_HOME，不是应用数据目录。
+        let home = crate::platform::paths::berth_home_dir();
+        let synced = match crate::db::service::model_provider_service::hub_links(&conn).await {
+            Ok(providers) => crate::hub_assets::sync(&home, &engine, &providers).await,
+            Err(error) => Err(error.to_string()),
+        };
+        let outcome = synced.unwrap_or_else(|error| {
+            tracing::warn!("[hub_assets] 与 Hub 对齐失败，稍后重试: {error}");
+            Default::default()
+        });
+        if !outcome.published.is_empty() {
+            tracing::info!("[hub_assets] 已更新到 Hub: {}", outcome.published.join(", "));
+        }
+        for backup in &outcome.backups {
+            tracing::info!("[hub_assets] 换掉或删掉的内容备份在 {}", backup.display());
+        }
+        if outcome.more {
+            spawn_asset_sync(conn.clone(), engine.clone());
+        }
+        let state = Some(crate::hub_assets::state(&home, &engine));
+        let mut shown = SHOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if outcome.changed || *shown != state {
+            *shown = state;
+            crate::data_watch::changed(EXPERTS_TOPIC);
+        }
+    });
+}
+
+static PLUGIN_DATA_GATE: LazyLock<Arc<SingleFlightGate<Arc<HubSyncEngine>>>> =
+    LazyLock::new(|| Arc::new(SingleFlightGate::new()));
+
+/// 后台把插件声明共享的数据与 Hub 对齐（[`crate::hub_plugin_data::sync`]）。界面里跑过插件脚本后也来一次；
+/// Agent 从终端里写的由定时对齐发现。
+pub(crate) fn spawn_plugin_data_sync(engine: Arc<HubSyncEngine>) {
+    PLUGIN_DATA_GATE.trigger(engine, |engine| async move {
+        let home = crate::platform::paths::berth_home_dir();
+        let plugins = match crate::rt::spawn_blocking(crate::hub_plugin_data::plugins).await {
+            Ok(plugins) if !plugins.is_empty() => plugins,
+            _ => return,
+        };
+        let outcome = crate::hub_plugin_data::sync(&home, &engine, &plugins).await.unwrap_or_else(|error| {
+            tracing::warn!("[hub_plugin_data] 与 Hub 对齐失败，稍后重试: {error}");
+            Default::default()
+        });
+        if outcome.published > 0 {
+            tracing::info!("[hub_plugin_data] 已更新到 Hub: {} 条", outcome.published);
+        }
+        for backup in &outcome.backups {
+            tracing::info!("[hub_plugin_data] 换掉或删掉的内容备份在 {}", backup.display());
+        }
+        if let Some(first) = outcome.failed.first() {
+            tracing::warn!("[hub_plugin_data] {} 条没有同步，稍后重试；第一条 {first}", outcome.failed.len());
+        }
+        for plugin in outcome.changed {
+            crate::data_watch::changed(&plugin_topic(&plugin));
+        }
+    });
+}
+
+/// 哪些原件没传到 Hub 有变化（`knowledge_file_problems`）。
+const KNOWLEDGE_FILES_TOPIC: &str = "knowledge-files";
+
+static FILE_GATE: LazyLock<Arc<SingleFlightGate<Arc<HubSyncEngine>>>> =
+    LazyLock::new(|| Arc::new(SingleFlightGate::new()));
+
+/// 后台把资料目录里的原件传到 Hub（[`crate::hub_files::publish`]）。
+fn spawn_file_publish(engine: Arc<HubSyncEngine>) {
+    FILE_GATE.trigger(engine, |engine| async move {
+        match crate::hub_files::publish(&crate::platform::paths::knowledge_files_dir(), &engine).await {
+            Ok(None) => {}
+            Ok(Some(outcome)) => {
+                if outcome.published + outcome.removed > 0 {
+                    tracing::info!("[hub_files] 原件传到 Hub {} 个，删掉 {} 个", outcome.published, outcome.removed);
+                }
+                let first = outcome.problems.iter().next().map(|(path, reason)| format!("{path}: {reason}"));
+                if crate::hub_files::remember(outcome.problems) {
+                    if let Some(first) = first {
+                        tracing::warn!("[hub_files] 有原件没传到 Hub，如 {first}");
+                    }
+                    crate::data_watch::changed(KNOWLEDGE_FILES_TOPIC);
+                }
+            }
+            Err(error) => tracing::warn!("[hub_files] 原件没有对齐，稍后继续: {error}"),
+        }
+    });
+}
+
+async fn knowledge_file_problems_core(
+    engine: &HubSyncEngine,
+) -> Result<std::collections::BTreeMap<String, String>, HubSyncCommandError> {
+    Ok(crate::hub_files::problems(engine))
+}
+
+async fn fetch_knowledge_file(core: &crate::Core, node_id: &str, path: &str) -> Result<Option<PathBuf>, HubSyncCommandError> {
+    crate::hub_files::fetch(&core.data_dir, &core.hub_sync, node_id, path)
+        .await
+        .map_err(|message| HubSyncCommandError { code: "transfer_failed", message })
+}
+
+/// 登记要监视的目录；重复登记无副作用，目录被整个换掉后靠定时对齐重新登记。
+async fn watch_files() {
+    let _ = crate::rt::spawn_blocking(|| {
+        let home = crate::platform::paths::berth_home_dir();
+        for dir in crate::hub_assets::dirs(&home) {
+            crate::data_watch::watch(&dir, ASSET_FILES_TOPIC);
+        }
+        for plugin in crate::hub_plugin_data::plugins() {
+            // 与插件页面读数据时登记的是同一个目录、同一个主题。
+            crate::data_watch::watch(&home.join("state").join(&plugin.id), &plugin_topic(&plugin.id));
+        }
+    })
+    .await;
+}
+
+fn plugin_topic(plugin: &str) -> String {
+    format!("plugin:{plugin}")
+}
+
+/// 等到有共享的文件改动并停笔，返回 `(资产, 插件数据)` 各有没有动过；通道关了返回 `None`。
+async fn next_file_changes(
+    changes: &mut tokio::sync::broadcast::Receiver<BTreeSet<String>>,
+) -> Option<(bool, bool)> {
+    use tokio::sync::broadcast::error::RecvError;
+    let (mut assets, mut plugin_data) = (false, false);
+    let mut deadline = None;
+    loop {
+        let received = match deadline {
+            None => changes.recv().await,
+            Some(end) => {
+                let until = (tokio::time::Instant::now() + FILES_QUIET).min(end);
+                match tokio::time::timeout_at(until, changes.recv()).await {
+                    Ok(received) => received,
+                    Err(_) => return Some((assets, plugin_data)),
+                }
+            }
+        };
+        let (asset, data) = match received {
+            Ok(topics) => (
+                topics.contains(ASSET_FILES_TOPIC),
+                topics.iter().any(|topic| topic.starts_with("plugin:")),
+            ),
+            Err(RecvError::Lagged(_)) => (true, true),
+            Err(RecvError::Closed) => return None,
+        };
+        if asset || data {
+            assets |= asset;
+            plugin_data |= data;
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + FILES_MAX_WAIT);
+        }
+    }
+}
+
+/// 编辑器、Agent、命令行直接改了共享的文件：停笔后马上对齐，不等定时那一轮。
+/// 对齐自己写的文件也会触发一轮，那一轮没有差别，到此为止。
+fn spawn_file_watch(conn: sea_orm::DatabaseConnection, engine: Arc<HubSyncEngine>) {
+    let mut changes = crate::data_watch::subscribe();
+    crate::rt::spawn(async move {
+        while let Some((assets, plugin_data)) = next_file_changes(&mut changes).await {
+            if assets {
+                spawn_asset_sync(conn.clone(), engine.clone());
+            }
+            if plugin_data {
+                spawn_plugin_data_sync(engine.clone());
+            }
+        }
+    });
+}
+
+/// 定时对齐：补上文件监视漏掉的和前面没成功的；插件提交后没有文件变动，靠这里发现。
+fn spawn_periodic_sync(
+    conn: sea_orm::DatabaseConnection,
+    data_dir: PathBuf,
+    engine: Arc<HubSyncEngine>,
+    emitter: EventEmitter,
+) {
+    crate::rt::spawn(async move {
+        for round in 0u64.. {
+            watch_files().await;
+            if round > 0 {
+                spawn_plugin_sync(engine.clone());
+            }
+            spawn_asset_sync(conn.clone(), engine.clone());
+            spawn_plugin_data_sync(engine.clone());
+            spawn_file_publish(engine.clone());
+            // 服务商与设置改动时已直接写 Hub，这里只管重试，不用那么勤。
+            if round % 5 == 4 {
+                spawn_reconcile_task(
+                    conn.clone(),
+                    data_dir.clone(),
+                    engine.clone(),
+                    Some(emitter.clone()),
+                );
+            }
+            tokio::time::sleep(ASSET_SCAN_INTERVAL).await;
+        }
+    });
+}
+
+async fn assets_state_core(
+    engine: &HubSyncEngine,
+) -> Result<crate::hub_assets::AssetState, HubSyncCommandError> {
+    Ok(crate::hub_assets::state(&crate::platform::paths::berth_home_dir(), engine))
 }
 
 /// 异步触发一次本机项目自动对齐到 Hub（不阻塞调用方，离线或未配置时静默跳过）。
@@ -309,13 +637,15 @@ async fn run_reconcile_once(req: ReconcileRequest) {
     if let Err(err) = reconcile_local_device_projects(&conn, &data_dir, &engine).await {
         tracing::debug!("[hub_sync] 本机项目自动对齐跳过或失败: {err}");
     }
-    // 专家、提示词、Skills 的权威目录是 BERTH_HOME，不是应用数据目录
-    reconcile_local_hub_assets(&crate::platform::paths::berth_home_dir(), &engine).await;
     if let Some(emitter) = emitter {
         if let Err(err) =
             crate::model_provider::hub_sync::reconcile(&conn, &data_dir, &engine, &emitter).await
         {
             tracing::debug!("[hub_sync] 共享模型服务商自动对齐跳过或失败: {err}");
+        }
+        // 订阅按服务商对应，排在服务商后面。
+        if let Err(err) = crate::hub_settings::reconcile(&conn, &engine, &emitter).await {
+            tracing::warn!("[hub_settings] 与 Hub 对齐失败，稍后重试: {err}");
         }
     }
 }
@@ -737,445 +1067,6 @@ fn unix_now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-// ─── provider 加密同步契约（信任设备端到端加密，各设备直连模型厂商） ────
-
-const PROVIDER_ENVELOPE_VERSION: u8 = 1;
-const PROVIDER_ENVELOPE_ALG: &str = "aes-256-gcm";
-const PROVIDER_ENVELOPE_KDF: &str = "argon2id";
-
-/// `provider` 轻量目录元数据（随增量流推送，严禁包含任何密钥、token 或认证头）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedProviderMeta {
-    /// 服务商显示名。
-    pub name: String,
-    /// 服务商类型（如 `openai` / `anthropic` / `custom`）。
-    pub provider_type: String,
-    /// 仅公开端点 URL（已剥离任何内嵌凭据与 query 参数）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    /// 可用模型列表。
-    #[serde(default)]
-    pub models: Vec<String>,
-    /// 是否启用。
-    pub enabled: bool,
-    /// 更新时间戳（Unix 毫秒）。
-    pub updated_at: i64,
-}
-
-/// `provider` 加密信封内部明文载荷（仅存在 AEAD 密文中，绝不以明文进入目录流、Hub 正文或日志）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedProviderSecretPayload {
-    /// 服务商显示名。
-    pub name: String,
-    /// 服务商类型。
-    pub provider_type: String,
-    /// 完整直连端点 URL（各设备直连模型厂商，Hub 不转发模型请求流量）。
-    pub base_url: String,
-    /// 服务商 API Key（同步到本地后经 `keyring_store` 存储）。
-    pub api_key: String,
-    /// 可用模型列表。
-    #[serde(default)]
-    pub models: Vec<String>,
-    /// 可选自定义认证头（仅存在密文中）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_headers: Option<BTreeMap<String, String>>,
-    /// 可选官网地址。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub website: Option<String>,
-    /// 可选 Agent 类型归属（空串表示全局档案）。
-    #[serde(default)]
-    pub agent_type: String,
-    /// 是否启用。
-    pub enabled: bool,
-}
-
-/// 存入 Hub `provider` `body` 的 AEAD 加密信封。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EncryptedProviderEnvelope {
-    /// 信封协议版本（当前为 `1`）。
-    pub v: u8,
-    /// 对称认证加密算法（`aes-256-gcm`）。
-    pub alg: String,
-    /// 密钥派生算法（`argon2id`）。
-    pub kdf: String,
-    /// 每条独立的 16 字节随机盐（Base64）。
-    pub salt: String,
-    /// 每条独立的 12 字节随机 Nonce（Base64）。
-    pub nonce: String,
-    /// AES-256-GCM 密文与认证标签（Base64）。
-    pub ciphertext: String,
-}
-
-/// 同步并解密应用到本机后的脱敏回执（绝不返回明文 `apiKey`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppliedSharedProvider {
-    /// 本机落库的服务商档案 ID。
-    pub local_provider_id: i32,
-    /// Hub 共享服务商 ID。
-    pub shared_id: String,
-    /// 服务商显示名。
-    pub name: String,
-    /// 脱敏公开端点 URL。
-    pub base_url: Option<String>,
-    /// 是否命中本地有界缓存。
-    pub from_cache: bool,
-    /// 是否命中服务端 `304 Not Modified`。
-    pub not_modified: bool,
-}
-
-/// 清洗服务商公开端点 URL：剥离内嵌 `user:pass@` 凭据与 `?query` 参数，仅保留公开基址。
-pub fn sanitize_provider_base_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (scheme, rest) = trimmed.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
-    let (authority, path) = match without_query.find('/') {
-        Some(idx) => (&without_query[..idx], &without_query[idx..]),
-        None => (without_query, ""),
-    };
-    let clean_host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host)
-        .trim();
-    if clean_host.is_empty() {
-        return None;
-    }
-    let clean_path = path.trim_end_matches('/');
-    Some(format!(
-        "{}://{}{}",
-        scheme.to_ascii_lowercase(),
-        clean_host,
-        clean_path
-    ))
-}
-
-fn provider_aad(shared_id: &str) -> Vec<u8> {
-    format!("berth:hub-sync:provider:{shared_id}").into_bytes()
-}
-
-fn derive_provider_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
-    if passphrase.trim().is_empty() {
-        return Err("共享同步口令不能为空".into());
-    }
-    let mut key = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|err| format!("派生服务商加密密钥失败: {err}"))?;
-    Ok(key)
-}
-
-/// 使用共享口令将服务商敏感载荷加密为 AEAD 信封（绑定 `shared_id` 作为 AAD 防跨条重放与篡改）。
-pub fn encrypt_provider_payload(
-    shared_id: &str,
-    passphrase: &str,
-    payload: &SharedProviderSecretPayload,
-) -> Result<EncryptedProviderEnvelope, String> {
-    let plaintext = serde_json::to_vec(payload).map_err(|err| format!("序列化服务商载荷失败: {err}"))?;
-    let mut salt = [0u8; 16];
-    let mut nonce_bytes = [0u8; 12];
-    let mut rng = rand::thread_rng();
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce_bytes);
-
-    let key = derive_provider_key(passphrase, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|err| format!("初始化 AES-256-GCM 失败: {err}"))?;
-    let aad = provider_aad(shared_id);
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &plaintext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| "加密服务商载荷失败".to_string())?;
-
-    Ok(EncryptedProviderEnvelope {
-        v: PROVIDER_ENVELOPE_VERSION,
-        alg: PROVIDER_ENVELOPE_ALG.to_owned(),
-        kdf: PROVIDER_ENVELOPE_KDF.to_owned(),
-        salt: BASE64_STANDARD.encode(salt),
-        nonce: BASE64_STANDARD.encode(nonce_bytes),
-        ciphertext: BASE64_STANDARD.encode(ciphertext),
-    })
-}
-
-/// 校验并解密服务商 AEAD 信封；错误口令、密文篡改或 `shared_id` 不匹配均立即拒绝。
-pub fn decrypt_provider_payload(
-    shared_id: &str,
-    passphrase: &str,
-    envelope: &EncryptedProviderEnvelope,
-) -> Result<SharedProviderSecretPayload, String> {
-    if envelope.v != PROVIDER_ENVELOPE_VERSION
-        || envelope.alg != PROVIDER_ENVELOPE_ALG
-        || envelope.kdf != PROVIDER_ENVELOPE_KDF
-    {
-        return Err("不支持的服务商加密信封版本或算法".into());
-    }
-    let salt = BASE64_STANDARD
-        .decode(&envelope.salt)
-        .map_err(|_| "服务商加密信封 salt 解码失败".to_string())?;
-    let nonce_bytes = BASE64_STANDARD
-        .decode(&envelope.nonce)
-        .map_err(|_| "服务商加密信封 nonce 解码失败".to_string())?;
-    if nonce_bytes.len() != 12 {
-        return Err("服务商加密信封 nonce 长度非法".into());
-    }
-    let ciphertext = BASE64_STANDARD
-        .decode(&envelope.ciphertext)
-        .map_err(|_| "服务商加密信封 ciphertext 解码失败".to_string())?;
-
-    let key = derive_provider_key(passphrase, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|err| format!("初始化 AES-256-GCM 失败: {err}"))?;
-    let aad = provider_aad(shared_id);
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| "服务商配置解密失败（口令错误或密文已损坏）".to_string())?;
-
-    serde_json::from_slice(&plaintext).map_err(|err| format!("解析解密后的服务商配置失败: {err}"))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn publish_provider_core(
-    db: &AppDatabase,
-    engine: &HubSyncEngine,
-    provider_id: i32,
-    passphrase: String,
-    shared_id: Option<String>,
-    base_rev: Option<u64>,
-    provider_type: Option<String>,
-    models: Option<Vec<String>>,
-    enabled: Option<bool>,
-) -> Result<HubSyncWriteResult, HubSyncCommandError> {
-    let row = model_provider_service::get_by_id(&db.conn, provider_id)
-        .await
-        .map_err(|err| HubSyncCommandError {
-            code: "hub_error",
-            message: format!("读取本机服务商失败: {err}"),
-        })?
-        .ok_or_else(|| HubSyncCommandError {
-            code: "hub_error",
-            message: format!("未找到本机服务商 ID={provider_id}"),
-        })?;
-
-    let api_key = crate::model_provider::secrets::load_api_key(&db.conn, &row)
-        .await
-        .map_err(|err| HubSyncCommandError {
-            code: "hub_error",
-            message: format!("读取本机服务商凭据失败: {err}"),
-        })?;
-
-    // 首次发布生成全局唯一 UUID 共享 ID 且固定 base_rev=0，绝不用本机自增行号避免跨设备覆盖；
-    // 显式更新已有共享条目时必须传入调用方看到的 base_rev，绝不偷偷读取目录最新版本覆盖。
-    let explicit_shared_id = shared_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let (item_id, resolved_base_rev) = match explicit_shared_id {
-        Some(id) => {
-            let rev = base_rev.ok_or_else(|| HubSyncCommandError {
-                code: "hub_error",
-                message: "更新已有共享服务商时必须显式提供 baseRev".into(),
-            })?;
-            (id, rev)
-        }
-        None => (format!("provider_{}", uuid::Uuid::new_v4()), 0),
-    };
-    let resolved_type = provider_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| row.kind.clone());
-    let resolved_models = models.unwrap_or_else(|| {
-        row.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|m| vec![m.to_owned()])
-            .unwrap_or_default()
-    });
-    let resolved_enabled = enabled.unwrap_or(true);
-
-    let meta = SharedProviderMeta {
-        name: row.name.clone(),
-        provider_type: resolved_type.clone(),
-        base_url: sanitize_provider_base_url(&row.api_url),
-        models: resolved_models.clone(),
-        enabled: resolved_enabled,
-        updated_at: unix_now_millis(),
-    };
-    let secret_payload = SharedProviderSecretPayload {
-        name: row.name,
-        provider_type: resolved_type,
-        base_url: row.api_url,
-        api_key,
-        models: resolved_models,
-        custom_headers: None,
-        website: row.website,
-        agent_type: row.agent_type,
-        enabled: resolved_enabled,
-    };
-
-    // Argon2id 密钥派生属 CPU 密集型计算，迁入阻塞线程池避免卡住 Tokio worker。
-    let item_id_for_enc = item_id.clone();
-    let envelope = crate::rt::spawn_blocking(move || {
-        encrypt_provider_payload(&item_id_for_enc, &passphrase, &secret_payload)
-    })
-    .await
-    .map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("加密服务商载荷任务失败: {err}"),
-    })?
-    .map_err(|message| HubSyncCommandError {
-        code: "hub_error",
-        message,
-    })?;
-
-    let meta_val = serde_json::to_value(&meta).map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("序列化 provider meta 失败: {err}"),
-    })?;
-    let body_val = serde_json::to_value(&envelope).map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("序列化 provider 加密信封失败: {err}"),
-    })?;
-
-    engine
-        .put_item(
-            SyncKind::Provider,
-            &item_id,
-            resolved_base_rev,
-            meta_val,
-            body_val,
-        )
-        .await
-        .map_err(Into::into)
-}
-
-async fn apply_provider_core(
-    db: &AppDatabase,
-    emitter: &EventEmitter,
-    engine: &HubSyncEngine,
-    id: String,
-    passphrase: String,
-    local_provider_id: Option<i32>,
-) -> Result<AppliedSharedProvider, HubSyncCommandError> {
-    let read = engine.get_item(SyncKind::Provider, &id).await?;
-    let Some(item) = read.item.filter(|i| !i.deleted) else {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("Hub 上不存在服务商配置 `{id}`"),
-        });
-    };
-
-    let envelope: EncryptedProviderEnvelope =
-        serde_json::from_value(item.body).map_err(|err| HubSyncCommandError {
-            code: "hub_error",
-            message: format!("解析服务商加密信封失败: {err}"),
-        })?;
-    // Argon2id 密钥派生属 CPU 密集型计算，迁入阻塞线程池避免卡住 Tokio worker。
-    let id_for_dec = id.clone();
-    let payload = crate::rt::spawn_blocking(move || {
-        decrypt_provider_payload(&id_for_dec, &passphrase, &envelope)
-    })
-    .await
-    .map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("解密服务商载荷任务失败: {err}"),
-    })?
-    .map_err(|message| HubSyncCommandError {
-        code: "hub_error",
-        message,
-    })?;
-
-    let primary_model = payload.models.first().cloned();
-    let saved = if let Some(existing_id) = local_provider_id {
-        update_model_provider_core(
-            db,
-            existing_id,
-            Some(payload.name.clone()),
-            Some(payload.base_url.clone()),
-            Some(payload.api_key),
-            Some(payload.agent_type),
-            primary_model,
-            payload.website,
-            None,
-            None,
-            Some("custom".to_owned()),
-            None,
-            emitter,
-        )
-        .await
-    } else {
-        create_model_provider_core(
-            db,
-            payload.name.clone(),
-            payload.base_url.clone(),
-            payload.api_key,
-            payload.agent_type,
-            primary_model,
-            payload.website,
-            None,
-            Some("custom".to_owned()),
-            None,
-            None,
-        )
-        .await
-    }
-    .map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("写入本机服务商配置失败: {}", err.message),
-    })?;
-
-    Ok(AppliedSharedProvider {
-        local_provider_id: saved.id,
-        shared_id: id,
-        name: saved.name,
-        base_url: sanitize_provider_base_url(&saved.api_url),
-        from_cache: read.from_cache,
-        not_modified: read.not_modified,
-    })
-}
-
-async fn delete_provider_core(
-    engine: &HubSyncEngine,
-    id: String,
-    base_rev: Option<u64>,
-) -> Result<HubSyncWriteResult, HubSyncCommandError> {
-    let resolved_rev = base_rev.unwrap_or_else(|| {
-        engine
-            .list_catalog(Some(SyncKind::Provider))
-            .into_iter()
-            .find(|h| h.id == id)
-            .map(|h| h.revision)
-            .unwrap_or(0)
-    });
-    // 仅软删除 Hub 共享记录，绝不删除本机已导入的服务商档案或密钥。
-    engine
-        .delete_item(SyncKind::Provider, &id, resolved_rev)
-        .await
-        .map_err(Into::into)
-}
-
 /// 盘点或幂等导入空间知识和个人待办到 Hub。
 /// 绝不修改或删除任何本地原文件，`dry_run = true` 时零写入。
 pub async fn import_local_assets_core(
@@ -1226,1019 +1117,6 @@ async fn set_folder_shared_core(
     Ok(ids.into_iter().collect())
 }
 
-// ── 专家 / 提示词 / Skills 轻量共享资产 ──────────────────────────────────────
-
-/// 单个 Skill 文件大小上限（256 KiB）与整个 Skill 文本包上限（1 MiB）。
-const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
-const MAX_SKILL_TOTAL_BYTES: usize = 1024 * 1024;
-const MAX_SKILL_FILES: usize = 128;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalExpertAsset {
-    pub id: String,
-    pub name: String,
-    pub prompt: Option<String>,
-    pub skills: Vec<String>,
-    pub content_hash: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalPromptAsset {
-    pub id: String,
-    pub size_bytes: u64,
-    pub content_hash: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalSkillAsset {
-    pub id: String,
-    pub description: Option<String>,
-    pub file_count: usize,
-    pub content_hash: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalHubAssetsSnapshot {
-    pub experts: Vec<LocalExpertAsset>,
-    pub prompts: Vec<LocalPromptAsset>,
-    pub skills: Vec<LocalSkillAsset>,
-    pub mcp: Vec<LocalMcpAsset>,
-}
-
-/// 本机 MCP：`mcp/<id>.json` 加可选的同名脚本目录 `mcp/<id>/`。`content_hash` 为空表示目录不能轻量同步（含二进制或超限）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalMcpAsset {
-    pub id: String,
-    pub content_hash: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublishHubAssetResult {
-    pub write_result: HubSyncWriteResult,
-    pub bundled_skills_published: Vec<String>,
-    pub bundled_skills_skipped: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplyHubAssetResult {
-    pub asset_kind: String,
-    pub id: String,
-    pub written_files: Vec<String>,
-    pub applied_skills: Vec<String>,
-    pub skipped_skills: Vec<String>,
-}
-
-fn validate_asset_id(id: &str) -> Result<&str, HubSyncCommandError> {
-    let trimmed = id.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed.contains("..")
-    {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("无效的资产 ID: {id}"),
-        });
-    }
-    Ok(trimmed)
-}
-
-fn validate_relative_skill_path(rel: &str) -> Result<PathBuf, HubSyncCommandError> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("非法的 Skill 相对路径: {rel}"),
-        });
-    }
-    let mut clean = PathBuf::new();
-    for comp in Path::new(rel).components() {
-        match comp {
-            std::path::Component::Normal(part) => clean.push(part),
-            _ => {
-                return Err(HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("非法的 Skill 相对路径: {rel}"),
-                });
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: "Skill 文件路径不能为空".into(),
-        });
-    }
-    Ok(clean)
-}
-
-fn extract_skill_description(skill_md: &str) -> Option<String> {
-    let trimmed = skill_md.trim_start();
-    if !trimmed.starts_with("---") {
-        return None;
-    }
-    let rest = trimmed.strip_prefix("---")?.trim_start_matches(['\r', '\n']);
-    let end = rest.find("\n---")?;
-    let front = &rest[..end];
-    for line in front.lines() {
-        if let Some(val) = line.trim().strip_prefix("description:") {
-            let desc = val.trim().trim_matches('"').trim_matches('\'').trim();
-            if !desc.is_empty() {
-                return Some(desc.chars().take(160).collect());
-            }
-        }
-    }
-    None
-}
-
-fn collect_skill_text_files(
-    skill_dir: &Path,
-) -> Result<(BTreeMap<String, String>, usize), String> {
-    let collected = collect_text_files(skill_dir, |_| false)?;
-    if collected.0.is_empty() {
-        return Err("Skill 目录为空或无有效文本文件".into());
-    }
-    Ok(collected)
-}
-
-/// 递归收集目录里的纯文本文件（相对路径 → 内容）；`skip` 为 true 的文件名不收录。
-fn collect_text_files(
-    skill_dir: &Path,
-    skip: impl Fn(&str) -> bool,
-) -> Result<(BTreeMap<String, String>, usize), String> {
-    let mut files = BTreeMap::new();
-    let mut total_bytes = 0usize;
-    let mut stack = vec![skill_dir.to_path_buf()];
-
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|err| format!("读取 Skill 目录失败: {err}"))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            // 跳过软链接，防止越界读取宿主机任意文件。
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == ".git"
-                || name_str == "node_modules"
-                || name_str == ".DS_Store"
-                || name_str == "__pycache__"
-            {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !meta.is_file() || skip(&name_str) {
-                continue;
-            }
-            let size = meta.len() as usize;
-            if size > MAX_SKILL_FILE_BYTES {
-                return Err(format!("文件过大（超过 256 KiB）: {name_str}"));
-            }
-            if files.len() >= MAX_SKILL_FILES {
-                return Err(format!("Skill 文件数量超过上限（{MAX_SKILL_FILES}）"));
-            }
-            let raw = std::fs::read(&path)
-                .map_err(|err| format!("读取 Skill 文件失败: {err}"))?;
-            // 仅收录纯 UTF-8 文本文件，拒绝二进制。
-            if raw.contains(&0) {
-                return Err(format!("包含二进制文件，跳过轻量同步: {name_str}"));
-            }
-            let Ok(text) = String::from_utf8(raw) else {
-                return Err(format!("包含非 UTF-8 文件，跳过轻量同步: {name_str}"));
-            };
-            total_bytes = total_bytes.saturating_add(text.len());
-            if total_bytes > MAX_SKILL_TOTAL_BYTES {
-                return Err("Skill 总大小超过 1 MiB 上限".into());
-            }
-            let Ok(rel) = path.strip_prefix(skill_dir) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            files.insert(rel_str, text);
-        }
-    }
-
-    Ok((files, total_bytes))
-}
-
-fn short_sha256_hex(hasher: Sha256) -> String {
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn hash_prompt_asset(markdown: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(markdown.as_bytes());
-    short_sha256_hex(hasher)
-}
-
-fn hash_expert_asset(config: &Value, prompt_markdown: Option<&str>) -> String {
-    let mut hasher = Sha256::new();
-    let canonical = serde_json::to_string(config).unwrap_or_default();
-    hasher.update(canonical.as_bytes());
-    hasher.update([0]);
-    if let Some(md) = prompt_markdown {
-        hasher.update(md.as_bytes());
-    }
-    short_sha256_hex(hasher)
-}
-
-fn hash_skill_files(files: &BTreeMap<String, String>) -> String {
-    let mut hasher = Sha256::new();
-    for (rel, text) in files {
-        hasher.update(rel.as_bytes());
-        hasher.update([0]);
-        hasher.update(text.as_bytes());
-        hasher.update([0]);
-    }
-    short_sha256_hex(hasher)
-}
-
-/// MCP 脚本目录里的运行产物（调用日志等）一直在变，不随配置同步。
-// ponytail: 按扩展名排除运行日志；MCP 有别的运行数据再加，或改成目录里声明同步清单。
-fn is_mcp_runtime_file(name: &str) -> bool {
-    name.ends_with(".jsonl") || name.ends_with(".log") || name.ends_with(".pyc")
-}
-
-/// 读本机 MCP：配置 JSON 与同名目录的文本文件（目录可没有）。
-fn collect_mcp(home: &Path, id: &str) -> Result<(Value, BTreeMap<String, String>), String> {
-    let raw = std::fs::read_to_string(home.join("mcp").join(format!("{id}.json")))
-        .map_err(|err| format!("读取本机 MCP 失败: {err}"))?;
-    let config: Value =
-        serde_json::from_str(&raw).map_err(|err| format!("解析本机 MCP 失败: {err}"))?;
-    let dir = home.join("mcp").join(id);
-    let files = if dir.is_dir() {
-        collect_text_files(&dir, is_mcp_runtime_file)?.0
-    } else {
-        BTreeMap::new()
-    };
-    Ok((config, files))
-}
-
-fn hash_mcp_asset(config: &Value, files: &BTreeMap<String, String>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(serde_json::to_string(config).unwrap_or_default().as_bytes());
-    hasher.update([0]);
-    for (rel, text) in files {
-        hasher.update(rel.as_bytes());
-        hasher.update([0]);
-        hasher.update(text.as_bytes());
-        hasher.update([0]);
-    }
-    short_sha256_hex(hasher)
-}
-
-async fn publish_single_mcp_to_hub(
-    home: &Path,
-    engine: &HubSyncEngine,
-    mcp_id: &str,
-    explicit_base_rev: Option<u64>,
-) -> Result<HubSyncWriteResult, HubSyncCommandError> {
-    let id = validate_asset_id(mcp_id)?;
-    let (config, files) = collect_mcp(home, id).map_err(|message| HubSyncCommandError {
-        code: "hub_error",
-        message,
-    })?;
-    let kind = SyncKind::Custom("mcp".into());
-    let base_rev = resolve_base_rev(engine, &kind, id, explicit_base_rev);
-    let meta = json!({
-        "name": id,
-        "fileCount": files.len(),
-        "contentHash": hash_mcp_asset(&config, &files),
-    });
-    // 私人组网 Hub 可信：配置原样上传（含密钥），与模型服务商同一信任模型。
-    let body = json!({ "config": config, "files": files });
-    engine
-        .put_item(kind, id, base_rev, meta, body)
-        .await
-        .map_err(Into::into)
-}
-
-async fn apply_single_mcp_from_hub(
-    home: &Path,
-    engine: &HubSyncEngine,
-    mcp_id: &str,
-) -> Result<Vec<String>, HubSyncCommandError> {
-    let clean_id = validate_asset_id(mcp_id)?;
-    let read = engine.get_item(SyncKind::Custom("mcp".into()), clean_id).await?;
-    let Some(item) = read.item else {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("Hub 上未找到 MCP: {clean_id}"),
-        });
-    };
-    let Some(config) = item.body.get("config").filter(|value| value.is_object()) else {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("Hub MCP 数据格式无效: {clean_id}"),
-        });
-    };
-    let mut written = Vec::new();
-    let dir = home.join("mcp").join(clean_id);
-    if let Some(files) = item.body.get("files").and_then(Value::as_object) {
-        for (rel_path, content) in files {
-            let safe_rel = validate_relative_skill_path(rel_path)?;
-            let Some(text) = content.as_str() else {
-                continue;
-            };
-            write_file_atomic(&dir.join(&safe_rel), text.as_bytes())?;
-            written.push(format!("mcp/{clean_id}/{rel_path}"));
-        }
-    }
-    // 脚本先落盘、配置最后写：配置出现时它引用的脚本已经在了。
-    let json = serde_json::to_vec_pretty(config).map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("序列化 MCP 配置失败: {err}"),
-    })?;
-    write_file_atomic(&home.join("mcp").join(format!("{clean_id}.json")), &json)?;
-    written.push(format!("mcp/{clean_id}.json"));
-    Ok(written)
-}
-
-fn sync_kind_for_asset(asset_kind: &str) -> Result<SyncKind, HubSyncCommandError> {
-    match asset_kind {
-        "expert" => Ok(SyncKind::Expert),
-        "prompt" => Ok(SyncKind::Custom("prompt".into())),
-        "skill" => Ok(SyncKind::Custom("skill".into())),
-        "mcp" => Ok(SyncKind::Custom("mcp".into())),
-        other => Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("不支持的资产类型: {other}"),
-        }),
-    }
-}
-
-fn resolve_base_rev(engine: &HubSyncEngine, kind: &SyncKind, id: &str, explicit: Option<u64>) -> u64 {
-    if let Some(rev) = explicit {
-        return rev;
-    }
-    engine
-        .list_catalog(Some(kind.clone()))
-        .into_iter()
-        .find(|item| item.id == id)
-        .map(|item| item.revision)
-        .unwrap_or(0)
-}
-
-fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), HubSyncCommandError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| HubSyncCommandError {
-            code: "hub_error",
-            message: format!("创建目录失败: {err}"),
-        })?;
-    }
-    let tmp = path.with_extension("berth-hub-tmp");
-    std::fs::write(&tmp, content).map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("写入临时文件失败: {err}"),
-    })?;
-    std::fs::rename(&tmp, path).map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("替换目标文件失败: {err}"),
-    })?;
-    Ok(())
-}
-
-/// 扫描本机 `<home>`（BERTH_HOME）下的专家、提示词与 Skills 轻量摘要（不读大正文）。
-pub async fn list_local_assets_core(
-    home: &Path,
-) -> Result<LocalHubAssetsSnapshot, HubSyncCommandError> {
-    let base = home.to_path_buf();
-    crate::rt::spawn_blocking(move || {
-        let mut snapshot = LocalHubAssetsSnapshot::default();
-
-        // 1. 专家：experts/*.json
-        let experts_dir = base.join("experts");
-        if let Ok(entries) = std::fs::read_dir(&experts_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let Ok(raw) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                let name = val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(stem)
-                    .to_string();
-                let prompt = val
-                    .get("prompt")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let skills = val
-                    .get("skills")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let prompt_md = prompt
-                    .as_deref()
-                    .filter(|pname| validate_asset_id(pname).is_ok())
-                    .and_then(|pname| {
-                        std::fs::read_to_string(base.join("prompts").join(format!("{pname}.md")))
-                            .ok()
-                    });
-                let content_hash = hash_expert_asset(&val, prompt_md.as_deref());
-                snapshot.experts.push(LocalExpertAsset {
-                    id: stem.to_string(),
-                    name,
-                    prompt,
-                    skills,
-                    content_hash,
-                });
-            }
-            snapshot.experts.sort_by(|a, b| a.id.cmp(&b.id));
-        }
-
-        // 2. 提示词：prompts/*.md
-        let prompts_dir = base.join("prompts");
-        if let Ok(entries) = std::fs::read_dir(&prompts_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let markdown = std::fs::read_to_string(&path).unwrap_or_default();
-                let size_bytes = markdown.len() as u64;
-                let content_hash = hash_prompt_asset(&markdown);
-                snapshot.prompts.push(LocalPromptAsset {
-                    id: stem.to_string(),
-                    size_bytes,
-                    content_hash,
-                });
-            }
-            snapshot.prompts.sort_by(|a, b| a.id.cmp(&b.id));
-        }
-
-        // 3. Skills：skills/*/
-        let skills_dir = base.join("skills");
-        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    continue;
-                }
-                let id = entry.file_name().to_string_lossy().to_string();
-                if id.starts_with('.') {
-                    continue;
-                }
-                let (description, file_count, content_hash) =
-                    match collect_skill_text_files(&path) {
-                        Ok((files, _)) => (
-                            files
-                                .get("SKILL.md")
-                                .and_then(|content| extract_skill_description(content)),
-                            files.len(),
-                            Some(hash_skill_files(&files)),
-                        ),
-                        Err(_) => {
-                            let desc = std::fs::read_to_string(path.join("SKILL.md"))
-                                .ok()
-                                .and_then(|content| extract_skill_description(&content));
-                            let count = std::fs::read_dir(&path)
-                                .map(|iter| iter.flatten().count())
-                                .unwrap_or(0);
-                            (desc, count, None)
-                        }
-                    };
-                snapshot.skills.push(LocalSkillAsset {
-                    id,
-                    description,
-                    file_count,
-                    content_hash,
-                });
-            }
-            snapshot.skills.sort_by(|a, b| a.id.cmp(&b.id));
-        }
-
-        // 4. MCP：mcp/*.json（同名目录随配置一起算）
-        if let Ok(entries) = std::fs::read_dir(base.join("mcp")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if validate_asset_id(id).is_err() {
-                    continue;
-                }
-                let content_hash = collect_mcp(&base, id)
-                    .ok()
-                    .map(|(config, files)| hash_mcp_asset(&config, &files));
-                snapshot.mcp.push(LocalMcpAsset {
-                    id: id.to_string(),
-                    content_hash,
-                });
-            }
-            snapshot.mcp.sort_by(|a, b| a.id.cmp(&b.id));
-        }
-
-        snapshot
-    })
-    .await
-    .map_err(|err| HubSyncCommandError {
-        code: "hub_error",
-        message: format!("扫描本机轻资产失败: {err}"),
-    })
-}
-
-async fn publish_single_skill_to_hub(
-    home: &Path,
-    engine: &HubSyncEngine,
-    skill_id: &str,
-    explicit_base_rev: Option<u64>,
-) -> Result<HubSyncWriteResult, HubSyncCommandError> {
-    let id = validate_asset_id(skill_id)?;
-    let skill_dir = home.join("skills").join(id);
-    if !skill_dir.is_dir() {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("本机未找到 Skill: {id}"),
-        });
-    }
-    let (files, total_bytes) = collect_skill_text_files(&skill_dir).map_err(|message| {
-        HubSyncCommandError {
-            code: "hub_error",
-            message,
-        }
-    })?;
-    let description = files
-        .get("SKILL.md")
-        .and_then(|content| extract_skill_description(content));
-    let content_hash = hash_skill_files(&files);
-    let kind = SyncKind::Custom("skill".into());
-    let base_rev = resolve_base_rev(engine, &kind, id, explicit_base_rev);
-    let meta = json!({
-        "name": id,
-        "description": description,
-        "fileCount": files.len(),
-        "totalBytes": total_bytes,
-        "contentHash": content_hash,
-    });
-    let body = json!({
-        "files": files,
-    });
-    engine
-        .put_item(kind, id, base_rev, meta, body)
-        .await
-        .map_err(Into::into)
-}
-
-/// 将本机专家（含其提示词及可选关联 Skills）、独立提示词或指定 Skill 发布到 Hub。
-pub async fn publish_asset_core(
-    home: &Path,
-    engine: &HubSyncEngine,
-    asset_kind: String,
-    id: String,
-    base_rev: Option<u64>,
-    include_skills: bool,
-) -> Result<PublishHubAssetResult, HubSyncCommandError> {
-    let clean_id = validate_asset_id(&id)?.to_string();
-    let kind = sync_kind_for_asset(&asset_kind)?;
-
-    match asset_kind.as_str() {
-        "expert" => {
-            let expert_path = home.join("experts").join(format!("{clean_id}.json"));
-            let raw = std::fs::read_to_string(&expert_path).map_err(|err| HubSyncCommandError {
-                code: "hub_error",
-                message: format!("读取本机专家配置失败: {err}"),
-            })?;
-            let config: Value = serde_json::from_str(&raw).map_err(|err| HubSyncCommandError {
-                code: "hub_error",
-                message: format!("解析本机专家配置失败: {err}"),
-            })?;
-            let name = config
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&clean_id)
-                .to_string();
-            let prompt_name = config
-                .get("prompt")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let prompt_markdown = match prompt_name.as_deref() {
-                Some(pname) if validate_asset_id(pname).is_ok() => {
-                    let ppath = home.join("prompts").join(format!("{pname}.md"));
-                    std::fs::read_to_string(&ppath).ok()
-                }
-                _ => None,
-            };
-            let skills: Vec<String> = config
-                .get("skills")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let mut bundled_published = Vec::new();
-            let mut bundled_skipped = Vec::new();
-            if include_skills {
-                for skill_id in &skills {
-                    match publish_single_skill_to_hub(home, engine, skill_id, None).await {
-                        Ok(HubSyncWriteResult::Applied { .. }) => {
-                            bundled_published.push(skill_id.clone());
-                        }
-                        Ok(HubSyncWriteResult::Conflict { .. }) | Err(_) => {
-                            bundled_skipped.push(skill_id.clone());
-                        }
-                    }
-                }
-            }
-
-            let content_hash = hash_expert_asset(&config, prompt_markdown.as_deref());
-            let resolved_rev = resolve_base_rev(engine, &kind, &clean_id, base_rev);
-            let meta = json!({
-                "name": name,
-                "prompt": prompt_name,
-                "hasPrompt": prompt_markdown.is_some(),
-                "skills": skills,
-                "contentHash": content_hash,
-            });
-            let body = json!({
-                "config": config,
-                "promptName": prompt_name,
-                "promptMarkdown": prompt_markdown,
-            });
-            let write_result = engine
-                .put_item(kind, &clean_id, resolved_rev, meta, body)
-                .await?;
-            Ok(PublishHubAssetResult {
-                write_result,
-                bundled_skills_published: bundled_published,
-                bundled_skills_skipped: bundled_skipped,
-            })
-        }
-        "prompt" => {
-            let prompt_path = home.join("prompts").join(format!("{clean_id}.md"));
-            let markdown =
-                std::fs::read_to_string(&prompt_path).map_err(|err| HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("读取本机提示词失败: {err}"),
-                })?;
-            let content_hash = hash_prompt_asset(&markdown);
-            let resolved_rev = resolve_base_rev(engine, &kind, &clean_id, base_rev);
-            let meta = json!({
-                "name": clean_id,
-                "sizeBytes": markdown.len(),
-                "contentHash": content_hash,
-            });
-            let body = json!({
-                "markdown": markdown,
-            });
-            let write_result = engine
-                .put_item(kind, &clean_id, resolved_rev, meta, body)
-                .await?;
-            Ok(PublishHubAssetResult {
-                write_result,
-                bundled_skills_published: Vec::new(),
-                bundled_skills_skipped: Vec::new(),
-            })
-        }
-        "skill" | "mcp" => {
-            let write_result = if asset_kind == "mcp" {
-                publish_single_mcp_to_hub(home, engine, &clean_id, base_rev).await?
-            } else {
-                publish_single_skill_to_hub(home, engine, &clean_id, base_rev).await?
-            };
-            Ok(PublishHubAssetResult {
-                write_result,
-                bundled_skills_published: Vec::new(),
-                bundled_skills_skipped: Vec::new(),
-            })
-        }
-        _ => Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("不支持的资产类型: {asset_kind}"),
-        }),
-    }
-}
-
-/// 接入 Hub 并在线时，自动将本机独有（Hub 上尚不存在）的专家、提示词、轻量 Skills 与 MCP 登记到 Hub。
-/// - Hub 已有同名条目时绝不静默覆盖（哪怕内容 hash 不同），留给前端通过 `contentHash` 提示差异由用户决定。
-pub async fn reconcile_local_hub_assets(home: &Path, engine: &HubSyncEngine) {
-    let status = engine.status();
-    if !status.configured || !status.online {
-        return;
-    }
-    let Ok(local) = list_local_assets_core(home).await else {
-        return;
-    };
-
-    let existing_prompts: std::collections::HashSet<String> = engine
-        .list_catalog(Some(SyncKind::Custom("prompt".into())))
-        .into_iter()
-        .filter(|h| !h.deleted)
-        .map(|h| h.id)
-        .collect();
-    for item in &local.prompts {
-        if existing_prompts.contains(&item.id) {
-            continue;
-        }
-        let _ = publish_asset_core(
-            home,
-            engine,
-            "prompt".into(),
-            item.id.clone(),
-            None,
-            false,
-        )
-        .await;
-    }
-
-    let existing_skills: std::collections::HashSet<String> = engine
-        .list_catalog(Some(SyncKind::Custom("skill".into())))
-        .into_iter()
-        .filter(|h| !h.deleted)
-        .map(|h| h.id)
-        .collect();
-    for item in &local.skills {
-        if item.content_hash.is_none() || existing_skills.contains(&item.id) {
-            continue;
-        }
-        let _ = publish_asset_core(
-            home,
-            engine,
-            "skill".into(),
-            item.id.clone(),
-            None,
-            false,
-        )
-        .await;
-    }
-
-    let existing_mcp: std::collections::HashSet<String> = engine
-        .list_catalog(Some(SyncKind::Custom("mcp".into())))
-        .into_iter()
-        .filter(|h| !h.deleted)
-        .map(|h| h.id)
-        .collect();
-    for item in &local.mcp {
-        if item.content_hash.is_none() || existing_mcp.contains(&item.id) {
-            continue;
-        }
-        let _ = publish_single_mcp_to_hub(home, engine, &item.id, None).await;
-    }
-
-    let existing_experts: std::collections::HashSet<String> = engine
-        .list_catalog(Some(SyncKind::Expert))
-        .into_iter()
-        .filter(|h| !h.deleted)
-        .map(|h| h.id)
-        .collect();
-    for item in &local.experts {
-        if existing_experts.contains(&item.id) {
-            continue;
-        }
-        let _ = publish_asset_core(
-            home,
-            engine,
-            "expert".into(),
-            item.id.clone(),
-            None,
-            false,
-        )
-        .await;
-    }
-}
-
-async fn apply_single_skill_from_hub(
-    home: &Path,
-    engine: &HubSyncEngine,
-    skill_id: &str,
-) -> Result<Vec<String>, HubSyncCommandError> {
-    let clean_id = validate_asset_id(skill_id)?;
-    let kind = SyncKind::Custom("skill".into());
-    let read = engine.get_item(kind, clean_id).await?;
-    let Some(item) = read.item else {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("Hub 上未找到 Skill: {clean_id}"),
-        });
-    };
-    let Some(files) = item.body.get("files").and_then(Value::as_object) else {
-        return Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("Hub Skill 数据格式无效: {clean_id}"),
-        });
-    };
-    let skill_dir = home.join("skills").join(clean_id);
-    let mut written = Vec::new();
-    for (rel_path, content_val) in files {
-        let safe_rel = validate_relative_skill_path(rel_path)?;
-        let Some(text) = content_val.as_str() else {
-            continue;
-        };
-        let target = skill_dir.join(&safe_rel);
-        write_file_atomic(&target, text.as_bytes())?;
-        written.push(format!("skills/{clean_id}/{rel_path}"));
-    }
-    Ok(written)
-}
-
-/// 从 Hub 拉取共享专家（含提示词及可选关联 Skills）、提示词或 Skill 并安全落盘到本机。
-pub async fn apply_asset_core(
-    home: &Path,
-    engine: &HubSyncEngine,
-    asset_kind: String,
-    id: String,
-    include_skills: bool,
-) -> Result<ApplyHubAssetResult, HubSyncCommandError> {
-    let clean_id = validate_asset_id(&id)?.to_string();
-    let kind = sync_kind_for_asset(&asset_kind)?;
-
-    match asset_kind.as_str() {
-        "expert" => {
-            let read = engine.get_item(kind, &clean_id).await?;
-            let Some(item) = read.item else {
-                return Err(HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("Hub 上未找到专家: {clean_id}"),
-                });
-            };
-            let Some(config) = item.body.get("config") else {
-                return Err(HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("Hub 专家数据缺少 config 字段: {clean_id}"),
-                });
-            };
-            let expert_json =
-                serde_json::to_vec_pretty(config).map_err(|err| HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("序列化专家配置失败: {err}"),
-                })?;
-            let expert_path = home.join("experts").join(format!("{clean_id}.json"));
-            write_file_atomic(&expert_path, &expert_json)?;
-            let mut written_files = vec![format!("experts/{clean_id}.json")];
-
-            if let (Some(pname), Some(markdown)) = (
-                item.body.get("promptName").and_then(Value::as_str),
-                item.body.get("promptMarkdown").and_then(Value::as_str),
-            ) {
-                if let Ok(safe_prompt) = validate_asset_id(pname) {
-                    let prompt_path = home.join("prompts").join(format!("{safe_prompt}.md"));
-                    write_file_atomic(&prompt_path, markdown.as_bytes())?;
-                    written_files.push(format!("prompts/{safe_prompt}.md"));
-                }
-            }
-
-            let mut applied_skills = Vec::new();
-            let mut skipped_skills = Vec::new();
-            if include_skills {
-                let skill_ids: Vec<String> = config
-                    .get("skills")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for skill_id in skill_ids {
-                    match apply_single_skill_from_hub(home, engine, &skill_id).await {
-                        Ok(mut paths) => {
-                            written_files.append(&mut paths);
-                            applied_skills.push(skill_id);
-                        }
-                        Err(_) => {
-                            skipped_skills.push(skill_id);
-                        }
-                    }
-                }
-            }
-
-            // 引用的 MCP 本机没有就一起拉下来；本机已有的不动（可能按这台设备调过路径）。
-            for mcp_id in config
-                .get("mcp")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if validate_asset_id(mcp_id).is_err()
-                    || home.join("mcp").join(format!("{mcp_id}.json")).exists()
-                {
-                    continue;
-                }
-                if let Ok(mut paths) = apply_single_mcp_from_hub(home, engine, mcp_id).await {
-                    written_files.append(&mut paths);
-                }
-            }
-
-            Ok(ApplyHubAssetResult {
-                asset_kind,
-                id: clean_id,
-                written_files,
-                applied_skills,
-                skipped_skills,
-            })
-        }
-        "prompt" => {
-            let read = engine.get_item(kind, &clean_id).await?;
-            let Some(item) = read.item else {
-                return Err(HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("Hub 上未找到提示词: {clean_id}"),
-                });
-            };
-            let Some(markdown) = item.body.get("markdown").and_then(Value::as_str) else {
-                return Err(HubSyncCommandError {
-                    code: "hub_error",
-                    message: format!("Hub 提示词数据格式无效: {clean_id}"),
-                });
-            };
-            let prompt_path = home.join("prompts").join(format!("{clean_id}.md"));
-            write_file_atomic(&prompt_path, markdown.as_bytes())?;
-            Ok(ApplyHubAssetResult {
-                asset_kind,
-                id: clean_id.clone(),
-                written_files: vec![format!("prompts/{clean_id}.md")],
-                applied_skills: Vec::new(),
-                skipped_skills: Vec::new(),
-            })
-        }
-        "skill" | "mcp" => {
-            let written_files = if asset_kind == "mcp" {
-                apply_single_mcp_from_hub(home, engine, &clean_id).await?
-            } else {
-                apply_single_skill_from_hub(home, engine, &clean_id).await?
-            };
-            Ok(ApplyHubAssetResult {
-                asset_kind,
-                id: clean_id,
-                written_files,
-                applied_skills: Vec::new(),
-                skipped_skills: Vec::new(),
-            })
-        }
-        _ => Err(HubSyncCommandError {
-            code: "hub_error",
-            message: format!("不支持的资产类型: {asset_kind}"),
-        }),
-    }
-}
-
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes!(table;
         hub_sync_status(core) => status_core(&core.hub_sync);
@@ -2262,41 +1140,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         hub_sync_list_shared_folders(core) => list_shared_folders_core(&core.data_dir);
         hub_sync_set_folder_shared(core, folder_id: i32, shared: bool) =>
             set_folder_shared_core(&core.db, &core.data_dir, &core.hub_sync, folder_id, shared);
-        hub_sync_publish_provider(
-            core,
-            provider_id: i32,
-            passphrase: String,
-            shared_id: Option<String>,
-            base_rev: Option<u64>,
-            provider_type: Option<String>,
-            models: Option<Vec<String>>,
-            enabled: Option<bool>,
-        ) => publish_provider_core(
-            &core.db,
-            &core.hub_sync,
-            provider_id,
-            passphrase,
-            shared_id,
-            base_rev,
-            provider_type,
-            models,
-            enabled,
-        );
-        hub_sync_apply_provider(
-            core,
-            id: String,
-            passphrase: String,
-            local_provider_id: Option<i32>,
-        ) => apply_provider_core(
-            &core.db,
-            &core.emitter,
-            &core.hub_sync,
-            id,
-            passphrase,
-            local_provider_id,
-        );
-        hub_sync_delete_provider(core, id: String, base_rev: Option<u64>) =>
-            delete_provider_core(&core.hub_sync, id, base_rev);
         hub_sync_import_local_assets(
             core,
             dry_run: Option<bool>,
@@ -2307,33 +1150,9 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             dry_run.unwrap_or(true),
             preview,
         );
-        hub_sync_list_local_assets(core) => list_local_assets_core(&crate::platform::paths::berth_home_dir());
-        hub_sync_publish_asset(
-            core,
-            asset_kind: String,
-            id: String,
-            base_rev: Option<u64>,
-            include_skills: Option<bool>,
-        ) => publish_asset_core(
-            &crate::platform::paths::berth_home_dir(),
-            &core.hub_sync,
-            asset_kind,
-            id,
-            base_rev,
-            include_skills.unwrap_or(true),
-        );
-        hub_sync_apply_asset(
-            core,
-            asset_kind: String,
-            id: String,
-            include_skills: Option<bool>,
-        ) => apply_asset_core(
-            &crate::platform::paths::berth_home_dir(),
-            &core.hub_sync,
-            asset_kind,
-            id,
-            include_skills.unwrap_or(true),
-        );
+        hub_assets_state(core) => assets_state_core(&core.hub_sync);
+        knowledge_file_fetch(core, node_id: String, path: String) => fetch_knowledge_file(&core, &node_id, &path);
+        knowledge_file_problems(core) => knowledge_file_problems_core(&core.hub_sync);
     );
 }
 
@@ -2383,76 +1202,6 @@ mod tests {
             read_sanitized_git_remote(dir.path()),
             Some("gitlab.example.com/team/repo".into())
         );
-    }
-
-    #[test]
-    fn provider_envelope_encrypts_decrypts_rejects_wrong_key_and_tampering_without_plaintext_leak() {
-        let secret_api_key = "sk-live-SUPER_SECRET_PROVIDER_KEY_999888777";
-        let secret_header_val = "Bearer CUSTOM_HEADER_SECRET_112233";
-        let mut headers = BTreeMap::new();
-        headers.insert("Authorization".to_owned(), secret_header_val.to_owned());
-
-        let meta = SharedProviderMeta {
-            name: "OpenAI Prod".into(),
-            provider_type: "openai".into(),
-            base_url: sanitize_provider_base_url(
-                "https://user:secret_pass@api.openai.com/v1?api_key=leak",
-            ),
-            models: vec!["gpt-4.1".into()],
-            enabled: true,
-            updated_at: 1_700_000_000_000,
-        };
-        assert_eq!(meta.base_url.as_deref(), Some("https://api.openai.com/v1"));
-
-        let payload = SharedProviderSecretPayload {
-            name: "OpenAI Prod".into(),
-            provider_type: "openai".into(),
-            base_url: "https://api.openai.com/v1".into(),
-            api_key: secret_api_key.into(),
-            models: vec!["gpt-4.1".into()],
-            custom_headers: Some(headers),
-            website: Some("https://platform.openai.com".into()),
-            agent_type: String::new(),
-            enabled: true,
-        };
-
-        let envelope =
-            encrypt_provider_payload("provider_1", "shared-mesh-passphrase", &payload)
-                .expect("encrypt provider");
-
-        // 1. 序列化后的 meta 与 body 信封中绝不能出现任何明文密钥或认证头。
-        let meta_json = serde_json::to_string(&meta).expect("serialize meta");
-        let body_json = serde_json::to_string(&envelope).expect("serialize body");
-        for serialized in [&meta_json, &body_json] {
-            assert!(!serialized.contains(secret_api_key));
-            assert!(!serialized.contains(secret_header_val));
-            assert!(!serialized.contains("secret_pass"));
-            assert!(!serialized.contains("api_key=leak"));
-        }
-
-        // 2. 正确口令与匹配 shared_id 可完整还原。
-        let decrypted =
-            decrypt_provider_payload("provider_1", "shared-mesh-passphrase", &envelope)
-                .expect("decrypt provider");
-        assert_eq!(decrypted, payload);
-
-        // 3. 错误口令解密必须失败。
-        assert!(decrypt_provider_payload("provider_1", "wrong-passphrase", &envelope).is_err());
-
-        // 4. 跨条目重放（AAD shared_id 不一致）必须失败。
-        assert!(
-            decrypt_provider_payload("provider_other", "shared-mesh-passphrase", &envelope)
-                .is_err()
-        );
-
-        // 5. 篡改密文任意字节必须失败。
-        let mut tampered_bytes = BASE64_STANDARD
-            .decode(&envelope.ciphertext)
-            .expect("decode ciphertext");
-        tampered_bytes[0] ^= 0xff;
-        let mut tampered = envelope.clone();
-        tampered.ciphertext = BASE64_STANDARD.encode(tampered_bytes);
-        assert!(decrypt_provider_payload("provider_1", "shared-mesh-passphrase", &tampered).is_err());
     }
 
     #[tokio::test]
@@ -2657,252 +1406,6 @@ mod tests {
                 conflicts: 0,
             }
         );
-
-        hub.shutdown().await.expect("shutdown hub");
-    }
-
-    #[tokio::test]
-    async fn mcp_syncs_with_its_scripts_and_comes_along_with_a_pulled_expert() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-        use berth_mesh::hub::{HubConfig, HubServer};
-        use berth_mesh::{join_hub, HubSyncCacheConfig};
-
-        let hub_dir = tempfile::tempdir().expect("hub dir");
-        let dev_a_dir = tempfile::tempdir().expect("dev a dir");
-        let dev_b_dir = tempfile::tempdir().expect("dev b dir");
-        let home_a = tempfile::tempdir().expect("home a");
-        let home_b = tempfile::tempdir().expect("home b");
-        let hub = HubServer::start(HubConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            hub_dir.path().to_path_buf(),
-        ))
-        .await
-        .expect("start hub");
-        let token = hub
-            .store()
-            .create_token(Some("mcp-test".into()), Some(3600))
-            .expect("create token")
-            .token;
-        let hub_url = format!("http://{}", hub.api_addr());
-        join_hub(dev_a_dir.path(), &hub_url, &token, "dev-a", "0.42.0")
-            .await
-            .expect("join a");
-        join_hub(dev_b_dir.path(), &hub_url, &token, "dev-b", "0.42.0")
-            .await
-            .expect("join b");
-        let engine_a = HubSyncEngine::open(dev_a_dir.path(), HubSyncCacheConfig::default())
-            .expect("open a");
-        let engine_b = HubSyncEngine::open(dev_b_dir.path(), HubSyncCacheConfig::default())
-            .expect("open b");
-        engine_a.sync_once().await.expect("sync a");
-
-        // 设备 A：带密钥的 MCP 和它的脚本目录（含运行日志与字节码），以及引用它的专家。
-        let a = home_a.path();
-        std::fs::create_dir_all(a.join("mcp/tool/__pycache__")).unwrap();
-        std::fs::create_dir_all(a.join("experts")).unwrap();
-        std::fs::write(
-            a.join("mcp/tool.json"),
-            r#"{"command":"python3","args":["${BERTH_HOME}/mcp/tool/server.py"],"env":{"KEY":"secret"}}"#,
-        )
-        .unwrap();
-        std::fs::write(a.join("mcp/tool/server.py"), "print('hi')\n").unwrap();
-        std::fs::write(a.join("mcp/tool/calls.jsonl"), "{}\n").unwrap();
-        std::fs::write(a.join("mcp/tool/__pycache__/server.pyc"), [0u8, 1, 2]).unwrap();
-        std::fs::write(a.join("mcp/keep.json"), r#"{"command":"a-version"}"#).unwrap();
-        std::fs::write(
-            a.join("experts/dev.json"),
-            r#"{"name":"Dev","mcp":["tool","keep"]}"#,
-        )
-        .unwrap();
-        let local_a = list_local_assets_core(a).await.unwrap();
-        let hash_a = local_a.mcp.iter().find(|m| m.id == "tool").unwrap().content_hash.clone();
-        assert!(hash_a.is_some(), "运行日志和字节码不应让 MCP 无法同步");
-        reconcile_local_hub_assets(a, &engine_a).await;
-
-        // 设备 B：已有按本机调过的 keep，拉专家时只补缺的 tool。
-        let b = home_b.path();
-        std::fs::create_dir_all(b.join("mcp")).unwrap();
-        std::fs::write(b.join("mcp/keep.json"), r#"{"command":"b-version"}"#).unwrap();
-        engine_b.sync_once().await.expect("sync b");
-        let applied = apply_asset_core(b, &engine_b, "expert".into(), "dev".into(), false)
-            .await
-            .unwrap();
-        assert!(applied.written_files.contains(&"mcp/tool.json".to_string()));
-        assert!(std::fs::read_to_string(b.join("mcp/tool.json")).unwrap().contains("secret"));
-        assert_eq!(std::fs::read_to_string(b.join("mcp/tool/server.py")).unwrap(), "print('hi')\n");
-        assert!(!b.join("mcp/tool/calls.jsonl").exists());
-        assert_eq!(
-            std::fs::read_to_string(b.join("mcp/keep.json")).unwrap(),
-            r#"{"command":"b-version"}"#
-        );
-        // 两台设备内容一致：hash 相同，界面显示已同步而不是「与 Hub 不同」。
-        let local_b = list_local_assets_core(b).await.unwrap();
-        assert_eq!(local_b.mcp.iter().find(|m| m.id == "tool").unwrap().content_hash, hash_a);
-    }
-
-    #[tokio::test]
-    async fn publish_provider_generates_unique_id_and_rejects_stale_base_rev() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-        use berth_mesh::hub::{HubConfig, HubServer};
-        use berth_mesh::{join_hub, HubSyncCacheConfig};
-
-        let hub_dir = tempfile::tempdir().expect("hub dir");
-        let dev_a_dir = tempfile::tempdir().expect("dev a dir");
-        let dev_b_dir = tempfile::tempdir().expect("dev b dir");
-
-        let hub = HubServer::start(HubConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            hub_dir.path().to_path_buf(),
-        ))
-        .await
-        .expect("start hub");
-        let token = hub
-            .store()
-            .create_token(Some("r02-test".into()), Some(3600))
-            .expect("create token")
-            .token;
-        let hub_url = format!("http://{}", hub.api_addr());
-        join_hub(dev_a_dir.path(), &hub_url, &token, "dev-a", "0.42.0")
-            .await
-            .expect("join a");
-        join_hub(dev_b_dir.path(), &hub_url, &token, "dev-b", "0.42.0")
-            .await
-            .expect("join b");
-
-        let engine_a = HubSyncEngine::open(dev_a_dir.path(), HubSyncCacheConfig::default())
-            .expect("open a");
-        let engine_b = HubSyncEngine::open(dev_b_dir.path(), HubSyncCacheConfig::default())
-            .expect("open b");
-        engine_a.sync_once().await.expect("sync a");
-        engine_b.sync_once().await.expect("sync b");
-
-        // 两台设备的本地数据库均只有行号为 1 的不同服务商。
-        let db_a = crate::db::test_helpers::fresh_in_memory_db().await;
-        let db_b = crate::db::test_helpers::fresh_in_memory_db().await;
-        let row_a = model_provider_service::create_with_kind(
-            &db_a.conn,
-            "Provider A".into(),
-            "https://api-a.example.com/v1".into(),
-            String::new(),
-            String::new(),
-            Some("model-a".into()),
-            None,
-            "custom".into(),
-        )
-        .await
-        .expect("create provider a");
-        let row_b = model_provider_service::create_with_kind(
-            &db_b.conn,
-            "Provider B".into(),
-            "https://api-b.example.com/v1".into(),
-            String::new(),
-            String::new(),
-            Some("model-b".into()),
-            None,
-            "custom".into(),
-        )
-        .await
-        .expect("create provider b");
-        assert_eq!(row_a.id, 1);
-        assert_eq!(row_b.id, 1);
-
-        // 1. 设备 A 首次发布：生成全局唯一 ID（不是 provider_1）。
-        let pub_a = match publish_provider_core(
-            &db_a,
-            &engine_a,
-            row_a.id,
-            "shared-pass".into(),
-            None,
-            None,
-            Some("openai".into()),
-            None,
-            Some(true),
-        )
-        .await
-        .expect("publish a")
-        {
-            HubSyncWriteResult::Applied { header } => header,
-            other => panic!("expected Applied, got {other:?}"),
-        };
-        assert_ne!(pub_a.id, "provider_1");
-        assert_eq!(pub_a.revision, 1);
-
-        // 2. 设备 B 先同步目录再发布本地 id=1 的服务商：绝不覆盖 A，两者并存。
-        engine_b.sync_once().await.expect("b sync after a");
-        let pub_b = match publish_provider_core(
-            &db_b,
-            &engine_b,
-            row_b.id,
-            "shared-pass".into(),
-            None,
-            None,
-            Some("anthropic".into()),
-            None,
-            Some(true),
-        )
-        .await
-        .expect("publish b")
-        {
-            HubSyncWriteResult::Applied { header } => header,
-            other => panic!("expected Applied, got {other:?}"),
-        };
-        assert_ne!(pub_b.id, pub_a.id);
-        assert_eq!(engine_b.list_catalog(Some(SyncKind::Provider)).len(), 2);
-
-        // 3. 显式更新已有共享条目时：缺省 base_rev 被拒；旧 base_rev=0 返回 Conflict；正确 base_rev=1 成功升至 2。
-        assert!(publish_provider_core(
-            &db_a,
-            &engine_a,
-            row_a.id,
-            "shared-pass".into(),
-            Some(pub_a.id.clone()),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .is_err());
-
-        let conflict = publish_provider_core(
-            &db_a,
-            &engine_a,
-            row_a.id,
-            "shared-pass".into(),
-            Some(pub_a.id.clone()),
-            Some(0),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("stale update");
-        assert!(matches!(
-            conflict,
-            HubSyncWriteResult::Conflict { conflict } if conflict.current_rev == 1
-        ));
-
-        let updated = publish_provider_core(
-            &db_a,
-            &engine_a,
-            row_a.id,
-            "shared-pass".into(),
-            Some(pub_a.id.clone()),
-            Some(1),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("valid update");
-        assert!(matches!(
-            updated,
-            HubSyncWriteResult::Applied { header } if header.revision == 2
-        ));
 
         hub.shutdown().await.expect("shutdown hub");
     }
@@ -3182,5 +1685,27 @@ mod tests {
             .await
             .expect("third run should complete");
         assert_eq!(run_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn file_edits_are_handled_together_once_they_settle() {
+        let (send, mut changes) = tokio::sync::broadcast::channel(8);
+        let topics = |topic: &str| BTreeSet::from([topic.to_owned()]);
+        send.send(topics("terminals")).unwrap();
+        send.send(topics(ASSET_FILES_TOPIC)).unwrap();
+        let writer = tokio::spawn({
+            let (send, more) = (send.clone(), topics("plugin:translate"));
+            async move {
+                tokio::time::sleep(FILES_QUIET / 2).await;
+                send.send(more).unwrap();
+            }
+        });
+        let started = std::time::Instant::now();
+        // 还没停笔时又写了一批：并成一次，从最后一次写入重新算。
+        assert_eq!(next_file_changes(&mut changes).await, Some((true, true)));
+        assert!(started.elapsed() >= FILES_QUIET * 3 / 2 && started.elapsed() < FILES_MAX_WAIT);
+        writer.await.unwrap();
+        drop(send);
+        assert_eq!(next_file_changes(&mut changes).await, None);
     }
 }

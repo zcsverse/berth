@@ -65,17 +65,25 @@ export function sameProject(a: TabFolderScope, b: TabFolderScope): boolean {
   return projectIdOf(a) === projectIdOf(b)
 }
 
+/** 不属于任何项目、也没钉住的终端：显示在设备页面，不进 tab 组，也不当「当前终端」。 */
+export function isDevicePageTerminal(tab: FolderScopedTab): boolean {
+  return (
+    tab.kind === "terminal" && tab.folderId == null && tab.isPinned !== true
+  )
+}
+
 /**
  * 判断 primary tab 是否属于当前文件夹的显示 scope。
  *
  * 只有钉住的 tab 全局显示；其余只在自己的项目显示，不串到别的项目。
- * 无项目终端（本机 / 设备下的）只在无项目 scope 显示，打开时会离开当前项目。
+ * 没钉住的无项目终端不在任何项目里，在它所在设备的页面显示。
  */
 export function primaryTabIsInFolderScope(
   tab: FolderScopedTab,
   folderId: TabFolderScope
 ): boolean {
   if (tab.isPinned === true) return true
+  if (isDevicePageTerminal(tab)) return false
   return sameProject(tab.folderId, folderId)
 }
 
@@ -85,6 +93,20 @@ export function tabsForFolderScope<T extends FolderScopedTab>(
   folderId: TabFolderScope
 ): T[] {
   return tabs.filter((tab) => primaryTabIsInFolderScope(tab, folderId))
+}
+
+/**
+ * 「关闭其他」会关掉哪些：只有当前项目里看得到、没钉住的。
+ * 别的项目和设备页面上的终端不在这组标签里，关掉就是结束用户看不见的进程。
+ */
+export function otherTabsToClose<T extends FolderScopedTab & { id: string }>(
+  tabs: readonly T[],
+  keepId: string,
+  folderId: TabFolderScope
+): T[] {
+  return tabsForFolderScope(tabs, folderId).filter(
+    (tab) => tab.id !== keepId && tab.isPinned !== true
+  )
 }
 
 /**

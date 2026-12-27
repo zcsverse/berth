@@ -15,7 +15,7 @@ import { useOpenFileTabsWatch } from "@/hooks/workspace/use-open-file-tabs-watch
 import { useWorkspaceStateStore } from "@/hooks/workspace/use-workspace-state-store"
 import { useOfficeAutoPreview } from "@/lib/files/office-preview-prefs"
 import { isOfficePreviewable } from "@/lib/files/language-detect"
-import { joinRootRel } from "@/lib/files/file-open-target"
+import { isVirtualPreviewPath, joinRootRel } from "@/lib/files/file-open-target"
 import {
   FILE_READER_STATE_KEY,
   parseFileReaderState,
@@ -27,6 +27,12 @@ import type { TabItem } from "@/stores/tab-store"
 import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { languageFromPath } from "@/lib/files/language-detect"
 import {
+  buildExpertTabId,
+  buildHubNoteTabId,
+  buildPluginPageTabId,
+  buildThreadTabId,
+  buildTodoTabId,
+  DEVICES_TAB_ID,
   isResourceFileTab,
   isTextFileTab,
   type BaseWorkspaceTab,
@@ -35,7 +41,10 @@ import {
 } from "@/lib/files/file-workspace-tab"
 import { fileTabsForFolderScope } from "@/lib/workspace/tab-scope"
 import { installBrowserEvents } from "@/components/browser/browser-actions"
-import { getTerminalSession } from "@/lib/api"
+import { findMissingFiles, getTerminalSession } from "@/lib/api"
+import { listDevices, useDevicesPanelStore } from "@/lib/devices"
+import { usePluginViewsStore } from "@/lib/plugins/plugin-views"
+import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
 import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-terminal"
 import {
   notifyPersonalTodosChanged,
@@ -53,21 +62,82 @@ function fileRef(id: string, type?: FileWorkspaceTab["kind"]): WorkspaceTabRef {
   return { kind: "file", id, type }
 }
 
-function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
-  if (tab.kind === "browser") {
-    return {
-      id: tab.id,
-      kind: "browser",
+export function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
+  if (tab.kind !== "file") {
+    const base = {
       folderId: null,
-      lifetime: "global",
-      url: tab.url,
+      ...(tab.openedInFolderId !== undefined
+        ? {
+            lifetime: "project" as const,
+            openedInFolderId: tab.openedInFolderId,
+          }
+        : { lifetime: "global" as const }),
       title: tab.title,
-      description: tab.url,
+      description: tab.title,
       path: null,
-      readonly: true,
+      readonly: true as const,
       loading: false,
-      saveState: "idle",
+      saveState: "idle" as const,
       saveError: null,
+    }
+    switch (tab.kind) {
+      case "browser":
+        return {
+          ...base,
+          id: tab.id,
+          kind: "browser",
+          url: tab.url,
+          description: tab.url,
+        }
+      case "devices":
+        return {
+          ...base,
+          id: DEVICES_TAB_ID,
+          kind: "devices",
+          deviceId: tab.deviceId,
+        }
+      case "hub-note":
+        return {
+          ...base,
+          id: buildHubNoteTabId(tab.noteId),
+          kind: "hub-note",
+          noteId: tab.noteId,
+        }
+      case "todo":
+        return {
+          ...base,
+          id: buildTodoTabId(tab.todoId),
+          kind: "todo",
+          todoId: tab.todoId,
+        }
+      case "thread":
+        return {
+          ...base,
+          id: buildThreadTabId(tab.threadName),
+          kind: "thread",
+          threadName: tab.threadName,
+          expertId: tab.expertId,
+        }
+      case "expert":
+        return {
+          ...base,
+          id: buildExpertTabId(tab.expertId),
+          kind: "expert",
+          expertId: tab.expertId,
+        }
+      case "plugin-page":
+        return {
+          ...base,
+          id: buildPluginPageTabId(tab.plugin, tab.viewId, tab.params),
+          kind: "plugin-page",
+          plugin: tab.plugin,
+          viewId: tab.viewId,
+          page: tab.page,
+          params: tab.params,
+          icon: tab.icon,
+          description: tab.description,
+          permissions: [],
+        }
     }
   }
   const strategy = fileOpenStrategyFromPath(tab.path)
@@ -83,6 +153,7 @@ function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
     ...(tab.openedInFolderId !== undefined
       ? { openedInFolderId: tab.openedInFolderId }
       : {}),
+    ...(tab.pinnedByUser ? { pinnedByUser: true } : {}),
   }
   if (strategy.dataMode === "text") {
     return {
@@ -119,6 +190,51 @@ function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
   }
 }
 
+/**
+ * 恢复的标签里，专家、设备、插件页面已经不在了的（标签 id）。
+ * 没问到（断网、命令不可用）的当作还在；待办和笔记由各自页面读不到时关闭。
+ */
+export async function goneTabIds(
+  tabs: readonly FileWorkspaceTab[]
+): Promise<string[]> {
+  const check = async (
+    kind: FileWorkspaceTab["kind"],
+    load: () => Promise<((tab: FileWorkspaceTab) => boolean) | null>
+  ) => {
+    const mine = tabs.filter((tab) => tab.kind === kind)
+    if (mine.length === 0) return []
+    const exists = await load().catch(() => null)
+    return exists ? mine.filter((tab) => !exists(tab)).map((tab) => tab.id) : []
+  }
+  const gone = await Promise.all([
+    check("expert", async () => {
+      const response = await runtimeBridgeOperation<{
+        experts: { id: string }[]
+      }>({ method: "expert.catalog" })
+      if (!response.ok) return null
+      const ids = new Set(response.result.experts.map((entry) => entry.id))
+      return (tab) => tab.kind === "expert" && ids.has(tab.expertId)
+    }),
+    check("devices", async () => {
+      const ids = new Set((await listDevices()).map((device) => device.id))
+      return (tab) =>
+        tab.kind === "devices" && (tab.deviceId === 0 || ids.has(tab.deviceId))
+    }),
+    check("plugin-page", async () => {
+      await usePluginViewsStore.getState().load()
+      const { plugins, views } = usePluginViewsStore.getState()
+      // 读取失败时列表也是空的
+      if (plugins.length === 0) return null
+      return (tab) =>
+        tab.kind === "plugin-page" &&
+        views.some(
+          (view) => view.plugin === tab.plugin && view.id === tab.viewId
+        )
+    }),
+  ])
+  return gone.flat()
+}
+
 const FILE_READER_PERSIST_DEBOUNCE_MS = 150
 
 export interface FileReaderMetaSnapshot {
@@ -138,15 +254,20 @@ function persistedTabMetaEqual(
       a.path === b.path &&
       a.folderId === b.folderId &&
       a.lifetime === b.lifetime &&
+      Boolean(a.pinnedByUser) === Boolean(b.pinnedByUser) &&
       a.openedInFolderId === b.openedInFolderId &&
       (a.dataMode === "resource" || a.readonly) ===
         (b.dataMode === "resource" || b.readonly)
     )
   }
-  if (a.kind === "browser" && b.kind === "browser") {
-    return a.id === b.id && a.url === b.url && a.title === b.title
-  }
-  return true
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.lifetime === b.lifetime &&
+    a.openedInFolderId === b.openedInFolderId &&
+    (a.kind !== "browser" || b.kind !== "browser" || a.url === b.url) &&
+    (a.kind !== "devices" || b.kind !== "devices" || a.deviceId === b.deviceId)
+  )
 }
 
 function activeByScopeMetaEqual(
@@ -236,9 +357,11 @@ export function WorkspaceRuntimeHost() {
   const folders = useAppWorkspaceStore((state) => state.allFolders)
   const actions = useWorkspaceRuntimeActions()
   const closeFileTabRef = useRef(actions.closeFileTab)
+  const handleFilesMissingRef = useRef(actions.handleFilesMissing)
   useEffect(() => {
     closeFileTabRef.current = actions.closeFileTab
-  }, [actions.closeFileTab])
+    handleFilesMissingRef.current = actions.handleFilesMissing
+  }, [actions.closeFileTab, actions.handleFilesMissing])
   const activePane = useWorkspaceLayoutStore((state) => state.activePane)
   const previousPaneRef = useRef(activePane)
   const initialScopeRef = useRef(activeFolderId)
@@ -286,6 +409,9 @@ export function WorkspaceRuntimeHost() {
       activeTabId: active,
       activeTabIdByScope: stored.activeTabIdByFolder,
     })
+    for (const tab of tabs)
+      if (tab.kind === "devices")
+        useDevicesPanelStore.setState({ selected: tab.deviceId })
     activeFileTabIdRef.current = active
     if (active) {
       useWorkspaceLayoutStore.getState().activateFileTab(active)
@@ -294,6 +420,33 @@ export function WorkspaceRuntimeHost() {
       closeTab: (tabId) => void closeFileTabRef.current(tabId),
     })
     persistenceReady.current = true
+
+    void goneTabIds(tabs).then((ids) => {
+      for (const id of ids) void closeFileTabRef.current(id)
+    })
+
+    // 启动恢复后做一次轻量批量存在性校验：静默剔除磁盘上已不存在的历史僵尸 Tab。
+    const restoredDiskPaths = tabs
+      .filter(
+        (tab): tab is Extract<FileWorkspaceTab, { kind: "file" }> =>
+          tab.kind === "file" &&
+          Boolean(tab.path) &&
+          !isVirtualPreviewPath(tab.path)
+      )
+      .map((tab) => tab.path)
+    if (restoredDiskPaths.length > 0) {
+      let cancelled = false
+      void findMissingFiles(restoredDiskPaths)
+        .then((missing) => {
+          if (!cancelled && missing.length > 0) {
+            handleFilesMissingRef.current(missing)
+          }
+        })
+        .catch(() => undefined)
+      return () => {
+        cancelled = true
+      }
+    }
   }, [])
 
   // 未保存内容不持久化：这里是「有没有未保存」的唯一判断。浏览器自己弹确认框；
@@ -580,6 +733,9 @@ export function WorkspaceRuntimeHost() {
     allFolders: folders,
     openFilePreview: actions.openFilePreview,
     closeFileTab: actions.closeFileTab,
+    handleFilesMissing: actions.handleFilesMissing,
+    clearFileTabsMissing: actions.clearFileTabsMissing,
+    reloadOpenFileBackground: actions.reloadOpenFileBackground,
     bumpResourceRevision: actions.bumpResourceRevision,
     applyExternalReload: actions.applyExternalReload,
     markTabsStale: actions.markTabsStale,

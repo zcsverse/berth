@@ -79,6 +79,8 @@ export interface WorkspaceFileStoreState {
     clearSignature?: boolean
   }) => WorkspaceExternalConflict | null
   clearExternalConflictsForPath: (path: string) => void
+  /** 批量清理已移除 Tab 关联的 UI 辅助态（预览/编辑/未看/缩放/各项目记忆激活项）。 */
+  forgetTabsUiState: (tabIds: ReadonlySet<string>) => void
   restoreFileTabs: (input: {
     tabs: FileWorkspaceTab[]
     activeTabId: string | null
@@ -165,13 +167,24 @@ export const useWorkspaceFileStore = create<WorkspaceFileStoreState>()(
         const target = state.fileTabs[index]
         const nextLifetime: "global" | "project" =
           target.lifetime === "global" ? "project" : "global"
+        // 网页、待办等本来就是全局的，设回全局不算手动固定
+        const pinnedByUser =
+          nextLifetime === "global" &&
+          (target.kind === "file" ||
+            target.kind === "diff" ||
+            target.kind === "rich-diff")
         return {
           fileTabs: state.fileTabs.map((tab, i) =>
             i !== index
               ? tab
               : nextLifetime === "global"
-                ? { ...tab, lifetime: nextLifetime }
-                : { ...tab, lifetime: nextLifetime, openedInFolderId: scope }
+                ? { ...tab, lifetime: nextLifetime, pinnedByUser }
+                : {
+                    ...tab,
+                    lifetime: nextLifetime,
+                    pinnedByUser,
+                    openedInFolderId: scope,
+                  }
           ),
         }
       })
@@ -322,6 +335,58 @@ export const useWorkspaceFileStore = create<WorkspaceFileStoreState>()(
         return {
           externalConflictQueue: queue,
           externalConflictSignatures: signatures,
+        }
+      })
+    },
+
+    forgetTabsUiState: (tabIds) => {
+      if (tabIds.size === 0) return
+      set((state) => {
+        let previewChanged = false
+        const nextPreview = new Set<string>()
+        for (const id of state.previewFileTabIds) {
+          if (tabIds.has(id)) previewChanged = true
+          else nextPreview.add(id)
+        }
+        let editingChanged = false
+        const nextEditing = new Set<string>()
+        for (const id of state.editingFileTabIds) {
+          if (tabIds.has(id)) editingChanged = true
+          else nextEditing.add(id)
+        }
+        let unseenChanged = false
+        const nextUnseen = new Set<string>()
+        for (const id of state.unseenFileTabIds) {
+          if (tabIds.has(id)) unseenChanged = true
+          else nextUnseen.add(id)
+        }
+        let zoomChanged = false
+        const nextZoom: Record<string, number> = {}
+        for (const [id, zoom] of Object.entries(state.fileZoomByTab)) {
+          if (tabIds.has(id)) zoomChanged = true
+          else nextZoom[id] = zoom
+        }
+        let scopeChanged = false
+        const nextScope: Record<string, string> = {}
+        for (const [scope, id] of Object.entries(state.activeTabIdByScope)) {
+          if (tabIds.has(id)) scopeChanged = true
+          else nextScope[scope] = id
+        }
+        if (
+          !previewChanged &&
+          !editingChanged &&
+          !unseenChanged &&
+          !zoomChanged &&
+          !scopeChanged
+        ) {
+          return state
+        }
+        return {
+          ...(previewChanged ? { previewFileTabIds: nextPreview } : {}),
+          ...(editingChanged ? { editingFileTabIds: nextEditing } : {}),
+          ...(unseenChanged ? { unseenFileTabIds: nextUnseen } : {}),
+          ...(zoomChanged ? { fileZoomByTab: nextZoom } : {}),
+          ...(scopeChanged ? { activeTabIdByScope: nextScope } : {}),
         }
       })
     },

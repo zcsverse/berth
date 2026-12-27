@@ -10,12 +10,14 @@ import {
 } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import { toast } from "@/lib/notify"
-import { toErrorMessage } from "@/lib/app-error"
+import { usePluginErrorText } from "@/hooks/use-plugin-error-text"
+import { onDataChanged, pluginTopic } from "@/lib/data-watch"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { useRepoClone } from "@/hooks/use-repo-clone"
 import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { AgentRunStrip, useRunAgent } from "./agent-run"
+import { PluginGate } from "./plugin-gate"
 import { useOpenProjectSession } from "@/sessions/project/open-project-session"
 import {
   localizedTitle,
@@ -47,7 +49,7 @@ import { cn } from "@/lib/utils"
  */
 export function PluginPageFrame({
   page,
-  host,
+  host: baseHost,
   externalContent,
   acceptFileDrop = false,
   deferReveal = false,
@@ -67,6 +69,11 @@ export function PluginPageFrame({
   deferReveal?: boolean
   title: string
 }) {
+  const errorText = usePluginErrorText()
+  const host = useMemo(
+    () => ({ ...baseHost, errorText }),
+    [baseHost, errorText]
+  )
   const [revealed, setRevealed] = useState(!deferReveal)
   const frameRef = useRef<HTMLIFrameElement | null>(null)
   const connection = useRef<PageConnection | null>(null)
@@ -131,6 +138,15 @@ export function PluginPageFrame({
       content: externalContent,
     })
   }, [externalContent])
+
+  // 脚本、Agent 或别的设备改了插件数据
+  useEffect(
+    () =>
+      onDataChanged(pluginTopic(host.plugin), () =>
+        connection.current?.send("storage.change", {})
+      ),
+    [host.plugin]
+  )
 
   useEffect(() => {
     if (headerTab) connection.current?.send("ui.headerTab", { id: headerTab })
@@ -212,6 +228,7 @@ export function PluginPageFrame({
 function usePluginPageActions(plugin: string) {
   const locale = useLocale()
   const tViews = useTranslations("PluginViews")
+  const errorText = usePluginErrorText()
   const { activeFolder } = useActiveFolder()
   const { openPluginPageTab, openReadonlyTextPreview } =
     useWorkspaceRuntimeActions()
@@ -274,7 +291,7 @@ function usePluginPageActions(plugin: string) {
         locale,
         project,
       }).catch((err) => {
-        open(title, tViews("failed", { error: toErrorMessage(err) }))
+        open(title, tViews("failed", { error: errorText(err) }))
         throw err
       })
       if (result.type !== "detail") {
@@ -290,6 +307,7 @@ function usePluginPageActions(plugin: string) {
       openPluginPageTab,
       openReadonlyTextPreview,
       tViews,
+      errorText,
     ]
   )
 
@@ -398,16 +416,18 @@ export function PluginSidebarPage({
       <div className="flex h-full min-h-0 flex-col">
         <div className="min-h-0 flex-1">
           {/* 页面只在载入时读项目：换项目要重新载入 */}
-          <PluginPageFrame
-            key={activeFolder?.id ?? ""}
-            page={view.page ?? ""}
-            host={host}
-            acceptFileDrop
-            deferReveal
-            title={localizedTitle(view.title, locale)}
-            headerTab={header.value}
-            editorPath={activePath}
-          />
+          <PluginGate plugin={view.plugin}>
+            <PluginPageFrame
+              key={activeFolder?.id ?? ""}
+              page={view.page ?? ""}
+              host={host}
+              acceptFileDrop
+              deferReveal
+              title={localizedTitle(view.title, locale)}
+              headerTab={header.value}
+              editorPath={activePath}
+            />
+          </PluginGate>
         </div>
         <AgentRunStrip
           folderId={activeFolder?.id ?? null}
@@ -487,12 +507,14 @@ export function PluginTabPage({ tab }: { tab: PluginPageWorkspaceTab }) {
     <>
       <div className="flex h-full min-h-0 flex-col">
         <div className="min-h-0 flex-1">
-          <PluginPageFrame
-            page={page}
-            host={host}
-            deferReveal
-            title={tab.title}
-          />
+          <PluginGate plugin={tab.plugin}>
+            <PluginPageFrame
+              page={page}
+              host={host}
+              deferReveal
+              title={tab.title}
+            />
+          </PluginGate>
         </div>
         <AgentRunStrip
           folderId={activeFolder?.id ?? null}

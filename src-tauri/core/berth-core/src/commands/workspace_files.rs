@@ -1229,10 +1229,18 @@ pub async fn save_file_content(
     }
 
     let target = resolve_tree_path(&root, &path)?;
-    if !target.exists() {
-        return Err(AppCommandError::not_found("File does not exist"));
-    }
-    if !target.is_file() {
+    let target_exists = match std::fs::symlink_metadata(&target) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(AppCommandError::io(err)),
+    };
+    if !target_exists {
+        // 仅允许在无 expected_etag（用户明确保存已删除的脏 Tab / 强制写回）且带完整正文时重建文件；
+        // 带 expected_etag 的常规 CAS 保存仍返回 not_found。
+        if expected_etag.is_some() || content.is_none() {
+            return Err(AppCommandError::not_found("File does not exist"));
+        }
+    } else if !target.is_file() {
         return Err(AppCommandError::invalid_input("Path is not a file"));
     }
     let path_for_response = path.clone();
@@ -1240,37 +1248,58 @@ pub async fn save_file_content(
     run_file_io(move || {
         ensure_path_in_workspace(&root, &target)?;
 
-        let link_meta = std::fs::symlink_metadata(&target).map_err(AppCommandError::io)?;
-        if link_meta.file_type().is_symlink() {
-            return Err(AppCommandError::invalid_input(
-                "Saving symlink targets is not supported",
-            ));
-        }
+        let content = match std::fs::symlink_metadata(&target) {
+            Ok(link_meta) => {
+                if link_meta.file_type().is_symlink() {
+                    return Err(AppCommandError::invalid_input(
+                        "Saving symlink targets is not supported",
+                    ));
+                }
 
-        let before_meta = std::fs::metadata(&target).map_err(AppCommandError::io)?;
-        if before_meta.permissions().readonly() {
-            return Err(AppCommandError::permission_denied("File is read-only"));
-        }
+                let before_meta = std::fs::metadata(&target).map_err(AppCommandError::io)?;
+                if before_meta.permissions().readonly() {
+                    return Err(AppCommandError::permission_denied("File is read-only"));
+                }
 
-        let current_bytes = std::fs::read(&target).map_err(AppCommandError::io)?;
-        if current_bytes.iter().take(2_048).any(|b| *b == 0) {
-            return Err(AppCommandError::invalid_input(
-                "Binary files are not supported in editor",
-            ));
-        }
-        let current_etag = compute_etag(&current_bytes, &before_meta);
-        if let Some(expected) = expected_etag {
-            if expected != current_etag {
-                return Err(AppCommandError::invalid_input(
-                    "File has changed on disk. Reload the file before saving.",
-                ));
+                let current_bytes = std::fs::read(&target).map_err(AppCommandError::io)?;
+                if current_bytes.iter().take(2_048).any(|b| *b == 0) {
+                    return Err(AppCommandError::invalid_input(
+                        "Binary files are not supported in editor",
+                    ));
+                }
+                let current_etag = compute_etag(&current_bytes, &before_meta);
+                if let Some(expected) = expected_etag {
+                    if expected != current_etag {
+                        return Err(AppCommandError::invalid_input(
+                            "File has changed on disk. Reload the file before saving.",
+                        ));
+                    }
+                }
+                match (content, patch, sha256) {
+                    (Some(content), _, _) => content,
+                    (None, Some(patch), Some(sha256)) => {
+                        apply_text_patch(&current_bytes, &patch, &sha256).ok_or_else(|| {
+                            AppCommandError::invalid_input("Patched content does not match")
+                        })?
+                    }
+                    _ => unreachable!("checked above"),
+                }
             }
-        }
-        let content = match (content, patch, sha256) {
-            (Some(content), _, _) => content,
-            (None, Some(patch), Some(sha256)) => apply_text_patch(&current_bytes, &patch, &sha256)
-                .ok_or_else(|| AppCommandError::invalid_input("Patched content does not match"))?,
-            _ => unreachable!("checked above"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if expected_etag.is_some() {
+                    return Err(AppCommandError::not_found("File does not exist"));
+                }
+                let Some(content) = content else {
+                    return Err(AppCommandError::not_found("File does not exist"));
+                };
+                if let Some(parent) = target.parent() {
+                    if !parent.exists() {
+                        std::fs::create_dir_all(parent).map_err(AppCommandError::io)?;
+                    }
+                }
+                content
+            }
+            Err(err) => return Err(AppCommandError::io(err)),
         };
         if content.len() > FILE_SAVE_HARD_LIMIT {
             return Err(too_large());
@@ -2094,6 +2123,29 @@ mod file_tree_symlink_tests {
     }
 }
 
+/// 批量检查一组绝对路径中哪些已从磁盘消失；仅把明确 `NotFound` 的路径归入结果，
+/// 避免权限或临时 I/O 抖动把正常文件误判为已删除。
+pub async fn find_missing_files(paths: Vec<String>) -> Result<Vec<String>, AppCommandError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    run_file_io(move || {
+        let missing = paths
+            .into_iter()
+            .filter(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                std::fs::symlink_metadata(trimmed)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            })
+            .collect();
+        Ok(missing)
+    })
+    .await
+}
+
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
@@ -2102,6 +2154,7 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         get_file_tree(core, path: String, max_depth: Option<usize>) => get_file_tree(path, max_depth);
         list_workspace_files(core, path: String, query: Option<String>, limit: Option<usize>) => list_workspace_files(path, query, limit);
         resolve_workspace_reference(core, root: String, text: String) => resolve_workspace_reference(root, text);
+        find_missing_files(core, paths: Vec<String>) => find_missing_files(paths);
         read_file_base64(core, path: String, max_bytes: Option<usize>) => read_file_base64(path, max_bytes);
         read_workspace_file_base64(core, root_path: String, path: String, max_bytes: Option<usize>) => read_workspace_file_base64(root_path, path, max_bytes);
         read_file_preview(core, root_path: String, path: String) => read_file_preview(root_path, path);
@@ -2619,5 +2672,57 @@ mod tests {
         .unwrap();
         assert!(subseq.iter().any(|e| e.path == "src/deep/sub/rtr_file.rs"));
         assert!(!subseq.iter().any(|e| e.path == "src/alpha.md"));
+    }
+
+    #[tokio::test]
+    async fn find_missing_files_returns_only_nonexistent_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("exists.md");
+        std::fs::write(&existing, "ok").expect("write");
+        let missing = dir.path().join("removed.pdf");
+
+        let result = find_missing_files(vec![
+            existing.to_string_lossy().to_string(),
+            missing.to_string_lossy().to_string(),
+        ])
+        .await
+        .expect("find_missing_files");
+        assert_eq!(result, vec![missing.to_string_lossy().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn save_file_content_recreates_deleted_file_when_expected_etag_is_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+
+        // 带 expected_etag 时仍返回 not_found（保持 CAS 契约）
+        let err = save_file_content(
+            root.clone(),
+            "nested/recreated.txt".to_string(),
+            Some("hello".to_string()),
+            Some("stale-etag".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect_err("expected CAS save on missing file to fail");
+        assert_eq!(err.code, crate::app_error::AppErrorCode::NotFound);
+
+        // 无 expected_etag 时允许重建（父目录一并创建）
+        let saved = save_file_content(
+            root,
+            "nested/recreated.txt".to_string(),
+            Some("recovered content".to_string()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("expected force save to recreate deleted file");
+        assert_eq!(saved.path, "nested/recreated.txt");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/recreated.txt")).unwrap(),
+            "recovered content"
+        );
     }
 }

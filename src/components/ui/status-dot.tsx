@@ -4,28 +4,13 @@ import { useEffect } from "react"
 import { cn } from "@/lib/utils"
 
 /** 统一状态点：侧栏会话图标与 workspace tab 共用同一套颜色。 */
-export type StatusDotKind = "attention" | "working" | "new" | "pinned"
+export type StatusDotKind = "attention" | "working" | "new"
 
 const STATUS_DOT_CLASS: Record<StatusDotKind, string> = {
   // 刚完成或停下、用户还没看
   attention: "bg-info",
   working: "bg-emerald-500 berth-slow-blink",
   new: "bg-emerald-500",
-  pinned: "bg-primary",
-}
-
-const PRIORITY: readonly StatusDotKind[] = [
-  "attention",
-  "working",
-  "new",
-  "pinned",
-]
-
-/** 同时成立多个状态时只显示一个：还没看过 > 工作中 > 新开未看 > 钉住。 */
-export function pickStatusDot(
-  ...states: (StatusDotKind | null | false | undefined)[]
-): StatusDotKind | null {
-  return PRIORITY.find((kind) => states.includes(kind)) ?? null
 }
 
 // 「工作中」慢闪：CSS 无限动画会让 WebKit 每秒出 60 帧，Linux（GTK3）上宿主主线程逐帧软件拷贝

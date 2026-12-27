@@ -36,9 +36,11 @@ import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-termin
 import { useTerminalInventorySnapshot } from "@/lib/terminal/terminal-inventory-query"
 import { useAgentPaneStore, useAllAgentPanes } from "@/lib/terminal/agent-panes"
 import { deviceOf } from "@/lib/transport/device"
+import { isDevicePageTerminal } from "@/lib/workspace/tab-scope"
 import {
   canOperateDevice,
   reconnectDevice,
+  terminalDeviceId,
   useDeviceSnapshotStore,
   useDeviceTransfers,
 } from "@/lib/devices"
@@ -318,7 +320,6 @@ export function SidebarProjectList({
 
   // ── Sessions ───────────────────────────────────────────────────────────────
   const sessions = useMemo(() => {
-    const deviceByDir = new Map(devices.map((d) => [d.localDir, d.id]))
     return buildSidebarSessions({
       tabs: allPrimaryTabs,
       panes,
@@ -329,8 +330,8 @@ export function SidebarProjectList({
       // 从设备开的 SSH 终端按起始目录认
       detachedDevice: (descriptor) => {
         const device = deviceOf(descriptor.terminalId)
-        if (device) return descriptor.folderId == null ? device : null
-        return deviceByDir.get(descriptor.initialCwd) ?? 0
+        if (device && descriptor.folderId != null) return null
+        return terminalDeviceId(descriptor, devices)
       },
     })
   }, [allPrimaryTabs, devices, listFolders, panes, seen, terminalInventory])
@@ -613,10 +614,16 @@ export function SidebarProjectList({
           true
         )
       }
-      // 点的是 Agent / 终端：展开辅助面板显示终端
-      useAppUiStore.getState().setAuxPanelOpen(true)
+      // 点的是 Agent / 终端：展开辅助面板显示终端；没有项目的显示在设备页面，不用展开
+      const tab = allPrimaryTabs.find((item) => item.id === session.tabId)
+      if (
+        !isDevicePageTerminal(
+          tab ?? { kind: "terminal", folderId: session.folderId }
+        )
+      )
+        useAppUiStore.getState().setAuxPanelOpen(true)
     },
-    [openTerminalTab, switchTab]
+    [allPrimaryTabs, openTerminalTab, switchTab]
   )
 
   // 各项目与未归属的会话，按列表顺序

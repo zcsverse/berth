@@ -7,7 +7,7 @@ import {
   saveFileCopy,
   type WorkspaceOpenFileOutcome,
 } from "@/lib/api"
-import { toErrorMessage } from "@/lib/app-error"
+import { isNotFoundError, toErrorMessage } from "@/lib/app-error"
 import { readLocalImageBlob } from "@/lib/files/local-image"
 import { toast } from "@/lib/notify"
 import {
@@ -90,6 +90,20 @@ export interface WorkspaceRuntimeActions {
     deps: WorkspaceRuntimeDependencies
   ) => Promise<void>
   closeAllFileTabs: (deps: WorkspaceRuntimeDependencies) => Promise<void>
+  /** 磁盘文件/目录被删除后统一收敛：干净 Tab 跨作用域关闭，未保存脏 Tab 保留并标为已删除。 */
+  handleFilesMissing: (
+    paths: readonly string[],
+    deps: WorkspaceRuntimeDependencies
+  ) => void
+  /** 单个阅读器读盘命中 not_found 时统一收敛该 Tab。 */
+  handleFileTabMissing: (
+    tabId: string,
+    deps: WorkspaceRuntimeDependencies
+  ) => void
+  /** 文件在磁盘重新出现后清除已删除标记。 */
+  clearFileTabsMissing: (paths: readonly string[]) => void
+  /** 同步可编辑资源阅读器（如 Office）的未保存脏状态。 */
+  setResourceTabDirty: (tabId: string, isDirty: boolean) => void
   reorderFileTabs: (
     tabs: FileWorkspaceTab[],
     deps: WorkspaceRuntimeDependencies
@@ -255,7 +269,22 @@ function normalizePath(path: string): string {
 }
 
 function dirty(tab: FileWorkspaceTab): boolean {
-  return isTextFileTab(tab) && tab.isDirty
+  return (isTextFileTab(tab) || isResourceFileTab(tab)) && Boolean(tab.isDirty)
+}
+
+/** 路径或其任意祖先目录命中已删集合时返回 true（按 `/` 段边界比对，避免前缀误伤）。 */
+function pathMatchesDeleted(
+  tabPath: string,
+  deletedSet: ReadonlySet<string>
+): boolean {
+  const normalized = normalizeAbsPath(tabPath)
+  if (deletedSet.has(normalized)) return true
+  let slash = normalized.lastIndexOf("/")
+  while (slash > 0) {
+    if (deletedSet.has(normalized.slice(0, slash))) return true
+    slash = normalized.lastIndexOf("/", slash - 1)
+  }
+  return false
 }
 
 function loadingResourceTab(
@@ -310,7 +339,8 @@ async function withTimeout<T>(
 }
 
 function runtimeContext(
-  deps: WorkspaceRuntimeDependencies
+  deps: WorkspaceRuntimeDependencies,
+  onMissingCleanTab?: (tabId: string) => void
 ): WorkspaceFileRuntimeContext {
   return {
     scope: deps.scope,
@@ -322,6 +352,7 @@ function runtimeContext(
       useWorkspaceLayoutStore.getState().adoptFileActivation(tabId)
       revealIfMainArea()
     },
+    onMissingCleanTab,
     enqueueExternalConflict: (conflict, options) => {
       useWorkspaceFileStore
         .getState()
@@ -545,6 +576,7 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
                   },
                   loading: false,
                   stale: false,
+                  missingOnDisk: false,
                   saveState: "idle",
                   saveError: null,
                 }
@@ -572,6 +604,7 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
                   },
                   loading: false,
                   stale: false,
+                  missingOnDisk: false,
                   saveState: "idle",
                   saveError: null,
                 }
@@ -581,23 +614,29 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
         return
       }
       if (settleResource(load)) {
-        useWorkspaceFileStore
-          .getState()
-          .setFileTabs((tabs) =>
-            tabs.map((tab) =>
-              tab.id === seed.id
-                ? { ...tab, loading: false, stale: false, saveState: "idle" }
-                : tab
-            )
+        useWorkspaceFileStore.getState().setFileTabs((tabs) =>
+          tabs.map((tab) =>
+            tab.id === seed.id
+              ? {
+                  ...tab,
+                  loading: false,
+                  stale: false,
+                  missingOnDisk: false,
+                  saveState: "idle",
+                }
+              : tab
           )
+        )
       }
     } catch (error) {
       if (!settleResource(load)) return
-      const errorMessage = toErrorMessage(error)
-      toast.error(errorMessage)
-      const current = currentTab(seed.id)
-      if (current) {
-        void closeFileTab(seed.id, deps)
+      const silentMissing =
+        existing != null && (background || isNotFoundError(error))
+      if (!silentMissing) {
+        toast.error(toErrorMessage(error))
+      }
+      if (currentTab(seed.id)) {
+        removeCleanTabs([seed.id], deps)
       }
     }
   }
@@ -692,7 +731,7 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       await workspaceFileRuntime.openTextFile(
         path,
         options,
-        runtimeContext(deps)
+        runtimeContext(deps, (tabId) => removeCleanTabs([tabId], deps))
       )
       options?.signal?.throwIfAborted()
       if (isHtmlPreviewable(path)) {
@@ -1126,6 +1165,191 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
     )
   }
 
+  /**
+   * 静默移除一组无未保存修改的 Tab（跨项目/分栏通用）：
+   * 同步清理编辑器视图状态、异步请求代际、UI 辅助态与布局分栏槽位，
+   * 并在当前激活 Tab 被移除时平滑切到同组相邻 Tab 或对话区。
+   */
+  const removeCleanTabs = (
+    tabIds: readonly string[],
+    deps: WorkspaceRuntimeDependencies
+  ): void => {
+    if (tabIds.length === 0) return
+    const targetIds = new Set(tabIds)
+    const state = useWorkspaceFileStore.getState()
+    const removing = state.fileTabs.filter(
+      (tab) => targetIds.has(tab.id) && !dirty(tab)
+    )
+    if (removing.length === 0) return
+    const removedIds = new Set(removing.map((tab) => tab.id))
+    const visibleBefore = fileTabsForFolderScope(
+      state.fileTabs,
+      deps.scope,
+      deps.folders
+    )
+    const pending = state.pendingFileReveal
+    for (const tab of removing) {
+      if (isTextFileTab(tab)) deps.removeFileViewState?.(tab.path)
+      if (tab.kind === "file" && tab.path) {
+        useWorkspaceFileStore.getState().clearExternalConflictsForPath(tab.path)
+      }
+      workspaceFileRuntime.invalidateFileTab(tab.id)
+      resources.delete(tab.id)
+      if (
+        tab.kind === "file" &&
+        tab.path &&
+        pending &&
+        normalizeAbsPath(pending.path) === normalizeAbsPath(tab.path)
+      ) {
+        useWorkspaceFileStore
+          .getState()
+          .consumePendingFileReveal(pending.requestId)
+      }
+    }
+    const remainingTabs = state.fileTabs.filter(
+      (candidate) => !removedIds.has(candidate.id)
+    )
+    useWorkspaceFileStore.getState().setFileTabs(remainingTabs)
+    useWorkspaceFileStore.getState().forgetTabsUiState(removedIds)
+    useWorkspaceLayoutStore
+      .getState()
+      .pruneClosedPlacements(useTabStore.getState().rawTabs, remainingTabs)
+
+    if (state.activeFileTabId && removedIds.has(state.activeFileTabId)) {
+      const nextVisible = visibleBefore.filter(
+        (candidate) => !removedIds.has(candidate.id)
+      )
+      const closedActive = visibleBefore.find(
+        (candidate) => candidate.id === state.activeFileTabId
+      )
+      const placement = workspacePlacementForFolder(deps.scope)
+      const paneOf = (candidate: FileWorkspaceTab) =>
+        paneForTab(
+          { kind: "file", id: candidate.id, type: candidate.kind },
+          placement
+        )
+      let nextId: string | undefined
+      if (closedActive) {
+        const pane = paneOf(closedActive)
+        const samePaneBefore = visibleBefore.filter(
+          (candidate) => paneOf(candidate) === pane
+        )
+        const indexInPane = samePaneBefore.findIndex(
+          (candidate) => candidate.id === closedActive.id
+        )
+        const remainingInPane = samePaneBefore.filter(
+          (candidate) => !removedIds.has(candidate.id)
+        )
+        nextId =
+          remainingInPane[Math.min(indexInPane, remainingInPane.length - 1)]?.id
+      }
+      if (!nextId) {
+        const shownElsewhere = Object.values(
+          useWorkspaceLayoutStore.getState().activeTabByPane
+        ).find(
+          (ref) =>
+            ref?.kind === "file" &&
+            nextVisible.some((candidate) => candidate.id === ref.id)
+        )
+        nextId = shownElsewhere?.id ?? nextVisible[0]?.id
+      }
+      if (nextId) {
+        activateLayoutTab(nextId, deps)
+      } else {
+        if (nextVisible.length === 0) {
+          useWorkspaceLayoutStore.getState().activateConversationPane()
+        }
+        useWorkspaceFileStore.getState().setActiveFileTabId(null)
+      }
+    }
+  }
+
+  const handleFilesMissing = (
+    paths: readonly string[],
+    deps: WorkspaceRuntimeDependencies
+  ): void => {
+    if (paths.length === 0) return
+    const deletedSet = new Set(paths.map(normalizeAbsPath))
+    const state = useWorkspaceFileStore.getState()
+    const cleanIds: string[] = []
+    const dirtyIds = new Set<string>()
+    for (const tab of state.fileTabs) {
+      if (
+        tab.kind !== "file" ||
+        !tab.path ||
+        isVirtualPreviewPath(tab.path) ||
+        !pathMatchesDeleted(tab.path, deletedSet)
+      ) {
+        continue
+      }
+      if (dirty(tab)) dirtyIds.add(tab.id)
+      else cleanIds.push(tab.id)
+    }
+    if (dirtyIds.size > 0) {
+      useWorkspaceFileStore
+        .getState()
+        .setFileTabs((tabs) =>
+          tabs.map((tab) =>
+            dirtyIds.has(tab.id)
+              ? { ...tab, missingOnDisk: true, stale: true }
+              : tab
+          )
+        )
+    }
+    if (cleanIds.length > 0) {
+      removeCleanTabs(cleanIds, deps)
+    }
+  }
+
+  const handleFileTabMissing = (
+    tabId: string,
+    deps: WorkspaceRuntimeDependencies
+  ): void => {
+    const tab = currentTab(tabId)
+    if (!tab || tab.kind !== "file" || !tab.path) return
+    if (isVirtualPreviewPath(tab.path)) return
+    handleFilesMissing([tab.path], deps)
+  }
+
+  const clearFileTabsMissing = (paths: readonly string[]): void => {
+    if (paths.length === 0) return
+    const restoredSet = new Set(paths.map(normalizeAbsPath))
+    useWorkspaceFileStore.getState().setFileTabs((tabs) => {
+      let changed = false
+      const next = tabs.map((tab) => {
+        if (
+          tab.kind === "file" &&
+          tab.path &&
+          tab.missingOnDisk &&
+          restoredSet.has(normalizeAbsPath(tab.path))
+        ) {
+          changed = true
+          return { ...tab, missingOnDisk: false }
+        }
+        return tab
+      })
+      return changed ? next : tabs
+    })
+  }
+
+  const setResourceTabDirty = (tabId: string, isDirty: boolean): void => {
+    useWorkspaceFileStore.getState().setFileTabs((tabs) => {
+      let changed = false
+      const next = tabs.map((tab) => {
+        if (
+          tab.id === tabId &&
+          isResourceFileTab(tab) &&
+          Boolean(tab.isDirty) !== isDirty
+        ) {
+          changed = true
+          return { ...tab, isDirty }
+        }
+        return tab
+      })
+      return changed ? next : tabs
+    })
+  }
+
   const closeFileTab = async (
     tabId: string,
     deps: WorkspaceRuntimeDependencies
@@ -1216,7 +1440,10 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       deps.folders
     )
     if (!visible.some((tab) => tab.id === tabId)) return
-    const closing = visible.filter((tab) => tab.id !== tabId)
+    // 全局的（网页、待办、手动固定的文件…）在别的项目也用着，只能单独关
+    const closing = visible.filter(
+      (tab) => tab.id !== tabId && tab.lifetime !== "global"
+    )
     if (closing.some(dirty) && deps.confirm) {
       const confirmed = await deps.confirm(
         deps.translate("confirmCloseOtherDirtyTabs")
@@ -1248,19 +1475,21 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       deps.scope,
       deps.folders
     )
-    if (visible.length === 0) return
-    if (visible.some(dirty) && deps.confirm) {
+    // 与「关闭其他」一致：全局的只能单独关
+    const closing = visible.filter((tab) => tab.lifetime !== "global")
+    if (closing.length === 0) return
+    if (closing.some(dirty) && deps.confirm) {
       const confirmed = await deps.confirm(
         deps.translate("confirmCloseAllDirtyTabs")
       )
       if (!confirmed) return
     }
-    for (const tab of visible) {
+    for (const tab of closing) {
       if (isTextFileTab(tab)) deps.removeFileViewState?.(tab.path)
       workspaceFileRuntime.invalidateFileTab(tab.id)
       resources.delete(tab.id)
     }
-    const ids = new Set(visible.map((tab) => tab.id))
+    const ids = new Set(closing.map((tab) => tab.id))
     useWorkspaceFileStore
       .getState()
       .setFileTabs((tabs) => tabs.filter((tab) => !ids.has(tab.id)))
@@ -1270,8 +1499,13 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
         (previous) => new Set([...previous].filter((id) => !ids.has(id)))
       )
     if (state.activeFileTabId && ids.has(state.activeFileTabId)) {
-      useWorkspaceLayoutStore.getState().activateConversationPane()
-      useWorkspaceFileStore.getState().setActiveFileTabId(null)
+      const kept = visible.find((tab) => !ids.has(tab.id))
+      if (kept) {
+        activateLayoutTab(kept.id, deps)
+      } else {
+        useWorkspaceLayoutStore.getState().activateConversationPane()
+        useWorkspaceFileStore.getState().setActiveFileTabId(null)
+      }
     }
   }
 
@@ -1342,6 +1576,10 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
     closeFileTab,
     closeOtherFileTabs,
     closeAllFileTabs,
+    handleFilesMissing,
+    handleFileTabMissing,
+    clearFileTabsMissing,
+    setResourceTabDirty,
     reorderFileTabs,
     openFilePreview,
     openReadonlyTextPreview,
@@ -1355,7 +1593,7 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
         ? loadResource(tab, deps, true)
         : workspaceFileRuntime.reloadOpenFileBackground(
             path,
-            runtimeContext(deps)
+            runtimeContext(deps, (tabId) => removeCleanTabs([tabId], deps))
           )
     },
     bumpResourceRevision: (path) =>

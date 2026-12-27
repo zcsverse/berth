@@ -218,9 +218,6 @@ async fn serve(data_dir: PathBuf) {
     berth_core::services::start(&core);
     // 已入网时 mesh 身份归宿主：与桌面同样拉起入站守护。
     tokio::spawn(berth_core::devices::keep_mesh_inbound_running(data_dir.clone()));
-    // 常驻无头守护持续采集周期流量与 24h TCPing 历史，与 `berth node` 共享数据目录。
-    let probe_runtime = Arc::new(berth_node::probe::ProbeRuntime::in_dir(data_dir.clone()));
-    probe_runtime.start_background();
     // 无头宿主同样提供 control.sock，让 `berth open` 等 CLI 控制命令
     // 经 EventEmitter → SSE 推送到在线的远程浏览器页面。
     let control_core = core.clone();
@@ -259,7 +256,8 @@ async fn serve(data_dir: PathBuf) {
 
     wait_for_shutdown().await;
     tracing::info!("[berth-serve] stopping");
-    probe_runtime.flush_history_now();
+    berth_core::devices::close_mesh_on_exit(&data_dir).await;
+    berth_core::devices::host_probe(&data_dir).flush_history_now();
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(data_dir.join(berth_core::remote::DEVICE_SOCKET));

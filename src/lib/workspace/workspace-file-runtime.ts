@@ -4,7 +4,11 @@ import {
   readFileForEdit,
   saveFileContent,
 } from "@/lib/api"
-import { toErrorMessage } from "@/lib/app-error"
+import {
+  extractAppCommandError,
+  isNotFoundError,
+  toErrorMessage,
+} from "@/lib/app-error"
 import {
   findOwningFolder,
   isVirtualPreviewPath,
@@ -54,6 +58,8 @@ export interface WorkspaceFileRuntimeContext {
   translate: WorkspaceTranslate
   /** Updates the layout selection after the file store has been changed. */
   activateFileTab?: (tabId: string) => void
+  /** 后台重载或刷新发现干净文件已从磁盘消失时委托运行时统一关闭。 */
+  onMissingCleanTab?: (tabId: string) => void
   /** Lets the shell surface a dirty-buffer conflict without owning the tab. */
   enqueueExternalConflict?: (
     conflict: WorkspaceExternalConflict,
@@ -422,6 +428,11 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
     } catch (error) {
       const live = tabFor(tabId)
       if (!live || !isTextFileTab(live) || live.loading) return { kind: "none" }
+      const appErr = extractAppCommandError(error)
+      // 权限不足或临时 I/O 错误不等同于文件已删除，避免误关正常 Tab。
+      if (appErr && appErr.code !== "not_found") {
+        return { kind: "none" }
+      }
       return {
         kind: "missing",
         path: snapshot.path,
@@ -530,6 +541,7 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
                   saveError: null,
                   loading: false,
                   stale: false,
+                  missingOnDisk: false,
                 }
               })()
             : tab
@@ -558,37 +570,66 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
     } catch (error) {
       if (!settleGeneration(seed.id, decision.generation)) return
       const errorMessage = toErrorMessage(error)
-      toast.error(errorMessage)
       const current = tabFor(seed.id)
+      const silentReloadMissing =
+        options?.reload === true &&
+        isNotFoundError(error) &&
+        current != null &&
+        isTextFileTab(current) &&
+        !current.isDirty
+      if (!silentReloadMissing) {
+        toast.error(errorMessage)
+      }
       if (current && isTextFileTab(current) && !current.isDirty) {
-        const state = useWorkspaceFileStore.getState()
-        const visible = fileTabsForFolderScope(
-          state.fileTabs,
-          context.scope,
-          context.folders
-        )
-        const index = visible.findIndex((t) => t.id === seed.id)
-        const nextVisible = visible.filter((t) => t.id !== seed.id)
-        useWorkspaceFileStore
-          .getState()
-          .setFileTabs((tabs) => tabs.filter((t) => t.id !== seed.id))
-        useWorkspaceFileStore.getState().setPreviewFileTabIds((ids) => {
-          if (!ids.has(seed.id)) return ids
-          const next = new Set(ids)
-          next.delete(seed.id)
-          return next
-        })
-        if (state.activeFileTabId === seed.id) {
-          if (nextVisible.length === 0) {
-            useWorkspaceLayoutStore.getState().activateConversationPane()
-            useWorkspaceFileStore.getState().setActiveFileTabId(null)
-          } else {
-            const next =
-              nextVisible[Math.min(Math.max(0, index), nextVisible.length - 1)]
-            useWorkspaceFileStore.getState().setActiveFileTabId(next.id)
-            context.activateFileTab?.(next.id)
+        if (context.onMissingCleanTab) {
+          context.onMissingCleanTab(seed.id)
+        } else {
+          const state = useWorkspaceFileStore.getState()
+          const visible = fileTabsForFolderScope(
+            state.fileTabs,
+            context.scope,
+            context.folders
+          )
+          const index = visible.findIndex((t) => t.id === seed.id)
+          const nextVisible = visible.filter((t) => t.id !== seed.id)
+          useWorkspaceFileStore
+            .getState()
+            .setFileTabs((tabs) => tabs.filter((t) => t.id !== seed.id))
+          useWorkspaceFileStore.getState().setPreviewFileTabIds((ids) => {
+            if (!ids.has(seed.id)) return ids
+            const next = new Set(ids)
+            next.delete(seed.id)
+            return next
+          })
+          if (state.activeFileTabId === seed.id) {
+            if (nextVisible.length === 0) {
+              useWorkspaceLayoutStore.getState().activateConversationPane()
+              useWorkspaceFileStore.getState().setActiveFileTabId(null)
+            } else {
+              const next =
+                nextVisible[
+                  Math.min(Math.max(0, index), nextVisible.length - 1)
+                ]
+              useWorkspaceFileStore.getState().setActiveFileTabId(next.id)
+              context.activateFileTab?.(next.id)
+            }
           }
         }
+      } else if (
+        current &&
+        isTextFileTab(current) &&
+        current.isDirty &&
+        isNotFoundError(error)
+      ) {
+        useWorkspaceFileStore
+          .getState()
+          .setFileTabs((tabs) =>
+            tabs.map((tab) =>
+              tab.id === seed.id
+                ? { ...tab, loading: false, stale: true, missingOnDisk: true }
+                : tab
+            )
+          )
       } else {
         rejectFileTab(seed.id, errorMessage, context)
       }
@@ -644,7 +685,9 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
     if (!io) return false
 
     const owning = findOwningFolder(tab.path, context.folders)
-    if ((tab.stale || !owning) && !options?.force) {
+    let diskMissing = Boolean(tab.missingOnDisk)
+    // 磁盘文件已删除（missingOnDisk）的脏 Tab 跳过读盘预检，直接以无 expectedEtag 重建文件。
+    if ((tab.stale || !owning) && !options?.force && !diskMissing) {
       try {
         const latest = await readFileForEdit(io.rootPath, io.ioPath)
         if ((latest.etag ?? null) !== (tab.etag ?? null)) {
@@ -669,22 +712,30 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
           return false
         }
       } catch (error) {
-        const message = toErrorMessage(error)
-        useWorkspaceFileStore
-          .getState()
-          .setFileTabs((tabs) =>
-            tabs.map((candidate) =>
-              candidate.id === tabId
-                ? { ...candidate, saveState: "error", saveError: message }
-                : candidate
+        if (isNotFoundError(error)) {
+          diskMissing = true
+        } else {
+          const message = toErrorMessage(error)
+          useWorkspaceFileStore
+            .getState()
+            .setFileTabs((tabs) =>
+              tabs.map((candidate) =>
+                candidate.id === tabId
+                  ? { ...candidate, saveState: "error", saveError: message }
+                  : candidate
+              )
             )
-          )
-        return false
+          return false
+        }
       }
     }
 
     const contentAtSaveStart = tab.content
-    const expectedEtag = options?.force ? null : (tab.etag ?? null)
+    const expectedEtag =
+      options?.force || diskMissing ? null : (tab.etag ?? null)
+    // 整个子目录连同文件被删时，用所属项目根作为 rootPath，后端可安全重建缺失子目录。
+    const saveRoot = diskMissing && owning ? owning.rootPath : io.rootPath
+    const savePath = diskMissing && owning ? owning.relPath : io.ioPath
     useWorkspaceFileStore
       .getState()
       .setFileTabs((tabs) =>
@@ -698,8 +749,8 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
     try {
       const result = await withTimeout(
         saveFileContent(
-          io.rootPath,
-          io.ioPath,
+          saveRoot,
+          savePath,
           contentAtSaveStart,
           expectedEtag,
           tab.savedContent
@@ -724,6 +775,7 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
             savedContent: contentAtSaveStart,
             isDirty: stillDirty,
             stale: false,
+            missingOnDisk: false,
             saveState: "idle",
             saveError: null,
           }
@@ -789,6 +841,7 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
                 lineEnding: result.line_ending,
                 loading: false,
                 stale: false,
+                missingOnDisk: false,
                 saveState: "idle",
                 saveError: null,
               }
@@ -799,9 +852,28 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
       if (settleGeneration(tabId, generation)) {
         const candidate = tabFor(tabId)
         if (candidate && isTextFileTab(candidate) && !candidate.isDirty) {
+          if (context.onMissingCleanTab) {
+            context.onMissingCleanTab(tabId)
+          } else {
+            useWorkspaceFileStore
+              .getState()
+              .setFileTabs((tabs) => tabs.filter((t) => t.id !== tabId))
+          }
+        } else if (
+          candidate &&
+          isTextFileTab(candidate) &&
+          candidate.isDirty &&
+          isNotFoundError(error)
+        ) {
           useWorkspaceFileStore
             .getState()
-            .setFileTabs((tabs) => tabs.filter((t) => t.id !== tabId))
+            .setFileTabs((tabs) =>
+              tabs.map((tab) =>
+                tab.id === tabId
+                  ? { ...tab, loading: false, stale: true, missingOnDisk: true }
+                  : tab
+              )
+            )
         } else {
           rejectFileTab(path, toErrorMessage(error), context)
         }
@@ -835,6 +907,7 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
           lineEnding: fetched.line_ending,
           loading: false,
           stale: false,
+          missingOnDisk: false,
           saveState: "idle",
           saveError: null,
         }

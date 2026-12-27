@@ -366,6 +366,8 @@ mod tests {
                     flavor: "openai".into(),
                     discovery_json: None,
                     agent_allowlist: "[]".into(),
+                    hub_id: None,
+                    hub_revision: None,
                     created_at: Default::default(),
                     updated_at: Default::default(),
                 },

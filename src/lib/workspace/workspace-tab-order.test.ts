@@ -5,6 +5,7 @@ import {
   reconcileWorkspaceTabOrder,
 } from "@/lib/workspace/workspace-tab-order"
 import type { WorkspaceTabRef } from "@/lib/workspace/workspace-tab-placement"
+import { workspaceTabRefs } from "@/lib/workspace/workspace-layout-projection"
 
 const ref = (
   kind: WorkspaceTabRef["kind"],
@@ -44,6 +45,26 @@ describe("workspace tab order", () => {
       "primary:terminal",
       "file:new",
     ])
+  })
+
+  it("打开时就是全局的排最前，手动固定的留在原位", () => {
+    const tab = (id: string, kind: string, extra = {}) =>
+      ({ id, kind, lifetime: "global", ...extra }) as never
+    const refs = workspaceTabRefs(
+      [],
+      [],
+      [
+        tab("a", "file", { lifetime: "project" }),
+        tab("pinned", "file", { pinnedByUser: true }),
+        tab("web", "browser"),
+        tab("source", "file"),
+      ]
+    )
+    expect(
+      reconcileWorkspaceTabOrder(["file:a", "file:source"], refs).map(
+        (entry) => entry.key
+      )
+    ).toEqual(["file:source", "file:web", "file:a", "file:pinned"])
   })
 
   it("drops closed and duplicate persisted keys", () => {

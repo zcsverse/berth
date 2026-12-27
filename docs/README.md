@@ -74,6 +74,7 @@ $BERTH_HOME/
 | [`expert-runtime.md`](./expert-runtime.md) | Expert 资产组合表 |
 | [`model-providers.md`](./model-providers.md) | 在脚本、外部工具、外部 Agent 里使用已存服务商 |
 | [`verification.md`](./verification.md) | 局部检查和资源约束 |
+| [升级问题与验收清单（2026-12-27）](./ideas/upgrade-review-2026-12-27.md) | 0.45.0 至 `957ae521` 的问题、复现证据、清理候选和待测项 |
 | [`REMOVED.md`](./REMOVED.md) | 历史删除和恢复方式，只作历史证据 |
 
 ## 架构图

@@ -13,6 +13,7 @@ import {
   Redo2,
   Undo2,
 } from "lucide-react"
+import { isNotFoundError } from "@/lib/app-error"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { WorkspaceFileRef } from "@/lib/files/file-workspace-tab"
@@ -71,6 +72,8 @@ export interface PdfPreviewProps {
   sourceRevision: number
   /** Optional bounded text provider for the current-document context bridge. */
   onTextContent?: (content: string) => void
+  /** 文件从磁盘消失（not_found）时由外层统一收敛关闭该 Tab，不停留在错误页。 */
+  onFileMissing?: () => void
   initialPage?: number | null
 }
 
@@ -112,6 +115,7 @@ export function PdfPreview({
   file,
   sourceRevision,
   onTextContent,
+  onFileMissing,
   initialPage,
 }: PdfPreviewProps) {
   const t = useTranslations("Folder.fileWorkspacePanel")
@@ -119,6 +123,10 @@ export function PdfPreview({
   useEffect(() => {
     translateRef.current = t
   }, [t])
+  const onFileMissingRef = useRef(onFileMissing)
+  useEffect(() => {
+    onFileMissingRef.current = onFileMissing
+  }, [onFileMissing])
   const { rootPath, path } = file
   const layoutTransaction = useSplitLayoutTransaction()
   const containerRef = useRef<HTMLDivElement>(null)
@@ -185,11 +193,21 @@ export function PdfPreview({
       return
     }
     // 监听数不清变化时只会说「可能都变了」（如把家目录当项目），每次都会走到这里；文件没变就不重开。
-    readPdfSourceVersion({ rootPath, path }).then((current) => {
-      if (cancelled) return
-      if (current === opened) ignoredRevisionRef.current = sourceRevision
-      else reload()
-    }, reload)
+    readPdfSourceVersion({ rootPath, path }).then(
+      (current) => {
+        if (cancelled) return
+        if (current === opened) ignoredRevisionRef.current = sourceRevision
+        else reload()
+      },
+      (caught) => {
+        if (cancelled) return
+        if (isNotFoundError(caught) && onFileMissingRef.current) {
+          onFileMissingRef.current()
+          return
+        }
+        reload()
+      }
+    )
     return () => {
       cancelled = true
     }
@@ -276,6 +294,10 @@ export function PdfPreview({
         setStatus("ready")
       } catch (caught) {
         if (!cancelled) {
+          if (isNotFoundError(caught) && onFileMissingRef.current) {
+            onFileMissingRef.current()
+            return
+          }
           setError(
             caught instanceof Error
               ? caught.message

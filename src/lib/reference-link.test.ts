@@ -1,35 +1,11 @@
 import { describe, expect, it } from "vitest"
 
 import {
-  buildFileUri,
-  buildFileUriWithRange,
   foldReferenceLinks,
   formatFileRangeLabel,
   tokenizeReferenceLinks,
   unescapeReferenceLabel,
 } from "./reference-link"
-
-describe("buildFileUri", () => {
-  it("builds a triple-slash uri for a posix path", () => {
-    expect(buildFileUri("/repo/src/app.ts")).toBe("file:///repo/src/app.ts")
-  })
-  it("normalizes Windows backslashes and encodes the drive segment", () => {
-    expect(buildFileUri("C:\\repo\\app.ts")).toBe("file:///C%3A/repo/app.ts")
-  })
-  it("percent-encodes spaces, # and ? within segments (not the separators)", () => {
-    expect(buildFileUri("/a/b c#d?e.ts")).toBe("file:///a/b%20c%23d%3Fe.ts")
-  })
-  it("builds the canonical authority form for a UNC path", () => {
-    // file://server/share/doc.md (host=server), NOT file:////server/... which
-    // would parse back to an empty authority + //-pathname (a web-looking url).
-    expect(buildFileUri("//server/share/doc.md")).toBe(
-      "file://server/share/doc.md"
-    )
-    expect(buildFileUri("\\\\server\\share\\doc.md")).toBe(
-      "file://server/share/doc.md"
-    )
-  })
-})
 
 describe("unescapeReferenceLabel", () => {
   it("drops the backslash from escaped inline punctuation", () => {
@@ -206,49 +182,6 @@ describe("foldReferenceLinks", () => {
     expect(
       foldReferenceLinks("see [app.ts:10-25](file:///repo/src/app.ts#L10-25)")
     ).toBe("see app.ts:10-25")
-  })
-})
-
-describe("buildFileUriWithRange", () => {
-  it("returns the plain file uri when no range is given", () => {
-    expect(buildFileUriWithRange("/repo/src/app.ts")).toBe(
-      "file:///repo/src/app.ts"
-    )
-    expect(buildFileUriWithRange("/repo/src/app.ts", null)).toBe(
-      "file:///repo/src/app.ts"
-    )
-  })
-  it("appends an #L<line> fragment for a single-line span", () => {
-    expect(
-      buildFileUriWithRange("/repo/src/app.ts", { start: 10, end: 10 })
-    ).toBe("file:///repo/src/app.ts#L10")
-  })
-  it("appends an #L<start>-<end> fragment for a multi-line span", () => {
-    expect(
-      buildFileUriWithRange("/repo/src/app.ts", { start: 10, end: 25 })
-    ).toBe("file:///repo/src/app.ts#L10-25")
-  })
-  it("keeps the # literal after percent-encoding the path segments", () => {
-    expect(buildFileUriWithRange("/a/b c.ts", { start: 3, end: 7 })).toBe(
-      "file:///a/b%20c.ts#L3-7"
-    )
-  })
-  it("round-trips through the tokenizer as a single ranged link", () => {
-    expect(
-      tokenizeReferenceLinks(
-        `[app.ts:10-25](${buildFileUriWithRange("/repo/app.ts", {
-          start: 10,
-          end: 25,
-        })})`
-      )
-    ).toEqual([
-      {
-        type: "link",
-        raw: "[app.ts:10-25](file:///repo/app.ts#L10-25)",
-        label: "app.ts:10-25",
-        destination: "file:///repo/app.ts#L10-25",
-      },
-    ])
   })
 })
 

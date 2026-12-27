@@ -124,6 +124,13 @@ impl MeshInboundHandle {
         self.endpoint.clone().close().await;
         self.lock.lock().expect("mesh lock").take();
     }
+
+    /// 进程退出前调用：让对端立刻知道连接已断。不通知的话对端要等超时，期间一直往旧端口发握手包，
+    /// 本机重启后近 30 秒连不回来。关闭通知立即发出，对端应答通常在一个往返内；桌面宿主要在 1 秒内
+    /// 退出，所以不久等。
+    pub async fn shutdown_on_exit(&self) {
+        let _ = tokio::time::timeout(Duration::from_millis(600), self.shutdown()).await;
+    }
 }
 
 impl Drop for MeshInboundHandle {

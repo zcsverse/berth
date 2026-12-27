@@ -351,6 +351,19 @@ fn read_declared_value(template: &str, pointer: &str) -> Result<String, String> 
         .ok_or_else(|| format!("query value pointer {pointer} is missing"))
 }
 
+/// 登录文件里的账号标识，与文件最后一次改动的时间（毫秒）。没登录、读不了都是空。
+pub(super) fn read_account(spec: &UsageCredentialSpec) -> Option<(String, i64)> {
+    let path = resolve_declared_credential_path(spec).ok()?;
+    let metadata = fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DECLARED_VALUE_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let material = parse_credential_material_from_value(spec, &value).ok()??;
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((material.token, modified.as_millis() as i64))
+}
+
 pub(super) struct CredentialMaterial {
     pub(super) token: String,
     pub(super) extra_headers: BTreeMap<String, String>,

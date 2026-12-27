@@ -1,7 +1,7 @@
 "use client"
 
 import type { ReactNode } from "react"
-import { X } from "lucide-react"
+import { Pin, X } from "lucide-react"
 import { cn, handleMiddleClickClose } from "@/lib/utils"
 import { StatusDot, type StatusDotKind } from "@/components/ui/status-dot"
 import {
@@ -28,7 +28,7 @@ interface WorkspaceTabShellProps {
   adjacentActive?: "before" | "after"
   /** 宽度随内容（固定在条首、不可关的 tab，如「群组」）：不参与等宽挤压。 */
   fit?: boolean
-  /** 左上角状态点（已按优先级取好一个）；null 不显示。 */
+  /** 左上角状态点；null 不显示。 */
   status?: StatusDotKind | null
   icon: ReactNode
   label: ReactNode
@@ -38,7 +38,8 @@ interface WorkspaceTabShellProps {
   onSelect: () => void
   /** Omit to make the tab non-closable. */
   onClose?: () => void
-  onDoubleClick?: () => void
+  /** 给出时标题后显示图钉（切项目也在的 tab），内容作它的说明。 */
+  pinnedLabel?: string
   /** 标题后的状态（圆环 / 蓝点），没有就不占位。 */
   trailing?: ReactNode
   /** 标签内尾部的小按钮（全部标签、新建）；点击不触发选中。 */
@@ -62,7 +63,7 @@ export function WorkspaceTabShell({
   closeLabel,
   onSelect,
   onClose,
-  onDoubleClick,
+  pinnedLabel,
   trailing,
   actions,
   menu,
@@ -74,7 +75,6 @@ export function WorkspaceTabShell({
       aria-label={ariaLabel}
       title={title}
       onClick={onSelect}
-      onDoubleClick={onDoubleClick}
       onMouseDown={
         onClose ? (event) => handleMiddleClickClose(event, onClose) : undefined
       }
@@ -120,6 +120,13 @@ export function WorkspaceTabShell({
         >
           {label}
         </span>
+      )}
+      {pinnedLabel && (
+        <Pin
+          role="img"
+          aria-label={pinnedLabel}
+          className="size-3 shrink-0 text-muted-foreground"
+        />
       )}
       {trailing}
       {actions != null && (

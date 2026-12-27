@@ -29,7 +29,7 @@ cargo test -p berth-mesh
 | `berth hub devices --json` | 比对设备的完整 NodeId；相同名称可能来自同一台机器上的不同安装。 |
 | `berth mesh status --json` | `joined` 仅说明本机存在成员配置，还需检查 `hub_error` 和自己的成员记录。 |
 | `berth hub token create` | 新 CLI 默认单次、600 秒，`--ttl` 指定秒数；批量用途须显式 `--reusable`。旧令牌保持原策略，升级后应检查并吊销不再使用的令牌。 |
-| `berth hub controller <完整 NodeId>` | 授予设备操作权，追加 `--off` 取消。不能代替服务器 CLI 管理权。节点周期同步；撤权须验证已有连接，不只看界面。 |
+| `berth hub controller <完整 NodeId>` | 授予管理端身份：能操作其他设备、能改共享配置（`docs/hub-light-sync.md` §4），追加 `--off` 取消。不能代替服务器 CLI 管理权。节点周期同步；撤权须验证已有连接，不只看界面。 |
 | `berth hub token revoke <令牌 ID>` | 禁止再次使用该码，不影响已注册设备。移除设备需单独运行 `berth hub revoke <完整 NodeId>`。重新入网回到普通成员。 |
 
 ## 现网迁移前

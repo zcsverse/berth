@@ -4,51 +4,41 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react"
-import {
-  Loader2,
-  RefreshCw,
-  SquareTerminal,
-  type LucideIcon,
-} from "lucide-react"
+import { RefreshCw, Settings2 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { STATUS_DOT, useDeviceErrorText } from "@/components/devices/devices"
 import {
   openDevicePage,
-  openDeviceTerminal,
   reloadProbeConfigs,
   saveProbeConfig,
-  setupDeviceSshKey,
-  upgradeDevice,
 } from "@/components/devices/device-actions"
 import {
   CPU_THRESHOLDS,
   DISK_THRESHOLDS,
+  levelOf,
   MEM_THRESHOLDS,
   percentOf,
+  primaryDisk,
   type MetricThresholds,
 } from "@/components/devices/device-health"
+import { DeviceManageDialog } from "@/components/devices/device-manage-dialog"
 import { DeviceOsIcon } from "@/components/devices/device-os-icon"
 import {
-  MetaForm,
-  TargetsForm,
-  TrafficForm,
-} from "@/components/devices/device-page-forms"
-import {
-  DeviceIcon,
-  useDeviceMetrics,
-} from "@/components/devices/device-vitals"
+  DeviceTerminals,
+  useDeviceTerminals,
+} from "@/components/devices/device-terminals"
+import { useDeviceMetrics } from "@/components/devices/device-vitals"
 import { mergeHistory } from "@/components/devices/latency-slots"
 import { LatencyStrips } from "@/components/devices/latency-strips"
-import { MetricChart } from "@/components/devices/metric-chart"
-import { MetricRing } from "@/components/devices/metric-ring"
+import { MetricCell, MetricChart } from "@/components/devices/metric-chart"
 import {
   daysUntilExpiry,
   expiryLevel,
   formatBytes,
-  formatPriceTag,
   regionFlag,
 } from "@/components/devices/probe-format"
 import { RelativeAge } from "@/components/devices/relative-age"
@@ -61,16 +51,9 @@ import { toErrorMessage } from "@/lib/app-error"
 import {
   addProbeTargetsToAll,
   canOperateDevice,
-  fetchDeviceLogs,
   fetchDeviceProbeHistory,
   fetchDeviceProbeSnapshot,
-  installDeviceBerth,
-  isMeshTarget,
-  notifyDevicesChanged,
   reconnectDevice,
-  removeDevice,
-  restartDeviceServe,
-  useDeviceOverview,
   useDevicesPanelStore,
   useDeviceSnapshotStore,
   type Device,
@@ -81,7 +64,6 @@ import {
   type TrafficCycleSnapshot,
 } from "@/lib/devices"
 import { toast } from "@/lib/notify"
-import { confirmDialog } from "@/lib/platform"
 import type { DeviceStats } from "@/lib/transport/device"
 import { cn } from "@/lib/utils"
 import {
@@ -95,8 +77,8 @@ const LOCAL_STATE: DeviceState = {
   keyMissing: false,
 }
 
-/** 设备页面：上面是所有设备的状态，点一台，下面是它的监控、延迟、信息与 Berth 服务。 */
-export function DevicePage() {
+/** 设备页面：最上面选设备，下面是它的监控，再下面是它的终端。 */
+export function DevicePage({ active = true }: { active?: boolean }) {
   const selected = useDevicesPanelStore((s) => s.selected) ?? 0
   const devices = useDeviceSnapshotStore((s) => s.devices)
   const statusOf = useDeviceSnapshotStore((s) => s.statusOf)
@@ -109,11 +91,17 @@ export function DevicePage() {
   // 选中的设备已移除：显示本机
   const device = devices.find((item) => item.id === selected) ?? null
   return (
-    <div className="@container/page h-full min-h-0 overflow-y-auto bg-background text-[13px] text-foreground">
+    <div className="@container/page flex h-full min-h-0 flex-col bg-background text-[13px] text-foreground">
       {devices.length > 0 ? (
-        <nav className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))] gap-2 border-b border-border px-4 py-3">
+        <nav
+          className="flex h-10 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-sidebar px-2 [scrollbar-width:none]"
+          // 只有竖向滚轮的鼠标也能翻到后面的设备
+          onWheel={(event) => {
+            event.currentTarget.scrollLeft += event.deltaY
+          }}
+        >
           {[null, ...devices].map((item) => (
-            <DeviceTile
+            <DeviceChip
               key={item?.id ?? 0}
               device={item}
               active={item === device}
@@ -121,13 +109,13 @@ export function DevicePage() {
           ))}
         </nav>
       ) : null}
-      <DeviceDetail key={device?.id ?? 0} device={device} />
+      <DeviceDetail key={device?.id ?? 0} device={device} active={active} />
     </div>
   )
 }
 
-/** 一台设备的当前状态：图标外圈是负载，右侧三个圆盘；连不上时写离线多久或原因。 */
-function DeviceTile({
+/** 设备条里的一台：状态点与名称；有指标偏高时带上最该看的那一项。 */
+function DeviceChip({
   device,
   active,
 }: {
@@ -139,71 +127,50 @@ function DeviceTile({
   const errorText = useDeviceErrorText()
   const local = useDeviceSnapshotStore((s) => s.local)
   const statusOf = useDeviceSnapshotStore((s) => s.statusOf)
-  const entry = useDeviceMetricsStore((s) => s.byId[id])
   const status = device ? statusOf(device) : LOCAL_STATE
-  const offline = status.state === "offline"
-  const metrics = useDeviceMetrics(id, offline)
-  const name = device?.name ?? (local?.host || t("local"))
-  const problem = offline ? status.message : entry?.error
+  const metrics = useDeviceMetrics(id, status.state === "offline")
+  const high = metrics
+    ?.map((metric) => ({
+      ...metric,
+      level: levelOf(metric.percent, metric.thresholds),
+    }))
+    .filter(({ level }) => level === "critical" || level === "strained")
+    .sort((a, b) => b.percent - a.percent)[0]
+  const ref = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (active)
+      ref.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+  }, [active])
   return (
     <button
+      ref={ref}
       type="button"
       aria-current={active || undefined}
+      title={errorText(status.message) || undefined}
       onClick={() => openDevicePage(id)}
       className={cn(
-        "flex h-[4.5rem] min-w-0 items-center gap-2 rounded-xl px-2.5 text-left ring-1 outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        active ? "bg-card ring-primary" : "ring-border hover:bg-card"
+        "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+        active
+          ? "bg-accent font-semibold"
+          : "text-muted-foreground hover:bg-muted"
       )}
     >
-      <DeviceIcon
-        deviceId={id}
-        os={device ? null : local?.os}
-        offline={offline}
+      <span
+        aria-hidden
+        className={cn("size-[7px] rounded-full", STATUS_DOT[status.state])}
       />
-      <span className="min-w-0 flex-1">
+      {device?.name ?? (local?.host || t("local"))}
+      <span className="sr-only">{t(status.state)}</span>
+      {high ? (
         <span
-          title={name}
           className={cn(
-            "block truncate font-semibold",
-            offline && "text-muted-foreground"
+            "text-xs tabular-nums",
+            high.level === "critical" ? "text-destructive" : "text-warning"
           )}
         >
-          {name}
+          {high.label} {Math.round(high.percent)}%
         </span>
-        <span
-          title={problem ? errorText(problem) : undefined}
-          className="block truncate text-[11px] leading-4 text-muted-foreground tabular-nums"
-        >
-          {metrics && entry ? (
-            <>
-              <span className="block">↓ {rate(entry.rxBps)}</span>
-              <span className="block">↑ {rate(entry.txBps)}</span>
-            </>
-          ) : offline ? (
-            entry?.lastOkAt ? (
-              <RelativeAge at={entry.lastOkAt} mode="lastSeen" />
-            ) : (
-              t("offline")
-            )
-          ) : entry?.error ? (
-            deviceProblem(entry.error, t, errorText)
-          ) : (
-            t(status.state)
-          )}
-        </span>
-      </span>
-      {metrics?.map((metric) => (
-        <span key={metric.id} className="grid shrink-0 justify-items-center">
-          <MetricRing {...metric} className="size-9">
-            <span className="text-[11px] font-semibold text-foreground tabular-nums">
-              {Math.round(metric.percent)}
-            </span>
-          </MetricRing>
-          <span className="text-[10px] leading-4 text-muted-foreground">
-            {metric.label}
-          </span>
-        </span>
-      ))}
+      ) : null}
     </button>
   )
 }
@@ -219,7 +186,13 @@ function deviceProblem(
   return errorText(error)
 }
 
-function DeviceDetail({ device }: { device: Device | null }) {
+function DeviceDetail({
+  device,
+  active,
+}: {
+  device: Device | null
+  active: boolean
+}) {
   const id = device?.id ?? 0
   const t = useTranslations("Folder.devicesPanel")
   const errorText = useDeviceErrorText()
@@ -227,13 +200,24 @@ function DeviceDetail({ device }: { device: Device | null }) {
   const statusOf = useDeviceSnapshotStore((s) => s.statusOf)
   const meshController = useDeviceSnapshotStore((s) => s.meshController)
   const entry = useDeviceMetricsStore((s) => s.byId[id])
+  const maximized = useDevicesPanelStore((s) => s.maximized)
+  const terminals = useDeviceTerminals(id)
+  const [managing, setManaging] = useState(false)
 
   const status = device ? statusOf(device) : LOCAL_STATE
   const offline = status.state === "offline"
   const operable = !device || canOperateDevice(device, meshController)
-  const stats = entry?.stats ?? null
+  const stats = (!offline && entry?.stats) || null
   const config = (device ? device.probeConfig : local?.probeConfig) ?? null
   const probe = useProbeData(id, offline)
+  const name = device?.name ?? (local?.host || t("local"))
+  // 掉线时终端还在（显示断开，恢复后自动重连），只是不能新开
+  const canOpen = operable && !offline
+  const showTerminals = canOpen || terminals.length > 0
+  const { monitors } = probe
+  // 上限为 0 是没设置
+  const quota =
+    probe.traffic && probe.traffic.limitBytes > 0 ? probe.traffic : null
 
   const save = async (patch: Partial<DeviceProbeConfig>, toAll = false) => {
     await saveProbeConfig(id, patch)
@@ -248,47 +232,131 @@ function DeviceDetail({ device }: { device: Device | null }) {
     <>
       <Header
         device={device}
+        name={name}
         status={status}
-        os={stats?.os ?? (device ? null : local?.os)}
+        os={
+          stats
+            ? `${stats.os} · ${stats.arch}`
+            : device
+              ? null
+              : [local?.os, local?.arch].filter(Boolean).join(" · ")
+        }
+        uptime={stats?.uptime ?? 0}
+        config={config}
         lastOkAt={entry?.lastOkAt ?? null}
         operable={operable}
+        onManage={operable ? () => setManaging(true) : undefined}
       />
-      <div className="grid gap-3 px-4 pt-3 pb-6">
-        {entry?.error && !stats ? (
-          <div role="alert" className="text-xs text-destructive">
-            {deviceProblem(entry.error, t, errorText)}
-          </div>
-        ) : null}
-        {entry && stats ? <Charts entry={entry} stats={stats} /> : null}
-        <LatencyCard
-          monitors={probe.monitors}
-          at={probe.at}
-          config={config}
-          onSave={operable ? save : undefined}
-        />
-        <div className="grid gap-3 @min-[640px]/page:grid-cols-[repeat(auto-fit,minmax(18rem,1fr))]">
-          {stats && stats.disks.length > 0 ? (
-            <DisksCard disks={stats.disks} />
+      {offline || (maximized && terminals.length > 0) ? null : (
+        <MonitorPane resizable={showTerminals}>
+          {entry?.error && !stats ? (
+            <div role="alert" className="px-4 py-3 text-xs text-destructive">
+              {deviceProblem(entry.error, t, errorText)}
+            </div>
           ) : null}
-          <TrafficCard
-            traffic={probe.traffic}
-            config={config}
-            onSave={operable ? save : undefined}
-          />
-        </div>
-        <InfoCard
-          device={device}
-          stats={stats}
-          system={
-            device ? "" : [local?.os, local?.arch].filter(Boolean).join(" · ")
-          }
-          config={config}
-          onSave={operable ? save : undefined}
+          {entry && stats ? <Vitals entry={entry} stats={stats} /> : null}
+          <div
+            className={cn(
+              "grid empty:hidden",
+              monitors.length > 0 &&
+                quota &&
+                "@min-[640px]/page:grid-cols-[minmax(0,1fr)_16rem]"
+            )}
+          >
+            {monitors.length > 0 ? (
+              <section className="min-w-0 border-t border-border px-4 py-3">
+                <SectionTitle title={t("latency")} note={t("last24h")} />
+                <LatencyStrips monitors={monitors} at={probe.at} />
+              </section>
+            ) : null}
+            {quota ? <Traffic quota={quota} /> : null}
+          </div>
+        </MonitorPane>
+      )}
+      {showTerminals ? (
+        <DeviceTerminals
+          deviceId={id}
+          tabs={terminals}
+          canOpen={canOpen}
+          active={active}
         />
-        {device && operable ? (
-          <ServiceCard device={device} addrs={stats?.addrs ?? []} />
-        ) : null}
+      ) : null}
+      {managing && operable ? (
+        <DeviceManageDialog
+          device={device}
+          name={name}
+          addrs={stats?.addrs ?? []}
+          config={config}
+          onSave={save}
+          onClose={() => setManaging(false)}
+        />
+      ) : null}
+    </>
+  )
+}
+
+const MONITOR_MIN = 80
+const MONITOR_STEP = 24
+
+/** 监控区：高度跟着内容，最多占六成；下沿可以拖动或用方向键调，拖出来的只是上限，内容少时不留白。 */
+function MonitorPane({
+  resizable,
+  children,
+}: {
+  /** 下面有终端；没有时监控占满余下的高度。 */
+  resizable: boolean
+  children: ReactNode
+}) {
+  const t = useTranslations("Folder.devicesPanel")
+  const height = useDevicesPanelStore((s) => s.monitorHeight)
+  const ref = useRef<HTMLDivElement>(null)
+  if (!resizable)
+    return <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+  const resize = (next: number) =>
+    useDevicesPanelStore.setState({
+      monitorHeight: Math.max(
+        MONITOR_MIN,
+        Math.min(next, ref.current?.scrollHeight ?? next)
+      ),
+    })
+  return (
+    <>
+      <div
+        ref={ref}
+        className="min-h-0 shrink-0 overflow-y-auto"
+        style={{
+          maxHeight: height == null ? "60%" : `min(${height}px, 80%)`,
+        }}
+      >
+        {children}
       </div>
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label={t("resizeMonitor")}
+        tabIndex={0}
+        className="relative z-10 -my-1 h-2 shrink-0 cursor-row-resize touch-none outline-none before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-border hover:before:h-[3px] hover:before:bg-primary focus-visible:before:h-[3px] focus-visible:before:bg-primary"
+        onPointerDown={(event) => {
+          event.preventDefault()
+          event.currentTarget.setPointerCapture(event.pointerId)
+        }}
+        onPointerMove={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+          const top = ref.current?.getBoundingClientRect().top ?? 0
+          resize(event.clientY - top)
+        }}
+        onDoubleClick={() =>
+          useDevicesPanelStore.setState({ monitorHeight: null })
+        }
+        onKeyDown={(event) => {
+          const step = { ArrowUp: -MONITOR_STEP, ArrowDown: MONITOR_STEP }[
+            event.key
+          ]
+          if (!step) return
+          event.preventDefault()
+          resize((ref.current?.clientHeight ?? 0) + step)
+        }}
+      />
     </>
   )
 }
@@ -351,84 +419,121 @@ const NO_MONITORS: MonitorHistorySnapshot[] = []
 
 function Header({
   device,
+  name,
   status,
   os,
+  uptime,
+  config,
   lastOkAt,
   operable,
+  onManage,
 }: {
   device: Device | null
+  name: string
   status: DeviceState
-  os?: string | null
+  os: string | null
+  /** 秒；没读到为 0。 */
+  uptime: number
+  config: DeviceProbeConfig | null
   lastOkAt: number | null
   operable: boolean
+  /** 没有就不能管理。 */
+  onManage?: () => void
 }) {
   const t = useTranslations("Folder.devicesPanel")
   const errorText = useDeviceErrorText()
-  const local = useDeviceSnapshotStore((s) => s.local)
   const recheck = useDeviceSnapshotStore((s) => s.recheck)
   const rtt = useDeviceSnapshotStore((s) => (device ? s.rtt[device.id] : null))
-  const fail = (error: unknown) => toast.error(errorText(toErrorMessage(error)))
+  const offline = status.state === "offline"
+  const days = daysUntilExpiry(config?.meta?.expiresAt)
+  const expiry = expiryLevel(days)
+  const region = config?.meta?.region
 
-  const details: ReactNode[] =
-    status.state === "offline"
+  const details: ReactNode[] = [
+    region ? regionFlag(region) || region : null,
+    ...(offline
       ? [
+          t("offline"),
           lastOkAt ? <RelativeAge at={lastOkAt} mode="lastSeen" /> : null,
           errorText(status.message),
         ]
       : [
+          uptime
+            ? `${t("system.uptime")} ${
+                uptime >= 86_400
+                  ? t("system.days", { count: Math.floor(uptime / 86_400) })
+                  : t("system.hours", { count: Math.floor(uptime / 3600) })
+              }`
+            : status.state === "checking"
+              ? t("checking")
+              : null,
           rtt != null ? `${Math.round(rtt)} ms` : null,
           status.meshPath
             ? t(status.meshPath === "direct" ? "meshDirect" : "meshRelay")
             : status.transport?.toUpperCase(),
           operable ? null : t("readOnly"),
-        ]
-
-  return (
-    <header className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-3">
+        ]),
+    days != null ? (
       <span
+        title={config?.meta?.expiresAt}
         className={cn(
-          "grid size-9 shrink-0 place-items-center rounded-full bg-foreground/8",
-          status.state === "offline" && "opacity-60 grayscale"
+          expiry === "expired" && "text-destructive",
+          (expiry === "warning" || expiry === "notice") && "text-warning"
         )}
       >
-        <DeviceOsIcon os={os} className="size-5" />
+        {t("probe.expiresAt")}{" "}
+        {expiry === "expired"
+          ? t("probe.expired")
+          : t("probe.expiresInDays", { days })}
       </span>
-      <div className="min-w-32 flex-1">
-        <h2 className="truncate text-base font-semibold">
-          {device?.name ?? (local?.host || t("local"))}
-        </h2>
-        <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground tabular-nums">
-          <span
-            aria-hidden
-            className={cn("size-[7px] rounded-full", STATUS_DOT[status.state])}
-          />
-          <span>{t(status.state)}</span>
-          {details.map((item, index) =>
-            item ? <span key={index}>· {item}</span> : null
-          )}
-        </div>
+    ) : null,
+  ].filter(Boolean)
+
+  return (
+    <header className="flex min-h-12 shrink-0 items-center gap-2.5 border-b border-border px-4 py-1.5">
+      <h2 className="max-w-[45%] shrink-0 truncate text-base font-semibold">
+        {name}
+      </h2>
+      <span
+        className={cn("shrink-0", offline && "opacity-60 grayscale")}
+        title={os || undefined}
+      >
+        <DeviceOsIcon os={os} className="size-6" />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground tabular-nums">
+        {details.map((item, index) => (
+          <span key={index}>
+            {index > 0 ? "· " : null}
+            {item}
+          </span>
+        ))}
       </div>
-      {operable && status.state !== "offline" ? (
-        <Button
-          size="sm"
-          onClick={() => void openDeviceTerminal(device?.id ?? 0).catch(fail)}
-        >
-          <SquareTerminal aria-hidden />
-          {t("terminal")}
-        </Button>
-      ) : null}
-      {device ? (
+      {device && offline ? (
         <Button
           size="sm"
           variant="outline"
           onClick={() => {
-            if (device.node) void reconnectDevice(device.id).catch(fail)
+            if (device.node)
+              void reconnectDevice(device.id).catch((error) =>
+                toast.error(errorText(toErrorMessage(error)))
+              )
             void recheck(device)
             pollDevicesNow(device.id)
           }}
         >
           <RefreshCw aria-hidden />
           {t("reconnect")}
+        </Button>
+      ) : null}
+      {onManage ? (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          title={t("manage")}
+          aria-label={t("manage")}
+          onClick={onManage}
+        >
+          <Settings2 aria-hidden />
         </Button>
       ) : null}
     </header>
@@ -439,24 +544,71 @@ const short = (bytes: number) => formatBytes(bytes).replace(".0 ", " ")
 const rate = (bytesPerSecond: number) => `${short(bytesPerSecond)}/s`
 const wholePercent = (value: number) => `${Math.round(value)}%`
 
-/** 圆盘里写百分比，与空间栏同一样式。 */
-function PercentRing(props: {
+/** 占用：百分比、数据条与用量；偏高变黄、严重变红。 */
+function Usage({
+  percent,
+  thresholds,
+  color,
+  note,
+  label,
+}: {
   percent: number
   thresholds: MetricThresholds
   color: string
-  title: string
+  note: string
+  /** 一格里有多条时各自的名称，数字随之变小。 */
+  label?: string
 }) {
+  const level = levelOf(percent, thresholds)
+  const alert =
+    level === "ok"
+      ? null
+      : level === "critical"
+        ? "text-destructive"
+        : "text-warning"
   return (
-    <MetricRing {...props} className="size-12">
-      <span className="text-[13px] font-semibold text-foreground tabular-nums">
-        {Math.round(props.percent)}
-        <span className="text-[9px] font-medium text-muted-foreground">%</span>
-      </span>
-    </MetricRing>
+    <div className="min-w-0 tabular-nums">
+      <div className="flex items-baseline justify-between gap-2">
+        {label ? (
+          <span
+            title={label}
+            className="truncate text-xs text-muted-foreground"
+          >
+            {label}
+          </span>
+        ) : null}
+        <span
+          className={cn(
+            "font-semibold",
+            label ? "text-xs" : "text-xl leading-7",
+            alert
+          )}
+        >
+          {wholePercent(percent)}
+        </span>
+      </div>
+      <div
+        aria-hidden
+        className="my-1 h-1 overflow-hidden rounded-full bg-muted"
+      >
+        <div
+          className={cn(
+            "h-full rounded-full bg-current transition-[width] duration-500 motion-reduce:transition-none",
+            alert ?? color
+          )}
+          style={{ width: `${Math.min(100, percent)}%` }}
+        />
+      </div>
+      <div className="truncate text-xs text-muted-foreground" title={note}>
+        {note}
+      </div>
+    </div>
   )
 }
 
-function Charts({
+const pair = (used: number, total: number) => `${short(used)} / ${short(total)}`
+
+function Vitals({
   entry,
   stats,
 }: {
@@ -484,469 +636,115 @@ function Charts({
       ],
     }
   }, [entry.history])
-  const memory = percentOf(stats.memory.used, stats.memory.total)
   const now = entry.lastOkAt ?? 0
+  const { memory, swap, load } = stats
+  // 系统盘排第一，与空间栏显示的是同一块
+  const system = primaryDisk(stats.disks)
+  const disks = [...stats.disks].sort(
+    (a, b) => Number(b === system) - Number(a === system)
+  )
   return (
-    <div className="grid gap-3 @min-[640px]/page:grid-cols-3">
+    <div className="grid grid-cols-2 gap-px bg-border @min-[440px]/page:grid-cols-4">
       <MetricChart
         title={t("cols.cpu")}
-        detail={tMetrics("cores", { count: stats.cpu.cores })}
         series={series.cpu}
         now={now}
         max={100}
         format={wholePercent}
       >
-        <PercentRing
+        <Usage
           percent={stats.cpu.percent}
           thresholds={CPU_THRESHOLDS}
           color="text-metric-cpu"
-          title={t("cols.cpu")}
+          note={[
+            load ? `${t("system.load")} ${load[0].toFixed(2)}` : null,
+            tMetrics("cores", { count: stats.cpu.cores }),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         />
       </MetricChart>
       <MetricChart
         title={t("cols.mem")}
-        detail={`${short(stats.memory.used)} / ${short(stats.memory.total)}`}
         series={series.mem}
         now={now}
         max={100}
         format={wholePercent}
       >
-        <PercentRing
-          percent={memory}
+        <Usage
+          percent={percentOf(memory.used, memory.total)}
           thresholds={MEM_THRESHOLDS}
           color="text-metric-mem"
-          title={t("cols.mem")}
+          note={[
+            pair(memory.used, memory.total),
+            swap.total > 0
+              ? `${t("swap")} ${pair(swap.used, swap.total)}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         />
       </MetricChart>
+      <MetricCell title={t("cols.disk")}>
+        <div className="grid gap-1.5">
+          {disks.map((disk, index) => (
+            <Usage
+              key={disk.mount}
+              label={index > 0 ? disk.mount : undefined}
+              percent={percentOf(disk.used, disk.total)}
+              thresholds={DISK_THRESHOLDS}
+              color="text-metric-disk"
+              note={pair(disk.used, disk.total)}
+            />
+          ))}
+        </div>
+      </MetricCell>
       <MetricChart
         title={t("cols.net")}
         series={series.net}
         now={now}
         format={rate}
       >
-        <dl className="grid grid-cols-[auto_auto] items-baseline gap-x-2 text-[15px] leading-6 font-semibold tabular-nums">
-          <dt className="text-metric-disk">↓</dt>
-          <dd>{rate(entry.rxBps)}</dd>
-          <dt className="text-primary">↑</dt>
-          <dd>{rate(entry.txBps)}</dd>
+        <dl className="flex flex-wrap gap-x-3 pt-1 text-sm font-semibold whitespace-nowrap tabular-nums">
+          <div className="flex gap-1">
+            <dt className="text-metric-disk">↓</dt>
+            <dd>{rate(entry.rxBps)}</dd>
+          </div>
+          <div className="flex gap-1">
+            <dt className="text-primary">↑</dt>
+            <dd>{rate(entry.txBps)}</dd>
+          </div>
         </dl>
       </MetricChart>
     </div>
   )
 }
 
-function Card({ children }: { children: ReactNode }) {
+function SectionTitle({ title, note }: { title: string; note: string }) {
   return (
-    <section className="min-w-0 rounded-xl bg-card px-4 py-3.5 ring-1 ring-border">
-      {children}
-    </section>
-  )
-}
-
-function CardTitle({
-  title,
-  note,
-  editing,
-  onEdit,
-}: {
-  title: string
-  note?: string | null
-  editing?: boolean
-  /** 没有就不能编辑。 */
-  onEdit?: () => void
-}) {
-  const t = useTranslations("Folder.devicesPanel")
-  return (
-    <div className="flex items-baseline gap-2">
-      <h3 className="font-semibold">{title}</h3>
-      {note ? (
-        <span className="text-xs text-muted-foreground">{note}</span>
-      ) : null}
-      {onEdit ? (
-        <button
-          type="button"
-          onClick={onEdit}
-          aria-expanded={editing}
-          aria-label={`${t(editing ? "cancel" : "edit")} · ${title}`}
-          className="ml-auto rounded text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {t(editing ? "cancel" : "edit")}
-        </button>
-      ) : null}
-    </div>
-  )
-}
-
-type SaveProbe = (
-  patch: Partial<DeviceProbeConfig>,
-  toAll?: boolean
-) => Promise<void>
-
-/** 原地展开的编辑表单：保存成功才收起。 */
-function useEditing(onSave: SaveProbe | undefined) {
-  const [editing, setEditing] = useState(false)
-  return {
-    editing: editing && onSave != null,
-    onEdit: onSave ? () => setEditing((open) => !open) : undefined,
-    save: async (patch: Partial<DeviceProbeConfig>, toAll?: boolean) => {
-      await onSave?.(patch, toAll)
-      setEditing(false)
-    },
-  }
-}
-
-interface EditableProps {
-  config: DeviceProbeConfig | null
-  /** 没有就只能看。 */
-  onSave?: SaveProbe
-}
-
-function LatencyCard({
-  monitors,
-  at,
-  config,
-  onSave,
-}: EditableProps & { monitors: MonitorHistorySnapshot[]; at: number }) {
-  const t = useTranslations("Folder.devicesPanel")
-  const { editing, onEdit, save } = useEditing(onSave)
-  if (!onSave && monitors.length === 0) return null
-  return (
-    <Card>
-      <CardTitle
-        title={t("latency")}
-        note={monitors.length > 0 ? t("last24h") : null}
-        editing={editing}
-        onEdit={onEdit}
-      />
-      {monitors.length > 0 ? (
-        <LatencyStrips monitors={monitors} at={at} />
-      ) : null}
-      {editing ? <TargetsForm config={config} onSave={save} /> : null}
-    </Card>
-  )
-}
-
-function DisksCard({ disks }: { disks: DeviceStats["disks"] }) {
-  const t = useTranslations("Folder.devicesPanel")
-  return (
-    <Card>
-      <CardTitle title={t("cols.disk")} />
-      <div className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] gap-3">
-        {disks.map((disk) => (
-          <div key={disk.mount} className="flex min-w-0 items-center gap-3">
-            <PercentRing
-              percent={percentOf(disk.used, disk.total)}
-              thresholds={DISK_THRESHOLDS}
-              color="text-metric-disk"
-              title={disk.mount}
-            />
-            <div className="min-w-0">
-              <div className="truncate font-medium" title={disk.mount}>
-                {disk.mount}
-              </div>
-              <div className="text-xs text-muted-foreground tabular-nums">
-                {short(disk.used)} / {short(disk.total)}
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-    </Card>
-  )
-}
-
-function TrafficCard({
-  traffic,
-  config,
-  onSave,
-}: EditableProps & { traffic: TrafficCycleSnapshot | null }) {
-  const t = useTranslations("Folder.devicesPanel")
-  const { editing, onEdit, save } = useEditing(onSave)
-  // 上限为 0 是没设置
-  const quota = traffic && traffic.limitBytes > 0 ? traffic : null
-  if (!quota && !onSave) return null
-  return (
-    <Card>
-      <CardTitle
-        title={t("traffic")}
-        note={
-          quota ? t("probe.resetInDays", { days: quota.daysUntilReset }) : null
-        }
-        editing={editing}
-        onEdit={onEdit}
-      />
-      {quota ? (
-        <div className="mt-3 flex min-w-0 items-center gap-3">
-          <PercentRing
-            percent={percentOf(quota.usedBytes, quota.limitBytes)}
-            thresholds={DISK_THRESHOLDS}
-            color="text-metric-cpu"
-            title={t("traffic")}
-          />
-          <div className="min-w-0 tabular-nums">
-            <div className="font-medium">
-              {short(quota.usedBytes)} / {short(quota.limitBytes)}
-            </div>
-            <div className="text-xs text-muted-foreground">
-              {t("probe.trafficRemaining", {
-                remaining: short(quota.remainingBytes),
-              })}
-            </div>
-          </div>
-        </div>
-      ) : null}
-      {editing ? <TrafficForm config={config} onSave={save} /> : null}
-    </Card>
-  )
-}
-
-function InfoRow({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="mt-0.5 font-medium break-words">{children}</dd>
-    </div>
-  )
-}
-
-/** 对方的 Berth 版本；没读到不占行。 */
-function VersionRow({ deviceId }: { deviceId: number }) {
-  const version = useDeviceOverview(deviceId)?.version
-  return version ? <InfoRow label="Berth">{version}</InfoRow> : null
-}
-
-function InfoCard({
-  device,
-  stats,
-  system,
-  config,
-  onSave,
-}: EditableProps & {
-  device: Device | null
-  stats: DeviceStats | null
-  /** 还没采到资源数据时显示的系统。 */
-  system: string
-}) {
-  const t = useTranslations("Folder.devicesPanel")
-  const { editing, onEdit, save } = useEditing(onSave)
-  const meta = config?.meta
-  const price = formatPriceTag(
-    meta?.priceAmount,
-    meta?.priceCurrency,
-    meta?.pricePeriod,
-    {
-      month: t("probe.periodMonth"),
-      quarter: t("probe.periodQuarter"),
-      year: t("probe.periodYear"),
-      onetime: t("probe.periodOnetime"),
-    }
-  )
-  const days = daysUntilExpiry(meta?.expiresAt)
-  const expiry = expiryLevel(days)
-  const os = stats ? `${stats.os} · ${stats.arch}` : system
-  return (
-    <Card>
-      <CardTitle title={t("info")} editing={editing} onEdit={onEdit} />
-      <dl className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(10rem,1fr))] gap-x-4 gap-y-3 tabular-nums">
-        {os ? <InfoRow label={t("system.os")}>{os}</InfoRow> : null}
-        {stats?.load ? (
-          <InfoRow label={t("system.load")}>
-            {stats.load.map((value) => value.toFixed(2)).join(" · ")}
-          </InfoRow>
-        ) : null}
-        {stats?.uptime ? (
-          <InfoRow label={t("system.uptime")}>
-            {stats.uptime >= 86_400
-              ? t("system.days", { count: Math.floor(stats.uptime / 86_400) })
-              : t("system.hours", { count: Math.floor(stats.uptime / 3600) })}
-          </InfoRow>
-        ) : null}
-        {stats && stats.swap.total > 0 ? (
-          <InfoRow label={t("swap")}>
-            {formatBytes(stats.swap.used)} / {formatBytes(stats.swap.total)}
-          </InfoRow>
-        ) : null}
-        {device?.node ? <VersionRow deviceId={device.id} /> : null}
-        {meta?.region ? (
-          <InfoRow label={t("probe.region")}>
-            {[regionFlag(meta.region), meta.region].filter(Boolean).join(" ")}
-          </InfoRow>
-        ) : null}
-        {price ? <InfoRow label={t("probe.price")}>{price}</InfoRow> : null}
-        {days != null ? (
-          <InfoRow label={t("probe.expiresAt")}>
-            <span
-              title={meta?.expiresAt}
-              className={cn(
-                expiry === "expired" && "text-destructive",
-                (expiry === "warning" || expiry === "notice") && "text-warning"
-              )}
-            >
-              {expiry === "expired"
-                ? t("probe.expired")
-                : t("probe.expiresInDays", { days })}
-            </span>
-          </InfoRow>
-        ) : null}
-        {meta?.note ? (
-          <InfoRow label={t("probe.note")}>{meta.note}</InfoRow>
-        ) : null}
-      </dl>
-      {editing ? <MetaForm config={config} onSave={save} /> : null}
-    </Card>
-  )
-}
-
-function ServiceRow({
-  label,
-  value,
-  children,
-}: {
-  label: string
-  value?: string
-  children?: ReactNode
-}) {
-  return (
-    <div className="flex min-h-10 flex-wrap items-center gap-2 border-t border-border py-1 first:border-t-0">
-      <span className="min-w-[7.5rem] flex-1 break-all">
-        {label}
-        {value ? (
-          <span className="ml-2 text-xs text-muted-foreground">{value}</span>
-        ) : null}
+    <h3 className="font-semibold">
+      {title}
+      <span className="ml-2 text-xs font-normal text-muted-foreground">
+        {note}
       </span>
-      {children}
-    </div>
+    </h3>
   )
 }
 
-/** 对方的 Berth 服务与这台设备的连接；操作一次只跑一个。 */
-function ServiceCard({ device, addrs }: { device: Device; addrs: string[] }) {
+function Traffic({ quota }: { quota: TrafficCycleSnapshot }) {
   const t = useTranslations("Folder.devicesPanel")
-  const errorText = useDeviceErrorText()
-  const [busy, setBusy] = useState<string | null>(null)
-  const [output, setOutput] = useState<{ op: string; text: string } | null>(
-    null
-  )
-  const mesh = isMeshTarget(device.target)
-
-  const run = async (op: string, work: () => Promise<string | void>) => {
-    if (busy) return
-    setBusy(op)
-    setOutput(null)
-    try {
-      const text = await work()
-      if (text) setOutput({ op, text })
-    } catch (error) {
-      toast.error(errorText(toErrorMessage(error)))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  const action = (
-    op: string,
-    label: string,
-    work: () => Promise<string | void>,
-    icon?: LucideIcon
-  ) => {
-    const Icon = busy === op ? Loader2 : icon
-    return (
-      <Button
-        size="xs"
-        variant="outline"
-        disabled={busy !== null}
-        onClick={() => void run(op, work)}
-      >
-        {Icon ? (
-          <Icon aria-hidden className={busy === op ? "animate-spin" : ""} />
-        ) : null}
-        {label}
-      </Button>
-    )
-  }
-
   return (
-    <Card>
-      <CardTitle title={t("service")} />
-      <div className="mt-1">
-        {device.node ? (
-          <ServiceRow label="Berth">
-            {action("upgrade", t("selfUpdate"), async () => {
-              const version = await upgradeDevice(device.id)
-              notifyDevicesChanged()
-              pollDevicesNow(device.id)
-              return version ?? t("upToDate")
-            })}
-            {output?.op === "logs" ? (
-              <Button
-                size="xs"
-                variant="outline"
-                aria-expanded
-                onClick={() => setOutput(null)}
-              >
-                {t("logs")}
-              </Button>
-            ) : (
-              action(
-                "logs",
-                t("logs"),
-                async () => (await fetchDeviceLogs(device.id)).logs
-              )
-            )}
-            {action("restart", t("restartServe"), async () => {
-              const result = await restartDeviceServe(device.id)
-              pollDevicesNow(device.id)
-              return result.output
-            })}
-          </ServiceRow>
-        ) : mesh ? null : (
-          <ServiceRow label="Berth">
-            {action("install", t("installBerth"), async () => {
-              await installDeviceBerth(device.id)
-              notifyDevicesChanged()
-            })}
-          </ServiceRow>
-        )}
-        {output ? (
-          <pre className="mb-2 max-h-64 overflow-auto rounded-lg bg-background p-2.5 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap text-muted-foreground">
-            {output.text}
-          </pre>
-        ) : null}
-        {mesh && addrs.length === 0 ? null : (
-          <ServiceRow
-            label={t("address")}
-            value={mesh ? addrs.slice(0, 2).join(" · ") : device.target}
-          >
-            {mesh
-              ? null
-              : action("key", t("setupKey"), () =>
-                  setupDeviceSshKey(device.target, device.name)
-                )}
-          </ServiceRow>
-        )}
-        <ServiceRow label={t("removeDevice")}>
-          <Button
-            size="xs"
-            variant="destructive"
-            disabled={busy !== null}
-            onClick={() =>
-              void run("remove", async () => {
-                if (
-                  !(await confirmDialog(
-                    t("removeConfirm", { name: device.name })
-                  ))
-                )
-                  return
-                await removeDevice(device.id)
-                notifyDevicesChanged()
-                openDevicePage(0)
-              })
-            }
-          >
-            {t("remove")}
-          </Button>
-        </ServiceRow>
-      </div>
-    </Card>
+    <section className="min-w-0 border-t border-border px-4 py-3 @min-[640px]/page:border-l">
+      <SectionTitle
+        title={t("traffic")}
+        note={t("probe.resetInDays", { days: quota.daysUntilReset })}
+      />
+      <Usage
+        percent={percentOf(quota.usedBytes, quota.limitBytes)}
+        thresholds={DISK_THRESHOLDS}
+        color="text-metric-cpu"
+        note={pair(quota.usedBytes, quota.limitBytes)}
+      />
+    </section>
   )
 }

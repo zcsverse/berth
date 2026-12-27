@@ -34,7 +34,7 @@ export function orderedWorkspaceTab(ref: WorkspaceTabRef): OrderedWorkspaceTab {
   return {
     ref,
     key: workspaceTabKey(ref),
-    section: definition.section,
+    section: (ref.kind === "file" && ref.section) || definition.section,
   }
 }
 

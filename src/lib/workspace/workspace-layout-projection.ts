@@ -24,7 +24,10 @@ import {
   workspaceTabRefEqual,
 } from "@/lib/workspace/workspace-pane-model"
 import type { TabItem } from "@/stores/tab-store"
-import type { FileWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import {
+  isBornGlobalTab,
+  type FileWorkspaceTab,
+} from "@/lib/files/file-workspace-tab"
 import type { WorkspaceLayoutState } from "@/stores/workspace-layout-store"
 
 export type WorkspaceMode = "conversation" | "fusion"
@@ -130,6 +133,9 @@ export function workspaceTabRefs(
         kind: "file" as const,
         id: tab.id,
         type: tab.kind,
+        section: isBornGlobalTab(tab)
+          ? ("global" as const)
+          : ("regular" as const),
       }))
     ),
   ]

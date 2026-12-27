@@ -1,7 +1,7 @@
 {
   "name": "berth",
   "private": true,
-  "version": "0.45.0",
+  "version": "0.46.0",
   "packageManager": "pnpm@11.9.0",
   "scripts": {
     "dev": "next dev --turbopack",
@@ -10,6 +10,7 @@
     "build:plugins": "node scripts/build-plugins.mjs",
     "build:extractor": "node electron/scripts/build-article-extractor.cjs",
     "build:browser": "node electron/scripts/build-browser-bundles.cjs",
+    "build:page-snapshot": "node electron/scripts/build-page-snapshot.cjs",
     "lint": "eslint",
     "lint:fast": "oxlint",
     "version:set": "node scripts/set-version.mjs",

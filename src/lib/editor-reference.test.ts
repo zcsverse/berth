@@ -93,6 +93,41 @@ describe("editor reference domain", () => {
     ).toEqual({ kind: "unreachable", reason: "backend-mismatch" })
   })
 
+  it("writes paths as the terminal's own device sees them", () => {
+    const at = (cwd: string, terminalId = "berth-device://3#t") => ({
+      kind: "agent-terminal" as const,
+      tabId: "x",
+      terminalId,
+      backendInstanceId: "backend-a",
+      agentType: "codex" as const,
+      cwd,
+      shell: "bash",
+    })
+    const remote = {
+      ...reference,
+      absolutePath: "berth-device://3/work/project/a.ts",
+      workspacePath: null,
+    }
+    expect(
+      projectReferencePath(remote, at("berth-device://3/work/project"))
+    ).toEqual({ kind: "reachable", path: "a.ts", absolute: false })
+    // 工作目录不在已打开的项目里时，对方给的就是不带前缀的路径
+    expect(projectReferencePath(remote, at("/elsewhere"))).toEqual({
+      kind: "reachable",
+      path: "/work/project/a.ts",
+      absolute: true,
+    })
+    // 文件和终端不在同一台设备上：打不开，不能发过去
+    expect(projectReferencePath(remote, at("/work/project", "t"))).toEqual({
+      kind: "unreachable",
+      reason: "backend-mismatch",
+    })
+    expect(projectReferencePath(reference, at("/work/project"))).toEqual({
+      kind: "unreachable",
+      reason: "backend-mismatch",
+    })
+  })
+
   it("serializes locale-owned agent text without selected source", () => {
     const text = serializeAgentReference(
       "src/`secret`.ts",

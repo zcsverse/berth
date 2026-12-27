@@ -2,12 +2,12 @@
 //!
 //! - 读取时完整解析 `xl/workbook.xml`、`xl/_rels/workbook.xml.rels` 与 `xl/sharedStrings.xml`；
 //! - 写回时仅修改目标工作表的 `<sheetData>` 中指定单元格（数字写入数值 `<v>`，文本写入 `t="inlineStr"`，
-//!   避免破坏原工作簿的共享字符串表、公式缓存、样式与图表），其余条目字节级原样拷贝。
+//!   避免破坏原工作簿的共享字符串表、公式缓存、样式与图表），并在 `xl/workbook.xml` 标上打开时重算，其余条目字节级原样拷贝。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde_json::Value;
 
@@ -326,9 +326,10 @@ pub fn read(path: &Path, target_path: Option<&str>) -> Result<ReadResult, Office
 }
 
 /// 批量原子编辑 `.xlsx` 单元格值（支持 `SetCell` 与 `SetText`）。
-pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<usize, OfficeError> {
+pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<Vec<String>, OfficeError> {
+    let mut warnings = Vec::new();
     if ops.is_empty() {
-        return Ok(0);
+        return Ok(warnings);
     }
     let mut zip = SafeOoxmlZip::open(path)?;
     let sheets = resolve_sheets(&mut zip)?;
@@ -370,7 +371,31 @@ pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<usize, OfficeError> {
             xml_cache.insert(sheet.zip_path.clone(), content);
         }
         let sheet_xml = xml_cache.get_mut(&sheet.zip_path).expect("inserted");
-        upsert_cell_xml(sheet_xml, &cell, row, col, &val)?;
+        if let Some(old) = upsert_cell_xml(sheet_xml, &cell, row, col, &val)? {
+            warnings.extend(replaced_formula(&old, raw_path, &val));
+        }
+    }
+
+    let mut stale = false;
+    for sheet in &sheets {
+        stale = match xml_cache.get(&sheet.zip_path) {
+            Some(xml) => has_formula_results(xml),
+            None => matches!(zip.read_entry_utf8(&sheet.zip_path), Ok(Some(xml)) if has_formula_results(&xml)),
+        };
+        if stale {
+            break;
+        }
+    }
+    if stale {
+        warnings.push(
+            "Formulas in this workbook still hold their results from before this edit. Excel recalculates them when it opens the file; \
+             LibreOffice may show the old ones until a hard recalculation. Do not quote them."
+                .into(),
+        );
+    }
+    let workbook = zip.read_entry_utf8(WORKBOOK_XML)?.unwrap_or_default();
+    if let Some(workbook) = recalculate_on_open(&workbook)? {
+        xml_cache.insert(WORKBOOK_XML.into(), workbook);
     }
 
     let overrides: BTreeMap<String, Vec<u8>> = xml_cache
@@ -378,42 +403,135 @@ pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<usize, OfficeError> {
         .map(|(k, v)| (k, v.into_bytes()))
         .collect();
     rewrite_zip_atomic(path, &overrides, &BTreeSet::new())?;
-    Ok(ops.len())
+    Ok(warnings)
 }
 
-fn format_cell_xml(cell_ref: &str, value: &Value) -> String {
+/// 让 Excel 打开时重算全部公式：不标的话它直接显示文件里存的旧结果。已经标了返回 `None`。
+pub(crate) fn recalculate_on_open(workbook_xml: &str) -> Result<Option<String>, OfficeError> {
+    /// 按规范排在 `calcPr` 前面、又可能出现在 `sheets` 之后的元素。
+    const BEFORE: [&[u8]; 4] = [b"sheets", b"functionGroups", b"externalReferences", b"definedNames"];
+    let broken = |error: &dyn std::fmt::Display| OfficeError::Corrupted(format!("malformed xl/workbook.xml: {error}"));
+    let mut reader = Reader::from_str(workbook_xml);
+    let mut after = None;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().map_err(|error| broken(&error))?;
+        let end = reader.buffer_position() as usize;
+        match &event {
+            Event::Start(e) | Event::Empty(e) if local_name(e.name().as_ref()) == b"calcPr" => {
+                if matches!(get_attr(e, b"fullCalcOnLoad").as_deref(), Some("1" | "true")) {
+                    return Ok(None);
+                }
+                let mut tag = BytesStart::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+                tag.extend_attributes(e.attributes().flatten().filter(|attr| attr.key.as_ref() != b"fullCalcOnLoad"));
+                tag.push_attribute(("fullCalcOnLoad", "1"));
+                let close = if matches!(event, Event::Empty(_)) { "/>" } else { ">" };
+                return Ok(Some(format!("{}<{}{close}{}", &workbook_xml[..start], String::from_utf8_lossy(&tag), &workbook_xml[end..])));
+            }
+            Event::End(e) if BEFORE.contains(&local_name(e.name().as_ref())) => {
+                let prefix = String::from_utf8_lossy(e.name().as_ref()).rsplit_once(':').map(|(prefix, _)| format!("{prefix}:"));
+                after = Some((end, prefix.unwrap_or_default()));
+            }
+            Event::Empty(e) if BEFORE.contains(&local_name(e.name().as_ref())) => after = after.map(|(_, prefix)| (end, prefix)),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let (at, prefix) = after.ok_or_else(|| broken(&"it lists no sheets"))?;
+    Ok(Some(format!(r#"{}<{prefix}calcPr fullCalcOnLoad="1"/>{}"#, &workbook_xml[..at], &workbook_xml[at..])))
+}
+
+/// 有没有存着结果的公式。
+fn has_formula_results(sheet_xml: &str) -> bool {
+    let mut reader = Reader::from_str(sheet_xml);
+    let (mut formula, mut value) = (false, false);
+    while let Ok(event) = reader.read_event() {
+        match &event {
+            Event::Start(e) | Event::Empty(e) => match local_name(e.name().as_ref()) {
+                b"c" => (formula, value) = (false, false),
+                b"f" => formula = true,
+                b"v" => value = matches!(event, Event::Start(_)),
+                _ => {}
+            },
+            Event::End(e) if local_name(e.name().as_ref()) == b"v" => value = false,
+            Event::Eof => break,
+            _ if formula && value && text_of(&event).is_some_and(|text| !text.is_empty()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 换掉的单元格原来有公式时，说明丢了什么；公式换公式只说受牵连的格子。
+fn replaced_formula(old_cell: &str, path: &str, value: &Value) -> Option<String> {
+    let mut reader = Reader::from_str(old_cell);
+    let mut formula: Option<String> = None;
+    let mut filled = None;
+    while let Ok(event) = reader.read_event() {
+        match &event {
+            Event::Start(e) | Event::Empty(e) if local_name(e.name().as_ref()) == b"f" => {
+                formula = Some(String::new());
+                filled = get_attr(e, b"ref").filter(|range| range.contains(':'));
+                if matches!(event, Event::Empty(_)) {
+                    break;
+                }
+            }
+            Event::End(e) if local_name(e.name().as_ref()) == b"f" => break,
+            Event::Eof => break,
+            _ => {
+                if let (Some(formula), Some(text)) = (&mut formula, text_of(&event)) {
+                    formula.push_str(&text);
+                }
+            }
+        }
+    }
+    let formula = formula?;
+    let mut said = Vec::new();
+    if !value.as_str().is_some_and(|text| text.starts_with('=')) {
+        let what = if formula.is_empty() { "a formula shared with other cells".into() } else { format!("the formula ={formula}") };
+        said.push(format!("{path} held {what}; it is now a fixed value."));
+    }
+    if let Some(range) = filled {
+        said.push(format!("{path} also supplied the formula of the other cells in {range}: they lost it, set them again."));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// `style` 是单元格样式的编号（`s`），日期、百分比这些显示方式都在里面。
+fn format_cell_xml(cell_ref: &str, style: Option<&str>, value: &Value) -> String {
+    let style = style.map(|style| format!(r#" s="{}""#, escape_xml_attr(style))).unwrap_or_default();
     match value {
-        Value::Null => format!(r#"<c r="{cell_ref}"/>"#),
-        Value::Number(n) => format!(r#"<c r="{cell_ref}"><v>{n}</v></c>"#),
+        Value::Null => format!(r#"<c r="{cell_ref}"{style}/>"#),
+        Value::Number(n) => format!(r#"<c r="{cell_ref}"{style}><v>{n}</v></c>"#),
         Value::Bool(b) => {
             let flag = if *b { "1" } else { "0" };
-            format!(r#"<c r="{cell_ref}" t="b"><v>{flag}</v></c>"#)
+            format!(r#"<c r="{cell_ref}"{style} t="b"><v>{flag}</v></c>"#)
         }
         Value::String(s) => {
             if let Some(formula) = s.strip_prefix('=') {
                 let escaped = escape_xml_text(formula);
-                format!(r#"<c r="{cell_ref}"><f>{escaped}</f></c>"#)
+                format!(r#"<c r="{cell_ref}"{style}><f>{escaped}</f></c>"#)
             } else {
                 let escaped = escape_xml_text(s);
-                format!(r#"<c r="{cell_ref}" t="inlineStr"><is><t>{escaped}</t></is></c>"#)
+                format!(r#"<c r="{cell_ref}"{style} t="inlineStr"><is><t>{escaped}</t></is></c>"#)
             }
         }
         other => {
             let escaped = escape_xml_text(&other.to_string());
-            format!(r#"<c r="{cell_ref}" t="inlineStr"><is><t>{escaped}</t></is></c>"#)
+            format!(r#"<c r="{cell_ref}"{style} t="inlineStr"><is><t>{escaped}</t></is></c>"#)
         }
     }
 }
 
-/// 在工作表 XML 的 `<sheetData>` 中精确更新或插入指定单元格，保持行号与列号升序。
+/// 在工作表 XML 的 `<sheetData>` 中精确更新或插入指定单元格，保持行号与列号升序；返回被换掉的单元格。
 fn upsert_cell_xml(
     sheet_xml: &mut String,
     target_ref: &str,
     target_row: u32,
     target_col: u32,
     value: &Value,
-) -> Result<(), OfficeError> {
-    let new_cell = format_cell_xml(target_ref, value);
+) -> Result<Option<String>, OfficeError> {
+    let new_cell = format_cell_xml(target_ref, None, value);
     let mut reader = Reader::from_str(sheet_xml);
     let mut buf = Vec::new();
 
@@ -468,7 +586,7 @@ fn upsert_cell_xml(
                                     ev_start..ev_end,
                                     &format!(r#"<row r="{target_row}">{new_cell}</row>"#),
                                 );
-                                return Ok(());
+                                return Ok(None);
                             } else if r_num > target_row && insert_row_before.is_none() {
                                 insert_row_before = Some(ev_start);
                             }
@@ -512,8 +630,15 @@ fn upsert_cell_xml(
     }
 
     if let Some((s, e)) = existing_c_span {
-        sheet_xml.replace_range(s..e, &new_cell);
-    } else if let Some(pos) = insert_c_before.or(target_row_close_start) {
+        let old = sheet_xml[s..e].to_owned();
+        let style = match Reader::from_str(&old).read_event() {
+            Ok(Event::Start(cell) | Event::Empty(cell)) => get_attr(&cell, b"s"),
+            _ => None,
+        };
+        sheet_xml.replace_range(s..e, &format_cell_xml(target_ref, style.as_deref(), value));
+        return Ok(Some(old));
+    }
+    if let Some(pos) = insert_c_before.or(target_row_close_start) {
         sheet_xml.insert_str(pos, &new_cell);
     } else if let Some((s, e)) = sheet_data_empty {
         sheet_xml.replace_range(
@@ -527,7 +652,7 @@ fn upsert_cell_xml(
             "missing <sheetData> in worksheet XML".into(),
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// 从结构化描述创建标准 `.xlsx` 工作簿（可被 Excel / WPS / LibreOffice 打开）。
@@ -577,7 +702,7 @@ pub fn create(path: &Path, sheets: &[XlsxCreateSheet]) -> Result<(), OfficeError
             rows_xml.push_str(&format!(r#"    <row r="{r_num}">"#));
             for (c_idx, val) in row.iter().enumerate() {
                 let c_ref = format!("{}{}", col_index_to_letters((c_idx + 1) as u32), r_num);
-                rows_xml.push_str(&format_cell_xml(&c_ref, val));
+                rows_xml.push_str(&format_cell_xml(&c_ref, None, val));
             }
             rows_xml.push_str("</row>\n");
         }

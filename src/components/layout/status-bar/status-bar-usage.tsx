@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react"
 import { CircleAlert, RefreshCw, Server } from "lucide-react"
-import { useTranslations } from "next-intl"
+import { useFormatter, useTranslations } from "next-intl"
 import {
   formatResetDuration,
   usageWindowParts,
@@ -22,6 +22,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { profilesOn, useAgentProfilesStore } from "@/hooks/use-agent-profiles"
+import { useSharedAccountUsage } from "@/hooks/use-shared-account-usage"
 import {
   readAccountUsage,
   subscribeProviderUsageChanged,
@@ -347,12 +348,67 @@ export interface StatusBarUsageProps {
   className?: string
 }
 
+/** 弹层里的一个账号；`children` 是名称右侧的附加信息。 */
+function AccountUsage({
+  state,
+  name,
+  now,
+  children,
+}: {
+  state: UsageState
+  name: string
+  now: number
+  children?: ReactNode
+}) {
+  const t = useTranslations("Folder.statusBar.usage")
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-2 text-xs font-medium">
+        <span className="flex size-5 shrink-0 items-center justify-center rounded border border-border bg-secondary/50">
+          <SubjectIcon state={state} className="size-3" />
+        </span>
+        <span className="shrink-0">{name}</span>
+        {state.planType && (
+          <span className="shrink-0 font-normal text-muted-foreground">
+            · {state.planType}
+          </span>
+        )}
+        {state.status === "error" && (
+          <span className="text-red-500">{t("error")}</span>
+        )}
+        {children}
+      </div>
+      {state.windows.length === 0 ? (
+        <div className="pl-7 text-xs text-muted-foreground">{t("noData")}</div>
+      ) : (
+        <div className="space-y-1.5 pl-7">
+          {state.windows.map((window) => (
+            <WindowRow key={window.id} window={window} now={now} />
+          ))}
+        </div>
+      )}
+      {state.diagnostics
+        .filter((diagnostic) => diagnostic.severity === "error")
+        .map((diagnostic, index) => (
+          <div
+            key={index}
+            className="break-words pl-7 text-[10px] text-red-400"
+          >
+            {diagnostic.message}
+          </div>
+        ))}
+    </div>
+  )
+}
+
 export function StatusBarUsage({
   onStatesChange,
   className,
 }: StatusBarUsageProps = {}) {
   const t = useTranslations("Folder.statusBar.usage")
+  const format = useFormatter()
   const agents = useAgentProfilesStore((state) => profilesOn(state, 0).agents)
+  const shared = useSharedAccountUsage()
   // 刷新页面直接从本地快照秒显，不闪白消失
   const [states, setStates] = useState<UsageState[] | null>(() =>
     readStoredUsageStates()
@@ -491,6 +547,10 @@ export function StatusBarUsage({
   )
 
   if (visible.length === 0) return null
+  // 其他设备上登录的别的账号，只在弹层里列
+  const others = shared
+    .filter((state) => !state.own && state.windows.length > 0)
+    .sort((a, b) => a.device.localeCompare(b.device))
   // 0% 也正常显示，确保所有已启用账号在底栏可见
   const barStates = visible
 
@@ -565,46 +625,42 @@ export function StatusBarUsage({
             <RefreshCw className={cn("size-3", refreshing && "animate-spin")} />
           </button>
         </div>
-        <div className="max-h-64 space-y-3 overflow-y-auto">
+        <div className="max-h-96 space-y-3 overflow-y-auto">
           {visible.map((state) => (
-            <div key={state.subject} className="flex flex-col gap-1.5">
-              <div className="flex items-center gap-2 text-xs font-medium">
-                <span className="flex size-5 shrink-0 items-center justify-center rounded border border-border bg-secondary/50">
-                  <SubjectIcon state={state} className="size-3" />
-                </span>
-                <span>{subjectDisplayName(subjects, state)}</span>
-                {state.planType && (
-                  <span className="font-normal text-muted-foreground">
-                    · {state.planType}
-                  </span>
-                )}
-                {state.status === "error" && (
-                  <span className="text-red-500">{t("error")}</span>
-                )}
-              </div>
-              {state.windows.length === 0 ? (
-                <div className="pl-7 text-xs text-muted-foreground">
-                  {t("noData")}
-                </div>
-              ) : (
-                <div className="space-y-1.5 pl-7">
-                  {state.windows.map((window) => (
-                    <WindowRow key={window.id} window={window} now={now} />
-                  ))}
-                </div>
-              )}
-              {state.diagnostics
-                .filter((diagnostic) => diagnostic.severity === "error")
-                .map((diagnostic, index) => (
-                  <div
-                    key={index}
-                    className="break-words pl-7 text-[10px] text-red-400"
-                  >
-                    {diagnostic.message}
-                  </div>
-                ))}
-            </div>
+            <AccountUsage
+              key={state.subject}
+              state={state}
+              name={subjectDisplayName(subjects, state)}
+              now={now}
+            />
           ))}
+          {others.length > 0 && (
+            <div
+              className="space-y-3 border-t pt-3"
+              data-berth-status-usage-others
+            >
+              {others.map((state, index) => (
+                <AccountUsage
+                  key={`${state.device}:${state.subject}:${index}`}
+                  state={state}
+                  name={subjectDisplayName(subjects, state)}
+                  now={now}
+                >
+                  <span
+                    className="ml-auto min-w-0 truncate font-normal text-muted-foreground"
+                    title={state.device}
+                  >
+                    {state.device}
+                  </span>
+                  {state.updatedAt ? (
+                    <span className="shrink-0 text-[10px] font-normal text-muted-foreground">
+                      {format.relativeTime(state.updatedAt, now)}
+                    </span>
+                  ) : null}
+                </AccountUsage>
+              ))}
+            </div>
+          )}
         </div>
       </PopoverContent>
     </Popover>

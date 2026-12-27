@@ -13,6 +13,7 @@ import {
   listExpertRuntimes,
   type ExpertRuntimeEntry,
 } from "@/lib/agent/berth-group"
+import { EXPERTS_TOPIC, useDataReload } from "@/lib/data-watch"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import { ExpertCreateForm } from "./expert-editor"
 import { openExpertTab } from "./thread-workspace-tabs"
@@ -46,6 +47,8 @@ export function useGlobalExpertRuntimes() {
   useEffect(() => {
     void useExpertRuntimeStore.getState().reloadGlobal()
   }, [])
+  // 从 Hub 新增、删掉了专家。
+  useDataReload(EXPERTS_TOPIC, useExpertRuntimeStore.getState().reloadGlobal)
   return {
     entries,
     loaded,

@@ -1,10 +1,25 @@
 import { create } from "zustand"
+import { useDeviceSnapshotStore } from "@/lib/devices"
 import { getTransport } from "@/lib/transport"
+import {
+  deviceLineState,
+  deviceOf,
+  hostPath,
+  parseDeviceFolderId,
+} from "@/lib/transport/device"
 
 /**
  * 插件视图（docs/plugin-architecture.md §4.1 第 1 层）：插件脚本返回视图数据，宿主原生渲染。
  * 视图数据的类型与 `plugins/berth-plugin.d.ts` 的 `ViewResult` 一致；插件给的数据不可信，渲染时逐项容错。
  */
+
+/** 一个启用的插件：版本，与后端脚本在哪台设备上跑（tool.json `runsOn`）。 */
+export type PluginInfo = {
+  id: string
+  version: string
+  /** `project`：项目所在的设备；`current`：正在使用的这台。 */
+  runsOn: "project" | "current"
+}
 
 /** 启用插件声明的一个视图。 */
 export type PluginView = {
@@ -156,6 +171,8 @@ type Request =
 type Response =
   | {
       type: "list"
+      /** 0.45 及更早的设备不给。 */
+      plugins?: PluginInfo[]
       views: PluginView[]
       editors?: PluginEditor[]
       selectionActions?: PluginSelectionAction[]
@@ -163,8 +180,129 @@ type Response =
   | { type: "rendered"; view: unknown }
   | { type: "done"; result: unknown }
 
-function pluginViews(request: Request): Promise<Response> {
-  return getTransport().call<Response>("plugin_views", { request })
+function pluginViews(request: Request, device = 0): Promise<Response> {
+  return getTransport().call<Response>(
+    "plugin_views",
+    { request },
+    device ? { device } : undefined
+  )
+}
+
+const pluginInfo = (plugin: string) =>
+  usePluginViewsStore.getState().plugins.find((item) => item.id === plugin)
+
+/** 这个插件的后端在哪台设备上跑（0 为这台）：默认跟着项目走，声明了 `runsOn: "current"` 的总在这台。 */
+export function pluginDevice(
+  plugin: string,
+  projectRoot: string | null | undefined
+): number {
+  return pluginInfo(plugin)?.runsOn === "current" ? 0 : deviceOf(projectRoot)
+}
+
+/** 插件要去的那台设备现在用不了它。 */
+export type PluginProblem =
+  | { kind: "offline"; device: number }
+  | { kind: "missing"; device: number }
+  | { kind: "version"; device: number; here: string; there: string }
+
+/** 界面文字在 `PluginViews.<i18n_key>`（{@link describePluginError}）。 */
+class PluginUnavailable extends Error {
+  readonly code = "plugin_unavailable"
+  readonly i18n_key: string
+  readonly i18n_params: Record<string, string>
+  constructor(problem: PluginProblem) {
+    const device =
+      useDeviceSnapshotStore
+        .getState()
+        .devices.find((item) => item.id === problem.device)?.name ?? ""
+    super(`plugin unavailable on ${device || "the device"}: ${problem.kind}`)
+    this.i18n_key = `problem.${problem.kind}`
+    this.i18n_params =
+      problem.kind === "version"
+        ? { device, here: problem.here, there: problem.there }
+        : { device }
+  }
+}
+
+export const pluginProblemError = (problem: PluginProblem): Error =>
+  new PluginUnavailable(problem)
+
+/** 各设备上启用的插件 → 版本；旧版设备不报版本，为 null。只在对不上时重读。 */
+const remotePlugins = new Map<number, Map<string, string | null>>()
+
+async function readRemotePlugins(device: number) {
+  const response = await pluginViews({ type: "list" }, device)
+  const found = new Map<string, string | null>()
+  if (response.type === "list") {
+    for (const item of [
+      ...response.views,
+      ...(response.editors ?? []),
+      ...(response.selectionActions ?? []),
+    ])
+      found.set(item.plugin, null)
+    for (const item of response.plugins ?? []) found.set(item.id, item.version)
+  }
+  remotePlugins.set(device, found)
+}
+
+/** 那台设备能不能跑这个插件；能就是 null。插件由 Hub 同步，对不上通常等一会儿就好。 */
+export async function findPluginProblem(
+  plugin: string,
+  device: number
+): Promise<PluginProblem | null> {
+  if (!device) return null
+  const line = deviceLineState(device)
+  if (line && !line.open && line.error != null)
+    return { kind: "offline", device }
+  const here = pluginInfo(plugin)?.version
+  const compare = (): PluginProblem | null => {
+    const known = remotePlugins.get(device)
+    const there = known?.get(plugin)
+    if (!known || there === undefined) return { kind: "missing", device }
+    return here && there && here !== there
+      ? { kind: "version", device, here, there }
+      : null
+  }
+  if (!compare()) return null
+  try {
+    await readRemotePlugins(device)
+  } catch (error) {
+    if (deviceLineState(device)?.open) throw error
+    return { kind: "offline", device }
+  }
+  return compare()
+}
+
+/** 可中断的运行 → 它在哪台设备上，中断要发到同一台。 */
+const runDevices = new Map<string, number>()
+
+/** 运行插件后端的唯一出口：定下设备、确认那台能跑，项目换成那台设备自己的说法。 */
+async function runPluginBackend(
+  request: Extract<Request, { plugin: string }>
+): Promise<Response> {
+  const { plugin, project } = request
+  const device = pluginDevice(plugin, project?.root)
+  const problem = await findPluginProblem(plugin, device)
+  if (problem) throw new PluginUnavailable(problem)
+  const runId = request.type === "action" ? request.runId : undefined
+  if (runId) runDevices.set(runId, device)
+  try {
+    return await pluginViews(
+      {
+        ...request,
+        project: project && {
+          ...project,
+          id: String(
+            parseDeviceFolderId(Number(project.id))?.folderId ?? project.id
+          ),
+          root: hostPath(project.root),
+        },
+      },
+      device
+    )
+  } finally {
+    if (runId) runDevices.delete(runId)
+  }
 }
 
 export async function renderPluginView(options: {
@@ -177,7 +315,7 @@ export async function renderPluginView(options: {
   refresh?: boolean
   project: Project
 }): Promise<ViewResult> {
-  const response = await pluginViews({
+  const response = await runPluginBackend({
     type: "render",
     params: {},
     dropdown: null,
@@ -196,13 +334,13 @@ export async function runPluginAction(options: {
   /** 给了才可被 {@link cancelPluginAction} 中断。 */
   runId?: string
 }): Promise<unknown> {
-  const response = await pluginViews({ type: "action", ...options })
+  const response = await runPluginBackend({ type: "action", ...options })
   return response.type === "done" ? response.result : null
 }
 
 /** 中断带 `runId` 的那次运行（页面 `scripts.run` 的 signal abort）。 */
 export async function cancelPluginAction(runId: string): Promise<void> {
-  await pluginViews({ type: "cancel", runId })
+  await pluginViews({ type: "cancel", runId }, runDevices.get(runId))
 }
 
 /** 页面调用经宿主后端执行的命名空间（`storage`、`data`）。 */
@@ -212,7 +350,7 @@ export async function callPluginBackend(options: {
   params: unknown
   project: Project
 }): Promise<unknown> {
-  const response = await pluginViews({ type: "call", ...options })
+  const response = await runPluginBackend({ type: "call", ...options })
   return response.type === "done" ? response.result : null
 }
 
@@ -391,6 +529,7 @@ const NO_SUFFIXES: string[] = []
 
 /** 启用插件的视图、编辑器与划词动作；进入应用与离开设置（可能刚启停插件）时刷新。 */
 export const usePluginViewsStore = create<{
+  plugins: PluginInfo[]
   views: PluginView[]
   editors: PluginEditor[]
   selectionActions: PluginSelectionAction[]
@@ -398,6 +537,7 @@ export const usePluginViewsStore = create<{
   editorSuffixes: string[]
   load: () => Promise<void>
 }>((set) => ({
+  plugins: [],
   views: [],
   editors: [],
   selectionActions: [],
@@ -408,6 +548,7 @@ export const usePluginViewsStore = create<{
       if (response.type !== "list") return
       const editors = response.editors ?? []
       set({
+        plugins: response.plugins ?? [],
         views: response.views,
         editors,
         selectionActions: response.selectionActions ?? [],
@@ -416,6 +557,7 @@ export const usePluginViewsStore = create<{
     } catch {
       // 非桌面环境或命令不可用：没有插件视图。
       set({
+        plugins: [],
         views: [],
         editors: [],
         selectionActions: [],

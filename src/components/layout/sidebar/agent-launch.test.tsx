@@ -32,8 +32,6 @@ const mocks = vi.hoisted(() => ({
   listModelProviders: vi.fn(),
   listLoginCards: vi.fn(),
   reportAgentLaunchAlert: vi.fn(),
-  getAgentProviderBinding: vi.fn(),
-  setAgentProviderBinding: vi.fn(),
   getPreviewToolStatus: vi.fn(),
   checkToolUpdate: vi.fn(),
   installPreviewTool: vi.fn(),
@@ -111,9 +109,6 @@ vi.mock("@/lib/model-provider", async (importOriginal) => {
   return {
     ...actual,
     listLoginCards: mocks.listLoginCards,
-    getAgentProviderBinding: () => mocks.getAgentProviderBinding(),
-    setAgentProviderBinding: (...args: unknown[]) =>
-      mocks.setAgentProviderBinding(...args),
   }
 })
 
@@ -186,7 +181,6 @@ describe("AgentLaunchForm", () => {
     mocks.listModelProviders.mockReset().mockResolvedValue([])
     mocks.listLoginCards.mockReset().mockResolvedValue([])
     mocks.reportAgentLaunchAlert.mockReset()
-    mocks.getAgentProviderBinding.mockResolvedValue(null)
     mocks.sessionItems.length = 0
     useToolsSettingsStore.setState({
       programs: {},
@@ -814,5 +808,39 @@ describe("AgentLaunchForm remoteEnv", () => {
         en.Folder.terminal.remoteEnvWinfspMissing
       )
     })
+  })
+})
+
+describe("AgentLaunchMenu", () => {
+  it("lists only agents whose program is on that device", async () => {
+    mocks.loadLaunchbar.mockReset().mockResolvedValue({
+      type: "agents",
+      directory: "/tools",
+      agents: [
+        { ...demoProfile, id: "ready", name: "Ready", programInstalled: true },
+        {
+          ...demoProfile,
+          id: "absent",
+          name: "Absent",
+          programInstalled: false,
+        },
+        // 没有安装声明，或那台设备是旧版：检测不出就照常列。
+        { ...demoProfile, id: "unknown", name: "Unknown" },
+      ],
+    })
+    useStatusBarLaunchStore.setState({
+      launchOpen: true,
+      activeLaunchAgentId: null,
+    })
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <AgentLaunchMenu />
+      </NextIntlClientProvider>
+    )
+    expect(
+      await screen.findByRole("menuitem", { name: "Ready" })
+    ).toBeInTheDocument()
+    expect(screen.getByRole("menuitem", { name: "Unknown" })).toBeVisible()
+    expect(screen.queryByRole("menuitem", { name: "Absent" })).toBeNull()
   })
 })

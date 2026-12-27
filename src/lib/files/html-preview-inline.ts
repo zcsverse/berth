@@ -26,6 +26,11 @@
 // other scripts is an explicit, per-file user opt-in (see HtmlPreview).
 
 import { DOCUMENT_CONTEXT_BRIDGE_SCRIPT } from "@/lib/document-context/frame-bridge"
+import {
+  isPathUnderRoot,
+  resolveLocalRef,
+  splitAbsPath,
+} from "@/lib/files/file-open-target"
 
 export type Base64Reader = (absPath: string) => Promise<string>
 
@@ -289,11 +294,6 @@ function extOf(path: string): string {
   return dot === -1 ? "" : clean.slice(dot + 1).toLowerCase()
 }
 
-function dirOf(absPath: string): string {
-  const i = absPath.lastIndexOf("/")
-  return i === -1 ? absPath : absPath.slice(0, i)
-}
-
 // A reference we must not rewrite: anything carrying a URI scheme (http:,
 // https:, data:, blob:, mailto:, tel:, ...), protocol-relative ("//host"), or
 // a bare fragment ("#id").
@@ -303,38 +303,6 @@ function isExternalRef(url: string): boolean {
     url.startsWith("//") ||
     url.startsWith("#")
   )
-}
-
-// Resolve `relative` against `base`, honoring "." and "..". Backslashes are
-// normalized to "/" first so Windows-style "..\\..\\x" traversal cannot slip
-// through as a single opaque segment. Mirrors resolveRelativePath in
-// file-workspace-panel.tsx.
-//
-// Known limitation (shared with the markdown preview pipeline): a UNC base
-// ("//server/share/…") collapses to a single-slash form here, so sub-
-// resources of UNC-hosted documents fail to inline — a clean, root-confined
-// load failure, never a read of a different file.
-export function resolveAbsPath(base: string, relative: string): string {
-  const cleaned = normSlashes(relative).replace(/[#?].*$/, "")
-  const normBase = normSlashes(base)
-  const isAbsolute = normBase.startsWith("/")
-  const parts = normBase.split("/").filter(Boolean)
-  for (const seg of cleaned.split("/")) {
-    if (seg === "..") {
-      if (parts.length > 0) parts.pop()
-    } else if (seg !== "." && seg !== "") {
-      parts.push(seg)
-    }
-  }
-  return (isAbsolute ? "/" : "") + parts.join("/")
-}
-
-function isWithinRoot(absPath: string, root: string): boolean {
-  if (!root) return false
-  const a = normSlashes(absPath)
-  const r0 = normSlashes(root)
-  const r = r0.endsWith("/") ? r0.slice(0, -1) : r0
-  return a === r || a.startsWith(r + "/")
 }
 
 // Resolve a *local* reference to an absolute path, but only if it stays inside
@@ -347,10 +315,8 @@ function resolveWithinRoot(
 ): string | null {
   const u = normSlashes(url)
   if (isExternalRef(u)) return null
-  const abs = u.startsWith("/")
-    ? resolveAbsPath(folderPath, u)
-    : resolveAbsPath(baseDir, u)
-  return isWithinRoot(abs, folderPath) ? abs : null
+  const abs = resolveLocalRef(u, baseDir, folderPath)
+  return abs && isPathUnderRoot(abs, folderPath) ? abs : null
 }
 
 function base64ToText(b64: string): string {
@@ -493,7 +459,7 @@ async function inlineCss(
     seen.add(abs)
     const text = await readResourceText(ctx, abs)
     if (text == null) return ""
-    return inlineCss(text, dirOf(abs), ctx, seen)
+    return inlineCss(text, splitAbsPath(abs)!.rootPath, ctx, seen)
   })
 
   // 2) url(...) — fonts, background images, etc.
@@ -654,7 +620,12 @@ export async function inlineHtmlResources(
         if (!abs) return
         const css = await readResourceText(ctx, abs)
         if (css == null) return
-        const inlined = await inlineCss(css, dirOf(abs), ctx, new Set([abs]))
+        const inlined = await inlineCss(
+          css,
+          splitAbsPath(abs)!.rootPath,
+          ctx,
+          new Set([abs])
+        )
         const style = ownerDoc.createElement("style")
         style.textContent = inlined
         const media = link.getAttribute("media")

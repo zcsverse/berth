@@ -1,9 +1,10 @@
 /**
  * 知识库原件链接（ADR-003）：`berth://file/<node_id>/<资料目录内相对路径>[#page=N]`。
- * 原件留在所在设备的资料目录，链接只记设备和相对路径，由那台设备自己定位。
+ * 原件归所在设备的资料目录，Hub 上有一份；链接只记设备和相对路径。
  */
 import { listDevices, localDevice, pullDeviceFile } from "@/lib/devices"
 import { parseMeshNodeId } from "@/lib/hub-device-projects"
+import { getTransport } from "@/lib/transport"
 
 export interface KnowledgeFileRef {
   nodeId: string
@@ -35,12 +36,19 @@ export function findKnowledgeFileUri(markdown: string): string | null {
   return markdown.match(/berth:\/\/file\/[^\s)>\]]+/i)?.[0] ?? null
 }
 
+/** 引用的本机原件没传到 Hub 的文章：文章 id → 原因。旧版设备没有这个命令，当作没有。 */
+export async function knowledgeFileProblems(): Promise<Record<string, string>> {
+  return getTransport()
+    .call<Record<string, string>>("knowledge_file_problems")
+    .catch(() => ({}))
+}
+
 /** 原件所在设备不在本机设备列表里（未入同一组网或尚未同步）。 */
 export class KnowledgeFileDeviceUnknown extends Error {}
 
 /**
- * 取原件的本机路径：本机的直接拼出，其他设备的经节点拉到本机缓存（复用 `device.pull`）。
- * 被取消返回 `null`；`onPulling` 在开始跨设备拉取时给出设备名与取消函数。
+ * 取原件的本机路径：本机的直接拼出，其他设备的从 Hub 取；Hub 上没有（旧版、还没传、太大）再到那台设备上拉。
+ * 被取消返回 `null`；`onPulling` 在开始取时给出从哪取与取消函数。
  */
 export async function resolveKnowledgeFile(
   ref: KnowledgeFileRef,
@@ -50,11 +58,36 @@ export async function resolveKnowledgeFile(
   if (local.nodeId && local.nodeId === ref.nodeId && local.knowledgeFiles) {
     return `${local.knowledgeFiles.replace(/[\\/]+$/, "")}/${ref.path}`
   }
+  let cancelled = false
+  let hubError: unknown = null
+  try {
+    const fetched = await Promise.race([
+      getTransport().call<string | null>("knowledge_file_fetch", {
+        nodeId: ref.nodeId,
+        path: ref.path,
+      }),
+      // 取消只是不等了：后台照常取完放进缓存，下次点开就有。
+      new Promise<null>((resolve) =>
+        onPulling("Hub", () => {
+          cancelled = true
+          resolve(null)
+        })
+      ),
+    ])
+    if (fetched) return fetched
+  } catch (error) {
+    hubError = error
+  }
+  if (cancelled) return null
   const device = (await listDevices()).find(
     (item) => parseMeshNodeId(item.target) === ref.nodeId
   )
-  if (!device) throw new KnowledgeFileDeviceUnknown(ref.nodeId)
-  return pullDeviceFile(device.id, ref.path, (cancel) =>
-    onPulling(device.name, cancel)
-  )
+  if (!device) throw hubError ?? new KnowledgeFileDeviceUnknown(ref.nodeId)
+  try {
+    return await pullDeviceFile(device.id, ref.path, (cancel) =>
+      onPulling(device.name, cancel)
+    )
+  } catch (error) {
+    throw hubError ?? error
+  }
 }

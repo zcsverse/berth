@@ -488,6 +488,14 @@ impl HubStore {
         Ok(true)
     }
 
+    /// 这台设备是不是管理端；不存在或已吊销为否。
+    pub fn is_controller(&self, node_id: &str) -> Result<bool, MeshError> {
+        Ok(self
+            .list_devices()?
+            .iter()
+            .any(|dev| dev.node_id == node_id && dev.controller))
+    }
+
     /// 列出全部未吊销的已注册设备。
     pub fn list_devices(&self) -> Result<Vec<HubDeviceRecord>, MeshError> {
         let mut inner = self.inner.lock().expect("hub store lock");

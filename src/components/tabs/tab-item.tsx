@@ -17,10 +17,10 @@ import {
 } from "@/components/ui/context-menu"
 import { isTerminalTab } from "@/lib/workspace/primary-tabs"
 import type { TabItem as TabItemData } from "@/contexts/tab-context"
-import { terminateTerminalSession } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { copyTextToClipboard } from "@/lib/utils"
 import { fetchTerminalHandle } from "@/lib/terminal/terminal-handle"
+import { terminateTerminalProcess } from "@/lib/terminal/terminal-record-cleanup"
 import { SessionUsagePopover } from "@/components/tabs/session-usage-popover"
 import { WorkspaceTabShell } from "@/components/tabs/workspace-tab-shell"
 import { LaunchManifestDialog } from "@/components/experts/launch-manifest"
@@ -141,7 +141,7 @@ export const TabItem = memo(function TabItem({
     : t("closeConversationTab")
   const handleClose = useCallback(() => {
     if (isTerminalTab(tab)) {
-      void terminateTerminalSession(tab.terminalId).catch((err) => {
+      void terminateTerminalProcess(tab.terminalId).catch((err) => {
         toast.error(toErrorMessage(err) || tTerminal("actionFailed"))
       })
     }
@@ -171,7 +171,7 @@ export const TabItem = memo(function TabItem({
         dataAttributes={{ "data-tab-id": tab.id }}
         active={isActive}
         adjacentActive={adjacentActive}
-        status={tab.isPinned ? "pinned" : null}
+        pinnedLabel={tab.isPinned ? t("pinGlobal") : undefined}
         trailing={<SessionStatus dot={paneStatus} />}
         icon={icon}
         label={label}
@@ -180,8 +180,6 @@ export const TabItem = memo(function TabItem({
         closeLabel={closeAriaLabel}
         onSelect={() => onSwitch(dragRef)}
         onClose={handleClose}
-        // Double-click toggles pin: pin = global (visible in every project scope).
-        onDoubleClick={() => onPin(tab.id)}
         menu={
           <>
             <ContextMenuItem onSelect={handleClose}>

@@ -263,7 +263,7 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     if (!visible) return null
     return (
       <Suspense fallback={viewerFallback}>
-        <LazyDevicePage key={activeFileTab.id} />
+        <LazyDevicePage key={activeFileTab.id} active={active} />
       </Suspense>
     )
   }

@@ -10,11 +10,17 @@ import {
   ChevronUp,
   Code2,
   Download,
+  Ellipsis,
   ExternalLink,
+  Globe,
   Loader2,
+  Search,
   RefreshCw,
-  Send,
+  RotateCcw,
+  TriangleAlert,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { openUrl, revealItemInDir, subscribe } from "@/lib/platform"
@@ -22,24 +28,29 @@ import { isRemoteBrowser } from "@/lib/transport/detect"
 import { toast } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import type { BrowserWorkspaceTab } from "@/lib/files/file-workspace-tab"
-import { useSendToAgent } from "@/hooks/use-send-to-agent"
 import { useSettingsWorkspace } from "@/contexts/settings-workspace-context"
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import {
   FILE_TOOLBAR_BUTTON,
-  FileTabButton,
   FileViewerToolbar,
 } from "@/components/files/file-viewer-runtime"
 import {
   browserAction,
+  browserAddressParts,
   nextPlacementSeq,
   normalizeBrowserUrl,
   reduceBrowserDownloadEvent,
   updateBrowserTabMeta,
-  type BrowserConsoleEntry,
   type BrowserDownloadEvent,
   type BrowserNavState,
   type BrowserNavStateEvent,
-  type BrowserSnapshot,
 } from "./browser-actions"
 import {
   recordBrowserHistory,
@@ -103,6 +114,32 @@ function resolveThemeSelectionColor(): string {
  * - 手机/远程端：通过宿主内置浏览器的 CDP 画面流展示真实页面并转发点击、滚动与输入，另可在系统浏览器打开。
  * 视图卸载只隐藏网页；Tab 关闭时由 `installBrowserEvents` 销毁。
  */
+/** 与 electron/native-capabilities.cjs 的 `BROWSER_SHORTCUTS` 一致；刷新借用菜单的 Reload。 */
+type BrowserShortcut =
+  | "devtools"
+  | "find"
+  | "address"
+  | "reload"
+  | "zoomIn"
+  | "zoomOut"
+  | "zoomReset"
+
+const MOD_SHORTCUTS: Record<string, BrowserShortcut> = {
+  f: "find",
+  l: "address",
+  r: "reload",
+  "=": "zoomIn",
+  "+": "zoomIn",
+  "-": "zoomOut",
+  "0": "zoomReset",
+}
+
+function shortcutOf(event: KeyboardEvent): BrowserShortcut | undefined {
+  if (event.key === "F12") return "devtools"
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return undefined
+  return MOD_SHORTCUTS[event.key.toLowerCase()]
+}
+
 export function BrowserWorkspaceView({
   tab,
   visible,
@@ -115,7 +152,6 @@ export function BrowserWorkspaceView({
   const t = useTranslations("Browser")
   const remote = isRemoteBrowser()
   const { isActive: settingsActive } = useSettingsWorkspace()
-  const { send: sendToAgent } = useSendToAgent()
 
   const [address, setAddress] = useState(tab.url)
   const [addressFocused, setAddressFocused] = useState(false)
@@ -124,13 +160,11 @@ export function BrowserWorkspaceView({
   )
   const [activeHistoryIndex, setActiveHistoryIndex] = useState(-1)
   const [remoteRefresh, setRemoteRefresh] = useState(0)
-  const [sendingToAgent, setSendingToAgent] = useState(false)
   const [navState, setNavState] = useState<BrowserNavState>({
     canGoBack: false,
     canGoForward: false,
     isLoading: false,
   })
-  const [devtoolsOpen, setDevtoolsOpen] = useState(false)
   const [zoomPercent, setZoomPercent] = useState(100)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState("")
@@ -147,6 +181,7 @@ export function BrowserWorkspaceView({
   const editingRef = useRef(false)
   useEffect(() => {
     if (!editingRef.current) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 网页自己跳转后同步，正在输入时不覆盖
       setAddress(tab.url)
     }
     recordBrowserHistory(tab.url, tab.title)
@@ -381,17 +416,13 @@ export function BrowserWorkspaceView({
   }, [tab.id])
 
   const handleToggleDevtools = useCallback(() => {
-    void browserAction<{ open: boolean }>({
+    void browserAction({
       action: "devtools",
       tabId: tab.id,
       mode: "toggle",
+    }).catch((error) => {
+      toast.error(String((error as Error)?.message ?? error))
     })
-      .then((res) => {
-        setDevtoolsOpen(Boolean(res?.open))
-      })
-      .catch((error) => {
-        toast.error(String((error as Error)?.message ?? error))
-      })
   }, [tab.id])
 
   const handleZoom = useCallback(
@@ -454,43 +485,35 @@ export function BrowserWorkspaceView({
     }
   }, [remote, tab.id])
 
-  // 桌面端快捷键：查找、聚焦地址栏、刷新、缩放、DevTools
+  const runShortcut = useCallback(
+    (shortcut: BrowserShortcut) => {
+      if (shortcut === "devtools") handleToggleDevtools()
+      else if (shortcut === "find") openFindBar()
+      else if (shortcut === "reload") handleReload()
+      else if (shortcut === "zoomIn") handleZoom("in")
+      else if (shortcut === "zoomOut") handleZoom("out")
+      else if (shortcut === "zoomReset") handleZoom("reset")
+      else {
+        addressInputRef.current?.focus()
+        addressInputRef.current?.select()
+      }
+    },
+    [handleReload, handleToggleDevtools, handleZoom, openFindBar]
+  )
+
+  // 桌面端快捷键：焦点在主界面时从这里收
   useEffect(() => {
     if (remote || !visible || !active || settingsActive) return
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey
-      if (event.key === "F12") {
-        event.preventDefault()
-        handleToggleDevtools()
-        return
-      }
       if (event.key === "Escape" && findOpen) {
         event.preventDefault()
         closeFindBar()
         return
       }
-      if (!mod || event.altKey) return
-      const key = event.key.toLowerCase()
-      if (key === "f") {
-        event.preventDefault()
-        openFindBar()
-      } else if (key === "l") {
-        event.preventDefault()
-        addressInputRef.current?.focus()
-        addressInputRef.current?.select()
-      } else if (key === "r") {
-        event.preventDefault()
-        handleReload()
-      } else if (event.key === "=" || event.key === "+") {
-        event.preventDefault()
-        handleZoom("in")
-      } else if (event.key === "-") {
-        event.preventDefault()
-        handleZoom("out")
-      } else if (event.key === "0") {
-        event.preventDefault()
-        handleZoom("reset")
-      }
+      const shortcut = shortcutOf(event)
+      if (!shortcut) return
+      event.preventDefault()
+      runShortcut(shortcut)
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
@@ -498,14 +521,33 @@ export function BrowserWorkspaceView({
     active,
     closeFindBar,
     findOpen,
-    handleReload,
-    handleToggleDevtools,
-    handleZoom,
-    openFindBar,
     remote,
+    runShortcut,
     settingsActive,
     visible,
   ])
+
+  // 焦点在网页里时主界面收不到按键，由主进程的应用菜单转来
+  useEffect(() => {
+    if (!nativeEligible) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void subscribe<{ tabId: string; shortcut: BrowserShortcut }>(
+      "browser://shortcut",
+      (payload) => {
+        if (!disposed && payload.tabId === tab.id) runShortcut(payload.shortcut)
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [nativeEligible, runShortcut, tab.id])
 
   const handleOpenExternal = () => {
     if (remote) {
@@ -523,49 +565,12 @@ export function BrowserWorkspaceView({
     })
   }, [latestDownload])
 
-  const handleSendToAgent = async () => {
-    if (sendingToAgent) return
-    setSendingToAgent(true)
-    try {
-      const [snapshot, logs] = await Promise.all([
-        browserAction<BrowserSnapshot>({
-          action: "snapshot",
-          tabId: tab.id,
-        }).catch(() => null),
-        browserAction<BrowserConsoleEntry[]>({
-          action: "console",
-          tabId: tab.id,
-        }).catch(() => []),
-      ])
-      const parts: string[] = [
-        t("agentPage", {
-          title: snapshot?.title || tab.title,
-          url: snapshot?.url || tab.url,
-        }),
-      ]
-      if (Array.isArray(logs) && logs.length > 0) {
-        const recent = logs
-          .slice(-10)
-          .map((item) => `[${item.level}] ${item.text}`)
-          .join("\n")
-        parts.push(`${t("agentConsole")}\n\`\`\`\n${recent}\n\`\`\``)
-      }
-      if (snapshot?.text) {
-        parts.push(`${t("agentExcerpt")}\n${snapshot.text.slice(0, 6000)}`)
-      }
-      await sendToAgent(parts.join("\n\n"))
-    } catch (error) {
-      toast.error(String((error as Error)?.message ?? error))
-    } finally {
-      setSendingToAgent(false)
-    }
-  }
-
   const canSaveSource = !remote && isExtractableBrowserUrl(tab.url)
   const btnClass = cn(
     FILE_TOOLBAR_BUTTON,
     "text-muted-foreground hover:text-foreground"
   )
+  const addressParts = addressFocused ? null : browserAddressParts(address)
 
   return (
     <div
@@ -632,18 +637,48 @@ export function BrowserWorkspaceView({
                   navigateTo(picked ? picked.url : address)
                 }}
               >
+                <span className="pointer-events-none absolute inset-y-0 left-2.5 flex items-center">
+                  {addressParts?.insecure ? (
+                    <TriangleAlert
+                      role="img"
+                      aria-label={t("notSecure")}
+                      className="size-3.5 text-destructive"
+                    />
+                  ) : (
+                    <Globe
+                      aria-hidden="true"
+                      className="size-3.5 text-muted-foreground"
+                    />
+                  )}
+                </span>
+                {addressParts && (
+                  <span
+                    aria-hidden="true"
+                    data-browser-address=""
+                    className="pointer-events-none absolute inset-y-0 right-9 left-8 truncate text-xs leading-7 text-muted-foreground"
+                  >
+                    <span className="text-foreground">{addressParts.host}</span>
+                    {addressParts.rest}
+                  </span>
+                )}
                 <input
                   ref={addressInputRef}
                   type="text"
                   value={address}
                   onFocus={(event) => {
+                    // 切到别的窗口又回来：接着输入
+                    if (editingRef.current) return
                     editingRef.current = true
                     setAddressFocused(true)
                     setHistoryMatches(searchBrowserHistory("", 8))
                     setActiveHistoryIndex(-1)
                     event.currentTarget.select()
                   }}
-                  onBlur={() => {
+                  onBlur={(event) => {
+                    // 切到别的窗口也会失焦，但输入框仍是当前元素：输了一半的留着
+                    if (document.activeElement === event.currentTarget) return
+                    // 没提交的输入不留着：不在编辑时，这里显示的必须是网页真正的地址
+                    if (editingRef.current) setAddress(tab.url)
                     editingRef.current = false
                     setAddressFocused(false)
                     setActiveHistoryIndex(-1)
@@ -677,12 +712,30 @@ export function BrowserWorkspaceView({
                   }}
                   placeholder={t("addressPlaceholder")}
                   aria-label={t("addressPlaceholder")}
-                  className="h-7 w-full rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground outline-none focus:border-primary/60 focus:bg-background"
+                  className={cn(
+                    "h-7 w-full rounded-full bg-muted/70 pr-9 pl-8 text-xs text-foreground transition-colors outline-none hover:bg-muted focus:bg-background focus:ring-1 focus:ring-primary/50",
+                    addressParts && "text-transparent"
+                  )}
                 />
+                {!remote && (
+                  <button
+                    type="button"
+                    className={cn(
+                      btnClass,
+                      "absolute top-0.5 right-1 h-6 w-6 rounded-full"
+                    )}
+                    disabled={!canSaveSource}
+                    title={t("saveToSource")}
+                    aria-label={t("saveToSource")}
+                    onClick={() => setSaveSourceOpen(true)}
+                  >
+                    <BookmarkPlus className="size-3.5" />
+                  </button>
+                )}
                 {addressFocused && historyMatches.length > 0 && (
                   <div
                     role="listbox"
-                    className="absolute inset-x-0 top-full z-50 mt-1 max-h-64 overflow-y-auto rounded-md border border-border bg-popover py-1 text-popover-foreground shadow-md"
+                    className="absolute inset-x-0 top-full z-50 mt-1 max-h-64 overflow-y-auto rounded-xl border border-border bg-popover py-1 text-popover-foreground shadow-md"
                   >
                     {historyMatches.map((entry, idx) => (
                       <button
@@ -717,119 +770,90 @@ export function BrowserWorkspaceView({
                 )}
               </form>
               {!remote && <BrowserPasswordSaveButton tabId={tab.id} />}
-              {!remote && (
-                <button
-                  type="button"
-                  className={btnClass}
-                  disabled={!canSaveSource}
-                  title={t("saveToSource")}
-                  aria-label={t("saveToSource")}
-                  onClick={() => setSaveSourceOpen(true)}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className={btnClass}
+                    title={t("more")}
+                    aria-label={t("more")}
+                  >
+                    <Ellipsis className="size-3.5" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  className="w-56"
+                  onCloseAutoFocus={(event) => {
+                    // 刚选了页内查找：焦点给查找框，不还给菜单按钮
+                    if (!findInputRef.current) return
+                    event.preventDefault()
+                    findInputRef.current.focus()
+                  }}
                 >
-                  <BookmarkPlus className="size-3.5" />
-                </button>
-              )}
-              {!remote && zoomPercent !== 100 && (
-                <button
-                  type="button"
-                  onClick={() => handleZoom("reset")}
-                  title={t("zoomReset")}
-                  aria-label={t("zoomReset")}
-                  className="h-7 shrink-0 rounded px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-primary/8 hover:text-foreground"
-                >
-                  {zoomPercent}%
-                </button>
-              )}
-              {!remote && findOpen && (
-                <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-background pl-2 pr-0.5">
-                  <input
-                    ref={findInputRef}
-                    type="text"
-                    value={findQuery}
-                    onChange={(event) => {
-                      const nextVal = event.target.value
-                      setFindQuery(nextVal)
-                      runFind(nextVal, { forward: true, findNext: false })
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault()
-                        runFind(findQuery, {
-                          forward: !event.shiftKey,
-                          findNext: true,
-                        })
-                      } else if (event.key === "Escape") {
-                        event.preventDefault()
-                        closeFindBar()
-                      }
-                    }}
-                    placeholder={t("findPlaceholder")}
-                    aria-label={t("findPlaceholder")}
-                    className="h-6 w-36 bg-transparent text-xs text-foreground outline-none"
-                  />
-                  <button
-                    type="button"
-                    className={cn(btnClass, "h-6 w-6")}
-                    disabled={!findQuery}
-                    title={t("findPrev")}
-                    aria-label={t("findPrev")}
-                    onClick={() =>
-                      runFind(findQuery, { forward: false, findNext: true })
-                    }
-                  >
-                    <ChevronUp className="size-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    className={cn(btnClass, "h-6 w-6")}
-                    disabled={!findQuery}
-                    title={t("findNext")}
-                    aria-label={t("findNext")}
-                    onClick={() =>
-                      runFind(findQuery, { forward: true, findNext: true })
-                    }
-                  >
-                    <ChevronDown className="size-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    className={cn(btnClass, "h-6 w-6")}
-                    title={t("findClose")}
-                    aria-label={t("findClose")}
-                    onClick={closeFindBar}
-                  >
-                    <X className="size-3.5" />
-                  </button>
-                </div>
-              )}
+                  {!remote && (
+                    <>
+                      <DropdownMenuItem onSelect={openFindBar}>
+                        <Search />
+                        {t("find")}
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      {/* 缩放常要连点几次：选了不关菜单 */}
+                      <DropdownMenuItem
+                        onSelect={(event) => {
+                          event.preventDefault()
+                          handleZoom("in")
+                        }}
+                      >
+                        <ZoomIn />
+                        {t("zoomIn")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={(event) => {
+                          event.preventDefault()
+                          handleZoom("out")
+                        }}
+                      >
+                        <ZoomOut />
+                        {t("zoomOut")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={zoomPercent === 100}
+                        onSelect={(event) => {
+                          event.preventDefault()
+                          handleZoom("reset")
+                        }}
+                      >
+                        <RotateCcw />
+                        {t("zoomReset")}
+                        <DropdownMenuShortcut className="tracking-normal tabular-nums">
+                          {zoomPercent}%
+                        </DropdownMenuShortcut>
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onSelect={handleToggleDevtools}>
+                        <Code2 />
+                        {t("devtools")}
+                        <DropdownMenuShortcut>F12</DropdownMenuShortcut>
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                  <DropdownMenuItem onSelect={handleOpenExternal}>
+                    <ExternalLink />
+                    {t("openExternal")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
               {!remote && navState.isLoading && (
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-primary/15"
                 >
-                  <div className="h-full w-1/3 animate-pulse bg-primary" />
+                  <div className="berth-loading-slide h-full w-1/3 bg-primary" />
                 </div>
               )}
             </div>
           </FileViewerToolbar>
-          {!remote && (
-            <FileTabButton
-              icon={Code2}
-              label={t("devtools")}
-              pressed={devtoolsOpen}
-              onClick={handleToggleDevtools}
-            />
-          )}
-          <FileTabButton
-            icon={Send}
-            label={t("sendToAgent")}
-            onClick={() => void handleSendToAgent()}
-          />
-          <FileTabButton
-            icon={ExternalLink}
-            label={t("openExternal")}
-            onClick={handleOpenExternal}
-          />
         </>
       )}
       {!remote && visible && latestDownload && (
@@ -904,6 +928,68 @@ export function BrowserWorkspaceView({
               visible={nativeEligible}
             />
           </>
+        )}
+        {!remote && visible && findOpen && (
+          <div className="absolute top-2 right-3 z-30 flex h-9 items-center gap-0.5 rounded-xl border border-border bg-popover pr-1.5 pl-3 shadow-md">
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(event) => {
+                const nextVal = event.target.value
+                setFindQuery(nextVal)
+                runFind(nextVal, { forward: true, findNext: false })
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault()
+                  runFind(findQuery, {
+                    forward: !event.shiftKey,
+                    findNext: true,
+                  })
+                } else if (event.key === "Escape") {
+                  event.preventDefault()
+                  closeFindBar()
+                }
+              }}
+              placeholder={t("findPlaceholder")}
+              aria-label={t("findPlaceholder")}
+              className="h-6 w-40 bg-transparent text-xs text-foreground outline-none"
+            />
+            <button
+              type="button"
+              className={cn(btnClass, "h-6 w-6")}
+              disabled={!findQuery}
+              title={t("findPrev")}
+              aria-label={t("findPrev")}
+              onClick={() =>
+                runFind(findQuery, { forward: false, findNext: true })
+              }
+            >
+              <ChevronUp className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              className={cn(btnClass, "h-6 w-6")}
+              disabled={!findQuery}
+              title={t("findNext")}
+              aria-label={t("findNext")}
+              onClick={() =>
+                runFind(findQuery, { forward: true, findNext: true })
+              }
+            >
+              <ChevronDown className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              className={cn(btnClass, "h-6 w-6")}
+              title={t("findClose")}
+              aria-label={t("findClose")}
+              onClick={closeFindBar}
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
         )}
         {nativeEligible && <BrowserPagePrompt tabId={tab.id} />}
       </div>

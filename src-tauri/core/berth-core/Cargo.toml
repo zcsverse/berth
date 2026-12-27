@@ -22,6 +22,8 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 flate2 = "1"
+# Obsidian 画板（.excalidraw.md）里的场景用 LZString 压缩
+lz-str = "0.2"
 futures = "0.3"
 futures-util = "0.3"
 http-body-util = "0.1"
@@ -33,6 +35,8 @@ walkdir = "2"
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"], optional = true }
+# 读 Word / Excel / PPT 的内容（写入用自己的 `office` 模块）；锁死版本，升级前重跑 `reading/office.rs` 的测试。
+office_oxide = "=0.1.17"
 # 标准 OTLP 协议消息定义（仅纯消息结构体，不引 tonic/gRPC）：同时支持 Protobuf 与 JSON 遥测上报。
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "with-serde"] }
 prost = "0.14"

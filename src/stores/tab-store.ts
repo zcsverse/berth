@@ -2,7 +2,11 @@ import { create } from "zustand"
 import { useShallow } from "zustand/react/shallow"
 import { deviceOf } from "@/lib/transport/device"
 import { projectIdOf, useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { sameProject } from "@/lib/workspace/tab-scope"
+import {
+  isDevicePageTerminal,
+  otherTabsToClose,
+  sameProject,
+} from "@/lib/workspace/tab-scope"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
@@ -162,6 +166,7 @@ export interface TabStoreState {
       folderId: number
       pane: FolderWorkspacePane
     }) => void
+    revealDeviceTerminal?: (tab: TerminalTab) => void
   }) => void
 }
 
@@ -186,6 +191,8 @@ interface TabRuntime {
     folderId: number
     pane: FolderWorkspacePane
   }) => void
+  /** 在终端所在设备的页面显示它（`isDevicePageTerminal`）。 */
+  revealDeviceTerminal: (tab: TerminalTab) => void
 }
 
 function defaultRuntime(): TabRuntime {
@@ -197,6 +204,7 @@ function defaultRuntime(): TabRuntime {
     },
     activateConversationPane: () => null,
     applyFolderWorkspace: () => {},
+    revealDeviceTerminal: () => {},
   }
 }
 
@@ -239,14 +247,6 @@ function activateAndReveal() {
 function focusOpenedTab(folderId: number) {
   if (useAppWorkspaceStore.getState().activeFolderId !== folderId) {
     adoptWorkspaceFolder(folderId, "conversation")
-  }
-  activateAndReveal()
-}
-
-/** 无项目终端不在任何项目里显示：打开它就离开当前项目，落到无项目 scope。 */
-function focusFolderlessTab(tab: { kind: string; isPinned?: boolean }) {
-  if (tab.kind === "terminal" && tab.isPinned !== true) {
-    useAppWorkspaceStore.getState().setActiveFolderId(null)
   }
   activateAndReveal()
 }
@@ -684,23 +684,29 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       const existing = prev.rawTabs[existingIndex]
       const next = [...prev.rawTabs]
       next[existingIndex] = { ...tab, isPinned: existing.isPinned }
+      const onDevicePage = isDevicePageTerminal(next[existingIndex])
       set({
         rawTabs: next,
-        ...(activate ? { activeTabId: tab.id } : {}),
+        ...(activate && !onDevicePage ? { activeTabId: tab.id } : {}),
       })
       recomputeTabs()
-      if (activate && tab.folderId != null) focusOpenedTab(tab.folderId)
-      else if (activate) focusFolderlessTab(tab)
+      if (!activate) return
+      if (onDevicePage) runtime.revealDeviceTerminal(tab)
+      else if (tab.folderId != null) focusOpenedTab(tab.folderId)
+      else activateAndReveal()
       return
     }
 
+    const onDevicePage = isDevicePageTerminal(tab)
     set({
       rawTabs: [...prev.rawTabs, tab],
-      ...(activate ? { activeTabId: tab.id } : {}),
+      ...(activate && !onDevicePage ? { activeTabId: tab.id } : {}),
     })
     recomputeTabs()
-    if (activate && tab.folderId != null) focusOpenedTab(tab.folderId)
-    else if (activate) focusFolderlessTab(tab)
+    if (!activate) return
+    if (onDevicePage) runtime.revealDeviceTerminal(tab)
+    else if (tab.folderId != null) focusOpenedTab(tab.folderId)
+    else activateAndReveal()
   },
 
   activateFolderWorkspace: (folderId) => {
@@ -775,8 +781,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       }
       const next = prevState.rawTabs.filter((t) => t.id !== tabId)
       const folderId = closingTab.folderId
-      const inFolder = prevState.rawTabs.filter((tab) =>
-        sameProject(tab.folderId, folderId)
+      const inFolder = prevState.rawTabs.filter(
+        (tab) =>
+          sameProject(tab.folderId, folderId) && !isDevicePageTerminal(tab)
       )
       const closingIndexInFolder = inFolder.findIndex((tab) => tab.id === tabId)
       const remainingInFolder = inFolder.filter((tab) => tab.id !== tabId)
@@ -825,20 +832,17 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const target = prevState.rawTabs.find((tab) => tab.id === tabId)
     if (!target) return
 
-    const remaining = prevState.rawTabs.filter((tab) => tab.id === tabId)
-    terminateRemovedTerminalTabs(
-      prevState.rawTabs.filter((tab) => tab.id !== tabId)
+    const closing = new Set(
+      otherTabsToClose(
+        prevState.rawTabs,
+        tabId,
+        useAppWorkspaceStore.getState().activeFolderId
+      )
     )
-
-    set({ rawTabs: remaining, activeTabId: tabId })
+    terminateRemovedTerminalTabs([...closing])
+    set({ rawTabs: prevState.rawTabs.filter((tab) => !closing.has(tab)) })
     recomputeTabs()
-    if (target.folderId != null) {
-      focusOpenedTab(target.folderId)
-    } else if (target.folderId == null) {
-      focusFolderlessTab(target)
-    } else {
-      runtime.activateConversationPane()
-    }
+    get().switchTab(tabId)
   },
 
   closeAllTabs: () => {
@@ -907,6 +911,11 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const prevState = get()
     const target = prevState.rawTabs.find((t) => t.id === tabId)
     if (!target) return
+    // 「当前终端」始终是标签组里的那个：看设备页面的终端不离开当前项目，也不改发送到终端的目标
+    if (isTerminalTab(target) && isDevicePageTerminal(target)) {
+      runtime.revealDeviceTerminal(target)
+      return
+    }
     if (prevState.activeTabId !== tabId) {
       set({ activeTabId: tabId })
     }
@@ -917,14 +926,14 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     ) {
       focusOpenedTab(target.folderId)
     } else if (target.folderId == null) {
-      focusFolderlessTab(target)
+      activateAndReveal()
     } else {
       runtime.activateConversationPane()
     }
   },
 
   pinTab: (tabId) => {
-    const prev = get().rawTabs
+    const { rawTabs: prev, activeTabId: prevActiveId } = get()
     const idx = prev.findIndex((t) => t.id === tabId)
     if (idx < 0) return
     const target = prev[idx]
@@ -935,7 +944,18 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const next = prev.map((t, i) =>
       i === idx ? ({ ...t, isPinned: nextPinned } as TabItemInternal) : t
     )
-    set({ rawTabs: next })
+    set({
+      rawTabs: next,
+      // 取消钉住后移到设备页面的，不再当「当前终端」
+      ...(prevActiveId === tabId && isDevicePageTerminal(next[idx])
+        ? {
+            activeTabId: pickTabInFolder(
+              next,
+              useAppWorkspaceStore.getState().activeFolderId
+            ),
+          }
+        : {}),
+    })
     // Terminal tabs are re-projected from `persistedTerminalPreferences` on
     // every inventory refresh. Sync that module snapshot so the newly toggled
     // isPinned isn't overwritten by the pre-pin preference when the next
@@ -1356,6 +1376,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     }
     if (deps.applyFolderWorkspace) {
       runtime.applyFolderWorkspace = deps.applyFolderWorkspace
+    }
+    if (deps.revealDeviceTerminal) {
+      runtime.revealDeviceTerminal = deps.revealDeviceTerminal
     }
   },
 }))

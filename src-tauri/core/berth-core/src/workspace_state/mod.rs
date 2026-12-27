@@ -122,6 +122,9 @@ pub struct WorkspaceDeltaEnvelope {
     pub requires_resync: bool,
     #[serde(default)]
     pub changed_paths: Vec<String>,
+    /// 本批次中经防抖后确认已从磁盘消失的相对路径（用于精准关闭/标记已删文件 Tab，避免原子写误判）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +137,8 @@ pub struct WorkspaceStateEvent {
     pub requires_resync: bool,
     #[serde(default)]
     pub changed_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_paths: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -240,6 +245,17 @@ impl WorkspaceStateCore {
         requires_resync: bool,
         changed_paths: Vec<String>,
     ) -> WorkspaceStateEvent {
+        self.append_event_with_removed(kind, payload, requires_resync, changed_paths, Vec::new())
+    }
+
+    fn append_event_with_removed(
+        &mut self,
+        kind: String,
+        payload: Vec<WorkspaceDelta>,
+        requires_resync: bool,
+        changed_paths: Vec<String>,
+        removed_paths: Vec<String>,
+    ) -> WorkspaceStateEvent {
         self.seq += 1;
 
         if !requires_resync {
@@ -252,6 +268,7 @@ impl WorkspaceStateCore {
             payload: payload.clone(),
             requires_resync,
             changed_paths: changed_paths.clone(),
+            removed_paths: removed_paths.clone(),
         });
         self.push_recent_event(envelope);
 
@@ -263,6 +280,7 @@ impl WorkspaceStateCore {
             payload,
             requires_resync,
             changed_paths,
+            removed_paths,
         }
     }
 
@@ -391,6 +409,7 @@ impl WorkspaceStateCore {
                     payload: remaining,
                     requires_resync: slot.requires_resync,
                     changed_paths: slot.changed_paths.clone(),
+                    removed_paths: slot.removed_paths.clone(),
                 });
             }
         }
@@ -1731,6 +1750,22 @@ async fn flush_watch_batch(
         }
     }
 
+    // 仅在防抖批次完成、准备发事件前用 symlink_metadata 确认哪些路径确实已从磁盘消失；
+    // 原子覆盖写（先删/改名再落新文件）在此时目标已存在，不会被误判进 removed_paths。
+    let removed_paths: Vec<String> = if batch.overflowed {
+        Vec::new()
+    } else {
+        changed_paths
+            .iter()
+            .filter(|path| {
+                !is_git_metadata_rel_path(path)
+                    && std::fs::symlink_metadata(root_canonical.join(path))
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            })
+            .cloned()
+            .collect()
+    };
+
     let event = {
         let mut guard = match state.lock() {
             Ok(guard) => guard,
@@ -1794,7 +1829,13 @@ async fn flush_watch_batch(
         }
 
         let kind = envelope_kind(&payload);
-        guard.append_event(kind, payload, git_presence_changed, changed_paths)
+        guard.append_event_with_removed(
+            kind,
+            payload,
+            git_presence_changed,
+            changed_paths,
+            removed_paths,
+        )
     };
 
     emit_event(emitter, "folder://workspace-state-event", event);
@@ -2564,6 +2605,42 @@ mod tests {
             guard.tree_snapshot.is_empty(),
             "paths-only flush must not run the tree scan"
         );
+        assert!(
+            event.removed_paths.is_empty(),
+            "existing file must not be reported in removed_paths"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_watch_batch_reports_only_actually_missing_paths_in_removed_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("kept.txt"), b"still here").expect("write kept");
+        let root_display = dir.path().to_string_lossy().to_string();
+
+        let state = Arc::new(Mutex::new(WorkspaceStateCore::new(
+            root_display.clone(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )));
+        let full_subscribers = AtomicUsize::new(0);
+        // 模拟同一防抖批次里既有被删路径（gone.pdf），也有原子替换后仍存在的路径（kept.txt）
+        let mut batch = batch_with_paths(&["kept.txt", "gone.pdf", ".git/index"]);
+        batch.has_remove = true;
+
+        flush_watch_batch(
+            &state,
+            &test_emitter(),
+            &root_display,
+            dir.path(),
+            &full_subscribers,
+            &batch,
+        )
+        .await;
+
+        let guard = state.lock().expect("state lock");
+        let event = guard.recent_events.back().expect("recent event");
+        assert_eq!(event.removed_paths, vec!["gone.pdf".to_string()]);
     }
 
     #[tokio::test]
@@ -3439,6 +3516,95 @@ mod tests {
         expect_event("a/b/c/d/deep.txt").await;
 
         stop_workspace_state_stream_core(root_display, true)
+            .await
+            .expect("stop stream");
+    }
+
+    #[tokio::test]
+    async fn real_watcher_emits_removed_paths_on_delete_and_skips_atomic_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).expect("mkdir docs");
+        std::fs::write(root.join("kept.txt"), b"v1").expect("write kept");
+        std::fs::write(root.join("gone.pdf"), b"%PDF-1.4").expect("write pdf");
+        std::fs::write(root.join("docs/note.md"), b"hi").expect("write note");
+
+        let changed_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let removed_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let changed_sink = Arc::clone(&changed_seen);
+        let removed_sink = Arc::clone(&removed_seen);
+        let emitter = EventEmitter::host(move |event, payload| {
+            if event != "folder://workspace-state-event" {
+                return;
+            }
+            if let Some(arr) = payload.get("changed_paths").and_then(|v| v.as_array()) {
+                changed_sink
+                    .lock()
+                    .expect("changed lock")
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+            if let Some(arr) = payload.get("removed_paths").and_then(|v| v.as_array()) {
+                removed_sink
+                    .lock()
+                    .expect("removed lock")
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+        });
+
+        let root_display = root.to_string_lossy().to_string();
+        start_workspace_state_stream_core(emitter, root_display.clone(), false)
+            .await
+            .expect("start paths-only stream");
+
+        let wait_for = |bucket: Arc<Mutex<Vec<String>>>, target: &'static str| async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if bucket.lock().expect("lock").iter().any(|p| p == target) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for {target}: {:?}", bucket.lock().expect("lock"));
+        };
+
+        // 原子覆盖写：目标仍存在，绝不能进 removed_paths
+        std::fs::write(root.join(".kept.tmp"), b"v2").expect("write tmp");
+        std::fs::rename(root.join(".kept.tmp"), root.join("kept.txt")).expect("atomic rename");
+        wait_for(Arc::clone(&changed_seen), "kept.txt").await;
+        assert!(
+            !removed_seen.lock().expect("lock").iter().any(|p| p == "kept.txt"),
+            "atomic overwrite must not report kept.txt in removed_paths: {:?}",
+            removed_seen.lock().expect("lock")
+        );
+
+        // 真正删除单个文件与整个目录：必须上报 removed_paths
+        std::fs::remove_file(root.join("gone.pdf")).expect("remove pdf");
+        wait_for(Arc::clone(&removed_seen), "gone.pdf").await;
+
+        std::fs::remove_dir_all(root.join("docs")).expect("remove docs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if removed_seen
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|p| p == "docs" || p == "docs/note.md")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            removed_seen
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|p| p == "docs" || p == "docs/note.md"),
+            "directory delete must report docs or docs/note.md in removed_paths: {:?}",
+            removed_seen.lock().expect("lock")
+        );
+
+        stop_workspace_state_stream_core(root_display, false)
             .await
             .expect("stop stream");
     }

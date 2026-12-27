@@ -31,17 +31,21 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::hub::gateway::GatewayPool;
+use crate::pace::PacedBody;
 use crate::hub::store::{DeviceRegistration, HubStore};
 use crate::hub::sync_store::{HubSyncStore, SyncStoreError};
 use crate::protocol::{
-    DeleteSyncItemRequest, GetItemOutcome, ImportSyncItem, PutSyncItemRequest, SyncItemHeader,
-    SyncKind, WriteItemOutcome, MAX_SYNC_BODY_BYTES, SYNC_BATCH_LIMIT,
+    DeleteSyncItemRequest, is_chunk_hash, unpack_chunk, GetItemOutcome, ImportSyncItem, PutSyncItemRequest, SetControllerRequest,
+    SyncAccess, SyncItemHeader, SyncKind, WriteItemOutcome, MAX_CHUNK_BYTES, MAX_STORED_CHUNK_BYTES, MAX_SYNC_BODY_BYTES, SYNC_BATCH_LIMIT,
 };
 pub use crate::protocol::{
     HeartbeatRequest, HeartbeatResponse, HubStatusResponse, JoinRequest, JoinResponse, PeerInfo,
     PeersResponse,
 };
 use crate::{MeshError, NodeId};
+
+/// 单块内容的路径前缀，后接哈希。
+const CHUNKS_PATH: &str = "/hub/sync/chunks/";
 
 /// 控制面单次请求体最大字节数（64 KiB）。
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -277,6 +281,9 @@ async fn handle_request(state: Arc<ApiState>, req: Request<Incoming>) -> Respons
             Some(url) => handle_peers(state, req, url).await,
             None => json_error(StatusCode::BAD_REQUEST, "invalid Hub host"),
         },
+        (&Method::PUT, _) if path.starts_with(DEVICES_PATH) => {
+            handle_set_controller(state, req, &path).await
+        }
         (&Method::GET, "/hub/status") => match relay_url() {
             Some(url) => handle_status(state, url),
             None => json_error(StatusCode::BAD_REQUEST, "invalid Hub host"),
@@ -285,6 +292,8 @@ async fn handle_request(state: Arc<ApiState>, req: Request<Incoming>) -> Respons
         (&Method::GET, "/hub/sync/events") => handle_sync_events(state, req),
         (&Method::POST, "/hub/sync/import") => handle_sync_import(state, req).await,
         (&Method::POST, "/hub/sync/read") => handle_sync_read(state, req).await,
+        (&Method::POST, "/hub/sync/chunks/missing") => handle_missing_chunks(state, req).await,
+        _ if path.starts_with(CHUNKS_PATH) => handle_chunk(state, req, &path).await,
         _ if path.starts_with("/hub/sync/items/") => handle_sync_item(state, req, &path).await,
         (&Method::POST, "/hub/login") => handle_gateway_login(state, req).await,
         (&Method::POST, "/hub/logout") => handle_gateway_logout(state, req),
@@ -430,8 +439,54 @@ async fn handle_peers(
         &PeersResponse {
             peers,
             relay_url,
+            assignable_roles: true,
         },
     )
+}
+
+const DEVICES_PATH: &str = "/hub/devices/";
+
+/// `PUT /hub/devices/<node_id>/controller`：管理端设置其他设备的角色。
+/// 改不了自己：最后一台管理端把自己撤掉后，就只能到守望节点上用命令行恢复。
+async fn handle_set_controller(
+    state: Arc<ApiState>,
+    req: Request<Incoming>,
+    path: &str,
+) -> Response<RespBody> {
+    let caller = match authenticate_sync_request(&state, &req) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let Some(target) = path
+        .strip_prefix(DEVICES_PATH)
+        .and_then(|rest| rest.strip_suffix("/controller"))
+    else {
+        return json_error(StatusCode::NOT_FOUND, "not found");
+    };
+    match state.store.is_controller(&caller) {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error(StatusCode::FORBIDDEN, "only a managing device can change roles")
+        }
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+    if target == caller {
+        return json_error(StatusCode::FORBIDDEN, "a device cannot change its own role");
+    }
+    let target = target.to_owned();
+    let body = match read_body_limited(req).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    let payload: SetControllerRequest = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json: {err}")),
+    };
+    match state.store.set_controller(&target, payload.controller) {
+        Ok(true) => json_ok(StatusCode::OK, &payload),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "device not found"),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
 }
 
 fn handle_status(state: Arc<ApiState>, relay_url: String) -> Response<RespBody> {
@@ -457,6 +512,7 @@ fn handle_status(state: Arc<ApiState>, relay_url: String) -> Response<RespBody> 
             total_devices: devices.len(),
             online_devices,
             active_tokens,
+            plugin_store: true,
         },
     )
 }
@@ -488,9 +544,10 @@ fn authenticate_sync_request(
 }
 
 fn handle_sync_changes(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
-    if let Err(resp) = authenticate_sync_request(&state, &req) {
-        return resp;
-    }
+    let caller = match authenticate_sync_request(&state, &req) {
+        Ok(node_id) => node_id,
+        Err(resp) => return resp,
+    };
 
     let query = req.uri().query().unwrap_or_default();
     let mut since_seq = 0u64;
@@ -520,7 +577,10 @@ fn handle_sync_changes(state: Arc<ApiState>, req: Request<Incoming>) -> Response
     }
 
     match state.sync_store.sync_changes(since_seq, kind, limit) {
-        Ok(resp) => json_ok(StatusCode::OK, &resp),
+        Ok(mut resp) => {
+            resp.can_configure = state.store.is_controller(&caller).ok();
+            json_ok(StatusCode::OK, &resp)
+        }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
@@ -540,6 +600,8 @@ fn handle_sync_events(state: Arc<ApiState>, req: Request<Incoming>) -> Response<
     let mut revoked_rx = state.revoked_nodes.subscribe();
     let mut shutdown_rx = state.shutdown_watch.clone();
     let (tx, body_rx) = mpsc::channel::<Bytes>(128);
+    // 应答前就记下角色：客户端先订阅再追平，之后的变化要么追平时读到，要么由这条流推送。
+    let mut controller = store.is_controller(&caller_node_id).ok();
 
     // 立即写入首条注释帧，使客户端在首个事件到来前就能收到 200 OK 响应头。
     let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
@@ -577,6 +639,15 @@ fn handle_sync_events(state: Arc<ApiState>, req: Request<Incoming>) -> Response<
                     // 定时通过磁盘 mtime 感知独立 CLI 进程的撤权操作，无需依赖进程内通知。
                     if matches!(store.authenticate_device(&credential), Ok(None)) {
                         break;
+                    }
+                    // 角色变了：让这台设备重新追平一次目录，响应里带着新角色。
+                    let now = store.is_controller(&caller_node_id).ok();
+                    if now.is_some() && now != controller {
+                        controller = now;
+                        let frame = Bytes::from_static(b"event: lagged\ndata: {\"skipped\":0}\n\n");
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 _ = keepalive.tick() => {
@@ -635,6 +706,15 @@ async fn handle_sync_import(state: Arc<ApiState>, req: Request<Incoming>) -> Res
     if items.is_empty() || items.len() > SYNC_BATCH_LIMIT {
         return json_error(StatusCode::BAD_REQUEST, "invalid import batch size");
     }
+    if items.iter().any(|item| item.kind.is_plugin()) {
+        return json_error(StatusCode::FORBIDDEN, "plugins cannot be imported in a batch");
+    }
+    // 有一条没权限就整批拒绝，不留下写了一半的批次。
+    for item in &items {
+        if let Err(resp) = authorize_write(&state, &item.kind, &item.id, false, &caller) {
+            return resp;
+        }
+    }
     match state.sync_store.import_items(items, &caller) {
         Ok(results) => {
             // 导入是连续 seq 的单次提交。只推末条，其他设备按现有缺口补差机制一次追平整批。
@@ -692,6 +772,71 @@ async fn handle_sync_read(state: Arc<ApiState>, req: Request<Incoming>) -> Respo
     json_ok(StatusCode::OK, &items)
 }
 
+/// 请求方问哪些块还没有，只传缺的。
+async fn handle_missing_chunks(state: Arc<ApiState>, req: Request<Incoming>) -> Response<RespBody> {
+    if let Err(resp) = authenticate_sync_request(&state, &req) {
+        return resp;
+    }
+    let body = match read_body_with_limit(req, MAX_CHUNK_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    match serde_json::from_slice::<Vec<String>>(&body) {
+        Ok(hashes) if hashes.iter().all(|hash| is_chunk_hash(hash)) => {
+            match state.sync_store.missing_chunks(&hashes) {
+                Ok(missing) => json_ok(StatusCode::OK, &missing),
+                Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            }
+        }
+        _ => json_error(StatusCode::BAD_REQUEST, "invalid chunk list"),
+    }
+}
+
+/// 存取一块。块本身没有归属：谁能让它生效由引用它的条目把关（[`authorize_write`]），没人引用的会被清掉。
+async fn handle_chunk(state: Arc<ApiState>, req: Request<Incoming>, path: &str) -> Response<RespBody> {
+    if let Err(resp) = authenticate_sync_request(&state, &req) {
+        return resp;
+    }
+    let hash = &path[CHUNKS_PATH.len()..];
+    if !is_chunk_hash(hash) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid chunk hash");
+    }
+    match *req.method() {
+        Method::GET => match state.sync_store.get_chunk(hash) {
+            Ok(Some(stored)) => {
+                // 对方要多快就多快地发：下载占满线路，对方的终端也会卡。
+                let query = parse_query_pairs(req.uri().query().unwrap_or_default());
+                let rate = query.iter().find(|(key, _)| key == "rate").and_then(|(_, rate)| rate.parse().ok());
+                let rate = rate.unwrap_or(f64::INFINITY);
+                let body = PacedBody::new(stored, move || rate);
+                Response::builder()
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .body(body.map_err(|never| match never {}).boxed())
+                    .expect("build chunk response")
+            }
+            Ok(None) => json_error(StatusCode::NOT_FOUND, "chunk not found"),
+            Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        },
+        Method::PUT => {
+            if !state.sync_store.has_room() {
+                return json_error(StatusCode::INSUFFICIENT_STORAGE, "the Hub is low on disk space");
+            }
+            let stored = match read_body_with_limit(req, MAX_STORED_CHUNK_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(resp) => return resp,
+            };
+            if unpack_chunk(&stored, hash).is_none() {
+                return json_error(StatusCode::BAD_REQUEST, "chunk does not match its hash");
+            }
+            match state.sync_store.put_chunk(hash, &stored) {
+                Ok(()) => json_ok(StatusCode::OK, &serde_json::json!({})),
+                Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            }
+        }
+        _ => json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
 async fn handle_sync_item(
     state: Arc<ApiState>,
     req: Request<Incoming>,
@@ -707,11 +852,56 @@ async fn handle_sync_item(
         Err(resp) => return resp,
     };
 
+    if *req.method() != Method::GET {
+        let deleting = *req.method() == Method::DELETE;
+        if let Err(resp) = authorize_write(&state, &kind, &id, deleting, &caller_node_id) {
+            return resp;
+        }
+    }
+
     match *req.method() {
         Method::GET => handle_sync_get_item(state, req, kind, &id),
         Method::PUT => handle_sync_put_item(state, req, kind, &id, &caller_node_id).await,
         Method::DELETE => handle_sync_delete_item(state, req, kind, &id, &caller_node_id).await,
         _ => json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+/// 按 [`SyncKind::write_access`] 判断这台设备能不能写这一条；单条写、删与批量导入共用。
+fn authorize_write(
+    state: &ApiState,
+    kind: &SyncKind,
+    id: &str,
+    deleting: bool,
+    caller_node_id: &str,
+) -> Result<(), Response<RespBody>> {
+    let is_controller = || {
+        state
+            .store
+            .is_controller(caller_node_id)
+            .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))
+    };
+    let (allowed, reason) = match kind.write_access() {
+        SyncAccess::Content => (true, ""),
+        SyncAccess::Config => (
+            is_controller()?,
+            "only a managing device can change shared settings",
+        ),
+        SyncAccess::Report => {
+            let own = id
+                .strip_prefix(caller_node_id)
+                .is_some_and(|rest| rest.starts_with(':'));
+            (
+                own || (deleting && is_controller()?),
+                "a device can only report its own state",
+            )
+        }
+        SyncAccess::HubOnly => (false, "this item is maintained by the Hub"),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(json_error(StatusCode::FORBIDDEN, reason))
     }
 }
 

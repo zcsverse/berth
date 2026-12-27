@@ -11,6 +11,7 @@ import {
 import { useTranslations } from "next-intl"
 import { Code, Crosshair, ShieldCheck, ShieldOff } from "lucide-react"
 import { readWorkspaceFileBase64 } from "@/lib/api"
+import { normalizeAbsPath, splitAbsPath } from "@/lib/files/file-open-target"
 import {
   annotateSourceLines,
   inlineHtmlResources,
@@ -116,21 +117,18 @@ export function HtmlPreview({
     // The tab path IS the absolute file location; its directory anchors
     // relative references, while `root` anchors root-relative ones and
     // confines every read.
-    const absFilePath = path || null
-    const fileDir = absFilePath ? absFilePath.replace(/\/[^/]*$/, "") : root
+    const fileDir = (path && splitAbsPath(path)?.rootPath) || root
     inlineHtmlResources(annotateSourceLines(content), {
       fileDir,
       folderPath: root,
       // The inliner hands us absolute, lexically in-root paths; convert to a
       // root-relative path and read through the symlink-safe, confined
       // backend command (defense-in-depth over the lexical check).
-      readFileBase64: (absPath) => {
-        const r = root.replace(/\\/g, "/").replace(/\/+$/, "")
-        const a = absPath.replace(/\\/g, "/")
-        const rel =
-          a === r ? "" : a.startsWith(r + "/") ? a.slice(r.length + 1) : a
-        return readWorkspaceFileBase64(root, rel)
-      },
+      readFileBase64: (absPath) =>
+        readWorkspaceFileBase64(
+          root,
+          absPath.slice(normalizeAbsPath(root).length).replace(/^\//, "")
+        ),
     })
       .then((html) => {
         if (!cancelled) {

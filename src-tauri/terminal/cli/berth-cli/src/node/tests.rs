@@ -409,3 +409,75 @@ async fn node_probe_sync_and_snapshot_roundtrip() {
     }
     accept_task.abort();
 }
+
+/// 兜底持有组网身份的节点退出（升级换了二进制、被停止）时要通知对端；
+/// 不通知的话对端要等 30 秒超时，期间连不回来。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exiting_node_closes_its_mesh_connections() {
+    use berth_mesh::hub::{HubConfig, HubServer};
+    use berth_mesh::{iroh_connector_with_relay, join_hub, MeshEndpoint, MeshEndpointConfig};
+
+    // 测试里不拉起真实宿主。
+    *super::HOST_LAUNCH_FAILED.lock().unwrap() = Some(std::time::Instant::now());
+    let dir = tempfile::tempdir().unwrap();
+    let (node_dir, peer_dir) = (dir.path().join("node"), dir.path().join("peer"));
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let hub = HubServer::start(HubConfig::new(addr, addr, dir.path().join("hub")))
+        .await
+        .unwrap();
+    let token = hub.store().create_token(None, None).unwrap().token;
+    let url = format!("http://{}", hub.api_addr());
+    let (node, _) = join_hub(&node_dir, &url, &token, "node", "0.0.0").await.unwrap();
+    let (peer, _) = join_hub(&peer_dir, &url, &token, "peer", "0.0.0").await.unwrap();
+
+    let path = dir.path().join("node.sock");
+    let exe = dir.path().join("berth");
+    std::fs::write(&exe, b"old").unwrap();
+    let executable = Executable::new(exe.clone()).unwrap();
+    let server = {
+        let (path, node_dir) = (path.clone(), node_dir.clone());
+        tokio::spawn(async move {
+            let ctx = Ctx::new(&node_dir);
+            serve_at(&path, ctx, Duration::from_secs(60), Some(executable), Some(node_dir)).await
+        })
+    };
+
+    let relay = Some(hub.relay_url().clone());
+    let endpoint = MeshEndpoint::bind(MeshEndpointConfig::new(peer).with_relay_url(relay.clone()))
+        .await
+        .unwrap();
+    let mut connect = iroh_connector_with_relay(endpoint.endpoint().clone(), node.node_id(), relay);
+    let mut link = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(link) = connect().await {
+                break link;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let hello = Frame::Hello {
+        version: PROTOCOL_VERSION,
+        session: SessionId([12; 16]),
+        recv_seq: 0,
+    };
+    link.writer.write_all(&hello.encode()).await.unwrap();
+    link.writer.flush().await.unwrap();
+    let mut buf = [0; 4096];
+    assert!(link.reader.read(&mut buf).await.unwrap() > 0);
+
+    std::fs::write(dir.path().join("berth-new"), b"new").unwrap();
+    std::fs::rename(dir.path().join("berth-new"), exe).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while link.reader.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+    })
+    .await
+    .expect("peer must learn about the exit at once");
+    endpoint.close().await;
+}

@@ -1,6 +1,7 @@
-//! 上报问题：拼好并脱敏，查有没有相似的已有问题，再在浏览器里打开填好的 GitHub 页面。
+//! 上报问题：拼好并脱敏，查有没有相似的已有问题，给出草稿。
 //!
-//! 到打开页面为止：不提交、不需要也不保存任何凭证，由用户检查后自己点提交。
+//! 这里只出草稿，不提交、不碰任何凭证。用户看过、同意后怎么交由用户定：本机登录了 `gh` 时 Agent 用它提交，
+//! 没有时在 Berth 浏览器里打开填好的页面。
 
 use std::time::Duration;
 
@@ -38,12 +39,22 @@ struct Draft {
     checks: String,
 }
 
+impl Draft {
+    fn text(&self) -> String {
+        format!("\n\nTitle: {}\n\n{}\n\n{}", self.title, self.story, self.checks)
+    }
+}
+
 /// 返回给 Agent 的说明：打开了什么、有哪些相似问题、填进去的全文。
 pub(crate) async fn report(issue: Issue) -> Result<String, String> {
     let checks = super::local(None, None).await;
     let (known, names_known) = known_names().await;
     let draft = compose(&issue, &checks, &known);
     let similar = similar(&draft.title).await;
+    if gh_ready().await {
+        let out = outcome(&format!("Draft ready; nothing has been submitted. Show it to the user. Once they agree, submit it with `gh issue create -R {REPO} --title <title> --body-file -` and give them the link; if they would rather use the web page, open https://github.com/{REPO}/issues/new."), names_known, similar);
+        return Ok(out + &draft.text());
+    }
     let (url, cut) = issue_url(&draft);
 
     let target = url.clone();
@@ -56,7 +67,29 @@ pub(crate) async fn report(issue: Issue) -> Result<String, String> {
         Ok(_) => "Opened a prefilled issue page in the Berth browser.".to_owned(),
         Err(error) => format!("Could not open the page ({}); give the user this link:\n{url}\n", error.message),
     };
-    out += " Nothing has been submitted: the user reviews it and presses the submit button. Do not press it for them.";
+    out += " Nothing has been submitted: the user reviews it there and submits it, or tells you to.";
+    let mut out = outcome(&out, names_known, similar);
+    if cut {
+        out += CUT;
+    }
+    Ok(out + &draft.text())
+}
+
+/// 本机装了 `gh` 并登录过（只看本地凭证，不联网、不读出内容）。
+async fn gh_ready() -> bool {
+    let status = tokio::process::Command::new("gh")
+        .args(["auth", "token", "--hostname", "github.com"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(tokio::time::timeout(Duration::from_secs(5), status).await, Ok(Ok(status)) if status.success())
+}
+
+/// 开头一句加上要提醒用户的事。
+fn outcome(head: &str, names_known: bool, similar: Result<Vec<String>, String>) -> String {
+    let mut out = head.to_owned();
     if !names_known {
         out += "\nThe names of the other devices could not be looked up, so they may not have been removed; ask the user to check.";
     }
@@ -65,10 +98,7 @@ pub(crate) async fn report(issue: Issue) -> Result<String, String> {
         Ok(found) => format!("\n\nPossibly the same problem, ask the user before filing another:\n{}", found.join("\n")),
         Err(error) => format!("\n\nCould not check for similar issues: {error}"),
     };
-    if cut {
-        out += CUT;
-    }
-    Ok(out + &format!("\n\nTitle: {}\n\n{}\n\n{}", draft.title, draft.story, draft.checks))
+    out
 }
 
 /// 本机名字加上组网里的设备名与节点地址；拿不到设备清单时第二项为假。

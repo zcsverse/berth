@@ -14,13 +14,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
 import { toErrorMessage } from "@/lib/app-error"
 import {
   meshJoin,
   meshLeave,
+  meshSetController,
   meshSync,
   notifyDevicesChanged,
   useDeviceSnapshotStore,
+  type MeshPeerInfo,
   type MeshStatus,
 } from "@/lib/devices"
 import { toast } from "@/lib/notify"
@@ -58,7 +61,7 @@ function MeshPanel() {
   const [name, setName] = useState("")
   const [busy, setBusy] = useState(false)
   const [imported, setImported] = useState("")
-  const { info, error, refresh } = useMeshPanel(true, busy)
+  const { info, error, refresh, reload } = useMeshPanel(true, busy)
 
   const run = async (work: () => Promise<unknown>) => {
     if (busy) return
@@ -193,6 +196,7 @@ function MeshPanel() {
             </span>
           ) : null}
         </div>
+        <MeshPeers info={info} onChanged={reload} />
         {importResult}
         <div className="flex flex-wrap items-center justify-end gap-2">
           {info.hubError ? null : importButton}
@@ -260,5 +264,68 @@ function MeshPanel() {
         </Button>
       </div>
     </form>
+  )
+}
+
+/** 同网其他设备与角色；管理设备可以在这里改，守望节点是旧版时只显示。 */
+function MeshPeers({
+  info,
+  onChanged,
+}: {
+  info: MeshStatus
+  onChanged: () => void
+}) {
+  const t = useTranslations("Folder.devicesPanel")
+  const errorText = useDeviceErrorText()
+  const [changing, setChanging] = useState<string | null>(null)
+  const peers = info.peers.filter((peer) => peer.node_id !== info.nodeId)
+  if (peers.length === 0) return null
+  const editable = info.controller === true && info.assignableRoles === true
+
+  const setRole = async (peer: MeshPeerInfo, controller: boolean) => {
+    setChanging(peer.node_id)
+    try {
+      await meshSetController(peer.node_id, controller)
+      onChanged()
+    } catch (cause) {
+      toast.error(errorText(toErrorMessage(cause)))
+    } finally {
+      setChanging(null)
+    }
+  }
+
+  return (
+    <ul className="max-h-60 divide-y overflow-y-auto rounded-md border">
+      {peers.map((peer) => (
+        <li
+          key={peer.node_id}
+          className="flex min-w-0 items-center gap-2 px-3 py-1.5"
+        >
+          <span
+            aria-hidden
+            className={cn(
+              "size-2 shrink-0 rounded-full",
+              peer.online ? "bg-success" : "bg-muted-foreground/40"
+            )}
+          />
+          <span title={peer.node_id} className="min-w-0 flex-1 truncate">
+            {peer.name}
+          </span>
+          {peer.controller === undefined ? null : (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {t(peer.controller ? "meshRoleController" : "meshRoleMember")}
+            </span>
+          )}
+          {editable ? (
+            <Switch
+              checked={peer.controller === true}
+              disabled={changing !== null}
+              aria-label={`${peer.name} · ${t("meshRoleController")}`}
+              onCheckedChange={(checked) => void setRole(peer, checked)}
+            />
+          ) : null}
+        </li>
+      ))}
+    </ul>
   )
 }

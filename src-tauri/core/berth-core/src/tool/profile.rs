@@ -169,6 +169,8 @@ pub struct AgentProfileSummary {
     pub interrupt_key: Option<String>,
     /// `org.berth.agent.acp` 投影：专家页选 Agent 只列这些。
     pub acp: bool,
+    /// 这台设备装没装它声明的程序；没有安装声明时为 `None`。启动栏只隐藏 `false` 的。
+    pub program_installed: Option<bool>,
 }
 
 /// 列出启用的 agent 身份工具目录（tool.json 经 agent_projection 投影）。
@@ -203,6 +205,8 @@ pub fn list_agent_profiles() -> Vec<AgentProfileSummary> {
                 capability_stores: profile.capability_stores,
                 interrupt_key: profile.interrupt_key,
                 acp: profile.acp,
+                program_installed: berth_tool_core::file_tools::installable(id)
+                    .map(|tool| crate::commands::preview_tools::resolve_bin(&tool.install).is_some()),
             });
         }
     }

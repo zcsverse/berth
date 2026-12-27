@@ -73,6 +73,7 @@ export type WorkspaceEnvelopeListener = (envelope: {
   seq: number
   kind: string
   changed_paths: string[]
+  removed_paths?: string[]
 }) => void
 
 export interface WorkspaceStateResult extends WorkspaceStateView {
@@ -601,6 +602,7 @@ class WorkspaceStateStore {
               seq: envelope.seq,
               kind: envelope.kind,
               changed_paths: envelope.changed_paths ?? [],
+              removed_paths: envelope.removed_paths ?? [],
             })
           }
         }
@@ -780,6 +782,7 @@ class WorkspaceStateStore {
               seq: envelope.seq,
               kind: envelope.kind,
               changed_paths: envelope.changed_paths ?? [],
+              removed_paths: envelope.removed_paths ?? [],
             })
           }
         }
@@ -980,6 +983,7 @@ class WorkspaceStateStore {
       seq: event.seq,
       kind: event.kind,
       changed_paths: event.changed_paths ?? [],
+      removed_paths: event.removed_paths ?? [],
     })
   }
 
@@ -987,6 +991,7 @@ class WorkspaceStateStore {
     seq: number
     kind: string
     changed_paths: string[]
+    removed_paths?: string[]
   }) => {
     for (const listener of this.envelopeListeners) {
       try {

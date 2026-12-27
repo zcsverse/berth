@@ -53,6 +53,8 @@ mod m20261204_000002_provider_tool_usage;
 mod m20261204_000003_provider_telemetry_events;
 mod m20261207_000001_remote_sessions;
 mod m20261207_000002_provider_subscription;
+mod m20261226_000001_hub_cache_columns;
+mod m20261226_000002_subscription_hub_revision;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -112,6 +114,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261204_000003_provider_telemetry_events::Migration),
             Box::new(m20261207_000001_remote_sessions::Migration),
             Box::new(m20261207_000002_provider_subscription::Migration),
+            Box::new(m20261226_000001_hub_cache_columns::Migration),
+            Box::new(m20261226_000002_subscription_hub_revision::Migration),
         ]
     }
 }

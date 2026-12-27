@@ -38,7 +38,8 @@ export async function removeTerminalRecordIdempotent(
   closeLocalTerminalTabs(terminalId)
 }
 
-export async function terminateTerminalSessionIdempotent(
+/** 结束终端进程；进程早已不在也算结束了。 */
+export async function terminateTerminalProcess(
   terminalId: string
 ): Promise<void> {
   try {
@@ -46,5 +47,11 @@ export async function terminateTerminalSessionIdempotent(
   } catch (error) {
     if (!isTerminalGoneError(error)) throw error
   }
+}
+
+export async function terminateTerminalSessionIdempotent(
+  terminalId: string
+): Promise<void> {
+  await terminateTerminalProcess(terminalId)
   await removeTerminalRecordIdempotent(terminalId)
 }

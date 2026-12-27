@@ -2,8 +2,9 @@
 //!
 //! - 内置：随 CLI 发布（内置 skill `berth` 的各个文件、`plugins.md`，以及插件接口类型
 //!   `plugins/berth-plugin.d.ts`），最直白的命令、格式与步骤，与 CLI 版本一致。
-//! - 用户补充：`~/.berth/guides/<主题>.md`（可没有），原样附在内置之后，用来优化 Agent 行为、补充理解；
-//!   与内置冲突时以内置为准。只有用户补充的文件也是一个主题。`guide.md` 补充 `berth guide`。
+//! - 用户补充：`~/.berth/guides/<主题>.md`（可没有），原样附在内置之后；与内置冲突时以用户的为准，
+//!   所以改 Agent 的行为不用改内置文件，内置的照常随版本更新。只有用户补充的文件也是一个主题。
+//!   `guide.md` 补充 `berth guide`，也随 MCP 的 `instructions` 进每个会话；`tools.md` 换 MCP 工具说明。
 
 use std::path::PathBuf;
 
@@ -21,7 +22,7 @@ const EXTRA: &[(&str, &str)] = &[
     ),
 ];
 /// 补充默认输出、不作为主题列出的文件名。
-const DEFAULT_PART: &str = "guide";
+pub(crate) const DEFAULT_PART: &str = berth_tool_core::guides::RULES;
 
 /// 全部内置主题：skill 里除入口外的每个文件，加上 [`EXTRA`]。
 fn builtin() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -32,22 +33,18 @@ fn builtin() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 fn user_dir() -> PathBuf {
-    berth_tool_core::paths::berth_home_dir().join("guides")
+    berth_tool_core::guides::dir(&berth_tool_core::paths::berth_home_dir())
 }
 
-/// 用户补充（空文件当作没有）。
-fn supplement(topic: &str) -> Option<(PathBuf, String)> {
-    let path = user_dir().join(format!("{topic}.md"));
-    let text = std::fs::read_to_string(&path).ok()?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| (path, text.to_owned()))
+pub(crate) fn supplement(topic: &str) -> Option<(PathBuf, String)> {
+    berth_tool_core::guides::supplement(&berth_tool_core::paths::berth_home_dir(), topic)
 }
 
 /// 内置文本后面附上 `topic` 的用户补充。
-fn with_supplement(topic: &str, builtin: &str) -> String {
+pub(crate) fn with_supplement(topic: &str, builtin: &str) -> String {
     match supplement(topic) {
         Some((path, text)) => format!(
-            "{}\n\n## 用户补充（{}；与上文冲突时以上文为准）\n\n{text}\n",
+            "{}\n\n## 用户补充（{}；与上文冲突时以这里为准）\n\n{text}\n",
             builtin.trim_end(),
             path.display()
         ),

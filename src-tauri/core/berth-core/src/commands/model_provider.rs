@@ -1,5 +1,5 @@
 use crate::app_error::AppCommandError;
-use crate::db::service::{agent_setting_service, model_provider_service};
+use crate::db::service::model_provider_service;
 use crate::db::AppDatabase;
 use crate::event_bridge::EventEmitter;
 use crate::models::agent::AgentType;
@@ -411,12 +411,6 @@ pub async fn delete_model_provider_core(db: &AppDatabase, id: i32) -> Result<(),
         .map_err(AppCommandError::from)?
         .ok_or_else(|| AppCommandError::not_found(format!("model provider not found: {id}")))?;
 
-    // 协议匹配只决定启动栏可见性；历史 agent_setting 绑定不是删除前置条件。
-    // 删档案时顺带清残留引用，避免旧「全局当前供应商」脏数据误拦删除。
-    agent_setting_service::clear_model_provider_bindings(&db.conn, id)
-        .await
-        .map_err(AppCommandError::from)?;
-
     crate::db::service::model_provider_overlay_service::delete_for_provider(&db.conn, id)
         .await
         .map_err(AppCommandError::from)?;
@@ -442,8 +436,9 @@ pub async fn list_model_providers(
     core: &crate::Core,
     include_secrets: Option<bool>,
 ) -> Result<Vec<ModelProviderInfo>, AppCommandError> {
-    let db = &core.db;
-    list_model_providers_core(db, include_secrets.unwrap_or(true)).await
+    let mut rows = list_model_providers_core(&core.db, include_secrets.unwrap_or(true)).await?;
+    crate::model_provider::hub_sync::mark_read_only(&core.hub_sync, &mut rows);
+    Ok(rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -515,33 +510,13 @@ pub async fn delete_model_provider(
     crate::model_provider::hub_sync::delete_provider(core, id).await
 }
 
-// ---------------------------------------------------------------------------
-// Agent ↔ provider 绑定命令(Tauri 薄壳;core 在 model_provider::binding)
-// ---------------------------------------------------------------------------
-
-pub async fn get_agent_provider_binding(
-    core: &crate::Core,
-    agent_type: String,
-) -> Result<crate::model_provider::binding::AgentProviderBinding, AppCommandError> {
-    let db = &core.db;
-    crate::model_provider::binding::get(db, &agent_type).await
-}
-
-pub async fn set_agent_provider_binding(
-    core: &crate::Core,
-    agent_type: String,
-    provider_id: Option<i32>,
-    model_key: Option<String>,
-) -> Result<(), AppCommandError> {
-    let db = &core.db;
-    crate::model_provider::binding::set(db, &agent_type, provider_id, model_key).await
-}
-
 pub async fn import_cc_switch_providers(
     core: &crate::Core,
 ) -> Result<crate::model_provider::import::ImportSummary, AppCommandError> {
-    let db = &core.db;
-    crate::model_provider::import::import_from_cc_switch(db).await
+    crate::model_provider::hub_sync::require_can_configure(&core.hub_sync)?;
+    let summary = crate::model_provider::import::import_from_cc_switch(&core.db).await?;
+    crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+    Ok(summary)
 }
 
 pub async fn fetch_provider_models(
@@ -562,7 +537,12 @@ pub async fn model_provider_transfer(
     let db = &core.db;
     match operation.as_str() {
         "export" => crate::model_provider::import::export_to_file(db, &path).await,
-        "import" => crate::model_provider::import::import_from_file(db, &path).await,
+        "import" => {
+            crate::model_provider::hub_sync::require_can_configure(&core.hub_sync)?;
+            let summary = crate::model_provider::import::import_from_file(db, &path).await?;
+            crate::commands::hub_sync::schedule_local_device_projects_reconcile(core);
+            Ok(summary)
+        }
         other => Err(AppCommandError::invalid_input(format!(
             "unknown operation '{other}', expected export or import"
         ))),
@@ -649,9 +629,12 @@ pub async fn save_provider_subscription(
     payload: crate::model_provider::subscription::ProviderSubscriptionPayload,
 ) -> Result<crate::model_provider::subscription::ProviderSubscriptionPayload, AppCommandError> {
     let key = validate_target_key(&target_key)?;
-    crate::db::service::provider_subscription_service::upsert(&core.db.conn, &key, &payload)
-        .await
-        .map_err(AppCommandError::from)?;
+    let setting = crate::hub_settings::Setting::Subscription;
+    crate::hub_settings::edit(core, setting, Some(&key), async {
+        crate::db::service::provider_subscription_service::upsert(&core.db.conn, &key, &payload).await?;
+        Ok((key.clone(), ()))
+    })
+    .await?;
     crate::event_bridge::emit_event(&core.emitter, "provider-subscription:changed", &key);
     Ok(payload)
 }
@@ -686,11 +669,7 @@ pub async fn renew_provider_subscription(
     let next_date = crate::model_provider::subscription::advance_date(&base_date, &cycle)
         .ok_or_else(|| AppCommandError::invalid_input("invalid expires_at date format"))?;
     sub.expires_at = Some(next_date);
-    crate::db::service::provider_subscription_service::upsert(&core.db.conn, &key, &payload)
-        .await
-        .map_err(AppCommandError::from)?;
-    crate::event_bridge::emit_event(&core.emitter, "provider-subscription:changed", &key);
-    Ok(payload)
+    save_provider_subscription(core, key, payload).await
 }
 
 pub async fn consume_provider_reset_card(
@@ -715,20 +694,18 @@ pub async fn consume_provider_reset_card(
     if delta < 0 {
         card.last_used_at = Some(chrono::Utc::now().to_rfc3339());
     }
-    crate::db::service::provider_subscription_service::upsert(&core.db.conn, &key, &payload)
-        .await
-        .map_err(AppCommandError::from)?;
-    crate::event_bridge::emit_event(&core.emitter, "provider-subscription:changed", &key);
-    Ok(payload)
+    save_provider_subscription(core, key, payload).await
 }
 
 pub async fn set_provider_alert_prefs(
     core: &crate::Core,
     prefs: crate::model_provider::subscription::ProviderAlertPrefs,
 ) -> Result<crate::model_provider::subscription::ProviderAlertPrefs, AppCommandError> {
-    crate::db::service::provider_subscription_service::set_alert_prefs(&core.db.conn, &prefs)
-        .await
-        .map_err(AppCommandError::from)?;
+    crate::hub_settings::edit(core, crate::hub_settings::Setting::AlertPrefs, Some(""), async {
+        crate::db::service::provider_subscription_service::set_alert_prefs(&core.db.conn, &prefs).await?;
+        Ok((String::new(), ()))
+    })
+    .await?;
     crate::event_bridge::emit_event(&core.emitter, "provider-subscription:changed", "prefs");
     Ok(prefs)
 }
@@ -861,8 +838,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
         create_model_provider(core, name: String, api_url: String, api_key: String, agent_type: String, model: Option<String>, website: Option<String>, agent_allowlist: Option<Vec<String>>, kind: Option<String>, overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>, discovery_json: Option<String>) => create_model_provider(&core, name, api_url, api_key, agent_type, model, website, agent_allowlist, kind, overlays, discovery_json);
         update_model_provider(core, id: i32, name: Option<String>, api_url: Option<String>, api_key: Option<String>, agent_type: Option<String>, model: Option<String>, website: Option<String>, agent_allowlist: Option<Vec<String>>, overlays: Option<Vec<crate::models::model_provider::ProviderOverlayInfo>>, kind: Option<String>, discovery_json: Option<String>) => update_model_provider(&core, id, name, api_url, api_key, agent_type, model, website, agent_allowlist, overlays, kind, discovery_json);
         delete_model_provider(core, id: i32) => delete_model_provider(&core, id);
-        get_agent_provider_binding(core, agent_type: String) => get_agent_provider_binding(&core, agent_type);
-        set_agent_provider_binding(core, agent_type: String, provider_id: Option<i32>, model_key: Option<String>) => set_agent_provider_binding(&core, agent_type, provider_id, model_key);
         import_cc_switch_providers(core) => import_cc_switch_providers(&core);
         fetch_provider_models(core, protocol: String, api_url: String, api_key: String) => fetch_provider_models(protocol, api_url, api_key);
         model_provider_transfer(core, operation: String, path: String) => model_provider_transfer(&core, operation, path);
@@ -1083,61 +1058,6 @@ mod tests {
 
                 let delete = delete_model_provider_core(&db, official.id).await;
                 assert!(delete.is_ok(), "official provider can be deleted");
-            });
-        });
-    }
-
-    #[test]
-    fn delete_provider_clears_stale_agent_setting_bindings() {
-        with_empty_tools_home(|_| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let db = fresh_in_memory_db().await;
-                let provider = create_model_provider_core(
-                    &db,
-                    "relay".into(),
-                    "https://api.example.com".into(),
-                    "sk-test".into(),
-                    "claude_code".into(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await
-                .expect("create provider");
-
-                agent_setting_service::set_model_binding(
-                    &db.conn,
-                    AgentType::new("claude_code"),
-                    Some(provider.id),
-                    Some("sonnet".into()),
-                )
-                .await
-                .expect("seed stale binding");
-
-                delete_model_provider_core(&db, provider.id)
-                    .await
-                    .expect("delete must succeed despite stale binding");
-
-                let leftover =
-                    agent_setting_service::find_by_model_provider_id(&db.conn, provider.id)
-                        .await
-                        .expect("query bindings");
-                assert!(leftover.is_empty(), "stale bindings must be cleared");
-
-                let setting =
-                    agent_setting_service::get_by_agent_type(&db.conn, AgentType::new("claude_code"))
-                        .await
-                        .expect("read setting")
-                        .expect("setting row remains");
-                assert_eq!(setting.model_provider_id, None);
-                assert_eq!(setting.model_key, None);
             });
         });
     }

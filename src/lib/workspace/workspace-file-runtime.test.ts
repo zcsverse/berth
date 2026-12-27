@@ -470,4 +470,49 @@ describe("cold text content eviction", () => {
     expect(tabById("t-still-clean")?.content).toBe("")
     expect(tabById("t-still-clean")?.stale).toBe(true)
   })
+
+  it("recreates missingOnDisk dirty tab on save without failing pre-verify read", async () => {
+    const readSpy = vi.spyOn(api, "readFileForEdit").mockRejectedValue({
+      code: "not_found",
+      message: "File does not exist",
+    })
+    const saveSpy = vi.spyOn(api, "saveFileContent").mockResolvedValue({
+      path: "src/deleted.ts",
+      etag: "etag-recreated",
+      mtime_ms: 42,
+      readonly: false,
+      line_ending: "lf",
+    })
+
+    const tab = textTabFixture("file:%2Frepo%2Fsrc%2Fdeleted.ts", 10, {
+      path: "/repo/src/deleted.ts",
+      content: "recovered",
+      savedContent: "old",
+      isDirty: true,
+      stale: true,
+      missingOnDisk: true,
+      etag: "etag-old",
+    })
+    useWorkspaceFileStore.getState().restoreFileTabs({
+      tabs: [tab],
+      activeTabId: tab.id,
+      activeTabIdByScope: {},
+    })
+
+    const runtime = createWorkspaceFileRuntime()
+    const ok = await runtime.saveFileTab(tab.id, undefined, context())
+
+    expect(ok).toBe(true)
+    expect(readSpy).not.toHaveBeenCalled()
+    expect(saveSpy).toHaveBeenCalledWith(
+      "/repo",
+      "src/deleted.ts",
+      "recovered",
+      null,
+      "old"
+    )
+    const updated = useWorkspaceFileStore.getState().fileTabs[0]
+    expect(updated.missingOnDisk).toBe(false)
+    expect(isTextFileTab(updated) && updated.isDirty).toBe(false)
+  })
 })

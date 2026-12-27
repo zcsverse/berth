@@ -180,12 +180,14 @@ export function EndpointList({
   onChange,
   providerId,
   access,
+  readOnly = false,
 }: {
   rows: EndpointRow[]
   onChange: (next: EndpointRow[]) => void
   /** 已保存档案的 id；新建时没有，不显示调用地址。 */
   providerId?: number
   access?: ProxyAccess | null
+  readOnly?: boolean
 }) {
   const t = useTranslations("ModelProviderSettings")
   const used = new Set(rows.map((row) => row.kind))
@@ -216,6 +218,7 @@ export function EndpointList({
             <div className="flex items-center gap-1.5">
               <Select
                 value={row.kind}
+                disabled={readOnly}
                 onValueChange={(kind) =>
                   update(index, { kind: kind as EndpointKind })
                 }
@@ -244,6 +247,7 @@ export function EndpointList({
               {row.kind === "other" ? (
                 <Input
                   value={row.name}
+                  readOnly={readOnly}
                   onChange={(event) =>
                     update(index, { name: event.target.value })
                   }
@@ -254,6 +258,7 @@ export function EndpointList({
               ) : null}
               <Input
                 value={row.apiUrl}
+                readOnly={readOnly}
                 onChange={(event) =>
                   update(index, { apiUrl: event.target.value })
                 }
@@ -261,16 +266,18 @@ export function EndpointList({
                 aria-label={t("endpoints.url")}
                 className="h-8 min-w-0 flex-1 font-mono text-xs"
               />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="h-8 w-6 shrink-0"
-                aria-label={t("endpoints.remove")}
-                onClick={() => onChange(rows.filter((_, i) => i !== index))}
-              >
-                <X className="h-3.5 w-3.5" aria-hidden />
-              </Button>
+              {readOnly ? null : (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-6 shrink-0"
+                  aria-label={t("endpoints.remove")}
+                  onClick={() => onChange(rows.filter((_, i) => i !== index))}
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden />
+                </Button>
+              )}
             </div>
             {address ? (
               <div className="space-y-1 pl-1 text-[11px] text-muted-foreground">
@@ -342,16 +349,18 @@ export function EndpointList({
           </div>
         )
       })}
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="h-7 w-full text-xs"
-        onClick={add}
-      >
-        <Plus className="mr-1 h-3 w-3" aria-hidden />
-        {t("endpoints.add")}
-      </Button>
+      {readOnly ? null : (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-7 w-full text-xs"
+          onClick={add}
+        >
+          <Plus className="mr-1 h-3 w-3" aria-hidden />
+          {t("endpoints.add")}
+        </Button>
+      )}
       {providerId != null ? (
         <details className="text-[11px] text-muted-foreground">
           <summary className="cursor-pointer select-none">

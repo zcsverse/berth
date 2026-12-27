@@ -8,6 +8,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub target_key: String,
     pub payload_json: String,
+    /// 对应 Hub 上的哪一版；`None` 表示只在本机。
+    pub hub_revision: Option<i64>,
     pub updated_at: DateTimeUtc,
 }
 

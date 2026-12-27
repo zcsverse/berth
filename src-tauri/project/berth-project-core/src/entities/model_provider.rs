@@ -28,6 +28,9 @@ pub struct Model {
     pub discovery_json: Option<String>,
     /// 自定义可见 Agent 白名单(JSON 数组)。
     pub agent_allowlist: String,
+    /// 对应 Hub 上哪一条、投影到哪一版；`None` = 只在本机。
+    pub hub_id: Option<String>,
+    pub hub_revision: Option<i64>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

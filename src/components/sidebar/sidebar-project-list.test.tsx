@@ -27,7 +27,10 @@ import {
   _resetTerminalInventoryQuery,
   refreshTerminalInventory,
 } from "@/lib/terminal/terminal-inventory-query"
-import { tabsForFolderScope } from "@/lib/workspace/tab-scope"
+import {
+  isDevicePageTerminal,
+  tabsForFolderScope,
+} from "@/lib/workspace/tab-scope"
 import { useDeviceSnapshotStore, type Device } from "@/lib/devices"
 import type { SharedDeviceProject } from "@/lib/hub-device-projects"
 import { useProjectPanelStore } from "@/components/layout/sidebar/views"
@@ -655,9 +658,8 @@ describe("SidebarProjectList — project explorer mode", () => {
     const opened = stableTabFns.openTerminalTab.mock.calls[0]?.[0]
     expect(opened).toBeDefined()
     expect(tabsForFolderScope([opened], 1)).toEqual([])
-    expect(
-      tabsForFolderScope([opened], null).map((tab) => tab.terminalId)
-    ).toEqual(["stale-project-terminal"])
+    // 归到设备页面，不进任何标签组
+    expect(isDevicePageTerminal(opened)).toBe(true)
   })
 
   it("does not infer a project from cwd when refreshing or switching projects", async () => {

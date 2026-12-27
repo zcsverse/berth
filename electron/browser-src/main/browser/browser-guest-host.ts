@@ -15,6 +15,8 @@ export type BrowserGuestHost = {
   isUrlAllowed: (url: string) => boolean
   /** 网页开出了一个独立小窗口（如第三方登录）。 */
   onPopup: (popup: WebContents) => void
+  /** 网页拿到了摄像头或麦克风。 */
+  onMediaGranted: (guest: WebContents) => void
   locale: () => string
 }
 

@@ -100,6 +100,14 @@ fn next_secrets(slots: &[String], incoming: SecretMap, previous: &SecretMap) -> 
         .collect()
 }
 
+/// Hub 上空着的分组 / 端点 Key 用本机的补上；没有可补的返回 `None`。
+pub fn fill_blank_keys(hub: &str, local: &str) -> Option<String> {
+    let (sanitized, known, slots) = split_secrets(hub)?;
+    let (_, local, _) = split_secrets(local)?;
+    let filled = next_secrets(&slots, known.clone(), &local);
+    (filled != known).then(|| merge_secrets(&sanitized, &filled))
+}
+
 fn read_secrets(provider_id: i32) -> Result<SecretMap, String> {
     keyring_store::get_model_provider_secrets(provider_id)?
         .map(|raw| {

@@ -42,10 +42,9 @@ berth knowledge link "$BERTH_HOME/knowledge-files/<文件名>" --page 3     # �
 
 | 来源 | 做法 |
 |---|---|
-| PDF | 已在 Berth 打开的，用 `berth_list` 给的文字版路径（含分页行号）；没打开的 `pdftotext -layout <文件> -`，换页符分隔各页 |
-| Word / PPT / Excel | `berth_office` 的 `inspect`、`read` |
+| PDF、Word、PPT、Excel | `berth_list` 带 `path`（没打开的也行），读它给的文字版；PDF 每页以 `--- Page N ---` 开头，没有文字的页会列出 |
 | 网页 | 用 Agent 自己的网页工具或 `berth_browser` 读，提炼后文末写网址。用户要存网页原文时，先在 Berth 浏览器里打开，再 `berth source capture --folder <目录> --json`（自动去重，存图片和离线原件） |
 | 会话 | 见「整理指定会话」 |
 
-- 抽出来没有文字的 PDF 是扫描版：告诉用户读不了，请其换带文字层的版本，不要凭文件名写内容。
-- 用户给的是一个文件夹：先列出文件、篇数和打算放的目录，用户确认后再逐篇处理。
+- 抽出来没有文字的 PDF 是扫描版：能看图就把页面转成图片读，并说明是看图读的；看不了再告诉用户。不凭文件名写内容。
+- 用户给的是一个文件夹：先说清有多少篇、打算放哪个目录；数量多或分类拿不准时等用户确认。

@@ -8,7 +8,6 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react"
-import { useTranslations } from "next-intl"
 import {
   areaPath,
   CHART_WINDOW_MS,
@@ -21,12 +20,11 @@ import {
 import { formatHourMinute } from "@/components/devices/latency-slots"
 
 const WIDTH = 300
-const HEIGHT = 96
+const HEIGHT = 44
 
 interface MetricChartProps {
+  /** 指着曲线时换成那一刻的时间与读数。 */
   title: string
-  /** 标题右侧的说明；指着曲线时换成那一刻的时间与读数。 */
-  detail?: ReactNode
   /** 标题下的主读数。 */
   children: ReactNode
   series: ReadonlyArray<{
@@ -42,17 +40,33 @@ interface MetricChartProps {
   format: (value: number) => string
 }
 
-/** 近 30 分钟的曲线：左侧是刻度，下面是时刻；断档留白。指针或左右方向键逐点看读数。 */
+/** 监控里的一格：标题、读数，曲线贴底。 */
+export function MetricCell({
+  title,
+  children,
+}: {
+  title: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section className="flex min-w-0 flex-col bg-background px-2.5 py-2.5 @min-[640px]/page:px-4">
+      <h3 className="truncate text-xs text-muted-foreground tabular-nums">
+        {title}
+      </h3>
+      {children}
+    </section>
+  )
+}
+
+/** 近 30 分钟的曲线，断档留白。指针或左右方向键逐点看读数。 */
 export function MetricChart({
   title,
-  detail,
   children,
   series,
   now,
   max,
   format,
 }: MetricChartProps) {
-  const t = useTranslations("Folder.devicesPanel")
   const gradient = useId().replace(/:/g, "")
   const start = now - CHART_WINDOW_MS
   const smooth = useMemo(
@@ -94,34 +108,32 @@ export function MetricChart({
   }
 
   return (
-    <section className="flex min-w-0 flex-col rounded-xl bg-card px-4 py-3.5 ring-1 ring-border">
-      <div className="flex items-baseline justify-between gap-3">
-        <h3 className="shrink-0 font-semibold">{title}</h3>
-        <span className="truncate text-xs text-muted-foreground tabular-nums">
-          {at ? (
-            <span className="text-foreground">
-              {formatHourMinute(at.at)}
-              {series.map((line, i) => {
-                const point = placed[i][index!]
-                return point ? (
-                  <Fragment key={i}>
-                    {" · "}
-                    {line.mark} {format(point.value)}
-                  </Fragment>
-                ) : null
-              })}
-            </span>
-          ) : (
-            detail
-          )}
-        </span>
-      </div>
-      <div className="mt-2 mb-3 flex h-12 items-center">{children}</div>
+    <MetricCell
+      title={
+        at ? (
+          <span className="text-foreground">
+            {formatHourMinute(at.at)}
+            {series.map((line, i) => {
+              const point = placed[i][index!]
+              return point ? (
+                <Fragment key={i}>
+                  {" · "}
+                  {line.mark} {format(point.value)}
+                </Fragment>
+              ) : null
+            })}
+          </span>
+        ) : (
+          title
+        )
+      }
+    >
+      <div className="mb-2">{children}</div>
       <div
         role="img"
         aria-label={title}
         tabIndex={count > 0 ? 0 : -1}
-        className="relative mt-auto h-24 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="relative mt-auto h-11 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onKeyDown={onKeyDown}
         onBlur={() => setIndex(null)}
         onMouseLeave={() => setIndex(null)}
@@ -192,21 +204,7 @@ export function MetricChart({
             />
           ) : null}
         </svg>
-        {[top, top / 2].map((value, i) => (
-          <span
-            key={i}
-            className="pointer-events-none absolute left-0 rounded-sm bg-card/80 pr-1 text-[10px] leading-3.5 text-muted-foreground tabular-nums"
-            style={{ top: `calc(${i * 50}% + 1px)` }}
-          >
-            {format(value)}
-          </span>
-        ))}
       </div>
-      <div className="mt-1.5 flex justify-between text-[11px] text-muted-foreground tabular-nums">
-        <span>{formatHourMinute(start)}</span>
-        <span>{formatHourMinute(now - CHART_WINDOW_MS / 2)}</span>
-        <span>{t("now")}</span>
-      </div>
-    </section>
+    </MetricCell>
   )
 }

@@ -242,6 +242,9 @@ pub enum OfficeEditOp {
 pub struct EditResult {
     pub format: OfficeFormat,
     pub applied: usize,
+    /// 顺带盖掉或影响了什么，如公式、批注、修订；没有就不写。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,12 +340,12 @@ pub fn edit(path: &Path, ops: &[OfficeEditOp]) -> Result<EditResult, OfficeError
         )));
     }
     let format = OfficeFormat::from_path(path)?;
-    let applied = match format {
+    let warnings = match format {
         OfficeFormat::Docx => docx::edit(path, ops)?,
-        OfficeFormat::Pptx => pptx::edit(path, ops)?,
+        OfficeFormat::Pptx => pptx::edit(path, ops).map(|_| Vec::new())?,
         OfficeFormat::Xlsx => xlsx::edit(path, ops)?,
     };
-    Ok(EditResult { format, applied })
+    Ok(EditResult { format, applied: ops.len(), warnings })
 }
 
 /// 从结构化规格原子创建标准 `.docx` / `.pptx` / `.xlsx`。
@@ -771,6 +774,126 @@ mod tests {
         let sheets = vec![XlsxCreateSheet { name: "S".into(), rows: vec![vec![json!("R&D <1>")]] }];
         create(&file, &CreateSpec::Xlsx { sheets }).unwrap();
         assert_eq!(read(&file, Some("/sheet[S]/cell[A1]")).unwrap().items[0].text, "R&D <1>");
+    }
+
+    #[test]
+    fn docx_set_text_leaves_text_boxes_and_hidden_text_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>底价 88 万</w:t></w:r>"#;
+        let text_box = r#"<w:r><w:pict><w:txbxContent><w:p><w:r><w:t>框里</w:t></w:r></w:p></w:txbxContent></w:pict></w:r>"#;
+        let body = format!(
+            "<w:p><w:r><w:t>旁边有文本框</w:t></w:r>{text_box}</w:p><w:p><w:r><w:t>可见</w:t></w:r>{hidden}</w:p><w:p>{hidden}</w:p>\
+             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p><w:p>{hidden}</w:p><w:p><w:r><w:t>乙</w:t></w:r>{text_box}</w:p></w:tc></w:tr></w:tbl>"
+        );
+        let spec = CreateSpec::Docx { title: None, blocks: vec![] };
+        let file = with_part(dir.path(), "a.docx", spec, DOC, |xml| xml.replacen("<w:body>", &format!("<w:body>{body}"), 1));
+        assert_eq!(read(&file, Some("/body/p[1]")).unwrap().items[0].text, "旁边有文本框");
+        set_text(&file, "/body/p[1]", "旁边有个文本框", None);
+        set_text(&file, "/body/p[2]", "可见的", None);
+        set_text(&file, "/body/p[3]", "新写的", None);
+        set_text(&file, "/body/tbl[1]/tr[1]/tc[1]", "甲\n丙", None);
+        set_text(&file, "/body/tbl[1]/tr[1]/tc[1]", "丁", None);
+        let xml = part(&file, DOC);
+        assert_eq!((xml.matches("底价 88 万").count(), xml.matches("框里").count()), (3, 2), "{xml}");
+        assert_eq!(xml.matches("<w:vanish/>").count(), 3, "新写的字不能也隐藏\n{xml}");
+
+        let gone = edit(&file, &[OfficeEditOp::DeleteNode { path: "/body/p[1]".into() }]).unwrap();
+        assert!(gone.warnings[0].contains("text box or hidden text"), "{:?}", gone.warnings);
+    }
+
+    #[test]
+    fn docx_edits_say_which_comments_and_tracked_changes_they_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = concat!(
+            r#"<w:p><w:commentRangeStart w:id="7"/><w:r><w:t>批注从这里</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>到这里</w:t></w:r><w:commentRangeEnd w:id="7"/></w:p>"#,
+            r#"<w:p><w:r><w:t>合同 </w:t></w:r><w:del w:id="1" w:author="王五"><w:r><w:delText>100</w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="2" w:author="李四"><w:r><w:t>120</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:r><w:t>普通</w:t></w:r></w:p>"#,
+        );
+        let spec = CreateSpec::Docx { title: None, blocks: vec![] };
+        let file = with_part(dir.path(), "a.docx", spec, DOC, |xml| xml.replacen("<w:body>", &format!("<w:body>{body}"), 1));
+        let run = |ops: Value| edit(&file, &serde_json::from_value::<Vec<OfficeEditOp>>(ops).unwrap()).unwrap();
+
+        let done = run(json!([
+            { "op": "set_text", "path": "/body/p[2]", "text": "改了" },
+            { "op": "set_text", "path": "/body/p[3]", "text": "合同 130" },
+            { "op": "set_text", "path": "/body/p[4]", "text": "也改了" },
+        ]));
+        assert_eq!(done.applied, 3);
+        assert_eq!(done.warnings.len(), 2, "{:?}", done.warnings);
+        assert!(done.warnings[0].contains("/body/p[2]") && done.warnings[0].contains("comment 7"), "{:?}", done.warnings);
+        assert!(done.warnings[1].contains("/body/p[3]") && done.warnings[1].contains("王五, 李四"), "{:?}", done.warnings);
+
+        // 字没变、只改格式：什么也没影响，结果里不出现这一项
+        let same = run(json!([
+            { "op": "set_text", "path": "/body/p[2]", "text": "改了" },
+            { "op": "set_format", "path": "/body/p[3]", "format": { "bold": true } },
+        ]));
+        assert!(json!(same).get("warnings").is_none(), "{same:?}");
+
+        let gone = run(json!([{ "op": "delete_node", "path": "/body/p[3]" }]));
+        assert!(gone.warnings[0].contains("deleted with it"), "{:?}", gone.warnings);
+    }
+
+    #[test]
+    fn xlsx_set_cell_keeps_how_the_cell_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheets = vec![XlsxCreateSheet { name: "S".into(), rows: vec![vec![json!(1), json!(2), json!("字")]] }];
+        let sheet = "xl/worksheets/sheet1.xml";
+        let file = with_part(dir.path(), "a.xlsx", CreateSpec::Xlsx { sheets }, sheet, |xml| {
+            xml.replace(r#"<c r="A1">"#, r#"<c r="A1" s="3" t="n">"#).replace(r#"<c r="B1"><v>2</v></c>"#, r#"<c s="4" r="B1"/>"#)
+        });
+        let values = [("A1", json!(46090)), ("B1", json!("=A1")), ("C1", json!(true))];
+        let ops: Vec<_> = values.map(|(cell, value)| OfficeEditOp::SetCell { path: format!("/sheet[S]/cell[{cell}]"), value }).into();
+        edit(&file, &ops).unwrap();
+        let xml = part(&file, sheet);
+        assert!(xml.contains(r#"<c r="A1" s="3"><v>46090</v></c><c r="B1" s="4"><f>A1</f></c><c r="C1" t="b">"#), "{xml}");
+        edit(&file, &[OfficeEditOp::SetCell { path: "/sheet[S]/cell[A1]".into(), value: Value::Null }]).unwrap();
+        assert!(part(&file, sheet).contains(r#"<c r="A1" s="3"/>"#));
+    }
+
+    #[test]
+    fn xlsx_edits_say_which_formulas_they_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheets = vec![XlsxCreateSheet { name: "S".into(), rows: vec![vec![json!(1), json!("=A1"), json!("=A1+1")], vec![json!(2)]] }];
+        let file = with_part(dir.path(), "a.xlsx", CreateSpec::Xlsx { sheets }, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(r#"<c r="A2"><v>2</v></c>"#, r#"<c r="A2"><v>2</v></c><c r="C2"><f t="shared" si="0"/></c>"#)
+                .replace("<f>A1+1</f>", r#"<f t="shared" ref="C1:C2" si="0">A1+1</f>"#)
+        });
+        let set = |cell: &str, value: Value| edit(&file, &[OfficeEditOp::SetCell { path: format!("/sheet[S]/cell[{cell}]"), value }]).unwrap().warnings;
+
+        assert!(set("A1", json!(5)).is_empty());
+        assert_eq!(set("B1", json!("=A1*2")), Vec::<String>::new(), "公式换公式就是本意");
+        assert_eq!(set("B1", json!(3)), ["/sheet[S]/cell[B1] held the formula =A1*2; it is now a fixed value."]);
+        let shared = set("C1", json!("=A1+2")).concat();
+        assert!(shared.contains("C1:C2") && !shared.contains("fixed value"), "{shared}");
+        let follower = set("C2", json!(9)).concat();
+        assert!(follower.contains("C2] held a formula shared"), "{follower}");
+    }
+
+    /// Excel 存的文件不带重算标记，不补上的话打开看到的还是旧合计。
+    #[test]
+    fn xlsx_edits_make_excel_recalculate_and_say_the_old_results_are_stale() {
+        let recalculated = |xml: &str| xlsx::recalculate_on_open(xml).unwrap();
+        let book = |rest: &str| format!(r#"<workbook><sheets><sheet name="S"/></sheets>{rest}<extLst/></workbook>"#);
+        let on = r#"<calcPr fullCalcOnLoad="1"/>"#;
+        assert_eq!(recalculated(&book("")), Some(book(on)));
+        assert_eq!(recalculated(&book("<definedNames/>")), Some(book(&format!("<definedNames/>{on}"))));
+        assert_eq!(recalculated(&book(r#"<calcPr calcId="191029" fullCalcOnLoad="0"/>"#)), Some(book(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#)));
+        assert_eq!(recalculated(&book(on)), None);
+        assert_eq!(recalculated("<x:workbook><x:sheets></x:sheets></x:workbook>").unwrap(), r#"<x:workbook><x:sheets></x:sheets><x:calcPr fullCalcOnLoad="1"/></x:workbook>"#);
+
+        // 公式在另一张表上也一样。
+        let dir = tempfile::tempdir().unwrap();
+        let sheets = vec![
+            XlsxCreateSheet { name: "S".into(), rows: vec![vec![json!(1)]] },
+            XlsxCreateSheet { name: "T".into(), rows: vec![vec![json!("=S!A1")]] },
+        ];
+        let file = with_part(dir.path(), "a.xlsx", CreateSpec::Xlsx { sheets }, "xl/worksheets/sheet2.xml", |xml| xml.replace("</f>", "</f><v>1</v>"));
+        let result = edit(&file, &[OfficeEditOp::SetCell { path: "/sheet[S]/cell[A1]".into(), value: json!(5) }]).unwrap();
+        assert!(result.warnings.concat().contains("before this edit"), "{:?}", result.warnings);
+        assert!(part(&file, "xl/workbook.xml").contains(on));
     }
 
     #[test]

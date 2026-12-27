@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Workspace signup</title>
+<article><h2>Need help?</h2><p>Write to support.</p></article>
+<main>
+  <h1>Create a workspace</h1>
+  <form>
+    <label>Full name <input name="name" value="Dan" /></label>
+    <label>City <select name="city"><option value="1">Paris</option><option value="2">Lyon</option><option value="3" selected>Lille</option></select></label>
+    <fieldset>
+      <legend>Plan</legend>
+      <label><input type="radio" name="plan" value="Solo" checked /> Solo</label>
+      <label><input type="radio" name="plan" value="Team" /> Team</label>
+    </fieldset>
+    <label><input type="checkbox" name="news" checked /> Send me the newsletter</label>
+    <button type="reset">Start over</button>
+    <button>Create</button>
+  </form>
+</main>
+<script>
+  document.forms[0].addEventListener("submit", (event) => {
+    event.preventDefault()
+    const { name, city, plan, news } = event.target
+    did(`create ${name.value} / ${city.selectedOptions[0].text} / ${plan.value} / news ${news.checked ? "on" : "off"}`)
+  })
+</script>

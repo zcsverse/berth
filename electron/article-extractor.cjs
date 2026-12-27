@@ -179,7 +179,7 @@ async function readResponseBufferWithLimit(response, limitBytes, controller) {
           controller.abort()
           return {
             ok: false,
-            error: `Image exceeds max size (${totalBytes} > ${limitBytes} bytes)`,
+            error: `File exceeds max size (${totalBytes} > ${limitBytes} bytes)`,
           }
         }
         chunks.push(
@@ -201,7 +201,7 @@ async function readResponseBufferWithLimit(response, limitBytes, controller) {
   if (rawBuf.length > limitBytes) {
     return {
       ok: false,
-      error: `Image exceeds max size (${rawBuf.length} > ${limitBytes} bytes)`,
+      error: `File exceeds max size (${rawBuf.length} > ${limitBytes} bytes)`,
     }
   }
   return { ok: true, buffer: rawBuf }
@@ -368,4 +368,5 @@ module.exports = {
   decodeDataImageUrl,
   fetchImageWithSession,
   buildExtractArticleScript,
+  readResponseBufferWithLimit,
 }

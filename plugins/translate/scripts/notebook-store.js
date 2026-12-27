@@ -1,4 +1,5 @@
 // 多语言学习收藏本存储模块：负责语言识别、单词/句子归类、去重与读写。
+// 一条收藏一个文件（`storage` 的条目，tool.json `sharedData` 声明共享）：几台设备同时加、改不同的条目互不覆盖。
 
 export const NOTEBOOK_KEY = "notebook"
 const MAX_NOTEBOOK_ITEMS = 2000
@@ -167,20 +168,85 @@ function sanitizeEntry(raw) {
     note: String(raw.note || "").trim(),
     mastered: Boolean(raw.mastered),
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : now,
+    ...(typeof raw.savedAt === "string" ? { savedAt: raw.savedAt } : {}),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : now,
   }
 }
 
+const savedAt = (item) => item.savedAt || item.createdAt
+
+/** 最近收藏的在前；各设备排出来一样。 */
+const byRecency = (a, b) =>
+  savedAt(b).localeCompare(savedAt(a)) || a.id.localeCompare(b.id)
+
+/** Berth 0.45 及更早没有条目接口，整本存一个键。发布一段时间、插件要求 0.46 后删掉这个分支。 */
+const hasEntries = (storage) => typeof storage.entries === "function"
+
 export async function loadNotebook(storage = berth.storage) {
-  const raw = await storage.get(NOTEBOOK_KEY)
-  if (!Array.isArray(raw)) return []
-  return raw.map(sanitizeEntry).filter(Boolean)
+  const legacy = await storage.get(NOTEBOOK_KEY)
+  const old = (Array.isArray(legacy) ? legacy : [])
+    .map(sanitizeEntry)
+    .filter(Boolean)
+  if (!hasEntries(storage)) return old
+  if (legacy !== undefined) {
+    // 旧版存的那一整份拆成条目；都写好了才删旧的，中途断了下次接着来。
+    const known = new Set(
+      (await storage.entries(NOTEBOOK_KEY)).map((entry) => entry.id)
+    )
+    for (const item of old)
+      if (!known.has(item.id))
+        await storage.putEntry(NOTEBOOK_KEY, item.id, item)
+    await storage.remove(NOTEBOOK_KEY)
+  }
+  const items = (await storage.entries(NOTEBOOK_KEY))
+    .map(({ id, value }) => sanitizeEntry({ ...value, id }))
+    .filter(Boolean)
+  return (await mergeSameText(items, storage)).sort(byRecency)
 }
 
-export async function saveNotebook(items, storage = berth.storage) {
-  const trimmed = items.slice(0, MAX_NOTEBOOK_ITEMS)
-  await storage.set(NOTEBOOK_KEY, trimmed)
-  return trimmed
+/**
+ * 几台设备各收藏过同一个词：留最近改的，它没填的译文、笔记用另一条补上，多出来的删掉。
+ * 每台设备算出来一样，同时做也不冲突。
+ */
+async function mergeSameText(items, storage) {
+  const kept = new Map()
+  const newestFirst = [...items].sort(
+    (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)
+  )
+  for (const item of newestFirst) {
+    const key = normalizeEntryKey(item.text)
+    const first = kept.get(key)
+    if (!first) {
+      kept.set(key, item)
+      continue
+    }
+    if (
+      (!first.translation && item.translation) ||
+      (!first.note && item.note)
+    ) {
+      first.translation ||= item.translation
+      first.note ||= item.note
+      await storage.putEntry(NOTEBOOK_KEY, first.id, first)
+    }
+    await storage.removeEntry(NOTEBOOK_KEY, item.id)
+  }
+  return [...kept.values()]
+}
+
+/** 存下改过的 `item`，返回更新后的整本；超出上限的从最早收藏的删起。 */
+async function saveEntry(item, items, storage) {
+  const next = [item, ...items.filter((other) => other.id !== item.id)].sort(
+    byRecency
+  )
+  const kept = next.slice(0, MAX_NOTEBOOK_ITEMS)
+  if (hasEntries(storage)) {
+    await storage.putEntry(NOTEBOOK_KEY, item.id, item)
+    for (const old of next.slice(MAX_NOTEBOOK_ITEMS))
+      await storage.removeEntry(NOTEBOOK_KEY, old.id)
+  } else {
+    await storage.set(NOTEBOOK_KEY, kept)
+  }
+  return kept
 }
 
 export async function findByText(text, storage = berth.storage) {
@@ -221,10 +287,10 @@ export async function upsertEntry(payload, storage = berth.storage) {
         payload?.kind === "word" || payload?.kind === "sentence"
           ? payload.kind
           : prev.kind,
+      savedAt: now,
       updatedAt: now,
     }
-    const next = [updated, ...items.filter((_, idx) => idx !== existingIdx)]
-    await saveNotebook(next, storage)
+    const next = await saveEntry(updated, items, storage)
     return { item: updated, created: false, items: next }
   }
 
@@ -242,8 +308,7 @@ export async function upsertEntry(payload, storage = berth.storage) {
     createdAt: now,
     updatedAt: now,
   }
-  const next = [created, ...items]
-  await saveNotebook(next, storage)
+  const next = await saveEntry(created, items, storage)
   return { item: created, created: true, items: next }
 }
 
@@ -277,9 +342,7 @@ export async function updateEntry(id, patch, storage = berth.storage) {
       typeof patch?.mastered === "boolean" ? patch.mastered : prev.mastered,
     updatedAt: new Date().toISOString(),
   }
-  const next = items.slice()
-  next[idx] = updated
-  await saveNotebook(next, storage)
+  const next = await saveEntry(updated, items, storage)
   return { item: updated, items: next }
 }
 
@@ -297,6 +360,7 @@ export async function removeEntry(id, storage = berth.storage) {
   if (!targetId) throw new Error("Missing entry id")
   const items = await loadNotebook(storage)
   const next = items.filter((item) => item.id !== targetId)
-  await saveNotebook(next, storage)
+  if (hasEntries(storage)) await storage.removeEntry(NOTEBOOK_KEY, targetId)
+  else await storage.set(NOTEBOOK_KEY, next)
   return { removed: next.length !== items.length, items: next }
 }

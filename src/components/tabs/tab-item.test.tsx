@@ -72,13 +72,10 @@ describe("primary tab chrome union awareness", () => {
       expect(source).toContain("<WorkspaceTabShell")
       expect(source).not.toContain("<Reorder.Item")
     }
-    // Double-click toggles pin on primary and file tabs.
-    expect(tabItemSource).toContain("onDoubleClick={() => onPin(tab.id)}")
-    expect(fileTabItemSource).toContain("onDoubleClick={() => onPin(tab.id)}")
-    // 钉住与 Agent 状态、新开未看统一为一个状态点。
-    expect(tabItemSource).toContain('tab.isPinned ? "pinned"')
+    // 钉住用图钉，不占状态点；双击不改钉住（容易误触）。
+    expect(tabItemSource).toContain("pinnedLabel={tab.isPinned")
+    expect(tabItemSource).not.toContain("onDoubleClick")
     expect(shellSource).toContain("<StatusDot")
-    expect(shellSource).not.toContain("<Pin")
   })
 
   it("shows terminal tabs with their live title and inline status", () => {
@@ -95,7 +92,7 @@ describe("primary tab chrome union awareness", () => {
     expect(tabItemSource).not.toContain("copyShareLink")
     expect(tabItemSource).not.toContain('t("closeAll")')
     expect(tabItemSource.indexOf('t("closeToRight")')).toBeLessThan(
-      tabItemSource.indexOf('t("pinGlobal")')
+      tabItemSource.lastIndexOf('t("pinGlobal")')
     )
   })
 })

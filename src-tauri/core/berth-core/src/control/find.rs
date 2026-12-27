@@ -13,9 +13,10 @@ use berth_project_core::service::folder::FolderDetail;
 use berth_project_core::service::folder_service;
 use serde_json::{json, Value};
 
-use super::content::{self, PageTab};
+use super::content::{self, PageTab, TreeSelection};
 use super::ControlContext;
 use crate::devices::DeviceView;
+use crate::office::OfficeFormat;
 use crate::terminal::manager::TerminalDescriptor;
 use crate::terminal::types::TerminalStatus;
 
@@ -23,8 +24,12 @@ const MAX_NAME_CHARS: usize = 60;
 const MAX_SELECTION_CHARS: usize = 400;
 /// 一次最多给几条：列得越长越容易挑错。
 const MAX_HITS: usize = 5;
+/// 文件树里选中的最多列几项。
+const MAX_SELECTED: usize = 50;
 /// 正好说中一个空间或设备时，里面的东西最多列这么多。
 const MAX_MEMBERS: usize = 30;
+/// 一份文件最多列几段；幻灯片、章节多的文件不能把结果撑满。
+const MAX_PARTS: usize = 60;
 /// 每种来源最多等这么久，慢的不拖累其他。
 const SOURCE_WAIT: Duration = Duration::from_secs(2);
 
@@ -181,6 +186,7 @@ struct Found {
     own: Option<String>,
     own_space: Option<String>,
     active: Option<PageTab>,
+    tree: Vec<TreeSelection>,
 }
 
 fn spaces(folders: &[FolderDetail], missing: &HashSet<i32>, own_space: Option<&str>) -> Vec<Item> {
@@ -374,7 +380,7 @@ async fn collect(context: &ControlContext, own_ref: Option<&str>) -> Result<Foun
         berth_project_core::tasks::personal::hub::run(engine, "list", &json!({ "view": "all" })).await
     };
     let (folders, terminals, devices, todo_list, tabs) =
-        tokio::join!(folders, terminals, devices, todo_list, content::open_tabs(context));
+        tokio::join!(folders, terminals, devices, todo_list, content::page_state(context));
 
     let mut found = Found::default();
     let mut miss = |what: &str, error: String| found.missed.push(format!("{what} ({})", short(&error, 200)));
@@ -394,9 +400,9 @@ async fn collect(context: &ControlContext, own_ref: Option<&str>) -> Result<Foun
         miss("todos", error);
         Value::Null
     });
-    let tabs = tabs?.unwrap_or_else(|error| {
+    let page = tabs?.unwrap_or_else(|error| {
         miss("open tabs", error);
-        Vec::new()
+        Default::default()
     });
 
     local_terminals(&mut found, terminals, &folders, own_ref);
@@ -410,8 +416,9 @@ async fn collect(context: &ControlContext, own_ref: Option<&str>) -> Result<Foun
         found.items.extend(items);
     }
     found.items.extend(todos(&todo_list, &folders));
-    found.active = tabs.iter().find(|tab| tab.active).cloned();
-    found.items.extend(tabs.into_iter().map(tab));
+    found.active = page.open.iter().find(|tab| tab.active).cloned();
+    found.tree = page.tree;
+    found.items.extend(page.open.into_iter().map(tab));
     Ok(found)
 }
 
@@ -482,11 +489,15 @@ fn tab_handle(tab: &Value) -> Option<&str> {
     matches!(text(tab, "kind"), "browser" | "todo" | "hub-note").then(|| text(tab, "id"))
 }
 
-fn viewing(item: &Value) -> String {
+/// 一份内容的全部：正在看的（`Viewing`）和按路径要的（`File`）写法相同。
+fn shown(label: &str, item: &Value) -> String {
     let mut facts = Vec::new();
     // 文件的类型看扩展名就知道，不重复写。
     if text(item, "kind") != "file" {
         facts.push(text(item, "kind"));
+    }
+    if !text(item, "about").is_empty() {
+        facts.push(text(item, "about"));
     }
     if item["unsaved"] == true {
         facts.push("unsaved edits");
@@ -497,9 +508,12 @@ fn viewing(item: &Value) -> String {
     if !text(item, "note").is_empty() {
         facts.push(text(item, "note"));
     }
-    let mut out = format!("Viewing: {}", short(text(item, "title"), MAX_NAME_CHARS));
+    let mut out = format!("{label}: {}", short(text(item, "title"), MAX_NAME_CHARS));
     if !facts.is_empty() {
         out += &format!(" ({})", facts.join(", "));
+    }
+    for note in item["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out += &format!("\n  note: {note}");
     }
     if let Some(page) = item["page"].as_u64() {
         out += &format!("\n  page: {page}");
@@ -516,11 +530,26 @@ fn viewing(item: &Value) -> String {
             out += &format!(" ({lines} lines)");
         }
     }
+    let parts: Vec<String> = item["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| Some(format!("{} from line {}", part[0].as_str()?, part[1].as_u64()?)))
+        .collect();
+    if !parts.is_empty() {
+        let more = parts.len().saturating_sub(MAX_PARTS);
+        out += &format!("\n  parts: {}", parts[..parts.len() - more].join(", "));
+        if more > 0 {
+            out += &format!(", and {more} more");
+        }
+    }
     if !text(item, "source").is_empty() {
         // 图片 Agent 自己能看；其余原文件不是文本，写明免得去读。
         let label = match text(item, "note") {
             "image" => "image file",
             _ if item["unsaved"] == true => "saved version",
+            _ if item["editable"] == true => "original to edit",
+            _ if OfficeFormat::from_path(Path::new(text(item, "source"))).is_ok() => "original (berth_office can change it)",
             _ => "original (not text)",
         };
         out += &format!("\n  {label}: {}", text(item, "source"));
@@ -556,9 +585,24 @@ fn overview(found: &Found, active: Option<&Value>) -> String {
     let mut lines: Vec<String> = found.own.iter().map(|own| format!("You: {own}")).collect();
     let tabs_missed = found.missed.iter().find_map(|missed| missed.strip_prefix("open tabs "));
     lines.push(match active {
-        Some(active) => viewing(active),
+        Some(active) => shown("Viewing", active),
         None => tabs_missed.map_or_else(|| "Viewing: nothing in the reading area".into(), |why| format!("Viewing: unknown {why}")),
     });
+    let selected = |item: &TreeSelection| {
+        let device = item.device.as_ref().map(|name| format!(", on device {name}")).unwrap_or_default();
+        format!("{} ({}{device})", item.path, item.kind)
+    };
+    match found.tree.as_slice() {
+        [] => {}
+        [one] => lines.push(format!("Selected in the file tree: {}", selected(one))),
+        many => {
+            lines.push(format!("Selected in the file tree ({}):", many.len()));
+            lines.extend(many.iter().take(MAX_SELECTED).map(|item| format!("- {}", selected(item))));
+            if many.len() > MAX_SELECTED {
+                lines.push(format!("- and {} more", many.len() - MAX_SELECTED));
+            }
+        }
+    }
     if tabs_missed.is_none() {
         lines.push(format!("Open tabs: {}", of(Kind::Tab).count()));
     }
@@ -583,9 +627,38 @@ fn overview(found: &Found, active: Option<&Value>) -> String {
     lines.join("\n")
 }
 
+/// 按路径读一个文件，不要求先打开。
+async fn read_path(context: &ControlContext, path: &str) -> Result<String, (ErrorKind, String)> {
+    if !Path::new(path).is_absolute() {
+        return Err((ErrorKind::InvalidParams, format!("path must be absolute: {path}")));
+    }
+    let (tabs, unknown) = match content::page_state(context).await? {
+        Ok(page) => (page.open, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let mut out = match content::file(tabs, Path::new(path)).await {
+        Ok(item) => {
+            let mut out = shown("File", &item);
+            if item["read"].is_string() && item["source"].is_null() {
+                out += "\n  This is the original, already plain text; read it directly.";
+            }
+            out
+        }
+        Err(reason) => format!("Cannot read {path}: {reason}."),
+    };
+    if let Some(error) = unknown {
+        out += &format!("\nUnsaved edits, if any, are not included ({}).", short(&error, 200));
+    }
+    Ok(out)
+}
+
 pub(super) async fn find(request: &RpcRequest, context: &ControlContext) -> Result<Value, (ErrorKind, String)> {
     let params: FindParams = serde_json::from_value(request.params.clone())
         .map_err(|error| (ErrorKind::InvalidParams, error.to_string()))?;
+    if let Some(path) = &params.path {
+        let text = read_path(context, path).await?;
+        return Ok(json!(FindResult { text, terminals: Vec::new() }));
+    }
     let mut found = collect(context, params.own_ref.as_deref()).await?;
     let missed = found.missed.join("; ");
     let mut terminals = Vec::new();
@@ -767,6 +840,100 @@ mod tests {
              Open todos: 1"
         );
         assert_eq!(found.missed, ["vps (offline)"]);
+    }
+
+    #[test]
+    fn the_overview_says_what_is_selected_in_the_file_tree() {
+        let page: content::PageAnswer =
+            serde_json::from_value(json!({ "open": [], "tree": [{ "path": "/p/src", "kind": "folder" }] })).unwrap();
+        let mut found = Found { tree: page.tree, ..Default::default() };
+        assert!(overview(&found, None).contains("\nSelected in the file tree: /p/src (folder)\n"));
+        found.tree[0].device = Some("vps".into());
+        assert!(overview(&found, None).contains("/p/src (folder, on device vps)\n"));
+        found.tree = vec![found.tree[0].clone(); MAX_SELECTED + 2];
+        let text = overview(&found, None);
+        assert!(text.contains("\nSelected in the file tree (52):\n- /p/src (folder, on device vps)\n"), "{text}");
+        assert!(text.contains("\n- and 2 more\n"), "{text}");
+        found.tree.clear();
+        assert!(!overview(&found, None).contains("file tree"));
+    }
+
+    #[test]
+    fn an_office_file_says_how_to_change_it_and_lists_only_so_many_parts() {
+        let parts: Vec<_> = (1..=90).map(|n| json!([format!("/slide[{n}]"), n * 10])).collect();
+        let deck = json!({ "kind": "file", "title": "a.pptx", "read": "/run/a.txt", "source": "/p/a.pptx", "sections": parts });
+        let shown = shown("Viewing", &deck);
+        assert!(shown.contains("/slide[60] from line 600, and 30 more"), "{shown}");
+        assert!(shown.contains("original (berth_office can change it): /p/a.pptx"), "{shown}");
+    }
+
+    #[test]
+    fn a_web_page_says_where_each_part_starts() {
+        let page = json!({ "kind": "browser", "title": "A", "read": "/run/a.txt", "sections": [["Main text", 5], ["Page structure", 40]] });
+        assert!(shown("Viewing", &page).contains("\n  parts: Main text from line 5, Page structure from line 40\n"));
+    }
+
+    /// 没打开的、开着没改的、有未保存修改的、读不了的，各按路径要一次。
+    #[tokio::test]
+    async fn a_path_is_read_whether_or_not_it_is_open() {
+        let _lock = content::tests::LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.display().to_string()
+        };
+        let board = |text: &str| json!({ "elements": [{ "id": "a", "type": "text", "x": 1, "y": 2, "width": 3, "height": 4, "text": text }] }).to_string();
+        let saved = file("saved.excalidraw", board("on disk").as_bytes());
+        let edited = file("edited.excalidraw", board("on disk").as_bytes());
+        let (plain, binary) = (file("a.md", b"one\ntwo\n"), file("a.bin", b"a\0b"));
+        let viewed = file("viewed.md", b"what the user looks at");
+        let open = json!([
+            { "id": "1", "kind": "file", "title": "viewed.md", "path": viewed, "active": true },
+            { "id": "2", "kind": "file", "title": "edited.excalidraw", "path": edited, "unsaved": true, "content": board("draft") },
+        ]);
+        let context = content::tests::context(move |_| Some(json!({ "open": open })));
+        let ask = |path: String| {
+            let request = RpcRequest::find(1, &FindParams { path: Some(path), ..Default::default() });
+            let context = &context;
+            async move { find(&request, context).await.map(|result| result["text"].as_str().unwrap().to_owned()) }
+        };
+        let copy = |text: &str| {
+            let line = text.lines().find_map(|line| line.strip_prefix("  text file: ")).unwrap();
+            std::fs::read_to_string(line.rsplit_once(" (").unwrap().0).unwrap()
+        };
+
+        let text = ask(saved.clone()).await.unwrap();
+        assert!(text.starts_with("File: saved.excalidraw (Excalidraw drawing, 1 shapes, covering [1,2,3,4])\n"), "{text}");
+        assert!(text.ends_with(&format!("(5 lines)\n  original to edit: {saved}")), "{text}");
+        assert!(copy(&text).contains("\"on disk\"") && !text.contains("viewed.md"), "{text}");
+
+        let text = ask(edited.clone()).await.unwrap();
+        assert!(text.contains("unsaved edits") && text.contains(&format!("saved version: {edited}")), "{text}");
+        assert!(copy(&text).contains("\"draft\""), "{text}");
+
+        let text = ask(plain.clone()).await.unwrap();
+        assert_eq!(text, format!("File: a.md\n  text file: {plain} (2 lines)\n  This is the original, already plain text; read it directly."));
+
+        let text = ask(binary.clone()).await.unwrap();
+        assert!(text.contains("binary file without a text version") && !text.contains("text file:"), "{text}");
+        let gone = dir.path().join("gone.pdf").display().to_string();
+        assert_eq!(ask(gone.clone()).await.unwrap(), format!("Cannot read {gone}: the file does not exist."));
+        let folder = dir.path().display().to_string();
+        assert_eq!(ask(folder.clone()).await.unwrap(), format!("Cannot read {folder}: this is a directory, not a file."));
+        assert_eq!(ask("a.md".into()).await.unwrap_err().0, ErrorKind::InvalidParams);
+    }
+
+    /// 没有页面回话时照样读磁盘上的，并说明没算上未保存的修改。
+    #[tokio::test]
+    async fn a_path_is_read_from_disk_when_no_window_answers() {
+        let _lock = content::tests::LOCK.lock().await;
+        let context = content::tests::context(|_| None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "x").unwrap();
+        let text = read_path(&context, path.to_str().unwrap()).await.unwrap();
+        assert!(text.contains("(1 lines)") && text.contains("Unsaved edits, if any, are not included"), "{text}");
     }
 
     /// 页面、终端、数据库都不在时照样回答，并说明哪些没查到。

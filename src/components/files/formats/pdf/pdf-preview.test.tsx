@@ -778,4 +778,23 @@ describe("PdfPreview", () => {
       expect(screen.queryByRole("dialog")).toBeNull()
     })
   })
+
+  it("calls onFileMissing instead of rendering error state when backend returns not_found", async () => {
+    openPdfDocument.mockRejectedValue({
+      code: "not_found",
+      message: "File does not exist",
+    })
+    const onFileMissing = vi.fn()
+    render(
+      <PdfPreview
+        file={{ rootPath: "/workspace", path: "gone.pdf" }}
+        sourceRevision={0}
+        onFileMissing={onFileMissing}
+      />
+    )
+    await waitFor(() => {
+      expect(onFileMissing).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.queryByText(/pdfLoadFailed/)).toBeNull()
+  })
 })

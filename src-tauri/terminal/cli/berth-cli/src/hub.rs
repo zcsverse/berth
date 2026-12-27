@@ -66,7 +66,7 @@ pub(crate) enum HubCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 授予（或用 `--off` 取消）管理端：只有管理端能操作同网其他设备（终端、命令、文件、运维）。
+    /// 授予（或用 `--off` 取消）管理端：只有管理端能操作同网其他设备（终端、命令、文件、运维）和修改共享配置（服务商、插件、专家等）。
     Controller {
         /// 设备名、完整 NodeId 或其唯一前缀。
         device: String,
@@ -771,7 +771,7 @@ fn resolve_hub_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> 
     }
 }
 
-async fn wait_shutdown_signal() {
+pub(crate) async fn wait_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

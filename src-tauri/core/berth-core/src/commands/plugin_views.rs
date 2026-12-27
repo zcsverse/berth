@@ -65,6 +65,7 @@ pub enum PluginViewsRequest {
 )]
 pub enum PluginViewsResponse {
     List {
+        plugins: Vec<PluginInfo>,
         views: Vec<PluginView>,
         editors: Vec<PluginEditor>,
         selection_actions: Vec<PluginSelectionAction>,
@@ -75,6 +76,16 @@ pub enum PluginViewsResponse {
     Done {
         result: Value,
     },
+}
+
+/// 前端据此决定后端调用发给哪台设备，并核对那台设备上的版本。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    pub id: String,
+    pub version: String,
+    /// `project`：项目所在的设备；`current`：正在使用的这台。
+    pub runs_on: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,11 +146,18 @@ pub struct PluginNewFile {
 }
 
 pub async fn plugin_views(
+    core: &crate::Core,
     request: PluginViewsRequest,
 ) -> Result<PluginViewsResponse, AppCommandError> {
-    crate::rt::spawn_blocking(move || handle(request))
+    let writes = matches!(request, PluginViewsRequest::Action { .. } | PluginViewsRequest::Call { .. });
+    let response = crate::rt::spawn_blocking(move || handle(request))
         .await
-        .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
+        .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?;
+    if writes {
+        // 可能写了共享数据：马上对齐，别的设备不用等定时那一轮。
+        super::hub_sync::spawn_plugin_data_sync(core.hub_sync.clone());
+    }
+    response
 }
 
 /// 插件存储（`berth.storage`）也会被 Agent 经 `berth tools call` 改：监视它的 state 目录，界面跟着重读。
@@ -153,8 +171,9 @@ fn watch_storage(plugin: &str) {
 fn handle(request: PluginViewsRequest) -> Result<PluginViewsResponse, AppCommandError> {
     match request {
         PluginViewsRequest::List => {
-            let (views, editors, selection_actions) = list();
+            let (plugins, views, editors, selection_actions) = list();
             Ok(PluginViewsResponse::List {
+                plugins,
                 views,
                 editors,
                 selection_actions,
@@ -280,7 +299,8 @@ fn call(
     .map_err(AppCommandError::task_execution_failed)
 }
 
-fn list() -> (Vec<PluginView>, Vec<PluginEditor>, Vec<PluginSelectionAction>) {
+fn list() -> (Vec<PluginInfo>, Vec<PluginView>, Vec<PluginEditor>, Vec<PluginSelectionAction>) {
+    let mut plugins = Vec::new();
     let mut all_views = Vec::new();
     let mut all_editors = Vec::new();
     let mut all_selection_actions = Vec::new();
@@ -294,6 +314,11 @@ fn list() -> (Vec<PluginView>, Vec<PluginEditor>, Vec<PluginSelectionAction>) {
         let Ok(dir) = crate::tool::asset_repository::tool_package_dir(&plugin) else {
             continue;
         };
+        plugins.push(PluginInfo {
+            id: plugin.clone(),
+            version: asset.raw()["version"].as_str().unwrap_or_default().to_owned(),
+            runs_on: berth_tool_core::placement::runs_on(asset.raw()).as_str(),
+        });
         let permissions: Vec<String> = asset.raw()["permissions"]
             .as_array()
             .into_iter()
@@ -387,12 +412,12 @@ fn list() -> (Vec<PluginView>, Vec<PluginEditor>, Vec<PluginSelectionAction>) {
             }
         }));
     }
-    (all_views, all_editors, all_selection_actions)
+    (plugins, all_views, all_editors, all_selection_actions)
 }
 
 /// 本文件的命令登记进核心路由表（[`crate::router`]）。
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes! { table;
-        plugin_views(core, request: PluginViewsRequest) => plugin_views(request);
+        plugin_views(core, request: PluginViewsRequest) => plugin_views(&core, request);
     }
 }

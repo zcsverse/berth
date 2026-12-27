@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest"
 import {
   inlineHtmlResources,
   withSandboxCsp,
-  resolveAbsPath,
   annotateSourceLines,
   type Base64Reader,
 } from "@/lib/files/html-preview-inline"
@@ -63,14 +62,6 @@ describe("annotateSourceLines", () => {
   })
 })
 
-describe("resolveAbsPath", () => {
-  it("resolves . and ..", () => {
-    expect(resolveAbsPath("/proj/docs", "./a.png")).toBe("/proj/docs/a.png")
-    expect(resolveAbsPath("/proj/docs", "../img/a.png")).toBe("/proj/img/a.png")
-    expect(resolveAbsPath("/proj", "/x/y")).toBe("/proj/x/y")
-  })
-})
-
 describe("inlineHtmlResources", () => {
   it("inlines relative <img> but leaves http(s) and data: refs", async () => {
     const out = await inline(
@@ -87,6 +78,29 @@ describe("inlineHtmlResources", () => {
       "/proj/assets/logo.png": "LOGO",
     })
     expect(out).toContain(`data:image/png;base64,${btoa("LOGO")}`)
+  })
+
+  it("inlines nested resources of a document on another device", async () => {
+    const root = "berth-device://3/proj"
+    const calls: string[] = []
+    const out = await inlineHtmlResources(
+      `<link rel="stylesheet" href="css/a.css"><img src="/logo%20x.png"><img src="../../../secret.png"><img src="%2e%2e/%2e%2e/secret.png">`,
+      {
+        fileDir: `${root}/docs`,
+        folderPath: root,
+        readFileBase64: makeReader(
+          {
+            [`${root}/docs/css/a.css`]: "b{background:url(../bg.png)}",
+            [`${root}/docs/bg.png`]: "BG",
+            [`${root}/logo x.png`]: "LOGO",
+          },
+          calls
+        ),
+      }
+    )
+    expect(out).toContain(btoa("BG"))
+    expect(out).toContain(btoa("LOGO"))
+    expect(calls.some((path) => path.includes("secret"))).toBe(false)
   })
 
   it("does not read or inline resources outside the workspace root", async () => {

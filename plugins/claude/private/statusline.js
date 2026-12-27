@@ -4,9 +4,11 @@
 // tool.json `usage.path` 读取用量。会话设置里的命令：`berth tools run claude private/statusline.js`。
 //
 // 数据由 Claude Code 自己推送，不联网、不读凭证。只在输入带 `rate_limits`（Pro/Max 订阅、会话
-// 收到首个响应后）时覆盖快照，API Key / 中转会话不会把订阅额度冲掉。快照只保留 `rate_limits` 与 `model`。
+// 收到首个响应后）时覆盖快照，API Key / 中转会话不会把订阅额度冲掉。快照只保留 `rate_limits`、`model`
+// 与当时登录的账号编号（换过账号后 Berth 据此不把旧额度当成新账号的）。
 
 const SNAPSHOT = "~/.cache/berth/claude-statusline.json"
+const CONFIG = "~/.claude.json"
 // 会话的上下文上限与离自动压缩多远：会话文件里没有，`berth_sessions` 的 usage 从这里取（约定见
 // docs/agent-contracts.md）。Claude Code 的 used_percentage 以自动压缩窗口为分母，不是模型上限。
 const WINDOWS = "~/.cache/berth/context-window"
@@ -66,6 +68,12 @@ export default async function () {
         .filter((key) => key in data)
         .map((key) => [key, data[key]])
     )
+    try {
+      const { oauthAccount } = JSON.parse(await berth.fs.readText(CONFIG))
+      if (oauthAccount?.accountUuid) snapshot.account = oauthAccount.accountUuid
+    } catch {
+      // 没有就不写，额度只在本机显示。
+    }
     // 快照失败不能拖垮状态栏。
     await berth.fs.writeText(SNAPSHOT, JSON.stringify(snapshot)).catch(() => {})
   }

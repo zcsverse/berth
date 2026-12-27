@@ -19,6 +19,18 @@ parts of the source derived from that project. The RMUX source attribution
 and license texts are retained in the corresponding terminal component
 directories.
 
+The script that reads web pages (electron/page-snapshot-bundle.cjs) is taken
+unmodified from the playwright-core package of Playwright, originally developed
+at https://github.com/microsoft/playwright and distributed under the Apache
+License, Version 2.0. Copyright (c) Microsoft Corporation. Playwright contains
+code derived from the Puppeteer project
+(https://github.com/puppeteer/puppeteer), available under the same license.
+
+Word, Excel and PowerPoint files are read with office_oxide, originally
+developed at https://github.com/yfedoseev/office_oxide and distributed under
+the MIT License or the Apache License, Version 2.0, at the user's option.
+Copyright (c) 2026 Yury Fedoseev and the OfficeOxide project contributors.
+
 The built-in browser's page layer, password manager, site permissions, popup
 and certificate handling (electron/browser-src/) include material derived from Orca,
 originally developed at https://github.com/stablyai/orca and distributed under

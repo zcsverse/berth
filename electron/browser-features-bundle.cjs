@@ -3688,7 +3688,9 @@ function installBrowserSessionPermissionHandlers(sess, profileId) {
         if (!allowed || permission !== "media") {
           return allowed;
         }
-        return requestSystemMediaAccess(mediaRequest);
+        const granted = await requestSystemMediaAccess(mediaRequest);
+        if (granted) getBrowserGuestHost().onMediaGranted(webContents3);
+        return granted;
       };
       void decide().then(callback, (error) => {
         console.error("[permissions] Browser site permission failed:", error);

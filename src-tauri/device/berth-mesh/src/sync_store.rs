@@ -6,19 +6,20 @@
 //! - 数据权威文件为 `<data_dir>/hub_sync.db`（Unix 下权限严格为 `0600`）；
 //! - 每次有效写入或软删除在单个 ACID 事务内同时递增条目 `revision` 与 Hub 全局 `seq`；
 //! - 严格校验 `base_rev` 乐观锁（新建必须为 `0`），版本冲突返回 [`SyncConflict`]，绝不静默覆盖；
+//! - 大条目的正文只放块清单（[`ChunkManifest`]），内容按哈希存在 `sync_chunks`，各条目共用；没人引用的由 [`HubSyncStore::sweep_chunks`] 清掉；
 //! - [`HubSyncStore::sync_changes`] 查询路径不读取 `body` 列；[`HubSyncStore::get_item`] 命中 `if_none_match_rev` 时亦不读取 `body` 列。
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use crate::protocol::{
-    GetItemOutcome, ImportSyncItem, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader,
+    ChunkManifest, GetItemOutcome, ImportSyncItem, SyncChangesResponse, SyncConflict, SyncItem, SyncItemHeader,
     SyncKind, WriteItemOutcome, DEFAULT_SYNC_CHANGES_LIMIT, MAX_SYNC_CHANGES_LIMIT,
     MAX_SYNC_META_BYTES,
 };
@@ -32,6 +33,9 @@ pub const HUB_DATA_SUBDIR: &str = "hub";
 
 /// 状态文件名（位于 Hub 数据目录内）；目录里有它，说明这是本机 Hub 的数据目录。
 pub const HUB_STATE_FILE: &str = "hub_state.json";
+
+/// 磁盘可用空间少于它就不再收内容块（2 GB）。
+const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 单个资源 `id` 最大字节长度。
 const MAX_SYNC_ID_LEN: usize = 256;
@@ -50,6 +54,9 @@ pub enum SyncValidationError {
         /// 允许的最大字节数。
         max: usize,
     },
+    /// 分块条目的块清单不合规矩。
+    #[error("{0}")]
+    InvalidChunks(String),
 }
 
 /// Hub 轻量同步存储操作错误。
@@ -66,6 +73,7 @@ pub enum SyncStoreError {
 /// Hub 轻量同步权威存储句柄（线程安全、SQLite 持久化）。
 #[derive(Clone)]
 pub struct HubSyncStore {
+    data_dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
 }
 
@@ -82,6 +90,7 @@ impl HubSyncStore {
         fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join(HUB_SYNC_DB_FILE);
 
+        prepare_private_db(&db_path)?;
         let conn = Connection::open(&db_path)
             .map_err(|err| MeshError::Hub(format!("打开 hub_sync.db 失败: {err}")))?;
         conn.execute_batch(
@@ -111,13 +120,23 @@ impl HubSyncStore {
             );
             CREATE INDEX IF NOT EXISTS idx_sync_items_seq ON sync_items (seq);
             CREATE INDEX IF NOT EXISTS idx_sync_items_kind_seq ON sync_items (kind, seq);
+
+            CREATE TABLE IF NOT EXISTS sync_chunks (
+                hash TEXT PRIMARY KEY NOT NULL,
+                data BLOB NOT NULL,
+                used_at INTEGER NOT NULL
+            );
+
+            -- 0.45 写的 Skill、MCP 没报大小；补上后，新设备首次下载能把大的排到最后、一次一条。
+            UPDATE sync_items SET meta = json_set(meta, '$.sizeBytes', length(body))
+             WHERE kind IN ('skill', 'mcp') AND deleted = 0
+               AND json_type(meta) = 'object' AND json_type(meta, '$.sizeBytes') IS NULL;
             ",
         )
         .map_err(|err| MeshError::Hub(format!("初始化 hub_sync.db 表结构失败: {err}")))?;
 
-        enforce_owner_only_permissions(&db_path)?;
-
         Ok(Self {
+            data_dir: data_dir.to_owned(),
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -228,6 +247,8 @@ impl HubSyncStore {
             items,
             latest_seq,
             has_more,
+            can_configure: None,
+            chunks: true,
         })
     }
 
@@ -250,6 +271,64 @@ impl HubSyncStore {
             items.push(row.map_err(|err| MeshError::Hub(format!("读取条目失败: {err}")))??);
         }
         Ok(items)
+    }
+
+    /// 这些块里还没有的；已有的记一次使用，接下来写条目时它们不会刚好被清掉。
+    pub fn missing_chunks(&self, hashes: &[String]) -> Result<Vec<String>, MeshError> {
+        let mut conn = self.conn.lock().expect("hub sync store lock");
+        let tx = conn.transaction().map_err(sqlite_err("查询内容块"))?;
+        let mut missing = Vec::new();
+        for hash in hashes {
+            let known = tx
+                .execute("UPDATE sync_chunks SET used_at = ?2 WHERE hash = ?1", params![hash, unix_now_millis()])
+                .map_err(sqlite_err("查询内容块"))?;
+            if known == 0 {
+                missing.push(hash.clone());
+            }
+        }
+        tx.commit().map_err(sqlite_err("查询内容块"))?;
+        Ok(missing)
+    }
+
+    /// 磁盘还放不放得下大条目。写满了整个 Hub 都会停，所以留出余地给知识、待办这些小的。
+    pub fn has_room(&self) -> bool {
+        free_bytes(&self.data_dir).is_none_or(|free| free >= MIN_FREE_BYTES)
+    }
+
+    /// 存一块；调用方已核对过内容与哈希一致。
+    pub fn put_chunk(&self, hash: &str, stored: &[u8]) -> Result<(), MeshError> {
+        let conn = self.conn.lock().expect("hub sync store lock");
+        conn.execute(
+            "INSERT INTO sync_chunks (hash, data, used_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (hash) DO UPDATE SET used_at = excluded.used_at",
+            params![hash, stored, unix_now_millis()],
+        )
+        .map_err(sqlite_err("写入内容块"))?;
+        Ok(())
+    }
+
+    /// 取一块（压缩过的字节）。
+    pub fn get_chunk(&self, hash: &str) -> Result<Option<Vec<u8>>, MeshError> {
+        let conn = self.conn.lock().expect("hub sync store lock");
+        conn.query_row("SELECT data FROM sync_chunks WHERE hash = ?1", [hash], |row| row.get(0))
+            .optional()
+            .map_err(sqlite_err("读取内容块"))
+    }
+
+    /// 清掉没有条目引用、且 `older_than` 之前就没再用过的块；返回清掉几块。
+    /// 刚传上来、条目还没写的也没人引用，所以要留一段时间。
+    pub fn sweep_chunks(&self, older_than: Duration) -> Result<usize, MeshError> {
+        let before = unix_now_millis().saturating_sub(older_than.as_millis() as i64);
+        let conn = self.conn.lock().expect("hub sync store lock");
+        conn.execute(
+            "DELETE FROM sync_chunks WHERE used_at <= ?1 AND hash NOT IN (
+                SELECT json_extract(chunk.value, '$.hash')
+                  FROM sync_items item, json_each(item.body, '$.chunked.chunks') chunk
+                 WHERE instr(item.body, '\"chunked\"') > 0
+                   AND json_extract(chunk.value, '$.hash') IS NOT NULL)",
+            [before],
+        )
+        .map_err(sqlite_err("清理内容块"))
     }
 
     /// 按需读取单条资源完整内容；若 `if_none_match_rev` 与当前 `revision` 一致则返回 [`GetItemOutcome::NotModified`]。
@@ -360,6 +439,9 @@ impl HubSyncStore {
             }
             .into());
         }
+        if let Some(manifest) = ChunkManifest::from_body(&body).filter(|_| kind.is_bulky()) {
+            require_chunks(tx, &manifest.map_err(SyncValidationError::InvalidChunks)?)?;
+        }
         let body_raw = serde_json::to_string(&body)
             .map_err(|err| MeshError::Hub(format!("序列化 sync body 失败: {err}")))?;
 
@@ -398,6 +480,9 @@ impl HubSyncStore {
             }
         };
 
+        if kind == SyncKind::Plugin {
+            keep_previous_plugin(tx, id, Some(&body_raw))?;
+        }
         let new_seq = next_global_seq(tx)?;
         let new_rev = current_rev.saturating_add(1);
         let updated_at = unix_now_millis();
@@ -473,6 +558,9 @@ impl HubSyncStore {
             }));
         }
 
+        if kind == SyncKind::Plugin {
+            keep_previous_plugin(&tx, id, None)?;
+        }
         let new_seq = next_global_seq(&tx)?;
         let new_rev = current_rev.saturating_add(1);
         let updated_at = unix_now_millis();
@@ -507,6 +595,40 @@ impl HubSyncStore {
     }
 }
 
+/// 覆盖或删除插件前，把当前版转存为 `plugin_previous`（同一事务，只留一版）。
+/// 正文没变（只改了启用状态）或当前已是墓碑时不转存，免得把真正的上一版挤掉。
+fn keep_previous_plugin(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    new_body: Option<&str>,
+) -> Result<(), MeshError> {
+    let replaced = tx
+        .query_row(
+            "SELECT 1 FROM sync_items
+             WHERE kind = 'plugin' AND id = ?1 AND deleted = 0 AND body IS NOT ?2",
+            params![id, new_body],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(sqlite_err("检查插件当前版"))?
+        .is_some();
+    if !replaced {
+        return Ok(());
+    }
+    let seq = next_global_seq(tx)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO sync_items
+            (kind, id, revision, seq, meta, body, updated_at, updated_by, deleted)
+         SELECT 'plugin_previous', id,
+            1 + COALESCE((SELECT revision FROM sync_items WHERE kind = 'plugin_previous' AND id = ?1), 0),
+            ?2, meta, body, updated_at, updated_by, 0
+         FROM sync_items WHERE kind = 'plugin' AND id = ?1",
+        params![id, seq as i64],
+    )
+    .map_err(sqlite_err("转存插件上一版"))?;
+    Ok(())
+}
+
 fn validate_sync_id(id: &str) -> Result<(), SyncValidationError> {
     if id.is_empty() {
         return Err(SyncValidationError::InvalidId("不能为空".into()));
@@ -533,6 +655,32 @@ fn read_global_seq(tx: &rusqlite::Transaction<'_>) -> Result<u64, MeshError> {
         )
         .map_err(sqlite_err("读取 global_seq"))?;
     Ok(seq.max(0) as u64)
+}
+
+/// 目录所在磁盘的可用空间；读不到返回 `None`。
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_: &Path) -> Option<u64> {
+    None
+}
+
+/// 条目引用的块都得在，否则别的设备下载不全。缺了是服务端的临时状态（刚好被清理），客户端重传即可。
+fn require_chunks(tx: &rusqlite::Transaction<'_>, manifest: &ChunkManifest) -> Result<(), MeshError> {
+    let mut known = tx
+        .prepare("SELECT 1 FROM sync_chunks WHERE hash = ?1")
+        .map_err(|err| MeshError::Hub(format!("核对内容块失败: {err}")))?;
+    for chunk in &manifest.chunks {
+        let exists = known.exists([&chunk.hash]);
+        if !exists.map_err(|err| MeshError::Hub(format!("核对内容块失败: {err}")))? {
+            return Err(MeshError::Hub("some chunks of this item are missing; upload them again".into()));
+        }
+    }
+    Ok(())
 }
 
 fn next_global_seq(tx: &rusqlite::Transaction<'_>) -> Result<u64, MeshError> {
@@ -610,18 +758,28 @@ fn sqlite_err(context: &'static str) -> impl FnOnce(rusqlite::Error) -> MeshErro
     move |err| MeshError::Hub(format!("{context}失败: {err}"))
 }
 
-fn enforce_owner_only_permissions(path: &Path) -> Result<(), MeshError> {
+/// 打开 SQLite 前把库收紧到只有属主可读写（里面有服务商密钥等明文）。`-wal` / `-shm` 由 SQLite 按主库的
+/// 权限创建，所以主库要先于打开就以 `0600` 存在；以前按默认权限建的附属文件一并收紧。
+pub(crate) fn prepare_private_db(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            match fs::set_permissions(&file, fs::Permissions::from_mode(0o600)) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    let _ = path;
     Ok(())
 }
 
@@ -638,6 +796,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn database_and_its_side_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777
+        };
+        // 第一次打开和老库留下的宽松附属文件都要收紧。
+        for _ in 0..2 {
+            let store = HubSyncStore::open(dir.path()).unwrap();
+            for name in ["hub_sync.db", "hub_sync.db-wal", "hub_sync.db-shm"] {
+                assert_eq!(mode(name), 0o600, "{name}");
+                fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::mem::forget(store);
+        }
+    }
 
     #[test]
     fn wal_file_shrinks_back_after_a_large_write() {
@@ -818,5 +995,30 @@ mod tests {
         let after_reopen = reopened.sync_changes(0, None, None).expect("after reopen");
         assert_eq!(after_reopen.latest_seq, 4);
         assert_eq!(after_reopen.items.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_bytes(dir.path()).is_some_and(|free| free > 0));
+        assert_eq!(free_bytes(&dir.path().join("missing")), None);
+    }
+
+    /// 旧版写的 Skill 没报大小：打开时补上，版本不变，已有的设备不会重新下载。
+    #[test]
+    fn items_from_older_devices_get_a_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = SyncKind::Custom("skill".into());
+        {
+            let store = HubSyncStore::open(dir.path()).unwrap();
+            store.put_item(skill.clone(), "old", 0, json!({"name": "old"}), json!({"files": {"a": "bc"}}), "d").unwrap();
+            store.put_item(skill.clone(), "new", 0, json!({"sizeBytes": 7}), json!({}), "d").unwrap();
+        }
+        let items = HubSyncStore::open(dir.path()).unwrap().sync_changes(0, Some(skill), None).unwrap().items;
+        let size = |id: &str| items.iter().find(|item| item.id == id).unwrap().meta["sizeBytes"].clone();
+        assert!(size("old").as_u64().unwrap() > 0);
+        assert_eq!(size("new"), json!(7));
+        assert!(items.iter().all(|item| item.revision == 1));
     }
 }

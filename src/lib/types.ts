@@ -1073,6 +1073,8 @@ export interface QuickMessage {
   title: string
   content: string
   sort_order: number
+  /** 来自 Hub 而本机不能改。 */
+  read_only?: boolean
   created_at: string
   updated_at: string
 }
@@ -1248,6 +1250,7 @@ export interface WorkspaceDeltaEnvelope {
   payload: WorkspaceDelta[]
   requires_resync: boolean
   changed_paths?: string[]
+  removed_paths?: string[]
 }
 
 export interface WorkspaceStateEvent {
@@ -1258,6 +1261,7 @@ export interface WorkspaceStateEvent {
   payload: WorkspaceDelta[]
   requires_resync: boolean
   changed_paths?: string[]
+  removed_paths?: string[]
 }
 
 export interface WorkspaceSnapshotResponse {
@@ -1443,4 +1447,6 @@ export interface ModelProviderInfo {
   overlays?: ProviderOverlayInfo[]
   created_at: string
   updated_at: string
+  /** 来自 Hub 的共享条目，而本机不是管理设备：只能用，不能改。 */
+  read_only?: boolean
 }

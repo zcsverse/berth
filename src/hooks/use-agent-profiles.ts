@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect } from "react"
 import { create } from "zustand"
+import { onDataChanged, PLUGINS_TOPIC } from "@/lib/data-watch"
 import { normalizeAbsPath } from "@/lib/files/file-open-target"
 import type { AgentProfileSummary } from "@/lib/transport/launchbar"
 import type { AgentType } from "@/lib/types"
@@ -34,7 +35,7 @@ export interface UseAgentProfilesResult extends DeviceAgentProfiles {
 interface AgentProfilesStore {
   /**
    * 设备 id → 那台设备的 Agent（本机为 0）。每份只从那台设备的 `tools/` 读来；
-   * 用到时读一次，窗口回到前台、tool.json / launchbar.json 保存、设备重新连上时重读。
+   * 用到时读一次，窗口回到前台、插件从 Hub 同步后、tool.json / launchbar.json 保存、设备重新连上时重读。
    */
   byDevice: Record<number, DeviceAgentProfiles>
   reload: (device: number) => Promise<void>
@@ -184,6 +185,12 @@ function startSharedSubscription(): void {
   window.addEventListener(WORKSPACE_FILE_SAVED_EVENT, handleFileSaved)
   disposers.push(() =>
     window.removeEventListener(WORKSPACE_FILE_SAVED_EVENT, handleFileSaved)
+  )
+  disposers.push(
+    onDataChanged(
+      PLUGINS_TOPIC,
+      () => void useAgentProfilesStore.getState().reload(0)
+    )
   )
   // 设备重新连上：断线期间那台的工具可能变了，也可能上次就没读到。
   const open = new Map<number, boolean>()

@@ -30,6 +30,10 @@ export interface BoundWorkspaceRuntimeActions {
   closeFileTab: (tabId: string) => Promise<void>
   closeOtherFileTabs: (tabId: string) => Promise<void>
   closeAllFileTabs: () => Promise<void>
+  handleFilesMissing: (paths: readonly string[]) => void
+  handleFileTabMissing: (tabId: string) => void
+  clearFileTabsMissing: (paths: readonly string[]) => void
+  setResourceTabDirty: (tabId: string, isDirty: boolean) => void
   reorderFileTabs: (tabs: FileWorkspaceTab[]) => void
   openFilePreview: (
     path: string,
@@ -163,6 +167,12 @@ export function useWorkspaceRuntimeActions(options?: {
       closeOtherFileTabs: (id: string) =>
         workspaceRuntime.closeOtherFileTabs(id, deps),
       closeAllFileTabs: () => workspaceRuntime.closeAllFileTabs(deps),
+      handleFilesMissing: (paths: readonly string[]) =>
+        workspaceRuntime.handleFilesMissing(paths, deps),
+      handleFileTabMissing: (tabId: string) =>
+        workspaceRuntime.handleFileTabMissing(tabId, deps),
+      clearFileTabsMissing: workspaceRuntime.clearFileTabsMissing,
+      setResourceTabDirty: workspaceRuntime.setResourceTabDirty,
       reorderFileTabs: (tabs: FileWorkspaceTab[]) =>
         workspaceRuntime.reorderFileTabs(tabs, deps),
       openFilePreview: (path: string, options?: WorkspaceFileOpenOptions) =>

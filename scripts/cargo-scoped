@@ -13,8 +13,15 @@ scope=(systemd-run --user --scope --quiet --collect)
 # 可缓存的编译（主要是第三方依赖）由 sccache 常驻服务启动 rustc，算在服务所在的 scope 上，
 # 而服务留在第一个用到它的终端里。把它也移进自己的 scope（做法同 berth-term-os/src/scope.rs）。
 isolate_sccache() {
-  local pid
-  sccache --start-server >/dev/null 2>&1 || true # 已在运行时会报错，忽略
+  local pid fd
+  # 服务一直活着，不能带走调用者打开的文件：外面用 flock 排队时，锁会跟着它一直不放
+  (
+    for fd in /proc/"$BASHPID"/fd/*; do
+      fd="${fd##*/}"
+      if ((fd > 2)); then exec {fd}>&-; fi
+    done
+    exec sccache --start-server
+  ) >/dev/null 2>&1 || true # 已在运行时会报错，忽略
   for pid in $(pgrep -u "$UID" -x sccache); do
     # 同名的还有客户端进程，只移服务
     grep -qz '^SCCACHE_START_SERVER=1$' "/proc/$pid/environ" 2>/dev/null || continue
@@ -28,6 +35,7 @@ isolate_sccache() {
 
 if command -v systemd-run >/dev/null 2>&1 && "${scope[@]}" true >/dev/null 2>&1; then
   if [[ "${RUSTC_WRAPPER:-}" == *sccache ]]; then isolate_sccache; fi
-  exec "${scope[@]}" --unit="berth-cargo-$$" cargo "$@"
 fi
-exec cargo "$@"
+# 超过上限只断编译，不拖累别的；确实不够时用 MEMORY_MAX 调高
+export MEMORY_MAX="${MEMORY_MAX:-6G}" SCOPE_NAME=berth-cargo
+exec "$BASH" "${BASH_SOURCE[0]%/*}/capped" cargo "$@"

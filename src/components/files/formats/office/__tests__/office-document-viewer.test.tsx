@@ -822,4 +822,30 @@ describe("OfficeDocumentViewer", () => {
       expect(callIndex("office_save_document_base64")).toBe(-1)
     })
   })
+
+  it("calls onFileMissing instead of rendering error page on not_found", async () => {
+    mockCall.mockImplementation(async (cmd: string) => {
+      if (cmd === "office_list_actions") return []
+      if (cmd === "office_read_binary") {
+        throw { code: "not_found", message: "File does not exist" }
+      }
+      return null
+    })
+    const onFileMissing = vi.fn()
+    render(
+      <OfficeDocumentViewer
+        rootPath="/workspace"
+        relPath="gone.docx"
+        absolutePath="/workspace/gone.docx"
+        title="gone.docx"
+        visible
+        active
+        onFileMissing={onFileMissing}
+      />
+    )
+    await waitFor(() => {
+      expect(onFileMissing).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.queryByText("File does not exist")).toBeNull()
+  })
 })

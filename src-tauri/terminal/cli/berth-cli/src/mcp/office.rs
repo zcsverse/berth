@@ -6,21 +6,23 @@ use super::{req_str, skills};
 
 const GUIDE: &str = "office.md";
 
-/// 说明里写参数形状和最容易弄错的几条，不必先读文件；全部写法在 skill 的 `office.md`，参数不对时报错里给出。
+/// 每种改法的参数：`inspect` 的结果后面带一份（下一步多半就是改），写错时报错里也带。
+const OPS: &str = "ops, applied in order, all or nothing: set_text{path,text,format?} (text is the full new text; unchanged words keep their formatting), set_format{path,format}, insert_paragraph{afterPath?,text,heading?}, insert_table_row{tablePath,afterRow?,cells[]}, delete_node{path}, add_slide{afterSlide?,title?,body? (one string, a line per bullet)}, delete_slide{slide}, set_cell{path,value} (xlsx). Each is {op: name, ...}; format is {bold,italic,fontSizePt,color: #RRGGBB,align} for a whole paragraph. Earlier ops shift later paths: change text first, then insert, then delete from the end.";
+const SPEC: &str = "spec is {format: docx, title?, blocks: [{type: heading, level, text} | {type: paragraph, text} | {type: table, rows: string[][]}]} | {format: pptx, slides: [{title, body: string[]}]} | {format: xlsx, sheets: [{name, rows: cell[][]}]}.";
+
 pub(super) fn definition() -> Value {
     json!({
         "name": "berth_office",
-        "description": "Change an existing .docx, .pptx or .xlsx in place: only the elements you name change, everything else keeps its formatting. Prefer it over Python or XML edits for that; for just reading, or a new file with complex layout, your own tools are fine. Take element paths from `inspect`, put all changes in one `edit`: change text first, then insert, then delete from the end, since earlier ops shift later paths. Charts, comments, tracked changes, animations and merged cells: `officecli --help`.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["inspect", "read", "edit", "create"], "description": "inspect: outline with element paths; read: text and formatting; edit: apply `ops` all or nothing; create: new file from `spec`." },
-                "path": { "type": "string", "description": "The file." },
-                "targetPath": { "type": "string", "description": "read: element path from inspect, e.g. /body/p[2], /slide[1]/shape[@id=2], /sheet[Sheet1]/cell[B3]." },
-                "ops": { "type": "array", "items": { "type": "object" }, "description": "edit, in order: set_text{path,text,format?} (text is the full new text; unchanged words keep their formatting), set_format{path,format} (format: {bold,italic,fontSizePt,color: #RRGGBB,align}, whole paragraph), insert_paragraph{afterPath?,text,heading?}, insert_table_row{tablePath,afterRow?,cells[]}, delete_node{path}, add_slide{afterSlide?,title?,body? string}, delete_slide{slide}, set_cell{path,value} (xlsx only). Each is {op: name, ...}." },
-                "spec": { "type": "object", "description": "create: {format: docx, title?, blocks: [{type: heading, level, text} | {type: paragraph, text} | {type: table, rows: string[][]}]} | {format: pptx, slides: [{title, body: string[]}]} | {format: xlsx, sheets: [{name, rows: cell[][]}]}." },
-                "maxItems": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "inspect: default 200." },
-                "maxBytes": { "type": "integer", "minimum": 512, "maximum": 262144, "description": "inspect: default 32768." }
+                "action": { "type": "string", "enum": ["inspect", "read", "edit", "create"] },
+                "path": { "type": "string" },
+                "targetPath": { "type": "string", "description": "read: element path from inspect." },
+                "ops": { "type": "array", "items": { "type": "object" }, "description": "edit: all changes in one call, e.g. {op: set_text, path, text}." },
+                "spec": { "type": "object", "description": "create: {format: docx, blocks: [{type, text}]} | {format: pptx, slides: [{title, body: []}]} | {format: xlsx, sheets: [{name, rows: [[]]}]}." },
+                "maxItems": { "type": "integer", "description": "inspect: default 200." },
+                "maxBytes": { "type": "integer", "description": "inspect: default 32768." }
             },
             "required": ["action", "path"]
         }
@@ -31,9 +33,10 @@ pub(super) fn definition() -> Value {
 pub(super) async fn call(args: &Value) -> Result<String, String> {
     use berth_core::office;
 
-    fn parse<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Result<T, String> {
-        let value = args.get(key).cloned().ok_or_else(|| format!("missing required argument `{key}`"))?;
-        serde_json::from_value(value).map_err(|error| format!("invalid `{key}`: {error}.{}", skills::read_first(GUIDE)))
+    fn parse<T: serde::de::DeserializeOwned>(args: &Value, key: &str, shape: &str) -> Result<T, String> {
+        let value = args.get(key).cloned().ok_or_else(|| format!("missing required argument `{key}`. {shape}"))?;
+        serde_json::from_value(value)
+            .map_err(|error| format!("invalid `{key}`: {error}. {shape} More:{}", skills::read_first(GUIDE)))
     }
 
     let action = req_str(args, "action")?;
@@ -51,12 +54,16 @@ pub(super) async fn call(args: &Value) -> Result<String, String> {
                 office::inspect(&path, options).map(|found| json!(found))
             }
             "read" => office::read(&path, super::opt_str(&args, "targetPath").as_deref()).map(|found| json!(found)),
-            "edit" => office::edit(&path, &parse::<Vec<office::OfficeEditOp>>(&args, "ops")?).map(|done| json!(done)),
-            "create" => office::create(&path, &parse::<office::CreateSpec>(&args, "spec")?)
+            "edit" => office::edit(&path, &parse::<Vec<office::OfficeEditOp>>(&args, "ops", OPS)?).map(|done| json!(done)),
+            "create" => office::create(&path, &parse::<office::CreateSpec>(&args, "spec", SPEC)?)
                 .map(|format| json!({ "path": path, "format": format })),
             other => return Err(format!("unknown action `{other}`: use inspect, read, edit or create")),
         };
-        result.map(|value| super::pretty(&value)).map_err(|error| error.to_string())
+        let mut out = result.map(|value| super::pretty(&value)).map_err(|error| error.to_string())?;
+        if action == "inspect" {
+            out += &format!("\n\nTo change it, `edit` with {OPS}");
+        }
+        Ok(out)
     })
     .await
 }
@@ -81,7 +88,8 @@ mod tests {
         };
         let spec = json!({ "format": "docx", "title": "Doc", "blocks": [{ "type": "paragraph", "text": "Hello" }] });
         run(json!({ "action": "create", "spec": spec })).await.unwrap();
-        assert!(run(json!({ "action": "inspect" })).await.unwrap().contains("/body/p[2]"));
+        let found = run(json!({ "action": "inspect" })).await.unwrap();
+        assert!(found.contains("/body/p[2]") && found.contains("set_text{path,text"), "{found}");
 
         let good = json!({ "op": "set_text", "path": "/body/p[2]", "text": "Edited", "format": { "bold": true, "color": "#1D4ED8" } });
         run(json!({ "action": "edit", "ops": [good] })).await.unwrap();
@@ -98,7 +106,8 @@ mod tests {
 
         for (args, hint) in [
             (json!({ "action": "edit" }), "`ops`"),
-            (json!({ "action": "create", "spec": {} }), "`spec`"),
+            (json!({ "action": "edit", "ops": [{ "op": "nope" }] }), "set_text{path,text"),
+            (json!({ "action": "create", "spec": {} }), "blocks: ["),
             (json!({ "action": "delete" }), "inspect, read, edit or create"),
         ] {
             let error = run(args).await.unwrap_err();

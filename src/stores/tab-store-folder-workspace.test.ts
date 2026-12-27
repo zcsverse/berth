@@ -12,6 +12,7 @@ import {
   useAppWorkspaceStore,
 } from "./app-workspace-store"
 import type { TabItemInternal } from "./tab-store"
+import type { TerminalTab } from "@/lib/workspace/primary-tabs"
 import { useAppUiStore } from "./app-ui-store"
 import type { FolderDetail } from "@/lib/types"
 import { saveLastActiveContext } from "@/lib/workspace/last-active-context-storage"
@@ -308,19 +309,96 @@ describe("reload recovery", () => {
 })
 
 describe("folderless terminal scope", () => {
-  it("leaves the active project when switching to a folderless terminal", () => {
+  const loose = (id: string) => ({
+    ...terminalTab(1, id),
+    folderId: null,
+    isPinned: false,
+  })
+  const setup = () => {
+    const project = { ...terminalTab(1, "project"), isPinned: false }
+    const device = loose("loose")
     useAppWorkspaceStore.getState().setActiveFolderId(1)
-    const tab = {
-      ...terminalTab(1, "loose"),
-      folderId: null,
+    useTabStore.setState({
+      rawTabs: [device, project] as TabItemInternal[],
+      activeTabId: project.id,
+    })
+    const reveal = vi.fn()
+    useTabStore.getState().setSideEffects({ revealDeviceTerminal: reveal })
+    return { project, device, reveal }
+  }
+
+  it("打开和切到都在设备页面显示，不离开当前项目、不换当前终端", () => {
+    const { project, device, reveal } = setup()
+
+    useTabStore.getState().switchTab(device.id)
+    const opened = loose("opened")
+    useTabStore.getState().openTerminalTab(opened as TerminalTab)
+
+    expect(reveal.mock.calls.map(([tab]) => tab.id)).toEqual([
+      device.id,
+      opened.id,
+    ])
+    expect(useAppWorkspaceStore.getState().activeFolderId).toBe(1)
+    expect(useTabStore.getState().activeTabId).toBe(project.id)
+  })
+
+  it("关闭其他标签不关设备页面上的终端", () => {
+    const { project, device } = setup()
+    useTabStore.getState().closeOtherTabs(project.id)
+    expect(useTabStore.getState().rawTabs.map((tab) => tab.id)).toEqual([
+      device.id,
+      project.id,
+    ])
+  })
+
+  it("关闭其他标签不碰别的项目和钉住的终端", () => {
+    useAppWorkspaceStore.getState().setActiveFolderId(1)
+    const plain = (folderId: number, id: string) => ({
+      ...terminalTab(folderId, id),
       isPinned: false,
-    } as TabItemInternal
-    useTabStore.setState({ rawTabs: [tab] })
+    })
+    const keep = plain(1, "keep")
+    const pinned = terminalTab(1, "pinned")
+    const elsewhere = plain(2, "elsewhere")
+    const pinnedElsewhere = terminalTab(2, "pinned-elsewhere")
+    useTabStore.setState({
+      rawTabs: [
+        keep,
+        plain(1, "other"),
+        pinned,
+        elsewhere,
+        pinnedElsewhere,
+      ] as TabItemInternal[],
+      activeTabId: keep.id,
+    })
 
-    useTabStore.getState().switchTab(tab.id)
+    useTabStore.getState().closeOtherTabs(keep.id)
+    expect(useTabStore.getState().rawTabs.map((tab) => tab.id)).toEqual([
+      keep.id,
+      pinned.id,
+      elsewhere.id,
+      pinnedElsewhere.id,
+    ])
 
-    expect(useAppWorkspaceStore.getState().activeFolderId).toBeNull()
-    expect(useTabStore.getState().activeTabId).toBe(tab.id)
+    // 以别的项目钉过来的终端为准时，范围仍是当前项目，也不切走
+    useTabStore.getState().closeOtherTabs(pinnedElsewhere.id)
+    expect(useTabStore.getState().rawTabs.map((tab) => tab.id)).toEqual([
+      pinned.id,
+      elsewhere.id,
+      pinnedElsewhere.id,
+    ])
+    expect(useAppWorkspaceStore.getState().activeFolderId).toBe(1)
+  })
+
+  it("钉住后回到标签组，取消钉住后不再当当前终端", () => {
+    const { project, device, reveal } = setup()
+    useTabStore.getState().pinTab(device.id)
+    useTabStore.getState().switchTab(device.id)
+    expect(reveal).not.toHaveBeenCalled()
+    expect(useTabStore.getState().activeTabId).toBe(device.id)
+
+    useTabStore.getState().pinTab(device.id)
+    expect(useTabStore.getState().activeTabId).toBe(project.id)
   })
 })
 
