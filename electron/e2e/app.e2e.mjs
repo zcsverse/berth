@@ -387,8 +387,8 @@ test("berth doctor 看得到窗口：截图与刚才的操作", async () => {
   assert.ok(kinds.includes("click") && kinds.includes("command"))
 })
 
-test("切项目后全局网页 tab 失去 active 仍可见，不白屏（#13）", async () => {
-  // proj-a 记住一个普通文件 tab：切回它时全局激活文件变成 main.ts，网页 tab 只是「可见」
+test("切项目后回到那边上次看的文件，网页 tab 还在，点一下照常显示（#13）", async () => {
+  // proj-a 上次看的是 main.ts
   await selectProject(projA)
   await page.getByText("main.ts", { exact: true }).first().click()
   await selectProject(projB)
@@ -417,6 +417,13 @@ test("切项目后全局网页 tab 失去 active 仍可见，不白屏（#13）"
   assert.equal(opened.visible, true)
 
   await selectProject(projA)
+  const tab = (name) => page.getByRole("tab", { name })
+  assert.equal(await tab("main.ts").getAttribute("aria-selected"), "true")
+  await page.getByText("export const x").waitFor()
+  assert.equal((await guests())[0].visible, false)
+
+  await tab("E2E Page").click()
+  await page.waitForTimeout(500)
   const [view] = await guests()
   assert.equal(view.visible, true)
   assert.ok(view.width > 0)
@@ -456,7 +463,7 @@ test("网页贴住面板；地址历史与弹窗盖在网页上，网页照常�
 
   // 反复开关：旧做法有概率漏掉让位，弹窗被网页盖住
   for (let i = 0; i < 5; i++) {
-    await page.getByRole("button", { name: "Save to Sources" }).click()
+    await page.keyboard.press("Control+Space")
     const dialog = page.getByRole("dialog")
     await dialog.waitFor()
     await page.waitForTimeout(200)
@@ -1051,7 +1058,7 @@ test("设置里改 Agent 说明：看得到默认，写进共享目录，恢复�
   const read = (name) => readFileSync(join(guides, name), "utf8")
 
   await page.getByRole("button", { name: "Every session" }).click()
-  await page.getByText("You are in a terminal inside Berth").waitFor()
+  await page.getByText("你在 Berth 的终端里").waitFor()
   await page.getByLabel("Every session, my text").fill("Answer in French.")
   await page.getByRole("button", { name: "Save", exact: true }).click()
   await page.getByRole("button", { name: "Every session Edited" }).waitFor()
@@ -1059,7 +1066,7 @@ test("设置里改 Agent 说明：看得到默认，写进共享目录，恢复�
 
   await page.getByRole("button", { name: "berth_office" }).click()
   const office = page.getByLabel("berth_office, my text")
-  assert.match(await office.inputValue(), /^Change an existing/)
+  assert.match(await office.inputValue(), /^修改已有的 Word/)
   await office.fill("Only when I ask.")
   await page.getByRole("button", { name: "Save", exact: true }).click()
   await page.getByRole("button", { name: "berth_office Edited" }).waitFor()
