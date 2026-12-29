@@ -787,7 +787,6 @@ export default {
       // codex-acp 把 session/new 的 mcpServers 交给 Codex（2.12.0 实测 stdio MCP 可调用）。
       delegation: true,
       // Codex 按审批策略只对越界操作请求确认，不是每个工具调用都问。
-      approvesAllTools: false,
       // codex-acp 的 model 配置项的值就是模型 id。
       modelOption: ctx.provider && model ? model : undefined,
     }

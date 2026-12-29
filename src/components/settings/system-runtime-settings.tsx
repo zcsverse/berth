@@ -26,6 +26,7 @@ import {
 } from "@/lib/api"
 import type { AvailableTerminalShells, TerminalShellOption } from "@/lib/types"
 import { toErrorMessage } from "@/lib/app-error"
+import { isImeKey } from "@/lib/utils"
 
 const TERMINAL_SHELL_OPTION_SYSTEM = "system"
 const TERMINAL_SHELL_OPTION_CUSTOM = "custom"
@@ -326,7 +327,7 @@ export function SystemRuntimeSettings() {
             disabled={savingGlobalDir}
             onChange={(event) => setGlobalDefaultDirInput(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !isImeKey(event)) {
                 event.preventDefault()
                 void saveGlobalDefaultDir()
               }

@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use berth_control_proto::{
     ErrorKind, FileOpenParams, FileOpenResult, FileOpenState, FileOpenWaitResult,
-    KnowledgeDigestParams, MeshDialParams, ProjectAddParams,
+    MeshDialParams, ProjectAddParams,
     ProjectEntry, ProjectListParams, ProjectScope, RpcRequest,
 };
 use berth_project_core::service::catalog::{list_catalog, CatalogScope};
@@ -168,22 +168,6 @@ pub fn agent_changed(context: &ControlContext) -> HandlerResult {
         crate::event_bridge::emit_event(&deps.emitter, AGENT_CHANGED_EVENT, ());
     }
     Ok(serde_json::json!({}))
-}
-
-/// `knowledge.digest`：项目族的 Agent 会话摘要，供整理知识库；只读。
-pub async fn knowledge_digest(
-    request: &RpcRequest,
-    context: &ControlContext,
-) -> HandlerResult {
-    let params: KnowledgeDigestParams = decode_params(request)?;
-    let Some(deps) = context.deps.as_ref() else {
-        return Err(internal("knowledge.digest requires runtime dependencies"));
-    };
-    let result = crate::knowledge::digest::digest(&deps.db.conn, params)
-        .await
-        .map_err(app_error_to_kind)?;
-    serde_json::to_value(result)
-        .map_err(|error| internal(format!("failed to encode knowledge.digest: {error}")))
 }
 
 /// `project.list`：scope=open 取当前打开，scope=all 取全部注册项目。

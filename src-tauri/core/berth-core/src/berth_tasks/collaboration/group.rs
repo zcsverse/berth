@@ -67,6 +67,12 @@ pub fn read(root: &Path, params: &Value) -> Result<Value, String> {
                     member.bodies.len().checked_sub(1),
                 ) {
                     row["bodies"][last]["agent"] = json!(joined.agent);
+                    row["bodies"][last]["model"] = joined
+                        .provider
+                        .and_then(|(_, model)| model)
+                        .map(Value::from)
+                        .or_else(|| joined.inputs.get("model").filter(|model| model.is_string()).cloned())
+                        .unwrap_or(Value::Null);
                 }
                 for (index, body) in member.bodies.iter().enumerate() {
                     row["bodies"][index]["sessionId"] = json!(group::bound_session_in(

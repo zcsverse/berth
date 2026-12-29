@@ -26,10 +26,12 @@ export interface BaseWorkspaceTab {
   /** 用户手动设为「在所有项目中显示」的文件；打开时就是全局的不带。 */
   pinnedByUser?: boolean
   /**
-   * 文件 tab 在哪个项目打开（null = 无项目）；非全局 tab 只在这里显示，与文件
-   * 归属（folderId）无关。缺省时按归属显示（旧数据）。
+   * tab 在哪个项目打开（null = 无项目）。不属于任何项目的文件、「仅在本项目显示」的页面按它显示；
+   * 属于某个项目的文件不看它。
    */
   openedInFolderId?: number | null
+  /** 用户在别的项目里点开过：显示在这些项目（null = 无项目），不再按归属。缺省按归属。 */
+  shownInFolderIds?: readonly (number | null)[]
 }
 
 export interface TextFileWorkspaceTab extends BaseWorkspaceTab {
@@ -123,14 +125,6 @@ export interface BrowserWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
-/** Hub 共享笔记阅读/编辑面板（全局 Tab，按 noteId 复用；新建时 noteId 为 null）。 */
-export interface HubNoteWorkspaceTab extends BaseWorkspaceTab {
-  kind: "hub-note"
-  noteId: string | null
-  path: null
-  readonly: true
-}
-
 /** 个人待办直接编辑面板（全局 Tab，按 todoId 复用）。 */
 export interface TodoWorkspaceTab extends BaseWorkspaceTab {
   kind: "todo"
@@ -139,12 +133,28 @@ export interface TodoWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
-/** 全局 ACP 对话线程面板（全局 Tab，按 threadName 复用，支持多条并行线程）。 */
+/** 待办日历（单实例）。 */
+export interface TodoCalendarWorkspaceTab extends BaseWorkspaceTab {
+  kind: "todo-calendar"
+  path: null
+  readonly: true
+}
+
+export const TODO_CALENDAR_TAB_ID = "todo-calendar"
+
+/** 群组对话（全局 Tab，每个群一个，按 threadName 复用）。 */
 export interface ThreadWorkspaceTab extends BaseWorkspaceTab {
   kind: "thread"
   threadName: string
-  /** 归属的专家 id（专家专属会话时带入，便于空会话期锁定专家与历史过滤）。 */
-  expertId?: string | null
+  path: null
+  readonly: true
+}
+
+/** 专家对话：默认在辅助面板，全程只有这一个标签，换专家、换会话都在里面切换。 */
+export interface ExpertChatWorkspaceTab extends BaseWorkspaceTab {
+  kind: "expert-chat"
+  threadName: string
+  expertId: string
   path: null
   readonly: true
 }
@@ -157,11 +167,8 @@ export interface ExpertWorkspaceTab extends BaseWorkspaceTab {
   readonly: true
 }
 
+export const EXPERT_CHAT_TAB_ID = "expert-chat"
 export const BROWSER_TAB_PREFIX = "browser:"
-
-export function buildHubNoteTabId(noteId: string | null): string {
-  return noteId ? `hub-note:${noteId}` : "hub-note:new"
-}
 
 export function buildTodoTabId(todoId: string): string {
   return `todo:${todoId}`
@@ -200,12 +207,13 @@ export type FileWorkspaceTab =
   | PluginPageWorkspaceTab
   | DevicesWorkspaceTab
   | BrowserWorkspaceTab
-  | HubNoteWorkspaceTab
   | TodoWorkspaceTab
+  | TodoCalendarWorkspaceTab
   | ThreadWorkspaceTab
+  | ExpertChatWorkspaceTab
   | ExpertWorkspaceTab
 
-/** 打开时就是全局的（网页、待办、知识库原件…），不是用户手动固定的。 */
+/** 打开时就是全局的（网页、待办…），不是用户手动固定的。 */
 export function isBornGlobalTab(
   tab: Pick<BaseWorkspaceTab, "lifetime" | "pinnedByUser">
 ): boolean {

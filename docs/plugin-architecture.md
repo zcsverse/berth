@@ -59,7 +59,7 @@
 
 ### 2.3 版本规则
 
-- 每个命名空间单独编主版本：`files@1`、`knowledge@1`……
+- 每个命名空间单独编主版本：`files@1`、`agent@1`……
 - 同一主版本内只允许：新增方法、新增可选参数、新增返回字段、新增错误 reason 之外的提示信息。
   不允许：删除、改名、改语义、把可选改成必填、收窄返回值。
 - 不兼容的改动只能出新主版本 `files@2`。宿主为 `files@1` 保留转换层，至少保留到之后
@@ -115,7 +115,6 @@
 | `process` | 脚本 | `process` | 运行程序（交互 / 捕获输出）、`which`、pid、进程存活 |
 | `fs` | 脚本 | `fs` | 本机任意路径读写（Agent 插件写会话配置用） |
 | `files` | 两者 | `project.files` | 项目内文件：读、写、列、监听变化、在工作区打开 |
-| `knowledge` | 两者 | `knowledge` | 知识库搜索、记想法；脚本里读写「来源」主题：`findSource` / `addSource` / `listSources` / `getSource` / `updateSource` / `deleteSource`（只认这个主题，改删带版本）；原件用 `filesDir` / `fileLink`（本机资料目录与 `berth://file/` 链接） |
 | `agent` | 两者 | `agent` | 把内容作为引用交给当前 Agent（用户确认后发送） |
 | `storage` | 两者 | 无 | 插件自己的数据（`$BERTH_HOME/state/<id>/`）：键值 `get` / `set` / `remove`；一条一个文件的 `entries` / `putEntry` / `removeEntry`；页面另有 `onChange` |
 | `scripts` | 页面 | 无 | 运行本包脚本，拿返回值 |
@@ -134,7 +133,7 @@
 | `command` | 标题、脚本 | `command.run` | 命令面板 |
 | `view` | 标题、图标、位置；`script`（第 1 层）或 `page`（第 2 层）二选一 | `view.render`（第 1 层） | 侧栏 / 标签页入口、加载与错误态、刷新、执行动作（§4.1） |
 | `editor` | 后缀、页面、可选「新建」项与 `embed` | `editor.externalChange`、`editor.drop`、`editor.render` | 读写文件、保存、脏标记、外部修改、新建菜单、Markdown 嵌入（§4.2） |
-| `selectionAction` | `id`、标题、图标、脚本 | 默认导出函数收 `{ text, locale }` | 划词胶囊菜单按钮、原生结果面板、复制、跳转插件设置与取消中断 |
+| `selectionAction` | `id`、标题、图标、脚本 | 默认导出函数收 `{ text, locale }` | 划词胶囊菜单按钮、内置浏览器网页的右键菜单项、原生结果面板、复制、跳转插件设置与取消中断 |
 | `install` | 程序名、路径、版本参数、更新来源；包内安装脚本 | — | 一键安装 / 更新 |
 | `guide` | 包内 `usage.md` | — | `berth tools list` / `berth tools show` |
 | `settings` | 声明式 `fields`（可选 `script` / `storageKey` / `actions`）与/或自定义 `page`（包内 HTML） | — | 设置 → 工具页的配置表单、自定义设置页、数据持久化（`storage.json`） |
@@ -272,7 +271,7 @@ tool.json 的两个顶层键，都可省略：
 
 ## 5. 权限
 
-`process`、`fs`、`project.files`、`knowledge`、`agent`、`network`（脚本的 `http`、页面联网；默认 CSP 禁止）。
+`process`、`fs`、`project.files`、`agent`、`network`（脚本的 `http`、页面联网；默认 CSP 禁止）。
 - 安装 / 启用时列给用户；新版本申请了新权限，更新时再确认一次。
 - 未申请的调用一律回 `denied`。官方插件同样声明，不走后门。
 - 权限名只增不改。
@@ -303,6 +302,7 @@ tool.json 的两个顶层键，都可省略：
 
 | 日期 | 改动 |
 |---|---|
+| 2026-12-28 | 删除命名空间 `knowledge@1` 与同名权限：Berth 不再有知识库。`requires` 里还写着它的插件装不上新版，去掉即可 |
 | 2026-12-25 | 删除 `preview` 接入点（`watch/1`）：Office 文件由内置查看器打开；已装插件里的声明会被忽略并在 `tools check` 报出。清掉早已不提供的 `devices@1` 说明 |
 | 2026-10-25 | 初版：第一批命名空间 @1，接入点 identity / agent / command / view / editor / preview / extract / install / guide |
 | 2026-10-26 | process@1 加 `open`（常驻程序逐行对话）；fs@1 加 `mkdir`、`readText` 的 `tailBytes`；`ProviderModel` 加 `endpoint` |

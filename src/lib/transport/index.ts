@@ -119,16 +119,22 @@ export function connectDevice(deviceId: number): void {
 }
 
 /**
- * 本机界面自身的状态：参数里虽然带着对方的身份（如对方终端的 tab），也只在本机读写，不按参数路由。
+ * 只属于本机的调用：参数里虽然带着对方的身份，也不按参数路由。
+ * 一是本机界面自身的状态（如对方终端的 tab）；二是答复本机宿主的提问——答案里常有别的设备上的文件，
+ * 发给那台设备就没人收，本机宿主会一直等到超时。
  */
-const LOCAL_STATE_COMMANDS = new Set(["list_primary_tabs", "save_primary_tabs"])
+const LOCAL_COMMANDS = new Set([
+  "list_primary_tabs",
+  "save_primary_tabs",
+  "content_query_complete",
+  "workspace_open_file_handoff",
+])
 
 /** 指向对方的调用发给那台设备（见 `./device`），其余照旧走本机。 */
 export function withDeviceRouting(base: Transport): Transport {
   return {
     async call(command, args, options) {
-      if (LOCAL_STATE_COMMANDS.has(command))
-        return base.call(command, args, options)
+      if (LOCAL_COMMANDS.has(command)) return base.call(command, args, options)
       // 无已注册/已连接远端设备且未显式指定目标设备时，走本机零拷贝快路径跳过参数扫描。
       if (!options?.device && !hasRemoteDevices())
         return base.call(command, args, options)

@@ -29,11 +29,26 @@ type MarkdownLinkProps = ComponentProps<"a"> & {
   node?: unknown
 }
 
-/** 路径形状的标签只显示文件名（带行号），完整路径在 title 里；有空格的是人写的文字，原样保留。 */
+/**
+ * 路径形状的标签只显示文件名（带行号、页码），完整路径在 title 里；
+ * 有空格又不是从 `/`、`~/` 写起的是人写的文字，原样保留。
+ */
 function shortPathLabel(label: string): string {
-  return /\s/.test(label)
+  return /\s/.test(label) && !/^~?\//.test(label)
     ? label
-    : (label.split(/[\\/]/).filter(Boolean).pop() ?? label)
+    : (label.split(/[\\/]/).filter(Boolean).pop() ?? label).replace(
+        /#page=(\d+)$/i,
+        " p.$1"
+      )
+}
+
+/** 中文路径在 href 里是转义过的，给人看时还原。 */
+function readableHref(href: string): string {
+  try {
+    return decodeURI(href)
+  } catch {
+    return href
+  }
 }
 
 /** Flatten a markdown link's children to plain text (used as the badge label). */
@@ -60,9 +75,9 @@ function nodeText(children: ReactNode): string {
  * node, so it must be injected after rehype-sanitize (which would strip an
  * element/attribute added upstream in a remark/rehype plugin).
  */
-// 与 live preview 的链接一致：正文色 + 细下划线，悬停转主题色。
+// 对话里能点的（链接、文件、页码）都用链接色，正文不上色。
 const LINK_CLASS =
-  "wrap-anywhere text-foreground underline decoration-1 underline-offset-[0.15em] hover:text-primary"
+  "wrap-anywhere text-link underline decoration-1 underline-offset-[0.15em] hover:text-primary"
 
 export function MarkdownLink({
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -150,7 +165,7 @@ export function MarkdownLink({
       refType: "file",
       id: href,
       label: shortPathLabel(nodeText(children) || href),
-      uri: href,
+      uri: readableHref(href),
       meta: { fileKind: "file" },
     }
     return (
@@ -158,11 +173,11 @@ export function MarkdownLink({
         <button
           type="button"
           data-resource-kind="file"
-          title={href}
+          title={readableHref(href)}
           onClick={handleClick}
           className="inline-flex max-w-full -translate-y-[1.5px] cursor-pointer appearance-none items-center align-middle leading-none hover:opacity-80"
         >
-          <ReferenceBadge data={fileData} />
+          <ReferenceBadge data={fileData} className="text-link" />
         </button>
         {linkSafety.renderModal ? linkSafety.renderModal(modalProps) : null}
       </>

@@ -4,16 +4,7 @@ const crypto = require("node:crypto")
 const fs = require("node:fs")
 const path = require("node:path")
 const querystring = require("node:querystring")
-const {
-  DEFAULT_IMAGE_MAX_BYTES,
-  DEFAULT_IMAGE_TIMEOUT_MS,
-  isBlockedPrivateHost,
-  validateImageFetchUrl,
-  decodeDataImageUrl,
-  fetchImageWithSession,
-  buildExtractArticleScript,
-  readResponseBufferWithLimit,
-} = require("./article-extractor.cjs")
+const { buildExtractArticleScript } = require("./article-extractor-bundle.cjs")
 const { PageError, connectPage } = require("./browser-frames.cjs")
 const {
   flatTree,
@@ -112,6 +103,7 @@ const PASSIVE_ACTIONS = new Set([
   "attach_guest",
   "sleep",
   "theme_selection",
+  "selection_actions",
 ])
 
 // Agent / CLI 控制面最小动作白名单（禁止 eval / bounds / devtools）
@@ -125,8 +117,6 @@ const CONTROL_ACTIONS = new Set([
   "stop",
   "nav_state",
   "snapshot",
-  "extract_article",
-  "fetch_image",
   "console",
   "click",
   "fill",
@@ -149,6 +139,7 @@ const UNMOUNTED_ACTIONS = new Set([
   "console",
   "attach_guest",
   "list_guests",
+  "selection_actions",
 ])
 
 // 截图与输入要求网页正在出画面（Agent 的动作另由 activeAutomationOps 判断）
@@ -157,7 +148,6 @@ const PAINTED_ACTIONS = new Set(["screenshot", "mouse", "input"])
 // 页面弹着原生对话框时，在页面里执行的脚本全部卡住，这些动作要先 handle_dialog
 const PAGE_SCRIPT_ACTIONS = new Set([
   "snapshot",
-  "extract_article",
   "click",
   "fill",
   "press_key",
@@ -513,6 +503,56 @@ function destroyView(view) {
 }
 
 /**
+ * 流式读取响应体并严格限制最大字节数，避免无 Content-Length 时将超大响应无界读入内存。
+ * 超过 limitBytes 立即取消 reader 并中止请求。
+ */
+async function readResponseBufferWithLimit(response, limitBytes, controller) {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader()
+    const chunks = []
+    let totalBytes = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value || value.byteLength === 0) continue
+        totalBytes += value.byteLength
+        if (totalBytes > limitBytes) {
+          try {
+            await reader.cancel()
+          } catch {}
+          controller.abort()
+          return {
+            ok: false,
+            error: `File exceeds max size (${totalBytes} > ${limitBytes} bytes)`,
+          }
+        }
+        chunks.push(
+          Buffer.isBuffer(value)
+            ? value
+            : Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+        )
+      }
+    } finally {
+      try {
+        reader.releaseLock?.()
+      } catch {}
+    }
+    return { ok: true, buffer: Buffer.concat(chunks, totalBytes) }
+  }
+
+  // 兼容未暴露 ReadableStream 的自定义/Mock Response
+  const rawBuf = Buffer.from(await response.arrayBuffer())
+  if (rawBuf.length > limitBytes) {
+    return {
+      ok: false,
+      error: `File exceeds max size (${rawBuf.length} > ${limitBytes} bytes)`,
+    }
+  }
+  return { ok: true, buffer: rawBuf }
+}
+
+/**
  * 创建内置浏览器管理器。网页是主窗口里的 `<webview>`：本模块决定何时要、何时不要，
  * 由渲染端固定层（src/components/browser/browser-guest-layer.tsx）建出并贴到面板上。
  * 严格实现 electron/contracts.d.ts 中的 BrowserManagerApi。
@@ -556,6 +596,8 @@ function createBrowserManager({
   let nextAgentTabSeq = 1
   let nextDownloadSeq = 1
   let activeSelectionColor = ""
+  // 右键菜单里的划词动作；由界面按启用的插件整份下发（`selection_actions`），这里不改
+  let selectionActions = []
   let sleepSweepTimer = null
   let sweeping = false
 
@@ -958,8 +1000,8 @@ function createBrowserManager({
     entry.settleMount?.(new Error("Browser tab was closed"))
   }
 
-  /** 系统原生右键菜单；网页开出的小窗口也用它。 */
-  const installContextMenu = (wc, onNavigated) => {
+  /** 系统原生右键菜单；网页开出的小窗口也用它，但那里没有界面放划词结果，不给 `tabId`。 */
+  const installContextMenu = (wc, onNavigated, tabId = null) => {
     wc.on?.("context-menu", (_event, params) => {
       Menu.buildFromTemplate(
         buildBrowserContextMenu({
@@ -973,6 +1015,18 @@ function createBrowserManager({
             onNavigated()
           },
           writeText: (text) => void clipboard.writeText(text),
+          selectionActions: tabId ? selectionActions : [],
+          // `<webview>` 的右键坐标（内嵌框里的也是）已经是主窗口坐标，不用再加网页的位置
+          runSelectionAction: (key, text) =>
+            emitEvent("browser://selection-action", {
+              tabId,
+              key,
+              text,
+              x: params.x,
+              y: params.y,
+              url: wc.getURL(),
+              title: wc.getTitle?.() ?? "",
+            }),
         })
       ).popup({
         window: getWindow(),
@@ -1070,7 +1124,7 @@ function createBrowserManager({
       if (entry.consoleLogs.length > MAX_CONSOLE_LOGS) entry.consoleLogs.shift()
     })
 
-    installContextMenu(wc, () => emitNavState(entry))
+    installContextMenu(wc, () => emitNavState(entry), entry.tabId)
 
     entry.settleMount?.()
   }
@@ -1543,7 +1597,6 @@ function createBrowserManager({
       if (media && read.tree) {
         const at = articles.push({ frame: id, url: read.url, markdown: "" })
         const script = buildExtractArticleScript({
-          includeCleanHtml: false,
           maxTextChars: MAX_ARTICLE_CHARS,
         })
         // 正文提取失败或太慢时结构仍然完整
@@ -2042,7 +2095,6 @@ function createBrowserManager({
       caller === "cli" ||
       caller === "plugin" ||
       act === "snapshot" ||
-      act === "extract_article" ||
       act === "eval" ||
       act === "click" ||
       act === "fill" ||
@@ -2072,6 +2124,17 @@ function createBrowserManager({
           attachGuest(entry, wc)
           return { attached: true }
         }
+        case "selection_actions":
+          selectionActions = (
+            Array.isArray(args.actions) ? args.actions : []
+          ).filter(
+            (item) =>
+              item?.key &&
+              item.title &&
+              typeof item.key === "string" &&
+              typeof item.title === "string"
+          )
+          return { ok: true }
         case "list_guests":
           return {
             guests: Array.from(tabs.values())
@@ -2319,38 +2382,6 @@ function createBrowserManager({
         case "snapshot": {
           const entry = await ensureAwake(requireTab(args.tabId))
           return await readPage(entry, args)
-        }
-        case "extract_article": {
-          const entry = await ensureAwake(requireTab(args.tabId))
-          const script = buildExtractArticleScript({
-            includeCleanHtml: args.includeCleanHtml,
-            maxTextChars: args.maxTextChars,
-          })
-          const extracted = await withTimeout(
-            entry.view.webContents.executeJavaScript(script, true),
-            args.timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
-            "browser extract_article"
-          )
-          return {
-            ...(extracted && typeof extracted === "object" ? extracted : {}),
-            tabId: entry.tabId,
-            navigationRevision: entry.navigationRevision,
-          }
-        }
-        case "fetch_image": {
-          const entry = await ensureAwake(requireTab(args.tabId))
-          const wc = entry.view.webContents
-          const targetSession = wc.session || browserSession
-          const currentPageUrl = wc.getURL?.() || entry.url
-          return await fetchImageWithSession({
-            session: targetSession,
-            url: args.url,
-            referer: currentPageUrl,
-            maxBytes: args.maxBytes,
-            timeoutMs: args.timeoutMs,
-            allowTempFile: Boolean(args.allowTempFile),
-            preferTempFile: Boolean(args.preferTempFile),
-          })
         }
         case "click":
         case "fill": {
@@ -2857,8 +2888,6 @@ function createBrowserManager({
 module.exports = {
   DEFAULT_PARTITION,
   DEFAULT_AUTO_SLEEP_MS,
-  DEFAULT_IMAGE_MAX_BYTES,
-  DEFAULT_IMAGE_TIMEOUT_MS,
   DEFAULT_DIRTY_EXEMPTION_INITIAL_BACKOFF_MS,
   DEFAULT_DIRTY_EXEMPTION_MAX_BACKOFF_MS,
   DEFAULT_STREAM_BACKPRESSURE_BYTES,
@@ -2868,10 +2897,6 @@ module.exports = {
   parseKeyCombo,
   checkUploadFiles,
   isHostExcluded,
-  isBlockedPrivateHost,
-  validateImageFetchUrl,
-  decodeDataImageUrl,
-  fetchImageWithSession,
-  buildExtractArticleScript,
+  readResponseBufferWithLimit,
   createBrowserManager,
 }

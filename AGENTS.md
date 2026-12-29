@@ -66,7 +66,6 @@
 - 注释用简体中文。
 - 在 `~/Project/berth-dev`（dev 分支）改；`~/Project/berth`（main）只合并发布。
 - 不擅自新建 worktree；没有对应方向就直接在 berth-dev 改。
-- 知识库只在用户指定时读写，不主动写笔记。
 - 发布流程：`docs/releasing/workflow.md`。
 
 ## 修问题

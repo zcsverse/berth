@@ -78,7 +78,6 @@ test("show, addPage, update and remove round-trip; ids cannot escape", async () 
     { url: "https://a.test", content: "# A\nbody" },
     { url: "https://b.test", content: "B" },
   ])
-  assert.equal(await records.pageFor(d, "https://b.test"), "B")
   await assert.rejects(records.show(d, "../config.json"))
   await records.remove(d, id)
   await assert.rejects(records.show(d, id), { reason: "not-found" })

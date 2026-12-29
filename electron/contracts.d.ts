@@ -292,54 +292,22 @@ export interface BrowserPageElement {
   disabled?: true
 }
 
-/** 内置浏览器正文提取图片项 */
-export interface BrowserArticleImage {
-  src: string
-  alt: string
-  caption?: string
+/** 内置浏览器 `selection_actions` action 的参数：网页右键菜单里、选中文字时才有的动作。 */
+export interface BrowserSelectionActions {
+  actions: { key: string; title: string }[]
 }
 
-/** 内置浏览器正文提取轻量目录项（H1-H3，最多 40 项） */
-export interface BrowserArticleOutlineItem {
-  label: string
-  level: number
-  line: number
-}
-
-/** 内置浏览器 `extract_article` action 返回结果 */
-export interface BrowserExtractedArticle {
+/** `browser://selection-action` 事件：用户在网页右键菜单里点了其中一项。 */
+export interface BrowserSelectionActionEvent {
   tabId: string
+  key: string
+  text: string
+  /** 右键的位置，主窗口坐标。 */
+  x: number
+  y: number
   url: string
-  canonicalUrl: string | null
-  navigationRevision: number
   title: string
-  author: string | null
-  published: string | null
-  siteName: string | null
-  capturedAt: string
-  markdown: string
-  cleanHtml?: string
-  images: BrowserArticleImage[]
-  outline: BrowserArticleOutlineItem[]
-  selection: string | null
-  textLength: number
 }
-
-/** 内置浏览器 `fetch_image` action 返回结果 */
-export type BrowserFetchImageResult =
-  | {
-      ok: true
-      contentType: string
-      base64?: string
-      /** 当调用方启用 allowTempFile / preferTempFile 且图片落盘时返回临时文件路径（0600 权限，调用方负责读取并删除） */
-      tempPath?: string
-      byteLength: number
-      finalUrl?: string
-    }
-  | {
-      ok: false
-      error: string
-    }
 
 /** Agent D 导出给 Agent B 的内置浏览器插槽接口（electron/browser-manager.cjs） */
 export interface BrowserManagerApi {

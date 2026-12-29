@@ -12,15 +12,15 @@ const readerTypes: WorkspaceTabType[] = [
   "plugin-page",
   "devices",
   "browser",
-  "hub-note",
   "todo",
+  "todo-calendar",
   "thread",
   "expert",
   "conversation",
   "global",
 ]
 
-const sessionTypes: WorkspaceTabType[] = ["terminal"]
+const sessionTypes: WorkspaceTabType[] = ["terminal", "expert-chat"]
 
 describe("workspace tab registry", () => {
   it("keeps every registered reader and global surface in the main workspace by default", () => {
@@ -29,7 +29,7 @@ describe("workspace tab registry", () => {
     }
   })
 
-  it("keeps terminal surfaces on the right by default", () => {
+  it("keeps terminals and expert conversations on the right by default", () => {
     for (const type of sessionTypes) {
       expect(workspaceTabDefinition(type).defaultPane).toBe("conversation")
     }

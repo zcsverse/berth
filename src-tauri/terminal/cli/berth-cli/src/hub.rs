@@ -94,12 +94,12 @@ pub(crate) enum HubCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 盘点或一次性导入本机知识和个人待办到已加入的 Hub（绝不删改原文件）。
+    /// 盘点或一次性导入本机旧的个人待办文件到已加入的 Hub（绝不删改原文件）。
     ImportLocal {
         /// 仅盘点并输出报告，不执行任何 Hub 写入。
         #[arg(long)]
         dry_run: bool,
-        /// 确认将扫描范围内的知识和个人待办发布到当前 Hub；未指定时只盘点。
+        /// 确认将扫描范围内的个人待办发布到当前 Hub；未指定时只盘点。
         #[arg(long, conflicts_with = "dry_run")]
         confirm: bool,
         /// 本机 Berth 数据目录（默认使用当前实例数据目录，含入网凭据与同步缓存）。

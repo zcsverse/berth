@@ -1,4 +1,8 @@
-import type { DeliveryState, GroupEvent } from "@/lib/agent/berth-group"
+import {
+  GROUP_USER,
+  type DeliveryState,
+  type GroupEvent,
+} from "@/lib/agent/berth-group"
 
 /** 专家的状态点：要你处理，或正在干活；空闲不显示。 */
 export type MemberStatus = "attention" | "working"
@@ -61,4 +65,29 @@ export function delegationProgress(
     )
     return { state: legacy ? "delivered" : "working" }
   }
+}
+
+/**
+ * 用户发的每条消息 → 收件人，键是要显示的那条的 seq。
+ * 一次发给多人时账本里每人一条，幂等键是 `<批次>:<收件人>`；同一批只留第一条，收件人合在一起。
+ */
+export function userMessageBatches(events: readonly GroupEvent[]) {
+  const recipients = new Map<number, string[]>()
+  const firstOf = new Map<string, number>()
+  for (const event of events) {
+    if (event.kind !== "message" || event.author !== GROUP_USER) continue
+    const key = event.idempotency_key
+    const batch =
+      event.to && key?.endsWith(`:${event.to}`)
+        ? key.slice(0, -event.to.length - 1)
+        : null
+    const first = batch === null ? undefined : firstOf.get(batch)
+    if (first !== undefined) {
+      recipients.get(first)?.push(event.to as string)
+      continue
+    }
+    if (batch !== null) firstOf.set(batch, event.seq)
+    recipients.set(event.seq, event.to ? [event.to] : [])
+  }
+  return recipients
 }

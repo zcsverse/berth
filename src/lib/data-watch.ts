@@ -15,8 +15,8 @@ export const pluginTopic = (plugin: string) => `plugin:${plugin}`
 export const PLUGINS_TOPIC = "plugins"
 /** 本机的专家、提示词、Skill、MCP 与 Hub 对齐后有变化，或共享状态变了。 */
 export const EXPERTS_TOPIC = "experts"
-/** 哪些知识库原件没传到 Hub 有变化。 */
-export const KNOWLEDGE_FILES_TOPIC = "knowledge-files"
+/** 专家记忆有变化：这台设备上写的，或从别的设备同步来的。 */
+export const EXPERT_MEMORY_TOPIC = pluginTopic("berth-memory")
 export const PERSONAL_TODOS_TOPIC = "personal:todos"
 export const GLOBAL_THREADS_TOPIC = "global:threads"
 

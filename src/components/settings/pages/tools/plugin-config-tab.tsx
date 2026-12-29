@@ -41,7 +41,7 @@ import {
   type ToolAssetDetail,
 } from "@/lib/transport/tool-assets"
 import type { PageHost } from "@/lib/plugins/plugin-page"
-import { Card, InstallStatus, resolveLocalized } from "./shared"
+import { Card, resolveLocalized } from "./shared"
 
 const PluginPageFrame = lazy(() =>
   import("@/components/plugins/plugin-page-frame").then((m) => ({
@@ -514,7 +514,7 @@ function DeclarativeSettingsSection({
 }
 
 /** 通用插件持久化存储管理器（`$BERTH_HOME/state/<id>/storage.json`）。 */
-function PluginStorageCard({
+export function PluginStorageCard({
   pluginId,
   initialDirectory,
   initialFiles,
@@ -825,13 +825,17 @@ function PluginStorageCard({
   )
 }
 
-/** 插件配置标签页：整合程序状态、声明式配置、自定义设置页与通用 storage 管理。 */
+/** 插件有没有可以在界面里改的配置。 */
+export function hasPluginConfig(detail: ToolAssetDetail): boolean {
+  const spec = detail.settings
+  return !!spec?.page || !!spec?.fields.length || !!spec?.actions.length
+}
+
+/** 插件配置标签页：声明式配置与插件自带的设置页。 */
 export function PluginConfigTab({ detail }: { detail: ToolAssetDetail }) {
-  const t = useTranslations("ToolsSettings")
   const locale = useLocale()
   const spec = detail.settings
   const pluginId = detail.summary.id
-  const hasProgram = detail.summary.contributes.includes("install")
 
   const customPageHost = useMemo<PageHost | null>(() => {
     if (!spec?.page) return null
@@ -849,50 +853,29 @@ export function PluginConfigTab({ detail }: { detail: ToolAssetDetail }) {
     }
   }, [detail.summary.permissions, locale, pluginId, spec?.page])
 
-  const hasStructuredConfig =
-    !!spec?.page ||
-    (spec?.fields.length ?? 0) > 0 ||
-    (spec?.actions.length ?? 0) > 0
-
   return (
-    <div className="space-y-4">
-      {hasProgram ? <InstallStatus key={pluginId} toolId={pluginId} /> : null}
-
-      {spec?.page && customPageHost ? (
-        <Card title={t("configCustomPageTitle")}>
-          <div className="h-[420px] overflow-hidden rounded-md border">
-            <Suspense
-              fallback={
-                <div className="flex h-full items-center justify-center text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                </div>
-              }
-            >
-              <PluginPageFrame
-                page={spec.page}
-                host={customPageHost}
-                title={detail.summary.name}
-              />
-            </Suspense>
-          </div>
-        </Card>
-      ) : null}
-
+    <div className="space-y-3">
       {spec && (spec.fields.length > 0 || spec.actions.length > 0) ? (
         <DeclarativeSettingsSection pluginId={pluginId} spec={spec} />
       ) : null}
 
-      {!hasStructuredConfig && !hasProgram ? (
-        <p className="rounded-md border border-dashed px-3 py-2.5 text-xs text-muted-foreground">
-          {t("configEmpty")}
-        </p>
+      {spec?.page && customPageHost ? (
+        <div className="h-[420px] overflow-hidden rounded-lg border">
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <PluginPageFrame
+              page={spec.page}
+              host={customPageHost}
+              title={detail.summary.name}
+            />
+          </Suspense>
+        </div>
       ) : null}
-
-      <PluginStorageCard
-        pluginId={pluginId}
-        initialDirectory={detail.stateDirectory}
-        initialFiles={detail.stateFiles}
-      />
     </div>
   )
 }

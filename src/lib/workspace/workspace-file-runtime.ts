@@ -147,6 +147,8 @@ export interface WorkspaceFileOpenOptions {
   readonly?: boolean
   lifetime?: "global" | "project"
   format?: "text" | "json" | "toml" | "yaml"
+  /** 新标签显示在哪些项目，见 `BaseWorkspaceTab.shownInFolderIds` */
+  shownInFolderIds?: readonly (number | null)[]
 }
 
 export interface WorkspaceFileRuntime {
@@ -485,6 +487,9 @@ export function createWorkspaceFileRuntime(): WorkspaceFileRuntime {
         options?.format
       ),
       openedInFolderId: context.scope,
+      ...(options?.shownInFolderIds
+        ? { shownInFolderIds: options.shownInFolderIds }
+        : {}),
     }
     const decision = decideLoad(seed, options?.reload === true, context)
     if (decision.kind === "skip") {

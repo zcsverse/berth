@@ -91,7 +91,6 @@
       "guide": "Every session",
       "todos": "Todos, terminals and spaces",
       "devices": "Other devices",
-      "knowledge": "Knowledge base",
       "office": "Word, PowerPoint and Excel",
       "doctor": "Checking Berth",
       "sessions": "Past sessions"
@@ -748,7 +747,6 @@
         "changes": "Changes",
         "group": "Group",
         "tasks": "To-dos",
-        "memory": "Memory",
         "collaboration": "Collaboration",
         "terminal": "Terminal"
       },
@@ -769,9 +767,9 @@
       "meshHubUnavailable": "Hub unavailable",
       "meshJoin": "Join",
       "meshSync": "Sync",
-      "meshImport": "Import notes & to-dos",
-      "meshImportConfirm": "Share {notes} notes from all local spaces and {todos} personal to-dos with members of {hub}? Local files: {size}. Originals will be kept.",
-      "meshImportLocalConfirm": "Import {notes} notes and {todos} personal todos from all spaces on this device into the local library? {size} of local files; originals are kept.",
+      "meshImport": "Import old to-dos",
+      "meshImportConfirm": "Share {todos} personal to-dos with members of {hub}? Local files: {size}. Originals will be kept.",
+      "meshImportLocalConfirm": "Import {todos} personal to-dos on this device? {size} of local files; originals are kept.",
       "meshImportResult": "Imported: {created} · Already present: {skipped} · Excluded: {excluded}",
       "meshLeave": "Leave",
       "meshLeaveMissing": "The text of {count} notes or to-dos hasn't synced to this device yet, so they won't be kept locally after leaving. Leave anyway?",
@@ -911,7 +909,6 @@
         "project": "This project",
         "browser": "Web pages",
         "todo": "To-dos",
-        "hub-note": "Knowledge",
         "thread": "Conversations",
         "expert": "Experts",
         "devices": "Devices",
@@ -1832,11 +1829,11 @@
         "pageOf": "{current} of {total}"
       },
       "linkSafety": {
-        "pullingSource": "Fetching the source from {device}",
         "cancel": "Cancel",
-        "errorSourceDeviceUnknown": "The device holding this source isn't in your device list.",
         "errorCannotOpen": "Cannot open local file",
         "errorNoWorkspace": "No workspace folder is currently active.",
+        "errorNotFound": "{path} wasn't found",
+        "errorAmbiguous": "Several files match",
         "errorFailedOpen": "Failed to open local file",
         "errorFailedLink": "Failed to open link",
         "errorUnsupportedLinkProtocol": "This link protocol is not supported."
@@ -2237,24 +2234,20 @@
     }
   },
   "ExpertsSettings": {
-    "title": "Experts",
     "changedElsewhere": "Changed elsewhere since you started editing. Revert your changes first.",
     "notSynced": "{id} is not synced to the Hub: {reason}",
     "loading": "Loading experts…",
-    "empty": "No experts yet. Create one with \"+\" above.",
-    "select": "Select an expert on the left to edit it.",
     "create": "New",
     "newIdPlaceholder": "new expert id",
     "deleteConfirm": "Delete expert {id}? Its prompt file is kept.",
     "save": "Save",
-    "revert": "Discard changes",
+    "revert": "Discard",
     "delete": "Delete",
     "name": "Name",
-    "avatar": "Avatar",
-    "avatarClear": "No avatar (show the Agent icon)",
+    "icon": "Icon",
+    "iconDefault": "Default icon",
     "prompt": "Prompt",
     "invalid": "Expert file could not be parsed: {error}",
-    "skillCount": "{count, plural, one {# skill} other {# skills}}",
     "kinds": {
       "skills": "Skills",
       "mcp": "MCP",
@@ -2264,26 +2257,42 @@
     "missing": "Not on this device; skipped at launch",
     "usedBy": "{count, plural, =0 {used by no expert} one {used by # expert} other {used by # experts}}",
     "promptShared": "Shared with {names}; edits apply to them too",
-    "promptPlaceholder": "This expert's prompt (Markdown), saved to the file shown above",
     "noMatch": "No matches",
-    "pickAsset": "Click a name to see its details",
-    "noDetail": "No description file",
     "memory": {
-      "title": "Expert memory",
-      "hint": "This expert's own memory, shared across projects and agents. Agents see the list at launch and read an entry when they need it. Project facts belong in the knowledge base, not here.",
-      "empty": "No memories yet",
-      "create": "New memory",
+      "title": "Memory",
+      "create": "New",
       "seed": "preset",
       "name": "Name",
       "namePlaceholder": "lowercase-with-dashes",
       "description": "Description",
-      "descriptionPlaceholder": "One line: agents decide whether to read it from this",
       "body": "Content",
       "save": "Save",
       "delete": "Delete",
       "deleteConfirm": "Delete memory {name}?",
       "override": "Make it mine",
-      "seedHint": "Presets are read-only. Your copy takes over, and the preset stays."
+      "cancel": "Cancel"
+    },
+    "abilities": "Abilities",
+    "shared": "Shared on mesh",
+    "chat": "Chat",
+    "more": "More",
+    "openFile": "Open file",
+    "duplicate": "Duplicate",
+    "dirty": "Unsaved changes",
+    "add": "Add",
+    "remove": "Remove",
+    "run": {
+      "title": "Default run settings",
+      "agent": "Agent",
+      "agentDefault": "{name} (default)",
+      "default": "Default ({name})",
+      "directory": "Directory",
+      "followProject": "Follow current project",
+      "home": "Home directory",
+      "other": "Other directory…",
+      "applyTo": "Apply to",
+      "allDevices": "All devices",
+      "thisDevice": "This device only"
     },
     "issues": {
       "no-name": "Expert name is required",
@@ -2417,11 +2426,9 @@
     "loading": "Loading tools…",
     "empty": "No plugins installed",
     "selectTool": "Select a tool to see what it does.",
-    "noContributions": "contributes nothing",
     "enabled": "Enabled",
     "disabledBadge": "Disabled",
     "unexpectedResponse": "The tool asset service returned an unexpected response.",
-    "capabilityCount": "{count, plural, one {# capability} other {# capabilities}}",
     "issueCount": "{count, plural, one {# issue} other {# issues}}",
     "providesNothing": "This tool doesn't plug into Berth anywhere, so enabling it has no effect.",
     "points": {
@@ -2436,7 +2443,6 @@
       "view": "Provides {count, plural, one {# custom view} other {# custom views}} in Berth",
       "editor": "Handles editing and rendering for {exts} files",
       "selectionAction": "Adds quick actions to the text selection menu",
-      "settings": "Provides structured settings form or custom settings page",
       "guide": "Provides usage instructions for agents"
     },
     "permissions": {
@@ -2446,7 +2452,6 @@
       "fs": "Read and write paths on the local filesystem",
       "projectFiles": "Read and write files in the active workspace project",
       "tasks": "Read and manage project tasks",
-      "knowledge": "Search and write knowledge base content",
       "agent": "Attach content or references to the active agent terminal",
       "network": "Make outbound HTTP requests or load remote images"
     },
@@ -2469,14 +2474,8 @@
     "groupTools": "Tools",
     "checkUpdates": "Check for updates",
     "statusMissing": "Not installed",
-    "statusBroken": "Fails to run",
-    "statusInstalled": "Installed",
     "statusUpdate": "Update to {version}",
     "launchTitle": "Launch",
-    "launchDisabled": "Plugin disabled",
-    "openLaunchbar": "Open launch bar",
-    "agentGuideOn": "Agents started from Berth can look up this tool when they need it, and read the usage below with `berth tools show {id}`.",
-    "agentGuideOff": "Disabled: agents cannot use this tool.",
     "packageDir": "Plugin directory",
     "contributes": "Contribution points",
     "shelfMissing": "This agent's program was not found, so launching will fail.",
@@ -2502,7 +2501,6 @@
     "tabDevelop": "Develop",
     "capabilitiesTitle": "Provides in Berth",
     "goModelProviders": "Model providers",
-    "agentGuideAgent": "This guide is given to the agent when it starts.",
     "openPackageDir": "Open folder",
     "openManifest": "Open tool.json",
     "dangerTitle": "Remove plugin",
@@ -2550,20 +2548,17 @@
     "repoDirectInstallAction": "Install",
     "repoSourceDiffHint": "Installed from a different source",
     "tabConfig": "Configure",
+    "updateTo": "Update to {version}",
+    "sourceRepo": "Local source",
     "updatePackage": "Update plugin",
     "updatingPackage": "Updating…",
     "packageUpdated": "Updated plugin {name}",
-    "enginesLabel": "Berth {range}",
     "homepage": "Homepage",
-    "viewsTitle": "Contributed views",
     "viewSidebar": "Sidebar",
     "viewTab": "Tab",
-    "editorsTitle": "Contributed file editors",
-    "editorEmbedBadge": "Markdown embed",
     "skillsTitle": "Bundled agent skills",
     "configTitle": "Plugin settings",
     "configLoading": "Loading plugin settings…",
-    "configEmpty": "This plugin does not declare structured settings fields. You can still inspect or edit its persistent storage below.",
     "configSaved": "Saved setting {key}",
     "configCleared": "Cleared setting {key}",
     "configSave": "Save",
@@ -2574,7 +2569,6 @@
     "configActionsTitle": "Quick actions",
     "configActionRunning": "Running…",
     "configActionResult": "Action output",
-    "configCustomPageTitle": "Plugin settings page",
     "storageTitle": "Persistent data & storage (storage.json)",
     "storageDirLabel": "Data folder",
     "openStateDir": "Open data folder",
@@ -2653,12 +2647,10 @@
   "BerthTasks": {
     "group": {
       "focus": {
-        "search": "Search Agents…"
+        "search": "Search experts"
       },
       "members": {
-        "newExpert": "New expert",
-        "noAgent": "No agent chosen",
-        "editExpert": "Edit expert"
+        "newExpert": "New expert"
       },
       "permission": {
         "waiting": "{member} is waiting for your approval",
@@ -2667,19 +2659,14 @@
       "acp": {
         "stop": "Stop"
       },
-      "memberSettings": {
+      "defaults": {
+        "button": "Default Agent",
+        "title": "Used by experts without their own setup",
         "agent": "Agent",
-        "apply": "Apply",
-        "runtimeTitle": "Runtime",
-        "sourceGlobal": "Global",
-        "sourceLocal": "Local",
-        "scopeGlobal": "Global default",
-        "scopeLocal": "Local override",
-        "clearLocal": "Reset local",
-        "defaultTarget": "Default directory",
-        "targetGlobalDefault": "Global default",
-        "targetProject": "Project",
-        "targetLocalPath": "Local path"
+        "directory": "Directory",
+        "followProject": "Current project",
+        "home": "Home directory",
+        "apply": "Apply"
       }
     },
     "threads": {
@@ -2688,13 +2675,13 @@
       "history": "Sessions",
       "newSession": "New session",
       "newGroup": "New group",
-      "configureExpert": "Configure",
+      "configureExpert": "Expert settings",
       "actions": "Actions",
       "rename": "Rename",
       "delete": "Delete",
       "status": {
         "running": "Running",
-        "permission": "Waiting for approval",
+        "permission": "Needs approval",
         "error": "Error",
         "idle": "Idle"
       },
@@ -2704,10 +2691,29 @@
         "reject": "Reject",
         "defaultTool": "Permission required"
       },
-      "stepGroup": {
-        "running": "Working…",
-        "completed": "{count, plural, one {# step} other {# steps}}",
-        "filesChanged": "{count, plural, one {# file} other {# files}}"
+      "turn": {
+        "thinking": "Thinking",
+        "separator": ", ",
+        "seconds": "{seconds}s",
+        "minutes": "{minutes}m {seconds}s",
+        "failed": "Failed",
+        "open": "Open {path}",
+        "count": {
+          "read": "Read {count, plural, one {# file} other {# files}}",
+          "search": "Searched {count, plural, one {# time} other {# times}}",
+          "fetch": "Fetched {count, plural, one {# page} other {# pages}}",
+          "tool": "Used {count, plural, one {# tool} other {# tools}}"
+        },
+        "step": {
+          "read": "Read {name}",
+          "edit": "Edit {name}",
+          "delete": "Delete {name}"
+        },
+        "live": {
+          "read": "Reading {name}",
+          "edit": "Editing {name}",
+          "delete": "Deleting {name}"
+        }
       },
       "composer": {
         "inputLabel": "Message",
@@ -2715,19 +2721,35 @@
         "model": "Model",
         "applyModel": "Apply",
         "directory": "Directory",
-        "globalDefault": "Global default",
+        "globalDefault": "Default directory",
         "stop": "Stop",
         "send": "Send"
-      }
+      },
+      "recent": "Recent",
+      "otherExperts": "Other experts",
+      "addExpert": "Add expert",
+      "removeMember": "Remove from group",
+      "to": "To",
+      "sentTo": "To {names}",
+      "everyone": "Everyone",
+      "pickRecipients": "Choose experts",
+      "removeRecipient": "Don't send to {name}",
+      "listSeparator": ", ",
+      "copy": "Copy",
+      "edit": "Edit",
+      "expand": "Show more",
+      "collapse": "Show less",
+      "redo": "Ask again",
+      "retry": "Retry",
+      "switchAgent": "Switch Agent"
     },
     "todo": {
       "today": "Today",
-      "scheduled": "Scheduled",
-      "all": "All",
+      "scheduled": "Calendar",
+      "noDate": "No date",
       "quickAddPlaceholder": "New to-do",
       "overdue": "Overdue",
       "recurring": "Recurring",
-      "completed": "Completed ({count})",
       "due": "Date",
       "dueToday": "Today",
       "tomorrow": "Tomorrow",
@@ -2784,7 +2806,9 @@
       "localDevice": "This device",
       "openTerminal": "Open terminal",
       "stopRun": "Stop",
-      "remove": "Delete"
+      "remove": "Delete",
+      "search": "Search",
+      "closeSearch": "Close search"
     }
   },
   "WorkspaceCommands": {
@@ -2876,9 +2900,9 @@
       "title": "Open group",
       "description": "Show the space group chat"
     },
-    "open_memory": {
-      "title": "Open memory",
-      "description": "Show the knowledge base"
+    "search_todos": {
+      "title": "Search to-dos",
+      "description": "Find to-dos by title or content"
     },
     "switch_session": {
       "title": "Switch session",
@@ -3070,22 +3094,6 @@
     "remoteInputPlaceholder": "Type into page…",
     "remoteSendEnter": "Send & Enter",
     "remoteBackspace": "Backspace",
-    "saveToSource": "Save to Sources",
-    "saveSourceTitle": "Save to Sources",
-    "saveSourceFolder": "Folder",
-    "saveSourceFolderPlaceholder": "e.g. Learning/Sources",
-    "saveSourceDownloadImages": "Download images",
-    "saveSourceArchiveOriginal": "Save offline original",
-    "saveSourceCancel": "Cancel",
-    "saveSourceSubmit": "Save",
-    "saveSourceClose": "Close",
-    "saveSourcePageChanged": "Page changed during capture; save aborted.",
-    "saveSourceUnchanged": "Already up to date; no duplicate created.",
-    "saveSourceConflict": "An existing note for this URL has changed.",
-    "saveSourceSaveAsNew": "Save as New",
-    "saveSourceUpdateExisting": "Update Existing",
-    "saveSourcePartial": "Saved with warnings.",
-    "saveSourceImagesSummary": "Images: {succeeded} / {total}",
     "passwords": {
       "savePassword": "Save password",
       "updatePassword": "Update password",
@@ -3236,22 +3244,5 @@
       "tooLarge": "This Office document exceeds the safe size limit.",
       "conflict": "This document changed on disk. Reload before saving."
     }
-  },
-  "HubSync": {
-    "offline": "Offline",
-    "readonly": "Read-only",
-    "refresh": "Refresh",
-    "reload": "Reload",
-    "delete": "Delete",
-    "search": "Search",
-    "closeSearch": "Close Search",
-    "newNote": "New Note",
-    "openArticle": "Open Article",
-    "conflict": "Version conflict (v{rev})",
-    "stale": "Updated remotely",
-    "deletedRemotely": "Deleted remotely",
-    "titlePlaceholder": "Title",
-    "folder": "Folder",
-    "searchPlaceholder": "Filter"
   }
 }

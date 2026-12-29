@@ -189,11 +189,12 @@ Agent 不支持 ACP 就不能当成员；终端里的 Agent 不进对话。Berth
 
 **对话与目录**：只有全局一处（`<数据目录>/global/threads`），不分项目；代码里一个对话叫一个群。每个对话有 `cwd`（缺省 `$HOME`），
 存在 `groups.json` 的条目里，只经 `group.rs` 的 settings 读写。成员名 = 专家 id，同一对话不重复；会话 = 专家 × 对话，适配器在 `cwd` 运行。
-专家用哪个 Agent / 服务商 / 模型取本机 `experts.local.json`，没有再取 `$BERTH_HOME/experts/<id>.json` 的 `runtime`；
-给还不在对话里的专家发消息时按它入群，没配置就报错。改了 `cwd`，成员下一条消息在新目录开新会话，旧会话保留。
+专家用哪个 Agent / 服务商 / 模型取本机 `experts.local.json`，没有再取 `$BERTH_HOME/experts/<id>.json` 的 `runtime`，
+都没配 Agent 就用这台设备的默认（见 `expert-runtime.md`「专家即成员」）；给还不在对话里的专家发消息时按它入群，那个 Agent 不可用就报错、什么都不发。改了 `cwd`，成员下一条消息在新目录开新会话，旧会话保留。
 定时待办用单独的 `routine-<待办 id>`，不列进对话列表。
 
-**收件人**：用户指定了成员（单聊、回复某成员）就发给它；正文里有 `@everyone` 发给所有在群成员；否则只记进群。GUI 输入框照 OpenMausBot 的 @：打 `@` 从在群成员、还没进群的专家与 `@everyone` 里选，正文 @ 了成员就只发给被 @ 的（由输入框换算成收件人，后端不解析正文的 @名字）；显示名重名又没从列表选的拒发；@ 了还没进群的专家照发（后端按配置让它入群），它没选 Agent 的拒发。
+**收件人**：`group.post` 的 `to` 是一个名字或名字数组，每人一条；没给时，回复某成员就发给它，正文里有 `@everyone` 发给所有在群成员，
+否则只记进群。GUI 里专家对话固定发给那位专家，群组在输入框上方选收件人。
 不从正文解析 `@成员`。
 
 **插件入口**：`tool.json` 声明 `contributes.agent.acp: true`（群页据此列出能进群的 Agent），`launch.js` 导出钩子 `acp(ctx)`，`ctx` 与 `launch` 同一份（没有 `hookCommand`、启动栏 `args`），返回：
@@ -204,7 +205,6 @@ Agent 不支持 ACP 就不能当成员；终端里的 Agent 不进对话。Berth
 | `env` | 追加给适配器进程的环境（服务商、隔离目录、包装脚本） |
 | `sessionMeta` | 每次 `session/new` / `load` / `resume` 原样放进 `_meta`；缺省不带 |
 | `delegation` | 能否接收委托（运行时经 `mcpServers` 挂 Berth 的 stdio MCP）。**缺省 false**：stdio MCP 是 ACP 必备能力，initialize 里没有开关，适配器收下却不转交时无从得知 |
-| `approvesAllTools` | 每个工具调用都先经 `session/request_permission`；缺省 false，群页在该成员处写明「工具调用不经审批」 |
 | `modelOption` | `ctx.provider` + 选中模型在会话 model 配置项（`configOptions` 里 category 为 `model`）中的值；缺省不给 |
 
 版本门槛、适配器缺失由插件在 `acp()` 里自查并抛错，运行时把错误原文显示为「该 Agent 不可用」。
@@ -233,8 +233,15 @@ load 期间重放的 update 不写账本。只有 -32002 才新建会话并在�
 
 **通信**：
 
-- 运行时 → GUI：一轮里的 update 归一后追加写运行时目录下该群的 live 文件（每轮开头截断，最多每 100 ms 刷一次），
-  再发 `agent.changed` 唤醒（同样节流），GUI 按偏移续读；回答完成后整段写进群账本。
+- 运行时 → GUI：每来一条 update 就重写该成员的 live 文件（`acp/<群>/<成员>.live.json`：`ask` 提问、`lines` 步骤、
+  `text` 到目前的回答），宿主监视目录、最多攒 500 ms 推一次，GUI 重读并匀开逐字显示；回答完成后整段写进群账本、删掉 live 文件。
+- 步骤 `steps`：每个工具调用一条，`tool_call_update` 按 id 合并。`text` 原标题，`at` 发生在回答文字的哪个位置（UTF-16，
+  界面按它把步骤插回文字里），`kind` 为 ACP 工具类型，`path` 第一个位置（工作目录内为相对路径），`ms` 用时，失败标 `error`；
+  `output` 输出末尾约 4000 字节（取自文本内容或 `_meta.terminal_output`，成功的读 / 改不留），
+  `diff` / `added` / `removed` 改动片段（最多 120 行）与增删行数。用命令改的文件适配器不报，看不出改动。
+  回答事件另带 `root`（工作目录）与 `ms`。
+- 适配器报一轮失败（如模型请求失败）：在 `agent_message_chunk` 上带 `_meta.berth.error: true`，正文是原因。运行时记成
+  `turn_failed`（界面显示原因与「重试」），之前说出的半段另存一条，带 `partial: true`，不算这一轮的回答。
 - GUI / CLI → 运行时：发消息、审批应答、取消都追加进群账本，再经 `kick` socket 叫醒运行时；运行时从上次偏移读新增行。
   没有 kick socket 的平台退回周期重读。
 

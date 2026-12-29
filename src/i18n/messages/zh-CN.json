@@ -91,7 +91,6 @@
       "guide": "每次会话",
       "todos": "待办、终端与空间",
       "devices": "其他设备",
-      "knowledge": "知识库",
       "office": "Word、PPT、Excel",
       "doctor": "检查 Berth",
       "sessions": "以前的会话"
@@ -748,7 +747,6 @@
         "changes": "变更",
         "group": "群组",
         "tasks": "待办",
-        "memory": "记忆",
         "collaboration": "协同",
         "terminal": "终端"
       },
@@ -769,9 +767,9 @@
       "meshHubUnavailable": "守望节点不可用",
       "meshJoin": "入网",
       "meshSync": "同步",
-      "meshImport": "导入知识和待办",
-      "meshImportConfirm": "将本机所有空间的 {notes} 篇知识和 {todos} 条个人待办共享给 {hub} 的组网成员？本地文件共 {size}，保留原文件。",
-      "meshImportLocalConfirm": "将本机所有空间的 {notes} 篇知识和 {todos} 条个人待办导入本机知识库？本地文件共 {size}，保留原文件。",
+      "meshImport": "导入旧待办",
+      "meshImportConfirm": "将本机的 {todos} 条个人待办共享给 {hub} 的组网成员？本地文件共 {size}，保留原文件。",
+      "meshImportLocalConfirm": "导入本机的 {todos} 条个人待办？本地文件共 {size}，保留原文件。",
       "meshImportResult": "已导入 {created} · 已有 {skipped} · 已排除 {excluded}",
       "meshLeave": "退出",
       "meshLeaveMissing": "还有 {count} 条知识或待办的正文没同步到本机，退出后本机不会保留它们。仍要退出？",
@@ -911,7 +909,6 @@
         "project": "当前项目",
         "browser": "网页",
         "todo": "待办",
-        "hub-note": "知识",
         "thread": "对话",
         "expert": "专家",
         "devices": "设备",
@@ -1832,11 +1829,11 @@
         "pageOf": "{current} / {total}"
       },
       "linkSafety": {
-        "pullingSource": "正在从 {device} 取原件",
         "cancel": "取消",
-        "errorSourceDeviceUnknown": "原件所在设备不在设备列表里。",
         "errorCannotOpen": "无法打开本地文件",
         "errorNoWorkspace": "当前没有活跃的工作区文件夹。",
+        "errorNotFound": "没有找到 {path}",
+        "errorAmbiguous": "有多个同名文件",
         "errorFailedOpen": "打开本地文件失败",
         "errorFailedLink": "打开链接失败",
         "errorUnsupportedLinkProtocol": "不支持该链接协议。"
@@ -2237,24 +2234,20 @@
     }
   },
   "ExpertsSettings": {
-    "title": "专家",
     "changedElsewhere": "已在别处修改，先撤销这里的修改",
     "notSynced": "{id} 没有同步到 Hub：{reason}",
     "loading": "加载专家中…",
-    "empty": "还没有专家，点上方「+」新建。",
-    "select": "选择左侧的专家进行装配。",
     "create": "新建",
     "newIdPlaceholder": "新专家 id",
     "deleteConfirm": "删除专家 {id}？提示词文件保留。",
     "save": "保存",
-    "revert": "撤销修改",
+    "revert": "撤销",
     "delete": "删除",
     "name": "名称",
-    "avatar": "头像",
-    "avatarClear": "不用头像（显示 Agent 图标）",
+    "icon": "图标",
+    "iconDefault": "默认图标",
     "prompt": "提示词",
     "invalid": "专家文件无法解析：{error}",
-    "skillCount": "{count} 个 Skill",
     "kinds": {
       "skills": "Skills",
       "mcp": "MCP",
@@ -2264,26 +2257,42 @@
     "missing": "本机没有，启动时跳过",
     "usedBy": "{count, plural, =0 {没有专家在用} other {# 个专家在用}}",
     "promptShared": "与 {names} 共用，改动对它们同样生效",
-    "promptPlaceholder": "这个专家的提示词（Markdown），保存后写入左侧显示的文件",
     "noMatch": "没有匹配项",
-    "pickAsset": "点左侧名字查看详情",
-    "noDetail": "没有说明文件",
     "memory": {
-      "title": "专家记忆",
-      "hint": "这个专家自己的记忆，跨项目、跨 Agent 共用。Agent 启动时看到这份列表，需要时读正文。项目相关的内容放知识库，不放这里。",
-      "empty": "还没有记忆",
-      "create": "新建记忆",
+      "title": "记忆",
+      "create": "新建",
       "seed": "预置",
       "name": "名字",
       "namePlaceholder": "小写字母加短横线",
       "description": "描述",
-      "descriptionPlaceholder": "一行，Agent 靠它判断要不要读这条",
       "body": "正文",
       "save": "保存",
       "delete": "删除",
       "deleteConfirm": "删除记忆 {name}？",
       "override": "复制为我的记忆",
-      "seedHint": "预置记忆只读。你的副本会优先生效，预置的保留。"
+      "cancel": "取消"
+    },
+    "abilities": "能力",
+    "shared": "组网共用",
+    "chat": "对话",
+    "more": "更多",
+    "openFile": "打开文件",
+    "duplicate": "复制一份",
+    "dirty": "有未保存的修改",
+    "add": "添加",
+    "remove": "移除",
+    "run": {
+      "title": "默认运行设置",
+      "agent": "Agent",
+      "agentDefault": "{name}（默认）",
+      "default": "默认（{name}）",
+      "directory": "目录",
+      "followProject": "跟随当前项目",
+      "home": "主目录",
+      "other": "其他目录…",
+      "applyTo": "应用到",
+      "allDevices": "所有设备",
+      "thisDevice": "只有这台设备"
     },
     "issues": {
       "no-name": "专家名不能为空",
@@ -2417,11 +2426,9 @@
     "loading": "正在加载工具…",
     "empty": "未安装插件",
     "selectTool": "选择一个工具查看它能做什么。",
-    "noContributions": "未接入任何位置",
     "enabled": "启用",
     "disabledBadge": "已停用",
     "unexpectedResponse": "工具资产服务返回了意外结果。",
-    "capabilityCount": "{count} 项能力",
     "issueCount": "{count} 个问题",
     "providesNothing": "这个工具没有接入 Berth 的任何位置，启用后也不会有效果。",
     "points": {
@@ -2436,7 +2443,6 @@
       "view": "在 Berth 界面中提供 {count} 个自定义视图",
       "editor": "接管 {exts} 文件的编辑与渲染",
       "selectionAction": "在划词菜单中添加快捷操作",
-      "settings": "提供可视化插件配置表单或设置页",
       "guide": "向 Agent 提供工具使用说明"
     },
     "permissions": {
@@ -2446,7 +2452,6 @@
       "fs": "读写本机文件系统路径",
       "projectFiles": "读写当前工作区项目文件",
       "tasks": "读取与管理项目任务",
-      "knowledge": "检索与写入知识库内容",
       "agent": "向当前 Agent 会话发送内容或附件",
       "network": "发起网络 HTTP 请求或加载外部图片"
     },
@@ -2469,14 +2474,8 @@
     "groupTools": "工具",
     "checkUpdates": "检查更新",
     "statusMissing": "未安装",
-    "statusBroken": "无法运行",
-    "statusInstalled": "已安装",
     "statusUpdate": "可更新到 {version}",
     "launchTitle": "启动",
-    "launchDisabled": "插件已停用",
-    "openLaunchbar": "打开启动栏",
-    "agentGuideOn": "经 Berth 启动的 Agent 需要时会查到这个工具，并用 `berth tools show {id}` 读取下面的用法。",
-    "agentGuideOff": "已停用：Agent 不能使用这个工具。",
     "packageDir": "插件目录",
     "contributes": "接入点",
     "shelfMissing": "未检测到这个 Agent 的程序，启动会失败。",
@@ -2502,7 +2501,6 @@
     "tabDevelop": "开发",
     "capabilitiesTitle": "在 Berth 中提供",
     "goModelProviders": "模型服务商",
-    "agentGuideAgent": "启动这个 Agent 时，下面的说明会交给它。",
     "openPackageDir": "打开目录",
     "openManifest": "打开 tool.json",
     "dangerTitle": "移除插件",
@@ -2550,20 +2548,17 @@
     "repoDirectInstallAction": "直接安装",
     "repoSourceDiffHint": "已从其他来源安装",
     "tabConfig": "配置",
+    "updateTo": "更新到 {version}",
+    "sourceRepo": "本地源码",
     "updatePackage": "更新插件",
     "updatingPackage": "更新中…",
     "packageUpdated": "已更新插件 {name}",
-    "enginesLabel": "兼容 Berth {range}",
     "homepage": "主页",
-    "viewsTitle": "提供的视图",
     "viewSidebar": "侧栏",
     "viewTab": "标签页",
-    "editorsTitle": "接管的文件编辑器",
-    "editorEmbedBadge": "支持 Markdown 嵌入",
     "skillsTitle": "自带 Agent 技能（Skills）",
     "configTitle": "插件配置",
     "configLoading": "正在读取插件配置…",
-    "configEmpty": "该插件未声明结构化配置项。你仍可在下方查看或编辑它的持久化存储数据。",
     "configSaved": "已保存配置 {key}",
     "configCleared": "已清除配置 {key}",
     "configSave": "保存",
@@ -2574,7 +2569,6 @@
     "configActionsTitle": "快捷操作",
     "configActionRunning": "执行中…",
     "configActionResult": "执行结果",
-    "configCustomPageTitle": "插件设置页面",
     "storageTitle": "持久化数据与存储（storage.json）",
     "storageDirLabel": "数据目录",
     "openStateDir": "打开数据目录",
@@ -2653,12 +2647,10 @@
   "BerthTasks": {
     "group": {
       "focus": {
-        "search": "搜索 Agent…"
+        "search": "搜索专家"
       },
       "members": {
-        "newExpert": "新建专家",
-        "noAgent": "未选 Agent",
-        "editExpert": "编辑专家"
+        "newExpert": "新建专家"
       },
       "permission": {
         "waiting": "{member} 在等你审批",
@@ -2667,19 +2659,14 @@
       "acp": {
         "stop": "停止"
       },
-      "memberSettings": {
+      "defaults": {
+        "button": "默认 Agent",
+        "title": "没有单独设置的专家使用",
         "agent": "Agent",
-        "apply": "应用",
-        "runtimeTitle": "运行配置",
-        "sourceGlobal": "全局默认",
-        "sourceLocal": "本机覆盖",
-        "scopeGlobal": "全局默认",
-        "scopeLocal": "本机覆盖",
-        "clearLocal": "清除本机覆盖",
-        "defaultTarget": "默认目录",
-        "targetGlobalDefault": "全局默认",
-        "targetProject": "项目",
-        "targetLocalPath": "本机路径"
+        "directory": "目录",
+        "followProject": "跟随当前项目",
+        "home": "主目录",
+        "apply": "应用"
       }
     },
     "threads": {
@@ -2688,13 +2675,13 @@
       "history": "会话历史",
       "newSession": "新会话",
       "newGroup": "新建群组",
-      "configureExpert": "配置",
+      "configureExpert": "专家设置",
       "actions": "操作",
       "rename": "重命名",
       "delete": "删除",
       "status": {
-        "running": "运行中",
-        "permission": "等待审批",
+        "running": "进行中",
+        "permission": "等你确认",
         "error": "出错",
         "idle": "空闲"
       },
@@ -2704,10 +2691,29 @@
         "reject": "拒绝",
         "defaultTool": "需要审批"
       },
-      "stepGroup": {
-        "running": "执行中…",
-        "completed": "已执行 {count} 步",
-        "filesChanged": "{count} 个文件"
+      "turn": {
+        "thinking": "正在思考",
+        "separator": "，",
+        "seconds": "{seconds} 秒",
+        "minutes": "{minutes} 分 {seconds} 秒",
+        "failed": "失败",
+        "open": "打开 {path}",
+        "count": {
+          "read": "读了 {count} 个文件",
+          "search": "搜索 {count} 次",
+          "fetch": "访问 {count} 个网页",
+          "tool": "调用 {count} 次工具"
+        },
+        "step": {
+          "read": "读取 {name}",
+          "edit": "修改 {name}",
+          "delete": "删除 {name}"
+        },
+        "live": {
+          "read": "正在读取 {name}",
+          "edit": "正在修改 {name}",
+          "delete": "正在删除 {name}"
+        }
       },
       "composer": {
         "inputLabel": "消息",
@@ -2715,19 +2721,35 @@
         "model": "模型",
         "applyModel": "应用",
         "directory": "目录",
-        "globalDefault": "全局默认",
+        "globalDefault": "默认目录",
         "stop": "停止",
         "send": "发送"
-      }
+      },
+      "recent": "最近",
+      "otherExperts": "其他专家",
+      "addExpert": "添加专家",
+      "removeMember": "移出群组",
+      "to": "发给",
+      "sentTo": "发给 {names}",
+      "everyone": "所有人",
+      "pickRecipients": "选择专家",
+      "removeRecipient": "不发给 {name}",
+      "listSeparator": "、",
+      "copy": "复制",
+      "edit": "编辑",
+      "expand": "展开",
+      "collapse": "收起",
+      "redo": "重新回答",
+      "retry": "重试",
+      "switchAgent": "换 Agent"
     },
     "todo": {
       "today": "今天",
-      "scheduled": "计划中",
-      "all": "全部",
+      "scheduled": "日历",
+      "noDate": "无日期",
       "quickAddPlaceholder": "新建待办",
       "overdue": "已过期",
       "recurring": "周期定时",
-      "completed": "已完成 ({count})",
       "due": "日期",
       "dueToday": "今天",
       "tomorrow": "明天",
@@ -2784,7 +2806,9 @@
       "localDevice": "本机",
       "openTerminal": "打开终端",
       "stopRun": "停止",
-      "remove": "删除"
+      "remove": "删除",
+      "search": "搜索",
+      "closeSearch": "关闭搜索"
     }
   },
   "WorkspaceCommands": {
@@ -2876,9 +2900,9 @@
       "title": "打开群组",
       "description": "显示空间群聊"
     },
-    "open_memory": {
-      "title": "打开记忆",
-      "description": "显示知识库"
+    "search_todos": {
+      "title": "搜索待办",
+      "description": "按标题或正文找待办"
     },
     "switch_session": {
       "title": "切换会话",
@@ -3070,22 +3094,6 @@
     "remoteInputPlaceholder": "向页面输入文字…",
     "remoteSendEnter": "发送并回车",
     "remoteBackspace": "退格",
-    "saveToSource": "保存到来源",
-    "saveSourceTitle": "保存到来源",
-    "saveSourceFolder": "目录",
-    "saveSourceFolderPlaceholder": "例如：学习路线/来源",
-    "saveSourceDownloadImages": "下载图片",
-    "saveSourceArchiveOriginal": "保存离线原件",
-    "saveSourceCancel": "取消",
-    "saveSourceSubmit": "保存",
-    "saveSourceClose": "关闭",
-    "saveSourcePageChanged": "采集过程中页面已切换，已中止保存。",
-    "saveSourceUnchanged": "已是最新版本，未新增副本。",
-    "saveSourceConflict": "同来源 URL 已有笔记且正文已变更。",
-    "saveSourceSaveAsNew": "另存为新版本",
-    "saveSourceUpdateExisting": "更新原笔记",
-    "saveSourcePartial": "已保存，但存在部分失败或告警。",
-    "saveSourceImagesSummary": "图片：{succeeded} / {total}",
     "passwords": {
       "savePassword": "保存密码",
       "updatePassword": "更新密码",
@@ -3236,22 +3244,5 @@
       "tooLarge": "此 Office 文档超过安全大小限制。",
       "conflict": "文件在磁盘已被外部修改，请先重新加载再保存。"
     }
-  },
-  "HubSync": {
-    "offline": "离线",
-    "readonly": "只读",
-    "refresh": "刷新",
-    "reload": "重拉",
-    "delete": "删除",
-    "search": "搜索",
-    "closeSearch": "关闭搜索",
-    "newNote": "新建笔记",
-    "openArticle": "打开文章",
-    "conflict": "版本冲突（v{rev}）",
-    "stale": "远端已更新",
-    "deletedRemotely": "远端已删除",
-    "titlePlaceholder": "标题",
-    "folder": "目录",
-    "searchPlaceholder": "筛选"
   }
 }

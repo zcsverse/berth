@@ -114,6 +114,7 @@ export function WorkspaceOpenFileListener() {
           Promise.all([
             actions.current.openFilePreview(claim.path, {
               line: claim.line ?? undefined,
+              background: true,
               onReveal,
               signal: controller.signal,
             }),

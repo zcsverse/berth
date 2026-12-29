@@ -212,6 +212,16 @@ describe("source payload", () => {
     expect(parseSourceFromHtml(encodeSourceHtml(ref!))).toEqual(ref)
   })
 
+  it("round-trips a todo and names it in plain text", () => {
+    const ref = {
+      identity: { type: "todo" as const, id: "42", title: "登录超时" },
+      span: { unit: "lines" as const, start: 2, end: 3 },
+      excerpt: "picked",
+    }
+    expect(parseSourcePayload(sourceToPayload(ref))).toEqual(ref)
+    expect(serializeSourcePlain(ref)).toBe("Todo: 登录超时 [42]\n---\npicked")
+  })
+
   it("rejects a terminal identity without a pane target", () => {
     expect(
       normalizeSourceRef({

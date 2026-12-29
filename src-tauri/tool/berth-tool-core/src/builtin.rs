@@ -25,14 +25,14 @@ const FILES: &[(&str, &str)] = &[
     ("skills/berth/SKILL.md", include_str!("../builtin/skills/berth/SKILL.md")),
     ("skills/berth/todos.md", include_str!("../builtin/skills/berth/todos.md")),
     ("skills/berth/devices.md", include_str!("../builtin/skills/berth/devices.md")),
-    ("skills/berth/knowledge.md", include_str!("../builtin/skills/berth/knowledge.md")),
     ("skills/berth/office.md", include_str!("../builtin/skills/berth/office.md")),
     ("skills/berth/doctor.md", include_str!("../builtin/skills/berth/doctor.md")),
+    ("skills/berth/experts.md", include_str!("../builtin/skills/berth/experts.md")),
     ("skills/berth/sessions.md", include_str!("../builtin/skills/berth/sessions.md")),
 ];
 
 /// 以前内置、现在不再分发的文件：用户没改过就删掉，改过的留着。
-const RETIRED: &[&str] = &["skills/office-docs/SKILL.md", "skills/berth/tasks.md"];
+const RETIRED: &[&str] = &["skills/office-docs/SKILL.md", "skills/berth/tasks.md", "skills/berth/knowledge.md"];
 
 /// 内置 skill 的全部文件（文件名, 内容），`SKILL.md` 在最前。命令与规则只有这一份：
 /// Agent 从 `$BERTH_HOME/skills/berth/` 读，`berth guide` 也打印它。

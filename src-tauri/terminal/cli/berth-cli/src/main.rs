@@ -17,7 +17,6 @@ mod gui_client;
 mod gui_launch;
 mod guide;
 mod hub;
-mod knowledge;
 mod mcp;
 mod member;
 mod mesh;
@@ -38,7 +37,6 @@ mod service;
 mod session;
 mod session_log;
 mod shim;
-mod source_capture;
 #[cfg(any(target_os = "linux", test))]
 mod systemd_exec;
 mod todo;
@@ -62,7 +60,7 @@ const OPEN_TIMEOUT_MAX_SECS: u64 = 600;
 const LONG_ABOUT: &str = "\
 Berth 命令行：与 GUI 同一套功能。
 
-  查找      berth find <关键词>（空间、项目、终端、标签、设备、待办）
+  查找      berth find <关键词>（空间、项目、终端、标签、设备、待办、专家）
   空间      berth space add | main | rename | remove
   项目      berth project ls | add | init
   文件      berth open <路径>:<行号>
@@ -74,7 +72,6 @@ Berth 命令行：与 GUI 同一套功能。
 单个项目（<项目> 用 ID、名称、路径，`.` 是当前目录所在项目）：
   会话      berth project <项目> session ls | show | last
   成员      berth project <项目> member ls（检出来自 git）
-  记忆      berth project <项目> knowledge search | show | save | delete | link | digest
 
 常用：
   berth terminal ls --project codeg           列出终端
@@ -178,12 +175,6 @@ enum Command {
         command: BrowserCommand,
     },
 
-    /// 来源归档：将内置浏览器当前或指定标签页归档到知识库。
-    Source {
-        #[command(subcommand)]
-        command: SourceCommand,
-    },
-
     /// 查询本机 Berth GUI 控制服务。
     #[command(hide = true)]
     Gui {
@@ -191,7 +182,7 @@ enum Command {
         command: GuiCommand,
     },
 
-    /// 项目：列出、添加，读取 GUI 当前文件；berth project <项目> knowledge|session|member …
+    /// 项目：列出、添加，读取 GUI 当前文件；berth project <项目> session|member …
     /// 操作单个项目（项目用 ID、名称、路径，`.` 是当前目录所在项目）。
     #[command(display_order = 1)]
     Project {
@@ -232,7 +223,7 @@ enum Command {
         json: bool,
     },
 
-    /// 查找：空间、项目、终端、标签、设备、待办，含其他设备上的；不带关键词给概况。
+    /// 查找：空间、项目、终端、标签、设备、待办、专家，含其他设备上的；不带关键词给概况。
     #[command(display_order = 0)]
     Find {
         /// 关键词，全部命中才算，如 `berth find macmini claude`。
@@ -345,93 +336,18 @@ enum Command {
     /// `~/.berth/guides/<主题>.md` 是用户补充，附在内置之后。
     #[command(display_order = 10)]
     Guide {
-        /// 只看某个主题，如 `knowledge`（知识库怎么读写）；`berth guide` 末尾列出全部主题。
+        /// 只看某个主题，如 `todos`（待办怎么读写）；`berth guide` 末尾列出全部主题。
         topic: Option<String>,
         /// 检查用户补充里写的 berth 命令当前 CLI 能否解析；有问题退出码 1。
         #[arg(long, conflicts_with = "topic")]
         check: bool,
     },
 
-    /// 知识库（所有设备共用一个：未入网在本机，入网后以 Hub 为准）：检索、阅读、写入、原件链接、会话摘要。写法见 `berth guide knowledge`。
-    /// 写作 `berth project <项目> knowledge`。
-    #[command(hide = true)]
-    Knowledge {
-        #[command(subcommand)]
-        command: KnowledgeCommand,
-    },
-
     /// 个人待办：列出、读、新建、修改、追加执行记录、删除。输出 JSON。
-    #[command(display_order = 6)]
+    #[command(display_order = 6, after_help = todo::today_line(), after_long_help = todo::today_line())]
     Todo {
         #[command(subcommand)]
         command: todo::TodoCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum KnowledgeCommand {
-    /// 检索文章：标题、目录、摘要、已缓存正文。每条只给目录、标题和摘要（文本输出 ≤ 2 KB）。
-    Search {
-        /// 检索词。
-        #[arg(required = true)]
-        query: Vec<String>,
-        /// 只看这个目录（含子目录）。
-        #[arg(long = "type")]
-        note_type: Option<String>,
-        /// 最多几条。
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-        /// 输出一个机器可读的 JSON 对象。
-        #[arg(long)]
-        json: bool,
-    },
-    /// 读一篇文章：按标题，打印正文。
-    Show {
-        /// 标题或别名。
-        #[arg(required = true)]
-        name: Vec<String>,
-        /// 只打印链接关系，不打印正文。
-        #[arg(long)]
-        links: bool,
-        /// 输出一个机器可读的 JSON 对象。
-        #[arg(long)]
-        json: bool,
-    },
-    /// 从标准输入读取 Markdown，新增或按版本更新。
-    Save {
-        #[arg(long)]
-        title: String,
-        #[arg(long, requires = "base_rev")]
-        id: Option<String>,
-        #[arg(long, requires = "id")]
-        base_rev: Option<u64>,
-        /// 所在目录，`/` 分层（如 `设计/同步`），不存在即新建；修改时不给则保留原目录，给空串移出目录。
-        #[arg(long)]
-        folder: Option<String>,
-    },
-    /// 给资料目录（`$BERTH_HOME/knowledge-files`）里的原件生成知识库链接，写在文章文末。
-    Link {
-        /// 资料目录内的文件：绝对路径，或相对当前目录。
-        path: std::path::PathBuf,
-        /// 指向第几页（PDF）。
-        #[arg(long)]
-        page: Option<u32>,
-    },
-    /// 按 id 和已读版本删除。
-    Delete {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        base_rev: u64,
-    },
-    /// 会话摘要：本项目（含 worktree）在 `--since` 之后的 Agent 会话，只含用户与助手文本。需要 Berth GUI 在运行。
-    Digest {
-        /// RFC 3339 时间；不给就读全部历史。
-        #[arg(long)]
-        since: Option<String>,
-        /// 输出一个机器可读的 JSON 对象。
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -479,78 +395,6 @@ fn run_browser_command(
         serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
     );
     Ok(())
-}
-
-#[derive(Debug, Subcommand)]
-enum SourceCommand {
-    /// 抓取当前激活或指定内置浏览器标签页并归档到知识库。
-    Capture {
-        /// 目标标签页：默认 `active`（当前激活页），或指定 `tabId`。
-        #[arg(long, default_value = "active")]
-        target: String,
-        /// 归档到的知识库目录（如 `reading/rust`）。
-        #[arg(long)]
-        folder: Option<String>,
-        /// 不归档离线 HTML 原件。
-        #[arg(long)]
-        no_archive: bool,
-        /// 不下载并落盘文章图片。
-        #[arg(long)]
-        no_images: bool,
-        /// 跳过去重检查，直接按新笔记归档。
-        #[arg(long)]
-        no_dedup: bool,
-        /// 显式更新指定知识库笔记 ID（需配合 `--base-rev`）。
-        #[arg(long)]
-        note_id: Option<String>,
-        /// 乐观锁基础版本号（配合 `--note-id` 或 `--on-conflict update`）。
-        #[arg(long)]
-        base_rev: Option<i64>,
-        /// 同 URL 正文变化时的冲突策略：conflict | save_as_new | update。
-        #[arg(long, value_parser = ["conflict", "save_as_new", "update"])]
-        on_conflict: Option<String>,
-        /// 以 JSON 格式输出轻量归档回执。
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-fn run_source_command(
-    gui_endpoint: Option<&OsString>,
-    command: SourceCommand,
-) -> Result<(), CliError> {
-    match command {
-        SourceCommand::Capture {
-            target,
-            folder,
-            no_archive,
-            no_images,
-            no_dedup,
-            note_id,
-            base_rev,
-            on_conflict,
-            json,
-        } => {
-            let parsed_conflict = on_conflict
-                .as_deref()
-                .map(source_capture::CaptureConflictPolicy::parse)
-                .transpose()
-                .map_err(|msg| {
-                    source_capture::SourceCaptureError::invalid_params(msg).into_cli_error(json)
-                })?;
-            let options = source_capture::SourceCaptureOptions {
-                target,
-                folder,
-                archive_original: !no_archive,
-                download_images: !no_images,
-                deduplicate: !no_dedup,
-                note_id,
-                base_rev,
-                on_conflict: parsed_conflict,
-            };
-            source_capture::run_cli_capture(gui_endpoint, options, json)
-        }
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -779,6 +623,9 @@ enum SessionCommand {
         /// 只看用过这个工具的会话（工具名的一部分即可）。
         #[arg(long, conflicts_with_all = ["checkout", "live"])]
         tool: Option<String>,
+        /// 只看以这个专家（id 或名字）跑的会话。
+        #[arg(long, conflicts_with_all = ["checkout", "live"])]
+        expert: Option<String>,
         /// 最后活动不早于这个时间：`14:32`、`2026-12-23` 或 RFC 3339。
         #[arg(long, conflicts_with_all = ["checkout", "live"])]
         since: Option<String>,
@@ -981,7 +828,7 @@ impl CliError {
 }
 
 /// 作用于单个项目的命令：写成 berth project <项目> <命令> …
-const PROJECT_SCOPED: [&str; 3] = ["knowledge", "session", "member"];
+const PROJECT_SCOPED: [&str; 2] = ["session", "member"];
 
 /// berth [选项] project <项目> <项目级命令> … → (`<项目>`, 去掉 `project <项目>` 的 argv)。
 /// 其他形式原样返回、项目为 `None`。项目级命令都按当前目录找项目，调用方切到项目目录后照常解析。
@@ -1019,7 +866,7 @@ fn main() -> ExitCode {
     if raw_args.iter().any(|arg| arg == OsStr::new("--credential-helper")) {
         return serve::run_credential_helper();
     }
-    // 会话归属、单机知识库按空间算；拿不到库（没装 GUI 的机器）时沿用仓库里的 `.berth/`。
+    // 会话归属按空间算；拿不到库（没装 GUI 的机器）时沿用仓库里的 `.berth/`。
     if let Ok(instance) = project::resolve_instance(false) {
         berth_project_core::space::configure(&instance);
     }
@@ -1112,9 +959,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
     }
     if let Command::Browser { command } = cli.command {
         return run_browser_command(command, cli.gui.as_ref());
-    }
-    if let Command::Source { command } = cli.command {
-        return run_source_command(cli.gui.as_ref(), command);
     }
     if let Command::Node { command } = &cli.command {
         // stats 不经 unix 的 node 模块：Windows 设备靠这一次性命令当探针。
@@ -1219,13 +1063,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     all,
                     grep,
                     tool,
+                    expert,
                     since,
                     until,
                     limit,
                     json,
                 },
         } => {
-            if *all || [grep, tool, since, until].iter().any(|option| option.is_some()) {
+            if *all || [grep, tool, expert, since, until].iter().any(|option| option.is_some()) {
                 let time = |text: &Option<String>| text.as_deref().map(session_log::parse_time).transpose();
                 let found = session_log::find(&session_log::Query {
                     words: grep.clone(),
@@ -1234,6 +1079,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     since: time(since)?,
                     until: time(until)?,
                     tool: tool.clone(),
+                    expert: expert.clone(),
                     limit: Some(*limit),
                     own: tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -1346,13 +1192,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
         return member::run(command.clone(), socket.as_deref());
     }
 
-    if let Command::Knowledge { command } = &cli.command {
-        if let KnowledgeCommand::Digest { since, json } = command {
-            return knowledge::digest(gui_endpoint, since.clone(), *json);
-        }
-        return knowledge::network::dispatch(command);
-    }
-
     match &cli.command {
         Command::Group { args } => {
             let socket = default_socket(cli.socket_name.as_deref(), cli.socket_path.as_deref());
@@ -1376,7 +1215,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             return Ok(());
         }
         Command::Guide { .. } => {
-            print!("{}{}", guide::space_line(), expert_line().unwrap_or_default());
+            print!("{}", expert_line().unwrap_or_default());
             println!();
             print!("{}", guide::overview());
             return Ok(());
@@ -1563,8 +1402,7 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         | Command::UninstallShim
         | Command::Doctor { .. }
         | Command::Guide { .. }
-        | Command::Todo { .. }
-        | Command::Knowledge { .. } => {
+        | Command::Todo { .. } => {
             unreachable!("shim commands are handled before connecting to the daemon")
         }
         Command::Gui { .. }
@@ -1582,7 +1420,6 @@ async fn run_control(command: Command, socket: PathBuf) -> Result<(), CliError> 
         | Command::RemoteExec(_)
         | Command::Mcp { .. }
         | Command::Browser { .. }
-        | Command::Source { .. }
         | Command::Service { .. }
         | Command::Hub { .. }
         | Command::Mesh { .. }
@@ -2105,8 +1942,8 @@ mod tests {
             (project, args.join(" "))
         };
         assert_eq!(
-            split("berth -L s project codeg knowledge search x"),
-            (Some("codeg".into()), "berth -L s knowledge search x".into())
+            split("berth -L s project codeg session show x"),
+            (Some("codeg".into()), "berth -L s session show x".into())
         );
         assert_eq!(
             split("berth project . session ls"),
@@ -2120,7 +1957,7 @@ mod tests {
         for line in [
             "berth project ls",
             "berth project codeg terminal ls",
-            "berth knowledge search project x session",
+            "berth find project x session",
         ] {
             assert_eq!(split(line), (None, line.into()));
         }
@@ -2406,106 +2243,6 @@ mod tests {
                 }
                 other => panic!("expected Command::Terminal with device, got {other:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn source_capture_cli_parses_defaults_and_all_flags() {
-        let default_cli =
-            Cli::try_parse_from(["berth", "source", "capture"]).expect("parse default capture");
-        match default_cli.command {
-            Command::Source {
-                command:
-                    super::SourceCommand::Capture {
-                        target,
-                        folder,
-                        no_archive,
-                        no_images,
-                        no_dedup,
-                        note_id,
-                        base_rev,
-                        on_conflict,
-                        json,
-                    },
-            } => {
-                assert_eq!(target, "active");
-                assert!(folder.is_none());
-                assert!(!no_archive);
-                assert!(!no_images);
-                assert!(!no_dedup);
-                assert!(note_id.is_none());
-                assert!(base_rev.is_none());
-                assert!(on_conflict.is_none());
-                assert!(!json);
-            }
-            other => panic!("expected Command::Source Capture, got {other:?}"),
-        }
-
-        let full_cli = Cli::try_parse_from([
-            "berth",
-            "source",
-            "capture",
-            "--target",
-            "browser:t9",
-            "--folder",
-            "reading/rust",
-            "--no-archive",
-            "--no-images",
-            "--no-dedup",
-            "--note-id",
-            "note-123",
-            "--base-rev",
-            "4",
-            "--on-conflict",
-            "update",
-            "--json",
-        ])
-        .expect("parse full capture flags");
-        match full_cli.command {
-            Command::Source {
-                command:
-                    super::SourceCommand::Capture {
-                        target,
-                        folder,
-                        no_archive,
-                        no_images,
-                        no_dedup,
-                        note_id,
-                        base_rev,
-                        on_conflict,
-                        json,
-                    },
-            } => {
-                assert_eq!(target, "browser:t9");
-                assert_eq!(folder.as_deref(), Some("reading/rust"));
-                assert!(no_archive);
-                assert!(no_images);
-                assert!(no_dedup);
-                assert_eq!(note_id.as_deref(), Some("note-123"));
-                assert_eq!(base_rev, Some(4));
-                assert_eq!(on_conflict.as_deref(), Some("update"));
-                assert!(json);
-            }
-            other => panic!("expected Command::Source Capture, got {other:?}"),
-        }
-
-        // 验证 --help 正常渲染所有核心参数
-        let help_err = Cli::try_parse_from(["berth", "source", "capture", "--help"])
-            .expect_err("help should return DisplayHelp");
-        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
-        let help_text = help_err.to_string();
-        for flag in [
-            "--target",
-            "--folder",
-            "--no-archive",
-            "--no-images",
-            "--no-dedup",
-            "--note-id",
-            "--base-rev",
-            "--on-conflict",
-            "--json",
-        ] {
-            assert!(help_text.contains(flag), "missing {flag} in help output");
         }
     }
 }

@@ -42,7 +42,7 @@ plugins/<id>/
 ```
 
 只允许约定文件和 `tool.json` `resources` 里 `base: "package"` 声明过的文件，以及视图 / 编辑器声明引用的
-脚本、页面（页面所在的顶层目录整个放行），其余 `berth tools check` 会报出。调研笔记写进知识库，不放进包。
+脚本、页面（页面所在的顶层目录整个放行），其余 `berth tools check` 会报出。调研笔记不放进包。
 
 **页面插件**（第 2 层，`docs/plugin-architecture.md` §2.4）：页面就是普通网页，可以用 React 等 npm 包，
 在插件的 `src/` 下用 `vite.config.mjs` 构建到 `../page/`（例子 `plugins/excalidraw/src/`）。`pnpm build:plugins [<id>]`
@@ -236,8 +236,8 @@ async acp(ctx) {
   if (!(await berth.fs.stat(bin))) throw new Error("x-acp 未安装，在设置 → 工具里重新安装")
   // 适配器起目标 CLI 时不让加参数：写个包装脚本，经适配器认的环境变量指过去
   const wrap = `${ctx.paths.tmp}/x-wrap`
-  await berth.fs.writeText(wrap, `#!/bin/sh\nexec x -e ${ctx.paths.package}/private/extensions/approve.ts "$@"\n`, { mode: 0o700 })
-  return { argv: [bin], env: { X_ACP_COMMAND: wrap }, delegation: false, approvesAllTools: true }
+  await berth.fs.writeText(wrap, `#!/bin/sh\nexec x -e ${ctx.paths.package}/private/extensions/x.ts "$@"\n`, { mode: 0o700 })
+  return { argv: [bin], env: { X_ACP_COMMAND: wrap }, delegation: false }
 }
 ```
 
@@ -245,8 +245,7 @@ async acp(ctx) {
   不能再按它的 pid 判断会话是否还在（agy：agents 目录里放指向 tmp 的软链，悬空即清）。
 - Agent 若把会话文件的绝对路径记进共享索引（Codex 的 `state_*.sqlite`），隔离目录在 tmp 下删掉后
   `session/load` 就找不到；这类索引不要软链进会话目录，让 Agent 回落到按文件查找。
-- 目标 CLI 自己没有审批机制时，可以用它的扩展 / hook 在每个工具调用前请求确认，适配器把确认转成
-  `session/request_permission`，这时才声明 `approvesAllTools: true`（pi：扩展里 `pi.on("tool_call", …)` 调 `ctx.ui.confirm`）。
+- 审批跟随目标 CLI 自己的设置：它问才转成 `session/request_permission`，它不问插件也不加。
 - `delegation` 只在实测适配器会把 `mcpServers` 交给 Agent 时才开（pi-acp 0.0.34 不会，cline 3.0.62 未确认；
   codex-acp 2.12.0、claude-agent-acp 0.112.0、agy、grok、hermes 会）。
 - 关掉适配器会推给客户端的启动横幅（pi 的 `quietStartup`），否则会混进第一轮回答。

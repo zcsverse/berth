@@ -17,8 +17,6 @@ pub mod instance;
 pub mod hub_plugins;
 #[cfg(feature = "mesh")]
 pub mod local_import;
-#[cfg(feature = "mesh")]
-pub mod sources;
 pub mod migration;
 pub mod open;
 pub mod runtime;

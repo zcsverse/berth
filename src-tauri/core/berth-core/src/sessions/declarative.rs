@@ -185,57 +185,6 @@ impl DeclarativeSessionParser {
         }))
     }
 
-    /// `since` 之后改动过、属于 `projects` 之一的会话详情，供知识整理摘要（`knowledge.digest`）。
-    /// 先按文件修改时间过滤，只解析改动过的文件；只支持 jsonl 存储。
-    pub fn recent_details(
-        &self,
-        projects: &[String],
-        since: std::time::SystemTime,
-    ) -> Result<Vec<ConversationDetail>, ParseError> {
-        if storage_kind(&self.spec.storage)? == Storage::Sqlite {
-            return Err(ParseError::InvalidData(
-                "only jsonl / json session storage is supported".into(),
-            ));
-        }
-        let mut details = Vec::new();
-        for path in self.jsonl_files() {
-            // ponytail: 按目录名排除子代理记录（其 user 是主 agent 的指令）；声明里有标记字段时再改。
-            if path.components().any(|part| part.as_os_str() == "subagents") {
-                continue;
-            }
-            let modified = fs::metadata(&path).and_then(|metadata| metadata.modified());
-            if modified.map_or(true, |time| time <= since) {
-                continue;
-            }
-            // 先读文件开头的会话记录判断项目，别的项目不做完整解析；判断不了再走完整解析。
-            if jsonl_project(&path, &self.spec).is_some_and(|project| {
-                !projects
-                    .iter()
-                    .any(|candidate| path_eq_for_matching(&project, candidate))
-            }) {
-                continue;
-            }
-            let Ok(parsed) = parse_jsonl(&path, &self.spec, true) else {
-                continue;
-            };
-            let in_project = parsed.project.as_deref().is_some_and(|project| {
-                projects
-                    .iter()
-                    .any(|candidate| path_eq_for_matching(project, candidate))
-            });
-            if !in_project {
-                continue;
-            }
-            let id = parsed.id.clone().unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|value| value.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            details.push(self.detail_from_parsed(parsed, &id)?);
-        }
-        Ok(details)
-    }
-
     fn list_jsonl(
         &self,
         request: &NativeConversationPageRequest,

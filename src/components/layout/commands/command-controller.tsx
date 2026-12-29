@@ -6,6 +6,7 @@ import {
   type ProjectPanelTab,
   type SidebarView,
 } from "@/components/layout/sidebar/views"
+import { useTodoSearch } from "@/components/todos/use-personal-todos"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { useActiveFolder } from "@/contexts/active-folder-context"
@@ -242,7 +243,13 @@ export function WorkspaceCommandController() {
       },
       { id: "open_berth_tasks", run: () => openView("tasks") },
       { id: "open_group", run: () => openView("group") },
-      { id: "open_memory", run: () => openView("memory") },
+      {
+        id: "search_todos",
+        run: () => {
+          useTodoSearch.setState({ query: "" })
+          openView("tasks")
+        },
+      },
       {
         id: "open_settings_appearance",
         run: () => openSettings("appearance"),

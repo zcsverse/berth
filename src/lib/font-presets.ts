@@ -34,7 +34,7 @@ export const CUSTOM_FONT_ID = "custom"
 
 /** 系统无衬线 / 等宽回退栈，所有 bundled 字体也以它收尾，CJK 由系统字体兜底。 */
 export const SANS_FALLBACK =
-  'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
+  'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans CJK SC", sans-serif'
 export const MONO_FALLBACK =
   'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace'
 

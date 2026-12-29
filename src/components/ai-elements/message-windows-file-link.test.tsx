@@ -27,6 +27,13 @@ vi.mock("@/stores/app-ui-store", () => ({
   },
 }))
 
+vi.mock("@/stores/app-workspace-store", () => ({
+  useAppWorkspaceStore: Object.assign(
+    (select: (state: object) => unknown) => select({ allFolders: [] }),
+    { getState: () => ({ allFolders: [] }) }
+  ),
+}))
+
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
 }))
@@ -71,7 +78,11 @@ describe("MessageResponse — Windows local file links (issue #362, real Streamd
     mocks.openUrl.mockResolvedValue(undefined)
     mocks.toastError.mockReset()
     mocks.resolveWorkspaceReference.mockReset()
-    mocks.resolveWorkspaceReference.mockResolvedValue([])
+    // 写全的路径都算磁盘上有
+    mocks.resolveWorkspaceReference.mockImplementation(
+      async (root: string, text: string) =>
+        root ? [] : [{ kind: "file", abs_path: text, rel_path: text }]
+    )
     mocks.focusProjectFileSearch.mockReset()
     mocks.isDesktop.mockReset()
     mocks.isDesktop.mockReturnValue(false)
@@ -272,20 +283,27 @@ describe("MessageResponse — Windows local file links (issue #362, real Streamd
 
     fireEvent.click(fileBadgeButton(container))
     await waitFor(() => {
-      expect(mocks.openFilePreview).toHaveBeenCalledWith("src/app/page.tsx", {
-        line: 42,
-      })
+      expect(mocks.openFilePreview).toHaveBeenCalledWith(
+        "/repo/src/app/page.tsx",
+        {
+          line: 42,
+        }
+      )
     })
   })
 
   it("opens the single project match for a bare file name", async () => {
-    mocks.resolveWorkspaceReference.mockResolvedValue([
-      {
-        kind: "file",
-        abs_path: "/repo/src/tasks/ops.rs",
-        rel_path: "src/tasks/ops.rs",
-      },
-    ])
+    mocks.resolveWorkspaceReference.mockImplementation(async (root: string) =>
+      root
+        ? [
+            {
+              kind: "file",
+              abs_path: "/repo/src/tasks/ops.rs",
+              rel_path: "src/tasks/ops.rs",
+            },
+          ]
+        : []
+    )
     const { container } = render(
       <MessageResponse>{"见 `ops.rs:334`"}</MessageResponse>
     )

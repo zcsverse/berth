@@ -317,8 +317,6 @@ export interface LocalDevice {
   probeConfig?: DeviceProbeConfig | null
   /** 本机组网身份；从未建过身份时为空。 */
   nodeId?: string | null
-  /** 本机资料目录（知识库原件所在）。 */
-  knowledgeFiles?: string
 }
 export const localDevice = () => call<LocalDevice>("device.local")
 /** 读取设备探针配置（本机传 0）。 */

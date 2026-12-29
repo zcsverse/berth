@@ -5,6 +5,5 @@ pub mod editor;
 pub mod env;
 pub mod fs;
 pub mod http;
-pub mod knowledge;
 pub mod process;
 pub mod storage;

@@ -46,12 +46,23 @@ pub fn is_shared(id: &str) -> bool {
 
 /// 插件目录是不是 git 仓库里的源码（开发时把目录指向仓库）：那里由 git 管，同步不往里写。
 pub fn loads_from_source() -> bool {
-    Command::new("git")
+    !source_ids().is_empty()
+}
+
+/// 直接用 git 仓库里源码的插件：由 git 管，不能在这里更新或移除。
+pub fn source_ids() -> std::collections::HashSet<String> {
+    let output = Command::new("git")
         .arg("-C")
         .arg(tools_root())
         .args(["ls-files", "--", "*/tool.json"])
-        .output()
-        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+        .output();
+    let Ok(output) = output.map(|output| output.stdout) else {
+        return Default::default();
+    };
+    String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(|path| path.strip_suffix("/tool.json").map(str::to_owned))
+        .collect()
 }
 
 fn record(id: &str, sha256: &str, enabled: bool) -> Result<(), ToolCoreError> {
@@ -422,6 +433,7 @@ mod tests {
                     .status().unwrap().success());
             }
             assert!(loads_from_source());
+            assert_eq!(source_ids(), ["demo".to_owned()].into());
             assert_eq!(keep_current("demo", "other", true).unwrap(), Some(false));
         });
     }

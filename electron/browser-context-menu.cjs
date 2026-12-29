@@ -47,6 +47,8 @@ function buildBrowserContextMenu({
   openLink,
   navigate,
   writeText,
+  selectionActions = [],
+  runSelectionAction,
 }) {
   const labels = /^zh/i.test(locale || "") ? LABELS.zh : LABELS.en
   const can = (action) => Boolean(params.editFlags?.[`can${action}`])
@@ -91,7 +93,14 @@ function buildBrowserContextMenu({
       ]
     )
   } else if (params.selectionText?.trim()) {
-    groups.push([item("copy", () => wc.copy(), can("Copy"))])
+    const text = params.selectionText.trim()
+    groups.push([
+      item("copy", () => wc.copy(), can("Copy")),
+      ...selectionActions.map(({ key, title }) => ({
+        label: title,
+        click: () => runSelectionAction(key, text),
+      })),
+    ])
   }
   if (groups.length === 0) {
     const history = wc.navigationHistory

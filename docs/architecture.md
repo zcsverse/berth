@@ -10,7 +10,7 @@ Berth 是一个面向本地与自托管环境的项目工作台：项目是容�
 产品循环是读取本地会话、选择资产与启动参数、运行 CLI、把文件/Git/知识产出收回项目。
 简称「读 / 配 / 跑 / 收」：读 = 按项目归位各 Agent 本地会话（`src-tauri/core/berth-core/src/sessions/`），
 配 = 给项目挑 Agent / 服务商 / 启动资产（`~/.berth/tools/<id>/`），跑 = 在项目目录启动 Agent CLI
-（termd），收 = 产出落回知识库、待办、Git。新功能要落在其中一步；删掉后主线仍走得通的是「卫星」，
+（termd），收 = 产出落回待办、Git。新功能要落在其中一步；删掉后主线仍走得通的是「卫星」，
 必须挂在主线上。
 
 宿主具备**桌面**（Electron 壳拉起 `berth-desktop-host`）与**无头**（`berth serve`，零图形依赖）双形态，两者进程内链接同一份纯 Rust 核心 `berth-core`；浏览器经远程访问（免证书 HTTP + 聚合 WebSocket `/__berth/events-ws`，可选自定义 PEM 证书走 HTTPS/h2 + 注入 shim）或另一台 Berth 经设备 socket（`remote.sock`）接入同一套核心命令。
@@ -124,7 +124,7 @@ src-tauri/terminal/cli/berth-cli/src/main.rs
 |---|---|---|
 | tools、experts、prompts、skills、mcp 等用户资产 | `$BERTH_HOME`，默认 `~/.berth` | `src-tauri/core/berth-core/src/platform/paths.rs` |
 | SQLite、uploads、logs、cache、`remote.sock` | `$BERTH_DATA_DIR` 或实例默认数据目录 | `src-tauri/core/berth-core/src/platform/paths.rs` |
-| knowledge 等项目状态 | 项目内 `.berth/` | 各领域模块 |
+| canvas 等项目状态 | 项目内 `.berth/` | 各领域模块 |
 
 开发脚本允许 HOME 与 DATA 分离（`berth-core::instance` 在运行时区分 `Dev` / `Release` 实例）。禁止在其他模块手拼这些根目录。
 
@@ -321,16 +321,13 @@ UI → runtime_bridge_operation（group.*）→ berth_group → <数据目录>/g
    → 后台进程 `berth group watch` 起 ACP 适配器
 ```
 
-### 7.8 知识库
+### 7.8 待办
 
 ```text
-侧栏「记忆」 / berth knowledge / MCP / 插件 knowledge.addSource
+侧栏「待办」 / berth todo（改） / MCP berth_list（看）
   → HubSyncEngine（berth-mesh sync_client）
   → 未入网：本机库 <数据目录>/hub/hub_sync.db；入网：Hub（本机只留缓存）
-  → 原件链接 berth://file/<node_id>/<资料目录内路径>，见 ADR-003
 ```
-
-外部 CodeGraph/GitNexus 是可选 provider；失败不改变本地知识库的基本可用性。
 
 ### 7.9 文件阅读与编辑
 
@@ -361,7 +358,7 @@ berth CLI
 项目 crate（GUI 未运行也可用，见 §7.1），只读探测不拉起 GUI。
 该通道与 terminal daemon IPC 完全独立。
 
-此外，`berth mcp serve`（`src-tauri/terminal/cli/berth-cli/src/mcp.rs`）提供标准 MCP stdio 出口，协议层由 `rmcp` 处理，支持 2026-07-28 并兼容旧的 `initialize` 握手，只留 Agent 自己做不到的七个工具（`berth_list` 指路，只给能直接读的文件路径，不给正文、`berth_browser`、`berth_terminal_capture`、`berth_terminal_send`、`berth_office`、`berth_doctor`、`berth_sessions`），其余走 `berth` 命令；在本进程里调 `berth-core` / `berth-cli` 既有实现，不另起 `berth` 子进程（操作另一台设备的终端仍走远端命令行）。多步操作写在唯一的内置 skill `$BERTH_HOME/skills/berth/`：`SKILL.md` 是目录，正文按用途分在 `todos` / `devices` / `knowledge` / `office` / `doctor` / `sessions`.md；内容分四层：每个会话都带着的 `instructions`、工具说明与参数只写到能选对工具（总长由测试 `the_always_loaded_part_stays_small` 把关）；调用结果与参数报错里给下一步和正确写法（如 `berth_office` 的 `inspect` 后面带改法）；多步的做法在 skill 文件里，`instructions` 只指向 `SKILL.md`；用户自己的要求在 `$BERTH_HOME/guides/`，优先于内置的，不用改内置文件：`guide.md` 进 `instructions`，`<主题>.md` 附在同名说明后面，`tools.md` 里 `## <工具名>` 一节替换工具说明，入网后随 Hub 同步，也能在「设置 → 通用 → Agent 说明」里看默认、改、恢复默认（默认文字与读写都在 `berth-tool-core/src/guides.rs`，命令 `list_agent_guides` / `save_agent_guide`）。标准 `skills/list`、`resources/read` 与 `berth guide` 读到同一份（`mcp/skills.rs`、`guide.rs`）。启用且带 `usage.md` 的插件也各是一个 skill，同样由 `mcp/skills.rs` 现读，`instructions` 与 `berth_list` 说明只说用 `berth tools list` 查，不列名单。`berth_doctor` 与 `berth doctor` 是同一次只读检查（`berth-cli/src/doctor/`），其中窗口截图与最近操作的时间线经控制 socket 的 `ui.inspect` 现场取（宿主 `control/inspect.rs`，页面 `src/lib/diagnostics/`，截图放 `paths::screenshots_dir`），只在本机显示，不进上报；在跑的 Agent（终端、会话 id、工具是否比它启动时更新）与插件目录也一样；`action: trace`（`berth doctor --trace`，`doctor/trace.rs`）按时间列出一次次命令：页面每次调用的编号（`remote-line.js`，请求头 `berth-call`）同时写进操作时间线、慢命令上报和宿主日志的调用范围（`remote::call_buffered` 建，后台任务经 `rt::spawn` / `rt::spawn_blocking` 沿用），三处靠它对上；宿主执行超过 1 秒的命令把各步耗时（`call_steps.rs`：外部程序用 `timed_output`，HTTP 用 `timed_send`，其他等待用 `step`，阻塞的活按派发处代码位置）写一行日志，平时只在内存；不记参数与内容，不进上报；`action: state`（`--state`，`doctor/state.rs`）经控制 socket 的 `host.state`（宿主 `control/inspect.rs`）取此刻的状态：在执行的命令与正在做的步骤（`call_steps::running`）、监听（`workspace_state::watched`、`data_watch::watched`）、页面（`remote::pages`）、设备（`devices::connections`）、数据库连接与线程，看锁都有时限（`rt::peek`）；`action: report` 给出脱敏后的草稿，用户同意后才提交：本机登录了 `gh` 时由 Agent 用它提交，没有时打开填好的 GitHub 页面。`berth_sessions` 只读，找各 Agent 的会话（`find`）、整理成可以读完的全文（`open`），与 `berth session list --all`、`show --open` 同一实现（`berth-cli/src/session_log.rs` 与 `session_log/open.rs`）。记录怎么读在 `berth-tool-core/src/session_events.rs`；各 Agent 的差别只写在 `sessions.json` 的 `log`，认不出的记录按类型计数写在结果开头。`open` 由程序整理、不调模型：短会话直接返回全文，长会话写 `overview.md`（每轮与步骤之间的关联）、`dialogue-NN.md`（按轮次切开的全部对话，每步带改动、命令、报错的摘录，取舍只看 `sessions.json` 声明的 `kind`，见 `session_log/digest.rs`）、`steps/`（每步全文）到运行时目录（`paths::opened_sessions_dir`，只留最近 10 个，登出即清）并返回目录。不建索引，每次现读，`find` 有时限；原文照给，不进上报；读不了的存储（SQLite）会说明。每个 Agent 启动时都由宿主挂上它（见 `expert-runtime.md`）。Agent 自己会的（读文件、搜索、Git）不做成工具：`berth_list` 不带参数说用户在看什么、选中了什么，以及能直接读的文件路径；带 `path` 给任意一个文件的同样一条，不要求先打开，开着且有未保存修改时给未保存的内容（宿主声明 `berth.find.path.v1`，没声明的旧宿主不问）；带 `find` 按关键词找空间、项目、终端、标签、设备、待办（含其他设备上的），最多 5 条，每条带下一步。查找与排版只在宿主（`control/find.rs`，控制 socket `berth.find`），`berth_list` 与 `berth find` 只转发，加一种能找的东西只加一个来源函数；`berth_terminal_capture` / `send` 的 `target` 写关键词时先在当前工作区找，没有再经它找本机其他项目和其他设备，只有一个命中才操作；编号、`项目:编号`、`设备/项目:编号` 只认确切的那个，不退成关键词；MCP 连续操作同一台设备时复用连接，空闲 60 秒关闭（`berth-cli/src/mesh_ops/reuse.rs`）；整理空间只有命令 `berth space add | main | rename | remove`（控制方法 `space.edit`，宿主 `control/space.rs`），改完发 `folder://list-changed` 让页面重取列表；宿主不在时 `berth_list` 只找本机终端并写明；`content.list` 只留给升级前就开着的 Agent；PDF、Office、画板、网页、面板与未保存修改由宿主写成文字版放在运行时目录（`paths::reading_copies_dir`，`workspace_state/extract.rs`）；PDF、Office、画板、网页先解析成同一种结构，再由 `reading/mod.rs` 的 `write` 一处写成文字并给出概要，加格式只加一个解析函数（画板见 `reading/drawing.rs`，编号对应原文件 `elements` 下标；网页见 `reading/web.rs`，依次是正文、音视频、带编号的页面结构；Office 见 `reading/office.rs`，用 office_oxide 解析，路径、修订、自动编号和连接线从原 XML 补，位置就是 `berth_office` 的路径；各段起始行写在概要里）；Office 文件可能是坏的或故意做坏的：解压量、嵌套层数的上限和专用的大栈线程在 `reading/office.rs`，等多久、同时解析几份在 `workspace_state/extract.rs`；`berth_list` 看网页与 `berth_browser` 的 `snapshot` 是同一次读取（`control/content.rs` 的 `read_page`），每次现取：Electron 在每个 frame 的隔离环境里读（`electron/browser-frames.cjs` 经 CDP 进入含跨源的 iframe，`browser-page.cjs` 用 Playwright 的无障碍树，取自 `playwright-core`，见 `page-snapshot-bundle.cjs`），编号（`@e12`、`@f1:e3`）只存在那里、不重复使用，元素变了就报错要求重新读，不会点到别的元素；标签里是 PDF 时用标签的登录状态取原文件，按 PDF 读；`screenshot` 的图片放 `paths::screenshots_dir`；读得对不对用 `scripts/reading-eval/run.py` 由真实 Agent 答题比较。
+此外，`berth mcp serve`（`src-tauri/terminal/cli/berth-cli/src/mcp.rs`）提供标准 MCP stdio 出口，协议层由 `rmcp` 处理，支持 2026-07-28 并兼容旧的 `initialize` 握手，只留 Agent 自己做不到的七个工具（`berth_list` 指路，只给能直接读的文件路径，待办没有文件所以直接给正文、`berth_browser`、`berth_terminal_capture`、`berth_terminal_send`、`berth_office`、`berth_doctor`、`berth_sessions`），其余走 `berth` 命令；在本进程里调 `berth-core` / `berth-cli` 既有实现，不另起 `berth` 子进程（操作另一台设备的终端仍走远端命令行）。多步操作写在唯一的内置 skill `$BERTH_HOME/skills/berth/`：`SKILL.md` 是目录，正文按用途分在 `todos` / `devices` / `office` / `doctor` / `sessions` / `experts`.md；内容分四层：每个会话都带着的 `instructions`、工具说明与参数只写到能选对工具（总长由测试 `the_always_loaded_part_stays_small` 把关）；调用结果与参数报错里给下一步和正确写法（如 `berth_office` 的 `inspect` 后面带改法）；多步的做法在 skill 文件里，`instructions` 只指向 `SKILL.md`；用户自己的要求在 `$BERTH_HOME/guides/`，优先于内置的，不用改内置文件：`guide.md` 进 `instructions`，`<主题>.md` 附在同名说明后面，`tools.md` 里 `## <工具名>` 一节替换工具说明，入网后随 Hub 同步，也能在「设置 → 通用 → Agent 说明」里看默认、改、恢复默认（默认文字与读写都在 `berth-tool-core/src/guides.rs`，命令 `list_agent_guides` / `save_agent_guide`）。标准 `skills/list`、`resources/read` 与 `berth guide` 读到同一份（`mcp/skills.rs`、`guide.rs`）。启用且带 `usage.md` 的插件也各是一个 skill，同样由 `mcp/skills.rs` 现读，`instructions` 与 `berth_list` 说明只说用 `berth tools list` 查，不列名单。`berth_doctor` 与 `berth doctor` 是同一次只读检查（`berth-cli/src/doctor/`），其中窗口截图与最近操作的时间线经控制 socket 的 `ui.inspect` 现场取（宿主 `control/inspect.rs`，页面 `src/lib/diagnostics/`，截图放 `paths::screenshots_dir`），只在本机显示，不进上报；在跑的 Agent（终端、会话 id、工具是否比它启动时更新）与插件目录也一样；`action: trace`（`berth doctor --trace`，`doctor/trace.rs`）按时间列出一次次命令：页面每次调用的编号（`remote-line.js`，请求头 `berth-call`）同时写进操作时间线、慢命令上报和宿主日志的调用范围（`remote::call_buffered` 建，后台任务经 `rt::spawn` / `rt::spawn_blocking` 沿用），三处靠它对上；宿主执行超过 1 秒的命令把各步耗时（`call_steps.rs`：外部程序用 `timed_output`，HTTP 用 `timed_send`，其他等待用 `step`，阻塞的活按派发处代码位置）写一行日志，平时只在内存；不记参数与内容，不进上报；`action: state`（`--state`，`doctor/state.rs`）经控制 socket 的 `host.state`（宿主 `control/inspect.rs`）取此刻的状态：在执行的命令与正在做的步骤（`call_steps::running`）、监听（`workspace_state::watched`、`data_watch::watched`）、页面（`remote::pages`）、设备（`devices::connections`）、数据库连接与线程，看锁都有时限（`rt::peek`）；`action: report` 给出脱敏后的草稿，用户同意后才提交：本机登录了 `gh` 时由 Agent 用它提交，没有时打开填好的 GitHub 页面。`berth_sessions` 只读，找各 Agent 的会话（`find`，带 `expert` 只看那个专家跑的）、整理成可以读完的全文（`open`），与 `berth session list --all`、`show --open` 同一实现（`berth-cli/src/session_log.rs` 与 `session_log/open.rs`）。记录怎么读在 `berth-tool-core/src/session_events.rs`；各 Agent 的差别只写在 `sessions.json` 的 `log`，认不出的记录按类型计数写在结果开头。`open` 由程序整理、不调模型：短会话直接返回全文，长会话写 `overview.md`（每轮与步骤之间的关联）、`dialogue-NN.md`（按轮次切开的全部对话，每步带改动、命令、报错的摘录，取舍只看 `sessions.json` 声明的 `kind`，见 `session_log/digest.rs`）、`steps/`（每步全文）到运行时目录（`paths::opened_sessions_dir`，只留最近 10 个，登出即清）并返回目录。不建索引，每次现读，`find` 有时限；原文照给，不进上报；读不了的存储（SQLite）会说明。每个 Agent 启动时都由宿主挂上它（见 `expert-runtime.md`）。Agent 自己会的（读文件、搜索、Git）不做成工具：`berth_list` 不带参数说用户在看什么、选中了什么，以及能直接读的文件路径，并列出没做完的待办（过期的、今天的在前，最多 10 条）；带 `path` 给任意一个文件的同样一条，不要求先打开，开着且有未保存修改时给未保存的内容（宿主声明 `berth.find.path.v1`，没声明的旧宿主不问）；带 `find` 按关键词找空间、项目、终端、标签、设备、待办（含其他设备上的）、专家，最多 5 条，每条带下一步。查找与排版只在宿主（`control/find.rs`，控制 socket `berth.find`），`berth_list` 与 `berth find` 只转发，加一种能找的东西只加一个来源函数；`berth_terminal_capture` / `send` 的 `target` 写关键词时先在当前工作区找，没有再经它找本机其他项目和其他设备，只有一个命中才操作；编号、`项目:编号`、`设备/项目:编号` 只认确切的那个，不退成关键词；MCP 连续操作同一台设备时复用连接，空闲 60 秒关闭（`berth-cli/src/mesh_ops/reuse.rs`）；整理空间只有命令 `berth space add | main | rename | remove`（控制方法 `space.edit`，宿主 `control/space.rs`），改完发 `folder://list-changed` 让页面重取列表；宿主不在时 `berth_list` 只找本机终端并写明；`content.list` 只留给升级前就开着的 Agent；PDF、Office、画板、网页、面板与未保存修改由宿主写成文字版放在运行时目录（`paths::reading_copies_dir`，`workspace_state/extract.rs`）；PDF、Office、画板、网页先解析成同一种结构，再由 `reading/mod.rs` 的 `write` 一处写成文字并给出概要，加格式只加一个解析函数（画板见 `reading/drawing.rs`，编号对应原文件 `elements` 下标；网页见 `reading/web.rs`，依次是正文、音视频、带编号的页面结构；Office 见 `reading/office.rs`，用 office_oxide 解析，路径、修订、自动编号和连接线从原 XML 补，位置就是 `berth_office` 的路径；各段起始行写在概要里）；Office 文件可能是坏的或故意做坏的：解压量、嵌套层数的上限和专用的大栈线程在 `reading/office.rs`，等多久、同时解析几份在 `workspace_state/extract.rs`；`berth_list` 看网页与 `berth_browser` 的 `snapshot` 是同一次读取（`control/content.rs` 的 `read_page`），每次现取：Electron 在每个 frame 的隔离环境里读（`electron/browser-frames.cjs` 经 CDP 进入含跨源的 iframe，`browser-page.cjs` 用 Playwright 的无障碍树，取自 `playwright-core`，见 `page-snapshot-bundle.cjs`），编号（`@e12`、`@f1:e3`）只存在那里、不重复使用，元素变了就报错要求重新读，不会点到别的元素；标签里是 PDF 时用标签的登录状态取原文件，按 PDF 读；`screenshot` 的图片放 `paths::screenshots_dir`；读得对不对用 `scripts/reading-eval/run.py` 由真实 Agent 答题比较。
 
 ### 7.11 远端 Berth 节点（多设备）
 
@@ -416,7 +413,7 @@ Windows 设备没有常驻节点，资源数据每次走 `ssh <目标> berth nod
 | keyring | provider/Git 等敏感密钥 |
 | localStorage | UI panel、workbench layout、文件 tab 等客户端偏好 |
 | `$BERTH_HOME` | Tool/Expert/Prompt/Skill/MCP 用户资产 |
-| 项目 `.berth/` | knowledge 等项目状态 |
+| 项目 `.berth/` | canvas 等项目状态 |
 | termd 内存/IPC | live session/window/pane/PTY |
 
 SQLite 启动时先用单连接顺序执行 migration，再建立 runtime pool；已执行 migration 只能追加。

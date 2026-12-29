@@ -40,7 +40,6 @@ async function buildBundle() {
     "/** 构造可直接传入 webContents.executeJavaScript 的自包含正文提取脚本。 */",
     "function buildExtractArticleScript(options = {}) {",
     "  const optsJson = JSON.stringify({",
-    "    includeCleanHtml: options.includeCleanHtml !== false,",
     "    maxTextChars:",
     '      typeof options.maxTextChars === "number" &&',
     "      Number.isFinite(options.maxTextChars) &&",

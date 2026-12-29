@@ -28,11 +28,12 @@ import { fileOpenStrategyFromPath } from "@/lib/files/file-open-strategy"
 import { languageFromPath } from "@/lib/files/language-detect"
 import {
   buildExpertTabId,
-  buildHubNoteTabId,
   buildPluginPageTabId,
   buildThreadTabId,
+  EXPERT_CHAT_TAB_ID,
   buildTodoTabId,
   DEVICES_TAB_ID,
+  TODO_CALENDAR_TAB_ID,
   isResourceFileTab,
   isTextFileTab,
   type BaseWorkspaceTab,
@@ -96,13 +97,6 @@ export function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
           kind: "devices",
           deviceId: tab.deviceId,
         }
-      case "hub-note":
-        return {
-          ...base,
-          id: buildHubNoteTabId(tab.noteId),
-          kind: "hub-note",
-          noteId: tab.noteId,
-        }
       case "todo":
         return {
           ...base,
@@ -110,11 +104,20 @@ export function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
           kind: "todo",
           todoId: tab.todoId,
         }
+      case "todo-calendar":
+        return { ...base, id: TODO_CALENDAR_TAB_ID, kind: "todo-calendar" }
       case "thread":
         return {
           ...base,
           id: buildThreadTabId(tab.threadName),
           kind: "thread",
+          threadName: tab.threadName,
+        }
+      case "expert-chat":
+        return {
+          ...base,
+          id: EXPERT_CHAT_TAB_ID,
+          kind: "expert-chat",
           threadName: tab.threadName,
           expertId: tab.expertId,
         }
@@ -153,6 +156,7 @@ export function restoreTab(tab: PersistedFileReaderTab): FileWorkspaceTab {
     ...(tab.openedInFolderId !== undefined
       ? { openedInFolderId: tab.openedInFolderId }
       : {}),
+    ...(tab.shownInFolderIds ? { shownInFolderIds: tab.shownInFolderIds } : {}),
     ...(tab.pinnedByUser ? { pinnedByUser: true } : {}),
   }
   if (strategy.dataMode === "text") {
@@ -256,6 +260,7 @@ function persistedTabMetaEqual(
       a.lifetime === b.lifetime &&
       Boolean(a.pinnedByUser) === Boolean(b.pinnedByUser) &&
       a.openedInFolderId === b.openedInFolderId &&
+      a.shownInFolderIds === b.shownInFolderIds &&
       (a.dataMode === "resource" || a.readonly) ===
         (b.dataMode === "resource" || b.readonly)
     )
@@ -265,6 +270,9 @@ function persistedTabMetaEqual(
     a.title === b.title &&
     a.lifetime === b.lifetime &&
     a.openedInFolderId === b.openedInFolderId &&
+    (a.kind !== "expert-chat" ||
+      b.kind !== "expert-chat" ||
+      a.threadName === b.threadName) &&
     (a.kind !== "browser" || b.kind !== "browser" || a.url === b.url) &&
     (a.kind !== "devices" || b.kind !== "devices" || a.deviceId === b.deviceId)
   )
@@ -333,7 +341,8 @@ export function hasSplitRelevantFileStateChanged(
       a.folderId !== b.folderId ||
       a.path !== b.path ||
       a.lifetime !== b.lifetime ||
-      a.openedInFolderId !== b.openedInFolderId
+      a.openedInFolderId !== b.openedInFolderId ||
+      a.shownInFolderIds !== b.shownInFolderIds
     ) {
       return true
     }
@@ -562,14 +571,11 @@ export function WorkspaceRuntimeHost() {
     previousPaneRef.current = activePane
     if (!changed || activeFolderId == null) return
     const tabState = useTabStore.getState()
-    const active = tabState.rawTabs.find(
-      (tab) => tab.id === tabState.activeTabId
-    )
-    if (active?.folderId !== activeFolderId) return
     tabState.rememberFolderWorkspace(activeFolderId, {
-      primaryTabId: active.id,
-      pane: activePane === "files" ? "file" : "conversation",
+      primaryTabId: tabState.activeTabId,
+      pane: activePane === "conversation" ? "conversation" : "file",
     })
+    tabState.persistLastActiveContext()
   }, [activeFolderId, activePane])
 
   useLayoutEffect(() => {
@@ -590,9 +596,10 @@ export function WorkspaceRuntimeHost() {
           resumePane: pane,
           visibleFileTabIds: nextTabs.map((tab) => tab.id),
           rememberedFileTabId:
-            folderId == null
+            (folderId == null
               ? null
-              : (current.activeTabIdByScope[String(folderId)] ?? null),
+              : current.activeTabIdByScope[String(folderId)]) ??
+            current.activeFileTabId,
         })
         current.setActiveFileTabId(chrome.fileTabId)
         if (chrome.pane) {
@@ -602,18 +609,16 @@ export function WorkspaceRuntimeHost() {
         const activePrimary = tabState.rawTabs.find(
           (tab) => tab.id === tabState.activeTabId
         )
-        const next =
-          chrome.pane === "files" && chrome.fileTabId
-            ? fileRef(chrome.fileTabId)
-            : chrome.pane === "conversation" && activePrimary
-              ? primaryRef(activePrimary.id, activePrimary.kind)
-              : null
-        if (next) {
-          // 选中态收敛走 store 显式 action，不在组件里裸写布局字段（C2）。
-          useWorkspaceLayoutStore
-            .getState()
-            .adoptFolderSelection(folderId, next)
-        }
+        // 选中态收敛走 store 显式 action，不在组件里裸写布局字段（C2）。
+        const { adoptFolderSelection } = useWorkspaceLayoutStore.getState()
+        // 焦点在辅助面板时阅读区也要换成这个项目的文件，否则还显示上一个标签
+        if (chrome.fileTabId)
+          adoptFolderSelection(folderId, fileRef(chrome.fileTabId))
+        if (chrome.pane === "conversation" && activePrimary)
+          adoptFolderSelection(
+            folderId,
+            primaryRef(activePrimary.id, activePrimary.kind)
+          )
       },
     })
   }, [])
@@ -720,7 +725,7 @@ export function WorkspaceRuntimeHost() {
         )
           continue
         opened.add(path)
-        void actions.openFilePreview(path)
+        void actions.openFilePreview(path, { background: true })
       }
     })
   }, [actions, activeFolder, autoPreview, subscribeOfficeEnvelopes])

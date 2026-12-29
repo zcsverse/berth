@@ -21,13 +21,13 @@ describe("runtime bridge", () => {
     })
 
     await expect(
-      runtimeBridgeOperation({ method: "knowledge.snapshot", folderId: 77 })
+      runtimeBridgeOperation({ method: "device.list", folderId: 77 })
     ).resolves.toEqual({
       ok: false,
       error: {
         kind: "database_error",
         message: "migration error: Folder 77 not found",
-        method: "knowledge.snapshot",
+        method: "device.list",
       },
     })
   })
@@ -36,7 +36,7 @@ describe("runtime bridge", () => {
     call.mockResolvedValue({ ok: true, result: {}, meta: {} })
 
     await runtimeBridgeOperation({
-      method: "knowledge.snapshot",
+      method: "device.list",
       params: { includeTasks: true },
       folderId: 3,
       timeoutMs: 30_000,
@@ -46,7 +46,7 @@ describe("runtime bridge", () => {
       "runtime_bridge_operation",
       {
         args: {
-          method: "knowledge.snapshot",
+          method: "device.list",
           params: { includeTasks: true },
           folderId: 3,
           timeoutMs: 30_000,

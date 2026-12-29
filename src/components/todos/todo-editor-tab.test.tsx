@@ -76,7 +76,7 @@ vi.mock("@/hooks/use-agent-profiles", () => ({
   ) => agents.find((a) => a.id === id) ?? null,
 }))
 
-vi.mock("@/components/experts/group-experts", () => {
+vi.mock("@/components/experts/expert-runtime-store", () => {
   const reload = vi.fn().mockResolvedValue(undefined)
   const useGlobalExpertRuntimes = () => ({
     entries: [
@@ -99,7 +99,7 @@ vi.mock("@/components/experts/group-experts", () => {
   return { useGlobalExpertRuntimes }
 })
 
-vi.mock("@/components/experts/expert-editor", () => ({
+vi.mock("@/components/experts/expert-catalog", () => ({
   useExperts: () => ({
     catalog: {
       experts: [
@@ -260,6 +260,13 @@ describe("TodoEditorTab", () => {
         }
       }
       if (method === "personal.update") {
+        if (params.revision && params.revision !== serverTodo.revision)
+          return {
+            ok: false,
+            error: {
+              message: "Todo changed remotely. Reload before saving.",
+            },
+          }
         serverTodo = {
           ...serverTodo,
           revision: serverTodo.revision + 1,
@@ -325,6 +332,32 @@ describe("TodoEditorTab", () => {
         })
       )
     )
+  })
+
+  it("keeps both sides when the body changed elsewhere while editing", async () => {
+    renderEditor()
+    const editor = await screen.findByTestId("todo-markdown-editor")
+    await waitFor(() =>
+      expect(editor).toHaveValue("# Notes\n- [ ] Check trace")
+    )
+    // Agent 记了一条，这边还没收到通知就打了勾
+    await runtimeBridgeOperation({
+      method: "personal.update",
+      params: { id: "t-1", markdown: "# Notes\n- [ ] Check trace\n\nMistake" },
+    })
+    fireEvent.change(editor, {
+      target: { value: "# Notes\n- [x] Check trace" },
+    })
+    fireEvent.blur(editor)
+    const merged = "# Notes\n- [x] Check trace\n\nMistake"
+    await waitFor(async () => {
+      const { result } = await runtimeBridgeOperation({
+        method: "personal.read",
+        params: {},
+      })
+      expect(result.markdown).toBe(merged)
+    })
+    expect(editor).toHaveValue(merged)
   })
 
   it("flushes unsaved changes when switching away from the tab", async () => {

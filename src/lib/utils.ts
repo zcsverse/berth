@@ -291,3 +291,14 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   }
   return sha256HexFallback(bytes)
 }
+
+/**
+ * 这次按键是在操作输入法（选词、确认），不是给界面的。
+ * Safari 确认候选词的回车在组字结束之后才到，`isComposing` 已是 false，只能靠 229 认。
+ */
+export function isImeKey(event: {
+  keyCode: number
+  nativeEvent: { isComposing: boolean }
+}): boolean {
+  return event.nativeEvent.isComposing || event.keyCode === 229
+}

@@ -22,7 +22,7 @@ use agent_client_protocol::v1::schema::{
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigSelectOptions, SetSessionConfigOptionRequest, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ErrorCode};
@@ -58,6 +58,9 @@ pub struct Spec {
     /// 运行中的会话列着它时，换服务商 / 模型直接 `session/set_config_option`，不重启。
     #[serde(default)]
     pub model_option: Option<String>,
+    /// 这次启动的清单 id：会话 id 记在它旁边。
+    #[serde(default)]
+    pub launch: Option<String>,
 }
 
 /// 一个 ACP 成员：名字、所用插件、工作目录（群目录），在启动栏选的值（含专家）与服务商（入群时的，或之后改的）。
@@ -288,7 +291,8 @@ impl Acp {
             }
             if !self.workers.contains_key(&key(&member.name)) {
                 match (self.launcher)(ctx, &joined) {
-                    Ok(spec) => {
+                    Ok(mut spec) => {
+                        own_cli_first(&mut spec.env, &ctx.cli);
                         self.workers.insert(key(&member.name), spawn(ctx.main.clone(), joined, spec));
                     }
                     Err(error) => {
@@ -387,6 +391,19 @@ pub fn joined(events: &[Value], group: &str, member: &Member) -> Option<Joined> 
     })
 }
 
+/// Agent 里的 `berth` 要是拉起它的这一份，与终端里一致；PATH 上的可能是旧版，也可能没有。
+/// 后台进程有几条拉起路径，环境不一样，所以在起 Agent 的这一处统一加。
+fn own_cli_first(env: &mut BTreeMap<String, String>, cli: &Path) {
+    let Some(dir) = cli.parent().filter(|dir| dir.is_absolute()) else {
+        return;
+    };
+    let current = env.get("PATH").map(std::ffi::OsString::from).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&current)));
+    if let Some(path) = path.ok().and_then(|path| path.into_string().ok()) {
+        env.insert("PATH".into(), path);
+    }
+}
+
 fn spawn(main: PathBuf, member: Joined, spec: Spec) -> Worker {
     let (tx, rx) = unbounded();
     let busy = Arc::new(AtomicBool::new(false));
@@ -400,6 +417,7 @@ fn spawn(main: PathBuf, member: Joined, spec: Spec) -> Worker {
             main,
             member,
             meta: spec.session_meta.clone(),
+            launch: spec.launch.clone(),
             busy: flag.clone(),
             turn: Default::default(),
             models: listed,
@@ -426,6 +444,7 @@ struct Session {
     main: PathBuf,
     member: Joined,
     meta: Option<Map<String, Value>>,
+    launch: Option<String>,
     busy: Arc<AtomicBool>,
     /// 进行中的一轮回答的是哪条消息。
     turn: std::sync::Mutex<Option<u64>>,
@@ -487,12 +506,13 @@ impl Session {
             let _ = std::fs::remove_file(path);
             return;
         };
-        let mut lines = turn.steps.clone();
-        if !turn.text.trim().is_empty() {
-            lines.push(json!({ "text": turn.text.trim() }));
-        }
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(&self.main));
-        let _ = std::fs::write(path, json!({ "ask": turn.seq, "lines": lines }).to_string());
+        // 写好再换上去：流式时读得很勤，读到写了一半的文件会当成「没在回答」。
+        let next = path.with_extension("tmp");
+        let live = json!({ "ask": turn.seq, "lines": turn.steps(&self.member.cwd, true), "text": turn.text.trim() });
+        if std::fs::write(&next, live.to_string()).is_ok() {
+            let _ = std::fs::rename(next, path);
+        }
     }
 
     /// 运行时代成员说明一件事（中断、失败、上下文丢失）：记成它发给用户的回答，`event` 标明是哪种，
@@ -646,9 +666,227 @@ struct Turn {
     seq: u64,
     from: String,
     text: String,
-    steps: Vec<Value>,
+    calls: Vec<Step>,
+    /// 适配器说这一轮出错了（`_meta.berth.error`），如模型请求失败。
+    error: Option<String>,
+    /// 上一段文字之后调用过工具：接着说的另起一段。
+    split: bool,
+    started: Instant,
     /// 审批事件 seq → 应答函数。
     asks: HashMap<u64, Box<dyn FnOnce(RequestPermissionResponse) + Send>>,
+}
+
+/// 一次工具调用。
+struct Step {
+    call: ToolCall,
+    /// 调用时回答已经说到哪（UTF-16 位置，界面按它把步骤插回文字里）。
+    at: usize,
+    started: Instant,
+    ms: Option<u64>,
+    /// 输出的末尾一段；读文件的不留（内容就是文件）。
+    output: String,
+    /// 改动片段（每行以 ` ` / `+` / `-` 开头，不相邻的段落之间是 `@@`）与增删行数。
+    diff: Option<(String, usize, usize)>,
+}
+
+/// 一步的输出、改动片段各留多少：过程随回答存进账本，不能无界。
+const OUTPUT_MAX: usize = 4000;
+const DIFF_LINES_MAX: usize = 120;
+
+impl Step {
+    fn new(call: ToolCall, at: usize) -> Self {
+        let mut step = Self { call, at, started: Instant::now(), ms: None, output: String::new(), diff: None };
+        step.refresh();
+        step
+    }
+
+    fn done(&self) -> bool {
+        matches!(self.call.status, ToolCallStatus::Completed | ToolCallStatus::Failed)
+    }
+
+    /// 适配器经 `_meta` 逐段推的终端输出（ACP 客户端通行的约定，协议本身没有）。
+    fn terminal(&mut self, meta: Option<&Map<String, Value>>) {
+        let data = ["terminal_output", "terminal_output_delta"].iter().find_map(|key| meta?.get(*key)?["data"].as_str());
+        if let Some(data) = data {
+            self.output.push_str(data);
+            keep_tail(&mut self.output);
+        }
+    }
+
+    /// 按最新的状态与内容更新用时、输出、改动；整份文件不留在内存里。
+    fn refresh(&mut self) {
+        if self.done() && self.ms.is_none() {
+            self.ms = Some(self.started.elapsed().as_millis() as u64);
+        }
+        let content = std::mem::take(&mut self.call.content);
+        self.call.raw_input = None;
+        self.call.raw_output = None;
+        let mut output = String::new();
+        let mut diffs: Vec<(String, usize, usize)> = Vec::new();
+        for item in content {
+            match item {
+                ToolCallContent::Content(content) => {
+                    if let ContentBlock::Text(text) = content.content {
+                        output.push_str(&text.text);
+                    }
+                }
+                ToolCallContent::Diff(diff) => {
+                    diffs.push(line_diff(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text));
+                }
+                _ => {}
+            }
+        }
+        if !output.trim().is_empty() {
+            keep_tail(&mut output);
+            self.output = output;
+        }
+        if !diffs.is_empty() {
+            let (added, removed) = diffs.iter().fold((0, 0), |sum, diff| (sum.0 + diff.1, sum.1 + diff.2));
+            let text: Vec<&str> = diffs.iter().map(|diff| diff.0.as_str()).filter(|text| !text.is_empty()).collect();
+            self.diff = Some((text.join("\n@@\n"), added, removed));
+        }
+    }
+
+    fn json(&self, cwd: &Path, live: bool) -> Value {
+        let call = &self.call;
+        let failed = call.status == ToolCallStatus::Failed;
+        let mut step = json!({ "text": call.title, "at": self.at });
+        if call.kind != ToolKind::Other {
+            step["kind"] = json!(call.kind);
+        }
+        if let Some(location) = call.locations.first().filter(|location| location.path != cwd) {
+            step["path"] = json!(relative(cwd, &location.path));
+        }
+        if let Some(ms) = self.ms {
+            step["ms"] = json!(ms);
+        }
+        if failed {
+            step["error"] = json!(true);
+        } else if live && !self.done() {
+            step["running"] = json!(true);
+        }
+        let output = plain(&self.output);
+        let shown = failed || !matches!(call.kind, ToolKind::Read | ToolKind::Edit);
+        if shown && !output.is_empty() {
+            step["output"] = json!(output);
+        }
+        // 没改成的不算改动
+        if let (Some((diff, added, removed)), ToolCallStatus::Completed) = (&self.diff, call.status) {
+            step["diff"] = json!(diff);
+            step["added"] = json!(added);
+            step["removed"] = json!(removed);
+        }
+        step
+    }
+}
+
+impl Turn {
+    fn steps(&self, cwd: &Path, live: bool) -> Vec<Value> {
+        self.calls.iter().map(|step| step.json(cwd, live)).collect()
+    }
+}
+
+/// 工作目录里的给相对路径，外面的原样。
+fn relative(cwd: &Path, path: &Path) -> String {
+    path.strip_prefix(cwd).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+/// 只留末尾 [`OUTPUT_MAX`] 字节左右，截断处写 `…`。
+fn keep_tail(text: &mut String) {
+    if text.len() <= OUTPUT_MAX {
+        return;
+    }
+    let mut cut = text.len() - OUTPUT_MAX;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.replace_range(..cut, "…");
+}
+
+/// 去掉颜色控制符，以及有的适配器包在输出外面的一层围栏。
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let out = out.trim_end();
+    let fenced = out.strip_prefix("```").and_then(|rest| rest.strip_suffix("```")).and_then(|rest| rest.split_once('\n'));
+    match fenced {
+        Some((_, body)) => body.trim_end().to_owned(),
+        None => out.trim_start_matches('\n').to_owned(),
+    }
+}
+
+/// 两份文本的改动片段（前后各带两行）与增、删行数，按最长公共子序列。
+fn line_diff(old: &str, new: &str) -> (String, usize, usize) {
+    const CONTEXT: usize = 2;
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    // common[i][j]：a[i..] 与 b[j..] 的公共行数。
+    // ponytail: O(n·m)；改动跨度太大时按整段替换显示，要准再换 diff 库。
+    let width = b.len() + 1;
+    let small = a.len().saturating_mul(b.len()) <= 4_000_000;
+    let mut common = vec![0u32; if small { (a.len() + 1) * width } else { 0 }];
+    if small {
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                common[i * width + j] = if a[i] == b[j] {
+                    common[(i + 1) * width + j + 1] + 1
+                } else {
+                    common[(i + 1) * width + j].max(common[i * width + j + 1])
+                };
+            }
+        }
+    }
+    let mut lines: Vec<(char, &str)> = old[..head].iter().map(|line| (' ', *line)).collect();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if small && i < a.len() && j < b.len() && a[i] == b[j] {
+            lines.push((' ', a[i]));
+            i += 1;
+            j += 1;
+        } else if i < a.len() && (j == b.len() || !small || common[(i + 1) * width + j] >= common[i * width + j + 1]) {
+            lines.push(('-', a[i]));
+            i += 1;
+        } else {
+            lines.push(('+', b[j]));
+            j += 1;
+        }
+    }
+    lines.extend(old[old.len() - tail..].iter().map(|line| (' ', *line)));
+
+    let count = |sign| lines.iter().filter(|line| line.0 == sign).count();
+    let changed: Vec<usize> = (0..lines.len()).filter(|index| lines[*index].0 != ' ').collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut last: Option<usize> = None;
+    for (index, (sign, line)) in lines.iter().enumerate() {
+        let next = changed.partition_point(|at| at + CONTEXT < index);
+        if changed.get(next).is_none_or(|at| *at > index + CONTEXT) {
+            continue;
+        }
+        if out.len() >= DIFF_LINES_MAX {
+            out.push("…".to_owned());
+            break;
+        }
+        if last.is_some_and(|last| last + 1 < index) {
+            out.push("@@".to_owned());
+        }
+        last = Some(index);
+        // 压缩过的文件一行可能极长
+        out.push(format!("{sign}{}", line.chars().take(400).collect::<String>()));
+    }
+    (out.join("\n"), count('+'), count('-'))
 }
 
 async fn converse(
@@ -706,6 +944,7 @@ async fn converse(
     };
     // 一轮中又到的消息排在这里，本轮结束后按顺序发。
     let mut queue: VecDeque<Cmd> = VecDeque::new();
+    let mut traced = false;
     loop {
         // 一轮之外：等下一条消息；这期间适配器推来的更新丢弃（不属于任何一轮），审批一律拒绝。
         let cmd = if let Some(cmd) = queue.pop_front() { cmd } else { futures::select! {
@@ -750,12 +989,26 @@ async fn converse(
                 reply(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
             }
         }
+        if let Some(launch) = session.launch.as_ref().filter(|_| !traced) {
+            let dir = berth_tool_core::experts::launches_dir(&berth_tool_core::paths::berth_home_dir());
+            let _ = berth_tool_core::experts::record_session(&dir.join(format!("{launch}.json")), &id.0);
+            traced = true;
+        }
         if fresh {
             session.save(&id);
             fresh = false;
         }
         *session.turn.lock().map_err(|error| error.to_string())? = Some(seq);
-        let mut turn = Turn { seq, from, text: String::new(), steps: Vec::new(), asks: HashMap::new() };
+        let mut turn = Turn {
+            seq,
+            from,
+            text: String::new(),
+            calls: Vec::new(),
+            error: None,
+            split: false,
+            started: Instant::now(),
+            asks: HashMap::new(),
+        };
         session.live(Some(&turn));
         let request = PromptRequest::new(id.clone(), vec![ContentBlock::Text(TextContent::new(text))]).meta(meta.clone());
         // 与账本里这条消息的 timestamp_ms 相减即运行时自身开销。
@@ -764,13 +1017,18 @@ async fn converse(
         let outcome = loop {
             futures::select! {
                 result = reply => break result,
-                item = incoming.next() => match item {
-                    Some(Incoming::Update(notification)) => {
-                        absorb(&mut turn, notification.update);
-                        session.live(Some(&turn));
+                item = incoming.next() => {
+                    let Some(item) = item else { break Err(agent_client_protocol::Error::internal_error()) };
+                    // 写 live 文件要重写整份：已经到了的先一起收完，只写一次。
+                    let mut next = Some(item);
+                    while let Some(item) = next {
+                        match item {
+                            Incoming::Update(notification) => absorb(&mut turn, notification.update),
+                            Incoming::Permission(request, answer) => ask(session, &mut turn, request, answer),
+                        }
+                        next = incoming.next().now_or_never().flatten();
                     }
-                    Some(Incoming::Permission(request, answer)) => ask(session, &mut turn, request, answer),
-                    None => break Err(agent_client_protocol::Error::internal_error()),
+                    session.live(Some(&turn));
                 },
                 cmd = rx.next() => match cmd {
                     Some(Cmd::Cancel) => {
@@ -803,21 +1061,36 @@ async fn converse(
         session.live(None);
         match outcome {
             Ok(response) => {
+                let cwd = &session.member.cwd;
+                let steps = turn.steps(cwd, false);
                 let mut answer = turn.text.trim().to_owned();
+                if let Some(error) = turn.error.take() {
+                    // 已经说了的照样留下，再说明没答完
+                    if !answer.is_empty() || !steps.is_empty() {
+                        session.append(json!({
+                            "kind": "message", "source": "transcript", "author": session.member.name, "to": turn.from,
+                            "reply_to": turn.seq, "text": answer, "steps": steps, "root": cwd, "partial": true,
+                        }));
+                    }
+                    session.system("turn_failed", Some(turn.seq), &error);
+                    session.busy.store(!queue.is_empty(), Ordering::SeqCst);
+                    continue;
+                }
                 if response.stop_reason == StopReason::Cancelled {
                     answer = if answer.is_empty() { "（已取消）".to_owned() } else { format!("{answer}\n\n（已取消）") };
                 } else if answer.is_empty() {
                     // 一轮正常结束却一个字没说：不沉默，与中断 / 起不来同形的通知，带最后几步。
                     let mut event = notice(&session.member.name, "turn_empty", Some(turn.seq), "这一轮没有回答");
                     event["to"] = json!(turn.from);
-                    event["steps"] = json!(turn.steps[turn.steps.len().saturating_sub(5)..]);
+                    event["steps"] = json!(steps[steps.len().saturating_sub(5)..]);
                     session.append(event);
                     session.busy.store(!queue.is_empty(), Ordering::SeqCst);
                     continue;
                 }
                 session.append(json!({
                     "kind": "message", "source": "transcript", "author": session.member.name, "to": turn.from,
-                    "reply_to": turn.seq, "text": answer, "steps": turn.steps,
+                    "reply_to": turn.seq, "text": answer, "steps": steps, "root": cwd,
+                    "ms": turn.started.elapsed().as_millis() as u64,
                 }));
             }
             Err(error) => {
@@ -844,15 +1117,51 @@ async fn new_session(
     Ok(response.session_id)
 }
 
-/// 一轮里的更新：回答文字拼起来，工具调用记成步骤；其余（思考、计划、用量、命令列表）S2 再显示。
+/// 一轮里的更新：回答文字拼起来，工具调用按 id 记成步骤；其余（思考、计划、用量、命令列表）不显示。
 fn absorb(turn: &mut Turn, update: SessionUpdate) {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => {
+            let failed = chunk.meta.as_ref().is_some_and(|meta| meta.get("berth").is_some_and(|berth| berth["error"] == true));
             if let ContentBlock::Text(text) = chunk.content {
-                turn.text.push_str(&text.text);
+                if failed {
+                    turn.error = Some(text.text);
+                    return;
+                }
+                if std::mem::take(&mut turn.split) && !turn.text.is_empty() {
+                    turn.text.push_str("\n\n");
+                }
+                // 开头的空白不收：步骤的 `at` 按最后写进账本的文字算
+                turn.text.push_str(if turn.text.is_empty() { text.text.trim_start() } else { &text.text });
             }
         }
-        SessionUpdate::ToolCall(call) => turn.steps.push(json!({ "text": call.title })),
+        SessionUpdate::ToolCall(call) => {
+            let at = turn.text.encode_utf16().count();
+            turn.split = true;
+            match turn.calls.iter_mut().find(|step| step.call.tool_call_id == call.tool_call_id) {
+                Some(step) => {
+                    step.call = call;
+                    step.refresh();
+                }
+                None => turn.calls.push(Step::new(call, at)),
+            }
+        }
+        SessionUpdate::ToolCallUpdate(update) => {
+            let meta = update.meta.clone();
+            let index = match turn.calls.iter().position(|step| step.call.tool_call_id == update.tool_call_id) {
+                Some(index) => index,
+                None => {
+                    let Ok(call) = ToolCall::try_from(update.clone()) else { return };
+                    let at = turn.text.encode_utf16().count();
+                    turn.split = true;
+                    turn.calls.push(Step::new(call, at));
+                    turn.calls.len() - 1
+                }
+            };
+            let step = &mut turn.calls[index];
+            step.call.update(update.fields);
+            step.terminal(meta.as_ref());
+            step.refresh();
+        }
         _ => {}
     }
 }

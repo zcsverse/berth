@@ -108,20 +108,6 @@ export function ToolsSettingsPage() {
   const [searchQuery, setSearchQuery] = useState("")
   const [filter, setFilter] = useState<ToolFilter>("all")
 
-  const syncPrograms = useCallback((nextTools: ToolAssetSummary[]) => {
-    const store = useToolsSettingsStore.getState()
-    for (const tool of nextTools) {
-      if (!tool.contributes.includes("install")) continue
-      void store.loadProgram(tool.id).then(() => {
-        const { programs, updateChecks, checkUpdate } =
-          useToolsSettingsStore.getState()
-        if (programReady(programs[tool.id]) && !(tool.id in updateChecks)) {
-          void checkUpdate(tool.id)
-        }
-      })
-    }
-  }, [])
-
   const reload = useCallback(async () => {
     setLoading(true)
     setError(null)
@@ -141,7 +127,6 @@ export function ToolsSettingsPage() {
       setAccess(nextAccess)
       if (!nextAccess.install) setShowCatalog(false)
       else if (response.tools.length === 0) setShowCatalog(true)
-      syncPrograms(response.tools)
       const current = useToolsSettingsStore.getState().selectedToolId
       setSelectedId(
         current && response.tools.some((tool) => tool.id === current)
@@ -153,7 +138,7 @@ export function ToolsSettingsPage() {
     } finally {
       setLoading(false)
     }
-  }, [setSelectedId, syncPrograms, t])
+  }, [setSelectedId, t])
 
   useEffect(() => {
     void reload()
@@ -178,17 +163,33 @@ export function ToolsSettingsPage() {
     }
   }, [reload])
 
-  // 重查所有已装程序的最新版本（会联网，只在用户点按钮时做）。
+  // 重查插件与它们用到的程序的最新版本（会联网）。
   const checkAllUpdates = useCallback(async () => {
     setCheckingUpdates(true)
+    setError(null)
     const store = useToolsSettingsStore.getState()
-    await Promise.all(
-      tools
+    const [failure] = await Promise.all([
+      store.checkPlugins(),
+      ...tools
         .filter((tool) => programReady(store.programs[tool.id]))
-        .map((tool) => store.checkUpdate(tool.id))
-    )
+        .map((tool) => store.checkUpdate(tool.id)),
+    ])
+    if (failure) setError(failure)
     setCheckingUpdates(false)
   }, [tools])
+
+  // 一次运行内自动查一遍插件更新；查不到不打扰，点「检查更新」时才报错。
+  // 仓库页自己会读仓库，不重复读。
+  const latestKnown = useToolsSettingsStore(
+    (state) => state.latestPlugins !== null
+  )
+  const shouldCheck =
+    !latestKnown &&
+    !showCatalog &&
+    tools.some((tool) => tool.source && !tool.fromSource)
+  useEffect(() => {
+    if (shouldCheck) void useToolsSettingsStore.getState().checkPlugins()
+  }, [shouldCheck])
 
   const setEnabled = useCallback(
     async (id: string, enabled: boolean) => {
@@ -274,11 +275,10 @@ export function ToolsSettingsPage() {
   const installed = useCallback(
     (next: ToolAssetSummary[]) => {
       setTools(next)
-      syncPrograms(next)
       if (!selectedId) setSelectedId(next[0]?.id ?? null)
       void usePluginViewsStore.getState().load()
     },
-    [selectedId, setSelectedId, syncPrograms]
+    [selectedId, setSelectedId]
   )
 
   const openTool = useCallback(
@@ -300,7 +300,6 @@ export function ToolsSettingsPage() {
       setDefaultRoot(result.defaultDirectory)
       setIsCustomDir(result.isCustomDirectory)
       setTools(result.tools)
-      syncPrograms(result.tools)
       const current = useToolsSettingsStore.getState().selectedToolId
       const nextSelected =
         current && result.tools.some((tool) => tool.id === current)
@@ -311,7 +310,7 @@ export function ToolsSettingsPage() {
       if (result.tools.length === 0) setShowCatalog(access.install)
       void usePluginViewsStore.getState().load()
     },
-    [access.install, setSelectedId, syncPrograms]
+    [access.install, setSelectedId]
   )
 
   const selectedEnabled =
@@ -631,24 +630,9 @@ export function ToolsSettingsPage() {
                               problem={tool.notSynced}
                               localOnly={tool.localOnly}
                             />
-                            {tool.diagnostics.length > 0 ||
-                            tool.hub?.requires ? (
-                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                            ) : null}
                           </span>
                           <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                            <ToolStatusLine tool={tool} />
-                            {tool.version ? (
-                              <span> · v{tool.version}</span>
-                            ) : null}
-                            {tool.diagnostics.length > 0 ? (
-                              <span className="text-amber-600 dark:text-amber-500">
-                                {" · "}
-                                {t("issueCount", {
-                                  count: tool.diagnostics.length,
-                                })}
-                              </span>
-                            ) : null}
+                            <ToolStatusLine tool={tool} access={access} />
                           </span>
                         </span>
                       </button>
@@ -663,7 +647,7 @@ export function ToolsSettingsPage() {
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           {showCatalog ? (
             <CatalogView
-              repositories={repositories}
+              tools={tools}
               onRepositoriesChange={setRepositories}
               onInstalled={installed}
               onOpen={openTool}

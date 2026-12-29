@@ -86,7 +86,6 @@ const NAMESPACES: &[(&str, u64, Option<&str>)] = &[
     ("data", 1, None),
     ("http", 1, Some("network")),
     ("editor", 1, None),
-    ("knowledge", 1, Some("knowledge")),
 ];
 
 /// 一次脚本运行的宿主侧上下文。
@@ -138,7 +137,6 @@ impl Host {
             "data" => ns::data::call(name, &params).unwrap_or_else(|| Err(unknown())),
             "http" => ns::http::call(self, name, &params).unwrap_or_else(|| Err(unknown())),
             "editor" => ns::editor::call(self, name, &params).unwrap_or_else(|| Err(unknown())),
-            "knowledge" => ns::knowledge::call(self, name, &params).unwrap_or_else(|| Err(unknown())),
             _ => Err(unknown()),
         }
     }

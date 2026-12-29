@@ -21,6 +21,7 @@ import { RowAction } from "@/components/ui/list-row"
 import { SidebarRow } from "./project-row-face"
 import { MemberMenuItems, useMemberTitle, type MemberModel } from "./member-row"
 import type { SidebarSession } from "./sidebar-sessions"
+import { isImeKey } from "@/lib/utils"
 
 /** 对方项目在行上要用的：所在设备与它的在线状态。 */
 export interface RowDevice {
@@ -175,7 +176,7 @@ export function ProjectRow({
             value={nameValue}
             onChange={(e) => setNameValue(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.key === "Process") return
+              if (isImeKey(e)) return
               if (e.key === "Enter") confirmRename()
             }}
             placeholder={t("folderHeaderMenu.renameProjectPlaceholder")}

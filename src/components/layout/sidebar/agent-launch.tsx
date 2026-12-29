@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect } from "react"
+import { useEffect, useRef } from "react"
 import {
   AlertTriangle,
   ChevronLeft,
@@ -15,6 +15,7 @@ import { LAUNCHBAR_COMPONENTS } from "@/components/launchbar/registry"
 import {
   useLaunchbar,
   type AgentLaunchChoice,
+  type SavedLaunchConfig,
 } from "@/components/launchbar/use-launchbar"
 import { ColorTerminalIcon } from "@/components/layout/status-bar/status-bar-terminal"
 import { usageTextColorClass } from "@/components/layout/status-bar/status-bar-usage"
@@ -45,6 +46,11 @@ import {
   useToolsSettingsStore,
 } from "@/stores/tools-settings-store"
 
+const NO_LAUNCH = async () => {}
+/** 当设置表单用时的一行：名字在左，控件在右。 */
+export const FORM_ROW =
+  "flex min-h-12 flex-row items-center justify-between gap-4 border-b border-border/60 py-2 text-[13px] [&>:last-child]:w-60 [&>:last-child]:shrink-0 [&>:only-child]:w-full"
+
 /**
  * 选中 Agent 的启动栏表单与启动按钮；新建协作对话框、群页加成员也复用它。
  * `launch`：不开终端，把选择交给调用方（群组运行时自己管会话，不选会话）；`launchLabel` 换按钮文字。
@@ -55,20 +61,26 @@ export function AgentLaunchShelfContent({
   folderId,
   expert,
   session,
+  saved,
   onClose,
   prepareLaunch,
   launch,
   launchLabel,
+  onChoice,
 }: {
   agentId: string
   workingDirectory: string
   folderId?: number | null
   expert?: string | null
   session?: LaunchPreset["session"]
-  onClose: () => void
+  /** 编辑存好的配置：初值取自它（见 `useLaunchbar`）。 */
+  saved?: SavedLaunchConfig
+  onClose?: () => void
   prepareLaunch?: () => Promise<Record<string, string | boolean>>
   launch?: (choice: AgentLaunchChoice) => Promise<void>
   launchLabel?: string
+  /** 只当表单用：没有启动按钮，选择变了就报上去；`touched` 为假是读出来的初值。 */
+  onChoice?: (choice: AgentLaunchChoice, touched: boolean) => void
 }) {
   const tProjectSessions = useTranslations("Folder.projectSessions")
 
@@ -79,10 +91,11 @@ export function AgentLaunchShelfContent({
     remoteEnvItem,
     remoteEnvValue,
     launchbarValues,
+    choice,
     launchbarDiagnostics,
     launchingCli,
     busy,
-    showLaunchButton,
+    showLaunchButton: launchable,
     handleValueChange,
     handleRemoteEnvChange,
     handleVendorChange,
@@ -94,10 +107,23 @@ export function AgentLaunchShelfContent({
     agentId,
     expert,
     session,
+    saved,
     onLaunched: onClose,
     prepareLaunch,
-    launch,
+    launch: onChoice ? NO_LAUNCH : launch,
   })
+  const embedded = Boolean(launch || onChoice)
+  const showLaunchButton = launchable && !onChoice
+
+  const touched = useRef(false)
+  const report = useRef(onChoice)
+  useEffect(() => {
+    report.current = onChoice
+  })
+  const choiceKey = choice && JSON.stringify(choice)
+  useEffect(() => {
+    if (choiceKey) report.current?.(JSON.parse(choiceKey), touched.current)
+  }, [choiceKey])
 
   // 按 Enter 键触发启动
   useEffect(() => {
@@ -129,12 +155,12 @@ export function AgentLaunchShelfContent({
   return (
     <>
       {/* 中间：单列参数表单，开关/输入自带标签 */}
-      <div className="flex flex-col gap-3">
+      <div className={cn("flex flex-col", !onChoice && "gap-3")}>
         {(renderedItems ?? [])
-          .filter((item) => !launch || item.optionsFrom !== "projectSessions")
+          .filter((item) => !embedded || item.optionsFrom !== "projectSessions")
           // 群组入群：专家已在上一步选好并预填，不再显示。
           .filter(
-            (item) => !(launch && expert) || item.optionsFrom !== "experts"
+            (item) => !(embedded && expert) || item.optionsFrom !== "experts"
           )
           .map((item) => {
             const Component = LAUNCHBAR_COMPONENTS[item.component]
@@ -143,30 +169,42 @@ export function AgentLaunchShelfContent({
               item.optionsFrom === "providerVendor"
                 ? (binding?.vendor ?? "")
                 : launchbarValues[item.id] || null
-            const onChange =
+            const change =
               item.optionsFrom === "providerVendor"
                 ? handleVendorChange
                 : item.optionsFrom === "providerModels"
                   ? (next: string) => void handleModelChange(next)
                   : (next: string) => handleValueChange(item.id, next)
+            const onChange = (next: string) => {
+              touched.current = true
+              change(next)
+            }
             const isSelect = item.component === "select"
             return (
               <div
                 key={item.id}
                 className={cn(
                   "flex min-w-0 flex-col gap-1",
-                  !isSelect && "justify-end"
+                  !isSelect && "justify-end",
+                  onChoice && FORM_ROW
                 )}
               >
                 {isSelect && (
-                  <span className="text-[11px] font-medium text-muted-foreground select-none">
+                  <span
+                    className={cn(
+                      "select-none",
+                      onChoice
+                        ? "text-[13px]"
+                        : "text-[11px] font-medium text-muted-foreground"
+                    )}
+                  >
                     {item.label}
                   </span>
                 )}
-                <div className="w-full [&_button[role=combobox]]:w-full [&_button[role=combobox]]:max-w-full [&_button[role=combobox]]:h-8 [&_button[role=combobox]]:justify-between [&_label]:w-full [&_label]:justify-between [&_label_input]:h-8 [&_span[class*='border-border']]:w-full [&_span[class*='border-border']]:h-8 [&_span[class*='border-border']]:justify-between">
+                <div className="w-full [&_button[role=combobox]>svg:last-child]:ml-auto [&_button[role=combobox]]:w-full [&_button[role=combobox]]:max-w-full [&_button[role=combobox]]:h-8 [&_button[role=combobox]]:justify-between [&_label]:w-full [&_label]:justify-between [&_label_input]:h-8 [&_span[class*='border-border']]:w-full [&_span[class*='border-border']]:h-8 [&_span[class*='border-border']]:justify-between">
                   <Component
                     item={item}
-                    inline
+                    inline={!onChoice}
                     value={value}
                     onChange={onChange}
                   />

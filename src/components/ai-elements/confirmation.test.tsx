@@ -36,4 +36,41 @@ describe("Confirmation", () => {
     await user.click(screen.getByRole("button", { name: "Reject" }))
     expect(onSelect).toHaveBeenCalledWith(null)
   })
+
+  it("unwraps a tool input packed in a message and names the options its own way", () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <Confirmation
+          toolName="Allow bash?"
+          input={{ method: "confirm", message: '{"command":"ls -la"}' }}
+          options={[
+            { id: "yes", name: "Yes", kind: "allow_once" },
+            { id: "no", name: "No", kind: "reject_once" },
+          ]}
+          onSelect={vi.fn()}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByText("ls -la")).toBeVisible()
+    expect(
+      screen.getAllByRole("button").map((item) => item.textContent)
+    ).toEqual(["Allow once", "Reject"])
+  })
+
+  it("keeps the names when several options are of the same kind", () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <Confirmation
+          toolName="Pick"
+          options={[
+            { id: "0", name: "main", kind: "allow_once" },
+            { id: "1", name: "dev", kind: "allow_once" },
+          ]}
+          onSelect={vi.fn()}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByRole("button", { name: "main" })).toBeVisible()
+    expect(screen.getByRole("button", { name: "dev" })).toBeVisible()
+  })
 })

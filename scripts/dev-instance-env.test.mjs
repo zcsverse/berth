@@ -213,6 +213,18 @@ test("dev CLI uses its own database and daemon even inside a release pane", (t) 
   assert.equal(devPane.stdout.trimEnd().split("\n")[5], `${devSocket},123,0`)
 })
 
+test("dev CLI prefers the latest build over an old staged one", (t) => {
+  const f = fixture(t)
+  const { cli } = checkout(f)
+  const target = join(f.base, "target")
+  mkdirSync(join(target, "debug"), { recursive: true })
+  const built = join(target, "debug", "berth")
+  writeFileSync(built, "#!/bin/sh\necho built\n")
+  chmodSync(built, 0o755)
+  const result = runCli(cli, f, { CARGO_TARGET_DIR: target })
+  assert.equal(result.stdout.trim(), "built", result.stderr)
+})
+
 test("dev CLI refuses inherited release roots and explicit release endpoints", (t) => {
   const f = fixture(t)
   const { cli } = checkout(f)

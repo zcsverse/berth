@@ -49,12 +49,6 @@ const LazyGroupPanel = lazy(() =>
   }))
 )
 
-const LazyMemoryPage = lazy(() =>
-  import("@/components/hub-sync/hub-shared-knowledge-view").then((m) => ({
-    default: m.HubSharedKnowledgeView,
-  }))
-)
-
 const LazyPluginViewPanel = lazy(() =>
   import("@/components/plugins/plugin-view-panel").then((m) => ({
     default: m.PluginViewPanel,
@@ -156,7 +150,7 @@ const tabFallback = (
 export const Sidebar = memo(function Sidebar() {
   const isOpen = useAppUiStore((state) => state.sidebarOpen)
   const { activeFolder } = useActiveFolder()
-  // 任务、群组、记忆是项目级的：在任一成员里都读主成员。
+  // 任务、群组是项目级的：在任一成员里都读主成员。
   const mainFolder =
     useAppWorkspaceStore((state) =>
       activeFolder
@@ -268,14 +262,6 @@ export const Sidebar = memo(function Sidebar() {
                     visible={isOpen && currentView === "tasks"}
                     active={currentView === "tasks"}
                   />
-                </Suspense>
-              </div>
-            )}
-
-            {currentView === "memory" && (
-              <div className="h-full min-h-0 overflow-hidden">
-                <Suspense fallback={tabFallback}>
-                  <LazyMemoryPage />
                 </Suspense>
               </div>
             )}

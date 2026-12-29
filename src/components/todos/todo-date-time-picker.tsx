@@ -2,8 +2,8 @@
 
 import { useMemo, useRef, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
-import { ChevronLeft, ChevronRight } from "lucide-react"
-import { localDay } from "@/lib/todos/personal-todos"
+import { ChevronLeft, ChevronRight, X } from "lucide-react"
+import { localDay, offsetDay } from "@/lib/todos/personal-todos"
 import { WEEKDAY_KEYS } from "@/lib/todos/todo-grouping"
 import { cn } from "@/lib/utils"
 
@@ -177,6 +177,57 @@ export function MiniCalendar({
         })}
       </div>
     </div>
+  )
+}
+
+/** 选日期：今天、明天、下周一，或在月历上点；已有日期时可清除。 */
+export function DuePicker({
+  value,
+  today,
+  onChange,
+}: {
+  value: string | null
+  today: string
+  onChange: (due: string | null) => void
+}) {
+  const t = useTranslations("BerthTasks.todo")
+  const presets = [
+    ["dueToday", today],
+    ["tomorrow", offsetDay(today, 1)],
+    ["nextMonday", nextMondayFrom(today)],
+  ] as const
+  return (
+    <>
+      <div className="flex items-center gap-1">
+        {presets.map(([key, day]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => onChange(day)}
+            className={cn(
+              "flex-1 rounded-full py-1 text-xs transition-colors",
+              value === day
+                ? "bg-primary/15 font-medium text-primary"
+                : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
+            )}
+          >
+            {t(key)}
+          </button>
+        ))}
+        {value ? (
+          <button
+            type="button"
+            aria-label={t("clear")}
+            title={t("clear")}
+            onClick={() => onChange(null)}
+            className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <X aria-hidden="true" className="size-3.5" />
+          </button>
+        ) : null}
+      </div>
+      <MiniCalendar value={value} today={today} onChange={onChange} />
+    </>
   )
 }
 

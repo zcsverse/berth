@@ -1,10 +1,16 @@
 //! `berth todo`：个人待办。读写与 GUI、调度器同一套（`berth_project_core::tasks::personal::hub`），输出 JSON。
 
 use berth_mesh::HubSyncEngine;
+use berth_project_core::tasks::personal::today;
 use clap::Subcommand;
 use serde_json::{json, Map, Value};
 
 use crate::CliError;
+
+/// 接在帮助后面：Agent 写 `--due` 前会看帮助，而它自己不知道今天几号。
+pub(crate) fn today_line() -> String {
+    format!("今天是 {}。", today())
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TodoCommand {
@@ -22,12 +28,14 @@ pub(crate) enum TodoCommand {
     /// 读一条待办：全部字段与正文。
     Read { id: String },
     /// 新建待办。
+    #[command(after_help = today_line(), after_long_help = today_line())]
     Create {
         title: String,
         #[command(flatten)]
         fields: Fields,
     },
     /// 修改待办，只改给出的字段。
+    #[command(after_help = today_line(), after_long_help = today_line())]
     Update {
         id: String,
         #[arg(long)]
@@ -143,19 +151,29 @@ async fn execute(engine: &HubSyncEngine, command: TodoCommand) -> Result<Value, 
         TodoCommand::Delete { id } => ("remove", Some(id)),
     };
     params.extend(id.map(|id| ("id".to_owned(), id.into())));
+    let due_given = params.contains_key("due");
     if matches!(action, "list" | "read") {
         crate::hub::refresh_text_cache(engine).await?;
     } else {
         engine.sync_once().await.map_err(|error| error.to_string())?;
     }
     let raw = berth_project_core::tasks::personal::hub::run(engine, action, &Value::Object(params)).await?;
+    let written = matches!(action, "add" | "update") && due_given;
     Ok(match action {
         "list" => {
             let items = raw["items"].as_array().into_iter().flatten().map(|item| summary(item, false));
             json!({ "today": raw["today"], "view": raw["view"], "items": items.collect::<Vec<_>>() })
         }
         "remove" => raw,
-        _ => summary(&raw, true),
+        _ => {
+            let mut item = summary(&raw, true);
+            // 模型不知道今天几号，常把年份写成去年。
+            let today = today();
+            if let Some(due) = item["due"].as_str().filter(|due| written && *due < today.as_str()) {
+                item["note"] = format!("截止日期 {due} 已经过去，今天是 {today}").into();
+            }
+            item
+        }
     })
 }
 
@@ -211,6 +229,12 @@ mod tests {
         // 用旧版本号改：报冲突，不覆盖。
         todo(&engine, &["update", id, "--title", "x", "--base-rev", "1"]).await.unwrap_err();
         assert_eq!(todo(&engine, &["read", id]).await.unwrap()["title"], "排查构建告警");
+
+        // 年份写错时当场说；没动日期的修改不提。
+        let past = todo(&engine, &["update", id, "--due", "2025-12-31"]).await.unwrap();
+        assert!(past["note"].as_str().unwrap().contains(&today()), "{past}");
+        assert!(todo(&engine, &["update", id, "--title", "旧的"]).await.unwrap()["note"].is_null());
+        assert!(todo(&engine, &["update", id, "--due", &today()]).await.unwrap()["note"].is_null());
 
         todo(&engine, &["delete", ""]).await.unwrap_err();
         todo(&engine, &["update", id, "--schedule", "daily"]).await.unwrap_err();

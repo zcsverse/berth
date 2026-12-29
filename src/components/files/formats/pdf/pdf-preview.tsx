@@ -48,14 +48,9 @@ import {
   type PdfHighlight,
 } from "@/lib/pdf/pdf-highlight-store"
 import {
-  capturePdfSelectionGeometry,
+  attachPdfTextSelection,
   type PdfSelectionGeometry,
-} from "@/lib/pdf/pdf-selection-geometry"
-import {
-  clearSettledSelection,
-  paintSettledSelection,
-  snapSelectionToWords,
-} from "@/lib/pdf/pdf-selection-settle"
+} from "@/lib/pdf/pdf-text-selection"
 import { useOptionalPointer, type PointerSelectionAction } from "@/pointer"
 import type { MenuAnchor } from "@/pointer/position"
 import { installSafeGetComputedStyle } from "@/lib/safe-get-computed-style"
@@ -77,24 +72,10 @@ export interface PdfPreviewProps {
   initialPage?: number | null
 }
 
-type SelectionEnds = [Node | null, number, Node | null, number]
-
-function selectionEnds(selection: Selection): SelectionEnds {
-  return [
-    selection.anchorNode,
-    selection.anchorOffset,
-    selection.focusNode,
-    selection.focusOffset,
-  ]
-}
-
 const MAX_PDF_CONTEXT_CHARS = 256 * 1024
 const MIN_SCALE = 0.1
 const MAX_SCALE = 3
 const SCALE_STEP = 1.2
-
-/** 从 PDF 文字层拖选期间挂在 html 上（pdf-text-layer.css）。 */
-const DRAG_SELECT_CLASS = "berth-pdf-drag-selecting"
 
 type PdfViewerModule = typeof import("pdfjs-dist/legacy/web/pdf_viewer.mjs")
 type PdfViewerInstance = InstanceType<PdfViewerModule["PDFViewer"]>
@@ -143,6 +124,7 @@ export function PdfPreview({
   const lastSelfInkWriteAtRef = useRef(0)
   const [appliedRevision, setAppliedRevision] = useState(sourceRevision)
   const ignoredRevisionRef = useRef<number | null>(null)
+  const passwordRef = useRef<string | undefined>(undefined)
   const openedVersionRef = useRef<string | null>(null)
   const sessionAcquireRef = useRef<PdfSessionAcquire | null>(null)
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
@@ -160,9 +142,9 @@ export function PdfPreview({
   )
   const [editingAnchor, setEditingAnchor] = useState<MenuAnchor | null>(null)
   const [viewerElement, setViewerElement] = useState<HTMLElement | null>(null)
-  const lastSelectionRef = useRef<PdfSelectionGeometry | null>(null)
-  /** 松手整理后的选区端点；选区再变（新拖选、键盘扩选、折叠）就撤掉补缝色块。 */
-  const settledEndsRef = useRef<SelectionEnds | null>(null)
+  const textSelectionRef = useRef<ReturnType<
+    typeof attachPdfTextSelection
+  > | null>(null)
   const hydratedRef = useRef(false)
   const dirtyRef = useRef(false)
 
@@ -288,6 +270,7 @@ export function PdfPreview({
           throw new Error("PDF has no pages")
         }
         openedVersionRef.current = opened.sourceVersion
+        passwordRef.current = opened.password
         setTotal(opened.document.numPages)
         setLoadedSessionKey(sessionKey)
         setPdfDoc(opened.document)
@@ -347,6 +330,11 @@ export function PdfPreview({
     const viewer = new viewerModule.PDFViewer(viewerOptions)
     viewerRef.current = viewer
     linkService.setViewer(viewer)
+    const textSelection = attachPdfTextSelection(viewer, {
+      getData: () => pdfDoc.getData(),
+      password: passwordRef.current,
+    })
+    textSelectionRef.current = textSelection
 
     const positionFile = { rootPath, path }
     // 显式跳转（引用 / 搜索结果）优先于上次阅读位置。
@@ -491,6 +479,8 @@ export function PdfPreview({
       setInkAvailable(false)
       setInking(false)
       detachInk()
+      textSelectionRef.current = null
+      textSelection.detach()
       resizeObserver.disconnect()
       viewerElement.style.transform = ""
       eventBus.off("pagesinit", handlePagesInit)
@@ -596,92 +586,6 @@ export function PdfPreview({
     []
   )
 
-  // 选区几何：松手时记一份，供焦点移到批注输入框（选区已丢）后仍能高亮。
-  // 拖选由浏览器原生完成；松手可能在本组件之外，所以挂在 document 上。
-  // 只整理这一次按压里新起的选区：轻点旁边想取消时选区还在（浏览器在松手后才清），
-  // 这时再吸附 / 重画会把它重新设回去，iOS 上就怎么点都取消不掉。
-  const pressEndsRef = useRef<SelectionEnds | null>(null)
-  const handleSelectionPointerDown = useCallback((event: PointerEvent) => {
-    const selection = window.getSelection()
-    pressEndsRef.current = selection ? selectionEnds(selection) : null
-    // 鼠标从文字层起拖：页面以外的文字暂不可选，指针拖出页面时选区停在原处，
-    // 不会跳回页首（pdf.js 的 endOfContent 只管得到页面之内）。
-    if (
-      event.pointerType !== "touch" &&
-      event.target instanceof Element &&
-      event.target.closest(".textLayer") &&
-      viewerElementRef.current?.contains(event.target)
-    )
-      document.documentElement.classList.add(DRAG_SELECT_CLASS)
-  }, [])
-  const handleSelectionPointerUp = useCallback(() => {
-    const viewerElement = viewerElementRef.current
-    const container = containerRef.current
-    const selection = window.getSelection()
-    const before = pressEndsRef.current
-    pressEndsRef.current = null
-    if (!viewerElement || !container || !selection) return
-    if (
-      before &&
-      selectionEnds(selection).every((end, index) => end === before[index])
-    )
-      return
-    if (viewerElement.contains(selection.anchorNode))
-      snapSelectionToWords(selection)
-    const geom = capturePdfSelectionGeometry(viewerElement)
-    if (geom && geom.pages.size > 0) {
-      lastSelectionRef.current = geom
-      paintSettledSelection(container, geom)
-      settledEndsRef.current = selectionEnds(selection)
-    }
-  }, [])
-
-  useEffect(() => {
-    const onSelectionChange = () => {
-      const container = containerRef.current
-      const selection = window.getSelection()
-      const settled = settledEndsRef.current
-      if (!container || !settled) return
-      if (
-        selection &&
-        selectionEnds(selection).every((end, index) => end === settled[index])
-      )
-        return
-      settledEndsRef.current = null
-      clearSettledSelection(container)
-    }
-    document.addEventListener("selectionchange", onSelectionChange)
-    document.addEventListener("pointerdown", handleSelectionPointerDown)
-    document.addEventListener("pointerup", handleSelectionPointerUp)
-    const endDragSelect = () =>
-      document.documentElement.classList.remove(DRAG_SELECT_CLASS)
-    document.addEventListener("pointerup", endDragSelect)
-    document.addEventListener("pointercancel", endDragSelect)
-    window.addEventListener("blur", endDragSelect)
-    return () => {
-      endDragSelect()
-      document.removeEventListener("pointerup", endDragSelect)
-      document.removeEventListener("pointercancel", endDragSelect)
-      window.removeEventListener("blur", endDragSelect)
-      document.removeEventListener("selectionchange", onSelectionChange)
-      document.removeEventListener("pointerdown", handleSelectionPointerDown)
-      document.removeEventListener("pointerup", handleSelectionPointerUp)
-    }
-  }, [handleSelectionPointerDown, handleSelectionPointerUp])
-
-  const captureCurrentSelection = useCallback(() => {
-    // 当前选区仍在页面里时以它为准（含键盘扩选），否则用松手时记下的那份。
-    const viewerElement = viewerElementRef.current
-    const live = viewerElement
-      ? capturePdfSelectionGeometry(viewerElement)
-      : null
-    if (live && live.pages.size > 0) {
-      lastSelectionRef.current = live
-      return live
-    }
-    return lastSelectionRef.current
-  }, [])
-
   // PDF 就绪后加载 sidecar 高亮。
   // 依赖用原始字段 rootPath/path 而非 file 对象：父组件传 inline 对象字面量，
   // 每次渲染都是新引用（pointer 菜单开关就会触发），若依赖 file 会导致
@@ -715,7 +619,7 @@ export function PdfPreview({
       comment?: string,
       passedGeometry?: PdfSelectionGeometry | null
     ): boolean => {
-      const geometry = passedGeometry ?? captureCurrentSelection()
+      const geometry = passedGeometry ?? textSelectionRef.current?.getGeometry()
       if (!geometry || geometry.pages.size === 0) {
         toast.error(t("pdfHighlightSelectionUnavailable"))
         return false
@@ -734,10 +638,9 @@ export function PdfPreview({
 
       setHighlights((prev) => [...prev, ...created])
       dirtyRef.current = true
-      lastSelectionRef.current = null
       return true
     },
-    [captureCurrentSelection, t]
+    [t]
   )
 
   const handleHighlightClick = useCallback(
@@ -811,7 +714,7 @@ export function PdfPreview({
       label: t("pdfHighlight"),
       icon: <Highlighter className="h-3.5 w-3.5 shrink-0 text-yellow-500" />,
       panel: ({ closeMenu }) => {
-        const currentGeometry = captureCurrentSelection()
+        const currentGeometry = textSelectionRef.current?.getGeometry()
         return (
           <PdfHighlightPalette
             onPick={(color, comment) => {
@@ -821,7 +724,7 @@ export function PdfPreview({
         )
       },
     }),
-    [captureCurrentSelection, handlePickColor, t]
+    [handlePickColor, t]
   )
 
   useEffect(() => {

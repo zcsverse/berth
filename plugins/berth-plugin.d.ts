@@ -71,8 +71,6 @@ declare module "berth" {
     sessionMeta?: Record<string, unknown>
     /** 能否接收委托（运行时挂 Berth 的 MCP）；缺省 false。 */
     delegation?: boolean
-    /** 每个工具调用都先经 session/request_permission；缺省 false。 */
-    approvesAllTools?: boolean
     /**
      * `ctx.provider` + 选中模型在适配器会话 model 配置项（ACP `configOptions` 里 category 为 `model`）中的值。
      * 群里换服务商 / 模型时，运行中的会话列着这个值就用 `session/set_config_option` 切过去、不重启。
@@ -512,61 +510,6 @@ declare module "berth" {
     }): Promise<void>
   }
 
-  /** knowledge@1 · 两者 · 权限 `knowledge` */
-  export interface KnowledgeApi {
-    /** 仅脚本：按 url 查知识库「来源」主题下的文章，返回文章 id。 */
-    findSource(url: string): Promise<{ id: string } | null>
-    /**
-     * 仅脚本：存一篇来源文章到知识库「来源」主题（未入网是本机库，入网后是 Hub），网址记在文章属性 `url`，
-     * `meta` 并入属性，正文是 `markdown`。同 url 已有时 reject `conflict`，`data.id` 指向它。
-     */
-    addSource(source: {
-      url: string
-      title: string
-      markdown: string
-      meta?: Record<string, unknown>
-    }): Promise<{ id: string }>
-    /** 仅脚本：「来源」主题下的全部文章，不含正文。 */
-    listSources(): Promise<KnowledgeSource[]>
-    /** 仅脚本：一篇来源文章（含正文）；不存在或不是来源时为 null。 */
-    getSource(
-      id: string
-    ): Promise<(KnowledgeSource & { markdown: string }) | null>
-    /**
-     * 仅脚本：按版本改一篇来源，给了才改。`meta` 并入属性（`title` / `folder` / `url` / `excerpt` 由宿主维护，
-     * 传了也不改）。版本不符 reject `conflict`，`data.revision` 是当前版本；不存在或不是来源 reject `not-found`。
-     */
-    updateSource(change: {
-      id: string
-      baseRev: number
-      title?: string
-      markdown?: string
-      meta?: Record<string, unknown>
-    }): Promise<{ id: string; revision: number }>
-    /** 仅脚本：按版本删一篇来源（资料目录里的原件不动）；错误同 `updateSource`。 */
-    deleteSource(target: {
-      id: string
-      baseRev: number
-    }): Promise<{ id: string; revision: number }>
-    /** 仅脚本：本机资料目录（绝对路径）。原件只留在各设备，不进 Hub；插件不要自己拼这个路径。 */
-    filesDir(): Promise<string>
-    /**
-     * 仅脚本：资料目录里文件的原件链接 `[文件名](berth://file/<设备>/<相对路径>[#page=N])`，写进来源文章；
-     * 别的设备点开时从这台设备拉取。`path` 为绝对路径或相对资料目录；不在资料目录里 reject `invalid-params`。
-     */
-    fileLink(path: string, page?: number): Promise<string>
-  }
-
-  /** 知识库「来源」主题下的一篇文章。`meta` 是全部属性，含插件经 `addSource` / `updateSource` 写入的字段。 */
-  export interface KnowledgeSource {
-    id: string
-    /** 改、删时作为 `baseRev` 传回。 */
-    revision: number
-    title: string
-    url: string
-    meta: Record<string, unknown>
-  }
-
   /** agent@1 · 两者 · 权限 `agent`。 */
   export interface AgentApi {
     /** 引用：放进用户当前 Agent 终端的输入框，用户确认后才发送。 */
@@ -793,7 +736,6 @@ declare module "berth" {
     readonly fs: FsApi
     readonly files: FilesApi
     readonly sessions: SessionsApi
-    readonly knowledge: KnowledgeApi
     readonly agent: AgentApi
     readonly storage: StorageApi
     readonly scripts: ScriptsApi

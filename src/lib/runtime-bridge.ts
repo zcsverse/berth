@@ -1,6 +1,6 @@
 /**
  * Runtime bridge client: one host command routing method strings to
- * in-process handlers (knowledge / Berth tasks / collaboration channels).
+ * in-process handlers (Berth tasks / collaboration channels).
  */
 
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"

@@ -21,6 +21,7 @@ interface FolderScopedFileTab {
   path?: string | null
   lifetime?: "global" | "project"
   openedInFolderId?: number | null
+  shownInFolderIds?: readonly (number | null)[]
 }
 
 /**
@@ -44,8 +45,8 @@ export function fileTabFolderScope(
 }
 
 /**
- * 钉住（lifetime: "global"）的 tab 在所有项目显示；其余只在文件所属的项目（含它的各成员）显示，
- * 与在哪个项目打开无关。不属于任何项目的文件显示在打开它的项目。
+ * 钉住（lifetime: "global"）的 tab 在所有项目显示；用户在别的项目里点开的显示在点开它的项目；
+ * 其余只在文件所属的项目（含它的各成员）显示。不属于任何项目的文件显示在打开它的项目。
  */
 export function fileTabIsInFolderScope(
   tab: FolderScopedFileTab,
@@ -53,6 +54,8 @@ export function fileTabIsInFolderScope(
   folders: readonly FolderPathEntry[] = []
 ): boolean {
   if (tab.lifetime === "global") return true
+  if (tab.shownInFolderIds)
+    return tab.shownInFolderIds.some((shown) => sameProject(shown, folderId))
   const owner = fileTabFolderScope(tab, folders)
   if (owner != null) return sameProject(owner, folderId)
   return sameProject(tab.openedInFolderId ?? null, folderId)

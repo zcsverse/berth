@@ -661,9 +661,9 @@ pub(super) async fn send(args: &Value) -> Result<String, String> {
 }
 
 pub(super) fn definitions() -> Vec<Value> {
-    let target = json!({ "type": "string", "description": "`project:3`, `device/project:3`, or keywords like `macmini claude`. If several match, you get the candidates." });
-    let device = json!({ "type": "string", "description": "Look only on this device." });
-    let grep = json!({ "type": "string", "description": "Regex; return only matching lines." });
+    let target = json!({ "type": "string", "description": "如 `project:3`、`device/project:3`，或关键词" });
+    let device = json!({ "type": "string" });
+    let grep = json!({ "type": "string" });
     let context = json!({ "type": "integer" });
     vec![
         json!({
@@ -672,11 +672,11 @@ pub(super) fn definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "target": target,
-                    "lines": { "type": "integer", "description": "Default 40." },
+                    "lines": { "type": "integer" },
                     "grep": grep,
                     "contextLines": context,
-                    "sinceSeq": { "type": "integer", "description": "`seq` of your previous read, to get only newer output." },
-                    "raw": { "type": "boolean", "description": "Keep blank lines and spinner frames." },
+                    "sinceSeq": { "type": "integer", "description": "上次返回的 `seq`，只要之后的" },
+                    "raw": { "type": "boolean" },
                     "device": device,
                 },
                 "required": ["target"]
@@ -690,13 +690,13 @@ pub(super) fn definitions() -> Vec<Value> {
                     "target": target,
                     "text": { "type": "string" },
                     "enter": { "type": "boolean" },
-                    "key": { "type": "string", "description": "e.g. C-c, Escape, Tab." },
-                    "paste": { "type": "boolean", "description": "Bracketed paste (default for multi-line text)." },
-                    "waitMs": { "type": "integer", "description": "Wait up to this long and return the new output." },
+                    "key": { "type": "string", "description": "如 `C-c`、`Escape`" },
+                    "paste": { "type": "boolean" },
+                    "waitMs": { "type": "integer", "description": "等这么久并返回新输出" },
                     "captureLines": { "type": "integer" },
                     "grep": grep,
                     "contextLines": context,
-                    "allowSelf": { "type": "boolean", "description": "Allow your own terminal." },
+                    "allowSelf": { "type": "boolean" },
                     "device": device,
                 },
                 "required": ["target"]

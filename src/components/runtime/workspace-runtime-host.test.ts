@@ -134,9 +134,10 @@ describe("重启后恢复全局标签", () => {
     }) as FileWorkspaceTab
   const pages = [
     page("devices:overview", "devices", { deviceId: 3 }),
-    page("hub-note:n1", "hub-note", { noteId: "n1" }),
     page("todo:t1", "todo", { todoId: "t1" }),
-    page("thread:x", "thread", { threadName: "x", expertId: "e1" }),
+    page("todo-calendar", "todo-calendar", {}),
+    page("thread:x", "thread", { threadName: "x" }),
+    page("expert-chat", "expert-chat", { threadName: "y", expertId: "e1" }),
     page("expert:e1", "expert", { expertId: "e1" }),
     page("plugin-page:p/v?a=1", "plugin-page", {
       plugin: "p",
@@ -152,7 +153,7 @@ describe("重启后恢复全局标签", () => {
       JSON.stringify(serializeFileReaderState(tabs, null))
     ).tabs.map(restoreTab)
 
-  it("原样恢复；仅本项目显示的仍归原项目，插件权限和未保存的新笔记不存", () => {
+  it("原样恢复；仅本项目显示的仍归原项目，插件权限不存", () => {
     expect(restart(pages)).toEqual(pages)
     const local = page("browser:1", "browser", {
       url: "https://a.b",
@@ -163,11 +164,12 @@ describe("重启后恢复全局标签", () => {
       lifetime: "project",
       openedInFolderId: 7,
     })
-    const plugin = { ...pages[5], permissions: ["run"] } as FileWorkspaceTab
+    const plugin = { ...pages[6], permissions: ["run"] } as FileWorkspaceTab
     expect(restart([plugin])[0]).toMatchObject({ permissions: [] })
-    expect(
-      restart([page("hub-note:new", "hub-note", { noteId: null })])
-    ).toEqual([])
+    // 旧版存下的知识库标签不再恢复
+    const old =
+      '{"version":2,"tabs":[{"kind":"hub-note","noteId":"n1","title":"旧"}]}'
+    expect(parseFileReaderState(old).tabs).toEqual([])
   })
 
   it("标题或所看设备变了会重新保存", () => {

@@ -35,7 +35,7 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 退出当前组网（清除本机入网凭据，保留节点私钥）；知识与待办先写回本机库。
+    /// 退出当前组网（清除本机入网凭据，保留节点私钥）；待办先写回本机库。
     Leave {
         /// Berth 数据目录。
         #[arg(long)]

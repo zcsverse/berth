@@ -18,11 +18,11 @@ pub(super) fn definition() -> Value {
             "properties": {
                 "action": { "type": "string", "enum": ["inspect", "read", "edit", "create"] },
                 "path": { "type": "string" },
-                "targetPath": { "type": "string", "description": "read: element path from inspect." },
-                "ops": { "type": "array", "items": { "type": "object" }, "description": "edit: all changes in one call, e.g. {op: set_text, path, text}." },
-                "spec": { "type": "object", "description": "create: {format: docx, blocks: [{type, text}]} | {format: pptx, slides: [{title, body: []}]} | {format: xlsx, sheets: [{name, rows: [[]]}]}." },
-                "maxItems": { "type": "integer", "description": "inspect: default 200." },
-                "maxBytes": { "type": "integer", "description": "inspect: default 32768." }
+                "targetPath": { "type": "string" },
+                "ops": { "type": "array", "items": { "type": "object" }, "description": "edit 用，如 [{op: set_text, path, text}]" },
+                "spec": { "type": "object", "description": "create 用：{format: docx, blocks: [{type, text}]} | {format: pptx, slides: [{title, body: []}]} | {format: xlsx, sheets: [{name, rows: [[]]}]}" },
+                "maxItems": { "type": "integer" },
+                "maxBytes": { "type": "integer" }
             },
             "required": ["action", "path"]
         }

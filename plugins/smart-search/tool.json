@@ -2,7 +2,7 @@
   "$schema": "urn:berth:tool-asset:1",
   "protocol": "berth.tool/1",
   "id": "smart-search",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "runsOn": "current",
   "sharedData": ["records/*/*"],
   "engines": {
@@ -13,10 +13,9 @@
     "process": 1,
     "fs": 1,
     "env": 1,
-    "storage": 1,
-    "knowledge": 1
+    "storage": 1
   },
-  "permissions": ["process", "network", "fs", "knowledge", "agent", "project.files"],
+  "permissions": ["process", "network", "fs", "agent", "project.files"],
   "knowledge": {
     "usage": {
       "kind": "guide",
@@ -32,7 +31,7 @@
       "name": "Smart Search（联网搜索）",
       "roles": [],
       "tags": ["search", "web", "research"],
-      "description": "Web search for the user and agents: AI answers with sources (xAI / OpenAI-compatible), source lists (Zhipu, Exa, Tavily, Firecrawl), library docs (Context7) and page fetching. Every search and fetch is kept as a record to reuse; pages can be saved to the knowledge base 来源."
+      "description": "Web search for the user and agents: AI answers with sources (xAI / OpenAI-compatible), source lists (Zhipu, Exa, Tavily, Firecrawl), library docs (Context7) and page fetching. Every search and fetch is kept as a record to reuse."
     },
     "view": [
       {

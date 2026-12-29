@@ -18,6 +18,13 @@ function summarizeInput(input: unknown): string | null {
   if (input == null) return null
   if (typeof input === "string") {
     const trimmed = input.trim()
+    if (trimmed.startsWith("{")) {
+      try {
+        return summarizeInput(JSON.parse(trimmed))
+      } catch {
+        // 被截断的 JSON：原样显示
+      }
+    }
     return trimmed || null
   }
   if (typeof input === "object" && !Array.isArray(input)) {
@@ -31,11 +38,13 @@ function summarizeInput(input: unknown): string | null {
       "url",
       "pattern",
       "query",
+      // 适配器把整个输入放进一句话里（如 Pi 的确认框）
+      "message",
     ]
     for (const key of priorityKeys) {
       const value = record[key]
       if (typeof value === "string" && value.trim()) {
-        return value.trim()
+        return key === "message" ? summarizeInput(value) : value.trim()
       }
     }
     try {
@@ -104,6 +113,17 @@ export function Confirmation({
           { id: "allow_always", name: t("allowAlways"), kind: "allow_always" },
         ]
 
+  /** 适配器给的选项名各写各的（Yes / Allow…）：同一种只有一个时用统一说法，有多个时名字才是区别。 */
+  const optionName = (option: ConfirmationOption) => {
+    const said = {
+      allow_once: t("allowOnce"),
+      allow_always: t("allowAlways"),
+      reject_once: t("reject"),
+    }[option.kind]
+    const same = effectiveOptions.filter((item) => item.kind === option.kind)
+    return said && same.length === 1 ? said : option.name
+  }
+
   const hasExplicitReject = effectiveOptions.some((opt) => {
     const lower = opt.kind.toLowerCase()
     return (
@@ -146,7 +166,7 @@ export function Confirmation({
                 onClick={() => void handleChoose(opt.id)}
                 className="h-6 rounded-md px-2.5 text-[11px]"
               >
-                {opt.name}
+                {optionName(opt)}
               </Button>
             ))}
             {!hasExplicitReject ? (

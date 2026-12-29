@@ -87,7 +87,7 @@ describe("活动栏的视图与告警", () => {
       </NextIntlClientProvider>
     )
     const separator = screen.getByRole("separator")
-    expect(separator.previousElementSibling?.ariaLabel).toBe("Memory")
+    expect(separator.previousElementSibling?.ariaLabel).toBe("To-dos")
     expect(separator.nextElementSibling?.ariaLabel).toBe("Demo")
     act(() => usePluginViewsStore.setState({ views: [] }))
   })
@@ -161,7 +161,7 @@ describe("设置与终端并排时的侧栏", () => {
 
     // 焦点一直在设置上，视图被命令等换走：再点齿轮也要回来，收起的侧栏一并展开
     act(() => {
-      useSidebarViewStore.getState().setView("memory")
+      useSidebarViewStore.getState().setView("group")
       useAppUiStore.setState({ sidebarOpen: false })
     })
     await user.click(gear)
@@ -169,6 +169,6 @@ describe("设置与终端并排时的侧栏", () => {
     expect(useAppUiStore.getState().sidebarOpen).toBe(true)
 
     act(() => useWorkspaceLayoutStore.getState().closeGlobalTab("settings"))
-    expect(view()).toBe("memory")
+    expect(view()).toBe("group")
   })
 })

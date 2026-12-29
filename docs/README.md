@@ -104,7 +104,7 @@ Agent 日常验证只运行直接相关的 Vitest、目标 ESLint、过滤 Rust 
 
 - `$BERTH_HOME`：用户可维护资产；
 - `$BERTH_DATA_DIR`：数据库、uploads、logs、cache；
-- 项目 `.berth/`：knowledge、canvas 等项目状态；
+- 项目 `.berth/`：canvas 等项目状态；
 - termd 本地 IPC：live terminal runtime。
 
 正式版资产默认在 `~/.berth`、应用数据在 `~/.local/share/app.berth`；

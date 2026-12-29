@@ -20,7 +20,6 @@ import {
   Square,
   SquareTerminal,
   Trash2,
-  X,
 } from "lucide-react"
 import { viewerFallback } from "@/components/files/formats/shared/viewer-states"
 import { useMarkdownLivePreview } from "@/components/files/formats/text/use-markdown-live-preview"
@@ -50,6 +49,7 @@ import {
 } from "@/lib/agent/berth-group"
 import { getTerminalSession } from "@/lib/api"
 import { PERSONAL_TODOS_TOPIC, useDataReload } from "@/lib/data-watch"
+import { mergeText } from "@/lib/editor/merge-text"
 import type { TodoWorkspaceTab } from "@/lib/files/file-workspace-tab"
 import { toast } from "@/lib/notify"
 import { tabFromDescriptor } from "@/lib/terminal/create-and-open-primary-terminal"
@@ -73,6 +73,7 @@ import {
   WEEKDAY_KEYS,
   type WeekdayKey,
 } from "@/lib/todos/todo-grouping"
+import { useOptionalPointer } from "@/pointer"
 import {
   hasTextLibrary,
   subscribeHubSyncCatalogSynced,
@@ -81,19 +82,15 @@ import {
 } from "@/lib/transport"
 import type { AgentProfileSummary } from "@/lib/transport/launchbar"
 import type { FolderDetail } from "@/lib/types"
-import { cn } from "@/lib/utils"
+import { cn, isImeKey } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/stores/tab-store"
 import {
   useExperts,
   type ExpertEntry,
-} from "@/components/experts/expert-editor"
-import { useGlobalExpertRuntimes } from "@/components/experts/group-experts"
-import {
-  MiniCalendar,
-  nextMondayFrom,
-  TimeInput,
-} from "./todo-date-time-picker"
+} from "@/components/experts/expert-catalog"
+import { useGlobalExpertRuntimes } from "@/components/experts/expert-runtime-store"
+import { DuePicker, MiniCalendar, TimeInput } from "./todo-date-time-picker"
 import { closeTodoTab, updateTodoTabTitle } from "./todo-workspace-tabs"
 
 // 与文件编辑器和任务正文复用同一 CodeMirror 实例，打开待办 Tab 时懒加载。
@@ -104,6 +101,21 @@ const LazyCodeEditor = lazy(() =>
 )
 
 const AUTOSAVE_DELAY_MS = 500
+
+const savedOf = ({ title, markdown, revision }: PersonalTodo) => ({
+  title,
+  markdown,
+  revision,
+})
+
+/** 别处只改了日期、状态这些，标题和正文没动：基线跟到新版本，保存时不用合并。 */
+function rebaseSaved(
+  saved: { title: string; markdown: string; revision?: number },
+  latest: PersonalTodo
+) {
+  if (saved.title === latest.title && saved.markdown === latest.markdown)
+    saved.revision = latest.revision
+}
 
 type ScheduleDraftMode = "off" | "once" | "daily" | "weekly" | "cron"
 
@@ -175,6 +187,7 @@ export function TodoEditorTab({
   active?: boolean
 }) {
   const t = useTranslations("BerthTasks.todo")
+  const pointer = useOptionalPointer()
   const { openFilePreview } = useWorkspaceRuntimeActions()
   const { openTerminalTab } = useTabActions()
   const { agents } = useAgentProfiles(0)
@@ -212,18 +225,10 @@ export function TodoEditorTab({
   const { zoomLevel } = useZoomLevel()
   const { editorFontStack, editorFontSize, editorLigatures, editorVim } =
     useEditorFont()
-  const markdownLivePreview = useMarkdownLivePreview({
-    enabled: true,
-    path: "",
-    docDir: null,
-    previewRoot: null,
-    owningFolder: null,
-    openFilePreview,
-  })
-
   const [todo, setTodo] = useState<PersonalTodo | null>(null)
   const [title, setTitle] = useState(tab.title)
-  const [markdown, setMarkdown] = useState("")
+  /** 编辑器里的正文；还没读到时为 null。 */
+  const [markdown, setMarkdown] = useState<string | null>(null)
   const [readonly, setReadonly] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dueOpen, setDueOpen] = useState(false)
@@ -241,13 +246,26 @@ export function TodoEditorTab({
   // 最新可保存的本地草稿与已落盘基线，避免闭包读到旧值。
   const todoRef = useRef<PersonalTodo | null>(null)
   const draftRef = useRef({ title: tab.title, markdown: "" })
-  const savedRef = useRef({ title: tab.title, markdown: "" })
+  const savedRef = useRef<{
+    title: string
+    markdown: string
+    revision?: number
+  }>({ title: tab.title, markdown: "" })
   const dirtyRef = useRef(false)
   const savingRef = useRef(false)
   const composingRef = useRef(false)
   const timerRef = useRef<number | null>(null)
   const loadSeqRef = useRef(0)
   const prevActiveRef = useRef(active)
+
+  const markdownLivePreview = useMarkdownLivePreview({
+    enabled: true,
+    path: "",
+    docDir: null,
+    previewRoot: null,
+    owningFolder: null,
+    openFilePreview,
+  })
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -261,12 +279,14 @@ export function TodoEditorTab({
     setTodo(loaded)
     setError(null)
     updateTodoTabTitle(loaded.id, loaded.title)
-    // 仅在本地无未保存修改时覆盖编辑区，避免打断用户输入。
-    if (!dirtyRef.current) {
+    // 仅在本地无未保存修改时覆盖编辑区，避免打断用户输入；有的话保存时再合并。
+    if (dirtyRef.current) {
+      rebaseSaved(savedRef.current, loaded)
+    } else {
       setTitle(loaded.title)
       setMarkdown(loaded.markdown)
       draftRef.current = { title: loaded.title, markdown: loaded.markdown }
-      savedRef.current = { title: loaded.title, markdown: loaded.markdown }
+      savedRef.current = savedOf(loaded)
     }
   }, [])
 
@@ -349,15 +369,27 @@ export function TodoEditorTab({
     try {
       const updated = await updatePersonalTodo({
         id: current.id,
+        revision: savedRef.current.revision,
         ...(titleChanged ? { title: nextTitle } : {}),
         ...(bodyChanged ? { markdown: nextMarkdown } : {}),
+      }).catch(async (cause) => {
+        const latest = await readPersonalTodo(current.id)
+        if (latest.revision === savedRef.current.revision) throw cause
+        // 别处先改过：两边的修改合到一起，稍后重新保存
+        const base = savedRef.current
+        const draft = draftRef.current
+        const merged = mergeText(base.markdown, draft.markdown, latest.markdown)
+        draft.title = draft.title === base.title ? latest.title : draft.title
+        savedRef.current = savedOf(latest)
+        draft.markdown = merged
+        setTitle(draft.title)
+        setMarkdown(merged)
+        return null
       })
+      if (!updated) return
       todoRef.current = updated
       setTodo(updated)
-      savedRef.current = {
-        title: updated.title,
-        markdown: updated.markdown,
-      }
+      savedRef.current = savedOf(updated)
       // 若保存期间用户没有继续改动，清脏标记。
       if (
         (draftRef.current.title.trim() || current.title) === updated.title &&
@@ -426,6 +458,7 @@ export function TodoEditorTab({
           ...patch,
         })
         todoRef.current = updated
+        rebaseSaved(savedRef.current, updated)
         setTodo(updated)
         notifyPersonalTodosChanged({ type: "changed", id: updated.id })
       } catch (cause) {
@@ -476,7 +509,6 @@ export function TodoEditorTab({
 
   const today = localDay()
   const tomorrow = offsetDay(today, 1)
-  const nextMonday = nextMondayFrom(today)
   const isDone = todo?.status === "done"
   const overdue = Boolean(todo && !isDone && todo.due && todo.due < today)
 
@@ -549,7 +581,7 @@ export function TodoEditorTab({
               void flushSave()
             }}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !isImeKey(event)) {
                 event.currentTarget.blur()
               }
             }}
@@ -595,72 +627,11 @@ export function TodoEditorTab({
               </Button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-64 gap-3 p-3">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    void patchMeta({ due: today })
-                    setDueOpen(false)
-                  }}
-                  className={cn(
-                    "flex-1 rounded-full py-1 text-xs transition-colors",
-                    todo?.due === today
-                      ? "bg-primary/15 font-medium text-primary"
-                      : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  )}
-                >
-                  {t("dueToday")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void patchMeta({ due: tomorrow })
-                    setDueOpen(false)
-                  }}
-                  className={cn(
-                    "flex-1 rounded-full py-1 text-xs transition-colors",
-                    todo?.due === tomorrow
-                      ? "bg-primary/15 font-medium text-primary"
-                      : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  )}
-                >
-                  {t("tomorrow")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void patchMeta({ due: nextMonday })
-                    setDueOpen(false)
-                  }}
-                  className={cn(
-                    "flex-1 rounded-full py-1 text-xs transition-colors",
-                    todo?.due === nextMonday
-                      ? "bg-primary/15 font-medium text-primary"
-                      : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  )}
-                >
-                  {t("nextMonday")}
-                </button>
-                {todo?.due ? (
-                  <button
-                    type="button"
-                    aria-label={t("clear")}
-                    title={t("clear")}
-                    onClick={() => {
-                      void patchMeta({ due: null })
-                      setDueOpen(false)
-                    }}
-                    className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <X aria-hidden="true" className="size-3.5" />
-                  </button>
-                ) : null}
-              </div>
-              <MiniCalendar
+              <DuePicker
                 value={todo?.due ?? null}
                 today={today}
-                onChange={(ymd) => {
-                  void patchMeta({ due: ymd })
+                onChange={(due) => {
+                  void patchMeta({ due })
                   setDueOpen(false)
                 }}
               />
@@ -720,35 +691,57 @@ export function TodoEditorTab({
         }}
       >
         <Suspense fallback={viewerFallback}>
-          <LazyCodeEditor
-            documentId={`todo:${tab.todoId}`}
-            value={markdown}
-            appearance={{
-              fontFamily: editorFontStack,
-              fontSize: (editorFontSize * zoomLevel) / 100,
-              fontLigatures: editorLigatures,
-              wordWrap: true,
-            }}
-            capabilities={{
-              readOnly: readonly,
-              search: true,
-              lineNumbers: false,
-              vim: editorVim,
-            }}
-            languageExtension={markdownLivePreview ?? []}
-            onChange={(next) => {
-              setMarkdown(next)
-              draftRef.current.markdown = next
-              scheduleAutosave()
-            }}
-            onCompositionChange={(composing) => {
-              composingRef.current = composing
-              if (!composing && dirtyRef.current) {
-                scheduleAutosave()
+          {/* 读到正文再建：先建空的会把记着的阅读位置冲掉 */}
+          {markdown !== null ? (
+            <LazyCodeEditor
+              documentId={`todo:${tab.todoId}`}
+              value={markdown}
+              appearance={{
+                fontFamily: editorFontStack,
+                fontSize: (editorFontSize * zoomLevel) / 100,
+                fontLigatures: editorLigatures,
+                wordWrap: true,
+              }}
+              capabilities={{
+                readOnly: readonly,
+                search: true,
+                lineNumbers: false,
+                vim: editorVim,
+              }}
+              languageExtension={markdownLivePreview ?? []}
+              onSelectionChange={(text, start, end) =>
+                pointer?.reportSelection(
+                  text.trim()
+                    ? {
+                        excerpt: text,
+                        editable: true,
+                        source: {
+                          identity: {
+                            type: "todo",
+                            id: tab.todoId,
+                            title: tab.title,
+                          },
+                          span: { unit: "lines", start, end },
+                          excerpt: text,
+                        },
+                      }
+                    : null
+                )
               }
-            }}
-            className="h-full min-h-0 min-w-0 max-w-full overflow-hidden"
-          />
+              onChange={(next) => {
+                setMarkdown(next)
+                draftRef.current.markdown = next
+                scheduleAutosave()
+              }}
+              onCompositionChange={(composing) => {
+                composingRef.current = composing
+                if (!composing && dirtyRef.current) {
+                  scheduleAutosave()
+                }
+              }}
+              className="h-full min-h-0 min-w-0 max-w-full overflow-hidden"
+            />
+          ) : null}
         </Suspense>
       </div>
     </div>

@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest"
 import {
   buildExpertTabId,
-  buildHubNoteTabId,
   buildPluginPageTabId,
   buildThreadTabId,
   buildTodoTabId,
@@ -11,11 +10,11 @@ import {
   type DiffWorkspaceTab,
   type ExpertWorkspaceTab,
   type FileWorkspaceTab,
-  type HubNoteWorkspaceTab,
   type PluginPageWorkspaceTab,
   type ResourceFileWorkspaceTab,
   type RichDiffWorkspaceTab,
   type TextFileWorkspaceTab,
+  type ExpertChatWorkspaceTab,
   type ThreadWorkspaceTab,
   type TodoWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
@@ -120,15 +119,6 @@ const ALL_TABS: FileWorkspaceTab[] = [
   } satisfies BrowserWorkspaceTab,
   {
     ...BASE,
-    id: buildHubNoteTabId("note-123"),
-    kind: "hub-note",
-    noteId: "note-123",
-    title: "Shared Architecture",
-    path: null,
-    readonly: true,
-  } satisfies HubNoteWorkspaceTab,
-  {
-    ...BASE,
     id: buildTodoTabId("todo-7"),
     kind: "todo",
     todoId: "todo-7",
@@ -145,6 +135,16 @@ const ALL_TABS: FileWorkspaceTab[] = [
     path: null,
     readonly: true,
   } satisfies ThreadWorkspaceTab,
+  {
+    ...BASE,
+    id: "expert-chat",
+    kind: "expert-chat",
+    threadName: "expert-dev-1",
+    expertId: "dev",
+    title: "Dev",
+    path: null,
+    readonly: true,
+  } satisfies ExpertChatWorkspaceTab,
   {
     ...BASE,
     id: buildExpertTabId("reviewer"),
@@ -266,14 +266,14 @@ describe("resolveWorkspaceTabContext", () => {
     })
   })
 
-  it("browser / hub-note 等 live-provider 兜底不会擦除子组件已登记正文", () => {
-    const hubNoteTab = ALL_TABS.find(
-      (tab): tab is HubNoteWorkspaceTab => tab.kind === "hub-note"
+  it("browser / todo 等 live-provider 兜底不会擦除子组件已登记正文", () => {
+    const todoTab = ALL_TABS.find(
+      (tab): tab is TodoWorkspaceTab => tab.kind === "todo"
     )!
     // 1. 子组件先登记完整正文、mime 与 revision
     registerDocument({
-      id: "hub-note:note-123",
-      kind: "hub-note",
+      id: "todo:todo-7",
+      kind: "todo",
       title: "Shared Architecture",
       path: null,
       url: null,
@@ -283,16 +283,16 @@ describe("resolveWorkspaceTabContext", () => {
     })
     // 2. 宿主随后因标题同步再次用兜底描述调用 registerDocument
     const hostFallback = resolveWorkspaceTabContext({
-      ...hubNoteTab,
+      ...todoTab,
       title: "Shared Architecture (Renamed)",
     })
     expect(hostFallback.strategy).toBe("live-provider")
     registerDocument(hostFallback.document)
 
-    const current = registeredDocument("hub-note:note-123")
+    const current = registeredDocument("todo:todo-7")
     expect(current).toEqual({
-      id: "hub-note:note-123",
-      kind: "hub-note",
+      id: "todo:todo-7",
+      kind: "todo",
       title: "Shared Architecture (Renamed)",
       path: null,
       url: null,
@@ -300,16 +300,6 @@ describe("resolveWorkspaceTabContext", () => {
       content: "# Architecture\n\nLive note body",
       revision: "5:2026-01-01T00:00:00Z",
     })
-
-    // 3. 新建未保存笔记（noteId: null）的 id 为 hub-note:new
-    const newNoteTab: HubNoteWorkspaceTab = {
-      ...hubNoteTab,
-      id: buildHubNoteTabId(null),
-      noteId: null,
-    }
-    expect(resolveWorkspaceTabContext(newNoteTab).document.id).toBe(
-      "hub-note:new"
-    )
   })
 
   it("browser 同 URL 更新标题保留正文，切换 URL 时清除旧页面快照", () => {

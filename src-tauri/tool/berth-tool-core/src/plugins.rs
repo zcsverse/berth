@@ -957,7 +957,14 @@ pub fn catalog_entries<T>(
     let checkout = staging_path("catalog")?;
     let checkout_text = checkout.to_string_lossy().into_owned();
     let result = (|| {
-        git(&["clone", "--depth", "1", "--quiet", "--", git_repo, &checkout_text])?;
+        // 只取清单和图标：插件页面动辄几十 MB，看有哪些插件、什么版本用不着。
+        git(&[
+            "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--quiet", "--", git_repo, &checkout_text,
+        ])?;
+        git(&["-C", &checkout_text, "config", "core.sparseCheckout", "true"])?;
+        std::fs::create_dir_all(checkout.join(".git/info"))?;
+        std::fs::write(checkout.join(".git/info/sparse-checkout"), "tool.json\nicon.svg\nicon.png\n")?;
+        git(&["-C", &checkout_text, "checkout", "--quiet", "HEAD"])?;
         let base = match subdir {
             Some(sub) => {
                 let relative = Path::new(sub);
@@ -1333,9 +1340,10 @@ pub(crate) mod tests {
                 .unwrap();
             }
             std::fs::write(home.join("market/README.md"), "x").unwrap();
+            std::fs::write(home.join("market/a/page.js"), "x").unwrap();
             commit(&home.join("market"));
             let entries = catalog(&home.join("market").to_string_lossy(), |name, dir, raw| {
-                assert!(dir.join("tool.json").is_file());
+                assert!(dir.join("tool.json").is_file() && !dir.join("page.js").exists());
                 (name.to_string(), raw)
             })
             .unwrap();

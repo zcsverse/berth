@@ -80,13 +80,6 @@ describe("hub-sync transport facade", () => {
     expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list", { kind: "task" })
 
     mockCall.mockResolvedValueOnce([])
-    await hubSyncList("knowledge", "  note text  ")
-    expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list", {
-      kind: "knowledge",
-      query: "note text",
-    })
-
-    mockCall.mockResolvedValueOnce([])
     await hubSyncList()
     expect(mockCall).toHaveBeenLastCalledWith("hub_sync_list", { kind: null })
 
@@ -95,10 +88,10 @@ describe("hub-sync transport facade", () => {
       fromCache: false,
       notModified: false,
     })
-    await hubSyncGetItem("knowledge", "note-1")
+    await hubSyncGetItem("todo", "todo-1")
     expect(mockCall).toHaveBeenLastCalledWith("hub_sync_get_item", {
-      kind: "knowledge",
-      id: "note-1",
+      kind: "todo",
+      id: "todo-1",
     })
 
     mockCall.mockResolvedValueOnce({

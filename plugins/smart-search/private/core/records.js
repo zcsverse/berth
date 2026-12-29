@@ -181,7 +181,7 @@ export async function update(deps, id, result) {
   return id
 }
 
-/** 给已有记录追加抓取正文（页面「抓全文」、save 时先抓）。返回页序号。 */
+/** 给已有记录追加抓取正文（页面「抓全文」）。返回页序号。 */
 export async function addPage(deps, id, page) {
   if (!validId(id)) throw new Error(`bad record id ${id}`)
   const dir = `${root(deps)}/${id}`
@@ -196,14 +196,4 @@ export async function addPage(deps, id, page) {
 export async function remove(deps, id) {
   if (!validId(id)) throw new Error(`bad record id ${id}`)
   await deps.fs.remove(`${root(deps)}/${id}`)
-}
-
-/** 记录里已有的某网址正文（save 免得重抓）。 */
-export async function pageFor(deps, url) {
-  for (const record of await list(deps, { days: FIND_DAYS, limit: 500 })) {
-    const full = await show(deps, record.id).catch(() => null)
-    const page = full?.pages.find((item) => item.url === url)
-    if (page) return page.content
-  }
-  return null
 }

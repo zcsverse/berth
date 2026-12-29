@@ -3,7 +3,7 @@
  *
  * 与后端 `berth-core/src/commands/hub_sync.rs` 及 `berth-mesh/src/sync_client.rs` 对齐：
  * - 所有调用均经 `getTransport()` 发出，绝不直接调用 `invoke` / `fetch`；
- * - 目录和事件只含元数据，知识和待办正文后台补齐，其他正文按需读取；
+ * - 目录和事件只含元数据，待办正文后台补齐，其他正文按需读取；
  * - 写入/删除透传乐观锁 `conflict`，离线时直接返回只读错误。
  */
 
@@ -14,7 +14,6 @@ export type KnownSyncKind =
   | "device_project"
   | "task"
   | "todo"
-  | "knowledge"
   | "provider"
   | "memory"
   | "expert"
@@ -215,16 +214,14 @@ export async function hubSyncStatus(): Promise<HubSyncStatus> {
 
 /** 列出本地已同步的轻量目录条目（不含正文，离线可用）。 */
 export async function hubSyncList<TMeta = Record<string, unknown>>(
-  kind?: SyncKind,
-  query?: string
+  kind?: SyncKind
 ): Promise<SyncItemHeader<TMeta>[]> {
   return getTransport().call<SyncItemHeader<TMeta>[]>("hub_sync_list", {
     kind: kind ?? null,
-    ...(query?.trim() ? { query: query.trim() } : {}),
   })
 }
 
-/** 按需读取单条资源完整正文（知识和待办优先读本地缓存，其他资源按版本校验）。 */
+/** 按需读取单条资源完整正文（待办优先读本地缓存，其他资源按版本校验）。 */
 export async function hubSyncGetItem<
   TBody = unknown,
   TMeta = Record<string, unknown>,

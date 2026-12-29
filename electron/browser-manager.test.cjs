@@ -1804,6 +1804,28 @@ test("网页右键弹系统菜单：按链接 / 图片 / 输入框 / 选区 / �
   })
   assert.deepEqual(labels(selection), ["复制", "-", "检查元素"])
   click(selection, "复制")
+
+  // 界面下发的划词动作只在选中文字时出现，点了把文字和位置交回界面
+  await manager.handleAction("selection_actions", {
+    actions: [{ key: "translate/translate", title: "翻译" }, { key: 1 }],
+  })
+  assert.deepEqual(labels(rightClick({})), labels(blank))
+  assert.deepEqual(
+    labels(rightClick({ isEditable: true, selectionText: "hi" })),
+    labels(input)
+  )
+  const actions = rightClick({ selectionText: " hi " })
+  assert.deepEqual(labels(actions), ["复制", "翻译", "-", "检查元素"])
+  click(actions, "翻译")
+  const { event, payload } = events.at(-1)
+  assert.equal(event, "browser://selection-action")
+  assert.deepEqual(
+    [payload.tabId, payload.key, payload.text, payload.x, payload.y],
+    ["browser:menu", "translate/translate", "hi", 5, 6]
+  )
+  await assert.rejects(
+    manager.handleAction("selection_actions", { actions: [] }, "cli")
+  )
   assert.deepEqual(calls, [
     ["inspectElement", 5, 6],
     ["copyImageAt", 5, 6],

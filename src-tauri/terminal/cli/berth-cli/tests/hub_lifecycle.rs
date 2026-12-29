@@ -173,7 +173,7 @@ async fn hub_membership_and_permissions_survive_restart() {
 
 /// 导入和日常访问共用真实目录、SQLite 缓存和 Hub，原文件始终不参与后续写入。
 #[tokio::test]
-async fn knowledge_and_personal_import_preview_retry_and_offline() {
+async fn personal_todo_import_preview_retry_and_offline() {
     use berth_mesh::{hub::{HubConfig, HubServer}, join_hub, HubSyncEngine};
     use berth_project_core::{local_import::import_local_light_assets, tasks::personal::hub::run};
     use serde_json::json;
@@ -186,10 +186,7 @@ async fn knowledge_and_personal_import_preview_retry_and_offline() {
     join_hub(root, &format!("http://{}", server.api_addr()), &token,"import","0.42.4").await.unwrap();
     let engine = HubSyncEngine::open(root, Default::default()).unwrap();
     engine.sync_once().await.unwrap();
-    std::fs::create_dir_all(root.join("spaces/1/knowledge")).unwrap();
     std::fs::create_dir_all(root.join("personal")).unwrap();
-    let note = root.join("spaces/1/knowledge/note.md");
-    std::fs::write(&note, "unchanged").unwrap();
     let stale = import_local_light_assets(root, &engine,true,None).await.unwrap();
     let file = root.join("personal/item.md");
     let original = "---\ntitle: 试验\ntype: 提醒\n---\n待办正文";
@@ -198,17 +195,16 @@ async fn knowledge_and_personal_import_preview_retry_and_offline() {
     assert!(engine.list_catalog(None).is_empty());
     let preview = import_local_light_assets(root,&engine,true,None).await.unwrap();
     let first = import_local_light_assets(root,&engine,false,Some(&preview.preview)).await.unwrap();
-    assert_eq!(first.created,2);
+    assert_eq!(first.created,1);
     let list = run(&engine,"list",&json!({})).await.unwrap();
     let item = &list["items"][0];
     assert_eq!(item["markdown"],"待办正文");
     run(&engine,"toggle",&json!({"id":item["id"],"checked":true})).await.unwrap();
     let retry = import_local_light_assets(root,&engine,false,Some(&preview.preview)).await.unwrap();
-    assert_eq!(retry.skipped,2);
+    assert_eq!(retry.skipped,1);
     drop(engine);
     let offline = HubSyncEngine::open(root,Default::default()).unwrap();
     assert!(offline.status().readonly);
-    assert_eq!(offline.search_knowledge("UNCHANGED").len(),1);
     let list = run(&offline,"list",&json!({})).await.unwrap();
     assert!(list["items"][0]["done"].is_string());
     assert!(run(&offline,"remove",&json!({"id":item["id"]})).await.is_err());

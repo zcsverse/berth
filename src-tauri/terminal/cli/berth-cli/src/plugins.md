@@ -68,8 +68,8 @@ JavaScript（ES2023 模块），由 Berth 内嵌的 QuickJS 运行，用户不�
 要 `fs` 权限、窗口须开着；给 Agent 看图自检用）。**没有** Node API、npm 包、`fetch`；只能 `import` 本包内的相对路径。
 `berth.*` 全部返回 Promise，**每个调用都要 `await`**。
 
-要用 Berth 自己的数据（任务、知识库、群组）就在脚本里调命令：
-`await berth.process.exec("berth", ["project", project.root, "task", "--json", "list"])`。
+要用 Berth 自己的数据（待办、会话）就在脚本里调命令：
+`await berth.process.exec("berth", ["todo", "list"])`。
 
 ### 第 1 层视图：`render(req)`
 

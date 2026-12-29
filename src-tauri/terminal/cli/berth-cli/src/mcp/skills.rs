@@ -117,12 +117,12 @@ pub(super) fn path(name: &str) -> Option<PathBuf> {
 pub(super) fn pointer() -> String {
     let mut text = path(ENTRY).map_or_else(String::new, |path| {
         format!(
-            " The user's knowledge base, todos, other agents and devices are kept by Berth, not in project files: for any request about them, even just saving something, first read {} and the one file it names.",
+            " 操作其他设备、专家、整理空间等多步的事，先读 {} 和它指到的那个文件。",
             path.display()
         )
     });
     if plugins().next().is_some() {
-        text += " For an ability you lack, see `berth tools list`.";
+        text += " 用户装的插件见 `berth tools list`。";
     }
     let own: Vec<String> = skill_files()
         .filter_map(|(name, _)| Some(supplement(topic(name))?.0.display().to_string()))

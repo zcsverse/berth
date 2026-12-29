@@ -1,7 +1,7 @@
 // @ts-check
 /// <reference path="../../berth-plugin.d.ts" />
 // smart-search 侧栏：搜索 / 记录 / 配置三个标签。逻辑都在包内脚本（private/*.js，scripts.run），
-// 页面只负责展示与转交：结果交给 Agent、打开网页、抓全文、存到知识库「来源」。
+// 页面只负责展示与转交：结果交给 Agent、打开网页、抓全文。
 
 const TEXT = {
   "zh-CN": {
@@ -25,8 +25,6 @@ const TEXT = {
     toAgent: "交给 Agent",
     open: "打开网页",
     fetch: "抓全文",
-    save: "存到来源",
-    saved: "已存",
     fetching: "抓取中…",
     goConfig: "去配置",
     thisProject: "当前项目",
@@ -70,8 +68,6 @@ const TEXT = {
     toAgent: "Send to Agent",
     open: "Open",
     fetch: "Full text",
-    save: "Save to sources",
-    saved: "Saved",
     fetching: "Fetching…",
     goConfig: "Settings",
     thisProject: "This project",
@@ -183,7 +179,7 @@ const model = {
     /** @type {string | null} */ record: null,
   },
   /** 每个网址的状态：已存路径、抓到的正文、进行中。 */
-  urls: /** @type {Record<string, { saved?: string, content?: string, busy?: boolean, error?: string }>} */ ({}),
+  urls: /** @type {Record<string, { content?: string, busy?: boolean, error?: string }>} */ ({}),
   records: {
     all: false,
     /** @type {any[] | null} */ list: null,
@@ -441,16 +437,6 @@ function renderItems(items, query) {
             { disabled: state.busy, onclick: () => fetchFull(item.url) },
             [state.busy && !state.content ? t.fetching : t.fetch]
           ),
-          state.saved
-            ? h("span", { class: "saved" }, [`✓ ${t.saved}`])
-            : h(
-                "button",
-                {
-                  disabled: state.busy,
-                  onclick: () => saveSource(item.url, item.title, query),
-                },
-                [t.save]
-              ),
         ]),
         state.error && h("div", { class: "error small" }, [state.error]),
         state.content && h("div", { class: "page" }, [state.content]),
@@ -473,16 +459,6 @@ function renderPage(page) {
           { onclick: () => attach(page.url, `${page.url}\n\n${page.content}`) },
           [t.toAgent]
         ),
-        state.saved
-          ? h("span", { class: "saved" }, [`✓ ${t.saved}`])
-          : h(
-              "button",
-              {
-                disabled: state.busy,
-                onclick: () => saveSource(page.url, "", "", page.content),
-              },
-              [t.save]
-            ),
       ]),
       state.error && h("div", { class: "error small" }, [state.error]),
       h("div", { class: "page" }, [page.content]),
@@ -530,7 +506,6 @@ async function startSearch() {
         s.errorType = result.error_type
       }
       if (result?.existing_records?.length) s.existing = result.existing_records
-      checkSaved()
       render()
     }
   const failed = (/** @type {any} */ error) => {
@@ -606,24 +581,6 @@ function finishSearch() {
   render()
 }
 
-/** 当前结果里哪些网址已存到来源。 */
-async function checkSaved() {
-  const urls = [
-    ...mergedSources().map((item) => item.url),
-    model.search.page?.url,
-  ].filter((url) => url && !(url in model.urls))
-  if (!urls.length) return
-  for (const url of urls) model.urls[url] = {}
-  try {
-    const saved = await run("save", { action: "check", urls })
-    for (const [url, id] of Object.entries(saved))
-      model.urls[url].saved = /** @type {string} */ (id)
-    render()
-  } catch {
-    // 查不到时不显示「已存」即可
-  }
-}
-
 /** @param {string} url */
 async function fetchFull(url) {
   const state = (model.urls[url] ??= {})
@@ -640,28 +597,6 @@ async function fetchFull(url) {
       record: model.search.record ?? undefined,
     })
     if (result.ok) state.content = result.content
-    else state.error = result.error
-  } catch (error) {
-    state.error = errorText(error)
-  }
-  state.busy = false
-  render()
-}
-
-/** @param {string} url @param {string} title @param {string} query @param {string} [content] */
-async function saveSource(url, title, query, content) {
-  const state = (model.urls[url] ??= {})
-  state.busy = true
-  state.error = undefined
-  render()
-  try {
-    const result = await run("save", {
-      url,
-      title: title || undefined,
-      query: query || undefined,
-      content: content ?? state.content,
-    })
-    if (result.ok) state.saved = result.id
     else state.error = result.error
   } catch (error) {
     state.error = errorText(error)

@@ -760,7 +760,6 @@ const TAB_LIST_GROUPS = [
   "project",
   "browser",
   "todo",
-  "hub-note",
   "thread",
   "expert",
   "devices",
@@ -779,11 +778,15 @@ function tabListGroup({
   if (!isBornGlobalTab(fileTab)) return "pinned"
   switch (fileTab.kind) {
     case "file":
-      // 打开时就是全局的文件只有两种来源：插件生成的只读预览、知识库原件
-      return isVirtualPreviewPath(fileTab.path) ? "plugin-page" : "hub-note"
+      // 打开时就是全局的文件只有插件生成的只读预览
+      return isVirtualPreviewPath(fileTab.path) ? "plugin-page" : "pinned"
     case "diff":
     case "rich-diff":
       return "pinned"
+    case "expert-chat":
+      return "thread"
+    case "todo-calendar":
+      return "todo"
     default:
       return fileTab.kind
   }

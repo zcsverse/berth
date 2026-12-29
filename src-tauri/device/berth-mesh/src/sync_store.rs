@@ -1,6 +1,6 @@
 //! 守望节点 Hub 轻量同步权威存储（SQLite）。
 //!
-//! 未入网设备的知识与待办也直接存在这里（`<data_dir>/hub/hub_sync.db`），与本机运行 Hub 时默认打开的是同一文件。
+//! 未入网设备的待办也直接存在这里（`<data_dir>/hub/hub_sync.db`），与本机运行 Hub 时默认打开的是同一文件。
 //!
 //! 负责持久化共享资源：
 //! - 数据权威文件为 `<data_dir>/hub_sync.db`（Unix 下权限严格为 `0600`）；
@@ -290,7 +290,7 @@ impl HubSyncStore {
         Ok(missing)
     }
 
-    /// 磁盘还放不放得下大条目。写满了整个 Hub 都会停，所以留出余地给知识、待办这些小的。
+    /// 磁盘还放不放得下大条目。写满了整个 Hub 都会停，所以留出余地给待办这些小的。
     pub fn has_room(&self) -> bool {
         free_bytes(&self.data_dir).is_none_or(|free| free >= MIN_FREE_BYTES)
     }

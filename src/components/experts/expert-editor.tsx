@@ -1,124 +1,65 @@
 "use client"
 
+import { useCallback, useEffect, useState } from "react"
 import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-} from "react"
-import { AlertTriangle, Loader2, Plus, Trash2, UserCog } from "lucide-react"
+  AlertTriangle,
+  ChevronDown,
+  Copy,
+  FileJson,
+  Loader2,
+  MessageSquare,
+  MoreHorizontal,
+  Trash2,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
-import { create } from "zustand"
 
+import { SyncMark } from "@/components/hub/sync-mark"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Input } from "@/components/ui/input"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import { toErrorMessage } from "@/lib/app-error"
+import { EXPERTS_TOPIC, useDataReload } from "@/lib/data-watch"
 import { toast } from "@/lib/notify"
 import { confirmDialog } from "@/lib/platform"
-import { runtimeBridgeOperation } from "@/lib/runtime-bridge"
-import { EXPERTS_TOPIC, useDataReload } from "@/lib/data-watch"
 import { hubAssetsState, type HubAssetsState } from "@/lib/transport"
-import { SyncMark } from "@/components/hub/sync-mark"
 import { cn } from "@/lib/utils"
+import { useToolsSettingsStore } from "@/stores/tools-settings-store"
+import { AbilitySection, ASSET_KINDS } from "./expert-abilities"
 import { ExpertAvatarPicker } from "./expert-avatar"
-import { ExpertRuntimePanel } from "./expert-settings"
-import { useGlobalExpertRuntimes } from "./group-experts"
-
-// 首屏不带入 streamdown / parse5：仅在打开技能详情时按需加载 markdown 渲染器。
-const LazyMessageResponse = lazy(() =>
-  import("@/components/ai-elements/message").then((m) => ({
-    default: m.MessageResponse,
-  }))
-)
-
-/** `experts/<id>.json` 的字段，与宿主读专家（`berth-plugin-api` agent.rs）一致。 */
-interface Expert {
-  name: string
-  prompt: string
-  skills: string[]
-  mcp: string[]
-  plugins: string[]
-  /** 界面头像，宿主不解释（见 `expert-avatar.tsx`）。 */
-  avatar?: unknown
-}
-
-/** 宿主校验出的不合规引用（`experts::issues`），`code` 对应 `issues.*` 文案。 */
-interface AssetIssue {
-  kind: string
-  id: string
-  code:
-    | "no-name"
-    | "invalid-id"
-    | "missing"
-    | "escapes"
-    | "reserved-key"
-    | "invalid-key"
-    | "not-array"
-    | "bad-mcp"
-}
-
-export interface ExpertEntry {
-  id: string
-  expert: Expert
-  /** `prompts/<prompt>.md` 的正文；没有提示词文件时为 null */
-  promptText: string | null
-  modified: number | null
-  error: string | null
-  issues: AssetIssue[]
-}
-
-interface Catalog {
-  home: string
-  experts: ExpertEntry[]
-  skills: { id: string; description: string | null }[]
-  mcp: string[]
-  plugins: string[]
-  /** 目录里有但 id 不合规的资产：启动会被拒，不能勾选 */
-  invalid: Record<AssetKind, string[]>
-}
+import {
+  call,
+  duplicateExpert,
+  useExpertCatalog,
+  useExperts,
+  type Expert,
+  type ExpertEntry,
+} from "./expert-catalog"
+import { ExpertMemory, useExpertMemory } from "./expert-memory"
+import {
+  useExpertRuntimeStore,
+  useGlobalExpertRuntimes,
+} from "./expert-runtime-store"
+import { ExpertRunForm, runOf, saveRun, type RunDraft } from "./expert-settings"
+import { agentModelLabel, configModel } from "./group-experts"
+import { openExpertTab, startExpertThread } from "./thread-workspace-tabs"
 
 /** 页面上正在编辑的一份：专家字段 + 提示词正文，一起保存。 */
 interface Draft {
   expert: Expert
   promptText: string
-}
-
-type AssetKind = "skills" | "mcp" | "plugins"
-
-/** 随 Hub 同步的资产在 `HubAssetsState` 里的前缀（插件包各设备自己装，不同步）。 */
-const HUB_KIND: Partial<Record<AssetKind, string>> = {
-  skills: "skill",
-  mcp: "mcp",
-}
-const ASSET_KINDS: AssetKind[] = ["skills", "mcp", "plugins"]
-
-/** 一条专家记忆：Agent 能读到的就是这些。`seed` 是预置的，只读。 */
-interface MemoryEntry {
-  name: string
-  source: "seed" | "learned"
-  description: string
-  body: string
-}
-
-async function call<T>(
-  method: string,
-  params: Record<string, unknown> = {},
-  device = 0
-) {
-  const response = await runtimeBridgeOperation<T>({ method, params, device })
-  if (!response.ok) throw new Error(response.error.message)
-  return response.result
-}
-
-function draftOf(entry: ExpertEntry): Draft {
-  return {
-    expert: structuredClone(entry.expert),
-    promptText: entry.promptText ?? "",
-  }
 }
 
 /** 正在编辑的专家：`base` 是开始编辑时磁盘上的样子。 */
@@ -127,71 +68,17 @@ interface Editing {
   draft: Draft
 }
 
+const draftOf = (entry: ExpertEntry): Draft => ({
+  expert: entry.expert,
+  promptText: entry.promptText ?? "",
+})
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
-const editingOf = (entry: ExpertEntry | undefined): Editing | null =>
-  entry ? { base: entry, draft: draftOf(entry) } : null
-const isDirty = ({ base, draft }: Editing) => !same(draft, draftOf(base))
 
-/** 一台设备的专家目录。 */
-interface DeviceCatalog {
-  catalog: Catalog | null
-  loading: boolean
-  error: string | null
-}
-
-const EMPTY_CATALOG: DeviceCatalog = {
-  catalog: null,
-  loading: false,
-  error: null,
-}
-
-/**
- * 专家目录（`expert.catalog`，来自那台设备的 `$BERTH_HOME/experts/` 与资产目录），设备 id → 目录（本机为 0）。
- * 对方项目的群组用对方的专家；侧栏专家页编辑的是本机的。
- * 首次使用、本页新建 / 保存 / 删除后、从 Hub 更新后重读；在别处（文件、CLI）改了本机专家要等下次重读。
- */
-export const useExpertCatalog = create<{
-  byDevice: Record<number, DeviceCatalog>
-  reload: (device: number) => Promise<void>
-}>((set) => ({
-  byDevice: {},
-  reload: async (device) => {
-    const update = (patch: Partial<DeviceCatalog>) =>
-      set((state) => ({
-        byDevice: {
-          ...state.byDevice,
-          [device]: {
-            ...(state.byDevice[device] ?? EMPTY_CATALOG),
-            ...patch,
-          },
-        },
-      }))
-    update({ loading: true, error: null })
-    try {
-      update({
-        catalog: await call<Catalog>("expert.catalog", {}, device),
-        loading: false,
-      })
-    } catch (cause) {
-      update({ error: toErrorMessage(cause), loading: false })
-    }
-  },
-}))
-
-/** 这台设备的专家目录（本机为 0，对方项目用 `deviceOf(folderId)`）；还没读过时读一次。 */
-export function useExperts(device: number) {
-  const state = useExpertCatalog(
-    (store) => store.byDevice[device] ?? EMPTY_CATALOG
-  )
-  const reloadOn = useExpertCatalog((store) => store.reload)
-  const reload = useCallback(() => reloadOn(device), [reloadOn, device])
-  useEffect(() => {
-    const store = useExpertCatalog.getState()
-    const current = store.byDevice[device]
-    if (!current?.catalog && !current?.loading) void store.reload(device)
-  }, [device])
-  return { ...state, reload }
-}
+/** 没保存的修改，专家 id → 内容：切到别的标签时编辑器会卸载，回来接着改。保存、撤销、删除后去掉。 */
+const unsaved = new Map<
+  string,
+  { edits: Editing | null; run: RunDraft | null }
+>()
 
 const LOCAL_ASSETS: HubAssetsState = {
   canEdit: true,
@@ -218,60 +105,9 @@ function useHubAssets() {
   return state
 }
 
-/** 新建专家（id 即文件名，名字先同 id）；成功返回 id。 */
-export async function createExpert(id: string) {
-  await call("expert.create", { id, name: id })
-  await useExpertCatalog.getState().reload(0)
-  return id
-}
+const NOTICE = "space-y-0.5 rounded-md border px-3 py-2 text-xs"
 
-/** 侧栏顶栏「新建专家」：输入 id 回车即建。 */
-export function ExpertCreateForm({
-  onCreated,
-}: {
-  onCreated: (id: string) => void
-}) {
-  const t = useTranslations("ExpertsSettings")
-  const [newId, setNewId] = useState("")
-  return (
-    <form
-      className="flex gap-2"
-      onSubmit={(event) => {
-        event.preventDefault()
-        const id = newId.trim()
-        if (!id) return
-        createExpert(id)
-          .then((created) => {
-            setNewId("")
-            onCreated(created)
-          })
-          .catch((cause: unknown) => toast.error(toErrorMessage(cause)))
-      }}
-    >
-      <Input
-        autoFocus
-        className="h-8"
-        value={newId}
-        placeholder={t("newIdPlaceholder")}
-        onChange={(event) => setNewId(event.target.value)}
-      />
-      <Button
-        size="sm"
-        variant="outline"
-        type="submit"
-        disabled={!newId.trim()}
-      >
-        <Plus className="mr-1.5 h-3.5 w-3.5" />
-        {t("create")}
-      </Button>
-    </form>
-  )
-}
-
-/**
- * 一个专家的编辑器（首页，侧栏专家页选中时显示）：提示词在页内直接编辑；资产左边勾选、右边看详情，
- * 并标出被几个专家用着，方便清理；另有专家记忆。
- */
+/** 一个专家的设置（阅读区的专家标签）：提示词与能力（含记忆）两页，默认的 Agent、模型、目录在标题下点开；改了才浮出保存条。 */
 export function ExpertEditor({
   id,
   onDeleted,
@@ -280,728 +116,420 @@ export function ExpertEditor({
   onDeleted: () => void
 }) {
   const t = useTranslations("ExpertsSettings")
-  // 侧栏专家页编辑本机的专家。
+  // 编辑的是本机的专家。
   const { catalog, loading, error, reload } = useExperts(0)
-  const { entries: runtimeEntries, reload: reloadRuntimes } =
-    useGlobalExpertRuntimes()
-  const runtimeEntry = runtimeEntries.find((entry) => entry.id === id) ?? null
+  const {
+    entries: runtimes,
+    loaded,
+    reload: reloadRuntimes,
+  } = useGlobalExpertRuntimes()
+  const runtime = runtimes.find((entry) => entry.id === id) ?? null
+  const { agents } = useAgentProfiles(0)
+  const { openFilePreview } = useWorkspaceRuntimeActions()
   const hub = useHubAssets()
-  const [editing, setEditing] = useState<Editing | null>(null)
-  const [kind, setKind] = useState<AssetKind | "memory">("skills")
+  const memory = useExpertMemory(id)
+  // null = 没改过，直接显示磁盘内容；改过的留着，目录随时会因 Hub 更新而重读。
+  const [edits, setEdits] = useState<Editing | null>(
+    () => unsaved.get(id)?.edits ?? null
+  )
+  // null = 没改过运行设置
+  const [run, setRun] = useState<RunDraft | null>(
+    () => unsaved.get(id)?.run ?? null
+  )
+  // 保存、撤销后运行表单从头读一遍
+  const [revision, setRevision] = useState(0)
   const [saving, setSaving] = useState(false)
 
-  const latest = catalog?.experts.find((entry) => entry.id === id)
-  // 切换专家或重新加载后回到磁盘内容；没保存的修改留着，目录随时会因 Hub 更新而重读。
+  const defaultConfig = useExpertRuntimeStore((state) => state.defaultConfig)
+  const { scope, config: chosen } = run ?? runOf(runtime)
+  const ownConfig = [
+    chosen,
+    scope === "local" ? runtime?.globalConfig : null,
+  ].find((config) => config?.agent)
+  // 改了还没保存的也照着显示
+  const runConfig = ownConfig ?? defaultConfig
+  const agent = runConfig?.agent
+  const program = useToolsSettingsStore((state) =>
+    agent ? state.programs[agent] : undefined
+  )
+  const loadProgram = useToolsSettingsStore((state) => state.loadProgram)
   useEffect(() => {
-    setEditing((current) =>
-      latest && current?.base.id === latest.id && isDirty(current)
-        ? current
-        : editingOf(latest)
-    )
-  }, [latest])
-  const current = editing?.base.id === id ? editing : null
-  const selected = current?.base
-  const draft = current?.draft
+    if (agent && !program) void loadProgram(agent)
+  }, [agent, program, loadProgram])
+  const agentVersion = program && "version" in program ? program.version : null
+
+  const latest = catalog?.experts.find((entry) => entry.id === id)
+  const selected = edits?.base ?? latest
+  const draft = edits?.draft ?? (latest && draftOf(latest))
+  const dirty = !!edits || !!run
+  useEffect(() => {
+    if (dirty) unsaved.set(id, { edits, run })
+    else unsaved.delete(id)
+  }, [id, dirty, edits, run])
+
   const setDraft = (next: Draft) =>
-    setEditing((state) => state && { ...state, draft: next })
-  /** 丢掉草稿，换成磁盘上现在的样子。 */
-  const adopt = () => {
-    const { catalog } = useExpertCatalog.getState().byDevice[0] ?? EMPTY_CATALOG
-    setEditing(editingOf(catalog?.experts.find((entry) => entry.id === id)))
-  }
-
-  const usage = useMemo(() => {
-    const counts: Record<AssetKind, Map<string, number>> = {
-      skills: new Map(),
-      mcp: new Map(),
-      plugins: new Map(),
-    }
-    for (const entry of catalog?.experts ?? [])
-      for (const assetKind of ASSET_KINDS)
-        for (const item of entry.expert[assetKind])
-          counts[assetKind].set(item, (counts[assetKind].get(item) ?? 0) + 1)
-    return counts
-  }, [catalog])
-
-  const promptChanged =
-    !!selected && !!draft && draft.promptText !== (selected.promptText ?? "")
-  const dirty = !!current && isDirty(current)
-
-  const save = async () => {
-    if (!selected || !draft) return
-    if (!same(selected, latest)) {
-      toast.error(t("changedElsewhere"))
-      return
-    }
-    setSaving(true)
-    try {
-      await call("expert.save", {
-        id: selected.id,
-        expert: draft.expert,
-        // 只在改过时写提示词文件，没改不碰（可能被别的专家共用）。
-        promptText: promptChanged ? draft.promptText : null,
-        modified: selected.modified,
-      })
-      await reload()
-      adopt()
-    } catch (cause) {
-      toast.error(toErrorMessage(cause))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const remove = async () => {
-    if (
-      !selected ||
-      !(await confirmDialog(t("deleteConfirm", { id: selected.id })))
+    selected &&
+    setEdits(
+      same(next, draftOf(selected)) ? null : { base: selected, draft: next }
     )
-      return
-    try {
-      await call("expert.delete", { id: selected.id })
-      onDeleted()
-      await reload()
-    } catch (cause) {
-      toast.error(toErrorMessage(cause))
-    }
+  const setExpert = (patch: Partial<Expert>) =>
+    draft && setDraft({ ...draft, expert: { ...draft.expert, ...patch } })
+  const resetRun = () => {
+    setRun(null)
+    setRevision((current) => current + 1)
   }
 
-  const activePromptId = draft?.expert.prompt || selected?.id || ""
+  const activePromptId = draft?.expert.prompt || id
   const locked = (label: string) => !hub.canEdit && hub.shared.includes(label)
   const readOnly = locked(`expert/${id}`)
   const promptReadOnly = readOnly || locked(`prompt/${activePromptId}`)
   const problems = [`expert/${id}`, `prompt/${activePromptId}`].filter(
     (label) => hub.problems[label]
   )
+  const sharedWith =
+    catalog?.experts.filter(
+      (entry) =>
+        entry.id !== id &&
+        !!selected?.expert.prompt &&
+        entry.expert.prompt === selected.expert.prompt
+    ) ?? []
 
-  const sharedWith = selected
-    ? (catalog?.experts.filter(
-        (entry) =>
-          entry.id !== selected.id &&
-          !!selected.expert.prompt &&
-          entry.expert.prompt === selected.expert.prompt
-      ) ?? [])
-    : []
+  const attempt = async (action: () => Promise<unknown>) => {
+    try {
+      await action()
+    } catch (cause) {
+      toast.error(toErrorMessage(cause))
+    }
+  }
+
+  const save = async () => {
+    if (!selected || !draft) return
+    if (edits && !same(selected, latest)) {
+      toast.error(t("changedElsewhere"))
+      return
+    }
+    setSaving(true)
+    await attempt(async () => {
+      if (edits) {
+        await call("expert.save", {
+          id,
+          expert: draft.expert,
+          // 只在改过时写提示词文件，没改不碰（可能被别的专家共用）。
+          promptText:
+            draft.promptText !== (selected.promptText ?? "")
+              ? draft.promptText
+              : null,
+          modified: selected.modified,
+        })
+        await reload()
+        setEdits(null)
+      }
+      // 所有设备共用的运行设置也写在专家文件里，放在后面，免得把上面那次当成「别处改过」
+      if (run) await saveRun(id, run, runtime, readOnly)
+      await Promise.all([reload(), reloadRuntimes()])
+      if (run) resetRun()
+    })
+    setSaving(false)
+  }
+
+  const revert = () => {
+    setEdits(null)
+    resetRun()
+  }
+
+  const remove = async () => {
+    if (!(await confirmDialog(t("deleteConfirm", { id })))) return
+    await attempt(async () => {
+      await call("expert.delete", { id })
+      unsaved.delete(id)
+      onDeleted()
+      await reload()
+    })
+  }
+
+  const duplicate = () =>
+    attempt(async () => {
+      if (!latest) return
+      const copy = await duplicateExpert(latest, runtime?.globalConfig ?? null)
+      await reloadRuntimes()
+      openExpertTab(
+        copy,
+        useExpertCatalog
+          .getState()
+          .byDevice[0]?.catalog?.experts.find((entry) => entry.id === copy)
+          ?.expert.name
+      )
+    })
+
+  if (!selected || !draft || !catalog)
+    return (
+      <div className="flex h-full items-center gap-2 bg-background p-5 text-xs text-muted-foreground ws-transparent-bg">
+        {error ? (
+          <span className="text-destructive">{error}</span>
+        ) : loading ? (
+          <Loader2
+            aria-label={t("loading")}
+            className="size-3.5 animate-spin"
+          />
+        ) : null}
+      </div>
+    )
+
+  const abilities = ASSET_KINDS.reduce(
+    (count, kind) => count + draft.expert[kind].length,
+    memory.entries?.length ?? 0
+  )
+  const agentLabel = agentModelLabel(
+    // 版本紧跟 Agent 名字，免得看成模型的
+    agents.map((item) =>
+      item.id === agent && agentVersion
+        ? { ...item, name: `${item.name} ${agentVersion}` }
+        : item
+    ),
+    agent,
+    configModel(runConfig)
+  )
+  const tab = (value: string, label: string, count?: number) => (
+    <TabsTrigger value={value} className="px-3 text-xs">
+      {label}
+      {count ? (
+        <span className="text-muted-foreground tabular-nums">{count}</span>
+      ) : null}
+    </TabsTrigger>
+  )
 
   return (
     <div
       data-expert-editor={id}
-      className="flex h-full min-h-0 flex-col bg-background ws-transparent-bg"
+      className="relative flex h-full min-h-0 flex-col bg-background ws-transparent-bg"
     >
-      <header className="flex shrink-0 items-center gap-2 border-b px-4 py-2">
-        <UserCog className="h-4 w-4 shrink-0" />
-        <h2 className="min-w-0 truncate text-sm font-semibold">
-          {selected?.expert.name || id}
-        </h2>
-        <SyncMark
-          problem={hub.problems[`expert/${id}`]}
-          localOnly={hub.localOnly?.includes(`expert/${id}`)}
-        />
-        <span className="truncate font-mono text-xs text-muted-foreground">
-          {catalog ? `${catalog.home}/experts/${id}.json` : null}
-        </span>
+      <header className="flex shrink-0 items-center gap-3 px-5 pt-4 pb-3">
+        <fieldset disabled={readOnly} className="contents">
+          <ExpertAvatarPicker
+            value={draft.expert.avatar}
+            onChange={(avatar) => setExpert({ avatar })}
+          />
+        </fieldset>
+        <div className="min-w-0 flex-1">
+          <input
+            aria-label={t("name")}
+            value={draft.expert.name}
+            readOnly={readOnly}
+            onChange={(event) => setExpert({ name: event.target.value })}
+            className="-ml-1.5 h-7 w-full max-w-md truncate rounded-md border border-transparent bg-transparent px-1.5 text-base font-semibold outline-none hover:border-border focus:border-ring read-only:hover:border-transparent"
+          />
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            {loaded ? (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="-ml-1.5 flex h-6 min-w-0 items-center gap-1 rounded-md px-1.5 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-accent data-[state=open]:text-foreground"
+                  >
+                    <span className="truncate">
+                      {!agentLabel
+                        ? t("run.title")
+                        : ownConfig
+                          ? agentLabel
+                          : t("run.agentDefault", { name: agentLabel })}
+                    </span>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="size-3 shrink-0"
+                    />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="start"
+                  aria-label={t("run.title")}
+                  className="max-h-(--radix-popover-content-available-height) w-96 max-w-[calc(100vw-2rem)] overflow-auto px-3 py-1"
+                >
+                  <ExpertRunForm
+                    key={revision}
+                    expertId={id}
+                    entry={runtime}
+                    value={run ?? runOf(runtime)}
+                    readOnly={readOnly}
+                    onChange={setRun}
+                  />
+                </PopoverContent>
+              </Popover>
+            ) : null}
+            {hub.shared.includes(`expert/${id}`) ? (
+              <span className="shrink-0">{t("shared")}</span>
+            ) : null}
+            <SyncMark
+              problem={hub.problems[`expert/${id}`]}
+              localOnly={hub.localOnly?.includes(`expert/${id}`)}
+            />
+          </p>
+        </div>
+        <Button
+          size="sm"
+          className="shrink-0"
+          onClick={() => void attempt(() => startExpertThread(id))}
+        >
+          <MessageSquare className="mr-1.5 size-3.5" />
+          {t("chat")}
+        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-8 shrink-0"
+              aria-label={t("more")}
+              title={t("more")}
+            >
+              <MoreHorizontal className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem
+              onSelect={() =>
+                void openFilePreview(`${catalog.home}/experts/${id}.json`)
+              }
+            >
+              <FileJson />
+              {t("openFile")}
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void duplicate()}>
+              <Copy />
+              {t("duplicate")}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              variant="destructive"
+              disabled={readOnly}
+              onSelect={() => void remove()}
+            >
+              <Trash2 />
+              {t("delete")}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </header>
 
-      {error ? (
-        <div className="flex items-center gap-2 border-b bg-destructive/5 px-4 py-2 text-xs text-destructive">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          {error}
+      {error || selected.error || selected.issues.length + problems.length ? (
+        <div className="shrink-0 space-y-2 px-5 pb-3">
+          {error ? (
+            <p className={`${NOTICE} border-destructive/30 text-destructive`}>
+              <AlertTriangle className="mr-1.5 inline size-3.5" />
+              {error}
+            </p>
+          ) : null}
+          {selected.error ? (
+            <p className={`${NOTICE} border-destructive/30 text-destructive`}>
+              {t("invalid", { error: selected.error })}
+            </p>
+          ) : null}
+          {selected.issues.length > 0 ? (
+            <ul className={`${NOTICE} border-destructive/30 text-destructive`}>
+              {selected.issues.map((issue) => (
+                <li key={`${issue.kind}/${issue.id}`}>
+                  <span className="font-mono">
+                    {issue.id ? `${issue.kind}/${issue.id}` : issue.kind}
+                  </span>
+                  {" · "}
+                  {t(`issues.${issue.code}`)}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {problems.length > 0 ? (
+            <ul
+              className={`${NOTICE} border-amber-500/40 text-amber-700 dark:text-amber-400`}
+            >
+              {problems.map((label) => (
+                <li key={label}>
+                  {t("notSynced", { id: label, reason: hub.problems[label] })}
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       ) : null}
 
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-auto p-4 text-sm">
-        {selected && draft && catalog ? (
-          <>
-            {selected.error ? (
-              <p className="rounded-md border border-destructive/30 px-3 py-2 text-xs text-destructive">
-                {t("invalid", { error: selected.error })}
-              </p>
-            ) : null}
-            {selected.issues.length > 0 ? (
-              <ul className="space-y-0.5 rounded-md border border-destructive/30 px-3 py-2 text-xs text-destructive">
-                {selected.issues.map((issue) => (
-                  <li key={`${issue.kind}/${issue.id}`}>
-                    <span className="font-mono">
-                      {issue.id ? `${issue.kind}/${issue.id}` : issue.kind}
-                    </span>
-                    {" · "}
-                    {t(`issues.${issue.code}`)}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            {problems.length > 0 ? (
-              <ul className="space-y-0.5 rounded-md border border-amber-500/40 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
-                {problems.map((label) => (
-                  <li key={label}>
-                    {t("notSynced", { id: label, reason: hub.problems[label] })}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <ExpertRuntimePanel
-              expertId={id}
-              entry={runtimeEntry}
-              readOnly={readOnly}
-              onSaved={() => {
-                void reloadRuntimes()
-              }}
-            />
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                onClick={() => void save()}
-                disabled={!dirty || saving || readOnly}
-              >
-                {saving ? (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                ) : null}
-                {t("save")}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={adopt}
-                disabled={!dirty}
-              >
-                {t("revert")}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="ml-auto text-destructive"
-                disabled={readOnly}
-                onClick={() => void remove()}
-              >
-                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                {t("delete")}
-              </Button>
-            </div>
+      <Tabs
+        defaultValue="prompt"
+        className="flex min-h-0 flex-1 flex-col gap-0"
+      >
+        <div className="shrink-0 border-b px-3">
+          <TabsList variant="line" className="h-10">
+            {tab("prompt", t("prompt"))}
+            {tab("abilities", t("abilities"), abilities)}
+          </TabsList>
+        </div>
 
-            <div className="space-y-1">
-              <span className="text-xs text-muted-foreground">{t("name")}</span>
-              <div className="flex items-center gap-2">
-                <ExpertAvatarPicker
-                  value={draft.expert.avatar}
-                  name={draft.expert.name || selected.id}
-                  onChange={(avatar) =>
-                    setDraft({ ...draft, expert: { ...draft.expert, avatar } })
-                  }
-                />
-                <Input
-                  aria-label={t("name")}
-                  value={draft.expert.name}
-                  readOnly={readOnly}
-                  onChange={(event) =>
-                    setDraft({
-                      ...draft,
-                      expert: { ...draft.expert, name: event.target.value },
-                    })
-                  }
-                />
-              </div>
-            </div>
+        <TabsContent
+          value="prompt"
+          className={cn(
+            "flex min-h-0 flex-1 flex-col gap-2 p-5",
+            dirty && "pb-18"
+          )}
+        >
+          {sharedWith.length > 0 ? (
+            <p className="shrink-0 text-xs text-amber-600 dark:text-amber-500">
+              {t("promptShared", {
+                names: sharedWith
+                  .map((entry) => entry.expert.name || entry.id)
+                  .join("、"),
+              })}
+            </p>
+          ) : null}
+          <Textarea
+            aria-label={t("prompt")}
+            className="min-h-0 flex-1 resize-none rounded-md font-mono text-[13px] leading-6"
+            value={draft.promptText}
+            readOnly={promptReadOnly}
+            onChange={(event) =>
+              setDraft({ ...draft, promptText: event.target.value })
+            }
+          />
+        </TabsContent>
 
-            {/* 提示词通常很长，默认折叠；切换专家时重新折叠。 */}
-            <details key={selected.id} className="group space-y-2">
-              <summary className="flex cursor-pointer items-baseline gap-2 text-xs text-muted-foreground">
-                {t("prompt")}
-                <span className="font-mono">prompts/{activePromptId}.md</span>
-                {sharedWith.length > 0 ? (
-                  <span className="text-amber-600 dark:text-amber-500">
-                    {t("promptShared", {
-                      names: sharedWith
-                        .map((entry) => entry.expert.name || entry.id)
-                        .join("、"),
-                    })}
-                  </span>
-                ) : null}
-              </summary>
-              <Textarea
-                className="min-h-48 font-mono text-xs"
-                value={draft.promptText}
-                readOnly={promptReadOnly}
-                placeholder={t("promptPlaceholder")}
-                onChange={(event) =>
-                  setDraft({ ...draft, promptText: event.target.value })
-                }
+        {/* 写到一半的记忆不因切页丢掉 */}
+        <TabsContent
+          value="abilities"
+          forceMount
+          className="min-h-0 flex-1 overflow-auto px-5 pb-20"
+        >
+          <div className="space-y-4 pt-2">
+            {ASSET_KINDS.map((kind) => (
+              <AbilitySection
+                key={kind}
+                kind={kind}
+                selected={draft.expert[kind]}
+                catalog={catalog}
+                hub={hub}
+                readOnly={readOnly}
+                onChange={(items) => setExpert({ [kind]: items })}
               />
-            </details>
+            ))}
+            {memory.entries ? (
+              <ExpertMemory
+                expertId={id}
+                entries={memory.entries}
+                reload={memory.reload}
+              />
+            ) : null}
+          </div>
+        </TabsContent>
+      </Tabs>
 
-            <section className="flex min-h-[28rem] flex-col rounded-lg border">
-              <div className="flex shrink-0 gap-1 border-b p-1">
-                {ASSET_KINDS.map((assetKind) => (
-                  <button
-                    key={assetKind}
-                    type="button"
-                    onClick={() => setKind(assetKind)}
-                    className={cn(
-                      "rounded-md px-3 py-1 text-sm hover:bg-accent",
-                      kind === assetKind && "bg-muted font-medium"
-                    )}
-                  >
-                    {t(`kinds.${assetKind}`)}
-                    <span className="ml-1.5 text-xs text-muted-foreground">
-                      {draft.expert[assetKind].length}
-                    </span>
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => setKind("memory")}
-                  className={cn(
-                    "rounded-md px-3 py-1 text-sm hover:bg-accent",
-                    kind === "memory" && "bg-muted font-medium"
-                  )}
-                >
-                  {t("memory.title")}
-                </button>
-              </div>
-              {kind === "memory" ? (
-                <ExpertMemory key={selected.id} expertId={selected.id} />
-              ) : (
-                <AssetPicker
-                  key={kind}
-                  kind={kind}
-                  selected={draft.expert[kind]}
-                  candidates={
-                    kind === "skills"
-                      ? catalog.skills
-                      : catalog[kind].map((id) => ({ id, description: null }))
-                  }
-                  invalid={catalog.invalid[kind]}
-                  usage={usage[kind]}
-                  problemOf={(asset) =>
-                    hub.problems[`${HUB_KIND[kind]}/${asset}`]
-                  }
-                  isLocalOnly={(asset) =>
-                    hub.localOnly?.includes(`${HUB_KIND[kind]}/${asset}`) ??
-                    false
-                  }
-                  readOnly={readOnly}
-                  onChange={(items) =>
-                    setDraft({
-                      ...draft,
-                      expert: { ...draft.expert, [kind]: items },
-                    })
-                  }
-                />
-              )}
-            </section>
-          </>
-        ) : loading ? (
-          <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            {t("loading")}
-          </p>
-        ) : (
-          <p className="text-muted-foreground">{t("select")}</p>
-        )}
-      </main>
-    </div>
-  )
-}
-
-/**
- * 专家记忆：列表就是 Agent 能读到的全部，选中一条在右边直接改。保存即生效（下次启动进索引），
- * 不跟专家表一起保存。跨项目共用；项目相关的内容放知识库，不放这里。
- */
-function ExpertMemory({ expertId }: { expertId: string }) {
-  const t = useTranslations("ExpertsSettings.memory")
-  const [entries, setEntries] = useState<MemoryEntry[] | null>(null)
-  // null = 没选；name 为空 = 正在新建。
-  const [editing, setEditing] = useState<MemoryEntry | null>(null)
-  const [isNew, setIsNew] = useState(false)
-  const [saving, setSaving] = useState(false)
-
-  const load = useCallback(async () => {
-    const next = await call<MemoryEntry[]>("expert.memoryList", {
-      id: expertId,
-    })
-    setEntries(next)
-    return next
-  }, [expertId])
-
-  useEffect(() => {
-    void load().catch((cause: unknown) => toast.error(toErrorMessage(cause)))
-  }, [load])
-
-  const readonly = editing?.source === "seed"
-
-  const save = async () => {
-    if (!editing) return
-    setSaving(true)
-    try {
-      await call("expert.memorySave", {
-        id: expertId,
-        name: editing.name.trim(),
-        description: editing.description,
-        body: editing.body,
-      })
-      const next = await load()
-      setEditing(next.find((item) => item.name === editing.name.trim()) ?? null)
-      setIsNew(false)
-    } catch (cause) {
-      toast.error(toErrorMessage(cause))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const remove = async () => {
-    if (
-      !editing ||
-      !(await confirmDialog(t("deleteConfirm", { name: editing.name })))
-    )
-      return
-    try {
-      await call("expert.memoryDelete", { id: expertId, name: editing.name })
-      await load()
-      setEditing(null)
-    } catch (cause) {
-      toast.error(toErrorMessage(cause))
-    }
-  }
-
-  return (
-    <div className="grid min-h-0 flex-1 grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
-      <div className="flex min-h-0 flex-col border-r">
-        <div className="shrink-0 p-2">
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8 w-full"
-            onClick={() => {
-              setEditing({
-                name: "",
-                source: "learned",
-                description: "",
-                body: "",
-              })
-              setIsNew(true)
-            }}
-          >
-            <Plus className="mr-1.5 h-3.5 w-3.5" />
-            {t("create")}
+      {dirty ? (
+        <div className="absolute inset-x-0 bottom-4 z-10 mx-auto flex w-fit items-center gap-2 rounded-lg border bg-popover py-1.5 pr-1.5 pl-3 text-xs shadow-lg">
+          <span>{t("dirty")}</span>
+          <Button size="sm" variant="ghost" onClick={revert} disabled={saving}>
+            {t("revert")}
+          </Button>
+          <Button size="sm" onClick={() => void save()} disabled={saving}>
+            {saving ? (
+              <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+            ) : null}
+            {t("save")}
           </Button>
         </div>
-        <ul className="min-h-0 flex-1 overflow-auto px-1 pb-2">
-          {entries?.map((entry) => (
-            <li key={entry.name}>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditing(entry)
-                  setIsNew(false)
-                }}
-                className={cn(
-                  "w-full rounded-md px-2 py-1 text-left hover:bg-accent",
-                  !isNew && editing?.name === entry.name && "bg-muted"
-                )}
-              >
-                <span className="block truncate font-mono text-xs">
-                  {entry.name}
-                  {entry.source === "seed" ? (
-                    <span className="ml-1.5 font-sans text-[11px] text-muted-foreground">
-                      {t("seed")}
-                    </span>
-                  ) : null}
-                </span>
-                <span className="block truncate text-[11px] text-muted-foreground">
-                  {entry.description}
-                </span>
-              </button>
-            </li>
-          ))}
-          {entries?.length === 0 ? (
-            <li className="px-2 py-1 text-xs text-muted-foreground">
-              {t("empty")}
-            </li>
-          ) : null}
-        </ul>
-      </div>
-      {editing ? (
-        <div className="flex min-h-0 min-w-0 flex-col gap-3 overflow-auto p-4">
-          <label className="block space-y-1">
-            <span className="text-xs text-muted-foreground">{t("name")}</span>
-            <Input
-              className="font-mono"
-              value={editing.name}
-              disabled={!isNew}
-              placeholder={t("namePlaceholder")}
-              onChange={(event) =>
-                setEditing({ ...editing, name: event.target.value })
-              }
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-xs text-muted-foreground">
-              {t("description")}
-            </span>
-            <Input
-              value={editing.description}
-              disabled={readonly}
-              placeholder={t("descriptionPlaceholder")}
-              onChange={(event) =>
-                setEditing({ ...editing, description: event.target.value })
-              }
-            />
-          </label>
-          <label className="block flex-1 space-y-1">
-            <span className="text-xs text-muted-foreground">{t("body")}</span>
-            <Textarea
-              className="min-h-48 font-mono text-xs"
-              value={editing.body}
-              disabled={readonly}
-              onChange={(event) =>
-                setEditing({ ...editing, body: event.target.value })
-              }
-            />
-          </label>
-          <div className="flex items-center gap-2">
-            {readonly ? (
-              <>
-                <Button
-                  size="sm"
-                  onClick={() => setEditing({ ...editing, source: "learned" })}
-                >
-                  {t("override")}
-                </Button>
-                <span className="text-xs text-muted-foreground">
-                  {t("seedHint")}
-                </span>
-              </>
-            ) : (
-              <>
-                <Button size="sm" onClick={() => void save()} disabled={saving}>
-                  {t("save")}
-                </Button>
-                {!isNew &&
-                entries?.find((item) => item.name === editing.name)?.source ===
-                  "learned" ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="ml-auto text-destructive"
-                    onClick={() => void remove()}
-                  >
-                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                    {t("delete")}
-                  </Button>
-                ) : null}
-              </>
-            )}
-          </div>
-        </div>
-      ) : (
-        <p className="p-4 text-xs text-muted-foreground">{t("hint")}</p>
-      )}
-    </div>
-  )
-}
-
-/**
- * 一类资产：左边只列名字，勾选即加入 / 移除（已选的排在前面）；点名字在右边看完整说明。
- * 列表里找不到的已选项（本机没有）划线标出，照样能保存，启动时跳过。
- */
-function AssetPicker({
-  kind,
-  selected,
-  candidates,
-  invalid,
-  usage,
-  problemOf,
-  isLocalOnly,
-  readOnly,
-  onChange,
-}: {
-  kind: AssetKind
-  selected: string[]
-  candidates: { id: string; description: string | null }[]
-  invalid: string[]
-  usage: Map<string, number>
-  /** 没同步到 Hub 的原因。 */
-  problemOf: (id: string) => string | undefined
-  isLocalOnly: (id: string) => boolean
-  readOnly: boolean
-  onChange: (items: string[]) => void
-}) {
-  const t = useTranslations("ExpertsSettings")
-  const [query, setQuery] = useState("")
-  const [focused, setFocused] = useState<string | null>(selected[0] ?? null)
-  const needle = query.trim().toLowerCase()
-  const known = new Set(candidates.map((item) => item.id))
-  const rows = [
-    ...selected
-      .filter((id) => !known.has(id))
-      .map((id) => ({ id, description: null })),
-    ...candidates,
-  ]
-    .filter(
-      (item) =>
-        !needle ||
-        item.id.toLowerCase().includes(needle) ||
-        item.description?.toLowerCase().includes(needle)
-    )
-    .sort(
-      (a, b) =>
-        Number(selected.includes(b.id)) - Number(selected.includes(a.id))
-    )
-
-  const toggle = (id: string) =>
-    onChange(
-      selected.includes(id)
-        ? selected.filter((item) => item !== id)
-        : [...selected, id]
-    )
-
-  return (
-    <div className="grid min-h-0 flex-1 grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
-      <div className="flex min-h-0 flex-col border-r">
-        <div className="shrink-0 p-2">
-          <Input
-            className="h-8"
-            value={query}
-            placeholder={t("search", { count: candidates.length })}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </div>
-        <ul className="min-h-0 flex-1 overflow-auto px-1 pb-2">
-          {rows.map((item) => {
-            const missing = !known.has(item.id)
-            const unsafe = invalid.includes(item.id)
-            const count = usage.get(item.id) ?? 0
-            return (
-              <li
-                key={item.id}
-                className={cn(
-                  "flex items-center gap-2 rounded-md px-2 py-1 hover:bg-accent",
-                  focused === item.id && "bg-muted"
-                )}
-              >
-                <Checkbox
-                  checked={selected.includes(item.id)}
-                  disabled={readOnly || (unsafe && !selected.includes(item.id))}
-                  onCheckedChange={() => toggle(item.id)}
-                  aria-label={item.id}
-                />
-                <button
-                  type="button"
-                  onClick={() => setFocused(item.id)}
-                  className={cn(
-                    "min-w-0 flex-1 truncate text-left font-mono text-xs",
-                    missing && "text-destructive line-through",
-                    unsafe && "text-destructive"
-                  )}
-                  title={
-                    missing
-                      ? t("missing")
-                      : unsafe
-                        ? t("issues.invalid-id")
-                        : item.id
-                  }
-                >
-                  {item.id}
-                </button>
-                {unsafe ? (
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                ) : null}
-                <SyncMark
-                  problem={problemOf(item.id)}
-                  localOnly={isLocalOnly(item.id)}
-                />
-                <span
-                  className="shrink-0 text-[11px] text-muted-foreground"
-                  title={t("usedBy", { count })}
-                >
-                  {count || ""}
-                </span>
-              </li>
-            )
-          })}
-          {rows.length === 0 ? (
-            <li className="px-2 py-1 text-xs text-muted-foreground">
-              {t("noMatch")}
-            </li>
-          ) : null}
-        </ul>
-      </div>
-      <AssetDetail
-        kind={kind}
-        id={focused}
-        usage={usage}
-        problem={focused ? problemOf(focused) : undefined}
-      />
-    </div>
-  )
-}
-
-/** 右侧详情：skill 渲染 SKILL.md（去掉 frontmatter），MCP 显示 JSON。 */
-function AssetDetail({
-  kind,
-  id,
-  usage,
-  problem,
-}: {
-  kind: AssetKind
-  id: string | null
-  usage: Map<string, number>
-  problem?: string
-}) {
-  const t = useTranslations("ExpertsSettings")
-  // 结果带上请求键：键和当前不一致就是还在加载，不需要单独的 loading 状态。
-  const [result, setResult] = useState<{
-    key: string
-    text: string | null
-  } | null>(null)
-  const key = `${kind}/${id}`
-
-  useEffect(() => {
-    if (!id) return
-    let active = true
-    call<string | null>("expert.asset", { kind, id }).then(
-      (text) => active && setResult({ key: `${kind}/${id}`, text }),
-      () => active && setResult({ key: `${kind}/${id}`, text: null })
-    )
-    return () => {
-      active = false
-    }
-  }, [kind, id])
-
-  const loading = result?.key !== key
-  const text = loading ? null : (result?.text ?? null)
-  if (!id)
-    return <p className="p-4 text-xs text-muted-foreground">{t("pickAsset")}</p>
-  const body =
-    kind === "skills" && text
-      ? text.replace(/^---\n[\s\S]*?\n---\n?/, "")
-      : text
-  return (
-    <div className="min-h-0 min-w-0 overflow-auto p-4">
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h4 className="font-mono text-sm font-semibold">{id}</h4>
-        <span className="text-xs text-muted-foreground">
-          {t("usedBy", { count: usage.get(id) ?? 0 })}
-        </span>
-        {problem ? (
-          <span className="text-xs text-amber-600 dark:text-amber-400">
-            {t("notSynced", { id, reason: problem })}
-          </span>
-        ) : null}
-      </div>
-      {loading ? (
-        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-      ) : !body ? (
-        <p className="text-xs text-muted-foreground">{t("noDetail")}</p>
-      ) : kind === "skills" ? (
-        <Suspense fallback={null}>
-          <LazyMessageResponse>{body}</LazyMessageResponse>
-        </Suspense>
-      ) : (
-        <pre className="whitespace-pre-wrap break-all rounded-md bg-muted/30 p-3 text-xs">
-          {body}
-        </pre>
-      )}
+      ) : null}
     </div>
   )
 }

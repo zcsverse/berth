@@ -16,6 +16,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { isImeKey } from "@/lib/utils"
 
 /** worktree 改名（目录与分支一起改）：成员 ⋯ 菜单的入口与对话框。 */
 export function useRenameWorktree() {
@@ -67,7 +68,7 @@ export function useRenameWorktree() {
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.key === "Process") return
+            if (isImeKey(e)) return
             if (e.key === "Enter") void confirm()
           }}
           autoFocus

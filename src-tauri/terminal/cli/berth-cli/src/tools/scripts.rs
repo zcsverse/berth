@@ -101,49 +101,9 @@ fn inject_desktop() {
     }));
 }
 
-/// `berth.knowledge` 的来源方法：用到时才打开同步引擎（未入网是本机库），与 GUI 同一实现。
-fn inject_knowledge() {
-    use berth_project_core::sources;
-    fn with_engine<T>(
-        run: impl FnOnce(berth_mesh::HubSyncEngine) -> Result<T, String>,
-    ) -> std::io::Result<T> {
-        let engine = crate::knowledge::network::open().map_err(|e| std::io::Error::other(e.message))?;
-        run(engine).map_err(std::io::Error::other)
-    }
-    /// 打开同步引擎并在当前线程跑完一个异步操作。
-    fn block_on<T, F: std::future::Future<Output = Result<T, String>>>(
-        run: impl FnOnce(berth_mesh::HubSyncEngine) -> F,
-    ) -> std::io::Result<T> {
-        with_engine(|engine| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(run(engine))
-        })
-    }
-    berth_plugin_api::set_knowledge(berth_plugin_api::KnowledgeHost {
-        find_source: Box::new(|url| with_engine(|engine| Ok(sources::find(&engine, url)))),
-        add_source: Box::new(|url, title, markdown, meta| {
-            block_on(|engine| async move { sources::add(&engine, url, title, markdown, meta).await })
-        }),
-        list_sources: Box::new(|| block_on(|engine| async move { Ok(sources::list(&engine).await) })),
-        get_source: Box::new(|id| block_on(|engine| async move { sources::get(&engine, id).await })),
-        update_source: Box::new(|id, rev, title, markdown, meta| {
-            block_on(|engine| async move { sources::update(&engine, id, rev, title, markdown, meta).await })
-        }),
-        delete_source: Box::new(|id, rev| block_on(|engine| async move { sources::delete(&engine, id, rev).await })),
-        file_link: Box::new(|path, page| {
-            let dir = crate::hub::resolve_client_data_dir(None).map_err(|e| std::io::Error::other(e.message))?;
-            Ok(sources::file_link(&dir, path, page))
-        }),
-    });
-}
-
 /// 包内其他脚本（如 Agent 状态栏命令）。
 pub(crate) fn run(tool: &str, script: &str, args: &[String]) -> ! {
     inject_desktop();
-    inject_knowledge();
     if let Err(error) = berth_tool_core::plugins::ensure_enabled(tool) {
         eprintln!("berth tools run: {error}");
         std::process::exit(2);
@@ -160,7 +120,6 @@ pub(crate) fn run(tool: &str, script: &str, args: &[String]) -> ! {
 /// 调用包内脚本，返回值 JSON 打在 stdout 最后一行（脚本自己的 console.log 在它前面）。
 pub(crate) fn call(tool: &str, script: &str, hook: Option<&str>, input: &str) -> ! {
     inject_desktop();
-    inject_knowledge();
     let result = berth_tool_core::plugins::ensure_enabled(tool)
         .map_err(|error| error.to_string())
         .and_then(|_| {

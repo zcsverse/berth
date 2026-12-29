@@ -97,6 +97,8 @@ type PointerMenuState = {
   anchor: MenuAnchor
   selection: PointerSelection
   pluginAction: PluginSelectionPanelRun | null
+  /** 从网页里打开的：键盘焦点要移过来，否则收不到 Esc，也不知道用户点回了网页。 */
+  takeFocus?: boolean
 }
 
 function estimateMenuSize(hasPluginAction: boolean, hasActionPanel: boolean) {
@@ -364,8 +366,12 @@ interface PointerContextValue {
   /** 在父页面弹出菜单（给右键事件不冒泡到父页面的沙箱 iframe 预览用）。 */
   showMenu: (
     selection: PointerSelection,
-    position: { x: number; y: number }
-  ) => void
+    /** `right` / `bottom` 给出时菜单贴着整块外框 */
+    position: { x: number; y: number; right?: number; bottom?: number },
+    /** 打开后直接执行这个插件动作，并把键盘焦点移到菜单上 */
+    run?: PluginSelectionAction
+    /** 返回的函数只关这次打开的菜单；已经换成别的菜单时什么都不做。 */
+  ) => () => void
   /** 注册通用选区动作（如 PDF 高亮）；返回注销函数。 */
   registerSelectionAction: (action: PointerSelectionAction) => () => void
 }
@@ -544,20 +550,38 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     [t]
   )
 
+  // 经 ref 调用：showMenu 不能随它变，来源的 effect 依赖 showMenu
+  const runPluginActionRef = useRef<
+    ((action: PluginSelectionAction, text: string) => void) | null
+  >(null)
+  const closeMenuRef = useRef<(() => void) | null>(null)
+  const shownSelectionRef = useRef<PointerSelection | null>(null)
+  useEffect(() => {
+    shownSelectionRef.current = menu?.selection ?? null
+  }, [menu])
   const showMenu = useCallback(
-    (selection: PointerSelection, position: { x: number; y: number }) => {
-      if (!shouldInterceptContextMenu(selection)) return
+    (
+      selection: PointerSelection,
+      position: { x: number; y: number; right?: number; bottom?: number },
+      run?: PluginSelectionAction
+    ) => {
+      if (!shouldInterceptContextMenu(selection)) return () => {}
       setActionPanel(null)
       setMenu({
         anchor: {
           left: position.x,
           top: position.y,
-          right: position.x,
-          bottom: position.y,
+          right: position.right ?? position.x,
+          bottom: position.bottom ?? position.y,
         },
         selection,
         pluginAction: null,
+        takeFocus: Boolean(run),
       })
+      if (run) runPluginActionRef.current?.(run, selection.excerpt)
+      return () => {
+        if (shownSelectionRef.current === selection) closeMenuRef.current?.()
+      }
     },
     []
   )
@@ -580,6 +604,9 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     // 菜单关闭即清空解析目标，避免下次选区短暂复用旧结果。
     setResolvedOpenTarget(null)
   }, [cancelRunningPluginAction])
+  useEffect(() => {
+    closeMenuRef.current = closeMenu
+  }, [closeMenu])
 
   const isPointerDownRef = useRef(false)
 
@@ -798,10 +825,35 @@ export function PointerProvider({ children }: { children: ReactNode }) {
     }
   }, [closeMenu, menu, syncMenuWithSelection])
 
+  const focusBeforeMenuRef = useRef<HTMLElement | null>(null)
+  const focusedSelection = menu?.takeFocus ? menu.selection : null
+  useEffect(() => {
+    const element = menuRef.current
+    if (!focusedSelection || !element) return
+    if (!element.contains(document.activeElement))
+      focusBeforeMenuRef.current = document.activeElement as HTMLElement | null
+    element.focus({ preventScroll: true })
+    // 点进 `<webview>` 主界面收不到指针事件，只能从焦点去向判断；失焦那一刻去向还没定，等一拍
+    let timer = 0
+    const onFocusOut = () => {
+      clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        if (document.activeElement?.tagName === "WEBVIEW") closeMenu()
+      })
+    }
+    element.addEventListener("focusout", onFocusOut)
+    return () => {
+      clearTimeout(timer)
+      element.removeEventListener("focusout", onFocusOut)
+    }
+  }, [closeMenu, focusedSelection])
+
   useEffect(() => {
     if (!menu) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeMenu()
+      if (event.key !== "Escape") return
+      closeMenu()
+      if (menu.takeFocus) focusBeforeMenuRef.current?.focus()
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
@@ -882,9 +934,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
   )
 
   const handleRunPluginAction = useCallback(
-    (action: PluginSelectionAction) => {
-      if (!menu) return
-      const text = menu.selection.excerpt
+    (action: PluginSelectionAction, text: string) => {
       const key = `${action.plugin}/${action.id}`
       cancelRunningPluginAction()
       const gen = pluginActionRunRef.current.gen
@@ -970,11 +1020,13 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       cancelRunningPluginAction,
       executePluginFooterAction,
       locale,
-      menu,
       t,
       pluginErrorText,
     ]
   )
+  useEffect(() => {
+    runPluginActionRef.current = handleRunPluginAction
+  }, [handleRunPluginAction])
 
   const handleCopyPluginActionResult = useCallback(() => {
     if (menu?.pluginAction?.state.status !== "done") return
@@ -1183,7 +1235,7 @@ export function PointerProvider({ children }: { children: ReactNode }) {
                   )
                 } else {
                   setActionPanel(null)
-                  handleRunPluginAction(action)
+                  handleRunPluginAction(action, menu!.selection.excerpt)
                 }
               }}
               title={label}
@@ -1279,9 +1331,10 @@ export function PointerProvider({ children }: { children: ReactNode }) {
       {menu ? (
         <div
           ref={menuRef}
+          tabIndex={menu.takeFocus ? -1 : undefined}
           data-dock={dockEdge ?? undefined}
           className={cn(
-            "fixed z-[85] flex flex-col items-center gap-0 max-w-[calc(100vw-24px)] select-none animate-in fade-in-0 zoom-in-95 duration-100",
+            "fixed z-[85] outline-none flex flex-col items-center gap-0 max-w-[calc(100vw-24px)] select-none animate-in fade-in-0 zoom-in-95 duration-100",
             // 让开标题栏 / 状态栏、安全区与软键盘（--vv-* 见 use-visual-viewport-insets）
             dockEdge && "inset-x-0 mx-auto w-fit",
             dockEdge === "top" &&

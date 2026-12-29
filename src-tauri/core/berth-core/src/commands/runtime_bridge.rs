@@ -161,7 +161,7 @@ pub async fn runtime_bridge_operation(
                 result
             } else {
                 let mount_root = core.data_dir.join("remote");
-                // 退网前先把知识与待办写回本机库（ADR-003）；正文没补齐时不退网，返回缺失条数，
+                // 退网前先把待办写回本机库（ADR-003）；正文没补齐时不退网，返回缺失条数，
                 // 用户确认后带 `force` 再退。
                 let write_back = if method == "device.meshLeave" {
                     let force = params["force"].as_bool() == Some(true);
@@ -205,7 +205,7 @@ pub async fn runtime_bridge_operation(
                 }),
                 Err(message) => json!({
                     "ok": false,
-                    "error": { "kind": "knowledge", "message": message, "method": method }
+                    "error": { "kind": "runtime", "message": message, "method": method }
                 }),
             });
         }
@@ -530,14 +530,18 @@ async fn expert_global_operation(
                     json!({
                         "id": id,
                         "name": name,
-                        "config": resolved.effective,
+                        "avatar": global_experts::expert_avatar(&home, &id),
+                        "config": global_experts::effective_expert_runtime(&home, &app_data_dir, &id),
                         "source": resolved.source,
                         "globalConfig": resolved.global_config,
                         "localOverride": resolved.local_override,
                     })
                 })
                 .collect();
-            Ok(json!({ "experts": rows }))
+            Ok(json!({
+                "experts": rows,
+                "default": global_experts::default_expert_runtime(&app_data_dir),
+            }))
         }
         "expert.runtimeSave" => {
             let expert_id = params
@@ -580,12 +584,17 @@ async fn expert_global_operation(
                 extra: serde_json::Map::new(),
             };
 
-            // 若指定了 agent，自动补齐该工具 launchbar 声明的专家输入键（不按 Agent id 分支）
+            // 若指定了 agent，自动补齐该工具 launchbar 声明的专家输入键（不按 Agent id 分支）；
+            // 设备默认（`*`，只能存本机）不属于哪位专家，入群时再填。
             if let Some(ref agent) = rt.agent {
                 if let Some(key) = berth_tool_core::paths::expert_input(
                     &berth_tool_core::paths::tools_root().join(agent),
                 ) {
-                    rt.inputs.insert(key, json!(expert_id));
+                    if expert_id == global_experts::DEFAULT_EXPERT_KEY {
+                        rt.inputs.remove(&key);
+                    } else {
+                        rt.inputs.insert(key, json!(expert_id));
+                    }
                 }
             }
 

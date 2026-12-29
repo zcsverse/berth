@@ -14,6 +14,10 @@ describe("inlineCodePathUrl", () => {
     ["../up/x.go", "../up/x.go"],
     [".berth/tasks/x/prd.md", "berth://path/.berth/tasks/x/prd.md"],
     ["./x/y.ts", "berth://path/x/y.ts"],
+    ["/p/lever_acl_2026.pdf", "/p/lever_acl_2026.pdf"],
+    ["论文/综述.pdf#page=8", "berth://path/论文/综述.pdf#page=8"],
+    ["图1.png", "berth://path/图1.png"],
+    ["/p/Agent Memory — A (v2).pdf", "/p/Agent Memory — A (v2).pdf"],
   ])("%s → %s", (value, url) => {
     expect(inlineCodePathUrl(value)).toBe(url)
   })
@@ -26,6 +30,8 @@ describe("inlineCodePathUrl", () => {
     ["src/*.ts"],
     ["@/lib/utils"],
     ["useState"],
+    ["pdftotext a.pdf"],
+    ["/usr/bin/python run.py"],
   ])("leaves %s alone", (value) => {
     expect(inlineCodePathUrl(value)).toBeNull()
   })

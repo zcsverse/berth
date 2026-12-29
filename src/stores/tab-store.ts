@@ -38,7 +38,6 @@ import {
 import {
   loadLastActiveContext,
   saveLastActiveContext,
-  clearLastActiveContext,
 } from "@/lib/workspace/last-active-context-storage"
 import type {
   AgentType,
@@ -1288,30 +1287,23 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
 
   recoverActiveContext: () => {
     const hint = loadLastActiveContext()
+    if (hint?.folderId === null) return
     const folders = useAppWorkspaceStore.getState().folders
-    const activateFolder = (folderId: number) => {
-      get().activateFolderWorkspace(folderId)
-    }
-    if (hint && !hint.isChat) {
-      const f = folders.find((x) => x.id === hint.folderId)
-      if (f) {
-        activateFolder(f.id)
-        const preferred = hint.primaryTabId
-        const state = useTabStore.getState()
-        if (
-          preferred &&
-          state.rawTabs.some(
-            (tab) => tab.id === preferred && sameProject(tab.folderId, f.id)
-          )
-        ) {
-          state.switchTab(preferred)
-        }
-        return
-      }
+    // 其他设备的项目（负 id）稍后才读到，先进去，读到就显示
+    if (
+      hint &&
+      (hint.folderId < 0 || folders.some((f) => f.id === hint.folderId))
+    ) {
+      get().rememberFolderWorkspace(hint.folderId, {
+        primaryTabId: hint.primaryTabId ?? null,
+        pane: hint.pane ?? "conversation",
+      })
+      get().activateFolderWorkspace(hint.folderId)
+      return
     }
     const first = folders.find((f) => f.kind !== "chat")
     if (first) {
-      activateFolder(first.id)
+      get().activateFolderWorkspace(first.id)
     }
   },
 
@@ -1325,37 +1317,14 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const st = get()
     // 恢复读完上次位置之前，启动中的空状态不能把它覆盖掉
     if (!st.tabsHydrated || !recoveryRan) return
-    const active = st.rawTabs.find((t) => t.id === st.activeTabId)
-    if (!active) {
-      const activeFolderId = useAppWorkspaceStore.getState().activeFolderId
-      if (activeFolderId != null) {
-        saveLastActiveContext({
-          folderId: activeFolderId,
-          isChat: false,
-          primaryTabId: undefined,
-        })
-        return
-      }
-      clearLastActiveContext()
-      return
-    }
-    if (isConversationTab(active)) {
-      saveLastActiveContext({
-        folderId: active.folderId,
-        isChat: active.conversationId == null && active.isChat === true,
-        primaryTabId: active.id,
-      })
-      return
-    }
-    if (isTerminalTab(active) && active.folderId != null) {
-      saveLastActiveContext({
-        folderId: active.folderId,
-        isChat: false,
-        primaryTabId: active.id,
-      })
-      return
-    }
-    clearLastActiveContext()
+    // 记人在哪个项目，不按当前终端属于哪个项目推：钉住的终端在哪都能选中
+    const folderId = useAppWorkspaceStore.getState().activeFolderId
+    saveLastActiveContext({
+      folderId,
+      primaryTabId: st.activeTabId ?? undefined,
+      pane:
+        folderId == null ? undefined : getFolderWorkspaceResume(folderId)?.pane,
+    })
   },
 
   setLabels: (labels) => {

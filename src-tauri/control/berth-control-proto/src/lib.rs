@@ -58,10 +58,6 @@ pub const CAPABILITY_FIND_PATH: &str = "berth.find.path.v1";
 pub const METHOD_SPACE_EDIT: &str = "space.edit";
 /// 宿主支持 [`METHOD_SPACE_EDIT`]。
 pub const CAPABILITY_SPACE_EDIT: &str = "space.edit.v1";
-/// 知识整理用的会话摘要：项目（含 worktree）在游标之后的 Agent 会话文本。
-pub const METHOD_KNOWLEDGE_DIGEST: &str = "knowledge.digest";
-/// GUI 能按项目读取 Agent 会话并生成知识摘要。
-pub const CAPABILITY_KNOWLEDGE_DIGEST: &str = "knowledge.digest.v1";
 /// Agent hook 报告了状态或群组变化：GUI 立即刷新 pane 状态与群组，不等轮询。
 pub const METHOD_AGENT_CHANGED: &str = "agent.changed";
 /// GUI 接受 Agent 变化通知。
@@ -321,16 +317,6 @@ impl RpcRequest {
     #[must_use]
     pub fn host_state(id: u64) -> Self {
         Self::new(id, METHOD_HOST_STATE, serde_json::json!({}))
-    }
-
-    /// 创建知识整理会话摘要的只读查询。
-    #[must_use]
-    pub fn knowledge_digest(id: u64, params: &KnowledgeDigestParams) -> Self {
-        Self::new(
-            id,
-            METHOD_KNOWLEDGE_DIGEST,
-            serde_json::to_value(params).unwrap_or_default(),
-        )
     }
 
     /// 创建插件编辑器渲染请求。
@@ -627,56 +613,6 @@ pub struct EditorRenderResult {
     pub mime: String,
     /// 写入的字节数。
     pub bytes: u64,
-}
-
-/// Parameters for [`METHOD_KNOWLEDGE_DIGEST`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KnowledgeDigestParams {
-    /// 项目或其 worktree 的绝对路径；摘要覆盖整个项目族。
-    pub path: String,
-    /// RFC 3339 游标，只取之后的消息；省略时读全部历史。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<String>,
-}
-
-/// Result of [`METHOD_KNOWLEDGE_DIGEST`]：按最后活动时间升序。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeDigestResult {
-    /// 有新消息的会话。
-    pub sessions: Vec<KnowledgeDigestSession>,
-    /// 下一次调用的游标（本次已包含的最新消息时间）。
-    pub next_since: String,
-    /// 超出单次预算被截断；用 `next_since` 继续读。
-    pub truncated: bool,
-    /// 读取失败而跳过的会话。
-    pub skipped: Vec<String>,
-}
-
-/// 摘要里的一个会话。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeDigestSession {
-    /// Agent 标识（`snake_case`）。
-    pub agent: String,
-    /// Agent 原生会话 id。
-    pub id: String,
-    /// 会话标题。
-    pub title: Option<String>,
-    /// 会话所在的项目或 worktree 路径。
-    pub cwd: String,
-    /// 开始时间（RFC 3339）。
-    pub started_at: String,
-    /// 游标之后的用户与助手消息，已截断。
-    pub messages: Vec<KnowledgeDigestMessage>,
-}
-
-/// 摘要里的一条消息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeDigestMessage {
-    /// `user` 或 `assistant`。
-    pub role: String,
-    /// 纯文本。
-    pub text: String,
 }
 
 /// 有界的尾部摘录参数，供终端 capture 与文档预算复用。

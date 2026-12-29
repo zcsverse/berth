@@ -169,6 +169,8 @@ pub(super) struct PageTab {
     pub(super) kind: String,
     pub(super) title: String,
     pub(super) path: Option<String>,
+    /// 设备名；别的设备上的文件才有，`path` 是它在那台设备上的路径，不能在本机读。
+    pub(super) device: Option<String>,
     pub(super) url: Option<String>,
     pub(super) active: bool,
     unsaved: bool,
@@ -194,9 +196,18 @@ pub(super) async fn page_state(context: &ControlContext) -> Result<Result<PageAn
         Some(Err(error)) => return Ok(Err(error)),
         None => return Ok(Err("no Berth window answered".into())),
     };
-    let answer: PageAnswer = serde_json::from_value(answer)
+    let mut answer: PageAnswer = serde_json::from_value(answer)
         .map_err(|error| (ErrorKind::Internal, format!("invalid page answer: {error}")))?;
+    // 专家标签就是那份专家文件；页面不一定知道主目录在哪。
+    for tab in answer.open.iter_mut().filter(|tab| tab.kind == "expert") {
+        let file = tab.id.strip_prefix("expert:").map(|id| expert_file(&crate::platform::paths::berth_home_dir(), id));
+        tab.path = file.map(|file| file.to_string_lossy().into_owned());
+    }
     Ok(Ok(answer))
+}
+
+pub(super) fn expert_file(home: &Path, id: &str) -> PathBuf {
+    home.join("experts").join(format!("{id}.json"))
 }
 
 /// 列出打开的标签；正在看的那个带页码、选区。没有页面连着也是正常结果。
@@ -253,7 +264,7 @@ pub(super) async fn file(tabs: Vec<PageTab>, path: &Path) -> Result<Value, Strin
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let wanted = real(path);
     let open = tabs.into_iter().find(|tab| {
-        tab.kind == "file" && tab.path.as_deref().is_some_and(|open| real(Path::new(open)) == wanted)
+        tab.kind == "file" && tab.device.is_none() && tab.path.as_deref().is_some_and(|open| real(Path::new(open)) == wanted)
     });
     if open.as_ref().is_none_or(|tab| tab.content.is_none()) {
         if let Some(reason) = unreadable(path).await {
@@ -298,6 +309,9 @@ async fn prepare(mut tab: PageTab, awake: bool) -> Value {
                 }
             }
         }
+        None if tab.device.is_some() => Readable::None("not loaded here; read it on that device".into()),
+        // 待办不是文件：`berth.find` 直接给正文。
+        None if tab.kind == "todo" => Readable::None(String::new()),
         None if tab.kind == "browser" && !awake => Readable::None("page not loaded".into()),
         None if tab.kind == "browser" => read_browser(&mut tab).await,
         None => match tab.path.as_deref().map(Path::new) {
@@ -404,6 +418,7 @@ fn describe(tab: &PageTab, readable: Readable) -> Value {
     put("active", tab.active.into());
     put("unsaved", tab.unsaved.into());
     put("url", tab.url.clone().into());
+    put("device", tab.device.clone().into());
     put("page", tab.page.into());
     let (read, copy) = match &readable {
         Readable::Original => (tab.path.as_deref().map(Path::new), None),
@@ -416,7 +431,8 @@ fn describe(tab: &PageTab, readable: Readable) -> Value {
     put("read", read.map(|path| path.to_string_lossy()).into());
     if !matches!(readable, Readable::Original) {
         put("source", tab.path.clone().into());
-        put("editable", tab.path.as_deref().is_some_and(|path| drawing::is_drawing(Path::new(path))).into());
+        let here = tab.path.as_deref().filter(|_| tab.device.is_none());
+        put("editable", here.is_some_and(|path| drawing::is_drawing(Path::new(path))).into());
     }
     if let Some(copy) = copy {
         let summary = &copy.summary;
@@ -620,6 +636,34 @@ pub(super) mod tests {
         assert_eq!(open[0]["selection"]["lines"], json!([2, 2]));
         assert_eq!(text_at(&open[1]), "steps");
         assert!(open[2]["read"].is_null() && open[2]["note"].is_string());
+    }
+
+    #[tokio::test]
+    async fn an_expert_tab_points_at_the_expert_file() {
+        let _lock = LOCK.lock().await;
+        let open = list(json!([{ "id": "expert:dev-expert", "kind": "expert", "title": "开发专家", "active": true }])).await;
+        let file = expert_file(&crate::platform::paths::berth_home_dir(), "dev-expert");
+        assert_eq!(open[0].get("source").or(open[0].get("read")), Some(&json!(file)), "{open:?}");
+    }
+
+    /// 别的设备上的文件：给页面已载入的正文，不去读本机同名路径。
+    #[tokio::test]
+    async fn a_file_on_another_device_is_never_read_from_this_one() {
+        let _lock = LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "this device").unwrap();
+        let remote = |id: &str| json!({ "id": id, "kind": "file", "title": "a.md", "path": path, "device": "vps", "active": true });
+        let mut loaded = remote("1");
+        loaded["content"] = "that device".into();
+        let open = list(json!([loaded, remote("2")])).await;
+        assert_eq!(text_at(&open[0]), "that device");
+        assert!(open[1]["read"].is_null() && open[1]["note"].is_string(), "{open:?}");
+        for item in &open {
+            assert_eq!((&item["device"], &item["source"]), (&json!("vps"), &json!(path)));
+        }
+        let tabs = serde_json::from_value(json!([loaded])).unwrap();
+        assert_eq!(file(tabs, &path).await.unwrap()["read"], json!(path));
     }
 
     #[test]

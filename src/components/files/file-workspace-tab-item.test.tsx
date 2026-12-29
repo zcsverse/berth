@@ -36,7 +36,6 @@ it.each([
     { kind: "file", lifetime: "global", pinnedByUser: true },
     true,
   ],
-  ["知识库原件", { kind: "file", lifetime: "global" }, false],
   ["普通文件", { kind: "file", lifetime: "project" }, false],
   ["本来就到处都在的网页", { kind: "browser", lifetime: "global" }, false],
   ["本来就到处都在的待办", { kind: "todo", lifetime: "global" }, false],

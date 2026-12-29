@@ -170,46 +170,6 @@ describe("BrowserWorkspaceView 文档上下文同步", () => {
     expect(mocks.toastError).not.toHaveBeenCalled()
   })
 
-  it("保存到来源按钮仅在非远程且页面可采集时启用，点击打开极简弹窗且默认开关均为开启", async () => {
-    const tab = makeBrowserTab()
-    const view = render(<BrowserWorkspaceView tab={tab} visible active />)
-
-    const saveBtn = screen.getByRole("button", { name: "saveToSource" })
-    expect((saveBtn as HTMLButtonElement).disabled).toBe(false)
-
-    // 点击按钮打开弹窗，两个开关默认均为开启
-    fireEvent.click(saveBtn)
-    await flush(0)
-    expect(screen.getByRole("dialog")).toBeTruthy()
-    const switches = screen.getAllByRole("switch")
-    expect(switches).toHaveLength(2)
-    expect(switches[0].getAttribute("aria-checked")).toBe("true")
-    expect(switches[1].getAttribute("aria-checked")).toBe("true")
-
-    // 关闭弹窗后验证 about:blank 禁用态与远程无头模式隐藏态
-    fireEvent.click(screen.getByRole("button", { name: "saveSourceCancel" }))
-    await flush(0)
-    expect(screen.queryByRole("dialog")).toBeNull()
-
-    // about:blank 时按钮禁用
-    view.rerender(
-      <BrowserWorkspaceView
-        tab={makeBrowserTab({ url: "about:blank", title: "Blank" })}
-        visible
-        active
-      />
-    )
-    const disabledBtn = screen.getByRole("button", {
-      name: "saveToSource",
-    }) as HTMLButtonElement
-    expect(disabledBtn.disabled).toBe(true)
-
-    // 远程无头模式下不渲染该按钮
-    mocks.remote = true
-    view.rerender(<BrowserWorkspaceView tab={tab} visible active />)
-    expect(screen.queryByRole("button", { name: "saveToSource" })).toBeNull()
-  })
-
   it("地址栏平时只突出域名，没提交的输入不留着", async () => {
     const tab = makeBrowserTab({ url: "http://example.com/guide?a=1" })
     const view = render(<BrowserWorkspaceView tab={tab} visible active />)

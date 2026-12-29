@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import * as api from "@/lib/api"
+import * as localImage from "@/lib/files/local-image"
 import { isResourceFileTab } from "@/lib/files/file-workspace-tab"
 import { fileTabIsInFolderScope } from "@/lib/workspace/tab-scope"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useTabStore } from "@/stores/tab-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import {
   resetWorkspaceFileStore,
@@ -91,7 +91,7 @@ describe("workspace runtime", () => {
     const onReveal = vi.fn()
     await createWorkspaceRuntime().openFilePreview(
       path,
-      { line: 2, onReveal },
+      { line: 2, onReveal, background: true },
       { ...deps, folders: allFolders }
     )
     const state = useWorkspaceFileStore.getState()
@@ -110,44 +110,40 @@ describe("workspace runtime", () => {
     expect(state.pendingFileReveal?.onComplete).toBeUndefined()
   })
 
-  it("switches to the owning project when the user asks to see the file", async () => {
-    const path = "/other/note.md"
-    const allFolders = [...folders, { id: 2, path: "/other" }]
-    useAppWorkspaceStore.setState({
-      allFolders: allFolders as never,
-      activeFolderId: 1,
-    })
-    vi.spyOn(api, "readFileForEdit").mockResolvedValue({
-      path: "note.md",
-      content: "x",
-      etag: "e",
-      mtime_ms: 1,
-      readonly: false,
-      line_ending: "lf",
-    })
-    const activate = vi
-      .spyOn(useTabStore.getState(), "activateFolderWorkspace")
-      .mockImplementation(() => {})
-    const select = vi.spyOn(
-      useWorkspaceLayoutStore.getState(),
-      "selectWorkspaceTab"
-    )
-    await createWorkspaceRuntime().openFilePreview(
-      path,
-      { folderId: 1, switchToOwner: true },
-      { ...deps, folders: allFolders }
-    )
-    const state = useWorkspaceFileStore.getState()
-    const tab = state.fileTabs.find((candidate) => candidate.path === path)
-    // 点击要看：直接切过去选中，不挂绿点
-    expect(activate).toHaveBeenCalledWith(2)
-    expect(select).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "file", id: tab?.id })
-    )
-    expect(state.unseenFileTabIds.size).toBe(0)
-  })
+  it.each(["/other/note.md", "/other/a.png"])(
+    "shows %s right where the user opened it, and only there",
+    async (path) => {
+      const allFolders = [...folders, { id: 2, path: "/other" }]
+      useAppWorkspaceStore.setState({
+        allFolders: allFolders as never,
+        activeFolderId: 1,
+      })
+      vi.spyOn(api, "readFileForEdit").mockResolvedValue({
+        path: "note.md",
+        content: "x",
+        etag: "e",
+        mtime_ms: 1,
+        readonly: false,
+        line_ending: "lf",
+      })
+      vi.spyOn(localImage, "readLocalImageBlob").mockResolvedValue(new Blob())
+      await createWorkspaceRuntime().openFilePreview(path, undefined, {
+        ...deps,
+        folders: allFolders,
+      })
+      const state = useWorkspaceFileStore.getState()
+      const tab = state.fileTabs[0]
+      expect(state.activeFileTabId).toBe(tab.id)
+      expect(state.unseenFileTabIds.size).toBe(0)
+      expect(useAppWorkspaceStore.getState().activeFolderId).toBe(1)
+      // 归属不变（Git 对比、监听按它），只是显示在这里
+      expect(tab.folderId).toBe(2)
+      expect(fileTabIsInFolderScope(tab, 1, allFolders)).toBe(true)
+      expect(fileTabIsInFolderScope(tab, 2, allFolders)).toBe(false)
+    }
+  )
 
-  it("keeps a tab in its own project when another project reopens it", async () => {
+  it("shows an already open tab in both projects when the user opens it from another", async () => {
     const allFolders = [...folders, { id: 2, path: "/other" }]
     vi.spyOn(api, "readFileForEdit").mockResolvedValue({
       path: "file.rs",
@@ -171,11 +167,11 @@ describe("workspace runtime", () => {
     const tab = state.fileTabs.find((t) => t.path === "/other/file.rs")
     expect(state.fileTabs).toHaveLength(1)
     expect(tab?.lifetime).toBeUndefined()
-    // 不搬移：仍只在项目 2 显示，并标「新开未看」。
+    // 同一张标签，项目 2 里的不搬走
     expect(tab?.openedInFolderId).toBe(2)
     expect(fileTabIsInFolderScope(tab!, 2, allFolders)).toBe(true)
-    expect(fileTabIsInFolderScope(tab!, 1, allFolders)).toBe(false)
-    expect(state.unseenFileTabIds.has(tab!.id)).toBe(true)
+    expect(fileTabIsInFolderScope(tab!, 1, allFolders)).toBe(true)
+    expect(state.unseenFileTabIds.has(tab!.id)).toBe(false)
   })
 
   it("registers a target-bound receipt even when no line is requested", async () => {

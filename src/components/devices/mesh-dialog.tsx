@@ -92,8 +92,7 @@ function MeshPanel() {
     if (report.created > 0) {
       const counts = {
         hub: status.hubUrl ?? "",
-        notes: report.byKind.knowledge?.created ?? 0,
-        todos: report.byKind.todo?.created ?? 0,
+        todos: report.created,
         size: formatBytes(report.totalBytes),
       }
       // 未入网时导入本机库

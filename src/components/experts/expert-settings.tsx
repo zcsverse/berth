@@ -1,11 +1,11 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
-import { RotateCcw } from "lucide-react"
-import { AgentLaunchShelfContent } from "@/components/layout/sidebar/agent-launch"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import {
+  AgentLaunchShelfContent,
+  FORM_ROW,
+} from "@/components/layout/sidebar/agent-launch"
 import {
   Select,
   SelectContent,
@@ -13,328 +13,235 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { findAgentProfile, useAgentProfiles } from "@/hooks/use-agent-profiles"
+import { useDirectoryPicker } from "@/hooks/use-directory-picker"
 import {
   clearExpertLocalOverride,
-  getGlobalDefaultDir,
   saveExpertRuntime,
+  type ExpertRuntimeConfig,
   type ExpertRuntimeEntry,
-  type ExpertRuntimeSource,
   type WorkspaceTarget,
 } from "@/lib/agent/berth-group"
-import { toast } from "@/lib/notify"
-import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useExpertRuntimeStore } from "./group-experts"
+import { useExpertRuntimeStore } from "./expert-runtime-store"
 
-/** 生效来源轻量标签（全局默认 / 本机覆盖）。 */
-export function RuntimeSourceBadge({
-  source,
-}: {
-  source: ExpertRuntimeSource
-}) {
-  const t = useTranslations("BerthTasks.group.memberSettings")
-  if (!source) return null
-  const label = source === "local" ? t("sourceLocal") : t("sourceGlobal")
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-medium",
-        source === "local"
-          ? "bg-primary/15 text-primary"
-          : "bg-muted text-muted-foreground"
-      )}
-    >
-      {label}
-    </span>
-  )
+/** 一个专家的运行设置：`global` 写在专家文件里跟着共用，`local` 只在这台设备上，盖过共用的。 */
+export interface RunDraft {
+  scope: "global" | "local"
+  /** 没有 `agent` 就是用默认的。 */
+  config: Partial<ExpertRuntimeConfig>
 }
 
-/**
- * 全局专家运行配置面板（嵌入专家编辑器）：
- * 支持编辑全局默认（跨设备同步）或本机覆盖（仅本机），含默认运行目录 `defaultTarget` 与一键清除本机覆盖。
- */
-export function ExpertRuntimePanel({
+/** 现在生效的那份。 */
+export function runOf(entry: ExpertRuntimeEntry | null): RunDraft {
+  return entry?.localOverride
+    ? { scope: "local", config: entry.localOverride }
+    : { scope: "global", config: entry?.globalConfig ?? {} }
+}
+
+/** 存下运行设置；改回「所有设备」时去掉这台设备自己的那份，否则共用的在这里不生效。 */
+export async function saveRun(
+  expert: string,
+  { scope, config }: RunDraft,
+  entry: ExpertRuntimeEntry | null,
+  readOnly: boolean
+) {
+  if (scope === "local" || !readOnly) {
+    const saved = await saveExpertRuntime({ ...config, expert, scope })
+    if (!saved.ok) throw new Error(saved.error.message)
+  }
+  if (scope === "global" && entry?.localOverride) {
+    const cleared = await clearExpertLocalOverride(expert)
+    if (!cleared.ok) throw new Error(cleared.error.message)
+  }
+}
+
+const DEFAULT = "default"
+const OTHER = "other"
+
+function targetValue(target: WorkspaceTarget | null | undefined) {
+  if (!target) return DEFAULT
+  if (target.kind === "project") return `project:${target.name}`
+  return target.kind === "localPath" ? `path:${target.path}` : "home"
+}
+
+/** 新对话与定时待办默认怎么跑：用哪个 Agent（自己选了才有它的启动项）、在哪个目录、对哪些设备生效。 */
+export function ExpertRunForm({
   expertId,
   entry,
-  readOnly = false,
-  onSaved,
+  value,
+  readOnly,
+  onChange,
 }: {
   expertId: string
   entry: ExpertRuntimeEntry | null
-  /** 专家来自 Hub 而本机不能改：全局默认跟着专家走，只能设本机覆盖。 */
-  readOnly?: boolean
-  onSaved?: () => void
+  value: RunDraft
+  /** 专家来自 Hub 而本机不能改：共用的只能看，仍可以只给这台设备设。 */
+  readOnly: boolean
+  onChange: (next: RunDraft) => void
 }) {
-  const t = useTranslations("BerthTasks.group.memberSettings")
+  const t = useTranslations("ExpertsSettings.run")
   const { agents } = useAgentProfiles(0)
-  const addable = useMemo(() => agents.filter((agent) => agent.acp), [agents])
+  const defaultConfig = useExpertRuntimeStore((state) => state.defaultConfig)
   const allFolders = useAppWorkspaceStore((state) => state.allFolders)
-  const projectFolders = useMemo(() => {
-    const seen = new Set<string>()
-    return allFolders.filter((folder) => {
-      if (folder.kind === "chat" || folder.id <= 0 || !folder.path) return false
-      if (seen.has(folder.path)) return false
-      seen.add(folder.path)
-      return true
-    })
-  }, [allFolders])
-
-  const [chosenScope, setScope] = useState<"global" | "local">("global")
-  const scope = readOnly ? "local" : chosenScope
-  const [resolvedHome, setResolvedHome] = useState("")
-  const [clearing, setClearing] = useState(false)
-
-  useEffect(() => {
-    let mounted = true
-    void getGlobalDefaultDir().then((res) => {
-      if (mounted && res.ok) setResolvedHome(res.result.resolved)
-    })
-    return () => {
-      mounted = false
-    }
-  }, [])
-
-  const scopeConfig =
-    scope === "local" ? entry?.localOverride : entry?.globalConfig
-  const effectiveConfig = scopeConfig ?? entry?.config ?? null
-
-  const [chosenAgent, setChosenAgent] = useState(
-    effectiveConfig?.agent ?? addable[0]?.id ?? ""
+  const projects = useMemo(
+    () => [
+      ...new Set(
+        allFolders
+          .filter((item) => item.kind !== "chat" && item.id > 0 && item.path)
+          .map((item) => item.name)
+      ),
+    ],
+    [allFolders]
   )
-  const [targetKind, setTargetKind] = useState<
-    "globalDefault" | "project" | "localPath"
-  >(effectiveConfig?.defaultTarget?.kind ?? "globalDefault")
-  const [targetProjectName, setTargetProjectName] = useState(
-    effectiveConfig?.defaultTarget?.kind === "project"
-      ? effectiveConfig.defaultTarget.name
-      : (projectFolders[0]?.name ?? "")
-  )
-  const [targetLocalPath, setTargetLocalPath] = useState(
-    effectiveConfig?.defaultTarget?.kind === "localPath"
-      ? effectiveConfig.defaultTarget.path
-      : ""
-  )
+  const { pick, dialog } = useDirectoryPicker()
 
-  const handleScopeChange = (nextScope: "global" | "local") => {
-    setScope(nextScope)
-    const nextCfg =
-      (nextScope === "local" ? entry?.localOverride : entry?.globalConfig) ??
-      entry?.config ??
-      null
-    if (nextCfg?.agent) setChosenAgent(nextCfg.agent)
-    const dt = nextCfg?.defaultTarget
-    setTargetKind(dt?.kind ?? "globalDefault")
-    if (dt?.kind === "project") setTargetProjectName(dt.name)
-    if (dt?.kind === "localPath") setTargetLocalPath(dt.path)
-  }
+  const { scope, config } = value
+  const [stored] = useState(value.config.agent)
+  const disabled = readOnly && scope === "global"
+  const set = (patch: Partial<ExpertRuntimeConfig>) =>
+    onChange({ scope, config: { ...config, ...patch } })
 
-  const buildDefaultTarget = (): WorkspaceTarget | null => {
-    if (targetKind === "globalDefault") return { kind: "globalDefault" }
-    if (targetKind === "project" && targetProjectName.trim()) {
-      return { kind: "project", name: targetProjectName.trim() }
-    }
-    if (targetKind === "localPath" && targetLocalPath.trim()) {
-      return { kind: "localPath", path: targetLocalPath.trim() }
-    }
-    return { kind: "globalDefault" }
-  }
+  // 只在这台设备用默认：先看共用的那份选了什么
+  const fallback =
+    (scope === "local" ? entry?.globalConfig?.agent : null) ??
+    defaultConfig?.agent
+  const fallbackTarget =
+    (scope === "local" ? entry?.globalConfig?.defaultTarget : null) ??
+    defaultConfig?.defaultTarget
+  const nameOf = (id: string) => findAgentProfile(agents, id)?.name ?? id
 
-  const handleClearLocal = async () => {
-    setClearing(true)
-    try {
-      const response = await clearExpertLocalOverride(expertId)
-      if (!response.ok) {
-        toast.error(response.error.message)
-        return
-      }
-      await useExpertRuntimeStore.getState().reloadGlobal()
-      setScope("global")
-      onSaved?.()
-    } finally {
-      setClearing(false)
+  const target = config.defaultTarget
+  const targetLabel = (item: WorkspaceTarget | null | undefined) =>
+    !item
+      ? t("followProject")
+      : item.kind === "project"
+        ? item.name
+        : item.kind === "localPath"
+          ? item.path
+          : t("home")
+  // 选过的目录、这台设备上没有的项目也要列出来，才看得见现在是什么
+  const extra =
+    target?.kind === "localPath" ||
+    (target?.kind === "project" && !projects.includes(target.name))
+      ? target
+      : null
+
+  const changeDirectory = async (next: string) => {
+    if (next === OTHER) {
+      const path = await pick({
+        from: target?.kind === "localPath" ? target.path : undefined,
+      })
+      if (path) set({ defaultTarget: { kind: "localPath", path } })
+    } else if (next.startsWith("project:")) {
+      set({ defaultTarget: { kind: "project", name: next.slice(8) } })
+    } else if (next === "home") {
+      set({ defaultTarget: { kind: "globalDefault" } })
+    } else if (next === DEFAULT) {
+      set({ defaultTarget: null })
     }
   }
 
-  const launchAgent = chosenAgent || addable[0]?.id || ""
-  const workingDirectory = resolvedHome || "/"
+  const row = (
+    label: string,
+    current: string,
+    change: (next: string) => void,
+    options: [string, string][],
+    off = disabled
+  ) => (
+    <div className={FORM_ROW}>
+      <span>{label}</span>
+      <Select value={current} onValueChange={change} disabled={off}>
+        <SelectTrigger size="sm" aria-label={label} className="h-8 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent position="popper" align="end">
+          {options.map(([id, text]) => (
+            <SelectItem key={id} value={id} className="text-xs">
+              {text}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  )
 
   return (
-    <section
-      data-expert-runtime-panel={expertId}
-      className="space-y-3 rounded-lg border border-border/60 bg-muted/20 p-3"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-foreground">
-            {t("runtimeTitle")}
-          </span>
-          <RuntimeSourceBadge source={entry?.source ?? null} />
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <div className="inline-flex rounded-md bg-muted p-0.5">
-            {(["global", "local"] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                disabled={readOnly && item === "global"}
-                onClick={() => handleScopeChange(item)}
-                className={cn(
-                  "rounded px-2 py-0.5 text-[11px] transition-colors",
-                  scope === item
-                    ? "bg-background font-medium text-foreground shadow-xs"
-                    : "text-muted-foreground enabled:hover:text-foreground disabled:opacity-50"
-                )}
-              >
-                {item === "global" ? t("scopeGlobal") : t("scopeLocal")}
-              </button>
-            ))}
-          </div>
-
-          {entry?.localOverride ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={clearing}
-              onClick={() => void handleClearLocal()}
-              className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-            >
-              <RotateCcw aria-hidden="true" className="size-3" />
-              {t("clearLocal")}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* 默认运行目录（WorkspaceTarget） */}
-      <div className="grid gap-1.5 sm:grid-cols-2">
-        <div className="flex flex-col gap-1">
-          <span className="text-[11px] text-muted-foreground">
-            {t("defaultTarget")}
-          </span>
-          <Select
-            value={targetKind}
-            onValueChange={(val) =>
-              setTargetKind(val as "globalDefault" | "project" | "localPath")
-            }
-          >
-            <SelectTrigger
-              size="sm"
-              aria-label={t("defaultTarget")}
-              className="h-7 w-full rounded-md px-2 text-xs"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent position="popper" align="start">
-              <SelectItem value="globalDefault" className="text-xs">
-                {t("targetGlobalDefault")}
-              </SelectItem>
-              {projectFolders.length > 0 ? (
-                <SelectItem value="project" className="text-xs">
-                  {t("targetProject")}
-                </SelectItem>
-              ) : null}
-              <SelectItem value="localPath" className="text-xs">
-                {t("targetLocalPath")}
-              </SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-
-        {targetKind === "project" ? (
-          <div className="flex flex-col gap-1">
-            <span className="text-[11px] text-muted-foreground">
-              {t("targetProject")}
-            </span>
-            <Select
-              value={targetProjectName}
-              onValueChange={setTargetProjectName}
-            >
-              <SelectTrigger
-                size="sm"
-                aria-label={t("targetProject")}
-                className="h-7 w-full rounded-md px-2 text-xs"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent position="popper" align="start">
-                {projectFolders.map((folder) => (
-                  <SelectItem
-                    key={folder.path}
-                    value={folder.name}
-                    className="text-xs"
-                  >
-                    {folder.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        ) : null}
-
-        {targetKind === "localPath" ? (
-          <div className="flex flex-col gap-1">
-            <span className="text-[11px] text-muted-foreground">
-              {t("targetLocalPath")}
-            </span>
-            <Input
-              value={targetLocalPath}
-              onChange={(event) => setTargetLocalPath(event.target.value)}
-              className="h-7 font-mono text-xs"
-              aria-label={t("targetLocalPath")}
-            />
-          </div>
-        ) : null}
-      </div>
-
-      {/* Agent 选择 + 复用启动栏模型与服务商配置 */}
-      <div className="flex flex-col gap-1">
-        <span className="text-[11px] text-muted-foreground">{t("agent")}</span>
-        <Select value={launchAgent} onValueChange={setChosenAgent}>
-          <SelectTrigger
-            size="sm"
-            aria-label={t("agent")}
-            className="h-7 w-full rounded-md px-2 text-xs"
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent position="popper" align="start">
-            {addable.map((item) => (
-              <SelectItem key={item.id} value={item.id} className="text-xs">
-                {item.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-
-      {launchAgent ? (
-        <AgentLaunchShelfContent
-          key={`${scope}:${launchAgent}`}
-          agentId={launchAgent}
-          workingDirectory={workingDirectory}
-          expert={expertId}
-          onClose={() => {
-            void useExpertRuntimeStore.getState().reloadGlobal()
-            onSaved?.()
-          }}
-          launchLabel={t("apply")}
-          launch={async (choice) => {
-            const response = await saveExpertRuntime({
-              expert: expertId,
-              scope,
-              agent: launchAgent,
-              inputs: choice.agentLaunchInputs,
-              provider: choice.providerId,
-              model: choice.modelId,
-              defaultTarget: buildDefaultTarget(),
-            })
-            if (!response.ok) throw new Error(response.error.message)
-          }}
-        />
+    <div data-expert-run={expertId}>
+      {row(
+        t("agent"),
+        config.agent ?? DEFAULT,
+        (next) =>
+          onChange({
+            scope,
+            config: {
+              // 模型和启动项跟着 Agent 走，换了就从头选
+              ...(next === DEFAULT ? {} : { agent: next }),
+              defaultTarget: target,
+            },
+          }),
+        [
+          [DEFAULT, t("default", { name: fallback ? nameOf(fallback) : "" })],
+          ...agents
+            .filter((item) => item.acp || item.id === config.agent)
+            .map((item): [string, string] => [item.id, item.name]),
+        ]
+      )}
+      {config.agent ? (
+        <fieldset disabled={disabled} className="disabled:opacity-60">
+          <AgentLaunchShelfContent
+            key={`${scope}:${config.agent}`}
+            agentId={config.agent}
+            workingDirectory="/"
+            expert={expertId}
+            saved={config}
+            onChoice={(choice, touched) => {
+              // 读出来的初值不算修改；刚换的 Agent 除外，显示的就是要存的
+              if (!touched && config.agent === stored) return
+              set({
+                inputs: choice.agentLaunchInputs,
+                provider: choice.providerId,
+                model: choice.modelId,
+              })
+            }}
+          />
+        </fieldset>
       ) : null}
-    </section>
+      {row(
+        t("directory"),
+        targetValue(target),
+        (next) => void changeDirectory(next),
+        [
+          [DEFAULT, t("default", { name: targetLabel(fallbackTarget) })],
+          ["home", t("home")],
+          ...projects.map((name): [string, string] => [
+            `project:${name}`,
+            name,
+          ]),
+          ...(extra
+            ? [[targetValue(extra), targetLabel(extra)] as [string, string]]
+            : []),
+          [OTHER, t("other")],
+        ]
+      )}
+      {row(
+        t("applyTo"),
+        scope,
+        (next) => {
+          const own =
+            next === "local" ? entry?.localOverride : entry?.globalConfig
+          onChange({
+            scope: next === "local" ? "local" : "global",
+            config: own ?? (next === "global" && readOnly ? {} : config),
+          })
+        },
+        [
+          ["global", t("allDevices")],
+          ["local", t("thisDevice")],
+        ],
+        false
+      )}
+      {dialog}
+    </div>
   )
 }

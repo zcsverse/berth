@@ -76,7 +76,19 @@ pub(crate) async fn readable_file(path: &Path) -> Readable {
         }
     }
     let document = if is_pdf {
-        extract_with_pdftotext(path).await.map(|text| pdf_document(&text))
+        match extract_with_pdftotext(path).await {
+            Ok(text) => {
+                let mut document = pdf_document(&text);
+                if let Some(document) = document.as_mut() {
+                    let path = path.to_owned();
+                    if crate::rt::spawn_blocking(move || has_ink(&path)).await.unwrap_or(false) {
+                        document.notes.push(INK_NOTE.into());
+                    }
+                }
+                Ok(document)
+            }
+            Err(reason) => Err(reason),
+        }
     } else if is_drawing {
         match read_drawing(path).await {
             Some(document) => Ok(Some(document)),
@@ -175,6 +187,29 @@ async fn classify(path: &Path) -> Readable {
         Ok(_) => Readable::Original,
         Err(error) => Readable::None(format!("cannot be read: {error}")),
     }
+}
+
+const INK_NOTE: &str = "The user has handwriting or pen marks on this PDF, and they are not in this text. To see them, render the page and look at the image: `pdftoppm -r 110 -png -f PAGE -l PAGE ORIGINAL OUT`.";
+
+/// 文件里有没有手写批注。分块找，不把整份文件读进内存。
+// ponytail: 只认明文写出的批注（Berth 就这样存），压缩进对象流的认不出；擦掉的笔迹留在旧版本里时会多提示一次。
+fn has_ink(path: &Path) -> bool {
+    use std::io::Read;
+    const MARKS: [&[u8]; 2] = [b"/Subtype /Ink", b"/Subtype/Ink"];
+    const KEEP: usize = 12;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut buffer = vec![0; 256 * 1024];
+    let mut kept = 0;
+    while let Ok(read @ 1..) = file.read(&mut buffer[kept..]) {
+        let end = kept + read;
+        if MARKS.iter().any(|mark| buffer[..end].windows(mark.len()).any(|part| part == *mark)) {
+            return true;
+        }
+        // 标记可能跨两块，留下结尾接着找。
+        kept = end.min(KEEP);
+        buffer.copy_within(end - kept..end, 0);
+    }
+    false
 }
 
 /// pdftotext 用换页符分页，一页一段；整份都没有文字时为 `None`。
@@ -453,6 +488,21 @@ mod tests {
         assert!(summary.sections.iter().enumerate().all(|(i, line)| lines[line - 1] == format!("--- Page {} ---", i + 1)));
         assert!(pdf_document("a\u{c}").unwrap().notes.is_empty());
         assert_eq!(pdf_document("\u{c}\n\u{c}"), None);
+    }
+
+    #[test]
+    fn handwriting_is_found_even_across_read_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        for (before, mark, found) in [
+            (10, "/Subtype /Ink", true),
+            (256 * 1024 - 5, "/Subtype /Ink", true),
+            (256 * 1024 - 12, "/Subtype/Ink", true),
+            (10, "/Subtype /Link", false),
+        ] {
+            std::fs::write(&path, format!("{}{mark} >>", " ".repeat(before))).unwrap();
+            assert_eq!(has_ink(&path), found, "{before} {mark}");
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! `child.pid` 是 `crash` 前起的子进程。`FAKE_RESUME=1` 时声明 `sessionCapabilities.resume`；`FAKE_LOAD_FAIL=1` 时 load 回内部错误。
 //! `FAKE_MODELS=a,b` 时 new / load 回一个 model 配置项（当前为第一个），`session/set_config_option` 记 `model <值>`。
 //!
-//! 提示词决定行为：`say <词…>` 逐词流式回答；`recall` 回答本会话第一条提示；`own` 回答从环境里认不认得出本会话；`tool` 先报一个工具调用；
+//! 提示词决定行为：`say <词…>` 逐词流式回答；`recall` 回答本会话第一条提示；`own` 回答从环境里认不认得出本会话；`path` 回答环境里的 PATH；`tool` 先报一个工具调用；`edit` 说一句、改 `a.txt` 与新建 `b.txt`（类型和 diff 在后续更新里才给）、跑一条失败的命令再说一句；
+//! `fail` 说半句后报错；
 //! `ask` 发一个四选项审批，回答选中的 id；`wait` 等到取消；`crash` 起一个子进程后退出。
 //! `session/new` 返回前先推一条一轮之外的 `agent_message_chunk`。
 
@@ -19,8 +20,8 @@ use agent_client_protocol::v1::schema::{
     ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
     SessionId, SessionNotification,
-    SessionResumeCapabilities, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallUpdate,
-    ToolCallUpdateFields,
+    SessionResumeCapabilities, SessionUpdate, StopReason, TextContent, Diff, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, ErrorCode, Stdio};
 use futures::channel::oneshot;
@@ -91,6 +92,7 @@ fn main() -> agent_client_protocol::Result<()> {
                     let id = format!("s-{}", std::process::id());
                     std::fs::write(dir().join("sessions").join(&id), "").unwrap();
                     log(format!("new {} cwd={}", meta_text(&request.meta), request.cwd.display()));
+                    std::fs::write(dir().join("cwd"), request.cwd.display().to_string()).unwrap();
                     let session = SessionId::new(id);
                     cx.send_notification(chunk(&session, SessionUpdate::AgentMessageChunk, "banner"))?;
                     responder.respond(NewSessionResponse::new(session).config_options(models(None)))
@@ -166,12 +168,43 @@ fn main() -> agent_client_protocol::Result<()> {
                         } else if prompt == "own" {
                             let own = berth_group::acp::own_session();
                             say(if own.as_deref() == Some(&*id.0) { "known" } else { "unknown" })?;
+                        } else if prompt == "path" {
+                            say(&std::env::var("PATH").unwrap())?;
                         } else if prompt == "tool" {
                             cx.send_notification(SessionNotification::new(
                                 id.clone(),
                                 SessionUpdate::ToolCall(ToolCall::new("t1", "Run echo")),
                             ))?;
                             say("done")?;
+                        } else if prompt == "edit" {
+                            let cwd = PathBuf::from(std::fs::read_to_string(dir().join("cwd")).unwrap());
+                            let send = |update| cx.send_notification(SessionNotification::new(id.clone(), update));
+                            let done = |call: &'static str, fields| SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call, fields));
+                            say("\n看看.")?;
+                            for (call, path, old, new) in [
+                                ("e1", cwd.join("a.txt"), Some("1\n2\n3\n4\n"), "1\nx\n3\ny\nz\n"),
+                                ("e2", cwd.join("a.txt"), Some("1\n"), "1\n2\n"),
+                                ("e3", PathBuf::from("b.txt"), None, "new\n"),
+                            ] {
+                                send(SessionUpdate::ToolCall(ToolCall::new(call, "edit")))?;
+                                send(done(call, ToolCallUpdateFields::new().kind(ToolKind::Edit).status(ToolCallStatus::InProgress)
+                                    .locations(vec![ToolCallLocation::new(path.clone())])))?;
+                                send(done(call, ToolCallUpdateFields::new().status(ToolCallStatus::Completed)
+                                    .content(vec![ToolCallContent::Diff(Diff::new(path, new).old_text(old.map(str::to_owned)))])))?;
+                            }
+                            send(SessionUpdate::ToolCall(ToolCall::new("r1", "false").kind(ToolKind::Execute)))?;
+                            for (status, data) in [(ToolCallStatus::InProgress, "one\n"), (ToolCallStatus::Failed, "\u{1b}[31mtwo\u{1b}[0m\n")] {
+                                let meta = serde_json::json!({"terminal_output": {"terminal_id": "r1", "data": data}});
+                                send(SessionUpdate::ToolCallUpdate(
+                                    ToolCallUpdate::new("r1", ToolCallUpdateFields::new().status(status)).meta(meta.as_object().cloned()),
+                                ))?;
+                            }
+                            say("Changed.")?;
+                        } else if prompt == "fail" {
+                            say("half")?;
+                            let meta = serde_json::json!({"berth": {"error": true}});
+                            let text = ContentChunk::new(ContentBlock::Text(TextContent::new("no network"))).meta(meta.as_object().cloned());
+                            cx.send_notification(SessionNotification::new(id.clone(), SessionUpdate::AgentMessageChunk(text)))?;
                         } else if prompt == "tool only" {
                             cx.send_notification(SessionNotification::new(
                                 id.clone(),

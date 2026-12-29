@@ -39,6 +39,7 @@ import {
 } from "@/lib/files/file-workspace-tab"
 import { buildFileTabId } from "@/lib/files/file-tab-id"
 import {
+  fileTabIsInFolderScope,
   fileTabsForFolderScope,
   mergeFileTabsForFolderScope,
   type FolderPathEntry,
@@ -217,8 +218,8 @@ export interface WorkspaceFileOpenOptions {
   readonly?: boolean
   lifetime?: "global" | "project"
   format?: "text" | "json" | "toml" | "yaml"
-  /** 用户点击要看：文件属于别的项目时直接切过去，而不是后台打开再提示。 */
-  switchToOwner?: boolean
+  /** 不是用户点开的（Agent 的 `berth open`）：别的项目的文件留在它自己的项目，只提示。 */
+  background?: boolean
 }
 
 export interface ReadonlyTextPreviewOptions {
@@ -703,17 +704,17 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
             : pending
         )
     }
-    // tab 只显示在文件所属项目（钉住的到处可见）。在别的项目打开时一律留在当前项目，
-    // 给 tab 标绿点并提示可切换——`berth open` 也不切，免得打断正在输入的人。
+    // 用户点开的就在当前项目显示；后台打开的（`berth open`）显示在文件所属项目，
+    // 标绿点并提示可切换，不打断正在输入的人。
     const owner = owning?.folderId ?? null
-    const elsewhere =
-      owner != null &&
-      owner !== deps.scope &&
-      options?.lifetime !== "global" &&
-      currentTab(base.id)?.lifetime !== "global"
     const announce = () => {
-      if (!elsewhere || owner == null) return
-      if (options?.switchToOwner) return switchToOpenedTab(base.id, owner)
+      const tab = currentTab(base.id)
+      if (
+        owner == null ||
+        !tab ||
+        fileTabIsInFolderScope(tab, deps.scope, deps.folders)
+      )
+        return
       announceOpenedElsewhere(base.id, owner, deps)
       const onReveal = options?.onReveal
       if (!onReveal) return
@@ -727,10 +728,29 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
         )
       onReveal({ state: "opened", path, line: requestedLine })
     }
+    let shownInFolderIds: readonly (number | null)[] | undefined
+    if (!options?.background && !options?.reload) {
+      const existing = currentTab(base.id)
+      if (!fileTabIsInFolderScope(existing ?? base, deps.scope, deps.folders)) {
+        // 已经在别处开着的，那边照样留着
+        shownInFolderIds = existing
+          ? [...(existing.shownInFolderIds ?? [owner]), deps.scope]
+          : [deps.scope]
+        if (existing)
+          useWorkspaceFileStore
+            .getState()
+            .setFileTabs((tabs) =>
+              tabs.map((tab) =>
+                tab.id === base.id ? { ...tab, shownInFolderIds } : tab
+              )
+            )
+      }
+    }
+    const shown = shownInFolderIds ? { shownInFolderIds } : {}
     if (strategy.dataMode === "text") {
       await workspaceFileRuntime.openTextFile(
         path,
-        options,
+        { ...options, ...shown },
         runtimeContext(deps, (tabId) => removeCleanTabs([tabId], deps))
       )
       options?.signal?.throwIfAborted()
@@ -748,7 +768,11 @@ export function createWorkspaceRuntime(): WorkspaceRuntimeActions {
       return
     }
     const seed = loadingResourceTab(
-      { ...base, ...(options?.lifetime ? { lifetime: options.lifetime } : {}) },
+      {
+        ...base,
+        ...shown,
+        ...(options?.lifetime ? { lifetime: options.lifetime } : {}),
+      },
       strategy.previewKind === "image"
         ? { kind: "image", revision: 0, blob: null }
         : { kind: strategy.previewKind, revision: 0 }

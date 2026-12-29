@@ -222,7 +222,7 @@ pub enum SyncKind {
     DeviceProject,
     /// 全局任务与状态（`"task"`）。
     Task,
-    /// 显式共享的知识/笔记（`"knowledge"`）。
+    /// 停用的旧类型（`"knowledge"`）：知识库已删，留着让没升级的设备照常同步。
     Knowledge,
     /// 跨设备共享的个人待办（"todo"）。
     Todo,
@@ -260,7 +260,7 @@ impl SyncKind {
     /// 这类数据谁能写。没有专门登记的一律当共享配置（只有管理端能写）。
     pub fn write_access(&self) -> SyncAccess {
         match self {
-            // `task` / `memory` 是停用的旧类型，留着只为不改旧数据的规则。
+            // `knowledge` / `task` / `memory` 是停用的旧类型，留着只为不改旧数据的规则。
             Self::Knowledge | Self::Todo | Self::Task | Self::Memory => SyncAccess::Content,
             Self::DeviceProject => SyncAccess::Report,
             Self::PluginPrevious => SyncAccess::HubOnly,
@@ -275,7 +275,7 @@ impl SyncKind {
     }
 
     pub(crate) fn is_text(&self) -> bool {
-        matches!(self, Self::Knowledge | Self::Todo)
+        matches!(self, Self::Todo)
     }
 
     /// 插件包及其上一版：内容会在每台设备上执行，写入受管理端权限约束；包较大，读写用更长的超时。
@@ -283,7 +283,7 @@ impl SyncKind {
         matches!(self, Self::Plugin | Self::PluginPrevious)
     }
 
-    /// 单条可能有几 MB（插件包、带图片字体的 Skill、插件存的整个目录、知识库原件）：读写用更长的超时。
+    /// 单条可能有几 MB（插件包、带图片字体的 Skill、插件存的整个目录、旧版设备传的 `device_file`）：读写用更长的超时。
     pub fn is_bulky(&self) -> bool {
         self.is_plugin() || matches!(self.as_str(), "skill" | "mcp" | "plugin_data" | "device_file")
     }

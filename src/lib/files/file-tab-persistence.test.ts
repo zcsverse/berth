@@ -203,4 +203,32 @@ describe("file reader persistence", () => {
       },
     ])
   })
+
+  it("folds expert conversations saved as separate tabs into the single one", () => {
+    const old = (threadName: string, expertId?: string) => ({
+      kind: "thread",
+      threadName,
+      expertId,
+      title: threadName,
+    })
+    const state = parseFileReaderState(
+      JSON.stringify({
+        version: 2,
+        tabs: [
+          old("expert-dev-1", "dev"),
+          old("group-1"),
+          old("expert-qa-expert-2"),
+        ],
+      })
+    )
+    expect(state.tabs).toEqual([
+      { kind: "thread", threadName: "group-1", title: "group-1" },
+      {
+        kind: "expert-chat",
+        threadName: "expert-qa-expert-2",
+        expertId: "qa-expert",
+        title: "expert-qa-expert-2",
+      },
+    ])
+  })
 })

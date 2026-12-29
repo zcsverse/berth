@@ -65,7 +65,7 @@ fn post(root: &Path, params: &Value, launch: Option<&CliLaunch>) -> Result<Value
         required(params, "name")?,
         required(params, "author")?,
         required(params, "text")?,
-        text(params, "to").map(str::to_owned),
+        recipients(params),
         params.get("replyTo").and_then(Value::as_u64),
         text(params, "idempotencyKey").map(str::to_owned),
     )
@@ -74,6 +74,15 @@ fn post(root: &Path, params: &Value, launch: Option<&CliLaunch>) -> Result<Value
         group::ensure_watch(root, &ctx.cli, launch)?;
     }
     Ok(written)
+}
+
+/// 收件人 `to`：一个名字，或发给多人时的名字数组。
+fn recipients(params: &Value) -> Vec<String> {
+    match params.get("to") {
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        Some(Value::String(name)) => vec![name.clone()],
+        _ => Vec::new(),
+    }
 }
 
 /// 定时待办发给专家：在独立的 `routine-<todo_id>` 群里派发，不混入日常对话列表；成员正忙返回 `None`。
@@ -187,7 +196,7 @@ fn member_settings(root: &Path, params: &Value, launch: Option<&CliLaunch>) -> R
     Ok(written)
 }
 
-/// 成员条上的「停止 / 新会话 / 移出」。
+/// 专家入群，以及成员的「停止 / 新会话 / 移出」。
 fn control(root: &Path, params: &Value, launch: Option<&CliLaunch>) -> Result<Value, String> {
     let ctx = ctx(root, launch)?;
     let written = berth_group::control(

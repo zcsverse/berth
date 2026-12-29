@@ -20,6 +20,8 @@ export interface OpenPdfDocumentRequest {
 export interface PdfDocumentSession {
   document: PDFDocumentProxy
   sourceVersion: string
+  /** 打开加密文件时输入的密码；选字引擎要再开一次 */
+  password?: string
   close(): Promise<void>
 }
 
@@ -174,6 +176,7 @@ async function openPdfDocumentAttempt(
   }
   const abortLoading = () => void loadingTask.destroy()
   request.signal.addEventListener("abort", abortLoading, { once: true })
+  let acceptedPassword: string | undefined
   loadingTask.onPassword = (
     updatePassword: (password: string) => void,
     reason: number
@@ -182,7 +185,10 @@ async function openPdfDocumentAttempt(
       .requestPassword(reason === 1 ? "need-password" : "incorrect-password")
       .then((password) => {
         if (password === null) void loadingTask.destroy()
-        else updatePassword(password)
+        else {
+          acceptedPassword = password
+          updatePassword(password)
+        }
       })
   }
 
@@ -200,6 +206,7 @@ async function openPdfDocumentAttempt(
     return {
       document,
       sourceVersion: source.sourceVersion,
+      password: acceptedPassword,
       async close() {
         if (closed) return
         closed = true

@@ -7,17 +7,14 @@ import {
   ChevronRight,
   CloudOff,
   ExternalLink,
-  FileCode2,
   FileJson,
   FolderOpen,
   GitBranch,
-  LayoutPanelLeft,
   Loader2,
   Package,
   RefreshCw,
   Rocket,
   Shield,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   Undo2,
@@ -26,7 +23,6 @@ import {
 import { useLocale, useTranslations } from "next-intl"
 
 import { MessageResponse } from "@/components/ai-elements/message"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -37,8 +33,19 @@ import type { ToolAccess, ToolAssetDetail } from "@/lib/transport/tool-assets"
 import type { SettingsPageId } from "@/lib/workspace/settings-tab"
 import { useStatusBarLaunchStore } from "@/stores/agent-launch-store"
 import { useToolsSettingsStore } from "@/stores/tools-settings-store"
-import { PluginConfigTab } from "./plugin-config-tab"
-import { Card, classifySource, PluginIcon, resolveLocalized } from "./shared"
+import {
+  hasPluginConfig,
+  PluginConfigTab,
+  PluginStorageCard,
+} from "./plugin-config-tab"
+import {
+  Card,
+  classifySource,
+  InstallStatus,
+  PluginIcon,
+  resolveLocalized,
+  usePluginUpdate,
+} from "./shared"
 
 const POINT_LABEL_KEYS = {
   "agent.sessions": "agentSessions",
@@ -52,7 +59,6 @@ const POINT_LABEL_KEYS = {
   view: "view",
   editor: "editor",
   selectionAction: "selectionAction",
-  settings: "settings",
   guide: "guide",
 } as const
 
@@ -67,20 +73,14 @@ const AGENT_FEATURES = [
   "agent.acp",
 ] as const
 
-const EXTENSION_POINTS = [
-  "view",
-  "editor",
-  "selectionAction",
-  "settings",
-  "guide",
-] as const
+// 配置有自己的页签，不在这里列
+const EXTENSION_POINTS = ["view", "editor", "selectionAction", "guide"] as const
 
 const PERMISSION_LABEL_KEYS = {
   process: "process",
   fs: "fs",
   "project.files": "projectFiles",
   tasks: "tasks",
-  knowledge: "knowledge",
   agent: "agent",
   network: "network",
 } as const
@@ -151,6 +151,7 @@ export function PluginDetailView({
     source,
     rev,
     hub,
+    fromSource,
   } = detail.summary
   // 归 Hub 管的只有管理设备能改；本机没有这个插件时，下面只剩 Hub 上的信息。
   const editable = !hub?.managed || access.manage
@@ -159,11 +160,17 @@ export function PluginDetailView({
   const views = detail.views ?? []
   const editors = detail.editors ?? []
   const skills = detail.skills ?? []
+  const update = usePluginUpdate(detail.summary, access)
   const editorExts = editors.flatMap((editor) => editor.suffixes).join(" / ")
-  const hasRichConfig =
-    contributes.includes("install") ||
-    !!detail.settings?.page ||
-    (detail.settings?.fields.length ?? 0) > 0
+  const hasConfig = onDevice && hasPluginConfig(detail)
+  // 换插件时停在同一个页签；新的那个没有这一页就回到概览
+  const tabs = [
+    "overview",
+    hasConfig && "config",
+    detail.usage && "agent",
+    "develop",
+  ]
+  const shownTab = tabs.includes(activeTab) ? activeTab : "overview"
 
   const pointLabel = (point: keyof typeof POINT_LABEL_KEYS) => {
     if (point === "view") {
@@ -175,12 +182,19 @@ export function PluginDetailView({
     return t(`points.${POINT_LABEL_KEYS[point]}`)
   }
 
+  const viewNames = views
+    .map((view) => {
+      const place = t(view.location === "sidebar" ? "viewSidebar" : "viewTab")
+      return `${resolveLocalized(view.title, locale) || view.id} (${place})`
+    })
+    .join(" · ")
   const points = [...AGENT_FEATURES, ...EXTENSION_POINTS].filter((point) =>
     contributes.includes(point)
   )
   const empty =
     onDevice &&
     !isAgent &&
+    !hasConfig &&
     !contributes.includes("install") &&
     points.length === 0 &&
     views.length === 0 &&
@@ -188,55 +202,52 @@ export function PluginDetailView({
     skills.length === 0
 
   const sourceKind = classifySource(source)
+  // 版本一致、也没有可做的操作时，标题下的「组网共用」已经说清楚了
+  const showHub =
+    !!detail.publishable ||
+    !!detail.summary.notSynced ||
+    (!!hub &&
+      (!!hub.requires ||
+        (hub.canRollback && access.manage) ||
+        hub.version !== version))
 
   return (
     <>
-      <div className="shrink-0 border-b px-4 py-4">
-        <div className="flex items-start gap-3">
+      <div className="shrink-0 space-y-2 border-b px-4 py-4">
+        <div className="flex items-center gap-3">
           <PluginIcon id={id} name={name} large />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-base font-semibold">{name}</h3>
-              <Badge variant="outline" className="font-mono">
-                {id}
-              </Badge>
-              {version ? <Badge variant="secondary">v{version}</Badge> : null}
-              {enginesBerth ? (
-                <Badge variant="outline" className="text-[11px]">
-                  {t("enginesLabel", { range: enginesBerth })}
-                </Badge>
+            <h3 className="truncate text-base font-semibold" title={name}>
+              {name}
+            </h3>
+            <p className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              {version ? <span>v{version}</span> : null}
+              {fromSource || source ? (
+                <span>
+                  {fromSource
+                    ? t("sourceRepo")
+                    : t(
+                        sourceKind === "official"
+                          ? "sourceOfficial"
+                          : "sourceCustom"
+                      )}
+                </span>
               ) : null}
-              {source ? (
-                <Badge variant="outline" className="text-[11px]">
-                  {sourceKind === "official"
-                    ? t("sourceOfficial")
-                    : t("sourceCustom")}
-                </Badge>
+              {hub?.managed ? <span>{t("sharedBadge")}</span> : null}
+              {homepage ? (
+                <button
+                  type="button"
+                  onClick={() => void openUrl(homepage)}
+                  className="inline-flex items-center gap-1 text-primary hover:underline"
+                >
+                  {t("homepage")}
+                  <ExternalLink className="h-3 w-3" />
+                </button>
               ) : null}
-              {hub?.managed ? (
-                <Badge variant="outline" className="text-[11px]">
-                  {t("sharedBadge")}
-                </Badge>
-              ) : null}
-            </div>
-            {description ? (
-              <p className="mt-1 text-sm text-muted-foreground">
-                {description}
-              </p>
-            ) : null}
-            {homepage ? (
-              <button
-                type="button"
-                onClick={() => void openUrl(homepage)}
-                className="mt-1.5 inline-flex items-center gap-1 text-xs text-primary hover:underline"
-              >
-                {t("homepage")}
-                <ExternalLink className="h-3 w-3" />
-              </button>
-            ) : null}
+            </p>
           </div>
-          <div className="flex shrink-0 items-center gap-2.5">
-            {source && editable ? (
+          <div className="flex shrink-0 items-center gap-2">
+            {update ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -249,24 +260,42 @@ export function PluginDetailView({
                 ) : (
                   <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                 )}
-                {busy === "update" ? t("updatingPackage") : t("updatePackage")}
+                {busy === "update"
+                  ? t("updatingPackage")
+                  : update === "unknown"
+                    ? t("updatePackage")
+                    : t("updateTo", { version: update.version })}
               </Button>
             ) : null}
-            <label className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-              {t("enabled")}
-              <Switch
-                checked={enabled}
-                disabled={!editable || busy !== null}
-                onCheckedChange={onSetEnabled}
-              />
-            </label>
+            {isAgent ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                disabled={!enabled}
+                onClick={() => openLaunchShelf(id)}
+              >
+                <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                {t("launchTitle")}
+              </Button>
+            ) : null}
+            <Switch
+              aria-label={t("enabled")}
+              title={t("enabled")}
+              checked={enabled}
+              disabled={!editable || busy !== null}
+              onCheckedChange={onSetEnabled}
+            />
           </div>
         </div>
+        {description ? (
+          <p className="text-sm text-muted-foreground">{description}</p>
+        ) : null}
       </div>
 
       <Tabs
         key={id}
-        value={activeTab}
+        value={shownTab}
         onValueChange={setActiveTab}
         className="flex min-h-0 flex-1 flex-col gap-0"
       >
@@ -275,12 +304,9 @@ export function PluginDetailView({
             <TabsTrigger value="overview" className="px-3 text-xs">
               {t("tabOverview")}
             </TabsTrigger>
-            {onDevice ? (
+            {hasConfig ? (
               <TabsTrigger value="config" className="px-3 text-xs">
                 {t("tabConfig")}
-                {hasRichConfig ? (
-                  <SlidersHorizontal className="ml-1.5 h-3 w-3 text-primary" />
-                ) : null}
               </TabsTrigger>
             ) : null}
             {detail.usage ? (
@@ -301,7 +327,93 @@ export function PluginDetailView({
           value="overview"
           className="min-h-0 flex-1 space-y-3 overflow-auto p-4"
         >
-          {hub || detail.publishable ? (
+          {onDevice && contributes.includes("install") ? (
+            <InstallStatus key={id} toolId={id} />
+          ) : null}
+
+          {points.length > 0 ? (
+            <Card title={t("capabilitiesTitle")}>
+              <ul className="divide-y">
+                {points.map((point) => {
+                  const link = POINT_LINKS[point]
+                  return (
+                    <li
+                      key={point}
+                      className="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
+                    >
+                      <Check className="h-4 w-4 shrink-0 text-emerald-600" />
+                      <span className="min-w-0 flex-1">
+                        {pointLabel(point)}
+                        {point === "view" && viewNames ? (
+                          <span className="block text-xs text-muted-foreground">
+                            {viewNames}
+                          </span>
+                        ) : null}
+                      </span>
+                      {link ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 shrink-0 text-xs"
+                          onClick={() => openSettings(link.page)}
+                        >
+                          {t(link.labelKey)}
+                          <ChevronRight className="ml-0.5 h-3.5 w-3.5" />
+                        </Button>
+                      ) : null}
+                    </li>
+                  )
+                })}
+              </ul>
+            </Card>
+          ) : null}
+
+          {skills.length > 0 ? (
+            <Card title={t("skillsTitle")}>
+              <ul className="divide-y">
+                {skills.map((skill) => (
+                  <li key={skill.name} className="py-2 first:pt-0 last:pb-0">
+                    <p className="flex items-center gap-1.5 font-mono text-xs font-medium">
+                      <Sparkles className="h-3.5 w-3.5 text-muted-foreground" />
+                      {skill.name}
+                    </p>
+                    {skill.description ? (
+                      <p
+                        className="mt-0.5 line-clamp-2 pl-5 text-xs text-muted-foreground"
+                        title={skill.description}
+                      >
+                        {skill.description}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+
+          {permissions.length > 0 ? (
+            <Card title={t("permissions.title")}>
+              <ul className="divide-y">
+                {permissions.map((perm) => (
+                  <li
+                    key={perm}
+                    className="flex items-center gap-2 py-1.5 text-xs first:pt-0 last:pb-0"
+                  >
+                    <Shield className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1" title={perm}>
+                      {perm in PERMISSION_LABEL_KEYS
+                        ? t(
+                            `permissions.${PERMISSION_LABEL_KEYS[perm as keyof typeof PERMISSION_LABEL_KEYS]}`
+                          )
+                        : perm}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+
+          {showHub ? (
             <Card
               title={t("hubTitle")}
               action={
@@ -338,7 +450,7 @@ export function PluginDetailView({
                 </div>
               }
             >
-              <p className="text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 {hub
                   ? t("hubVersion", { version: hub.version ?? "-" })
                   : t("hubMissing")}
@@ -358,176 +470,6 @@ export function PluginDetailView({
             </Card>
           ) : null}
 
-          {isAgent ? (
-            <Card
-              title={t("launchTitle")}
-              action={
-                <Button
-                  size="sm"
-                  disabled={!enabled}
-                  onClick={() => openLaunchShelf(id)}
-                >
-                  <Rocket className="mr-1.5 h-3.5 w-3.5" />
-                  {t("openLaunchbar")}
-                </Button>
-              }
-            >
-              {enabled ? null : (
-                <p className="text-muted-foreground">{t("launchDisabled")}</p>
-              )}
-            </Card>
-          ) : null}
-
-          {points.length > 0 ? (
-            <Card title={t("capabilitiesTitle")}>
-              <ul className="divide-y">
-                {points.map((point) => {
-                  const link = POINT_LINKS[point]
-                  return (
-                    <li
-                      key={point}
-                      className="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
-                    >
-                      <Check className="h-4 w-4 shrink-0 text-emerald-600" />
-                      <span className="min-w-0 flex-1">
-                        {pointLabel(point)}
-                      </span>
-                      {point === "settings" ? (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 shrink-0 text-xs"
-                          onClick={() => setActiveTab("config")}
-                        >
-                          {t("tabConfig")}
-                          <ChevronRight className="ml-0.5 h-3.5 w-3.5" />
-                        </Button>
-                      ) : link ? (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 shrink-0 text-xs"
-                          onClick={() => openSettings(link.page)}
-                        >
-                          {t(link.labelKey)}
-                          <ChevronRight className="ml-0.5 h-3.5 w-3.5" />
-                        </Button>
-                      ) : null}
-                    </li>
-                  )
-                })}
-              </ul>
-            </Card>
-          ) : null}
-
-          {views.length > 0 ? (
-            <Card title={t("viewsTitle")}>
-              <ul className="divide-y">
-                {views.map((view) => (
-                  <li
-                    key={view.id}
-                    className="flex items-center gap-2.5 py-2 first:pt-0 last:pb-0"
-                  >
-                    <LayoutPanelLeft className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate font-medium">
-                      {resolveLocalized(view.title, locale) || view.id}
-                    </span>
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {view.id}
-                    </Badge>
-                    <Badge variant="secondary" className="text-[11px]">
-                      {view.location === "sidebar"
-                        ? t("viewSidebar")
-                        : t("viewTab")}
-                    </Badge>
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          ) : null}
-
-          {editors.length > 0 ? (
-            <Card title={t("editorsTitle")}>
-              <ul className="divide-y">
-                {editors.map((editor) => (
-                  <li
-                    key={editor.id}
-                    className="flex flex-wrap items-center gap-2 py-2 first:pt-0 last:pb-0"
-                  >
-                    <FileCode2 className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    <span className="font-medium">
-                      {resolveLocalized(editor.title, locale) || editor.id}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {editor.suffixes.map((suffix) => (
-                        <Badge
-                          key={suffix}
-                          variant="outline"
-                          className="font-mono text-[11px]"
-                        >
-                          {suffix}
-                        </Badge>
-                      ))}
-                    </div>
-                    {editor.embed ? (
-                      <Badge
-                        variant="secondary"
-                        className="ml-auto text-[11px]"
-                      >
-                        {t("editorEmbedBadge")}
-                      </Badge>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          ) : null}
-
-          {skills.length > 0 ? (
-            <Card title={t("skillsTitle")}>
-              <ul className="divide-y">
-                {skills.map((skill) => (
-                  <li key={skill.name} className="py-2 first:pt-0 last:pb-0">
-                    <p className="flex items-center gap-1.5 font-mono text-xs font-medium">
-                      <Sparkles className="h-3.5 w-3.5 text-muted-foreground" />
-                      {skill.name}
-                    </p>
-                    {skill.description ? (
-                      <p className="mt-0.5 pl-5 text-xs text-muted-foreground">
-                        {skill.description}
-                      </p>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          ) : null}
-
-          {permissions.length > 0 ? (
-            <Card title={t("permissions.title")}>
-              <ul className="divide-y">
-                {permissions.map((perm) => (
-                  <li
-                    key={perm}
-                    className="flex items-center gap-2 py-1.5 text-xs first:pt-0 last:pb-0"
-                  >
-                    <Shield className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {perm}
-                    </Badge>
-                    <span className="min-w-0 flex-1 text-muted-foreground">
-                      {perm in PERMISSION_LABEL_KEYS
-                        ? t(
-                            `permissions.${PERMISSION_LABEL_KEYS[perm as keyof typeof PERMISSION_LABEL_KEYS]}`
-                          )
-                        : perm}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          ) : null}
-
           {empty ? (
             <p className="text-sm text-muted-foreground">
               {t("providesNothing")}
@@ -535,30 +477,23 @@ export function PluginDetailView({
           ) : null}
         </TabsContent>
 
-        <TabsContent
-          value="config"
-          className="min-h-0 flex-1 overflow-auto p-4"
-        >
-          <PluginConfigTab detail={detail} />
-        </TabsContent>
+        {hasConfig ? (
+          <TabsContent
+            value="config"
+            className="min-h-0 flex-1 overflow-auto p-4"
+          >
+            <PluginConfigTab detail={detail} />
+          </TabsContent>
+        ) : null}
 
         {detail.usage ? (
           <TabsContent
             value="agent"
             className="min-h-0 flex-1 overflow-auto p-4"
           >
-            <p className="mb-3 text-xs text-muted-foreground">
-              {isAgent
-                ? t("agentGuideAgent")
-                : enabled
-                  ? t("agentGuideOn", { id })
-                  : t("agentGuideOff")}
-            </p>
-            <div className="rounded-lg border p-4">
-              <MessageResponse className="text-sm">
-                {detail.usage}
-              </MessageResponse>
-            </div>
+            <MessageResponse className="text-sm">
+              {detail.usage}
+            </MessageResponse>
           </TabsContent>
         ) : null}
 
@@ -576,33 +511,41 @@ export function PluginDetailView({
             </div>
           ) : null}
 
-          {source || rev ? (
-            <Card title={t("sourceInfoTitle")}>
-              <dl className="space-y-1.5 text-xs">
-                {source ? (
-                  <div className="flex items-start gap-2">
-                    <dt className="w-20 shrink-0 text-muted-foreground">
-                      {t("sourceLabel")}
-                    </dt>
-                    <dd className="min-w-0 flex-1 break-all font-mono">
-                      {source}
-                    </dd>
-                  </div>
-                ) : null}
-                {rev ? (
-                  <div className="flex items-center gap-2">
-                    <dt className="w-20 shrink-0 text-muted-foreground">
-                      {t("revLabel")}
-                    </dt>
-                    <dd className="flex items-center gap-1 font-mono">
-                      <GitBranch className="h-3 w-3 text-muted-foreground" />
-                      {rev.slice(0, 12)}
-                    </dd>
-                  </div>
-                ) : null}
-              </dl>
-            </Card>
-          ) : null}
+          <Card title={t("sourceInfoTitle")}>
+            <dl className="space-y-1.5 text-xs">
+              <div className="flex items-start gap-2">
+                <dt className="w-20 shrink-0 text-muted-foreground">ID</dt>
+                <dd className="min-w-0 flex-1 break-all font-mono">{id}</dd>
+              </div>
+              {enginesBerth ? (
+                <div className="flex items-start gap-2">
+                  <dt className="w-20 shrink-0 text-muted-foreground">Berth</dt>
+                  <dd className="min-w-0 flex-1 font-mono">{enginesBerth}</dd>
+                </div>
+              ) : null}
+              {source ? (
+                <div className="flex items-start gap-2">
+                  <dt className="w-20 shrink-0 text-muted-foreground">
+                    {t("sourceLabel")}
+                  </dt>
+                  <dd className="min-w-0 flex-1 break-all font-mono">
+                    {source}
+                  </dd>
+                </div>
+              ) : null}
+              {rev ? (
+                <div className="flex items-center gap-2">
+                  <dt className="w-20 shrink-0 text-muted-foreground">
+                    {t("revLabel")}
+                  </dt>
+                  <dd className="flex items-center gap-1 font-mono">
+                    <GitBranch className="h-3 w-3 text-muted-foreground" />
+                    {rev.slice(0, 12)}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+          </Card>
 
           {onDevice ? (
             <Card title={t("packageDir")}>
@@ -653,23 +596,25 @@ export function PluginDetailView({
             </Card>
           ) : null}
 
-          {editable ? (
-            <Card title={t("dangerTitle")}>
-              <div className="flex items-center gap-3">
-                <p className="flex-1 text-xs text-muted-foreground">
-                  {t(hub?.managed ? "removeSharedBody" : "removeBody")}
-                </p>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-7 shrink-0 text-destructive hover:text-destructive"
-                  onClick={onRemove}
-                >
-                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                  {t("remove")}
-                </Button>
-              </div>
-            </Card>
+          {onDevice ? (
+            <PluginStorageCard
+              key={id}
+              pluginId={id}
+              initialDirectory={detail.stateDirectory}
+              initialFiles={detail.stateFiles}
+            />
+          ) : null}
+
+          {editable && !fromSource ? (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-destructive hover:text-destructive"
+              onClick={onRemove}
+            >
+              <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+              {t("dangerTitle")}
+            </Button>
           ) : null}
         </TabsContent>
       </Tabs>

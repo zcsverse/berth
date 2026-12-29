@@ -517,7 +517,7 @@ mod tests {
         assert!(refused.iter().all(|reply| reply["error"].is_object()), "{refused:?}");
     }
 
-    /// 每个会话都要付的部分：加新参数、新说明前先想能不能放到调用结果、报错或 skill 里。精简前是 15300 字。
+    /// 每个会话都要付的部分：加新参数、新说明前先想能不能放到调用结果、报错或 skill 里。最初是 15300 字。
     #[test]
     fn the_always_loaded_part_stays_small() {
         // 不算随用户目录变的部分（内置 skill 的路径、用户的要求）。
@@ -534,7 +534,7 @@ mod tests {
             None => std::env::remove_var("BERTH_HOME"),
         }
         let size: usize = tools.iter().map(|tool| tool.to_string().chars().count()).sum();
-        assert!(size + INSTRUCTIONS.len() < 8_700, "{size}");
+        assert!(size + INSTRUCTIONS.len() < 5_600, "{size}");
     }
 
     /// 用户的要求进每个会话，按主题附在对应说明后面，并能换掉工具说明；内置文件不用改。
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(described(&after.0, "berth_office"), "My words.\n\nMore.");
         assert_eq!(described(&after.0, "berth_browser"), described(&before.0, "berth_browser"));
         // 空的一节不会把说明清空；`instructions` 到不了模型的客户端从这里知道有用户的要求。
-        assert!(described(&after.0, "berth_list").starts_with("Start here") && described(&after.0, "berth_list").contains(&own));
+        assert!(described(&after.0, "berth_list").starts_with("查看用户") && described(&after.0, "berth_list").contains(&own));
         let doctor = doctor["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(doctor.trim_end().ends_with("Reports in English.") && doctor.contains("以这里为准"), "{doctor}");
         assert!(first.contains(&own), "{first}");

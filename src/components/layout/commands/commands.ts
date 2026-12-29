@@ -11,7 +11,7 @@ export const WORKSPACE_COMMANDS = [
   { id: "open_git", group: "views", key: "g" },
   { id: "open_berth_tasks", group: "views", key: "t" },
   { id: "open_group", group: "views", key: "m" },
-  { id: "open_memory", group: "views", key: "k" },
+  { id: "search_todos", group: "views", key: "k" },
   { id: "toggle_search", group: "views", key: "/" },
   { id: "toggle_sidebar", group: "workspace", key: "b" },
   { id: "toggle_aux_panel", group: "workspace", key: "a" },

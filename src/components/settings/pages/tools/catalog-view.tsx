@@ -31,15 +31,17 @@ import {
   type ToolCatalogEntry,
 } from "@/lib/transport/tool-assets"
 import { cn } from "@/lib/utils"
-import { PluginIcon } from "./shared"
+import { useToolsSettingsStore } from "@/stores/tools-settings-store"
+import { isNewerVersion, PluginIcon } from "./shared"
 
 /** 插件仓库：支持官方与自定义多仓库聚合浏览、仓库增删启停，以及按 Git URL 直接安装。 */
 export function CatalogView({
+  tools,
   onRepositoriesChange,
   onInstalled,
   onOpen,
 }: {
-  repositories?: PluginRepository[]
+  tools: ToolAssetSummary[]
   onRepositoriesChange?: (repos: PluginRepository[]) => void
   onInstalled: (tools: ToolAssetSummary[]) => void
   onOpen: (id: string) => void
@@ -94,6 +96,10 @@ export function CatalogView({
           repositories: repos,
           plugins: response.plugins,
         })
+        // 只看一个仓库时没有其余仓库的版本，不拿它当全部
+        if (!repositoryId) {
+          useToolsSettingsStore.getState().setLatestPlugins(response.plugins)
+        }
         onRepositoriesChange?.(
           repos.map(({ id, name, url, enabled, builtin }) => ({
             id,
@@ -255,6 +261,10 @@ export function CatalogView({
     }
   }
 
+  const fromSource = useMemo(
+    () => new Set(tools.filter((tool) => tool.fromSource).map(({ id }) => id)),
+    [tools]
+  )
   const repos = useMemo(() => catalog?.repositories ?? [], [catalog])
   const enabledRepos = useMemo(
     () => repos.filter((repo) => repo.enabled),
@@ -581,7 +591,9 @@ export function CatalogView({
                 ) : null}
                 <div className="mt-3 flex justify-end">
                   {entry.installed &&
-                  entry.installedVersion !== entry.version ? (
+                  !sourceMismatch &&
+                  !fromSource.has(entry.id) &&
+                  isNewerVersion(entry.version, entry.installedVersion) ? (
                     <Button
                       size="sm"
                       className="h-7"

@@ -1,14 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { useTranslations } from "next-intl"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useFormatter, useNow, useTranslations } from "next-intl"
 import {
   Bot,
   Ellipsis,
-  Folder,
   Pencil,
   Plus,
-  Square,
+  Settings,
   Trash2,
   Users,
 } from "lucide-react"
@@ -24,54 +23,33 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { findAgentProfile, useAgentProfiles } from "@/hooks/use-agent-profiles"
 import {
-  controlGlobalMember,
   createGlobalThread,
   deleteGlobalThread,
   listGlobalThreads,
   renameGlobalThread,
-  type ExpertRuntimeEntry,
+  threadExpertId,
   type GlobalThreadStatus,
   type GlobalThreadSummary,
 } from "@/lib/agent/berth-group"
 import { GLOBAL_THREADS_TOPIC, useDataReload } from "@/lib/data-watch"
 import { buildThreadTabId } from "@/lib/files/file-workspace-tab"
 import { toast } from "@/lib/notify"
-import { cn } from "@/lib/utils"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { cn, isImeKey } from "@/lib/utils"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
-import { RuntimeSourceBadge } from "./expert-settings"
-import { ExpertNewButton, useGlobalExpertRuntimes } from "./group-experts"
+import { useGlobalExpertRuntimes } from "./expert-runtime-store"
+import { ExpertDefaultsButton, ExpertNewButton } from "./group-experts"
 import type { MemberStatus } from "./group-model"
 import { MemberAvatar, MemberDot } from "./member-avatar"
 import {
-  buildExpertThreadName,
   closeThreadTab,
-  expertIdFromThreadName,
   openExpertTab,
   openThreadTab,
+  startExpertThread,
   updateThreadTabTitle,
 } from "./thread-workspace-tabs"
 
 type SidebarGroupTab = "experts" | "groups"
-
-function pathBasename(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, "")
-  const parts = trimmed.split(/[\\/]/)
-  return parts[parts.length - 1] || path
-}
-
-/** 判断一条全局线程是否归属指定专家。 */
-function isThreadOfExpert(
-  thread: GlobalThreadSummary,
-  expertId: string
-): boolean {
-  return (
-    thread.expert === expertId ||
-    expertIdFromThreadName(thread.name) === expertId
-  )
-}
 
 /** 将全局线程状态映射为成员状态点类型。 */
 function threadStatusToMemberStatus(
@@ -82,38 +60,37 @@ function threadStatusToMemberStatus(
   return null
 }
 
-/** 汇总某位专家在所有专属线程中的最高优先级实时状态。 */
-function aggregateExpertStatus(
-  threads: readonly GlobalThreadSummary[],
-  expertId: string
-): {
-  status: GlobalThreadStatus
-  runningThread: GlobalThreadSummary | null
-  latestThread: GlobalThreadSummary | null
-} {
-  const mine = threads
-    .filter((t) => isThreadOfExpert(t, expertId))
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-  const latestThread = mine[0] ?? null
-  const permissionThread = mine.find((t) => t.status === "permission")
-  if (permissionThread) {
-    return { status: "permission", runningThread: null, latestThread }
-  }
-  const runningThread = mine.find((t) => t.status === "running") ?? null
-  if (runningThread) {
-    return { status: "running", runningThread, latestThread }
-  }
-  const errorThread = mine.find((t) => t.status === "error")
-  if (errorThread) {
-    return { status: "error", runningThread: null, latestThread }
-  }
-  return { status: "idle", runningThread: null, latestThread }
+const STATUS_RANK: Record<GlobalThreadStatus, number> = {
+  permission: 3,
+  running: 2,
+  error: 1,
+  idle: 0,
 }
 
+/** 一位专家说过话的对话里最近的一条，以及所有对话中最该让人看到的状态。 */
+function expertActivity(
+  threads: readonly GlobalThreadSummary[],
+  expertId: string
+) {
+  const mine = threads
+    .filter((item) => item.updatedAt && threadExpertId(item) === expertId)
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+  const top = mine.reduce<GlobalThreadSummary | null>(
+    (best, item) =>
+      !best || STATUS_RANK[item.status] > STATUS_RANK[best.status]
+        ? item
+        : best,
+    null
+  )
+  return { latest: mine[0] ?? null, top, status: top?.status ?? "idle" }
+}
+
+const ROW_BUTTON =
+  "rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+
 /**
- * 侧栏「专家」Tab（默认视图）：
- * 复用 Berth 原有精致头像、搜索框、文件列表行与行菜单，无项目强依赖；
- * 点击专家直达其最近活跃会话（无则按默认目录自动新建并打开）。
+ * 侧栏「专家」：聊过的按最近活跃排在前面，其余只列名字。
+ * 点一下在辅助面板接着上次的对话（没有就新开）；等审批的先打开那一条。
  */
 function GlobalExpertsTab({
   threads,
@@ -122,115 +99,128 @@ function GlobalExpertsTab({
   threads: readonly GlobalThreadSummary[]
   onReloadThreads: () => Promise<void>
 }) {
-  const t = useTranslations("BerthTasks.group.members")
-  const tThreads = useTranslations("BerthTasks.threads")
+  const t = useTranslations("BerthTasks.threads")
   const tGroup = useTranslations("BerthTasks.group")
+  const formatter = useFormatter()
+  const now = useNow({ updateInterval: 60_000 })
   const { entries } = useGlobalExpertRuntimes()
-  const { agents } = useAgentProfiles(0)
-  const allFolders = useAppWorkspaceStore((state) => state.allFolders)
-  const activeFileTabId = useWorkspaceFileStore(
-    (state) => state.activeFileTabId
-  )
-  const activeTab = useWorkspaceFileStore((state) =>
-    state.fileTabs.find((tab) => tab.id === state.activeFileTabId)
-  )
-
+  const chatting = useWorkspaceFileStore((state) => {
+    const tab = state.fileTabs.find((item) => item.kind === "expert-chat")
+    return tab?.kind === "expert-chat" ? tab.expertId : null
+  })
   const [query, setQuery] = useState("")
-  const [openingId, setOpeningId] = useState<string | null>(null)
+  const opening = useRef(false)
 
-  const resolveInitialCwd = useCallback(
-    (entry: ExpertRuntimeEntry): string | undefined => {
-      const dt = entry.config?.defaultTarget
-      if (!dt || dt.kind === "globalDefault") return undefined
-      if (dt.kind === "localPath" && dt.path) return dt.path
-      if (dt.kind === "project") {
-        const matched = allFolders.find(
-          (f) => f.kind !== "chat" && f.id > 0 && f.name === dt.name
-        )
-        return matched?.path
-      }
-      return undefined
-    },
-    [allFolders]
-  )
-
-  const startNewThreadForExpert = useCallback(
-    async (entry: ExpertRuntimeEntry) => {
-      if (openingId) return
-      setOpeningId(entry.id)
-      try {
-        const name = buildExpertThreadName(entry.id)
-        const cwd = resolveInitialCwd(entry)
-        const response = await createGlobalThread(
-          name,
-          entry.name || entry.id,
-          cwd
-        )
-        if (!response.ok) {
-          toast.error(response.error.message)
-          return
-        }
-        openThreadTab(
-          response.result.name,
-          response.result.title || entry.name || entry.id,
-          entry.id
-        )
-        await onReloadThreads()
-      } finally {
-        setOpeningId(null)
-      }
-    },
-    [onReloadThreads, openingId, resolveInitialCwd]
-  )
-
-  const handleClickExpert = useCallback(
-    async (entry: ExpertRuntimeEntry) => {
-      const { latestThread } = aggregateExpertStatus(threads, entry.id)
-      if (latestThread) {
-        openThreadTab(
-          latestThread.name,
-          latestThread.title || entry.name || entry.id,
-          entry.id
-        )
-        return
-      }
-      await startNewThreadForExpert(entry)
-    },
-    [startNewThreadForExpert, threads]
-  )
-
-  const handleStopExpert = useCallback(
-    async (entry: ExpertRuntimeEntry, thread: GlobalThreadSummary) => {
-      const res = await controlGlobalMember(thread.name, entry.id, "stop")
-      if (!res.ok) toast.error(res.error.message)
+  const startNew = async (expertId: string) => {
+    if (opening.current) return
+    opening.current = true
+    try {
+      await startExpertThread(expertId)
       await onReloadThreads()
-    },
-    [onReloadThreads]
-  )
+    } finally {
+      opening.current = false
+    }
+  }
 
-  const subtitleOf = useCallback(
-    (entry: ExpertRuntimeEntry) => {
-      const cfg = entry.config
-      if (!cfg?.agent) return t("noAgent")
-      const agentName = findAgentProfile(agents, cfg.agent)?.name ?? cfg.agent
-      return [agentName, cfg.model].filter(Boolean).join(" · ")
-    },
-    [agents, t]
-  )
-
-  const filtered = useMemo(() => {
-    const keyword = query.trim().toLowerCase()
-    if (!keyword) return entries
-    return entries.filter((entry) =>
-      `${entry.name} ${entry.id} ${subtitleOf(entry)}`
-        .toLowerCase()
-        .includes(keyword)
+  const keyword = query.trim().toLowerCase()
+  const rows = entries
+    .filter((entry) =>
+      `${entry.name} ${entry.id}`.toLowerCase().includes(keyword)
     )
-  }, [entries, query, subtitleOf])
+    .map((entry) => ({ entry, ...expertActivity(threads, entry.id) }))
+  const recent = rows
+    .filter((row) => row.latest)
+    .sort((a, b) => (b.latest?.updatedAt ?? 0) - (a.latest?.updatedAt ?? 0))
+  const others = rows.filter((row) => !row.latest)
+
+  const renderRow = ({ entry, latest, top, status }: (typeof rows)[number]) => {
+    const dot = threadStatusToMemberStatus(status)
+    const name = entry.name || entry.id
+    const open = status === "permission" ? top : latest
+    return (
+      <li
+        key={entry.id}
+        className={cn(
+          "group flex items-center gap-2 rounded-md px-2 text-xs transition-colors hover:bg-accent/60",
+          chatting === entry.id && "bg-accent text-accent-foreground"
+        )}
+      >
+        <button
+          type="button"
+          aria-label={name}
+          onClick={() =>
+            open
+              ? openThreadTab(open.name, open.title, entry.id)
+              : void startNew(entry.id)
+          }
+          className="flex min-h-8 min-w-0 flex-1 items-center gap-2.5 py-1 text-left"
+        >
+          <span className="relative shrink-0 text-muted-foreground">
+            <MemberAvatar name={entry.id} />
+            {dot ? (
+              <MemberDot
+                status={dot}
+                className="absolute -right-1 -bottom-0.5 size-2 ring-2 ring-background"
+              />
+            ) : null}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate font-medium">{name}</span>
+            {latest ? (
+              <span className="block truncate text-[11px] text-muted-foreground">
+                {latest.title || latest.lastText}
+              </span>
+            ) : null}
+          </span>
+          {latest?.updatedAt ? (
+            <span
+              className={cn(
+                "shrink-0 text-[11px] text-muted-foreground group-focus-within:hidden group-hover:hidden",
+                status === "permission" && "text-warning"
+              )}
+            >
+              {status === "idle"
+                ? formatter.relativeTime(new Date(latest.updatedAt), now)
+                : t(`status.${status}`)}
+            </span>
+          ) : null}
+        </button>
+        <span className="hidden shrink-0 items-center group-focus-within:flex group-hover:flex">
+          <button
+            type="button"
+            aria-label={t("newSession")}
+            title={t("newSession")}
+            onClick={() => void startNew(entry.id)}
+            className={ROW_BUTTON}
+          >
+            <Plus aria-hidden="true" className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("configureExpert")}
+            title={t("configureExpert")}
+            onClick={() => openExpertTab(entry.id, name)}
+            className={ROW_BUTTON}
+          >
+            <Settings aria-hidden="true" className="size-3.5" />
+          </button>
+        </span>
+      </li>
+    )
+  }
+
+  const section = (label: string, items: typeof rows) =>
+    items.length > 0 ? (
+      <section className="mb-2">
+        <h3 className="px-2 py-1 text-[11px] text-muted-foreground">{label}</h3>
+        <ul className="space-y-px">{items.map(renderRow)}</ul>
+      </section>
+    ) : null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <SidebarHeaderActions>
+        <ExpertDefaultsButton />
         <ExpertNewButton />
       </SidebarHeaderActions>
 
@@ -247,119 +237,8 @@ function GlobalExpertsTab({
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-auto px-1.5 py-2">
-        {filtered.length > 0 ? (
-          <ul className="space-y-0.5">
-            {filtered.map((entry) => {
-              const { status, runningThread } = aggregateExpertStatus(
-                threads,
-                entry.id
-              )
-              const dotStatus = threadStatusToMemberStatus(status)
-              const isSelected =
-                (activeTab?.kind === "thread" &&
-                  (activeTab.expertId === entry.id ||
-                    expertIdFromThreadName(activeTab.threadName) ===
-                      entry.id)) ||
-                activeFileTabId === `expert:${entry.id}`
-              const displayName = entry.name || entry.id
-
-              return (
-                <li
-                  key={entry.id}
-                  className={cn(
-                    "group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-accent/60",
-                    isSelected && "bg-accent text-accent-foreground"
-                  )}
-                >
-                  <button
-                    type="button"
-                    disabled={openingId === entry.id}
-                    onClick={() => void handleClickExpert(entry)}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  >
-                    <div className="relative shrink-0">
-                      <MemberAvatar
-                        name={entry.id}
-                        agent={entry.config?.agent ?? null}
-                        className="size-7"
-                      />
-                      {dotStatus ? (
-                        <MemberDot
-                          status={dotStatus}
-                          className="absolute -right-0.5 -bottom-0.5 size-2 ring-2 ring-background"
-                        />
-                      ) : null}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-medium text-foreground">
-                          {displayName}
-                        </span>
-                        {entry.source === "local" ? (
-                          <RuntimeSourceBadge source="local" />
-                        ) : null}
-                      </div>
-                      <div className="truncate text-[11px] text-muted-foreground">
-                        {subtitleOf(entry)}
-                      </div>
-                    </div>
-                  </button>
-
-                  {runningThread ? (
-                    <button
-                      type="button"
-                      aria-label={tGroup("acp.stop")}
-                      title={tGroup("acp.stop")}
-                      onClick={() =>
-                        void handleStopExpert(entry, runningThread)
-                      }
-                      className="hidden shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive group-hover:inline-flex"
-                    >
-                      <Square
-                        aria-hidden="true"
-                        className="size-3 fill-current"
-                      />
-                    </button>
-                  ) : null}
-
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <button
-                        type="button"
-                        aria-label={tThreads("actions")}
-                        className="hidden shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground group-hover:inline-flex"
-                      >
-                        <Ellipsis aria-hidden="true" className="size-3.5" />
-                      </button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        onSelect={() => void startNewThreadForExpert(entry)}
-                      >
-                        {tThreads("newSession")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onSelect={() => openExpertTab(entry.id, displayName)}
-                      >
-                        {t("editExpert")}
-                      </DropdownMenuItem>
-                      {runningThread ? (
-                        <DropdownMenuItem
-                          className="text-destructive"
-                          onSelect={() =>
-                            void handleStopExpert(entry, runningThread)
-                          }
-                        >
-                          {tGroup("acp.stop")}
-                        </DropdownMenuItem>
-                      ) : null}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </li>
-              )
-            })}
-          </ul>
-        ) : null}
+        {section(t("recent"), recent)}
+        {section(t("otherExperts"), others)}
       </div>
     </div>
   )
@@ -379,11 +258,16 @@ function GlobalGroupsTab({
   const [renamingName, setRenamingName] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState("")
 
-  // 仅列出非单专家专属的全局多 Agent 群组
+  const { entries } = useGlobalExpertRuntimes()
+  const memberNames = (item: GlobalThreadSummary) =>
+    item.members
+      .map((id) => entries.find((entry) => entry.id === id)?.name || id)
+      .join(t("listSeparator"))
+
   const groups = useMemo(
     () =>
       threads
-        .filter((item) => !item.expert && !expertIdFromThreadName(item.name))
+        .filter((item) => !threadExpertId(item))
         .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
     [threads]
   )
@@ -403,8 +287,7 @@ function GlobalGroupsTab({
       }
       openThreadTab(
         response.result.name,
-        response.result.title || t("newGroup"),
-        null
+        response.result.title || t("newGroup")
       )
       await onReloadThreads()
     } finally {
@@ -459,15 +342,23 @@ function GlobalGroupsTab({
                 <li
                   key={item.name}
                   className={cn(
-                    "group flex min-h-7 items-center gap-2 rounded-md px-2 py-1 text-xs transition-colors hover:bg-accent/60",
+                    "group flex min-h-8 items-center gap-2.5 rounded-md px-2 py-1 text-xs transition-colors hover:bg-accent/60",
                     selected && "bg-accent text-accent-foreground"
                   )}
                 >
-                  {dotStatus ? (
-                    <MemberDot status={dotStatus} className="size-2 shrink-0" />
-                  ) : (
-                    <span className="size-2 shrink-0 rounded-full bg-muted-foreground/30" />
-                  )}
+                  <span className="relative shrink-0 text-muted-foreground">
+                    <Users
+                      aria-hidden="true"
+                      strokeWidth={1.75}
+                      className="size-4"
+                    />
+                    {dotStatus ? (
+                      <MemberDot
+                        status={dotStatus}
+                        className="absolute -right-1 -bottom-0.5 size-2 ring-2 ring-background"
+                      />
+                    ) : null}
+                  </span>
 
                   {isRenaming ? (
                     <input
@@ -480,10 +371,7 @@ function GlobalGroupsTab({
                       onKeyDown={(event) => {
                         if (event.key === "Escape") {
                           setRenamingName(null)
-                        } else if (
-                          event.key === "Enter" &&
-                          !event.nativeEvent.isComposing
-                        ) {
+                        } else if (event.key === "Enter" && !isImeKey(event)) {
                           event.preventDefault()
                           void commitRename(item)
                         }
@@ -493,19 +381,19 @@ function GlobalGroupsTab({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => openThreadTab(item.name, title, null)}
-                      className="min-w-0 flex-1 truncate text-left"
+                      onClick={() => openThreadTab(item.name, title)}
+                      className="min-w-0 flex-1 text-left"
                     >
-                      {title}
+                      <span className="block truncate font-medium">
+                        {title}
+                      </span>
+                      {item.members.length > 0 ? (
+                        <span className="block truncate text-[11px] text-muted-foreground">
+                          {memberNames(item)}
+                        </span>
+                      ) : null}
                     </button>
                   )}
-
-                  {!isRenaming && item.cwd ? (
-                    <span className="inline-flex max-w-20 shrink-0 items-center gap-0.5 truncate font-mono text-[10px] text-muted-foreground group-hover:hidden">
-                      <Folder aria-hidden="true" className="size-2.5" />
-                      {pathBasename(item.cwd)}
-                    </span>
-                  ) : null}
 
                   {!isRenaming ? (
                     <DropdownMenu>
@@ -550,7 +438,7 @@ function GlobalGroupsTab({
 
 /**
  * 侧栏统一入口（仅 2 个 Tab）：
- * - `[ 专家 ]`（默认）：全局专家列表，无项目强依赖，点击直达该专家最近活跃会话（无则自动新建）。
+ * - `[ 专家 ]`（默认）：专家列表，点击在辅助面板打开最近的对话（没有就新开）。
  * - `[ 群组 ]`：全局多 Agent 群组，新建、改名、删除都在这里。
  */
 export function GroupMembersPanel({

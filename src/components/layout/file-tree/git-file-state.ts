@@ -54,16 +54,13 @@ export function gitDirStatuses(
   return new Map([...ranks].map(([dir, rank]) => [dir, DIR_STATUS[rank]]))
 }
 
-// 语义色往正文色靠一点：在选中行的底色上也要有 4.5 的对比度，又要和普通文件名分得开；红色本身偏亮，多靠一些。
 const STATE_CLASS: Record<GitFileState, string> = {
-  untracked: "text-[color-mix(in_oklab,var(--success)_90%,var(--foreground))]",
-  staged: "text-[color-mix(in_oklab,var(--success)_90%,var(--foreground))]",
-  modified: "text-[color-mix(in_oklab,var(--warning)_90%,var(--foreground))]",
-  renamed: "text-[color-mix(in_oklab,var(--info)_90%,var(--foreground))]",
-  deleted:
-    "text-[color-mix(in_oklab,var(--destructive)_75%,var(--foreground))]",
-  conflicted:
-    "text-[color-mix(in_oklab,var(--destructive)_75%,var(--foreground))]",
+  untracked: "text-git-added",
+  staged: "text-git-added",
+  modified: "text-git-modified",
+  renamed: "text-git-renamed",
+  deleted: "text-git-deleted",
+  conflicted: "text-git-deleted",
 }
 
 export function getGitFileDecoration(

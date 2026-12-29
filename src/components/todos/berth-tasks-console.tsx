@@ -1,55 +1,57 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   AlertCircle,
-  CalendarClock,
+  CalendarDays,
   Check,
-  ChevronDown,
-  ChevronRight,
   Clock,
-  List,
   Loader2,
-  Sun,
+  Search,
   X,
 } from "lucide-react"
-import { SidebarHeaderTabs } from "@/components/layout/sidebar/sidebar-header"
-import { PERSONAL_TODOS_TOPIC, useDataReload } from "@/lib/data-watch"
-import { buildTodoTabId } from "@/lib/files/file-workspace-tab"
+import {
+  SidebarHeaderActions,
+  SidebarHeaderButton,
+} from "@/components/layout/sidebar/sidebar-header"
+import {
+  buildTodoTabId,
+  TODO_CALENDAR_TAB_ID,
+} from "@/lib/files/file-workspace-tab"
 import { toast } from "@/lib/notify"
 import {
   addPersonalTodo,
-  listPersonalTodos,
   localDay,
   notifyPersonalTodosChanged,
   offsetDay,
   removePersonalTodo,
-  subscribePersonalTodosChanged,
   updatePersonalTodo,
   type PersonalTodo,
-  type PersonalTodoList,
-  type TodoView,
 } from "@/lib/todos/personal-todos"
 import {
-  groupAllTodos,
-  groupScheduledTodos,
+  effectiveTargetDate,
+  groupForDay,
   isRecurringSchedule,
+  searchTodos,
 } from "@/lib/todos/todo-grouping"
-import {
-  hasTextLibrary,
-  subscribeHubSyncCatalogSynced,
-  subscribeHubSyncChanges,
-  subscribeHubSyncStatus,
-} from "@/lib/transport"
-import { cn } from "@/lib/utils"
+import { cn, isImeKey } from "@/lib/utils"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 import { formatScheduleSummary } from "./todo-editor-tab"
 import {
-  closeAllTodoTabs,
   closeTodoTab,
+  openTodoCalendarTab,
   openTodoTab,
 } from "./todo-workspace-tabs"
+import {
+  TODO_DRAG_TYPE,
+  usePersonalTodos,
+  useTodoCalendarDay,
+  useTodoSearch,
+} from "./use-personal-todos"
+
+const inputClass =
+  "h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/70"
 
 interface BerthTasksConsoleProps {
   className?: string
@@ -57,19 +59,10 @@ interface BerthTasksConsoleProps {
   surfaceActive?: boolean
 }
 
-const VIEW_STORAGE_KEY = "berth.todo.view"
-
-function initialView(): TodoView {
-  const saved =
-    typeof localStorage === "undefined"
-      ? null
-      : localStorage.getItem(VIEW_STORAGE_KEY)
-  return saved === "scheduled" || saved === "all" ? saved : "today"
-}
-
 /**
- * 极简统一待办侧栏：
- * 顶栏三视角（今天 / 计划中 / 全部）+ 顶部常驻一行就地输入框 + 文件列表行。
+ * 待办侧栏：一个列表，列出日历里选中那天的事（默认今天）和没有日期、重复的；
+ * 其他日子在中间的日历上看。顶部一行就地新建，排在选中那天。
+ * 搜索时只列找到的待办（含做完的），没输入时不列。
  * 点击任意条目直接在中间工作区以独立可编辑 Tab 打开，全程零弹窗。
  */
 export function BerthTasksConsole({
@@ -77,162 +70,42 @@ export function BerthTasksConsole({
   surfaceActive = true,
 }: BerthTasksConsoleProps) {
   const t = useTranslations("BerthTasks.todo")
-  const [view, setView] = useState<TodoView>(initialView)
-  const [data, setData] = useState<PersonalTodoList | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const { data, error } = usePersonalTodos(surfaceActive)
   const [draftTitle, setDraftTitle] = useState("")
   const [submitting, setSubmitting] = useState(false)
-  const [doneExpanded, setDoneExpanded] = useState(false)
-
-  const requestSeq = useRef(0)
-  const generationRef = useRef<number | undefined>(undefined)
-  const mountedRef = useRef(true)
-  const surfaceActiveRef = useRef(surfaceActive)
-  const inFlightRef = useRef(false)
-  const dirtyRef = useRef(false)
-  const scheduledRef = useRef(false)
-  const pendingViewRef = useRef<TodoView>(view)
-
-  const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-
-  useEffect(() => {
-    surfaceActiveRef.current = surfaceActive
-  }, [surfaceActive])
-
-  const flushLoad = useCallback(async () => {
-    scheduledRef.current = false
-    if (
-      !mountedRef.current ||
-      !surfaceActiveRef.current ||
-      inFlightRef.current
-    ) {
-      return
-    }
-    inFlightRef.current = true
-    try {
-      do {
-        dirtyRef.current = false
-        const targetView = pendingViewRef.current
-        const seq = ++requestSeq.current
-        try {
-          const list = await listPersonalTodos({ view: targetView })
-          if (!mountedRef.current || seq !== requestSeq.current) continue
-          // 请求在途期间若视角已切换，跳过旧视角渲染直接补拉最新视角
-          if (dirtyRef.current && pendingViewRef.current !== targetView) {
-            continue
-          }
-          if (
-            generationRef.current !== undefined &&
-            generationRef.current !== list.generation
-          ) {
-            closeAllTodoTabs()
-          }
-          generationRef.current = list.generation
-          setData(list)
-          setError(null)
-        } catch (cause) {
-          if (!mountedRef.current || seq !== requestSeq.current) continue
-          setError(String((cause as Error)?.message ?? cause))
-        }
-      } while (
-        mountedRef.current &&
-        surfaceActiveRef.current &&
-        dirtyRef.current
-      )
-    } finally {
-      inFlightRef.current = false
-    }
-  }, [])
-
-  // 微任务合并 + in-flight 去重：同一批次多次刷新合并为 1 次，在途期间仅标脏并在结束后补拉 1 次
-  const load = useCallback(
-    (targetView: TodoView = view) => {
-      pendingViewRef.current = targetView
-      if (inFlightRef.current) {
-        dirtyRef.current = true
-        return
-      }
-      if (scheduledRef.current) return
-      scheduledRef.current = true
-      queueMicrotask(() => {
-        void flushLoad()
-      })
-    },
-    [flushLoad, view]
-  )
-
+  // 刚在这里勾掉的先留在原处，点错了能取消；离开侧栏后不再列出
+  const [justDone, setJustDone] = useState<ReadonlySet<string>>(new Set())
   useEffect(() => {
     if (!surfaceActive) return
-    const subs = [
-      subscribeHubSyncChanges((header) => {
-        if (header.kind === "todo") void load()
-      }),
-      subscribeHubSyncCatalogSynced(() => {
-        void load()
-      }),
-      subscribeHubSyncStatus((status) => {
-        if (
-          !hasTextLibrary(status) ||
-          (generationRef.current != null &&
-            generationRef.current !== status.sessionGeneration)
-        ) {
-          closeAllTodoTabs()
-          setData(null)
-        }
-        void load()
-      }),
-      subscribePersonalTodosChanged(() => {
-        void load()
-      }),
-    ]
-    let mounted = true
-    void Promise.allSettled(
-      subs.filter((s): s is Promise<() => void> => typeof s !== "function")
-    ).then(() => {
-      if (mounted) void load()
-    })
-    return () => {
-      mounted = false
-      for (const sub of subs) {
-        if (typeof sub === "function") {
-          sub()
-        } else {
-          void sub.then((stop) => stop()).catch(() => {})
-        }
-      }
-    }
-  }, [load, surfaceActive])
+    return () => setJustDone(new Set())
+  }, [surfaceActive])
+  const selectedDay = useTodoCalendarDay((state) => state.day)
 
-  // Agent 经 MCP 或调度器回写后推送刷新
-  useDataReload(PERSONAL_TODOS_TOPIC, load, surfaceActive)
+  const query = useTodoSearch((state) => state.query)
+  const searching = query !== null
+  const setQuery = (next: string | null) =>
+    useTodoSearch.setState({ query: next })
 
-  const handleChangeView = (next: TodoView) => {
-    setView(next)
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(VIEW_STORAGE_KEY, next)
-    }
-  }
+  const activeFileTabId = useWorkspaceFileStore((s) => s.activeFileTabId)
 
   const today = data?.today ?? localDay()
   const tomorrow = offsetDay(today, 1)
   const readonly = Boolean(data?.readonly)
+
+  const day = selectedDay ?? today
+  const groups = useMemo(
+    () => groupForDay(data?.items ?? [], day, today, justDone),
+    [data?.items, day, today, justDone]
+  )
 
   const handleQuickAdd = async () => {
     const title = draftTitle.trim()
     if (!title || readonly || submitting) return
     setSubmitting(true)
     try {
-      const due = view === "today" || view === "scheduled" ? today : undefined
       const created = await addPersonalTodo({
         title,
-        ...(due ? { due } : {}),
+        due: day,
         generation: data?.generation,
       })
       setDraftTitle("")
@@ -247,6 +120,7 @@ export function BerthTasksConsole({
   const handleToggle = async (todo: PersonalTodo) => {
     if (readonly) return
     const nextStatus = todo.status === "done" ? "open" : "done"
+    if (nextStatus === "done") setJustDone((ids) => new Set(ids).add(todo.id))
     try {
       await updatePersonalTodo({
         id: todo.id,
@@ -274,16 +148,6 @@ export function BerthTasksConsole({
     }
   }
 
-  const items = useMemo(() => data?.items ?? [], [data?.items])
-  const scheduledGroups = useMemo(
-    () => (view === "scheduled" ? groupScheduledTodos(items, today) : null),
-    [items, today, view]
-  )
-  const allGroups = useMemo(
-    () => (view === "all" ? groupAllTodos(items) : null),
-    [items, view]
-  )
-
   const formatDateGroupLabel = (date: string): string => {
     if (date === today) return t("dueToday")
     if (date === tomorrow) return t("tomorrow")
@@ -296,17 +160,20 @@ export function BerthTasksConsole({
     const overdue = !isDone && todo.due !== null && todo.due < today
     const scheduleText = formatScheduleSummary(todo.schedule, t)
     const runStatus = todo.last_run?.status
-    const dueText = todo.due
-      ? todo.due === today
-        ? t("dueToday")
-        : todo.due === tomorrow
-          ? t("tomorrow")
-          : todo.due.slice(5)
-      : null
+    // 就是标题上那天的不再写一遍；今年的不写年份
+    const dueText =
+      todo.due && (searching || todo.due !== day)
+        ? formatDateGroupLabel(todo.due).replace(`${today.slice(0, 4)}-`, "")
+        : null
 
     return (
       <li
         key={todo.id}
+        draggable={!readonly && !isDone && effectiveTargetDate(todo) !== null}
+        onDragStart={(event) => {
+          event.dataTransfer.setData(TODO_DRAG_TYPE, todo.id)
+          event.dataTransfer.effectAllowed = "move"
+        }}
         className={cn(
           "group flex min-h-7 items-center gap-2 rounded-md px-2 py-1 text-xs transition-colors hover:bg-accent/60",
           isSelected && "bg-accent text-accent-foreground"
@@ -385,20 +252,56 @@ export function BerthTasksConsole({
     )
   }
 
+  const renderSection = (
+    label: string,
+    list: readonly PersonalTodo[],
+    className = "text-muted-foreground"
+  ) =>
+    list.length > 0 ? (
+      <section className="space-y-0.5">
+        <h3 className={cn("px-2 text-[11px] font-medium", className)}>
+          {label}
+        </h3>
+        <ul className="space-y-px">{list.map(renderRow)}</ul>
+      </section>
+    ) : null
+
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col", className)}>
-      <SidebarHeaderTabs<TodoView>
-        tabs={[
-          { id: "today", label: t("today"), icon: Sun },
-          { id: "scheduled", label: t("scheduled"), icon: CalendarClock },
-          { id: "all", label: t("all"), icon: List },
-        ]}
-        value={view}
-        onChange={handleChangeView}
-      />
+      <SidebarHeaderActions>
+        <SidebarHeaderButton
+          icon={searching ? X : Search}
+          label={t(searching ? "closeSearch" : "search")}
+          onClick={() => setQuery(searching ? null : "")}
+        />
+        {searching ? null : (
+          <SidebarHeaderButton
+            icon={CalendarDays}
+            label={t("scheduled")}
+            active={activeFileTabId === TODO_CALENDAR_TAB_ID}
+            onClick={() => openTodoCalendarTab(t("scheduled"))}
+          />
+        )}
+      </SidebarHeaderActions>
 
-      {/* 列表顶部常驻一行就地输入框 */}
-      {!readonly ? (
+      {/* 列表顶部一行：平时就地新建，搜索时输入搜索词 */}
+      {searching ? (
+        <div className="shrink-0 border-b border-border/50 px-2 py-2">
+          <input
+            key="search"
+            type="text"
+            autoFocus
+            value={query}
+            placeholder={t("search")}
+            aria-label={t("search")}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !isImeKey(event)) setQuery(null)
+            }}
+            className={inputClass}
+          />
+        </div>
+      ) : !readonly ? (
         <div className="shrink-0 border-b border-border/50 px-2 py-2">
           <input
             type="text"
@@ -408,12 +311,12 @@ export function BerthTasksConsole({
             disabled={submitting}
             onChange={(event) => setDraftTitle(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !isImeKey(event)) {
                 event.preventDefault()
                 void handleQuickAdd()
               }
             }}
-            className="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/70"
+            className={inputClass}
           />
         </div>
       ) : null}
@@ -423,76 +326,18 @@ export function BerthTasksConsole({
           <div className="px-2 py-1 text-xs text-destructive">{error}</div>
         ) : null}
 
-        {view === "today" && items.length > 0 ? (
-          <ul className="space-y-px">{items.map(renderRow)}</ul>
-        ) : null}
-
-        {view === "scheduled" && scheduledGroups ? (
+        {searching ? (
+          <ul className="space-y-px">
+            {searchTodos(data?.items ?? [], query).map(renderRow)}
+          </ul>
+        ) : (
           <div className="space-y-3">
-            {scheduledGroups.overdue.length > 0 ? (
-              <section className="space-y-0.5">
-                <h3 className="px-2 text-[11px] font-medium text-destructive">
-                  {t("overdue")}
-                </h3>
-                <ul className="space-y-px">
-                  {scheduledGroups.overdue.map(renderRow)}
-                </ul>
-              </section>
-            ) : null}
-
-            {scheduledGroups.byDate.map((group) => (
-              <section key={group.date} className="space-y-0.5">
-                <h3 className="px-2 text-[11px] font-medium text-muted-foreground">
-                  {formatDateGroupLabel(group.date)}
-                </h3>
-                <ul className="space-y-px">{group.items.map(renderRow)}</ul>
-              </section>
-            ))}
-
-            {scheduledGroups.recurring.length > 0 ? (
-              <section className="space-y-0.5">
-                <h3 className="px-2 text-[11px] font-medium text-muted-foreground">
-                  {t("recurring")}
-                </h3>
-                <ul className="space-y-px">
-                  {scheduledGroups.recurring.map(renderRow)}
-                </ul>
-              </section>
-            ) : null}
+            {renderSection(t("overdue"), groups.overdue, "text-destructive")}
+            {renderSection(formatDateGroupLabel(day), groups.day)}
+            {renderSection(t("noDate"), groups.undated)}
+            {renderSection(t("recurring"), groups.recurring)}
           </div>
-        ) : null}
-
-        {view === "all" && allGroups ? (
-          <div className="space-y-3">
-            {allGroups.open.length > 0 ? (
-              <ul className="space-y-px">{allGroups.open.map(renderRow)}</ul>
-            ) : null}
-
-            {allGroups.done.length > 0 ? (
-              <section className="space-y-0.5">
-                <button
-                  type="button"
-                  onClick={() => setDoneExpanded((prev) => !prev)}
-                  className="flex w-full items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                >
-                  {doneExpanded ? (
-                    <ChevronDown aria-hidden="true" className="size-3" />
-                  ) : (
-                    <ChevronRight aria-hidden="true" className="size-3" />
-                  )}
-                  <span>
-                    {t("completed", { count: allGroups.done.length })}
-                  </span>
-                </button>
-                {doneExpanded ? (
-                  <ul className="space-y-px">
-                    {allGroups.done.map(renderRow)}
-                  </ul>
-                ) : null}
-              </section>
-            ) : null}
-          </div>
-        ) : null}
+        )}
       </div>
     </div>
   )

@@ -11,7 +11,12 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useDocumentContext } from "@/contexts/document-context"
 import type { DocumentContextDocument } from "@/contexts/document-context"
 
-import { findPdfPageNumber, readDomExcerpt } from "../capture"
+import {
+  findPdfPageNumber,
+  readDomExcerpt,
+  readSurfaceSelection,
+  SURFACE_SELECTION_EVENT,
+} from "../capture"
 import { useOptionalPointer } from "../provider"
 import type { SourceIdentity, SourceRef, SourceSpan } from "../types"
 
@@ -233,6 +238,11 @@ export function PreviewSelectionLayer({
 
   const syncFromSelection = useCallback(() => {
     if (!enabled) return
+    const owned = readSurfaceSelection(container)
+    if (owned) {
+      report(owned.text, undefined, owned.page)
+      return
+    }
     const text = readDomExcerpt(container)
     if (!text.trim()) {
       pointer?.reportSelection(null)
@@ -291,7 +301,30 @@ export function PreviewSelectionLayer({
       cancelAnimationFrame(frame)
       document.removeEventListener("selectionchange", onSelectionChange)
     }
-  }, [enabled, syncFromSelection])
+  }, [container, enabled, syncFromSelection])
+
+  // 自管选区的查看器：选区不在浏览器里，选完由它通知，菜单在这里弹。
+  const showMenu = pointer?.showMenu
+  useEffect(() => {
+    if (!enabled || !container) return
+    const onSurfaceSelection = (event: Event) => {
+      syncFromSelection()
+      const owned = readSurfaceSelection(container)
+      if (!(event as CustomEvent).detail.committed || !owned?.rect) return
+      const { left, top, right, bottom } = owned.rect
+      showMenu?.(
+        {
+          excerpt: owned.text,
+          editable: false,
+          source: sourceFor(owned.text, undefined, owned.page),
+        },
+        { x: left, y: top, right, bottom }
+      )
+    }
+    container.addEventListener(SURFACE_SELECTION_EVENT, onSurfaceSelection)
+    return () =>
+      container.removeEventListener(SURFACE_SELECTION_EVENT, onSurfaceSelection)
+  }, [container, enabled, showMenu, sourceFor, syncFromSelection])
 
   useEffect(() => {
     if (!enabled) return

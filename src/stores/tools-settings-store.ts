@@ -8,6 +8,7 @@ import { useAgentProfilesStore } from "@/hooks/use-agent-profiles"
 import { toErrorMessage } from "@/lib/app-error"
 import { getTransport } from "@/lib/transport"
 import { randomUUID } from "@/lib/utils"
+import { toolAssets, type ToolCatalogEntry } from "@/lib/transport/tool-assets"
 import type {
   PreviewInstallEvent,
   PreviewToolInfo,
@@ -41,6 +42,14 @@ export const useToolsSettingsStore = create<{
   desiredTab: "overview" | "config" | null
   openToolConfig: (id: string) => void
   consumeDesiredTab: () => "overview" | "config" | null
+  /**
+   * 仓库里各插件的版本，键是来源；一次运行内没查过为 null。来自插件仓库，
+   * 打开仓库页或点「检查更新」时换成新的。
+   */
+  latestPlugins: Record<string, string> | null
+  setLatestPlugins: (entries: ToolCatalogEntry[]) => void
+  /** 读一遍插件仓库（要联网）；返回读不到的仓库的原因。 */
+  checkPlugins: () => Promise<string | null>
   programs: Record<string, ProgramEntry>
   setProgram: (id: string, entry: ProgramEntry) => void
   /** 本地检测（跑一次 `--version`），刷新时重跑。 */
@@ -61,6 +70,26 @@ export const useToolsSettingsStore = create<{
     const tab = get().desiredTab
     if (tab !== null) set({ desiredTab: null })
     return tab
+  },
+  latestPlugins: null,
+  setLatestPlugins: (entries) =>
+    set({
+      latestPlugins: Object.fromEntries(
+        entries.flatMap(({ source, version }) =>
+          version ? [[source, version]] : []
+        )
+      ),
+    }),
+  checkPlugins: async () => {
+    try {
+      const response = await toolAssets({ type: "catalog" })
+      if (response.type !== "catalog") return null
+      get().setLatestPlugins(response.plugins)
+      const failed = response.repositories?.find((repo) => repo.error)
+      return failed ? `${failed.name}: ${failed.error}` : null
+    } catch (cause) {
+      return toErrorMessage(cause)
+    }
   },
   programs: {},
   setProgram: (id, entry) =>

@@ -307,11 +307,14 @@ async function inputArgs(
 
 // ACP 模式（群组）：pi-acp@0.0.34 打包成单文件随插件发（private/acp/），装插件即带上；
 // 它起 pi 时不让加参数，经包装脚本带上。
-// 群组里不接终端状态 hook（运行时直接收发），换成审批扩展：每个工具调用先经 session/request_permission；
-// 另加错误扩展：模型请求失败时把原因作为回答发出。
+// 包里改过几处，换版本时照改（src/test/acp.test.mjs 把关），都是状态提示被当成回答文字推出来的：
+// 扩展的 info 级 `ui.notify`（如 MCP 适配器的「N servers connected」）、自动重试与压缩改推 agent_thought_chunk；
+// error 级的带上 `_meta.berth.error`，运行时记成这一轮失败。
+// 专家对话里不接终端状态 hook（运行时直接收发）；另加错误扩展：模型请求失败时把原因作为回答发出。
+// 工具调用不另设审批：与终端里的 Pi 一致。
 const ACP_EXTENSIONS = {
   drop: "berth-agent-status.ts",
-  add: ["berth-approve.ts", "berth-errors.ts"],
+  add: ["berth-errors.ts"],
 }
 
 /** pi 按工作目录分的会话子目录名（同 pi `getDefaultSessionDirPath`）：`/tmp/a` → `--tmp-a--`。 */
@@ -597,7 +600,6 @@ export default {
       env: { ...env, PI_ACP_PI_COMMAND: wrap },
       // pi-acp 0.0.34 收下 mcpServers 却不交给 pi（S0 实测）
       delegation: false,
-      approvesAllTools: true,
       // pi-acp 的 model 配置项的值是 `<pi provider>/<模型 id>`。
       modelOption: chosen ? chosen.join("/") : undefined,
     }

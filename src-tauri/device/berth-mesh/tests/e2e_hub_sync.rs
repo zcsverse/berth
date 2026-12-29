@@ -82,14 +82,14 @@ async fn sync_full_lifecycle_304_conflict_tombstone_and_no_body_in_changes() {
     let created_note = match client
         .put_item(
             &cred_b,
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "note-1",
             0,
             json!({"title": "架构备忘"}),
             json!({"content": "NOTE_BODY_ONLY_ON_DEMAND"}),
         )
         .await
-        .expect("put knowledge")
+        .expect("put todo")
     {
         WriteItemOutcome::Applied(h) => h,
         other => panic!("expected Applied, got {other:?}"),
@@ -158,7 +158,7 @@ async fn sync_full_lifecycle_304_conflict_tombstone_and_no_body_in_changes() {
     assert_eq!(paged.items[0].id, "task:alpha");
 
     let filtered = client
-        .sync_changes(&cred_b, 0, Some(SyncKind::Knowledge), None)
+        .sync_changes(&cred_b, 0, Some(SyncKind::Todo), None)
         .await
         .expect("filtered sync");
     assert_eq!(filtered.items.len(), 1);
@@ -502,7 +502,7 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     // 1. A 写入新条目；B 经 SSE 实时收到目录更新。
     let created = match engine_a
         .put_item(
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "doc-1",
             0,
             json!({"title": "第一版"}),
@@ -528,11 +528,11 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     .await
     .expect("b sse change");
     assert_eq!(got_sse.revision, 1);
-    assert_eq!(engine_b.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
+    assert_eq!(engine_b.list_catalog(Some(SyncKind::Todo)).len(), 1);
 
     // 2. 首次按需读取可与后台预取竞争；再次读取只走本地，不发送 304 探测。
     let first_read = engine_b
-        .get_item(SyncKind::Knowledge, "doc-1")
+        .get_item(SyncKind::Todo, "doc-1")
         .await
         .expect("b first read");
 
@@ -541,7 +541,7 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     assert_eq!(engine_b.status().cached_body_count, 1);
 
     let second_read = engine_b
-        .get_item(SyncKind::Knowledge, "doc-1")
+        .get_item(SyncKind::Todo, "doc-1")
         .await
         .expect("b second read");
     assert!(second_read.from_cache);
@@ -551,7 +551,7 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     // 3. A 更新到 revision=2；B 收到 SSE 后自动使旧正文缓存失效。
     let updated = engine_a
         .put_item(
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "doc-1",
             1,
             json!({"title": "第二版"}),
@@ -573,14 +573,14 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     .await
     .expect("b sse rev 2");
     assert!(engine_b
-        .cached_items(SyncKind::Knowledge)
+        .cached_items(SyncKind::Todo)
         .iter()
         .all(|i| i.revision == 2));
 
     // 乐观锁冲突透传验证。
     let conflict = engine_b
         .put_item(
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "doc-1",
             1,
             json!({"title": "过期编辑"}),
@@ -595,7 +595,7 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
 
     // 重新拉取 revision=2 进入缓存。
     let fresh = engine_b
-        .get_item(SyncKind::Knowledge, "doc-1")
+        .get_item(SyncKind::Todo, "doc-1")
         .await
         .expect("b fresh read");
 
@@ -604,7 +604,7 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     // 4. 停止 Hub 模拟断网：B 仍可离线读目录与已缓存正文，写操作被拒绝。
     hub.shutdown().await.expect("stop hub for offline test");
     let offline_read = engine_b
-        .get_item(SyncKind::Knowledge, "doc-1")
+        .get_item(SyncKind::Todo, "doc-1")
         .await
         .expect("offline cache read");
     assert!(offline_read.from_cache);
@@ -620,13 +620,13 @@ async fn sync_engine_text_cache_sse_invalidation_offline_readonly_and_reconnect_
     .expect("断线后切换只读");
 
     let offline_write = engine_b
-        .put_item(SyncKind::Knowledge, "doc-2", 0, json!({}), json!({}))
+        .put_item(SyncKind::Todo, "doc-2", 0, json!({}), json!({}))
         .await
         .unwrap_err();
     assert!(matches!(offline_write, HubSyncClientError::OfflineReadOnly));
 
     let offline_miss = engine_b
-        .get_item(SyncKind::Knowledge, "uncached-doc")
+        .get_item(SyncKind::Todo, "uncached-doc")
         .await
         .unwrap_err();
     assert!(matches!(offline_miss, HubSyncClientError::OfflineCacheMiss));
@@ -823,7 +823,7 @@ async fn r04_revoke_device_kicks_sse_clears_cache_while_real_outage_keeps_offlin
 
     hub.sync_store()
         .put_item(
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "secret-doc",
             0,
             json!({"title": "机密文档"}),
@@ -854,13 +854,13 @@ async fn r04_revoke_device_kicks_sse_clears_cache_while_real_outage_keeps_offlin
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(revoked_engine
-        .get_item(SyncKind::Knowledge, "secret-doc")
+        .get_item(SyncKind::Todo, "secret-doc")
         .await
         .expect("cache before revoke")
         .item
         .is_some());
     assert!(outage_engine
-        .get_item(SyncKind::Knowledge, "secret-doc")
+        .get_item(SyncKind::Todo, "secret-doc")
         .await
         .expect("cache on normal dev")
         .item
@@ -895,12 +895,12 @@ async fn r04_revoke_device_kicks_sse_clears_cache_while_real_outage_keeps_offlin
 
     // 吊销后 get_item / put_item 均返回 Unauthorized，绝不回显旧缓存！
     let err_read = revoked_engine
-        .get_item(SyncKind::Knowledge, "secret-doc")
+        .get_item(SyncKind::Todo, "secret-doc")
         .await
         .unwrap_err();
     assert!(matches!(err_read, HubSyncClientError::Unauthorized(_)));
     let err_write = revoked_engine
-        .put_item(SyncKind::Knowledge, "new-doc", 0, json!({}), json!({}))
+        .put_item(SyncKind::Todo, "new-doc", 0, json!({}), json!({}))
         .await
         .unwrap_err();
     assert!(matches!(err_write, HubSyncClientError::Unauthorized(_)));
@@ -910,7 +910,7 @@ async fn r04_revoke_device_kicks_sse_clears_cache_while_real_outage_keeps_offlin
     // 2. 对照验证：真实停 Hub（网络中断）时，未撤权设备仍可离线读取已缓存正文。
     hub.shutdown().await.expect("stop hub");
     let offline_read = outage_engine
-        .get_item(SyncKind::Knowledge, "secret-doc")
+        .get_item(SyncKind::Todo, "secret-doc")
         .await
         .expect("offline cache still readable");
     assert!(offline_read.from_cache);
@@ -1161,7 +1161,7 @@ async fn r11_external_cli_store_revoke_drops_existing_sse_and_clears_cache() {
     client
         .put_item(
             &writer_membership.device_credential,
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "before-revoke",
             0,
             json!({"title": "Before Revoke"}),
@@ -1172,14 +1172,14 @@ async fn r11_external_cli_store_revoke_drops_existing_sse_and_clears_cache() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while revoked_engine
-        .list_catalog(Some(SyncKind::Knowledge))
+        .list_catalog(Some(SyncKind::Todo))
         .is_empty()
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(revoked_engine
-        .get_item(SyncKind::Knowledge, "before-revoke")
+        .get_item(SyncKind::Todo, "before-revoke")
         .await
         .expect("cache initial")
         .item
@@ -1201,7 +1201,7 @@ async fn r11_external_cli_store_revoke_drops_existing_sse_and_clears_cache() {
     client
         .put_item(
             &writer_membership.device_credential,
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "after-revoke-secret",
             0,
             json!({"title": "After Revoke Secret"}),
@@ -1233,12 +1233,12 @@ async fn r11_external_cli_store_revoke_drops_existing_sse_and_clears_cache() {
 
     // 后续读写均被 401 拒绝。
     let read_err = revoked_engine
-        .get_item(SyncKind::Knowledge, "before-revoke")
+        .get_item(SyncKind::Todo, "before-revoke")
         .await
         .unwrap_err();
     assert!(matches!(read_err, HubSyncClientError::Unauthorized(_)));
     let write_err = revoked_engine
-        .put_item(SyncKind::Knowledge, "blocked", 0, json!({}), json!({}))
+        .put_item(SyncKind::Todo, "blocked", 0, json!({}), json!({}))
         .await
         .unwrap_err();
     assert!(matches!(write_err, HubSyncClientError::Unauthorized(_)));
@@ -1269,11 +1269,7 @@ async fn import_batches_are_create_only_and_all_text_survives_offline_restart() 
     let background = reader.spawn_background_loop();
     let items: Vec<_> = (0..202)
         .map(|n| ImportSyncItem {
-            kind: if n == 0 {
-                SyncKind::Todo
-            } else {
-                SyncKind::Knowledge
-            },
+            kind: SyncKind::Todo,
             id: format!("doc-{n}"),
             meta: json!({"title":"同名"}),
             body: json!({"markdown":format!("正文{n}")}),
@@ -1289,7 +1285,7 @@ async fn import_batches_are_create_only_and_all_text_survives_offline_restart() 
     assert!(results
         .iter()
         .all(|r| matches!(r, HubSyncWriteResult::Applied { .. })));
-    assert_eq!(writer.cached_items(SyncKind::Knowledge).len(), 201);
+    assert_eq!(writer.cached_items(SyncKind::Todo).len(), 202);
     tokio::time::timeout(Duration::from_secs(5), async {
         while reader.status().cached_body_count != 202 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1309,7 +1305,7 @@ async fn import_batches_are_create_only_and_all_text_survives_offline_restart() 
         .await
         .unwrap();
     writer
-        .delete_item(SyncKind::Knowledge, "doc-1", 1)
+        .delete_item(SyncKind::Todo, "doc-1", 1)
         .await
         .unwrap();
     let retried = writer.import_items(&items).await.unwrap();
@@ -1321,9 +1317,9 @@ async fn import_batches_are_create_only_and_all_text_survives_offline_restart() 
     drop(reader);
     hub.shutdown().await.unwrap();
     let reopened = HubSyncEngine::open(b.path(), Default::default()).unwrap();
-    assert_eq!(reopened.cached_items(SyncKind::Knowledge).len(), 200);
+    assert_eq!(reopened.cached_items(SyncKind::Todo).len(), 201);
     assert!(reopened
-        .cached_items(SyncKind::Knowledge)
+        .cached_items(SyncKind::Todo)
         .iter()
         .all(|i| i.id != "doc-1"));
     let todo = reopened.get_item(SyncKind::Todo, "doc-0").await.unwrap();
@@ -1351,7 +1347,7 @@ async fn measure_local_text_cache_after_restart() {
     writer.sync_once().await.unwrap();
     let items: Vec<_> = (0..3000)
         .map(|n| ImportSyncItem {
-            kind: SyncKind::Knowledge,
+            kind: SyncKind::Todo,
             id: format!("doc-{n}"),
             meta: json!({"title":format!("知识 {n}")}),
             body: json!({"markdown":"测试".repeat(390)}),
@@ -1370,19 +1366,19 @@ async fn measure_local_text_cache_after_restart() {
     let mut scan = Vec::new();
     for n in 0..30 {
         let start = Instant::now();
-        let headers = reader.list_catalog(Some(SyncKind::Knowledge));
+        let headers = reader.list_catalog(Some(SyncKind::Todo));
         list.push(start.elapsed());
         assert_eq!(headers.len(), 3000);
         let start = Instant::now();
         let item = reader
-            .get_item(SyncKind::Knowledge, &headers[n * 100].id)
+            .get_item(SyncKind::Todo, &headers[n * 100].id)
             .await
             .unwrap();
         read.push(start.elapsed());
         assert!(item.from_cache);
         let start = Instant::now();
         let count = reader
-            .cached_items(SyncKind::Knowledge)
+            .cached_items(SyncKind::Todo)
             .into_iter()
             .filter(|i| i.body["markdown"].as_str().unwrap().contains("缺失关键词"))
             .count();
@@ -1414,7 +1410,7 @@ async fn local_library_merges_into_hub_on_join_and_returns_on_leave() {
     assert!(engine.status().local);
     let put = engine
         .put_item(
-            SyncKind::Knowledge,
+            SyncKind::Todo,
             "note_local",
             0,
             json!({"title": "本机笔记"}),
@@ -1432,7 +1428,7 @@ async fn local_library_merges_into_hub_on_join_and_returns_on_leave() {
     assert!(!engine.status().local);
     engine.sync_once().await.expect("sync");
     assert!(matches!(
-        hub.sync_store().get_item(SyncKind::Knowledge, "note_local", None),
+        hub.sync_store().get_item(SyncKind::Todo, "note_local", None),
         Ok(GetItemOutcome::Item(item)) if item.body["markdown"] == "入网前写的"
     ));
     assert!(!dev_dir.path().join(HUB_DATA_SUBDIR).exists());
@@ -1443,7 +1439,7 @@ async fn local_library_merges_into_hub_on_join_and_returns_on_leave() {
     assert!(archived);
     // 重复追平不重复导入。
     engine.sync_once().await.expect("sync again");
-    assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
+    assert_eq!(engine.list_catalog(Some(SyncKind::Todo)).len(), 1);
 
     // 3. 退网：写回本机库，退网后照常读写。
     let written = engine.write_back_before_leave(false).await.expect("write back");
@@ -1452,7 +1448,7 @@ async fn local_library_merges_into_hub_on_join_and_returns_on_leave() {
     let status = engine.reload_membership().expect("reload after leave");
     assert!(status.local && !status.readonly);
     let read = engine
-        .get_item(SyncKind::Knowledge, "note_local")
+        .get_item(SyncKind::Todo, "note_local")
         .await
         .expect("read local");
     assert_eq!(read.item.expect("item").body["markdown"], "入网前写的");
@@ -1582,6 +1578,17 @@ async fn members_share_content_and_report_themselves_but_only_controllers_config
     for kind in [SyncKind::Knowledge, SyncKind::Todo] {
         assert!(put(&cred, kind, "a").await);
     }
+    // 没升级的设备把停用的 `knowledge` 和待办放在同一批里读正文，两条都要给。
+    let batch = reqwest::Client::new()
+        .post(format!("{hub_url}/hub/sync/read"))
+        .bearer_auth(&cred)
+        .json(&json!([["knowledge", "a"], ["todo", "a"]]))
+        .send()
+        .await
+        .expect("read batch");
+    assert!(batch.status().is_success());
+    let items: Vec<serde_json::Value> = batch.json().await.expect("items");
+    assert!(items.len() == 2 && items.iter().all(|item| !item.is_null()));
     // 上报只能写自己名下的；别人的前缀、冒充相近前缀都不行。管理端只能删，不能替别人报。
     for kind in [SyncKind::DeviceProject, SyncKind::Custom("device_quota".into())] {
         let own = format!("{node}:x");
@@ -1666,7 +1673,7 @@ async fn flaky_line(hub: SocketAddr, cut: &'static str) -> SocketAddr {
     address
 }
 
-/// 大条目没传成不等于断线：知识照常能改；守望节点真没了才算。
+/// 大条目没传成不等于断线：待办照常能改；守望节点真没了才算。
 #[tokio::test]
 async fn a_failed_large_transfer_does_not_take_the_device_offline() {
     let dir = tempfile::tempdir().unwrap();
@@ -1680,7 +1687,7 @@ async fn a_failed_large_transfer_does_not_take_the_device_offline() {
     let skill = || SyncKind::Custom("skill".into());
     assert!(engine.put_item(skill(), "big", 0, json!({}), json!({})).await.is_err());
     assert!(engine.status().online);
-    engine.put_item(SyncKind::Knowledge, "note", 0, json!({"title": "n"}), json!({"markdown": "x"})).await.unwrap();
+    engine.put_item(SyncKind::Todo, "note", 0, json!({"title": "n"}), json!({"markdown": "x"})).await.unwrap();
     hub.shutdown().await.unwrap();
     assert!(engine.put_item(skill(), "big", 0, json!({}), json!({})).await.is_err());
     assert!(!engine.status().online);

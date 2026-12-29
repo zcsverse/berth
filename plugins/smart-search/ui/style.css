@@ -117,9 +117,6 @@ section + section {
 .actions button:hover:not(:disabled) {
   color: inherit;
 }
-.saved {
-  color: var(--berth-primary);
-}
 .record {
   cursor: pointer;
 }

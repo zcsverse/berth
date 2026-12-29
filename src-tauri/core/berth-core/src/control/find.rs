@@ -2,6 +2,7 @@
 //!
 //! 每种来源只负责交出 [`Item`]，匹配、排序、截断和排版共用。要多找一种东西：加一个
 //! [`Kind`]、写一个来源函数、在 [`collect`] 里登记。只找名称和状态，不搜正文；只给位置和下一步，不操作。
+//! 待办没有文件可指，看的或找的就是某一条时直接给正文。
 //! 数据都来自宿主现有的那一份（数据库、termd、设备连接、页面），这里不缓存。
 
 use std::collections::HashSet;
@@ -11,6 +12,8 @@ use std::time::Duration;
 use berth_control_proto::{ErrorKind, FindParams, FindResult, FoundTerminal, RpcRequest, TargetBindingRef};
 use berth_project_core::service::folder::FolderDetail;
 use berth_project_core::service::folder_service;
+use berth_project_core::tasks::personal::{schedule_matches_day, ScheduleKind, TodoSchedule};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::content::{self, PageTab, TreeSelection};
@@ -24,6 +27,10 @@ const MAX_NAME_CHARS: usize = 60;
 const MAX_SELECTION_CHARS: usize = 400;
 /// 一次最多给几条：列得越长越容易挑错。
 const MAX_HITS: usize = 5;
+/// 概况里最多列几条没做完的待办。
+const MAX_TODOS: usize = 10;
+/// 一条待办的正文最多给多少字，其余用 `berth todo read` 看。
+const MAX_BODY_CHARS: usize = 4_000;
 /// 文件树里选中的最多列几项。
 const MAX_SELECTED: usize = 50;
 /// 正好说中一个空间或设备时，里面的东西最多列这么多。
@@ -42,6 +49,7 @@ enum Kind {
     Tab,
     Device,
     Todo,
+    Expert,
 }
 
 impl Kind {
@@ -54,6 +62,7 @@ impl Kind {
             Self::Tab => ["tab", "标签"],
             Self::Device => ["device", "设备"],
             Self::Todo => ["todo", "待办"],
+            Self::Expert => ["expert", "专家"],
         }
     }
 }
@@ -62,6 +71,11 @@ impl Kind {
 const ATTENTION: &str = "needs you";
 const MISSING: &str = "missing";
 const OFFLINE: &str = "offline";
+const TODAY: &str = "today";
+
+/// 待办没有专门的工具，列出来时就给改法，免得 Agent 猜命令。
+const CHANGE_TODO: &str = "Change a todo in the shell: berth todo update <id> --status done | --due YYYY-MM-DD | --text <whole body> --base-rev <revision>; new: berth todo create <title> --due YYYY-MM-DD";
+const OVERDUE: &str = "overdue";
 fn also_called(fact: &str) -> &'static str {
     match fact {
         ATTENTION => "需要处理 等我 attention",
@@ -73,6 +87,8 @@ fn also_called(fact: &str) -> &'static str {
         OFFLINE => "离线",
         "open" => "未完成",
         "done" => "已完成",
+        TODAY => "今天",
+        OVERDUE => "过期 逾期",
         _ => "",
     }
 }
@@ -95,6 +111,8 @@ struct Item {
     /// 与提问的 Agent 同一空间。
     near: bool,
     tab: Option<PageTab>,
+    /// 待办的正文；不参与匹配。
+    body: String,
 }
 
 impl Item {
@@ -110,6 +128,7 @@ impl Item {
             next: String::new(),
             near: false,
             tab: None,
+            body: String::new(),
         }
     }
 
@@ -120,7 +139,11 @@ impl Item {
     /// 0：说的就是它；1：名称里都有；2：要靠所在位置、状态等才对上。`words` 已转小写。
     fn rank(&self, words: &[String]) -> Option<u8> {
         let name = self.name.to_lowercase();
-        let mut all = vec![self.id.to_lowercase(), self.path.to_lowercase()];
+        let mut all = vec![self.id.to_lowercase()];
+        // 专家都在同一个目录里，路径分不出谁，只会让搜「berth」的带出全部专家。
+        if self.kind != Kind::Expert {
+            all.push(self.path.to_lowercase());
+        }
         all.extend(self.kind.words().map(str::to_owned));
         all.extend(self.place.iter().map(|place| place.to_lowercase()));
         for fact in &self.facts {
@@ -187,6 +210,8 @@ struct Found {
     own_space: Option<String>,
     active: Option<PageTab>,
     tree: Vec<TreeSelection>,
+    /// 今天的日期，算待办用的那个；Agent 自己不知道。
+    today: String,
 }
 
 fn spaces(folders: &[FolderDetail], missing: &HashSet<i32>, own_space: Option<&str>) -> Vec<Item> {
@@ -328,19 +353,72 @@ fn device(view: DeviceView, missed: &mut Vec<String>) -> Vec<Item> {
     inside
 }
 
+/// 没做完的在前：过期的、今天的、没日期的、以后的。
 fn todos(listed: &Value, folders: &[FolderDetail]) -> Vec<Item> {
+    let today = text(listed, "today");
+    let day = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
     let todos = listed["items"].as_array().into_iter().flatten();
-    todos
+    let mut todos: Vec<(u8, String, Item)> = todos
         .map(|todo| {
             let mut item = Item::new(Kind::Todo, text(todo, "id"), text(todo, "title"));
-            item.facts.push(text(todo, "status").to_owned());
+            let status = text(todo, "status");
+            item.facts.push(status.to_owned());
+            let schedule = TodoSchedule::deserialize(&todo["schedule"]).ok().filter(|schedule| schedule.enabled);
+            // 与待办页一致：到期日优先，其次是单次定时的那天。
+            let once = schedule.as_ref().filter(|schedule| schedule.kind == ScheduleKind::Once);
+            let date = todo["due"].as_str().or_else(|| once.and_then(|once| once.at.trim().get(..10))).unwrap_or_default();
+            let repeats = || schedule.as_ref().zip(day).is_some_and(|(schedule, day)| schedule_matches_day(schedule, day));
+            let order = if status != "open" {
+                4
+            } else if !date.is_empty() && date < today {
+                item.facts.push(OVERDUE.into());
+                0
+            } else if date == today && !date.is_empty() || date.is_empty() && repeats() {
+                item.facts.push(TODAY.into());
+                1
+            } else if date.is_empty() && schedule.is_none() {
+                2
+            } else {
+                3
+            };
             item.facts.extend(todo["due"].as_str().map(|due| format!("due {due}")));
+            item.facts.extend(schedule.as_ref().map(|schedule| format!("runs {} {}", text(&todo["schedule"], "kind"), schedule.at.trim())));
             let project = folders.iter().find(|folder| Some(folder.path.as_str()) == todo["project"].as_str());
             item.place = project.map(|folder| folder.name.clone()).into_iter().collect();
             item.next = format!("berth todo read {}", item.id);
-            item
+            item.body = text(todo, "markdown").trim().to_owned();
+            (order, date.to_owned(), item)
         })
-        .collect()
+        .collect();
+    todos.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    todos.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// 待办的正文，缩进着放在它那一行下面。
+fn body(todo: &Item) -> Option<String> {
+    let text: String = todo.body.chars().take(MAX_BODY_CHARS).collect();
+    let mut lines: Vec<String> = text.lines().map(|line| format!("  | {line}")).collect();
+    let left = todo.body.chars().count().saturating_sub(MAX_BODY_CHARS);
+    lines.extend((left > 0).then(|| format!("  {left} more characters → {}", todo.next)));
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// 命中的里面说的是哪一条待办：名称或编号正好对上的，或者只有这一条。
+fn meant<'a>(hits: &'a [Item], find: &str) -> Option<&'a Item> {
+    let find = find.trim().to_lowercase();
+    let mut todos = hits.iter().filter(|item| item.kind == Kind::Todo);
+    let exact = todos.clone().find(|todo| todo.name.to_lowercase() == find || todo.id.to_lowercase() == find);
+    exact.or_else(|| todos.next().filter(|_| todos.next().is_none()))
+}
+
+fn experts(home: &Path) -> Result<Vec<Item>, String> {
+    let listed = berth_tool_core::paths::experts(home)?.into_iter().map(|(id, name)| {
+        let mut item = Item::new(Kind::Expert, &id, name);
+        item.path = content::expert_file(home, &id).to_string_lossy().into_owned();
+        item.next = format!("berth_sessions action=find expert={id}");
+        item
+    });
+    Ok(listed.collect())
 }
 
 fn tab(tab: PageTab) -> Item {
@@ -415,7 +493,12 @@ async fn collect(context: &ControlContext, own_ref: Option<&str>) -> Result<Foun
         let items = device(view, &mut found.missed);
         found.items.extend(items);
     }
+    found.today = text(&todo_list, "today").to_owned();
     found.items.extend(todos(&todo_list, &folders));
+    match experts(&crate::platform::paths::berth_home_dir()) {
+        Ok(items) => found.items.extend(items),
+        Err(error) => found.missed.push(format!("experts ({})", short(&error, 200))),
+    }
     found.active = page.open.iter().find(|tab| tab.active).cloned();
     found.tree = page.tree;
     found.items.extend(page.open.into_iter().map(tab));
@@ -486,7 +569,11 @@ async fn with_readable(items: &mut [Item]) {
 
 /// 有专门工具可操作的标签，带上那边认的 id。
 fn tab_handle(tab: &Value) -> Option<&str> {
-    matches!(text(tab, "kind"), "browser" | "todo" | "hub-note").then(|| text(tab, "id"))
+    match text(tab, "kind") {
+        "browser" => Some(text(tab, "id")),
+        "todo" => text(tab, "id").strip_prefix("todo:"),
+        _ => None,
+    }
 }
 
 /// 一份内容的全部：正在看的（`Viewing`）和按路径要的（`File`）写法相同。
@@ -545,7 +632,9 @@ fn shown(label: &str, item: &Value) -> String {
     }
     if !text(item, "source").is_empty() {
         // 图片 Agent 自己能看；其余原文件不是文本，写明免得去读。
+        let on_device = format!("path on device {}", text(item, "device"));
         let label = match text(item, "note") {
+            _ if !text(item, "device").is_empty() => on_device.as_str(),
             "image" => "image file",
             _ if item["unsaved"] == true => "saved version",
             _ if item["editable"] == true => "original to edit",
@@ -553,6 +642,13 @@ fn shown(label: &str, item: &Value) -> String {
             _ => "original (not text)",
         };
         out += &format!("\n  {label}: {}", text(item, "source"));
+        // 对话里能点开跳页的写法，照抄换页码就行
+        if let Some(page) = item["page"].as_u64() {
+            out += &format!(
+                "\n  when you mention a page in a Berth chat, link it: [page {page}](<{}#page={page}>)",
+                text(item, "source")
+            );
+        }
     }
     if !text(item, "url").is_empty() {
         out += &format!("\n  url: {}", short(text(item, "url"), 300));
@@ -588,6 +684,11 @@ fn overview(found: &Found, active: Option<&Value>) -> String {
         Some(active) => shown("Viewing", active),
         None => tabs_missed.map_or_else(|| "Viewing: nothing in the reading area".into(), |why| format!("Viewing: unknown {why}")),
     });
+    let viewed = active.filter(|active| text(active, "kind") == "todo").and_then(tab_handle);
+    if let Some(todo) = viewed.and_then(|id| of(Kind::Todo).find(|todo| todo.id == id)) {
+        lines.push(format!("  state: {}", todo.facts.join(", ")));
+        lines.extend(body(todo));
+    }
     let selected = |item: &TreeSelection| {
         let device = item.device.as_ref().map(|name| format!(", on device {name}")).unwrap_or_default();
         format!("{} ({}{device})", item.path, item.kind)
@@ -620,9 +721,14 @@ fn overview(found: &Found, active: Option<&Value>) -> String {
         }
         lines.push(line);
     }
-    let open = of(Kind::Todo).filter(|todo| todo.is("open")).count();
-    if open > 0 {
-        lines.push(format!("Open todos: {open}"));
+    let open: Vec<&Item> = of(Kind::Todo).filter(|todo| todo.is("open")).collect();
+    if !open.is_empty() {
+        lines.push(format!("Open todos (today is {}): {}", found.today, open.len()));
+        lines.extend(open.iter().take(MAX_TODOS).map(|todo| todo.line()));
+        if open.len() > MAX_TODOS {
+            lines.push(format!("- and {} more → berth todo list --status open", open.len() - MAX_TODOS));
+        }
+        lines.push(CHANGE_TODO.into());
     }
     lines.join("\n")
 }
@@ -685,12 +791,22 @@ pub(super) async fn find(request: &RpcRequest, context: &ControlContext) -> Resu
         terminals = matching_terminals(&found.items, &params.find);
         let (mut hits, left) = pick(found.items, &params.find);
         with_readable(&mut hits).await;
-        let mut lines: Vec<String> = hits.iter().map(Item::line).collect();
+        let meant = meant(&hits, &params.find).map(|todo| todo.id.clone());
+        let mut lines = Vec::new();
+        for item in &hits {
+            lines.push(item.line());
+            if item.kind == Kind::Todo && meant.as_ref() == Some(&item.id) {
+                lines.extend(body(item));
+            }
+        }
         if lines.is_empty() {
             lines.push(format!("Nothing matches \"{}\". Every word has to match; try fewer words.", short(&params.find, 100)));
         }
         if left > 0 {
             lines.push(format!("{left} more; add a word to narrow it down."));
+        }
+        if hits.iter().any(|item| item.kind == Kind::Todo) {
+            lines.push(CHANGE_TODO.into());
         }
         lines.join("\n")
     };
@@ -750,7 +866,7 @@ mod tests {
     }
 
     fn sample() -> Found {
-        let mut found = Found::default();
+        let mut found = Found { today: "2026-12-28".into(), ..Default::default() };
         let own = terminal(1, 1, "me", Some("claude"), "working");
         let own_ref = own.target_ref.clone();
         let mut exited = terminal(1, 9, "exited claude", Some("claude"), "idle");
@@ -795,6 +911,29 @@ mod tests {
     }
 
     #[test]
+    fn an_expert_is_found_by_name_or_id_with_its_file() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("experts")).unwrap();
+        let file = home.path().join("experts/dev-expert.json");
+        std::fs::write(&file, r#"{"name":"开发专家"}"#).unwrap();
+        for find in ["开发专家", "专家 dev-expert"] {
+            let mut items = sample().items;
+            items.extend(experts(home.path()).unwrap());
+            assert_eq!(
+                pick(items, find).0.first().map(Item::line),
+                Some(format!("- expert 开发专家 [dev-expert] {} → berth_sessions action=find expert=dev-expert", file.display()))
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_folder_of_experts_is_not_a_keyword() {
+        let mut item = Item::new(Kind::Expert, "dev-expert", "开发专家");
+        item.path = "/home/k/.berth/experts/dev-expert.json".into();
+        assert!(pick(vec![item], "berth").0.is_empty());
+    }
+
+    #[test]
     fn every_matching_terminal_is_reported_for_direct_use() {
         let mut items = sample().items;
         let found = matching_terminals(&items, "macmini 写测试");
@@ -828,18 +967,88 @@ mod tests {
             "read": "/run/a.txt", "source": "/p/a.pdf",
             "selection": { "text": "two\nlines", "location": "page 5", "lines": [215, 216] } });
         assert_eq!(
-            overview(&found, Some(&tab)),
+            overview(&found, Some(&tab)).strip_suffix(CHANGE_TODO).unwrap(),
             "You: terminal berth-dev:1, cwd /p, claude, working\n\
              Viewing: a.pdf\n  page: 5 of 12 (starts at line 210)\n  text file: /run/a.txt (900 lines)\n  \
-             original (not text): /p/a.pdf\n  selected lines 215-216: \"two lines\"\n\
+             original (not text): /p/a.pdf\n  \
+             when you mention a page in a Berth chat, link it: [page 5](</p/a.pdf#page=5>)\n  selected lines 215-216: \"two lines\"\n\
              Open tabs: 0\n\
              Space: 开发 (3 projects, 1 missing)\n\
              Other terminals running: 4\n\
              - terminal 修复登录 [小工具:3] (codex, needs you) in 小工具 › 小工具 /p → berth_terminal_capture target=\"小工具:3\"\n\
              Other devices: 1 online; not reachable: vps\n\
-             Open todos: 1"
+             Open todos (today is 2026-12-28): 1\n\
+             - todo 登录超时 [42] (open) in orca → berth todo read 42\n"
         );
         assert_eq!(found.missed, ["vps (offline)"]);
+    }
+
+    #[test]
+    fn open_todos_are_listed_with_what_is_due_first() {
+        let todo = |id: &str, extra: Value| {
+            let mut todo = json!({ "id": id, "title": id, "status": "open" });
+            todo.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            todo
+        };
+        let once = |at: &str| json!({ "schedule": { "kind": "once", "at": at } });
+        // 2026-12-28 是周一。
+        let listed = json!({ "today": "2026-12-28", "items": [
+            todo("later", json!({ "due": "2026-12-30" })),
+            todo("tuesdays", json!({ "schedule": { "kind": "weekly", "at": "tue 09:00" } })),
+            todo("finished", json!({ "due": "2026-12-28", "status": "done" })),
+            todo("someday", json!({})),
+            todo("mondays", json!({ "schedule": { "kind": "weekly", "at": "mon 09:00" } })),
+            todo("now", json!({ "due": "2026-12-28" })),
+            todo("missed", once("2026-12-20 09:00")),
+        ] });
+        let mut found = Found { items: todos(&listed, &[]), today: "2026-12-28".into(), ..Default::default() };
+        let text = overview(&found, None);
+        assert!(
+            text.strip_suffix(CHANGE_TODO).unwrap().ends_with(
+                "Open todos (today is 2026-12-28): 6\n\
+                 - todo missed (open, overdue, runs once 2026-12-20 09:00) → berth todo read missed\n\
+                 - todo mondays (open, today, runs weekly mon 09:00) → berth todo read mondays\n\
+                 - todo now (open, today, due 2026-12-28) → berth todo read now\n\
+                 - todo someday (open) → berth todo read someday\n\
+                 - todo tuesdays (open, runs weekly tue 09:00) → berth todo read tuesdays\n\
+                 - todo later (open, due 2026-12-30) → berth todo read later\n"
+            ),
+            "{text}"
+        );
+        let (hits, _) = pick(todos(&listed, &[]), "待办 过期");
+        assert_eq!(hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(), ["missed"]);
+        let many: Vec<Value> = (0..MAX_TODOS + 3).map(|n| todo(&n.to_string(), json!({}))).collect();
+        found.items = todos(&json!({ "today": "2026-12-28", "items": many }), &[]);
+        assert!(overview(&found, None).contains("\n- and 3 more → berth todo list --status open\n"));
+    }
+
+    /// 只列标题 Agent 还得再查一次；说的就是某一条时正文一起给。
+    #[test]
+    fn a_todo_that_is_meant_or_viewed_comes_with_its_text() {
+        let listed = json!({ "today": "2026-12-28", "items": [
+            { "id": "a1", "title": "日语学习", "status": "open", "markdown": "# 要什么\n\n背完第 3 课" },
+            { "id": "b2", "title": "日语学习第3单元", "status": "done", "markdown": "x".repeat(MAX_BODY_CHARS + 5) },
+        ] });
+        let items = || todos(&listed, &[]);
+        let id = |find: &str| meant(&pick(items(), find).0, find).map(|todo| todo.id.clone());
+        assert_eq!(id("日语学习").as_deref(), Some("a1"), "exact name");
+        assert_eq!(id("b2").as_deref(), Some("b2"));
+        assert_eq!(id("第3单元").as_deref(), Some("b2"), "the only one");
+        assert_eq!(id("日语"), None, "could be either");
+        assert_eq!(body(&items()[0]).unwrap(), "  | # 要什么\n  | \n  | 背完第 3 课");
+        assert!(body(&items()[1]).unwrap().ends_with("\n  5 more characters → berth todo read b2"));
+
+        let tab = json!({ "id": "todo:a1", "kind": "todo", "title": "日语学习", "note": "",
+            "selection": { "text": "背完", "location": "lines 3-3", "lines": [3, 3] } });
+        let found = Found { items: items(), ..Default::default() };
+        let text = overview(&found, Some(&tab));
+        assert!(
+            text.starts_with(
+                "Viewing: 日语学习 (todo)\n  id: a1\n  selected line 3: \"背完\"\n  state: open\n  \
+                 | # 要什么\n  | \n  | 背完第 3 课\nOpen tabs: 0\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -944,10 +1153,10 @@ mod tests {
         // 没建表的库：查询报错，等同读不到。
         let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         context.deps.as_mut().unwrap().db = std::sync::Arc::new(crate::db::AppDatabase { conn });
-        let request = RpcRequest::find(1, &FindParams { find: "x".into(), ..Default::default() });
+        let request = RpcRequest::find(1, &FindParams { find: "没有的".into(), ..Default::default() });
         let result = find(&request, &context).await.unwrap();
         let text = result["text"].as_str().unwrap();
-        assert!(text.starts_with("Nothing matches \"x\""), "{text}");
+        assert!(text.starts_with("Nothing matches \"没有的\""), "{text}");
         for source in ["spaces and projects", "terminals on this device", "todos", "open tabs"] {
             assert!(text.contains(source), "{source}: {text}");
         }

@@ -67,16 +67,16 @@ pub(super) fn definition() -> Value {
             "properties": {
                 "find": {
                     "type": "string",
-                    "description": "Keywords that must all match, e.g. `macmini claude` or `terminal working`."
+                    "description": "关键词，空格隔开，全部命中才算"
                 },
                 "path": {
                     "type": "string",
-                    "description": "A PDF, Office file or drawing to read as text."
+                    "description": "PDF、Office 等文件，转成文字"
                 },
                 "include": {
                     "type": "array",
                     "items": { "type": "string", "enum": ["all", "projects", "devices"] },
-                    "description": "Also list all tabs and terminals, all projects, or all devices."
+                    "description": "另外列出全部标签和终端、项目或设备"
                 }
             }
         }

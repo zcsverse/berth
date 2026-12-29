@@ -33,10 +33,10 @@ it("变更的文件名与所在目录都用状态色", () => {
   const color = (name: string) =>
     screen
       .getByRole("treeitem", { name })
-      .querySelector('[class*="color-mix"]')
-      ?.className.match(/--(success|warning|destructive)/)?.[1]
-  expect(color("c.ts")).toBe("warning")
+      .querySelector('[class*="text-git-"]')
+      ?.className.match(/text-git-(\w+)/)?.[1]
+  expect(color("c.ts")).toBe("modified")
   const dir = (name: string) => screen.getByRole("button", { name })
-  expect(dir("new").innerHTML).toContain("--success")
-  expect(dir("old").innerHTML).toContain("--warning")
+  expect(dir("new").innerHTML).toContain("text-git-added")
+  expect(dir("old").innerHTML).toContain("text-git-modified")
 })

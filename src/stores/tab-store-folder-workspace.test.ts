@@ -297,7 +297,7 @@ describe("activateFolderWorkspace", () => {
 
 describe("reload recovery", () => {
   it("returns to the last project even if tabs hydrate before recovery runs", () => {
-    saveLastActiveContext({ folderId: 7, isChat: false })
+    saveLastActiveContext({ folderId: 7 })
 
     // tabs 先到、终端清单未到：这时的空状态不能覆盖上次位置
     useTabStore.setState({ tabsHydrated: true })

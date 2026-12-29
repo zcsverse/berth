@@ -2,10 +2,35 @@ import { describe, expect, it } from "vitest"
 
 import {
   findPdfPageNumber,
+  readDomExcerpt,
+  readSurfaceSelection,
+  registerSurfaceSelection,
   resolveContextMenuSelection,
   selectionHasText,
   shouldInterceptContextMenu,
 } from "./capture"
+
+describe("registerSurfaceSelection", () => {
+  it("answers for its own container until it has nothing selected", () => {
+    const surface = document.createElement("div")
+    const viewer = surface.appendChild(document.createElement("div"))
+    let text = "pdf passage"
+    const unregister = registerSurfaceSelection(viewer, () => ({
+      text,
+      page: 2,
+    }))
+    expect(readSurfaceSelection(surface)).toEqual({ text, page: 2 })
+    expect(readDomExcerpt(surface)).toBe("pdf passage")
+    expect(readDomExcerpt()).toBe("pdf passage")
+    // 别的文件不会拿到这段
+    expect(readDomExcerpt(document.createElement("div"))).toBe("")
+    text = ""
+    expect(readSurfaceSelection(surface)).toBeNull()
+    text = "pdf passage"
+    unregister()
+    expect(readDomExcerpt()).toBe("")
+  })
+})
 
 describe("findPdfPageNumber", () => {
   it("reads data-page-number from pdf.js 6.x page div", () => {

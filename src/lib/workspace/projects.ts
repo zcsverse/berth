@@ -26,7 +26,7 @@ export function memberLabel(folder: ProjectFolder): string {
 }
 
 /**
- * 空间目录当作主成员名下的目录：空间里的文件（任务、知识库笔记）据此找到所属项目，
+ * 空间目录当作主成员名下的目录：空间里的文件（如任务）据此找到所属项目，
  * 与 `findOwningFolder` 的成员目录一起用。
  */
 export function spaceDirFolders(

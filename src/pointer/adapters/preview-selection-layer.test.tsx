@@ -8,6 +8,7 @@ import {
   PreviewSelectionLayer,
   sourceLinesSpan,
 } from "./preview-selection-layer"
+import { registerSurfaceSelection, SURFACE_SELECTION_EVENT } from "../capture"
 
 vi.mock("@/contexts/document-context", () => ({
   useDocumentContext: () => ({
@@ -108,6 +109,32 @@ describe("PreviewSelectionLayer contextmenu 坐标", () => {
     const [, position, options] = showMenu.mock.calls[0]
     expect(options).toBeUndefined()
     expect(typeof position.x).toBe("number")
+  })
+
+  it("自管选区的查看器选完才弹菜单，出处带页码，菜单贴着选区", () => {
+    const layer = renderLayerWithFrame().container
+    const viewer = layer.appendChild(document.createElement("div"))
+    const rect = { left: 10, top: 20, right: 110, bottom: 60 }
+    const unregister = registerSurfaceSelection(viewer, () => ({
+      text: "pdf passage",
+      page: 3,
+      rect,
+    }))
+    const notify = (committed: boolean) =>
+      viewer.dispatchEvent(
+        new CustomEvent(SURFACE_SELECTION_EVENT, {
+          bubbles: true,
+          detail: { committed },
+        })
+      )
+    notify(false)
+    expect(showMenu).not.toHaveBeenCalled()
+    notify(true)
+    unregister()
+    const [selection, position] = showMenu.mock.calls[0]
+    expect(selection.excerpt).toBe("pdf passage")
+    expect(selection.source?.span).toEqual({ unit: "page", page: 3 })
+    expect(position).toEqual({ x: 10, y: 20, right: 110, bottom: 60 })
   })
 
   it("普通 selection 事件不触发 showMenu", () => {

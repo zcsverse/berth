@@ -1,6 +1,6 @@
 #!/bin/sh
 # Product command for this checkout: `berth` is the current CLI.
-# Staging writes src-tauri/binaries/berth after `npm --prefix electron run prepare:host` or `cargo build -p berth-cli`.
+# Uses the latest cargo build; src-tauri/binaries/ is only a fallback.
 
 set -eu
 
@@ -108,6 +108,15 @@ if [ -f "$root/electron/package.json" ]; then
   fi
 fi
 
+# 刚编译的在前：binaries/ 里是以前暂存的，不会跟着更新。
+for candidate in \
+  "$root/src-tauri/target/debug/berth" \
+  "${CARGO_TARGET_DIR:-}/debug/berth"; do
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    exec "$candidate" "$@"
+  fi
+done
+
 cli=$root/src-tauri/binaries/berth
 if [ -x "$cli" ]; then
   exec "$cli" "$@"
@@ -120,14 +129,6 @@ if command -v rustc >/dev/null 2>&1; then
     exec "$sidecar" "$@"
   fi
 fi
-
-for candidate in \
-  "$root/src-tauri/target/debug/berth" \
-  "${CARGO_TARGET_DIR:-}/debug/berth"; do
-  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-    exec "$candidate" "$@"
-  fi
-done
 
 printf '%s\n' \
   'berth: current workspace CLI is not built yet.' \

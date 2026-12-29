@@ -187,6 +187,21 @@ describe("MarkdownLink", () => {
       expect(badge).toHaveAttribute("data-ref-type", "file")
     })
 
+    it("shows a document path as its name and page", () => {
+      render(
+        <MarkdownLink href="/p/%E8%AE%BA%E6%96%87%20A.pdf#page=8">
+          /p/论文 A.pdf#page=8
+        </MarkdownLink>
+      )
+      expect(
+        screen.getByRole("img", { name: "file: 论文 A.pdf p.8" })
+      ).toBeInTheDocument()
+      expect(screen.getByRole("button")).toHaveAttribute(
+        "title",
+        "/p/论文 A.pdf#page=8"
+      )
+    })
+
     it("routes a file badge click through the link-safety modal hook", async () => {
       mocks.onLinkCheck.mockReturnValue(false)
 

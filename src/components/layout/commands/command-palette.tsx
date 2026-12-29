@@ -17,6 +17,7 @@ import {
   type WorkspaceCommandGroup,
   type WorkspaceCommandId,
 } from "@/components/layout/commands/commands"
+import { isImeKey } from "@/lib/utils"
 
 function matchesQuery(
   query: string,
@@ -87,7 +88,7 @@ export function WorkspaceCommandPalette({
   }
 
   const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.repeat || event.nativeEvent.isComposing) return
+    if (event.repeat || isImeKey(event)) return
     if (query || event.ctrlKey || event.metaKey || event.altKey) return
     const id = commandForKey(event.key)
     if (!id) return

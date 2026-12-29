@@ -58,14 +58,14 @@ const LazyBrowserWorkspaceView = lazy(() =>
     default: m.BrowserWorkspaceView,
   }))
 )
-const LazyHubSharedNoteViewer = lazy(() =>
-  import("@/components/hub-sync/hub-shared-note-viewer").then((m) => ({
-    default: m.HubSharedNoteViewer,
-  }))
-)
 const LazyTodoEditorTab = lazy(() =>
   import("@/components/todos/todo-editor-tab").then((m) => ({
     default: m.TodoEditorTab,
+  }))
+)
+const LazyTodoCalendarTab = lazy(() =>
+  import("@/components/todos/todo-calendar-tab").then((m) => ({
+    default: m.TodoCalendarTab,
   }))
 )
 const LazyGlobalThreadPanel = lazy(() =>
@@ -98,9 +98,10 @@ function isTabRendererReady(tab: FileWorkspaceTab): boolean {
     tab.kind === "plugin-page" ||
     tab.kind === "devices" ||
     tab.kind === "browser" ||
-    tab.kind === "hub-note" ||
     tab.kind === "todo" ||
+    tab.kind === "todo-calendar" ||
     tab.kind === "thread" ||
+    tab.kind === "expert-chat" ||
     tab.kind === "expert"
   )
     return true
@@ -281,18 +282,6 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     )
   }
 
-  if (activeFileTab.kind === "hub-note") {
-    return (
-      <Suspense fallback={viewerFallback}>
-        <LazyHubSharedNoteViewer
-          key={activeFileTab.id}
-          tab={activeFileTab}
-          active={active}
-        />
-      </Suspense>
-    )
-  }
-
   if (activeFileTab.kind === "todo") {
     return (
       <Suspense fallback={viewerFallback}>
@@ -305,11 +294,19 @@ export const FileWorkspacePanel = memo(function FileWorkspacePanel({
     )
   }
 
-  if (activeFileTab.kind === "thread") {
+  if (activeFileTab.kind === "todo-calendar") {
+    return (
+      <Suspense fallback={viewerFallback}>
+        <LazyTodoCalendarTab visible={visible} />
+      </Suspense>
+    )
+  }
+
+  if (activeFileTab.kind === "thread" || activeFileTab.kind === "expert-chat") {
     return (
       <Suspense fallback={viewerFallback}>
         <LazyGlobalThreadPanel
-          key={activeFileTab.id}
+          key={activeFileTab.threadName}
           tab={activeFileTab}
           visible={visible}
         />

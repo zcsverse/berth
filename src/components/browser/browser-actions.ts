@@ -31,8 +31,6 @@ export interface BrowserActionRequest {
     | "eval"
     | "console"
     | "snapshot"
-    | "extract_article"
-    | "fetch_image"
     | "click"
     | "fill"
     | "fetch_rendered"
@@ -40,6 +38,7 @@ export interface BrowserActionRequest {
     | "mouse"
     | "input"
     | "theme_selection"
+    | "selection_actions"
     | "attach_guest"
     | "list_guests"
   tabId?: string
@@ -68,6 +67,7 @@ export interface BrowserActionRequest {
   findNext?: boolean
   percent?: number
   color?: string
+  actions?: { key: string; title: string }[]
   includeCleanHtml?: boolean
   maxTextChars?: number
   maxBytes?: number
@@ -122,48 +122,6 @@ export interface BrowserConsoleEntry {
   text: string
   at: number
 }
-
-export interface BrowserArticleImage {
-  src: string
-  alt: string
-  caption?: string
-}
-
-export interface BrowserArticleOutlineItem {
-  label: string
-  level: number
-  line: number
-}
-
-export interface BrowserExtractedArticle {
-  tabId: string
-  url: string
-  canonicalUrl: string | null
-  navigationRevision: number
-  title: string
-  author: string | null
-  published: string | null
-  siteName: string | null
-  capturedAt: string
-  markdown: string
-  cleanHtml?: string
-  images: BrowserArticleImage[]
-  outline: BrowserArticleOutlineItem[]
-  selection: string | null
-  textLength: number
-}
-
-export type BrowserFetchImageResult =
-  | {
-      ok: true
-      contentType: string
-      base64: string
-      byteLength: number
-    }
-  | {
-      ok: false
-      error: string
-    }
 
 /** 规范化用户输入：支持 `:3000`、`localhost:5173`、裸域名或搜索词。 */
 export function normalizeBrowserUrl(raw: string): string {

@@ -12,7 +12,7 @@
 
 [Download](https://github.com/zcsverse/berth/releases) · [Quick Start](#quick-start) · [Features](#feature-overview) · [CLI & MCP](#berth-cli--mcp-server) · [Plugins](#plugins) · [Add Any Agent](#add-any-agent)
 
-![Berth project home: recent changes, knowledge graph, and Claude Code running side by side](docs/screenshots/home.png)
+![Berth project home: recent changes and Claude Code running side by side](docs/screenshots/home.png)
 
 </div>
 
@@ -31,7 +31,7 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
   Pick an agent for each **Expert** once, then talk to it from any project: address one or more experts in a conversation, answer approval requests in place, and open the same session in a terminal when you want to take over.
 
 - **🔌 Native MCP Server & Agent-Controlled Workspace**
-  Berth ships a standard stdio MCP server (`berth mcp serve`) plus the `berth` CLI. Agents running in your terminals can open files at exact line numbers in your viewer, read another terminal's output, search your knowledge base, update your todos, edit Office files, or control the built-in browser—no more playing human copy-paste relay.
+  Berth ships a standard stdio MCP server (`berth mcp serve`) plus the `berth` CLI. Agents running in your terminals can open files at exact line numbers in your viewer, read another terminal's output, update your todos, edit Office files, or control the built-in browser—no more playing human copy-paste relay.
 
 - **🌐 Built-In Browser & Remote Localhost Proxy**
   Open HTTP(S) links and local dev servers directly in a native Chromium tab inside the workspace. When connecting remotely from a phone or another machine, Berth proxies host `localhost` services and streams interactive CDP screenshots/input so you can inspect and test local web apps from anywhere.
@@ -43,7 +43,7 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
   Terminals are owned by an independent daemon, so closing the Berth window never kills running agents. Reopen and pick up right where you left off. Access the same workspace from your phone's browser with **Remote-Lite** mobile mode, or run **`berth-host`** as a single-binary headless server on a Linux box without a display.
 
 - **🛰️ Multi-Device Workspace & VPS Probe Monitoring**
-  Connect other machines running Berth over SSH to browse their projects, terminals, sessions, and knowledge bases directly in your sidebar—no mounts, no central relay server. Monitor host/VPS health, TCP latency charts, and system resources from a unified **Devices** dashboard (including zero-horizontal-scroll mobile layout).
+  Connect other machines running Berth over SSH to browse their projects, terminals, and sessions directly in your sidebar—no mounts, no central relay server. Monitor host/VPS health, TCP latency charts, and system resources from a unified **Devices** dashboard (including zero-horizontal-scroll mobile layout).
 
 - **📊 Unified Model Providers, OTLP Token Usage & Quota Alerts**
   Configure model providers once and reuse them across all agents with keys stored in your OS keyring. Track per-provider token & tool usage via OTLP/proxy telemetry, manage subscription expiry & reset cards, and receive quota alerts before hitting limits.
@@ -70,8 +70,8 @@ AI coding agents like **Claude Code**, **Codex CLI**, **Pi**, **Grok**, and **Cl
 | **Terminals** | Persistent daemon, split panes, tab groups, right-click "Copy Terminal ID" for precise agent targeting |
 | **Expert Conversations** | Independent of projects, `@mention` routing, in-place approvals, open the same session in a terminal, mobile-friendly |
 | **Review & Edit** | Code, Markdown, sandboxed HTML, PDF (highlight/annotate), images, **built-in `.docx`/`.pptx`/`.xlsx` editors**, built-in notebooks & todos, Excalidraw (plugin), **built-in browser**, Git changes/commits/branches/stashes/checkpoints, OS file associations |
-| **Knowledge & Todos** | Bi-directional Markdown knowledge base (search, backlinks, maintenance hints); todos with due dates that can start an agent on a schedule |
-| **Multi-Device & VPS** | SSH-connected remote Berth hosts (projects, terminals, sessions, knowledge), offline-readable cache, resumable drag-and-drop upload, VPS probe latency & health charts |
+| **Todos** | A calendar of todos with Markdown details and due dates; a todo can start an agent on a schedule |
+| **Multi-Device & VPS** | SSH-connected remote Berth hosts (projects, terminals, sessions), offline-readable cache, resumable drag-and-drop upload, VPS probe latency & health charts |
 | **Remote & Headless** | Password-protected HTTPS browser access, PWA full-screen mode, **Remote-Lite** mobile UI, native mobile terminal text selection, `berth-host` headless server mode |
 | **Extensibility** | Built-in `berth mcp serve` stdio MCP server, plugin marketplace (`berth-plugins`), GitHub Stars/Trending browser (`gh`), smart search, selection translation, EN/ZH UI, dark/light themes |
 
@@ -99,7 +99,6 @@ berth open docs/report.html:12                            # Open a file in Berth
 berth terminal ls                                         # List active terminals
 berth terminal capture -t myproj:3                        # Capture output from another terminal
 berth terminal send -t myproj:3 --text "pytest"           # Type into another terminal
-berth project . knowledge search <query>                  # Search the project knowledge base
 berth mcp serve                                           # Start the built-in stdio MCP server
 berth todo list                                           # List your todos
 berth doctor                                              # Check install, runtime, config, devices and logs
@@ -147,7 +146,7 @@ Then configure the resulting `.crt` and `.key` paths in Berth. Open the URL usin
 
 ## Multi-Device & VPS Monitoring
 
-Add any SSH-accessible machine running Berth from the **+** menu above the sidebar to see its projects in your sidebar. Terminals, agents, files, sessions, and knowledge bases execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
+Add any SSH-accessible machine running Berth from the **+** menu above the sidebar to see its projects in your sidebar. Terminals, agents, files, and sessions execute on the remote host while your local Berth acts as the native UI—remote providers and credentials never leave the remote machine. Even machines without Berth installed can be monitored via built-in VPS probes (latency & health charts) and accessed via one-click SSH terminals. Pair with the [Tailscale plugin](https://github.com/zcsverse/berth-plugins/tree/main/tailscale) to link devices across networks.
 
 ## Plugins
 

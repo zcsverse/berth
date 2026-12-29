@@ -80,6 +80,15 @@ export function normalizeSourceRef(ref: SourceRef): SourceRef | null {
     if (!identity) return null
     return { identity, excerpt }
   }
+  if (ref.identity.type === "todo") {
+    const id = ref.identity.id.trim()
+    if (!id) return null
+    return {
+      identity: { type: "todo", id, title: ref.identity.title.trim() },
+      span: normalizeSpan(ref.span),
+      excerpt,
+    }
+  }
   const url = ref.identity.url.trim()
   if (!url) return null
   const title = ref.identity.title?.trim()
@@ -128,6 +137,15 @@ export function parseSourcePayload(value: unknown): SourceRef | null {
             ? raw.identity.title
             : undefined,
       },
+      span: parseSpan(raw.span),
+      excerpt: raw.excerpt,
+    })
+  }
+  if (raw.identity.type === "todo") {
+    const { id, title } = raw.identity
+    if (typeof id !== "string" || typeof title !== "string") return null
+    return normalizeSourceRef({
+      identity: { type: "todo", id, title },
       span: parseSpan(raw.span),
       excerpt: raw.excerpt,
     })
@@ -258,6 +276,8 @@ export function serializeSourcePlain(ref: SourceRef): string {
     lines.push(`Backend: ${normalized.identity.backendInstanceId}`)
     const pane = normalized.identity.pane
     lines.push(`Pane: ${pane.session}:${pane.window}.${pane.index}`)
+  } else if (normalized.identity.type === "todo") {
+    lines.push(`Todo: ${normalized.identity.title} [${normalized.identity.id}]`)
   } else {
     lines.push(`URL: ${normalized.identity.url}`)
     if (normalized.identity.title) {

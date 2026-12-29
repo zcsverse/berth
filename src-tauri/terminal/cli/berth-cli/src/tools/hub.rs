@@ -21,7 +21,8 @@ fn package_dir(target: &str) -> Result<PathBuf, String> {
 fn with_engine<T>(
     run: impl AsyncFnOnce(&HubSyncEngine) -> Result<T, String>,
 ) -> Result<T, String> {
-    let engine = crate::knowledge::network::open().map_err(|error| error.message)?;
+    let dir = crate::hub::resolve_client_data_dir(None).map_err(|error| error.message)?;
+    let engine = HubSyncEngine::open(&dir, Default::default()).map_err(|error| error.to_string())?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -1,10 +1,10 @@
-//! 组网共用的插件数据（tool.json `sharedData` 声明的条目，如翻译收藏、搜索记录）：Hub 是正本，
-//! `$BERTH_HOME/state/<插件>/` 下的文件是缓存。每台设备都能改，逐条对齐：
+//! 组网共用的插件数据（tool.json `sharedData` 声明的条目，如翻译收藏、搜索记录）与专家记忆：Hub 是正本，
+//! `$BERTH_HOME/state/<插件>/`、`$BERTH_HOME/memory/` 下的文件是缓存。每台设备都能改，逐条对齐：
 //! - 一边改了就换到另一边；两边都改过，后改的留下，另一份进 `backups/hub/<时间>/`。
 //! - 删除也会传开；一边删了、另一边改过的，保留改过的。
 //! - 离线时照常读写本机，连上后补上。
 //!
-//! 对应到哪一版记在插件数据目录里的 [`RECORD`]：目录整个丢了，记录也没了，会从 Hub 补回来，
+//! 对应到哪一版记在数据目录里的 [`RECORD`]：目录整个丢了，记录也没了，会从 Hub 补回来，
 //! 不会当成用户把数据全删了。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,21 +29,53 @@ const RECORD: &str = ".hub-shared.json";
 /// 同时上传或下载几条。
 const CONCURRENCY: usize = 8;
 
-/// 一个插件共享哪些条目。
+/// 专家记忆在 Hub 上的来源名，与插件 id 同级。
+pub const MEMORY: &str = "berth-memory";
+
+/// 一处共享数据：一个插件的，或全部专家的记忆。
 pub struct Plugin {
     pub id: String,
+    /// 条目所在的目录，相对 `$BERTH_HOME`。
+    pub base: PathBuf,
+    /// 记录与监视的目录，相对 `$BERTH_HOME`。
+    pub folder: PathBuf,
     pub shared: Vec<SharedData>,
+    /// 只认这种结尾的文件；空为不限。
+    pub suffix: &'static str,
 }
 
-/// 本机启用的、声明了共享数据的插件。
+impl Plugin {
+    fn new(id: String, shared: Vec<SharedData>) -> Self {
+        let folder = Path::new("state").join(&id);
+        Self { id, base: folder.clone(), folder, shared, suffix: "" }
+    }
+
+    /// `memory/<专家>/{seed,learned}/<名字>.md`；索引 `MEMORY.md` 由各设备自己生成，写到一半的临时文件不算。
+    fn memory() -> Self {
+        Self {
+            id: MEMORY.into(),
+            base: PathBuf::new(),
+            folder: "memory".into(),
+            shared: vec![SharedData { dir: "memory".into(), depth: 3 }],
+            suffix: ".md",
+        }
+    }
+
+    fn contains(&self, entry: &str) -> bool {
+        entry.ends_with(self.suffix) && self.shared.iter().any(|shared| shared.contains(entry))
+    }
+}
+
+/// 本机启用的、声明了共享数据的插件，和专家记忆。
 pub fn plugins() -> Vec<Plugin> {
     crate::tool::asset_repository::list_tool_asset_ids()
         .into_iter()
         .filter_map(|id| {
             let raw = crate::tool::plugin_page::manifest(&id).ok()?;
             let shared = berth_tool_core::placement::shared_data(&raw).0;
-            (!shared.is_empty()).then_some(Plugin { id, shared })
+            (!shared.is_empty()).then(|| Plugin::new(id, shared))
         })
+        .chain([Plugin::memory()])
         .collect()
 }
 
@@ -252,22 +284,23 @@ pub async fn sync(home: &Path, engine: &HubSyncEngine, plugins: &[Plugin]) -> Re
 
     let mut outcome = Outcome::default();
     for plugin in plugins {
-        let root = home.join("state").join(&plugin.id);
-        let previous = load_record(&root);
+        let (root, folder) = (home.join(&plugin.base), home.join(&plugin.folder));
+        let previous = load_record(&folder);
         let Some(hub) = &hub else {
             if previous.is_some() {
-                fs::remove_file(root.join(RECORD)).map_err(|error| error.to_string())?;
+                fs::remove_file(folder.join(RECORD)).map_err(|error| error.to_string())?;
             }
             continue;
         };
         let mut record = previous.clone().filter(|record| record.hub == *hub).unwrap_or_default();
         record.hub.clone_from(hub);
         let (target, shared) = (root.clone(), plugin.shared.clone());
-        let local = blocking(move || Ok(scan(&target, &shared))).await?;
+        let mut local = blocking(move || Ok(scan(&target, &shared))).await?;
+        local.retain(|entry, _| plugin.contains(entry));
 
         let mut keys = entries.remove(&plugin.id).unwrap_or_default();
         keys.extend(record.items.keys().chain(local.keys()).cloned());
-        keys.retain(|entry| plugin.shared.iter().any(|shared| shared.contains(entry)));
+        keys.retain(|entry| plugin.contains(entry));
         let pass = Pass {
             engine,
             plugin: &plugin.id,
@@ -276,8 +309,7 @@ pub async fn sync(home: &Path, engine: &HubSyncEngine, plugins: &[Plugin]) -> Re
             backups: home
                 .join("backups/hub")
                 .join(chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string())
-                .join("state")
-                .join(&plugin.id),
+                .join(&plugin.base),
         };
         let keys: Vec<String> = keys.into_iter().collect();
         let mut changed = false;
@@ -301,7 +333,7 @@ pub async fn sync(home: &Path, engine: &HubSyncEngine, plugins: &[Plugin]) -> Re
         }
         if previous.as_ref() != Some(&record) && (previous.is_some() || !record.items.is_empty()) {
             let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
-            write_file(&root.join(RECORD), &bytes)?;
+            write_file(&folder.join(RECORD), &bytes)?;
         }
         if changed {
             outcome.changed.push(plugin.id.clone());
@@ -547,7 +579,7 @@ mod tests {
             let engine = HubSyncEngine::open(data.path(), HubSyncCacheConfig::default()).unwrap();
             let raw = json!({ "sharedData": ["notes/*", "records/*/*"] });
             let shared = berth_tool_core::placement::shared_data(&raw).0;
-            let plugins = vec![Plugin { id: "demo".into(), shared }];
+            let plugins = vec![Plugin::new("demo".into(), shared), Plugin::memory()];
             Self { data, home: tempfile::tempdir().unwrap(), engine, plugins }
         }
 
@@ -615,6 +647,39 @@ mod tests {
         a.sync().await;
         b.sync().await;
         assert_eq!((b.get("notes/a.json"), b.get("notes/b.json")), (None, None));
+    }
+
+    #[tokio::test]
+    async fn expert_memories_follow_the_user_to_every_device() {
+        let (hub, _dir) = hub().await;
+        let (a, b) = (Device::join(&hub).await, Device::join(&hub).await);
+        let put = |device: &Device, path: &str, text: &str| {
+            let path = device.home.path().join("memory").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let get = |device: &Device, path: &str| fs::read_to_string(device.home.path().join("memory").join(path)).ok();
+        put(&a, "dev/learned/x.md", "ax");
+        put(&a, "dev/learned/tmp123.tmp", "half");
+        put(&a, "dev/MEMORY.md", "index of a");
+        put(&a, "notes.md", "not a memory");
+        put(&b, "dev/learned/y.md", "by");
+        a.sync().await;
+        assert_eq!(b.sync().await.changed, [MEMORY]);
+        a.sync().await;
+        assert_eq!((get(&a, "dev/learned/y.md"), get(&b, "dev/learned/x.md")), (Some("by".into()), Some("ax".into())));
+        for own in ["dev/MEMORY.md", "dev/learned/tmp123.tmp", "notes.md"] {
+            assert_eq!(get(&b, own), None, "{own}");
+        }
+        // 删最后一条也传开，目录留着；整个记忆目录丢了是补回来，不当成删除。
+        fs::remove_file(a.home.path().join("memory/dev/learned/x.md")).unwrap();
+        a.sync().await;
+        b.sync().await;
+        assert_eq!(get(&b, "dev/learned/x.md"), None);
+        fs::remove_dir_all(b.home.path().join("memory")).unwrap();
+        b.sync().await;
+        a.sync().await;
+        assert_eq!((get(&a, "dev/learned/y.md"), get(&b, "dev/learned/y.md")), (Some("by".into()), Some("by".into())));
     }
 
     #[tokio::test]

@@ -59,6 +59,10 @@ export type ToolAssetSummary = {
   notSynced?: string | null
   /** 入网后仍只在本机。 */
   localOnly?: boolean
+  /** `false`：组网里有，本机还没有。 */
+  installed?: boolean
+  /** 直接用 git 仓库里的源码：更新与移除都在仓库里做。 */
+  fromSource?: boolean
 }
 
 export type ToolPackageSkill = {

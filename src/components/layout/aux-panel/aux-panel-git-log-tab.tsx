@@ -26,7 +26,7 @@ import {
   User,
   X,
 } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isImeKey } from "@/lib/utils"
 import { emitAppEvent } from "@/lib/desktop/platform"
 import { LineCounts } from "@/components/layout/git/line-counts"
 import { parseDate } from "@/components/layout/git/git-log-timeline"
@@ -1829,7 +1829,7 @@ export function GitLogTab({ visible = true }: { visible?: boolean } = {}) {
             onChange={(event) => setNewBranchName(event.target.value)}
             onKeyDown={(event) => {
               if (
-                event.nativeEvent.isComposing ||
+                isImeKey(event) ||
                 event.key === "Process" ||
                 event.key !== "Enter"
               ) {

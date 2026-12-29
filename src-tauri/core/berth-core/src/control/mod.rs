@@ -18,7 +18,7 @@ use berth_control_proto::{
     decode_frame, encode_response_frame, error_code, validate_request, ErrorKind, FileOpenState,
     GuiStatus, HelloParams, HelloResult, HelloServer, RpcRequest, RpcResponse,
     CAPABILITY_FILE_OPEN, CAPABILITY_FILE_OPEN_WAIT, CAPABILITY_GUI_STATUS, CAPABILITY_PROJECT,
-    CAPABILITY_CONTENT, CAPABILITY_KNOWLEDGE_DIGEST, CAPABILITY_AGENT_CHANGED, CAPABILITY_EDITOR_RENDER,
+    CAPABILITY_CONTENT, CAPABILITY_AGENT_CHANGED, CAPABILITY_EDITOR_RENDER,
     CAPABILITY_FIND, CAPABILITY_FIND_PATH, CAPABILITY_HOST_STATE, CAPABILITY_MESH_DIAL, CAPABILITY_SPACE_EDIT, CAPABILITY_UI_INSPECT,
     CONTROL_WIRE_VERSION,
     MAX_FRAME_BYTES, METHOD_HELLO,
@@ -145,7 +145,6 @@ impl ControlContext {
             CAPABILITY_FILE_OPEN.to_owned(),
             CAPABILITY_FILE_OPEN_WAIT.to_owned(),
             CAPABILITY_CONTENT.to_owned(),
-            CAPABILITY_KNOWLEDGE_DIGEST.to_owned(),
             CAPABILITY_AGENT_CHANGED.to_owned(),
             CAPABILITY_EDITOR_RENDER.to_owned(),
             CAPABILITY_MESH_DIAL.to_owned(),
@@ -399,9 +398,6 @@ async fn dispatch_request(request: &RpcRequest, context: &ControlContext) -> Rpc
         berth_control_proto::METHOD_CONTENT_LIST => content::content_list(context).await,
         berth_control_proto::METHOD_UI_INSPECT => inspect::ui_inspect(context, &request.params).await,
         berth_control_proto::METHOD_HOST_STATE => inspect::host_state(context).await,
-        berth_control_proto::METHOD_KNOWLEDGE_DIGEST => {
-            handlers::knowledge_digest(request, context).await
-        }
         berth_control_proto::METHOD_AGENT_CHANGED => handlers::agent_changed(context),
         berth_control_proto::METHOD_EDITOR_RENDER => render::editor_render(request, context).await,
         berth_control_proto::METHOD_BROWSER_ACTION => content::browser_action(request).await,
@@ -1136,7 +1132,6 @@ mod tests {
                 CAPABILITY_FILE_OPEN.to_owned(),
                 CAPABILITY_FILE_OPEN_WAIT.to_owned(),
                 CAPABILITY_CONTENT.to_owned(),
-                CAPABILITY_KNOWLEDGE_DIGEST.to_owned(),
                 CAPABILITY_AGENT_CHANGED.to_owned(),
                 CAPABILITY_EDITOR_RENDER.to_owned(),
                 CAPABILITY_MESH_DIAL.to_owned(),

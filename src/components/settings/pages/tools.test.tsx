@@ -61,6 +61,7 @@ describe("ToolsSettingsPage", () => {
       selectedToolId: null,
       programs: {},
       updateChecks: {},
+      latestPlugins: null,
     })
     useStatusBarLaunchStore.setState({ activeLaunchAgentId: null })
     checkToolUpdate.mockReset().mockResolvedValue(null)
@@ -119,7 +120,7 @@ describe("ToolsSettingsPage", () => {
     )
   })
 
-  it("groups agents and opens an agent's launch bar from its card", async () => {
+  it("groups agents and opens an agent's launch bar from its page", async () => {
     const user = userEvent.setup()
     render(
       <NextIntlClientProvider locale="en" messages={en}>
@@ -128,12 +129,11 @@ describe("ToolsSettingsPage", () => {
     )
 
     await user.click(
-      await screen.findByRole("button", { name: "Open launch bar" })
+      await screen.findByRole("button", { name: en.ToolsSettings.launchTitle })
     )
     expect(useStatusBarLaunchStore.getState().activeLaunchAgentId).toBe("codex")
     expect(screen.getByText("Agents")).toBeInTheDocument()
     expect(screen.getByText("/home/user/.berth/tools")).toBeInTheDocument()
-    expect(screen.getByText("2 capabilities")).toBeInTheDocument()
     await user.click(screen.getByRole("tab", { name: "For agents" }))
     expect(
       await screen.findByText(/Run Codex from the launch bar/)
@@ -232,10 +232,11 @@ describe("ToolsSettingsPage", () => {
     expect(
       await screen.findByText("Provides usage instructions for agents")
     ).toBeInTheDocument()
-    await user.click(screen.getByRole("tab", { name: "Configure" }))
+    // 程序没装只在详情里说；左栏说的是插件，插件装着
+    expect(await screen.findAllByText("Not installed")).toHaveLength(1)
     expect(
-      (await screen.findAllByText("Not installed")).length
-    ).toBeGreaterThan(0)
+      within(screen.getByRole("complementary")).queryByText("Not installed")
+    ).toBeNull()
     await user.click(await screen.findByRole("button", { name: "Install" }))
     expect(installPreviewTool).toHaveBeenCalledWith(
       expect.any(String),
@@ -286,9 +287,10 @@ describe("ToolsSettingsPage", () => {
       </NextIntlClientProvider>
     )
 
-    await user.click(await screen.findByRole("tab", { name: "Configure" }))
     expect(await screen.findByText("2.1.288 available")).toBeInTheDocument()
-    expect(screen.getByText("Update to 2.1.288")).toBeInTheDocument()
+    expect(
+      within(screen.getByRole("complementary")).queryByText(/2\.1\.288/)
+    ).toBeNull()
     await user.click(screen.getByRole("button", { name: "Update" }))
     expect(installPreviewTool).toHaveBeenCalledWith(
       expect.any(String),
@@ -397,7 +399,9 @@ describe("ToolsSettingsPage", () => {
     )
 
     await user.click(await screen.findByRole("tab", { name: "Develop" }))
-    await user.click(await screen.findByRole("button", { name: "Remove" }))
+    await user.click(
+      await screen.findByRole("button", { name: "Remove plugin" })
+    )
     expect(toolAssets).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: "remove" })
     )
@@ -740,9 +744,9 @@ describe("ToolsSettingsPage", () => {
     )
 
     // 概览页展示视图、技能、权限
-    expect(await screen.findByText("Contributed views")).toBeInTheDocument()
+    expect(await screen.findByText("Search (Sidebar)")).toBeInTheDocument()
     expect(screen.getByText("web-search")).toBeInTheDocument()
-    expect(screen.getByText("project.files")).toBeInTheDocument()
+    expect(screen.getByTitle("project.files")).toBeInTheDocument()
 
     // 切换到配置标签页，保存 secret 字段并运行快捷动作
     await user.click(screen.getByRole("tab", { name: "Configure" }))
@@ -766,6 +770,7 @@ describe("ToolsSettingsPage", () => {
     expect(await screen.findByText(/"reachable": true/)).toBeInTheDocument()
 
     // 通用 storage.json 键值写入
+    await user.click(screen.getByRole("tab", { name: "Develop" }))
     await user.type(
       screen.getByPlaceholderText("Key name (e.g. apiUrl)"),
       "customFlag"
@@ -824,13 +829,12 @@ describe("ToolsSettingsPage", () => {
   it("shows shared plugins read-only on a member device", async () => {
     const user = userEvent.setup()
     shared(false)
-    expect(await screen.findByText("Mesh version 1.0.0")).toBeInTheDocument()
-    expect(screen.getByRole("switch")).toBeDisabled()
+    expect(await screen.findByRole("switch")).toBeDisabled()
     for (const name of ["Update plugin", "Restore previous version"])
       expect(screen.queryByRole("button", { name })).toBeNull()
     expect(screen.queryByText("Plugin repository")).toBeNull()
     await user.click(screen.getByRole("tab", { name: "Develop" }))
-    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Remove plugin" })).toBeNull()
   })
 
   it("restores the previous network version from a managing device", async () => {
@@ -842,8 +846,104 @@ describe("ToolsSettingsPage", () => {
     expect(toolAssets).toHaveBeenCalledWith({ type: "rollback", id: "codex" })
     expect(screen.getByRole("switch")).toBeEnabled()
     await user.click(screen.getByRole("tab", { name: "Develop" }))
+    await user.click(screen.getByRole("button", { name: "Remove plugin" }))
     expect(
       screen.getByText("This removes the plugin from every device in the mesh.")
     ).toBeInTheDocument()
+  })
+
+  /** 本机装着 1.2.0，仓库里是 `latest`。 */
+  function withRepository(latest: string, extra: object = {}) {
+    const source = "https://github.com/zcsverse/berth-plugins#gh"
+    const summary = {
+      id: "gh",
+      name: "GitHub",
+      version: "1.2.0",
+      source,
+      contributes: ["install"],
+      enabled: true,
+      diagnostics: [],
+      ...extra,
+    }
+    getPreviewToolStatus.mockResolvedValue(null)
+    toolAssets.mockImplementation((request: { type: string }) =>
+      Promise.resolve(
+        request.type === "catalog"
+          ? {
+              type: "catalog",
+              repository: "https://github.com/zcsverse/berth-plugins",
+              plugins: [
+                {
+                  source,
+                  id: "gh",
+                  name: "GitHub",
+                  version: latest,
+                  installed: true,
+                  installedVersion: "1.2.0",
+                },
+              ],
+            }
+          : request.type === "load"
+            ? {
+                type: "detail",
+                detail: { summary, directory: "/t/gh", raw: {} },
+              }
+            : { type: "list", directory: "/t", tools: [summary] }
+      )
+    )
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ToolsSettingsPage />
+      </NextIntlClientProvider>
+    )
+  }
+
+  it("shows the plugin's own update in the list and updates from its header", async () => {
+    const user = userEvent.setup()
+    withRepository("1.10.0")
+    const list = await screen.findByRole("complementary")
+    expect(await within(list).findByText(/1\.10\.0/)).toBeInTheDocument()
+    await user.click(
+      await screen.findByRole("button", { name: "Update to 1.10.0" })
+    )
+    expect(toolAssets).toHaveBeenCalledWith({ type: "update", id: "gh" })
+  })
+
+  it("offers neither update nor removal for a plugin from the source repository", async () => {
+    const user = userEvent.setup()
+    withRepository("1.10.0", { fromSource: true })
+    expect(await screen.findByText("Local source")).toBeInTheDocument()
+    await user.click(screen.getByRole("tab", { name: "Develop" }))
+    expect(screen.queryByRole("button", { name: "Remove plugin" })).toBeNull()
+    // 打开仓库页让版本进来，回到详情仍没有更新
+    await user.click(screen.getByText("Plugin repository"))
+    expect(
+      await screen.findByRole("button", { name: "Installed" })
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Update to|Update available/)).toBeNull()
+  })
+
+  it("does not offer an older repository version as an update", async () => {
+    const user = userEvent.setup()
+    withRepository("1.1.9")
+    await user.click(await screen.findByText("Plugin repository"))
+    expect(
+      await screen.findByRole("button", { name: "Installed" })
+    ).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull()
+  })
+
+  it("says a mesh plugin this device lacks is not installed", async () => {
+    withRepository("1.2.0", {
+      installed: false,
+      hub: {
+        version: "1.2.0",
+        managed: true,
+        canRollback: false,
+        requires: ">=99",
+      },
+    })
+    const list = await screen.findByRole("complementary")
+    expect(await within(list).findByText(/Not installed/)).toBeInTheDocument()
   })
 })

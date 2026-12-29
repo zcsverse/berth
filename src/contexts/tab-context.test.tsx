@@ -644,7 +644,6 @@ describe("TabProvider post-hydration recovery", () => {
   it("restores the hinted folder when it still exists", async () => {
     loadLastActiveContextMock.mockReturnValue({
       folderId: 2,
-      isChat: false,
     })
     await renderHydrated()
     await waitFor(() =>
@@ -656,7 +655,6 @@ describe("TabProvider post-hydration recovery", () => {
   it("falls back to the first folder when the hinted folder is gone", async () => {
     loadLastActiveContextMock.mockReturnValue({
       folderId: 999,
-      isChat: false,
     })
     await renderHydrated()
     await waitFor(() =>
@@ -668,7 +666,6 @@ describe("TabProvider post-hydration recovery", () => {
   it("does not restore a chat Agent draft from the device-local hint", async () => {
     loadLastActiveContextMock.mockReturnValue({
       folderId: 0,
-      isChat: true,
     })
     await renderHydrated()
     await waitFor(() =>
@@ -731,7 +728,7 @@ describe("TabProvider post-hydration recovery", () => {
     await renderHydrated()
     await waitFor(() =>
       expect(saveLastActiveContextMock).toHaveBeenCalledWith(
-        expect.objectContaining({ folderId: 1, isChat: false })
+        expect.objectContaining({ folderId: 1 })
       )
     )
   })
@@ -747,7 +744,6 @@ describe("TabProvider post-hydration recovery", () => {
       expect(saveLastActiveContextMock).toHaveBeenCalledWith(
         expect.objectContaining({
           folderId: 1,
-          isChat: false,
           primaryTabId: "conv-1-codex-1",
         })
       )
@@ -761,7 +757,6 @@ describe("TabProvider post-hydration recovery", () => {
     })
     loadLastActiveContextMock.mockReturnValue({
       folderId: 2,
-      isChat: false,
     })
     await renderHydrated()
     await waitFor(() =>

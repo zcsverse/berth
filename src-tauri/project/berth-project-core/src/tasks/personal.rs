@@ -1,4 +1,4 @@
-//! 个人待办：统一 Markdown + YAML frontmatter 模型，存储在知识库/Hub（见 [`hub`]），
+//! 个人待办：统一 Markdown + YAML frontmatter 模型，存储在本机库或 Hub（见 [`hub`]），
 //! 不分项目，GUI、调度器与 Agent MCP 共用同一份数据。日期一律是本地日期 `YYYY-MM-DD`。
 
 pub mod document;

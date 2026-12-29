@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl"
 import { X } from "lucide-react"
 import { create } from "zustand"
 import { Confirmation } from "@/components/ai-elements/confirmation"
-import { useGlobalExpertRuntimes } from "@/components/experts/group-experts"
+import { useGlobalExpertRuntimes } from "@/components/experts/expert-runtime-store"
 import { delegationProgress } from "@/components/experts/group-model"
 import {
   buildExpertThreadName,

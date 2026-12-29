@@ -13,7 +13,11 @@
  */
 
 import { useEffect, useRef } from "react"
+import { useLocale } from "next-intl"
 import { isLocalDesktop, subscribe } from "@/lib/platform"
+import { localizedTitle, usePluginViewsStore } from "@/lib/plugins/plugin-views"
+import { useOptionalPointer } from "@/pointer"
+import type { BrowserSelectionActionEvent } from "../../../electron/contracts"
 import { browserAction } from "./browser-actions"
 import { BrowserPagePrompt } from "./browser-page-prompt"
 
@@ -36,6 +40,14 @@ const states = new Map<string, BrowserGuestState>()
 const shown = new Set<string>()
 let layer: HTMLElement | null = null
 let dragging = false
+/** 从网页右键菜单打开的划词面板；网页藏起来或换了地址时关掉。 */
+let selectionPanel: { tabId: string; url: string; close(): void } | null = null
+
+function closeSelectionPanel(tabId: string): void {
+  if (selectionPanel?.tabId !== tabId) return
+  selectionPanel.close()
+  selectionPanel = null
+}
 
 export function browserGuestAnchorName(tabId: string): string {
   return `--berth-browser-${tabId.replace(/[^\w-]/g, "_")}`
@@ -109,7 +121,10 @@ function applyState(state: BrowserGuestState): void {
 /** 面板里的浏览器 Tab 是否正显示在界面上。 */
 export function setBrowserGuestShown(tabId: string, visible: boolean): void {
   if (visible) shown.add(tabId)
-  else shown.delete(tabId)
+  else {
+    shown.delete(tabId)
+    closeSelectionPanel(tabId)
+  }
   applyStyle(tabId)
 }
 
@@ -177,12 +192,78 @@ function installBrowserGuestLayer(element: HTMLElement): () => void {
   }
 }
 
+/** 网页右键菜单里的划词动作：把启用的插件动作交给主进程，点了之后在网页上打开划词面板。 */
+function useBrowserSelectionActions(): void {
+  const locale = useLocale()
+  const actions = usePluginViewsStore((state) => state.selectionActions)
+  const showMenu = useOptionalPointer()?.showMenu
+
+  useEffect(() => {
+    if (!isLocalDesktop()) return
+    void browserAction({
+      action: "selection_actions",
+      actions: actions.map((action) => ({
+        key: `${action.plugin}/${action.id}`,
+        title: localizedTitle(action.title, locale),
+      })),
+    }).catch((error) =>
+      console.warn("[BrowserGuest] selection actions failed", error)
+    )
+  }, [actions, locale])
+
+  useEffect(() => {
+    if (!isLocalDesktop() || !showMenu) return
+    let disposed = false
+    const unlisten: (() => void)[] = []
+    const listen = <T,>(event: string, handler: (payload: T) => void) =>
+      void subscribe<T>(event, (payload) => {
+        if (!disposed) handler(payload)
+      })
+        .then((fn) => (disposed ? fn() : unlisten.push(fn)))
+        .catch((error) =>
+          console.warn("[BrowserGuest] subscribe failed", event, error)
+        )
+    listen<BrowserSelectionActionEvent>(
+      "browser://selection-action",
+      ({ tabId, key, text, x, y, url, title }) => {
+        const action = usePluginViewsStore
+          .getState()
+          .selectionActions.find((item) => `${item.plugin}/${item.id}` === key)
+        if (!action || !shown.has(tabId)) return
+        const close = showMenu(
+          {
+            excerpt: text,
+            editable: false,
+            source: { identity: { type: "url", url, title }, excerpt: text },
+          },
+          { x, y },
+          action
+        )
+        selectionPanel = { tabId, url, close }
+      }
+    )
+    listen<{ tabId: string; url: string }>(
+      "browser://navigated",
+      ({ tabId, url }) => {
+        // 只换锚点还是同一页（滚动时自己改锚点的网页很多）
+        const page = (value?: string) => value?.split("#")[0]
+        if (page(url) !== page(selectionPanel?.url)) closeSelectionPanel(tabId)
+      }
+    )
+    return () => {
+      disposed = true
+      unlisten.forEach((fn) => fn())
+    }
+  }, [showMenu])
+}
+
 /**
  * 放在工作区外壳里、随它常驻：和面板同一个层叠上下文，面板里的下拉与落点提示
  * （z-50）才能盖在网页上。
  */
 export function BrowserGuestLayer() {
   const ref = useRef<HTMLDivElement | null>(null)
+  useBrowserSelectionActions()
   useEffect(() => {
     if (!ref.current || !isLocalDesktop()) return
     return installBrowserGuestLayer(ref.current)

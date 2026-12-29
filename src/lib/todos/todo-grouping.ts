@@ -1,18 +1,5 @@
 import type { PersonalTodo, TodoSchedule } from "./personal-todos"
 
-/** 「计划中」视角的分组结构：已过期 → 具体日期分组 → 周期定时。 */
-export interface ScheduledGroups {
-  overdue: PersonalTodo[]
-  byDate: Array<{ date: string; items: PersonalTodo[] }>
-  recurring: PersonalTodo[]
-}
-
-/** 「全部」视角的分组结构：未完成 + 已完成。 */
-export interface AllGroups {
-  open: PersonalTodo[]
-  done: PersonalTodo[]
-}
-
 /** 提取单次定时中的 `YYYY-MM-DD` 日期前缀（如 `"2026-12-16 09:00"` -> `"2026-12-16"`）。 */
 export function scheduleOnceDate(schedule: TodoSchedule | null): string | null {
   if (!schedule || !schedule.enabled || schedule.kind !== "once") return null
@@ -21,11 +8,31 @@ export function scheduleOnceDate(schedule: TodoSchedule | null): string | null {
 }
 
 /** 判断条目的有效目标日期（优先 `due`，其次已启用的单次定时日期）。 */
-function effectiveTargetDate(todo: PersonalTodo): string | null {
+export function effectiveTargetDate(todo: PersonalTodo): string | null {
   if (todo.due && /^\d{4}-\d{2}-\d{2}$/.test(todo.due)) {
     return todo.due
   }
   return scheduleOnceDate(todo.schedule)
+}
+
+/** 把有日期的条目挪到 `day` 要改的字段：到期日和单次定时跟着走，时刻不变；没有日期可挪时为 null。 */
+export function moveToDay(
+  todo: PersonalTodo,
+  day: string
+): Pick<Partial<PersonalTodo>, "due" | "schedule"> | null {
+  const from = effectiveTargetDate(todo)
+  if (!from || from === day) return null
+  return {
+    ...(todo.due ? { due: day } : {}),
+    ...(todo.schedule && scheduleOnceDate(todo.schedule) === from
+      ? {
+          schedule: {
+            ...todo.schedule,
+            at: day + todo.schedule.at.trim().slice(10),
+          },
+        }
+      : {}),
+  }
 }
 
 /** 判断条目是否为已启用的周期定时（`daily` / `weekly` / `cron`）。 */
@@ -34,58 +41,64 @@ export function isRecurringSchedule(schedule: TodoSchedule | null): boolean {
 }
 
 /**
- * 将「计划中」视角的未完成条目按「已过期 / 具体日期 / 周期定时」分组。
- * - 若条目存在具体目标日期（`due` 或单次定时日期）：
- *   - `< today` 归入 `overdue`
- *   - `>= today` 按日期升序归入 `byDate`
- * - 无具体目标日期但启用了周期定时（`daily` / `weekly` / `cron`）：归入 `recurring`
+ * 待办列表的分组：过期的（只在看今天时）、`day` 那天的、没有日期的、重复的。
+ * 做完的只留 `day` 那天的，排在后面；`keep` 里的（刚勾掉的）留在原处，点错了能取消。
+ * 其他日子的只在日历上看。
  */
-export function groupScheduledTodos(
+export function groupForDay(
   items: readonly PersonalTodo[],
-  today: string
-): ScheduledGroups {
-  const overdue: PersonalTodo[] = []
-  const dateMap = new Map<string, PersonalTodo[]>()
-  const recurring: PersonalTodo[] = []
-
-  for (const item of items) {
-    if (item.status !== "open") continue
-    const targetDate = effectiveTargetDate(item)
-    if (targetDate) {
-      if (targetDate < today) {
-        overdue.push(item)
-      } else {
-        const bucket = dateMap.get(targetDate)
-        if (bucket) bucket.push(item)
-        else dateMap.set(targetDate, [item])
-      }
-      continue
-    }
-    if (isRecurringSchedule(item.schedule)) {
-      recurring.push(item)
-    }
+  day: string,
+  today: string,
+  keep: ReadonlySet<string>
+): Record<"overdue" | "day" | "undated" | "recurring", PersonalTodo[]> {
+  const date = effectiveTargetDate
+  const listed = (item: PersonalTodo) =>
+    item.status !== "done" || keep.has(item.id)
+  const open = items.filter(listed)
+  return {
+    overdue:
+      day === today
+        ? open
+            .filter((item) => (date(item) ?? today) < today)
+            .sort((a, b) => (date(a) ?? "").localeCompare(date(b) ?? ""))
+        : [],
+    day: [...open, ...items.filter((item) => !listed(item))].filter(
+      (item) => date(item) === day
+    ),
+    undated: open.filter(
+      (item) => !date(item) && !isRecurringSchedule(item.schedule)
+    ),
+    recurring: open.filter(
+      (item) => !date(item) && isRecurringSchedule(item.schedule)
+    ),
   }
-
-  overdue.sort((a, b) =>
-    (effectiveTargetDate(a) ?? "").localeCompare(effectiveTargetDate(b) ?? "")
-  )
-
-  const byDate = Array.from(dateMap.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, list]) => ({ date, items: list }))
-
-  return { overdue, byDate, recurring }
 }
 
-/** 将「全部」视角的条目拆分为未完成与已完成两组。 */
-export function groupAllTodos(items: readonly PersonalTodo[]): AllGroups {
-  const open: PersonalTodo[] = []
-  const done: PersonalTodo[] = []
-  for (const item of items) {
-    if (item.status === "done") done.push(item)
-    else open.push(item)
+/**
+ * 标题或正文里有 `query` 的，做完的排在后面。空串不列。
+ * 整串包含，不分大小写。
+ */
+export function searchTodos(
+  items: readonly PersonalTodo[],
+  query: string
+): PersonalTodo[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return []
+  const { open, done } = groupAllTodos(items)
+  return [...open, ...done].filter((item) =>
+    `${item.title}\n${item.markdown}`.toLowerCase().includes(needle)
+  )
+}
+
+/** 将条目拆分为未完成与已完成两组。 */
+export function groupAllTodos(items: readonly PersonalTodo[]): {
+  open: PersonalTodo[]
+  done: PersonalTodo[]
+} {
+  return {
+    open: items.filter((item) => item.status !== "done"),
+    done: items.filter((item) => item.status === "done"),
   }
-  return { open, done }
 }
 
 /** 星期标识与顺序映射（与后端 `document.rs` 的 `weekly_matches_day` 保持一致）。 */

@@ -621,6 +621,7 @@ fn prune_manifests(dir: &Path) {
     let excess = (files.len() + 1).saturating_sub(MANIFEST_KEEP);
     for file in &files[..excess.min(files.len())] {
         let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(file.with_extension("sessions"));
     }
 }
 
@@ -1104,6 +1105,7 @@ mod tests {
         for index in 0..MANIFEST_KEEP {
             std::fs::write(dir.join(format!("{:013}-1.json", index)), "{}").unwrap();
         }
+        std::fs::write(dir.join("0000000000000-1.sessions"), "s\n").unwrap();
         let extras = LaunchExtras { project: Box::new(|| Value::Null), project_view: || Value::Null };
         let code = launch(&package.join("launch.js"), &argv, extras);
         let path = PathBuf::from(std::env::var_os(LAUNCH_MANIFEST_ENV).unwrap());

@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react"
+import { act, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   LAUNCHBAR_FOCUS_COOLDOWN_MS,
@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
       providerApis: null,
     },
   ],
+  logins: [] as { agentId: string; loginId: string; label: string }[],
   projectSessions: {
     sessions: [],
     loading: false,
@@ -50,10 +51,12 @@ vi.mock("@/lib/api", () => ({
 }))
 
 vi.mock("@/lib/model-provider", () => ({
-  fetchLoginModels: vi.fn(() => Promise.resolve({ models: [] })),
+  fetchLoginModels: vi.fn((_: string, id: string) =>
+    Promise.resolve({ models: id === "xai" ? [{ id: "xai/grok" }] : [] })
+  ),
   isProviderVisibleForLaunchbar: () => false,
   launchModelOptions: () => [],
-  listLoginCards: vi.fn(() => Promise.resolve([])),
+  listLoginCards: vi.fn(() => Promise.resolve(mocks.logins)),
   modelUsableBy: () => true,
   providerDefaultApis: () => null,
   providerCatalogModels: () => [],
@@ -126,5 +129,80 @@ describe("useLaunchbar focus/switch dedupe", () => {
       await Promise.resolve()
     })
     expect(mocks.loadLaunchbarFile).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("useLaunchbar editing a saved config", () => {
+  it("starts from the saved config, not the last launch, and leaves the last launch alone", async () => {
+    vi.useRealTimers()
+    mocks.logins = ["chatgpt", "xai"].map((loginId) => ({
+      agentId: "claude",
+      loginId,
+      label: loginId,
+    }))
+    mocks.loadLaunchbarFile.mockResolvedValue({
+      type: "file",
+      file: {
+        config: {
+          version: 1,
+          items: [
+            {
+              id: "effort",
+              component: "select",
+              label: "Effort",
+              options: ["low", "high", "max"].map((value) => ({
+                value,
+                label: value,
+              })),
+            },
+            {
+              id: "provider",
+              component: "select",
+              label: "Provider",
+              optionsFrom: "providerVendor",
+              protocols: ["claude"],
+            },
+            {
+              id: "model",
+              component: "select",
+              label: "Model",
+              optionsFrom: "providerModels",
+            },
+          ],
+        },
+        diagnostics: [],
+      },
+    })
+    const lastLaunch = JSON.stringify({ effort: "low" })
+    localStorage.setItem("berth:launchbar-values:claude", lastLaunch)
+    const { result } = renderHook(() =>
+      useLaunchbar({
+        workingDirectory: "/",
+        agentId: "claude",
+        saved: {
+          inputs: { effort: "max", model: "xai/grok" },
+          model: "xai/grok",
+        },
+      })
+    )
+    const expected = {
+      agentLaunchInputs: { effort: "max", model: "xai/grok" },
+      providerId: null,
+      modelId: "xai/grok",
+    }
+    await waitFor(() => expect(result.current.binding.vendor).toBe("login:xai"))
+    expect(result.current.choice).toEqual(expected)
+    // 模型目录里没有它也照样列出来
+    expect(
+      result.current.renderedItems?.find((item) => item.id === "model")?.options
+    ).toEqual([{ value: "xai/grok", label: "xai/grok" }])
+
+    act(() => result.current.handleValueChange("effort", "high"))
+    expect(result.current.choice?.agentLaunchInputs.effort).toBe("high")
+    expect(result.current.choice?.modelId).toBe("xai/grok")
+    expect(localStorage.getItem("berth:launchbar-values:claude")).toBe(
+      lastLaunch
+    )
+    expect(localStorage.getItem("berth:launchbar-model-pref:claude")).toBeNull()
   })
 })

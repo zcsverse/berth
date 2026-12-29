@@ -3,7 +3,7 @@
 //! 所有命令均经 `berth-core` 核心路由表派发：
 //! - `hub_sync_status`：查询同步状态（`configured` / `online` / `readonly` / `lastSeq` / 缓存统计）；
 //! - `hub_sync_list`：列出本地已同步的轻量目录（不含正文，离线可用）；
-//! - `hub_sync_get_item`：按需读取单条完整资源（知识与待办正文优先命中本地版本缓存）；
+//! - `hub_sync_get_item`：按需读取单条完整资源（待办正文优先命中本地版本缓存）；
 //! - `hub_sync_put_item` / `hub_sync_delete_item`：乐观锁直写 Hub，透传 `Conflict`，离线返回只读错误；
 //! - `hub_sync_refresh`：立即重读入网凭据并执行一次增量追平。
 
@@ -330,14 +330,14 @@ pub(crate) fn spawn_asset_sync(conn: sea_orm::DatabaseConnection, engine: Arc<Hu
 static PLUGIN_DATA_GATE: LazyLock<Arc<SingleFlightGate<Arc<HubSyncEngine>>>> =
     LazyLock::new(|| Arc::new(SingleFlightGate::new()));
 
-/// 后台把插件声明共享的数据与 Hub 对齐（[`crate::hub_plugin_data::sync`]）。界面里跑过插件脚本后也来一次；
+/// 后台把插件声明共享的数据、专家记忆与 Hub 对齐（[`crate::hub_plugin_data::sync`]）。界面里跑过插件脚本后也来一次；
 /// Agent 从终端里写的由定时对齐发现。
 pub(crate) fn spawn_plugin_data_sync(engine: Arc<HubSyncEngine>) {
     PLUGIN_DATA_GATE.trigger(engine, |engine| async move {
         let home = crate::platform::paths::berth_home_dir();
         let plugins = match crate::rt::spawn_blocking(crate::hub_plugin_data::plugins).await {
-            Ok(plugins) if !plugins.is_empty() => plugins,
-            _ => return,
+            Ok(plugins) => plugins,
+            Err(_) => return,
         };
         let outcome = crate::hub_plugin_data::sync(&home, &engine, &plugins).await.unwrap_or_else(|error| {
             tracing::warn!("[hub_plugin_data] 与 Hub 对齐失败，稍后重试: {error}");
@@ -353,49 +353,14 @@ pub(crate) fn spawn_plugin_data_sync(engine: Arc<HubSyncEngine>) {
             tracing::warn!("[hub_plugin_data] {} 条没有同步，稍后重试；第一条 {first}", outcome.failed.len());
         }
         for plugin in outcome.changed {
+            if plugin == crate::hub_plugin_data::MEMORY {
+                if let Err(error) = berth_tool_core::experts::refresh_memory_indexes(&home) {
+                    tracing::warn!("[hub_plugin_data] 专家记忆的索引没有更新: {error}");
+                }
+            }
             crate::data_watch::changed(&plugin_topic(&plugin));
         }
     });
-}
-
-/// 哪些原件没传到 Hub 有变化（`knowledge_file_problems`）。
-const KNOWLEDGE_FILES_TOPIC: &str = "knowledge-files";
-
-static FILE_GATE: LazyLock<Arc<SingleFlightGate<Arc<HubSyncEngine>>>> =
-    LazyLock::new(|| Arc::new(SingleFlightGate::new()));
-
-/// 后台把资料目录里的原件传到 Hub（[`crate::hub_files::publish`]）。
-fn spawn_file_publish(engine: Arc<HubSyncEngine>) {
-    FILE_GATE.trigger(engine, |engine| async move {
-        match crate::hub_files::publish(&crate::platform::paths::knowledge_files_dir(), &engine).await {
-            Ok(None) => {}
-            Ok(Some(outcome)) => {
-                if outcome.published + outcome.removed > 0 {
-                    tracing::info!("[hub_files] 原件传到 Hub {} 个，删掉 {} 个", outcome.published, outcome.removed);
-                }
-                let first = outcome.problems.iter().next().map(|(path, reason)| format!("{path}: {reason}"));
-                if crate::hub_files::remember(outcome.problems) {
-                    if let Some(first) = first {
-                        tracing::warn!("[hub_files] 有原件没传到 Hub，如 {first}");
-                    }
-                    crate::data_watch::changed(KNOWLEDGE_FILES_TOPIC);
-                }
-            }
-            Err(error) => tracing::warn!("[hub_files] 原件没有对齐，稍后继续: {error}"),
-        }
-    });
-}
-
-async fn knowledge_file_problems_core(
-    engine: &HubSyncEngine,
-) -> Result<std::collections::BTreeMap<String, String>, HubSyncCommandError> {
-    Ok(crate::hub_files::problems(engine))
-}
-
-async fn fetch_knowledge_file(core: &crate::Core, node_id: &str, path: &str) -> Result<Option<PathBuf>, HubSyncCommandError> {
-    crate::hub_files::fetch(&core.data_dir, &core.hub_sync, node_id, path)
-        .await
-        .map_err(|message| HubSyncCommandError { code: "transfer_failed", message })
 }
 
 /// 登记要监视的目录；重复登记无副作用，目录被整个换掉后靠定时对齐重新登记。
@@ -407,7 +372,7 @@ async fn watch_files() {
         }
         for plugin in crate::hub_plugin_data::plugins() {
             // 与插件页面读数据时登记的是同一个目录、同一个主题。
-            crate::data_watch::watch(&home.join("state").join(&plugin.id), &plugin_topic(&plugin.id));
+            crate::data_watch::watch(&home.join(&plugin.folder), &plugin_topic(&plugin.id));
         }
     })
     .await;
@@ -482,7 +447,6 @@ fn spawn_periodic_sync(
             }
             spawn_asset_sync(conn.clone(), engine.clone());
             spawn_plugin_data_sync(engine.clone());
-            spawn_file_publish(engine.clone());
             // 服务商与设置改动时已直接写 Hub，这里只管重试，不用那么勤。
             if round % 5 == 4 {
                 spawn_reconcile_task(
@@ -891,13 +855,7 @@ async fn status_core(engine: &HubSyncEngine) -> Result<HubSyncStatus, HubSyncCom
 async fn list_core(
     engine: &HubSyncEngine,
     kind: Option<SyncKind>,
-    query: Option<String>,
 ) -> Result<Vec<SyncItemHeader>, HubSyncCommandError> {
-    if kind == Some(SyncKind::Knowledge) {
-        if let Some(query) = query.filter(|s| !s.trim().is_empty()) {
-            return Ok(engine.search_knowledge(&query));
-        }
-    }
     Ok(engine.list_catalog(kind))
 }
 
@@ -1067,7 +1025,7 @@ fn unix_now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// 盘点或幂等导入空间知识和个人待办到 Hub。
+/// 盘点或幂等导入旧的个人待办文件到 Hub。
 /// 绝不修改或删除任何本地原文件，`dry_run = true` 时零写入。
 pub async fn import_local_assets_core(
     data_dir: &Path,
@@ -1120,7 +1078,7 @@ async fn set_folder_shared_core(
 pub(crate) fn routes(table: &mut crate::router::Table) {
     crate::routes!(table;
         hub_sync_status(core) => status_core(&core.hub_sync);
-        hub_sync_list(core, kind: Option<SyncKind>, query: Option<String>) => list_core(&core.hub_sync, kind, query);
+        hub_sync_list(core, kind: Option<SyncKind>) => list_core(&core.hub_sync, kind);
         hub_sync_get_item(core, kind: SyncKind, id: String) => get_item_core(&core.hub_sync, kind, id);
         hub_sync_put_item(
             core,
@@ -1151,8 +1109,6 @@ pub(crate) fn routes(table: &mut crate::router::Table) {
             preview,
         );
         hub_assets_state(core) => assets_state_core(&core.hub_sync);
-        knowledge_file_fetch(core, node_id: String, path: String) => fetch_knowledge_file(&core, &node_id, &path);
-        knowledge_file_problems(core) => knowledge_file_problems_core(&core.hub_sync);
     );
 }
 
@@ -1420,45 +1376,25 @@ mod tests {
         let dev_dir = tempfile::tempdir().expect("dev dir");
         let source_dir = tempfile::tempdir().expect("source dir");
 
-        for dir in ["knowledge/architecture", "spaces/7/knowledge", "personal", "memory"] {
+        for dir in ["spaces/7/knowledge", "personal", "memory"] {
             std::fs::create_dir_all(source_dir.path().join(dir)).unwrap();
         }
-        let k_path = source_dir.path().join("knowledge/architecture/sync.md");
-        let m_path = source_dir.path().join("spaces/7/knowledge/sync.md");
         let e_path = source_dir.path().join("personal/example.md");
-        std::fs::write(&k_path, "# Sync Architecture\nThree-layer light sync.").unwrap();
-        std::fs::write(&m_path, "# Memory\nPrefer concise Chinese comments.").unwrap();
         std::fs::write(&e_path, "---\ntitle: Todo\ntype: 提醒\n---\nDetails").unwrap();
-        std::fs::write(source_dir.path().join("memory/private.md"), "ignore").unwrap();
 
-        // 构造应被严格排除的目录、隐藏/密钥/二进制/超大文件。
-        for excluded_dir in [
-            "spaces/repo",
-            "skills/demo",
-            "plugins/foo",
-            "state",
-            "backups",
-            "logs",
-            "run",
-            "credentials",
+        // 别的目录、隐藏 / 密钥 / 二进制 / 超大文件都不导入。
+        let todo = "---\ntitle: No\ntype: 提醒\n---\nshould never be imported";
+        for excluded in [
+            "spaces/7/knowledge/note.md",
+            "memory/private.md",
+            "personal/.hidden.md",
+            "personal/api_secret_token.md",
         ] {
-            let p = source_dir.path().join(excluded_dir);
-            std::fs::create_dir_all(&p).unwrap();
-            std::fs::write(p.join("note.md"), "should never be imported").unwrap();
+            std::fs::write(source_dir.path().join(excluded), todo).unwrap();
         }
-        std::fs::write(source_dir.path().join("knowledge/.env"), "API_KEY=secret").unwrap();
+        std::fs::write(source_dir.path().join("personal/binary.md"), [0_u8, 1, 2, 3, 255]).unwrap();
         std::fs::write(
-            source_dir.path().join("knowledge/api_secret_token.txt"),
-            "sk-live-secret",
-        )
-        .unwrap();
-        std::fs::write(
-            source_dir.path().join("knowledge/binary.md"),
-            [0_u8, 1, 2, 3, 255],
-        )
-        .unwrap();
-        std::fs::write(
-            source_dir.path().join("knowledge/huge.md"),
+            source_dir.path().join("personal/huge.md"),
             "x".repeat((berth_project_core::local_import::MAX_LOCAL_IMPORT_FILE_BYTES + 16) as usize),
         )
         .unwrap();
@@ -1485,7 +1421,7 @@ mod tests {
         let engine = HubSyncEngine::open(dev_dir.path(), HubSyncCacheConfig::default()).unwrap();
         engine.sync_once().await.expect("initial sync");
 
-        // 1. dry-run：准确盘点 3 条待新建轻资产、排除非法文件，且对 Hub 零写入。
+        // 1. dry-run：准确盘点 1 条待新建待办、排除非法文件，且对 Hub 零写入。
         let dry = import_local_assets_core(
             source_dir.path(),
             &engine,
@@ -1495,14 +1431,14 @@ mod tests {
         .await
         .expect("dry run");
         assert!(dry.dry_run);
-        assert_eq!(dry.total_files, 3);
-        assert_eq!(dry.created, 3);
+        assert_eq!(dry.total_files, 1);
+        assert_eq!(dry.created, 1);
         assert_eq!(dry.updated, 0);
         assert_eq!(dry.skipped, 0);
-        assert!(dry.excluded >= 4);
+        assert!(dry.excluded == 4);
         assert!(engine.list_catalog(None).is_empty(), "dry-run 绝不能写入 Hub");
 
-        // 2. 正式导入：写入 3 条记录（知识和待办）。
+        // 2. 正式导入：写入待办。
         let first = import_local_assets_core(
             source_dir.path(),
             &engine,
@@ -1512,11 +1448,9 @@ mod tests {
         .await
         .expect("first import");
         assert!(!first.dry_run);
-        assert_eq!(first.created, 3);
+        assert_eq!(first.created, 1);
         assert_eq!(first.updated, 0);
         assert_eq!(first.skipped, 0);
-        assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 2);
-        assert_eq!(engine.list_catalog(Some(SyncKind::Memory)).len(), 0);
         assert_eq!(engine.list_catalog(Some(SyncKind::Todo)).len(), 1);
 
         // 3. 再次执行导入：完全幂等，全部 skipped，0 重复条目。
@@ -1530,15 +1464,16 @@ mod tests {
         .expect("second import");
         assert_eq!(second.created, 0);
         assert_eq!(second.updated, 0);
-        assert_eq!(second.skipped, 3);
+        assert_eq!(second.skipped, 1);
         assert!(second
             .entries
             .iter()
             .all(|e| e.action == LocalImportAction::Skip));
-        assert_eq!(engine.list_catalog(None).len(), 3);
+        assert_eq!(engine.list_catalog(None).len(), 1);
 
-        // 4. 修改其中一个本地文件后重跑：也不覆盖 Hub 已有内容。
-        std::fs::write(&m_path, "# Memory\nUpdated preference v2.").unwrap();
+        // 4. 修改本地文件后重跑：也不覆盖 Hub 已有内容。
+        let edited = "---\ntitle: Todo\ntype: 提醒\n---\nEdited";
+        std::fs::write(&e_path, edited).unwrap();
         let refreshed = import_local_assets_core(source_dir.path(), &engine, true, None).await.unwrap();
         let third = import_local_assets_core(
             source_dir.path(),
@@ -1550,21 +1485,10 @@ mod tests {
         .expect("third import");
         assert_eq!(third.created, 0);
         assert_eq!(third.updated, 0);
-        assert_eq!(third.skipped, 3);
+        assert_eq!(third.skipped, 1);
 
-        // 5. 校验所有本地原文件完好无损。
-        assert_eq!(
-            std::fs::read_to_string(&k_path).unwrap(),
-            "# Sync Architecture\nThree-layer light sync."
-        );
-        assert_eq!(
-            std::fs::read_to_string(&m_path).unwrap(),
-            "# Memory\nUpdated preference v2."
-        );
-        assert_eq!(
-            std::fs::read_to_string(&e_path).unwrap(),
-            "---\ntitle: Todo\ntype: 提醒\n---\nDetails"
-        );
+        // 5. 本地原文件不动。
+        assert_eq!(std::fs::read_to_string(&e_path).unwrap(), edited);
 
         hub.shutdown().await.expect("shutdown hub");
     }

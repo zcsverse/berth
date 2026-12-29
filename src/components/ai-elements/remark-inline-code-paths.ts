@@ -1,4 +1,4 @@
-// Agent 引用文件最常写成行内代码：`src/a.ts`、`a.ts:12`、`a.ts#L12-20`。
+// Agent 引用文件最常写成行内代码：`src/a.ts`、`a.ts:12`、`a.ts#L12-20`、`论文.pdf#page=8`。
 // 在 mdast 层把这类行内代码改成链接，交给已有的 MarkdownLink → 文件标签 →
 // link-safety → openFilePreview 流程打开（相对路径按当前项目解析）。
 //
@@ -17,7 +17,12 @@ interface MdastNode {
 
 const CODE_EXT =
   /\.(?:[cm]?[jt]sx?|rs|py|go|java|kts?|swift|rb|php|c|h|cc|cpp|hpp|cs|vue|svelte|css|scss|less|html?|md|mdx|json|jsonc|ya?ml|toml|sql|sh|ps1|txt|lock|xml|svg|tex|ipynb|proto|gradle|ini|env)$/i
-const PATH_SHAPE = /^(?:~\/|\.{1,2}\/|\/)?[\w@.+-]+(?:\/[\w@.+\-[\]()]+)*$/
+const DOC_EXT = /\.(?:pdf|docx|xlsx|pptx|csv|png|jpe?g|gif|webp|bmp|ico)$/i
+const PATH_SHAPE =
+  /^(?:~\/|\.{1,2}\/|\/)?[\p{L}\p{M}\p{N}_@.+-]+(?:\/[\p{L}\p{M}\p{N}_@.+\-[\]()]+)*$/u
+// 文档名常带空格和标点；只认写全了的路径，免得把 `pdftotext a.pdf` 这种命令当成文件
+const FULL_DOC_PATH = /^(?:~\/|\/)[^\n\\*?#%<>|"'`]+$/
+const PAGE_SUFFIX = /#page=\d+$/i
 // `:12`、`:12:5`、`:12-20`、`#L12`、`#L12-20`、`#L12-L20`
 const LINE_SUFFIX = /(?::(\d+)(?:[-:]\d+)?|#L(\d+)(?:-L?\d+)?)$/
 
@@ -34,13 +39,17 @@ export function projectPathHref(href: string | undefined): string | null {
 export function inlineCodePathUrl(value: string): string | null {
   const text = value.trim()
   if (!text || text.includes("://")) return null
-  const suffix = text.match(LINE_SUFFIX)
+  const page = text.match(PAGE_SUFFIX)
+  const suffix = page ?? text.match(LINE_SUFFIX)
   const path = suffix ? text.slice(0, suffix.index) : text
-  if (!PATH_SHAPE.test(path) || !CODE_EXT.test(path)) return null
-  const line = suffix?.[1] ?? suffix?.[2]
+  const doc = DOC_EXT.test(path)
+  if (!doc && !CODE_EXT.test(path)) return null
+  if (!PATH_SHAPE.test(path) && !(doc && FULL_DOC_PATH.test(path))) return null
   const located = /^(?:~\/|\.\.\/|\/)/.test(path)
     ? path
     : `${PROJECT_PATH_URI}${path.replace(/^\.\//, "")}`
+  if (page) return `${located}${page[0].toLowerCase()}`
+  const line = suffix?.[1] ?? suffix?.[2]
   return line ? `${located}#L${line}` : located
 }
 

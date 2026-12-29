@@ -1,7 +1,43 @@
 import type { PointerSelection, PointerSurfaceMode, SourceRef } from "./types"
 
+type SurfaceSelection = {
+  text: string
+  page?: number
+  /** 选区在视口里的外框，划词菜单贴着它弹 */
+  rect?: { left: number; top: number; right: number; bottom: number }
+}
+
+/** 自己管选区的查看器在选区变化后从容器上派发；`detail.committed` 表示选完了，可以弹菜单。 */
+export const SURFACE_SELECTION_EVENT = "berth:surface-selection"
+
+const surfaceSelections = new Map<Element, () => SurfaceSelection | null>()
+
+/** 自己管选区的查看器（PDF）登记读取方式；它有选区时以它为准，不看浏览器选区。 */
+export function registerSurfaceSelection(
+  element: Element,
+  read: () => SurfaceSelection | null
+): () => void {
+  surfaceSelections.set(element, read)
+  return () => {
+    surfaceSelections.delete(element)
+  }
+}
+
+export function readSurfaceSelection(
+  container?: ParentNode | null
+): SurfaceSelection | null {
+  for (const [element, read] of surfaceSelections) {
+    if (container && !container.contains(element)) continue
+    const selection = read()
+    if (selection?.text.trim()) return selection
+  }
+  return null
+}
+
 export function readDomExcerpt(container?: ParentNode | null): string {
   if (typeof window === "undefined") return ""
+  const owned = readSurfaceSelection(container)
+  if (owned) return owned.text
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
     return ""

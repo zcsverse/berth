@@ -250,6 +250,7 @@ fn acp_agent(agent: &str) -> TaskResult<()> {
 
 /// 改 ACP 成员的 Agent、启动栏输入、服务商与模型：记一条 `acp_settings`，下一条消息生效（运行时比对后切换，见 `acp`）。
 /// 专家不变（成员就是它）；换了 Agent 旧会话不能续，清掉、下次开新会话。
+/// 专家还没入群（新对话还没发消息）：直接按这份设置入群。
 pub fn member_settings(
     ctx: &Ctx,
     name: &str,
@@ -259,7 +260,12 @@ pub fn member_settings(
     provider: Option<(i64, Option<String>)>,
 ) -> TaskResult<Value> {
     let (name, events) = existing(ctx, name)?;
-    let present = group::members(&events)
+    let members = group::members(&events);
+    if !members.iter().any(|m| m.name == member) && all_experts()?.iter().any(|(id, _)| id == member) {
+        join_expert(ctx, &name, member, agent, inputs, provider)?;
+        return Ok(json!({ "name": name, "member": member }));
+    }
+    let present = members
         .into_iter()
         .find(|m| m.name == member)
         .and_then(|present| acp::joined(&events, &name, &present))
@@ -287,13 +293,20 @@ pub fn member_settings(
     Ok(written)
 }
 
-/// 管理 ACP 成员：`stop` 停下这一轮，`new` 之后从新会话开始（正在答就中断），`leave` 移出群
+/// 管理 ACP 成员：`join` 让专家按它的配置入群（已在群里不变），`stop` 停下这一轮，`new` 之后从新会话开始（正在答就中断），`leave` 移出群
 /// （进程停掉、会话保留，同名再加回来接着用）。由后台进程执行。
 /// `handoff` 把会话交给终端：进程停掉，群里的消息留着；返回的事件带启动终端要的 Agent、目录、启动栏值、
 /// 服务商与会话 id。`terminal` 是打开它的终端，可先交接、开好终端后再带上（再交接一次）。
 /// `return` 交回群里，下一条消息起新进程接着同一会话（含终端里聊的）。同一会话同一时刻只在一处打开。
 pub fn control(ctx: &Ctx, name: &str, member: &str, action: &str, terminal: Option<String>) -> TaskResult<Value> {
     let (name, events) = existing(ctx, name)?;
+    if action == "join" {
+        if !all_experts()?.iter().any(|(id, _)| id == member) {
+            return Err(TaskError::new("not_found", format!("Expert not found: {member}")));
+        }
+        admit(ctx, &name, &events, &[Some(member.to_owned())])?;
+        return Ok(json!({ "name": name, "member": member }));
+    }
     let target_ref = format!("{}{member}", acp::PREFIX);
     let Some(present) = group::members(&events).into_iter().find(|m| m.name == member && m.body(&target_ref).is_some())
     else {
@@ -331,7 +344,7 @@ pub fn control(ctx: &Ctx, name: &str, member: &str, action: &str, terminal: Opti
         _ => {
             return Err(TaskError::new(
                 "invalid_input",
-                format!("Unknown action {action}: stop | new | leave | handoff | return"),
+                format!("Unknown action {action}: join | stop | new | leave | handoff | return"),
             ))
         }
     };
@@ -407,7 +420,8 @@ pub fn routine_outcome_in(
             let answers = event.get("reply_to").and_then(Value::as_u64) == Some(seq);
             match text(event, "event") {
                 Some("context_lost") => Some(Err(said)),
-                None if answers => Some(Ok(said)),
+                // 没说完就失败的那半句不算回答，结局看后面的失败
+                None if answers && event["partial"] != true => Some(Ok(said)),
                 Some("turn_interrupted" | "turn_failed" | "acp_unavailable" | "turn_empty") if answers => Some(Err(said)),
                 _ => None,
             }
@@ -509,17 +523,23 @@ pub fn post(
     name: &str,
     author: &str,
     text: &str,
-    to: Option<String>,
+    to: Vec<String>,
     reply_to: Option<u64>,
     idempotency_key: Option<String>,
 ) -> TaskResult<Value> {
     let (name, events) = existing(ctx, name)?;
     let author = required(author, "author")?;
     let text = required(text, "text")?;
-    let to = to.filter(|to| !to.trim().is_empty());
-    let recipients = match to {
-        None if author == group::USER => recipients(&events, &text, reply_to),
-        to => vec![to],
+    let mut unique: Vec<Option<String>> = Vec::new();
+    for name in to.into_iter().filter(|to| !to.trim().is_empty()).map(Some) {
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    let recipients = match unique.is_empty() {
+        true if author == group::USER => recipients(&events, &text, reply_to),
+        true => vec![None],
+        false => unique,
     };
     admit(ctx, &name, &events, &recipients)?;
     // 发给多人：每人一条，幂等键按人区分（同一批次，时间线合成一条）。
@@ -546,10 +566,25 @@ pub fn post(
     Ok(first.unwrap_or_default())
 }
 
-/// 专家的运行配置（本机覆盖 > 全局默认）。本机覆盖在数据目录里，线程目录是它下面的 `global/threads`。
-fn expert_config(main: &Path, expert_id: &str) -> Option<global_experts::ExpertRuntimeConfig> {
+/// 专家的运行配置（本机覆盖 > 全局默认 > 这台设备的默认 Agent）。本机覆盖在数据目录里，线程目录是它下面的 `global/threads`。
+fn expert_config(main: &Path, expert_id: &str) -> global_experts::ExpertRuntimeConfig {
     let data_dir = main.parent().and_then(Path::parent).unwrap_or(main);
-    global_experts::resolve_expert_runtime(&berth_tool_core::paths::berth_home_dir(), data_dir, expert_id).effective
+    global_experts::effective_expert_runtime(&berth_tool_core::paths::berth_home_dir(), data_dir, expert_id)
+}
+
+/// 专家入群；启动栏里「专家」那一项的键由插件声明，不写死键名。
+fn join_expert(
+    ctx: &Ctx,
+    name: &str,
+    expert: &str,
+    agent: &str,
+    mut inputs: serde_json::Map<String, Value>,
+    provider: Option<(i64, Option<String>)>,
+) -> TaskResult<()> {
+    if let Some(key) = berth_tool_core::paths::expert_input(&berth_tool_core::paths::tools_root().join(agent)) {
+        inputs.insert(key, json!(expert));
+    }
+    join_acp(ctx, name, expert, agent, inputs, provider)
 }
 
 /// 收件人是专家、还不在群：按专家配置自动入群，再投递。
@@ -561,20 +596,14 @@ fn admit(ctx: &Ctx, name: &str, events: &[Value], recipients: &[Option<String>])
         if present.contains(to) || !experts.iter().any(|(id, _)| id == to) {
             continue;
         }
-        let config = expert_config(&ctx.main, to).filter(|c| c.agent.as_deref().is_some_and(|a| !a.is_empty())).ok_or_else(|| {
-            TaskError::new("invalid_input", format!("Choose an Agent for {to} on the Experts page first"))
-        })?;
+        let config = expert_config(&ctx.main, to);
+        // 先逐个查 Agent 能不能用，再入群：发给多人时不会只进来一半。
+        acp_agent(config.agent.as_deref().unwrap_or_default())?;
         joins.push((to, config));
     }
     for (to, config) in joins {
-        let agent = config.agent.as_deref().unwrap_or_default();
-        let mut inputs = config.inputs.clone();
-        // 自动补齐该 Agent 启动栏中声明的专家输入键（不硬编码键名）
-        if let Some(key) = berth_tool_core::paths::expert_input(&berth_tool_core::paths::tools_root().join(agent)) {
-            inputs.entry(key).or_insert_with(|| json!(to));
-        }
-        let provider = config.provider.map(|id| (id, config.model.clone()));
-        join_acp(ctx, name, to, agent, inputs, provider)?;
+        let provider = config.provider.map(|id| (id, config.model));
+        join_expert(ctx, name, to, config.agent.as_deref().unwrap_or_default(), config.inputs, provider)?;
     }
     Ok(())
 }

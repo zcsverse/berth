@@ -51,12 +51,12 @@ export const WORKSPACE_TAB_REGISTRY = {
     defaultPane: "files",
     section: "regular",
   },
-  "hub-note": {
+  todo: {
     collection: "file",
     defaultPane: "files",
     section: "regular",
   },
-  todo: {
+  "todo-calendar": {
     collection: "file",
     defaultPane: "files",
     section: "regular",
@@ -64,6 +64,11 @@ export const WORKSPACE_TAB_REGISTRY = {
   thread: {
     collection: "file",
     defaultPane: "files",
+    section: "regular",
+  },
+  "expert-chat": {
+    collection: "file",
+    defaultPane: "conversation",
     section: "regular",
   },
   expert: {

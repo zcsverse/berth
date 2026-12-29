@@ -32,7 +32,10 @@ export interface ReadingTab {
   id: string
   kind: string
   title: string
+  /** 在它所在设备上的路径。 */
   path?: string
+  /** 设备名；别的设备上的文件才有，宿主不能按路径去读。 */
+  device?: string
   url?: string
   active?: true
   unsaved?: true
@@ -90,9 +93,14 @@ function activeReadingTab(): FileWorkspaceTab | null {
 
 function selectionIn(tab: FileWorkspaceTab): ReadingSelection | undefined {
   const source = useReportedSelection.getState().lastSource
-  // 网页里的选区由宿主读网页时一并取回，这里只有文件选区。
-  if (source?.identity.type !== "file" || source.identity.path !== tab.path)
-    return undefined
+  // 网页里的选区由宿主读网页时一并取回，这里只有文件和待办的选区。
+  const here =
+    source?.identity.type === "file"
+      ? source.identity.path === tab.path
+      : source?.identity.type === "todo" &&
+        tab.kind === "todo" &&
+        source.identity.id === tab.todoId
+  if (!source || !here) return undefined
   const location = spanLocation(source.span)
   return { text: source.excerpt, ...(location && { location }) }
 }
@@ -110,9 +118,15 @@ function pdfPage(tab: FileWorkspaceTab): number | undefined {
 function contentOf(tab: FileWorkspaceTab): string | undefined {
   switch (tab.kind) {
     case "browser":
+    // 待办的正文宿主自己有
+    case "todo":
       return undefined
     case "file":
-      return isTextFileTab(tab) && tab.isDirty ? tab.content : undefined
+      // 别的设备上的文件宿主读不到，把已经载入的正文交给它
+      return isTextFileTab(tab) &&
+        (tab.isDirty || (!tab.loading && parseDeviceRef(tab.path)))
+        ? tab.content
+        : undefined
     case "diff":
     case "rich-diff":
       return resolveWorkspaceTabContext(tab).document.content ?? undefined
@@ -130,6 +144,16 @@ function contentOf(tab: FileWorkspaceTab): string | undefined {
   }
 }
 
+/** 本机身份的路径换成真实路径与设备名；本机的只有路径。 */
+function placeOf(path: string): { path: string; device?: string } {
+  const ref = parseDeviceRef(path)
+  if (!ref) return { path }
+  const name = useDeviceSnapshotStore
+    .getState()
+    .devices.find(({ id }) => id === ref.deviceId)?.name
+  return { path: ref.value, device: name ?? String(ref.deviceId) }
+}
+
 function describe(
   tab: FileWorkspaceTab,
   active: FileWorkspaceTab | null
@@ -142,7 +166,7 @@ function describe(
     id: workspaceTabContextDocumentId(tab),
     kind: tab.kind,
     title: tab.title,
-    ...(tab.path && { path: tab.path }),
+    ...(tab.path && placeOf(tab.path)),
     ...(tab.kind === "browser" && { url: tab.url }),
     ...(isActive && { active: true as const }),
     ...(isTextFileTab(tab) && tab.isDirty && { unsaved: true as const }),
@@ -183,18 +207,7 @@ function selectedInTree(
   })
   if (items.length === 0) return undefined
   if (items.length === 1 && items[0].path === active?.path) return undefined
-  return items.map((item) => {
-    const device = parseDeviceRef(item.path)
-    if (!device) return item
-    const name = useDeviceSnapshotStore
-      .getState()
-      .devices.find(({ id }) => id === device.deviceId)?.name
-    return {
-      ...item,
-      path: device.value,
-      device: name ?? String(device.deviceId),
-    }
-  })
+  return items.map((item) => ({ ...item, ...placeOf(item.path) }))
 }
 
 /** 所有打开的标签，正在看的那个另带页码和选区；以及文件树里选中的。 */

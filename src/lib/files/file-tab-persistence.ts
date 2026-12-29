@@ -1,3 +1,4 @@
+import { expertIdFromThreadName } from "@/lib/agent/berth-group"
 import { isVirtualPreviewPath } from "@/lib/files/file-open-target"
 import type { FileWorkspaceTab } from "@/lib/files/file-workspace-tab"
 
@@ -12,6 +13,7 @@ export type PersistedFileReaderTab =
       /** 只写在全局文件上；旧数据没有这一项，按手动固定处理。 */
       pinnedByUser?: boolean
       openedInFolderId?: number | null
+      shownInFolderIds?: readonly (number | null)[]
       readonly: boolean
     }
   | ({
@@ -31,9 +33,10 @@ interface PersistedScope {
 /** 内容在各自的库里，这里只存重新打开要用的标识；插件权限不存，以插件当前声明为准。 */
 type PersistedPage =
   | { kind: "devices"; deviceId: number }
-  | { kind: "hub-note"; noteId: string }
   | { kind: "todo"; todoId: string }
-  | { kind: "thread"; threadName: string; expertId: string | null }
+  | { kind: "todo-calendar" }
+  | { kind: "thread"; threadName: string }
+  | { kind: "expert-chat"; threadName: string; expertId: string }
   | { kind: "expert"; expertId: string }
   | {
       kind: "plugin-page"
@@ -65,20 +68,21 @@ function parsePage(tab: Record<string, unknown>): PersistedPage | null {
       return typeof tab.deviceId === "number"
         ? { kind: "devices", deviceId: tab.deviceId }
         : null
-    case "hub-note":
-      return isText(tab.noteId)
-        ? { kind: "hub-note", noteId: tab.noteId }
-        : null
     case "todo":
       return isText(tab.todoId) ? { kind: "todo", todoId: tab.todoId } : null
+    case "todo-calendar":
+      return { kind: "todo-calendar" }
     case "thread":
-      return isText(tab.threadName)
-        ? {
-            kind: "thread",
-            threadName: tab.threadName,
-            expertId: isText(tab.expertId) ? tab.expertId : null,
-          }
-        : null
+    case "expert-chat": {
+      if (!isText(tab.threadName)) return null
+      // 旧版本把专家对话也存成 thread
+      const expertId = isText(tab.expertId)
+        ? tab.expertId
+        : expertIdFromThreadName(tab.threadName)
+      return expertId
+        ? { kind: "expert-chat", threadName: tab.threadName, expertId }
+        : { kind: "thread", threadName: tab.threadName }
+    }
     case "expert":
       return isText(tab.expertId)
         ? { kind: "expert", expertId: tab.expertId }
@@ -144,6 +148,10 @@ function parseTab(value: unknown): PersistedFileReaderTab | null {
       ...(tab.openedInFolderId !== undefined && isFolderId(tab.openedInFolderId)
         ? { openedInFolderId: tab.openedInFolderId }
         : {}),
+      ...(Array.isArray(tab.shownInFolderIds) &&
+      tab.shownInFolderIds.every(isFolderId)
+        ? { shownInFolderIds: tab.shownInFolderIds }
+        : {}),
       readonly: tab.readonly === true,
     }
   }
@@ -191,6 +199,9 @@ export function serializeFileReaderState(
             ...(tab.openedInFolderId !== undefined
               ? { openedInFolderId: tab.openedInFolderId }
               : {}),
+            ...(tab.shownInFolderIds
+              ? { shownInFolderIds: tab.shownInFolderIds }
+              : {}),
             readonly: tab.dataMode === "resource" || tab.readonly,
           },
         ]
@@ -207,7 +218,7 @@ export function serializeFileReaderState(
           },
         ]
       }
-      // 没保存过的新笔记（noteId 为 null）、对比视图等解析不出标识，不存
+      // 对比视图等解析不出标识，不存
       const page = parsePage(tab as unknown as Record<string, unknown>)
       return page ? [{ ...page, title: tab.title, ...serializeScope(tab) }] : []
     }),
@@ -255,10 +266,17 @@ export function parseFileReaderState(
     }
     return {
       version: 2,
-      tabs: value.tabs.flatMap((tab) => {
-        const parsed = parseTab(tab)
-        return parsed ? [parsed] : []
-      }),
+      tabs: value.tabs
+        .flatMap((tab) => {
+          const parsed = parseTab(tab)
+          return parsed ? [parsed] : []
+        })
+        // 旧版本每条专家对话一个标签，现在只有一个：留最后打开的
+        .filter(
+          (tab, index, tabs) =>
+            tab.kind !== "expert-chat" ||
+            !tabs.slice(index + 1).some((item) => item.kind === "expert-chat")
+        ),
       activeTabId:
         typeof value.activeTabId === "string" ? value.activeTabId : null,
       activeTabIdByFolder,

@@ -13,6 +13,7 @@ export const BERTH_SOURCE_VERSION = 1 as const
 export type SourceIdentity =
   | { type: "file"; path: string }
   | { type: "url"; url: string; title?: string }
+  | { type: "todo"; id: string; title: string }
   | {
       type: "terminal"
       backendInstanceId: string

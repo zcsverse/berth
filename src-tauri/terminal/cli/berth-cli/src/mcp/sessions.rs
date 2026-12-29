@@ -3,21 +3,23 @@
 use serde_json::{json, Value};
 
 use super::{blocking, opt_str, opt_u64, req_str};
-use crate::session_log::{self, FIND_LIMIT, Query};
+use crate::session_log::{self, Query};
 use crate::CliError;
 
 /// 每个参数归哪些动作、写成什么样；schema 说明与传错参数时的报错都从这里来。
-fn params() -> [(&'static str, &'static [&'static str], Value); 9] {
+fn params() -> [(&'static str, &'static [&'static str], Value); 10] {
     let text = |about: &str| json!({ "type": "string", "description": about });
+    let plain = || json!({ "type": "string" });
     [
-        ("query", &["find"], text("words in the same message or call; omit for the newest.")),
-        ("tool", &["find"], text("called this tool.")),
-        ("project", &["find"], text("name or path; default all.")),
-        ("since", &["find"], text("`14:32`, `2026-12-23` or RFC 3339.")),
-        ("until", &["find"], text("same; also continues an unfinished search.")),
-        ("limit", &["find"], json!({ "type": "integer", "minimum": 1, "maximum": 50, "description": format!("default {FIND_LIMIT}.") })),
-        ("agent", &["find", "open", "usage"], text("e.g. `claude`, `codex`.")),
-        ("session", &["open", "usage"], text("id from find; for usage, default your own.")),
+        ("query", &["find"], text("会话里出现过的词；不填列最新的")),
+        ("tool", &["find"], plain()),
+        ("expert", &["find"], plain()),
+        ("project", &["find"], plain()),
+        ("since", &["find"], text("如 `14:32`、`2026-12-23`")),
+        ("until", &["find"], text("同 since")),
+        ("limit", &["find"], json!({ "type": "integer", "minimum": 1, "maximum": 50 })),
+        ("agent", &["find", "open", "usage"], plain()),
+        ("session", &["open", "usage"], text("find 给出的 id；usage 不填就是当前会话")),
         ("action", ACTIONS, json!({ "type": "string", "enum": ACTIONS })),
     ]
 }
@@ -97,6 +99,7 @@ fn run(args: &Value, own: Option<String>) -> Result<String, CliError> {
                 since: time("since")?,
                 until: time("until")?,
                 tool: opt_str(args, "tool"),
+                expert: opt_str(args, "expert"),
                 limit: opt_u64(args, "limit").map(|value| value as usize),
                 own,
             };

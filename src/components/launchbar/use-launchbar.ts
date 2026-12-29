@@ -227,6 +227,58 @@ function formatSessionOptionTime(value: string): string | null {
   }).format(timestamp)
 }
 
+/** 存好的启动配置（专家、群成员的运行设置）。 */
+export interface SavedLaunchConfig {
+  inputs?: Record<string, string | boolean>
+  provider?: number | string | null
+  model?: string | null
+}
+
+/** 表单取初值、记下改动的地方。 */
+interface FormStore {
+  pref: () => StoredModelPreference | null
+  savePref: (pref: StoredModelPreference) => void
+  values: () => Record<string, string>
+  saveValues: (values: Record<string, string>) => void
+}
+
+/** 启动用：按 Agent 记在 localStorage，下次启动沿用。 */
+function localStore(key: string): FormStore {
+  return {
+    pref: () => loadStoredModelPreference(key),
+    savePref: (pref) => saveStoredModelPreference(key, pref),
+    values: () => loadStoredLaunchbarValues(key),
+    saveValues: (values) => saveStoredLaunchbarValues(key, values),
+  }
+}
+
+/** 编辑存好的配置用：只在这张表单里记，由调用方保存。 */
+function savedStore(saved: SavedLaunchConfig): FormStore {
+  const inputs = saved.inputs ?? {}
+  const modelId =
+    saved.model || (typeof inputs.model === "string" ? inputs.model : "")
+  let values = Object.fromEntries(
+    Object.entries(inputs).map(([key, value]) => [key, String(value)])
+  )
+  let pref: StoredModelPreference | null =
+    modelId || saved.provider != null
+      ? {
+          providerId: saved.provider == null ? null : Number(saved.provider),
+          modelId,
+        }
+      : null
+  return {
+    pref: () => pref,
+    savePref: (next: StoredModelPreference) => {
+      pref = next
+    },
+    values: () => values,
+    saveValues: (next: Record<string, string>) => {
+      values = next
+    },
+  }
+}
+
 export interface UseLaunchbarOptions {
   workingDirectory: string
   folderId?: number | null
@@ -236,6 +288,11 @@ export interface UseLaunchbarOptions {
   expert?: string | null
   /** 要继续的会话：填进 `optionsFrom: "projectSessions"` 那一项。 */
   session?: LaunchPreset["session"]
+  /**
+   * 编辑一份存好的配置：初值取自它，不读也不改「上次启动」记住的值。只在挂载时读一次，换配置要换 `key`。
+   * 空对象是一份还没填的配置。
+   */
+  saved?: SavedLaunchConfig | null
   onLaunched?: () => void
   /** 启动前的前置步骤（如新建协作先建频道），返回追加的启动输入；抛错即中止启动。 */
   prepareLaunch?: () => Promise<Record<string, string | boolean>>
@@ -257,6 +314,7 @@ export function useLaunchbar({
   agentType,
   expert,
   session,
+  saved,
   onLaunched,
   prepareLaunch,
   launch,
@@ -315,6 +373,8 @@ export function useLaunchbar({
     device === 0
       ? (launchAgentId ?? "")
       : `${launchAgentId ?? ""}@device:${device}`
+  const [form] = useState(() => (saved ? savedStore(saved) : null))
+  const store = useMemo(() => form ?? localStore(storeKey), [form, storeKey])
   const effectiveAgentType =
     (selectedProfile?.projectType as AgentType | undefined) ??
     agentType ??
@@ -338,15 +398,13 @@ export function useLaunchbar({
   const [providers, setProviders] = useState<ModelProviderInfo[]>([])
   const [logins, setLogins] = useState<LoginEntry[]>([])
   const [paneVendor, setPaneVendor] = useState<string>(() =>
-    launchAgentId
-      ? vendorFromPreference(loadStoredModelPreference(storeKey))
-      : ""
+    launchAgentId ? vendorFromPreference(store.pref()) : ""
   )
   const paneLoginId = loginIdOf(paneVendor)
   const paneProviderId = providerIdOf(paneVendor)
   const [paneModelId, setPaneModelId] = useState<string>(() => {
     if (!launchAgentId) return ""
-    return loadStoredModelPreference(storeKey)?.modelId ?? ""
+    return store.pref()?.modelId ?? ""
   })
   const lastAgentIdRef = useRef<string | null>(launchAgentId)
   const providerAgentType = selectedProfile?.providerAgentType ?? null
@@ -397,14 +455,31 @@ export function useLaunchbar({
 
         const agentChanged = lastAgentIdRef.current !== launchAgentId
         lastAgentIdRef.current = launchAgentId
-        const storedPref = launchAgentId
-          ? loadStoredModelPreference(storeKey)
-          : null
+        const storedPref = launchAgentId ? store.pref() : null
         const available = new Set([
           ...ownLogins.map((entry) => `${LOGIN_PREFIX}${entry.loginId}`),
           ...visible.map((provider) => String(provider.id)),
         ])
 
+        const own = form?.pref()
+        if (form && own) {
+          // 配置里只记服务商，不记用的是哪个登录：看谁的模型里有它，都没有取第一个
+          if (own.providerId == null && !own.loginId && launchAgentId) {
+            const models = await Promise.all(
+              ownLogins.map((entry) =>
+                loadLoginModels(launchAgentId, entry.loginId, device)
+              )
+            )
+            if (cancelled) return
+            const index = models.findIndex((list) =>
+              list.some((model) => model.id === own.modelId)
+            )
+            const loginId = ownLogins[Math.max(index, 0)]?.loginId ?? null
+            form.savePref({ ...own, loginId })
+          }
+          setPaneVendor(vendorFromPreference(form.pref()))
+          return
+        }
         // 偏好 → 当前值 → 首个登录凭证 → 首个 API 服务商；旧官方行 id 不在可见集里自然回落。
         setPaneVendor((current) => {
           const stored = vendorFromPreference(storedPref)
@@ -430,10 +505,11 @@ export function useLaunchbar({
     providerItem,
     launchAgentId,
     device,
-    storeKey,
+    store,
     providerAgentType,
     selectedProfile?.projectType,
     tProviders,
+    form,
   ])
 
   const selectedProvider = useMemo(
@@ -498,13 +574,24 @@ export function useLaunchbar({
 
   useEffect(() => {
     if (!modelItemId) return
-    const storedPref = launchAgentId
-      ? loadStoredModelPreference(storeKey)
-      : null
+    const storedPref = launchAgentId ? store.pref() : null
     const officialDefault = modelOptions[0]?.value ?? ""
 
     let targetModel = officialDefault
     if (
+      form &&
+      storedPref?.modelId &&
+      vendorFromPreference(storedPref) === paneVendor
+    ) {
+      // 存的是不带分组的模型 id；目录还没取到、取不到或已下架时照样留着，不悄悄换掉
+      targetModel = (
+        modelOptions.find((option) => option.value === storedPref.modelId) ??
+        modelOptions.find(
+          (option) =>
+            splitLaunchModelValue(option.value).model === storedPref.modelId
+        ) ?? { value: storedPref.modelId }
+      ).value
+    } else if (
       storedPref &&
       vendorFromPreference(storedPref) === paneVendor &&
       storedPref.modelId &&
@@ -525,8 +612,7 @@ export function useLaunchbar({
       if (current[modelItemId] === targetModel) return current
       const next = { ...current, [modelItemId]: targetModel }
       if (launchAgentId) {
-        saveStoredLaunchbarValues(
-          storeKey,
+        store.saveValues(
           omitEphemeralLaunchbarValues(launchbarItems ?? [], next)
         )
       }
@@ -539,7 +625,7 @@ export function useLaunchbar({
         vendorFromPreference(storedPref) !== paneVendor ||
         storedPref.modelId !== targetModel
       ) {
-        saveStoredModelPreference(storeKey, {
+        store.savePref({
           providerId: paneProviderId,
           loginId: paneLoginId,
           modelId: targetModel,
@@ -554,7 +640,8 @@ export function useLaunchbar({
     paneProviderId,
     paneLoginId,
     launchAgentId,
-    storeKey,
+    store,
+    form,
     launchbarItems,
   ])
 
@@ -564,15 +651,14 @@ export function useLaunchbar({
     setLaunchbarValues((current) => {
       const next = { ...current, [modelItemId]: value }
       if (launchAgentId) {
-        saveStoredLaunchbarValues(
-          storeKey,
+        store.saveValues(
           omitEphemeralLaunchbarValues(launchbarItems ?? [], next)
         )
       }
       return next
     })
     if (launchAgentId) {
-      saveStoredModelPreference(storeKey, {
+      store.savePref({
         providerId: paneProviderId,
         loginId: paneLoginId,
         modelId: value,
@@ -584,7 +670,7 @@ export function useLaunchbar({
     setPaneVendor(vendor)
     setPaneModelId("")
     if (launchAgentId) {
-      saveStoredModelPreference(storeKey, {
+      store.savePref({
         providerId: providerIdOf(vendor),
         loginId: loginIdOf(vendor),
         modelId: "",
@@ -649,7 +735,7 @@ export function useLaunchbar({
           diagnostics.map((item) => `${item.itemId}: ${item.message}`)
         )
 
-        const stored = launchAgentId ? loadStoredLaunchbarValues(storeKey) : {}
+        const stored = launchAgentId ? store.values() : {}
         const initial: Record<string, string> = {}
         for (const item of items) {
           let val = ""
@@ -714,7 +800,7 @@ export function useLaunchbar({
         }
       }
     },
-    [launchAgentId, device, storeKey, refreshProfiles, expert]
+    [launchAgentId, device, store, refreshProfiles, expert]
   )
 
   useEffect(() => {
@@ -736,8 +822,7 @@ export function useLaunchbar({
     setLaunchbarValues((current) => {
       const next = { ...current, [id]: value }
       if (launchAgentId) {
-        saveStoredLaunchbarValues(
-          storeKey,
+        store.saveValues(
           omitEphemeralLaunchbarValues(launchbarItems ?? [], next)
         )
       }
@@ -799,17 +884,26 @@ export function useLaunchbar({
     }
   }
 
+  const { model, group } = splitLaunchModelValue(
+    paneModelId || launchbarValues[modelItemId ?? ""] || ""
+  )
+  /** 表单现在的选择；启动项还没读到为 null。 */
+  const choice: AgentLaunchChoice | null = launchbarItems && {
+    agentLaunchInputs: {
+      ...collectLaunchbarInputs(launchbarItems, launchbarValues),
+      // launch.js 只认模型 id；分组单独交给后端选 Key
+      ...(modelItemId && model ? { [modelItemId]: model } : {}),
+    },
+    providerId: paneProviderId,
+    modelId: model || null,
+  }
+
   const handleLaunchCli = async () => {
     if (!launchAgentId || !selectedName) return
     setLaunchingCli(true)
     try {
-      const { model, group } = splitLaunchModelValue(
-        paneModelId || launchbarValues[modelItemId ?? ""] || ""
-      )
       const agentLaunchInputs = {
-        ...collectLaunchbarInputs(launchbarItems ?? [], launchbarValues),
-        // launch.js 只认模型 id；分组单独交给后端选 Key
-        ...(modelItemId && model ? { [modelItemId]: model } : {}),
+        ...choice?.agentLaunchInputs,
         ...(await prepareLaunch?.()),
       }
       if (launch) {
@@ -875,7 +969,12 @@ export function useLaunchbar({
       if (item.optionsFrom === "providerModels" || item.id === "model") {
         return {
           ...item,
-          options: modelOptions,
+          options:
+            form &&
+            paneModelId &&
+            !modelOptions.some((option) => option.value === paneModelId)
+              ? [{ value: paneModelId, label: paneModelId }, ...modelOptions]
+              : modelOptions,
         }
       }
       if (item.optionsFrom === "projectSessions") {
@@ -914,6 +1013,8 @@ export function useLaunchbar({
     logins,
     providers,
     modelOptions,
+    form,
+    paneModelId,
     projectSessions.items,
     session,
     tProjectSessions,
@@ -937,6 +1038,7 @@ export function useLaunchbar({
     remoteEnvItem,
     remoteEnvValue,
     launchbarValues,
+    choice,
     launchbarDiagnostics,
     launchingCli,
     launchingTerminal,

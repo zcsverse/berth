@@ -1665,10 +1665,7 @@ async fn handle_inner(
                     remote.shell.dev(),
                 );
             }
-            // 正式版的 chunk 名带内容哈希；dev 的不一定，永久缓存会拿到旧代码。
-            // pdf.js 资源路径带版本号（`/pdfjs/<版本>/`），dev 下也不会变。
-            let immutable = path.starts_with("/pdfjs/")
-                || (!remote.shell.dev() && path.starts_with("/_next/static/"));
+            let immutable = immutable_asset(&path, remote.shell.dev());
             respond(
                 &headers,
                 StatusCode::OK,
@@ -3687,6 +3684,15 @@ fn gzip(bytes: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
+/// 路径随内容变、可以永久缓存的静态资源。
+/// 正式版的 chunk 名带内容哈希；dev 的不一定，永久缓存会拿到旧代码，只有 `media/`（wasm、worker、字体）带。
+/// pdf.js 资源路径带版本号（`/pdfjs/<版本>/`），dev 下也不会变。
+fn immutable_asset(path: &str, dev: bool) -> bool {
+    path.starts_with("/pdfjs/")
+        || path.starts_with("/_next/static/media/")
+        || (!dev && path.starts_with("/_next/static/"))
+}
+
 /// 永久缓存的静态资源按路径留压缩结果：正式版内嵌资源只有那几个 chunk，总量就是前端包大小。
 fn static_gzip(path: &str, bytes: &[u8]) -> Option<Bytes> {
     static CACHE: std::sync::LazyLock<Mutex<HashMap<String, Bytes>>> =
@@ -4135,6 +4141,14 @@ fn plain(status: StatusCode, message: &str) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_caches_only_hashed_assets() {
+        assert!(immutable_asset("/_next/static/media/embedpdf.928491a4.wasm", true));
+        assert!(!immutable_asset("/_next/static/chunks/app.js", true));
+        assert!(immutable_asset("/_next/static/chunks/app.js", false));
+        assert!(!immutable_asset("/index.html", false));
+    }
 
     #[test]
     fn respond_answers_304_for_either_etag_header() {

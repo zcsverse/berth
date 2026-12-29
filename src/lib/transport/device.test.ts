@@ -724,6 +724,33 @@ describe("withDeviceRouting zero-copy fast path", () => {
     }
   })
 
+  it("answers to the local host stay local even when they mention another device", async () => {
+    sessionCallMock.mockReset()
+    deviceSession(90, async () => 50090)
+    try {
+      const baseCall = vi.fn(async () => null)
+      const routed = withDeviceRouting({
+        call: baseCall as Transport["call"],
+        subscribe: async () => () => {},
+        isDesktop: () => true,
+      })
+      const path = devicePath(90, "/srv/a.md")
+      const answer = { requestId: 1, result: { open: [{ path }] } }
+      const receipt = { request: { operation: "complete", path } }
+
+      await routed.call("content_query_complete", answer)
+      await routed.call("workspace_open_file_handoff", receipt)
+
+      expect(sessionCallMock).not.toHaveBeenCalled()
+      expect(baseCall.mock.calls).toEqual([
+        ["content_query_complete", answer, undefined],
+        ["workspace_open_file_handoff", receipt, undefined],
+      ])
+    } finally {
+      forgetDevice(90)
+    }
+  })
+
   it("routes and rewrites args when hitting remote path or negated folderId", async () => {
     sessionCallMock.mockReset()
     sessionCallMock.mockResolvedValue({ ok: true })

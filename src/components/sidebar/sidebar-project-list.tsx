@@ -53,7 +53,7 @@ import {
 import { updateFolderAlias } from "@/lib/api"
 import { revealItemInDir } from "@/lib/platform"
 import { toErrorMessage } from "@/lib/app-error"
-import { cn } from "@/lib/utils"
+import { cn, isImeKey } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAppUiStore } from "@/stores/app-ui-store"
 import { agentTypeForTool } from "@/hooks/use-agent-profiles"
@@ -1218,8 +1218,7 @@ export function SidebarProjectList({
                   closeSearch()
                   return
                 }
-                if (event.key !== "Enter" || event.nativeEvent.isComposing)
-                  return
+                if (event.key !== "Enter" || isImeKey(event)) return
                 // 回车切项目：有搜索词取第一条匹配，空搜索回到上一个项目
                 const { recentFolderIds } = useAppWorkspaceStore.getState()
                 const here = activeFolder ? mainFolderId(activeFolder) : null

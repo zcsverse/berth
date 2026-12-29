@@ -139,6 +139,34 @@ before(async () => {
     mkdirSync(dir)
     writeFileSync(join(dir, "main.ts"), "export const x: number = 1\n")
   }
+  // 只有一个划词动作的插件：把收到的文字原样包一层返回
+  const plugin = join(tmp, "home", "tools", "e2e-select")
+  mkdirSync(plugin, { recursive: true })
+  writeFileSync(
+    join(plugin, "tool.json"),
+    JSON.stringify({
+      $schema: "urn:berth:tool-asset:1",
+      protocol: "berth.tool/1",
+      id: "e2e-select",
+      version: "1.0.0",
+      runsOn: "current",
+      contributes: {
+        identity: { name: "E2E Select", roles: [], tags: [], description: "" },
+        selectionAction: [
+          {
+            id: "wrap",
+            title: "E2E wrap",
+            icon: "languages",
+            script: "run.js",
+          },
+        ],
+      },
+    })
+  )
+  writeFileSync(
+    join(plugin, "run.js"),
+    "export default ({ text }) => ({ text: `<<${text}>>` })\n"
+  )
   server = createServer((req, res) => {
     // 永远不回应：用来在加载途中打断
     if (req.url === "/hang") return
@@ -703,6 +731,92 @@ test("网页右键弹系统菜单，粘贴进输入框；网页自带右键菜�
     await app.evaluate(({ Menu }) => {
       Menu.prototype.popup = globalThis.e2ePopup
     })
+  }
+})
+
+test("网页里选中文字，右键菜单里有插件的划词动作；面板开在右键处，点回网页就关", async () => {
+  await app.evaluate(({ Menu }) => {
+    globalThis.e2ePopup = Menu.prototype.popup
+    Menu.prototype.popup = function () {
+      globalThis.e2eMenu = this
+    }
+  })
+  // 面板只在看得见的网页上开；网页所在的项目可能已经切走
+  if (!(await guests())[0].visible) await selectProject(projB)
+  const [guest] = await guests()
+  assert.equal(guest.visible, true)
+  const toolbar = page.getByRole("toolbar", { name: "Selection Actions" })
+  const mouse = (type, button, x, y) =>
+    app.evaluate(
+      ({ webContents }, event) =>
+        webContents
+          .getAllWebContents()
+          .find((item) => item.getType() === "webview")
+          .sendInputEvent({ clickCount: 1, ...event }),
+      { type, button, x, y }
+    )
+  // 标题在 (8, 21) 附近，点在它的文字上才算点中选区
+  const openPanel = async (x, y) => {
+    await inGuest(
+      "getSelection().selectAllChildren(document.querySelector('h1'))"
+    )
+    await mouse("mouseDown", "right", x, y)
+    await mouse("mouseUp", "right", x, y)
+    await page.waitForTimeout(500)
+    await app.evaluate(() =>
+      globalThis.e2eMenu.items.find((item) => item.label === "E2E wrap").click()
+    )
+    await page.getByText("<<hello e2e>>").waitFor({ timeout: 10_000 })
+    // 开场动画带缩放，放完再量位置
+    await toolbar
+      .locator("..")
+      .evaluate((el) =>
+        Promise.all(el.getAnimations().map((item) => item.finished))
+      )
+  }
+  try {
+    for (const zoom of [1, 1.5]) {
+      await app.evaluate(
+        ({ webContents }, factor) =>
+          webContents
+            .getAllWebContents()
+            .find((item) => item.getType() === "webview")
+            .setZoomFactor(factor),
+        zoom
+      )
+      await page.waitForTimeout(300)
+      const [x, y] = [60 * zoom, 38 * zoom]
+      await openPanel(x, y)
+      // 面板在右键处的正下方（上面放不下），左右居中；靠边时往里收
+      const box = await toolbar.locator("..").boundingBox()
+      const left = Math.max(12, guest.x + x - box.width / 2)
+      assert.ok(Math.abs(box.x - left) < 2, `x ${box.x} 应为 ${left}`)
+      const below = guest.y + y + 8
+      const above = guest.y + y - 8 - box.height
+      assert.ok(
+        Math.min(Math.abs(box.y - below), Math.abs(box.y - above)) < 2,
+        `y ${box.y} 应为 ${below} 或 ${above}`
+      )
+
+      await page.mouse.click(guest.x + 300, guest.y + guest.height - 20)
+      await toolbar.waitFor({ state: "detached", timeout: 3000 })
+    }
+    await openPanel(90, 57)
+    await page.keyboard.press("Escape")
+    await toolbar.waitFor({ state: "detached", timeout: 3000 })
+    await openPanel(90, 57)
+    await inGuest("location.href = '/next'")
+    await toolbar.waitFor({ state: "detached", timeout: 3000 })
+  } finally {
+    await app.evaluate(({ Menu, webContents }) => {
+      Menu.prototype.popup = globalThis.e2ePopup
+      webContents
+        .getAllWebContents()
+        .find((item) => item.getType() === "webview")
+        .setZoomFactor(1)
+    })
+    await inGuest(`location.href = ${JSON.stringify(pageUrl)}`)
+    await page.waitForTimeout(500)
   }
 })
 

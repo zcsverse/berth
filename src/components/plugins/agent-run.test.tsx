@@ -115,7 +115,9 @@ describe("插件的 agent.run", () => {
     const thread = mocks.create.mock.calls[0][0]
     expect(mocks.post).toHaveBeenCalledWith(thread, "改图", { to: "dev" })
 
-    await act(async () => fireEvent.click(await screen.findByText("Allow")))
+    await act(async () =>
+      fireEvent.click(await screen.findByText("Allow once"))
+    )
     expect(mocks.approve).toHaveBeenCalledWith(thread, 5, "ok")
     fireEvent.click(screen.getByText(en.AgentRun.view))
     expect(mocks.openThreadTab).toHaveBeenCalledWith(

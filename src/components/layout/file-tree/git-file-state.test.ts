@@ -7,12 +7,12 @@ import {
 
 describe("git file decorations", () => {
   it.each([
-    ["??", "untracked", "U", "success"],
-    ["M", "modified", "M", "warning"],
-    ["A", "staged", "A", "success"],
-    ["D", "deleted", "D", "destructive"],
-    ["R", "renamed", "R", "info"],
-    ["UU", "conflicted", "!", "destructive"],
+    ["??", "untracked", "U", "git-added"],
+    ["M", "modified", "M", "git-modified"],
+    ["A", "staged", "A", "git-added"],
+    ["D", "deleted", "D", "git-deleted"],
+    ["R", "renamed", "R", "git-renamed"],
+    ["UU", "conflicted", "!", "git-deleted"],
   ])("maps %s to a VS Code-style decoration", (status, state, badge, color) => {
     expect(classifyGitFileState(status)).toBe(state)
     expect(getGitFileDecoration(status)).toEqual(

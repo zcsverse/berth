@@ -746,7 +746,9 @@ async fn handle_sync_read(state: Arc<ApiState>, req: Request<Incoming>) -> Respo
     let Ok(keys) = serde_json::from_slice::<Vec<(SyncKind, String)>>(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid text keys");
     };
-    if keys.len() > SYNC_BATCH_LIMIT || keys.iter().any(|(kind, _)| !kind.is_text()) {
+    // 没升级的设备把停用的 `knowledge` 和待办放在同一批里要，拒掉会连待办也读不到。
+    let readable = |kind: &SyncKind| kind.is_text() || *kind == SyncKind::Knowledge;
+    if keys.len() > SYNC_BATCH_LIMIT || keys.iter().any(|(kind, _)| !readable(kind)) {
         return json_error(StatusCode::BAD_REQUEST, "invalid text batch");
     }
     // 结果按请求顺序返回，超出体积预算则只返回前缀，客户端继续请求剩余项。

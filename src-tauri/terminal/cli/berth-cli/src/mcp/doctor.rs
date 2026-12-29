@@ -12,15 +12,15 @@ pub(super) fn definition() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["check", "trace", "state", "report"] },
-                "device": { "type": "string", "description": "Another of the user's devices." },
-                "at": { "type": "string", "description": "check, trace: around this time, `14:32` or RFC 3339." },
-                "gui": { "type": "string", "description": "Control socket of another Berth on this machine." },
-                "find": { "type": "string", "description": "trace, state: only entries containing this." },
-                "min_ms": { "type": "integer", "description": "trace: at least this slow." },
-                "title": { "type": "string", "description": "report: the symptom in one line." },
-                "problem": { "type": "string", "description": "report." },
-                "steps": { "type": "string", "description": "report." },
-                "expected": { "type": "string", "description": "report." }
+                "device": { "type": "string" },
+                "at": { "type": "string", "description": "时间，如 `14:32`" },
+                "gui": { "type": "string" },
+                "find": { "type": "string" },
+                "min_ms": { "type": "integer", "description": "只看比这慢的" },
+                "title": { "type": "string", "description": "会公开：不写项目名、文件名、密钥和正在处理的内容" },
+                "problem": { "type": "string", "description": "同 title" },
+                "steps": { "type": "string" },
+                "expected": { "type": "string" }
             },
             "required": ["action"]
         }

@@ -8,15 +8,33 @@ import {
 
 /** 执行过程的一行（会话日志与 Berth 的过程同形）：报错标红，思考弱化。 */
 export interface GroupLogLine {
+  /** 工具调用自己的标题。 */
   text: string
+  /** ACP 的工具类型（`read` / `edit` / `execute`…）；没报为空。 */
+  kind?: string
+  /** 涉及的文件，相对工作目录。 */
+  path?: string
   error?: boolean
-  thinking?: boolean
+  /** 发生在回答文字的哪个位置；旧对话没有。 */
+  at?: number
+  /** 这一步用了多久。 */
+  ms?: number
+  /** 输出的末尾一段。 */
+  output?: string
+  /** 改动片段：每行以空格 / `+` / `-` 开头，不相邻的段落之间是 `@@`。 */
+  diff?: string
+  added?: number
+  removed?: number
+  /** 还在跑（只在进行中的一轮里有）。 */
+  running?: boolean
 }
 
 /** 成员正在回答的提问与到目前的执行过程。 */
 export interface BerthLiveLog {
   ask: number
   lines: GroupLogLine[]
+  /** 到目前的回答文字。 */
+  text?: string
 }
 
 /** Berth 一轮的用量：调用次数、输入 / 输出 / 缓存命中 token 总数、最后一次调用的输入（上下文大小）。 */
@@ -71,6 +89,8 @@ export interface GroupEvent {
   diffstat?: string
   /** Berth 的回答：这一轮的执行过程（没有会话可读，过程随回答存下）。 */
   steps?: GroupLogLine[]
+  /** 这一轮用了多久。 */
+  ms?: number
   /** Berth 的回答：这一轮的用量。 */
   usage?: BerthUsage
   /** 汇报：这一轮改了的文件（路径相对 `root`，根外的是绝对路径）。 */
@@ -118,6 +138,8 @@ export const GROUP_USER = "user"
 export interface GroupBody {
   target_ref: string
   agent: string | null
+  /** 现在用的模型；没指定为 null。`group.read` 才有。 */
+  model?: string | null
   cwd: string | null
   collect: boolean
   derived: boolean
@@ -314,6 +336,9 @@ export type ExpertRuntimeSource = "local" | "global" | null
 export interface ExpertRuntimeEntry {
   id: string
   name: string
+  /** 图标（见 `expert-avatar.tsx`），宿主不解释。 */
+  avatar?: unknown
+  /** 实际用的：自己没配 Agent 时是这台设备的默认。 */
   config: ExpertRuntimeConfig | null
   source: ExpertRuntimeSource
   globalConfig: ExpertRuntimeConfig | null
@@ -341,9 +366,15 @@ export interface ExpertDevicesResult {
   devices: ExpertDeviceInfo[]
 }
 
-/** 列出全部专家及其运行配置。 */
+/** 「这台设备的默认 Agent」的专家键，`saveExpertRuntime` 配 `scope: "local"` 用。 */
+export const DEFAULT_EXPERT = "*"
+
+/** 列出全部专家及其运行配置，以及这台设备的默认 Agent。 */
 export function listExpertRuntimes() {
-  return runtimeBridgeOperation<{ experts: ExpertRuntimeEntry[] }>({
+  return runtimeBridgeOperation<{
+    experts: ExpertRuntimeEntry[]
+    default: ExpertRuntimeConfig
+  }>({
     method: "expert.runtimeList",
     params: {},
   })
@@ -424,6 +455,21 @@ export interface GlobalThreadSummary {
   lastText: string | null
 }
 
+/** 从线程键 `expert-<id>-<short>` 解析专家 id；不是这种格式为 null。 */
+export function expertIdFromThreadName(threadName: string): string | null {
+  return /^expert-(.+)-[^-]+$/.exec(threadName)?.[1] ?? null
+}
+
+/** 一条对话属于哪位专家；群组为 null。群里只有一位成员时后端也会给出 `expert`，按键名区分。 */
+export function threadExpertId(
+  thread: Pick<GlobalThreadSummary, "name" | "members" | "expert">
+): string | null {
+  const id = expertIdFromThreadName(thread.name)
+  if (id) return id
+  if (thread.name.startsWith("group-") || thread.members.length > 1) return null
+  return thread.expert
+}
+
 function callGlobal<T>(
   method: string,
   params: Record<string, unknown> = {}
@@ -488,7 +534,8 @@ export function postGlobalThread(
   name: string,
   text: string,
   options?: {
-    to?: string
+    /** 收件人；多人时每人一条，幂等键是 `<idempotencyKey>:<收件人>`。 */
+    to?: string | string[]
     replyTo?: number
     idempotencyKey?: string
   }
@@ -518,11 +565,11 @@ export function approveGlobalPermission(
   })
 }
 
-/** 控制全局线程内 ACP 成员：`stop` 停止本轮 / `new` 新开会话 / `leave` 移除。 */
+/** 控制全局线程内 ACP 成员：`join` 让专家入群 / `stop` 停止本轮 / `new` 新开会话 / `leave` 移除。 */
 export function controlGlobalMember(
   name: string,
   member: string,
-  action: "stop" | "new" | "leave"
+  action: "join" | "stop" | "new" | "leave"
 ) {
   return callGlobal<GroupEvent>("group.member.control", {
     name,

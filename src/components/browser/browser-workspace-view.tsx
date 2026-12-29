@@ -5,7 +5,6 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
-  BookmarkPlus,
   ChevronDown,
   ChevronUp,
   Code2,
@@ -67,19 +66,12 @@ import { installBrowserPageEvents, useBrowserPages } from "./browser-page-store"
 import { BrowserPasswordFillDropdown } from "./browser-password-fill-dropdown"
 import { installBrowserPasswordEvents } from "./browser-password-page-store"
 import { BrowserPasswordSaveButton } from "./browser-password-save-button"
-import { BrowserSaveSourceDialog } from "./browser-save-source-dialog"
 import { RemoteBrowserCanvas } from "./remote-browser-canvas"
 
 /** 网页打不开已经盖在网页上说明了，不再重复提示。 */
 function reportLoadFailure(tabId: string, error: unknown): void {
   if (useBrowserPages.getState().loadErrors[tabId]) return
   toast.error(String((error as Error)?.message ?? error))
-}
-
-/** 判断当前浏览器地址是否可提取正文（排除空地址与 `about:blank`）。 */
-function isExtractableBrowserUrl(raw?: string | null): boolean {
-  const trimmed = (raw ?? "").trim()
-  return Boolean(trimmed) && trimmed.toLowerCase() !== "about:blank"
 }
 
 /** 读取 Berth 当前主题的 `--selection` 颜色并转为标准 rgb/rgba，避免部分网页不识别 oklch。 */
@@ -168,7 +160,6 @@ export function BrowserWorkspaceView({
   const [zoomPercent, setZoomPercent] = useState(100)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState("")
-  const [saveSourceOpen, setSaveSourceOpen] = useState(false)
   const [latestDownload, setLatestDownload] =
     useState<BrowserDownloadEvent | null>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)
@@ -565,7 +556,6 @@ export function BrowserWorkspaceView({
     })
   }, [latestDownload])
 
-  const canSaveSource = !remote && isExtractableBrowserUrl(tab.url)
   const btnClass = cn(
     FILE_TOOLBAR_BUTTON,
     "text-muted-foreground hover:text-foreground"
@@ -713,25 +703,10 @@ export function BrowserWorkspaceView({
                   placeholder={t("addressPlaceholder")}
                   aria-label={t("addressPlaceholder")}
                   className={cn(
-                    "h-7 w-full rounded-full bg-muted/70 pr-9 pl-8 text-xs text-foreground transition-colors outline-none hover:bg-muted focus:bg-background focus:ring-1 focus:ring-primary/50",
+                    "h-7 w-full rounded-full bg-muted/70 pr-3 pl-8 text-xs text-foreground transition-colors outline-none hover:bg-muted focus:bg-background focus:ring-1 focus:ring-primary/50",
                     addressParts && "text-transparent"
                   )}
                 />
-                {!remote && (
-                  <button
-                    type="button"
-                    className={cn(
-                      btnClass,
-                      "absolute top-0.5 right-1 h-6 w-6 rounded-full"
-                    )}
-                    disabled={!canSaveSource}
-                    title={t("saveToSource")}
-                    aria-label={t("saveToSource")}
-                    onClick={() => setSaveSourceOpen(true)}
-                  >
-                    <BookmarkPlus className="size-3.5" />
-                  </button>
-                )}
                 {addressFocused && historyMatches.length > 0 && (
                   <div
                     role="listbox"
@@ -993,16 +968,6 @@ export function BrowserWorkspaceView({
         )}
         {nativeEligible && <BrowserPagePrompt tabId={tab.id} />}
       </div>
-      {!remote && (
-        <BrowserSaveSourceDialog
-          open={saveSourceOpen}
-          onOpenChange={setSaveSourceOpen}
-          tabId={tab.id}
-          pageTitle={tab.title}
-          pageUrl={tab.url}
-          getCurrentUrl={() => tabMetaRef.current.url}
-        />
-      )}
     </div>
   )
 }

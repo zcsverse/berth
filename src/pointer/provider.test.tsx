@@ -960,6 +960,64 @@ describe("PointerProvider Floating Action Pill Toolbar", () => {
   })
 
   describe("showMenu bridge", () => {
+    it("runs the given plugin action at once, takes focus, and closes when focus goes to a web page", async () => {
+      let close = () => {}
+      function Harness() {
+        const pointer = usePointer()
+        return (
+          <button
+            onClick={() => {
+              close = pointer.showMenu(
+                { excerpt: "hello", editable: false, source: null },
+                { x: 30, y: 40 },
+                MOCK_TRANSLATE_ACTION
+              )
+            }}
+          >
+            open
+          </button>
+        )
+      }
+      const { getByText, findByText, getByRole, queryByRole } =
+        renderWithProvider(<Harness />)
+      const webview = document.createElement("webview")
+      webview.tabIndex = 0
+      document.body.append(webview)
+      try {
+        webview.focus()
+        fireEvent.click(getByText("open"))
+        expect(await findByText("translated text")).not.toBeNull()
+        expect(pluginViewMocks.runPluginAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            script: "scripts/translate.js",
+            input: { text: "hello", locale: "en" },
+          })
+        )
+        expect(
+          getByRole("toolbar").parentElement === document.activeElement
+        ).toBe(true)
+
+        fireEvent.keyDown(window, { key: "Escape" })
+        expect(queryByRole("toolbar")).toBeNull()
+        expect(document.activeElement).toBe(webview)
+
+        fireEvent.click(getByText("open"))
+        await findByText("translated text")
+        webview.focus()
+        await waitFor(() => expect(queryByRole("toolbar")).toBeNull())
+
+        fireEvent.click(getByText("open"))
+        const closeStale = close
+        fireEvent.click(getByText("open"))
+        closeStale()
+        expect(queryByRole("toolbar")).not.toBeNull()
+        close()
+        await waitFor(() => expect(queryByRole("toolbar")).toBeNull())
+      } finally {
+        webview.remove()
+      }
+    })
+
     it("opens selection pill with native occluder and closes on Escape", async () => {
       function BridgeHarness() {
         const pointer = usePointer()

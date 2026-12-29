@@ -106,6 +106,9 @@ fn remember_session(payload: &Value) {
         return;
     }
     let id = payload["session_id"].as_str().unwrap_or_default();
+    if let Some(manifest) = std::env::var_os(berth_plugin_api::agent::LAUNCH_MANIFEST_ENV) {
+        let _ = berth_tool_core::experts::record_session(std::path::Path::new(&manifest), id);
+    }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return;
     };

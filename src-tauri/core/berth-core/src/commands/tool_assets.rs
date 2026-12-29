@@ -260,6 +260,10 @@ pub struct ToolAssetSummary {
     pub not_synced: Option<String>,
     /// 入网后仍只在本机。
     pub local_only: bool,
+    /// 本机有没有这个插件的文件；组网里有、本机还没有的为 `false`。
+    pub installed: bool,
+    /// 直接用 git 仓库里的源码：更新与移除都在仓库里做。
+    pub from_source: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -552,6 +556,7 @@ fn hub_only_summary(header: SyncItemHeader) -> ToolAssetSummary {
     };
     ToolAssetSummary {
         version: header.meta["version"].as_str().map(str::to_owned),
+        installed: false,
         ..broken_summary(header.id, message)
     }
 }
@@ -979,6 +984,7 @@ fn collect_summaries(engine: &HubSyncEngine) -> Vec<ToolAssetSummary> {
         .filter(|header| hub_header(engine, &header.id).is_some() && !ids.contains(&header.id))
         .map(hub_only_summary)
         .collect::<Vec<_>>();
+    let from_source = berth_tool_core::shared::source_ids();
     ids.into_iter()
         .map(
             |id| match crate::tool::asset_repository::load_tool_asset(&id) {
@@ -988,7 +994,10 @@ fn collect_summaries(engine: &HubSyncEngine) -> Vec<ToolAssetSummary> {
             },
         )
         .chain(hub_only)
-        .map(|summary| with_hub(engine, summary))
+        .map(|mut summary| {
+            summary.from_source = from_source.contains(&summary.id);
+            with_hub(engine, summary)
+        })
         .collect()
 }
 
@@ -1047,6 +1056,7 @@ fn load(engine: &HubSyncEngine, id: &str) -> Result<ToolAssetsResponse, AppComma
     };
     let package = crate::tool::asset_repository::tool_package_dir(id)?;
     let mut summary = with_hub(engine, summary(id, &asset));
+    summary.from_source = berth_tool_core::shared::source_ids().contains(id);
     let usage = read_document_or_diagnostic(&package, "usage.md", &mut summary)
         .map(|text| berth_tool_core::package::without_frontmatter(&text).to_owned());
     let state_dir = berth_tool_core::paths::plugin_state_dir(id)
@@ -1151,6 +1161,8 @@ fn summary(id: &str, asset: &crate::tool::asset::ToolAsset) -> ToolAssetSummary 
         hub: None,
         not_synced: None,
         local_only: false,
+        installed: true,
+        from_source: false,
     }
 }
 
@@ -1188,6 +1200,8 @@ fn broken_summary(id: String, message: String) -> ToolAssetSummary {
         hub: None,
         not_synced: None,
         local_only: false,
+        installed: true,
+        from_source: false,
     }
 }
 
@@ -1395,6 +1409,7 @@ mod tests {
         let (tool, access) = listed(run(ToolAssetsRequest::List).await.unwrap());
         let tool = tool.unwrap();
         assert!(!access.manage && !access.install && tool.hub.is_none() && tool.local_only);
+        assert!(tool.installed && !tool.from_source);
         assert!(!detail(run(ToolAssetsRequest::Load { id: id() }).await.unwrap()).publishable);
         assert!(run(ToolAssetsRequest::Install { source: "x".into() }).await.is_err());
         assert!(run(ToolAssetsRequest::Publish { id: id() }).await.is_err());
@@ -1445,6 +1460,7 @@ mod tests {
         berth_tool_core::shared::remove("demo").unwrap();
         let (tool, _) = listed(run(ToolAssetsRequest::List).await.unwrap());
         let tool = tool.unwrap();
+        assert!(!tool.installed);
         assert!(tool.diagnostics[0].message.contains(">=99"));
         assert_eq!(tool.hub.as_ref().unwrap().requires.as_deref(), Some(">=99"));
         assert!(detail(run(ToolAssetsRequest::Load { id: id() }).await.unwrap()).directory.is_empty());

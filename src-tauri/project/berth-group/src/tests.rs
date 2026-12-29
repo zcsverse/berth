@@ -101,10 +101,12 @@ pub(crate) fn fake_home() {
 fn posting_to_an_expert_joins_it_with_its_config_first() {
     let threads = Threads::new();
     let ctx = &threads.ctx;
-    let post = |to: &str| crate::post(ctx, CHAT, "user", "hi", Some(to.into()), None, None);
-    // 没配 Agent：报错，账本不变。
+    let post = |to: &str| crate::post(ctx, CHAT, "user", "hi", vec![to.into()], None, None);
+    // 没配 Agent、设备默认的 Agent 又没装：报错，账本不变；同时发给别人也不会只进来一半。
     let before = threads.events(CHAT).len();
     assert_eq!(post("plain").unwrap_err().code, "invalid_input");
+    let both = vec!["dev-expert".into(), "plain".into()];
+    assert!(crate::post(ctx, CHAT, "user", "hi", both, None, None).is_err());
     assert_eq!(threads.events(CHAT).len(), before);
     // 配了：先入群（按配置），再投递。
     let posted = post("dev-expert").unwrap();
@@ -126,9 +128,41 @@ fn posting_to_an_expert_joins_it_with_its_config_first() {
 fn the_local_override_wins_when_an_expert_joins() {
     let threads = Threads::new();
     fs::write(threads.data.path().join("experts.local.json"), json!({"dev-expert": {"model": "local"}}).to_string()).unwrap();
-    crate::post(&threads.ctx, CHAT, "user", "hi", Some("dev-expert".into()), None, None).unwrap();
+    crate::post(&threads.ctx, CHAT, "user", "hi", vec!["dev-expert".into()], None, None).unwrap();
     let joined = threads.events(CHAT).into_iter().find(|event| event["kind"] == "joined").unwrap();
     assert_eq!((&joined["agent"], &joined["model"]), (&json!("fake"), &json!("local")));
+}
+
+/// 没配 Agent 的专家用这台设备的默认 Agent，发给多人时每人一条。
+#[test]
+fn experts_without_an_agent_join_with_the_device_default() {
+    let threads = Threads::new();
+    let ctx = &threads.ctx;
+    fs::write(threads.data.path().join("experts.local.json"), json!({"*": {"agent": "fake2", "provider": 5, "model": "d"}}).to_string()).unwrap();
+    let to = vec!["dev-expert".into(), "plain".into()];
+    crate::post(ctx, CHAT, "user", "hi", to, None, Some("k".into())).unwrap();
+    let events = threads.events(CHAT);
+    let agent = |name: &str| events.iter().find(|e| e["kind"] == "joined" && e["author"] == name).unwrap()["agent"].clone();
+    assert_eq!((agent("dev-expert"), agent("plain")), (json!("fake"), json!("fake2")));
+    let sent: Vec<_> = threads.messages(CHAT).iter().map(|e| (e["to"].clone(), e["idempotency_key"].clone())).collect();
+    assert_eq!(sent, [(json!("dev-expert"), json!("k:dev-expert")), (json!("plain"), json!("k:plain"))]);
+}
+
+#[test]
+fn an_expert_can_join_before_anyone_speaks() {
+    let threads = Threads::new();
+    let ctx = &threads.ctx;
+    let members = || group::members(&threads.events(CHAT)).into_iter().map(|m| m.name).collect::<Vec<_>>();
+    crate::control(ctx, CHAT, "dev-expert", "join", None).unwrap();
+    crate::control(ctx, CHAT, "dev-expert", "join", None).unwrap();
+    assert_eq!(members(), ["dev-expert"]);
+    assert_eq!(threads.messages(CHAT).len(), 0);
+    assert_eq!(crate::control(ctx, CHAT, "nobody", "join", None).unwrap_err().code, "not_found");
+    // 新对话发消息前就换 Agent：按选的入群，不报「不是成员」。
+    crate::member_settings(ctx, CHAT, "plain", "fake", Default::default(), Some((7, None))).unwrap();
+    let events = threads.events(CHAT);
+    let joined = events.iter().find(|e| e["kind"] == "joined" && e["author"] == "plain").unwrap();
+    assert_eq!((&joined["agent"], &joined["provider"], &joined["inputs"]), (&json!("fake"), &json!(7), &json!({"expert": "plain"})));
 }
 
 #[test]
@@ -136,7 +170,7 @@ fn member_settings_keep_the_expert_and_a_new_agent_forgets_the_session() {
     let threads = Threads::new();
     let ctx = &threads.ctx;
     let inputs = |value: Value| value.as_object().unwrap().clone();
-    crate::post(ctx, CHAT, "user", "hi", Some("dev-expert".into()), None, None).unwrap();
+    crate::post(ctx, CHAT, "user", "hi", vec!["dev-expert".into()], None, None).unwrap();
     let target = "acp:dev-expert";
     let state = crate::watch::MemberState { session_id: Some("s-1".into()), ..Default::default() };
     crate::watch::save_state(&ctx.main, CHAT, "dev-expert", target, &state);
@@ -276,15 +310,15 @@ fn unaddressed_messages_are_only_recorded_replies_and_everyone_pick_the_recipien
     threads.join("b");
     let to = |text: &str, reply_to: Option<u64>| {
         let before = threads.messages(CHAT).len();
-        crate::post(ctx, CHAT, "user", text, None, reply_to, Some(format!("gui-{text}:"))).unwrap();
+        crate::post(ctx, CHAT, "user", text, vec![], reply_to, Some(format!("gui-{text}:"))).unwrap();
         threads.messages(CHAT)[before..].iter().map(|event| event["to"].clone()).collect::<Vec<_>>()
     };
     assert_eq!(to("quiet", None), vec![Value::Null]);
     // 引用回复 b 的话由 b 答；结构化 to 优先；成员发的不 @ 也只记录。
     let said = threads.append(json!({"kind": "message", "author": "b", "to": "user", "text": "x"}));
     assert_eq!(to("why", Some(said)), vec![json!("b")]);
-    assert_eq!(crate::post(ctx, CHAT, "user", "hey", Some("b".into()), None, None).unwrap()["to"], "b");
-    assert!(crate::post(ctx, CHAT, "b", "note", None, None, None).unwrap()["to"].is_null());
+    assert_eq!(crate::post(ctx, CHAT, "user", "hey", vec!["b".into()], None, None).unwrap()["to"], "b");
+    assert!(crate::post(ctx, CHAT, "b", "note", vec![], None, None).unwrap()["to"].is_null());
     // @everyone：每个在群成员一条，幂等键按人区分。
     assert_eq!(to("hi @everyone", None), vec![json!("a"), json!("b")]);
     let keys: Vec<Value> = threads.messages(CHAT).iter().rev().take(2).map(|event| event["idempotency_key"].clone()).collect();
@@ -299,7 +333,7 @@ fn threads_are_created_renamed_moved_and_deleted() {
     crate::create_group(ctx, "review", Some("评审"), Some(dir_a.path())).unwrap();
     assert_eq!(crate::create_group(ctx, "review", None, None).unwrap_err().code, "already_exists");
     assert!(crate::create_group(ctx, "bad", None, Some(Path::new("/nonexistent/berth-xyz"))).is_err());
-    assert_eq!(crate::post(ctx, "nope", "user", "hi", None, None, None).unwrap_err().code, "not_found");
+    assert_eq!(crate::post(ctx, "nope", "user", "hi", vec![], None, None).unwrap_err().code, "not_found");
     crate::rename_group(ctx, "review", Some("代码评审")).unwrap();
     crate::configure_group(ctx, "review", Some(Some(dir_b.path()))).unwrap();
     assert!(threads.events("review").iter().any(|event| event["event"] == "group_cwd"));
@@ -316,7 +350,7 @@ fn threads_list_the_most_recently_active_first() {
     let ctx = &threads.ctx;
     crate::create_group(ctx, "newer", None, None).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let written = crate::post(ctx, CHAT, "user", "hi", None, None, None).unwrap();
+    let written = crate::post(ctx, CHAT, "user", "hi", vec![], None, None).unwrap();
     let listed = crate::global_threads(ctx).unwrap();
     let rows = listed["threads"].as_array().unwrap();
     assert_eq!(rows.iter().map(|row| row["name"].as_str().unwrap()).collect::<Vec<_>>(), [CHAT, "newer"]);

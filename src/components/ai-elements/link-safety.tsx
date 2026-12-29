@@ -1,7 +1,15 @@
 "use client"
 
 import type { ReactNode } from "react"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useTranslations } from "next-intl"
 import { resolveWorkspaceReference } from "@/lib/api"
 import { openUrl } from "@/lib/platform"
@@ -9,17 +17,18 @@ import { useAppUiStore } from "@/stores/app-ui-store"
 import { isDesktop } from "@/lib/transport"
 import { toErrorMessage } from "@/lib/app-error"
 import type { LinkSafetyConfig, LinkSafetyModalProps } from "streamdown"
-import { dismissToast, toast } from "@/lib/notify"
-import {
-  KnowledgeFileDeviceUnknown,
-  parseKnowledgeFileUri,
-  resolveKnowledgeFile,
-} from "@/lib/knowledge-files"
+import { toast } from "@/lib/notify"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
-import { isHomeRelativePath } from "@/lib/files/file-open-target"
+import {
+  isHomeRelativePath,
+  isPathUnderRoot,
+  joinRootRel,
+} from "@/lib/files/file-open-target"
 import { isAbsoluteFilePath } from "@/lib/files/file-path-display"
+import { deviceOf } from "@/lib/transport/device"
 import { cn } from "@/lib/utils"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 interface LocalFileTarget {
   path: string
@@ -294,6 +303,117 @@ function DirectLinkOpen({
   return null
 }
 
+/** 文字里的相对路径从哪个目录起算（对话自己的工作目录）；不设就是当前项目。 */
+export const LinkRootContext = createContext<string | null>(null)
+
+const parentDir = (path: string) => path.replace(/[\\/]+[^\\/]+[\\/]*$/, "")
+
+/**
+ * 对话里写的路径 → 磁盘上真有的文件，一个不剩就是没有；多于一个是同名的分不清。
+ *
+ * Agent 写路径有三种习惯：从工作目录起、只写文件名或半截、带上项目名（`berth-dev/src/a.ts`）。
+ * 先按原样核对（工作目录、当前项目、各项目所在的目录），都没有才在目录里搜半截路径。
+ */
+async function locateFiles(
+  path: string,
+  root: string | null,
+  folderPath: string | null
+): Promise<string[]> {
+  const find = async (dir: string, text: string) =>
+    (await resolveWorkspaceReference(dir, text))
+      .filter((match) => match.kind === "file")
+      .map((match) => match.abs_path)
+
+  if (isSelfLocatingPath(path)) {
+    // 目录照旧交给打开那一步处理，这里只认「有没有」
+    const found = await resolveWorkspaceReference("", path)
+    return found.length > 0 ? [path] : []
+  }
+
+  const roots = [...new Set([root, folderPath])].filter((dir) => dir != null)
+  const projects = useAppWorkspaceStore
+    .getState()
+    .allFolders.map((folder) => folder.path)
+    .filter((dir) => deviceOf(dir) === deviceOf(roots[0]))
+  const bases = /^(?!\.\.\/).+\//.test(path)
+    ? new Set([...roots, ...projects.map(parentDir).filter(Boolean)])
+    : new Set(roots)
+  const exact = await Promise.all(
+    [...bases].map((dir) => find("", joinRootRel(dir, path)))
+  )
+  const hit = exact.find((files) => files.length > 0)
+  if (hit) return hit
+
+  for (const dir of roots) {
+    // 装着别的项目的目录（家目录之类）太大，搜一遍要几十秒
+    if (
+      dir !== folderPath &&
+      projects.some((project) => isPathUnderRoot(project, dir))
+    )
+      continue
+    const files = await find(dir, path)
+    if (files.length > 0) return files
+  }
+  return []
+}
+
+/**
+ * 点对话 / 改动里的文件路径：先找到真有的文件再打开，找不到就说没有，
+ * 不拿拼出来的路径去开一个读不出内容的标签。
+ */
+export function useOpenLocalPath() {
+  const t = useTranslations("Folder.chat.linkSafety")
+  const { activeFolder } = useActiveFolder()
+  const folderPath = activeFolder?.path ?? null
+  const contextRoot = useContext(LinkRootContext)
+  const { openFilePreview } = useWorkspaceRuntimeActions()
+
+  return useCallback(
+    async (
+      rawPath: string,
+      options: { line?: number; page?: number; root?: string | null } = {}
+    ) => {
+      const path = normalizeSlashPath(rawPath.trim()).replace(/^\.\/+/, "")
+      if (!path) return
+      const root = options.root ?? contextRoot
+      if (!isSelfLocatingPath(path) && !root && !folderPath) {
+        toast.error(t("errorCannotOpen"), {
+          description: t("errorNoWorkspace"),
+        })
+        return
+      }
+      try {
+        const files = await locateFiles(path, root, folderPath)
+        if (files.length === 0) {
+          toast.error(t("errorCannotOpen"), {
+            description: t("errorNotFound", { path }),
+          })
+          return
+        }
+        if (files.length > 1) {
+          // 不猜：当前项目里的交给文件树搜索，别的目录文件树看不到，列出来
+          if (folderPath && isPathUnderRoot(files[0], folderPath))
+            useAppUiStore.getState().focusProjectFileSearch(path)
+          else
+            toast.error(t("errorAmbiguous"), {
+              description: files.slice(0, 5).join("\n"),
+            })
+          return
+        }
+        await openFilePreview(files[0], {
+          line: options.line,
+          page: options.page,
+        })
+      } catch (error) {
+        toast.error(t("errorFailedOpen"), {
+          description: toErrorMessage(error),
+        })
+      }
+    },
+    [contextRoot, folderPath, openFilePreview, t]
+  )
+}
+
 /**
  * Hook returning an async opener for a link or local-file uri: `file://` (and
  * bare local paths) open in the workspace file panel; http(s)/mailto/tel route
@@ -302,83 +422,16 @@ function DirectLinkOpen({
  */
 export function useOpenLinkOrFile() {
   const t = useTranslations("Folder.chat.linkSafety")
-  const { activeFolder: folder } = useActiveFolder()
-  const folderPath = folder?.path
-  const { openFilePreview } = useWorkspaceRuntimeActions()
+  const openLocalPath = useOpenLocalPath()
 
   return useCallback(
     async (url: string) => {
-      // 知识库原件：本机直接打开，其他设备先拉到本机缓存（ADR-003）。
-      const source = parseKnowledgeFileUri(url)
-      if (source) {
-        let cancel: (() => void) | null = null
-        let pulling: string | null = null
-        let deviceName = ""
-        const slow = window.setTimeout(() => {
-          pulling = toast.info(t("pullingSource", { device: deviceName }), {
-            action: { label: t("cancel"), onClick: () => cancel?.() },
-          })
-        }, 800)
-        try {
-          const path = await resolveKnowledgeFile(source, (name, stop) => {
-            deviceName = name
-            cancel = stop
-          })
-          // 知识库是全局的，原件标签也钉成全局：切到哪个项目都在
-          if (path)
-            await openFilePreview(path, {
-              page: source.page ?? undefined,
-              lifetime: "global",
-            })
-        } catch (error) {
-          toast.error(t("errorFailedOpen"), {
-            description:
-              error instanceof KnowledgeFileDeviceUnknown
-                ? t("errorSourceDeviceUnknown")
-                : toErrorMessage(error),
-          })
-        } finally {
-          window.clearTimeout(slow)
-          if (pulling) dismissToast(pulling)
-        }
-        return
-      }
-
       const localTarget = parseLocalFileTarget(url)
       if (localTarget) {
-        // Absolute and ~ paths open with no folder context (works in chat
-        // mode too); only folder-relative paths still need an active
-        // folder to resolve against.
-        if (!isSelfLocatingPath(localTarget.path) && !folderPath) {
-          toast.error(t("errorCannotOpen"), {
-            description: t("errorNoWorkspace"),
-          })
-          return
-        }
-
-        let path = localTarget.path.replace(/^\.\/+/, "")
-        // Agent 常只写文件名或半截路径（`ops.rs:334`）：先在项目里找，唯一命中就打开它，
-        // 多个候选交给文件树搜索（与 pointer 一致，不猜），找不到再按原路径打开报错。
-        if (!isSelfLocatingPath(path) && folderPath) {
-          const files = (
-            await resolveWorkspaceReference(folderPath, path).catch(() => [])
-          ).filter((match) => match.kind === "file")
-          if (files.length > 1) {
-            useAppUiStore.getState().focusProjectFileSearch(path)
-            return
-          }
-          if (files.length === 1) path = files[0].abs_path
-        }
-        try {
-          await openFilePreview(path, {
-            line: localTarget.line ?? undefined,
-            page: localTarget.page ?? undefined,
-          })
-        } catch (error) {
-          toast.error(t("errorFailedOpen"), {
-            description: toErrorMessage(error),
-          })
-        }
+        await openLocalPath(localTarget.path, {
+          line: localTarget.line ?? undefined,
+          page: localTarget.page ?? undefined,
+        })
         return
       }
 
@@ -410,7 +463,7 @@ export function useOpenLinkOrFile() {
         })
       }
     },
-    [folderPath, openFilePreview, t]
+    [openLocalPath, t]
   )
 }
 
@@ -440,18 +493,6 @@ export function useStreamdownLinkSafety(): LinkSafetyConfig {
 }
 
 /**
- * Normalize a tool-call file path (absolute, `~/`, workspace-relative, or a
- * bare relative path) into something `openFilePreview` can consume. Only a
- * relative path still depends on the active folder — the caller checks that.
- */
-function resolveToolFilePath(rawPath: string): string | null {
-  const normalized = normalizeSlashPath(rawPath.trim())
-  if (!normalized) return null
-  if (isSelfLocatingPath(normalized)) return normalized
-  return normalized.replace(/^\.\/+/, "")
-}
-
-/**
  * Clickable file-path label that routes the file into the workspace file panel.
  */
 export function FilePathLink({
@@ -467,10 +508,7 @@ export function FilePathLink({
   title?: string
   children: ReactNode
 }) {
-  const t = useTranslations("Folder.chat.linkSafety")
-  const { activeFolder: folder } = useActiveFolder()
-  const folderPath = folder?.path ?? null
-  const { openFilePreview } = useWorkspaceRuntimeActions()
+  const openLocalPath = useOpenLocalPath()
   // `opening` drives the visual busy state. `openingRef` is the synchronous
   // gate that survives rapid double-fires within a single event tick —
   // React batches the `setOpening(true)` commit, so relying purely on the
@@ -481,32 +519,13 @@ export function FilePathLink({
 
   const handleOpen = useCallback(() => {
     if (openingRef.current) return
-    const target = resolveToolFilePath(filePath)
-    if (!target) return
-    // Only folder-relative paths need an active folder; absolute and ~
-    // paths are self-locating.
-    if (!isSelfLocatingPath(target) && !folderPath) {
-      toast.error(t("errorCannotOpen"), {
-        description: t("errorNoWorkspace"),
-      })
-      return
-    }
-
     openingRef.current = true
     setOpening(true)
-    void openFilePreview(target, {
-      line: line ?? undefined,
+    void openLocalPath(filePath, { line: line ?? undefined }).finally(() => {
+      openingRef.current = false
+      setOpening(false)
     })
-      .catch((error) => {
-        toast.error(t("errorFailedOpen"), {
-          description: toErrorMessage(error),
-        })
-      })
-      .finally(() => {
-        openingRef.current = false
-        setOpening(false)
-      })
-  }, [filePath, folderPath, line, openFilePreview, t])
+  }, [filePath, line, openLocalPath])
 
   return (
     <span className={cn("block min-w-0", className)}>

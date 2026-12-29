@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, type ComponentType } from "react"
-import { Brain, FolderKanban, ListTodo, Users } from "lucide-react"
+import { FolderKanban, ListTodo, Users } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { create } from "zustand"
 import {
@@ -14,7 +14,6 @@ export type SidebarView =
   | "projects"
   | "group"
   | "tasks"
-  | "memory"
   /** 设置标签页激活时的列表视图，由活动栏的设置按钮进入。 */
   | "settings"
   /** 插件贡献的侧栏视图（`plugin:<插件>/<视图>`），由宿主原生渲染。 */
@@ -23,14 +22,13 @@ export type SidebarView =
 export interface SidebarViewItem {
   id: SidebarView
   icon: ComponentType<{ className?: string }>
-  labelKey: "projects" | "group" | "tasks" | "memory"
+  labelKey: "projects" | "group" | "tasks"
 }
 
 export const SIDEBAR_VIEWS: SidebarViewItem[] = [
   { id: "projects", icon: FolderKanban, labelKey: "projects" },
   { id: "group", icon: Users, labelKey: "group" },
   { id: "tasks", icon: ListTodo, labelKey: "tasks" },
-  { id: "memory", icon: Brain, labelKey: "memory" },
 ]
 
 /** 侧栏下方「当前项目面板」的标签。 */

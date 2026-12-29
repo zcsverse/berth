@@ -2,7 +2,7 @@
 
 import { memo, useEffect } from "react"
 import {
-  BookOpen,
+  CalendarDays,
   CheckSquare,
   GitCompare,
   Globe,
@@ -23,6 +23,7 @@ import {
   ContextMenuItem,
   ContextMenuSeparator,
 } from "@/components/ui/context-menu"
+import { MemberAvatar } from "@/components/experts/member-avatar"
 import { WorkspaceTabShell } from "@/components/tabs/workspace-tab-shell"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 
@@ -61,12 +62,17 @@ export function FileTabIcon({ tab }: { tab: FileWorkspaceTab }) {
     <Server className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
   ) : tab.kind === "browser" ? (
     <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-  ) : tab.kind === "hub-note" ? (
-    <BookOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
   ) : tab.kind === "todo" ? (
     <CheckSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "todo-calendar" ? (
+    <CalendarDays className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
   ) : tab.kind === "thread" ? (
     <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  ) : tab.kind === "expert-chat" ? (
+    <MemberAvatar
+      name={tab.expertId}
+      className="size-3.5 text-muted-foreground"
+    />
   ) : tab.kind === "expert" ? (
     <UserCog className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
   ) : tab.kind === "diff" || tab.kind === "rich-diff" ? (

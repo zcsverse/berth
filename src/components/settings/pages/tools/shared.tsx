@@ -6,7 +6,7 @@ import { useTranslations } from "next-intl"
 
 import { AgentProfileIcon } from "@/components/agents/profile/agent-profile-icon"
 import { Button } from "@/components/ui/button"
-import type { ToolAssetSummary } from "@/lib/transport/tool-assets"
+import type { ToolAccess, ToolAssetSummary } from "@/lib/transport/tool-assets"
 import { cn } from "@/lib/utils"
 import {
   programReady,
@@ -142,13 +142,7 @@ export function PluginIcon({
 }
 
 /** 插件声明的程序：装没装、能不能跑、有没有新版本；没装可运行包内安装脚本。 */
-export function InstallStatus({
-  toolId,
-  extra,
-}: {
-  toolId: string
-  extra?: ReactNode
-}) {
+export function InstallStatus({ toolId }: { toolId: string }) {
   const t = useTranslations("ToolsSettings")
   const program = useToolsSettingsStore((state) => state.programs[toolId])
   const loadProgram = useToolsSettingsStore((state) => state.loadProgram)
@@ -281,7 +275,6 @@ export function InstallStatus({
   return (
     <Card title={t("programTitle")}>
       {status}
-      {extra ? <div className="mt-3">{extra}</div> : null}
       {installing && installed ? (
         <p className="mt-2 text-xs text-muted-foreground">
           {t("updateRestartHint")}
@@ -297,40 +290,75 @@ export function InstallStatus({
   )
 }
 
-/** 左栏每行的第二行：有程序声明时显示程序状态（不含程序版本，版本位留给插件自己），否则显示能力数。 */
-export function ToolStatusLine({ tool }: { tool: ToolAssetSummary }) {
-  const t = useTranslations("ToolsSettings")
-  const program = useToolsSettingsStore((state) => state.programs[tool.id])
-  const updateCheck = useToolsSettingsStore(
-    (state) => state.updateChecks[tool.id]
+/** 版本号比较：`next` 比 `current` 新。 */
+export function isNewerVersion(
+  next: string | null | undefined,
+  current: string | null | undefined
+): boolean {
+  // ponytail: 按数字段比，不认 `1.0.0-beta` 这类预发布后缀；插件用上了再换 semver
+  return (
+    !!next &&
+    !!current &&
+    next.localeCompare(current, "en", { numeric: true }) > 0
   )
-  if (!tool.contributes.includes("install")) {
-    return (
-      <>
-        {tool.contributes.length > 0
-          ? t("capabilityCount", { count: tool.contributes.length })
-          : t("noContributions")}
-      </>
-    )
-  }
-  if (program === undefined) return <>…</>
-  if (!program || "error" in program || !programReady(program)) {
-    return (
-      <span className="text-amber-600 dark:text-amber-500">
-        {!program || "error" in program || !program.installed
-          ? t("statusMissing")
-          : t("statusBroken")}
-      </span>
-    )
-  }
-  if (updateCheck && "updateAvailable" in updateCheck) {
-    if (updateCheck.updateAvailable) {
-      return (
-        <span className="text-amber-600 dark:text-amber-500">
-          {t("statusUpdate", { version: updateCheck.latest })}
-        </span>
-      )
-    }
-  }
-  return <>{t("statusInstalled")}</>
+}
+
+/** 插件能不能在这里更新到来源的最新版。 */
+function canUpdate(tool: ToolAssetSummary, access: ToolAccess): boolean {
+  return (
+    !!tool.source &&
+    !tool.fromSource &&
+    tool.installed !== false &&
+    (!tool.hub?.managed || access.manage)
+  )
+}
+
+/** 插件自己的新版本；`unknown` 是来源不在任何插件仓库里，只能直接去取。 */
+export function usePluginUpdate(
+  tool: ToolAssetSummary,
+  access: ToolAccess
+): { version: string } | "unknown" | null {
+  const latest = useToolsSettingsStore((state) => state.latestPlugins)
+  if (!latest || !tool.source || !canUpdate(tool, access)) return null
+  const version = latest[tool.source]
+  if (version === undefined) return "unknown"
+  return isNewerVersion(version, tool.version) ? { version } : null
+}
+
+/** 左栏每行的第二行：插件自己的版本与状态；它用到的程序在详情里看。 */
+export function ToolStatusLine({
+  tool,
+  access,
+}: {
+  tool: ToolAssetSummary
+  access: ToolAccess
+}) {
+  const t = useTranslations("ToolsSettings")
+  const update = usePluginUpdate(tool, access)
+  const missing = tool.installed === false
+  const parts = [
+    tool.version ? `v${tool.version}` : null,
+    missing
+      ? t("statusMissing")
+      : tool.hub?.requires
+        ? t("hubRequires", { range: tool.hub.requires })
+        : null,
+    update && update !== "unknown"
+      ? t("statusUpdate", { version: update.version })
+      : null,
+    !missing && tool.diagnostics.length > 0
+      ? t("issueCount", { count: tool.diagnostics.length })
+      : null,
+  ].filter((part) => part !== null)
+  return parts.map((part, index) => (
+    <span
+      key={part}
+      className={cn(
+        (index > 0 || !tool.version) && "text-amber-600 dark:text-amber-500"
+      )}
+    >
+      {index > 0 ? " · " : null}
+      {part}
+    </span>
+  ))
 }

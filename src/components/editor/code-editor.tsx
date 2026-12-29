@@ -27,6 +27,7 @@ import type {
   EditorLineMarker,
   EditorLineRange,
 } from "@/lib/editor/visual-ranges"
+import { textChanges } from "@/lib/editor/merge-text"
 import { createVisualRangeExtension } from "@/lib/editor/visual-ranges"
 import {
   createAppearanceExtensions,
@@ -341,7 +342,10 @@ export const CodeEditor = forwardRef<EditorHandle, CodeEditorProps>(
       if (!view || value === emittedValueRef.current) return
       if (view.state.doc.toString() === value) return
       view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: value },
+        changes: textChanges(
+          view.state.doc.toString(),
+          view.state.toText(value).toString()
+        ),
       })
     }, [value])
 

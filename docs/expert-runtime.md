@@ -34,8 +34,8 @@ $BERTH_HOME/
 专家表与 Agent 无关：Agent 之间的差异只写在各自 `launch.js` 里，**不为某个 Agent
 往专家表加字段**。
 
-`avatar`（`{"shape", "color"}`）是界面头像，只给 GUI 用：形状 `circle` / `square` / `drop` / `hexagon` /
-`star`，颜色 `chart-1`…`chart-5`（主题图表色），认不得的值按没设处理。宿主原样存取，不当资产校验。
+`avatar`（`{"icon": "code"}`）是界面图标，只给 GUI 用：单色线条图标，可选的 id 见 `expert-avatar.tsx` 的 `ICONS`；
+认不得的值（含旧的 `{"shape", "color"}`）按没设处理，显示默认人形。宿主原样存取，不当资产校验。
 
 其他键是开放字段：`"xxx": ["a"]` 对应 `$BERTH_HOME/xxx/a`，值必须是安全 ID 数组，目录必须存在且不能
 逃出 `xxx/`，键不能是宿主自用目录（`tools`、`experts`、`state`、`run`、`logs` 等，见
@@ -137,20 +137,40 @@ Berth 自己的 MCP（`mcp/berth.json`）由宿主给每个 Agent 都带上，�
 `_` 开头的键，含 `env` 内的），没写 `type` 时按 `url` → `http`、否则 `stdio` 补上。定义文件可以照常写说明；
 转成各 Agent 自己的配置归插件。
 
+## 会话是哪个专家跑的
+
+每次启动的清单（`run/launches/<id>.json`，留最近 200 份）写着专家和实际加载的资产；这次启动用过的会话 id 一行一个记在旁边的
+`<id>.sessions`，随清单一起清理。终端里的由 `session-start` hook 记，专家对话由群组运行时记，都经 `experts::record_session`。
+没有记录的（不报会话 id 的 Agent、以前的启动）按同一 Agent、同一目录、启动后一小时内开始推断，结果里标 `inferred`。
+对应关系只在 `experts::launch_of` 一处算，`berth_sessions` 的 `expert` 与 `berth session ls --expert` 用它。
+Agent 怎么据此改进专家写在内置 skill 的 `experts.md`。
+
 ## 专家即成员
 
-专家在群组里管理：侧栏群组视图的「专家」页列出全部专家与所在群数，选中即在首页打开编辑器（提示词、资产、记忆），
-顶栏「＋」新建。设置里不再有专家页。
+侧栏「专家」列出全部专家：说过话的按最近活跃排在前面，点一下接着最近那条对话（在等审批的先打开那条），没有就新开；
+悬停可新开对话、进专家设置（提示词、能力两页，记忆在能力页；默认的 Agent、模型、目录点标题下那行改）。设置里不再有专家页。
 
-入群先选专家、再选 Agent（只列 `tool.json` 声明 `agent.acp` 的插件，该专家上次入群用的排最前，从群事件推出，
-不另存），启动栏里的专家项预填并隐藏。成员名 = 专家 id（`berth_group::join_acp` 不给 `as` 时取启动栏选的专家），
-同一群里同一专家只出现一次。旧成员（按 Agent id 命名、名字不是专家 id）照常可用，成员行标「未绑定专家」，
-移出后按专家重加。同一专家可进多个群，每个群一条会话（见 `agent-contracts.md`「群与目录」）。专家表不加 `agent` 等字段。
+**对话放在哪**：专家对话默认在辅助面板，全程只有一个标签（`expert-chat`），换专家、换会话都在里面切换，没发出去的草稿按对话留着；
+群组对话在阅读区，每个群一个标签（`thread`）。
+
+**用哪个 Agent**：专家自己的配置（`experts.local.json` 覆盖 `experts/<id>.json` 的 `runtime`）里有 Agent 就用它；
+没有就整套用这台设备的默认（`experts.local.json` 的键 `*`，专家页顶栏设置，没设过是 Pi），合并在
+`global_experts::effective_expert_runtime`。只在入群时取一次，之后在对话里换的只影响这条对话。
+定时待办仍只看专家自己的配置，决定走后台对话还是开终端。
+
+**新对话的目录**：专家自己设的（项目 / 路径 / 主目录）> 这台设备默认的 > 当前项目 > 主目录。
+
+**本机覆盖**：设了 Agent 就连同启动项、服务商、模型整套换掉共用的那份，目录单独算。
+项目在别的设备上时不跟随（对话跑在本机）。
+
+**群组**：成员名 = 专家 id，同一群里同一专家只出现一次，同一专家可进多个群，每个群一条会话
+（见 `agent-contracts.md`「对话与目录」）。群里「添加专家」是 `group.member.control` 的 `join`；
+发消息前选收件人，没改过就跟上一条走，多人时每人一条、共用幂等键前缀，界面合成一条显示。
 
 ## 专家记忆
 
 每个专家都有自己的记忆，不用配置：装了 `mcp/expert-memory.json`，启动时宿主就给专家带上 `memory/<专家 id>/`
-（`ctx.assets.memory`）和这个读写工具。用户在群组侧栏「专家」页选中专家后，首页编辑器的「专家记忆」里查看和编辑，Agent 经工具读写。
+（`ctx.assets.memory`）和这个读写工具。用户在专家设置的「能力」页查看和编辑，Agent 经工具读写。
 
 ```text
 $BERTH_HOME/memory/<expert>/seed/*.md     # 随专家分发，只读
@@ -159,6 +179,5 @@ $BERTH_HOME/memory/<expert>/MEMORY.md     # 索引，由工具和专家编辑器
 $BERTH_HOME/mcp/expert-memory.json        # 读写工具
 ```
 
-只存离开项目还成立的方法、偏好和经验。它和项目记忆（知识库 `.berth/knowledge`）互不联动：知识库主要给用户看，
-Agent 只在用户指定时才读。宿主读好索引（`ctx.memory`），插件把它注入提示词并报告，做不到时靠工具的 `memory_index`。选了专家时插件隔离
+入网后记忆在各设备间共用，每台都能写（`hub-light-sync.md` §9）。只存离开项目还成立的方法、偏好和经验。宿主读好索引（`ctx.memory`），插件把它注入提示词并报告，做不到时靠工具的 `memory_index`。选了专家时插件隔离
 自家原生记忆，隔离不了的如实报告。

@@ -50,7 +50,6 @@ static ROUTES: LazyLock<Table> = LazyLock::new(|| {
     crate::control::routes(&mut table);
     crate::devices::routes(&mut table);
     crate::git::routes(&mut table);
-    crate::knowledge::routes(&mut table);
     crate::remote::routes(&mut table);
     table
 });
@@ -244,9 +243,8 @@ mod tests {
             // model_provider / usage
             "list_model_providers",
             "read_account_usage",
-            // git / knowledge
+            // git
             "git_status",
-            "capture_web_source",
             // folder_commands / folders / conversations / workspace_files / workspace_state
             "list_folder_commands",
             "get_folder",

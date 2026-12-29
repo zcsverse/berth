@@ -1,13 +1,24 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
-import type { ThreadWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import type {
+  ExpertChatWorkspaceTab,
+  ThreadWorkspaceTab,
+} from "@/lib/files/file-workspace-tab"
 
 const runtimeBridgeOperation = vi.fn()
 const openFilePreview = vi.fn()
 const openThreadTab = vi.fn()
+const startExpertThread = vi.fn()
 const openExpertTab = vi.fn()
 const closeThreadTab = vi.fn()
 const updateThreadTabTitle = vi.fn()
@@ -18,11 +29,18 @@ vi.mock("@/lib/runtime-bridge", async (importOriginal) => ({
     runtimeBridgeOperation(...args),
 }))
 
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/api")>()),
+  resolveWorkspaceReference: async (root: string, text: string) =>
+    root ? [] : [{ kind: "file", abs_path: text, rel_path: text }],
+}))
+
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
   useWorkspaceRuntimeActions: () => ({ openFilePreview }),
 }))
 
-vi.mock("@/hooks/use-agent-profiles", () => ({
+vi.mock("@/hooks/use-agent-profiles", async (original) => ({
+  ...(await original<object>()),
   useAgentProfiles: () => ({
     agents: [{ id: "claude-code", name: "Claude", acp: true }],
   }),
@@ -73,7 +91,7 @@ vi.mock("@/stores/app-workspace-store", () => {
   return { useAppWorkspaceStore }
 })
 
-vi.mock("./group-experts", () => ({
+vi.mock("./expert-runtime-store", () => ({
   useGlobalExpertRuntimes: () => ({
     entries: [
       {
@@ -107,6 +125,7 @@ vi.mock("./member-avatar", () => ({
 vi.mock("./thread-workspace-tabs", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   openThreadTab: (...args: unknown[]) => openThreadTab(...args),
+  startExpertThread: (...args: unknown[]) => startExpertThread(...args),
   openExpertTab: (...args: unknown[]) => openExpertTab(...args),
   closeThreadTab: (...args: unknown[]) => closeThreadTab(...args),
   updateThreadTabTitle: (...args: unknown[]) => updateThreadTabTitle(...args),
@@ -120,9 +139,9 @@ vi.mock("@/components/ai-elements/message", () => ({
 
 import { GlobalThreadPanel } from "./global-thread-panel"
 
-const SAMPLE_TAB: ThreadWorkspaceTab = {
-  id: "thread:expert-architect-11111111",
-  kind: "thread",
+const SAMPLE_TAB: ExpertChatWorkspaceTab = {
+  id: "expert-chat",
+  kind: "expert-chat",
   threadName: "expert-architect-11111111",
   expertId: "architect",
   folderId: null,
@@ -134,6 +153,16 @@ const SAMPLE_TAB: ThreadWorkspaceTab = {
   loading: false,
   saveState: "idle",
   saveError: null,
+}
+
+function renderPanel(
+  tab: ExpertChatWorkspaceTab | ThreadWorkspaceTab = SAMPLE_TAB
+) {
+  return render(
+    <NextIntlClientProvider locale="en" messages={en}>
+      <GlobalThreadPanel tab={tab} />
+    </NextIntlClientProvider>
+  )
 }
 
 describe("GlobalThreadPanel", () => {
@@ -309,15 +338,14 @@ describe("GlobalThreadPanel", () => {
 
   it("shows only current expert's history, switches session, opens new session tab, and switches cwd/model", async () => {
     const user = userEvent.setup()
-    render(
-      <NextIntlClientProvider locale="en" messages={en}>
-        <GlobalThreadPanel tab={SAMPLE_TAB} />
-      </NextIntlClientProvider>
-    )
+    const { unmount } = renderPanel()
 
     expect(await screen.findByText("Check the build")).toBeVisible()
-    expect(screen.getByText("All tests pass.")).toBeVisible()
-    expect(screen.getByText("1 step")).toBeVisible()
+    // 右侧面板整块 select-none，回答要自己放开才能选字
+    expect(
+      screen.getByText("All tests pass.").closest(".select-text")
+    ).toBeVisible()
+    expect(screen.getByText("Running cargo test")).toBeVisible()
     expect(screen.getByText("rm -rf /tmp/demo")).toBeVisible()
 
     // 内联审批点击
@@ -341,39 +369,42 @@ describe("GlobalThreadPanel", () => {
     expect(await screen.findByText("Design ACP threads")).toBeVisible()
     expect(screen.queryByText("Unrelated reviewer thread")).toBeNull()
 
-    // 切换到历史会话 2 并加载历史消息
+    // 选历史会话：同一个标签切过去；宿主按 threadName 重新挂载
     await user.click(screen.getByText("Design ACP threads"))
+    expect(openThreadTab).toHaveBeenCalledWith(
+      "expert-architect-22222222",
+      "Design ACP threads",
+      "architect"
+    )
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "half")
+    unmount()
+    const second = renderPanel({
+      ...SAMPLE_TAB,
+      threadName: "expert-architect-22222222",
+    })
     expect(
       await screen.findByText("Loaded history from session 2")
     ).toBeVisible()
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("")
+    second.unmount()
+    // 切回来：没发出去的草稿还在
+    renderPanel()
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("half")
 
-    // 点击「+ 新会话」为当前专家新建并行会话 Tab
     await user.click(screen.getByRole("button", { name: "New session" }))
-    await waitFor(() =>
-      expect(runtimeBridgeOperation).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "group.create",
-          params: expect.objectContaining({ scope: "global" }),
-        })
-      )
-    )
-    expect(openThreadTab).toHaveBeenCalledWith(
-      expect.stringMatching(/^expert-architect-/),
-      "Architect",
-      "architect"
-    )
+    expect(startExpertThread).toHaveBeenCalledWith("architect")
 
-    // 底栏切换目录（会话 2 当前在 trellis，切到 berth-dev）
+    // 底栏切换目录（当前在 berth-dev，切到 trellis）
     await user.click(screen.getByRole("combobox", { name: "Directory" }))
-    await user.click(await screen.findByRole("option", { name: "berth-dev" }))
+    await user.click(await screen.findByRole("option", { name: "trellis" }))
     await waitFor(() =>
       expect(runtimeBridgeOperation).toHaveBeenCalledWith(
         expect.objectContaining({
           method: "group.settings",
           params: expect.objectContaining({
             scope: "global",
-            name: "expert-architect-22222222",
-            cwd: "/repo/berth-dev",
+            name: "expert-architect-11111111",
+            cwd: "/repo/trellis",
           }),
         })
       )
@@ -388,7 +419,7 @@ describe("GlobalThreadPanel", () => {
           method: "group.member.settings",
           params: expect.objectContaining({
             scope: "global",
-            name: "expert-architect-22222222",
+            name: "expert-architect-11111111",
             member: "architect",
             model: "claude-opus-4",
           }),
@@ -538,5 +569,184 @@ describe("GlobalThreadPanel", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it("lets a group add experts and pick who gets the message", async () => {
+    const user = userEvent.setup()
+    const joined = ["architect"]
+    runtimeBridgeOperation.mockImplementation(async ({ method, params }) => {
+      if (method === "group.member.control") joined.push(params.member)
+      return {
+        ok: true,
+        result:
+          method === "group.threads"
+            ? { threads: [] }
+            : method === "group.read"
+              ? {
+                  events: [
+                    {
+                      seq: 1,
+                      kind: "message",
+                      author: "user",
+                      to: "architect",
+                      text: "Both of you",
+                      idempotency_key: "k:architect",
+                    },
+                    {
+                      seq: 2,
+                      kind: "message",
+                      author: "user",
+                      to: "reviewer",
+                      text: "Both of you",
+                      idempotency_key: "k:reviewer",
+                    },
+                  ],
+                  nextAfter: 2,
+                  members: joined.map((name) => ({
+                    name,
+                    bodies: [],
+                    leftAt: null,
+                    busy: false,
+                  })),
+                  delivery: {},
+                }
+              : {},
+        meta: null,
+      }
+    })
+    renderPanel({
+      ...SAMPLE_TAB,
+      id: "thread:group-1",
+      kind: "thread",
+      threadName: "group-1",
+      title: "Release crew",
+    } as ThreadWorkspaceTab)
+    // 同一次发给两人的只显示一条
+    expect(await screen.findAllByText("Both of you")).toHaveLength(1)
+    expect(screen.getByText("To Architect, Reviewer")).toBeVisible()
+
+    await user.click(screen.getByRole("button", { name: "Add expert" }))
+    await user.click(await screen.findByRole("button", { name: /Reviewer$/ }))
+    await waitFor(() =>
+      expect(runtimeBridgeOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "group.member.control",
+          params: expect.objectContaining({
+            name: "group-1",
+            member: "reviewer",
+            action: "join",
+          }),
+        })
+      )
+    )
+    // 收件人跟上一条走；去掉一位后只发给剩下的
+    await user.click(
+      await screen.findByRole("button", { name: "Don't send to Reviewer" })
+    )
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "hi")
+    // Safari 用回车确认候选词：isComposing 已是 false，只有 keyCode 229；不能当成发送
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), {
+      key: "Enter",
+      keyCode: 229,
+    })
+    expect(runtimeBridgeOperation).not.toHaveBeenCalledWith(
+      expect.objectContaining({ method: "group.post" })
+    )
+    await user.click(screen.getByRole("button", { name: "Send" }))
+    expect(runtimeBridgeOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "group.post",
+        params: expect.objectContaining({ to: ["architect"], text: "hi" }),
+      })
+    )
+  })
+
+  it("streams the answer, offers a retry on failure and opens changed files from the turn's own directory", async () => {
+    const user = userEvent.setup()
+    const message = (seq: number, rest: object) => ({
+      schema_version: 1,
+      seq,
+      timestamp_ms: seq * 1000,
+      kind: "message",
+      ...rest,
+    })
+    const base = runtimeBridgeOperation.getMockImplementation()!
+    let busy = false
+    runtimeBridgeOperation.mockImplementation(async (call) =>
+      call.method === "group.read"
+        ? {
+            ok: true,
+            result: {
+              name: "expert-architect-11111111",
+              events: [
+                message(1, { author: "user", to: "architect", text: "First" }),
+                message(2, {
+                  author: "architect",
+                  reply_to: 1,
+                  text: "Done",
+                  root: "/work/tree",
+                  steps: [
+                    { text: "edit", kind: "edit", path: "a.ts", added: 1 },
+                  ],
+                }),
+                message(3, { author: "user", to: "architect", text: "Second" }),
+                message(4, {
+                  author: "architect",
+                  reply_to: 3,
+                  event: "turn_failed",
+                  text: "not signed in",
+                }),
+              ],
+              nextAfter: 4,
+              members: [
+                {
+                  name: "architect",
+                  bodies: [],
+                  leftAt: null,
+                  busy,
+                  log: busy ? { ask: 5, lines: [], text: "Partial" } : null,
+                },
+              ],
+              delivery: {},
+            },
+            meta: null,
+          }
+        : base(call)
+    )
+    const { unmount } = renderPanel()
+    await user.click(await screen.findByRole("button", { name: "Open a.ts" }))
+    await waitFor(() =>
+      expect(openFilePreview).toHaveBeenCalledWith("/work/tree/a.ts", {
+        line: undefined,
+        page: undefined,
+      })
+    )
+    // 已经问过别的，旧回答不再给「重新回答」
+    expect(screen.queryByRole("button", { name: "Ask again" })).toBeNull()
+    await user.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() =>
+      expect(runtimeBridgeOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "group.post",
+          params: expect.objectContaining({ to: "architect", text: "Second" }),
+        })
+      )
+    )
+    unmount()
+
+    busy = true
+    renderPanel()
+    expect(await screen.findByText("Partial")).toBeVisible()
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull()
+
+    // 正在答时也能接着发（排队）；发过的话能放回输入框改，不盖掉草稿
+    const input = screen.getByRole("textbox", { name: "Message" })
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible()
+    await user.clear(input)
+    await user.type(input, "draft")
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled()
+    await user.click(screen.getAllByRole("button", { name: "Edit" })[0])
+    expect(input).toHaveValue("draft\nFirst")
+    expect(input).toHaveFocus()
   })
 })

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { LinkSafetyModalProps } from "streamdown"
 import {
   FilePathLink,
+  LinkRootContext,
   useStreamdownLinkSafety,
 } from "@/components/ai-elements/link-safety"
 
@@ -13,6 +14,28 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
   isDesktop: vi.fn(() => false),
   activeFolderPath: "/repo",
+  /** 磁盘上有的文件；null = 绝对路径都算有 */
+  disk: null as string[] | null,
+  resolve: vi.fn(),
+  focusSearch: vi.fn(),
+}))
+
+vi.mock("@/lib/api", () => ({ resolveWorkspaceReference: mocks.resolve }))
+
+vi.mock("@/stores/app-ui-store", () => ({
+  useAppUiStore: {
+    getState: () => ({ focusProjectFileSearch: mocks.focusSearch }),
+  },
+}))
+
+vi.mock("@/stores/app-workspace-store", () => ({
+  useAppWorkspaceStore: {
+    getState: () => ({
+      allFolders: ["/repo", "/home/u", "/home/u/Project/berth-dev"].map(
+        (path) => ({ path })
+      ),
+    }),
+  },
 }))
 
 vi.mock("next-intl", () => ({
@@ -39,15 +62,6 @@ vi.mock("@/contexts/active-folder-context", () => ({
       path: mocks.activeFolderPath,
     },
   }),
-}))
-
-vi.mock("@/lib/devices", () => ({
-  localDevice: async () => ({
-    nodeId: "node1",
-    knowledgeFiles: "/home/u/.berth/knowledge-files",
-  }),
-  listDevices: async () => [],
-  pullDeviceFile: vi.fn(),
 }))
 
 vi.mock("@/hooks/workspace/use-workspace-runtime", () => ({
@@ -96,6 +110,17 @@ describe("link safety direct opening", () => {
     mocks.isDesktop.mockReturnValue(false)
     mocks.openFilePreview.mockResolvedValue(undefined)
     mocks.activeFolderPath = "/repo"
+    mocks.disk = null
+    mocks.focusSearch.mockReset()
+    mocks.resolve.mockReset()
+    mocks.resolve.mockImplementation(async (root: string, text: string) =>
+      (root
+        ? (mocks.disk ?? []).filter(
+            (file) => file.startsWith(`${root}/`) && file.endsWith(`/${text}`)
+          )
+        : (mocks.disk ?? [text]).filter((file) => file === text)
+      ).map((abs_path) => ({ kind: "file", abs_path, rel_path: abs_path }))
+    )
     vi.spyOn(window, "open").mockReturnValue(null)
   })
 
@@ -117,21 +142,6 @@ describe("link safety direct opening", () => {
     })
     expect(mocks.openUrl).not.toHaveBeenCalled()
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
-  })
-
-  it("opens knowledge originals as global tabs", async () => {
-    render(
-      <LinkSafetyHarness url="berth://file/node1/%E6%9D%A5%E6%BA%90/a.pdf#page=2" />
-    )
-
-    fireEvent.click(screen.getByRole("button", { name: "Trigger link" }))
-
-    await waitFor(() => {
-      expect(mocks.openFilePreview).toHaveBeenCalledWith(
-        "/home/u/.berth/knowledge-files/来源/a.pdf",
-        { page: 2, lifetime: "global" }
-      )
-    })
   })
 
   it("opens markdown file links directly in the workspace", async () => {
@@ -229,6 +239,70 @@ describe("link safety direct opening", () => {
       )
     })
     expect(mocks.toastError).not.toHaveBeenCalled()
+  })
+
+  const clickPath = (path: string, root: string | null) => {
+    render(
+      <LinkRootContext value={root}>
+        <FilePathLink filePath={path}>open</FilePathLink>
+      </LinkRootContext>
+    )
+    fireEvent.click(screen.getByRole("button", { name: "open" }))
+  }
+
+  it.each([
+    // 对话在别的目录：按对话的目录找，不按当前项目
+    ["src/a.ts", "/work", ["/repo/src/a.ts", "/work/src/a.ts"], 1],
+    // 带项目名
+    ["berth-dev/src/a.ts", "/work", ["/home/u/Project/berth-dev/src/a.ts"], 0],
+    // 没登记的同级项目
+    ["old/AGENTS.md", "/work", ["/home/u/Project/old/AGENTS.md"], 0],
+    // 对话目录里没有，当前项目里有
+    ["a.ts", "/work", ["/repo/src/a.ts"], 0],
+    // 半截路径
+    ["tasks/ops.rs", "/work", ["/work/src/tasks/ops.rs"], 0],
+  ])("opens %s from a conversation in %s", async (path, root, disk, hit) => {
+    mocks.disk = disk
+    clickPath(path, root)
+    await waitFor(() =>
+      expect(mocks.openFilePreview).toHaveBeenCalledWith(disk[hit], {
+        line: undefined,
+      })
+    )
+    expect(mocks.toastError).not.toHaveBeenCalled()
+  })
+
+  it.each(["gone/a.ts", "/gone/a.ts", "~/gone/a.ts"])(
+    "says %s is missing instead of opening a broken tab",
+    async (path) => {
+      mocks.disk = []
+      clickPath(path, "/work")
+      await waitFor(() =>
+        expect(mocks.toastError).toHaveBeenCalledWith("errorCannotOpen", {
+          description: "errorNotFound",
+        })
+      )
+      expect(mocks.openFilePreview).not.toHaveBeenCalled()
+    }
+  )
+
+  it("does not search a directory that holds other projects", async () => {
+    mocks.disk = ["/home/u/x/a.ts"]
+    clickPath("a.ts", "/home/u")
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalled())
+    expect(mocks.resolve).not.toHaveBeenCalledWith("/home/u", "a.ts")
+  })
+
+  it("lists same-named files outside the current project", async () => {
+    mocks.disk = ["/work/a/mod.rs", "/work/b/mod.rs"]
+    clickPath("mod.rs", "/work")
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith("errorAmbiguous", {
+        description: "/work/a/mod.rs\n/work/b/mod.rs",
+      })
+    )
+    expect(mocks.focusSearch).not.toHaveBeenCalled()
+    expect(mocks.openFilePreview).not.toHaveBeenCalled()
   })
 
   it("blocks unsupported markdown link protocols without rendering a confirmation dialog", async () => {

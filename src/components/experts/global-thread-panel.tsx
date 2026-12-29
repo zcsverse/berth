@@ -1,24 +1,44 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useLayoutEffect,
+} from "react"
 import { useFormatter, useNow, useTranslations } from "next-intl"
 import {
   ArrowUp,
+  AtSign,
+  Check,
   ChevronDown,
+  Copy,
   Folder,
-  History,
   Pencil,
   Plus,
+  RotateCcw,
   Settings,
-  SlidersHorizontal,
   Square,
   Trash2,
+  Users,
+  X,
 } from "lucide-react"
 import { Confirmation } from "@/components/ai-elements/confirmation"
-import { MessageResponse } from "@/components/ai-elements/message"
-import { StepGroup } from "@/components/ai-elements/step-group"
+import {
+  LinkRootContext,
+  useOpenLocalPath,
+} from "@/components/ai-elements/link-safety"
+import { TurnFlow } from "@/components/ai-elements/turn-flow"
 import { AgentLaunchShelfContent } from "@/components/layout/sidebar/agent-launch"
 import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import {
   Popover,
   PopoverContent,
@@ -32,11 +52,9 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { useAgentProfiles } from "@/hooks/use-agent-profiles"
-import { useWorkspaceRuntimeActions } from "@/hooks/workspace/use-workspace-runtime"
 import {
   approveGlobalPermission,
   controlGlobalMember,
-  createGlobalThread,
   deleteGlobalThread,
   getGlobalDefaultDir,
   GROUP_USER,
@@ -49,26 +67,36 @@ import {
   renameGlobalThread,
   setGlobalMemberSettings,
   setGlobalThreadCwd,
+  threadExpertId,
   type GlobalThreadStatus,
   type GlobalThreadSummary,
   type GroupEvent,
+  type GroupLogLine,
   type GroupMember,
 } from "@/lib/agent/berth-group"
 import { GLOBAL_THREADS_TOPIC, useDataReload } from "@/lib/data-watch"
-import type { ThreadWorkspaceTab } from "@/lib/files/file-workspace-tab"
+import type {
+  ExpertChatWorkspaceTab,
+  ThreadWorkspaceTab,
+} from "@/lib/files/file-workspace-tab"
 import { toast } from "@/lib/notify"
-import { cn } from "@/lib/utils"
+import { cn, copyTextToClipboard, randomUUID, isImeKey } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useGlobalExpertRuntimes } from "./group-experts"
+import { useGlobalExpertRuntimes } from "./expert-runtime-store"
+import { agentModelLabel, configModel } from "./group-experts"
+import { userMessageBatches } from "./group-model"
 import { MemberAvatar, MemberDot } from "./member-avatar"
+import { UserMessage } from "./user-message"
 import {
-  buildExpertThreadName,
   closeThreadTab,
-  expertIdFromThreadName,
   openExpertTab,
   openThreadTab,
+  startExpertThread,
   updateThreadTabTitle,
 } from "./thread-workspace-tabs"
+
+/** 没发出去的草稿，按对话留着：换专家、换会话、关标签都不丢（只在这次运行里）。 */
+const drafts = new Map<string, string>()
 
 function pathBasename(path: string, globalDefaultDir?: string): string {
   if (globalDefaultDir && path === globalDefaultDir) return "~/"
@@ -83,23 +111,143 @@ function statusDot(status: GlobalThreadStatus) {
   return null
 }
 
+const MEMBER_TILE =
+  "flex size-6 shrink-0 items-center justify-center rounded-full border border-border/70 text-muted-foreground"
+const OPTION_ROW =
+  "flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-xs hover:bg-accent"
+
+/** 这一轮没答成的几种通知：显示成错误，可以重试。 */
+const FAILED = new Set([
+  "turn_failed",
+  "turn_interrupted",
+  "turn_empty",
+  "acp_unavailable",
+])
+
+/** 进行中的一轮：后端约半秒推一次，这里匀开逐字显示；步骤等前面的话显示完再出现。 */
+function LiveTurn({
+  text,
+  steps,
+  onOpenFile,
+}: {
+  text: string
+  steps: readonly GroupLogLine[]
+  onOpenFile: (path: string) => void
+}) {
+  const [shown, setShown] = useState(0)
+  useEffect(() => {
+    if (shown >= text.length) return
+    const timer = window.setTimeout(
+      () => setShown(shown + Math.ceil((text.length - shown) / 12)),
+      40
+    )
+    return () => window.clearTimeout(timer)
+  }, [shown, text])
+  return (
+    <TurnFlow
+      running
+      text={text.slice(0, shown)}
+      steps={steps.filter((step) => (step.at ?? 0) <= shown)}
+      onOpenFile={onOpenFile}
+    />
+  )
+}
+
+function MessageActions({
+  text,
+  onRedo,
+  onEdit,
+}: {
+  text: string
+  onRedo?: (() => void) | null
+  onEdit?: () => void
+}) {
+  const t = useTranslations("BerthTasks.threads")
+  const [copied, setCopied] = useState(false)
+  const button =
+    "flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+  return (
+    <div className="-mx-1.5 -mb-4 flex h-6 gap-0.5 text-muted-foreground opacity-0 group-focus-within/reply:opacity-100 group-hover/reply:opacity-100">
+      <button
+        type="button"
+        aria-label={t("copy")}
+        title={t("copy")}
+        className={button}
+        onMouseLeave={() => setCopied(false)}
+        onClick={() => void copyTextToClipboard(text).then(setCopied)}
+      >
+        {copied ? (
+          <Check aria-hidden="true" className="size-3.5" />
+        ) : (
+          <Copy aria-hidden="true" className="size-3.5" />
+        )}
+      </button>
+      {onEdit ? (
+        <button
+          type="button"
+          aria-label={t("edit")}
+          title={t("edit")}
+          className={button}
+          onClick={onEdit}
+        >
+          <Pencil aria-hidden="true" className="size-3.5" />
+        </button>
+      ) : null}
+      {onRedo ? (
+        <button
+          type="button"
+          aria-label={t("redo")}
+          title={t("redo")}
+          className={button}
+          onClick={onRedo}
+        >
+          <RotateCcw aria-hidden="true" className="size-3.5" />
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
+/** 弹层里的专家列表：选一位。 */
+function ExpertOptions({
+  options,
+  onPick,
+}: {
+  options: readonly { id: string; name: string }[]
+  onPick: (id: string) => void
+}) {
+  return (
+    <div className="max-h-72 overflow-auto">
+      {options.map((entry) => (
+        <button
+          key={entry.id}
+          type="button"
+          onClick={() => onPick(entry.id)}
+          className={OPTION_ROW}
+        >
+          <MemberAvatar name={entry.id} className="text-muted-foreground" />
+          <span className="truncate">{entry.name || entry.id}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /**
- * 专家工作区主视图（T3 Code / Orca 极简三段式布局）：
- * 1. 顶栏：专家头像 + 名称 + `[ 会话历史 ▾ ]`（仅列当前专家的会话，支持切换/重命名/删除）+ `[ + 新会话 ]` + `[ ⚙ 配置 ]`；
- * 2. 消息流：`MessageResponse` 正文 Markdown 突出 + `StepGroup` 默认折叠 + `group_cwd` 细分隔线 + 底部 `Confirmation` 内联审批；
- * 3. 输入框底栏：`[ 目录 ▾ ]` + `[ 模型 ▾ ]` + `[ 停止 / 发送 ]`。
+ * 一条对话。专家对话在辅助面板：标题点开是这位专家的会话历史；换会话、换专家由标签换 `threadName`，
+ * 宿主按它重新挂载本组件。群组在阅读区：显示成员、可添加专家，发送前选收件人。
  */
 export function GlobalThreadPanel({
   tab,
   visible = true,
 }: {
-  tab: ThreadWorkspaceTab
+  tab: ThreadWorkspaceTab | ExpertChatWorkspaceTab
   visible?: boolean
 }) {
   const t = useTranslations("BerthTasks.threads")
   const formatter = useFormatter()
   const now = useNow({ updateInterval: 60_000 })
-  const { openFilePreview } = useWorkspaceRuntimeActions()
+  const openLocalPath = useOpenLocalPath()
   const { entries: runtimeEntries } = useGlobalExpertRuntimes()
   const { agents } = useAgentProfiles(0)
   const acpAgents = useMemo(() => agents.filter((a) => a.acp), [agents])
@@ -114,14 +262,24 @@ export function GlobalThreadPanel({
     })
   }, [allFolders])
 
-  // 支持通过「会话历史」在当前面板内无缝切换至同一专家的其他历史会话。
-  const [activeThreadName, setActiveThreadName] = useState(tab.threadName)
+  const activeThreadName = tab.threadName
+  const expertId = tab.kind === "expert-chat" ? tab.expertId : null
   const [events, setEvents] = useState<GroupEvent[]>([])
   const [members, setMembers] = useState<GroupMember[]>([])
   const [allThreads, setAllThreads] = useState<GlobalThreadSummary[]>([])
-  const [currentCwd, setCurrentCwd] = useState<string | null>(null)
   const [globalDefaultDir, setGlobalDefaultDir] = useState<string>("")
-  const [draft, setDraft] = useState("")
+  const [draft, setDraftState] = useState(
+    () => drafts.get(activeThreadName) ?? ""
+  )
+  const setDraft = (text: string) => {
+    if (text) drafts.set(activeThreadName, text)
+    else drafts.delete(activeThreadName)
+    setDraftState(text)
+  }
+  /** 群组的收件人；没改过为 null，跟上一条消息走。 */
+  const [chosenTo, setChosenTo] = useState<string[] | null>(null)
+  const [toOpen, setToOpen] = useState(false)
+  const [addOpen, setAddOpen] = useState(false)
   const [sending, setSending] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [renamingName, setRenamingName] = useState<string | null>(null)
@@ -136,12 +294,13 @@ export function GlobalThreadPanel({
       typeof document === "undefined" || document.visibilityState === "visible"
   )
 
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const flowRef = useRef<HTMLDivElement>(null)
+  /** 停在底部时才跟着新内容滚；往上翻着看时不拽回来。 */
+  const followRef = useRef(true)
   const cursorRef = useRef(0)
-  const cursorThreadRef = useRef(activeThreadName)
-  const epochRef = useRef(0)
   const inFlightRef = useRef<Promise<void> | null>(null)
-  const inFlightEpochRef = useRef(0)
   const againRef = useRef(false)
   const membersSnapshotRef = useRef("")
 
@@ -156,6 +315,15 @@ export function GlobalThreadPanel({
   }, [])
 
   const isVisible = visible && docVisible
+
+  // 输入框跟着内容变高，上限由 max-h 管；隐藏时量不到，显示出来再量。
+  // 不用 field-sizing：Safari 26 之前不支持
+  useLayoutEffect(() => {
+    const input = inputRef.current
+    if (!input) return
+    input.style.height = "auto"
+    input.style.height = `${input.scrollHeight}px`
+  }, [draft, isVisible])
 
   useEffect(() => {
     let mounted = true
@@ -172,10 +340,9 @@ export function GlobalThreadPanel({
     if (res.ok) setAllThreads(res.result.threads)
   }, [])
 
-  const readOnce = useCallback(async (threadName: string, epoch: number) => {
-    const after = cursorThreadRef.current === threadName ? cursorRef.current : 0
-    const response = await readGlobalThread(threadName, after)
-    if (epoch !== epochRef.current) return
+  const readOnce = useCallback(async () => {
+    const after = cursorRef.current
+    const response = await readGlobalThread(activeThreadName, after)
     if (!response.ok) {
       setError(response.error.message)
       return
@@ -192,7 +359,6 @@ export function GlobalThreadPanel({
     for (const ev of incoming) {
       if (ev.seq > maxSeq) maxSeq = ev.seq
     }
-    cursorThreadRef.current = threadName
     cursorRef.current = maxSeq
 
     if (after === 0) {
@@ -215,59 +381,36 @@ export function GlobalThreadPanel({
       membersSnapshotRef.current = membersSnapshot
       setMembers(nextMembers)
     }
-
-    const lastCwdEvent = [...incoming]
-      .reverse()
-      .find((ev) => ev.kind === "system" && ev.event === "group_cwd" && ev.cwd)
-    const memberCwd = nextMembers
-      .flatMap((m) => m.bodies)
-      .find((b) => b.cwd)?.cwd
-    const nextCwd =
-      lastCwdEvent?.cwd ?? (after === 0 ? memberCwd : null) ?? null
-    if (nextCwd) setCurrentCwd(nextCwd)
-  }, [])
+  }, [activeThreadName])
 
   // 合并同线程并发刷新：在途时再触发则记一次补读，避免请求重叠。
   const load = useCallback(() => {
-    const threadName = activeThreadName
-    const epoch = epochRef.current
-    if (inFlightRef.current && inFlightEpochRef.current === epoch) {
+    if (inFlightRef.current) {
       againRef.current = true
       return inFlightRef.current
     }
     const promise = (async () => {
       do {
         againRef.current = false
-        await readOnce(threadName, epoch)
-      } while (againRef.current && epoch === epochRef.current)
+        await readOnce()
+      } while (againRef.current)
     })().finally(() => {
-      if (inFlightRef.current === promise) {
-        inFlightRef.current = null
-      }
+      inFlightRef.current = null
     })
     inFlightRef.current = promise
-    inFlightEpochRef.current = epoch
     return promise
-  }, [activeThreadName, readOnce])
+  }, [readOnce])
 
   const reloadAll = useCallback(async () => {
     await Promise.all([load(), loadThreadsList()])
   }, [load, loadThreadsList])
 
   useEffect(() => {
-    // 切换活跃会话时重置游标为 0，确保新会话走全量加载并丢弃旧会话在途响应。
-    if (cursorThreadRef.current !== activeThreadName) {
-      cursorThreadRef.current = activeThreadName
-      cursorRef.current = 0
-      membersSnapshotRef.current = ""
-      epochRef.current += 1
-      againRef.current = false
-    }
     const timer = window.setTimeout(() => {
       void reloadAll()
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [activeThreadName, reloadAll])
+  }, [reloadAll])
 
   // 隐藏时退订推送，切回可见或页面恢复前台时自动按需增量刷新一次。
   useDataReload(GLOBAL_THREADS_TOPIC, reloadAll, visible)
@@ -291,94 +434,86 @@ export function GlobalThreadPanel({
     [activeThreadName, allThreads]
   )
 
-  // 解析当前专家 id：Tab 显式归属 > 线程键前缀 > 线程摘要 expert > 历史回复作者 > 成员。
-  const activeExpertId = useMemo(() => {
-    if (tab.expertId) return tab.expertId
-    const fromName = expertIdFromThreadName(activeThreadName)
-    if (fromName) return fromName
-    if (currentThreadSummary?.expert) return currentThreadSummary.expert
-    const lastAuthor = [...events]
-      .reverse()
-      .find(
-        (ev) => ev.kind === "message" && ev.author && ev.author !== GROUP_USER
-      )?.author
-    if (lastAuthor) return lastAuthor
-    if (members[0]?.name) return members[0].name
-    return ""
-  }, [
-    activeThreadName,
-    currentThreadSummary?.expert,
-    events,
-    members,
-    tab.expertId,
-  ])
+  const currentCwd = currentThreadSummary?.cwd ?? null
 
-  const activeExpertRuntime = useMemo(
-    () => runtimeEntries.find((e) => e.id === activeExpertId) ?? null,
-    [activeExpertId, runtimeEntries]
+  const nameOf = (id: string) =>
+    runtimeEntries.find((entry) => entry.id === id)?.name || id
+  const present = members.filter((member) => member.leftAt == null)
+  const presentIds = present.map((member) => member.name)
+  const expertName = expertId ? nameOf(expertId) : tab.title
+  const expertConfig = runtimeEntries.find(
+    (entry) => entry.id === expertId
+  )?.config
+  // 已经聊过的以这条对话实际在用的为准，改专家设置不影响它
+  const expertBody = present
+    .find((member) => member.name === expertId)
+    ?.bodies.slice(-1)[0]
+  const currentAgent = expertBody?.agent ?? expertConfig?.agent ?? ""
+  const currentModel = expertBody
+    ? (expertBody.model ?? null)
+    : configModel(expertConfig)
+
+  // 只列出当前这位专家说过话的会话（按最近活跃倒序）；刚开的只在正看着时列出。
+  const expertHistory = useMemo(
+    () =>
+      allThreads
+        .filter(
+          (item) =>
+            item.name === activeThreadName ||
+            (item.updatedAt != null && threadExpertId(item) === expertId)
+        )
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
+    [activeThreadName, allThreads, expertId]
   )
+  const title = expertId
+    ? (currentThreadSummary?.updatedAt && currentThreadSummary.title) ||
+      t("newSession")
+    : currentThreadSummary?.title || tab.title
 
-  const activeExpertName =
-    activeExpertRuntime?.name || activeExpertId || tab.title
-
-  // 只列出当前这位专家自己的会话历史（按最近活跃倒序）。
-  const expertHistory = useMemo(() => {
-    if (!activeExpertId) return []
-    return allThreads
-      .filter(
-        (item) =>
-          item.expert === activeExpertId ||
-          expertIdFromThreadName(item.name) === activeExpertId ||
-          item.name === activeThreadName
-      )
-      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-  }, [activeExpertId, activeThreadName, allThreads])
+  const batches = useMemo(() => userMessageBatches(events), [events])
+  const lastTo = [...batches.values()].pop() ?? []
+  const wanted = chosenTo ?? lastTo
+  const kept = wanted.filter((id) => presentIds.includes(id))
+  const recipients = kept.length > 0 || chosenTo ? kept : presentIds
 
   const pendingAsks = useMemo(() => pendingPermissions(events), [events])
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" })
-  }, [events.length, pendingAsks.length, busyMembers.length])
-
-  const handleOpenFile = useCallback(
-    (rawPath: string) => {
-      const targetPath =
-        rawPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawPath)
-          ? rawPath
-          : currentCwd
-            ? `${currentCwd.replace(/[\\/]+$/, "")}/${rawPath}`
-            : rawPath
-      void openFilePreview(targetPath)
-    },
-    [currentCwd, openFilePreview]
-  )
+    const flow = flowRef.current
+    if (!flow || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) bottomRef.current?.scrollIntoView({ block: "end" })
+    })
+    observer.observe(flow)
+    return () => observer.disconnect()
+  }, [])
 
   const handleSend = async () => {
     const text = draft.trim()
-    if (!text || sending) return
+    if (!text || sending || (!expertId && recipients.length === 0)) return
     setSending(true)
     try {
       const isFirstUserMessage = !events.some(
         (ev) => ev.kind === "message" && ev.author === GROUP_USER
       )
-      const response = await postGlobalThread(activeThreadName, text, {
-        to: activeExpertId || undefined,
-      })
+      const response = await postGlobalThread(
+        activeThreadName,
+        text,
+        expertId
+          ? { to: expertId }
+          : { to: recipients, idempotencyKey: randomUUID() }
+      )
       if (!response.ok) {
         toast.error(response.error.message)
         return
       }
+      followRef.current = true
       setDraft("")
-      // 首条用户消息自动作为会话标题（前 32 字），让会话历史一眼可读。
-      if (isFirstUserMessage) {
+      setChosenTo(null)
+      // 首条用户消息作为会话标题（前 32 字），历史里一眼可读；群名由用户自己起。
+      if (expertId && isFirstUserMessage) {
         const autoTitle = text.split("\n")[0].trim().slice(0, 32)
-        if (autoTitle) {
-          void renameGlobalThread(activeThreadName, autoTitle).then(() => {
-            if (activeThreadName === tab.threadName) {
-              updateThreadTabTitle(activeThreadName, autoTitle)
-            }
-          })
-        }
+        if (autoTitle) await renameGlobalThread(activeThreadName, autoTitle)
       }
       await reloadAll()
     } finally {
@@ -386,38 +521,65 @@ export function GlobalThreadPanel({
     }
   }
 
+  /** 发过的话放回输入框改了再发，作为新消息；没发出去的草稿留着，接在后面。 */
+  const editAgain = (text: string, to: string[]) => {
+    setDraft(draft.trim() ? `${draft}\n${text}` : text)
+    if (!expertId) setChosenTo(to)
+    inputRef.current?.focus()
+  }
+
+  /** 再问一次这条回答对应的问题；已经问了别的、或正在答时没有。 */
+  const redo = (ev: GroupEvent) => {
+    const { author } = ev
+    const question = events.find(
+      (item) => item.seq === ev.reply_to && item.author === GROUP_USER
+    )?.text
+    if (
+      !author ||
+      !question ||
+      !presentIds.includes(author) ||
+      busyMembers.some((member) => member.name === author) ||
+      events.some(
+        (item) =>
+          item.seq > ev.seq && item.author === GROUP_USER && item.to === author
+      )
+    )
+      return null
+    return () => {
+      void (async () => {
+        const response = await postGlobalThread(activeThreadName, question, {
+          to: author,
+        })
+        if (!response.ok) toast.error(response.error.message)
+        followRef.current = true
+        await reloadAll()
+      })()
+    }
+  }
+
   const handleStop = async () => {
-    const target = busyMembers[0]?.name ?? activeExpertId
-    if (!target) return
-    const response = await controlGlobalMember(activeThreadName, target, "stop")
+    for (const member of busyMembers) {
+      const response = await controlGlobalMember(
+        activeThreadName,
+        member.name,
+        "stop"
+      )
+      if (!response.ok) toast.error(response.error.message)
+    }
+    await reloadAll()
+  }
+
+  const changeMember = async (id: string, action: "join" | "leave") => {
+    const response = await controlGlobalMember(activeThreadName, id, action)
     if (!response.ok) toast.error(response.error.message)
     await reloadAll()
   }
 
-  const handleNewThreadTab = async () => {
-    if (creatingNew) return
+  const handleNewThread = async () => {
+    if (creatingNew || !expertId) return
     setCreatingNew(true)
     try {
-      const name = activeExpertId
-        ? buildExpertThreadName(activeExpertId)
-        : `thread-${Date.now().toString(36)}`
-      const initialCwd =
-        currentCwd && currentCwd !== globalDefaultDir ? currentCwd : undefined
-      const response = await createGlobalThread(
-        name,
-        activeExpertName,
-        initialCwd
-      )
-      if (!response.ok) {
-        toast.error(response.error.message)
-        return
-      }
-      openThreadTab(
-        response.result.name,
-        response.result.title || activeExpertName,
-        activeExpertId || null
-      )
-      await loadThreadsList()
+      await startExpertThread(expertId)
     } finally {
       setCreatingNew(false)
     }
@@ -442,12 +604,11 @@ export function GlobalThreadPanel({
       toast.error(res.error.message)
       return
     }
-    closeThreadTab(item.name)
+    drafts.delete(item.name)
     if (item.name === activeThreadName) {
-      const remaining = expertHistory.find((other) => other.name !== item.name)
-      if (remaining) {
-        setActiveThreadName(remaining.name)
-      }
+      const next = expertHistory.find((other) => other.name !== item.name)
+      if (next) openThreadTab(next.name, next.title, expertId)
+      else closeThreadTab(item.name)
     }
     await loadThreadsList()
   }
@@ -459,7 +620,6 @@ export function GlobalThreadPanel({
       toast.error(response.error.message)
       return
     }
-    setCurrentCwd(response.result.cwd ?? nextCwd)
     await reloadAll()
   }
 
@@ -470,46 +630,40 @@ export function GlobalThreadPanel({
     return currentCwd
   }, [currentCwd, globalDefaultDir])
 
-  const effectiveModelAgent =
-    modelAgentId || activeExpertRuntime?.config?.agent || acpAgents[0]?.id || ""
-
-  const activeModelSummary =
-    activeExpertRuntime?.config?.model ||
-    activeExpertRuntime?.config?.agent ||
-    t("composer.model")
+  const effectiveModelAgent = modelAgentId || currentAgent
 
   const displayEvents = useMemo(
     () =>
       events.filter(
         (ev) =>
-          ev.kind === "message" ||
+          (ev.kind === "message" &&
+            // 发给多人时每人一条，只显示第一条
+            (ev.author !== GROUP_USER || batches.has(ev.seq))) ||
           (ev.kind === "system" && ev.event === "group_cwd")
       ),
-    [events]
+    [batches, events]
   )
+
+  const authorLine = (id: string) => {
+    const member = members.find((item) => item.name === id)
+    const entry = runtimeEntries.find((item) => item.id === id)
+    return (
+      <div className="flex items-center gap-2 text-xs font-medium">
+        <span className={MEMBER_TILE}>
+          <MemberAvatar name={id} className="size-3.5" />
+        </span>
+        {entry?.name || (member ? memberLabel(member) : id)}
+      </div>
+    )
+  }
 
   return (
     <div
       data-global-thread={activeThreadName}
       className="flex h-full min-h-0 flex-col bg-background"
     >
-      {/* 顶栏：专家头像 + 名称 + [ 会话历史 ▾ ] + [ + 新会话 ] + [ ⚙ 配置 ] */}
-      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border/60 px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          {activeExpertId ? (
-            <MemberAvatar
-              name={activeExpertId}
-              agent={activeExpertRuntime?.config?.agent ?? null}
-              className="size-6"
-            />
-          ) : null}
-          <span className="truncate text-sm font-semibold text-foreground">
-            {activeExpertName}
-          </span>
-        </div>
-
-        {/* [ 会话历史 ▾ ]：仅列出当前专家自己的会话历史 */}
-        {activeExpertId ? (
+      <header className="flex h-10 shrink-0 items-center gap-1 border-b border-border/60 px-3">
+        {expertId ? (
           <Popover
             open={historyOpen}
             onOpenChange={(open) => {
@@ -518,22 +672,18 @@ export function GlobalThreadPanel({
             }}
           >
             <PopoverTrigger asChild>
-              <Button
+              <button
                 type="button"
-                variant="ghost"
-                size="sm"
                 aria-label={t("history")}
-                className="h-7 max-w-52 gap-1.5 rounded-md px-2 text-xs font-normal text-muted-foreground hover:bg-muted hover:text-foreground"
+                title={title}
+                className="flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-[13px] font-medium hover:bg-accent"
               >
-                <History aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="truncate">
-                  {currentThreadSummary?.title || t("history")}
-                </span>
+                <span className="truncate">{title}</span>
                 <ChevronDown
                   aria-hidden="true"
-                  className="size-3 shrink-0 opacity-70"
+                  className="size-3.5 shrink-0 text-muted-foreground"
                 />
-              </Button>
+              </button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-80 gap-1 p-1.5">
               <div className="max-h-72 overflow-auto">
@@ -581,7 +731,7 @@ export function GlobalThreadPanel({
                                   setRenamingName(null)
                                 } else if (
                                   event.key === "Enter" &&
-                                  !event.nativeEvent.isComposing
+                                  !isImeKey(event)
                                 ) {
                                   event.preventDefault()
                                   void commitHistoryRename(item)
@@ -593,9 +743,8 @@ export function GlobalThreadPanel({
                             <button
                               type="button"
                               onClick={() => {
-                                setActiveThreadName(item.name)
-                                setCurrentCwd(item.cwd)
                                 setHistoryOpen(false)
+                                openThreadTab(item.name, item.title, expertId)
                               }}
                               className="min-w-0 flex-1 text-left"
                             >
@@ -660,46 +809,126 @@ export function GlobalThreadPanel({
               </div>
             </PopoverContent>
           </Popover>
-        ) : null}
+        ) : (
+          <span className="min-w-0 truncate px-1.5 text-[13px] font-medium">
+            {title}
+          </span>
+        )}
 
-        <div className="ml-auto flex items-center gap-1">
-          {/* [ + 新会话 ] */}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={creatingNew}
-            aria-label={t("newSession")}
-            onClick={() => void handleNewThreadTab()}
-            className="h-7 gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            <Plus aria-hidden="true" className="size-3.5" />
-            <span>{t("newSession")}</span>
-          </Button>
-
-          {/* [ ⚙ 配置 ] */}
-          {activeExpertId ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label={t("configureExpert")}
-              title={t("configureExpert")}
-              onClick={() => openExpertTab(activeExpertId, activeExpertName)}
-              className="size-7 text-muted-foreground hover:text-foreground"
-            >
-              <Settings aria-hidden="true" className="size-3.5" />
-            </Button>
-          ) : null}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {expertId ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={creatingNew}
+                aria-label={t("newSession")}
+                title={t("newSession")}
+                onClick={() => void handleNewThread()}
+                className="size-7 text-muted-foreground hover:text-foreground"
+              >
+                <Plus aria-hidden="true" className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("configureExpert")}
+                title={t("configureExpert")}
+                onClick={() => openExpertTab(expertId, expertName)}
+                className="size-7 text-muted-foreground hover:text-foreground"
+              >
+                <Settings aria-hidden="true" className="size-3.5" />
+              </Button>
+            </>
+          ) : (
+            <>
+              {present.map((member) => (
+                <DropdownMenu key={member.name}>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={nameOf(member.name)}
+                      title={nameOf(member.name)}
+                      className={MEMBER_TILE}
+                    >
+                      <MemberAvatar name={member.name} className="size-3.5" />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem
+                      onSelect={() =>
+                        openExpertTab(member.name, nameOf(member.name))
+                      }
+                    >
+                      <Settings className="mr-1.5 size-3.5" />
+                      {t("configureExpert")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="text-destructive"
+                      onSelect={() => void changeMember(member.name, "leave")}
+                    >
+                      <X className="mr-1.5 size-3.5" />
+                      {t("removeMember")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ))}
+              <Popover open={addOpen} onOpenChange={setAddOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="ml-1 h-7 gap-1 px-2 text-xs"
+                  >
+                    <Plus aria-hidden="true" className="size-3.5" />
+                    {t("addExpert")}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-60 p-1.5">
+                  <ExpertOptions
+                    options={runtimeEntries.filter(
+                      (entry) => !presentIds.includes(entry.id)
+                    )}
+                    onPick={(id) => {
+                      setAddOpen(false)
+                      void changeMember(id, "join")
+                    }}
+                  />
+                </PopoverContent>
+              </Popover>
+            </>
+          )}
         </div>
       </header>
 
-      {/* 主消息流（T3 Code 极简单列居中） */}
-      <div className="min-h-0 flex-1 overflow-auto px-4 py-4">
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+      <div
+        className="min-h-0 flex-1 overflow-auto px-4 py-4"
+        onScroll={({ currentTarget: box }) => {
+          followRef.current =
+            box.scrollHeight - box.scrollTop - box.clientHeight < 40
+        }}
+      >
+        <div
+          ref={flowRef}
+          // 右侧面板整块不可选字，对话内容要能选
+          className="mx-auto flex w-full max-w-3xl flex-col gap-6 select-text"
+        >
           {error ? (
             <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
               {error}
+            </div>
+          ) : null}
+
+          {expertId && events.length === 0 && !error ? (
+            <div className="flex flex-col items-center gap-3 pt-24 text-sm font-medium">
+              <MemberAvatar
+                name={expertId}
+                className="size-7 text-muted-foreground"
+              />
+              {expertName}
             </div>
           ) : null}
 
@@ -726,54 +955,100 @@ export function GlobalThreadPanel({
 
             const isUser = ev.author === GROUP_USER
             if (isUser) {
+              const to = batches.get(ev.seq) ?? []
               return (
-                <div key={ev.seq} className="flex justify-end">
-                  <div className="max-w-[85%] rounded-2xl bg-muted px-3.5 py-2 text-sm whitespace-pre-wrap text-foreground">
-                    {ev.text}
-                  </div>
+                <div
+                  key={ev.seq}
+                  className="group/reply flex flex-col items-end gap-1"
+                >
+                  {!expertId && to.length > 0 ? (
+                    <span className="text-[11px] text-muted-foreground">
+                      {t("sentTo", {
+                        names:
+                          to.length > 1 &&
+                          to.length === presentIds.length &&
+                          presentIds.every((id) => to.includes(id))
+                            ? t("everyone")
+                            : to.map(nameOf).join(t("listSeparator")),
+                      })}
+                    </span>
+                  ) : null}
+                  <LinkRootContext value={currentCwd}>
+                    <UserMessage text={ev.text ?? ""} />
+                  </LinkRootContext>
+                  <MessageActions
+                    text={ev.text ?? ""}
+                    onEdit={() => editAgain(ev.text ?? "", to)}
+                  />
                 </div>
               )
             }
 
-            const memberObj = members.find((m) => m.name === ev.author)
-            const runtimeObj = runtimeEntries.find((e) => e.id === ev.author)
-            const authorName =
-              runtimeObj?.name ||
-              (memberObj ? memberLabel(memberObj) : ev.author) ||
-              ""
-
+            const again = redo(ev)
             return (
-              <div key={ev.seq} className="space-y-2">
-                {authorName ? (
-                  <div className="text-[11px] font-medium text-muted-foreground">
-                    {authorName}
-                  </div>
-                ) : null}
-                {(ev.steps && ev.steps.length > 0) ||
-                (ev.files && ev.files.length > 0) ? (
-                  <StepGroup
+              <div key={ev.seq} className="group/reply space-y-2">
+                {!expertId && ev.author ? authorLine(ev.author) : null}
+                <LinkRootContext value={ev.root ?? currentCwd}>
+                  <TurnFlow
+                    text={ev.event ? "" : (ev.text ?? "")}
                     steps={ev.steps ?? []}
-                    files={ev.files}
-                    onOpenFile={handleOpenFile}
+                    onOpenFile={(path) =>
+                      void openLocalPath(path, { root: ev.root ?? currentCwd })
+                    }
                   />
-                ) : null}
-                {ev.text ? (
-                  <div className="text-sm leading-relaxed text-foreground">
-                    <MessageResponse>{ev.text}</MessageResponse>
+                </LinkRootContext>
+                {ev.event && FAILED.has(ev.event) ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/35 px-2.5 py-1.5 text-xs text-destructive">
+                    <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">
+                      {ev.text}
+                    </span>
+                    {again ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-xs text-foreground"
+                        onClick={again}
+                      >
+                        {t("retry")}
+                      </Button>
+                    ) : null}
+                    {again && expertId && acpAgents.length > 0 ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-xs text-foreground"
+                        onClick={() => setModelPopoverOpen(true)}
+                      >
+                        {t("switchAgent")}
+                      </Button>
+                    ) : null}
                   </div>
+                ) : ev.event ? (
+                  <div className="text-xs text-muted-foreground">{ev.text}</div>
+                ) : null}
+                {ev.text && !ev.event ? (
+                  <MessageActions text={ev.text} onRedo={again} />
                 ) : null}
               </div>
             )
           })}
 
-          {/* 进行中的思考/工具步骤 */}
+          {/* 正在回答的 */}
           {busyMembers.map((member) => (
-            <div key={`live-${member.name}`} className="space-y-1.5">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                {runtimeEntries.find((e) => e.id === member.name)?.name ||
-                  memberLabel(member)}
-              </div>
-              <StepGroup steps={member.log?.lines ?? []} running />
+            <div key={`live-${member.name}`} className="space-y-2">
+              {expertId ? null : authorLine(member.name)}
+              <LinkRootContext value={currentCwd}>
+                <LiveTurn
+                  key={member.log?.ask}
+                  text={member.log?.text ?? ""}
+                  steps={member.log?.lines ?? []}
+                  onOpenFile={(path) =>
+                    void openLocalPath(path, { root: currentCwd })
+                  }
+                />
+              </LinkRootContext>
             </div>
           ))}
 
@@ -800,10 +1075,34 @@ export function GlobalThreadPanel({
         </div>
       </div>
 
-      {/* 底部输入框与一站式控制底栏：[ 目录 ▾ ] + [ 模型 ▾ ] + [ 停止 / 发送 ] */}
       <div className="shrink-0 border-t border-border/60 bg-background px-4 py-3">
         <div className="mx-auto w-full max-w-3xl rounded-xl border border-border/70 bg-muted/20 p-2 focus-within:border-primary/60">
+          {!expertId && recipients.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1 px-1.5 pb-1 text-xs">
+              <span className="text-muted-foreground">{t("to")}</span>
+              {recipients.map((id) => (
+                <span
+                  key={id}
+                  className="inline-flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5"
+                >
+                  <MemberAvatar name={id} className="size-3" />
+                  {nameOf(id)}
+                  <button
+                    type="button"
+                    aria-label={t("removeRecipient", { name: nameOf(id) })}
+                    onClick={() =>
+                      setChosenTo(recipients.filter((item) => item !== id))
+                    }
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <X aria-hidden="true" className="size-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
           <textarea
+            ref={inputRef}
             rows={2}
             value={draft}
             aria-label={t("composer.inputLabel")}
@@ -813,17 +1112,57 @@ export function GlobalThreadPanel({
               if (
                 event.key === "Enter" &&
                 !event.shiftKey &&
-                !event.nativeEvent.isComposing
+                !isImeKey(event)
               ) {
                 event.preventDefault()
                 void handleSend()
               }
             }}
-            className="max-h-40 min-h-12 w-full resize-none bg-transparent px-1.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            className="max-h-56 min-h-12 w-full resize-none bg-transparent px-1.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
 
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-border/40 pt-1.5">
-            {/* [ 目录 ▾ ] 热切换（保留 sessionsByCwd 切回续上能力） */}
+            {!expertId && present.length > 0 ? (
+              <Popover open={toOpen} onOpenChange={setToOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 gap-1 rounded-md px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+                  >
+                    <AtSign aria-hidden="true" className="size-3" />
+                    {t("pickRecipients")}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-56 p-1.5">
+                  <ExpertOptions
+                    options={present
+                      .filter((member) => !recipients.includes(member.name))
+                      .map((member) => ({
+                        id: member.name,
+                        name: nameOf(member.name),
+                      }))}
+                    onPick={(id) => {
+                      setToOpen(false)
+                      setChosenTo([...recipients, id])
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToOpen(false)
+                      setChosenTo(presentIds)
+                    }}
+                    className={OPTION_ROW}
+                  >
+                    <Users aria-hidden="true" className="size-4 shrink-0" />
+                    {t("everyone")}
+                  </button>
+                </PopoverContent>
+              </Popover>
+            ) : null}
+            {/* 切换目录保留各目录的会话，切回来接着用 */}
             <Select
               value={effectiveCwdValue}
               onValueChange={(val) => void handleCwdChange(val)}
@@ -859,18 +1198,11 @@ export function GlobalThreadPanel({
               </SelectContent>
             </Select>
 
-            {/* [ 模型 ▾ ] 在线切换 */}
-            {activeExpertId && acpAgents.length > 0 ? (
+            {expertId && acpAgents.length > 0 ? (
               <Popover
                 open={modelPopoverOpen}
                 onOpenChange={(open) => {
-                  if (open) {
-                    setModelAgentId(
-                      activeExpertRuntime?.config?.agent ??
-                        acpAgents[0]?.id ??
-                        ""
-                    )
-                  }
+                  setModelAgentId("")
                   setModelPopoverOpen(open)
                 }}
               >
@@ -880,13 +1212,16 @@ export function GlobalThreadPanel({
                     variant="ghost"
                     size="sm"
                     aria-label={t("composer.model")}
-                    className="h-6 max-w-44 gap-1 rounded-md px-2 text-xs font-normal text-muted-foreground hover:bg-muted hover:text-foreground"
+                    className="h-6 max-w-56 gap-1 rounded-md px-2 text-xs font-normal text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
-                    <SlidersHorizontal
+                    <span className="truncate">
+                      {agentModelLabel(agents, currentAgent, currentModel) ||
+                        t("composer.model")}
+                    </span>
+                    <ChevronDown
                       aria-hidden="true"
-                      className="size-3 shrink-0"
+                      className="size-3 shrink-0 opacity-70"
                     />
-                    <span className="truncate">{activeModelSummary}</span>
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="start" className="w-80 space-y-2.5 p-3">
@@ -918,7 +1253,7 @@ export function GlobalThreadPanel({
                       key={effectiveModelAgent}
                       agentId={effectiveModelAgent}
                       workingDirectory={currentCwd || globalDefaultDir || "/"}
-                      expert={activeExpertId}
+                      expert={expertId}
                       onClose={() => {
                         setModelPopoverOpen(false)
                         void reloadAll()
@@ -927,7 +1262,7 @@ export function GlobalThreadPanel({
                       launch={async (choice) => {
                         const res = await setGlobalMemberSettings(
                           activeThreadName,
-                          activeExpertId,
+                          expertId,
                           {
                             agent: effectiveModelAgent,
                             inputs: choice.agentLaunchInputs,
@@ -944,7 +1279,6 @@ export function GlobalThreadPanel({
             ) : null}
 
             <div className="ml-auto flex items-center gap-1">
-              {/* [ 停止 / 发送 ] */}
               {hasBusy ? (
                 <Button
                   type="button"
@@ -957,19 +1291,23 @@ export function GlobalThreadPanel({
                 >
                   <Square aria-hidden="true" className="size-3 fill-current" />
                 </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="icon"
-                  aria-label={t("composer.send")}
-                  title={t("composer.send")}
-                  disabled={!draft.trim() || sending}
-                  onClick={() => void handleSend()}
-                  className="size-7 rounded-lg"
-                >
-                  <ArrowUp aria-hidden="true" className="size-3.5" />
-                </Button>
-              )}
+              ) : null}
+              {/* 正在答时发的排在后面，答完这条再答 */}
+              <Button
+                type="button"
+                size="icon"
+                aria-label={t("composer.send")}
+                title={t("composer.send")}
+                disabled={
+                  !draft.trim() ||
+                  sending ||
+                  (!expertId && recipients.length === 0)
+                }
+                onClick={() => void handleSend()}
+                className="size-7 rounded-lg"
+              >
+                <ArrowUp aria-hidden="true" className="size-3.5" />
+              </Button>
             </div>
           </div>
         </div>

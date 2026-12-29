@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use berth_project_core::tasks::{checkouts::checkouts, main_project};
+use berth_tool_core::experts::{launch_of, launches, Launch};
+use berth_tool_core::paths::berth_home_dir;
 use berth_tool_core::repository::{list_installed_tool_asset_ids, load_tool_asset};
 use berth_tool_core::session_events::{address, log_path, parent, read_events, record_events, Coverage, Event, Who};
-use berth_tool_core::session_files::{clip, find_session, header, parse_line, readable_spec, recent_files, records, title, tool_line, RecentSession};
+use berth_tool_core::session_files::{clip, timed_messages, find_session, header, parse_line, readable_spec, recent_files, records, title, tool_line, RecentSession};
 use berth_tool_core::sessions::{SessionSpec, MAX_DOCUMENT_BYTES};
 use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 use regex::{bytes, Regex, RegexBuilder};
@@ -147,6 +149,8 @@ pub(crate) struct Query {
     pub(crate) until: Option<u64>,
     /// 用过的工具，名字含这段即可（各 Agent 会给 MCP 工具加前缀）。
     pub(crate) tool: Option<String>,
+    /// 以这个专家（id 或名字）的身份跑的。
+    pub(crate) expert: Option<String>,
     pub(crate) limit: Option<usize>,
     /// 正在查的那个会话的 id；不知道就为空。
     pub(crate) own: Option<String>,
@@ -158,6 +162,8 @@ struct Match {
     id: String,
     title: String,
     hit: Option<String>,
+    /// 是哪次启动跑的；第二项为假是推断的。
+    launch: Option<(Launch, bool)>,
 }
 
 pub(crate) struct Found {
@@ -168,6 +174,8 @@ pub(crate) struct Found {
     unread: Vec<String>,
     /// 正在查的那个会话的 id；不知道就为空。
     current: Option<String>,
+    /// 按专家找时：启动记录只留最近的，更早的会话对不上专家。
+    launches_since: Option<u64>,
 }
 
 struct Wanted {
@@ -287,10 +295,32 @@ fn main_session(spec: &SessionSpec, path: &Path) -> Option<PathBuf> {
 
 pub(crate) fn find(query: &Query) -> Result<Found, CliError> {
     let (sources, unread) = sources(query.agent.as_deref())?;
-    Ok(find_in(&sources, unread, query, Instant::now() + FIND_TIME))
+    let launches = launches(&berth_home_dir()).map_err(CliError::user)?;
+    if let Some(wanted) = &query.expert {
+        if !launches.iter().any(|launch| is_expert(launch, wanted)) {
+            let mut known: Vec<_> = launches.iter().filter_map(|launch| Some(launch.expert.as_ref()?.0.as_str())).collect();
+            known.sort_unstable();
+            known.dedup();
+            return Err(CliError::user(format!("no launch of expert `{wanted}` on record; on record: {}", known.join(", "))));
+        }
+    }
+    Ok(find_in(&sources, unread, &launches, query, Instant::now() + FIND_TIME))
 }
 
-fn find_in(sources: &[(String, SessionSpec)], unread: Vec<String>, query: &Query, deadline: Instant) -> Found {
+fn is_expert(launch: &Launch, wanted: &str) -> bool {
+    launch.expert.as_ref().is_some_and(|(id, name)| id == wanted || name == wanted)
+}
+
+fn launched_by(launches: &[Launch], agent: &str, spec: &SessionSpec, session: &RecentSession) -> Option<(Launch, bool)> {
+    let id = address(spec, &session.path);
+    let began = || {
+        let first = timed_messages(spec, &session.path).find_map(|message| time_ms(message.get("time")))?;
+        u64::try_from(first).ok()
+    };
+    launch_of(launches, agent, &id, &session.cwd, began).map(|(launch, known)| (launch.clone(), known))
+}
+
+fn find_in(sources: &[(String, SessionSpec)], unread: Vec<String>, launches: &[Launch], query: &Query, deadline: Instant) -> Found {
     let words = query.words.as_deref().unwrap_or_default();
     let wanted = Wanted {
         words: words.split_whitespace().map(Word::new).collect(),
@@ -308,14 +338,18 @@ fn find_in(sources: &[(String, SessionSpec)], unread: Vec<String>, query: &Query
             cwd.starts_with(dir) || checkouts.as_ref().is_some_and(|checkouts| checkouts.of(cwd).is_some())
         })
     };
+    // 早于这个专家最早一次启动的不用看。
+    let launches_since = query.expert.as_ref().and_then(|_| launches.first()).map(|launch| launch.at);
+    let earliest = query.expert.as_ref().and_then(|wanted| launches.iter().find(|launch| is_expert(launch, wanted))).map(|launch| launch.at);
+    let since = query.since.max(earliest).unwrap_or(0);
     let mut queues: Vec<_> = sources
         .iter()
         .map(|(agent, spec)| {
-            let files = recent_files(spec, query.since.unwrap_or(0), query.until.unwrap_or(u64::MAX));
+            let files = recent_files(spec, since, query.until.unwrap_or(u64::MAX));
             (agent, spec, files.peekable())
         })
         .collect();
-    let mut found = Found { rows: Vec::new(), rest: None, unread, current: query.own.clone() };
+    let mut found = Found { rows: Vec::new(), rest: None, unread, current: query.own.clone(), launches_since };
     // 各 Agent 一起从新到旧，够数就停。
     loop {
         let next = queues
@@ -335,6 +369,19 @@ fn find_in(sources: &[(String, SessionSpec)], unread: Vec<String>, query: &Query
         if !in_project(&session.cwd) {
             continue;
         }
+        // 子 Agent 的归到主会话。
+        let main = |session: &RecentSession| {
+            let path = main_session(spec, &session.path)?;
+            let (cwd, session_id) = header(spec, &path).unwrap_or_default();
+            Some(RecentSession { cwd: cwd.unwrap_or_else(|| session.cwd.clone()), session_id, path, updated_at: session.updated_at })
+        };
+        if let Some(expert) = &query.expert {
+            let above = main(&session);
+            let launch = launched_by(launches, agent, spec, above.as_ref().unwrap_or(&session));
+            if !launch.is_some_and(|(launch, _)| is_expert(&launch, expert)) {
+                continue;
+            }
+        }
         match wanted.scan(spec, &session.path, deadline) {
             Err(TimedOut) => {
                 found.rest = Some((updated_at + 1, true));
@@ -343,11 +390,10 @@ fn find_in(sources: &[(String, SessionSpec)], unread: Vec<String>, query: &Query
             Ok(None) => {}
             Ok(Some(mut hit)) => {
                 let mut session = session;
-                // 子 Agent 的归到主会话那一行：位置与时间按最近活动的算，命中处注明是哪个子会话。
-                if let Some(path) = main_session(spec, &session.path) {
+                // 位置与时间按最近活动的算，命中处注明是哪个子会话。
+                if let Some(above) = main(&session) {
                     hit = hit.map(|hit| format!("in sub-agent {}: {hit}", address(spec, &session.path)));
-                    let (cwd, session_id) = header(spec, &path).unwrap_or_default();
-                    session = RecentSession { cwd: cwd.unwrap_or(session.cwd), session_id, path, ..session };
+                    session = above;
                 }
                 if found.rows.iter().any(|row| row.session.path == session.path) {
                     continue;
@@ -356,6 +402,7 @@ fn find_in(sources: &[(String, SessionSpec)], unread: Vec<String>, query: &Query
                     id: address(spec, &session.path),
                     title: title(spec, &session.path).unwrap_or_default(),
                     agent: (*agent).clone(),
+                    launch: launched_by(launches, agent, spec, &session),
                     session,
                     hit,
                 });
@@ -376,6 +423,10 @@ impl Found {
             let current = if self.current.as_ref() == Some(&row.id) { " (this session, the one asking)" } else { "" };
             out.push(format!("\n{when} {} {}{current}\n  cwd: {}", row.agent, row.id, row.session.cwd.display()));
             out.push(format!("  title: {}", row.title));
+            if let Some((launch @ Launch { expert: Some((id, name)), .. }, known)) = &row.launch {
+                let guess = if *known { "" } else { " (inferred from agent, directory and start time)" };
+                out.push(format!("  expert: {id} ({name}){guess}, loaded: {}", launch.path.display()));
+            }
             out.extend(row.hit.as_ref().map(|hit| format!("  {hit}")));
         }
         if let Some((until, timed_out)) = self.rest {
@@ -384,6 +435,12 @@ impl Found {
                 "\n{} Older ones: same search with until={}",
                 if timed_out { "Ran out of time; not everything was searched." } else { "There are older sessions not searched yet." },
                 at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            ));
+        }
+        if let Some(since) = self.launches_since {
+            out.push(format!(
+                "\nWhich expert ran a session is only known since {}; earlier sessions are left out.",
+                clock(since as i64, "%Y-%m-%d %H:%M")
             ));
         }
         if !self.unread.is_empty() {
@@ -401,6 +458,9 @@ impl Found {
                     "agent": row.agent, "session_id": row.id, "cwd": row.session.cwd, "path": row.session.path,
                     "updated_at": row.session.updated_at, "title": row.title, "match": row.hit,
                     "current": self.current.as_ref() == Some(&row.id),
+                    "expert": row.launch.as_ref().and_then(|(launch, _)| Some(&launch.expert.as_ref()?.0)),
+                    "launch": row.launch.as_ref().map(|(launch, _)| &launch.path),
+                    "launch_inferred": row.launch.as_ref().is_some_and(|(_, known)| !known),
                 })
             })
             .collect();
@@ -607,7 +667,7 @@ mod tests {
     }
 
     fn search(sources: &[(String, SessionSpec)], query: Query) -> Found {
-        find_in(sources, Vec::new(), &query, Instant::now() + FIND_TIME)
+        find_in(sources, Vec::new(), &[], &query, Instant::now() + FIND_TIME)
     }
 
     fn ids(found: &Found) -> Vec<&str> {
@@ -660,6 +720,42 @@ mod tests {
         assert_eq!(ids(&search(&sources, Query { until: Some(until), ..Query::default() })), ["s2", "s1"]);
     }
 
+    #[test]
+    fn finds_the_sessions_an_expert_ran_and_marks_the_inferred_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, root) = (temp.path().join("home"), temp.path().join("pi"));
+        let cwd = temp.path().canonicalize().unwrap();
+        let dir = berth_tool_core::experts::launches_dir(&home);
+        fs::create_dir_all(&dir).unwrap();
+        let base = 1_700_000_000_000_u64;
+        let launch = |at: u64, expert: &str| {
+            let path = dir.join(format!("{}-1.json", base + at));
+            let manifest = json!({ "agent": "pi", "startedAt": base + at, "cwd": cwd, "expert": { "id": expert, "name": "名字" } });
+            fs::write(&path, manifest.to_string()).unwrap();
+            path
+        };
+        berth_tool_core::experts::record_session(&launch(1_000, "dev"), "s1").unwrap();
+        launch(20_000, "dev");
+        launch(40_000, "arch");
+        let at = |seconds: i64| DateTime::from_timestamp_millis(base as i64 + seconds * 1000).unwrap().to_rfc3339();
+        for (id, began) in [("s1", 50), ("s2", 21), ("s3", 41)] {
+            let mut line = said("user", "hi");
+            line["timestamp"] = json!(at(began));
+            write(root.join(format!("{id}.jsonl")), &[start(id, &cwd), line]);
+            touch(&root.join(format!("{id}.jsonl")), 60 + began as u64);
+        }
+        let sources = [("pi".to_owned(), pi(&root))];
+        let launches = launches(&home).unwrap();
+        let query = Query { expert: Some("dev".into()), ..Query::default() };
+        let found = find_in(&sources, Vec::new(), &launches, &query, Instant::now() + FIND_TIME);
+        assert_eq!(ids(&found), ["s1", "s2"]);
+        let text = found.render();
+        assert_eq!(text.matches("inferred").count(), 1, "{text}");
+        assert!(text.contains("expert: dev (名字), loaded: ") && text.contains("only known since"), "{text}");
+        let all = find_in(&sources, Vec::new(), &launches, &Query::default(), Instant::now() + FIND_TIME);
+        assert!(all.render().contains("expert: arch"));
+    }
+
     /// 子 Agent 的会话不单独占行。
     #[test]
     fn sub_agents_fold_into_their_main_session() {
@@ -695,7 +791,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         write(temp.path().join("1.jsonl"), &[start("s1", temp.path()), said("user", "x")]);
         let sources = [("pi".to_owned(), pi(temp.path()))];
-        let found = find_in(&sources, vec!["old: storage \"sqlite\" is not supported".into()], &words("x"), Instant::now());
+        let found = find_in(&sources, vec!["old: storage \"sqlite\" is not supported".into()], &[], &words("x"), Instant::now());
         let text = found.render();
         assert!(text.contains("Ran out of time") && text.contains("until="), "{text}");
         assert!(text.contains("Not searched: old"), "{text}");

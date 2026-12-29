@@ -1,9 +1,13 @@
-import { isDevicePageTerminal, sameProject } from "@/lib/workspace/tab-scope"
+import {
+  isDevicePageTerminal,
+  primaryTabIsInFolderScope,
+  sameProject,
+} from "@/lib/workspace/tab-scope"
 
 export type FolderWorkspacePane = "conversation" | "file"
 
 export type FolderWorkspaceResume = {
-  primaryTabId: string
+  primaryTabId: string | null
   pane: FolderWorkspacePane
 }
 
@@ -39,7 +43,12 @@ export function resolveFolderWorkspaceActivation(input: {
   )
 
   if (input.resume) {
-    const hit = scope.find((tab) => tab.id === input.resume!.primaryTabId)
+    // 上次停留的可能是别的项目钉住的终端，它在这里也看得到
+    const hit = input.rawTabs.find(
+      (tab) =>
+        tab.id === input.resume!.primaryTabId &&
+        primaryTabIsInFolderScope(tab, input.folderId)
+    )
     if (hit) {
       return { tabId: hit.id, pane }
     }
@@ -52,13 +61,6 @@ export function resolveFolderWorkspaceActivation(input: {
     return {
       tabId: input.activeTabId,
       pane,
-    }
-  }
-
-  if (scope.length === 0) {
-    return {
-      tabId: null,
-      pane: "conversation",
     }
   }
 

@@ -3,9 +3,9 @@
 //! 缓存与数据权威契约：
 //! - **权威来源**：守望节点 Hub（`hub_sync.db`）。本模块维护的目录与正文缓存均为派生只读视图；
 //! - **轻量目录持久化**：`<data_dir>/hub_sync_catalog.json`（Unix 权限 `0600`），仅存会话身份指纹、`last_seq` 与 `SyncItemHeader`（绝不含 `body`）；
-//! - **正文**：知识及待办按目录版本存入本机 hub_sync_text.db，由变更、撤权和切换身份失效。其他资源使用纯内存有界淘汰（默认上限 `200` 条且总字节数 `<= 50 MiB`），按最久未读淘汰；
+//! - **正文**：待办按目录版本存入本机 hub_sync_text.db，由变更、撤权和切换身份失效。其他资源使用纯内存有界淘汰（默认上限 `200` 条且总字节数 `<= 50 MiB`），按最久未读淘汰；
 //! - **会话代次隔离（R01）**：完整比对 `hub_url` + `node_id` + 凭据摘要；退网、切换 Hub 或同地址换身份时立即递增 `generation`、清空目录与缓存、取消旧 SSE 流，所有在途响应在写回前必须匹配当前 `generation` 与身份指纹；
-//! - **未入网本机库**：未入网时知识与待办直接读写 `<data_dir>/hub/hub_sync.db`（[`HubSyncStore`]），与本机运行 Hub 时是同一文件，不经目录与正文缓存；其他资源仍为未配置（见 ADR-003）；
+//! - **未入网本机库**：未入网时待办直接读写 `<data_dir>/hub/hub_sync.db`（[`HubSyncStore`]），与本机运行 Hub 时是同一文件，不经目录与正文缓存；其他资源仍为未配置（见 ADR-003）；
 //! - **撤权闭环（R04）**：收到 HTTP `401`（[`MeshError::Unauthorized`]）时立即置 `unauthorized = true`、清空受限缓存并拒绝回显；真正网络中断仍维持离线只读缓存策略。
 
 mod chunks;
@@ -112,7 +112,7 @@ pub struct HubSyncStatus {
     /// 不透明单调递增会话代次：任何退网、切换 Hub 或同地址同节点更换凭据均递增（R17），绝不暴露凭据摘要。
     #[serde(default)]
     pub session_generation: u64,
-    /// 未入网且本机库可用：知识与待办直接读写本机库，可写。
+    /// 未入网且本机库可用：待办直接读写本机库，可写。
     #[serde(default)]
     pub local: bool,
     /// 本机能不能改共享配置（服务商、插件、专家……）。单机、旧版守望节点为 `true`；是否在线另看 `readonly`。
@@ -193,7 +193,7 @@ pub enum HubSyncClientError {
     #[error("Hub 会话已切换，旧请求结果已丢弃")]
     SessionChanged,
     /// 退网写回本机库时仍有正文未缓存；确认后才可丢弃这些条目退网。
-    #[error("还有 {0} 条知识或待办的正文未同步到本机")]
+    #[error("还有 {0} 条待办的正文未同步到本机")]
     MissingBodies(usize),
     /// 底层组网或 Hub 协议错误。
     #[error("{0}")]
@@ -814,32 +814,6 @@ impl HubSyncEngine {
         list
     }
 
-    /// 知识检索：标题、主题、摘要或已缓存正文命中；正文还没缓存的文章仍能按标题找到。空查询返回全部。
-    pub fn search_knowledge(&self, query: &str) -> Vec<SyncItemHeader> {
-        let mut headers = self.list_catalog(Some(SyncKind::Knowledge));
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return headers;
-        }
-        let matches: std::collections::HashSet<_> = self
-            .cached_items(SyncKind::Knowledge)
-            .into_iter()
-            .filter(|item| {
-                item.body["markdown"]
-                    .as_str()
-                    .is_some_and(|text| text.to_lowercase().contains(&needle))
-            })
-            .map(|item| (item.id, item.revision))
-            .collect();
-        let contains = |v: &Value| v.as_str().is_some_and(|t| t.to_lowercase().contains(&needle));
-        headers.retain(|h| {
-            matches.contains(&(h.id.clone(), h.revision))
-                || ["title", "folder", "excerpt"].iter().any(|key| contains(&h.meta[*key]))
-                || h.meta["tags"].as_array().is_some_and(|tags| tags.iter().any(contains))
-        });
-        headers
-    }
-
     /// 本地全文查询。只返回已缓存且与目录版本一致的正文，不等待网络或访问磁盘。
     pub fn cached_items(&self, kind: SyncKind) -> Vec<SyncItem> {
         if let Some(store) = self.local_store(Some(&kind)) {
@@ -1018,16 +992,16 @@ impl HubSyncEngine {
         }
         let items = {
             let store = HubSyncStore::open(&dir)?;
-            let mut items = Vec::new();
-            for kind in [SyncKind::Knowledge, SyncKind::Todo] {
-                items.extend(store.live_items(kind)?.into_iter().map(|item| ImportSyncItem {
+            let items = store.live_items(SyncKind::Todo)?;
+            items
+                .into_iter()
+                .map(|item| ImportSyncItem {
                     kind: item.kind,
                     id: item.id,
                     meta: item.meta,
                     body: item.body,
-                }));
-            }
-            items
+                })
+                .collect::<Vec<_>>()
         };
         if !items.is_empty() {
             self.import_items(&items).await?;
@@ -1047,7 +1021,7 @@ impl HubSyncEngine {
         Ok(())
     }
 
-    /// 退网前把 Hub 的知识与待办写回本机库（ADR-003），返回写入条数。
+    /// 退网前把 Hub 的待办写回本机库（ADR-003），返回写入条数。
     ///
     /// 先尽量补齐正文；仍有缺失时返回 [`HubSyncClientError::MissingBodies`]，`force` 时丢弃缺失条目继续。
     /// 未入网、或本机库目录就是本机 Hub 的数据目录（内容本来就在）时不写。
@@ -1060,17 +1034,17 @@ impl HubSyncEngine {
         if self.sync_once().await.is_ok() {
             let _ = self.sync_texts().await;
         }
-        let mut items = Vec::new();
-        let mut total = 0;
-        for kind in [SyncKind::Knowledge, SyncKind::Todo] {
-            total += self.list_catalog(Some(kind.clone())).len();
-            items.extend(self.cached_items(kind).into_iter().map(|item| ImportSyncItem {
+        let total = self.list_catalog(Some(SyncKind::Todo)).len();
+        let items: Vec<_> = self
+            .cached_items(SyncKind::Todo)
+            .into_iter()
+            .map(|item| ImportSyncItem {
                 kind: item.kind,
                 id: item.id,
                 meta: item.meta,
                 body: item.body,
-            }));
-        }
+            })
+            .collect();
         let missing = total.saturating_sub(items.len());
         if missing > 0 && !force {
             return Err(HubSyncClientError::MissingBodies(missing));
@@ -1114,7 +1088,7 @@ impl HubSyncEngine {
         }
     }
 
-    /// 仅补齐目录中缺失或已过期的知识和待办正文。常驻引擎自动执行，独立客户端可在同步目录后调用。
+    /// 仅补齐目录中缺失或已过期的待办正文。常驻引擎自动执行，独立客户端可在同步目录后调用。
     pub async fn sync_texts(&self) -> Result<(), HubSyncClientError> {
         let (membership, generation, session) = self.require_online_session()?;
         let mut keys = {
@@ -1134,8 +1108,8 @@ impl HubSyncEngine {
         if keys.is_empty() {
             return Ok(());
         }
-        // 待办列表依赖正文中的打卡记录，先补待办再补知识，类型内优先最近变更。
-        keys.sort_by_key(|(seq, kind, _)| (*kind != SyncKind::Todo, std::cmp::Reverse(*seq)));
+        // 优先最近变更。
+        keys.sort_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
         let client = HubClient::new(&membership.hub_url)?;
         for chunk in keys.chunks(SYNC_BATCH_LIMIT) {
             let batch = {
@@ -1279,7 +1253,7 @@ impl HubSyncEngine {
         Ok(results)
     }
 
-    /// 知识和待办命中本地缓存即返回，未命中时独立于预取队列直接读取。
+    /// 待办命中本地缓存即返回，未命中时独立于预取队列直接读取。
     /// 其他资源按版本发起 304 校验，断网时回退本地缓存，撤权时拒绝回显。
     pub async fn get_item(
         &self,
@@ -1567,7 +1541,7 @@ impl HubSyncEngine {
     }
 
     /// 几 MB 的条目没传完就失败，多半只是线路慢：用一次很小的请求问问守望节点还在不在。
-    /// 在的话不算断线，知识、待办照常能改；不在时这次请求自己会标成断线。
+    /// 在的话不算断线，待办照常能改；不在时这次请求自己会标成断线。
     async fn reachable(&self) -> bool {
         self.sync_once().await.is_ok_and(|status| status.online)
     }
@@ -1870,7 +1844,7 @@ impl HubSyncEngine {
         HubSyncLoopHandle { shutdown_tx, task }
     }
 
-    /// 未入网时知识与待办的本机库；已入网、非文本资源或打不开时为 `None`。
+    /// 未入网时待办的本机库；已入网、非文本资源或打不开时为 `None`。
     fn local_store(&self, kind: Option<&SyncKind>) -> Option<HubSyncStore> {
         if kind.is_some_and(|k| !k.is_text()) {
             return None;
@@ -2104,9 +2078,9 @@ fn header_of(item: &SyncItem) -> SyncItemHeader {
     }
 }
 
-/// 本机库的未删除目录头（不读正文），按 `seq` 升序；`kind` 为空时列出知识与待办。
+/// 本机库的未删除目录头（不读正文），按 `seq` 升序；`kind` 为空时列出待办。
 fn local_headers(store: &HubSyncStore, kind: Option<SyncKind>) -> Vec<SyncItemHeader> {
-    let kinds = kind.map_or_else(|| vec![SyncKind::Knowledge, SyncKind::Todo], |k| vec![k]);
+    let kinds = kind.map_or_else(|| vec![SyncKind::Todo], |k| vec![k]);
     let mut list = Vec::new();
     for kind in kinds {
         let mut since = 0;
@@ -2139,7 +2113,7 @@ mod tests {
 
     fn sample_item(id: &str, rev: u64, body_size: usize) -> SyncItem {
         SyncItem {
-            kind: SyncKind::Knowledge,
+            kind: SyncKind::Todo,
             id: id.to_owned(),
             revision: rev,
             seq: rev,
@@ -2159,13 +2133,13 @@ mod tests {
         });
         lru.put(sample_item("a", 1, 16));
         lru.put(sample_item("b", 1, 16));
-        assert!(lru.get(SyncKind::Knowledge, "a").is_some());
+        assert!(lru.get(SyncKind::Todo, "a").is_some());
         lru.put(sample_item("c", 1, 16));
 
         assert_eq!(lru.len(), 2);
-        assert_eq!(lru.peek_revision(SyncKind::Knowledge, "a"), Some(1));
-        assert_eq!(lru.peek_revision(SyncKind::Knowledge, "b"), None);
-        assert_eq!(lru.peek_revision(SyncKind::Knowledge, "c"), Some(1));
+        assert_eq!(lru.peek_revision(SyncKind::Todo, "a"), Some(1));
+        assert_eq!(lru.peek_revision(SyncKind::Todo, "b"), None);
+        assert_eq!(lru.peek_revision(SyncKind::Todo, "c"), Some(1));
 
         let mut byte_lru = BoundedBodyLru::new(HubSyncCacheConfig {
             max_entries: 100,
@@ -2176,8 +2150,8 @@ mod tests {
         assert!(byte_lru.total_bytes() <= 500);
         byte_lru.put(sample_item("k3", 1, 150));
         assert!(byte_lru.total_bytes() <= 500);
-        assert_eq!(byte_lru.peek_revision(SyncKind::Knowledge, "k1"), None);
-        assert_eq!(byte_lru.peek_revision(SyncKind::Knowledge, "k3"), Some(1));
+        assert_eq!(byte_lru.peek_revision(SyncKind::Todo, "k1"), None);
+        assert_eq!(byte_lru.peek_revision(SyncKind::Todo, "k3"), Some(1));
     }
 
     #[cfg(feature = "hub")]
@@ -2220,7 +2194,7 @@ mod tests {
         let status = engine.sync_once().await.expect("silent unconfigured sync");
         assert!(!status.configured);
         assert!(!status.online);
-        // 未入网：知识与待办走本机库，可写；其他资源仍为未配置。
+        // 未入网：待办走本机库，可写；其他资源仍为未配置。
         assert!(status.local);
         assert!(!status.readonly);
         assert!(!status.unauthorized);
@@ -2240,7 +2214,7 @@ mod tests {
 
         let created = engine
             .put_item(
-                SyncKind::Knowledge,
+                SyncKind::Todo,
                 "note_a",
                 0,
                 json!({"title": "缓存"}),
@@ -2255,33 +2229,33 @@ mod tests {
 
         // 版本不符不覆盖。
         let stale = engine
-            .put_item(SyncKind::Knowledge, "note_a", 0, json!({}), json!({}))
+            .put_item(SyncKind::Todo, "note_a", 0, json!({}), json!({}))
             .await
             .expect("conflict is a result");
         assert!(matches!(stale, HubSyncWriteResult::Conflict { .. }));
 
-        assert_eq!(engine.list_catalog(Some(SyncKind::Knowledge)).len(), 1);
+        assert_eq!(engine.list_catalog(Some(SyncKind::Todo)).len(), 1);
         assert_eq!(
-            engine.cached_items(SyncKind::Knowledge)[0].body["markdown"],
+            engine.cached_items(SyncKind::Todo)[0].body["markdown"],
             "本机直接读写"
         );
-        let read = engine.get_item(SyncKind::Knowledge, "note_a").await.expect("get");
+        let read = engine.get_item(SyncKind::Todo, "note_a").await.expect("get");
         assert_eq!(read.item.expect("item").revision, 1);
 
         // 本机成为 Hub 时打开的是同一文件，内容已在。
         let hub_store = HubSyncStore::open(dir.path().join(HUB_DATA_SUBDIR)).expect("hub store");
         assert!(matches!(
-            hub_store.get_item(SyncKind::Knowledge, "note_a", None),
+            hub_store.get_item(SyncKind::Todo, "note_a", None),
             Ok(GetItemOutcome::Item(item)) if item.body["markdown"] == "本机直接读写"
         ));
 
         engine
-            .delete_item(SyncKind::Knowledge, "note_a", 1)
+            .delete_item(SyncKind::Todo, "note_a", 1)
             .await
             .expect("local delete");
         assert!(engine.list_catalog(None).is_empty());
         assert!(engine
-            .get_item(SyncKind::Knowledge, "note_a")
+            .get_item(SyncKind::Todo, "note_a")
             .await
             .expect("get deleted")
             .item

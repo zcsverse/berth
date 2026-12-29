@@ -23,6 +23,8 @@ import {
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
 
 const {
+  attachPdfTextSelection,
+  detachTextSelection,
   closeSession,
   isLocalDesktop,
   openPath,
@@ -35,6 +37,8 @@ const {
   viewerInstances,
   resizeCallbacks,
 } = vi.hoisted(() => ({
+  attachPdfTextSelection: vi.fn(),
+  detachTextSelection: vi.fn(),
   closeSession: vi.fn(),
   isLocalDesktop: vi.fn(() => false),
   openPath: vi.fn(),
@@ -58,6 +62,8 @@ vi.mock("@/lib/pdf/pdf-ink", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pdf/pdf-ink")>()),
   installInkOwnership: () => ({ pageInk: async () => [] }),
 }))
+
+vi.mock("@/lib/pdf/pdf-text-selection", () => ({ attachPdfTextSelection }))
 
 vi.mock("next-intl", () => ({
   useTranslations: () => translate,
@@ -290,6 +296,10 @@ describe("PdfPreview", () => {
     viewerInstances.length = 0
     resizeCallbacks.length = 0
     isLocalDesktop.mockReturnValue(false)
+    attachPdfTextSelection.mockReturnValue({
+      getGeometry: () => null,
+      detach: detachTextSelection,
+    })
     openPdfDocument.mockResolvedValue({
       sourceVersion: "v1",
       document: {
@@ -338,56 +348,16 @@ describe("PdfPreview", () => {
     await waitFor(() => expect(openPdfDocument).toHaveBeenCalledTimes(2))
   })
 
-  it("a tap that leaves the selection unchanged does not re-apply it", async () => {
-    const { container } = renderPdfSurface()
+  it("hands text selection over while the viewer is open", async () => {
+    const { unmount } = renderPdfSurface()
     await waitFor(() => expect(viewerInstances).toHaveLength(1))
-    const viewer = container.querySelector(".pdfViewer")!
-    const text = document.createTextNode("hello brave world")
-    viewer.appendChild(text)
-    const selection = window.getSelection()!
-    // 跨两个词、两端都在词中间：松手整理时会被吸附成整词
-    selection.setBaseAndExtent(text, 2, text, 8)
-    const setBaseAndExtent = vi.spyOn(Selection.prototype, "setBaseAndExtent")
-
-    // 轻点旁边想取消：按下到松开之间选区没变，不该再整理（iOS 会因此保留选区）
-    fireEvent.pointerDown(document.body)
-    fireEvent.pointerUp(document.body)
-    expect(setBaseAndExtent).not.toHaveBeenCalled()
-
-    // 真正拖选（按下后选区变了）照旧吸附整词
-    fireEvent.pointerDown(document.body)
-    selection.setBaseAndExtent(text, 1, text, 9)
-    setBaseAndExtent.mockClear()
-    fireEvent.pointerUp(document.body)
-    expect(setBaseAndExtent).toHaveBeenCalledWith(text, 0, text, 11)
-    setBaseAndExtent.mockRestore()
-  })
-
-  it("leaves drag selection to the browser and isolates the rest of the app meanwhile", async () => {
-    const { container } = renderPdfSurface()
-    await waitFor(() => expect(viewerInstances).toHaveLength(1))
-    const layer = document.createElement("div")
-    layer.className = "textLayer"
-    const span = document.createElement("span")
-    span.textContent = "hello"
-    layer.appendChild(span)
-    container.querySelector(".pdfViewer")!.appendChild(layer)
-    const dragging = () =>
-      document.documentElement.classList.contains("berth-pdf-drag-selecting")
-
-    // 没被 preventDefault：双击选词、边缘自动滚动都靠浏览器默认行为
-    expect(fireEvent.pointerDown(span, { button: 0 })).toBe(true)
-    expect(dragging()).toBe(true)
-    // 松手可能在 PDF 之外
-    fireEvent.pointerUp(document.body)
-    expect(dragging()).toBe(false)
-
-    fireEvent.pointerDown(span, { button: 0 })
-    fireEvent.pointerCancel(document.body)
-    expect(dragging()).toBe(false)
-
-    fireEvent.pointerDown(document.body, { button: 0 })
-    expect(dragging()).toBe(false)
+    expect(attachPdfTextSelection).toHaveBeenCalledWith(
+      viewerInstances[0],
+      expect.objectContaining({ getData: expect.any(Function) })
+    )
+    expect(detachTextSelection).not.toHaveBeenCalled()
+    unmount()
+    expect(detachTextSelection).toHaveBeenCalledTimes(1)
   })
 
   it("zooms continuously from the viewer resolved scale", async () => {

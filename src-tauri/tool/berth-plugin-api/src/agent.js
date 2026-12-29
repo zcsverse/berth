@@ -175,9 +175,13 @@ if (data.mode === "inspect") {
   record(null)
   writeManifest()
   if (acp) {
-    // 群组运行时据此起适配器；tmp 由它在进程退出后删除。
+    // 群组运行时据此起适配器；tmp 由它在进程退出后删除，会话 id 由它记到 launch 这份启动清单旁。
     const spec = await hooks.acp(ctx)
-    globalThis.__berth_result = JSON.stringify({ ...spec, tmp: data.paths.tmp })
+    globalThis.__berth_result = JSON.stringify({
+      ...spec,
+      tmp: data.paths.tmp,
+      launch: data.manifest.id,
+    })
   } else {
     const code = await hooks.launch(ctx)
     globalThis.__berth_result = JSON.stringify(

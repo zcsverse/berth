@@ -17,6 +17,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     main: PathBuf,
     state: PathBuf,
+    cli: PathBuf,
     acp: Acp,
 }
 
@@ -25,6 +26,9 @@ fn agent_binary() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     exe.parent().unwrap().parent().unwrap().join("examples/fake_acp_agent")
 }
+
+/// 各测试共用一个假的启动清单 id。
+const LAUNCH: &str = "100-1";
 
 impl Fixture {
     fn new(env: &[(&str, &str)]) -> Self {
@@ -44,6 +48,7 @@ impl Fixture {
                 env: spec_env.iter().cloned().collect(),
                 session_meta: Some(json!({"berth": 1}).as_object().unwrap().clone()),
                 tmp: None,
+                launch: Some(LAUNCH.into()),
                 model_option: member.provider.as_ref().and_then(|(_, model)| model.clone()),
             })
         });
@@ -54,11 +59,11 @@ impl Fixture {
                    "agent": "fake", "cwd": main, "collect": true}),
         )
         .unwrap();
-        Self { _tmp: tmp, main, state, acp: Acp::new(launcher) }
+        Self { _tmp: tmp, main, state, cli: "berth".into(), acp: Acp::new(launcher) }
     }
 
     fn ctx(&self) -> Ctx {
-        Ctx { main: self.main.clone(), socket: None, gui: None, cli: PathBuf::from("berth") }
+        Ctx { main: self.main.clone(), socket: None, gui: None, cli: self.cli.clone() }
     }
 
     fn events(&self) -> Vec<Value> {
@@ -118,6 +123,17 @@ fn alive(pid: &str) -> bool {
     Path::new("/proc").join(pid).exists()
 }
 
+/// 专家执行 `berth …` 时用到了 PATH 上的旧版，新命令全都不认识。
+#[test]
+fn the_agent_runs_the_same_berth_that_started_it() {
+    let mut fx = Fixture::new(&[]);
+    fx.cli = "/opt/this-berth/bin/berth".into();
+    let seq = fx.post("path");
+    let answer = fx.answer(seq);
+    let inherited = std::env::var("PATH").unwrap();
+    assert_eq!(answer["text"], format!("/opt/this-berth/bin:{inherited}"));
+}
+
 #[test]
 fn streams_one_answer_with_meta_and_ignores_updates_outside_a_turn() {
     let mut fx = Fixture::new(&[]);
@@ -130,13 +146,86 @@ fn streams_one_answer_with_meta_and_ignores_updates_outside_a_turn() {
     assert!(fx.log().contains(r#"new {"berth":1}"#), "{}", fx.log());
 }
 
+/// 会话记在启动清单旁，才查得到是哪个专家跑的。
+#[test]
+fn the_session_is_recorded_beside_its_launch() {
+    crate::tests::fake_home();
+    let dir = berth_tool_core::experts::launches_dir(&berth_tool_core::paths::berth_home_dir());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{LAUNCH}.json")), "{}").unwrap();
+    let mut fx = Fixture::new(&[]);
+    let seq = fx.post("say hi");
+    fx.answer(seq);
+    let recorded = std::fs::read_to_string(dir.join(format!("{LAUNCH}.sessions"))).unwrap();
+    assert!(!recorded.trim().is_empty());
+}
+
 #[test]
 fn tool_calls_become_steps() {
     let mut fx = Fixture::new(&[]);
     let seq = fx.post("tool");
     let answer = fx.answer(seq);
     assert_eq!(answer["text"], "done");
-    assert_eq!(answer["steps"], json!([{"text": "Run echo"}]));
+    assert_eq!(answer["steps"], json!([{"text": "Run echo", "at": 0}]));
+}
+
+#[test]
+fn a_turn_records_what_it_did_and_where_in_the_answer() {
+    let mut fx = Fixture::new(&[]);
+    let seq = fx.post("edit");
+    let mut answer = fx.answer(seq);
+    // 工具调用前后的两段话分开
+    assert_eq!(answer["text"], "看看.\n\nChanged.");
+    for step in answer["steps"].as_array_mut().unwrap() {
+        assert!(step.as_object_mut().unwrap().remove("ms").is_some_and(|ms| ms.is_u64()));
+    }
+    assert_eq!(
+        answer["steps"],
+        json!([
+            {"text": "edit", "at": 3, "kind": "edit", "path": "a.txt", "added": 3, "removed": 2, "diff": " 1\n-2\n+x\n 3\n-4\n+y\n+z"},
+            {"text": "edit", "at": 3, "kind": "edit", "path": "a.txt", "added": 1, "removed": 0, "diff": " 1\n+2"},
+            {"text": "edit", "at": 3, "kind": "edit", "path": "b.txt", "added": 1, "removed": 0, "diff": "+new"},
+            {"text": "false", "at": 3, "kind": "execute", "error": true, "output": "one\ntwo"},
+        ])
+    );
+    assert_eq!(answer["root"], json!(std::fs::read_to_string(fx.state.join("cwd")).unwrap()));
+    assert!(answer["ms"].is_u64());
+}
+
+#[test]
+fn an_error_from_the_adapter_fails_the_turn() {
+    let mut fx = Fixture::new(&[]);
+    let seq = fx.post("fail");
+    let failed = fx.system("turn_failed");
+    assert_eq!((failed["text"].clone(), failed["reply_to"].clone()), (json!("no network"), json!(seq)));
+    assert_eq!(fx.answer(seq)["text"], "half");
+    // 定时任务看到的是失败，不是那半句话
+    assert_eq!(crate::routine_outcome_in(&fx.main, GROUP, MEMBER, seq).unwrap(), Some(Err("no network".to_owned())));
+    // 会话还在，接着能用
+    let next = fx.post("say ok");
+    assert_eq!(fx.answer(next)["text"], "ok");
+}
+
+#[test]
+fn diffs_keep_only_the_changed_places() {
+    let old: String = (1..=30).map(|n| format!("{n}\n")).collect();
+    let new = old.replace("\n5\n", "\nfive\n").replace("\n20\n", "\n");
+    assert_eq!(
+        super::line_diff(&old, &new),
+        (" 3\n 4\n-5\n+five\n 6\n 7\n@@\n 18\n 19\n-20\n 21\n 22".to_owned(), 1, 2)
+    );
+    assert_eq!(super::line_diff("a\n", "a\n"), (String::new(), 0, 0));
+    let (text, added, _) = super::line_diff("", &"x\n".repeat(500));
+    assert_eq!((text.lines().count(), added), (super::DIFF_LINES_MAX + 1, 500));
+}
+
+#[test]
+fn long_output_keeps_its_end_and_loses_its_fence() {
+    let mut text = "啊".repeat(3000);
+    text.push('z');
+    super::keep_tail(&mut text);
+    assert!(text.starts_with('…') && text.ends_with('z') && text.len() <= super::OUTPUT_MAX + 3);
+    assert_eq!(super::plain("```console\n  ok\n```"), "  ok");
 }
 
 #[test]
@@ -167,7 +256,7 @@ fn cancel_ends_the_turn() {
     }
     std::thread::sleep(Duration::from_millis(300));
     // 进行中的一轮：群页读到的过程里已有流式片段
-    assert_eq!(super::live(&fx.main, GROUP, MEMBER), Some(json!({"ask": seq, "lines": [{"text": "waiting"}]})));
+    assert_eq!(super::live(&fx.main, GROUP, MEMBER), Some(json!({"ask": seq, "lines": [], "text": "waiting"})));
     fx.acp.cancel(&(GROUP.into(), MEMBER.into()));
     let answer = fx.answer(seq);
     assert_eq!(answer["text"], "waiting\n\n（已取消）");
@@ -235,7 +324,7 @@ fn stop_cancels_the_running_turn() {
     let mut fx = Fixture::new(&[]);
     let seq = fx.post("wait");
     let main = fx.main.clone();
-    fx.wait("streaming", |_| super::live(&main, GROUP, MEMBER).is_some_and(|live| live["lines"] != json!([])));
+    fx.wait("streaming", |_| super::live(&main, GROUP, MEMBER).is_some_and(|live| live["text"] == "waiting"));
     crate::control(&fx.ctx(), GROUP, MEMBER, "stop", None).unwrap();
     assert_eq!(fx.answer(seq)["text"], "waiting\n\n（已取消）");
 }
@@ -354,7 +443,7 @@ fn empty_turn_is_reported_with_its_last_steps() {
     let seq = fx.post("tool only");
     let notice = fx.system("turn_empty");
     assert_eq!((notice["reply_to"].clone(), notice["to"].clone()), (json!(seq), json!(group::USER)));
-    assert_eq!(notice["steps"], json!([{"text": "Run echo"}]));
+    assert_eq!(notice["steps"], json!([{"text": "Run echo", "at": 0}]));
     assert_eq!(fx.member_messages(), 0);
 }
 

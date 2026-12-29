@@ -2,6 +2,7 @@
 
 import {
   buildTodoTabId,
+  TODO_CALENDAR_TAB_ID,
   type TodoWorkspaceTab,
 } from "@/lib/files/file-workspace-tab"
 import { useWorkspaceFileStore } from "@/stores/workspace-file-store"
@@ -36,6 +37,31 @@ export function openTodoTab(todoId: string, title: string): void {
     kind: "file",
     id,
     type: "todo",
+  })
+}
+
+/** 在中间工作区打开待办日历，只有一个。 */
+export function openTodoCalendarTab(title: string): void {
+  const id = TODO_CALENDAR_TAB_ID
+  const fileStore = useWorkspaceFileStore.getState()
+  fileStore.insertFileTab({
+    id,
+    folderId: null,
+    kind: "todo-calendar",
+    lifetime: "global",
+    title,
+    description: title,
+    path: null,
+    readonly: true,
+    loading: false,
+    saveState: "idle",
+    saveError: null,
+  })
+  fileStore.setActiveFileTabId(id)
+  useWorkspaceLayoutStore.getState().selectWorkspaceTab({
+    kind: "file",
+    id,
+    type: "todo-calendar",
   })
 }
 

@@ -6,7 +6,7 @@
 //!   回复都还在，对方换一条连接重新握手就从确认点续上。没有连接的会话 [`LINGER`] 后清理，
 //!   没有会话 [`LINGER`] 后退出。
 //!
-//! 请求直接调与 `berth project / terminal / session / task / knowledge` 相同的领域代码，不经 GUI、
+//! 请求直接调与 `berth project / terminal / session` 相同的领域代码，不经 GUI、
 //! 不起 `berth` 子进程。终端输入、尺寸、接入按发出顺序在每会话一个的工作者里执行，其余请求并发。
 
 mod views;
@@ -69,14 +69,14 @@ impl Handler for Ctx {
     }
 }
 
-/// 文件访问范围：对方库里全部项目的根目录加资料目录。
+/// 文件访问范围：对方库里全部项目的根目录。
 async fn scope() -> Result<files::Scope, ApiError> {
     let roots: Vec<PathBuf> = views::catalog()
         .await?
         .into_iter()
         .map(|entry| PathBuf::from(entry.path))
         .collect();
-    Ok(files::Scope::new(roots).with_knowledge_files(berth_tool_core::paths::knowledge_files_dir()))
+    Ok(files::Scope::new(roots))
 }
 
 /// 拉起无头宿主后仍连不上，这段时间内不再拉起、不再空等。

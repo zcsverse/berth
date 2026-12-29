@@ -1,6 +1,5 @@
-//! 从旧的空间笔记和个人待办只读导入。来源身份固定，重跑不覆盖 Hub 修改或复活已删除记录。
+//! 从旧的个人待办文件只读导入。来源身份固定，重跑不覆盖 Hub 修改或复活已删除记录。
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use berth_mesh::protocol::{ImportSyncItem, SyncKind, MAX_SYNC_META_BYTES};
@@ -13,22 +12,6 @@ use crate::{space, tasks::fsutil};
 
 /// 单个允许导入的轻资产文件最大字节数（1 MiB）。
 pub const MAX_LOCAL_IMPORT_FILE_BYTES: u64 = 1024 * 1024;
-
-/// 严格排除的目录名清单（顶层及任意嵌套子目录均排除）。
-const EXCLUDED_DIRS: &[&str] = &[
-    "spaces",
-    "skills",
-    "plugins",
-    "state",
-    "backups",
-    "logs",
-    "run",
-    "credentials",
-    "node_modules",
-];
-
-/// 知识库根下不是笔记的目录：待入库清单与旧版写的目录。
-const NOT_NOTE_DIRS: &[&str] = &["待入库", "记录", "交接", "想法", "专家"];
 
 /// 疑似敏感文件名的关键词黑名单（小写子串匹配）。
 const FORBIDDEN_NAME_KEYWORDS: &[&str] = &[
@@ -56,11 +39,11 @@ pub enum LocalImportAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalImportEntry {
-    /// 目标 Hub 同步类型（`knowledge` / `todo`）。
+    /// 目标 Hub 同步类型（`todo`）。
     pub kind: SyncKind,
     /// 按相对路径确定性生成的稳定 ID。
     pub id: String,
-    /// 相对于源数据目录的 POSIX 路径（如 `knowledge/arch/sync.md`）。
+    /// 相对于源数据目录的 POSIX 路径（如 `personal/a.md`）。
     pub rel_path: String,
     /// 文件字节数。
     pub bytes: u64,
@@ -112,84 +95,41 @@ pub struct LocalImportReport {
     pub entries: Vec<LocalImportEntry>,
 }
 
-/// 只遍历明确的正文目录。禁止跟随源目录内的软链接，尤其不能从 spaces 泄漏其他项目文件。
+/// 只看个人待办目录这一层，不跟随软链接。
 fn scan(root: &Path, node: &str) -> (Vec<(LocalImportEntry, ImportSyncItem)>, usize) {
     let mut files = Vec::new();
     let mut excluded = 0;
-    let mut roots = vec![root.join("knowledge"), root.join(space::PERSONAL_DIR)];
-    let spaces = root.join(space::SPACES_DIR);
-    if spaces.is_dir() && !spaces.is_symlink() {
-        if let Ok(entries) = fs::read_dir(spaces) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir())
-                    && entry.file_name().to_string_lossy().parse::<u32>().is_ok()
-                {
-                    roots.push(entry.path().join("knowledge"));
-                }
-            }
+    let dir = root.join(space::PERSONAL_DIR);
+    if !dir.exists() {
+        return (files, excluded);
+    }
+    let entries = walkdir::WalkDir::new(&dir)
+        .follow_root_links(false)
+        .min_depth(1)
+        .max_depth(1)
+        .sort_by_file_name();
+    for entry in entries {
+        match entry {
+            Ok(entry) if entry.file_type().is_dir() => {}
+            Ok(entry) if entry.file_type().is_file() => match prepare(root, entry.path(), node) {
+                Some(pair) => files.push(pair),
+                None => excluded += 1,
+            },
+            _ => excluded += 1,
         }
     }
-    for dir in roots {
-        if !dir.exists() {
-            continue;
-        }
-        let todo = dir == root.join(space::PERSONAL_DIR);
-        let entries = walkdir::WalkDir::new(&dir)
-            .follow_root_links(false)
-            .max_depth(if todo { 1 } else { usize::MAX })
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                // 与旧知识库同一口径：库根的 README.md、待入库和旧版目录不是笔记。
-                if !todo && e.depth() == 1 {
-                    let skip = if e.file_type().is_dir() {
-                        NOT_NOTE_DIRS.contains(&name.as_str())
-                    } else {
-                        name == "readme.md"
-                    };
-                    if skip {
-                        return false;
-                    }
-                }
-                !e.file_type().is_dir()
-                    || (!name.starts_with('.') && !EXCLUDED_DIRS.contains(&name.as_str()))
-            });
-        for entry in entries {
-            let Ok(entry) = entry else {
-                excluded += 1;
-                continue;
-            };
-            if entry.file_type().is_dir() {
-                continue;
-            }
-            if entry.file_type().is_file() {
-                if let Some(pair) = prepare(root, entry.path(), todo, node) {
-                    files.push(pair);
-                    continue;
-                }
-            }
-            excluded += 1;
-        }
-    }
-    files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
     (files, excluded)
 }
 
 fn prepare(
     root: &Path,
     path: &Path,
-    todo: bool,
     node: &str,
 ) -> Option<(LocalImportEntry, ImportSyncItem)> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     if name.starts_with('.')
         || FORBIDDEN_NAME_KEYWORDS.iter().any(|k| name.contains(k))
-        || !matches!(
-            path.extension()?.to_str()?.to_ascii_lowercase().as_str(),
-            "md" | "markdown" | "txt"
-        )
-        || (todo && !name.ends_with(".md"))
+        || !name.ends_with(".md")
     {
         return None;
     }
@@ -214,42 +154,18 @@ fn prepare(
         .and_then(|v| v["title"].as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(stem);
-    let (kind, mut meta, body) = if todo {
-        let fields = props.as_ref()?.as_object()?;
-        let kind = fields.get("type")?.as_str()?;
-        if !crate::tasks::personal::KINDS.contains(&kind) {
-            return None;
-        }
-        let log = fields.get("log").cloned().unwrap_or_else(|| json!([]));
-        if !log.as_array()?.iter().all(Value::is_string) {
-            return None;
-        }
-        (
-            SyncKind::Todo,
-            json!({"v":1,"title":title,"kind":kind,"due":fields.get("due"),"done":fields.get("done")}),
-            json!({"markdown":body,"log":log}),
-        )
-    } else {
-        let tags = props
-            .as_ref()
-            .and_then(|v| v["tags"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
-        // 主题取笔记在知识库里的目录（如「概念」），库根下的笔记没有主题。
-        let dirs = rel_path.split('/').collect::<Vec<_>>();
-        let folder = dirs
-            .iter()
-            .position(|part| *part == "knowledge")
-            .map(|at| dirs[at + 1..dirs.len() - 1].join("/"))
-            .filter(|folder| !folder.is_empty());
-        let mut meta = json!({"title":title,"tags":tags,"updatedAt":chrono::Utc::now().timestamp_millis()});
-        if let Some(folder) = folder {
-            meta["folder"] = json!(folder);
-        }
-        (SyncKind::Knowledge, meta, json!({"markdown":text}))
-    };
+    let fields = props.as_ref()?.as_object()?;
+    let todo_kind = fields.get("type")?.as_str()?;
+    if !crate::tasks::personal::KINDS.contains(&todo_kind) {
+        return None;
+    }
+    let log = fields.get("log").cloned().unwrap_or_else(|| json!([]));
+    if !log.as_array()?.iter().all(Value::is_string) {
+        return None;
+    }
+    let kind = SyncKind::Todo;
+    let mut meta = json!({"v":1,"title":title,"kind":todo_kind,"due":fields.get("due"),"done":fields.get("done")});
+    let body = json!({"markdown":body,"log":log});
     let origin = format!("{node}\u{0}{rel_path}");
     let id = format!(
         "local_{}_{:x}",
@@ -387,48 +303,24 @@ fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 旧空间里的笔记不再导入，只导入个人待办。
     #[test]
-    fn scan_keeps_notes_distinct_and_preserves_todo_history() {
+    fn scan_takes_only_personal_todos_and_keeps_their_history() {
         let root = tempfile::tempdir().unwrap();
-        for dir in [
-            "spaces/1/knowledge",
-            "spaces/2/knowledge",
-            "spaces/2/tasks",
-            "memory",
-            "personal",
-        ] {
+        for dir in ["knowledge", "spaces/1/knowledge", "memory", "personal"] {
             fs::create_dir_all(root.path().join(dir)).unwrap();
-            fs::write(root.path().join(dir).join("note.md"), "same").unwrap();
+            fs::write(root.path().join(dir).join("note.md"), "# 笔记").unwrap();
         }
         let todo = "---\ntitle: 运动\ntype: 打卡\nlog: ['2026-01-01']\n---\n说明";
-        fs::write(root.path().join("personal/note.md"), todo).unwrap();
-        // 库根 README、待入库与旧版目录不是笔记；子目录里的 README 照常导入。
-        fs::create_dir_all(root.path().join("spaces/1/knowledge/概念")).unwrap();
-        fs::write(root.path().join("spaces/1/knowledge/概念/c.md"), "c").unwrap();
-        for skipped in ["README.md", "待入库/a.md", "专家/b.md"] {
-            let path = root.path().join("spaces/1/knowledge").join(skipped);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "skip").unwrap();
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.path().join("memory"), root.path().join("knowledge"))
-            .unwrap();
-        let files = scan(root.path(), "node").0;
-        assert_eq!(files.len(), 4);
-        let concept = files.iter().find(|f| f.0.rel_path.ends_with("概念/c.md")).unwrap();
-        assert_eq!(concept.1.meta["folder"], "概念");
-        let files: Vec<_> = files.into_iter().filter(|f| !f.0.rel_path.ends_with("概念/c.md")).collect();
-        assert_eq!(
-            files[0].1.body,
-            json!({"markdown":"说明","log":["2026-01-01"]})
-        );
-        assert_ne!(files[1].1.id, files[2].1.id);
-        let rescan = |node| scan(root.path(), node).0.into_iter().find(|f| f.0.rel_path == files[1].0.rel_path).unwrap().1.id;
-        assert_eq!(files[1].1.id, rescan("node"));
-        assert_ne!(files[1].1.id, rescan("other"));
-        assert_eq!(
-            fs::read_to_string(root.path().join("personal/note.md")).unwrap(),
-            todo
-        );
+        fs::write(root.path().join("personal/run.md"), todo).unwrap();
+        let (files, excluded) = scan(root.path(), "node");
+        assert_eq!((files.len(), excluded), (1, 1));
+        let (entry, item) = &files[0];
+        assert_eq!(entry.rel_path, "personal/run.md");
+        assert_eq!(item.body, json!({"markdown":"说明","log":["2026-01-01"]}));
+        let id = |node| scan(root.path(), node).0[0].1.id.clone();
+        assert_eq!(item.id, id("node"));
+        assert_ne!(item.id, id("other"));
+        assert_eq!(fs::read_to_string(root.path().join("personal/run.md")).unwrap(), todo);
     }
 }
